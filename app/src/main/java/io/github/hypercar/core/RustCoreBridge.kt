@@ -118,8 +118,8 @@ object RustCoreBridge {
         ClusterMapEncoder.open(w, h, x, y, sw, sh, fps, round, cardGeneration)
 
     /** JNI factory belongs to the stable bridge, independent of delegated session listeners. */
-    fun createCarWithTranscoder(inputHevc: Boolean, outputHevc: Boolean, width: Int, height: Int, targetWidth: Int, targetHeight: Int, fps: Int, csd: ByteArray): CarWithHevcTranscoder =
-        CarWithHevcTranscoder.open(inputHevc, outputHevc, width, height, targetWidth, targetHeight, fps, csd)
+    fun createCarWithTranscoder(inputHevc: Boolean, outputHevc: Boolean, width: Int, height: Int, targetWidth: Int, targetHeight: Int, fps: Int, csd: ByteArray, content: IntArray): CarWithHevcTranscoder =
+        CarWithHevcTranscoder.open(inputHevc, outputHevc, width, height, targetWidth, targetHeight, fps, csd, content)
 
     external fun nativeSetListener(listener: EventListener?)
 

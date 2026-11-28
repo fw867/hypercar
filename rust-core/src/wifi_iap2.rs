@@ -97,6 +97,10 @@ pub fn take_rtsp_end(id: u64) -> bool {
     ended
 }
 pub fn is_active(id: u64) -> bool { HANDOFF.lock().id == id }
+pub(crate) fn while_rtsp_live<T>(id: u64, run: impl FnOnce() -> T) -> Option<T> {
+    let state = HANDOFF.lock();
+    (state.id == id && state.rtsp_owner == Some(id)).then(run)
+}
 pub fn set_phase(id: u64, phase: &str) {
     if !matches!(phase,"WAIT_PEER"|"WAIT_PEER_LONG"|"LINK"|"IDENTIFICATION"|"CERTIFICATE"|"CHALLENGE"|"READY_PENDING"|"FAILED"|"STOPPED") { return; }
     let mut s=HANDOFF.lock(); if s.id==id { s.phase=phase.into(); }

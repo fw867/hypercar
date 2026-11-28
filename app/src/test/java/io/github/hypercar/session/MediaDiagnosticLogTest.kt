@@ -24,6 +24,7 @@ class MediaDiagnosticLogTest {
         assertTrue(MediaDiagnosticLog.queuesNativeLine(first))
         assertTrue(MediaDiagnosticLog.queuesNativeLine(second))
         assertTrue(MediaDiagnosticLog.queuesNativeLine(third))
+        assertFalse(MediaDiagnosticLog.queuesNativeLine("ID9-150: RTSP#7 CSeq=3 feedback cancelled mono_ms=110 elapsed_ms=8"))
         assertTrue(MediaDiagnosticLog.queuesNativeLine("EVENT: 车机命令 type=hidSendReport（首次）source=event"))
         assertTrue(MediaDiagnosticLog.queuesNativeLine("TOUCH: 车机(123,456)"))
         assertTrue(MediaDiagnosticLog.queuesInputLine("IAP2-MEDIA: StartHID"))
@@ -33,6 +34,9 @@ class MediaDiagnosticLogTest {
         assertTrue(MediaDiagnosticLog.queuesInputLine("MEDIA-KEY-GATE: result=voice-forward"))
         assertTrue(MediaDiagnosticLog.queuesInputLine("CARUI: console input BACK display=2 failed"))
         assertFalse(MediaDiagnosticLog.queuesNativeLine("EVENT: 车机命令 type=forceKeyFrame（首次）source=event"))
+        assertTrue(MediaDiagnosticLog.queuesNativeLine("M2PRO: control=RTSP#1 event=RTSP#2 opened"))
+        assertTrue(MediaDiagnosticLog.queuesNativeLine("M2PRO: control=RTSP#1 event=RTSP#2 closed cause=peer_eof"))
+        assertTrue(MediaDiagnosticLog.queuesNativeLine("M2PRO: control=RTSP#1 screen update"))
         log.offer(first)
         backgroundScope.launch { log.run() }
         enteredWriter.await()

@@ -94,6 +94,12 @@ pub struct EngineConfig {
     #[serde(default)]
     pub skip_bluetooth_handoff: bool,
     #[serde(default)]
+    pub m2pro_bluetooth_handoff: bool,
+    #[serde(default)]
+    pub m2pro_can_learn: bool,
+    #[serde(default)]
+    pub denso_outback_hint: bool,
+    #[serde(default)]
     pub head_unit_profile: String,
     #[serde(default)]
     pub mbux_screen_bootstrap: bool,
@@ -528,6 +534,9 @@ pub async fn run_engine(
         request_receiver_stats: cfg.request_receiver_stats,
         bmw_box_bootstrap: cfg.bmw_box_bootstrap,
         skip_bluetooth_handoff: cfg.skip_bluetooth_handoff,
+        m2pro_bluetooth_handoff: cfg.m2pro_bluetooth_handoff,
+        m2pro_can_learn: cfg.m2pro_can_learn,
+        denso_outback_hint: cfg.denso_outback_hint,
         head_unit_profile: cfg.head_unit_profile.clone(),
         mbux_screen_bootstrap: cfg.mbux_screen_bootstrap,
         id9_screen_bootstrap: cfg.id9_screen_bootstrap,
@@ -1245,6 +1254,15 @@ pub(crate) async fn video_pump(
     // 16ms tick：仅用于 keepAlive 节拍（真帧由视频泵推送）
     let mut tick = tokio::time::interval(Duration::from_millis(16));
     loop {
+        let outback_projection = video_pipeline.lock().outback_projection;
+        if converter.set_outback_projection(outback_projection) {
+            converted.clear();
+            if let Some(s) = &mut sender {
+                s.reset_source();
+                if let Some(owner) = source_owner { crate::carwith_source::request_fresh_video(owner); }
+                else { crate::emit_force_keyframe(); }
+            }
+        }
         if let Some(owner) = source_owner.filter(|_| sender.is_some()) {
             if let Some(fps) = converter.take_rate_recovery() {
                 crate::carwith_source::report_video_rate_failure(owner, fps);
@@ -1264,6 +1282,7 @@ pub(crate) async fn video_pump(
             command = screen_ready_rx.recv(), if commands_open => match command {
                 Some(crate::screen_session::ScreenCommand::Install(mut s)) => {
                     diagnostic_phase.set_streaming(false);
+                    video_pipeline.lock().outback_presented = None;
                     converter.set_target(s.receiver_size(), video_pipeline.lock().display_max_fps);
                     converted.clear();
                     if let Some((w, h)) = pending_size.take() {
@@ -1284,6 +1303,7 @@ pub(crate) async fn video_pump(
                         let state = modes.lock();
                         if state.can_restore_screen(revision) && next.session_is_live() {
                             diagnostic_phase.set_streaming(false);
+                            video_pipeline.lock().outback_presented = None;
                             converter.set_target(next.receiver_size(), video_pipeline.lock().display_max_fps);
                             converted.clear();
                             next.set_resource_grant(modes.clone(),revision);
@@ -1307,6 +1327,7 @@ pub(crate) async fn video_pump(
                 }
                 Some(crate::screen_session::ScreenCommand::Pause(reply)) => {
                     diagnostic_phase.set_streaming(false);
+                    video_pipeline.lock().outback_presented = None;
                     converter.pause(); converted.clear();
                     drop(sender.take());
                     recovering_backlog = false;
@@ -1330,6 +1351,7 @@ pub(crate) async fn video_pump(
                 }
             } => { let (processed,ev)=ev; match ev {
                 Some(SourceEvent::VideoBacklogDropped { frames, bytes, oldest_ms }) => {
+                    if outback_projection.is_some() { video_pipeline.lock().outback_presented = None; }
                     converted.clear();
                     converter.discard_backlog();
                     recovering_backlog = sender.is_some();
@@ -1340,6 +1362,7 @@ pub(crate) async fn video_pump(
                     }
                 }
                 Some(event @ (SourceEvent::ResetVideoSource | SourceEvent::ReplayVideoSource)) => {
+                    if outback_projection.is_some() { video_pipeline.lock().outback_presented = None; }
                     encoder_size = None; pending_size = None;
                     let fresh_source = matches!(event, SourceEvent::ResetVideoSource);
                     if fresh_source {
@@ -1357,6 +1380,9 @@ pub(crate) async fn video_pump(
                 Some(SourceEvent::EncoderResolution { width, height }) => {
                     // 手机回报实际编码尺寸 → 同步 AirPlay 画布（VideoConfig 宽高）。
                     // 必须在首帧引出 VideoConfig 之前生效，否则车机按旧画布解码。
+                    if outback_projection.is_some() && encoder_size != Some((width, height)) {
+                        video_pipeline.lock().outback_presented = None;
+                    }
                     encoder_size = Some((width, height));
                     if let Some(s) = sender.as_mut() {
                         if converter.output_size().is_none() {
@@ -1444,6 +1470,10 @@ pub(crate) async fn video_pump(
                         }
                         let written_frames = s.frames_sent() - before_frames;
                         if written_frames > 0 {
+                            if let Some((projection, content)) = converter.outback_content() {
+                                let mut pipeline = video_pipeline.lock();
+                                if pipeline.outback_projection == Some(projection) { pipeline.outback_presented = Some(content); }
+                            }
                             diagnostic_phase.set_streaming(true);
                             if recovering_backlog {
                                 recovering_backlog = false;

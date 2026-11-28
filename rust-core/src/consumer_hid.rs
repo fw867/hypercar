@@ -567,6 +567,10 @@ fn read_bits(bytes: &[u8], offset: usize, size: usize) -> u32 {
 
 impl Device {
     fn parse(bytes: &[u8]) -> Option<Self> {
+        Self::parse_with_outback(bytes, false)
+    }
+
+    fn parse_with_outback(bytes: &[u8], outback: bool) -> Option<Self> {
         if bytes.len()>4096 { return None; }
         let (mut at, mut g, mut stack) = (0, Globals::default(), Vec::new());
         let (mut usages, mut range) = (Vec::new(), None);
@@ -621,18 +625,19 @@ impl Device {
                             (usage >> 16 == 0x0c && supported(usage & 0xffff)) ||
                             (controller && (usage >> 16 == 0x09 || matches!(usage, 0x10030 | 0x10031 | 0x10038))));
                     }
-                    if application >> 16 == 0x0d {
-                        device.touch_reports.insert(g.id);
-                        if application == 0xd0004 && value & 7 == 2 {
-                            for (index, &usage) in usages.iter().take(g.count).enumerate() {
-                                if matches!(usage, 0xd0042 | 0xd0033 | 0xd0038 | 0xd0051 | 0x10030 | 0x10031) {
-                                    device.touch_fields.entry((g.id, finger)).or_default().set(usage, TouchField {
-                                        offset: offset + index*g.size, size: g.size, min: i64::from(g.min), max: g.max,
-                                    });
-                                }
+                    let digitizer = application >> 16 == 0x0d;
+                    if digitizer { device.touch_reports.insert(g.id); }
+                    if (application == 0xd0004 || outback && (digitizer || application >> 16 == 1))
+                        && value & 7 == 2 {
+                        for (index, &usage) in usages.iter().take(g.count).enumerate() {
+                            if matches!(usage, 0xd0042 | 0xd0033 | 0xd0038 | 0xd0051 | 0x10030 | 0x10031) {
+                                device.touch_fields.entry((g.id, finger)).or_default().set(usage, TouchField {
+                                    offset: offset + index*g.size, size: g.size, min: i64::from(g.min), max: g.max,
+                                });
                             }
                         }
-                    } else if value&1==0 && usages.iter().any(|u|matches!(u>>16, 0x0b | 0x0c) ||
+                    }
+                    if !digitizer && value&1==0 && usages.iter().any(|u|matches!(u>>16, 0x0b | 0x0c) ||
                         controller && matches!(u,0x90001|0x10030|0x10031|0x10038)) {
                         device.fields.push(Field{id:g.id,offset,size:g.size,count:g.count,
                             variable:value&2!=0,relative:value&4!=0,controller,min:g.min,usages:usages.clone()});
@@ -642,6 +647,12 @@ impl Device {
                 (0,_)=>{usages.clear();range=None;},
                 _=>{},
             }
+        }
+        if outback {
+            device.touch_reports.extend(device.touch_fields.iter().filter_map(|(&(id, _), fields)| {
+                (fields.tip.or(fields.touch).is_some() && fields.x.is_some() && fields.y.is_some()).then_some(id)
+            }));
+            device.touch_fields.retain(|(id, _), _| device.touch_reports.contains(id));
         }
         (collections.is_empty() && (!device.fields.is_empty() || !device.touch_reports.is_empty())).then_some(device)
     }
@@ -768,6 +779,8 @@ pub struct ConsumerHid {
     unmatched: ReportCounts,
     main_display: Option<String>,
     call_control_trace: Option<CallControlTrace>,
+    outback: bool,
+    outback_missing_range_logs: u8,
 }
 
 #[derive(Default)]
@@ -779,7 +792,10 @@ struct CallControlTrace {
 
 impl ConsumerHid {
     pub fn for_session(session_id: u64, info: &Value, main_display: &str) -> Self {
-        let mut hid = Self::from_info(info);
+        Self::for_session_with_outback(session_id, info, main_display, false)
+    }
+    pub fn for_session_with_outback(session_id: u64, info: &Value, main_display: &str, outback: bool) -> Self {
+        let mut hid = Self::from_info_with_outback(info, outback);
         hid.session_id = Some(session_id);
         hid.main_display = Some(display_identity(main_display));
         hid
@@ -798,7 +814,12 @@ impl ConsumerHid {
         self
     }
     pub fn from_info(info:&Value)->Self {
+        Self::from_info_with_outback(info, false)
+    }
+    fn from_info_with_outback(info:&Value, outback: bool)->Self {
         let mut result=Self::default();
+        result.outback = outback;
+        let mut outback_descriptors = 0;
         for key in ["hidDevices","hids","hid"] {
             for entry in info.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]).iter().take(32) {
                 let id = entry.get("uuid").and_then(identity);
@@ -810,7 +831,20 @@ impl ConsumerHid {
                 let Some(id) = id else { continue; };
                 result.counts.entry(id.clone()).or_default();
                 let descriptor=entry.get("hidDescriptor").or_else(||entry.get("reportDescriptor")).and_then(Value::as_bytes);
-                if let Some(device)=descriptor.and_then(Device::parse) {
+                let device = descriptor.and_then(|bytes| Device::parse_with_outback(bytes, outback));
+                if outback && outback_descriptors < 4 &&
+                    device.as_ref().is_none_or(|device| !device.touch_reports.is_empty()) {
+                    outback_descriptors += 1;
+                    let axes: Vec<_> = device.as_ref().into_iter().flat_map(|device| device.touch_fields.iter())
+                        .take(8).map(|((report, slot), fields)| {
+                            (*report, *slot, fields.x.map(|field| (field.min, field.max)), fields.y.map(|field| (field.min, field.max)))
+                        }).collect();
+                    let bytes = descriptor.unwrap_or_default();
+                    let device_id: String = id.chars().take(64).collect();
+                    crate::emit_hid_log(&format!("HID-LAYOUT: DENSO Outback device={device_id} descriptor_bytes={} prefix={:02x?} report_slot_axis_bounds={axes:?}",
+                        bytes.len(), &bytes[..bytes.len().min(128)]));
+                }
+                if let Some(device)=device {
                     crate::emit_hid_log(&format!("HID-KEY: device={id} descriptor={}B control_fields={} report_ids={} touch_reports={:?}",descriptor.unwrap().len(),device.fields.len(),device.has_ids,device.touch_reports));
                     crate::emit_hid_log(&format!("HID-LAYOUT: device={id} {}",device.diagnostic_layout()));
                     result.devices.insert(id,device);
@@ -869,7 +903,7 @@ impl ConsumerHid {
         let layout = self.layout_id(uuid, bytes);
         if !self.touch_targets_main_display(layout.as_ref()) { return None; }
         let Some(device) = layout.as_ref().and_then(|id| self.devices.get(id)) else {
-            return TouchSample::legacy(bytes);
+            return (!self.outback).then(|| TouchSample::legacy(bytes)).flatten();
         };
         let (id, body) = if device.has_ids { let (&id, body) = bytes.split_first()?; (id, body) } else { (0, bytes) };
         if !device.touch_reports.contains(&id) || body.len() * 8 < *device.report_bits.get(&id)? { return None; }
@@ -880,7 +914,20 @@ impl ConsumerHid {
                 released.get_or_insert(sample);
             }
         }
-        released.or_else(|| TouchSample::legacy(body))
+        if self.outback { released } else { released.or_else(|| TouchSample::legacy(body)) }
+    }
+
+    pub(crate) fn reject_outback_touch_without_range(&mut self, uuid: Option<&Value>, bytes: &[u8]) -> bool {
+        if !self.outback || bytes.is_empty() { return false; }
+        let layout = self.layout_id(uuid, bytes);
+        if !self.touch_targets_main_display(layout.as_ref()) || layout.as_ref().and_then(|id| self.devices.get(id))
+            .is_some_and(|device| !device.is_touch_report(bytes)) { return false; }
+        if self.outback_missing_range_logs < 4 {
+            self.outback_missing_range_logs += 1;
+            crate::emit_hid_log(&format!("HID-INPUT: DENSO Outback session={:?} device={:?} ignored touch without usable descriptor bounds report_bytes={} prefix={:02x?}",
+                self.session_id, layout.map(|id| id.chars().take(64).collect::<String>()), bytes.len(), &bytes[..bytes.len().min(24)]));
+        }
+        true
     }
 
     pub(crate) fn multi_touch_samples(&self, uuid: Option<&Value>, bytes: &[u8], display: (u32, u32))
@@ -988,6 +1035,31 @@ impl ConsumerHid {
         }
         Some(vec![])
     }
+}
+
+#[cfg(test)]
+#[test]
+fn outback_uses_declared_digitizer_bounds_and_does_not_fall_back_to_raw_pixels() {
+    let descriptor = [
+        0x05, 0x0d, 0x09, 0x02, 0xa1, 0x01, // Digitizer pen application
+        0x09, 0x42, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 1, 0x81, 2,
+        0x75, 7, 0x81, 3,
+        0x05, 1, 0x09, 0x30, 0x09, 0x31, 0x15, 0, 0x26, 0xff, 0x3f,
+        0x75, 16, 0x95, 2, 0x81, 2, 0xc0,
+    ];
+    let info = |descriptor: &[u8]| Value::dict(vec![("hidDevices", Value::array(vec![
+        Value::dict(vec![("uuid", Value::str("touch")), ("hidDescriptor", Value::Data(descriptor.to_vec()))]),
+    ]))]);
+    let uuid = Value::str("touch");
+    let payload = [1, 0, 0x20, 0, 0x10];
+    let declared = ConsumerHid::for_session_with_outback(1, &info(&descriptor), "main", true);
+    assert_eq!(declared.touch_sample(Some(&uuid), &payload, (1001, 1001)),
+        Some(TouchSample { pressed: true, x: 500, y: 250 }));
+    let missing = ConsumerHid::for_session_with_outback(1, &info(&[]), "main", true);
+    assert_eq!(missing.touch_sample(Some(&uuid), &payload, (1001, 1001)), None);
+    let generic = ConsumerHid::for_session(1, &info(&[]), "main");
+    assert_eq!(generic.touch_sample(Some(&uuid), &payload, (1001, 1001)),
+        Some(TouchSample { pressed: true, x: 8192, y: 4096 }));
 }
 
 impl Drop for ConsumerHid {

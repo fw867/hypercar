@@ -212,9 +212,11 @@ pub(crate) fn emit_hid_log(line: &str) {
 
 fn notify_log_listener(line: &str) {
     call_listener("onLog", |env, obj| {
-        let jline = env.new_string(line)?;
-        env.call_method(obj, "onLog", "(Ljava/lang/String;)V", &[(&jline).into()])
-            .map(|_| ())
+        env.with_local_frame(16, |env| {
+            let jline = env.new_string(line)?;
+            env.call_method(obj, "onLog", "(Ljava/lang/String;)V", &[(&jline).into()])
+                .map(|_| ())
+        })
     });
 }
 
@@ -766,7 +768,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePrepare
     let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->Result<(),String>{
         let text:String=env.get_string(&json).map_err(|e|e.to_string())?.into();
         let cfg:engine::EngineConfig=serde_json::from_str(&text).map_err(|e|e.to_string())?;
-        let canvas = if cfg.system_carlife_source && (2..=8192).contains(&cached_width) &&
+        let canvas = if (cfg.system_carlife_source || cfg.denso_outback_hint) && (2..=8192).contains(&cached_width) &&
             (2..=8192).contains(&cached_height) && !validator.is_null() {
             let validator = env.new_global_ref(validator).map_err(|e| e.to_string())?;
             Some(carlife::SystemCanvasHint {

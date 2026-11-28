@@ -825,7 +825,7 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
         let display = *display_updates.borrow_and_update();
         let reported_failure = failed_rate.take();
         let mut waiting_for_source_sync = false;
-        if started && display.confirmed && (can_reopen_display || system_plain) {
+        if started && display.confirmed && (system_plain || can_reopen_display && !display.preserve_source_canvas) {
             let (w, h) = display.size;
             let target = canvas_for_receiver(w, h);
             let fps = display.effective_fps(cfg.fps);
@@ -1519,7 +1519,7 @@ mod tests {
         phone.write_all(&build_cmd_frame(CMD_VIDEO_ENCODER_INIT_DONE, &ack)).await.unwrap();
         assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_VIDEO_ENCODER_START);
 
-        display.send_replace(ReceiverDisplay { size: canvas, max_fps: Some(30), confirmed: true });
+        display.send_replace(ReceiverDisplay { size: canvas, max_fps: Some(30), confirmed: true , preserve_source_canvas: false});
         let message = tokio::time::timeout(Duration::from_millis(50), late_display_frame(&mut phone)).await;
         assert!(message.is_err(), "a rate-only update sent a new INIT or closed the live CMD socket: {message:?}");
         assert_eq!(*size.lock(), canvas);
@@ -1562,7 +1562,7 @@ mod tests {
         phone.write_all(&build_cmd_frame(CMD_VIDEO_ENCODER_INIT_DONE, &ack)).await.unwrap();
         assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_VIDEO_ENCODER_START);
 
-        display.send_replace(ReceiverDisplay { size: canvas, max_fps: Some(30), confirmed: true });
+        display.send_replace(ReceiverDisplay { size: canvas, max_fps: Some(30), confirmed: true , preserve_source_canvas: false});
         state.lock().video_rate_failure.send_replace(Some(45));
         assert!(tokio::time::timeout(Duration::from_millis(100), &mut task).await.is_err());
         assert_eq!(*size.lock(), canvas);
@@ -1600,7 +1600,7 @@ mod tests {
             // Prevent Tokio from auto-advancing while the RESET is in flight on TCP.
             let (release_clock, hold_clock) = std::sync::mpsc::channel();
             let clock = tokio::task::spawn_blocking(move || hold_clock.recv_timeout(Duration::from_secs(2)));
-            display.send_replace(ReceiverDisplay { size: canvas, max_fps: Some(30), confirmed: true });
+            display.send_replace(ReceiverDisplay { size: canvas, max_fps: Some(30), confirmed: true , preserve_source_canvas: false});
             assert_eq!(late_display_frame(&mut phone).await.unwrap(), (0x1800b, vec![]));
             tokio::time::advance(Duration::from_secs(7)).await;
             assert!(!task.is_finished());
@@ -1634,7 +1634,7 @@ mod tests {
             let state = microphone_test_session();
             state.lock().started = false;
             let size = Arc::new(Mutex::new((0, 0)));
-            let display = DisplayRequest::new(ReceiverDisplay { size: cached.0, max_fps: Some(cached.1), confirmed: false });
+            let display = DisplayRequest::new(ReceiverDisplay { size: cached.0, max_fps: Some(cached.1), confirmed: false , preserve_source_canvas: false});
             let (events, _rx) = mpsc::unbounded_channel();
             let mut task = tokio::spawn(run(stream, events, size.clone(), display.clone(), cfg(), state.clone(), Arc::new(Notify::new()), true));
             assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
@@ -1647,7 +1647,7 @@ mod tests {
             phone.write_all(&build_cmd_frame(CMD_VIDEO_ENCODER_INIT_DONE, &ack)).await.unwrap();
             assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_VIDEO_ENCODER_START);
 
-            display.send_replace(ReceiverDisplay { size: confirmed.0, max_fps: Some(confirmed.1), confirmed: true });
+            display.send_replace(ReceiverDisplay { size: confirmed.0, max_fps: Some(confirmed.1), confirmed: true , preserve_source_canvas: false});
             let result = tokio::time::timeout(Duration::from_millis(100), &mut task).await;
             if reopen {
                 result.expect("late confirmation must repair a stale source INIT").unwrap().unwrap();
@@ -1710,10 +1710,36 @@ mod tests {
         let events: Vec<_> = std::iter::from_fn(||rx.try_recv().ok()).collect();
         assert!(events.iter().any(|e|matches!(e,CarLifeEvent::EncoderResolution{width:2400,height:1350})));
         assert!(events.iter().any(|e|matches!(e,CarLifeEvent::EncoderFrameRate(60))));
-        display.send_replace(ReceiverDisplay { size:(1920,1080), max_fps:Some(12), confirmed:true });
+        display.send_replace(ReceiverDisplay { size:(1920,1080), max_fps:Some(12), confirmed:true , preserve_source_canvas: false});
         // The same attempt has already consumed its local reopen. A later AirPlay engine
         // can pace the source in hardware without closing these live seven sockets.
         assert!(tokio::time::timeout(Duration::from_millis(50),frame(&mut phone)).await.is_err());
+        drop(phone);
+        assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn outback_keeps_the_acknowledged_source_canvas_after_late_display() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut phone, _) = listener.accept().await.unwrap();
+        let state = microphone_test_session();
+        state.lock().started = false;
+        let size = Arc::new(Mutex::new((0, 0)));
+        let display = DisplayRequest::new(ReceiverDisplay::default());
+        let (events, _rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(stream, events, size.clone(), display.clone(), cfg(), state.clone(), Arc::new(Notify::new()), true));
+        assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
+        phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
+        assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_VIDEO_ENCODER_INIT);
+        let actual = state.lock().encrypt(&proto_encoder_info_payload(1280,720,60)).unwrap();
+        phone.write_all(&build_cmd_frame(CMD_VIDEO_ENCODER_INIT_DONE, &actual)).await.unwrap();
+        assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_VIDEO_ENCODER_START);
+        display.send_replace(ReceiverDisplay {
+            size: (1080, 1172), max_fps: Some(30), confirmed: true, preserve_source_canvas: true,
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(50), late_display_frame(&mut phone)).await.is_err());
+        assert_eq!(*size.lock(), (1280, 720));
         drop(phone);
         assert!(task.await.unwrap().is_err());
     }
@@ -2281,7 +2307,7 @@ mod system_plain_tests {
         let touch=|action,size,x| QueuedControl{bytes:Vec::new(),expires:None,touch:Some(QueuedTouch::Report(
             crate::airplay::TouchInput{action,x,y:20,pointers:Vec::new(),grant:None},size))};
         queue.lock().push(touch(TOUCH_DOWN,(1280,720),10));assert_eq!(next_frame(&mut peer).await.0,0x68002);
-        state.lock().reconfigure(ReceiverDisplay{size:(1600,600),confirmed:true,max_fps:None},&cfg).unwrap();
+        state.lock().reconfigure(ReceiverDisplay{size:(1600,600),confirmed:true,max_fps:None,preserve_source_canvas:false},&cfg).unwrap();
         queue.lock().push(touch(TOUCH_UP,(1280,720),10));
         let (id,body)=next_frame(&mut peer).await;assert_eq!(id,0x68001);assert_eq!(first_int(&body,1),Some(3));
         {let mut s=state.lock();s.receive(0x10022,&[],&cfg).unwrap();s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1600,600,30),&cfg).unwrap();}
@@ -2355,7 +2381,7 @@ mod system_plain_tests {
         assert!(s.vehicle_gps_ready(), "public System GPS must not wait for private MD subscription");
         s.receive(0x10034,&[8,0],&cfg).unwrap();
         assert!(s.vehicle_gps_ready());
-        s.reconfigure(ReceiverDisplay{size:(1600,600),confirmed:true,max_fps:None},&cfg).unwrap();
+        s.reconfigure(ReceiverDisplay{size:(1600,600),confirmed:true,max_fps:None,preserve_source_canvas:false},&cfg).unwrap();
         assert!(!s.started);
         assert!(s.vehicle_gps_ready(), "GPS must continue during video reconfiguration");
         assert!(!Session::new(cfg.dialect).vehicle_gps_ready());
@@ -2394,7 +2420,7 @@ mod system_plain_tests {
         assert!(hub.system_voice_key(0x21));
         assert_eq!(next_frame(&mut cmd).await,(0x68008,vec![8,34]));
         assert_eq!(next_frame(&mut cmd).await,(0x68008,vec![8,33]));
-        display.send_replace(ReceiverDisplay{size:(1600,600),max_fps:None,confirmed:true});
+        display.send_replace(ReceiverDisplay{size:(1600,600),max_fps:None,confirmed:true, preserve_source_canvas: false});
         assert_eq!(next_frame(&mut cmd).await.0,CMD_HU_FEATURE_CONFIG_RESPONSE);
         assert!(hub.system_voice_key(0x22), "the lease STOP must remain available during video reconfiguration");
         assert_eq!(next_frame(&mut cmd).await,(0x68008,vec![8,34]));
@@ -2582,7 +2608,7 @@ mod system_plain_tests {
         loop { match tokio::time::timeout(Duration::from_secs(2),events.recv()).await.unwrap().unwrap() {
             CarLifeEvent::Handshake=>break,CarLifeEvent::SourceReset{..}=>panic!("optional lane reset CMD"),_=>{}
         }}
-        display.send_replace(ReceiverDisplay{size:(1600,600),max_fps:Some(24),confirmed:true});
+        display.send_replace(ReceiverDisplay{size:(1600,600),max_fps:Some(24),confirmed:true, preserve_source_canvas: false});
         assert_eq!(next_frame(&mut cmd).await.0,CMD_HU_FEATURE_CONFIG_RESPONSE,
             "late display must reconfigure on the existing CMD socket");
         cmd.write_all(&build_cmd_frame(0x10022,&[])).await.unwrap();

@@ -11,6 +11,18 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class WifiLossSnapshotsTest {
+    @Test fun nativeCutoffIsSeparateFromWifiLossAndRetirementRejectsLateObservations() {
+        val losses = WifiLossSnapshots<String>(7)
+        losses.first("old network") { null }
+        assertFalse(losses.observedNetworkLoss("old network"))
+        losses.observeNetworkLoss("old network")
+        assertTrue(losses.observedNetworkLoss("old network"))
+        assertFalse(losses.observedNetworkLoss("replacement"))
+        losses.retire()
+        losses.observeNetworkLoss("old network")
+        assertFalse(losses.observedNetworkLoss("old network"))
+    }
+
     @Test fun activationRecoveryKeepsTheOriginalEmptyCloseSnapshot() {
         val recovery = ProactiveActivation()
         val later = RfcommClose({}) { fail("later RFCOMM was collected") }

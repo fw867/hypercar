@@ -12,6 +12,9 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
 internal object ProjectionForegroundPolicy {
+    fun acknowledgeStart(alreadyForeground: Boolean, stopCommand: Boolean, promote: (Int) -> Boolean): Boolean =
+        alreadyForeground || stopCommand || promote(DEVICE)
+
     fun types(microphone: Boolean, playback: Boolean): List<Int> = buildList {
         if (microphone && playback) add(DEVICE or MIC or PLAYBACK)
         if (playback) add(DEVICE or PLAYBACK)

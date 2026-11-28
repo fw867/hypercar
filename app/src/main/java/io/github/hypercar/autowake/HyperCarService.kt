@@ -49,10 +49,11 @@ class HyperCarService : Service() {
     private val projectionAllowed = MutableStateFlow(false)
     @Volatile private var keeperGeneration: Any? = null
     private var foregroundTypes = 0
+    private var projectionWatcher: Job? = null
 
-    override fun onCreate() {
-        super.onCreate()
-        serviceScope.launch {
+    private fun observeProjection() {
+        if (projectionWatcher != null) return
+        projectionWatcher = serviceScope.launch {
             var keeper: Job? = null
             combine(projectionAllowed, HyperCarRepo.projectionOwner) { allowed, owner -> owner.takeIf { allowed } }
                 .distinctUntilChanged().collect { owner ->
@@ -74,10 +75,17 @@ class HyperCarService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Acknowledge Android's foreground start before settings, association validation or session locks.
+        if (!ProjectionForegroundPolicy.acknowledgeStart(foregroundTypes != 0, intent?.action == ACTION_STOP) {
+                publishForeground(buildNotification(starting = true), it, "startup")
+            }) {
+            stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
         if (SettingsStore.projectionTarget != ProjectionTarget.CarPlay) {
             projectionAllowed.value = false
             isRunning = false
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            leaveForeground()
             releaseLocks()
             stopSelfResult(startId)
             return START_NOT_STICKY
@@ -108,12 +116,17 @@ class HyperCarService : Service() {
         val paused = autoEnabled && io.github.hypercar.session.HyperCarRepo.automaticPauseRemaining > 0
         val requestedIdentity = intent?.action == ACTION_IDENTITY || (intent == null && paused)
         if (automatic && io.github.hypercar.session.HyperCarRepo.hasCurrentSession &&
-            (requestedIdentity || intent == null || intent.action == ACTION_LISTEN)) return START_STICKY
+            (requestedIdentity || intent == null || intent.action == ACTION_LISTEN)) {
+            return if (isRunning) START_STICKY else ignoreServiceStart(startId)
+        }
         if (automatic && paused) {
-            if (io.github.hypercar.session.HyperCarRepo.hasCurrentSession) return START_NOT_STICKY
+            if (io.github.hypercar.session.HyperCarRepo.hasCurrentSession) {
+                stopUnusedStart(startId)
+                return START_NOT_STICKY
+            }
             if (!requestedIdentity) {
                 io.github.hypercar.session.HyperCarRepo.startAutomaticListening(this)
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                leaveForeground()
                 releaseLocks()
                 isRunning = false
                 stopSelfResult(startId)
@@ -131,7 +144,7 @@ class HyperCarService : Service() {
                 if (readiness.bluetoothEnabled && serviceStart != null) {
                     HyperCarRepo.disableAutoConnectAfterServiceCheck(this, serviceStart)
                 }
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                leaveForeground()
                 releaseLocks()
                 isRunning = false
                 stopSelf()
@@ -141,17 +154,18 @@ class HyperCarService : Service() {
         if (intent?.action == ACTION_STOP ||
             (automatic && !autoEnabled && !io.github.hypercar.session.HyperCarRepo.hasCurrentSession)) {
             isRunning = false
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            leaveForeground()
             releaseLocks()
             stopSelf()
             return START_NOT_STICKY
         }
-        if (automatic && !autoEnabled) return START_NOT_STICKY
+        if (automatic && !autoEnabled) return ignoreServiceStart(startId)
         listeningOnly = requestedIdentity || intent == null || intent.action == ACTION_LISTEN
         startForegroundSafe(playback = !listeningOnly && hasPlaybackForeground())
         projectionAllowed.value = !listeningOnly && foregroundTypes != 0
         if (listeningOnly) releaseLocks() else acquireLocks()
         isRunning = true
+        observeProjection()
         if (device != null && serviceStart?.source is ProjectionTargetEpoch.Wake.Acl) {
             runCatching {
                 AutoStart.handler?.invoke(applicationContext, device, true, serviceStart.source.observedAt, serviceStart)
@@ -167,8 +181,17 @@ class HyperCarService : Service() {
     }
 
     private fun ignoreServiceStart(startId: Int): Int {
-        if (!isRunning) stopSelfResult(startId)
+        stopUnusedStart(startId)
         return if (isRunning && SettingsStore.autoConnect) START_STICKY else START_NOT_STICKY
+    }
+
+    private fun stopUnusedStart(startId: Int) {
+        if (!isRunning && stopSelfResult(startId)) leaveForeground()
+    }
+
+    private fun leaveForeground() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        foregroundTypes = 0
     }
 
     override fun onDestroy() {
@@ -176,14 +199,14 @@ class HyperCarService : Service() {
         projectionAllowed.value = false
         keeperGeneration = null
         serviceScope.cancel()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        leaveForeground()
         releaseLocks()
         Log.i(TAG, "前台保活已停止，通知与唤醒锁已释放")
         super.onDestroy()
     }
 
     /**
-     * 5s 内进入前台。
+     * 在基础前台服务上按当前会话更新通知和所需类型。
      *
      * **必须带上 microphone 类型**（权限已授权时）：语音助手要手机供麦（AudioRecord），
      * 而 Android 14+ 禁止「只有 connectedDevice 类型的 FGS」在后台录音——表现为
@@ -199,14 +222,17 @@ class HyperCarService : Service() {
             ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         val notification = buildNotification()
         for (types in ProjectionForegroundPolicy.types(micGranted, playback)) {
-            try {
-                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, types)
-                foregroundTypes = types
-                return
-            } catch (error: RuntimeException) {
-                Log.w(TAG, "startForeground types=0x${types.toString(16)} failed", error)
-            }
+            if (publishForeground(notification, types, "session")) return
         }
+    }
+
+    private fun publishForeground(notification: Notification, types: Int, phase: String): Boolean = try {
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, types)
+        foregroundTypes = types
+        true
+    } catch (error: RuntimeException) {
+        Log.w(TAG, "startForeground phase=$phase types=0x${types.toString(16)} failed", error)
+        false
     }
 
     private fun hasPlaybackForeground() = foregroundTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK != 0
@@ -281,7 +307,7 @@ class HyperCarService : Service() {
     }
 
     /** 渠道已在 HyperCarApp 创建（CHANNEL_LINK + R.string.notification_channel_link）。 */
-    private fun buildNotification(): Notification {
+    private fun buildNotification(starting: Boolean = false): Notification {
         // **点通知回 App 首页**（2026-10-31）：之前这条例行通知点了没反应。
         // 用 MainActivity 的 launcher intent，FLAG_ACTIVITY_SINGLE_TOP+RESET_TASK_IF_NEEDED
         // 保证不叠任务栈、回到已存在的实例（不会重建界面丢状态）。
@@ -302,6 +328,7 @@ class HyperCarService : Service() {
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle(getString(R.string.notification_link_title))
             .setContentText(when {
+                starting -> "正在启动车机连接"
                 identityOnly -> "iPhone 身份已保留，自动连接暂停中"
                 listeningOnly -> "正在监听车机，等待自动连接"
                 else -> "正在保持与车机的连接"

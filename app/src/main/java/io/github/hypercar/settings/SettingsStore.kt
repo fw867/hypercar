@@ -414,12 +414,17 @@ object SettingsStore {
         headUnitProfile: io.github.hypercar.headunit.HeadUnitProfile,
         systemCarLifeSource: Boolean = systemCarLifeMode,
         systemCarLifeCallAudio: Boolean = false,
+        bondedReceiverName: String? = null,
+        m2proCanLearn: Boolean = false,
     ): String {
         fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
         // 触摸兜底空间：车机档案若给了 touchDisplay 就用它；否则用设置里的
         // 屏幕推送分辨率（与视频编码一致）。真车 /info 有尺寸时仍优先 /info。
         val profile = headUnitProfile.connectionPolicy()
         val selectedProfileId = profile.id
+        val m2ProHandoff = io.github.hypercar.headunit.ReceiverCompatibility.useM2ProHandoff(
+            selectedProfileId, bondedReceiverName,
+        )
         val profileTouch = profile.touchDisplay
         val fallbackW = width.coerceAtLeast(2) / 2 * 2
         val fallbackH = height.coerceAtLeast(2) / 2 * 2
@@ -478,6 +483,10 @@ object SettingsStore {
             append("\"bmw_box_bootstrap\":").append(io.github.hypercar.headunit.ReceiverCompatibility.useBmwBootstrap(
                 selectedProfileId, io.github.hypercar.iap2.Iap2Peer.softwareIdentityFor(receiverBluetoothMac))).append(",")
             append("\"skip_bluetooth_handoff\":").append(profile.skipBluetoothHandoff).append(",")
+            if (m2ProHandoff) {
+                append("\"m2pro_bluetooth_handoff\":true,")
+                append("\"m2pro_can_learn\":").append(m2proCanLearn).append(",")
+            }
             append("\"desktop_receiver\":").append(io.github.hypercar.headunit.ReceiverCompatibility.isDesktopReceiver(
                 selectedProfileId, io.github.hypercar.iap2.Iap2Peer.softwareIdentityFor(receiverBluetoothMac))).append(",")
             append("\"identity_path\":\"").append(esc(identityPath)).append("\"")

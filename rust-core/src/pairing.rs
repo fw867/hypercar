@@ -281,6 +281,25 @@ pub struct ControlKeys {
     pub write_key: [u8; 32],
     pub read_key: [u8; 32],
     pub shared_secret: [u8; 32],
+    pub receiver: ReceiverProof,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceiverProof {
+    pub identifier: Vec<u8>,
+    signed: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl ReceiverProof {
+    pub(crate) fn new(identifier: Vec<u8>, signed: Vec<u8>, signature: Vec<u8>) -> Self {
+        Self { identifier, signed, signature }
+    }
+
+    pub fn verifies(&self, public_key: &[u8; 32]) -> bool {
+        <&[u8; 64]>::try_from(self.signature.as_slice())
+            .is_ok_and(|signature| crypto::ed25519_verify(public_key, &self.signed, signature))
+    }
 }
 
 impl PairVerifyClient {
@@ -338,17 +357,18 @@ impl PairVerifyClient {
             .get(&tlv8::TYPE_SIGNATURE)
             .ok_or_else(|| "pair-verify M2 信封缺少 signature".to_string())?;
 
-        // 用 mDNS/0x4301 提供的接收端静态公钥验证（有则验，无则跳过；只记日志）
+        let mut signed = Vec::with_capacity(receiver_ephemeral.len() + receiver_id.len() + ephemeral.public.len());
+        signed.extend_from_slice(&receiver_ephemeral);
+        signed.extend_from_slice(receiver_id);
+        signed.extend_from_slice(&ephemeral.public);
+        let receiver = ReceiverProof::new(receiver_id.clone(), signed, receiver_signature.clone());
+        // Existing profiles retain their compatibility behavior. A profile that pins a key
+        // can use this proof to require the signature independently of that behavior.
         if let Some(static_public) = receiver_static_public {
-            let signature_array: [u8; 64] = receiver_signature.as_slice().try_into().map_err(
-                |_| "pair-verify: 接收端签名长度非 64 字节".to_string(),
-            )?;
-            let mut verified =
-                Vec::with_capacity(receiver_ephemeral.len() + receiver_id.len() + ephemeral.public.len());
-            verified.extend_from_slice(&receiver_ephemeral);
-            verified.extend_from_slice(receiver_id);
-            verified.extend_from_slice(&ephemeral.public);
-            let valid = crypto::ed25519_verify(static_public, &verified, &signature_array);
+            if receiver_signature.len() != 64 {
+                return Err("pair-verify: 接收端签名长度非 64 字节".to_string());
+            }
+            let valid = receiver.verifies(static_public);
             log(&format!("pair-verify: 接收端签名校验（对照 pk）={}", valid));
         }
 
@@ -411,6 +431,7 @@ impl PairVerifyClient {
             write_key,
             read_key,
             shared_secret: shared,
+            receiver,
         })
     }
 }

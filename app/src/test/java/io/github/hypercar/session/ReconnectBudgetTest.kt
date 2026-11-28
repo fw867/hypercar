@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReconnectBudgetTest {
+    @Test fun wifiRecoveryRequiresTheActualPairedPeerAndAllowsAutoTarget() {
+        val car = "12:34:56:78:9A:BC"
+        val other = "12:34:56:78:9A:BD"
+        assertTrue(ReconnectBudget.mayRecoverWifi(car, null, null, paired = true))
+        assertTrue(ReconnectBudget.mayRecoverWifi(car, car.lowercase(), car, paired = true))
+        assertFalse(ReconnectBudget.mayRecoverWifi(car, other, null, paired = true))
+        assertFalse(ReconnectBudget.mayRecoverWifi(car, null, other, paired = true))
+        assertFalse(ReconnectBudget.mayRecoverWifi(car, null, null, paired = false))
+        assertFalse(ReconnectBudget.mayRecoverWifi(null, car, null, paired = true))
+    }
+
     @Test fun actualBluetoothOrEngineReceiverSupersedesThePassiveWifiHint() {
         val budget = ReconnectBudget()
         val hint = "bmw_id85:bt_021122334466"

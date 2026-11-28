@@ -16,6 +16,19 @@ class HeadUnitActivationPolicyTest {
         assertFalse(motorcycle.copy(label = "Remote motorcycle", notes = "cached profile").airplayAudioEnabled)
     }
 
+    @Test fun m2ProHandoffRequiresTheMotorcycleProfileAndMatchingPeerName() {
+        val motorcycle = HeadUnitProfiles.MOTORCYCLE
+        for (name in listOf("M2PRO", " M2PRO-56BA ", "m2pro-01cd")) {
+            assertTrue(name, ReceiverCompatibility.useM2ProHandoff(motorcycle.id, name))
+        }
+        for (name in listOf(null, "", "M2", "M2PRO2", "OTHER-M2PRO", "M2PRO-TEST", "WinPlay M2PRO")) {
+            assertFalse(name, ReceiverCompatibility.useM2ProHandoff(motorcycle.id, name))
+        }
+        for (profile in HeadUnitProfiles.builtin.filter { it.id != motorcycle.id }) {
+            assertFalse(profile.id, ReceiverCompatibility.useM2ProHandoff(profile.id, "M2PRO-56BA"))
+        }
+    }
+
     @Test fun volkswagenRequiresActivationAndKeepsItsInvitationGate() {
         val vw = HeadUnitProfiles.VOLKSWAGEN
         assertTrue(vw.verified)

@@ -329,6 +329,11 @@ internal object CarHotspotReconnect {
 
         fun hasPendingCredentials(): Boolean = synchronized(lock) { credentialsPending() }
 
+        fun hasPendingActivation(): Boolean = synchronized(lock) {
+            credentialsPending() || pending.any { it.endpoint.ipAddresses.isNotEmpty() && canQueue(it.endpoint) } ||
+                standby.get()?.let { it.ipAddresses.isNotEmpty() && canQueue(it) } == true
+        }
+
         fun credentialsChanged(matchesApplied: (CarPlayEndpoint) -> Boolean): Boolean = synchronized(lock) {
             newestPendingCredentials()?.let { !matchesApplied(it) } == true
         }

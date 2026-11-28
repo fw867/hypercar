@@ -38,6 +38,22 @@ class MdnsDiscoveryTest {
         assertTrue(ipv6.closed)
     }
 
+    @Test fun firstSendGateRunsAfterSocketSetupAndCanStopBothFamilies() = runBlocking {
+        var claims = 0
+        val browser = MdnsDiscovery { }
+        assertNull(browser.browse(1_000, open = { error("no socket") },
+            startQuery = { claims++; true }) { true })
+        assertEquals(0, claims)
+
+        val ipv4 = SilentTransport()
+        val ipv6 = SilentTransport()
+        assertNull(browser.browse(1_000, open = { if (it == 4) ipv4 else ipv6 },
+            startQuery = { claims++; false }) { true })
+        assertEquals(1, claims)
+        assertTrue(ipv4.sent.isEmpty() && ipv6.sent.isEmpty())
+        assertTrue(ipv4.closed && ipv6.closed)
+    }
+
     @Test(timeout = 5000) fun cancellationClosesBothTransportsAndPropagatesCancellation() = runBlocking {
         val ipv4 = SilentTransport().apply { blockUntilClosed = true }; val ipv6 = SilentTransport()
         val task = async(Dispatchers.Default) {

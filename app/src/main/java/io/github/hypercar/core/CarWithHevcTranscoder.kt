@@ -45,7 +45,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
 
     companion object {
         private val lifecycle = Semaphore(1, true)
-        @JvmStatic fun open(inputHevc: Boolean, outputHevc: Boolean, width: Int, height: Int, targetWidth: Int, targetHeight: Int, fps: Int, csd: ByteArray): CarWithHevcTranscoder {
+        @JvmStatic fun open(inputHevc: Boolean, outputHevc: Boolean, width: Int, height: Int, targetWidth: Int, targetHeight: Int, fps: Int, csd: ByteArray, content: IntArray): CarWithHevcTranscoder {
             require(width in 16..8192 && height in 16..8192 && targetWidth in 16..8192 && targetHeight in 16..8192 && fps in 1..120)
             val pair = CarWithHevcTranscoder(inputHevc)
             val sourceMime = if (inputHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
@@ -89,7 +89,11 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                 pair.encoder = MediaCodec.createByCodecName(enc.name)
                 pair.encoder!!.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 pair.surface = pair.encoder!!.createInputSurface()
-                pair.bridge = CodecSurfaceBridge(checkNotNull(pair.surface), width, height, targetWidth, targetHeight)
+                val contentRect = content.takeIf { it.size == 4 }?.let { (x, y, w, h) ->
+                    android.graphics.Rect(x, y, x + w, y + h)
+                }
+                pair.bridge = CodecSurfaceBridge(checkNotNull(pair.surface), width, height, targetWidth, targetHeight,
+                    contentRect = contentRect)
                 pair.encoder!!.start()
                 pair.decoder = MediaCodec.createByCodecName(dec.name)
                 pair.decoder!!.configure(decoderFormat, checkNotNull(pair.bridge).input, null, 0)

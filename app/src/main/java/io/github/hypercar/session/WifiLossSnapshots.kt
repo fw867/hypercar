@@ -6,6 +6,7 @@ import io.github.hypercar.iap2.RfcommClose
 internal class WifiLossSnapshots<N>(val attempt: Long) {
     private val snapshots = mutableMapOf<N, RfcommClose?>()
     private val rfcommBindings = mutableMapOf<N, Long>()
+    private val lostNetworks = mutableSetOf<N>()
     private var retired = false
 
     @Synchronized fun bindRfcomm(network: N, registration: Long) {
@@ -15,6 +16,19 @@ internal class WifiLossSnapshots<N>(val attempt: Long) {
     }
 
     @Synchronized fun boundRfcomm(network: N): Long? = rfcommBindings[network]
+
+    @Synchronized fun observeNetworkLoss(network: N) {
+        if (!retired) lostNetworks.add(network)
+    }
+
+    @Synchronized fun observedNetworkLoss(network: N): Boolean = network in lostNetworks
+
+    /** The caller only transfers ownership here. Keep socket and engine I/O outside this lock. */
+    @Synchronized fun claimLiveNetwork(network: N, claim: () -> Unit): Boolean {
+        if (retired || network in lostNetworks) return false
+        claim()
+        return true
+    }
 
     @Synchronized fun first(network: N, capture: (Long?) -> RfcommClose?): RfcommClose? {
         if (retired) return null
@@ -26,5 +40,6 @@ internal class WifiLossSnapshots<N>(val attempt: Long) {
         retired = true
         snapshots.clear()
         rfcommBindings.clear()
+        lostNetworks.clear()
     }
 }

@@ -63,8 +63,14 @@ internal class MediaDiagnosticLog(
                     " iap2 rx=0x6800 non-media/undeclared HID " in line || iap2HidFrame.containsMatchIn(line))
 
         fun queuesNativeLine(line: String): Boolean = queuesInputLine(line) ||
+            line.startsWith("M2PRO: ") ||
             line.startsWith("VIDEO-FEEDBACK: ") || line.startsWith("VIDEO-QUEUE: ") ||
             line.startsWith("VIDEO-QOS: ") || line.startsWith("VIDEO: reset source ") ||
             line.startsWith("VIDEO: keepAlive written ") || line.startsWith("CLUSTER: keepAlive written ")
+
+        fun queuesM2ProSessionLine(line: String): Boolean =
+            line.startsWith("MODES: ") || line.startsWith("SCREEN-LIFECYCLE: ") ||
+                (line.startsWith("RTSP#") && ("对端 EOF" in line || "读取失败" in line ||
+                    "type=changeModes" in line || "type=requestUI" in line))
     }
 }

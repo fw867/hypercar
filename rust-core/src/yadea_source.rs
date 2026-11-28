@@ -80,7 +80,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStartYa
             size: width_height,
             is_current: Arc::new(move || carwith_source::diagnostic_phase(owner).is_some()),
         });
-        let display = ReceiverDisplay { size: width_height, max_fps: Some(fps as u32), confirmed: confirmed != JNI_FALSE };
+        let display = ReceiverDisplay { size: width_height, max_fps: Some(fps as u32), confirmed: confirmed != JNI_FALSE , preserve_source_canvas: false};
         let _entered = TOKIO_RT.enter();
         carwith_source::prepare_for(owner, &config, system_canvas, Some(display), move |startup| {
             callback(&reopen_listener, "onReopen", "(Z)V", &[jboolean::from(startup).into()]);

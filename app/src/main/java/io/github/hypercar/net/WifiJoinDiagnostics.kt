@@ -35,9 +35,49 @@ internal class WifiJoinDiagnostics(
     private var previousStation: String? = null
     private var removeListener: (() -> Unit)? = null
     @Volatile private var failureCode: Int? = null
+    @Volatile private var sawTargetStation = false
+    @Volatile private var submittedAt: Long? = null
+    @Volatile private var available: Pair<Long, Long>? = null
+    @Volatile private var releasedAt: Long? = null
+    private var firstLoss: Pair<Long, Long>? = null
     val failureStage: String? get() = failureCode?.let(::failureReason)
 
-    fun log(message: String) = output("request_id=$id elapsed_ms=${SystemClock.elapsedRealtime() - started} $message")
+    fun log(message: String, at: Long = SystemClock.elapsedRealtime()) =
+        output("request_id=$id elapsed_ms=${at - started} mono_ms=$at $message")
+
+    fun submitted() {
+        val at = SystemClock.elapsedRealtime()
+        submittedAt = at
+        log("request_submitted", at)
+    }
+
+    fun available(network: Network, specifierMatched: Boolean = false) {
+        val at = SystemClock.elapsedRealtime()
+        val handle = network.networkHandle
+        // The matching specifier identifies the single station even when WifiInfo hides the SSID.
+        if (specifierMatched && multiSta == false) sawTargetStation = true
+        val previous = available
+        if (previous?.first == handle) return
+        available = handle to at
+        log("callback=available handle=$handle since_submit_ms=${submittedAt?.let { at - it }} " +
+            "replaces_handle=${previous?.first} specifier_matched=$specifierMatched", at)
+    }
+
+    fun observes(network: Network): Boolean = available?.first == network.networkHandle
+
+    fun release(reason: String, unregister: () -> Unit) {
+        val at = SystemClock.elapsedRealtimeNanos()
+        releasedAt = at
+        val handle = available?.first
+        val lostFirst = synchronized(this) { firstLoss?.let { it.first == handle && it.second <= at } == true }
+        log("withdraw_request origin=app reason=$reason handle=$handle observed_loss_before_release=$lostFirst", at / 1_000_000)
+        runCatching(unregister).onFailure { log("withdraw_request_error error=${it.javaClass.simpleName}") }
+    }
+
+    fun ignoredLoss(network: Network, at: Long) {
+        log("callback=lost_ignored source=specifier handle=${network.networkHandle} " +
+            "app_release_before_loss=${releasedAt?.let { it <= firstLossAt(network.networkHandle, at) } == true}", at / 1_000_000)
+    }
 
     fun start(specifier: WifiNetworkSpecifier, isCurrent: () -> Boolean) {
         val importance = runCatching {
@@ -78,6 +118,7 @@ internal class WifiJoinDiagnostics(
             val info = wifi?.connectionInfo
             val match = ssidMatch(info?.ssid, target)
             val state = info?.supplicantState
+            if (match == "true" && state == SupplicantState.COMPLETED) sawTargetStation = true
             "system_sta ssid_match=$match supplicant=${state ?: "unknown"}" to stationProgress(match, state, multiSta)
         }.getOrElse { "system_sta unavailable=${it.javaClass.simpleName}" to StationProgress.UNKNOWN }
         if (snapshot != previousStation) {
@@ -87,19 +128,35 @@ internal class WifiJoinDiagnostics(
         return progress
     }
 
-    fun lost(cm: ConnectivityManager, lost: Network) {
-        lossSnapshot(cm, lost, "callback")
-        // Let teardown proceed. Re-sample the original handle even after its request has ended.
-        CoroutineScope(Dispatchers.IO).launch {
+    fun lost(cm: ConnectivityManager, lost: Network, bound: Boolean, source: String, at: Long) {
+        val handle = lost.networkHandle
+        val current = available?.takeIf { it.first == handle }
+        val shouldSample = synchronized(this) {
+            val alreadySeen = firstLoss?.first == handle
+            firstLoss = handle to firstLossAt(handle, at)
+            !alreadySeen
+        }
+        val releaseFirst = releasedAt?.let { it <= firstLossAt(handle, at) } == true
+        val targetBeforeLoss = sawTargetStation
+        val atMs = at / 1_000_000
+        log("callback=lost source=$source handle=${lost.networkHandle} bound=$bound " +
+            "since_submit_ms=${submittedAt?.let { atMs - it }} since_available_ms=${current?.let { atMs - it.second }} " +
+            "app_release_before_loss=$releaseFirst", atMs)
+        if (shouldSample) CoroutineScope(Dispatchers.IO).launch {
+            lossSnapshot(cm, lost, "initial", releaseFirst, targetBeforeLoss)
             delay(1000)
-            lossSnapshot(cm, lost, "after_1s")
+            lossSnapshot(cm, lost, "after_1s", releaseFirst, targetBeforeLoss)
             delay(2000)
-            lossSnapshot(cm, lost, "after_3s")
+            lossSnapshot(cm, lost, "after_3s", releaseFirst, targetBeforeLoss)
         }
     }
 
+    @Synchronized private fun firstLossAt(handle: Long, at: Long): Long =
+        firstLoss?.takeIf { it.first == handle }?.let { minOf(at, it.second) } ?: at
+
     @Suppress("DEPRECATION")
-    private fun lossSnapshot(cm: ConnectivityManager, lost: Network, phase: String) {
+    private fun lossSnapshot(cm: ConnectivityManager, lost: Network, phase: String,
+        releaseFirst: Boolean, targetBeforeLoss: Boolean) {
         val state = runCatching {
             val station = wifi?.connectionInfo
             val visible = cm.allNetworks.mapNotNull { network ->
@@ -109,8 +166,13 @@ internal class WifiJoinDiagnostics(
                 val ipv4 = props?.linkAddresses?.filter { it.address is java.net.Inet4Address }?.map { it.toString() }
                 "${network.networkHandle}/ssid_match=${ssidMatch((caps.transportInfo as? WifiInfo)?.ssid, target)}/ipv4=$ipv4/routes=${props?.routes?.size}"
             }
-            "supplicant=${station?.supplicantState} sta_ssid_match=${ssidMatch(station?.ssid, target)} " +
-                "lost_handle_visible=${cm.getNetworkCapabilities(lost) != null} visible_wifi=$visible"
+            val match = ssidMatch(station?.ssid, target)
+            val handleVisible = cm.getNetworkCapabilities(lost) != null
+            val category = lossCategory(releaseFirst, multiSta == false, targetBeforeLoss, match,
+                station?.supplicantState, handleVisible)
+            "classification=$category supplicant=${station?.supplicantState} sta_ssid_match=$match " +
+                "single_sta=${multiSta == false} target_seen_connected=$targetBeforeLoss " +
+                "lost_handle_visible=$handleVisible default_handle=${cm.activeNetwork?.networkHandle} visible_wifi=$visible"
         }.getOrElse { "snapshot_error=${it.javaClass.simpleName}" }
         log("loss_snapshot phase=$phase handle=${lost.networkHandle} $state")
     }
@@ -139,6 +201,16 @@ internal class WifiJoinDiagnostics(
     }
 
     companion object {
+        /** Association evidence describes what changed, without attributing the 802.11 disconnect to either side. */
+        fun lossCategory(releaseFirst: Boolean, singleSta: Boolean, targetBeforeLoss: Boolean, match: String,
+            state: SupplicantState?, handleVisible: Boolean): String = when {
+            releaseFirst -> "app_release"
+            !singleSta || !targetBeforeLoss || handleVisible -> "undetermined"
+            match == "false" && state == SupplicantState.COMPLETED -> "system_wifi_switch"
+            state == SupplicantState.DISCONNECTED || state == SupplicantState.INACTIVE -> "hotspot_link_disconnected"
+            else -> "undetermined"
+        }
+
         fun stationProgress(match: String, state: SupplicantState?, multiSta: Boolean?): StationProgress {
             if (match != "false" && when (state) {
                     SupplicantState.AUTHENTICATING, SupplicantState.ASSOCIATING, SupplicantState.ASSOCIATED,

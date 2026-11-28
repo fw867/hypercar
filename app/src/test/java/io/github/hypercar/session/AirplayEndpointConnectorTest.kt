@@ -72,6 +72,23 @@ class AirplayEndpointConnectorTest {
         assertFalse(adopted)
     }
 
+    @Test fun wifiLossAfterTheLastCheckPreventsOwnershipClaim() = runTest {
+        val losses = WifiLossSnapshots<String>(4)
+        var closed = false
+        var adopted = false
+        val result = runCatching {
+            handOffControlSocket(Mutex(), Any(), closeUnclaimed = { closed = true },
+                checkCurrent = {}, prepare = {},
+                sourceGeneration = { Iap2EndpointGeneration().also { losses.observeNetworkLoss("car wifi") } },
+                claimNetwork = { claim -> losses.claimLiveNetwork("car wifi", claim) }) { _, transfer ->
+                transfer { adopted = true }
+            }
+        }
+        assertTrue(result.exceptionOrNull() is AirplayEndpointChanged)
+        assertTrue(closed)
+        assertFalse(adopted)
+    }
+
     private val old = AirplayTarget("192.168.1.1", 7000)
     private val fresh = AirplayTarget("192.168.1.2", 17000)
 

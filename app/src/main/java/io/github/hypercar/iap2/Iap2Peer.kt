@@ -25,16 +25,22 @@ object Iap2Peer {
     private var softwareIdentity: String? = null
 
     private var model: String? = null
+    private var densoOutback = false
+
+    @Synchronized
+    fun isDensoOutback(address: String?): Boolean =
+        address != null && address.equals(this.address, ignoreCase = true) && densoOutback
 
     @Synchronized
     fun modelFor(address: String?): String? =
         if (address != null && address.equals(this.address, ignoreCase = true)) model else null
 
     @Synchronized
-    fun rememberIdentification(address: String?, identity: String, model: String? = null) {
+    fun rememberIdentification(address: String?, identity: String, model: String? = null, manufacturer: String? = null) {
         if (address != null && address.equals(this.address, ignoreCase = true)) {
             softwareIdentity = identity
             this.model = model
+            densoOutback = io.github.hypercar.net.DensoOutbackProbe.matches(model, manufacturer)
         }
     }
 
@@ -48,6 +54,7 @@ object Iap2Peer {
         if (mac.isEmpty()) return
         softwareIdentity = null
         model = null
+        densoOutback = false
         this.address = mac
         this.name = name?.takeIf { it.isNotBlank() }
         at = System.currentTimeMillis()
@@ -57,6 +64,7 @@ object Iap2Peer {
     fun clear() {
         softwareIdentity = null
         model = null
+        densoOutback = false
         address = null
         name = null
         at = 0L

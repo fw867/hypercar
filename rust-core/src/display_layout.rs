@@ -3,7 +3,7 @@ use crate::bplist::Value;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
 impl Rect {
     fn intersect(self, other: Self) -> Option<Self> {
@@ -18,6 +18,27 @@ impl Rect {
         let x = n("originXPixels").unwrap_or(0); let y = n("originYPixels").unwrap_or(0);
         if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) || x.abs_diff(0)>16384 || y.abs_diff(0)>16384 { return None; }
         Some(Self { x, y, w, h })
+    }
+}
+
+/// The Outback projects a full display canvas but reserves only its declared view area for CarPlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OutbackProjection {
+    pub canvas: (u32, u32),
+    pub view: Rect,
+}
+
+impl OutbackProjection {
+    pub fn content(self, source: (u32, u32)) -> Rect {
+        let (sw, sh) = (u64::from(source.0.max(1)), u64::from(source.1.max(1)));
+        let (vw, vh) = (self.view.w as u64, self.view.h as u64);
+        let (w, h) = if vw * sh > vh * sw {
+            ((vh * sw / sh).max(1), vh)
+        } else {
+            (vw, (vw * sh / sw).max(1))
+        };
+        let (w, h) = (w as i32, h as i32);
+        Rect { x: self.view.x + (self.view.w - w) / 2, y: self.view.y + (self.view.h - h) / 2, w, h }
     }
 }
 #[derive(Debug, PartialEq)]
@@ -135,6 +156,7 @@ pub(crate) struct ViewAreas {
     negotiated: bool,
     right_hand_drive: bool,
     active: Mutex<ActiveArea>,
+    outback: Option<std::sync::Arc<Mutex<crate::pipeline::Pipeline>>>,
 }
 
 impl ViewAreas {
@@ -153,7 +175,13 @@ impl ViewAreas {
         let index = initial_index(source, uuid).filter(|i| layouts.get(*i).is_some_and(Option::is_some));
         let adjacent = Self::adjacent(&layouts, index, source.get("adjacentViewAreas"));
         Self { width, height, uuid: uuid.map(str::to_owned), layouts, negotiated, right_hand_drive,
+            outback: None,
             active: Mutex::new(ActiveArea { index, adjacent, pending: false, revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed) }) }
+    }
+
+    pub fn with_outback_pipeline(mut self, pipeline: Option<std::sync::Arc<Mutex<crate::pipeline::Pipeline>>>) -> Self {
+        self.outback = pipeline;
+        self
     }
 
     fn adjacent(layouts: &[Option<Layout>], active: Option<usize>, raw: Option<&Value>) -> Vec<i32> {
@@ -169,6 +197,14 @@ impl ViewAreas {
     }
 
     fn publish(&self, active: &ActiveArea, layout: &Layout) {
+        if let Some(pipeline) = self.outback.as_ref() {
+            let projection = OutbackProjection { canvas: (self.width, self.height), view: layout.view };
+            let mut pipeline = pipeline.lock();
+            if pipeline.outback_projection != Some(projection) {
+                pipeline.outback_projection = Some(projection);
+                pipeline.outback_presented = None;
+            }
+        }
         crate::emit_log(&format!("VIEW-AREA: active={:?} statusBarEdge={:?} rightHandDrive={} focusTransfer={} transition={}",
             active.index, layout.status_bar_edge, self.right_hand_drive, layout.allows_focus, layout.allows_transition));
         crate::emit_display_layout(self.width, self.height, layout, self.right_hand_drive);
@@ -317,6 +353,13 @@ pub fn read(info: &Value, width: u32, height: u32, display_uuid: Option<&str>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn outback_keeps_portrait_content_inside_the_declared_view_area() {
+        let view = Rect { x: 0, y: 308, w: 1080, h: 1172 };
+        let projection = OutbackProjection { canvas: (1080, 1920), view };
+        assert_eq!(projection.content((1080, 1172)), view);
+        assert_eq!(projection.content((1080, 1920)), Rect { x: 210, y: 308, w: 659, h: 1172 });
+    }
     fn rect(x:i64,y:i64,w:i64,h:i64) -> Value { Value::dict(vec![("originXPixels",Value::int(x)),("originYPixels",Value::int(y)),("widthPixels",Value::int(w)),("heightPixels",Value::int(h))]) }
     fn info(mut area: Value, safe: Value) -> Value {
         if let Value::Dict(ref mut pairs) = area { pairs.push((Value::str("safeArea"),safe)); }

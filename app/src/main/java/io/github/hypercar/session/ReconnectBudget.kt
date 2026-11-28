@@ -74,6 +74,10 @@ internal class ReconnectBudget {
     }
 
     companion object {
+        fun mayRecoverWifi(peer: String?, selected: String?, active: String?, paired: Boolean): Boolean =
+            paired && peer != null && PairingEvidence.receiverKey(peer) != null &&
+                (selected == null || selected.equals(peer, true)) && (active == null || active.equals(peer, true))
+
         fun receiverForRetry(profileId: String, enginePeer: String?, activeBluetoothPeer: String?,
             passiveWifiReceiver: String?, fallbackReceiverKey: String?): String? =
             PairingEvidence.canvasKey(profileId, enginePeer, activeBluetoothPeer)

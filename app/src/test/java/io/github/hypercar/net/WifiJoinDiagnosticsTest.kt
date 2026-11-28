@@ -6,6 +6,22 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class WifiJoinDiagnosticsTest {
+    @Test fun lossClassificationUsesObservedReleaseOrderAndSingleStationEvidence() {
+        val completed = SupplicantState.COMPLETED
+        val disconnected = SupplicantState.DISCONNECTED
+        fun classify(releaseFirst: Boolean = false, singleSta: Boolean = true, before: Boolean = true,
+            match: String = "false", state: SupplicantState = completed, handleVisible: Boolean = false) =
+            WifiJoinDiagnostics.lossCategory(releaseFirst, singleSta, before, match, state, handleVisible)
+
+        assertEquals("app_release", classify(releaseFirst = true))
+        assertEquals("system_wifi_switch", classify())
+        assertEquals("hotspot_link_disconnected", classify(match = "unknown", state = disconnected))
+        assertEquals("undetermined", classify(singleSta = false))
+        assertEquals("undetermined", classify(before = false))
+        assertEquals("undetermined", classify(handleVisible = true))
+        assertEquals("undetermined", classify(match = "unknown"))
+    }
+
     @Test fun redactedStationIsUnknownEvenWhenAnotherNetworkIsConnected() {
         for (name in listOf(null, "", "<unknown ssid>")) {
             assertEquals("unknown", WifiJoinDiagnostics.ssidMatch(name, "Car"))

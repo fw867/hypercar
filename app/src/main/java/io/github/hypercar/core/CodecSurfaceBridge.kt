@@ -14,7 +14,8 @@ import java.util.concurrent.TimeUnit
 /** GPU-only scaling between hardware codecs; no decoded YUV readback. */
 internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private val sh: Int,
                                   private val tw: Int, private val th: Int,
-                                  private val projectionFailure: ((Exception) -> Unit)? = null) : AutoCloseable {
+                                  private val projectionFailure: ((Exception) -> Unit)? = null,
+                                  private val contentRect: android.graphics.Rect? = null) : AutoCloseable {
     private var display = EGL14.EGL_NO_DISPLAY
     private var context = EGL14.EGL_NO_CONTEXT
     private var window = EGL14.EGL_NO_SURFACE
@@ -190,9 +191,12 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                 hasFrame = true
             }
             GLES20.glViewport(0,0,tw,th);GLES20.glClearColor(0f,0f,0f,1f);GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            // The receiver owns the canvas: stretch the source over its full declared screen.
-            // AirPlay's normalized touch -> source pixel mapping then stays valid on both axes.
-            val scale=maxOf(tw.toDouble()/sw,th.toDouble()/sh)
+            val content = contentRect
+            if (content != null) {
+                // Display coordinates are top-left based; GL viewport placement is bottom-left based.
+                GLES20.glViewport(content.left, th - content.bottom, content.width(), content.height())
+            }
+            val scale=maxOf((content?.width() ?: tw).toDouble()/sw,(content?.height() ?: th).toDouble()/sh)
             GLES20.glUseProgram(program)
             val pos=GLES20.glGetAttribLocation(program,"p");val uv=GLES20.glGetAttribLocation(program,"uv")
             vertices.position(0);GLES20.glVertexAttribPointer(pos,2,GLES20.GL_FLOAT,false,16,vertices);GLES20.glEnableVertexAttribArray(pos)

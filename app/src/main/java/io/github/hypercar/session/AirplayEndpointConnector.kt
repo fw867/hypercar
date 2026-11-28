@@ -17,6 +17,7 @@ internal suspend fun <P, T> handOffControlSocket(
     checkCurrent: () -> Unit,
     prepare: () -> P,
     sourceGeneration: () -> Iap2EndpointGeneration? = { null },
+    claimNetwork: ((() -> Unit) -> Boolean)? = null,
     start: (P, transfer: (() -> T) -> T) -> T,
 ): T {
     val context = currentCoroutineContext()
@@ -33,8 +34,12 @@ internal suspend fun <P, T> handOffControlSocket(
                     // Claim ownership atomically with DETECT. Native startup can
                     // wait for the previous engine, so run it outside the epoch lock.
                     val generation = sourceGeneration()
-                    if (generation == null) transferred = true
-                    else if (!generation.runIfCurrent { transferred = true }) throw AirplayEndpointChanged()
+                    val claim = {
+                        if (claimNetwork == null) transferred = true
+                        else if (!claimNetwork { transferred = true }) throw AirplayEndpointChanged()
+                    }
+                    if (generation == null) claim()
+                    else if (!generation.runIfCurrent(claim)) throw AirplayEndpointChanged()
                     adopt()
                 }
             }

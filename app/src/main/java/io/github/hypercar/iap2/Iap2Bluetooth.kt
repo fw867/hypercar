@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
+import android.bluetooth.BluetoothSocketException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -28,6 +29,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -784,50 +786,81 @@ class Iap2Bluetooth(
         val tag = "BT-CAFF#${probe.attempt}"
         // A cached UUID only saves the broad fetch. It never supplies an RFCOMM channel:
         // the secure UUID socket still resolves its service on the target, or fails closed.
+        val sdpStarted = SystemClock.elapsedRealtime()
         val cacheHit = device.uuids?.any { it.uuid == ACCESSORY_IAP2_UUID } == true
-        val service = if (cacheHit) "present" else freshIap2Service(device, ::eligible)
-        log("$tag: SDP result=$service source=${if (cacheHit) "uuid-cache" else "uuid-fetch"} profiles=$profiles")
+        val service = if (cacheHit) "present" else freshIap2Service(device, ::eligible, tag)
+        logAdmission("$tag: SDP result=$service source=${if (cacheHit) "uuid-cache" else "uuid-fetch"} " +
+            "elapsed_ms=${SystemClock.elapsedRealtime() - sdpStarted} profiles=$profiles")
         if (!probe.recordSdp(service == "present")) return
         if (!eligible() || BtProfiles.connectedNames(appContext, device.address, classicOnly = true).isEmpty()) {
-            log("$tag: RFCOMM skipped; attempt superseded or classic profiles offline")
+            logAdmission("$tag: RFCOMM skipped; attempt superseded or classic profiles offline")
             probe.cancel()
             return
         }
-        val socket = device.createRfcommSocketToServiceRecord(ACCESSORY_IAP2_UUID)
+        logAdmission("$tag: RFCOMM stage=socket_create uuid=…caff")
+        val socket = try {
+            device.createRfcommSocketToServiceRecord(ACCESSORY_IAP2_UUID)
+        } catch (error: Exception) {
+            if (error !is IOException && error !is SecurityException) throw error
+            logAdmission("$tag: RFCOMM stage=socket_create failed ${bluetoothError(error)}")
+            probe.cancel()
+            return
+        }
         val transport = rfcomm.register(socket)
         if (!probe.attach { cancelAdmittedSocket(transport) }) {
+            logAdmission("$tag: RFCOMM stage=socket_attach result=cancelled")
             transport.cancelSocket()
             return
         }
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        val connectStarted = SystemClock.elapsedRealtime()
+        val timedOut = AtomicBoolean()
         val timeout = Runnable {
-            log("$tag: RFCOMM connect timeout after 8000ms")
+            timedOut.set(true)
             probe.cancel()
+            logAdmission("$tag: RFCOMM stage=connect result=timeout elapsed_ms=${SystemClock.elapsedRealtime() - connectStarted} budget_ms=8000")
         }
         handler.postDelayed(timeout, 8_000)
         var handedToWorker = false
         try {
             if (!eligible()) return
-            log("$tag: RFCOMM connect peer=${device.address} uuid=…caff")
-            socket.connect()
-            if (!eligible()) return
-            log("$tag: RFCOMM connected; waiting for handshake admission")
+            logAdmission("$tag: RFCOMM stage=connect peer=${device.address} uuid=…caff budget_ms=8000")
+            try {
+                socket.connect()
+            } catch (error: Exception) {
+                if (error !is IOException && error !is SecurityException) throw error
+                logAdmission("$tag: RFCOMM stage=connect failed ${bluetoothError(error)} " +
+                    "elapsed_ms=${SystemClock.elapsedRealtime() - connectStarted} cancelled=${probe.finished} timeout=${timedOut.get()}")
+                return
+            }
+            val stillEligible = eligible()
+            logAdmission("$tag: RFCOMM stage=connect result=connected elapsed_ms=${SystemClock.elapsedRealtime() - connectStarted} current=$stillEligible")
+            if (!stillEligible) return
             Thread({
                 try {
                     runSession(transport, tag, ticket, caffAttempt = probe.attempt,
-                        probeAdmission = { eligible() && probe.promote() }, socketWorker = origin)
+                        probeAdmission = {
+                            (eligible() && probe.promote()).also {
+                                logAdmission("$tag: RFCOMM stage=handshake_admission result=${if (it) "accepted" else "withdrawn"}")
+                            }
+                        }, socketWorker = origin)
                 } finally {
                     probe.cancel()
                     caffWorkerExited(transport)
                 }
             }, "iap2-bmw-caff").apply { isDaemon = true; start() }
             handedToWorker = true
-        } catch (e: IOException) {
-            log("$tag: RFCOMM failed=${e.message} cancelled=${probe.finished}")
         } finally {
             handler.removeCallbacks(timeout)
             if (!handedToWorker) probe.cancel()
         }
+    }
+
+    private fun bluetoothError(error: Throwable): String {
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            (error as? BluetoothSocketException)?.errorCode
+        } else null
+        return "exception=${error.javaClass.simpleName} error_code=${code ?: "unavailable"} message=${error.message}"
     }
 
     @SuppressLint("MissingPermission")
@@ -995,7 +1028,7 @@ class Iap2Bluetooth(
     }
 
     @SuppressLint("MissingPermission")
-    private fun freshIap2Service(device: BluetoothDevice, allowed: () -> Boolean): String {
+    private fun freshIap2Service(device: BluetoothDevice, allowed: () -> Boolean, tag: String? = null): String {
         val latch = CountDownLatch(1)
         var result = "timeout"
         val receiver =
@@ -1018,6 +1051,7 @@ class Iap2Bluetooth(
                 }
             }
         if (!allowed()) return "cancelled"
+        var stage = "register_receiver"
         val started =
             runCatching {
                 val filter = IntentFilter(BluetoothDevice.ACTION_UUID)
@@ -1027,7 +1061,14 @@ class Iap2Bluetooth(
                     @Suppress("DEPRECATION")
                     appContext.registerReceiver(receiver, filter)
                 }
-                allowed() && device.fetchUuidsWithSdp()
+                stage = "fetch_uuids"
+                if (!allowed()) false
+                else {
+                    if (tag != null) logAdmission("$tag: SDP stage=fetch_uuids timeout_ms=$SDP_PROBE_TIMEOUT_MILLIS")
+                    device.fetchUuidsWithSdp()
+                }
+            }.onFailure { error ->
+                if (tag != null) logAdmission("$tag: SDP stage=$stage failed ${bluetoothError(error)}")
             }.getOrDefault(false)
         return try {
             if (!started) "not-started"
@@ -1169,7 +1210,8 @@ class Iap2Bluetooth(
                     deviceName = deviceName,
                     onIdentification = { ident ->
                         if (ownsSession()) Iap2Peer.rememberIdentification(safeAddress(socket.remoteDevice),
-                            listOfNotNull(ident.name, ident.model, ident.manufacturer).joinToString(" "), ident.model)
+                            listOfNotNull(ident.name, ident.model, ident.manufacturer).joinToString(" "), ident.model,
+                            ident.manufacturer)
                     },
                     // 端点回调顺手标记「本轮已拿到凭据」：acceptLoop 用它决定是否允许
                     // 车机的新连入顶替本轮（空转轮次可顶替，有凭据的不许抢）

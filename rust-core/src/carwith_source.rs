@@ -137,6 +137,7 @@ pub(crate) fn prepare_for(
             size: (cfg.width, cfg.height),
             max_fps: cfg.carwith_cached_max_fps.filter(|rate| *rate > 0),
             confirmed: false,
+            preserve_source_canvas: false,
         }
     } else {
         crate::carlife::ReceiverDisplay::default()
@@ -149,7 +150,7 @@ pub(crate) fn prepare_for(
         manufacturer:if system {cfg.hu_manufacturer.clone()} else {String::new()},
         model:if system {cfg.hu_model.clone()} else {String::new()},
         width:cfg.width,height:cfg.height,fps:cfg.carwith_fps(),
-        cached_system_canvas:system_canvas.filter(|_|system),
+        cached_system_canvas:system_canvas.filter(|_|system || cfg.denso_outback_hint),
         bt_address:if system && !cfg.hu_bt_address.is_empty() {cfg.hu_bt_address.clone()} else {cfg.device_id.clone()},
         bt_name:if system && !cfg.hu_bt_name.is_empty() {cfg.hu_bt_name.clone()} else {"HyperCar".into()},
         navigation_updates:cfg.carwith_navigation_enabled,microphone:microphone.clone(),vehicle_gps:Some(vehicle_gps.clone())};

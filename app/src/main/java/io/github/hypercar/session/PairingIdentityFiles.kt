@@ -39,6 +39,10 @@ object PairingIdentityFiles {
         if (oldMarker.exists() && (!oldMarker.isFile || !oldMarker.delete())) {
             throw IOException("无法清除该车机的旧配对标记")
         }
+        val oldM2proPin = File(filesDir, "$NAME.paired-$key.m2pro")
+        if (oldM2proPin.exists() && (!oldM2proPin.isFile || !oldM2proPin.delete())) {
+            throw IOException("无法清除该车机的旧 AirPlay 身份")
+        }
     }
 }
 

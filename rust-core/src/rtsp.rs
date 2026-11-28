@@ -23,6 +23,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::crypto::{chacha_open, chacha_seal, nonce64};
 
+mod idc23_trace;
+
 /// 1440 MTU - 2B AAD - 16B tag（catplay AIRPLAY_CIPHER_MTU_MAX 同口径）。
 pub const CIPHER_MAX_PAYLOAD: usize = 1422;
 
@@ -251,6 +253,7 @@ pub struct RtspChannel {
     session_header: Arc<SessionHeader>,
     pub(crate) view_areas: SharedViewAreas,
     pub(crate) id9_trace: std::sync::OnceLock<String>,
+    idc23_trace: std::sync::OnceLock<Arc<idc23_trace::Queue>>,
     first_screen_cseq: std::sync::OnceLock<i32>,
 }
 
@@ -494,11 +497,12 @@ impl SessionHeader {
         if changed { state.id = Some(id.to_owned()); }
         drop(state);
 
+        let queue = pending.and_then(|reply| reply.idc23_queue.as_deref());
         if mbux {
-            crate::emit_log(&format!("MBUX-SESSION RTSP#{trace_id} CSeq={cseq} status={} RX Session={:?} retained={accepted}",
+            RtspChannel::request_log(queue, format!("MBUX-SESSION RTSP#{trace_id} CSeq={cseq} status={} RX Session={:?} retained={accepted}",
                 msg.status(), raw.chars().take(256).collect::<String>()));
         } else if changed {
-            crate::emit_log(&format!("RTSP-SESSION RTSP#{trace_id} CSeq={cseq} SETUP status={} carry=enabled", msg.status()));
+            RtspChannel::request_log(queue, format!("RTSP-SESSION RTSP#{trace_id} CSeq={cseq} SETUP status={} carry=enabled", msg.status()));
         }
     }
 }
@@ -586,6 +590,12 @@ impl RtspChannel {
         let closed = self.closed.borrow();
         let status = self.session_end.status.borrow();
         (!*closed && status.state == SessionEndState::Live && !self.reader.is_finished()).then(run)
+    }
+
+    pub(crate) fn while_event_open<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
+        let trace = self.event_trace.as_ref()?;
+        let closed = trace.closed.lock();
+        (!*closed).then(run)
     }
 
     pub(crate) fn without_pending_native_navigation<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
@@ -693,7 +703,7 @@ impl RtspChannel {
             }));
         let event_trace = event.map(|(observe, _)| {
             observe(trace_id, "open");
-            Arc::new(EventTrace { id: trace_id, observe, closed: AtomicBool::new(false) })
+            Arc::new(EventTrace { id: trace_id, observe, closed: Mutex::new(false) })
         });
 
         let closed = watch::Sender::new(false);
@@ -741,6 +751,7 @@ impl RtspChannel {
             view_areas,
             cluster_display: Default::default(),
             id9_trace: std::sync::OnceLock::new(),
+            idc23_trace: Default::default(),
             first_screen_cseq: std::sync::OnceLock::new(),
         });
         (this, inbound)
@@ -843,6 +854,13 @@ impl RtspChannel {
             timeout, None, RequestPurpose::Ordinary, check).await
     }
 
+    pub(crate) async fn checked_command_with_write_signal(&self, body: &[u8], timeout: Duration,
+        check: CheckedWrite<'_>, written: oneshot::Sender<()>) -> Result<RtspMessage, RequestError> {
+        let path = self.session_uri.get().map_or_else(|| "/command".into(), |uri| uri.resolve("POST", "/command"));
+        self.request_resolved("POST", path, body, "application/x-apple-binary-plist", &[],
+            timeout, Some(written), RequestPurpose::Ordinary, Some(check)).await
+    }
+
     pub(crate) async fn command_while(&self, body: &[u8], timeout: Duration, check: CheckedWrite<'_>,
         cancel: impl std::future::Future<Output = ()>) -> Result<RtspMessage, RequestError> {
         let started = AtomicBool::new(false);
@@ -872,27 +890,59 @@ impl RtspChannel {
         }
     }
 
+    pub(crate) fn enable_idc23_trace(&self) {
+        self.idc23_trace.get_or_init(|| Arc::new(idc23_trace::Queue::start(self.trace_id)));
+    }
+
+    pub(crate) fn log_idc23(&self, line: String) {
+        Self::request_log(self.idc23_trace.get().map(Arc::as_ref), line);
+    }
+
+    fn request_log(queue: Option<&idc23_trace::Queue>, line: String) {
+        if let Some(queue) = queue { queue.detail(line); }
+        else { crate::emit_log(&line); }
+    }
+
     async fn request_resolved(&self, method: &str, path: &str, body: &[u8], content_type: &str,
         extra_headers: &[(&str, String)], timeout: Duration, written: Option<oneshot::Sender<()>>,
         purpose: RequestPurpose, check: Option<CheckedWrite<'_>>) -> Result<RtspMessage, RequestError> {
         let feedback = path == "/feedback";
+        let stage = self.idc23_trace.get().and_then(|queue| {
+            let kind = if feedback { Some("feedback") }
+                else { crate::resource_trace::trace_kind(method, path, body).filter(|kind| matches!(*kind, "AUDIO_SETUP" | "MEDIA_SETUP")) };
+            kind.map(|kind| (queue, kind))
+        });
+        let queue = stage.map(|(queue, _)| queue);
+        let feedback_log = |event: &str, detail: String| {
+            let at = crate::timing::monotonic_nanos() / 1_000_000;
+            if let Some(queue) = queue { queue.detail(format!("MEDIA-TIMELINE: {at} {event} {detail}")); }
+            else { crate::emit_media_trace(at, event, &detail); }
+        };
         if self.is_closed() {
             if feedback {
-                crate::emit_media_trace(crate::timing::monotonic_nanos() / 1_000_000,
-                    "feedback_error", &format!("RTSP#{} CSeq=NA control_closed_before_queue", self.trace_id));
+                feedback_log("feedback_error", format!("RTSP#{} CSeq=NA control_closed_before_queue", self.trace_id));
             }
             return Err(RequestError::Other("控制通道已关闭".into()));
         }
         let deadline = tokio::time::Instant::now() + timeout;
         let cseq = self.next_cseq();
+        let idc23_trace = stage.and_then(|(queue, kind)| idc23_trace::Request::start(queue.clone(), self.trace_id, cseq, kind, timeout));
         if feedback {
-            crate::emit_media_trace(crate::timing::monotonic_nanos() / 1_000_000, "feedback_queued",
-                &format!("RTSP#{} CSeq={cseq} afterRejection={} afterTimeout={}", self.trace_id,
+            feedback_log("feedback_queued",
+                format!("RTSP#{} CSeq={cseq} afterRejection={} afterTimeout={}", self.trace_id,
                     matches!(purpose, RequestPurpose::FeedbackRetry(FeedbackFailure::Rejected | FeedbackFailure::EmptyServerError)),
                     purpose == RequestPurpose::FeedbackRetry(FeedbackFailure::Timeout)));
         }
         let result = self.request_transaction(method, path, body, content_type, extra_headers,
-            timeout, written, purpose, deadline, cseq, check).await;
+            timeout, written, purpose, deadline, cseq, check, queue, idc23_trace.as_ref().map(|trace| &trace.0)).await;
+        if let (Some(trace), Err(error)) = (&idc23_trace, &result) {
+            let outcome = match error {
+                RequestError::ReplyTimeout(_) => "reply_timeout",
+                RequestError::Withdrawn => "withdrawn",
+                _ => "request_failed",
+            };
+            trace.0.finish(outcome, crate::timing::monotonic_nanos());
+        }
         if feedback {
             let (event, detail) = match &result {
                 Ok(reply) if reply.status() == 200 => ("feedback_ok", "status=200".to_owned()),
@@ -900,8 +950,7 @@ impl RtspChannel {
                 Err(RequestError::ReplyTimeout(detail)) => ("feedback_timeout", detail.clone()),
                 Err(error) => ("feedback_error", error.to_string()),
             };
-            crate::emit_media_trace(crate::timing::monotonic_nanos() / 1_000_000, event,
-                &format!("RTSP#{} CSeq={cseq} {detail}", self.trace_id));
+            feedback_log(event, format!("RTSP#{} CSeq={cseq} {detail}", self.trace_id));
         }
         result
     }
@@ -909,7 +958,9 @@ impl RtspChannel {
     async fn request_transaction(&self, method: &str, path: &str, body: &[u8], content_type: &str,
         extra_headers: &[(&str, String)], timeout: Duration, written: Option<oneshot::Sender<()>>,
         purpose: RequestPurpose, deadline: tokio::time::Instant, cseq: i32,
-        check: Option<CheckedWrite<'_>>) -> Result<RtspMessage, RequestError> {
+        check: Option<CheckedWrite<'_>>, queue: Option<&Arc<idc23_trace::Queue>>,
+        idc23_trace: Option<&Arc<idc23_trace::Request>>) -> Result<RtspMessage, RequestError> {
+        let log = |line| Self::request_log(queue.map(Arc::as_ref), line);
         let started = std::time::Instant::now();
         let trace = path != "/feedback";
         let kind = crate::resource_trace::trace_kind(method, path, body);
@@ -925,7 +976,7 @@ impl RtspChannel {
         let diagnostic_kind = id9_kind.as_deref().or(kind);
         if trace {
             let encrypted = self.cipher.lock().is_some();
-            crate::emit_log(&format!("RTSP#{} TXQ CSeq={cseq} {method} {path} body={}B encrypted={} timeout={}ms", self.trace_id, body.len(), encrypted, timeout.as_millis()));
+            log(format!("RTSP#{} TXQ CSeq={cseq} {method} {path} body={}B encrypted={} timeout={}ms", self.trace_id, body.len(), encrypted, timeout.as_millis()));
         }
         let (tx, rx) = oneshot::channel();
         let mut transaction = TransactionGuard { channel: self, cseq, writing: false };
@@ -962,16 +1013,17 @@ impl RtspChannel {
             }
             if let Some(kind) = diagnostic_kind {
                 for line in crate::resource_trace::outbound(kind, self.trace_id, cseq, plaintext, body) {
-                    crate::emit_log(&line);
+                    log(line);
                 }
             }
         };
         let snapshot = (kind == Some("RESOURCE") && check.is_none()).then(|| self.session_end.mode_snapshot(body, false)).flatten();
         let mut plaintext_bytes = 0;
         let mut written_snapshot = None;
+        let mut idc23_written_ms = None;
 
         {
-            self.pending.lock().insert(cseq, PendingReply { tx, trace_head: id9_kind.is_some(), is_setup: method == "SETUP" });
+            self.pending.lock().insert(cseq, PendingReply { tx, trace_head: id9_kind.is_some(), is_setup: method == "SETUP", idc23_trace: idc23_trace.cloned(), idc23_queue: queue.cloned() });
             // 心跳与 RECORD 可并发等待应答；加密 nonce 的分配顺序必须等于上线路序。
             let written = tokio::time::timeout_at(deadline, async {
                 let (offset, wire, counter) = if let Some(snapshot) = snapshot {
@@ -996,6 +1048,7 @@ impl RtspChannel {
                 }
                 w.write_all(&wire[offset..]).await?;
                 w.flush().await?;
+                idc23_written_ms = idc23_trace.map(|_| crate::timing::monotonic_nanos() / 1_000_000);
                 Ok::<_, io::Error>(true)
             }).await.map_err(|_| {
                 if transaction.writing { self.record_close("write_timeout"); }
@@ -1007,12 +1060,15 @@ impl RtspChannel {
                 Err(error) => {
                     if self.event_trace.is_some() { self.record_close(&io_close_reason("write_error", &error)); }
                     let detail = format!("RTSP#{} CSeq={cseq} {method} {path} 写失败: {error}", self.trace_id);
-                    crate::emit_log(&detail);
+                    log(detail.clone());
                     return Err(detail.into());
                 }
             }
         }
         drop(w);
+        if let (Some(trace), Some(written_ms)) = (idc23_trace, idc23_written_ms) {
+            trace.detail(&format!("written mono_ms={written_ms}"));
+        }
         if let Some(written) = written { let _ = written.send(()); }
         if let Some((body, head)) = written_snapshot {
             let mut plaintext = Vec::with_capacity(plaintext_bytes);
@@ -1023,23 +1079,23 @@ impl RtspChannel {
 
         if matches!(kind, Some("AUDIO_SETUP" | "MEDIA_SETUP")) {
             for line in crate::resource_trace::media_setup_written_latency(self.trace_id, cseq, body) {
-                crate::emit_log(&line);
+                log(line);
             }
         }
         if let Some(kind) = diagnostic_kind {
-            crate::emit_log(&format!("{kind} RTSP#{} CSeq={cseq} TX_WRITTEN bytes={} elapsed={}ms; socket write is not receiver acceptance",
+            log(format!("{kind} RTSP#{} CSeq={cseq} TX_WRITTEN bytes={} elapsed={}ms; socket write is not receiver acceptance",
                 self.trace_id, plaintext_bytes, started.elapsed().as_millis()));
         }
         let result = match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok((msg, raw_head))) => {
                 if self.session_header.mbux.load(Ordering::Relaxed) && trace && !msg.headers.contains_key("session") {
-                    crate::emit_log(&format!("MBUX-SESSION RTSP#{} CSeq={cseq} {method} {path} status={} RX Session=absent TX Session={:?}",
+                    log(format!("MBUX-SESSION RTSP#{} CSeq={cseq} {method} {path} status={} RX Session=absent TX Session={:?}",
                         self.trace_id, msg.status(), session_header.trim_end().strip_prefix("Session: ")));
                 }
                 if let (Some(kind), Some(head)) = (&id9_kind, raw_head) {
                     let prefix = format!("{kind} RTSP#{} CSeq={cseq} RX_HEAD", self.trace_id);
                     crate::resource_trace::log_head(&format!("{prefix}_TEXT"), &head);
-                    for line in crate::resource_trace::bytes_lines(&prefix, &head) { crate::emit_log(&line); }
+                    for line in crate::resource_trace::bytes_lines(&prefix, &head) { log(line); }
                 }
                 Ok(msg)
             }
@@ -1063,20 +1119,20 @@ impl RtspChannel {
                     Ok(message) => format!("status={}", message.status()),
                     Err(error) => format!("error={:?}", error.to_string()),
                 };
-                crate::emit_log(&format!("{trace} RTSP#{} CSeq={cseq} {method} {path} {outcome}", self.trace_id));
+                log(format!("{trace} RTSP#{} CSeq={cseq} {method} {path} {outcome}", self.trace_id));
             }
         }
         match &result {
-            Ok(message) if trace || message.status() != 200 => crate::emit_log(&format!("RTSP#{} RX CSeq={cseq} status={} body={}B elapsed={}ms", self.trace_id, message.status(), message.body.len(), started.elapsed().as_millis())),
-            Err(error) => crate::emit_log(&format!("RTSP#{} ERROR CSeq={cseq} elapsed={}ms {error}", self.trace_id, started.elapsed().as_millis())),
+            Ok(message) if trace || message.status() != 200 => log(format!("RTSP#{} RX CSeq={cseq} status={} body={}B elapsed={}ms", self.trace_id, message.status(), message.body.len(), started.elapsed().as_millis())),
+            Err(error) => log(format!("RTSP#{} ERROR CSeq={cseq} elapsed={}ms {error}", self.trace_id, started.elapsed().as_millis())),
             _ => {}
         }
         if let Some(kind) = diagnostic_kind {
             match &result {
                 Ok(message) => for line in crate::resource_trace::response(kind, self.trace_id, cseq, message) {
-                    crate::emit_log(&line);
+                    log(line);
                 },
-                Err(error) => crate::emit_log(&format!("{kind} RTSP#{} CSeq={cseq} RX_NONE rtsp_status=unavailable business_status=unavailable error={:?}; no rejection code received", self.trace_id, error.to_string())),
+                Err(error) => log(format!("{kind} RTSP#{} CSeq={cseq} RX_NONE rtsp_status=unavailable business_status=unavailable error={:?}; no rejection code received", self.trace_id, error.to_string())),
             }
         }
         result
@@ -1229,11 +1285,12 @@ pub type EventObserver = Arc<dyn Fn(u64, &str) + Send + Sync>;
 struct EventTrace {
     id: u64,
     observe: EventObserver,
-    closed: AtomicBool,
+    closed: Mutex<bool>,
 }
 impl EventTrace {
     fn close(&self, cause: &str) {
-        if !self.closed.swap(true, Ordering::AcqRel) { (self.observe)(self.id, cause); }
+        let first_close = !std::mem::replace(&mut *self.closed.lock(), true);
+        if first_close { (self.observe)(self.id, cause); }
     }
 }
 
@@ -1247,6 +1304,8 @@ struct PendingReply {
     tx: oneshot::Sender<(RtspMessage, Option<Vec<u8>>)>,
     trace_head: bool,
     is_setup: bool,
+    idc23_trace: Option<Arc<idc23_trace::Request>>,
+    idc23_queue: Option<Arc<idc23_trace::Queue>>,
 }
 type PendingMap = Arc<Mutex<HashMap<i32, PendingReply>>>;
 
@@ -1382,6 +1441,7 @@ async fn read_messages<'a>(
                 break;
             }
         };
+        let received_ns = crate::timing::monotonic_nanos();
         raw.extend_from_slice(&chunk[..n]);
 
         // 1) 若通道已加密，把所有完整密文帧解到 plain
@@ -1412,8 +1472,15 @@ async fn read_messages<'a>(
 
         // 2) 切出完整 RTSP 消息并派发
         let messages = match parse_rtsp_messages_with(stream, |message, head| {
-            let capture = message.is_response() && message.cseq().is_some_and(|cseq|
-                pending.lock().get(&cseq).is_some_and(|p| p.trace_head));
+            let capture = message.is_response() && message.cseq().is_some_and(|cseq| {
+                let pending = pending.lock();
+                pending.get(&cseq).is_some_and(|request| {
+                    if let Some(trace) = &request.idc23_trace {
+                        trace.finish(&format!("reply status={}", message.status()), received_ns);
+                    }
+                    request.trace_head
+                })
+            });
             let mut request = message.first_line.split_whitespace();
             let command = (request.next() == Some("POST") && request.next() == Some("/command"))
                 .then(|| crate::bplist::parse(&message.body).ok()).flatten();
@@ -2357,7 +2424,48 @@ mod tests {
 #[cfg(test)]
 mod cancellation_tests {
     use super::*;
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn idc23_trace_preserves_the_received_reply_if_the_waiter_is_cancelled() {
+        let (control, mut peer) = pair().await;
+        let (queue, _stalled_writer) = idc23_trace::Queue::new();
+        let queue = Arc::new(queue);
+        assert!(control.idc23_trace.set(queue.clone()).is_ok());
+
+        let mut cancelled = Box::pin(control.request_feedback(None));
+        assert!(poll_fn(|cx| Poll::Ready(cancelled.as_mut().poll(cx).is_pending())).await);
+        let cancelled_cseq = read_request(&mut peer).await.cseq().unwrap();
+        drop(cancelled);
+        assert!(control.pending.lock().is_empty());
+
+        use crate::bplist::{Value, encode};
+        let body = encode(&Value::dict(vec![("streams", Value::array(vec![
+            Value::dict(vec![("type", Value::int(102))]),
+        ]))]));
+        let mut setup = Box::pin(control.request("SETUP", "/", &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3)));
+        assert!(poll_fn(|cx| Poll::Ready(setup.as_mut().poll(cx).is_pending())).await);
+        let reply_cseq = read_request(&mut peer).await.cseq().unwrap();
+        peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {reply_cseq}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !control.pending.lock().is_empty() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let before_cancellation = crate::timing::monotonic_nanos() / 1_000_000;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(setup);
+
+        let log = queue.take_lines().into_iter().filter(|line| line.starts_with("ID9-150:")).collect::<Vec<_>>();
+        assert_eq!(log.len(), 6, "{log:?}");
+        assert!(log[0].contains(&format!("CSeq={cancelled_cseq} feedback queued")));
+        assert!(log[1].contains(&format!("CSeq={cancelled_cseq} feedback written")));
+        assert!(log[2].contains(&format!("CSeq={cancelled_cseq} feedback cancelled")));
+        assert!(log[5].contains(&format!("CSeq={reply_cseq} AUDIO_SETUP reply status=200")));
+        let timestamp = |line: &str| line.split_once("mono_ms=").unwrap().1.split_whitespace().next().unwrap().parse::<u64>().unwrap();
+        assert!(timestamp(&log[4]) <= timestamp(&log[5]), "{log:?}");
+        assert!(timestamp(&log[5]) <= before_cancellation, "{log:?}");
+    }
 
     async fn event_eof_with_queued_request(control: &RtspChannel) -> mpsc::UnboundedReceiver<RtspMessage> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2585,6 +2693,7 @@ mod cancellation_tests {
                 Some((Arc::new(move |id, cause| { tx.send((id, cause.to_owned())).unwrap(); }), Default::default())));
             let id = channel.trace_id();
             assert_eq!(events.recv().await.unwrap(), (id, "open".to_owned()));
+            assert_eq!(channel.while_event_open(|| id), Some(id));
             match expected {
                 "peer_eof" => peer.shutdown().await.unwrap(),
                 "read_error" => { socket2::SockRef::from(&peer).set_linger(Some(std::time::Duration::ZERO)).unwrap(); drop(peer); }
@@ -2597,6 +2706,7 @@ mod cancellation_tests {
             else {
                 assert!(tokio::time::timeout(std::time::Duration::from_secs(2), inbound.recv()).await.unwrap().is_none());
                 channel.close();
+                assert!(channel.while_event_open(|| ()).is_none());
             }
             let (closed_id, cause) = events.recv().await.unwrap();
             assert_eq!(closed_id, id);

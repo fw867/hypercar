@@ -47,6 +47,10 @@ pub struct Pipeline {
     #[serde(skip)]
     pub screen_config_size: Option<(u32,u32)>,
     #[serde(skip)]
+    pub outback_projection: Option<crate::display_layout::OutbackProjection>,
+    #[serde(skip)]
+    pub outback_presented: Option<crate::display_layout::Rect>,
+    #[serde(skip)]
     pub(crate) screen_config_generation: u64,
     #[serde(skip)]
     pub(crate) touch_modes: std::sync::Weak<parking_lot::Mutex<crate::modes::Modes>>,
@@ -151,7 +155,7 @@ impl Pipeline {
     }
 
     pub fn new() -> Self {
-        Self { keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, screen_config_size:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
+        Self { keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, screen_config_size:None, outback_projection:None, outback_presented:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
             screen_setup_accepted:false,video_channel_ready:false,wifi_id:0,
             wifi_iap2:"WAIT_SESSION".into(),screen_owned:None,video_stream:"WAIT_SETUP".into(),
             video_source_units:0,video_frames_written:0,main_video_connection:None,audio_ready:false,audio_codec:String::new(),main_audio_stream_type:None,main_audio_feedback:None,rejected_audio_recovery:None,pending_aac_replacement:None,audio_kbps:0,audio_packets_written:0,

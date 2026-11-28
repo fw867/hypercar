@@ -16,6 +16,7 @@ internal class MdnsDiscovery(private val log: (String) -> Unit) {
     }
 
     suspend fun browse(timeoutMillis: Long, open: (Int) -> Transport,
+        startQuery: () -> Boolean = { true },
         accept: (AirplayDnsRecords.Endpoint) -> Boolean): AirplayDnsRecords.Endpoint? = withContext(Dispatchers.IO) {
         suspendCancellableCoroutine { continuation ->
             val guard = Any()
@@ -41,6 +42,7 @@ internal class MdnsDiscovery(private val log: (String) -> Unit) {
                 val records = AirplayDnsRecords()
                 val attempts = mutableMapOf<AirplayDnsRecords.Question, Pair<Long, Int>>()
                 var collectUntil = Long.MAX_VALUE
+                var started = false
                 while (continuation.isActive && System.nanoTime() / 1_000_000 < deadline) {
                     val active = synchronized(guard) { transports.toList() }
                     if (active.isEmpty()) break
@@ -50,6 +52,10 @@ internal class MdnsDiscovery(private val log: (String) -> Unit) {
                         previous == null || now - previous.first >= minOf(1_000L, 300L shl minOf(previous.second - 1, 2))
                     }
                     if (due.isNotEmpty()) {
+                        if (!started) {
+                            if (!continuation.isActive || !startQuery()) break
+                            started = true
+                        }
                         // Keep datagrams small when several receivers advertise at once.
                         due.chunked(8).forEach { questions ->
                             val query = AirplayDnsRecords.query(questions)

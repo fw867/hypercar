@@ -201,6 +201,7 @@ pub struct ReceiverDisplay {
     // A prepared encoder can use preliminary values for INIT. Delay its one permitted
     // local reopen until the post-SETUP display selection has delivered both fields.
     pub confirmed: bool,
+    pub preserve_source_canvas: bool,
 }
 impl ReceiverDisplay {
     pub fn effective_fps(&self, requested: u32) -> u32 { self.max_fps.unwrap_or(requested).min(requested) }

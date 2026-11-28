@@ -15,9 +15,22 @@ import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProjectionForegroundPolicyTest {
+    @Test fun coldStartRequiresPromotionBeforeProceeding() {
+        val promotions = mutableListOf<Int>()
+        assertTrue(ProjectionForegroundPolicy.acknowledgeStart(false, false) {
+            promotions += it
+            true
+        })
+        assertEquals(listOf(DEVICE), promotions)
+        assertFalse(ProjectionForegroundPolicy.acknowledgeStart(false, false) { false })
+        assertTrue(ProjectionForegroundPolicy.acknowledgeStart(true, false) { error("must keep existing foreground types") })
+        assertTrue(ProjectionForegroundPolicy.acknowledgeStart(false, true) { error("stop must not start foreground") })
+    }
+
     @Test fun cancelledReturnFromForegroundTeardownStillReleasesTrack() = runTest {
         val events = mutableListOf<String>()
         val keeper = launch(start = CoroutineStart.UNDISPATCHED) {

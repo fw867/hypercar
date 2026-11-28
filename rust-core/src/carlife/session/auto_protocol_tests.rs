@@ -460,7 +460,7 @@ async fn automatic_encrypted_handshake_keeps_late_canvas_and_routes_ctrl_voice()
     hub.voice_start();
     let (id,body)=frame(&mut peers[5]).await;assert_eq!(id,CTRL_CAR_HARD_KEY_CODE);
     assert_eq!(first_int(&crypt(&body,Some(&seed),false).unwrap(),1),Some(0x21));
-    display.send_replace(ReceiverDisplay {size:(1920,720),max_fps:Some(60),confirmed:true});
+    display.send_replace(ReceiverDisplay {size:(1920,720),max_fps:Some(60),confirmed:true, preserve_source_canvas: false});
     assert!(tokio::time::timeout(Duration::from_millis(8250),peers[0].read_u8()).await.is_err(),
         "a configured sync picture must disarm the VIDEO startup deadline");
     assert_eq!(reopened.load(std::sync::atomic::Ordering::Relaxed),0);

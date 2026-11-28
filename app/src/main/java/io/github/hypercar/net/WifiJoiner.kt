@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicReference
  * The NetworkCallback stays alive for the complete CarPlay session. */
 class WifiJoiner(
     private val context: Context,
-    initialAttempt: Long,
+    private val initialAttempt: Long,
     private val diagnostic: (String) -> Unit = {},
     private val maySubmitRequest: () -> Boolean,
     private val captureLossHandler: (Long, Network) -> (() -> Unit),
@@ -52,7 +52,8 @@ class WifiJoiner(
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     /** 当前持有的网络回调（join 时注册，供 onLost 使用）。 */
-    private val association = WifiRequestAssociation<ConnectivityManager.NetworkCallback, Network>(initialAttempt)
+    private abstract class SpecifierCallback(val trace: WifiJoinDiagnostics) : ConnectivityManager.NetworkCallback()
+    private val association = WifiRequestAssociation<SpecifierCallback, Network>(initialAttempt)
 
     /** 当前已绑定的网络（bindProcess 记录，供快路径与 onLost 解绑）。 */
     private val boundNetwork = AtomicReference<Network?>(null)
@@ -252,16 +253,16 @@ class WifiJoiner(
         // 立刻 onUnavailable 与「等到超时」是完全不同的病因，必须分开记
         val unavailable = java.util.concurrent.atomic.AtomicBoolean(false)
         val started = SystemClock.elapsedRealtime()
-        val trace = WifiJoinDiagnostics(context, ssid, ::diagnose)
+        val trace = WifiJoinDiagnostics(context, ssid) { diagnose("initial_attempt=$initialAttempt $it") }
         val waiting = java.util.concurrent.atomic.AtomicBoolean(true)
-        val cb = object : ConnectivityManager.NetworkCallback() {
+        val cb = object : SpecifierCallback(trace) {
             private var sawCapabilities = false
             private var sawProperties = false
             override fun onAvailable(network: Network) {
                 synchronized(bindLock) {
                     if (!association.available(this, network)) return
                     result.set(network)
-                    trace.log("callback=available handle=${network.networkHandle}")
+                    trace.available(network, specifierMatched = true)
                     latch.countDown()
                 }
             }
@@ -274,11 +275,16 @@ class WifiJoiner(
             }
 
             override fun onLost(network: Network) {
-                val attempt = association.lost(this, network, boundFallback = boundNetwork.get() == network) ?: return
+                val at = SystemClock.elapsedRealtimeNanos()
+                val bound = boundNetwork.get() == network
+                val attempt = association.lost(this, network, boundFallback = bound)
+                if (attempt == null) {
+                    trace.ignoredLoss(network, at)
+                    return
+                }
                 val onCurrentNetworkLost = captureLossHandler(attempt, network)
                 result.compareAndSet(network, null)
-                trace.log("callback=lost handle=${network.networkHandle} bound=${boundNetwork.get() == network}")
-                trace.lost(connectivityManager, network)
+                trace.lost(connectivityManager, network, bound, "specifier", at)
                 synchronized(bindLock) {
                     if (association.owner() === this && association.network() == null) {
                         if (boundNetwork.get() == network) boundNetwork.set(null)
@@ -313,7 +319,11 @@ class WifiJoiner(
             currentCoroutineContext().ensureActive()
             synchronized(bindLock) {
                 if (!maySubmitRequest() || !credentialsCurrent() || !association.register(cb) ||
-                    !submitRequest { connectivityManager.requestNetwork(request, cb, timeoutMs.toInt()) }) {
+                    !submitRequest {
+                        trace.log("request_submit_start")
+                        connectivityManager.requestNetwork(request, cb, timeoutMs.toInt())
+                        trace.submitted()
+                    }) {
                     association.cancelPending(cb)
                     waiting.set(false)
                     trace.close()
@@ -321,7 +331,6 @@ class WifiJoiner(
                     return null
                 }
             }
-            trace.log("request_submitted")
         } catch (t: Throwable) {
             cancelPendingRegistration(cb)
             waiting.set(false)
@@ -399,7 +408,6 @@ class WifiJoiner(
                 if (association.owner() === cb) release(keepConnected = false)
             }
             lastFailureReason = "现场热点凭据已更新，取消旧请求"
-            trace.log("withdraw_request reason=credentials_superseded")
             return null
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             // Cancelling CarPlay must not withdraw a Wi-Fi association already supplied by
@@ -465,6 +473,10 @@ class WifiJoiner(
 
     internal fun monitorLost(attempt: Long, network: Network) = association.monitorLost(attempt, network)
 
+    /** Capture the request trace before either loss callback can detach it. */
+    internal fun lossTraceFor(network: Network): WifiJoinDiagnostics? =
+        association.owner()?.trace?.takeIf { it.observes(network) }
+
     internal fun hotspotIdentityFor(network: Network): CarWifiRequestIdentity? = synchronized(bindLock) {
         requestIdentity.takeIf { association.owns(network) }
     }
@@ -476,11 +488,10 @@ class WifiJoiner(
 
     fun isReady(network: Network): Boolean = ready(network)
 
-    private fun cancelPendingRegistration(owner: ConnectivityManager.NetworkCallback? = association.owner()) {
+    private fun cancelPendingRegistration(owner: SpecifierCallback? = association.owner()) {
         owner ?: return
         association.cancelPending(owner)?.let {
-            diagnose("withdraw_request reason=cancel_pending")
-            runCatching { connectivityManager.unregisterNetworkCallback(it) }
+            it.trace.release("cancel_pending") { connectivityManager.unregisterNetworkCallback(it) }
         }
     }
 
@@ -514,8 +525,9 @@ class WifiJoiner(
             requestIdentity = null
             stopSelection()
             callback?.let {
-                diagnose("withdraw_request reason=${if (keepConnected) "idle" else "replace_hotspot"}")
-                runCatching { connectivityManager.unregisterNetworkCallback(it) }
+                it.trace.release(if (keepConnected) "idle" else "replace_or_stop") {
+                    connectivityManager.unregisterNetworkCallback(it)
+                }
             }
             val previous = boundNetwork.getAndSet(null)
             if (previous != null && connectivityManager.boundNetworkForProcess == previous) {
