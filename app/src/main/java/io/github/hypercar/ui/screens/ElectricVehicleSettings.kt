@@ -167,8 +167,11 @@ private fun InstrumentNetworkSection(connected: Boolean) {
             pingResult?.takeIf { it.first == currentAddress }?.second?.let { result ->
                 Text(result, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
             }
-        } else {
+        } else if (mode == YadeaConnectionMode.P2p) {
             Text("仪表开启投屏 Wi-Fi Direct 后，从主页启动扫描并选择仪表。", color = TextSecondary,
+                style = MaterialTheme.typography.bodySmall)
+        } else {
+            Text("从主页启动后，可扫描仪表 AP，或选择已配对的蓝牙设备由 MAC 派生热点。", color = TextSecondary,
                 style = MaterialTheme.typography.bodySmall)
         }
     }

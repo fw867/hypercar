@@ -8,8 +8,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -36,6 +38,10 @@ import io.github.hypercar.session.StartupReadiness
 import io.github.hypercar.session.StartupRequirements
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
+import io.github.hypercar.yadea.YadeaAp
+import io.github.hypercar.yadea.YadeaApCandidate
+import io.github.hypercar.yadea.YadeaApScanner
+import io.github.hypercar.yadea.YadeaBleDevice
 import io.github.hypercar.yadea.YadeaConnectionMode
 import io.github.hypercar.ui.components.CapsuleButton
 import io.github.hypercar.ui.components.GlassPanel
@@ -61,6 +67,7 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
     val source = remember(revision) { SettingsStore.yadea.source }
     val mode = remember(revision) { SettingsStore.yadea.connectionMode }
     var showScan by remember(mode, source) { mutableStateOf(false) }
+    var showApScan by remember(mode, source) { mutableStateOf(false) }
     val sourceAvailable = when (source) {
         YadeaSource.CarWith -> startup.carWithInstalled
         YadeaSource.SystemCarLife -> source.installed(context)
@@ -84,14 +91,20 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
             startBlockReason = startBlocked,
             profileLabel = "雅迪仪表 · ${mode.label}",
             profileId = ElectricVehicleProfile.Yadea.id,
-            idleHint = if (mode == YadeaConnectionMode.P2p) "启动后扫描并选择仪表。"
-                else "手机接入仪表 Wi-Fi 后启动连接。",
+            idleHint = when (mode) {
+                YadeaConnectionMode.P2p -> "启动后扫描并选择仪表。"
+                YadeaConnectionMode.Ap -> "启动后扫描仪表 AP 或选择已配对的蓝牙设备。"
+                else -> "手机接入仪表 Wi-Fi 后启动连接。"
+            },
             connectedLabel = "投屏中",
             manualRetryHint = "检查仪表网络和导航来源后重试。",
             onStartClick = {
                 if (source != null && startBlocked == null && !YadeaProjectionService.sessionState.value.active) {
-                    if (mode == YadeaConnectionMode.P2p) showScan = true
-                    else YadeaProjectionService.start(context, source, host = host)
+                    when (mode) {
+                        YadeaConnectionMode.P2p -> showScan = true
+                        YadeaConnectionMode.Ap -> showApScan = true
+                        else -> YadeaProjectionService.start(context, source, host = host)
+                    }
                 }
             },
             onStopClick = YadeaProjectionService::stop,
@@ -126,6 +139,12 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
         P2pScanDialog(onDismiss = { showScan = false }, onSelect = { peer, scanner ->
             showScan = false
             YadeaProjectionService.startP2p(context, source, peer, scanner)
+        })
+    }
+    if (showApScan && source != null && !state.active) {
+        ApConnectionDialog(onDismiss = { showApScan = false }, onSelect = { ssid, password, bssid ->
+            showApScan = false
+            YadeaProjectionService.startAp(context, source, ssid, password, bssid)
         })
     }
 }
@@ -226,5 +245,124 @@ private fun P2pScanDialog(onDismiss: () -> Unit, onSelect: (YadeaP2pPeer, YadeaP
         },
         dismissButton = { TextButton(enabled = !selecting, onClick = onDismiss) { Text("取消") } },
         confirmButton = { TextButton(enabled = !scanning && !selecting, onClick = ::requestScan) { Text("重新扫描") } },
+    )
+}
+
+@Composable
+private fun ApConnectionDialog(
+    onDismiss: () -> Unit,
+    onSelect: (ssid: String, password: String, bssid: String?) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val permissions = remember { YadeaAp.permissions() }
+    var bonded by remember { mutableStateOf<List<YadeaBleDevice>>(emptyList()) }
+    var candidates by remember { mutableStateOf<List<YadeaApCandidate>>(emptyList()) }
+    var scanning by remember { mutableStateOf(false) }
+    var selecting by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var scanJob by remember { mutableStateOf<Job?>(null) }
+    val scanner = remember(context) { YadeaApScanner(context) }
+
+    fun refreshBonded() {
+        bonded = YadeaAp.bondedDevices(context)
+    }
+
+    fun startScan() {
+        if (scanning || selecting) return
+        candidates = emptyList()
+        error = null
+        scanning = true
+        scanJob = scope.launch {
+            try {
+                scanner.discover { candidates = it }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                error = failure.localizedMessage ?: "扫描失败，请重试。"
+            } finally {
+                scanning = false
+            }
+        }
+    }
+
+    fun permissionGranted() = permissions.all {
+        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (permissionGranted()) {
+            refreshBonded()
+            startScan()
+        } else {
+            error = "需要附近设备/蓝牙权限，请授权后重试。"
+        }
+    }
+    fun requestAll() {
+        if (permissionGranted()) {
+            refreshBonded()
+            startScan()
+        } else {
+            permissionLauncher.launch(permissions)
+        }
+    }
+    LaunchedEffect(Unit) { requestAll() }
+    DisposableEffect(scanner) {
+        onDispose {
+            scanJob?.cancel()
+            scanner.close()
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!selecting) onDismiss() },
+        title = { Text("连接雅迪仪表 AP") },
+        text = {
+            Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                Text(
+                    error ?: when {
+                        selecting -> "正在连接所选仪表…"
+                        scanning -> "正在扫描。请先让仪表开启 AP。"
+                        else -> "选择已配对的蓝牙设备，或从扫描结果中选择仪表 AP。"
+                    },
+                    color = TextSecondary,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text("已配对蓝牙设备", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+                if (bonded.isEmpty()) {
+                    Text("未找到已配对设备。", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                }
+                bonded.forEach { device ->
+                    TextButton(enabled = !selecting, onClick = {
+                        val profile = YadeaAp.profileFromBleMac(device.address)
+                        if (profile == null) {
+                            error = "无法从该设备 MAC 派生热点信息。"
+                        } else {
+                            selecting = true
+                            scanJob?.cancel()
+                            onSelect(profile.ssid, profile.password, null)
+                        }
+                    }, modifier = Modifier.fillMaxWidth()) {
+                        Text("${device.name} · ${device.address}")
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("扫描结果", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+                if (candidates.isEmpty() && !scanning) {
+                    Text("未发现 YD…ICM 仪表 AP。", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                }
+                candidates.forEach { candidate ->
+                    TextButton(enabled = !selecting, onClick = {
+                        selecting = true
+                        scanJob?.cancel()
+                        onSelect(candidate.ssid, candidate.password, candidate.bssid)
+                    }, modifier = Modifier.fillMaxWidth()) {
+                        Text("${candidate.ssid} · ${candidate.rssi} dBm")
+                    }
+                }
+            }
+        },
+        dismissButton = { TextButton(enabled = !selecting, onClick = onDismiss) { Text("取消") } },
+        confirmButton = { TextButton(enabled = !scanning && !selecting, onClick = ::startScan) { Text("重新扫描") } },
     )
 }

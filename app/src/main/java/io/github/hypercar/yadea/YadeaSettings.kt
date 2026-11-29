@@ -18,6 +18,7 @@ internal enum class YadeaSource(val key: String, val title: String) {
 internal enum class YadeaConnectionMode(val key: String, val label: String) {
     Manual("manual", "手动 IP"),
     P2p("p2p", "P2P 扫描"),
+    Ap("ap", "AP 扫描"),
 }
 
 internal class YadeaSettings(private val preferences: () -> SharedPreferences) {
@@ -28,12 +29,13 @@ internal class YadeaSettings(private val preferences: () -> SharedPreferences) {
         set(value) = preferences().edit().putString("yadea_source", value?.key).apply()
 
     var instrumentIp: String
-        get() = preferences().getString("yadea_instrument_ip", "").orEmpty()
+        get() = preferences().getString("yadea_instrument_ip", YadeaAp.TARGET_IP).orEmpty()
         set(value) = preferences().edit().putString("yadea_instrument_ip", value).apply()
 
     var connectionMode: YadeaConnectionMode
-        get() = if (preferences().getString("yadea_connection_mode", null) == YadeaConnectionMode.P2p.key)
-            YadeaConnectionMode.P2p else YadeaConnectionMode.Manual
+        get() = preferences().getString("yadea_connection_mode", null)?.let { saved ->
+            YadeaConnectionMode.entries.firstOrNull { it.key == saved }
+        } ?: YadeaConnectionMode.Manual
         set(value) = preferences().edit().putString("yadea_connection_mode", value.key).apply()
 
     fun allowsWifiDirect(target: ProjectionTarget): Boolean =

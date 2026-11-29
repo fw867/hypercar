@@ -93,9 +93,12 @@ class YadeaProjectionService : Service() {
         val peer = intent.getStringExtra(EXTRA_PEER_ADDRESS)?.let { address ->
             YadeaP2pPeer(intent.getStringExtra(EXTRA_PEER_NAME).orEmpty(), address)
         }
+        val apSsid = intent.getStringExtra(EXTRA_AP_SSID)
+        val apPsk = intent.getStringExtra(EXTRA_AP_PSK)
+        val apBssid = intent.getStringExtra(EXTRA_AP_BSSID)
         val source = YadeaSource.entries.firstOrNull { it.name == intent.getStringExtra(EXTRA_SOURCE) }
         val scanner = pendingP2p.getAndSet(null)
-        if ((host == null && peer == null) || source == null) {
+        if ((host == null && peer == null && apSsid == null) || source == null) {
             scanner?.close()
             stopSelf()
             return START_NOT_STICKY
@@ -110,7 +113,7 @@ class YadeaProjectionService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val next = Session(host, peer, scanner, source, route, stopTicket)
+        val next = Session(host, peer, scanner, source, route, stopTicket, apSsid, apPsk, apBssid)
         session = next
         current.set(next)
         if (state.value.link == LinkState.Stopping) next.requestStop()
@@ -166,6 +169,9 @@ class YadeaProjectionService : Service() {
         private val source: YadeaSource,
         route: Int?,
         val stopTicket: YadeaStopTicket,
+        private val apSsid: String?,
+        private val apPsk: String?,
+        private val apBssid: String?,
     ) {
         private val stopping = AtomicBoolean(false)
         private val connected = AtomicBoolean(false)
@@ -181,6 +187,8 @@ class YadeaProjectionService : Service() {
         @Volatile private var owner = 0L
         @Volatile private var audio: YadeaAudio? = null
         private val p2pConnectJob = AtomicReference<kotlinx.coroutines.Job?>()
+        private val apConnectJob = AtomicReference<kotlinx.coroutines.Job?>()
+        @Volatile private var apNetwork: YadeaApNetwork? = null
 
         fun update(transform: (YadeaSessionState) -> YadeaSessionState) {
             state.update {
@@ -196,6 +204,8 @@ class YadeaProjectionService : Service() {
             if (immediate || !connected.get()) {
                 scannedLink?.close()
                 p2pConnectJob.get()?.cancel()
+                apConnectJob.get()?.cancel()
+                apNetwork?.close()
                 transport.close()
             } else transport.armStopDeadline()
         }
@@ -254,6 +264,23 @@ class YadeaProjectionService : Service() {
                     val interfaceName = link.interfaceName ?: error("未获取到 Wi-Fi Direct 接口")
                     localAddress = awaitP2pAddress(link, interfaceName, host)
                     update { it.copy(link = LinkState.Negotiating("已连接 Wi-Fi Direct，正在协商仪表画面…")) }
+                } else if (apSsid != null) {
+                    update { it.copy(link = LinkState.Negotiating("正在连接仪表 AP $apSsid…")) }
+                    val link = YadeaApNetwork(this@YadeaProjectionService)
+                    apNetwork = link
+                    network = coroutineScope {
+                        val connection = async { link.connect(apSsid, apPsk ?: error("仪表 AP 密码为空"), apBssid) }
+                        apConnectJob.set(connection)
+                        if (stopping.get()) connection.cancel()
+                        try {
+                            connection.await()
+                        } finally {
+                            apConnectJob.compareAndSet(connection, null)
+                        }
+                    }
+                    host = YadeaAp.TARGET_IP
+                    localAddress = null
+                    update { it.copy(link = LinkState.Negotiating("已连接仪表 AP，正在协商仪表画面…")) }
                 } else {
                     host = checkNotNull(manualHost)
                     localAddress = null
@@ -409,6 +436,7 @@ class YadeaProjectionService : Service() {
                 runCatching { audio?.close() }
                 runCatching { if (connected.get()) transport.finish() }
                 runCatching { transport.close() }
+                runCatching { apNetwork?.close() }
                 withContext(NonCancellable) {
                     try {
                         if (p2p?.closeAndAwait() == false)
@@ -453,6 +481,9 @@ class YadeaProjectionService : Service() {
         private const val EXTRA_SOURCE = "source"
         private const val EXTRA_PEER_NAME = "peer_name"
         private const val EXTRA_PEER_ADDRESS = "peer_address"
+        private const val EXTRA_AP_SSID = "ap_ssid"
+        private const val EXTRA_AP_PSK = "ap_psk"
+        private const val EXTRA_AP_BSSID = "ap_bssid"
         private const val EXTRA_ROUTE = "route"
         private const val ACTION_STOP = "io.github.hypercar.yadea.STOP"
         private val current = AtomicReference<YadeaProjectionService.Session?>()
@@ -477,7 +508,26 @@ class YadeaProjectionService : Service() {
             begin(context, source, null, peer, scanner)
         }
 
-        private fun begin(context: Context, source: YadeaSource, host: String?, peer: YadeaP2pPeer?, scanner: YadeaP2p?) {
+        internal fun startAp(
+            context: Context,
+            source: YadeaSource,
+            ssid: String,
+            password: String,
+            bssid: String?,
+        ) {
+            begin(context, source, null, null, null, ssid, password, bssid)
+        }
+
+        private fun begin(
+            context: Context,
+            source: YadeaSource,
+            host: String?,
+            peer: YadeaP2pPeer?,
+            scanner: YadeaP2p?,
+            apSsid: String? = null,
+            apPsk: String? = null,
+            apBssid: String? = null,
+        ) {
             val ip = host?.trim().orEmpty()
             if (state.value.active) {
                 scanner?.close()
@@ -488,7 +538,7 @@ class YadeaProjectionService : Service() {
                 scanner?.close()
                 return
             }
-            if (peer == null && !isValidInstrumentIp(ip)) {
+            if (peer == null && apSsid == null && !isValidInstrumentIp(ip)) {
                 state.value = failureState("请输入有效的仪表 IP 地址")
                 return
             }
@@ -497,8 +547,12 @@ class YadeaProjectionService : Service() {
             state.value = YadeaSessionState(link = LinkState.Negotiating("正在启动投屏…"))
             val intent = Intent(context, YadeaProjectionService::class.java)
                 .putExtra(EXTRA_SOURCE, source.name).putExtra(EXTRA_ROUTE, route ?: -1)
-            if (peer == null) intent.putExtra(EXTRA_HOST, ip)
-            else intent.putExtra(EXTRA_PEER_NAME, peer.name).putExtra(EXTRA_PEER_ADDRESS, peer.address)
+            when {
+                apSsid != null -> intent.putExtra(EXTRA_AP_SSID, apSsid).putExtra(EXTRA_AP_PSK, apPsk.orEmpty())
+                    .also { if (apBssid != null) it.putExtra(EXTRA_AP_BSSID, apBssid) }
+                peer == null -> intent.putExtra(EXTRA_HOST, ip)
+                else -> intent.putExtra(EXTRA_PEER_NAME, peer.name).putExtra(EXTRA_PEER_ADDRESS, peer.address)
+            }
             pendingP2p.getAndSet(scanner)?.close()
             runCatching { context.startForegroundService(intent) }.onFailure {
                 pendingP2p.getAndSet(null)?.close()
