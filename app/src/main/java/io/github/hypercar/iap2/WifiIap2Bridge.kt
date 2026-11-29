@@ -93,12 +93,14 @@ object WifiIap2Bridge {
 
     private class Worker(val id: Long, deviceId: String, deviceName: String, profileId: String) {
         private class Output(val bytes: ByteArray, val trace: Iap2LinkEngine.HudFrame?, val ticket: Long,
-            val hudFirst: Boolean, val firstWriteDeadline: Long, val liveFirst: Boolean)
+            val hudFirst: Boolean, val firstWriteDeadline: Long, val liveFirst: Boolean, val hudReplay: HudReplayFrame?,
+            val laneAuthority: HudLaneAuthority?)
         private val pending = ArrayDeque<Output>()
         // Reserve one slot for the ordered screen SETUP signal.
         val input = ArrayBlockingQueue<Input>(65)
         @Volatile var closed = false
         private val callControlEnabled = profileId == "bmw_id85" && HyperCarRepo.isBmwId85CallSession()
+        private val bmwNavigationReplay = callControlEnabled || profileId == "bmw_id6" || profileId == "bmw_id9"
         private val protocol = WifiIap2Protocol(deviceId, { HyperCarRepo.log("WIFI-IAP#$id: $it") },
             navigationEnabled = { HyperCarRepo.hudNavigationAllowed },
             navigationCue = { io.github.hypercar.navigation.NavigationSources.snapshot() },
@@ -117,6 +119,16 @@ object WifiIap2Bridge {
             cancelPendingWrite = { generation, ticket -> RustCoreBridge.nativeCancelWifiIap2Write(id, generation, ticket) },
             socketWriteFeedback = true,
             destinationTransportCurrent = { generation -> RustCoreBridge.nativeWifiIap2DestinationCurrent(id, generation) },
+            navigationConfirmed = if (bmwNavigationReplay) ({ generation, route ->
+                RustCoreBridge.nativeWifiIap2NavigationConfirmed(id, generation, route)
+            }) else null,
+            hudReplayWritten = if (bmwNavigationReplay) ({ route, component, message ->
+                RustCoreBridge.nativeWifiIap2HudReplayWritten(id, route, component, message)
+            }) else null,
+            navigationGrant = if (profileId in setOf("bmw_id85", "bmw_id6", "bmw_id9")) ({ generation, route ->
+                RustCoreBridge.nativeWifiIap2NavigationGrant(id, generation, route).takeIf { it > 0 }
+            }) else null,
+            hudWriteStarted = { generation, ticket -> RustCoreBridge.nativeWifiIap2HudWriteStarted(id, generation, ticket) },
             callControlEnabled = callControlEnabled,
             onCallStateWritten = { state -> if (callControlEnabled) HyperCarRepo.noteHfpIap2CallState(id, state.name) },
             onCallCommand = { command, current ->
@@ -200,7 +212,9 @@ object WifiIap2Bridge {
                         val ticket = if (write?.cancellable == true) -write.ticket else write?.ticket ?: 0L
                         offset += it.size
                         pending.addLast(Output(it, hud, ticket, write?.hudFirst == true, write?.firstWriteDeadline ?: 0,
-                            write?.let { protocol.needsLiveWrite(activeGeneration, it.ticket) } == true))
+                            write?.let { protocol.needsLiveWrite(activeGeneration, it.ticket) } == true,
+                            write?.let { protocol.hudReplay(activeGeneration, it.ticket) },
+                            write?.let { protocol.hudLaneAuthority(activeGeneration, it.ticket) }))
                     }
                     val capacity = RustCoreBridge.nativeWifiIap2SendCapacity(id, activeGeneration)
                     if (capacity < 0) break
@@ -209,7 +223,9 @@ object WifiIap2Bridge {
                         val frame = pending.first()
                         if (!RustCoreBridge.nativeSendIap2(id, activeGeneration, frame.bytes,
                                 frame.trace?.messageId ?: 0, frame.trace?.serial ?: 0, frame.ticket, frame.hudFirst,
-                                frame.firstWriteDeadline, frame.liveFirst)) {
+                                frame.firstWriteDeadline, frame.liveFirst, frame.hudReplay?.route ?: 0L,
+                                frame.hudReplay?.component ?: 0, frame.laneAuthority?.route ?: 0,
+                                frame.laneAuthority?.grant ?: 0)) {
                             accepted = false
                             break
                         }

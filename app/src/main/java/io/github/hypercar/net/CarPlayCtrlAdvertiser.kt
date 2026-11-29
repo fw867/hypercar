@@ -7,6 +7,9 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.SystemClock
 import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.Os
 import java.io.BufferedInputStream
 import java.io.FilterInputStream
 import java.io.IOException
@@ -57,6 +60,7 @@ class CarPlayCtrlAdvertiser internal constructor(
     private val traceDiscovery: (String) -> Unit = {},
     requireNetworkProof: Boolean = false,
     private val verifiedBluetoothMacProvider: ((String?) -> String)? = null,
+    private val invitationNetworkCurrent: ((Network) -> Boolean)? = null,
 ) {
     private fun logCtrl(message: String) = log("$message attempt=$attemptId")
     enum class Event { REGISTERED, TCP_ACCEPTED, INVITE_HEAD, INVITE_ACK, INVITED }
@@ -67,6 +71,8 @@ class CarPlayCtrlAdvertiser internal constructor(
         private const val PLACEHOLDER_MAC = "02:00:00:00:00:00"
         private const val REGISTRATION_TIMEOUT_MILLIS = 10_000L
         private const val ACK_WRITE_TIMEOUT_MILLIS = 1_500L
+        private const val MSG_DONTWAIT = 0x40
+        private const val MSG_NOSIGNAL = 0x4000
         private val ackTimer = ScheduledThreadPoolExecutor(1) { task ->
             Thread(task, "carplay-ctrl-ack-deadline").apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }
@@ -86,33 +92,51 @@ class CarPlayCtrlAdvertiser internal constructor(
 
     private var serverSocket: ServerSocket? = null
     private var listenerProof: CtrlNetworkProof.Ticket<Network>? = null
+    @Volatile private var listenerCredentials = 0L
     private var previousPort = 0
     private var acceptThread: Thread? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
     private val networkProof = if (requireNetworkProof) CtrlNetworkProof<Network> { ackTimer.execute(it) } else null
+    private val ackGate = invitationNetworkCurrent?.let { CtrlAckGate() }
+    private val receiverChanging = AtomicBoolean()
     @Volatile private var registrationProof: CtrlNetworkProof.Ticket<Network>? = null
 
     internal fun networkProofRevision(): Long = networkProof?.revision() ?: 0
     internal fun hasNetworkProof(network: Network): Boolean = networkProof == null || networkProof.ticket(network) != null
     internal fun verifiedReceiverOn(network: Network): String? = networkProof?.ticket(network)?.receiver
-    internal fun selectNetworkProof(network: Network?) { networkProof?.select(network) }
+    internal fun selectNetworkProof(network: Network?) {
+        val gate = ackGate
+        if (gate != null && invites.current?.network != network) gate.revoke { networkProof?.select(network) }
+        else networkProof?.select(network)
+    }
 
-    internal fun revokeNetworkProof(network: Network? = null) {
-        val proof = networkProof ?: return
-        proof.revoke(network)
-        withdrawRevokedRegistration(proof)
+    internal fun revokeNetworkProof(network: Network? = null, recordLoss: () -> Unit = {}) {
+        val proof = networkProof
+        val gate = ackGate
+        if (gate == null) {
+            recordLoss()
+            proof?.revoke(network)
+        } else gate.publishRevocation({ network == null || invites.current?.network == network }) {
+            recordLoss()
+            proof?.revoke(network)
+        }
+        if (proof != null) withdrawRevokedRegistration(proof)
     }
 
     internal fun changeProofReceiver(publish: () -> Unit) {
         val proof = networkProof
-        if (proof == null) {
-            publish()
-            return
+        if (ackGate != null) {
+            receiverChanging.set(true)
+            ackGate.revoke()
         }
         try {
-            proof.changeReceiver(publish)
+            if (proof == null) publish() else proof.changeReceiver(publish)
         } finally {
-            withdrawRevokedRegistration(proof)
+            if (ackGate != null) {
+                ackGate.revoke()
+                receiverChanging.set(false)
+            }
+            if (proof != null) withdrawRevokedRegistration(proof)
         }
     }
 
@@ -130,14 +154,17 @@ class CarPlayCtrlAdvertiser internal constructor(
     private fun commitWithProof(ticket: CtrlNetworkProof.Ticket<Network>?, connection: CtrlNetworkProof.Connection? = null): Boolean =
         networkProof?.commit(ticket, connection) != false
 
+    private fun listenerCredentialsCurrent() = ackGate?.generation()?.let { it == listenerCredentials } != false
+
     private val registration = ServiceRegistrationState()
-    val isAdvertising: Boolean get() = registration.ready && proofIsCurrent(registrationProof)
-    @Synchronized internal fun advertisedPhoneIdentity(): String? = registeredMac.takeIf { proofIsCurrent(registrationProof) }
+    val isAdvertising: Boolean get() = registration.ready && proofIsCurrent(registrationProof) && listenerCredentialsCurrent()
+    @Synchronized internal fun advertisedPhoneIdentity(): String? =
+        registeredMac.takeIf { proofIsCurrent(registrationProof) && listenerCredentialsCurrent() }
 
     /** Local readiness only; this says nothing about whether the HU has invited us. */
     @Synchronized internal fun listeningOn(network: Network): Boolean =
         registeredNetwork == network && invites.current?.network == network && registration.ready && proofIsCurrent(registrationProof) &&
-            serverSocket?.isClosed == false && acceptThread?.isAlive == true
+            serverSocket?.isClosed == false && acceptThread?.isAlive == true && listenerCredentialsCurrent()
 
     private var registeredSsid: String? = null
     @Volatile private var registeredNetwork: Network? = null
@@ -206,7 +233,7 @@ class CarPlayCtrlAdvertiser internal constructor(
     @Synchronized internal fun keepConnectRequests() = invites.keepConnectRequests()
     // Read without taking the advertiser monitor: the Bluetooth probe may hold its own lock.
     internal val hasUnresolvedOrPublishedInvite: Boolean get() =
-        (networkProof == null || registeredNetwork?.let(networkProof::ticket) != null) &&
+        listenerCredentialsCurrent() && (networkProof == null || registeredNetwork?.let(networkProof::ticket) != null) &&
             (invites.awaitingAcknowledgement || invites.awaitingConfirmation || observedInvitation() != null)
     val lastInvitePeerIp: String? get() = lastInvitation?.host
     internal fun discardInvitation(expected: CtrlInvitation<Network>): Boolean = invites.latest.discard(expected)
@@ -214,6 +241,7 @@ class CarPlayCtrlAdvertiser internal constructor(
     /** A client accepted on A always carries A's listener epoch, even if B reuses both IPs. */
     @Synchronized internal fun selectNetwork(network: Network?) {
         if (invites.current?.network == network) return
+        ackGate?.revoke()
         selectNetworkProof(network)
         logCtrl("CTRL-DIAG: network-change old=${invites.current?.network} new=$network oldPort=$port")
         mdnsObserver?.close()
@@ -267,10 +295,14 @@ class CarPlayCtrlAdvertiser internal constructor(
         if (epoch.network != effectiveNetwork) return false
         val proof = networkProof?.let {
             if (proofStillCurrent?.invoke() == false) return false
-            if (verifiedRevision != null && !it.confirm(epoch.network, verifiedRevision, verifiedReceiver)) return false
+            if (verifiedRevision != null) {
+                val confirm = { it.confirm(epoch.network, verifiedRevision, verifiedReceiver) }
+                val confirmed = ackGate?.let { gate -> synchronized(gate) { confirm() } } ?: confirm()
+                if (!confirmed) return false
+            }
             it.ticket(epoch.network) ?: return false
         }
-        if (serverSocket != null && listenerProof !== proof) {
+        if (serverSocket != null && (listenerProof !== proof || !listenerCredentialsCurrent())) {
             // The previous accept queue must never be consumed under a new proof, even on the same Network and port.
             closeListener()
             epoch = checkNotNull(invites.select(epoch.network, replace = true))
@@ -286,7 +318,7 @@ class CarPlayCtrlAdvertiser internal constructor(
         if (socket != null && registration.canReuse(same, age, REGISTRATION_TIMEOUT_MILLIS)) {
             ensureAcceptThread(socket, epoch, proof)
             ensureObserver(epoch, socket)
-            if (!proofIsCurrent(proof)) return false
+            if (!proofIsCurrent(proof) || !listenerCredentialsCurrent()) return false
             invites.advertise(epoch)
             return true
         }
@@ -297,7 +329,7 @@ class CarPlayCtrlAdvertiser internal constructor(
         registeredSsid = ssid
         registeredNetwork = effectiveNetwork
         // A rejected request is retried by the existing wait loop, without blocking or withdrawing a healthy service.
-        if (!start(proof, currentMac, currentName) || !proofIsCurrent(proof)) return false
+        if (!start(proof, currentMac, currentName) || !proofIsCurrent(proof) || !listenerCredentialsCurrent()) return false
         invites.advertise(epoch)
         return true
     }
@@ -366,7 +398,8 @@ class CarPlayCtrlAdvertiser internal constructor(
     private fun ensureAcceptThread(socket: ServerSocket, epoch: CtrlInvitationInbox.Epoch<Network>,
                                    proof: CtrlNetworkProof.Ticket<Network>?) {
         if (acceptThread?.isAlive != true) {
-            acceptThread = Thread({ acceptLoop(socket, epoch, proof) }, "carplay-ctrl-accept").apply {
+            val credentials = listenerCredentials
+            acceptThread = Thread({ acceptLoop(socket, epoch, proof, credentials) }, "carplay-ctrl-accept").apply {
                 isDaemon = true
                 start()
             }
@@ -415,6 +448,7 @@ class CarPlayCtrlAdvertiser internal constructor(
 
     private fun openListener(proof: CtrlNetworkProof.Ticket<Network>?): ServerSocket? {
         val epoch = invites.current ?: return null
+        val credentials = ackGate?.generation() ?: 0
         val socket = try {
             serverSocket?.takeUnless { it.isClosed } ?: run {
                 val prefs = appContext.getSharedPreferences("carplay_ctrl_listener", Context.MODE_PRIVATE)
@@ -438,6 +472,7 @@ class CarPlayCtrlAdvertiser internal constructor(
             acceptThread = null
             serverSocket = socket
             listenerProof = proof
+            listenerCredentials = credentials
             traceDiscovery("event=listener-open attempt=$attemptId network=${epoch.network} currentPort=${socket.localPort}")
             // Keep the last evidence while disconnected; reset before a new listener can publish.
             runCatching(onCtrlEpochChanged)
@@ -448,6 +483,7 @@ class CarPlayCtrlAdvertiser internal constructor(
 
     private fun start(proof: CtrlNetworkProof.Ticket<Network>?, mac: String, name: String): Boolean {
         val socket = openListener(proof) ?: return false
+        if (!listenerCredentialsCurrent()) return false
         val epoch = invites.current ?: return false
         ensureObserver(epoch, socket)
         if (registration.ready || registration.pending) return true
@@ -469,7 +505,7 @@ class CarPlayCtrlAdvertiser internal constructor(
                 object : NsdManager.RegistrationListener {
                     override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
                         synchronized(this@CarPlayCtrlAdvertiser) {
-                            if (!commitWithProof(proof)) {
+                            if (serverSocket !== socket || !listenerCredentialsCurrent() || !commitWithProof(proof)) {
                                 if (registrationListener === this) unregisterMdns()
                                 else runCatching { nsdManager.unregisterService(this) }
                                 return
@@ -522,12 +558,12 @@ class CarPlayCtrlAdvertiser internal constructor(
             srvEvidence.clear()
             registeredMac = mac
             registeredName = name
-            if (!commitWithProof(proof)) {
+            if (!listenerCredentialsCurrent() || !commitWithProof(proof)) {
                 unregisterMdns()
                 return false
             }
             nsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
-            if (!proofIsCurrent(proof)) {
+            if (!proofIsCurrent(proof) || !listenerCredentialsCurrent()) {
                 unregisterMdns()
                 return false
             }
@@ -560,7 +596,8 @@ class CarPlayCtrlAdvertiser internal constructor(
         previous?.let { runCatching { nsdManager.unregisterService(it) } }
     }
 
-    private fun acceptLoop(socket: ServerSocket, epoch: CtrlInvitationInbox.Epoch<Network>, proof: CtrlNetworkProof.Ticket<Network>?) {
+    private fun acceptLoop(socket: ServerSocket, epoch: CtrlInvitationInbox.Epoch<Network>,
+                           proof: CtrlNetworkProof.Ticket<Network>?, acceptedCredentials: Long) {
         // 循环条件不能绑 `registered`：重注册期间 registered 会短暂为 false，
         // 旧实现会让 accept 线程退出、之后再也没人接车机的 ctrl 邀请
         while (!socket.isClosed) {
@@ -571,6 +608,10 @@ class CarPlayCtrlAdvertiser internal constructor(
                     logCtrl("CTRL-TCP: accept-end network=${epoch.network} current=${epoch.isCurrent} closed=${socket.isClosed} error=${error.javaClass.simpleName}:${error.message}")
                     break
                 }
+            if (ackGate != null && ackGate.generation() != acceptedCredentials) {
+                runCatching { client.close() }
+                break
+            }
             val attachment = networkProof?.let { admission ->
                 CtrlNetworkProof.Connection { runCatching { client.close() } }.takeIf { admission.attach(proof, it) }
             }
@@ -585,8 +626,9 @@ class CarPlayCtrlAdvertiser internal constructor(
             traceDiscovery("event=tcp-accepted attempt=$attemptId network=${epoch.network} " +
                 "connection=$connection peer=${client.remoteSocketAddress} acceptedPort=${client.localPort}")
             val receipt = synchronized(this) {
-                invites.accept(epoch)?.takeIf { serverSocket === socket && proofIsCurrent(proof) }
-                    ?.also { runCatching { onDiagnostic(Event.TCP_ACCEPTED, port) } }
+                if (serverSocket !== socket || !proofIsCurrent(proof) ||
+                    (ackGate?.generation() ?: 0) != acceptedCredentials) null
+                else invites.accept(epoch)?.also { runCatching { onDiagnostic(Event.TCP_ACCEPTED, port) } }
             }
             if (receipt == null) {
                 logCtrl("CTRL-TCP: reject connection=$connection reason=stale-network")
@@ -594,7 +636,7 @@ class CarPlayCtrlAdvertiser internal constructor(
                 runCatching { client.close() }
                 continue
             }
-            Thread({ handleClient(client, socket, receipt, connection, proof, attachment) }, "carplay-ctrl-client").apply {
+            Thread({ handleClient(client, socket, receipt, connection, proof, attachment, acceptedCredentials) }, "carplay-ctrl-client").apply {
                 isDaemon = true
                 start()
             }
@@ -603,9 +645,13 @@ class CarPlayCtrlAdvertiser internal constructor(
 
     /** Acknowledge only a complete connect; hand it off after the ACK and network/address checks. */
     private fun handleClient(client: Socket, listener: ServerSocket, receipt: CtrlInvitationInbox.Receipt<Network>,
-                             connection: Long, proof: CtrlNetworkProof.Ticket<Network>?, attachment: CtrlNetworkProof.Connection?) {
+                             connection: Long, proof: CtrlNetworkProof.Ticket<Network>?, attachment: CtrlNetworkProof.Connection?,
+                             acceptedCredentials: Long) {
         val peer = runCatching { client.inetAddress?.hostAddress }.getOrNull() ?: "?"
         val started = SystemClock.elapsedRealtime()
+        fun invitationCurrent() = receipt.epoch.isCurrent && !receiverChanging.get() &&
+            (ackGate?.generation() ?: 0) == acceptedCredentials && proofIsCurrent(proof) &&
+            invitationNetworkCurrent?.invoke(receipt.epoch.network) != false
         var acknowledgingInvite = false
         try {
             val headDeadline = started + 10_000L
@@ -643,13 +689,13 @@ class CarPlayCtrlAdvertiser internal constructor(
                 val host = EndpointScope.invitationHost(peer)
                 synchronized(this) {
                     when {
-                        invites.current !== receipt.epoch || serverSocket !== listener || !proofIsCurrent(proof) ->
+                        invites.current !== receipt.epoch || serverSocket !== listener || !invitationCurrent() ->
                             reply = CtrlHttpHead.Reply.STALE_NETWORK
                         host == null -> reply = CtrlHttpHead.Reply.BAD_REQUEST
                         !invites.beginAcknowledgement(receipt) -> reply = CtrlHttpHead.Reply.STALE_NETWORK
                         else -> {
                             invite = CtrlInvitation(host, SystemClock.elapsedRealtime(), receipt.epoch,
-                                decision.request?.receiverId, proof?.receiver) { proofIsCurrent(proof) }
+                                decision.request?.receiverId, proof?.receiver, ::invitationCurrent)
                             acknowledgingInvite = true
                             invitationDiagnostics.execute {
                                 if (receipt.epoch.isCurrent) runCatching { onDiagnostic(Event.INVITE_HEAD, listener.localPort) }
@@ -660,7 +706,7 @@ class CarPlayCtrlAdvertiser internal constructor(
             }
             // Never hold the advertiser monitor across socket I/O. Recheck the epoch after flushing.
             val output = client.getOutputStream()
-            if (invite != null && !synchronized(this) { invites.canAcknowledge(receipt) && serverSocket === listener && proofIsCurrent(proof) }) {
+            if (invite != null && !synchronized(this) { invites.canAcknowledge(receipt) && serverSocket === listener && invitationCurrent() }) {
                 reply = CtrlHttpHead.Reply.STALE_NETWORK
                 invite = null
             }
@@ -670,12 +716,32 @@ class CarPlayCtrlAdvertiser internal constructor(
             }, ACK_WRITE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS) else null
             try {
                 var response = reply.encode()
-                if (invite != null && !commitWithProof(proof, attachment)) {
-                    reply = CtrlHttpHead.Reply.STALE_NETWORK
-                    invite = null
-                    response = reply.encode()
+                var written = 0
+                if (invite != null) {
+                    val canCommit = { invitationCurrent() && commitWithProof(proof, attachment) }
+                    val accepted = if (ackGate == null) canCommit() else {
+                        // Revocation and byte one share the gate. Only one non-blocking
+                        // write runs under it; the existing deadline covers continuation.
+                        ParcelFileDescriptor.fromSocket(client).use { fd ->
+                            val count = ackGate.write(acceptedCredentials, canCommit) {
+                                try {
+                                    Os.sendto(fd.fileDescriptor, response, 0, response.size, MSG_DONTWAIT or MSG_NOSIGNAL, null, 0)
+                                } catch (error: ErrnoException) {
+                                    throw IOException("ctrl ACK first write failed", error)
+                                }
+                            }
+                            if (count == 0) throw IOException("ctrl ACK wrote no bytes")
+                            written = count ?: 0
+                            count != null
+                        }
+                    }
+                    if (!accepted) {
+                        reply = CtrlHttpHead.Reply.STALE_NETWORK
+                        invite = null
+                        response = reply.encode()
+                    }
                 }
-                output.write(response)
+                if (written < response.size) output.write(response, written, response.size - written)
                 output.flush()
             } finally {
                 writingAck.set(false)
@@ -683,7 +749,7 @@ class CarPlayCtrlAdvertiser internal constructor(
             }
             val candidate = invite
             val accepted = synchronized(this) {
-                val current = candidate != null && invites.current === receipt.epoch && serverSocket === listener && proofIsCurrent(proof)
+                val current = candidate != null && invites.current === receipt.epoch && serverSocket === listener && invitationCurrent()
                 if (current) {
                     invitationDiagnostics.execute {
                         if (receipt.epoch.isCurrent) runCatching { onDiagnostic(Event.INVITE_ACK, listener.localPort) }
@@ -743,6 +809,7 @@ class CarPlayCtrlAdvertiser internal constructor(
 
     @Synchronized
     fun stop() {
+        ackGate?.revoke()
         networkProof?.select(null)
         logCtrl("CTRL-DIAG: stop ${diagnosticSummary()}")
         mdnsObserver?.close()
@@ -757,6 +824,21 @@ class CarPlayCtrlAdvertiser internal constructor(
         previousPort = 0
         logCtrl("$TAG: 已停止")
     }
+}
+
+internal class CtrlAckGate {
+    @Volatile private var generation = 0L
+    fun generation(): Long = generation
+    @Synchronized fun revoke(updateProof: () -> Unit = {}) {
+        generation++
+        updateProof()
+    }
+    @Synchronized fun publishRevocation(revokesListener: () -> Boolean, publish: () -> Unit) {
+        if (revokesListener()) generation++
+        publish()
+    }
+    @Synchronized fun write(generation: Long, current: () -> Boolean, firstWrite: () -> Int): Int? =
+        if (this.generation == generation && current()) firstWrite() else null
 }
 
 internal fun bindCtrlPort(preferred: Int, onFallback: (String) -> Unit): ServerSocket {

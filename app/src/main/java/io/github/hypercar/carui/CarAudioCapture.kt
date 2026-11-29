@@ -22,6 +22,10 @@ object CarAudioCapture {
     }
     private var pump: Pump? = null
     private var wanted = false
+    @Volatile private var navigationCapturePath = 0
+
+    /** 0 while unavailable, 1 for a system mix, 2 for an active map-UID capture. */
+    internal fun navigationCapturePath(): Int = navigationCapturePath
 
     @Synchronized
     fun start(context: Context) {
@@ -77,6 +81,7 @@ object CarAudioCapture {
             }
         }) else null
         pump = current
+        navigationCapturePath = if (split) 2 else 1
         inputs.forEachIndexed { lane, descriptor ->
             Thread({ read(current, lane, descriptor) }, if (lane == 1) "hypercar-navigation-pcm" else "hypercar-media-pcm")
                 .apply { isDaemon = true; start() }
@@ -148,7 +153,10 @@ object CarAudioCapture {
         // exactly this native source before any replacement may start.
         current.navigation?.close()
         current.live.set(false)
-        if (pump === current) pump = null
+        if (pump === current) {
+            pump = null
+            navigationCapturePath = 0
+        }
         current.inputs.forEach { runCatching { it.close() } }
         runCatching { SpikeShell.stopAudioCapture() }
     }

@@ -30,14 +30,23 @@ internal class WifiIap2Protocol(
     private val cancelPendingWrite: (Long, Long) -> Unit = { _, _ -> },
     socketWriteFeedback: Boolean = false,
     private val destinationTransportCurrent: (Long) -> Boolean = { true },
+    private val navigationConfirmed: ((Long, Long) -> Boolean)? = null,
+    private val hudReplayWritten: ((Long, Int, Int) -> Boolean)? = null,
+    private val navigationGrant: ((Long, Long) -> Long?)? = null,
+    private val hudWriteStarted: (Long, Long) -> Boolean = { _, _ -> false },
     private val callControlEnabled: Boolean = profileId == "bmw_id85",
     private val onCallCommand: (Iap2CallCommand, () -> Boolean) -> Unit = { _, _ -> },
     onCallStateWritten: (Iap2CallState) -> Unit = {},
 ) {
     private data class DestinationFragment(val offset: Long, val controlMessage: Boolean, val deadline: Long)
-    private data class HudWrite(val generation: Long, val ticket: Long, val sourceCurrent: () -> Boolean)
+    private data class HudStopFragment(val offset: Long, val controlMessage: Boolean, val deadline: Long)
+    private data class HudWrite(val generation: Long, val ticket: Long, val sourceCurrent: () -> Boolean,
+        val replay: HudReplayFrame? = null, val retainFields: (() -> Unit)? = null,
+        val laneAuthority: HudLaneAuthority? = null)
     @Volatile private var hudWrite: HudWrite? = null
     @Volatile private var liveWrite: HudWrite? = null
+    @Volatile private var holdHudFirstWrite = false
+    private var hudStopFragment: HudStopFragment? = null
 
     private val audiMib3 = profileId == "audi_mib3"
     private val bmwId85 = profileId == "bmw_id85"
@@ -91,7 +100,10 @@ internal class WifiIap2Protocol(
     private var destinationReceiveEnabled = true // Preserve peers that never declare a receive list.
     private var destinationFragment: DestinationFragment? = null
     private var authenticated = false
-    private var navigation = RouteGuidanceSession(log)
+    private val hudReplayHistory = HudReplayHistory()
+    private val receiverTripCache = if (profileId in setOf("bmw_id85", "bmw_id6", "bmw_id9"))
+        RouteGuidanceSession.ReceiverTripCache() else null
+    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log)
     private val destination = Iap2DestinationSession(log) { destinationTransportCurrent(outputGeneration) }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = callSample, observeCalls = { callStateSource?.setSubscribed(it) }, wifi = true, clock = callClock,
@@ -165,6 +177,13 @@ internal class WifiIap2Protocol(
         }
         engine.onDetectionRetiring = {
             callCommandGeneration = null
+            // Native DETECT admission already fences first writes. Carry over optional
+            // fields if the status started before DETECT retired its completion ticket.
+            hudWrite?.let { pending ->
+                pending.retainFields?.let { retain ->
+                    if (hudWriteStarted(pending.generation, pending.ticket)) retain()
+                }
+            }
             onTransportReady(false, outputGeneration)
         }
         engine.onDetectionRestart = {
@@ -192,9 +211,11 @@ internal class WifiIap2Protocol(
             pendingControlAcknowledgement = null
             destinationReceiveEnabled = true
             destinationFragment = null
+            hudStopFragment = null
+            holdHudFirstWrite = false
             authenticated = false
             subscriptions.reset()
-            navigation = RouteGuidanceSession(log)
+            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log)
             phase = "LINK"
             deadline = now + 15_000
             nextWaitLog = 0
@@ -234,8 +255,14 @@ internal class WifiIap2Protocol(
     }
 
     fun canStartHudWrite(generation: Long, ticket: Long): Boolean =
-        hudWrite?.takeIf { it.generation == generation && it.ticket == ticket && generation == outputGeneration }
-            ?.sourceCurrent?.invoke() == true
+        !holdHudFirstWrite && hudWrite?.takeIf { it.generation == generation && it.ticket == ticket && generation == outputGeneration }
+            ?.sourceCurrent?.invoke() == true && !holdHudFirstWrite
+
+    fun hudReplay(generation: Long, ticket: Long): HudReplayFrame? =
+        hudWrite?.takeIf { it.generation == generation && it.ticket == ticket }?.replay
+
+    fun hudLaneAuthority(generation: Long, ticket: Long): HudLaneAuthority? =
+        hudWrite?.takeIf { it.generation == generation && it.ticket == ticket }?.laneAuthority
 
     fun needsLiveWrite(generation: Long, ticket: Long): Boolean =
         liveWrite?.let { it.generation == generation && it.ticket == ticket } == true
@@ -341,16 +368,24 @@ internal class WifiIap2Protocol(
             cancelStaleOutput()
             vehicle.offerStop()?.let(::queueBulkControl)
             if (engine.canQueueOptionalControl) {
-                navigation.queuedUpdates(now, enabled, cue, liveCue = {
-                    val current = navigationEnabled()
-                    current to if (current) navigationCue() else null
-                }).forEach(::queueBulkControl)
+                if (!holdHudFirstWrite) {
+                    val generation = outputGeneration
+                    navigation.queuedUpdates(now, enabled, cue, liveCue = {
+                        val current = navigationEnabled()
+                        current to if (current) navigationCue() else null
+                    }, receiverConfirmed = navigationConfirmed?.let { confirmed ->
+                        { route -> outputGeneration == generation && confirmed(generation, route) }
+                    }, replayWritten = hudReplayWritten, laneGrant = navigationGrant?.let { grant ->
+                        { route -> if (outputGeneration == generation) grant(generation, route) else null }
+                    }).forEach(::queueBulkControl)
+                }
                 destination.offer { destinationFragment == null }?.let(::queueBulkControl)
             }
         }
         // A100 is part of the greeting FIFO, ahead of language/name/time, even before READY is published.
         if (phase == "READY" && !failed) {
-            engine.flushBulkControl(now, transportCapacity(outputGeneration), allowBulkStart(), reserveForNewBulk = 2)
+            engine.flushBulkControl(now, transportCapacity(outputGeneration), allowBulkStart(), reserveForNewBulk = 2,
+                allowHudStart = !holdHudFirstWrite)
         }
         if (!failed && allowDestinationConfirmation && destinationFragment == null) destination.confirmWrittenOffer()
         return engine.takeOutput()
@@ -375,6 +410,7 @@ internal class WifiIap2Protocol(
             event = engine.pollEvent()
         }
         updateDestinationFragment()
+        updateHudStopFragment()
     }
 
     private fun handleControl(event: Iap2LinkEngine.Event.Control) {
@@ -415,6 +451,25 @@ internal class WifiIap2Protocol(
         }
     }
 
+    private fun updateHudStopFragment() {
+        val csm = parser.pendingFrameOffset?.takeIf { parser.pendingMayBe(0x5203) }
+        val offset = if (readyReported) csm ?: engine.partialControlInputOffset else null
+        val previous = hudStopFragment
+        hudStopFragment = when {
+            offset == null -> null
+            previous?.offset == offset && previous.controlMessage == (csm != null) -> previous
+            else -> HudStopFragment(offset, csm != null, now + 1_000)
+        }
+        val hold = hudStopFragment?.let { now < it.deadline } == true
+        if (hold && !holdHudFirstWrite) {
+            holdHudFirstWrite = true
+            // Withdraw unstarted HUD so it cannot sit ahead of necessary control replies.
+            engine.discardUnstartedBulkControl(discardHud = true)
+        } else {
+            holdHudFirstWrite = hold
+        }
+    }
+
     private fun refreshDestination(cue: NavigationCue?, enabled: Boolean) {
         destination.refreshSource(cue?.destinationToShare.takeIf { enabled && destinationReceiveEnabled })
     }
@@ -431,7 +486,8 @@ internal class WifiIap2Protocol(
             { ticket: Long ->
                 sourceCurrent().also { current ->
                     if (current) {
-                        if (hud != 0) hudWrite = HudWrite(generation, ticket, sourceCurrent)
+                        if (hud != 0) hudWrite = HudWrite(generation, ticket, sourceCurrent, message.hudReplay,
+                            message.retainHudFieldsOnRetirement, message.hudLaneAuthority)
                         else liveWrite = HudWrite(generation, ticket, sourceCurrent)
                     }
                 }

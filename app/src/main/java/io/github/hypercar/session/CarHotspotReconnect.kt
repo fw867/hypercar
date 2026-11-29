@@ -9,6 +9,7 @@ import android.util.AtomicFile
 import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.net.CarWifiJoinPolicy
 import io.github.hypercar.net.CarWifiRequestIdentity
+import io.github.hypercar.net.CtrlInvitation
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -35,6 +36,15 @@ internal object CarHotspotReconnect {
     fun systemAutojoinWaitMillis(edge: AclTrigger.Edge?, now: Long, savedAutojoin: Boolean): Long =
         if (edge == null || !savedAutojoin) 0L
         else (SYSTEM_AUTOJOIN_GRACE_MILLIS - (now - edge.observedAt)).coerceIn(0, SYSTEM_AUTOJOIN_GRACE_MILLIS)
+
+    fun <N : Any> keepsAcknowledgedInvite(invite: CtrlInvitation<N>, network: N, receiver: String?, ssid: String?,
+        report: CarPlayEndpoint, credentials: CarWifiRequestIdentity?): Boolean {
+        val hotspot = report.bluetoothHotspot ?: return false
+        return invite.isOn(network) && hotspot.peer.equals(receiver, true) &&
+            invite.verifiedReceiver?.equals(hotspot.peer, true) != false && hotspot.ssid == ssid &&
+            report.ssid == ssid && report.passphrase != null &&
+            credentials?.matchesRequest(report.ssid, report.passphrase, report.wifiSecurityType) != false
+    }
 
     class Credentials(val ssid: String, val passphrase: String, val securityType: Int? = null) {
         internal fun matchesLiveReport(receiver: String, endpoint: CarPlayEndpoint): Boolean =

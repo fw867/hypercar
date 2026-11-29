@@ -6,6 +6,8 @@ import io.github.hypercar.iap2.Iap2EndpointGeneration
 import io.github.hypercar.iap2.Iap2Messages
 import io.github.hypercar.net.BluetoothHotspot
 import io.github.hypercar.net.CarWifiRequestIdentity
+import io.github.hypercar.net.CtrlInvitation
+import io.github.hypercar.net.CtrlInvitationInbox
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -20,6 +22,41 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarHotspotReconnectTest {
+    @Test fun firstReportKeepsAnAcknowledgedInviteOnlyForTheVerifiedHotspot() {
+        val peer = "10:11:22:33:44:55"
+        val network = "network-359"
+        val invitations = CtrlInvitationInbox<String, String, CtrlInvitation<String>> { _, _ -> }
+        val epoch = checkNotNull(invitations.select(network))
+        invitations.advertise(epoch)
+        invitations.addresses(epoch, setOf("local"))
+        val receipt = checkNotNull(invitations.accept(epoch))
+        assertTrue(invitations.beginAcknowledgement(receipt))
+        var credentialsCurrent = true
+        val invite = CtrlInvitation("172.16.0.1", 100, epoch, "receiver", peer) { credentialsCurrent }
+        invitations.acknowledge(receipt, "local", invite)
+        assertSame(invite, invitations.latest.get())
+        val live = CarWifiRequestIdentity("CAR-WIFI", "old-password", 2)
+        val report = CarPlayEndpoint(live.ssid, live.passphrase, 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = BluetoothHotspot.fromPeer(peer, live.ssid), wifiSecurityType = 2)
+        fun keeps(next: CarPlayEndpoint = report, bound: String = network, owner: String = peer,
+                  ssid: String = live.ssid, identity: CarWifiRequestIdentity? = live) =
+            CarHotspotReconnect.keepsAcknowledgedInvite(invite, bound, owner, ssid, next, identity)
+
+        assertTrue(keeps())
+        assertTrue(keeps(report.copy(wifiChannel = 157)))
+        assertTrue(keeps(identity = null)) // Android-managed hotspot with no app-owned request.
+        assertFalse(keeps(bound = "new-network"))
+        assertFalse(keeps(owner = "10:11:22:33:44:56"))
+        assertFalse(keeps(ssid = "other-ssid"))
+        assertFalse(keeps(report.copy(passphrase = "new-password")))
+        assertFalse(keeps(report.copy(wifiSecurityType = 4)))
+        credentialsCurrent = false
+        assertFalse(keeps())
+        credentialsCurrent = true
+        invitations.select("replacement-network")
+        assertFalse(keeps())
+    }
+
     @Test fun aDeliveredCachedRequestMatchesOnlyTheSameCarsCompatibleCredentials() {
         val peer = "10:11:22:33:44:55"
         val cached = CarHotspotReconnect.Credentials("CAR-WIFI", "my-passphrase", 2)

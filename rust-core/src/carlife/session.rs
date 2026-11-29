@@ -1209,7 +1209,7 @@ fn dispatch_navigation(kind:u32, payload:&[u8], state:&Shared, events:&mpsc::Unb
     let update=super::navigation::decode(payload);
     if trace {
         if let Some(n)=&update {emit_log(&format!("CARWITH-NAV: decoded action={} turn={:?} distance={:?}m roadBytes={} (road/icon omitted)",n.action,n.turn,n.distance,n.road.len()));}
-        else {emit_log("CARWITH-NAV: invalid navigation payload; clear old guidance");}
+        else {emit_log("CARWITH-NAV: invalid navigation payload; guidance sample unavailable");}
     }
     let _=events.send(CarLifeEvent::Navigation(update));
 }

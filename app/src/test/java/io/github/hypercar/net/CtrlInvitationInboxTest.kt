@@ -4,8 +4,49 @@ import org.junit.Assert.*
 import org.junit.Test
 import io.github.hypercar.iap2.BmwCafeReservations
 import java.io.Closeable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class CtrlInvitationInboxTest {
+    @Test fun credentialRevocationRejectsTheOldAckBeforeItsFirstWrite() {
+        val gate = CtrlAckGate()
+        val old = gate.generation()
+        gate.revoke()
+        assertNull(gate.write(old, { true }) { error("revoked HTTP 200") })
+        assertNull(gate.write(gate.generation(), { false }) { error("lost Wi-Fi HTTP 200") })
+        assertEquals(3, gate.write(gate.generation(), { true }) { 3 })
+    }
+    @Test fun networkLossPublicationAndAckWriteAreSerialized() {
+        val gate = CtrlAckGate()
+        val listenerGeneration = gate.generation()
+        val recorded = CountDownLatch(1)
+        val finishPublication = CountDownLatch(1)
+        val writerWaiting = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val loss = pool.submit {
+                gate.publishRevocation({ true }) {
+                    recorded.countDown()
+                    assertTrue(finishPublication.await(2, TimeUnit.SECONDS))
+                }
+            }
+            assertTrue(recorded.await(2, TimeUnit.SECONDS))
+            val ack = pool.submit<Int?> {
+                writerWaiting.countDown()
+                gate.write(listenerGeneration, { true }) { error("revoked listener wrote HTTP 200") }
+            }
+            assertTrue(writerWaiting.await(2, TimeUnit.SECONDS))
+            assertFalse(ack.isDone)
+            finishPublication.countDown()
+            loss.get(2, TimeUnit.SECONDS)
+            assertNull(ack.get(2, TimeUnit.SECONDS))
+            assertEquals(3, gate.write(gate.generation(), { true }) { 3 })
+        } finally {
+            finishPublication.countDown()
+            pool.shutdownNow()
+        }
+    }
     @Test fun replacingTheListenerOnTheSameNetworkRetiresItsOpenAcknowledgement() {
         val inbox = CtrlInvitationInbox<String, String, String> { _, _ -> fail("retired invite published") }
         val old = checkNotNull(inbox.select("wifi"))

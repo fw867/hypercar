@@ -11,6 +11,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WifiIap2ProtocolTest {
+    @Test fun partialHudStopHoldsNewRoutePacketsUntilTheComponentIsKnown() {
+        val car = Car(profileId = "bmw_id85")
+        car.ready(Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2)))
+        car.navigationAllowed = true
+        car.message(0x5200, Iap2Csm.u16(0, 42) + Iap2Csm.u16(0, 43))
+        car.navigationCue = io.github.hypercar.navigation.NavigationCue("左转", 1, 100)
+        val stop = Iap2Csm.encode(0x5203, Iap2Csm.u16(0, 42))
+        fun fragment(bytes: ByteArray) = messages(car.feed(packet(0x40, ++car.sequence, car.ack, car.controlSession, bytes)))
+        assertTrue(fragment(stop.copyOf(6)).none { it.messageId in 0x5201..0x5204 })
+        val remaining = fragment(stop.copyOfRange(6, stop.size)).filter { it.messageId in 0x5201..0x5204 }
+        assertEquals(listOf(0x5202, 0x5201), remaining.map { it.messageId })
+        assertTrue(remaining.all { Iap2Csm.parseParams(it.body).first().asU16List().single() == 43 })
+    }
+
+    @Test fun incompleteHudStopDoesNotHoldRoutePacketsIndefinitely() {
+        val car = Car(profileId = "bmw_id85")
+        car.ready(Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2)))
+        car.navigationAllowed = true
+        car.message(0x5200, Iap2Csm.u16(0, 42))
+        car.navigationCue = io.github.hypercar.navigation.NavigationCue("左转", 1, 100)
+        val stop = Iap2Csm.encode(0x5203, Iap2Csm.u16(0, 42))
+        assertTrue(messages(car.feed(packet(0x40, ++car.sequence, car.ack, car.controlSession, stop.copyOf(6))))
+            .none { it.messageId in 0x5201..0x5204 })
+        val resumed = messages(split(car.protocol.advance(car.time + 1_000)))
+        assertEquals(listOf(0x5202, 0x5201), resumed.map { it.messageId })
+    }
+
     @Test fun wifiReauthenticationAndSameIdentityReinviteUseCurrentPositionAndResumeCadence() {
         for (reuseProtocol in listOf(false,true)) {
             val old = Car(); old.ready()

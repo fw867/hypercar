@@ -134,7 +134,9 @@ class SpikeCaster(
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
         val format = surfaceFormat().apply {
-            setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+            // The independent instrument sender paces output and may need to replace an
+            // unsent keyframe immediately after a showUI options update.
+            if (independentOutput == null) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
             setInteger(MediaFormat.KEY_PROFILE, if (selected == VideoCodec.HEVC) MediaCodecInfo.CodecProfileLevel.HEVCProfileMain else MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
             // Let MediaCodec choose the level required by the native size and frame rate.
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)

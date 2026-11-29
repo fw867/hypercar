@@ -105,13 +105,13 @@ object RustCoreBridge {
     fun clusterMapAvailable(w: Int, h: Int) = ClusterMapEncoder.available(w, h)
     fun clusterMapCapable() = ClusterMapEncoder.capable()
     fun clusterMapObservation() = ClusterMapEncoder.mapObservation()
-    fun acquireClusterMapWrite(round: Long, requireReady: Boolean): Long =
+    fun acquireClusterMapWrite(round: Long, requireReady: Boolean, guidance: Long): Long =
         io.github.hypercar.navigation.HudSourceWrites.tryAcquireIfCurrent {
-            val status = ClusterMapEncoder.mapStatus()
-            (status ushr 2) == round && (!requireReady || (status and 3L) == 3L)
+            ClusterMapEncoder.permitFrame(round, requireReady, guidance)
         }
     /** Current route generation, or zero when navigation no longer owns a route. */
     fun projectedNavigationRouteGeneration(): Long = io.github.hypercar.navigation.NavigationSources.ownedRouteGeneration() ?: 0L
+    fun projectedNavigationCapturePath(): Int = io.github.hypercar.carui.CarAudioCapture.navigationCapturePath()
     fun acquireProjectedNavigationRouteWrite(generation: Long): Long = io.github.hypercar.navigation.HudSourceWrites.tryAcquireIfCurrent {
         projectedNavigationRouteGeneration() == generation
     }
@@ -176,13 +176,18 @@ object RustCoreBridge {
     external fun nativeSetWifiIap2Phase(id: Long, phase: String)
     external fun nativeCanKeepWifiSession(): Boolean
     external fun nativeSendIap2(id: Long, generation: Long, bytes: ByteArray, hudMessageId: Int,
-        hudSerial: Long, writeTicket: Long, hudFirst: Boolean, firstWriteDeadline: Long, liveFirst: Boolean): Boolean
+        hudSerial: Long, writeTicket: Long, hudFirst: Boolean, firstWriteDeadline: Long, liveFirst: Boolean,
+        hudReplayRoute: Long, hudReplayComponent: Int, hudLaneRoute: Long, hudLaneGrant: Long): Boolean
     external fun nativeWifiIap2SendCapacity(id: Long, generation: Long): Int
     external fun nativeCancelWifiIap2Write(id: Long, generation: Long, ticket: Long)
     external fun nativeTakeWifiIap2Writes(id: Long, generation: Long): LongArray?
     external fun nativeFinishWifiIap2Ingress(id: Long, ticket: Long)
     external fun nativeWifiIap2IngressFence(id: Long, through: Long): Long
     external fun nativeWifiIap2DestinationCurrent(id: Long, generation: Long): Boolean
+    external fun nativeWifiIap2NavigationConfirmed(id: Long, generation: Long, route: Long): Boolean
+    external fun nativeWifiIap2NavigationGrant(id: Long, generation: Long, route: Long): Long
+    external fun nativeWifiIap2HudReplayWritten(id: Long, route: Long, component: Int, messageId: Int): Boolean
+    external fun nativeWifiIap2HudWriteStarted(id: Long, generation: Long, ticket: Long): Boolean
     external fun nativePublishCarWithGps(id: Long, fields: LongArray?)
     external fun nativeWifiIap2PeerSyn(id: Long)
     external fun nativeSendWifiIap2Detect(id: Long, generation: Long): Boolean

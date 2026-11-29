@@ -133,6 +133,7 @@ pub struct SpeechLease { generation:u64, borrow_generation:u64, borrowed:bool, m
 impl SpeechLease { pub fn valid(&self,modes:&Modes)->bool { modes.speech_epoch==self.generation && modes.audio_borrow_epoch==self.borrow_generation && modes.apps[0]==1 && modes.speech==self.mode && modes.audio_owned() } }
 #[derive(Clone, Debug)]
 pub struct NavigationLease { generation:u64 }
+impl NavigationLease { pub(crate) fn generation(&self) -> u64 { self.generation } }
 impl NavigationLease { pub fn valid(&self,modes:&Modes)->bool { modes.navigation_epoch==self.generation && modes.apps[2]==1 } }
 #[derive(Clone)]
 pub(crate) struct NavigationAudioLease(u64);

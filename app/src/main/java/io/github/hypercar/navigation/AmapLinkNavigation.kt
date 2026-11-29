@@ -66,7 +66,7 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
                 val info = data ?: return false
                 val maneuver = integer(info.opt("curManeuverID"), 65535)?.toInt() ?: return false
                 // segmentRemainDist is metres to the current segment end. routeRemainDist is NOT this distance.
-                val distance = integer(info.opt("segmentRemainDist"), 0xffffffffL) ?: return false
+                val distance = integer(info.opt("segmentRemainDist"), 0xffffffffL)
                 val routeDistance = integer(info.opt("routeRemainDist"), 0xffffffffL)
                 val routeRemainingSeconds = integer(info.opt("routeRemainTime"), 0xffffffffL)
                 val estimatedArrival = routeRemainingSeconds?.takeIf { it > 0 }?.let { remaining ->
@@ -77,13 +77,16 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
                 val road = info.optString("nextRouteName").replace('\u0000', ' ').trim().take(100)
                 val currentRoad = info.optString("curRouteName").replace('\u0000', ' ').trim().take(100)
                 val action = maneuvers[maneuver]
+                // A partial turn can withdraw the old distance on a current route,
+                // but cannot establish or refresh a route by itself.
+                if (distance == null && (action == null || cue?.state != 1 || guidanceExpired(now))) return false
                 val guidance = NavigationCue(listOfNotNull(action?.second, road.takeIf { it.isNotEmpty() }).joinToString(" "),
                     action?.first, distance, nextRoad = road, currentRoad = currentRoad,
                     remainingDistanceMeters = routeDistance, remainingTimeSeconds = routeRemainingSeconds,
                     estimatedArrivalEpochSeconds = estimatedArrival)
                 if (!acceptsTakeoverGuidance(guidance, now)) return false
                 val previous = cue
-                val sameJunction = previous?.state == 1 && rawManeuver == maneuver &&
+                val sameJunction = distance != null && previous?.state == 1 && rawManeuver == maneuver &&
                     (previous.nextRoad.isEmpty() || road.isEmpty() || previous.nextRoad == road) &&
                     (previous.currentRoad.isEmpty() || currentRoad.isEmpty() || previous.currentRoad == currentRoad) &&
                     previous.distanceMeters?.let {
@@ -126,7 +129,8 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
                 if (unchanged) current else {
                     // A new direction can arrive before its segment info. Never reuse the old road/distance.
                     clearLanes()
-                    NavigationCue(action?.second.orEmpty(), action?.first, null)
+                    current.copy(instruction = action?.second.orEmpty(), maneuver = action?.first, distanceMeters = null,
+                        nextRoad = "", currentRoad = "", lanes = emptyList())
                 }
             }
             100, 200 -> {
@@ -143,7 +147,8 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
             }
             else -> return false
         }
-        val usableFullGuidance = type == 4 && next.isUsableInstrumentGuidance()
+        val fullGuidance = type == 4 && next.distanceMeters != null
+        val usableFullGuidance = fullGuidance && next.isUsableInstrumentGuidance()
         if (next.state == 1 && (routeStartedAt == null || usableFullGuidance && !linkLeaseActive(now))) {
             routeStartedAt = now
             val joining = notificationTakeover?.takeIf { !it.joined && it.notification.guidanceWithinLease(now) }
@@ -169,7 +174,7 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
             retireRoute(now)
         }
         if (type == 4) {
-            fullGuidanceAt = now
+            if (fullGuidance) fullGuidanceAt = now
             replanning = replanning?.takeIf { it.updatedAt > now }
         } else if (next.state != 1) {
             replanning = null

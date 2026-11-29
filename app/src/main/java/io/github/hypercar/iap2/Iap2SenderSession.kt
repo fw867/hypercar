@@ -150,7 +150,10 @@ class Iap2SenderSession(
     private var pendingHudStopDeadline = 0L
     private val media = Iap2MediaSession(log, onMediaKey)
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log)
-    private var navigation = RouteGuidanceSession(log)
+    private fun newNavigationSession() = RouteGuidanceSession(log = log,
+        receiverTripCache = if (profile.protocolProfileId.startsWith("bmw_"))
+            RouteGuidanceSession.ReceiverTripCache() else null)
+    private var navigation = newNavigationSession()
     private val callStateSource = context?.let { Iap2CallStateSource() }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = { callStateSource?.snapshot() ?: Iap2CallSample.Unavailable },
@@ -1756,7 +1759,7 @@ class Iap2SenderSession(
         media.reset()
         nowPlaying.reset()
         subscriptions.reset()
-        navigation = RouteGuidanceSession(log)
+        navigation = newNavigationSession()
         log("iap2 LINK DETECT restart: 清除旧控制会话及订阅，等待同一 RFCOMM 上重新协商")
     }
 

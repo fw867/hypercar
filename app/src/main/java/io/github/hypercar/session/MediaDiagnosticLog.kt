@@ -59,6 +59,7 @@ internal class MediaDiagnosticLog(
                 line.startsWith("EVENT: 车机命令 type=requestSiri（") ||
                 line.startsWith("MEDIA-KEY: ") || line.startsWith("MEDIA-KEY-GATE: ") ||
                 line.startsWith("CARUI: console input ") ||
+                line.startsWith("CLUSTER: command=") ||
                 line.startsWith("IAP2-MEDIA: ") || line.startsWith("iap2 rx=0x6800 non-media/undeclared HID ") ||
                 isScopedHidLine(line)
 
@@ -70,6 +71,7 @@ internal class MediaDiagnosticLog(
                     " iap2 rx=0x6800 non-media/undeclared HID " in line || iap2HidFrame.containsMatchIn(line))
 
         fun queuesNativeLine(line: String): Boolean = queuesInputLine(line) ||
+            line.startsWith("BMW-AUDIO-ROUTE: ") ||
             line.startsWith("M2PRO: ") ||
             line.startsWith("VIDEO-FEEDBACK: ") || line.startsWith("VIDEO-QUEUE: ") ||
             line.startsWith("VIDEO-QOS: ") || line.startsWith("VIDEO: reset source ") ||

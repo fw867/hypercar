@@ -161,6 +161,7 @@ pub async fn negotiate(
     screen_ready: tokio::sync::mpsc::Sender<crate::screen_session::ScreenCommand>,
     pending_cleanup: &mut Option<crate::negotiation_cleanup::NegotiationCleanup>,
     receiver_audio_generation: Arc<std::sync::atomic::AtomicU64>,
+    auxiliary_input: Arc<crate::aux_audio::Input>,
 ) -> Result<AirplayOutcome, String> {
     let stop = shutdown.signal.clone();
     let mbux_media_compat = p.mbux_media_compat && !p.desktop_receiver;
@@ -168,6 +169,7 @@ pub async fn negotiate(
         let (control, inbound) = RtspChannel::spawn(read, write, None);
         p.pipeline.lock().control_trace_id = Some(control.trace_id());
         if mbux_media_compat { control.enable_mbux_session_header(); }
+        if p.head_unit_profile == "bmw_id85" && !p.desktop_receiver { control.enable_bmw_audio_diagnostics(); }
         (control, inbound)
     };
     let (mut channel, mut control_inbound) = spawn_control(read, write);
@@ -387,7 +389,8 @@ pub async fn negotiate(
     let timing = TimingServer::start(control_local, |socket| factory.bind_timing_network(socket), p.pipeline.clone())
         .map_err(|e| format!("计时服务启动失败 ({control_local}): {e}"))?;
     let propose_buffered = p.proposes_buffered_media(shared_secret.is_some(), &info);
-    let cluster = crate::cluster_screen::Offer::prepare(&info, shared_secret.is_some(), p.mbux_screen_bootstrap);
+    let cluster = crate::cluster_screen::Offer::prepare(&info, shared_secret.is_some(), p.mbux_screen_bootstrap,
+        p.head_unit_profile == "bmw_id85" && !p.skip_bluetooth_handoff);
     let (root, session_info, hevc_proposed, buffered_offered) = setup_and_read_info(
         &channel, &p.device_id, &p.device_name, timing.port, shared_secret.is_some(), info, p.mbux_screen_bootstrap, p.id9_screen_bootstrap, mbux_media_compat, p.bmw_capabilities, prefer_hevc, propose_buffered, Some(&mut *cleanup), p.wifi_mac_address.as_deref(), cluster, p.request_receiver_stats,
     ).await?;
@@ -859,10 +862,6 @@ pub async fn negotiate(
     let speech_resource=Arc::new(crate::speech_resource::SpeechResource::new(channel.clone(),modes.clone(),audio_owned.clone()));
     let route_resource = speech_resource.clone();
     let route_shutdown = screen_session.shutdown.clone();
-    keepalive.0.push(crate::callback_context::spawn(async move {
-        route_resource.follow_navigation_route(route_shutdown, crate::speech_resource::projected_route_generation,
-            crate::speech_resource::with_projected_route_write).await;
-    }));
     let kinds = independent_audio_kinds(p, &info);
     let buffered_media = audio.as_ref().is_some_and(|out| out.stream_type() == 103);
     let realtime_media_rebuild = supports_realtime_media_rebuild(p, &info, desktop);
@@ -881,6 +880,16 @@ pub async fn negotiate(
             })),
         })
     }else{None};
+    let bmw_navigation_audio = (p.head_unit_profile == "bmw_id85" && !desktop && audio.is_some()).then(||
+        crate::speech_resource::BmwNavigationAudio {
+            input: auxiliary_input, self_capture: p.carwith_media_rate.is_none(),
+            independent_output: aux_audio.as_ref().is_some_and(|session| session.kinds.contains(&crate::aux_setup::Kind::Navigation)),
+            pipeline: p.pipeline.clone(),
+        });
+    keepalive.0.push(crate::callback_context::spawn(async move {
+        route_resource.follow_navigation_route(route_shutdown, crate::speech_resource::projected_route_generation,
+            crate::speech_resource::with_projected_route_write, bmw_navigation_audio).await;
+    }));
     Ok(AirplayOutcome {
         audio_resource: crate::audio_resource::AudioResource { receiver_audio_generation, control: channel.clone(), modes, owned: audio_owned, serial:speech_resource.serial() },
         aux_audio,
@@ -3668,7 +3677,7 @@ async fn setup_and_read_info(
         emit_log(&line);
     }
     if let Some(offer) = cluster.filter(|_| cluster_offered) {
-        let deferred = matches!(offer, crate::cluster_screen::Offer::AwaitingDisplays);
+        let deferred = matches!(offer, crate::cluster_screen::Offer::AwaitingDisplays | crate::cluster_screen::Offer::BmwInstrument);
         if info_source == "session_info" {
             if let Some(display) = offer.resolve(&info, &setup) {
                 let _ = channel.cluster_display.set(display);

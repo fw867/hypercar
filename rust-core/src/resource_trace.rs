@@ -3,6 +3,45 @@ use crate::{bplist::{self, Value}, rtsp::RtspMessage};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 
+/// Track only the peer's verified CarPlay resource fields. AudioManager's
+/// source availability, speaker route and mute state are vehicle-local.
+pub(crate) struct AudioModeRequest {
+    main_audio: bool,
+    transfer: Option<i64>,
+    turn_by_turn: bool,
+    turn_by_turn_active: Option<bool>,
+}
+
+impl AudioModeRequest {
+    pub(crate) fn from_change_modes(command: &Value) -> Option<Self> {
+        if command.get("type").and_then(Value::as_str) != Some("changeModes") { return None; }
+        let params = command.get("params")?;
+        let main_audio = Self::entry(params, "resources", "resourceID", 2);
+        let turn_by_turn = Self::entry(params, "appStates", "appStateID", 3);
+        (main_audio.is_some() || turn_by_turn.is_some()).then(|| Self {
+            main_audio: main_audio.is_some(),
+            transfer: main_audio.and_then(|entry| entry.get("transferType")?.as_int()),
+            turn_by_turn: turn_by_turn.is_some(),
+            turn_by_turn_active: turn_by_turn.and_then(|entry| entry.get("state")?.as_bool()),
+        })
+    }
+
+    fn entry<'a>(params: &'a Value, array: &str, field: &str, id: i64) -> Option<&'a Value> {
+        params.get(array)?.as_array()?.iter().take(8)
+            .find(|entry| entry.get(field).and_then(Value::as_int) == Some(id))
+    }
+
+    pub(crate) fn describe(&self, reply: &[u8]) -> String {
+        let response = (!reply.is_empty()).then(|| bplist::parse(reply).ok()).flatten();
+        let business_status = response.as_ref().and_then(|reply| reply.get("status")?.as_int());
+        let main_entity = response.as_ref()
+            .and_then(|reply| Self::entry(reply.get("params")?, "resources", "resourceID", 2))
+            .and_then(|entry| entry.get("entity")?.as_int());
+        format!("main_audio={} transfer={:?} turn_by_turn={} requested_active={:?} business_status={business_status:?} reply_main_entity={main_entity:?}",
+            self.main_audio, self.transfer, self.turn_by_turn, self.turn_by_turn_active)
+    }
+}
+
 /// Transport ACK only. Empty bodies are legal, but never confirm resource ownership.
 pub(crate) fn validate_ack(stage:&str, reply:&RtspMessage)->Result<(),String> {
     if reply.status()!=200 {return Err(format!("{stage} rejected RTSP status={}",reply.status()));}

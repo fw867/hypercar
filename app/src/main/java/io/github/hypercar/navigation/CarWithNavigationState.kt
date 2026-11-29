@@ -7,35 +7,50 @@ internal class CarWithNavigationState {
     private var counter = 0L
     private var token = 0L
     private var routeGeneration: Long? = null
-    private var guidanceMissingAt: Long? = null
+    private var guidanceMissing = false
+    private var replaySampledAt: Long? = null
+    private companion object { const val REPLAY_MAX_AGE_MS = 90_000L }
+    enum class Transition { MISSING, RESUMED, CANCELLED, ARRIVED }
     @Synchronized fun begin(): Long { token = ++counter; clearRoute(); return token }
     @Synchronized fun accepts(sourceToken: Long): Boolean = sourceToken != 0L && sourceToken == token
-    @Synchronized fun update(sourceToken: Long, cue: NavigationCue?, now: Long, startsRoute: Boolean = false): Boolean {
+    @Synchronized fun update(sourceToken: Long, cue: NavigationCue?, now: Long, startsRoute: Boolean = false,
+        replaySampledAt: Long? = null,
+        transition: (Transition) -> Unit = {}): Boolean {
         if (!accepts(sourceToken)) return false
+        if (replaySampledAt != null && (cue == null || replaySampledAt !in (now - REPLAY_MAX_AGE_MS)..now)) return false
         when {
             cue == null -> {
-                // Invalid guidance can hide the arrow without ending the source route.
-                if (routeGeneration != null && guidanceMissingAt == null) {
-                    guidanceMissingAt = now
-                    store.clear()
+                if (routeGeneration != null && !guidanceMissing) {
+                    guidanceMissing = true
+                    transition(Transition.MISSING)
                 }
             }
-            cue.state == 0 || cue.state == 2 -> clearRoute()
+            cue.state == 0 || cue.state == 2 -> {
+                if (routeGeneration != null) transition(if (cue.state == 2) Transition.ARRIVED else Transition.CANCELLED)
+                clearRoute()
+            }
             else -> {
-                if (startsRoute || ownedRouteGeneration(now) == null) routeGeneration = NavigationRouteGenerations.next()
-                guidanceMissingAt = null
-                store.put(store.generation(), "carwith", cue.copy(routeGeneration = routeGeneration), now)
+                if (startsRoute || routeGeneration == null) routeGeneration = NavigationRouteGenerations.next()
+                if (guidanceMissing) transition(Transition.RESUMED)
+                guidanceMissing = false
+                val sampledAt = replaySampledAt ?: now
+                if (store.put(store.generation(), "carwith", cue.copy(routeGeneration = routeGeneration), sampledAt))
+                    this.replaySampledAt = replaySampledAt
             }
         }
         return true
     }
-    @Synchronized fun reset(sourceToken: Long) { if (accepts(sourceToken)) clearRoute() }
+    @Synchronized fun reset(sourceToken: Long): Boolean {
+        if (!accepts(sourceToken)) return false
+        val hadRoute = routeGeneration != null
+        clearRoute()
+        return hadRoute
+    }
     @Synchronized fun clear() { token = 0; clearRoute() }
-    private fun clearRoute() { routeGeneration = null; guidanceMissingAt = null; store.clear() }
-    @Synchronized fun ownedRouteGeneration(now: Long): Long? =
-        routeGeneration.takeUnless { guidanceMissingAt?.let { now - it !in 0..ROUTE_OWNERSHIP_GRACE_MS } == true }
+    private fun clearRoute() { routeGeneration = null; guidanceMissing = false; replaySampledAt = null; store.clear() }
+    private fun replayCurrent(now: Long) = replaySampledAt?.let { it in (now - REPLAY_MAX_AGE_MS)..now } != false
+    @Synchronized fun ownedRouteGeneration(now: Long): Long? = routeGeneration.takeIf { replayCurrent(now) }
 
-    fun snapshot(now: Long): NavigationCue? = store.snapshot(now)
+    @Synchronized fun snapshot(now: Long): NavigationCue? = if (replayCurrent(now)) store.snapshot(now) else null
 
-    private companion object { const val ROUTE_OWNERSHIP_GRACE_MS = 45_000L }
 }

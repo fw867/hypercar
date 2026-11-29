@@ -7,6 +7,19 @@ import io.github.hypercar.iap2.Iap2Csm
 import io.github.hypercar.iap2.RouteGuidanceSession
 
 class AmapLinkNavigationStateTest {
+    @Test fun activeLinkClearsAnUnavailableSegmentAndKeepsTheReportedTripDistance() {
+        val state = AmapLinkNavigationState()
+        val token = state.begin()
+        val noNotification = ClusterRouteObservation(null, null, null)
+        assertTrue(state.accept(token, 4, info(distance = 75).put("routeRemainDist", 2200), 1_000))
+        val next = info().put("routeRemainDist", 2130).apply { remove("segmentRemainDist") }
+        assertTrue(state.accept(token, 4, next, 1_100))
+        val cue = state.hudSnapshot(1_100, noNotification)!!
+        assertNull(cue.distanceMeters)
+        assertEquals(2130L, cue.remainingDistanceMeters)
+        assertEquals(2, cue.maneuver)
+    }
+
     @Test fun hudUsesNotificationWhenLinkExpiresOrTheNewBindingHasNoUsableTurn() {
         val state = AmapLinkNavigationState()
         val initial = state.begin()
