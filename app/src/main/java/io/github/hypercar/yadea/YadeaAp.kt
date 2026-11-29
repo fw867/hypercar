@@ -18,6 +18,7 @@ import android.net.wifi.ScanResult
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
+import io.github.hypercar.settings.SettingsStore
 import java.io.Closeable
 import java.io.IOException
 import java.util.Locale
@@ -126,7 +127,10 @@ internal object YadeaAp {
 
     internal fun candidatesFrom(results: List<ScanResult>): List<YadeaApCandidate> =
         results.mapNotNull { result ->
-            val ssid = normalizedSsid(result)?.takeIf(::matchesYadeaName) ?: return@mapNotNull null
+            val ssid = normalizedSsid(result) ?: return@mapNotNull null
+            if (SettingsStore.yadea.filterInstrumentNames && !matchesYadeaName(ssid)) {
+                return@mapNotNull null
+            }
             val bssid = result.BSSID?.uppercase(Locale.US)
                 ?.takeUnless { it.isBlank() || it == PRIVACY_BSSID } ?: return@mapNotNull null
             YadeaApCandidate(ssid, bssid, passwordFromAp(ssid, bssid), result.level)

@@ -6,7 +6,9 @@ import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.DropdownMenu
@@ -16,6 +18,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -26,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
@@ -173,6 +177,30 @@ private fun InstrumentNetworkSection(connected: Boolean) {
         } else {
             Text("从主页启动后，可扫描仪表 AP，或选择已配对的蓝牙设备由 MAC 派生热点。", color = TextSecondary,
                 style = MaterialTheme.typography.bodySmall)
+        }
+        if (mode != YadeaConnectionMode.Manual) {
+            val filter = remember(SettingsRevision.value) { SettingsStore.yadea.filterInstrumentNames }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("仅显示雅迪仪表设备")
+                    Text(
+                        "P2P 按 ICM 结尾、AP 按 YD…ICM 过滤；关闭后显示全部设备。",
+                        color = TextSecondary,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Switch(
+                    checked = filter,
+                    enabled = !connected,
+                    onCheckedChange = {
+                        SettingsStore.yadea.filterInstrumentNames = it
+                        SettingsRevision.bump()
+                    },
+                )
+            }
         }
     }
 }

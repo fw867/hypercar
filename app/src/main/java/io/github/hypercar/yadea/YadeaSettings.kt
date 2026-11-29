@@ -38,6 +38,11 @@ internal class YadeaSettings(private val preferences: () -> SharedPreferences) {
         } ?: YadeaConnectionMode.Manual
         set(value) = preferences().edit().putString("yadea_connection_mode", value.key).apply()
 
+    /** 是否按仪表命名规则过滤 P2P 与 AP 候选；关闭后显示全部设备/热点。 */
+    var filterInstrumentNames: Boolean
+        get() = preferences().getBoolean("yadea_filter_instrument_names", true)
+        set(value) = preferences().edit().putBoolean("yadea_filter_instrument_names", value).apply()
+
     fun allowsWifiDirect(target: ProjectionTarget): Boolean =
         target == ProjectionTarget.Yadea && connectionMode == YadeaConnectionMode.P2p
 }
