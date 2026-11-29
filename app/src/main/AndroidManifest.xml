@@ -48,6 +48,11 @@
     <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
     <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />
     <uses-feature android:name="android.software.companion_device_setup" android:required="false" />
+    <!-- Used when Android has authorized ongoing-call access for this app. -->
+    <uses-permission android:name="android.permission.MANAGE_ONGOING_CALLS" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
     <!-- 语音助手/音频采集（预留）：本机自采音频供后续推流链路使用，
          当前仅声明权限，不采集任何音频。 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -133,6 +138,15 @@
             android:theme="@style/Theme.HyperCar" />
 
         <!-- P1：音乐卡片的数据源。需要用户在系统设置里授予「通知使用权」。 -->
+        <service
+            android:name=".iap2.Iap2InCallService"
+            android:exported="true"
+            android:permission="android.permission.BIND_INCALL_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.InCallService" />
+            </intent-filter>
+        </service>
+
         <service
             android:name=".carui.MusicNotificationListener"
             android:exported="true"

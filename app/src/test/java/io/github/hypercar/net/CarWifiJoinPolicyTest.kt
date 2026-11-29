@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWifiJoinPolicyTest {
+    @Test fun earlyUnavailableMayRetryOnlyAnUndeliveredHintWithoutAnExplicitFailure() {
+        assertTrue(CarWifiJoinPolicy.canRetryHint(null, timedOut = false, hintUnavailable = true))
+        assertTrue(CarWifiJoinPolicy.canRetryHint("unknown", timedOut = false, hintUnavailable = true))
+        assertFalse(CarWifiJoinPolicy.canRetryHint("authentication", timedOut = false, hintUnavailable = true))
+        assertFalse(CarWifiJoinPolicy.canRetryHint("user_reject", timedOut = false, hintUnavailable = true))
+    }
+
     @Test fun userRejectionAndAuthenticationFailureNeverCauseASecondPrompt() {
         for (stage in listOf("user_reject", "authentication", "ip_provisioning")) {
             assertFalse(CarWifiJoinPolicy.canRetryHint(stage, timedOut = false))

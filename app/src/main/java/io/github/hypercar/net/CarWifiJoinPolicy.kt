@@ -4,9 +4,9 @@ package io.github.hypercar.net
 internal object CarWifiJoinPolicy {
     enum class Security { OPEN, WPA2, WPA3 }
 
-    fun canRetryHint(failureStage: String?, timedOut: Boolean): Boolean = when (failureStage) {
+    fun canRetryHint(failureStage: String?, timedOut: Boolean, hintUnavailable: Boolean = false): Boolean = when (failureStage) {
         "association", "ap_not_found", "ap_no_response" -> true
-        null, "unknown" -> timedOut
+        null, "unknown" -> timedOut || hintUnavailable
         else -> false
     }
 

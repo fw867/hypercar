@@ -408,6 +408,16 @@ pub(crate) fn emit_iap2_screen_setup_accepted(id: u64) {
     });
 }
 
+pub(crate) fn can_start_iap2_write(id: u64, generation: u64, ticket: u64) -> bool {
+    let mut allowed = false;
+    call_listener("canStartIap2Write", |env, obj| {
+        allowed = env.call_method(obj, "canStartIap2Write", "(JJJ)Z",
+            &[(id as jlong).into(), (generation as jlong).into(), (ticket as jlong).into()])?.z()?;
+        Ok(())
+    });
+    allowed
+}
+
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2PeerSyn(
     _env: JNIEnv, _class: JClass, id: jlong,
@@ -425,11 +435,13 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendWif
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendIap2(
     env: JNIEnv, _class: JClass, id: jlong, generation: jlong, bytes: JByteArray,
-    hud_message_id: jint, hud_serial: jlong, ticket: jlong, hud_first: jboolean,
+    hud_message_id: jint, hud_serial: jlong, ticket: jlong, hud_first: jboolean, first_write_deadline: jlong,
+    live_first: jboolean,
 ) -> jboolean {
-    if id <= 0 { return JNI_FALSE; }
+    if id <= 0 || first_write_deadline < 0 { return JNI_FALSE; }
     match env.convert_byte_array(&bytes) {
-        Ok(data) => if wifi_iap2::send_packet(id as u64, generation as u64, data, hud_message_id, hud_serial, ticket, hud_first != JNI_FALSE) { JNI_TRUE } else { JNI_FALSE },
+        Ok(data) => if wifi_iap2::send_packet(id as u64, generation as u64, data, hud_message_id, hud_serial,
+            ticket, hud_first != JNI_FALSE, first_write_deadline as u64, live_first != JNI_FALSE) { JNI_TRUE } else { JNI_FALSE },
         _ => JNI_FALSE,
     }
 }
@@ -1219,9 +1231,10 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeVoiceKe
 }
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendVoiceKey(
-    _env: JNIEnv, _class: JClass, token: jlong, action: jint,
+    _env: JNIEnv, _class: JClass, token: jlong, action: jint, wifi_iap2: jboolean,
 ) -> jboolean {
-    if ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested() && h.voice_input.send(token as u64, action)) {
+    if ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested() &&
+        h.voice_input.send(token as u64, action, wifi_iap2 != JNI_FALSE)) {
         JNI_TRUE
     } else { JNI_FALSE }
 }

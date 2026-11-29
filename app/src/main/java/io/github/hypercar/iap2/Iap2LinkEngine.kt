@@ -40,6 +40,7 @@ class Iap2LinkEngine(
     private val declaredWindow: Int = PHONE_DECLARED_MAX_OUTGOING,
     private val socketWriteFeedback: Boolean = false,
     private val rfcommHudWriteFeedback: Boolean = false,
+    private val rfcommSynchronizationWriteFeedback: Boolean = false,
 ) {
     enum class State { IDLE, NEGOTIATING, NORMAL, DEAD }
 
@@ -77,16 +78,19 @@ class Iap2LinkEngine(
 
         companion object {
             fun decode(bytes: ByteArray): SynchronizationPayload? {
-                if (bytes.size < 10 || u8(bytes[0]) != SYNCHRONIZATION_VERSION) return null
+                if (bytes.size < 10 || (bytes.size - 10) % 3 != 0 || u8(bytes[0]) != SYNCHRONIZATION_VERSION) return null
                 val sessions = ArrayList<SessionDescriptor>()
+                val seenIds = mutableSetOf<Int>()
+                var hasControl = false
                 var offset = 10
-                while (offset + 3 <= bytes.size) {
-                    sessions +=
-                        SessionDescriptor(
-                            u8(bytes[offset]),
-                            u8(bytes[offset + 1]),
-                            u8(bytes[offset + 2]),
-                        )
+                while (offset < bytes.size) {
+                    val session = SessionDescriptor(u8(bytes[offset]), u8(bytes[offset + 1]), u8(bytes[offset + 2]))
+                    if (!seenIds.add(session.id)) return null
+                    if (session.kind == CONTROL_KIND) {
+                        if (hasControl || session.id == 0) return null
+                        hasControl = true
+                    }
+                    sessions += session
                     offset += 3
                 }
                 return SynchronizationPayload(
@@ -106,6 +110,7 @@ class Iap2LinkEngine(
         class FileTransfer(val bytes: ByteArray) : Event()
         class Control(
             val bytes: ByteArray,
+            val precedingPeerAcknowledgement: Int? = null,
         ) : Event()
 
         class Dead(
@@ -121,6 +126,8 @@ class Iap2LinkEngine(
         val onDiscarded: (() -> Unit)?,
         val authorizeFirstWrite: ((Long) -> Boolean)?,
         val isHud: Boolean,
+        val ordered: Boolean,
+        val firstWriteDeadline: Long,
     ) {
         var started = false
     }
@@ -139,6 +146,7 @@ class Iap2LinkEngine(
         val onSequenceAssigned: ((Int) -> Unit)? = null,
         val bulk: BulkMessage? = null,
         val onWritten: (() -> Unit)? = null,
+        val onFileWritten: ((Long) -> Unit)? = null,
     ) {
         var writeTicket = 0L
         var retryDueAt: Long? = null
@@ -149,12 +157,13 @@ class Iap2LinkEngine(
         var cancelRequested = false
         var revoked = false
     }
-    internal data class SocketWrite(val offset: Int, val ticket: Long, val cancellable: Boolean, val hudFirst: Boolean = false)
+    internal data class SocketWrite(val offset: Int, val ticket: Long, val cancellable: Boolean,
+        val hudFirst: Boolean = false, val firstWriteDeadline: Long = 0)
     internal var withdrawSocketWrite: ((Long) -> Unit)? = null
     private var nextWriteTicket = 0L
     private var pendingStart: PendingStart? = null
     private val socketWrites = mutableListOf<SocketWrite>()
-    private val writeCallbacks = mutableMapOf<Long, () -> Unit>()
+    private val writeCallbacks = mutableMapOf<Long, (Long) -> Unit>()
 
     internal fun takeSocketWrites(): List<SocketWrite> = socketWrites.toList().also { socketWrites.clear() }
 
@@ -174,7 +183,9 @@ class Iap2LinkEngine(
                 val tail = sendBacklog.filter { it.bulk === group }
                 sendBacklog.removeAll { it.bulk === group }
                 if (!sourceRevoked && !start.revoked && group.canStart()) {
-                    val index = sendBacklog.indexOfFirst { it.bulk?.started == false }
+                    val index = if (group.ordered) 0 else sendBacklog.indexOfFirst { it.bulk?.let { group ->
+                        !group.started && !group.ordered
+                    } == true }
                     sendBacklog.addAll(if (index < 0) sendBacklog.size else index, listOf(packet) + tail)
                 } else group.onDiscarded?.invoke()
                 if (reliableTransport && !zeroRetryAndAckMode) pendingReliableAck = true
@@ -187,6 +198,7 @@ class Iap2LinkEngine(
                     packet.sessionId ?: controlSessionId(), packet.payload.size)
             }
             sentSequence = packet.sequence
+            packet.onSequenceAssigned?.invoke(packet.sequence)
             group.started = true
             group.commitStart?.invoke()
             trackHudAcknowledgement(packet)
@@ -198,7 +210,7 @@ class Iap2LinkEngine(
                 lastSentAcknowledged = packet.sequence
             }
             if (start.acknowledged) handleAcknowledgement(packet.sequence, writtenAt)
-            onWritten?.invoke()
+            onWritten?.invoke(writtenAt)
             return
         }
         unacknowledged.firstOrNull { it.writeTicket == ticket }?.let {
@@ -208,7 +220,7 @@ class Iap2LinkEngine(
             it.deadlineMillis = if (writtenAt != null) writtenAt + retryTimeoutMillis else retryDue
             updateRetransmitDeadline()
         }
-        if (writtenAt != null) onWritten?.invoke()
+        if (writtenAt != null) onWritten?.invoke(writtenAt)
     }
 
     internal data class HudFrame(val offset: Int, val messageId: Int, val sequence: Int, val serial: Long) {
@@ -249,10 +261,7 @@ class Iap2LinkEngine(
      * CSM 发在 10 号会被静默丢弃（链路层照常 ACK，极具迷惑性）。
      * BMW/DiPlay 声明 10，采纳后与默认一致，行为不变。
      */
-    private var adoptedPeerControlSessionId: Int? = null
-
-    /** 采纳的对端 sync 载荷（首次采纳时定格）。 */
-    private var adoptedSynchronization: SynchronizationPayload? = null
+    private var peerControlSession: SessionDescriptor? = null
 
     /**
      * 本方声明的接收窗口：限制对端向本端的未确认发送量。
@@ -263,13 +272,14 @@ class Iap2LinkEngine(
 
     /** Wi-Fi flow control follows the receiver's offer, independently of retransmission policy. */
     val peerReceiveWindow: Int? get() = peerSynchronization?.maxOutgoing
-    internal val controlSessionVersion: Int?
-        get() = peerSynchronization?.sessions?.firstOrNull {
-            it.kind == CONTROL_KIND && it.id != 0 && it.id == controlSessionId()
-        }?.version
+    internal val controlSessionVersion: Int? get() = peerControlSession?.version
     val queuedControlPackets: Int get() = sendBacklog.size
     internal val hasBulkControl: Boolean get() = pendingStart != null || sendBacklog.any { it.bulk != null }
-    internal val hasNonBulkControl: Boolean get() = sendBacklog.any { it.bulk == null && !it.optional }
+    internal val canQueueOptionalControl: Boolean
+        get() = (pendingStart?.packet?.bulk?.let { it.firstWriteDeadline > 0L } ?: true) &&
+            sendBacklog.all { (it.bulk?.firstWriteDeadline ?: 0L) > 0L }
+    internal val hasNonBulkControl: Boolean get() = pendingStart?.packet?.bulk?.ordered == true ||
+        sendBacklog.any { it.bulk?.ordered == true || (it.bulk == null && !it.optional) }
     val outstandingPackets: Int get() = lastSentAcknowledged?.let { sequenceDistance(sentSequence,it) } ?: 0
 
     /** 诊断：首次采纳对端会话表时回调（打印对端提议的会话表，便于真车排查）。 */
@@ -309,7 +319,8 @@ class Iap2LinkEngine(
         }
         mfiResults.forEach { log("MFi RFCOMM discarded ${it.label} reason=$reason") }
     }
-    private val receive = ReceiveBuffer()
+    private val trackSynchronizationWrite = socketWriteFeedback || rfcommSynchronizationWriteFeedback
+    private val receive = ReceiveBuffer(trackWrittenSynAck = trackSynchronizationWrite)
     private var rfcommControlPrefixOffset: Long? = null
     private var rfcommControlPrefixDeadline = 0L
 
@@ -331,11 +342,18 @@ class Iap2LinkEngine(
     private val retryTimeoutMillis: Long
         get() = agreedRetryTimeoutMillis.takeIf { it > 0 } ?: localRetryTimeoutMillis
 
-    /** 上一次回显 SYN 时对端的 SYN 序号与我方序号（重传同一 SYN 时原样重放）。 */
-    private var lastEchoPeerSequence: Int? = null
-    private var lastEchoOwnSequence = 0
-    private var lastEchoTicket = 0L
-    private var inboundWrittenSynAck = 0L
+    private data class SynchronizationEcho(
+        val peerSequence: Int,
+        val peerOffer: SynchronizationPayload,
+        val ownSequence: Int,
+        val writeTicket: Long,
+    )
+    private var synchronizationEcho: SynchronizationEcho? = null
+
+    internal fun pendingSynchronizationWrite(): Long {
+        val ticket = synchronizationEcho?.writeTicket ?: return 0
+        return if (ticket != 0L && socketWrites.any { it.ticket == ticket }) ticket else 0
+    }
 
     /** 最近一次出向帧时刻（NORMAL 态裸 ACK 保活的基准）。 */
     private var lastOutputMillis: Long = 0
@@ -393,7 +411,6 @@ class Iap2LinkEngine(
         writtenSynAck: Long = 0L,
     ) {
         if (state == State.DEAD) return
-        inboundWrittenSynAck = writtenSynAck
         var offset = 0
         while (offset < bytes.size && state != State.DEAD) {
             val room = receive.remainingCapacity()
@@ -402,7 +419,7 @@ class Iap2LinkEngine(
                 return
             }
             val count = minOf(room, bytes.size - offset)
-            receive.append(bytes, offset, count)
+            receive.append(bytes, offset, count, writtenSynAck)
             offset += count
             while (parseAvailable(nowMillis) && state != State.DEAD) {
                 // 排空所有完整帧
@@ -457,7 +474,7 @@ class Iap2LinkEngine(
             if (state == State.NEGOTIATING) {
                 // 已采纳对端表：只补裸 ACK（回显仅首次发一次，避免协商轮次膨胀）；
                 // 未采纳：继续重发本表 SYN
-                if (adoptedSynchronization != null) {
+                if (peerSynchronization != null) {
                     sendAcknowledgement()
                 } else {
                     sendSynchronization()
@@ -512,10 +529,12 @@ class Iap2LinkEngine(
             onSequenceAssigned = onSequenceAssigned)
         // Once a CSM starts, keep its remaining fragments contiguous in the control session.
         val waitingGroup = pendingStart?.packet?.bulk
-        val bulkStart = sendBacklog.indexOfFirst { it.bulk?.started == false && it.bulk !== waitingGroup }
+        val bulkStart = sendBacklog.indexOfFirst { it.bulk?.let { group ->
+            !group.started && !group.ordered && group !== waitingGroup
+        } == true }
         if (bulkStart < 0) sendBacklog.addLast(packet) else sendBacklog.add(bulkStart, packet)
         // The first optional sequence is provisional until the transport reports a write.
-        pendingStart?.let { start ->
+        pendingStart?.takeUnless { waitingGroup?.ordered == true }?.let { start ->
             if (!start.cancelRequested) {
                 start.cancelRequested = true
                 withdrawSocketWrite?.invoke(start.packet.writeTicket)
@@ -533,16 +552,31 @@ class Iap2LinkEngine(
         onWritten: (() -> Unit)? = null,
         onDiscarded: (() -> Unit)? = null,
         authorizeFirstWrite: ((Long) -> Boolean)? = null,
+        ordered: Boolean = false,
+        onFinalSequenceAssigned: ((Int) -> Unit)? = null,
+        firstWriteDeadline: Long = 0,
     ): Boolean {
         val limit = (peerSynchronization?.maxLength ?: 0xffff) - HEADER_BYTES - 1
         if (state != State.NORMAL || limit <= 0) return false
-        val group = BulkMessage(canStart, commitStart, onDiscarded, authorizeFirstWrite, hudMessageId != 0)
+        val group = BulkMessage(canStart, commitStart, onDiscarded, authorizeFirstWrite, hudMessageId != 0, ordered,
+            firstWriteDeadline)
+        val waitingStart = pendingStart?.takeIf { it.packet.bulk?.ordered == false }
+        val optionalStart = if (ordered) sendBacklog.indexOfFirst { it.bulk?.let { queued ->
+            !queued.started && !queued.ordered && queued !== waitingStart?.packet?.bulk
+        } == true } else -1
+        var index = if (optionalStart < 0) sendBacklog.size else optionalStart
         var offset = 0
         while (offset < bytes.size) {
             val end = minOf(bytes.size, offset + limit)
-            sendBacklog.addLast(Packet(0, bytes.copyOfRange(offset, end), awaitAck = awaitAck,
-                hudMessageId = hudMessageId, bulk = group, onWritten = onWritten.takeIf { end == bytes.size }))
+            sendBacklog.add(index++, Packet(0, bytes.copyOfRange(offset, end), awaitAck = awaitAck,
+                hudMessageId = hudMessageId, bulk = group,
+                onSequenceAssigned = onFinalSequenceAssigned.takeIf { end == bytes.size },
+                onWritten = onWritten.takeIf { end == bytes.size }))
             offset = end
+        }
+        if (ordered && waitingStart != null && !waitingStart.cancelRequested) {
+            waitingStart.cancelRequested = true
+            withdrawSocketWrite?.invoke(waitingStart.packet.writeTicket)
         }
         return true
     }
@@ -583,12 +617,37 @@ class Iap2LinkEngine(
     val fileTransferSession: Int? get() = peerSynchronization?.sessions
         ?.firstOrNull { it.kind == 1 && it.version == 2 && it.id != controlSessionId() && it.id in 1..255 }?.id
 
-    fun sendFileTransfer(bytes: ByteArray, nowMillis: Long): Boolean {
+    fun sendFileTransfer(bytes: ByteArray, nowMillis: Long, onWritten: ((Long) -> Unit)? = null): Boolean {
         val session = fileTransferSession ?: return false
         val limit = (peerSynchronization?.maxLength ?: 0) - HEADER_BYTES - 1
         if (state != State.NORMAL || bytes.size !in 2..limit || sendBacklog.size >= 8) return false
-        sendBacklog += Packet(0, bytes.copyOf(), sessionId = session, optional = true)
+        sendBacklog += Packet(0, bytes.copyOf(), sessionId = session, optional = true, onFileWritten = onWritten)
         drainSendWindow(nowMillis)
+        return true
+    }
+
+    fun queueArtworkData(bytes: ByteArray, canStart: () -> Boolean, authorizeFirstWrite: (Long) -> Boolean,
+        onDiscarded: () -> Unit, onWritten: ((Long) -> Unit)?): Boolean {
+        val session = fileTransferSession ?: return false
+        val limit = (peerSynchronization?.maxLength ?: 0) - HEADER_BYTES - 1
+        if (state != State.NORMAL || bytes.size !in 2..limit || sendBacklog.size >= 8) return false
+        val group = BulkMessage(canStart, null, onDiscarded, authorizeFirstWrite, false, false, 0)
+        sendBacklog += Packet(0, bytes.copyOf(), sessionId = session, optional = true, bulk = group,
+            onFileWritten = onWritten)
+        return true
+    }
+
+    /** Queue the artwork reference and its SETUP as one cancellable group in wire order. */
+    fun queueArtworkSetup(metadata: ByteArray, setup: ByteArray, canStart: () -> Boolean,
+        authorizeFirstWrite: (Long) -> Boolean, onDiscarded: () -> Unit, onWritten: (Long) -> Unit): Boolean {
+        val session = fileTransferSession ?: return false
+        val limit = (peerSynchronization?.maxLength ?: 0) - HEADER_BYTES - 1
+        if (state != State.NORMAL || setup.size !in 2..limit || sendBacklog.size >= 8) return false
+        if (!queueBulkControl(metadata, true, 0, canStart, onDiscarded = onDiscarded,
+                authorizeFirstWrite = authorizeFirstWrite)) return false
+        val group = checkNotNull(sendBacklog.last().bulk)
+        sendBacklog += Packet(0, setup.copyOf(), sessionId = session, optional = true, bulk = group,
+            onFileWritten = onWritten)
         return true
     }
 
@@ -606,7 +665,7 @@ class Iap2LinkEngine(
                 if (receive.peek(MARKER.size).contentEquals(MARKER)) {
                     receive.discard(MARKER.size)
                     if (deferInitialDetectEcho && !previouslyNegotiated) return true
-                    if (state == State.NORMAL || (reliableTransport && lastEchoPeerSequence != null)) {
+                    if (state == State.NORMAL || (reliableTransport && synchronizationEcho != null)) {
                         restartDetection(nowMillis)
                     }
                     // A reflected echo must not create a tight DETECT ping-pong. Real peer
@@ -632,6 +691,7 @@ class Iap2LinkEngine(
             return true
         }
         if (receive.size < length) return false
+        val writtenSynAck = receive.headWrittenSynAck
         val frame = receive.take(length)
         val payloadWithChecksum = frame.copyOfRange(HEADER_BYTES, length)
         if (payloadWithChecksum.isNotEmpty() && !checksumValid(payloadWithChecksum)) {
@@ -651,6 +711,7 @@ class Iap2LinkEngine(
             sessionId = u8(frame[7]),
             payload = payload,
             nowMillis = nowMillis,
+            writtenSynAck = writtenSynAck,
         )
         return true
     }
@@ -661,16 +722,13 @@ class Iap2LinkEngine(
         state = State.NEGOTIATING
         passiveNegotiation = true
         peerSynchronization = null
-        adoptedSynchronization = null
-        adoptedPeerControlSessionId = null
+        peerControlSession = null
         // The refreshed Wi-Fi link must not reuse the preceding SYN|ACK sequence.
         sentSequence = if (reliableTransport) pendingStart?.packet?.sequence ?: sentSequence else INITIAL_SEQUENCE
         endHudTrace("link_reset")
         lastSentAcknowledged = null
         lastReceivedInOrder = 0
-        lastEchoPeerSequence = null
-        lastEchoOwnSequence = 0
-        lastEchoTicket = 0
+        synchronizationEcho = null
         declaredMaxOutgoing = maxOutgoing
         markerDeadline = null
         syncDeadline = null
@@ -696,6 +754,7 @@ class Iap2LinkEngine(
         sessionId: Int,
         payload: ByteArray?,
         nowMillis: Long,
+        writtenSynAck: Long,
     ) {
         onFrameReceived?.invoke(control, sequence, ack, sessionId, payload?.size ?: 0)
         if (control and CONTROL_RESET != 0) {
@@ -703,37 +762,27 @@ class Iap2LinkEngine(
             return
         }
         if (control and CONTROL_SYNCHRONIZE != 0) {
-            val sync = SynchronizationPayload.decode(payload ?: ByteArray(0))
+            val sync = payload?.let { SynchronizationPayload.decode(it) } ?: return
             // **只有纯 SYN（不带 ACK 位）才回 SYN|ACK**：SYN|ACK 说明对端在回应我们的
             // 发起方 SYN，属于「它已应答」的信号，再回一条就会形成双方互回 SYN|ACK
             // 的无限乒乓（单测暴露：两个引擎互相喂帧时协商永不收敛、CPU 空转）。
             val isPureSyn = (control and CONTROL_ACKNOWLEDGEMENT) == 0
-            if (sync != null && isPureSyn && state == State.NEGOTIATING) {
-                val firstAdoption = adoptedSynchronization == null
-                peerSynchronization = sync
-                if (firstAdoption) adoptedSynchronization = sync
-                sync.sessions.firstOrNull { it.kind == CONTROL_KIND }?.let {
-                    adoptedPeerControlSessionId = it.id
-                }
+            if (isPureSyn && state == State.NEGOTIATING) {
+                val firstAdoption = adoptPeerSynchronization(sync)
                 lastReceivedInOrder = sequence
                 // **每次**纯 SYN 都只回一帧 SYN|ACK（不回裸 ACK）：SYN|ACK 自带确认位与
                 // ack 字段，裸 ACK 本就冗余；且裸 ACK 用当前 sentSequence、SYN|ACK 会自增，
                 // 交错发送会让下一条裸 ACK 复用 SYN|ACK 的序号——BMW 把同序号帧当重复丢弃。
                 sendSynchronizationEcho(sync, sequence)
                 if (firstAdoption) onPeerSynchronizationAdopted?.invoke(sync)
-            } else if (sync != null &&
-                !isPureSyn &&
-                adoptedSynchronization == null &&
+            } else if (!isPureSyn &&
+                peerSynchronization == null &&
                 state == State.NEGOTIATING &&
                 (!reliableTransport || (!passiveNegotiation && ack == sentSequence))
             ) {
                 // 发起方收到 SYN|ACK（对端对我们 SYN 的应答，载荷=对端表）：
                 // 只采纳、**不回显**（回显会形成互回 SYN|ACK 的乒乓）。
-                peerSynchronization = sync
-                adoptedSynchronization = sync
-                sync.sessions.firstOrNull { it.kind == CONTROL_KIND }?.let {
-                    adoptedPeerControlSessionId = it.id
-                }
+                adoptPeerSynchronization(sync)
                 // 水位必须同时前移（纯 SYN 分支同样处理）：停在 0 时对端首条数据帧
                 // 会被判成「过期帧」，只回 ack=0——对端发送窗口被这个假 ACK 毒死。
                 lastReceivedInOrder = sequence
@@ -741,11 +790,14 @@ class Iap2LinkEngine(
             }
         }
         if (control and CONTROL_ACKNOWLEDGEMENT != 0 && peerSynchronization != null) {
-            // A passive Wi-Fi link only opens when the peer confirms this round's SYN|ACK.
-            if (reliableTransport && state == State.NEGOTIATING && passiveNegotiation) {
-                val echoWasWritten = !socketWriteFeedback ||
-                    (lastEchoTicket != 0L && inboundWrittenSynAck == lastEchoTicket)
-                if (control and CONTROL_SYNCHRONIZE != 0 || ack != lastEchoOwnSequence || !echoWasWritten) return
+            // A passive link opens only after its own echo was written and acknowledged.
+            val echo = synchronizationEcho
+            if ((reliableTransport || rfcommSynchronizationWriteFeedback) && state == State.NEGOTIATING &&
+                (passiveNegotiation || echo != null)) {
+                if (echo == null) return
+                val echoWasWritten = !trackSynchronizationWrite ||
+                    (echo.writeTicket != 0L && writtenSynAck == echo.writeTicket)
+                if (control and CONTROL_SYNCHRONIZE != 0 || ack != echo.ownSequence || !echoWasWritten) return
             }
             handleAcknowledgement(ack, nowMillis)
         }
@@ -762,6 +814,13 @@ class Iap2LinkEngine(
             if (sessionId == controlSessionId()) completeNegotiationIfPending(nowMillis)
             handleData(sequence, payload!!, sessionId)
         }
+    }
+
+    private fun adoptPeerSynchronization(sync: SynchronizationPayload): Boolean {
+        val firstAdoption = peerSynchronization == null
+        peerSynchronization = sync
+        peerControlSession = sync.sessions.firstOrNull { it.kind == CONTROL_KIND }
+        return firstAdoption
     }
 
     private fun completeNegotiationIfPending(nowMillis: Long) {
@@ -789,14 +848,16 @@ class Iap2LinkEngine(
         sync: SynchronizationPayload,
         peerSequence: Int,
     ) {
-        if (lastEchoPeerSequence != peerSequence) {
-            lastEchoOwnSequence = nextSequence(sentSequence)
-            sentSequence = lastEchoOwnSequence
-            lastEchoPeerSequence = peerSequence
-            if (socketWriteFeedback) lastEchoTicket = ++nextWriteTicket
+        val previous = synchronizationEcho
+        val echo = if (previous != null && previous.peerSequence == peerSequence && previous.peerOffer == sync) {
+            previous
+        } else {
+            sentSequence = nextSequence(sentSequence)
+            val ticket = if (trackSynchronizationWrite) ++nextWriteTicket else 0L
+            SynchronizationEcho(peerSequence, sync, sentSequence, ticket).also { synchronizationEcho = it }
         }
-        if (lastEchoTicket != 0L) socketWrites += SocketWrite(output.size(), lastEchoTicket, cancellable = false)
-        writePacket(ownSyncOf(sync).encode(), lastEchoOwnSequence, CONTROL_SYNCHRONIZE or CONTROL_ACKNOWLEDGEMENT, 0)
+        if (echo.writeTicket != 0L) socketWrites += SocketWrite(output.size(), echo.writeTicket, cancellable = false)
+        writePacket(ownSyncOf(echo.peerOffer).encode(), echo.ownSequence, CONTROL_SYNCHRONIZE or CONTROL_ACKNOWLEDGEMENT, 0)
     }
 
     /**
@@ -877,7 +938,8 @@ class Iap2LinkEngine(
                 die("event queue overflow")
                 return
             }
-            pendingEvents += if (sessionId == controlSessionId()) Event.Control(payload) else Event.FileTransfer(payload)
+            pendingEvents += if (sessionId == controlSessionId()) Event.Control(payload, lastSentAcknowledged)
+                else Event.FileTransfer(payload)
         } else {
             // 上层不消费该会话，仍须累计确认且对重复帧去重，不能让对端窗口被占满。
             unknownSessionDropped++
@@ -904,7 +966,10 @@ class Iap2LinkEngine(
             if (bulk != null) {
                 if (flushLimit == null) return
                 if (!bulk.started) {
-                    if (!allowBulkStart || (bulk.isHud && !allowHudStart) || outputPacketCount >= newBulkOutputLimit) return
+                    // Expiring replies can be staged immediately. Native still fences their first
+                    // byte against ingress and cancellation before committing the sequence.
+                    if ((!allowBulkStart && bulk.firstWriteDeadline == 0L) || (bulk.isHud && !allowHudStart) ||
+                        (!bulk.ordered && outputPacketCount >= newBulkOutputLimit)) return
                     val hudFirst = bulk.isHud
                     val waitForWrite = socketWriteFeedback || (rfcommHudWriteFeedback && hudFirst)
                     val mayStart = bulk.canStart() && if (waitForWrite) {
@@ -933,8 +998,10 @@ class Iap2LinkEngine(
             assignHudSerial(packet)
             trackHudAcknowledgement(packet)
             val trackForRetry = packet.awaitAck && retryCount > 0 && retryTimeout > 0
-            writeDataPacket(packet, needsCompletion = socketWriteFeedback && (trackForRetry || packet.onWritten != null),
+            writeDataPacket(packet, needsCompletion = socketWriteFeedback &&
+                (trackForRetry || packet.onWritten != null || packet.onFileWritten != null),
                 firstAttempt = true)
+            if (!socketWriteFeedback) packet.onFileWritten?.invoke(nowMillis)
             if (!packet.awaitAck) continue // 发后不管：不追踪、不重传（见 sendControl 注释）
             if (trackForRetry) {
                 unacknowledged += packet
@@ -969,7 +1036,7 @@ class Iap2LinkEngine(
     }
 
     /** 出向控制消息的会话 ID：采纳了对端表就用其 control ID（Audi=1），否则本表 10。 */
-    private fun controlSessionId(): Int = adoptedPeerControlSessionId ?: SESSION_CONTROL
+    private fun controlSessionId(): Int = peerControlSession?.id ?: SESSION_CONTROL
 
     private fun retransmitDue(nowMillis: Long) {
         val next = unacknowledged.minByOrNull { it.deadlineMillis ?: Long.MAX_VALUE } ?: return
@@ -1073,8 +1140,14 @@ class Iap2LinkEngine(
     ) {
         if (needsCompletion) {
             packet.writeTicket = ++nextWriteTicket
-            socketWrites += SocketWrite(output.size(), packet.writeTicket, cancellable, hudFirst)
-            if (firstAttempt) packet.onWritten?.let { writeCallbacks[packet.writeTicket] = it }
+            val deadline = if (firstAttempt && cancellable) packet.bulk?.firstWriteDeadline ?: 0 else 0
+            socketWrites += SocketWrite(output.size(), packet.writeTicket, cancellable, hudFirst, deadline)
+            if (firstAttempt && (packet.onWritten != null || packet.onFileWritten != null)) {
+                writeCallbacks[packet.writeTicket] = { writtenAt ->
+                    packet.onWritten?.invoke()
+                    packet.onFileWritten?.invoke(writtenAt)
+                }
+            }
         }
         if (packet.mfi != null && state != State.DEAD) {
             outputContainsMfi = true
@@ -1118,14 +1191,17 @@ class Iap2LinkEngine(
         return true
     }
 
-    private class ReceiveBuffer {
+    private class ReceiveBuffer(private val trackWrittenSynAck: Boolean) {
+        private class IngressSpan(var endsAt: Long, val writtenSynAck: Long)
         private val bytes = ByteArray(0xFFFF + 8)
+        private val ingress = ArrayDeque<IngressSpan>()
         private var head = 0
         private var tail = 0
         var offset = 0L
             private set
 
         val size: Int get() = tail - head
+        val headWrittenSynAck: Long get() = ingress.firstOrNull()?.writtenSynAck ?: 0L
 
         fun remainingCapacity(): Int {
             compact()
@@ -1138,13 +1214,22 @@ class Iap2LinkEngine(
             source: ByteArray,
             offset: Int,
             count: Int,
+            writtenSynAck: Long,
         ) {
             source.copyInto(bytes, tail, offset, offset + count)
             tail += count
+            if (trackWrittenSynAck) {
+                // A split ACK belongs to the write snapshot at its first byte.
+                val end = this.offset + size
+                val previous = ingress.lastOrNull()
+                if (previous != null && previous.writtenSynAck == writtenSynAck) previous.endsAt = end
+                else ingress.addLast(IngressSpan(end, writtenSynAck))
+            }
         }
 
         fun discard(count: Int) {
             offset += count
+            while (ingress.firstOrNull()?.let { it.endsAt <= offset } == true) ingress.removeFirst()
             head += count
             if (head == tail) {
                 head = 0

@@ -26,6 +26,7 @@ internal object MusicArtwork {
     private var attemptedAt = -10_000L
     private var refreshRequested = false
     private var reportedSource = ""
+    val isResolving: Boolean get() = job != null
 
     fun invalidate() { refreshRequested = true; attemptedAt = -10_000L }
     fun clear() { generation++; key=""; cached=null; reportedSource=""; job?.cancel(); job=null; attemptedAt=-10_000L }
@@ -47,7 +48,11 @@ internal object MusicArtwork {
             reportedSource="metadata"
             return embedded
         }
-        if (service == null || job?.isActive == true) return cached
+        if (reportedSource == "metadata") {
+            clear()
+            key = nextKey
+        }
+        if (service == null || isResolving) return cached
         if (cached != null && !refreshRequested) return cached
         if (SystemClock.elapsedRealtime()-attemptedAt < 5_000) return cached
         attemptedAt = SystemClock.elapsedRealtime(); refreshRequested=false
@@ -74,10 +79,11 @@ internal object MusicArtwork {
             main.post {
                 if (generation != requestGeneration || key != requestKey) return@post
                 job=null
+                if (image == null) attemptedAt = SystemClock.elapsedRealtime()
                 if (image != null) { cached=image; reportedSource=source }
                 // 车机 UI 不在跑时静默：断连后系统仍会反复改 session，会把日志刷满（2026-10-31）
                 if (CarUiCaster.running) HyperCarRepo.log("MUSIC-ART: app=$pkg source=$source bitmap=${image?.width ?: 0}x${image?.height ?: 0}")
-                if (image != null) changed()
+                changed()
             }
         }
         return cached

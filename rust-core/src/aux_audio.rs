@@ -357,7 +357,8 @@ impl Controller {
                 });
                 let result = match pause {
                     Ok(()) if !stop.requested.load(Ordering::Acquire) =>
-                        crate::call_audio::run(&session, rate, local, prepared, grant, stop.wait(), &mut call_id, &call_allocated, &mut announced, &mut outcome).await,
+                        crate::call_audio::run(&session, rate, local, prepared, grant, stop.wait(), &mut call_id, &call_allocated,
+                            &mut announced, &mut outcome, (offers.token(), attempt)).await,
                     result => {
                         // Let the phone endpoint close before we report the stop or wait for media cleanup.
                         drop(local);
@@ -408,7 +409,7 @@ impl Controller {
                     drop(transition);
                 }
                 offers.complete(attempt, if result.is_err() { outcome } else { OfferResult::Withdrawn });
-                crate::emit_log(&format!("CALL-AUDIO: telephony cleanup complete offer={attempt}"));
+                crate::emit_log(&format!("CALL-AUDIO: telephony cleanup complete token={} offer={attempt}", offers.token()));
             }
         }));
     }

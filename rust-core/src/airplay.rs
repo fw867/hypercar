@@ -1067,7 +1067,7 @@ async fn bluetooth_handoff_transaction(
     let reply=tokio::select! {
         biased;
         _=stop.notified()=>return None,
-        reply=control.request_with_write_signal("POST","/command",&body,"application/x-apple-binary-plist",&[],Duration::from_secs(3),written)=>reply,
+        reply=control.bluetooth_handoff(&body,written)=>reply,
     };
     if current() { Some(reply) } else { None }
 }

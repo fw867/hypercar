@@ -3,8 +3,10 @@ package io.github.hypercar.net
 import io.github.hypercar.session.PairingEvidence
 import java.util.Base64
 
-/** Historical AP information is a scan preference, never authority to connect on its own. */
+/** A successful session's AP is a join hint for the same receiver and exact SSID. */
 internal object CarWifiApMemory {
+    data class AccessPoint(val bssid: String, val frequency: Int?)
+
     fun key(receiver: String?, ssid: String): String? {
         val car = PairingEvidence.receiverKey(receiver) ?: return null
         if (ssid.isBlank()) return null
@@ -14,17 +16,31 @@ internal object CarWifiApMemory {
 
     fun normalize(bssid: String?): String? = WifiStationIdentity.normalize(bssid)
 
-    /** Shell WifiInfo can describe another STA: match the successful Network's local address. */
-    fun fromStatus(status: String, localAddresses: Set<String>): String? {
+    fun observed(bssid: String?, frequency: Int?): AccessPoint? =
+        normalize(bssid)?.let { AccessPoint(it, frequency?.takeIf { mhz -> mhz in 2400..7125 }) }
+
+    fun decode(value: String?): AccessPoint? =
+        value?.let { observed(it.substringBefore('|'), it.substringAfter('|', "").toIntOrNull()) }
+
+    fun encode(ap: AccessPoint): String = ap.frequency?.let { "${ap.bssid}|$it" } ?: ap.bssid
+
+    /** Shell WifiInfo can describe another STA: match the exact SSID and a unique local address. */
+    fun recordFromStatus(status: String, localAddresses: Set<String>, expectedSsid: String): AccessPoint? {
         if (localAddresses.isEmpty()) return null
         val quoted = Regex("\"(?:\\\\.|[^\"\\\\])*\"")
         val ip = Regex("(?:^|,\\s*)IP:\\s*/?([^,\\s]+)(?=,|$)")
         val completed = Regex("(?:^|,\\s*)Supplicant state:\\s*COMPLETED(?=,|$)")
-        return status.lineSequence().filter { it.startsWith("WifiInfo: ") }.mapNotNull { line ->
-            val fields = quoted.replace(line.removePrefix("WifiInfo: "), "")
+        val frequency = Regex("(?:^|,\\s*)Frequency:\\s*(\\d+)\\s*MHz(?=,|$)", RegexOption.IGNORE_CASE)
+        val header = "WifiInfo: SSID: "
+        return status.lineSequence().filter { it.startsWith(header) }.mapNotNull { line ->
+            val fieldsWithSsid = line.removePrefix(header)
+            val name = quoted.matchAt(fieldsWithSsid, 0) ?: return@mapNotNull null
+            if (name.value.removeSurrounding("\"") != expectedSsid || fieldsWithSsid.getOrNull(name.range.last + 1) != ',')
+                return@mapNotNull null
+            val fields = quoted.replace(fieldsWithSsid.substring(name.range.last + 1), "")
             val address = ip.findAll(fields).toList().singleOrNull()?.groupValues?.get(1)
             if (address !in localAddresses || !completed.containsMatchIn(fields)) null
-            else CarNetworkReuse.parseBssid(line)?.let(::normalize)
+            else observed(CarNetworkReuse.parseBssid(line), frequency.findAll(fields).singleOrNull()?.groupValues?.get(1)?.toIntOrNull())
         }.toList().singleOrNull()
     }
 }

@@ -5,14 +5,17 @@ internal class CtrlInvitation<N : Any>(
     val receivedAtMillis: Long,
     private val epoch: CtrlInvitationInbox.Epoch<N>,
     val receiverId: String?,
+    val verifiedReceiver: String? = null,
+    private val proofIsCurrent: () -> Boolean = { true },
 ) {
     val network: N get() = epoch.network
-    fun isOn(network: N?): Boolean = epoch.isCurrent && epoch.network == network
+    fun isOn(network: N?): Boolean = epoch.isCurrent && epoch.network == network && proofIsCurrent()
 }
 
 /** The advertiser serializes network changes and publication on the same monitor. */
 internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
     private val clockMillis: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val valueIsCurrent: (V) -> Boolean = { true },
     private val publish: (Epoch<N>, V) -> Unit,
 ) {
     companion object { const val CONFIRMATION_WAIT_MILLIS = 2_000L }
@@ -36,14 +39,20 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
     private var retryConfirmationDeadline = Long.MAX_VALUE
     @Volatile var awaitingConfirmation: Boolean = false
         private set
+    @Volatile var awaitingAcknowledgement: Boolean = false
+        private set
 
-    fun select(network: N?): Epoch<N>? {
-        if (current?.network == network) return current
+    fun select(network: N?, replace: Boolean = false): Epoch<N>? {
+        if (!replace && current?.network == network) return current
         current?.isCurrent = false
         current = network?.let { Epoch(it) }
         advertised = false
         localAddresses = emptySet()
         waiting.clear()
+        if (replace) {
+            acknowledging.clear()
+            awaitingAcknowledgement = false
+        }
         awaitingConfirmation = false
         latest.set(null)
         return current
@@ -54,12 +63,16 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
 
     fun beginAcknowledgement(receipt: Receipt<N>): Boolean =
         !connectRequestsRetired && clockMillis() < retryConfirmationDeadline &&
-            current === receipt.epoch && acknowledging.add(receipt)
+            current === receipt.epoch && acknowledging.add(receipt).also { if (it) awaitingAcknowledgement = true }
 
-    fun finishAcknowledgement(receipt: Receipt<N>) { acknowledging.remove(receipt) }
+    fun finishAcknowledgement(receipt: Receipt<N>) {
+        acknowledging.remove(receipt)
+        awaitingAcknowledgement = acknowledging.isNotEmpty()
+    }
 
     fun acknowledge(receipt: Receipt<N>, local: A, value: V) {
         if (!acknowledging.remove(receipt)) return
+        awaitingAcknowledgement = acknowledging.isNotEmpty()
         offer(receipt, local, value)
     }
 
@@ -103,6 +116,8 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
 
     private fun flush(epoch: Epoch<N>) {
         if (retryConfirmationDeadline != Long.MAX_VALUE) expireConfirmation()
+        waiting.entries.removeAll { !valueIsCurrent(it.value.value) }
+        awaitingConfirmation = waiting.isNotEmpty()
         if (!advertised) return
         val next = localAddresses.mapNotNull(waiting::get).maxByOrNull { it.sequence } ?: return
         published = next.sequence
@@ -114,7 +129,7 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
 
     private fun expireConfirmation() {
         val now = clockMillis()
-        waiting.entries.removeAll { now >= minOf(it.value.expiresAt, retryConfirmationDeadline) }
+        waiting.entries.removeAll { now >= minOf(it.value.expiresAt, retryConfirmationDeadline) || !valueIsCurrent(it.value.value) }
         awaitingConfirmation = waiting.isNotEmpty()
     }
 }

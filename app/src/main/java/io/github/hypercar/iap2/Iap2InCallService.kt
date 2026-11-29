@@ -1,0 +1,235 @@
+package io.github.hypercar.iap2
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.telecom.Call
+import android.telecom.InCallService
+import android.telecom.PhoneAccount
+import android.telecom.TelecomManager
+import android.telephony.TelephonyManager
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** Telecom binds this non-UI service when Android permits the companion to access its calls. */
+class Iap2InCallService : InCallService() {
+    private data class Entry(val id: String, val callback: Call.Callback)
+    private val entries = linkedMapOf<Call, Entry>()
+
+    override fun onBind(intent: Intent): IBinder? = super.onBind(intent)?.also {
+        active = this
+        reports = null
+        confirmedIdleAt = null
+    }
+
+    override fun onUnbind(intent: Intent): Boolean {
+        clear()
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        clear()
+        super.onDestroy()
+    }
+
+    override fun onCallAdded(call: Call) {
+        if (call in entries) return
+        val callback = object : Call.Callback() {
+            override fun onStateChanged(call: Call, state: Int) = publish()
+            override fun onDetailsChanged(call: Call, details: Call.Details) = publish()
+            override fun onParentChanged(call: Call, parent: Call?) = publish()
+            override fun onChildrenChanged(call: Call, children: MutableList<Call>) = publish()
+        }
+        entries[call] = Entry(UUID.randomUUID().toString(), callback)
+        call.registerCallback(callback, handler)
+        publish()
+    }
+
+    override fun onCallRemoved(call: Call) {
+        entries.remove(call)?.let { call.unregisterCallback(it.callback) }
+        if (entries.isEmpty() && active === this) confirmedIdleAt = millis()
+        publish()
+    }
+
+    private fun clear() {
+        if (active === this) {
+            active = null
+            reports = null
+        }
+        entries.forEach { (call, entry) -> call.unregisterCallback(entry.callback) }
+        entries.clear()
+    }
+
+    private fun publish() {
+        if (active === this) {
+            if (entries.isNotEmpty()) confirmedIdleAt = null
+            reports = entries.mapNotNull { (call, entry) -> call.report(entry.id) }
+                .takeIf { it.size == entries.size }
+        }
+    }
+
+    private fun Call.report(id: String): Iap2CallReport? {
+        val state = stateOf() ?: return null
+        val detail = details ?: return null
+        return Iap2CallReport(
+            state, id,
+            detail.handle?.takeIf { detail.handlePresentation == TelecomManager.PRESENTATION_ALLOWED && it.scheme == "tel" }
+                ?.schemeSpecificPart.clean(),
+            detail.callerDisplayName?.takeIf { detail.callerDisplayNamePresentation == TelecomManager.PRESENTATION_ALLOWED }
+                .clean(),
+            if (Build.VERSION.SDK_INT >= 29) when (detail.callDirection) {
+                Call.Details.DIRECTION_INCOMING -> 1
+                Call.Details.DIRECTION_OUTGOING -> 2
+                else -> null
+            } else null,
+            service = 1.takeIf { detail.accountHandle?.let { handle ->
+                runCatching {
+                    getSystemService(TelecomManager::class.java)?.getPhoneAccount(handle)
+                        ?.hasCapabilities(PhoneAccount.CAPABILITY_SIM_SUBSCRIPTION)
+                }.getOrNull()
+            } == true },
+            conference = parent != null || detail.hasProperty(Call.Details.PROPERTY_CONFERENCE),
+            startedSeconds = detail.connectTimeMillis.takeIf { it > 0 }?.div(1000),
+            canHold = detail.can(Call.Details.CAPABILITY_HOLD),
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun Call.stateOf(): Iap2CallState? = when (state) {
+        Call.STATE_NEW, Call.STATE_SELECT_PHONE_ACCOUNT, Call.STATE_DIALING -> Iap2CallState.SENDING
+        Call.STATE_CONNECTING -> Iap2CallState.CONNECTING
+        Call.STATE_RINGING -> Iap2CallState.RINGING
+        Call.STATE_ACTIVE -> Iap2CallState.ACTIVE
+        Call.STATE_HOLDING -> Iap2CallState.HELD
+        Call.STATE_DISCONNECTING -> Iap2CallState.DISCONNECTING
+        Call.STATE_DISCONNECTED -> Iap2CallState.DISCONNECTED
+        else -> null
+    }
+
+    private fun perform(command: Iap2CallCommand, current: () -> Boolean): Boolean {
+        val calls = entries.keys.filter { it.stateOf() != Iap2CallState.DISCONNECTED }
+        // Actions are global to the phone audio or operate on a Telecom Call handle.
+        if (calls.any { it.details?.isEmergencyOrUnknown() != false } || !current()) return false
+        fun target(id: String?, eligible: (Call) -> Boolean): Call? = calls.singleOrNull { call ->
+            (id == null || entries[call]?.id == id) && eligible(call)
+        }
+        return when (command) {
+            is Iap2CallCommand.Accept -> {
+                if (command.endAndAccept) return false // Telecom has no atomic end-and-answer API for companions.
+                target(command.id) { it.stateOf() == Iap2CallState.RINGING }?.answer(0) ?: return false
+                true
+            }
+            is Iap2CallCommand.End -> {
+                val call = if (command.id == null) calls.singleOrNull() else target(command.id) { true }
+                when (call?.stateOf()) {
+                    Iap2CallState.RINGING -> call.reject(false, null)
+                    Iap2CallState.ACTIVE, Iap2CallState.HELD, Iap2CallState.CONNECTING, Iap2CallState.SENDING ->
+                        call.disconnect()
+                    else -> return false
+                }
+                true
+            }
+            is Iap2CallCommand.Hold -> {
+                val state = if (command.held) Iap2CallState.ACTIVE else Iap2CallState.HELD
+                val call = target(command.id) { it.stateOf() == state && it.details.can(Call.Details.CAPABILITY_HOLD) }
+                    ?: return false
+                if (command.held) call.hold() else call.unhold()
+                true
+            }
+            is Iap2CallCommand.Mute -> {
+                if (target(null) { it.stateOf() == Iap2CallState.ACTIVE } == null) return false
+                setMuted(command.muted)
+                true
+            }
+            Iap2CallCommand.Swap -> {
+                if (calls.size != 2 || target(null) {
+                        it.stateOf() == Iap2CallState.ACTIVE && it.details.can(Call.Details.CAPABILITY_HOLD)
+                    } == null) return false
+                val held = target(null) { it.stateOf() == Iap2CallState.HELD && it.details.can(Call.Details.CAPABILITY_HOLD) }
+                    ?: return false
+                held.unhold()
+                true
+            }
+            is Iap2CallCommand.Dial -> false
+        }
+    }
+
+    private fun Call.Details.isEmergencyOrUnknown(): Boolean =
+        hasProperty(Call.Details.PROPERTY_EMERGENCY_CALLBACK_MODE) ||
+            (Build.VERSION.SDK_INT >= 29 && hasProperty(Call.Details.PROPERTY_NETWORK_IDENTIFIED_EMERGENCY_CALL)) ||
+            hasProperty(Call.Details.PROPERTY_SELF_MANAGED) ||
+            handle?.takeIf { it.scheme == "tel" }?.schemeSpecificPart?.let { number ->
+                getSystemService(TelephonyManager::class.java)?.isEmergencyNumber(number)
+            } != false
+
+    companion object {
+        private val handler by lazy { Handler(Looper.getMainLooper()) }
+        private val pending = AtomicBoolean()
+        @Volatile private var active: Iap2InCallService? = null
+        @Volatile private var reports: List<Iap2CallReport>? = null
+        @Volatile private var confirmedIdleAt: Long? = null
+        private var lastDialAt: Long? = null
+
+        internal fun snapshot(): List<Iap2CallReport>? = reports ?: confirmedIdleAt
+            ?.takeIf { millis() - it < 2_500 }?.let { emptyList() }
+
+        internal fun hasPhoneStatePermission(context: Context): Boolean =
+            context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+
+        internal fun hasManageOngoingCallsPermission(context: Context): Boolean = runCatching {
+            context.getSystemService(TelecomManager::class.java)?.hasManageOngoingCallsPermission() == true
+        }.getOrDefault(false)
+
+        internal fun access(context: Context): Iap2CallAccess = Iap2CallAccess(
+            phoneState = hasPhoneStatePermission(context),
+            callPhone = context.checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED,
+            manageOngoingCalls = hasManageOngoingCallsPermission(context),
+        )
+
+        internal fun dispatch(context: Context, command: Iap2CallCommand, current: () -> Boolean) {
+            val service = active
+            val expected = reports
+            val received = millis()
+            if (command !is Iap2CallCommand.Dial && (service == null || expected.isNullOrEmpty())) return
+            if (!pending.compareAndSet(false, true)) return
+            if (!handler.post {
+                fun mayApply() = millis() - received < 1_000 && active === service && reports == expected && current()
+                try {
+                    runCatching {
+                        if (mayApply() && access(context).allows(command) && mayApply()) {
+                            if (command is Iap2CallCommand.Dial) dial(context, command.number, ::mayApply)
+                            else service?.perform(command, ::mayApply)
+                        }
+                    }
+                } finally {
+                    pending.set(false)
+                }
+            }) {
+                pending.set(false)
+            }
+        }
+
+        @Suppress("MissingPermission") // Both permissions are checked immediately before using Telecom.
+        private fun dial(context: Context, number: String, current: () -> Boolean): Boolean {
+            if (context.checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED ||
+                context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED ||
+                lastDialAt?.let { millis() - it < 5_000 } == true) return false
+            val telecom = context.getSystemService(TelecomManager::class.java) ?: return false
+            if (telecom.isInCall || context.getSystemService(TelephonyManager::class.java)?.isEmergencyNumber(number) != false ||
+                !current()) return false
+            lastDialAt = millis()
+            telecom.placeCall(Uri.fromParts("tel", number, null), Bundle())
+            return true
+        }
+
+        private fun String?.clean() = this?.substringBefore('\u0000')?.trim()?.take(96)?.takeIf { it.isNotEmpty() }
+        private fun millis() = System.nanoTime() / 1_000_000L
+    }
+}

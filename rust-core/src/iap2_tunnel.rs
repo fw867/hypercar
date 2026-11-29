@@ -77,8 +77,8 @@ impl Tunnel {
                 }
             } else { 0 };
             self.cipher.commit_encrypt(counter);
-            if let Some(start) = start.filter(|start| start.syn_ack) {
-                start.finish_syn_ack(wire.len(), offset, || self.socket.writable(), |at| self.socket.try_write(&wire[at..])).await?;
+            if let Some(start) = start.filter(|start| start.tracks_write()) {
+                start.finish_tracked(wire.len(), offset, || self.socket.writable(), |at| self.socket.try_write(&wire[at..])).await?;
             } else {
                 self.socket.write_all(&wire[offset..]).await?;
             }

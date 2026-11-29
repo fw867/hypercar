@@ -124,6 +124,7 @@ pub(crate) fn token_for_test() -> Option<i64> { OFFER.lock().as_ref().map(|inbox
 pub(crate) struct Offers { token: i64, pub rx: mpsc::Receiver<Offer> }
 
 impl Offers {
+    pub(crate) fn token(&self) -> i64 { self.token }
     pub fn arm(format: Format) -> Self {
         let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(1);
@@ -243,8 +244,9 @@ fn accept(format: Format, id: i64, row: &Value) -> Result<(u16, Option<u16>), St
 
 pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStream, prepared: Vec<PreparedFormat>,
     loss_generation: u64, stop: impl std::future::Future<Output = ()>, allocated: &mut Option<i64>,
-    pending: &AtomicBool, announced: &mut bool, outcome: &mut OfferResult,
+    pending: &AtomicBool, announced: &mut bool, outcome: &mut OfferResult, diagnostics: (i64, i64),
 ) -> Result<(), String> {
+    let (token, offer) = diagnostics;
     let mut ownership = session.control.buffered_ownership.subscribe();
     let valid = |state: &crate::buffered_ownership::Ownership| state.owned && state.losses == loss_generation;
     if !valid(&ownership.borrow()) {
@@ -391,7 +393,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
         }
     };
     *outcome = OfferResult::SameRate;
-    crate::emit_log(&format!("CALL-AUDIO: telephony SETUP ready type={TYPE} phoneRate={phone_rate} rate={} channels={} codec={:?}",
+    crate::emit_log(&format!("CALL-AUDIO: telephony SETUP ready token={token} offer={offer} stream={id} type={TYPE} phoneRate={phone_rate} rate={} channels={} codec={:?}",
         format.rate, format.channels, format.codec));
     let uplink_ownership = ownership.clone();
     let phone_fd = local.as_raw_fd();
@@ -489,7 +491,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
                     };
                     let Some(deadline) = speaker_receipt.lock().confirmed(&report[..size], receipt_clock()) else { continue; };
                     if !receipt_logged {
-                        crate::emit_log(&format!("CALL-AUDIO: car confirmed telephony downlink RTP stream={id}"));
+                        crate::emit_log(&format!("CALL-AUDIO: car confirmed telephony downlink RTP token={token} offer={offer} stream={id}"));
                         receipt_logged = true;
                     }
                     let deadline_ms = deadline.as_millis() as u64;

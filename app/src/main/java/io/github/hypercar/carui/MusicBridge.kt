@@ -74,6 +74,7 @@ data class NowPlaying(
     val album: String = "",
     val playbackStatus: Int = 0,
     val mediaDetails: MediaPlaybackDetails = MediaPlaybackDetails(),
+    val artworkPending: Boolean = false,
 )
 
 data class MediaPlaybackDetails(
@@ -980,6 +981,7 @@ object MusicBridge {
                 else -> 0
             },
             albumArt = art,
+            artworkPending = art == null && MusicArtwork.isResolving,
             playing = ps?.state == PlaybackState.STATE_PLAYING,
             positionMs = positionOf(ps),
             durationMs = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L,

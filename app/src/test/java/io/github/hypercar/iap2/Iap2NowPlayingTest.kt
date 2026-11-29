@@ -4,6 +4,177 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Iap2NowPlayingTest {
+    private class WifiFiles : Iap2NowPlayingSession.WifiFiles {
+        val setups = mutableListOf<Pair<ByteArray, (Long) -> Unit>>()
+        val setupGuards = mutableListOf<() -> Boolean>()
+        val setupMetadata = mutableListOf<ByteArray>()
+        val cancellations = mutableListOf<Pair<ByteArray, ((Long) -> Unit)?>>()
+        val data = mutableListOf<ByteArray>()
+        val dataWritten = mutableListOf<((Long) -> Unit)?>()
+        var rejectFiles = false
+        var rejectMetadata = false
+        data class Metadata(val body: ByteArray, val canStart: () -> Boolean, val discard: () -> Unit, val written: () -> Unit)
+        val metadata = mutableListOf<Metadata>()
+
+        override fun queueMetadata(metadata: ByteArray, canStart: () -> Boolean,
+            onDiscarded: () -> Unit, onWritten: () -> Unit): Boolean {
+            if (rejectMetadata) return false
+            this.metadata += Metadata(metadata, canStart, onDiscarded, onWritten)
+            return true
+        }
+
+        override fun queueSetup(metadata: ByteArray, setup: ByteArray, canStart: () -> Boolean,
+            onDiscarded: () -> Unit, onWritten: (Long) -> Unit): Boolean {
+            setups += setup to onWritten
+            setupGuards += canStart
+            setupMetadata += metadata
+            return true
+        }
+
+        override fun queueFile(bytes: ByteArray, onWritten: ((Long) -> Unit)?): Boolean {
+            if (rejectFiles) return false
+            cancellations += bytes to onWritten
+            return true
+        }
+
+        override fun queueData(bytes: ByteArray, canStart: () -> Boolean, onDiscarded: () -> Unit,
+            onWritten: ((Long) -> Unit)?): Boolean {
+            if (rejectFiles) return false
+            data += bytes
+            dataWritten += onWritten
+            return true
+        }
+
+        override fun isCurrentTrack(track: Iap2NowPlayingTrack) = true
+    }
+
+    @Test fun wifiTextRetriesAdmissionAndQueuedTextCannotOutliveItsSubscription() {
+        val wifi = WifiFiles()
+        val session = subscribed { Iap2NowPlaying(title = "same track", status = 1) }
+        wifi.rejectMetadata = true
+        session.poll(0, 2048, true, wifi)
+        assertTrue(wifi.metadata.isEmpty())
+        wifi.rejectMetadata = false
+        session.poll(1, 2048, true, wifi)
+        val previous = wifi.metadata.single()
+        assertTrue(previous.canStart())
+        session.handle(Iap2Csm.Frame(0x5000, byteArrayOf(0,8,0,1,0,4,0,0)))
+        assertFalse(previous.canStart())
+        previous.discard()
+        session.poll(2, 2048, true, wifi)
+        val current = wifi.metadata.last()
+        assertEquals(listOf(1), Iap2Csm.parseParams(current.body).map { it.id })
+        assertTrue(current.canStart())
+        session.handle(frame(0x5002))
+        assertFalse(current.canStart())
+    }
+
+    @Test fun withdrawnArtworkFieldInvalidatesAQueuedSetupBeforeItsFirstWrite() {
+        val wifi = WifiFiles()
+        val session = subscribed { Iap2NowPlaying(title = "same track", artwork = byteArrayOf(1)) }
+        session.poll(0, 2048, true, wifi)
+        assertTrue(wifi.setupGuards.single()())
+        session.handle(Iap2Csm.Frame(0x5000, byteArrayOf(0,8,0,0,0,4,0,1)))
+        assertFalse(wifi.setupGuards.single()())
+    }
+
+    @Test fun missingCoverAfterARealCoverCreatesOneExplicitEmptyTransferWithANewId() {
+        val wifi = WifiFiles()
+        var state = Iap2NowPlaying(title = "covered", artwork = byteArrayOf(1))
+        val session = subscribed { state }
+        session.poll(0, 2048, true, wifi)
+        val first = wifi.setups.single()
+        first.second(1)
+        session.fileResponse(byteArrayOf(first.first[0], 1), 2)
+        session.poll(3, 2048, true, wifi)
+        wifi.dataWritten.single()?.invoke(3)
+        session.fileResponse(byteArrayOf(first.first[0], 5), 4)
+        state = state.copy(title = "uncovered", artwork = null, artworkPending = true)
+        session.poll(100, 2048, true, wifi)
+        assertEquals(1, wifi.setups.size)
+        wifi.metadata.single().written()
+        state = state.copy(artworkPending = false)
+        session.poll(200, 2048, true, wifi)
+        val (empty, wroteSetup) = wifi.setups.last()
+        assertEquals(2, wifi.setups.size)
+        assertNotEquals(first.first[0], empty[0])
+        assertEquals(empty[0].toInt() and 255, artId(wifi.setupMetadata.last()))
+        assertArrayEquals(byteArrayOf(empty[0], 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2), empty)
+        wroteSetup(201)
+        session.fileResponse(byteArrayOf(empty[0], 1), 202)
+        session.poll(203, 2048, true, wifi)
+        assertArrayEquals(byteArrayOf(empty[0], 0xc0.toByte()), wifi.data.last())
+        wifi.dataWritten.last()?.invoke(204)
+        session.fileResponse(byteArrayOf(empty[0], 5), 205)
+        session.poll(1_000, 2048, true, wifi)
+        assertEquals(2, wifi.setups.size)
+    }
+
+    @Test fun finalChunkHasIndependentWriteAndSuccessDeadlines() {
+        val wifi = WifiFiles()
+        val state = Iap2NowPlaying(title = "cover", artwork = byteArrayOf(1))
+        val session = subscribed { state }
+        session.poll(0, 2048, true, wifi)
+        val (setup, wroteSetup) = wifi.setups.single()
+        wroteSetup(1)
+        session.fileResponse(byteArrayOf(setup[0], 1), 2)
+        session.poll(3, 2048, true, wifi)
+        session.poll(6_000, 2048, true, wifi)
+        assertTrue(wifi.cancellations.isEmpty())
+        wifi.dataWritten.single()!!.invoke(6_001)
+        session.fileResponse(byteArrayOf(setup[0], 5), 10_999)
+        assertFalse(session.hasFileWork)
+    }
+
+    @Test fun wifiArtworkTimeoutStartsAtSetupWriteAndRetriesSameImageOnceAfterCancelWrites() {
+        val wifi = WifiFiles()
+        val state = Iap2NowPlaying(title = "cover", artwork = byteArrayOf(7, 8))
+        val session = Iap2NowPlayingSession({ state })
+        session.authenticated()
+        session.handle(Iap2Csm.Frame(0x5000, byteArrayOf()))
+        session.poll(0, 2048, true, wifi)
+        session.poll(6_000, 2048, true, wifi)
+        assertEquals(1, wifi.setups.size)
+        assertTrue(wifi.cancellations.isEmpty())
+        val first = wifi.setups.single()
+        first.second(6_000)
+        wifi.rejectFiles = true
+        session.poll(11_001, 2048, true, wifi)
+        assertTrue(wifi.cancellations.isEmpty())
+        wifi.rejectFiles = false
+        session.poll(11_002, 2048, true, wifi)
+        assertArrayEquals(byteArrayOf(first.first[0], 2), wifi.cancellations.single().first)
+        session.poll(11_200, 2048, true, wifi)
+        assertEquals(1, wifi.setups.size)
+        wifi.cancellations.single().second!!.invoke(11_200)
+        session.poll(11_201, 2048, true, wifi)
+        val retry = wifi.setups.last()
+        assertEquals(2, wifi.setups.size)
+        assertNotEquals(first.first[0], retry.first[0])
+        retry.second(11_201)
+        session.poll(16_202, 2048, true, wifi)
+        wifi.cancellations.last().second!!.invoke(16_202)
+        session.poll(16_403, 2048, true, wifi)
+        assertEquals(2, wifi.setups.size)
+    }
+
+    @Test fun wifiArtworkDataRetriesAtTheSameOffsetWhenAdmissionFails() {
+        val wifi = WifiFiles()
+        val session = Iap2NowPlayingSession({ Iap2NowPlaying(title = "cover", artwork = byteArrayOf(7, 8)) })
+        session.authenticated()
+        session.handle(Iap2Csm.Frame(0x5000, byteArrayOf()))
+        session.poll(0, 2048, true, wifi)
+        val setup = wifi.setups.single()
+        setup.second(1)
+        session.fileResponse(byteArrayOf(setup.first[0], 1), 2)
+        wifi.rejectFiles = true
+        session.poll(3, 2048, true, wifi)
+        assertTrue(wifi.data.isEmpty())
+        wifi.rejectFiles = false
+        session.poll(4, 2048, true, wifi)
+        assertArrayEquals(byteArrayOf(setup.first[0], 0xc0.toByte(), 7, 8), wifi.data.single())
+    }
+
     @Test fun bothEmptyHandshakeTimeoutsReleaseRealCoverAndIgnoreLateOldReplies() {
         for (started in listOf(false,true)) {
             var state=Iap2NowPlaying(artwork=byteArrayOf(7,8))

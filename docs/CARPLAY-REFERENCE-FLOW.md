@@ -44,7 +44,7 @@ sequenceDiagram
 
 盒子二次上车先拿到接口地址，再发布控制服务。Android 本地热点请求返回已关联网络后，App 在原入网总时限内继续等地址，最多 12 秒；系统没有确认关联时，原有已核实网络的补查窗口为 3 秒。已知热点唤醒、服务发布和进程绑网都会核验可用地址。IPv6 链路本地地址可用于车机局域网，IPv4 的 169.254/16 自分配地址不作为该流程的入网完成依据。
 
-iAP2 Sample Source R1 的 ACK 处理会拒绝越过半序号空间的旧累计确认。盒子的 Wi-Fi 成功样本也显示车机逐步确认已写出的业务帧。HyperCar 对已建立且启用发送窗口的蓝牙和 Wi-Fi 链路分别验证累计 ACK，只推进到实际已发送的序号，重传队列只移除本次被确认的帧。处理涵盖 255→0 回绕、双通道迟到确认及窄窗口。盒子对照见 [累计 ACK 样本](BMW-BOX-CARPLAY-FLOW.md#L216)。
+iAP2 Sample Source R1 的 ACK 处理会拒绝越过半序号空间的旧累计确认。盒子的 Wi-Fi 成功样本也显示车机逐步确认已写出的业务帧。HyperCar 对已建立且启用发送窗口的蓝牙和 Wi-Fi 链路分别验证累计 ACK，只推进到实际已发送的序号，重传队列只移除本次被确认的帧。处理涵盖 255→0 回绕、双通道迟到确认及窄窗口。盒子对照见 [累计 ACK 样本](BMW-BOX-CARPLAY-FLOW.md#cumulative-ack)。
 
 | 阶段 | R14G17 接收端参考 | HyperCar 当前路径 |
 | --- | --- | --- |
@@ -59,7 +59,7 @@ iAP2 Sample Source R1 的 ACK 处理会拒绝越过半序号空间的旧累计�
 ## 与旧设备点击失败直接相关的发现
 
 1. **设备身份和服务端点有各自的状态。** 参考客户端按 TXT `id` 归并设备；服务离开活动列表后，Wi‑Fi 服务仍可能留在缓存。服务从缓存恢复为活动时会重新解析主机和端口。对活动服务发邀请失败，也会触发重新解析及 Bonjour 确认；非活动服务失败时则清理失效条目。由此可以分别检验「旧条目匹配失败」和「匹配成功但用了旧端点」。参考代码见 `CarPlayControlClient.c` 576、609、643、738、1265、1433、1515 行。
-2. **iPhone 6s 样本把型号 TXT 与控制服务放在同一个应答包。** 2026-11-11 首连与二次连接的原始 IPv4/IPv6 抓包中，带 `model=N71AP` 的应答都同时携带 `_carplay-ctrl._tcp` 的 PTR、SRV 和 TXT。型号是另一个 DNS 名称下的记录。R14G17 集成指南和 Bonjour 说明未要求此记录，参考控制客户端用 `id` 归并设备，盒子的控制服务注册只写 `id` 和 `srcvers`。HyperCar 按盒子注册控制服务，撤除主动发送型号 TXT 的实验。 [盒子 mDNS 对照](BMW-BOX-CARPLAY-FLOW.md#L385)
+2. **iPhone 6s 样本把型号 TXT 与控制服务放在同一个应答包。** 2026-11-11 首连与二次连接的原始 IPv4/IPv6 抓包中，带 `model=N71AP` 的应答都同时携带 `_carplay-ctrl._tcp` 的 PTR、SRV 和 TXT。型号是另一个 DNS 名称下的记录。R14G17 集成指南和 Bonjour 说明未要求此记录，参考控制客户端用 `id` 归并设备，盒子的控制服务注册只写 `id` 和 `srcvers`。HyperCar 按盒子注册控制服务，撤除主动发送型号 TXT 的实验。 [盒子 mDNS 对照](BMW-BOX-CARPLAY-FLOW.md#discovery-and-invitation)
 3. **旧端点假设可以用目的地址和端口证实。** HyperCar 在同一个 advertiser 内尽量复用 listener 端口，网络更换时尝试复用；停止后该对象的前一端口清零。稳定的 TXT `id` 并不保证跨进程继续使用相同的 SRV 主机名或端口。由车机发出的 `known-answer` 先看记录类型：仅有 PTR 表示车机知道服务实例名，带 SRV 才能看到它声明缓存的主机与端口，实际选用端点还要对照 TCP SYN。 [端口复用路径](../app/src/main/java/io/github/hypercar/net/CarPlayCtrlAdvertiser.kt#L140) · [结束清理](../app/src/main/java/io/github/hypercar/net/CarPlayCtrlAdvertiser.kt#L585)
 4. **成功路径证明了阶段顺序。** 11 月 11 日的 iPhone 二次连接先见经典 ACL，再开始发布 ctrl，之后才收到车机的 HTTP 邀请。11 月 22 日 18:04 的 HyperCar 旧样本中，车机的 mDNS 查询已带手机实例 PTR。按用户描述，第一次经典连接和邀请对应「连接新设备」选择手机的阶段；日志没有该车机操作的独立时间戳。这次复用了 Bluetooth Link Key 和 AirPlay 配对。该轮手动重发后来核对为实际跳过，不能用于判断 605 加型号后的结果。相关实车样本位置见下文。
 

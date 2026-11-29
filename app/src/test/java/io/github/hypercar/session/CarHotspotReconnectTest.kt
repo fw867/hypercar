@@ -20,6 +20,43 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarHotspotReconnectTest {
+    @Test fun aDeliveredCachedRequestMatchesOnlyTheSameCarsCompatibleCredentials() {
+        val peer = "10:11:22:33:44:55"
+        val cached = CarHotspotReconnect.Credentials("CAR-WIFI", "my-passphrase", 2)
+        val current = CarPlayEndpoint(cached.ssid, cached.passphrase, 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = BluetoothHotspot.fromPeer(peer, cached.ssid), wifiSecurityType = 2, wifiChannel = 157)
+        assertTrue(cached.matchesLiveReport(peer, current))
+        assertTrue(cached.matchesLiveReport(peer, current.copy(wifiChannel = 149)))
+        assertFalse(cached.matchesLiveReport(peer, current.copy(passphrase = "new-passphrase")))
+        assertFalse(cached.matchesLiveReport(peer, current.copy(wifiSecurityType = 4)))
+        assertFalse(cached.matchesLiveReport(peer,
+            current.copy(bluetoothHotspot = BluetoothHotspot.fromPeer("10:11:22:33:44:56", cached.ssid))))
+    }
+
+    @Test fun channelOnlyUpdateRetriesAnUnfinishedJoinForTheSameHotspot() {
+        val hotspot = checkNotNull(BluetoothHotspot.fromPeer("10:11:22:33:44:55", "CAR-WIFI"))
+        val old = CarPlayEndpoint(hotspot.ssid, "passphrase", 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = hotspot, wifiChannel = 149)
+        val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.passphrase != null })
+        assertTrue(inbox.offer(old.copy(wifiChannel = 0)))
+        assertFalse(inbox.joinChannelChanged(old))
+        assertTrue(inbox.offer(old.copy(wifiChannel = 157)))
+        assertTrue(inbox.shouldRetryJoin(old, checkJoinChannel = true))
+        assertFalse(inbox.shouldRetryJoin(old))
+        assertFalse(inbox.joinChannelChanged(old.copy(wifiChannel = 157)))
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun wifiEventWakesEndpointWaitWithoutWaitingForThePollTick() = kotlinx.coroutines.test.runTest {
+        val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.passphrase != null })
+        val changes = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+        changes.trySend(Unit).getOrThrow()
+        val start = testScheduler.currentTime
+        assertNull(inbox.receive(1_000, changes))
+        assertEquals(start, testScheduler.currentTime)
+        changes.close()
+    }
+
     @Test fun onlyAutomaticCacheRestoreGivesSavedSystemWifiAnAssociationWindow() {
         val edge = CarHotspotReconnect.AclTrigger.Edge("AA:BB:CC:DD:EE:01", 10_000)
         assertEquals(6_000L, CarHotspotReconnect.systemAutojoinWaitMillis(edge, 12_000, true))
@@ -197,6 +234,27 @@ class CarHotspotReconnectTest {
         assertFalse(inbox.canStopAfterWifiLoss(oldPassword, replacementAllowed = false) { oldRequestIsCurrent })
         assertTrue(inbox.canStopAfterWifiLoss(CarWifiRequestIdentity(hotspot.ssid, "new-passphrase"),
             replacementAllowed = true) { true })
+    }
+
+    @Test fun newCredentialsRevokeCtrlBeforeTheyCanBeTakenFromTheInbox() {
+        val hotspot = checkNotNull(BluetoothHotspot.fromPeer(receiver, "CAR-WIFI"))
+        val proof = io.github.hypercar.net.CtrlNetworkProof<String>()
+        proof.select("network")
+        val revision = proof.revision()
+        assertTrue(proof.confirm("network", revision))
+        val oldTicket = proof.ticket("network")
+        val inbox = CarHotspotReconnect.EndpointInbox(
+            onFreshCredentialsEnqueued = { proof.revoke() },
+            hasFreshCredentials = { it.canRequestHotspot(hotspot) },
+        )
+        val old = CarPlayEndpoint(hotspot.ssid, "old-passphrase", 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = hotspot)
+        val next = old.copy(passphrase = "new-passphrase")
+        assertTrue(inbox.offer(next))
+        assertFalse(proof.isCurrent(oldTicket))
+        assertEquals(next, inbox.poll())
+        assertNull(inbox.ctrlRevisionFor(old, proof::revision))
+        assertEquals(proof.revision(), inbox.ctrlRevisionFor(next, proof::revision))
     }
 
     @Test fun nativeAdoptionAndCredentialPublicationShareOneCommitLock() = runBlocking {

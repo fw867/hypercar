@@ -262,33 +262,42 @@ internal class CarScoRoute(private val address: String, private val onConnected:
         if (address.equals(device, ignoreCase = true)) state.updateAndGet { it.copy(reportedConnected = false) }
     }
 
-    fun reconcileAfterProfileReconnect(before: Snapshot, profileSco: Boolean?, selectedSco: Boolean?): Boolean? {
-        // A false headset response can mean IPC failure. Require an actual non-SCO call route to clear the latch.
+    fun reconcileObservation(before: Snapshot, profileSco: Boolean?, selectedSco: Boolean?): Boolean? {
+        // BluetoothHeadset returns false on some IPC failures. Only the actual route can prove release.
         val observed = if (profileSco == true) true else selectedSco
         if (state.get() !== before) return null
-        if (before.reportedConnected && observed == false) {
-            if (!state.compareAndSet(before, before.copy(reportedConnected = false))) return null
+        if (observed != null && before.reportedConnected != observed) {
+            val next = if (observed) Snapshot(before.generation + 1, true)
+                else before.copy(reportedConnected = false)
+            if (!state.compareAndSet(before, next)) return null
+            if (observed) onConnected(next.generation)
         }
         return observed
     }
 
-    fun mayStart(offeredAt: Long, scoConnected: () -> Boolean): Boolean {
+    fun mayStart(offeredAt: Long, scoConnected: () -> Boolean?): Boolean {
         val initial = state.get()
         if (offeredAt != initial.generation || initial.reportedConnected) return false
-        if (scoConnected()) {
-            val next = initial.copy(generation = initial.generation + 1)
-            if (state.compareAndSet(initial, next)) onConnected(next.generation)
+        val observed = scoConnected()
+        if (observed == true) {
+            reconcileObservation(initial, profileSco = true, selectedSco = null)
             return false
         }
+        // Once this car had SCO, require a fresh release proof before reopening AirPlay.
+        if (offeredAt != 0L && observed == null) return false
         return state.get().let { it.generation == offeredAt && !it.reportedConnected }
+    }
+
+    companion object {
+        fun confirmsRelease(currentNonCarRoute: Boolean, carScoPortListed: Boolean, bluetoothScoOn: Boolean?): Boolean =
+            currentNonCarRoute && (!carScoPortListed || bluetoothScoOn == false)
     }
 }
 
 /** Read-only HEADSET state for the car associated with the active projection. */
 internal class CarHfpAudio(context: Context, private val address: String, onScoConnected: (Long) -> Unit) :
     BluetoothProfile.ServiceListener, AutoCloseable {
-    private enum class ProfileState { READY, OFFLINE, RECONNECTED }
-    private data class Headset(val proxy: BluetoothHeadset, val state: ProfileState)
+    private data class Headset(val proxy: BluetoothHeadset, val available: Boolean)
 
     private val app = context.applicationContext
     private val adapter = app.getSystemService(BluetoothManager::class.java)?.adapter
@@ -353,9 +362,7 @@ internal class CarHfpAudio(context: Context, private val address: String, onScoC
                 service
             } else {
                 val previous = headset
-                val state = if (previous == null || previous.state == ProfileState.READY) ProfileState.READY
-                    else ProfileState.RECONNECTED
-                headset = Headset(service, state)
+                headset = Headset(service, available = true)
                 previous?.proxy?.takeUnless { it === service }
             }
         }
@@ -367,30 +374,29 @@ internal class CarHfpAudio(context: Context, private val address: String, onScoC
     override fun onServiceDisconnected(profile: Int) {
         if (profile != BluetoothProfile.HEADSET) return
         // Retain the previous proxy for release. Its SCO query fails while the profile is offline.
-        synchronized(lock) { headset = headset?.copy(state = ProfileState.OFFLINE) }
+        synchronized(lock) { headset = headset?.copy(available = false) }
         ready.complete(Unit)
+        changed.trySend(Unit)
     }
 
     /** Classic HFP control can be connected while SCO is still inactive. */
-    fun isCallAudioConnected(): Boolean {
-        val active = synchronized(lock) { headset } ?: return route.reportedConnected
-        if (active.state == ProfileState.OFFLINE) return route.reportedConnected
-        if (active.state == ProfileState.RECONNECTED) {
-            val before = route.snapshot()
-            val profileSco = querySco(active.proxy)
-            val selectedSco = if (profileSco == true) null else selectedCallSco()
-            return synchronized(lock) {
-                if (headset !== active) return@synchronized route.reportedConnected
-                val observed = route.reconcileAfterProfileReconnect(before, profileSco, selectedSco)
-                if (observed == false || (observed == true && profileSco == true)) {
-                    headset = active.copy(state = ProfileState.READY)
-                }
-                route.reportedConnected || observed == true
-            }
-        }
-        return route.reportedConnected || querySco(active.proxy) == true
+    fun readCallAudioState(): Boolean? {
+        val observed = observeCallAudio()
+        return if (route.reportedConnected) true else observed
     }
 
+    private fun observeCallAudio(): Boolean? {
+        val active = synchronized(lock) { if (closed) return null else headset }
+        val before = route.snapshot()
+        val profileSco = active?.takeIf { it.available }?.let { querySco(it.proxy) }
+        val selectedSco = if (profileSco == true) null else selectedCallSco()
+        return synchronized(lock) {
+            if (closed || headset !== active) return@synchronized null
+            route.reconcileObservation(before, profileSco, selectedSco)
+        }
+    }
+
+    @Suppress("DEPRECATION") // The audio service's SCO state distinguishes an available port from active audio.
     private fun selectedCallSco(): Boolean? {
         val manager = audio ?: return null
         return runCatching {
@@ -402,14 +408,19 @@ internal class CarHfpAudio(context: Context, private val address: String, onScoC
             }
             if (device.type == AudioDeviceInfo.TYPE_UNKNOWN) return@runCatching null
             // A fallback earpiece can be reported when the communication route is unresolved.
-            // Confirm the selected port still exists and that no SCO port can belong to this car.
+            // Verify the selected port and distinguish a listed SCO port from active SCO audio.
             val outputs = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            val selectedExists = outputs.any { it.id == device.id }
+            val selectedExists = outputs.any { it.id == device.id && it.type == device.type && it.address == device.address }
             val targetScoExists = outputs.any {
                 it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO &&
                     (it.address.isBlank() || address.equals(it.address, ignoreCase = true))
             }
-            if (selectedExists && !targetScoExists) false else null
+            val bluetoothScoOn = if (selectedExists && targetScoExists) manager.isBluetoothScoOn else null
+            val stillSelected = manager.communicationDevice
+            val currentNonCarRoute = selectedExists && manager.mode == AudioManager.MODE_IN_CALL &&
+                stillSelected != null && stillSelected.id == device.id && stillSelected.type == device.type &&
+                stillSelected.address == device.address
+            false.takeIf { CarScoRoute.confirmsRelease(currentNonCarRoute, targetScoExists, bluetoothScoOn) }
         }.getOrNull()
     }
 
@@ -418,11 +429,13 @@ internal class CarHfpAudio(context: Context, private val address: String, onScoC
             proxy.connectedDevices.any { it.address.equals(address, true) && proxy.isAudioConnected(it) }
         } catch (_: SecurityException) {
             null
+        } catch (_: RuntimeException) {
+            null
         }
     }
 
     fun mayStart(offeredAt: Long): Boolean {
-        val allowed = route.mayStart(offeredAt, ::isCallAudioConnected)
+        val allowed = route.mayStart(offeredAt, ::observeCallAudio)
         if (!allowed) changed.trySend(Unit)
         return allowed
     }

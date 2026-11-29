@@ -16,6 +16,7 @@ class Iap2WifiCredentialHistory {
     class Receiver internal constructor() {
         private class Hotspot(var credential: Iap2Messages.WifiConfiguration? = null) {
             val supersededCredentials = HashMap<String, Iap2Messages.WifiConfiguration?>()
+            val supersededSecurity = HashMap<String, MutableSet<Int>>()
             val cacheBindings = HashSet<CacheBinding>()
             val cachePasswordsReplacedByDifferentSsid = HashSet<String>()
             val retiredRecoverySecurity = HashMap<String, MutableSet<Int?>>()
@@ -61,15 +62,23 @@ class Iap2WifiCredentialHistory {
                     else if (binding.password != credential.passphrase) entry.supersededCredentials.putIfAbsent(binding.password, null)
                 }
             }
-            rememberCurrent(hotspot, credential)
+            rememberCurrent(hotspot, credential, trackSecurityChange = true)
             activeSsid = credential.ssid
         }
 
-        private fun rememberCurrent(hotspot: Hotspot, credential: Iap2Messages.WifiConfiguration) {
-            hotspot.credential?.takeIf { it.passphrase != credential.passphrase }?.let {
-                hotspot.supersededCredentials[it.passphrase] = it
+        private fun rememberCurrent(hotspot: Hotspot, credential: Iap2Messages.WifiConfiguration, trackSecurityChange: Boolean = false) {
+            val previous = hotspot.credential
+            if (previous?.matchesCredentials(credential) != true || activeSsid != credential.ssid) {
+                hotspot.start = hotspot.start?.copy(airPlayPort = 0, ipAddresses = emptyList(), airplayRouteBinding = null)
+            }
+            if (previous != null && !previous.matchesCredentials(credential)) {
+                if (previous.passphrase != credential.passphrase) hotspot.supersededCredentials[previous.passphrase] = previous
+                else if (trackSecurityChange) hotspot.supersededSecurity.getOrPut(previous.passphrase, ::HashSet).add(previous.securityType)
             }
             hotspot.supersededCredentials.remove(credential.passphrase)
+            hotspot.supersededSecurity[credential.passphrase]?.removeAll {
+                credential.matchesCredentials(credential.copy(securityType = it))
+            }
             hotspot.cachePasswordsReplacedByDifferentSsid.remove(credential.passphrase)
             hotspot.credential = credential
         }
@@ -127,6 +136,8 @@ class Iap2WifiCredentialHistory {
             val hotspot = hotspots[ap.ssid]
             if (ap.ssid != activeSsid && hotspot?.cachePasswordsReplacedByDifferentSsid?.contains(ap.passphrase) == true) return null
             val current = hotspot?.credential
+            if (current != null && current.passphrase == ap.passphrase && !current.matchesCredentials(ap) &&
+                hotspot.supersededSecurity[ap.passphrase]?.any { ap.matchesCredentials(ap.copy(securityType = it)) } == true) return null
             if (hotspot != null && current != null && ap.passphrase != current.passphrase &&
                 (ap.passphrase in hotspot.supersededCredentials || hotspot.cacheBindings.any { it.password == ap.passphrase })) {
                 val previous = hotspot.start

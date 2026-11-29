@@ -25,11 +25,16 @@ internal class Iap2VehicleStatusSession(
     }
 
     private var requested = emptyList<Int>()
+    private var subscriptionGeneration = 0L
+    private var writtenGeneration: Long? = null
+    private var awaitingAckSequence: Int? = null
+    private var remoteMayBeSubscribed = false
     private var status = Iap2VehicleStatus()
     private var stopSupported = false
     private var pendingStop: PendingStop? = null
+    val awaitingStartWrite get() = requested.isNotEmpty() && writtenGeneration != subscriptionGeneration
 
-    fun subscribe(peer: Iap2Messages.Identification): Iap2Csm.Frame? {
+    fun subscribe(peer: Iap2Messages.Identification): Iap2QueuedControl? {
         stopSupported = peer.vehicleStatusStopSupported ?: stopSupported
         if (!stopSupported) pendingStop?.revoked = true
         val declaredFields = peer.vehicleStatusFields ?: return null
@@ -39,6 +44,8 @@ internal class Iap2VehicleStatusSession(
         } else emptyList()
         if (fields == requested) return null
         requested = fields
+        val generation = ++subscriptionGeneration
+        awaitingAckSequence = null
         pendingStop = if (fields.isEmpty()) PendingStop() else null
         if (status != Iap2VehicleStatus()) publish(Iap2VehicleStatus())
         if (fields.isEmpty()) return null
@@ -46,11 +53,23 @@ internal class Iap2VehicleStatusSession(
         val body = fields.fold(byteArrayOf()) { body, field ->
             body + Iap2Csm.param(field, byteArrayOf())
         }
-        return Iap2Csm.Frame(Iap2MessageIds.START_VEHICLE_STATUS_UPDATES, body)
+        var finalSequence: Int? = null
+        return Iap2QueuedControl(
+            Iap2Csm.Frame(Iap2MessageIds.START_VEHICLE_STATUS_UPDATES, body),
+            canStart = { generation == subscriptionGeneration },
+            onWritten = {
+                remoteMayBeSubscribed = true
+                if (generation == subscriptionGeneration) {
+                    writtenGeneration = generation
+                    awaitingAckSequence = finalSequence
+                }
+            },
+            onFinalSequenceAssigned = { finalSequence = it },
+        )
     }
 
     fun offerStop(): Iap2QueuedControl? {
-        val stop = pendingStop?.takeIf { stopSupported && !it.offered } ?: return null
+        val stop = pendingStop?.takeIf { remoteMayBeSubscribed && stopSupported && !it.offered } ?: return null
         stop.offered = true
         stop.revoked = false
         return Iap2QueuedControl(
@@ -58,6 +77,7 @@ internal class Iap2VehicleStatusSession(
             canStart = { pendingStop === stop && stopSupported && !stop.revoked },
             onWritten = {
                 // A successful write may have preceded the revocation on the socket.
+                remoteMayBeSubscribed = false
                 if (pendingStop === stop) pendingStop = null
                 log("VEHICLE A102 written after capability withdrawal")
             },
@@ -65,8 +85,15 @@ internal class Iap2VehicleStatusSession(
         )
     }
 
-    fun receive(body: ByteArray) {
-        if (requested.isEmpty() || body.isEmpty()) return
+    private fun acknowledge(sequence: Int) {
+        val written = awaitingAckSequence ?: return
+        if (((sequence - written) and 255) < 128) awaitingAckSequence = null
+    }
+
+    fun receive(body: ByteArray, acknowledgement: Int?) {
+        acknowledgement?.let(::acknowledge)
+        if (writtenGeneration != subscriptionGeneration || requested.isEmpty() || body.isEmpty()) return
+        if (awaitingAckSequence != null) return
         val params = Iap2Csm.parseParams(body)
         if (params.sumOf { it.value.size + 4 } != body.size) return
         val fields = params.filter { it.id in requested }.groupBy { it.id }
@@ -98,6 +125,10 @@ internal class Iap2VehicleStatusSession(
     }
 
     fun reset() {
+        subscriptionGeneration++
+        writtenGeneration = null
+        awaitingAckSequence = null
+        remoteMayBeSubscribed = false
         requested = emptyList()
         stopSupported = false
         pendingStop = null

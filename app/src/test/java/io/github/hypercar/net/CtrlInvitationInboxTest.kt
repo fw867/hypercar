@@ -6,6 +6,20 @@ import io.github.hypercar.iap2.BmwCafeReservations
 import java.io.Closeable
 
 class CtrlInvitationInboxTest {
+    @Test fun replacingTheListenerOnTheSameNetworkRetiresItsOpenAcknowledgement() {
+        val inbox = CtrlInvitationInbox<String, String, String> { _, _ -> fail("retired invite published") }
+        val old = checkNotNull(inbox.select("wifi"))
+        val receipt = checkNotNull(inbox.accept(old))
+        assertTrue(inbox.beginAcknowledgement(receipt))
+        val replacement = checkNotNull(inbox.select("wifi", replace = true))
+        assertFalse(inbox.awaitingAcknowledgement)
+        assertFalse(inbox.canAcknowledge(receipt))
+        assertNull(inbox.accept(old))
+        inbox.acknowledge(receipt, "local", "old")
+        assertTrue(inbox.beginAcknowledgement(checkNotNull(inbox.accept(replacement))))
+        inbox.finishAcknowledgement(receipt)
+        assertTrue(inbox.awaitingAcknowledgement)
+    }
     @Test fun confirmationAfterTheRetryDeadlineCannotPublishBeforeTheNextPoll() {
         var now = 100L
         val requests = CtrlInvitationInbox<String, String, String>({ now }) { _, _ -> fail("late invitation published") }

@@ -29,6 +29,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
@@ -71,6 +72,7 @@ object CarUiCaster {
 
     private val lifecycle = SessionResourceLifecycle()
     private enum class RecoveryResult { SKIPPED, FAILED, REBUILT }
+    private data class ActivitySample(val displayId: Int, val sampledForMs: Long, val state: String)
 
     suspend fun start(context: Context, current: () -> Boolean = { true }): String {
         val ticket = lifecycle.ticket()
@@ -117,6 +119,22 @@ object CarUiCaster {
                 now - snapshotAt.get() <= 3_000
         fun log(message: String) = HyperCarRepo.log(
             "CARUI-LIFECYCLE: attempt=$attempt engine=$engine elapsedMs=${SystemClock.elapsedRealtime()} $message")
+        val activitySamples = Channel<ActivitySample>(Channel.CONFLATED)
+        // The shell dump can outlive cancellation briefly. Keep its wait out of
+        // the session monitor's child jobs so it cannot delay reconnect cleanup.
+        val activityDiagnostics = scope.launch {
+            for (sample in activitySamples) {
+                fun currentDisplay() = isActive && active() && displayId == sample.displayId
+                if (!currentDisplay()) continue
+                val result = ShizukuTools.exec("timeout 2 dumpsys activity -a activities", timeoutMs = 2_500,
+                    canStart = ::currentDisplay)
+                if (!currentDisplay()) continue
+                val visibility = if (result.ok) ProjectedActivityDiagnostics.describe(result.out, sample.displayId)
+                    else "topActivity=unknown visibility=unknown queryExit=${result.code}"
+                log("event=activity_visibility displayId=${sample.displayId} sampledForMs=${sample.sampledForMs} ${sample.state} $visibility")
+            }
+        }
+        var previousActivityState: String? = null
         try {
             while (active()) {
                 recovery?.takeIf { it.isCompleted }?.let {
@@ -157,12 +175,18 @@ object CarUiCaster {
                     false -> "receiver"
                     null -> "unknown"
                 }
-                val state = "interactive=${power?.isInteractive} locked=${keyguard?.isDeviceLocked} " +
-                    "keyguard=${keyguard?.isKeyguardLocked} shizukuMain=$mainAlive shizukuUser=${userService != null} " +
+                val lockState = "interactive=${power?.isInteractive} locked=${keyguard?.isDeviceLocked} keyguard=${keyguard?.isKeyguardLocked}"
+                val state = "$lockState shizukuMain=$mainAlive shizukuUser=${userService != null} " +
                     "displayId=$id displayState=$displayState screenOwner=$screenOwner video=${pipeline.videoStream}"
                 if (event != null || state != previous) {
                     log("event=${event?.first ?: "state_changed"} eventElapsedMs=${event?.second ?: SystemClock.elapsedRealtime()} $state")
                     previous = state
+                }
+                val activityState = "$lockState displayState=$displayState"
+                val activityKey = "$id $mainAlive $activityState"
+                if (activityKey != previousActivityState) {
+                    previousActivityState = activityKey
+                    if (mainAlive && id > 0) activitySamples.trySend(ActivitySample(id, now, activityState))
                 }
                 val originalService = displayService
                 if (recovery == null && originalService != null &&
@@ -226,6 +250,8 @@ object CarUiCaster {
                 event = withTimeoutOrNull(500) { events.receive() }
             }
         } finally {
+            activityDiagnostics.cancel()
+            activitySamples.close()
             recovery?.cancel()
             if (registered) app.unregisterReceiver(receiver)
         }

@@ -9,7 +9,86 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WifiApRetryTest {
+    @Test fun definitiveLateFailureBlocksTheFallbackAndCannotBeOverwrittenByAnUnknownReason() {
+        val denied = WifiApRetry.FallbackDecision()
+        denied.record("authentication")
+        denied.record("unknown")
+        assertFalse(denied.submit { fail("fallback after authentication failure"); true })
+        val accepted = WifiApRetry.FallbackDecision()
+        accepted.record("ap_not_found")
+        assertTrue(accepted.submit { true })
+        assertFalse(accepted.submit { fail("fallback submitted twice"); true })
+    }
+
+    @Test fun channelChangeWhileFallbackAdmissionSuspendsPreventsTheSecondRequest() = runTest {
+        var current = true
+        var admissions = 0
+        var submits = 0
+        WifiApRetry.join<String>(history, 60_000, { current }, { false }, mayStartRequest = {
+            admissions++
+            if (admissions == 2) {
+                delay(100)
+                current = false
+            }
+            true
+        }) { _, _ ->
+            submits++
+            null
+        }
+        assertEquals(2, admissions)
+        assertEquals(1, submits)
+    }
+
     private val history = WifiApHint("3a:f9:f5:c6:8c:3c", 5745, 1.0, fromMemory = true)
+
+    @Test fun verifiedApUsesOneShortDirectedAttemptAndOneUnrestrictedFallback() = runTest {
+        val requests = mutableListOf<WifiApRetry.Target>()
+        val now = { testScheduler.currentTime }
+        val result = WifiApRetry.join(null, 12_000, { true }, { false }, protocolFrequency = 5785,
+            now = now, preferSuccessfulAp = true,
+            successfulAp = CarWifiApMemory.AccessPoint(history.bssid, 5785)) { target, budget ->
+            requests += target
+            assertEquals(12_000L, budget.deadlineMillis)
+            if (requests.size == 1) {
+                assertEquals(4_000L, budget.hintCheckMillis)
+                delay(4_000)
+                null
+            } else {
+                assertEquals(8_000L, budget.associationWaitMs)
+                "fallback"
+            }
+        }
+        assertEquals("fallback", result)
+        assertEquals(listOf(history.bssid, null), requests.map { it.bssid })
+        assertEquals(listOf(5785, null), requests.map { it.frequency })
+    }
+
+    @Test fun conflictingOrMissingSuccessfulApDoesNotPinAndStillLeavesAFullScanWindow() = runTest {
+        for (record in listOf(CarWifiApMemory.AccessPoint(history.bssid, 5745), null)) {
+            val requests = mutableListOf<WifiApRetry.Target>()
+            WifiApRetry.join<String>(history, 60_000, { true }, { false }, protocolFrequency = 5785,
+                preferSuccessfulAp = true, successfulAp = record) { target, budget ->
+                requests += target
+                if (requests.size == 1) assertNotNull(budget.hintCheckMillis)
+                null
+            }
+            assertEquals(listOf(null, null), requests.map { it.ap })
+            assertEquals(listOf(5785, null), requests.map { it.frequency })
+        }
+    }
+
+    @Test fun directedAttemptNeverReplacesDeliveredNetworkWhileItWaitsForAddresses() = runTest {
+        var associated = false
+        var calls = 0
+        assertNull(WifiApRetry.join<String>(null, 12_000, { true }, { associated },
+            preferSuccessfulAp = true, successfulAp = CarWifiApMemory.AccessPoint(history.bssid, 5745)) { target, _ ->
+            calls++
+            assertEquals(history.bssid, target.bssid)
+            associated = true
+            null
+        })
+        assertEquals(1, calls)
+    }
 
     @Test fun failedCarChannelRequestRetriesTheScannedAp() = runTest {
         val requests = mutableListOf<WifiApRetry.Target>()

@@ -369,6 +369,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
 
             var lastError: Throwable? = null
             var lastLabel = ""
+            val failedCandidates = mutableListOf<String>()
             for (pkg in listOf("com.android.shell", "android")) {
                 val dm = runCatching {
                     val ctor = DisplayManager::class.java.getDeclaredConstructor(Context::class.java)
@@ -376,6 +377,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                     ctor.newInstance(PackageOverrideContext(ctx, pkg)) as DisplayManager
                 }.getOrElse {
                     SpikeReport.add("SHELL", "构造 DisplayManager(pkg=$pkg) 失败: ${it.message}")
+                    failedCandidates += "$pkg/manager=${it.javaClass.simpleName}:${it.message.orEmpty().lineSequence().firstOrNull().orEmpty().take(160)}"
                     null
                 } ?: continue
                 SpikeReport.add("SHELL", "尝试 package=$pkg（真实 uid=${android.os.Process.myUid()}）")
@@ -390,21 +392,27 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                             // Trusted secondary displays still default to FALLBACK_DISPLAY on some ROMs.
                             // Set this before launching any activity so search keyboards join the encoded display.
                             val ime = ShellDisplayIme.configure(vd.display.displayId, candidate and trusted != 0)
-                            val msg = "OK id=${vd.display.displayId} flags=0x${candidate.toString(16)} package=$pkg ime=$ime"
+                            val grantedFlags = runCatching { "0x${vd.display.flags.toString(16)}" }.getOrDefault("unknown")
+                            val failures = failedCandidates.joinToString(" | ").ifEmpty { "none" }
+                            val msg = "OK id=${vd.display.displayId} flags=0x${candidate.toString(16)} package=$pkg ime=$ime " +
+                                "grantedDisplayFlags=$grantedFlags rejected=[$failures]"
                             Log.i(TAG, "createDisplay $msg")
                             SpikeReport.add("SHELL", "createDisplay $msg")
                             return msg
                         }
                         Log.w(TAG, "createDisplay(pkg=$pkg) 返回 null，flags=0x${candidate.toString(16)}")
+                        failedCandidates += "$pkg/0x${candidate.toString(16)}=null"
                     } catch (t: Throwable) {
                         lastError = t
                         lastLabel = "pkg=$pkg flags=0x${candidate.toString(16)}"
+                        failedCandidates += "$pkg/0x${candidate.toString(16)}=${t.javaClass.simpleName}:${t.message.orEmpty().lineSequence().firstOrNull().orEmpty().take(160)}"
                         Log.w(TAG, "createDisplay $lastLabel 失败: $t")
                     }
                 }
             }
             val stack = lastError?.stackTraceToString()?.take(1200).orEmpty()
-            return "ERR 全部失败（$lastLabel）: ${lastError?.javaClass?.name}: ${lastError?.message}\n$stack"
+            return "ERR 全部失败（$lastLabel）: ${lastError?.javaClass?.name}: ${lastError?.message}\n$stack\n" +
+                "rejected=[${failedCandidates.joinToString(" | ")}]"
         }
     }
 

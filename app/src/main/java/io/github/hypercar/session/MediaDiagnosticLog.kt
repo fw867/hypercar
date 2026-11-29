@@ -8,6 +8,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 /** Serial, bounded handoff from native callbacks to the existing log writer. */
 internal class MediaDiagnosticLog(
     capacity: Int = 128,
+    private val overflowLabel: String = "VIDEO-LOG",
     private val write: suspend (String) -> Unit,
 ) {
     private sealed interface Entry {
@@ -19,13 +20,19 @@ internal class MediaDiagnosticLog(
     private val dropped = AtomicInteger()
 
     fun offer(line: String) {
-        if (entries.trySend(Entry.Line(line)).isFailure) dropped.incrementAndGet()
+        tryOffer(line)
+    }
+
+    fun tryOffer(line: String): Boolean {
+        if (entries.trySend(Entry.Line(line)).isSuccess) return true
+        dropped.incrementAndGet()
+        return false
     }
 
     suspend fun run() {
         for (entry in entries) {
             val overflow = dropped.getAndSet(0)
-            if (overflow > 0) write("VIDEO-LOG: 队列已满，丢弃 $overflow 条诊断")
+            if (overflow > 0) write("$overflowLabel: 队列已满，丢弃 $overflow 条诊断")
             when (entry) {
                 is Entry.Line -> write(entry.text)
                 is Entry.Barrier -> entry.done.complete(Unit)

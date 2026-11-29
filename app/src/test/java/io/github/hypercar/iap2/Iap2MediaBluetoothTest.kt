@@ -14,6 +14,42 @@ import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 
 class Iap2MediaBluetoothTest {
+    @Test fun id85SkipsInvalidInitialAndLateIdentificationWithoutReplacingCapabilities() {
+        val invalid = Iap2Csm.encode(0x1d01, Iap2Csm.string(1, "bad-model") +
+            Iap2Csm.u16(7, 0x5702) + Iap2Csm.u16(7, 0x4300))
+        val channel = Channel(identificationExchange = invalid + identity())
+        val models = mutableListOf<String?>()
+        val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+            onIdentification = { models += it.model }, nanoTime = { channel.time })
+        sender.run(10_000)
+        channel.queue += invalid
+        channel.endWhenEmpty = true
+        sender.pumpIncomingForever()
+        assertEquals(listOf("MGU-fixture"), models)
+        assertEquals(1, channel.sent.count { it == 0x1d02 })
+    }
+
+    @Test fun invalidEarly5703IsSkippedAndSecurityChangeClearsOld4301Route() {
+        val invalid = Iap2Csm.encode(0x5703, Iap2Csm.string(1, "wrong-ap") + Iap2Csm.string(1, "fixture-ap") +
+            Iap2Csm.string(2, "wrong-password"))
+        val channel = Channel(wifiReply = invalid + wifiCredentials("fixture-ap"))
+        val endpoints = mutableListOf<CarPlayEndpoint>()
+        val sender = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add, profile = HeadUnitProfiles.WINPLAY,
+            nanoTime = { channel.time })
+        assertEquals("fixture-pass", sender.run(10_000).passphrase)
+        channel.queue += Iap2Csm.encode(0x4301, Iap2Csm.group(1, Iap2Csm.string(3, "192.168.5.2")) +
+            Iap2Csm.u32(2, 7000)) + Iap2Csm.encode(0x5703, Iap2Csm.string(1, "fixture-ap") +
+            Iap2Csm.string(2, "fixture-pass") + Iap2Csm.u8(3, 4)) + Iap2Csm.encode(0x4301,
+            Iap2Csm.group(1, Iap2Csm.string(0, "fixture-ap"), Iap2Csm.string(1, "fixture-pass"),
+                Iap2Csm.string(3, "192.168.5.2"), Iap2Csm.u8(4, 2)) + Iap2Csm.u32(2, 7000))
+        channel.endWhenEmpty = true
+        sender.pumpIncomingForever()
+        assertEquals(listOf("192.168.5.2"), endpoints[endpoints.lastIndex - 1].ipAddresses)
+        assertEquals(4, endpoints.last().wifiSecurityType)
+        assertEquals(0, endpoints.last().airPlayPort)
+        assertTrue(endpoints.last().ipAddresses.isEmpty())
+        assertTrue(endpoints.none { it.passphrase == "wrong-password" })
+    }
     private val descriptor=byteArrayOf(5,12,9,1,0xa1.toByte(),1,0x15,0,0x25,2,9,0,9,0xb5.toByte(),9,0xb6.toByte(),0x75,8,0x95.toByte(),1,0x81.toByte(),0,0xc0.toByte())
     private fun start(d:ByteArray=descriptor)=Iap2Csm.encode(0x6800,Iap2Csm.u16(0,1)+Iap2Csm.param(4,d))
     private fun report(value:Int)=Iap2Csm.encode(0x6802,Iap2Csm.u16(0,1)+Iap2Csm.param(1,byteArrayOf(value.toByte())))
@@ -552,6 +588,26 @@ class Iap2MediaBluetoothTest {
         assertEquals("new-password", endpoints.last().passphrase)
         assertEquals(listOf("192.168.5.2"), endpoints.last().ipAddresses)
         assertEquals(7100, endpoints.last().airPlayPort)
+    }
+
+    @Test fun conflicting4301DoesNotPublishOrContaminateNextValidEndpoint() {
+        val channel = Channel()
+        val endpoints = mutableListOf<CarPlayEndpoint>()
+        val session = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add,
+            receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time })
+        session.run(10_000)
+        endpoints.clear()
+        val rejected = Iap2Csm.group(1, Iap2Csm.string(0, "wrong-ap"), Iap2Csm.string(1, "wrong-password"),
+            Iap2Csm.string(3, "192.168.88.1")) + Iap2Csm.u32(2, 7200) + Iap2Csm.u32(2, 7300)
+        val accepted = Iap2Csm.group(1, Iap2Csm.string(3, "192.168.77.1")) +
+            Iap2Csm.group(1, Iap2Csm.string(3, "fe80::7")) + Iap2Csm.u32(2, 7000)
+        channel.queue += Iap2Csm.encode(0x4301, rejected) + Iap2Csm.encode(0x4301, accepted)
+        channel.endWhenEmpty = true
+        session.pumpIncomingForever()
+        val endpoint = endpoints.single()
+        assertEquals(listOf("192.168.77.1", "fe80::7"), endpoint.ipAddresses)
+        assertEquals(7000, endpoint.airPlayPort)
+        assertFalse(endpoint.ssid == "wrong-ap")
     }
 
     @Test fun replayOfAnEarlier4301KeepsThe5703PasswordAndUpdatesTheEndpoint() {

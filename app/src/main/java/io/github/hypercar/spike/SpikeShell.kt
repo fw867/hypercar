@@ -56,6 +56,8 @@ object SpikeShell {
     private val wifiProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     @OptIn(ExperimentalCoroutinesApi::class)
     private val callAudioProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val hfpIdentityProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private data class CallDiagnosticBinding(val binder: IBinder, val delivery: CallAudioDiagnosticDelivery)
     private val callDiagnosticBindingLock = Any()
     private var callDiagnosticBinding: CallDiagnosticBinding? = null
@@ -89,6 +91,15 @@ object SpikeShell {
     internal fun pollCallAudioIdentity(verify: Boolean, log: (String) -> Unit): CallAudioBridgeIdentity? {
         val bound = (if (verify) requestOutputJournal() else service) ?: return null
         return pollCallAudioIdentity(bound, verify, log)
+    }
+
+    internal fun probeHfpCallIdentity(stillOnHfp: () -> Boolean, log: (String) -> Unit): Deferred<String?>? {
+        val bound = currentBinding()?.service ?: return null
+        return hfpIdentityProbeScope.async {
+            if (service !== bound || !stillOnHfp()) return@async null
+            val call = runCatching { pollCallAudioIdentity(bound, verify = true, log) }.getOrNull()
+            call?.retryKey?.takeIf { service === bound && stillOnHfp() }
+        }
     }
 
     private fun pollCallAudioIdentity(bound: ISpikeShell, verify: Boolean, log: (String) -> Unit): CallAudioBridgeIdentity? {

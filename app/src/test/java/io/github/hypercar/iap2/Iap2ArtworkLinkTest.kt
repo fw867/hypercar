@@ -36,7 +36,7 @@ class Iap2ArtworkLinkTest {
         assertNull(engine.pollEvent())
     }
     @Test fun missingOrInvalidFileSessionNeverFabricatesDefaultTwelve() {
-        for(id in listOf(null,1,0,256)) {
+        for(id in listOf(null,0,256)) {
             val engine=normal(id)
             assertNull(engine.fileTransferSession)
             assertFalse(engine.sendFileTransfer(byteArrayOf(1,4),3))

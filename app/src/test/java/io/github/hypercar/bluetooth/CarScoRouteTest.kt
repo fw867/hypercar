@@ -41,15 +41,15 @@ class CarScoRouteTest {
         val route = CarScoRoute(receiver)
         route.connected(receiver)
 
-        assertNull(route.reconcileAfterProfileReconnect(route.snapshot(), profileSco = false, selectedSco = null))
+        assertNull(route.reconcileObservation(route.snapshot(), profileSco = false, selectedSco = null))
         assertTrue(route.reportedConnected)
-        assertEquals(true, route.reconcileAfterProfileReconnect(route.snapshot(), profileSco = false, selectedSco = true))
+        assertEquals(true, route.reconcileObservation(route.snapshot(), profileSco = false, selectedSco = true))
 
         val before = route.snapshot()
         route.connected(receiver)
-        assertNull(route.reconcileAfterProfileReconnect(before, profileSco = false, selectedSco = false))
+        assertNull(route.reconcileObservation(before, profileSco = false, selectedSco = false))
         assertTrue(route.reportedConnected)
-        assertEquals(false, route.reconcileAfterProfileReconnect(route.snapshot(), profileSco = false, selectedSco = false))
+        assertEquals(false, route.reconcileObservation(route.snapshot(), profileSco = false, selectedSco = false))
         assertFalse(route.reportedConnected)
         assertTrue(route.mayStart(route.generation) { false })
     }
@@ -60,9 +60,50 @@ class CarScoRouteTest {
         val queued = route.generation
         assertFalse(route.mayStart(queued) { true })
         assertFalse(route.mayStart(queued) { false })
+        route.disconnected(receiver)
         assertFalse(route.mayStart(route.generation) {
             route.connected(receiver)
             false
         })
+    }
+
+    @Test fun missedDisconnectRequiresAnActualNonCarRouteAndFreshStartCheck() {
+        val receiver = "AA:BB:CC:DD:EE:FF"
+        val route = CarScoRoute(receiver)
+        route.connected(receiver)
+        val generation = route.generation
+
+        // An offline or failing headset proxy cannot clear the latch on its own.
+        assertNull(route.reconcileObservation(route.snapshot(), profileSco = null, selectedSco = null))
+        assertNull(route.reconcileObservation(route.snapshot(), profileSco = false, selectedSco = null))
+        assertTrue(route.reportedConnected)
+        assertEquals(true, route.reconcileObservation(route.snapshot(), profileSco = false, selectedSco = true))
+        assertTrue(route.reportedConnected)
+        assertEquals(true, route.reconcileObservation(route.snapshot(), profileSco = true, selectedSco = false))
+        assertTrue(route.reportedConnected)
+
+        assertEquals(false, route.reconcileObservation(route.snapshot(), profileSco = false, selectedSco = false))
+        assertFalse(route.reportedConnected)
+        assertFalse(route.mayStart(generation) { null })
+        assertTrue(route.mayStart(generation) { false })
+    }
+
+    @Test fun actualScoDetectedWithoutBroadcastRevokesOffersAndRejectsLateRelease() {
+        val revoked = mutableListOf<Long>()
+        val route = CarScoRoute("AA:BB:CC:DD:EE:FF", revoked::add)
+        val old = route.snapshot()
+        assertEquals(true, route.reconcileObservation(old, profileSco = null, selectedSco = true))
+        assertEquals(listOf(old.generation + 1), revoked)
+        assertNull(route.reconcileObservation(old, profileSco = false, selectedSco = false))
+        assertTrue(route.reportedConnected)
+        assertFalse(route.mayStart(old.generation) { false })
+    }
+
+    @Test fun listedScoPortCanRemainAfterTheAudioRouteHasReleased() {
+        assertTrue(CarScoRoute.confirmsRelease(currentNonCarRoute = true, carScoPortListed = true, bluetoothScoOn = false))
+        assertFalse(CarScoRoute.confirmsRelease(currentNonCarRoute = true, carScoPortListed = true, bluetoothScoOn = null))
+        assertFalse(CarScoRoute.confirmsRelease(currentNonCarRoute = true, carScoPortListed = true, bluetoothScoOn = true))
+        assertFalse(CarScoRoute.confirmsRelease(currentNonCarRoute = false, carScoPortListed = false, bluetoothScoOn = false))
+        assertTrue(CarScoRoute.confirmsRelease(currentNonCarRoute = true, carScoPortListed = false, bluetoothScoOn = null))
     }
 }

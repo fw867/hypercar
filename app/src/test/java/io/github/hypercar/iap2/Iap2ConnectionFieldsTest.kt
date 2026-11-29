@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Iap2ConnectionFieldsTest {
+    @Test fun wifiCredentialsRequireACompleteConsistentReport() {
+        val ssid = Iap2Csm.string(1, "known-ap")
+        val password = Iap2Csm.string(2, "known-pass")
+        val security = Iap2Csm.u8(3, 2)
+        val valid = ssid + password + security
+        assertNotNull(Iap2Messages.parseWifiConfiguration(valid + password))
+        assertNull(Iap2Messages.parseWifiConfiguration(valid + byteArrayOf(0)))
+        assertNull(Iap2Messages.parseWifiConfiguration(valid + Iap2Csm.string(1, "other-ap")))
+        assertNull(Iap2Messages.parseWifiConfiguration(valid + Iap2Csm.string(2, "other-pass")))
+        assertNull(Iap2Messages.parseWifiConfiguration(valid + Iap2Csm.u8(3, 4)))
+        assertNull(Iap2Messages.parseWifiConfiguration(valid + Iap2Csm.u16(4, 6)))
+        assertNull(Iap2Messages.parseWifiConfiguration(ssid))
+        assertEquals("", Iap2Messages.parseWifiConfiguration(ssid + Iap2Csm.string(2, ""))?.passphrase)
+    }
     private fun params(body:ByteArray)=Iap2Csm.parseParams(body)
     private fun standard(ssid:String="fixture",password:String="fixture-pass",channel:Int=6,security:Int=2)=
         Iap2Csm.string(0,ssid)+Iap2Csm.string(1,password)+Iap2Csm.u8(2,channel)+Iap2Csm.string(3,"192.168.77.1")+Iap2Csm.u8(4,security)
@@ -11,7 +25,7 @@ class Iap2ConnectionFieldsTest {
         val ap=Iap2Messages.parseWirelessAp(params(standard("192.168.2.8","a:b:c:d:e",1,2)))!!
         assertEquals("192.168.2.8",ap.ssid);assertEquals("a:b:c:d:e",ap.passphrase)
         assertEquals(1,ap.channel);assertEquals(2,ap.securityType)
-        val ep=Iap2Messages.parseStartSession(Iap2Csm.param(1,standard("192.168.2.8","192.168.7.9")))
+        val ep=Iap2Messages.parseStartSession(Iap2Csm.param(1,standard("192.168.2.8","192.168.7.9")))!!
         assertEquals(listOf("192.168.77.1"),ep.ipAddresses)
     }
     @Test fun wifiConfigurationLayoutDoesNotMistakeLowChannelForSecurity() {
@@ -34,12 +48,80 @@ class Iap2ConnectionFieldsTest {
     @Test fun startSessionRecordsAuthFlagsButDoesNotTreatUuidAsPublicKey() {
         val key="ab".repeat(32)
         for(value in listOf(key,key+"suffix")) {
-            val ep=Iap2Messages.parseStartSession(Iap2Csm.string(4,value)+Iap2Csm.string(6,"sdk-fixture")+Iap2Csm.u8(8,1))
+            val ep=Iap2Messages.parseStartSession(Iap2Csm.string(4,value)+Iap2Csm.string(6,"sdk-fixture")+Iap2Csm.u8(8,1))!!
             assertEquals(key,ep.publicKeyHex);assertEquals("sdk-fixture",ep.sdkVersion);assertEquals(true,ep.mutualAuth)
         }
-        assertNull(Iap2Messages.parseStartSession(Iap2Csm.string(4,"11111111-2222-3333-4444-555555555555")).publicKeyHex)
-        assertNull(Iap2Messages.parseStartSession(byteArrayOf()).mutualAuth)
-        assertEquals(false,Iap2Messages.parseStartSession(Iap2Csm.u8(8,0)).mutualAuth)
-        assertEquals(0,Iap2Messages.parseStartSession(Iap2Csm.u32(2,65536)).airPlayPort)
+        assertNull(Iap2Messages.parseStartSession(Iap2Csm.string(4,"11111111-2222-3333-4444-555555555555"))!!.publicKeyHex)
+        assertNull(Iap2Messages.parseStartSession(byteArrayOf())!!.mutualAuth)
+        assertEquals(false,Iap2Messages.parseStartSession(Iap2Csm.u8(8,0))!!.mutualAuth)
+        assertEquals(0,Iap2Messages.parseStartSession(Iap2Csm.u32(2,65536))!!.airPlayPort)
+    }
+
+    @Test fun repeatedGroupsAndAddressFieldsKeepAllAddressesAndCompleteCredentials() {
+        val body = Iap2Csm.group(1, standard(), Iap2Csm.string(3, "fe80::7")) +
+            Iap2Csm.group(1, Iap2Csm.string(3, "192.168.77.2")) +
+            Iap2Csm.string(7, "192.168.77.3") + Iap2Csm.string(7, "fe80::8")
+        val endpoint = requireNotNull(Iap2Messages.parseStartSession(body))
+        assertEquals("fixture", endpoint.wirelessAp?.ssid)
+        assertEquals("fixture-pass", endpoint.wirelessAp?.passphrase)
+        assertEquals(listOf("192.168.77.1", "192.168.77.2", "192.168.77.3", "fe80::7", "fe80::8"), endpoint.ipAddresses)
+    }
+
+    @Test fun separateIncompleteWirelessGroupsCannotManufactureCredentials() {
+        val body = Iap2Csm.group(1, Iap2Csm.string(0, "fixture")) +
+            Iap2Csm.group(1, Iap2Csm.string(1, "fixture-pass"), Iap2Csm.string(3, "192.168.77.2"))
+        val endpoint = requireNotNull(Iap2Messages.parseStartSession(body))
+        assertNull(endpoint.wirelessAp)
+        assertEquals(listOf("192.168.77.2"), endpoint.ipAddresses)
+    }
+
+    @Test fun conflictingSingletonsAndDisagreeingApGroupsRejectEndpoint() {
+        val group = Iap2Csm.group(1, standard())
+        val identifier = Iap2Csm.string(3, "receiver")
+        val port = Iap2Csm.u32(2, 7000)
+        assertNotNull(Iap2Messages.parseStartSession(group + group + identifier + identifier + port + port))
+        for (body in listOf(
+            group + identifier + Iap2Csm.string(3, "other"),
+            group + port + Iap2Csm.u32(2, 7200),
+            group + Iap2Csm.string(4, "ab".repeat(32)) + Iap2Csm.string(4, "cd".repeat(32)),
+            group + Iap2Csm.group(1, standard(password = "other")),
+            group + Iap2Csm.group(1, Iap2Csm.string(0, "other"), Iap2Csm.string(3, "192.168.88.1")),
+            Iap2Csm.group(1, standard(), Iap2Csm.string(0, "other")),
+            Iap2Csm.group(1, standard(), Iap2Csm.u8(4, 3)),
+        )) {
+            assertNull(Iap2Messages.parseStartSession(body))
+        }
+    }
+
+    @Test fun partialStandardGroupCannotLendAddressesWithDifferentChannelOrSecurity() {
+        val complete = Iap2Csm.group(1, standard(channel = 36))
+        val address = Iap2Csm.string(3, "192.168.77.2")
+        val matching = Iap2Csm.group(1, Iap2Csm.string(0, "fixture"), Iap2Csm.u8(2, 36), Iap2Csm.u8(4, 2), address)
+        assertEquals(listOf("192.168.77.1", "192.168.77.2"),
+            requireNotNull(Iap2Messages.parseStartSession(complete + matching)).ipAddresses)
+        assertNull(Iap2Messages.parseStartSession(complete + Iap2Csm.group(1, Iap2Csm.u8(2, 149), address)))
+        assertNull(Iap2Messages.parseStartSession(complete + Iap2Csm.group(1, Iap2Csm.u8(4, 0), address)))
+    }
+
+    @Test fun partialWifiConfigurationGroupMustMatchExplicitBssid() {
+        val bssid = byteArrayOf(2, 3, 4, 5, 6, 7)
+        val complete = Iap2Csm.group(1, Iap2Csm.param(0, bssid), Iap2Csm.string(1, "fixture"),
+            Iap2Csm.string(2, "fixture-pass"), Iap2Csm.u8(3, 2), Iap2Csm.u8(4, 1))
+        val address = Iap2Csm.string(5, "192.168.77.2")
+        val matching = Iap2Csm.group(1, Iap2Csm.string(0, "02:03:04:05:06:07"), Iap2Csm.u8(4, 1), address)
+        assertEquals(listOf("192.168.77.2"), requireNotNull(Iap2Messages.parseStartSession(complete + matching)).ipAddresses)
+        val changedBssid = Iap2Csm.group(1, Iap2Csm.param(0, byteArrayOf(2, 3, 4, 5, 6, 8)), address)
+        assertNull(Iap2Messages.parseStartSession(complete + changedBssid))
+        assertNull(Iap2Messages.parseStartSession(complete + Iap2Csm.group(1, Iap2Csm.u8(4, 2), address)))
+    }
+
+    @Test fun omittedWirelessFieldsDoNotConflictWithExplicitValues() {
+        val complete = Iap2Csm.group(1, standard(channel = 36))
+        val noChannelOrSecurity = Iap2Csm.group(1, Iap2Csm.string(0, "fixture"), Iap2Csm.string(1, "fixture-pass"),
+            Iap2Csm.string(3, "192.168.77.2"))
+        val endpoint = requireNotNull(Iap2Messages.parseStartSession(noChannelOrSecurity + complete))
+        assertEquals(36, endpoint.wirelessAp?.channel)
+        assertEquals(2, endpoint.wirelessAp?.securityType)
+        assertEquals(listOf("192.168.77.2", "192.168.77.1"), endpoint.ipAddresses)
     }
 }

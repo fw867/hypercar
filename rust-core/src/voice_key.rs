@@ -3,41 +3,157 @@ pub mod system;
 pub const HID_UP: u32 = 0x100cf;
 pub const RESET: u32 = 0x20000;
 pub fn message(action: i64) -> Option<u32> { match action {1..=3=>Some(0x20000+action as u32),_=>None} }
-pub fn action(key:u32)->Option<u8> {match key {0xcf=>Some(2),HID_UP=>Some(3),0x20001..=0x20003=>Some((key-0x20000) as u8),_=>None}}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Source { RequestSiri, AirPlayHid, BluetoothIap2, WifiIap2 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Event {
+    pub source: Source,
+    pub action: u8,
+}
+
+pub fn event(key: u32) -> Option<Event> {
+    let (source, action) = match key {
+        0xcf => (Source::AirPlayHid, 2),
+        HID_UP => (Source::AirPlayHid, 3),
+        0x20001..=0x20003 => (Source::RequestSiri, key - 0x20000),
+        0x20012..=0x20013 => (Source::BluetoothIap2, key - 0x20010),
+        0x20022..=0x20023 => (Source::WifiIap2, key - 0x20020),
+        _ => return None,
+    };
+    Some(Event { source, action: action as u8 })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Press {
+    pub first: bool,
+    pub prewarmed_at: Option<u64>,
+}
+
+const STALE_PRESS_MS: u64 = 15_000;
+const LATE_OTHER_SOURCE_MS: u64 = 120;
+
 #[derive(Default)]
-pub struct VoiceKey { down:Option<u64> }
-impl VoiceKey {
-    pub fn reset(&mut self) {self.down=None;}
-    pub fn receive(&mut self,action:u8,now:u64)->bool {
-        if self.down.is_some_and(|at| now.saturating_sub(at)>=15_000) {self.reset();}
-        match action {
-            2 if self.down.is_none()=>{self.down=Some(now);true},
-            3=>{self.down=None;false},
-            _=>false,
+pub(super) struct PressTracker {
+    down: u8,
+    seen: u8,
+    started_at: Option<u64>,
+    released: Option<(u64, u8)>,
+    prewarmed_at: Option<u64>,
+}
+
+impl PressTracker {
+    pub fn expire(&mut self, now: u64) {
+        if self.started_at.is_some_and(|at| now.saturating_sub(at) >= STALE_PRESS_MS) {
+            self.down = 0;
+            self.seen = 0;
+            self.started_at = None;
+            self.released = None;
+        }
+        if self.prewarmed_at.is_some_and(|at| now.saturating_sub(at) >= STALE_PRESS_MS) {
+            self.prewarmed_at = None;
+        }
+    }
+
+    pub fn held(&self) -> bool { self.down != 0 }
+
+    pub fn receive(&mut self, event: Event, now: u64) -> Option<Press> {
+        self.expire(now);
+        let bit = 1 << event.source as u8;
+        match event.action {
+            1 if event.source == Source::RequestSiri => {
+                if self.seen & bit == 0 { self.prewarmed_at.get_or_insert(now); }
+                None
+            }
+            2 => {
+                let prewarmed_at = if event.source == Source::RequestSiri { self.prewarmed_at.take() } else { None };
+                if self.seen & bit != 0 { return None; }
+                let first = !self.held();
+                if first {
+                    // The other transport can deliver the same physical press after the first
+                    // transport has already delivered its release. A fresh press on a known
+                    // source, or a new explicitly prewarmed press, can still start immediately.
+                    if self.released.is_some_and(|(at, sources)| {
+                        sources & bit == 0 && now.saturating_sub(at) <= LATE_OTHER_SOURCE_MS &&
+                            prewarmed_at.is_none_or(|start| start <= at)
+                    }) {
+                        return None;
+                    }
+                    self.started_at = Some(now);
+                    self.released = None;
+                }
+                self.down |= bit;
+                self.seen |= bit;
+                Some(Press { first, prewarmed_at })
+            }
+            3 => {
+                if event.source == Source::RequestSiri { self.prewarmed_at = None; }
+                if self.down & bit != 0 {
+                    self.down &= !bit;
+                    if !self.held() {
+                        self.released = Some((now, self.seen));
+                        self.seen = 0;
+                        self.started_at = None;
+                    }
+                }
+                None
+            }
+            _ => None,
         }
     }
 }
+
+#[derive(Default)]
+pub struct VoiceKey(PressTracker);
+
+impl VoiceKey {
+    pub fn reset(&mut self) { self.0 = PressTracker::default(); }
+    pub fn receive(&mut self, event: Event, now: u64) -> bool {
+        self.0.receive(event, now).is_some_and(|press| press.first)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn prewarm_and_duplicate_down_never_launch_twice() {
-        let mut key=VoiceKey::default();
-        assert_eq!(key.receive(1,0),false);assert_eq!(key.receive(2,10),true);
-        assert_eq!(key.receive(2,30),false);assert_eq!(key.receive(3,300),false);
-        assert_eq!(key.receive(3,301),false);assert_eq!(key.receive(2,400),true);
+
+    #[test]
+    fn prewarm_and_duplicate_down_never_launch_twice() {
+        let mut key = VoiceKey::default();
+        let siri = |action| event(message(action).unwrap()).unwrap();
+        assert!(!key.receive(siri(1), 0));
+        assert!(key.receive(siri(2), 10));
+        assert!(!key.receive(siri(2), 30));
+        assert!(!key.receive(siri(3), 300));
+        assert!(!key.receive(siri(3), 301));
+        assert!(key.receive(siri(2), 400));
     }
-    #[test] fn short_and_long_release_both_keep_listening() {
-        let mut key=VoiceKey::default();key.receive(2,0);
-        assert_eq!(key.receive(3,1499),false);key.receive(2,2000);
-        assert_eq!(key.receive(3,3500),false);
-        assert_eq!(key.receive(3,3501),false);
+
+    #[test]
+    fn delayed_other_source_does_not_retrigger_but_next_press_does() {
+        let mut key = VoiceKey::default();
+        let siri = |action| event(message(action).unwrap()).unwrap();
+        let hid_down = event(0xcf).unwrap();
+        let hid_up = event(HID_UP).unwrap();
+        assert!(key.receive(siri(2), 0));
+        assert!(!key.receive(siri(3), 100));
+        assert!(!key.receive(hid_down, 140));
+        assert!(!key.receive(hid_up, 150));
+        assert!(key.receive(siri(2), 160));
+        assert!(!key.receive(siri(3), 200));
+        assert!(key.receive(hid_down, 321));
     }
-    #[test] fn expired_or_reset_press_does_not_stop_a_new_session() {
-        let mut key=VoiceKey::default();key.receive(2,0);
-        assert_eq!(key.receive(3,15001),false);key.receive(2,16000);key.reset();
-        assert_eq!(key.receive(3,18000),false);
-        for invalid in [i64::MIN,-1,0,4,i64::MAX] {assert_eq!(message(invalid),None);}
-        assert_eq!(action(0xcf),Some(2));assert_eq!(action(HID_UP),Some(3));
+
+    #[test]
+    fn expired_or_reset_press_does_not_hold_the_next_session() {
+        let mut key = VoiceKey::default();
+        let siri = |action| event(message(action).unwrap()).unwrap();
+        assert!(key.receive(siri(2), 0));
+        assert!(key.receive(event(0xcf).unwrap(), 15_001));
+        key.reset();
+        assert!(!key.receive(siri(3), 18_000));
+        assert!(key.receive(siri(2), 18_010));
+        for invalid in [i64::MIN, -1, 0, 4, i64::MAX] { assert_eq!(message(invalid), None); }
     }
 }
 
@@ -51,29 +167,56 @@ impl Input {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self { token: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), sender }
     }
-    pub fn send(&self, token: u64, action: i32) -> bool {
+    pub fn send(&self, token: u64, action: i32, wifi: bool) -> bool {
+        let base = if wifi { 0x20020 } else { 0x20010 };
         token == self.token && matches!(action, 2 | 3) &&
-            self.sender.send(message(i64::from(action)).unwrap()).is_ok()
+            self.sender.send(base + action as u32).is_ok()
     }
 }
 
 #[cfg(test)]
 mod input_tests {
     use super::*;
+    #[test]
+    fn releasing_one_source_does_not_unlock_another() {
+        let mut voice = VoiceKey::default();
+        assert!(voice.receive(event(0xcf).unwrap(), 0));
+        assert!(!voice.receive(event(message(2).unwrap()).unwrap(), 10));
+        assert!(!voice.receive(event(HID_UP).unwrap(), 20));
+        assert!(!voice.receive(event(message(2).unwrap()).unwrap(), 30));
+        assert!(!voice.receive(event(message(3).unwrap()).unwrap(), 40));
+        assert!(voice.receive(event(message(2).unwrap()).unwrap(), 60));
+    }
+
     #[test] fn iap2_and_airplay_share_deduplication_and_stale_engines_cannot_inject() {
         let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();
         let input=Input::new(tx.clone());let next=Input::new(tx.clone());
-        assert!(!next.send(input.token,2));
-        for action in [-1,0,1,4] {assert!(!input.send(input.token,action));}
+        assert!(!next.send(input.token,2,false));
+        for action in [-1,0,1,4] {assert!(!input.send(input.token,action,false));}
         assert!(rx.try_recv().is_err());
-        assert!(input.send(input.token,2));
+        assert!(input.send(input.token,2,false));
         tx.send(message(2).unwrap()).unwrap(); // same press via requestSiri
-        assert!(input.send(input.token,3));
-        tx.send(HID_UP).unwrap();
-        assert!(input.send(input.token,2));
+        assert!(input.send(input.token,3,false));
+        tx.send(message(3).unwrap()).unwrap();
+        assert!(input.send(input.token,2,false));
         let mut voice=VoiceKey::default();let mut starts=0;
-        while let Ok(key)=rx.try_recv(){if voice.receive(action(key).unwrap(),100){starts+=1;}}
+        while let Ok(key)=rx.try_recv(){if voice.receive(event(key).unwrap(),100){starts+=1;}}
         assert_eq!(starts,2);
-        drop(rx);assert!(!input.send(input.token,3));
+        drop(rx);assert!(!input.send(input.token,3,false));
+    }
+
+    #[test]
+    fn bluetooth_iap2_release_leaves_wifi_iap2_held() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let input = Input::new(tx);
+        let mut voice = VoiceKey::default();
+        assert!(input.send(input.token, 2, true));
+        assert!(input.send(input.token, 3, false));
+        assert!(input.send(input.token, 2, true));
+        assert!(input.send(input.token, 3, true));
+        assert!(input.send(input.token, 2, true));
+        let accepted: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().and_then(event))
+            .enumerate().map(|(i, edge)| voice.receive(edge, i as u64)).collect();
+        assert_eq!(accepted, [true, false, false, false, true]);
     }
 }

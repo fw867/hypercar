@@ -1,5 +1,6 @@
 package io.github.hypercar.iap2
 
+import android.content.Context
 import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -10,6 +11,8 @@ import java.util.concurrent.TimeUnit
 /** JNI callbacks never block the RTSP reader; a bounded worker owns each protocol engine. */
 object WifiIap2Bridge {
     private var active: Worker? = null
+    @Volatile private var callContext: Context? = null
+    internal fun init(context: Context) { callContext = context.applicationContext }
     private val liveVehicleStatus = MutableStateFlow(Iap2VehicleStatus())
     val vehicleStatus = liveVehicleStatus.asStateFlow()
     private val liveVehicleLocation = MutableStateFlow<Iap2VehicleLocation?>(null)
@@ -52,6 +55,11 @@ object WifiIap2Bridge {
         return worker.canStartHudWrite(generation, ticket)
     }
 
+    internal fun canStartLiveWrite(id: Long, generation: Long, ticket: Long): Boolean {
+        val worker = active?.takeIf { it.id == id && !it.closed } ?: return false
+        return worker.canStartLiveWrite(generation, ticket)
+    }
+
     @Synchronized private fun isCurrent(id: Long): Boolean = active?.let { it.id == id && !it.closed } == true
 
     @Synchronized private fun publishVehicle(worker: Worker, status: Iap2VehicleStatus) {
@@ -84,29 +92,51 @@ object WifiIap2Bridge {
     }
 
     private class Worker(val id: Long, deviceId: String, deviceName: String, profileId: String) {
-        private class Output(val bytes: ByteArray, val trace: Iap2LinkEngine.HudFrame?, val ticket: Long, val hudFirst: Boolean)
+        private class Output(val bytes: ByteArray, val trace: Iap2LinkEngine.HudFrame?, val ticket: Long,
+            val hudFirst: Boolean, val firstWriteDeadline: Long, val liveFirst: Boolean)
         private val pending = ArrayDeque<Output>()
         // Reserve one slot for the ordered screen SETUP signal.
         val input = ArrayBlockingQueue<Input>(65)
         @Volatile var closed = false
+        private val callControlEnabled = profileId == "bmw_id85" && HyperCarRepo.isBmwId85CallSession()
         private val protocol = WifiIap2Protocol(deviceId, { HyperCarRepo.log("WIFI-IAP#$id: $it") },
             navigationEnabled = { HyperCarRepo.hudNavigationAllowed },
             navigationCue = { io.github.hypercar.navigation.NavigationSources.snapshot() },
             deviceName = deviceName,
             nowPlayingProvider = Iap2NowPlayingSource::snapshot,
+            nowPlayingTrack = Iap2NowPlayingSource::liveTrack,
             onVehicleStatus = { publishVehicle(this, it) },
-            onMediaKey = { usage -> HyperCarRepo.onIap2MediaKey(usage) { isCurrent(id) } },
+            onMediaKey = { usage -> HyperCarRepo.onIap2MediaKey(usage, wifiIap2 = true) { isCurrent(id) } },
             profileId = profileId, onPeerSynAccepted = { RustCoreBridge.nativeWifiIap2PeerSyn(id) },
             onVehicleLocation = { publishVehicleLocation(this, it) }, onWheelSpeed = { publishWheelSpeed(this, it) },
-            callStateSource = Iap2CallStateSource(),
+            callStateSource = Iap2CallStateSource(fastInitialSample = true,
+                companionContext = callContext.takeIf { callControlEnabled }),
             onTransportReady = { ready, generation -> RustCoreBridge.nativeMarkWifiIap2Ready(id, generation, ready) },
             transportCapacity = { generation -> RustCoreBridge.nativeWifiIap2SendCapacity(id, generation) - pending.size },
             allowBulkStart = { input.isEmpty() && RustCoreBridge.nativeWifiIap2IngressFence(id, 0) == 0L },
             cancelPendingWrite = { generation, ticket -> RustCoreBridge.nativeCancelWifiIap2Write(id, generation, ticket) },
             socketWriteFeedback = true,
-            destinationTransportCurrent = { generation -> RustCoreBridge.nativeWifiIap2DestinationCurrent(id, generation) })
+            destinationTransportCurrent = { generation -> RustCoreBridge.nativeWifiIap2DestinationCurrent(id, generation) },
+            callControlEnabled = callControlEnabled,
+            onCallStateWritten = { state -> if (callControlEnabled) HyperCarRepo.noteHfpIap2CallState(id, state.name) },
+            onCallCommand = { command, current ->
+                callContext?.let { context ->
+                    Iap2InCallService.dispatch(context, command) { !closed && current() }
+                }
+            })
         val destinationTarget get() = protocol.destinationTarget
         fun canStartHudWrite(generation: Long, ticket: Long) = !closed && protocol.canStartHudWrite(generation, ticket)
+        fun canStartLiveWrite(generation: Long, ticket: Long) = !closed && protocol.canStartLiveWrite(generation, ticket)
+
+        private fun collectSocketWrites(generation: Long) {
+            RustCoreBridge.nativeTakeWifiIap2Writes(id, generation)?.let { completed ->
+                for (index in completed.indices step 2) {
+                    val result = completed[index + 1]
+                    protocol.socketWriteFinished(completed[index], result.takeIf { it >= 0 }, sourceRevoked = result == -2L)
+                }
+            }
+        }
+
         val thread = Thread({
             var lastPhase = ""
             var queuedFrames = 0L
@@ -123,6 +153,7 @@ object WifiIap2Bridge {
                     for (event in batch) {
                         when (event) {
                             is Input.Bytes -> {
+                                if (protocol.awaitingTrackedWrite) collectSocketWrites(protocol.outputGeneration)
                                 protocol.ingest(event.data, now, event.writtenSynAck)
                                 RustCoreBridge.nativeFinishWifiIap2Ingress(id, event.ticket)
                             }
@@ -138,12 +169,7 @@ object WifiIap2Bridge {
                         retryFence = 0
                         destinationFence = 0
                     }
-                    RustCoreBridge.nativeTakeWifiIap2Writes(id, activeGeneration)?.let { completed ->
-                        for (index in completed.indices step 2) {
-                            val result = completed[index + 1]
-                            protocol.socketWriteFinished(completed[index], result.takeIf { it >= 0 }, sourceRevoked = result == -2L)
-                        }
-                    }
+                    collectSocketWrites(activeGeneration)
                     // Drain a fixed set of earlier ingress before expiry or destination confirmation.
                     retryFence = if (protocol.retryDeadlineReached(now))
                         RustCoreBridge.nativeWifiIap2IngressFence(id, retryFence) else 0L
@@ -173,7 +199,8 @@ object WifiIap2Bridge {
                         val write = socketWrites[offset]
                         val ticket = if (write?.cancellable == true) -write.ticket else write?.ticket ?: 0L
                         offset += it.size
-                        pending.addLast(Output(it, hud, ticket, write?.hudFirst == true))
+                        pending.addLast(Output(it, hud, ticket, write?.hudFirst == true, write?.firstWriteDeadline ?: 0,
+                            write?.let { protocol.needsLiveWrite(activeGeneration, it.ticket) } == true))
                     }
                     val capacity = RustCoreBridge.nativeWifiIap2SendCapacity(id, activeGeneration)
                     if (capacity < 0) break
@@ -181,7 +208,8 @@ object WifiIap2Bridge {
                     for (index in 0 until minOf(capacity, pending.size)) {
                         val frame = pending.first()
                         if (!RustCoreBridge.nativeSendIap2(id, activeGeneration, frame.bytes,
-                                frame.trace?.messageId ?: 0, frame.trace?.serial ?: 0, frame.ticket, frame.hudFirst)) {
+                                frame.trace?.messageId ?: 0, frame.trace?.serial ?: 0, frame.ticket, frame.hudFirst,
+                                frame.firstWriteDeadline, frame.liveFirst)) {
                             accepted = false
                             break
                         }

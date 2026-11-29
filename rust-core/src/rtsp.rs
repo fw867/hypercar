@@ -453,7 +453,7 @@ fn preview_wire(cipher: &SharedCipher, plaintext: Vec<u8>) -> (Vec<u8>, Option<u
 pub(crate) enum FeedbackFailure { Timeout, Rejected, EmptyServerError }
 
 #[derive(Clone, Copy, PartialEq)]
-enum RequestPurpose { Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure) }
+enum RequestPurpose { Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure), BluetoothHandoff }
 
 impl RtspEndCause {
     fn detail(self) -> &'static str {
@@ -824,6 +824,12 @@ impl RtspChannel {
             Duration::from_secs(3), None, purpose, None).await
     }
 
+    pub(crate) async fn bluetooth_handoff(&self, body: &[u8], written: Option<oneshot::Sender<()>>) -> Result<RtspMessage, String> {
+        let path = self.session_uri.get().map_or_else(|| "/command".into(), |uri| uri.resolve("POST", "/command"));
+        self.request_resolved("POST", path, body, "application/x-apple-binary-plist", &[], Duration::from_secs(3),
+            written, RequestPurpose::BluetoothHandoff, None).await.map_err(|error| error.to_string())
+    }
+
     pub(crate) async fn screen_setup(&self, body: &[u8]) -> Result<RtspMessage, String> {
         let path = self.session_uri.get().map_or("/", |uri| uri.as_str());
         self.request_resolved("SETUP", path, body, "application/x-apple-binary-plist", &[],
@@ -1021,6 +1027,7 @@ impl RtspChannel {
         let mut plaintext_bytes = 0;
         let mut written_snapshot = None;
         let mut idc23_written_ms = None;
+        let mut handoff_written_ms = None;
 
         {
             self.pending.lock().insert(cseq, PendingReply { tx, trace_head: id9_kind.is_some(), is_setup: method == "SETUP", idc23_trace: idc23_trace.cloned(), idc23_queue: queue.cloned() });
@@ -1049,6 +1056,9 @@ impl RtspChannel {
                 w.write_all(&wire[offset..]).await?;
                 w.flush().await?;
                 idc23_written_ms = idc23_trace.map(|_| crate::timing::monotonic_nanos() / 1_000_000);
+                if purpose == RequestPurpose::BluetoothHandoff {
+                    handoff_written_ms = Some(crate::timing::monotonic_nanos() / 1_000_000);
+                }
                 Ok::<_, io::Error>(true)
             }).await.map_err(|_| {
                 if transaction.writing { self.record_close("write_timeout"); }
@@ -1069,7 +1079,12 @@ impl RtspChannel {
         if let (Some(trace), Some(written_ms)) = (idc23_trace, idc23_written_ms) {
             trace.detail(&format!("written mono_ms={written_ms}"));
         }
+        let mgu_handoff = written.is_some();
         if let Some(written) = written { let _ = written.send(()); }
+        if let Some(mono_ms) = handoff_written_ms {
+            let path = if mgu_handoff { "mgu" } else { "generic" };
+            crate::emit_hid_log(&format!("HFP-NATIVE: disable_bluetooth_written mono_ms={mono_ms} rtsp={} cseq={cseq} path={path}", self.trace_id));
+        }
         if let Some((body, head)) = written_snapshot {
             let mut plaintext = Vec::with_capacity(plaintext_bytes);
             plaintext.extend_from_slice(head.as_bytes());
@@ -1228,8 +1243,8 @@ impl RtspChannel {
             if let Some(counter) = counter {
                 if let Some(cipher) = self.cipher.lock().as_mut() { cipher.commit_encrypt(counter); }
             }
-            if let Some(start) = start.filter(|start| start.syn_ack) {
-                start.finish_syn_ack(wire.len(), offset, || w.writable(), |at| w.try_write(&wire[at..])).await?;
+            if let Some(start) = start.filter(|start| start.tracks_write()) {
+                start.finish_tracked(wire.len(), offset, || w.writable(), |at| w.try_write(&wire[at..])).await?;
             } else {
                 w.write_all(&wire[offset..]).await?;
             }

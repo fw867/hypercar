@@ -201,6 +201,36 @@ class Iap2StatusSubscriptionsTest {
         assertTrue(session.drain().isEmpty())
     }
 
+    @Test fun wifiFirstCallReplyUsesOnlyVerifiedRequestedStateAcrossFailedSamples() {
+        var sample: Iap2CallSample = Iap2CallSample.Unavailable
+        var clock = 10L
+        val session = Iap2StatusSubscriptions(callState = { sample }, wifi = true, clock = { clock })
+        session.authenticated()
+        session.handle(Iap2Csm.Frame(0x4154, hex("0004000000040002")))
+        assertTrue(session.drain(10).isEmpty())
+        sample = Iap2CallSample.Known(Iap2CallState.ACTIVE, 9)
+        assertTrue(session.drain(11).isEmpty())
+        sample = Iap2CallSample.Known(Iap2CallState.ACTIVE, 10)
+        val first = session.drain(11).single()
+        assertArrayEquals(hex("0005000204"), first.body)
+        session.guardWifiReply(first)?.onWritten?.invoke()
+        sample = Iap2CallSample.Unavailable
+        assertTrue(session.drain(2_700).isEmpty())
+        session.handle(Iap2Csm.Frame(0x4154, hex("00040000")))
+        clock = 2_701
+        sample = Iap2CallSample.Known(Iap2CallState.DISCONNECTED, clock)
+        assertTrue(session.drain(2_701).isEmpty())
+        session.handle(Iap2Csm.Frame(0x4154, hex("00040002")))
+        assertArrayEquals(hex("0005000200"), session.drain(2_702).single().body)
+    }
+
+    @Test fun malformedRegistryStatesCannotConfirmDisconnected() {
+        assertNull(Iap2CallState.fromTelephonyRegistry("mCallState=0\nmCallState=bad"))
+        assertNull(Iap2CallState.fromTelephonyRegistry("mCallState=0\nmPreciseCallState=truncated"))
+        assertNull(Iap2CallState.fromTelephonyRegistry("mCallState=0\nmCallState=-1"))
+        assertEquals(Iap2CallState.DISCONNECTED, Iap2CallState.fromTelephonyRegistry("mCallState=0"))
+    }
+
     @Test fun androidOffhookAloneCannotImpersonateAPreciseCallState() {
         fun sample(coarse: Int, ringing: Int = 0, foreground: Int = 0, background: Int = 0) =
             Iap2CallState.fromTelephonyRegistry("""
@@ -267,6 +297,66 @@ class Iap2StatusSubscriptionsTest {
             session.identify(model, manufacturer)
             assertArrayEquals(hex("0005001100"), reply(0, 1, 9, 17))
         }
+    }
+
+    @Test fun communicationsMuteFieldReportsOnlyRequestedKnownMicrophoneState() {
+        var mute: Boolean? = null
+        val session = Iap2StatusSubscriptions(communications = { Iap2Communications(microphoneMuted = mute) })
+        session.identify("MGU-55-BMW", "BMW Group")
+        session.authenticated()
+        fun reply(vararg ids: Int): ByteArray {
+            val selectors = ids.fold(byteArrayOf()) { body, id -> body + Iap2Csm.param(id, byteArrayOf()) }
+            session.handle(Iap2Csm.Frame(0x4157, selectors))
+            return session.drain().single().body
+        }
+        assertArrayEquals(byteArrayOf(), reply(9))
+        mute = true
+        assertArrayEquals(Iap2Csm.u8(9, 1), reply(9))
+        assertArrayEquals(Iap2Csm.u8(17, 0), reply(17))
+        mute = false
+        assertArrayEquals(Iap2Csm.u8(9, 0), reply(9))
+    }
+
+    @Test fun communicationsSamplerNeverReadsInlineOrPublishesARetiredOrExpiredSample() {
+        val jobs = ArrayDeque<Runnable>()
+        var now = 100L
+        var reads = 0
+        val sampler = Iap2CommunicationsSampler(
+            read = { fields ->
+                reads++
+                if (9 in fields) Iap2Communications(microphoneMuted = true) else Iap2Communications(signal = 3)
+            },
+            submit = jobs::addLast, clock = { now },
+        )
+        assertEquals(Iap2Communications(), sampler.snapshot(setOf(0)))
+        assertEquals(0, reads)
+        assertEquals(Iap2Communications(), sampler.snapshot(setOf(9)))
+        assertEquals(1, jobs.size)
+        jobs.removeFirst().run()
+        assertEquals(Iap2Communications(), sampler.snapshot(setOf(9)))
+        jobs.removeFirst().run()
+        assertEquals(Iap2Communications(microphoneMuted = true), sampler.snapshot(setOf(9)))
+        now += 4_000
+        assertEquals(Iap2Communications(), sampler.snapshot(setOf(9)))
+        sampler.reset()
+        jobs.removeFirst().run()
+        assertEquals(Iap2Communications(), sampler.snapshot(setOf(9)))
+    }
+
+    @Test fun communicationsSimChangeInvalidatesTheCacheAndAReplyAlreadyStagedForFirstWrite() {
+        val jobs = ArrayDeque<Runnable>()
+        var sim = 1L
+        val sampler = Iap2CommunicationsSampler(read = { Iap2Communications(signal = sim.toInt()) },
+            submit = jobs::addLast, clock = { 100L }, simRevision = { sim })
+        assertNull(sampler.snapshotForReply(setOf(0)))
+        jobs.removeFirst().run()
+        val old = checkNotNull(sampler.snapshotForReply(setOf(0)))
+        assertTrue(sampler.isCurrent(old))
+        sim = 2
+        assertFalse(sampler.isCurrent(old))
+        assertNull(sampler.snapshotForReply(setOf(0)))
+        jobs.removeFirst().run()
+        assertEquals(2, sampler.snapshotForReply(setOf(0))?.values?.signal)
     }
 
     @Test fun communicationsReplyContainsOnlyRequestedKnownFlagsInBoxOrder() {

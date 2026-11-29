@@ -9,4 +9,6 @@ internal class Iap2QueuedControl(
     val onDiscarded: (() -> Unit)? = null,
     val authorizeFirstWrite: ((cancel: () -> Unit) -> Boolean)? = null,
     val liveSourceAllowsFirstWrite: (() -> Boolean)? = null,
+    val onFinalSequenceAssigned: ((Int) -> Unit)? = null,
+    val firstWriteDeadline: Long = 0,
 )

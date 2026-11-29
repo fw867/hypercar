@@ -102,6 +102,8 @@ pub struct EngineConfig {
     #[serde(default)]
     pub head_unit_profile: String,
     #[serde(default)]
+    pub bmw_id85_siri_prewarm: bool,
+    #[serde(default)]
     pub mbux_screen_bootstrap: bool,
     #[serde(default)]
     pub id9_screen_bootstrap: bool,
@@ -117,6 +119,8 @@ pub struct EngineConfig {
     pub system_carlife_source: bool,
     #[serde(default)]
     pub system_carlife_call_audio: bool,
+    #[serde(default)]
+    pub bmw_id85_self_call_audio: bool,
     #[serde(default)]
     pub hu_bt_address: String,
     #[serde(default)]
@@ -175,6 +179,10 @@ impl EngineConfig {
     fn carlife_call_audio_enabled(&self) -> bool {
         self.carlife_source && (!self.system_carlife_source || self.system_carlife_call_audio)
     }
+
+    fn call_audio_enabled(&self) -> bool {
+        self.carlife_call_audio_enabled() || (!self.carlife_source && self.bmw_id85_self_call_audio)
+    }
 }
 
 #[cfg(test)]
@@ -187,7 +195,7 @@ fn carlife_call_audio_is_opt_in_for_the_system_source() {
     let enabled = |json: &serde_json::Value| {
         serde_json::from_value::<EngineConfig>(json.clone())
             .unwrap()
-            .carlife_call_audio_enabled()
+            .call_audio_enabled()
     };
     assert!(!enabled(&json));
     json["system_carlife_call_audio"] = true.into();
@@ -201,6 +209,12 @@ fn carlife_call_audio_is_opt_in_for_the_system_source() {
     assert!(!enabled(&json));
     json["system_carlife_call_audio"] = true.into();
     assert!(enabled(&json));
+    json["carlife_source"] = false.into();
+    json["bmw_id85_self_call_audio"] = true.into();
+    assert!(enabled(&json));
+    json["carlife_source"] = true.into();
+    json["system_carlife_call_audio"] = false.into();
+    assert!(!enabled(&json));
 }
 
 fn default_true() -> bool {
@@ -345,6 +359,7 @@ pub async fn run_engine(
     let input_hub=carwith_hub.clone();
     let carwith_voice=cfg.carlife_source;
     let system_voice_enabled=cfg.carlife_source && cfg.system_carlife_source;
+    let bmw_id85_siri_prewarm = cfg.bmw_id85_siri_prewarm;
     let voice_auxiliary_input=auxiliary_input.clone();
     tasks.spawn(async move {
         let mut voice=crate::voice_key::VoiceKey::default();
@@ -369,14 +384,14 @@ pub async fn run_engine(
                 key=key_rx.recv()=>match key {
                     Some(crate::voice_key::RESET)=>{voice.reset();system_voice.reset();voice_epoch=None;},
                     Some(key)=>{
-                        if let Some(action)=crate::voice_key::action(key) {
-                            if system_voice_enabled && input_hub.as_ref().and_then(|hub|hub.system_voice_epoch()).is_some() {
+                        if let Some(event)=crate::voice_key::event(key) {
+                            if system_voice_enabled {
                                 let epoch=input_hub.as_ref().and_then(|hub|hub.system_voice_epoch());
                                 if epoch!=voice_epoch {system_voice.reset();voice_epoch=epoch;}
                                 if epoch.is_none() {continue;}
-                                let keys=system_voice.receive(action,system_clock.elapsed().as_millis() as u64);
+                                let keys=system_voice.receive(event,system_clock.elapsed().as_millis() as u64,bmw_id85_siri_prewarm);
                                 if !send_system_voice(epoch,keys) {system_voice.reset();}
-                            } else if voice.receive(action,clock.elapsed().as_millis() as u64) {
+                            } else if voice.receive(event,clock.elapsed().as_millis() as u64) {
                                 crate::emit_hid_log(&format!("VOICE-KEY: action=Start source={}",if voice_probe.is_some() {"car-microphone-probe"} else if carwith_voice {"CarWith"} else {"phone-assistant"}));
                                 if let Some(probe) = voice_probe.as_ref() {
                                     probe.toggle();
@@ -599,7 +614,7 @@ pub async fn run_engine(
     // Requests share the encrypted control channel, with their own CSeq; feedback continues independently.
     let mut auxiliary=outcome.aux_audio.map(|session| {
         let mut controller = crate::aux_audio::Controller::spawn(session,auxiliary_input.clone(),main_audio_tx.clone(),fallback_audio_tx,shutdown.clone());
-        if cfg.carlife_call_audio_enabled() { controller.arm_calls(main_audio_tx); }
+        if cfg.call_audio_enabled() { controller.arm_calls(main_audio_tx); }
         controller
     });
     let keepalive = outcome.keepalive;

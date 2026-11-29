@@ -35,6 +35,9 @@ object Iap2MessageIds {
 
     // ---- 设备状态问候（真 iPhone 在 0xAA05 之后突发的一批消息）----
     const val DEVICE_INFORMATION_UPDATE = 0x4E09 // 手机 → 配件：设备名
+    const val START_BLUETOOTH_CONNECTION_UPDATES = 0x4E03
+    const val BLUETOOTH_CONNECTION_UPDATE = 0x4E04
+    const val STOP_BLUETOOTH_CONNECTION_UPDATES = 0x4E05
     const val DEVICE_LANGUAGE_UPDATE = 0x4E0A // 手机 → 配件：语言
     const val DEVICE_TIME_UPDATE = 0x4E0B // 手机 → 配件：时间（u64 epoch + s16 tz + u8 dst）
     const val DEVICE_UUID_UPDATE = 0x4E0C // 手机 → 配件：无线会话标识 UUID
@@ -228,7 +231,11 @@ object Iap2Messages {
         val passphrase: String,
         val channel: Int,
         val securityType: Int,
-    )
+    ) {
+        internal fun matchesCredentials(next: WifiConfiguration): Boolean =
+            io.github.hypercar.net.CarWifiRequestIdentity(ssid, passphrase, securityType)
+                .matchesRequest(next.ssid, next.passphrase, next.securityType)
+    }
 
     /** 0x4301 解析结果（AirPlay 端点 + 可选的自带 AP 信息）。 */
     data class StartSession(
@@ -352,13 +359,30 @@ object Iap2Messages {
     }
 
     /** 纯函数解析 0x5703：SSID/密码/安全类型/信道（地址类字段一律 rstrip 全部尾部 NUL）。 */
-    fun parseWifiConfiguration(body: ByteArray): WifiConfiguration {
-        val params = Iap2Csm.parseParams(body).associateBy { it.id }
+    fun parseWifiConfiguration(body: ByteArray): WifiConfiguration? {
+        val fields = Iap2Csm.parseParams(body)
+        if (fields.sumOf { it.value.size + Iap2Csm.PARAM_HEADER_BYTES } != body.size) return null
+        val params = fields.filter { it.id in 0..WIFI_CHANNEL }.groupBy { it.id }
+        // Identical copies are harmless, but singleton fields must never be combined across conflicting values.
+        fun text(field: Iap2Csm.Param): String? = runCatching {
+            field.value.decodeToString(throwOnInvalidSequence = true).trimEnd('\u0000')
+        }.getOrNull()?.takeUnless { '\u0000' in it }
+        fun uniqueText(id: Int): String? {
+            val values = params[id]?.map { text(it) ?: return null }?.distinct() ?: return null
+            return values.singleOrNull()
+        }
+        fun uniqueByte(id: Int, default: Int): Int? {
+            val values = params[id]?.map { it.value.singleOrNull()?.toInt()?.and(0xff) ?: return null }
+                ?.distinct() ?: return default
+            return values.singleOrNull()
+        }
+        if ((params[0]?.distinct()?.size ?: 0) > 1) return null
+        val ssid = uniqueText(WIFI_SSID)?.takeIf { it.isNotBlank() && it.toByteArray(Charsets.UTF_8).size <= 32 } ?: return null
+        val passphrase = uniqueText(WIFI_PASSPHRASE) ?: return null
+        val security = uniqueByte(WIFI_SECURITY_TYPE, 0)?.takeIf { it in 0..4 } ?: return null
+        val channel = uniqueByte(WIFI_CHANNEL, 0) ?: return null
         return WifiConfiguration(
-            ssid = params[WIFI_SSID]?.asStringOrEmpty() ?: "",
-            passphrase = params[WIFI_PASSPHRASE]?.asStringOrEmpty() ?: "",
-            securityType = params[WIFI_SECURITY_TYPE]?.asU8() ?: 0,
-            channel = params[WIFI_CHANNEL]?.asU8() ?: 0,
+            ssid = ssid, passphrase = passphrase, securityType = security, channel = channel,
         )
     }
 
@@ -370,9 +394,43 @@ object Iap2Messages {
      * （0/1=SSID/密码、2=信道、3=IP、4=安全类型）。另一种观察到的布局与5703一致，
      * 依字段形态区分，不能把整个消息机械地偏移一位；6=SDKVersion、8=mutualAuth仅作诊断。
      */
-    fun parseStartSession(body: ByteArray): StartSession {
-        val params = Iap2Csm.parseParams(body).associateBy { it.id }
-        val wireless = params[START_SESSION_WIRELESS_GROUP]?.let { Iap2Csm.parseParams(it.value) }.orEmpty()
+    fun parseStartSession(body: ByteArray): StartSession? {
+        val fields = Iap2Csm.parseParams(body)
+        if (fields.sumOf { it.value.size + Iap2Csm.PARAM_HEADER_BYTES } != body.size) return null
+        val scalars = fields.filter { it.id in 2..6 || it.id == 8 }.groupBy { it.id }
+        val params = scalars.mapValues { (id, values) ->
+            val distinct = when (id) {
+                START_SESSION_AIRPLAY_PORT, 8 -> values.distinct()
+                else -> values.distinctBy { it.asStringOrNull() }
+            }
+            distinct.singleOrNull() ?: return null
+        }
+        val groups = fields.filter { it.id == START_SESSION_WIRELESS_GROUP }.map { field ->
+            val group = Iap2Csm.parseParams(field.value)
+            if (group.sumOf { it.value.size + Iap2Csm.PARAM_HEADER_BYTES } != field.value.size) return null
+            group
+        }
+        val layouts = groups.map(::wirelessLayout)
+        val knownLayouts = layouts.filterNotNull().distinct()
+        val wireless = groups.mapIndexed { index, group ->
+            val layout = layouts[index] ?: knownLayouts.singleOrNull()
+            // Field 4 can be either channel or security. A frame declaring both layouts
+            // must disambiguate this field locally before contributing the group's addresses.
+            if (layout == null && knownLayouts.size > 1 && group.any { it.id == 4 && it.value.size == 1 }) return null
+            decodeStartSessionWirelessGroup(group, layout ?: WirelessLayout.STANDARD) ?: return null
+        }
+        // Compare explicit fields, including those in groups without complete credentials.
+        val ssids = wireless.mapNotNull { it.ssid }.distinct()
+        val passphrases = wireless.mapNotNull { it.passphrase }.distinct()
+        val bssids = wireless.mapNotNull { it.bssid }.distinct()
+        val channels = wireless.mapNotNull { it.channel }.distinct()
+        val securityTypes = wireless.mapNotNull { it.securityType }.distinct()
+        if (listOf(ssids, passphrases, bssids, channels, securityTypes).any { it.size > 1 }) return null
+        // Require at least one complete credential pair from its original group.
+        val accessPoint = wireless.firstNotNullOfOrNull { it.configuration }?.copy(
+            channel = channelOrDefault(channels.singleOrNull()),
+            securityType = securityOrDefault(securityTypes.singleOrNull()),
+        )
         // 地址字段：定长 NUL 填充，必须 rstrip 全部尾部 0x00（见 Iap2Csm.asStringOrNull 注释）
         //
         // 2026-10-25 WinPlay 现场：0x4301 原始体里**同时**有 IPv4（"192.168.137.1"）和
@@ -381,7 +439,6 @@ object Iap2Messages {
         // 「地址拿到了却连不上」（连续两版日志都是这个死法）。
         // 改成：**内外层都扫**，只认"长得像地址"的字符串，并把 IPv4 排到最前。
         // MAC 形如 "C2:BF:BE:E1:85:C0" 也会满足「冒号 >= 2」，必须排除（deviceIdentifier 就是它）
-        val macRe = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
         val ipv4Re = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
         // 只认**私有网段 / 链路本地**地址：车机热点必然是这两类；
         // 这条过滤能挡掉参数里长得像 IP 的版本号（如 "1.0.0.0"）和公网地址。
@@ -399,28 +456,14 @@ object Iap2Messages {
             return l.startsWith("fe8") || l.startsWith("fe9") || l.startsWith("fea") ||
                 l.startsWith("feb") || l.startsWith("fc") || l.startsWith("fd")
         }
-        val raw =
-            (wireless.filter { it.id !in 0..2 }.mapNotNull { it.asStringOrNull() } + params.values.filter { it.id !in setOf(3,4,5,6,8) }.mapNotNull { it.asStringOrNull() })
-                .map { it.trim() }
-                .filter { s ->
-                    (ipv4Re.matches(s) && isPrivateIpv4(s)) ||
-                        (s.count { it == ':' } >= 2 && s.length <= 45 && !macRe.matches(s) && isLocalIpv6(s))
-                }
-                .distinct()
-                .sortedBy { s -> if (ipv4Re.matches(s)) 0 else 1 }
+        val candidates = wireless.flatMap { it.addressFields } +
+            fields.filter { it.id != START_SESSION_WIRELESS_GROUP && it.id !in scalars }
+        val literals = candidates.asSequence().mapNotNull { it.asStringOrNull()?.trim() }
+            .filter { ipv4Re.matches(it) || (it.count { c -> c == ':' } >= 2 && it.length <= 45 && !wirelessMac.matches(it)) }
+            .distinct().sortedBy { if (ipv4Re.matches(it)) 0 else 1 }.toList()
+        val raw = literals.filter { if (ipv4Re.matches(it)) isPrivateIpv4(it) else isLocalIpv6(it) }
         // 过滤后为空就退回"只是排除 MAC"的宽口径：宁可多一个候选，也不要一个地址都没有
-        val addresses = if (raw.isNotEmpty()) {
-            raw
-        } else {
-            (wireless.filter { it.id !in 0..2 }.mapNotNull { it.asStringOrNull() } + params.values.filter { it.id !in setOf(3,4,5,6,8) }.mapNotNull { it.asStringOrNull() })
-                .map { it.trim() }
-                .filter { s ->
-                    ipv4Re.matches(s) ||
-                        (s.count { it == ':' } >= 2 && s.length <= 45 && !macRe.matches(s))
-                }
-                .distinct()
-                .sortedBy { s -> if (ipv4Re.matches(s)) 0 else 1 }
-        }
+        val addresses = raw.ifEmpty { literals }
         return StartSession(
             airPlayPort = params[START_SESSION_AIRPLAY_PORT]?.asU32()?.takeIf { it in 1..65535 } ?: 0,
             deviceIdentifier = params[START_SESSION_DEVICE_IDENTIFIER]?.asStringOrNull(),
@@ -428,7 +471,7 @@ object Iap2Messages {
                 ?.takeIf { it.length == 64 && it.all { c -> c in "0123456789abcdefABCDEF" } },
             sourceVersion = params[START_SESSION_SOURCE_VERSION]?.asStringOrNull(),
             ipAddresses = addresses,
-            wirelessAp = parseWirelessAp(wireless),
+            wirelessAp = accessPoint,
             sdkVersion = params[6]?.asStringOrNull()?.takeIf { it.isNotBlank() && it.all { c -> c.code in 32..126 } }?.take(128),
             mutualAuth = params[8]?.value?.singleOrNull()?.let { it != 0.toByte() },
         )
@@ -436,24 +479,81 @@ object Iap2Messages {
 
     /** Decode the standard wireless layout or the observed Wi-Fi-configuration layout
      * by field shape. SSID/password strings may legally contain colons or resemble IPs. */
-    fun parseWirelessAp(group: List<Iap2Csm.Param>): WifiConfiguration? {
-        val params = group.associateBy { it.id }
-        fun text(id: Int): String? {
-            val value = params[id]?.value ?: return null
-            if (value.isEmpty() || value.last() != 0.toByte()) return null
-            val decoded = runCatching { value.decodeToString(throwOnInvalidSequence = true).trimEnd('\u0000') }.getOrNull() ?: return null
-            return decoded.takeIf { it.none { c -> c.code < 32 || c.code == 127 } }
+    fun parseWirelessAp(group: List<Iap2Csm.Param>): WifiConfiguration? =
+        decodeStartSessionWirelessGroup(group, wirelessLayout(group) ?: WirelessLayout.STANDARD)?.configuration
+
+    private enum class WirelessLayout { STANDARD, WIFI_CONFIGURATION }
+
+    private data class StartSessionWirelessGroup(
+        val configuration: WifiConfiguration?,
+        val ssid: String?,
+        val passphrase: String?,
+        val bssid: String?,
+        val channel: Int?,
+        val securityType: Int?,
+        val addressFields: List<Iap2Csm.Param>,
+    )
+
+    private fun wirelessText(field: Iap2Csm.Param?): String? {
+        val value = field?.value ?: return null
+        if (value.lastOrNull() != 0.toByte()) return null
+        val decoded = runCatching { value.decodeToString(throwOnInvalidSequence = true).trimEnd('\u0000') }
+            .getOrNull() ?: return null
+        return decoded.takeIf { it.none { c -> c.code < 32 || c.code == 127 } }
+    }
+
+    private val wirelessMac = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+
+    private fun wirelessBssid(field: Iap2Csm.Param?): String? {
+        val value = field?.value ?: return null
+        return if (value.size == 6) value.joinToString(":") { "%02X".format(java.util.Locale.ROOT, it.toInt() and 255) }
+        else wirelessText(field)?.takeIf(wirelessMac::matches)?.uppercase(java.util.Locale.ROOT)
+    }
+
+    private fun wirelessLayout(group: List<Iap2Csm.Param>): WirelessLayout? {
+        // Standard field 2 carries a binary channel. A nonempty string in this
+        // field, a numeric field 3, or a BSSID in field 0 identifies the other layout.
+        if (group.any { it.id == 2 && it.value.singleOrNull()?.let { value -> value != 0.toByte() } == true })
+            return WirelessLayout.STANDARD
+        if (group.any { it.id == 0 && it.value.size == 6 && wirelessText(it) == null ||
+                it.id == 2 && !wirelessText(it).isNullOrEmpty() || it.id == 3 && it.value.size == 1 })
+            return WirelessLayout.WIFI_CONFIGURATION
+        return WirelessLayout.STANDARD.takeIf {
+            group.any { field -> field.id == 0 && field.value.size != 6 && wirelessText(field)?.let { !wirelessMac.matches(it) } == true }
         }
-        val singles = group.filter { it.value.size == 1 }.associate { it.id to (it.value[0].toInt() and 255) }
+    }
+
+    private fun channelOrDefault(channel: Int?): Int = channel?.takeIf { it in 1..196 } ?: 0
+    private fun securityOrDefault(security: Int?): Int = security?.takeIf { it in 0..4 } ?: 0
+
+    private fun decodeStartSessionWirelessGroup(group: List<Iap2Csm.Param>, layout: WirelessLayout): StartSessionWirelessGroup? {
+        val fields = group.groupBy { it.id }
+        val layoutB = layout == WirelessLayout.WIFI_CONFIGURATION
+        // Textual and binary fields can share a number across layouts. Compare
+        // textual values without padding and compare binary values by content.
+        val credentialFields = (0..2).associateWith { id ->
+            val values = fields[id].orEmpty().distinctBy { field ->
+                if (layoutB && id == 0) wirelessBssid(field) ?: field else wirelessText(field) ?: field
+            }
+            if (values.size > 1) return null
+            values.singleOrNull()
+        }
+        val numeric = group.filter { it.value.size == 1 }.groupBy({ it.id }, { it.value[0].toInt() and 255 })
+            .mapValues { (_, values) -> values.distinct() }
         // A: 0=SSID 1=password 2=channel 3=IP 4=security.
         // B: 0=BSSID 1=SSID 2=password 3=security 4=channel.
-        // Shape must precede value interpretation: a B channel of 1..4 is NOT security.
-        val layoutB = text(2) != null && singles[3] in 0..4 && singles[4] in 1..196
-        val ssid = text(if (layoutB) 1 else 0)?.takeIf { it.toByteArray(Charsets.UTF_8).size in 1..32 } ?: return null
-        val passphrase = text(if (layoutB) 2 else 1) ?: return null
-        val channel = singles[if (layoutB) 4 else 2]?.takeIf { it in 1..196 } ?: 0
-        val security = singles[if (layoutB) 3 else 4]?.takeIf { it in 0..4 } ?: 0
-        return WifiConfiguration(ssid = ssid, passphrase = passphrase, channel = channel, securityType = security)
+        val channelField = if (layoutB) 4 else 2
+        val securityField = if (layoutB) 3 else 4
+        if (numeric[channelField].orEmpty().size > 1 || numeric[securityField].orEmpty().size > 1) return null
+        val ssid = wirelessText(credentialFields[if (layoutB) 1 else 0])
+        val passphrase = wirelessText(credentialFields[if (layoutB) 2 else 1])
+        val channel = numeric[channelField]?.singleOrNull()
+        val security = numeric[securityField]?.singleOrNull()
+        val configuration = if (ssid != null && ssid.toByteArray(Charsets.UTF_8).size in 1..32 && passphrase != null)
+            WifiConfiguration(ssid, passphrase, channelOrDefault(channel), securityOrDefault(security)) else null
+        return StartSessionWirelessGroup(configuration, ssid, passphrase,
+            if (layoutB) wirelessBssid(credentialFields[0]) else null, channel, security,
+            group.filter { it.id !in 0..2 })
     }
 
     // ---- 出向消息构建 ----

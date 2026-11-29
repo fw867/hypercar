@@ -77,6 +77,8 @@ object RustCoreBridge {
                 io.github.hypercar.iap2.WifiIap2Bridge.canStartHudWrite(id, generation, ticket)
             }
         fun releaseHudIap2Write(stamp: Long) = io.github.hypercar.navigation.HudSourceWrites.release(stamp)
+        fun canStartIap2Write(id: Long, generation: Long, ticket: Long): Boolean =
+            io.github.hypercar.iap2.WifiIap2Bridge.canStartLiveWrite(id, generation, ticket)
         fun onIap2ScreenSetupAccepted(id: Long) { io.github.hypercar.iap2.WifiIap2Bridge.screenSetupAccepted(id) }
         fun onIap2Stop(id: Long) { io.github.hypercar.iap2.WifiIap2Bridge.stop(id) }
     }
@@ -165,7 +167,7 @@ object RustCoreBridge {
     external fun nativeVoiceKeyToken(): Long
     external fun nativeCancelMicrophone(token: Long): Boolean
     /** iAP2 voice edges share the AirPlay requestSiri/HID state machine. */
-    external fun nativeSendVoiceKey(token: Long, action: Int): Boolean
+    external fun nativeSendVoiceKey(token: Long, action: Int, wifiIap2: Boolean): Boolean
 
     external fun nativeStop()
     /** 主动退出：有界等待 TEARDOWN 和旧引擎资源释放，不用于网络丢失或蓝牙交接。 */
@@ -174,7 +176,7 @@ object RustCoreBridge {
     external fun nativeSetWifiIap2Phase(id: Long, phase: String)
     external fun nativeCanKeepWifiSession(): Boolean
     external fun nativeSendIap2(id: Long, generation: Long, bytes: ByteArray, hudMessageId: Int,
-        hudSerial: Long, writeTicket: Long, hudFirst: Boolean): Boolean
+        hudSerial: Long, writeTicket: Long, hudFirst: Boolean, firstWriteDeadline: Long, liveFirst: Boolean): Boolean
     external fun nativeWifiIap2SendCapacity(id: Long, generation: Long): Int
     external fun nativeCancelWifiIap2Write(id: Long, generation: Long, ticket: Long)
     external fun nativeTakeWifiIap2Writes(id: Long, generation: Long): LongArray?

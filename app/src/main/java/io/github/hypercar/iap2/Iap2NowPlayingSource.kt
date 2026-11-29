@@ -14,9 +14,16 @@ internal object Iap2NowPlayingSource {
     private var bitmapGeneration = 0
     private var generation = 0L
     private var encoded: ByteArray? = null
+    private var encodingPending = false
     private val worker by lazy { Executors.newSingleThreadExecutor { task ->
         Thread(task, "iap2-artwork").apply { isDaemon = true }
     } }
+
+    internal fun liveTrack(): Iap2NowPlayingTrack {
+        val state = MusicBridge.state.value
+        return if (state.available) Iap2NowPlayingTrack(state.packageName, state.mediaDetails.itemId,
+            state.title, state.artist, state.album) else Iap2NowPlayingTrack("", null, "", "", "")
+    }
 
     fun snapshot(): Iap2NowPlaying = synchronized(lock) {
         val state = MusicBridge.state.value
@@ -32,18 +39,22 @@ internal object Iap2NowPlayingSource {
             bitmap = java.lang.ref.WeakReference(image)
             bitmapGeneration = imageGeneration
             val ticket = ++generation
+            encodingPending = image != null
             if (image != null) worker.execute {
                 if (synchronized(lock) { generation != ticket }) return@execute
                 val result = runCatching { encode(image) }.getOrNull()
                 synchronized(lock) {
-                    if (generation == ticket && !encoded.contentEquals(result)) encoded = result
+                    if (generation == ticket) {
+                        if (!encoded.contentEquals(result)) encoded = result
+                        encodingPending = false
+                    }
                 }
             }
         }
         if (!state.available) return@synchronized Iap2NowPlaying()
         Iap2NowPlaying(state.title, state.artist, state.album, state.appLabel,
             state.durationMs, state.positionMs, state.playbackStatus, encoded, appBundleId = state.packageName,
-            details = state.mediaDetails)
+            details = state.mediaDetails, artworkPending = state.artworkPending || encodingPending && encoded == null)
     }
     private fun encode(image: Bitmap): ByteArray? {
         val scale = minOf(1.0, 320.0 / maxOf(image.width, image.height))
