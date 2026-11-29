@@ -104,6 +104,45 @@ class Iap2StatusSubscriptionsTest {
     }
 
     private fun frame(id:Int)=Iap2Csm.Frame(id,byteArrayOf())
+    @Test fun toyotaLibraryWorkaroundRequiresTheCurrentWifiIdentityAndPreservesInfo() {
+        val manufacturer = "Shenzhen Hangsheng Electronics Co., Ltd"
+        val request = Iap2Csm.Frame(0x4c03, Iap2Csm.string(0, Iap2MediaLibrary.identifier) +
+            hex("000400040004000600040005"))
+        val logs = mutableListOf<String>()
+        val session = Iap2StatusSubscriptions(wifi = true, toyotaWildlander = true, log = { logs.add(it) })
+        val genericToyota = Iap2Csm.string(0, "TOYOTA") + Iap2Csm.string(1, "CAR MULTIMEDIA") +
+            Iap2Csm.string(2, manufacturer)
+        val wildlander = Iap2Csm.string(0, "WILDLANDER") + Iap2Csm.string(1, "CAR MULTIMEDIA") +
+            Iap2Csm.string(2, manufacturer)
+        session.authenticated()
+        session.identifyLibraryPeer(Iap2Messages.parseIdentification(genericToyota))
+        session.handle(request)
+        val old = session.guardWifiReply(session.drain().first())!!
+        assertTrue(old.liveSourceAllowsFirstWrite!!.invoke())
+        session.identifyLibraryPeer(Iap2Messages.parseIdentification(wildlander))
+        assertFalse(old.liveSourceAllowsFirstWrite!!.invoke())
+        session.identifyLibraryPeer(Iap2Messages.parseIdentification(Iap2Csm.param(7, byteArrayOf())))
+        session.identifyLibraryPeer(Iap2Messages.parseIdentification(wildlander + Iap2Csm.string(0, "OTHER")))
+        session.handle(frame(0x4c00))
+        session.handle(request)
+        assertEquals(listOf(0x4c01), session.drain().map { it.messageId })
+        assertTrue(logs.any { "0x4c04" in it && "suppressed" in it })
+
+        session.reset()
+        session.authenticated()
+        session.identifyLibraryPeer(Iap2Messages.parseIdentification(wildlander + Iap2Csm.string(0, "OTHER")))
+        session.handle(request)
+        assertEquals(List(3) { 0x4c04 }, session.drain().map { it.messageId })
+
+        for (other in listOf(Iap2StatusSubscriptions(wifi = true),
+            Iap2StatusSubscriptions(toyotaWildlander = true))) {
+            other.identifyLibraryPeer(Iap2Messages.parseIdentification(wildlander))
+            other.authenticated()
+            other.handle(request)
+            assertEquals(List(3) { 0x4c04 }, other.drain().map { it.messageId })
+        }
+    }
+
     @Test fun libraryInfoAndUpdatesMatchTheAdvertisedLibraryAndBoxOrder() {
         val session = Iap2StatusSubscriptions()
         assertTrue(session.handle(frame(0x4c00)))

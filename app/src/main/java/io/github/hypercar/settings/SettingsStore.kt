@@ -176,6 +176,14 @@ object SettingsStore {
         knownCarNetworks = knownCarNetworks + "$ssid|${mac.uppercase(java.util.Locale.ROOT)}"
     }
 
+    internal fun toyotaLibraryRoute(peer: String): String? =
+        io.github.hypercar.session.PairingEvidence.receiverKey(peer)?.let { p().getString("toyota_library_route.$it", null) }
+
+    internal fun rememberToyotaLibraryRoute(peer: String, route: String) {
+        val key = io.github.hypercar.session.PairingEvidence.receiverKey(peer) ?: return
+        p().edit().putString("toyota_library_route.$key", route).apply()
+    }
+
     internal fun carHotspotBssid(receiver: String?, ssid: String): String? = carHotspotAp(receiver, ssid)?.bssid
 
     internal fun carHotspotAp(receiver: String?, ssid: String): io.github.hypercar.net.CarWifiApMemory.AccessPoint? {
@@ -267,7 +275,8 @@ object SettingsStore {
         val editor = p().edit().remove(KEY_PAIRING_IDENTITY).remove(KEY_PAIRED_CARS)
             .remove(KEY_LAST_AIRPLAY_ENDPOINT).remove("known_car_networks")
         p().all.keys.filter {
-            it.startsWith("${KEY_PAIRING_IDENTITY}_bt_") || it.startsWith(KEY_BMW_ID85_PHONE_IDENTITY)
+            it.startsWith("${KEY_PAIRING_IDENTITY}_bt_") || it.startsWith(KEY_BMW_ID85_PHONE_IDENTITY) ||
+                it.startsWith("toyota_library_route.")
         }.forEach { editor.remove(it) }
         editor.apply()
     }
@@ -281,6 +290,7 @@ object SettingsStore {
             .putStringSet("known_car_networks", io.github.hypercar.session.PairingResetRecords.networks(knownCarNetworks, mac))
             .remove("${KEY_PAIRING_IDENTITY}_$key")
             .remove(KEY_BMW_ID85_PHONE_IDENTITY + key)
+            .remove("toyota_library_route.$key")
             .apply()
     }
     /** 屏幕推送分辨率**兜底值**（车机 `/info` 没回报尺寸时才用）。 */

@@ -12,6 +12,8 @@ internal class Iap2StatusSubscriptions(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
     private val detailedCalls: Boolean = false,
     private val onWifiCallWritten: (Iap2CallState) -> Unit = {},
+    private val toyotaWildlander: Boolean = false,
+    private val confirmedToyotaRoute: Boolean = false,
 ) {
     private class CallReply(val frame: Iap2Csm.Frame, val sample: Iap2CallSample.Known,
         val report: Iap2CallReport, val previouslySent: Map<String?, Iap2CallReport>, val initial: Boolean)
@@ -58,6 +60,8 @@ internal class Iap2StatusSubscriptions(
     }
     private var separatePowerUpdates = false
     private var mgu = false
+    @Volatile private var suppressLibraryUpdates = wifi && toyotaWildlander && confirmedToyotaRoute
+    private var libraryDiagnostics = 0
 
     fun identify(model: String?, manufacturer: String?) {
         val bmw = manufacturer.equals("BMW Group", ignoreCase = true)
@@ -65,7 +69,32 @@ internal class Iap2StatusSubscriptions(
         mgu = bmw && (model.equals("MGU", ignoreCase = true) || model?.startsWith("MGU-", ignoreCase = true) == true)
     }
 
-    fun reset() { authenticated = false; identify(null, null); restartLink() }
+    fun identifyLibraryPeer(peer: Iap2Messages.Identification) {
+        if (!wifi || !toyotaWildlander) return
+        if (!ToyotaLibraryIdentity.valid(peer) || ToyotaLibraryIdentity.conflicts(peer)) {
+            traceLibrary("identity_update=ignored_conflict confirmed=$suppressLibraryUpdates")
+            return
+        }
+        if (ToyotaLibraryIdentity.confirms(peer)) {
+            suppressLibraryUpdates = true
+            pending.remove(0x4c03)
+        }
+        traceLibrary("identity_update=accepted confirmed=$suppressLibraryUpdates")
+    }
+
+    fun reset() {
+        authenticated = false
+        identify(null, null)
+        suppressLibraryUpdates = wifi && toyotaWildlander && confirmedToyotaRoute
+        restartLink()
+    }
+
+    private fun traceLibrary(message: String) {
+        if (wifi && toyotaWildlander && libraryDiagnostics < 24) {
+            libraryDiagnostics++
+            log("IAP2-LIBRARY: $message")
+        }
+    }
 
     fun declareBluetoothUpdateSupport(supported: Boolean) {
         if (bluetoothUpdateSupported == supported) return
@@ -123,15 +152,30 @@ internal class Iap2StatusSubscriptions(
                         Iap2Csm.param(0, it.value) + Iap2Csm.param(1, byteArrayOf()))
                 }).distinctBy { it.body.asList() }.take(32)
             }
-            0x4c00 -> if (frame.body.isEmpty()) listOf(Iap2MediaLibrary.information(deviceName)) else return true
-            0x4c03, 0x4c05 -> {
-                val fields = Iap2Csm.parseParams(frame.body)
-                if (fields.sumOf { it.value.size + 4 } != frame.body.size || !Iap2MediaLibrary.matches(fields)) return true
-                if (frame.messageId == 0x4c05) {
-                    pending.remove(0x4c03)
+            0x4c00 -> {
+                if (frame.body.isNotEmpty()) {
+                    traceLibrary("rx=0x4c00 invalid_body")
                     return true
                 }
-                Iap2MediaLibrary.updates(fields)
+                traceLibrary("rx=0x4c00 planned_reply=0x4c01")
+                listOf(Iap2MediaLibrary.information(deviceName))
+            }
+            0x4c03, 0x4c05 -> {
+                val fields = Iap2Csm.parseParams(frame.body)
+                if (fields.sumOf { it.value.size + 4 } != frame.body.size || !Iap2MediaLibrary.matches(fields)) {
+                    traceLibrary("rx=0x${frame.messageId.toString(16)} invalid_body_or_library")
+                    return true
+                }
+                if (frame.messageId == 0x4c05) {
+                    pending.remove(0x4c03)
+                    traceLibrary("rx=0x4c05 stopped")
+                    return true
+                }
+                if (suppressLibraryUpdates) {
+                    traceLibrary("rx=0x4c03 reply=0x4c04 suppressed=issue171")
+                    return true
+                }
+                Iap2MediaLibrary.updates(fields).also { traceLibrary("rx=0x4c03 planned_reply=0x4c04 count=${it.size}") }
             }
             Iap2MessageIds.START_CALL_STATE_UPDATES -> {
                 val fields = Iap2Csm.parseParams(frame.body)
@@ -272,6 +316,10 @@ internal class Iap2StatusSubscriptions(
     }
 
     fun guardWifiReply(frame: Iap2Csm.Frame): Iap2QueuedControl? = when (frame.messageId) {
+        0x4c04 -> if (wifi && toyotaWildlander) {
+            val allowed = { !suppressLibraryUpdates }
+            Iap2QueuedControl(frame, canStart = allowed, liveSourceAllowsFirstWrite = allowed)
+        } else null
         0x4158 -> {
             val reply = checkNotNull(communicationsReply?.takeIf { it.frame === frame })
             val current = {

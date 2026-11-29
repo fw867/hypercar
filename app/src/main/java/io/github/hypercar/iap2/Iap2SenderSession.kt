@@ -144,6 +144,7 @@ class Iap2SenderSession(
             }
         } == true
     },
+    private val receiverBluetoothName: String? = null,
 ) {
     private var parser = Iap2Csm.Parser()
     private var pendingHudStopOffset: Long? = null
@@ -982,6 +983,10 @@ class Iap2SenderSession(
 
     private fun applyIdentification(ident: Iap2Messages.Identification) {
         peerIdentification = ident
+        if (profile.id == io.github.hypercar.headunit.HeadUnitProfiles.TOYOTA_WILDLANDER_ID &&
+            receiverAddress != null && ToyotaLibraryIdentity.confirms(ident, receiverBluetoothName)) {
+            endpointGeneration.confirmWildlander(receiverAddress)
+        }
         navigation.declareReceiveSupport(ident)
         subscriptions.identify(ident.model, ident.manufacturer)
         media.identify(ident.hidComponents)

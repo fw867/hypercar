@@ -79,8 +79,12 @@ class Iap2EndpointGeneration internal constructor(
     private val current: () -> Boolean = { true },
 ) {
     @Volatile private var retired = false
+    @Volatile private var wildlanderPeer: String? = null
     internal val isCurrent: Boolean get() = !retired && current()
     internal val canPublish: Boolean get() = isCurrent && publisher()
+    internal fun confirmWildlander(peer: String) { wildlanderPeer = peer }
+    internal fun confirmedWildlander(): String? =
+        if (isCurrent) wildlanderPeer ?: parent?.confirmedWildlander() else null
 
     @Synchronized internal fun retire() { retired = true }
 

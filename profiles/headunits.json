@@ -262,6 +262,25 @@
       "aliases": ["BREAK OUT"],
       "label": "通用摩托车",
       "minVersionCode": 10716
+    },
+    {
+      "id": "toyota_wildlander",
+      "category": "car",
+      "brandId": "toyota",
+      "brandName": "丰田 Toyota",
+      "platformName": "航盛",
+      "vehicleModels": ["威兰达"],
+      "aliases": ["WILDLANDER", "Hangsheng"],
+      "label": "丰田 Toyota",
+      "model": "威兰达（航盛）",
+      "notes": "适用于 2023 款威兰达航盛车机。保留通用连接流程，暂停空媒体库更新以验证掉线问题。",
+      "verified": false,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": true,
+      "sendTransportIdentifier": true,
+      "fallbackAirplayPorts": [7000],
+      "pairingHint": "首次要在车机里把本机选成 CarPlay 手机（部分车机会弹确认）",
+      "minVersionCode": 10741
     }
   ]
 }

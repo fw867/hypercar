@@ -291,6 +291,8 @@ struct SessionEndStatus {
 #[derive(Default)]
 struct SessionEnd {
     iap_ingress: Arc<crate::wifi_iap2::Ingress>,
+    trace_library: AtomicBool,
+    library_posts: Mutex<VecDeque<LibraryPost>>,
     cluster_ingress: Arc<crate::cluster_screen::Ingress>,
     native_navigation_pending: Mutex<NativeNavigationPending>,
     modes: std::sync::OnceLock<Arc<Mutex<crate::modes::Modes>>>,
@@ -298,6 +300,56 @@ struct SessionEnd {
     uri: Arc<std::sync::OnceLock<crate::rtsp_uri::SessionUri>>,
     session_header: Arc<SessionHeader>,
     status: watch::Sender<SessionEndStatus>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LibraryPostTrace {
+    pub link: u64,
+    pub generation: u64,
+    pub message: u16,
+    pub seq: u8,
+}
+
+struct LibraryPost {
+    channel: u64,
+    cseq: i32,
+    trace: LibraryPostTrace,
+    written: bool,
+}
+
+impl LibraryPost {
+    fn log(&self, event: &str) {
+        let t = self.trace;
+        crate::emit_log(&format!("IAP2-LIBRARY: WIFI-IAP#{} generation={} RTSP#{} CSeq={} id=0x{:04x} seq={} {event}",
+            t.link, t.generation, self.channel, self.cseq, t.message, t.seq));
+    }
+}
+
+/// Register before writing so an immediate RTSP response can be matched. A write that
+/// never completes is removed on cancellation and cannot later be called a missing reply.
+struct LibraryPostWrite<'a> {
+    posts: &'a Mutex<VecDeque<LibraryPost>>,
+    channel: u64,
+    cseq: i32,
+    written: bool,
+}
+
+impl LibraryPostWrite<'_> {
+    fn finish(&mut self) {
+        self.written = true;
+        let mut posts = self.posts.lock();
+        if let Some(post) = posts.iter_mut().find(|p| p.channel == self.channel && p.cseq == self.cseq) {
+            post.written = true;
+        }
+    }
+}
+
+impl Drop for LibraryPostWrite<'_> {
+    fn drop(&mut self) {
+        if !self.written {
+            self.posts.lock().retain(|p| p.channel != self.channel || p.cseq != self.cseq);
+        }
+    }
 }
 
 struct BmwAudioDiagnostics {
@@ -1317,16 +1369,23 @@ impl RtspChannel {
         &self, path: &str, body: &[u8], content_type: &str, hud: Option<HudPostTrace>,
         start: Option<&crate::wifi_iap2::WriteStart>,
     ) -> Result<Option<i32>, String> {
-        self.post_with_first_write(path, body, content_type, hud, start, None).await
+        self.post_with_first_write(path, body, content_type, hud, start, None, None).await
+    }
+
+    pub(crate) async fn post_library_guarded(&self, body: &[u8], start: &crate::wifi_iap2::WriteStart,
+        library: LibraryPostTrace) -> Result<Option<i32>, String> {
+        self.post_with_first_write("/command", body, "application/x-apple-binary-plist", None,
+            Some(start), None, Some(library)).await
     }
 
     pub(crate) async fn post_while(&self, path: &str, body: &[u8], content_type: &str,
         check: CheckedWrite<'_>) -> Result<Option<i32>, String> {
-        self.post_with_first_write(path, body, content_type, None, None, Some(check)).await
+        self.post_with_first_write(path, body, content_type, None, None, Some(check), None).await
     }
 
     async fn post_with_first_write(&self, path: &str, body: &[u8], content_type: &str, hud: Option<HudPostTrace>,
-        start: Option<&crate::wifi_iap2::WriteStart>, check: Option<CheckedWrite<'_>>) -> Result<Option<i32>, String> {
+        start: Option<&crate::wifi_iap2::WriteStart>, check: Option<CheckedWrite<'_>>,
+        library: Option<LibraryPostTrace>) -> Result<Option<i32>, String> {
         if self.is_closed() { return Err("控制通道已关闭".into()); }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let cseq = self.next_cseq();
@@ -1340,6 +1399,18 @@ impl RtspChannel {
             }
         } else { lock.await }.map_err(|_| "事件通道等待写锁超时".to_string())?;
         if self.is_closed() { return Err("控制通道已关闭".into()); }
+        let mut library_write = library.map(|trace| {
+            self.session_end.trace_library.store(true, Ordering::Release);
+            let posts = &self.session_end.library_posts;
+            let evicted = {
+                let mut pending = posts.lock();
+                let evicted = (pending.len() >= 64).then(|| pending.pop_front()).flatten();
+                pending.push_back(LibraryPost { channel: self.trace_id, cseq, trace, written: false });
+                evicted
+            };
+            if let Some(post) = evicted { post.log("result=tracking_limit"); }
+            LibraryPostWrite { posts, channel: self.trace_id, cseq, written: false }
+        });
         // Register before writing so a reply racing flush still has its CSeq metadata.
         if let Some(hud) = hud {
             let mut replies = self.hud_replies.lock();
@@ -1409,6 +1480,12 @@ impl RtspChannel {
         if let Some(hud) = hud {
             crate::emit_log(&format!("HUD {hud} RTSP#{} CSeq={cseq} written", self.trace_id));
         }
+        if let Some(writer) = &mut library_write {
+            writer.finish();
+            drop(w);
+            let trace = library.expect("registered library trace");
+            LibraryPost { channel: self.trace_id, cseq, trace, written: true }.log("written");
+        }
         Ok(Some(cseq))
     }
 
@@ -1421,6 +1498,24 @@ impl RtspChannel {
         self.closed.send_replace(true);
         self.reader.abort();
         self.pending.lock().clear();
+        self.finish_library_posts("local_close");
+    }
+
+    fn finish_library_posts(&self, cause: &str) {
+        if !self.session_end.trace_library.load(Ordering::Acquire) { return; }
+        let completed = {
+            let mut posts = self.session_end.library_posts.lock();
+            let mut completed = Vec::new();
+            posts.retain(|post| {
+                if post.channel != self.trace_id { return true; }
+                if post.written {
+                    completed.push(LibraryPost { channel: post.channel, cseq: post.cseq, trace: post.trace, written: true });
+                }
+                false
+            });
+            completed
+        };
+        for post in completed { post.log(&format!("result=no_rtsp_reply_at_cleanup close={cause}")); }
     }
 
     pub fn is_closed(&self) -> bool { *self.closed.borrow() || self.reader.is_finished() }
@@ -1435,6 +1530,7 @@ impl Drop for RtspChannel {
     fn drop(&mut self) {
         self.record_close("local_drop");
         self.reader.abort();
+        self.finish_library_posts("local_drop");
     }
 }
 
@@ -1676,7 +1772,14 @@ async fn read_messages<'a>(
                             replies.iter().position(|(seq, _)| *seq == c)
                                 .and_then(|index| replies.remove(index)).map(|(_, trace)| trace)
                         };
-                        if let Some(hud) = hud {
+                        let library = if session_end.trace_library.load(Ordering::Acquire) {
+                            let mut posts = session_end.library_posts.lock();
+                            posts.iter().position(|p| p.channel == trace_id && p.cseq == c)
+                                .and_then(|i| posts.remove(i))
+                        } else { None };
+                        if let Some(post) = library {
+                            post.log(&format!("result=rtsp_reply status={} business_status={business_status:?}; link ACK separate", msg.status()));
+                        } else if let Some(hud) = hud {
                             crate::emit_log(&format!("HUD {hud} RTSP#{trace_id} CSeq={c} response status={} business_status={business_status:?} body={}B",
                                 msg.status(), msg.body.len()));
                         } else if msg.status() != 200 || business_status.is_some_and(|s|s != 0) || unsolicited_responses <= 128 {
@@ -3044,6 +3147,25 @@ mod cancellation_tests {
             }
         }).await.unwrap();
         assert_eq!(channel.hud_replies.lock().front().map(|(seq, trace)| (*seq, trace.serial)), Some((cseq, 3)));
+    }
+
+    #[tokio::test]
+    async fn library_post_tracks_each_reply_and_clears_only_its_own_connection() {
+        let (channel, mut peer) = pair().await;
+        let trace = LibraryPostTrace { link: 21, generation: 3, message: 0x4c01, seq: 42 };
+        let first = channel.post_with_first_write("/command", b"info", "application/octet-stream",
+            None, None, None, Some(trace)).await.unwrap().unwrap();
+        assert_eq!(read_request(&mut peer).await.cseq(), Some(first));
+        let second = channel.post_with_first_write("/command", b"update", "application/octet-stream",
+            None, None, None, Some(LibraryPostTrace { message: 0x4c04, seq: 43, ..trace })).await.unwrap().unwrap();
+        assert_eq!(read_request(&mut peer).await.cseq(), Some(second));
+        peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {second}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while channel.session_end.library_posts.lock().len() != 1 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(channel.session_end.library_posts.lock().front().map(|p| (p.cseq, p.written)), Some((first, true)));
+        channel.close();
+        assert!(channel.session_end.library_posts.lock().is_empty());
     }
 
     #[tokio::test]

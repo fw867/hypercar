@@ -37,6 +37,7 @@ internal object HeadUnitPicker {
         "receiver" to "桌面接收端",
         "uncategorized" to "未分类",
     )
+    private val groupOrder = listOf("brand:toyota") + specialGroups.keys
     // Volkswagen ID.7 and BMW ID7 are different models.
     private val punctuation = Regex("[^\\p{L}\\p{N}.]+")
     private val wordSeparator = Regex("\\s+")
@@ -57,7 +58,7 @@ internal object HeadUnitPicker {
         }.map { (id, members) ->
             Group(id, specialGroups[id] ?: members.first().listing.brandName, members)
         } + Group(ELECTRIC_VEHICLE_GROUP, ELECTRIC_VEHICLE_LABEL, electricVehicles = electricVehicles()))
-            .sortedBy { specialGroups.keys.indexOf(it.id) }
+            .sortedBy { groupOrder.indexOf(it.id) }
 
     fun search(profiles: List<HeadUnitProfile>, query: String): List<HeadUnitProfile> {
         val words = searchWords(query)

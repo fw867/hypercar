@@ -349,7 +349,8 @@ class WifiIap2ProtocolTest {
     }
 
     private inner class Car(val window: Int = 32, val controlSession: Int = 1, val deviceName: String = "HyperCar",
-        val packetLength: Int = 65535, profileId: String = "", val managedWrites: Boolean = false) {
+        val packetLength: Int = 65535, profileId: String = "", val managedWrites: Boolean = false,
+        confirmedToyotaRoute: Boolean = false) {
         val logs = mutableListOf<String>()
         val mediaKeys = mutableListOf<Int>()
         var authenticationOutput = emptyList<Iap2Csm.Frame>()
@@ -380,7 +381,7 @@ class WifiIap2ProtocolTest {
                 !ready || acceptReadiness
             }, transportCapacity = { nativeCapacity }, allowBulkStart = { allowBulkStart },
             cancelPendingWrite = { generation, ticket -> cancelledWrites += generation to ticket },
-            socketWriteFeedback = managedWrites)
+            socketWriteFeedback = managedWrites, confirmedToyotaRoute = confirmedToyotaRoute)
         var sequence = 86
         var ack = 0
         var time = 1L
@@ -432,6 +433,48 @@ class WifiIap2ProtocolTest {
             val name = Iap2Csm.parseParams(greetings.single { it.messageId == 0x4e09 }.body).single()
             assertEquals(deviceName, name.asStringOrNull())
             assertFalse(protocol.failed)
+        }
+    }
+
+    @Test fun wildlanderPausesOnlyLibraryUpdatesAfterThisLinksIdentification() {
+        val identity = Iap2Csm.string(Iap2Messages.IDENT_NAME, "TOYOTA") +
+            Iap2Csm.string(Iap2Messages.IDENT_MODEL, "CAR MULTIMEDIA") +
+            Iap2Csm.string(Iap2Messages.IDENT_MANUFACTURER, "Shenzhen Hangsheng Electronics Co., Ltd")
+        val request = Iap2Csm.string(0, Iap2MediaLibrary.identifier) + Iap2Csm.param(5, byteArrayOf())
+        for (profile in listOf("toyota_wildlander", "generic")) {
+            val car = Car(profileId = profile, confirmedToyotaRoute = true)
+            car.ready(identity)
+            assertTrue(car.protocol.ready)
+            assertEquals(listOf(0x4c01), car.message(0x4c00).map { it.messageId })
+            val expected = if (profile == "toyota_wildlander") emptyList() else listOf(0x4c04)
+            assertEquals(expected, car.message(0x4c03, request).map { it.messageId })
+            assertTrue(car.protocol.ready)
+        }
+    }
+
+    @Test fun wildlanderConfirmationStopsAnUnwrittenLibraryReplyAndLetsAStartedReplyFinish() {
+        for (wroteFirstFragment in listOf(false, true)) {
+            val car = Car(profileId = "toyota_wildlander", packetLength = 58, managedWrites = true)
+            car.ready()
+            val identity = Iap2Csm.string(0, "WILDLANDER") + Iap2Csm.string(1, "CAR MULTIMEDIA") +
+                Iap2Csm.string(2, "Shenzhen Hangsheng Electronics Co., Ltd")
+            val request = Iap2Csm.string(0, Iap2MediaLibrary.identifier) + Iap2Csm.param(4, byteArrayOf())
+            val first = car.feed(packet(0x40, ++car.sequence, car.ack, car.controlSession, Iap2Csm.encode(0x4c03, request)))
+            val ticket = car.protocol.takeSocketWrites().single { it.cancellable }.ticket
+            val generation = car.protocol.outputGeneration
+            assertTrue(car.protocol.canStartLiveWrite(generation, ticket))
+            if (wroteFirstFragment) car.protocol.socketWriteFinished(ticket, car.time)
+            val update = car.feed(packet(0x40, ++car.sequence, car.ack, car.controlSession, Iap2Csm.encode(0x1d01, identity)))
+            assertFalse(car.protocol.canStartLiveWrite(generation, ticket))
+            if (!wroteFirstFragment) {
+                assertTrue(generation to ticket in car.cancelledWrites)
+                car.protocol.socketWriteFinished(ticket, null, sourceRevoked = true)
+            }
+            val tail = car.feed(packet(0x40, car.sequence, car.ack))
+            val sent = messages((if (wroteFirstFragment) first else emptyList()) + update + tail)
+            assertEquals(if (wroteFirstFragment) 1 else 0, sent.count { it.messageId == 0x4c04 })
+            assertTrue(sent.any { it.messageId == 0x1d02 })
+            assertTrue(car.message(0x4c03, request).isEmpty())
         }
     }
 

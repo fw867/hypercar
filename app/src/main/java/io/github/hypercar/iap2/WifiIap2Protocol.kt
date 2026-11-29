@@ -37,6 +37,7 @@ internal class WifiIap2Protocol(
     private val callControlEnabled: Boolean = profileId == "bmw_id85",
     private val onCallCommand: (Iap2CallCommand, () -> Boolean) -> Unit = { _, _ -> },
     onCallStateWritten: (Iap2CallState) -> Unit = {},
+    confirmedToyotaRoute: Boolean = false,
 ) {
     private data class DestinationFragment(val offset: Long, val controlMessage: Boolean, val deadline: Long)
     private data class HudStopFragment(val offset: Long, val controlMessage: Boolean, val deadline: Long)
@@ -107,7 +108,9 @@ internal class WifiIap2Protocol(
     private val destination = Iap2DestinationSession(log) { destinationTransportCurrent(outputGeneration) }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = callSample, observeCalls = { callStateSource?.setSubscribed(it) }, wifi = true, clock = callClock,
-        detailedCalls = callControlEnabled, onWifiCallWritten = onCallStateWritten)
+        detailedCalls = callControlEnabled, onWifiCallWritten = onCallStateWritten,
+        toyotaWildlander = profileId == io.github.hypercar.headunit.HeadUnitProfiles.TOYOTA_WILDLANDER_ID,
+        confirmedToyotaRoute = confirmedToyotaRoute)
     private var started = false
     private var phase = "LINK"
     private var deadline = 0L
@@ -697,6 +700,7 @@ internal class WifiIap2Protocol(
         identification = peer
         navigation.declareReceiveSupport(peer)
         declareDestinationReceiveSupport(peer)
+        subscriptions.identifyLibraryPeer(peer)
         cancelStaleOutput()
         updateDestinationTarget()
         subscriptions.identify(peer.model, peer.manufacturer)

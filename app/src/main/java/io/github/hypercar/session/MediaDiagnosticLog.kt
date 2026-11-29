@@ -61,7 +61,8 @@ internal class MediaDiagnosticLog(
                 line.startsWith("CARUI: console input ") ||
                 line.startsWith("CLUSTER: command=") ||
                 line.startsWith("IAP2-MEDIA: ") || line.startsWith("iap2 rx=0x6800 non-media/undeclared HID ") ||
-                isScopedHidLine(line)
+                isScopedHidLine(line) ||
+                line.startsWith("WIFI-IAP#") && " IAP2-LIBRARY: " in line
 
         private val iap2HidFrame = Regex("""\b(?:RX|ACK-only) .*\bid=0x680[0-3](?: |$)""")
 

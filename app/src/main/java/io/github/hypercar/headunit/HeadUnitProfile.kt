@@ -125,6 +125,7 @@ data class HeadUnitProfile(
  */
 object HeadUnitProfiles {
     internal const val MOTORCYCLE_ID = "motorcycle_generic"
+    internal const val TOYOTA_WILDLANDER_ID = "toyota_wildlander"
 
 
     /** 宝马 iD8.5（MGU-86 / MGU-55）：真车实测过的那一套。 */
@@ -352,9 +353,21 @@ object HeadUnitProfiles {
         pairingHint = "在车机确认 Apple CarPlay，并按提示连接车机 Wi-Fi。",
     )
 
+    /** Issue #171: keep the successful generic handshake while isolating the media library exchange. */
+    val TOYOTA_WILDLANDER = GENERIC.copy(
+        id = TOYOTA_WILDLANDER_ID,
+        label = "丰田 Toyota",
+        model = "威兰达（航盛）",
+        notes = "适用于 2023 款威兰达航盛车机。保留通用连接流程，暂停空媒体库更新以验证掉线问题。",
+        verified = false,
+        listing = HeadUnitListing(brandId = "toyota", brandName = "丰田 Toyota", platformName = "航盛",
+            vehicleModels = listOf("威兰达"), aliases = listOf("WILDLANDER", "Hangsheng")),
+    )
+
     /** 内置档案（出厂就有的，断网也一定在）。宝马排第一：它是默认档案。 */
     val builtin: List<HeadUnitProfile> =
-        listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, MOTORCYCLE, WINPLAY, AUDI_MIB3, VOLKSWAGEN, CITROEN, MERCEDES_MBUX)
+        listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, MOTORCYCLE, WINPLAY, AUDI_MIB3, VOLKSWAGEN,
+            CITROEN, MERCEDES_MBUX, TOYOTA_WILDLANDER)
 
     /**
      * 全部可用档案 = 内置 + 远程（GitHub 下发的 `profiles/headunits.json`）。

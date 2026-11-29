@@ -1237,6 +1237,7 @@ class Iap2Bluetooth(
                     },
                     context = appContext,
                     receiverAddress = receiverAddress,
+                    receiverBluetoothName = receiverName,
                     wifiHistory = wifiHistory.forReceiver(receiverAddress),
                     pairedReceiver = evidence.identityPresent && evidence.receiverCredentialPresent,
                     bondedBmwInbound = inboundAt != null &&

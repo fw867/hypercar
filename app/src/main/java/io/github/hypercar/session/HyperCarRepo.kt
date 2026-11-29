@@ -204,6 +204,7 @@ object HyperCarRepo {
         checkEndpoint: (AirplayTarget) -> AirplayTarget, rememberEndpoint: () -> Unit,
         requireLiveWifiAtTransfer: Boolean,
         canLearnM2Pro: (AirplayTarget, String) -> Boolean, configure: (AirplayTarget) -> String,
+        toyotaEndpoint: CarPlayEndpoint? = null,
     ): Boolean {
         var confirmedTarget = target
         val transferLosses = wifiLosses
@@ -229,6 +230,8 @@ object HyperCarRepo {
             },
             start = { json, transfer ->
                 val m2proDiagnostics = json.contains("\"m2pro_bluetooth_handoff\":true")
+                val toyotaDiagnostics = sessionProfile?.id == HeadUnitProfiles.TOYOTA_WILDLANDER_ID
+                val toyotaRoute = if (toyotaDiagnostics) toyotaLibraryRoute(sockets.network, confirmedTarget, toyotaEndpoint) else null
                 val callbackOwner = engineCallbacks.begin()
                 val engineLosses = wifiLosses
                 io.github.hypercar.carui.CarReceiverUi.reset()
@@ -242,15 +245,35 @@ object HyperCarRepo {
                 val displayKey = PairingEvidence.canvasKey(headUnitProfile.protocolProfileId, displayPeer)
                 connectionDiagnostics.engineStarted(attempt, callbackOwner, receiver, SystemClock.uptimeMillis(), System.currentTimeMillis())
                 RustCoreBridge.setListener(EngineEventListener(engineCallbacks, callbackOwner, object : RustCoreBridge.EventListener by rustListener {
-                    override fun onState(state: String, detail: String) =
+                    override fun onState(state: String, detail: String) {
+                        if (toyotaDiagnostics && sessionSockets === sockets && connectionAttemptId == attempt &&
+                            state in setOf("connected", "failed", "ended", "error")) {
+                            mediaLog.offer("TOYOTA-SESSION: attempt=$attempt engine=$callbackOwner " +
+                                "network=${sockets.network} state=$state detail=$detail")
+                        }
+                        if (state == "connected" && sessionSockets === sockets && connectionAttemptId == attempt) {
+                            toyotaRoute?.takeIf { it.direct }?.let { proof ->
+                                proof.cache?.let { SettingsStore.rememberToyotaLibraryRoute(proof.peer, it) }
+                                val request = wifiJoiner?.takeIf { it.ownsLiveRequest(sockets.network) }
+                                if (request != null) {
+                                    toyotaLiveRoute = ToyotaLiveRoute(proof.peer, sockets.network, request,
+                                        confirmedTarget.copy(sourceGeneration = null), proof.ssid, proof.bssid)
+                                }
+                            }
+                        }
                         rustListener.onEngineState(state, detail, callbackOwner, engineLosses, sockets)
+                    }
 
                     override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long): Boolean =
                         io.github.hypercar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck)
 
                     override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) {
                         hfpTrace?.bindIap2(id)
-                        rustListener.onIap2Start(id, deviceId, deviceName, profileId)
+                        if (toyotaDiagnostics) {
+                            mediaLog.offer("TOYOTA-SESSION: attempt=$attempt engine=$callbackOwner WIFI-IAP#$id " +
+                                "identity=${if (toyotaRoute == null) "unconfirmed" else if (toyotaRoute.direct) "rfcomm" else "paired_route"}")
+                            io.github.hypercar.iap2.WifiIap2Bridge.start(id, deviceId, deviceName, profileId, toyotaRoute != null)
+                        } else rustListener.onIap2Start(id, deviceId, deviceName, profileId)
                     }
 
                     override fun onDisplaySize(width: Int, height: Int, maxFps: Int) = recordDisplaySize(width, height, maxFps, displayKey)
@@ -272,6 +295,12 @@ object HyperCarRepo {
                     override fun onLog(line: String) {
                         hfpTrace?.nativeLine(line)
                         if (line.startsWith("HFP-NATIVE: ")) return
+                        if (toyotaDiagnostics && (line.startsWith("IAP2-LIBRARY: ") ||
+                                line.startsWith("RTSP#") && (" ERROR CSeq=" in line ||
+                                    (" TXQ CSeq=" in line && (" GET /info " in line || " POST /pair-verify " in line))))) {
+                            mediaLog.offer("$line attempt=$attempt engine=$callbackOwner")
+                            return
+                        }
                         if (line.startsWith("M2PRO: ") || m2proDiagnostics && MediaDiagnosticLog.queuesM2ProSessionLine(line)) {
                             mediaLog.offer("$line attempt=$attempt engine=$callbackOwner")
                             return
@@ -280,7 +309,7 @@ object HyperCarRepo {
                             if (connectionDiagnostics.mediaEvent(attempt, callbackOwner, line)) {
                                 mediaSummaryWrites.trySend(Unit)
                             }
-                            mediaLog.offer(line)
+                            mediaLog.offer(if (toyotaDiagnostics) "$line attempt=$attempt engine=$callbackOwner" else line)
                             return
                         }
                         if (MediaDiagnosticLog.queuesNativeLine(line)) {
@@ -328,6 +357,8 @@ object HyperCarRepo {
                 }))
                 connectionDiagnostics.mark(attempt, ConnectionDiagnostics.Stage.AIRPLAY_START)
                 log("CORE: 准备移交控制 socket（$airplayHost:$airplayPort fd=$fd）")
+                if (toyotaDiagnostics) mediaLog.offer("TOYOTA-SESSION: attempt=$attempt engine=$callbackOwner " +
+                    "network=${sockets.network} airplay_handoff endpoint=$airplayHost:$airplayPort")
                 val started = try {
                     // Match the advertiser → iAP2 lock order used when pinning a Wi-Fi request.
                     synchronized(advertiser) {
@@ -1106,7 +1137,8 @@ object HyperCarRepo {
         pending?.cancel()
         withTimeoutOrNull(JOIN_TIMEOUT_MILLIS) { pending?.join() }
         // keepListening restores cafe accept without the ten-minute STOP_AND_PAUSE path.
-        runDisconnect("手动重试等待中的邀请轮次", endOldRfcomm, keepListening = true, graceful = false)
+        runDisconnect("手动重试等待中的邀请轮次", endOldRfcomm, keepListening = true, graceful = false,
+            stopOrigin = "app_retry")
         reconnectJob?.cancel()
         reconnectJob = null
         connecting = false
@@ -1192,6 +1224,9 @@ object HyperCarRepo {
             "${profile.id} remote=${selection.remote} " +
                 "activation=${profile.requireAirplayActivation} outbound=${profile.allowOutboundIap2} " +
                 "profileGuard=${profile.dropProfilesBeforeIap2}", SystemClock.uptimeMillis(), aclWake))
+        if (profile.id == HeadUnitProfiles.TOYOTA_WILDLANDER_ID) {
+            mediaLog.offer("TOYOTA-SESSION: attempt=$connectionAttemptId start source=$source")
+        }
         latestExtraWifiWake = extraWifiWake?.copy(attempt = connectionAttemptId)
         pendingExtraWifiWake = latestExtraWifiWake
         val moving = discoveryHandoff?.takeIf { source == "manual-retry" && it.successor == null }
@@ -1425,7 +1460,8 @@ object HyperCarRepo {
                 withTimeoutOrNull(JOIN_TIMEOUT_MILLIS) { pending?.join() }
                 val keepListening = AutomaticConnectionPolicy.keepListeningAfterStop(SettingsStore.autoConnect, automaticPauseRemaining > 0)
                 runDisconnect(reason, endOldRfcomm, keepListening,
-                    graceful = userInitiated, lossNetwork = lossNetwork)
+                    graceful = userInitiated, lossNetwork = lossNetwork,
+                    stopOrigin = if (userInitiated) "app_stop" else "transport_or_policy")
                 if (keepListening) startStandbyListening()
                 else if (keepIdleIdentity) startIdentityOnly()
                 else stopStandbyListening()
@@ -1769,6 +1805,51 @@ object HyperCarRepo {
         val context = appContext() ?: return null
         return mac.takeIf { SettingsStore.isCarPaired(mac) &&
             PairingEvidence.read(context.filesDir, mac).mayDropProfiles }
+    }
+
+    private data class ToyotaLibraryRoute(val peer: String, val direct: Boolean, val ssid: String,
+                                          val bssid: String? = null, val cache: String? = null)
+    private data class ToyotaLiveRoute(val peer: String, val network: Network, val request: WifiJoiner,
+                                       val target: AirplayTarget, val ssid: String, val bssid: String?)
+    @Volatile private var toyotaLiveRoute: ToyotaLiveRoute? = null
+
+    private fun toyotaLibraryRoute(network: Network, target: AirplayTarget,
+                                   endpoint: CarPlayEndpoint?): ToyotaLibraryRoute? {
+        val cm = appContext()?.getSystemService(ConnectivityManager::class.java) ?: return null
+        val info = cm.getNetworkCapabilities(network)?.transportInfo as? android.net.wifi.WifiInfo
+        val bssid = CarWifiApMemory.normalize(info?.bssid)
+        val visibleSsid = CarWifiPolicy.visibleSsid(info?.ssid)
+        val ssid = sessionWifiSsid ?: endpoint?.ssid ?: return null
+        if (boundNetwork != network || (visibleSsid != null && visibleSsid != ssid)) return null
+        val gateway = cm.getLinkProperties(network)?.routes?.any { route ->
+            route.isDefaultRoute && route.gateway?.hostAddress?.let { sameControlAddress(it, target.host) } == true
+        } == true
+        val source = target.sourceGeneration
+        val directPeer = source?.confirmedWildlander()
+        val directEndpoint = source != null && source === endpoint?.sourceGeneration &&
+            endpoint.bluetoothHotspot?.peer.equals(directPeer, true) && endpoint.ssid == ssid &&
+            target.port == (endpoint.airPlayPort.takeIf { it > 0 } ?: 7000) &&
+            (endpoint.ipAddresses.any { sameControlAddress(it, target.host) } ||
+                gateway && joinedNetwork == network && joinedSsid == ssid)
+        if (directPeer != null && directEndpoint) {
+            return ToyotaLibraryRoute(directPeer, direct = true, ssid, bssid,
+                cache = bssid?.let { "$it|${target.port}|${target.host}|$ssid" })
+        }
+        val pairedPeer = knownWifiReceiver(ssid) ?: return null
+        if (source != null) return null
+        val live = toyotaLiveRoute
+        if (live != null && network == live.network && live.peer.equals(pairedPeer, true) && live.ssid == ssid &&
+            (bssid == null || live.bssid == null || bssid == live.bssid) &&
+            wifiJoiner === live.request && live.request.ownsLiveRequest(network) &&
+            target.port == live.target.port && (target.sameRoute(live.target) || gateway)) {
+            return ToyotaLibraryRoute(pairedPeer, direct = false, ssid)
+        }
+        if (bssid == null) return null
+        val saved = SettingsStore.toyotaLibraryRoute(pairedPeer) ?: return null
+        val fields = saved.split('|', limit = 4)
+        return if (fields.size == 4 && bssid == fields[0] && target.port == fields[1].toIntOrNull() && ssid == fields[3] &&
+            (sameControlAddress(fields[2], target.host) || gateway))
+            ToyotaLibraryRoute(pairedPeer, direct = false, ssid) else null
     }
 
     private fun knownWifiNetwork(context: Context, ssid: String, requireVisibleSsid: Boolean = false): Network? {
@@ -3218,7 +3299,7 @@ object HyperCarRepo {
                     },
                         rememberEndpoint = { rememberAirplayEndpoint(carNetworkSsid, connected.target) },
                         requireLiveWifiAtTransfer = candidate.discoveryNetwork != null,
-                        canLearnM2Pro = ::canLearnM2Pro) { actualTarget ->
+                        canLearnM2Pro = ::canLearnM2Pro, toyotaEndpoint = endpoint, configure = { actualTarget ->
                         airplayHost = apHostFinal
                         airplayPort = port
                         push(link = LinkState.Negotiating("Rust 核心层协商 AirPlay 会话"))
@@ -3268,7 +3349,7 @@ object HyperCarRepo {
                             "bluetoothSession=${coordinator.isSessionActive} knownWifi=${wifiReceiverMac != null} network=$boundNetwork")
                         log("CORE +${stageMs()}ms 引擎配置：$sessionJson")
                         sessionJson
-                    }
+                    })
                 } catch (_: WifiCredentialsChanged) {
                     sockets.invalidate()
                     log("CAR-WIFI-RESUME: 移交控制 socket 前收到现场热点凭据，返回入网")
@@ -3503,7 +3584,9 @@ object HyperCarRepo {
         keepListening: Boolean = AutomaticConnectionPolicy.keepListeningAfterStop(SettingsStore.autoConnect, automaticPauseRemaining > 0),
         graceful: Boolean = false,
         lossNetwork: Network? = null,
+        stopOrigin: String = "transport_or_policy",
     ) {
+        val engine = engineCallbacks.current()
         carWithEntries.retire(connectionAttemptId)
         videoCapabilityGeneration.incrementAndGet()
         SettingsStore.videoCapabilities.clear()
@@ -3521,6 +3604,9 @@ object HyperCarRepo {
             return
         }
         awaitingCarInvitation = false
+        if (sessionProfile?.id == HeadUnitProfiles.TOYOTA_WILDLANDER_ID) {
+            mediaLog.offer("TOYOTA-SESSION: attempt=$connectionAttemptId engine=$engine stop_origin=$stopOrigin reason=$reason")
+        }
         push(link = LinkState.Stopping)
         closedPipelineGeneration.accumulateAndGet(_snapshots.value.pipeline.generation, ::maxOf)
         finishDiagnostic("STOPPED", reason)
@@ -3619,6 +3705,9 @@ object HyperCarRepo {
 
     /** 释放保活服务、iAP2、Rust 和 WiFi 绑定；拆除与失败路径共用。 */
     private fun releaseSessionResources(endOldRfcomm: RfcommClose?, keepListening: Boolean, graceful: Boolean = false) {
+        val toyotaCleanup = if (sessionProfile?.id == HeadUnitProfiles.TOYOTA_WILDLANDER_ID)
+            "TOYOTA-SESSION: attempt=$connectionAttemptId engine=${engineCallbacks.current()} graceful=$graceful" else null
+        toyotaCleanup?.let { mediaLog.offer("$it cleanup=begin") }
         val releasedWake = latestExtraWifiWake?.wake
         pendingExtraWifiWake?.let { reconnectBudget.releaseWifiWake(it.reservation) }
         pendingExtraWifiWake = null
@@ -3710,6 +3799,7 @@ object HyperCarRepo {
         if (releasedWake != null && wifiReconnectMonitor === releasedWake.monitor) {
             releasedWake.signals.signal()
         }
+        toyotaCleanup?.let { mediaLog.offer("$it cleanup=complete") }
     }
 
     // ---------------------------------------------------------------- WiFi
@@ -5491,6 +5581,9 @@ object HyperCarRepo {
         // Use the real control connection once, without a connect/disconnect preflight which
         // can make a single-controller receiver close its service before nativeStart.
         log("SESSION: 使用本车网络缓存 $host:$port 作为候选；实际连接失败后失效并重新发现")
+        if (headUnitProfile.id == HeadUnitProfiles.TOYOTA_WILDLANDER_ID) {
+            mediaLog.offer("TOYOTA-SESSION: attempt=$connectionAttemptId cached_endpoint=$host:$port")
+        }
         return CarPlayEndpoint(
             ssid = currentSsid, passphrase = null, airPlayPort = port,
             deviceIdentifier = null, publicKeyHex = null, sourceVersion = null,
@@ -6084,6 +6177,10 @@ object HyperCarRepo {
                 closedPipelineGeneration.accumulateAndGet(_snapshots.value.pipeline.generation, ::maxOf)
                 _snapshots.update { it.copy(pipeline = it.pipeline.copy(active = false)) }
                 finishDiagnostic("FAILED", reason)
+                if (sessionProfile?.id == HeadUnitProfiles.TOYOTA_WILDLANDER_ID) {
+                    mediaLog.offer("TOYOTA-SESSION: attempt=$expectedAttempt engine=${engineCallbacks.current()} " +
+                        "stop_origin=failure reason=$reason")
+                }
                 log("SESSION 失败: $reason")
                 releaseSessionResources(endOldRfcomm, AutomaticConnectionPolicy.keepListeningAfterStop(SettingsStore.autoConnect, automaticPauseRemaining > 0))
                 _snapshots.update { it.copy(link = LinkState.Failed(reason)) }

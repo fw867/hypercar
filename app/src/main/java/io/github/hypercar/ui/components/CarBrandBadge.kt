@@ -53,6 +53,7 @@ fun CarBrandBadge(profileId: String, label: String, modifier: Modifier = Modifie
         "audi" in identity || "奥迪" in identity -> "Audi"
         "volkswagen" in identity || "大众" in identity -> "Volkswagen"
         "citroen" in identity || "citroën" in identity || "雪铁龙" in identity -> "Citroën"
+        "toyota" in identity || "丰田" in identity -> "Toyota"
         "winplay" in identity || "diplay" in identity -> "desktop"
         else -> "generic"
     }
@@ -131,6 +132,12 @@ fun CarBrandBadge(profileId: String, label: String, modifier: Modifier = Modifie
                                 }
                             }
                             drawOval(silver, Offset(10.5f, 4.5f), Size(43f, 55f), style = Stroke(3f))
+                        }
+                        "Toyota" -> {
+                            val stroke = Stroke(2.8f)
+                            drawOval(silver, Offset(4f, 14f), Size(56f, 36f), style = stroke)
+                            drawOval(silver, Offset(23f, 14f), Size(18f, 36f), style = stroke)
+                            drawOval(silver, Offset(10f, 14f), Size(44f, 19f), style = stroke)
                         }
                     }
                 }

@@ -22,9 +22,10 @@ object WifiIap2Bridge {
 
     @Synchronized fun destinationTarget() = active?.takeUnless { it.closed }?.destinationTarget
 
-    @Synchronized fun start(id: Long, deviceId: String, deviceName: String, profileId: String) {
+    @Synchronized fun start(id: Long, deviceId: String, deviceName: String, profileId: String,
+        confirmedToyotaRoute: Boolean = false) {
         active?.close()
-        active = Worker(id, deviceId, deviceName, profileId).also { it.thread.start() }
+        active = Worker(id, deviceId, deviceName, profileId, confirmedToyotaRoute).also { it.thread.start() }
     }
 
     @Synchronized fun receive(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long): Boolean {
@@ -91,7 +92,7 @@ object WifiIap2Bridge {
         data object ScreenSetupAccepted : Input
     }
 
-    private class Worker(val id: Long, deviceId: String, deviceName: String, profileId: String) {
+    private class Worker(val id: Long, deviceId: String, deviceName: String, profileId: String, confirmedToyotaRoute: Boolean) {
         private class Output(val bytes: ByteArray, val trace: Iap2LinkEngine.HudFrame?, val ticket: Long,
             val hudFirst: Boolean, val firstWriteDeadline: Long, val liveFirst: Boolean, val hudReplay: HudReplayFrame?,
             val laneAuthority: HudLaneAuthority?)
@@ -110,6 +111,7 @@ object WifiIap2Bridge {
             onVehicleStatus = { publishVehicle(this, it) },
             onMediaKey = { usage -> HyperCarRepo.onIap2MediaKey(usage, wifiIap2 = true) { isCurrent(id) } },
             profileId = profileId, onPeerSynAccepted = { RustCoreBridge.nativeWifiIap2PeerSyn(id) },
+            confirmedToyotaRoute = confirmedToyotaRoute,
             onVehicleLocation = { publishVehicleLocation(this, it) }, onWheelSpeed = { publishWheelSpeed(this, it) },
             callStateSource = Iap2CallStateSource(fastInitialSample = true,
                 companionContext = callContext.takeIf { callControlEnabled }),

@@ -469,10 +469,14 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 // Link/CSM headers only: never expose certificate, challenge, media text or GPS payloads.
 fn frame_diagnostic(data: &[u8]) -> String {
     if data.len() < 9 || data[..2] != [0xff, 0x5a] { return "link=detect_or_unparsed".into(); }
-    let csm = if data[4] & 0x80 == 0 && data[7] != 0 && data.len() >= 15 && data[9..11] == [0x40, 0x40] {
-        format!("0x{:04x}", u16::from_be_bytes([data[13],data[14]]))
-    } else { "none".into() };
+    let csm = frame_csm(data).map_or_else(|| "none".into(), |id| format!("0x{id:04x}"));
     format!("seq={} ack={} session={} csm={csm}",data[5],data[6],data[7])
+}
+
+fn frame_csm(data: &[u8]) -> Option<u16> {
+    (data.len() >= 15 && data[..2] == [0xff, 0x5a] && data[4] & 0x80 == 0 &&
+        data[7] != 0 && data[9..11] == [0x40, 0x40])
+        .then(|| u16::from_be_bytes([data[13], data[14]]))
 }
 enum Outbound {
     Frame(u64, Vec<u8>, Option<crate::rtsp::HudPostTrace>, i64, bool, u64, bool, Option<HudReplay>),
@@ -798,6 +802,8 @@ impl WifiIap2 {
         *HANDOFF.lock() = handoff;
         let ingress = channel.iap_ingress();
         ingress.bind(id);
+        let trace_library = profile_id == "toyota_wildlander";
+        if trace_library { crate::emit_log(&format!("IAP2-LIBRARY: WIFI-IAP#{id} RTSP#{} bound", channel.trace_id())); }
         wake_writer();
         let task = crate::callback_context::spawn(async move {
             let mut tunnel = if let Some(target) = tunnel {
@@ -840,6 +846,11 @@ impl WifiIap2 {
                     hud_start: (hud_first || live_first).then(AtomicBool::default), first_write_deadline, live_first, hud_replay };
                 let frame_bytes = data.len();
                 let metadata = if startup_detect { "link=startup_detect_after_screen_setup".into() } else { frame_diagnostic(&data) };
+                let library = if trace_library {
+                    frame_csm(&data).filter(|msg| matches!(msg, 0x4c01 | 0x4c04)).map(|message| {
+                        crate::rtsp::LibraryPostTrace { link: id, generation: token, message, seq: data[5] }
+                    })
+                } else { None };
                 if let Some(tunnel) = tunnel.as_mut() {
                     let write = tokio::select! {
                         _ = stop.notified() => break,
@@ -868,9 +879,14 @@ impl WifiIap2 {
                 ]));
                 // Link ACKs arrive independently on the event socket. Do not block all SYN/CSM
                 // output waiting for a separate RTSP response to the previous iAP packet.
-                match tokio::time::timeout(Duration::from_secs(3), channel.post_guarded(
-                    "/command", &body, "application/x-apple-binary-plist", hud, Some(&start),
-                )).await {
+                let post = async {
+                    if let Some(library) = library {
+                        channel.post_library_guarded(&body, &start, library).await
+                    } else {
+                        channel.post_guarded("/command", &body, "application/x-apple-binary-plist", hud, Some(&start)).await
+                    }
+                };
+                match tokio::time::timeout(Duration::from_secs(3), post).await {
                     Ok(Ok(Some(cseq))) => {
                         sent += 1;
                         last_written = format!("CSeq={cseq} {metadata}");

@@ -6,6 +6,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HeadUnitPickerTest {
+    @Test fun toyotaIsImmediatelyAboveMotorcycleAndUsesGenericConnectionPolicy() {
+        val profiles = HeadUnitProfiles.builtin
+        val groups = HeadUnitPicker.groups(profiles)
+        val motorcycle = groups.indexOfFirst { it.id == HeadUnitCategory.MOTORCYCLE.key }
+        assertEquals("brand:toyota", groups[motorcycle - 1].id)
+        val toyota = groups[motorcycle - 1].profiles.single()
+        assertEquals(listOf(toyota), HeadUnitPicker.search(profiles, "丰田 威兰达 航盛"))
+        val generic = HeadUnitProfiles.GENERIC
+        assertEquals(generic.connectionPolicy(), toyota.connectionPolicy().copy(id = generic.id, label = generic.label,
+            model = generic.model, notes = generic.notes, verified = generic.verified, listing = generic.listing))
+    }
+
     @Test fun electricVehicleCategoryFollowsMotorcycleAndHasNoCarPlayProfiles() {
         val groups = HeadUnitPicker.groups(HeadUnitProfiles.builtin)
         val motorcycle = groups.indexOfFirst { it.id == HeadUnitCategory.MOTORCYCLE.key }

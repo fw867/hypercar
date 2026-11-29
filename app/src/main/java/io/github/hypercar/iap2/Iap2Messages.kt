@@ -210,6 +210,7 @@ object Iap2Messages {
         internal val completeIdentification: Boolean = true,
         internal val navigationReceiveIds: Set<Int>? = receiveIds,
         internal val validMessageLists: Boolean = true,
+        internal val consistentIdentityFields: Boolean = true,
     ) {
         /** 车机是否声明会发某消息；null = 未提供清单（未知）。 */
         fun declaresSend(messageId: Int): Boolean? = sendIds?.contains(messageId)
@@ -318,6 +319,10 @@ object Iap2Messages {
             vehicleStatusStopSupported = receiveDeclaration?.contains(Iap2MessageIds.STOP_VEHICLE_STATUS_UPDATES),
             completeIdentification = whole,
             validMessageLists = validMessageLists,
+            consistentIdentityFields = (IDENT_NAME..IDENT_MANUFACTURER).all { id ->
+                val values = params.filter { it.id == id }.map { it.asStringOrNull()?.trim()?.lowercase(java.util.Locale.ROOT) }
+                values.all { !it.isNullOrBlank() } && values.distinct().size <= 1
+            },
         )
     }
 
