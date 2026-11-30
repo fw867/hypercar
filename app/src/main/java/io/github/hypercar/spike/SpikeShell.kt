@@ -187,10 +187,33 @@ object SpikeShell {
 
     internal fun captureInstrumentMap(id: Int, w: Int, h: Int, maxW: Int, maxH: Int): android.graphics.Bitmap? {
         val shell = service ?: return null
+        return readMapPixels(maxW, maxH) { memory ->
+            shell.captureInstrumentMap(displayOwner, id, w, h, maxW, maxH, memory)
+        }
+    }
+
+    internal fun observeCarWithMap(expected: IBinder): Array<String>? {
+        val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
+        return runCatching { bound.observeCarWithMap() }.getOrNull()
+            .takeIf { userServiceBinder === expected }
+    }
+
+    internal fun captureCarWithMap(expected: IBinder, identity: Array<String>, maxW: Int, maxH: Int): android.graphics.Bitmap? {
+        val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
+        val image = readMapPixels(maxW, maxH) { memory ->
+            bound.captureCarWithMap(processHost, identity, maxW, maxH, memory)
+        } ?: return null
+        if (userServiceBinder === expected) return image
+        image.recycle()
+        return null
+    }
+
+    private inline fun readMapPixels(maxW: Int, maxH: Int,
+        capture: (android.os.SharedMemory) -> IntArray?): android.graphics.Bitmap? {
         if (maxW !in 1..960 || maxH !in 1..540) return null
         return runCatching {
             android.os.SharedMemory.create("hypercar-instrument-map", maxW * maxH * 4).use { memory ->
-                val size = shell.captureInstrumentMap(displayOwner, id, w, h, maxW, maxH, memory) ?: return null
+                val size = capture(memory) ?: return null
                 if (size.size != 2 || size[0] !in 1..maxW || size[1] !in 1..maxH) return null
                 val buffer = memory.mapReadOnly()
                 try {

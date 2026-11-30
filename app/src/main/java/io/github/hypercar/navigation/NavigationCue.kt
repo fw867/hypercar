@@ -19,6 +19,8 @@ data class NavigationCue(
     val estimatedArrivalEpochSeconds: Long? = null,
     /** Locally observed route lifecycle, shared by a source's successive guidance samples. */
     val routeGeneration: Long? = null,
+    /** This source uses matched Link trip data on receivers that require complete route fields. */
+    val requiresCompleteTrip: Boolean = false,
 ) {
     init {
         require(state in 0..6)

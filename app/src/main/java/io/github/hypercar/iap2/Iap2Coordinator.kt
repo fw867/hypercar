@@ -212,6 +212,7 @@ class Iap2Coordinator(
     internal fun cancelPreparedInbound(attempt: Long) { bluetooth?.cancelPreparedInbound(attempt) }
 
     fun diagnosticSummary(): String = bluetooth?.diagnosticSummary() ?: "transport=not-created"
+    internal fun markerDiagnosticFields(): String? = bluetooth?.markerDiagnosticFields()
 
     internal fun pollBmwProbe(probe: BmwCaffProbe, device: android.bluetooth.BluetoothDevice,
                              since: Long, ctrlReady: Boolean, manual: Boolean = false, valid: () -> Boolean) {

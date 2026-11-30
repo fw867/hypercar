@@ -1,0 +1,62 @@
+package io.github.hypercar.spike
+
+import android.content.Context
+import android.os.IBinder
+import io.github.hypercar.core.CarWithMapIdentity
+import io.github.hypercar.carui.instrumentMapWindow
+
+/** One immutable window dump distinguishes a cached card from the active full map. */
+internal fun activeCarWithMapDisplay(candidates: List<CarWithMapIdentity>, windows: List<String>): CarWithMapIdentity? =
+    candidates.filter { source ->
+        instrumentMapWindow(windows.asSequence(), source.id)?.userId == source.ownerUid / 100_000
+    }.singleOrNull()
+
+/** Read-only discovery. No virtual display, activity, surface or navigation task is created. */
+internal object ShellCarWithMap {
+    private fun manager(): Pair<Class<*>, Any> {
+        val binder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
+            .invoke(null, "display") as IBinder
+        val api = Class.forName("android.hardware.display.IDisplayManager")
+        val service = Class.forName("android.hardware.display.IDisplayManager\$Stub")
+            .getMethod("asInterface", IBinder::class.java).invoke(null, binder)
+        return api to service
+    }
+
+    private fun read(api: Class<*>, service: Any, id: Int): CarWithMapIdentity? {
+        if (id <= 0) return null
+        val info = api.getMethod("getDisplayInfo", Int::class.javaPrimitiveType).invoke(service, id) ?: return null
+        fun value(name: String) = info.javaClass.getField(name).get(info).toString()
+        return CarWithMapIdentity.parse(arrayOf(id.toString(), value("uniqueId"), value("name"),
+            value("ownerUid"), value("ownerPackageName"), value("type"), value("logicalWidth"), value("logicalHeight")))
+    }
+
+    private fun dedicatedOwner(context: Context, source: CarWithMapIdentity): Boolean {
+        val pm = context.packageManager
+        return pm.getApplicationInfo(source.ownerPackage, 0).uid == source.ownerUid &&
+            pm.getPackagesForUid(source.ownerUid)?.singleOrNull() == source.ownerPackage
+    }
+
+    fun observe(context: Context): Array<String>? {
+        val (api, service) = manager()
+        // Android 13+ added includeDisabled; older releases expose the no-argument method.
+        val ids = try { api.getMethod("getDisplayIds", Boolean::class.javaPrimitiveType).invoke(service, false) }
+            catch (_: NoSuchMethodException) { api.getMethod("getDisplayIds").invoke(service) } as IntArray
+        val matches = ids.asSequence().mapNotNull { read(api, service, it) }.filter { dedicatedOwner(context, it) }.toList()
+        if (matches.isEmpty()) return null
+        // One bounded query for all candidates, independent of frame capture and off the UI thread.
+        val process = ProcessBuilder("/system/bin/timeout", "2", "/system/bin/dumpsys", "-t", "1", "window", "displays")
+            .redirectErrorStream(true).start()
+        return try {
+            val windows = process.inputStream.bufferedReader().use { it.readLines() }
+            if (process.waitFor() != 0) return null
+            val selected = activeCarWithMapDisplay(matches, windows) ?: return null
+            // A virtual display may have been destroyed/reused while the window snapshot was read.
+            selected.takeIf { read(api, service, it.id) == it && dedicatedOwner(context, it) }?.wire()
+        } finally { process.destroy() }
+    }
+
+    fun matches(context: Context, source: CarWithMapIdentity): Boolean {
+        val (api, service) = manager()
+        return read(api, service, source.id) == source && dedicatedOwner(context, source)
+    }
+}

@@ -295,6 +295,10 @@ class ReconnectDiscoverabilityPolicyTest {
         assertFalse(shouldDiscoverForCarAcl(autoConnect = true, knownBonded = true, iap2Started = true, discoverableAlreadyOn = false))
         assertFalse(shouldDiscoverForCarAcl(autoConnect = true, knownBonded = true, iap2Started = false, discoverableAlreadyOn = true))
         assertTrue(shouldDiscoverForCarAcl(autoConnect = true, knownBonded = true, iap2Started = false, discoverableAlreadyOn = false))
+        assertTrue(shouldDiscoverForCarAcl(autoConnect = true, knownBonded = true, iap2Started = false,
+            discoverableAlreadyOn = true, profileId = "bmw_id85"))
+        assertFalse(shouldDiscoverForCarAcl(autoConnect = true, knownBonded = false, iap2Started = false,
+            discoverableAlreadyOn = true, profileId = "bmw_id85"))
     }
 
     @Test fun singleAclEdgeWorksWithoutWifiAndCannotReopenAfterCompletionOrFailure() {

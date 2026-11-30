@@ -26,6 +26,10 @@ use crate::screen::ScreenSender;
 use crate::video_format::FrameOrigin;
 use crate::{emit_log, emit_stats, emit_state};
 
+const RESOURCE_SNAPSHOT_BUDGET_MS: u64 = 250;
+pub(crate) const MEDIA_SHUTDOWN_BUDGET_MS: u64 = crate::aux_audio::Controller::SHUTDOWN_BUDGET_MS
+    + AudioPumpThread::STOP_BUDGET_MS + EngineTasks::SHUTDOWN_BUDGET_MS + RESOURCE_SNAPSHOT_BUDGET_MS;
+
 /// 外部（Kotlin 侧）投喂给引擎的数据事件。
 pub enum SourceEvent {
     CarWithTouch(TouchInput),
@@ -730,7 +734,7 @@ pub async fn run_engine(
     tasks.shutdown().await;
     drop(keepalive);
     if let Some(session) = resource_session {
-        if let Ok(current) = tokio::time::timeout(Duration::from_millis(250), session.resource_teardown(final_audio_type)).await {
+        if let Ok(current) = tokio::time::timeout(Duration::from_millis(RESOURCE_SNAPSHOT_BUDGET_MS), session.resource_teardown(final_audio_type)).await {
             teardown = current;
         }
     }
@@ -1725,6 +1729,8 @@ struct AudioPumpThread {
 }
 
 impl AudioPumpThread {
+    const STOP_BUDGET_MS: u64 = 500;
+
     async fn start(shutdown: Arc<crate::shutdown::EngineShutdown>,
         pump: impl std::future::Future<Output = ()> + Send + 'static) -> std::io::Result<Self> {
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
@@ -1759,8 +1765,22 @@ impl AudioPumpThread {
 
     async fn stop(self) {
         drop(self.cancel);
-        let _ = self.done.await;
+        if tokio::time::timeout(Duration::from_millis(Self::STOP_BUDGET_MS), self.done).await.is_err() {
+            emit_log("SESSION-CLOSE: audio thread stop timed out; continuing control cleanup");
+        }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_blocked_audio_thread_cannot_block_session_teardown() {
+    let (cancel, stopped) = tokio::sync::oneshot::channel();
+    let (_complete, done) = tokio::sync::oneshot::channel();
+    let pump = AudioPumpThread { cancel, done };
+
+    tokio::time::timeout(Duration::from_secs(1), pump.stop()).await
+        .expect("session cleanup must continue even when the audio thread never signals completion");
+    assert!(stopped.await.is_err());
 }
 
 #[cfg(test)]
@@ -1809,13 +1829,15 @@ async fn forced_engine_abort_keeps_completion_pending_until_audio_thread_exits()
 }
 
 impl EngineTasks {
+    const SHUTDOWN_BUDGET_MS: u64 = 250;
+
     fn spawn(&mut self, future: impl std::future::Future<Output = ()> + Send + 'static) {
         self.0.push(crate::callback_context::spawn(future));
     }
     async fn shutdown(&mut self) {
         for task in &self.0 { task.abort(); }
         let tasks = std::mem::take(&mut self.0);
-        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        let _ = tokio::time::timeout(Duration::from_millis(Self::SHUTDOWN_BUDGET_MS), async {
             for task in tasks { let _ = task.await; }
         }).await;
     }

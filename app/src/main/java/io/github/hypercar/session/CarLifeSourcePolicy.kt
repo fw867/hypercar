@@ -9,6 +9,8 @@ import io.github.hypercar.settings.SettingsStore
 /** Entry lifecycle uses the attempt snapshot; wire protocol is negotiated separately in Rust. */
 internal object CarLifeSourcePolicy {
     fun isGateway(source: String) = source == "carwith" || source == "system_carlife"
+    fun allowsLinkTrip(source: String, protocolProfileId: String) =
+        source == "carwith" || source == "system_carlife" && protocolProfileId == "bmw_id85"
     fun canPrepareBmwInbound(source: String, profile: HeadUnitProfile, peer: String?): Boolean =
         if (isGateway(source)) profile.id == HeadUnitProfiles.BMW_ID85.id && mac(peer) != null
         else profile.protocolProfileId.startsWith("bmw_")

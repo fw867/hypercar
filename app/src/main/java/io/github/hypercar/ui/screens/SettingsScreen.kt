@@ -266,6 +266,7 @@ private fun DeveloperMenuSection() {
     var armError by remember { mutableStateOf<String?>(null) }
     var dialing by remember { mutableStateOf(false) }
     var dialResult by rememberSaveable { mutableStateOf<String?>(null) }
+    DltViewerSection()
     SectionLabel("车机发现诊断")
     GlassPanel(contentPadding = PaddingValues(16.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

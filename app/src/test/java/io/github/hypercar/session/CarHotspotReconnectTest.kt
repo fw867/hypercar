@@ -22,6 +22,30 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarHotspotReconnectTest {
+    @Test fun cachedHotspotRejectsAnSsidAlsoRememberedForADifferentCar() {
+        val peer = "AA:BB:CC:DD:EE:01"
+        val other = "AA:BB:CC:DD:EE:02"
+        assertTrue(CarHotspotReconnect.cacheSsidMatchesReceiver("Car", peer, emptySet()))
+        assertTrue(CarHotspotReconnect.cacheSsidMatchesReceiver("Car", peer, setOf("Car|${peer.lowercase()}", "Other|$other")))
+        assertFalse(CarHotspotReconnect.cacheSsidMatchesReceiver("Car", peer, setOf("Car|$peer", "Car|$other")))
+    }
+    @Test fun knownAclCanSelectItsOwnCachedHotspotWithoutAnExplicitTarget() {
+        val acl = CarHotspotReconnect.AclTrigger()
+        val attempt = CarHotspotReconnect.RestoreAttempt(acl)
+        val known = "AA:BB:CC:DD:EE:01"
+        val other = "AA:BB:CC:DD:EE:02"
+        acl.connected(known, 100)
+        assertNull(attempt.candidate(other, 101))
+        val trigger = requireNotNull(attempt.candidate(null, 101))
+        assertEquals(known, trigger.receiver)
+        assertTrue(attempt.submit(trigger, 102))
+        assertNull(attempt.candidate(null, 103))
+        acl.disconnected(known)
+        assertNull(attempt.candidate(null, 104))
+        acl.connected(known, 200)
+        assertNull(attempt.candidate(null, 30_201))
+        assertNull(CarHotspotReconnect.RestoreAttempt(null).candidate(null, 101))
+    }
     @Test fun firstReportKeepsAnAcknowledgedInviteOnlyForTheVerifiedHotspot() {
         val peer = "10:11:22:33:44:55"
         val network = "network-359"

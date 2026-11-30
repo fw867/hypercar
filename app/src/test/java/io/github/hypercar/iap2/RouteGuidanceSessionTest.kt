@@ -6,6 +6,72 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RouteGuidanceSessionTest {
+    @Test fun unmarkedCarLifeSourceDoesNotInheritXiaomiTripRequirement() {
+        val session = RouteGuidanceSession(requiresTripMetadata = true) {}
+        session.handle(start(1))
+        // The generic CarLife adapter historically uses this display name too.
+        val packets = session.updates(0, true, cue.copy(sourceName = "CarWith"))
+        assertEquals(listOf(0x5202, 0x5201), packets.map { it.messageId })
+        assertArrayEquals(byteArrayOf(1), fields(packets.last())[1])
+    }
+
+    @Test fun xiaomiTripPolicyLeavesSelfRenderedHudTraceUnchanged() {
+        val baseline = RouteGuidanceSession(receiverTripCache = RouteGuidanceSession.ReceiverTripCache()) {}
+        val scoped = RouteGuidanceSession(receiverTripCache = RouteGuidanceSession.ReceiverTripCache(),
+            requiresTripMetadata = true) {}
+        for (session in listOf(baseline, scoped)) {
+            session.declareReceiveSupport(true, mapOf(1 to 100), laneGuidanceSupported = true)
+            session.handle(start(1))
+        }
+        val active = cue.copy(routeGeneration = 123, remainingDistanceMeters = 3200,
+            remainingTimeSeconds = 500, estimatedArrivalEpochSeconds = 2_000_000,
+            currentRoad = "当前道路", nextRoad = "下一道路", lanes = listOf(NavigationLane(3, true, 3)))
+        val partial = active.copy(remainingDistanceMeters = null, remainingTimeSeconds = null,
+            estimatedArrivalEpochSeconds = null, lanes = emptyList())
+        val trace = listOf(active, active.copy(distanceMeters = 200), partial, partial,
+            partial.copy(state = 5), active, active.copy(state = 0), null)
+        trace.forEachIndexed { index, sample ->
+            val expected = baseline.updates(index * 1000L, true, sample)
+            val actual = scoped.updates(index * 1000L, true, sample)
+            assertEquals("step $index messages", expected.map { it.messageId }, actual.map { it.messageId })
+            expected.zip(actual).forEach { (before, after) ->
+                assertArrayEquals("step $index message ${before.messageId}", before.body, after.body)
+            }
+            if (index == 0 || index == 3) {
+                assertArrayEquals(byteArrayOf(1), fields(actual.last())[1])
+            }
+        }
+    }
+
+    @Test fun bmwCarWithHidesGuidanceUntilMatchedTripReturnsAndCannotReplayCachedActiveFields() {
+        val session = RouteGuidanceSession(receiverTripCache = RouteGuidanceSession.ReceiverTripCache(),
+            requiresTripMetadata = true) {}
+        session.handle(start(1))
+        val partial = cue.copy(sourceName = "小米导航来源", routeGeneration = 100, requiresCompleteTrip = true)
+        val complete = partial.copy(estimatedArrivalEpochSeconds = 2_000_000,
+            remainingDistanceMeters = 3200, remainingTimeSeconds = 500)
+        val initial = session.updates(0, true, partial)
+        assertTrue(initial.none { it.messageId == 0x5202 })
+        assertTrue(initial.filter { it.messageId == 0x5201 }.all { fields(it)[1]!!.contentEquals(byteArrayOf(0)) })
+        assertArrayEquals(byteArrayOf(1), fields(session.updates(1000, true, complete).last())[1])
+        val inactive = session.updates(1100, true, partial).single()
+        assertArrayEquals(byteArrayOf(0), fields(inactive)[1])
+        val held = session.queuedUpdates(2200, true, partial, receiverConfirmed = { true })
+        assertTrue(held.none { it.frame.messageId == 0x5202 })
+        assertTrue(held.filter { it.frame.messageId == 0x5201 }.all {
+            fields(it.frame)[1]!!.contentEquals(byteArrayOf(0))
+        })
+        assertArrayEquals(byteArrayOf(1), fields(session.updates(3300, true, complete).last())[1])
+    }
+
+    @Test fun basicCarWithGuidanceStillWorksWithoutTheMgu22MetadataRequirement() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(1))
+        val packets = session.updates(0, true, cue.copy(sourceName = "CarWith", requiresCompleteTrip = true))
+        assertEquals(listOf(0x5202, 0x5201), packets.map { it.messageId })
+        assertArrayEquals(byteArrayOf(1), fields(packets.last())[1])
+    }
+
     @Test fun bmwInactiveKeepsMergedFieldsAcrossReauthenticationUntilTheReceiverStops() {
         val cache = RouteGuidanceSession.ReceiverTripCache()
         var session = RouteGuidanceSession(receiverTripCache = cache) {}

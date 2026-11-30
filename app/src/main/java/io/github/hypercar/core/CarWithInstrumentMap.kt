@@ -1,0 +1,119 @@
+package io.github.hypercar.core
+
+import android.graphics.Bitmap
+import android.os.IBinder
+import android.os.SystemClock
+import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.spike.SpikeShell
+import io.github.hypercar.shizuku.ShizukuTools
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/** Samples CarWith's existing native map display; it never launches navigation. */
+internal object CarWithInstrumentMap {
+    class Binding internal constructor(internal val ticket: CarWithMapBindingState.Binding<IBinder>) {
+        val generation get() = ticket.generation
+    }
+    private val state = CarWithMapBindingState<IBinder>()
+    private val lifecycle = Any()
+    private val revisions = AtomicLong()
+    private val observing = AtomicBoolean()
+    private val clock = Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "carwith-map-observer-clock").apply { isDaemon = true }
+    }
+    private val worker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "carwith-map-observer").apply { isDaemon = true }
+    }
+    @Volatile private var active = false
+    @Volatile private var published: Binding? = null
+    @Volatile private var nextProbe = 0L
+
+    init { clock.scheduleWithFixedDelay({ runCatching { probe() } }, 0, 100, TimeUnit.MILLISECONDS) }
+
+    fun canCapture() = canOffer() && SpikeShell.userServiceBinder != null
+
+    // SETUP is a one-time capability offer; the authorized shell can still be binding here.
+    fun canOffer() = HyperCarRepo.carWithInstrumentMapAllowed && ShizukuTools.isReady
+
+    /** Safe on UI threads: schedules discovery and reads immutable state only. */
+    fun current(): Binding? {
+        refresh()
+        return published?.takeIf(::isCurrent)
+    }
+
+    fun refresh() {
+        if (!canCapture()) { invalidate(); return }
+        active = true
+    }
+
+    fun invalidate() {
+        synchronized(lifecycle) {
+            active = false
+            revisions.incrementAndGet()
+            published = null
+            state.clear()
+            nextProbe = 0L
+        }
+    }
+
+    fun isCurrent(binding: Binding): Boolean = active && canCapture() &&
+        SpikeShell.userServiceBinder === binding.ticket.service && state.isCurrent(binding.ticket)
+
+    fun acquireWrite(binding: Binding): Long {
+        if (!isCurrent(binding)) return 0L
+        val stamp = state.acquireWrite(binding.ticket)
+        if (stamp == 0L || isCurrent(binding)) return stamp
+        state.releaseWrite(stamp)
+        return 0L
+    }
+    fun releaseWrite(stamp: Long) = state.releaseWrite(stamp)
+
+    fun snapshot(binding: Binding, w: Int, h: Int): Bitmap? {
+        if (!isCurrent(binding) || w !in 1..960 || h !in 1..540) return null
+        val ticket = binding.ticket
+        val frame = SpikeShell.captureCarWithMap(ticket.service, ticket.source.wire(), w, h) ?: return null
+        if (isCurrent(binding)) return frame
+        frame.recycle()
+        return null
+    }
+
+    private fun probe() {
+        if (!active) return
+        if (!canCapture()) { invalidate(); return }
+        val now = SystemClock.elapsedRealtime()
+        if (now < nextProbe || !observing.compareAndSet(false, true)) return
+        nextProbe = now + 1000L
+        val binder = SpikeShell.userServiceBinder
+        if (binder == null) { observing.set(false); invalidate(); return }
+        val request = revisions.incrementAndGet()
+        // A stalled Binder query consumes one worker only. Its late result cannot resurrect a source.
+        clock.schedule({
+            synchronized(lifecycle) {
+                if (revisions.compareAndSet(request, request + 1)) {
+                    published = null
+                    state.clear()
+                }
+            }
+        }, 2500, TimeUnit.MILLISECONDS)
+        worker.execute {
+            try {
+                val source = CarWithMapIdentity.parse(SpikeShell.observeCarWithMap(binder))
+                synchronized(lifecycle) {
+                    if (revisions.get() != request || !active || !canCapture() ||
+                        SpikeShell.userServiceBinder !== binder) return@synchronized
+                    // Complete the request so its timeout does not retire a successful observation.
+                    revisions.incrementAndGet()
+                    if (source == null) {
+                        published = null
+                        state.clear()
+                    } else {
+                        val ticket = state.update(source, binder)
+                        if (published?.ticket !== ticket) published = Binding(ticket)
+                    }
+                }
+            } finally { observing.set(false) }
+        }
+    }
+}

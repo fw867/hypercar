@@ -28,16 +28,56 @@ class BmwCaffProbeTest {
         assertTrue(closed)
     }
 
-    @Test fun healthyCtrlLetsRepeatedShortClassicWindowsPassWithoutConsumingDial() {
+    @Test fun repeatedShortWindowsCannotRestartPreparedCtrlGrace() {
         val p = BmwCaffProbe(1)
         assertEquals(extended, p.poll("BMW", 0, true))
         assertEquals(wait, p.poll("BMW", 10_000, true))
         assertEquals(wait, p.poll(null, 11_000, true))
         assertEquals(extended, p.poll("BMW", 18_000, true))
-        assertEquals(wait, p.poll("BMW", 32_999, true))
+        assertEquals(wait, p.poll("BMW", 20_999, true))
         assertFalse(p.attempted)
-        assertEquals(dial, p.poll("BMW", 33_000, true))
+        assertEquals(dial, p.poll("BMW", 21_000, true))
         assertEquals(wait, p.poll("BMW", 60_000, false))
+    }
+
+    @Test fun reconnectStillGetsInboundGraceWhenCtrlBudgetIsNearlySpent() {
+        val p = BmwCaffProbe(1)
+        p.poll("BMW", 0, true)
+        assertEquals(wait, p.poll(null, 14_000, true))
+        assertEquals(wait, p.poll(null, 100_000, true))
+        assertEquals(extended, p.poll("BMW", 200_000, true))
+        assertEquals(wait, p.poll("BMW", 202_999, true))
+        assertEquals(dial, p.poll("BMW", 203_000, true))
+    }
+
+    @Test fun preparedCtrlWhileOfflineLetsFirstClassicWindowDialAfterInboundGrace() {
+        val p = BmwCaffProbe(1)
+        assertEquals(wait, p.poll(null, 0, true))
+        assertEquals(wait, p.poll(null, 20_000, true))
+        assertFalse(p.attempted)
+        assertEquals(extended, p.poll("BMW", 30_000, true))
+        assertEquals(wait, p.poll("BMW", 32_999, true))
+        assertEquals(dial, p.poll("BMW", 33_000, true))
+    }
+
+    @Test fun lostCtrlWhileOfflineRestartsItsPreparedGrace() {
+        val p = BmwCaffProbe(1)
+        p.poll(null, 0, true)
+        p.poll(null, 20_000, false)
+        assertEquals(extended, p.poll("BMW", 21_000, true))
+        assertEquals(wait, p.poll("BMW", 24_000, true))
+        assertEquals(wait, p.poll("BMW", 35_999, true))
+        assertEquals(dial, p.poll("BMW", 36_000, true))
+    }
+
+    @Test fun differentCarCannotInheritPreparedCtrlGrace() {
+        val p = BmwCaffProbe(1)
+        p.poll("BMW1", 0, true)
+        p.poll(null, 1_000, true)
+        assertEquals(extended, p.poll("BMW2", 18_000, true))
+        assertEquals(wait, p.poll("BMW2", 21_000, true))
+        assertEquals(wait, p.poll("BMW2", 32_999, true))
+        assertEquals(dial, p.poll("BMW2", 33_000, true))
     }
 
     @Test fun lostCtrlRestoresOrdinaryGraceAndNetworkChurnCannotStarvePersistentPeer() {

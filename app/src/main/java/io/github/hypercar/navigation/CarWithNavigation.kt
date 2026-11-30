@@ -1,6 +1,7 @@
 package io.github.hypercar.navigation
 
 import android.os.SystemClock
+import io.github.hypercar.core.CarWithInstrumentMap
 import io.github.hypercar.session.HyperCarRepo
 import org.json.JSONObject
 
@@ -10,15 +11,17 @@ internal object CarWithNavigation {
     private var nextLogAt = 0L
 
     fun prepareConfig(json: String): String {
+        CarWithInstrumentMap.invalidate()
         return JSONObject(json).put("carwith_navigation_token", HudSourceWrites.publish(state::begin))
             .put("carwith_navigation_enabled", HyperCarRepo.carWithHudNavigationAllowed).toString()
     }
 
-    fun clear() { HudSourceWrites.publish(state::clear) }
+    fun clear() { CarWithInstrumentMap.invalidate(); HudSourceWrites.publish(state::clear) }
 
     fun receive(sourceToken: Long, json: String) {
         if (!state.accepts(sourceToken)) return
         if (json == "{\"reset\":true}") {
+            CarWithInstrumentMap.invalidate()
             if (HudSourceWrites.publish { state.reset(sourceToken) }) HyperCarRepo.log("HUD: CarWith route=source_reset")
             return
         }
@@ -51,8 +54,12 @@ internal object CarWithNavigation {
         }
     }
 
-    fun snapshot(): NavigationCue? = if (HyperCarRepo.carWithHudNavigationAllowed)
-        state.snapshot(SystemClock.elapsedRealtime()) else null
+    fun snapshot(): NavigationCue? = if (HyperCarRepo.carWithHudNavigationAllowed) {
+        val now = SystemClock.elapsedRealtime()
+        val useLinkTrip = HyperCarRepo.carLifeLinkTripAllowed
+        val link = if (useLinkTrip) AmapLinkNavigation.clusterRoute(now) else null
+        state.snapshot(now, link)?.copy(requiresCompleteTrip = useLinkTrip)
+    } else null
 
     fun ownedRouteGeneration(): Long? = state.ownedRouteGeneration(SystemClock.elapsedRealtime())
 }

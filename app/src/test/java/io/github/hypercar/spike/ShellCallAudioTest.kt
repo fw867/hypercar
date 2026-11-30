@@ -19,6 +19,27 @@ class ShellCallAudioTest {
     private val firstCall = CallOutputRecoveryScope(4, 6_000, 31)
     private val nextCall = CallOutputRecoveryScope(5, 8_000, 32)
 
+    @Test
+    fun uplinkPrefillBeforePlayIsLimitedToTheReportedSamsungPlatform() {
+        assertTrue(shouldPrefillCallUplinkBeforePlay("samsung", "q7q", 36))
+        assertFalse(shouldPrefillCallUplinkBeforePlay("Xiaomi", "M154FF", 37))
+        assertFalse(shouldPrefillCallUplinkBeforePlay("Xiaomi", "q7q", 36))
+        assertFalse(shouldPrefillCallUplinkBeforePlay("samsung", "other", 36))
+        assertFalse(shouldPrefillCallUplinkBeforePlay("samsung", "q7q", 37))
+    }
+
+    @Test
+    fun uplinkPrimesAtLeastTwentyMillisecondsAndMeetsTrackStartThreshold() {
+        assertEquals(320, callUplinkPrimeFrames(16_000, 200, 1_024))
+        assertEquals(960, callUplinkPrimeFrames(16_000, 960, 1_024))
+    }
+
+    @Test
+    fun uplinkPrimeIsBoundedByTrackBufferAndStartupBudget() {
+        assertEquals(256, callUplinkPrimeFrames(16_000, 256, 256))
+        assertEquals(4_800, callUplinkPrimeFrames(16_000, 5_000, 6_000))
+    }
+
     private class JournalDisk(var bytes: ByteArray = ByteArray(0)) {
         var writeCount: (Long, Int) -> Int = { _, size -> size }
         var sync: () -> Unit = {}

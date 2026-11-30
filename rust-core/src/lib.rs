@@ -1058,10 +1058,16 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStopGra
 ) -> jboolean { let _lifecycle = ENGINE_LIFECYCLE.lock(); if stop_engine(true) { JNI_TRUE } else { JNI_FALSE } }
 
 fn stop_engine(graceful: bool) -> bool {
+    if graceful && ENGINE.lock().is_none() {
+        emit_log("SESSION-CLOSE: skip TEARDOWN reason=no_engine");
+        return true;
+    }
     shutdown::stop_retaining(&ENGINE, |handle| {
         handle.shutdown.request(graceful);
-        // Auxiliary audio can take 4 s, followed by media task cleanup and bounded RTSP releases.
-        let budget_ms = if graceful { 7_000 } else { 2_000 };
+        // Include all cleanup phases and leave time for the final session reply.
+        let budget_ms = if graceful {
+            engine::MEDIA_SHUTDOWN_BUDGET_MS + airplay::GRACEFUL_RTSP_CLOSE_BUDGET_MS + 500
+        } else { 2_000 };
         let done = handle.shutdown.wait_done(std::time::Duration::from_millis(budget_ms));
         if !done {
             emit_log("SESSION-CLOSE: 旧引擎停止超时，强制取消");

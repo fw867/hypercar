@@ -330,6 +330,14 @@ class Iap2Bluetooth(
         it.listener.isRegistered && it.thread.isAlive && sessions.inboundTicket() != null
     } == true
 
+    internal fun markerDiagnosticFields(): String = synchronized(markerLock) {
+        val worker = acceptWorker?.takeIf { running && it.generation == generation.get() }
+        val phone = worker != null && carPlayMarkers[CarPlayBluetoothMarker.Service.PHONE]?.isRegistered == true
+        val discovery = worker != null && carPlayMarkers[CarPlayBluetoothMarker.Service.DISCOVERY]?.isRegistered == true
+        "marker_scope=local marker_generation=${worker?.generation ?: "none"} markers_enabled=$markerEnabled " +
+            "phone_marker_registered=$phone discovery_marker_registered=$discovery"
+    }
+
     /** 只变更额外标记，不重建主服务、不打断当前会话。 */
     fun setCarPlayMarkerEnabled(enabled: Boolean) = synchronized(markerLock) {
         markerEnabled = enabled
@@ -349,9 +357,8 @@ class Iap2Bluetooth(
         val adapter = adapterOrNull() ?: return
         val worker = acceptWorker ?: return
         val required = CarPlayBluetoothMarker.registrationPrefix(CarPlayBluetoothMarker.forProfile(profileId)) {
-            carPlayMarkers[it]?.isRegistered == true
+            carPlayMarkers[it]?.registrationDiagnostics
         }
-        for (service in carPlayMarkers.keys - required.toSet()) carPlayMarkers.remove(service)?.close()
         for (service in required) {
             if (service in carPlayMarkers) continue
             val marker = CarPlayBluetoothMarker(
@@ -774,7 +781,7 @@ class Iap2Bluetooth(
             when (probe.poll(device.address.takeIf { profiles.isNotEmpty() }, SystemClock.uptimeMillis(), ctrlReady, manual)) {
                 BmwCaffProbe.Decision.WAIT -> return
                 BmwCaffProbe.Decision.ENTER_CTRL_GRACE -> {
-                    logAdmission("BT-CAFF#${probe.attempt}: 本车 Wi-Fi ctrl 已注册并监听；普通配置文件连续在线 ${BmwCaffProbe.CTRL_GRACE_MS}ms 前优先等 …cafe/ctrl（尚未收到邀请）")
+                    logAdmission("BT-CAFF#${probe.attempt}: 本车 Wi-Fi ctrl 已注册并监听；优先等 …cafe/ctrl，ctrl 连续就绪 ${BmwCaffProbe.CTRL_GRACE_MS}ms 或经典配置文件连续在线达到此时长后才兜底，上线至少等 ${BmwCaffProbe.NORMAL_GRACE_MS}ms（尚未收到邀请）")
                     return
                 }
                 BmwCaffProbe.Decision.DIAL -> {

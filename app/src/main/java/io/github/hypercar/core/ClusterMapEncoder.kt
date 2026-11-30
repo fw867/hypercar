@@ -18,6 +18,8 @@ import io.github.hypercar.iap2.WifiIap2Bridge
 import io.github.hypercar.navigation.AmapLinkNavigation
 import io.github.hypercar.navigation.AmapNavigation
 import io.github.hypercar.navigation.ClusterNavigationRoute
+import io.github.hypercar.navigation.CarWithClusterRoute
+import io.github.hypercar.navigation.CarWithNavigation
 import io.github.hypercar.navigation.NavigationCue
 import io.github.hypercar.navigation.isUsableInstrumentGuidance
 import io.github.hypercar.session.HyperCarRepo
@@ -28,13 +30,38 @@ import java.time.format.DateTimeFormatter
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 
-/** Dedicated type-111 AVC producer. Only the AMap card supplies map pixels. */
+/** Dedicated type-111 AVC producer. Only a verified native AMap display supplies pixels. */
 class ClusterMapEncoder private constructor(
     private val width: Int, private val height: Int, private val safe: RectF, fps: Int, private val round: Long,
-    private val card: MapCardInputState.Binding,
+    private val card: MapInput,
 ) : AutoCloseable {
+    private interface MapInput {
+        val generation: Long
+        fun isCurrent(): Boolean
+        fun snapshot(w: Int, h: Int): Bitmap?
+        fun acquireWrite(): Long
+        fun releaseWrite(stamp: Long)
+    }
+
+    private class SelfMap(private val binding: MapCardInputState.Binding) : MapInput {
+        override val generation get() = binding.generation
+        override fun isCurrent() = MapPreview.currentInstrumentCard() === binding
+        override fun snapshot(w: Int, h: Int) = MapPreview.clusterMap(binding, w, h)
+        override fun acquireWrite() = MapPreview.acquireInstrumentCardWrite(binding)
+        override fun releaseWrite(stamp: Long) = MapPreview.releaseInstrumentCardWrite(stamp)
+    }
+
+    private class CarWithMap(private val binding: CarWithInstrumentMap.Binding) : MapInput {
+        override val generation get() = binding.generation
+        override fun isCurrent() = CarWithInstrumentMap.isCurrent(binding)
+        override fun snapshot(w: Int, h: Int) = CarWithInstrumentMap.snapshot(binding, w, h)
+        override fun acquireWrite() = CarWithInstrumentMap.acquireWrite(binding)
+        override fun releaseWrite(stamp: Long) = CarWithInstrumentMap.releaseWrite(stamp)
+    }
+
     companion object {
         private val navigationRoute = ClusterNavigationRoute()
+        private val carWithRoute = CarWithClusterRoute()
         private var lastRoute: ClusterNavigationRoute.Status? = null
         private var guidanceRevision = 0L
         private data class RouteSample(val status: ClusterNavigationRoute.Status, val revision: Long)
@@ -48,7 +75,9 @@ class ClusterMapEncoder private constructor(
 
         private fun observeRoute(): RouteSample = synchronized(navigationRoute) {
             val now = SystemClock.elapsedRealtime()
-            val status = navigationRoute.update(now, AmapLinkNavigation.clusterRoute(now), AmapNavigation.clusterRoute(now))
+            val status = if (HyperCarRepo.carWithInstrumentMapAllowed)
+                carWithRoute.update(CarWithNavigation.snapshot())
+            else navigationRoute.update(now, AmapLinkNavigation.clusterRoute(now), AmapNavigation.clusterRoute(now))
             if (status != lastRoute) {
                 lastRoute = status
                 guidanceRevision++
@@ -58,25 +87,30 @@ class ClusterMapEncoder private constructor(
 
         private fun routeStatus() = observeRoute().status
 
-        private fun mapStatus(route: ClusterNavigationRoute.Status, card: MapCardInputState.Binding?): Long {
-            val ready = HyperCarRepo.mapNavigationAllowed && route.cue?.let(::renderable) == true && card != null
+        private fun currentMap(): MapInput? = if (HyperCarRepo.carWithInstrumentMapAllowed)
+            CarWithInstrumentMap.current()?.let(::CarWithMap)
+        else MapPreview.currentInstrumentCard()?.let(::SelfMap)
+
+        private fun mapStatus(route: ClusterNavigationRoute.Status, card: MapInput?): Long {
+            val ready = HyperCarRepo.instrumentMapAllowed && route.cue?.let(::renderable) == true && card != null
             return (route.round shl 2) or (if (route.active) 2L else 0L) or (if (ready) 1L else 0L)
         }
 
         internal fun mapObservation(): LongArray {
             val route = observeRoute()
-            val card = MapPreview.currentInstrumentCard()
+            val card = currentMap()
             return longArrayOf(mapStatus(route.status, card), card?.generation ?: 0L, route.revision)
         }
 
         internal fun permitFrame(round: Long, requireReady: Boolean, revision: Long): Boolean {
             val route = observeRoute()
-            val status = mapStatus(route.status, MapPreview.currentInstrumentCard())
+            val status = mapStatus(route.status, currentMap())
             return (status ushr 2) == round && route.revision == revision &&
                 ((status and 3L) == 3L) == requireReady
         }
 
-        internal fun capable(): Boolean = HyperCarRepo.mapNavigationAllowed && runCatching {
+        internal fun capable(): Boolean = HyperCarRepo.instrumentMapAllowed &&
+            (!HyperCarRepo.carWithInstrumentMapAllowed || CarWithInstrumentMap.canOffer()) && runCatching {
             MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
                 codec.isEncoder && codec.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) } &&
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface in codec.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).colorFormats
@@ -84,7 +118,8 @@ class ClusterMapEncoder private constructor(
         }.getOrDefault(false)
 
         internal fun available(width: Int, height: Int): Boolean {
-            if (!HyperCarRepo.mapNavigationAllowed) return false
+            if (!HyperCarRepo.instrumentMapAllowed ||
+                HyperCarRepo.carWithInstrumentMapAllowed && !CarWithInstrumentMap.canOffer()) return false
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             }
@@ -93,7 +128,7 @@ class ClusterMapEncoder private constructor(
 
         internal fun open(w: Int, h: Int, x: Int, y: Int, sw: Int, sh: Int, fps: Int, round: Long, cardGeneration: Long): ClusterMapEncoder? {
             if (fps !in 1..2 || !available(w, h) || sw < 64 || sh < 48 || x < 0 || y < 0 || x + sw > w || y + sh > h) return null
-            val card = MapPreview.currentInstrumentCard()?.takeIf { it.generation == cardGeneration } ?: return null
+            val card = currentMap()?.takeIf { it.generation == cardGeneration } ?: return null
             val safe = RectF(x.toFloat(), y.toFloat(), (x + sw).toFloat(), (y + sh).toFloat())
             val encoder = ClusterMapEncoder(w, h, safe, fps, round, card)
             return try {
@@ -117,14 +152,14 @@ class ClusterMapEncoder private constructor(
     private val paint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
     // Every access unit from this encoder belongs to the card that supplied its first snapshot.
-    fun isCardCurrent(): Boolean = MapPreview.currentInstrumentCard() === card
+    fun isCardCurrent(): Boolean = card.isCurrent()
 
-    fun acquireCardWrite(): Long = MapPreview.acquireInstrumentCardWrite(card)
+    fun acquireCardWrite(): Long = card.acquireWrite()
 
-    fun releaseCardWrite(stamp: Long) = MapPreview.releaseInstrumentCardWrite(stamp)
+    fun releaseCardWrite(stamp: Long) = card.releaseWrite(stamp)
 
     private fun navigationSample(): RouteSample? {
-        if (!HyperCarRepo.mapNavigationAllowed || !isCardCurrent()) return null
+        if (!HyperCarRepo.instrumentMapAllowed || !isCardCurrent()) return null
         return observeRoute().takeIf {
             it.status.round == round && it.status.active && it.status.cue?.let(::renderable) == true
         }
@@ -132,7 +167,7 @@ class ClusterMapEncoder private constructor(
 
     private fun snapshot(): Frame? {
         val before = navigationSample() ?: return null
-        val map = MapPreview.clusterMap(card, safe.width().toInt(), safe.height().toInt()) ?: return null
+        val map = card.snapshot(safe.width().toInt(), safe.height().toInt()) ?: return null
         if (navigationSample()?.revision == before.revision) {
             return Frame(checkNotNull(before.status.cue), map, before.revision)
         }
@@ -220,10 +255,10 @@ class ClusterMapEncoder private constructor(
     fun firstSample(options: Int): ByteArray? = renderSample(false, options, 1000)
 
     fun clearSample(): ByteArray? {
-        if (!HyperCarRepo.mapNavigationAllowed || !isCardCurrent() || routeStatus().round != round) return null
+        if (!HyperCarRepo.instrumentMapAllowed || !isCardCurrent() || routeStatus().round != round) return null
         caster.requestSyncFrame()
         paintFrame(null)
-        return currentSample(700)?.takeIf { HyperCarRepo.mapNavigationAllowed && isCardCurrent() && routeStatus().round == round }
+        return currentSample(700)?.takeIf { HyperCarRepo.instrumentMapAllowed && isCardCurrent() && routeStatus().round == round }
     }
 
     fun nextSample(sync: Boolean, options: Int): ByteArray? = renderSample(sync, options, 700)

@@ -12,8 +12,8 @@ import kotlinx.coroutines.*
 internal const val DISCOVERABLE_WINDOW_SECONDS = 30
 
 /**
- * 自动连接开着、已配对车机的经典 ACL 上来、本轮还没开始 iAP2、当前没有可发现窗口时，才开一扇。
- * 自动连接关着、未配对的旁边设备、iAP2 已经开始、窗口还开着，都不开。
+ * BMW ID8.5 can queue a fresh paired ACL while an earlier window is still open.
+ * The watcher takes the ticket only once the current lease finishes.
  */
 internal fun knownBondedCar(
     bonded: Boolean,
@@ -33,7 +33,9 @@ internal fun shouldDiscoverForCarAcl(
     knownBonded: Boolean,
     iap2Started: Boolean,
     discoverableAlreadyOn: Boolean,
-): Boolean = autoConnect && knownBonded && !iap2Started && !discoverableAlreadyOn
+    profileId: String? = null,
+): Boolean = autoConnect && knownBonded && !iap2Started &&
+    (!discoverableAlreadyOn || profileId == "bmw_id85")
 
 internal typealias SystemDiscoverabilityPrompt = suspend (() -> Boolean, SystemDiscoverabilityRequest) -> Unit
 
@@ -299,8 +301,6 @@ internal object ReconnectDiscoverability {
             while (watchJob.isActive) {
                 if (sessionStarted() || activePolicy !== policy) return
                 val shizukuReady = ShizukuTools.isReady
-                // A missing shell must not let an ACL edge replace the ordinary foreground request.
-                val aclPreparation = if (shizukuReady) takeAclPreparationKey()?.takeIf(aclPreparationStillValid) else null
                 val phase = reservation.phase
                 if (phase == DiscoverabilityReservation.Phase.RESERVED) {
                     // An older watch that has not started yet isn't a window to share. Do not eat the manual request.
@@ -311,7 +311,10 @@ internal object ReconnectDiscoverability {
                 val network = networkKey()
                 val preparation = preparationKey()
                 val windowAlreadyOpen = phase == DiscoverabilityReservation.Phase.STARTED
-                val fromAcl = aclPreparation != null && !windowAlreadyOpen
+                // Leave the ticket pending while sharing an existing window or waiting for shell access.
+                val aclPreparation = if (shizukuReady && !windowAlreadyOpen)
+                    takeAclPreparationKey()?.takeIf(aclPreparationStillValid) else null
+                val fromAcl = aclPreparation != null
                 fun readyForWindow(): Boolean = when {
                     fromAcl -> ShizukuTools.isReady && aclPreparationStillValid(checkNotNull(aclPreparation))
                     preparation != null -> preparationKey() == preparation

@@ -9,6 +9,7 @@
 | 文件 | 版本或 SHA-256 |
 |---|---|
 | `usr/bin/devicemanager` | `2:2208+gitr3846+4849e7d-r0.2` · `b5c1f7cbcdff8f415a65909f74e9b41ffa263fb6e233317521a2def2a8303a21` |
+| `usr/bin/Hmi8` | `9913ca569bfc78eb2b6174d0660855dc324a7b261667e0b9d20bc9352308062c` |
 | `usr/bin/carplay` | `24.51.3+gitr0+35e7aa2885-r0.2` · `40e6fa6e09222add968aa4f6743033c14adb12afaf1501ec20a7a339ad1fec1a` |
 | `usr/lib/cinemo/libNmeIAP.so` | `75666c0de067b4ba21b322547bdd907f8be379bafef13e4558dbea92ac15b836` |
 | `usr/lib/cinemo/libNmeCarPlay.so` | `040efbd11f8223c1d78ab093018ab52e29c6a9277dd4788ebd4429c48e0918c2` |
@@ -26,7 +27,83 @@
 | 记录关联 | `WiFi IAP Identification ID`（`+0x16b06d8`）、`IAP Device ID:`（`+0x16b06f8`）、`Merge Device - New Device ID:`（`+0x16b0708`） | Wi-Fi iAP2 识别和设备记录归并存在显式路径。同一手机的蓝牙子记录、无线子记录、投屏身份需分别追踪。 |
 | 停止与回连 | `disconnectCarPlay`（`+0x16b0310`）、`IAP2 Connect State`（`+0x16b0870`）、`IAP2 is not Connected on this device Record`（`+0x16b0888`） | 断连读取特定设备记录的 IAP2 状态，并有有界重试和 lastActiveId 更新路径。清理状态需要按设备实例观察。 |
 
-旧配对条目点击后立即报“连接失败，请检查移动设备上的蓝牙和 WiFi 设置”的样本，需对齐车机 `tryConnecting → cbConnecting`、设备记录 ID、ACL、SDP 和 RFCOMM。当前固件能定位 `IAP2 already connected`（`+0x16b0378`）、`BluetoothBackend not found`（`+0x16b0390`）和 `SDP_ERROR`（`+0x1701bb0`）。该样本缺少车机侧逐段日志，蓝牙错误 7 是否在本次 RFCOMM 拨号前返回、是否映射为 `eTEMPORARY_ERROR` 并触发该弹窗，仍待同轮验证。“已连接”分支会影响是否再发起 IAP 连接，现有证据无法确定该次点击命中了它。
+旧配对条目点击后报“连接失败。请检查移动设备上的蓝牙和WiFi设置。”的样本，需要对齐车机 `tryConnecting → cbConnecting`、设备记录 ID、ACL、SDP 和 RFCOMM。当前固件能定位 `IAP2 already connected`（`+0x16b0378`）、`BluetoothBackend not found`（`+0x16b0390`）和 `SDP_ERROR`（`+0x1701bb0`）。本次点击缺少车机侧逐段日志，尚不能确认 `connectIAP` 命中的分支及后端回调结果。
+
+`BluetoothState::BtConnecting::tryConnecting` 的入口是 `0x7229d0`，`cbConnecting` 的入口是 `0x722630`。该回调的 `CommandResults` 值 7 经转换表 `0x15babe8` 跳到 `0x60d630`，名称为 `TIMEOUT`。诊断接口 `DtcDiagFrontend::setSIFDTC` 使用 `SifDtcErrorCause`，值 7 在该接口才对应 `DHCP_ERROR`（`0x14b5f44 → 0x14b60d8`）。
+
+11 月 30 日样本中，ACL 在 10:40:55 连入时已有可发现窗口，旧设备点击标记后约 350 毫秒窗口到期。至 10:41:12 报错，手机没有接受 RFCOMM 或控制 TCP 连接。App 现为 ID8.5 保留上一窗口内收到的已知车机 ACL，只在该窗口释放且 ACL 仍在十秒有效期内、目标和会话仍一致、尚无 iAP2 或邀请时补开一次。该改动修复手机侧的窗口衔接，实车需要同时记录弹窗与车机端回调以确认命中分支。
+
+### Hmi8 连接失败提示
+
+`swfk_0000a6b1_007_023_004/rootfs/db/sqltext.db` 的 `texts` 表中，简体中文（`language = 11`）有三个资源使用同一句蓝牙和 WiFi 设置提示。以下代码地址为 `Hmi8` ELF 虚拟地址。
+
+| 资源 ID / SID | 已定位的调用 |
+|---|---|
+| `0x19080` / `1OI9V` | `CComDLConnectionErrorActivity::onShowConnectingError` 在 `0x9830250` 构造 `0x20019080` 并设置标签。`onShowPairingState` 在 `0x982eff4` 也有一个分支使用同一资源。 |
+| `0x1fb48` / `1OI9A` | `onShowPairingState` 在 `0x982f7e0` 和 `0x982f840` 构造 `0x2001fb48`。 |
+| `0x17f20` / `402151` | 文本表中存在，调用点尚未确认。 |
+
+车机能力启用状态从 `CDevComDeviceList::onEnableCapabilityStatusEvent`（`0x97413d0`）传给 `CComDeviceListService::onEnabledCapabilityStatus`（`0x9725b24`）。HMI 枚举值 4 为 `ePERMANENT_ERROR`，符合设备列表状态条件时，服务在 `0x9725d24–0x9725d78` 发布连接失败事件，错误界面在 `0x98318c0–0x983190c` 将该事件注册到 `onShowConnectingError`。无状态参数，或参数 `isNotInRange` 缺失或为 0 时，界面可选 `1OI9V`。该参数为真时，这条路径改用带设备名的超出范围提示 `1OI9L`（`0x216a8`）。
+
+HMI 枚举值 3 为 `eTEMPORARY_ERROR`。同一个服务回调从 `0x9725d90` 走到 `openBtErrorCase(deviceId, 5)`，这一分支在 `0x971d650` 选择 `1OI2L`（`0x2e760`），文案为“移动设备不在有效范围内。请确保移动设备上的蓝牙已启动。” 两个状态分别解释各自的 HMI 分支。要定位本次旧设备点击的底层失败原因，仍需同一次复测中的设备记录 ID、角色、`EnableCapabilityStatusEvent` 和 `BtConnecting::cbConnecting` 结果。
+
+### devicemanager 生成 `ePERMANENT_ERROR` 的路径
+
+下面的地址均属于 `devicemanager`。能力启用状态由 `GlobalSequencer::checkAndNotifyEnableCapabilityStatus`（`0x11b9f34`）走前台通知路径。以下分支向该方法传入 `EnableCapabilityStatus(4)`。
+
+| 阶段 | 已确认的分支 |
+|---|---|
+| 设备和角色前置检查 | `isEnableCapabilityNeeded` 可因车机设备记录不存在（`0x11be830`）、待删除（`0x11be8f4`）、蓝牙模式不允许（`0x11bea4c`）、车机蓝牙不可用（`0x11bf500`）、记录仍为半配对（`0x11bf614`），或角色无对应能力及记录不支持请求角色（`0x11bfaa4`、`0x11bfbdc`）报告此状态。具体检查受请求角色影响。 |
+| CarPlay 技术启用检查 | `enableCapability` 的 CarPlay 路径中，车机启用 BT（`0x11c34d0`）或 Wi‑Fi（`0x11c375c`）失败时可直接报告此状态。该阶段可早于 iAP2 拨号。 |
+| 车机启用队列超时 | `enableCapabilityQueueTimeout` 在 `0x11c0fc8` 重新检查 `isEnableCapabilityNeeded`。如果该角色仍需要启用，在 `0x11c0fe4 → 0x11c101c` 报状态 4。请求可能在队列里超时，尚未执行本轮 iAP2 拨号。 |
+| 连接完成回调 | `cbEnableCapability` 收集失败角色，并区分取消（`isEnableCanceled`）。未取消且失败标志保留时，在 `0x11c6278 → 0x11c62a0` 发状态 4。这里的输入是启用流程的结果和角色列表。 |
+
+`CarPlayHandler::startConnection` 对车机记录做能力检查后调用 `connectIAP`（`0x10eecb4`）。该方法有三个分支。
+
+- 车机记录中的 iAP2 已连接时，以 `CommandResults::OK` 直接调用 `connectionResultIAP`（`0x10eef74 → 0x10eef7c`），跳过这次蓝牙拨号。后续仍会检查 Cinemo iAP 设备的就绪状态。
+- iAP2 未连接且蓝牙后端存在时，从同一车机记录取 `BluetoothDeviceRecord::getCommonApiInstance`、绑定全局设备 ID，再发起 capability 5 的蓝牙连接（`0x10eee68 → 0x10eeef4`）。`BluetoothState::BtConnecting::cbConnecting` 在仍属当前连接状态时转发生效的 `CommandResults`（`0x7228b8 → 0x7228c0`）。`connectionResultIAP` 收到非 `OK`，或本轮已被取消，会记录 `IAP connection failed` 并调用 `disableDevice`（`0x10ef7e4 → 0x10ef830`）。随后报告的 HMI 枚举仍取决于上层启用流程和角色。另一个同名方法 `GlobalSequencer::cbConnecting` 对 `CommandResults::NOT_AVAILABLE`（值 12）有发状态 3 的分支（`0x11aad14 → 0x11aad68`）。
+- 蓝牙后端缺失时，`connectIAP` 记录 `BluetoothBackend not found` 后返回（`0x10eefac → 0x10ef09c`）。该分支内没有发起蓝牙连接或发送能力状态。
+
+以下分支返回连接失败结果，需结合上层启用状态判断是否触发这次弹窗。
+
+- `CAPIWrapper::cbConnect` 在蓝牙连接失败后可按车机记录的 `isHalfPaired()` 状态终止重试，并将 BlueZ 错误映射后交回连接回调（`0x74c754 → 0x74c7f0`）。可按日志 `device is half paired, no need to retry` 和蓝牙实例确认。手机抓包中的链路密钥可以验证该 ACL 的认证，无法读取车机给该条目保存的配对状态。
+- `enableCapability` 的回连分支还区分车机 Wi‑Fi 电源切换中与未激活。前者发出 `CarPlay Reconnection - WiFi Switching Power` 并调度定时任务（`0x11c3b00 → 0x11c3bc8`），后者发出 `Fail CarPlay Reconnection - WiFi Not Active` 并交回 `CommandResults::ERROR_NOT_POSSIBLE`（`0x11c3c18 → 0x11c3c40`）。这组分支与表中直接发状态 4 的技术启用失败分支分别处理。
+- `connectionResultIAP` 收到成功后调用 `CinemoHandler::isCarPlaySupported`。该调用返回假时有转为 `ERROR_NOT_POSSIBLE` 的分支（`0x10ef338`、`0x10ef640 → 0x10ef664`）。若仍在 OOB 配对中且能力检查未成功或 iAP 设备尚未打开，还有定时复查及达到上限失败的分支（`0x10ef44c → 0x10ef634`）。另有 `connStatusTimeout` 按当前设备 ID 上报 `connStatusCarPlay(..., false, ...)`（`0x10f33f0 → 0x10f3440`）。
+
+11 月 30 日的旧条目点击在 `10:41:12.761` 报错前，App 记录的入站 RFCOMM 接受数为 0，也没有控制 TCP。`10:41:16.384` 改从新设备列表选同一手机，`10:41:25.057` 同一代 RFCOMM 监听接到车机，随后同一个 Wi‑Fi 网络和控制端口收到邀请。两条入口的差异优先对照车机的记录 ID、`getCommonApiInstance` 以及是否真的发起连接。若复测显示 `IAP2 already connected` 后没有拨号，需查车机当时复用了哪条 iAP2 记录。若车机确实拨号，则对照同一时间的 `CAPIWrapper::cbConnect` 的 BlueZ 结果及手机 HCI 的 SDP、RFCOMM 和 ACL 事件。
+
+#### `Device not paired` 和 `Function not capable` 的实际判断
+
+- `Device not paired`（`0x11bf5ec`）的条件是请求角色通过前面的检查、且非 `CARLIFE`（角色 `0x32`）、`BluetoothDeviceRecord::isPaired() == true` 及 `isHalfPaired() == true`（`0x11bf55c–0x11bf5c0`）。`isPaired` 读取蓝牙记录 `+0xb8`，`isHalfPaired` 检查 `+0xbc` 非零。`CAPIWrapper::cbPaired` 按蓝牙实例定位记录（`0x764bf8`），按车机配对回调设置半配对状态和 `paired`（`0x764dac`、`0x764dc0`、`0x764fd0`）。同步和持久化加载也是 `setPaired` 的写入来源。即使手机 HCI 有已知 Link Key 认证，这条旧条目仍可能挂着半配对状态。AirPlay `pair-verify` 属于后续会话，无法写入这个车机蓝牙字段。
+- `Function not capable`（`0x11bfbb4`）在车机角色配置有对应 profile 后，调用 `GlobalDeviceRecord::isCapable(role)`（`0x11bfb6c`）。它读当前条目 `+0x828` 的角色状态数组，对 `CARPLAY`（角色 2）读取索引 2，值大于 0 才通过。默认 `createFunctionCapabilityMap` 的 CarPlay 条目关联 capability 6（`0x11f8120–0x11f815c`）。`UUIDInterpreter` 把 `2d8d2466-…`（CarPlay Phone）映射为 6，把 `…decacafe`（Wireless iAP）映射为 5（`0x8a303c–0x8a3098`）。蓝牙服务代理就绪时的 `serviceAvail` 把能力和实例写入车机记录并调用 `updateCapableFunctions`，后者按角色映射和记录内的能力调用 `setCapable`（`0x75fe38–0x75febc`、`0x76079c`、`0x760d08`）。`has no associated profiles` 则来自车机角色配置表的查找，在读取该记录角色状态之前就能失败。
+- HyperCar 在 BMW ID8.5 使用 Android RFCOMM 服务注册两种 CarPlay 标记和 Wireless iAP。三次 511 字节的通用 SDP 响应均包含 `CarPlay Phone`、`CarPlay Discovery` 和 `…decacafe`，旧入口前的第一次响应与新列表成功后的响应字节一致。如果 App 停止 SDP 或注册失败，车机在重新探测时可能读不到建立 CarPlay 角色的输入。本次抓包可排除手机在这次通用 SDP 响应中漏发这三个 UUID，仍需车机日志确认它把哪条蓝牙实例的能力归到了哪个全局 ID。
+
+`cbUUID` 和 `cbUUIDAttribute` 可以记录 UUID 及其映射，但这两个回调没有写入能力或角色。`serviceAvail` 在按蓝牙实例找不到有效全局记录时提前结束（`0x75fcc0–0x75fce8`）。它还会按车机编码拒绝写入无线 iAP 能力 5（`0x75fcfc–0x75fd68`，日志 `Coding does not allow BT IAP profile`）。`serviceDestroy` 有按蓝牙实例反查、删除该子能力再写回记录的分支（`0x75f36c–0x75f3e0`）。`eraseCapability` 修改子能力表，这条删除路径没有直接重算角色数组。`CarPlayHandler::isCarPlayCapable` 另检查角色技术处于启用状态、记录 ID 有效、同一记录仍持有子能力 6（`0x10ed8d4`、`0x10ed988–0x10ed9c8`）。因此单看 SDP、HMI 图标或其中一个状态无法判断拨号前检查是否通过。
+
+能力 6 还有两条补写路径。`checkConnectionRequirementsPoll` 在进行 OOB 配对且能力 6 缺失时补写并重算角色（`0x74dfb0–0x74e0b8`）。`openIapConnection` 在读取 iAP 标识后询问 `CinemoHandler::isCarPlaySupported`，该调用返回真且能力 6 缺失时也补写并重算角色（`0x74f100–0x74f238`）。这两条路径给出了新设备流程重新补齐角色的可能方式，11 月 30 日样本缺少车机回调日志，尚不能确定实际命中的路径。
+
+`libNmeIAP` 将 `0x4E0D` 的单字节参数 0 写入无线支持状态（`0x1690d0 → 0x159ef0`、`0x1716d0–0x1716d4`、`0x17a3a0–0x17a3c4`）。`CinemoHandler::isCarPlaySupported` 从同一记录的能力 5 取 iAP URL（`0xaeb294–0xaeb2a0`），其 VFS 检查读取 `CINEMO_METANAME_VFS_IAP2_WIRELESS_CARPLAY_STATUS`（`0xb24554–0xb24588`）。这确认了 `0x4E0D` 属于能力上报，退出连接应沿用正常的会话释放流程。
+
+### 旧设备 CarPlay 图标与新设备列表选手机
+
+| 操作 | 固件入口与状态 |
+|---|---|
+| 点击旧设备的 CarPlay 图标 | `CComDeviceListWrapper::onConnectedDeviceClicked` 保存当前条目的设备 ID。投屏图标经 `switchProjectedModeDtbRoleStatus`（`Hmi8 0x9884140`）选择 CarPlay 角色（`ERole = 2`），普通启用分支经 `switchRoleStatus` 调用 `CComDeviceListService::enableCapability`（`0x9726380`）。该方法取已保存的设备 ID，按角色发起启用。 |
+| 从“连接新设备”列表点手机名 | `CComDLSearchActivity::onClickDevice` 读取当前搜索结果行的设备 ID，并调用 `selectDevice`（`Hmi8 0x97ef768 → 0x9716dc8`）。后者调用 `internalSelectNewDevice`（`0x9716f70 → 0x9733000`），车机服务进入 `GlobalSequencer::selectNewDevice`（`devicemanager 0x1193804`）。该流程读取所选记录、检查蓝牙配对状态及蓝牙类型，再走添加设备流程中的连接或配对分支。经典蓝牙记录已配对时存在保留配对并继续的分支（`0x11942c4–0x119441c`）。 |
+
+“连接新设备”也可作为旧条目启用失败弹窗的标题。`onShowConnectingError` 设置正文 `1OI9V` 后调用 `updateFeatureUI(0xbe)`（`Hmi8 0x983006c–0x9830074`）。无超出范围标记时，`updateFeatureUI` 在 `0x982ae48` 选择标题资源 `1OIJ2`（`0x1ddc8`），其简体中文即为“连接新设备”。搜索界面也使用同一标题资源。
+
+`onShowPairingState` 也能使用正文 `1OI9V`（`0x982eff4`）。界面状态 `0x186`、`0x2c2` 和 `0xbe` 汇合到该分支，对应“WiFi”、“ANDROID AUTO”和可选用“连接新设备”标题的界面。`0xbe` 从 `0x982f050–0x982f054` 汇入，并于 `0x982f174–0x982f17c` 传到 `updateFeatureUI`。因此标题和正文的组合也可能由配对界面事件产生，现场可通过 Hmi8 的 `SShowPairingState` 与 `onShowConnectingError` 回调区分。旧图标入口已经确认走 `enableCapability`，尚未看到其失败时派发配对界面事件的实车证据。
+
+11 月 30 日日志里，报错后 `10:41:13.291` 已观察到新的 ACL，`10:41:13.823` 手机进入可发现状态，均早于 `10:41:16.384` 从新列表点手机的标记。新列表成功后，AirPlay `pair-verify` 复用了上次配对。日志无法确定重新出现的 ACL 是由车机搜索、重试还是其他车机状态触发，也没有车机的记录 ID 可用于判断两个入口是否选中了不同记录。当前用户描述的即时弹窗需用同时间基准的车机记录复核，历史日志的旧入口标记是在点击前记录的。
+
+`devicemanager` 中，旧条目的 `CarPlayHandler::startConnection` 在 `0x10edd60` 用传入的全局设备 ID 查记录，再把结果传给 `connectIAP`。新列表的 `GlobalSequencer::selectNewDevice` 在 `0x11938d4` 用搜索结果行传入的 ID 查记录。两者均调用 `getRecordById`，它逐条比较 `getGlobalId()` 并在找不到时返回空记录（`0x11241e8–0x1124290`）。这两个查找点没有调用旧 ID 映射；相比之下，断开或连接通知 `CinemoHandler::cbIAPConnectionStatus` 在找不到原记录时会调用 `getIDMatchOld` 再查（`0xaef384–0xaef47c`）。`metadataCarPlay` 的 Wi‑Fi iAP 元数据还支持按名称和 MAC 查候选记录，按 Wi‑Fi 和 iAP 标识条件走合并路径（`0x10f2260–0x10f2428`）。现场需要两个入口实际传入的 ID，才能确认是否涉及这条路径。
+
+区分是否拨号可用两组车机日志。`IAP2 already connected` 表示该次 `connectIAP` 走本地成功回调，未调用蓝牙后端。接下来 `connectionResultIAP` 仍会按回调绑定的 ID 查记录（`0x10ef264`），检查 `CinemoHandler::isIAPDeviceOpen`（`0x10ef3ec`）。拨号路径取该记录的 `getCommonApiInstance`，底层 `CAPIWrapper::cbConnect` 会按该实例反查全局记录（`getRecordByBtCapiInstance`，调用点 `0x74c3cc`）。应将这条记录的 ID 与 `tryConnecting`、`cbConnecting` 以及发起请求的 ID 对齐。App 日志的 `BT-ACCEPT=0` 统计不到监听 socket 以下的 SDP 和 RFCOMM 请求。
+
+同一份日志的后续会话中，车机在 `10:41:27.220` 已结束 RFCOMM，AirPlay 会话仍继续。在 `10:43:30.314` 用户从 App 断开时，车机确认了整会话 `TEARDOWN`（RTSP 200）。App 的主动退出先完成 AirPlay 的有界退出，再清理持有的 RFCOMM。该次正常退出发生在旧条目报错之后，无法用于推断报错前那一轮的车机记录是否已清理。
+
+手机诊断包里的 `btsnoop_hci_20261130_103157.log` 覆盖完整的旧入口与随后新列表连接。旧入口的 ACL `0x0002` 上，手机在 `10:40:55.628` 的通用 SDP 浏览响应已经返回 `…decacafe`。旧入口点击标记后，车机发来的 SDP 查询为 PBAP 和 MAP，打开的 RFCOMM 通道为 26（MAP）。抓包没有出现定向 `…decacafe` 查询或 `Wireless iAP` 通道 24 的建立请求。车机在 `10:41:06.267` 主动断开 ACL（HCI 原因 `0x13`）。新列表点手机后，车机在 `10:41:24.817` 建立 ACL `0x0007`，`10:41:24.976` 定向查询 `…decacafe`，手机返回 RFCOMM 通道 24，车机于 `10:41:25.054` 打开该通道。三个 ACL 上的 511 字节通用 SDP 响应一致。Android ACL 句柄表示手机侧的临时链路编号，车机全局设备 ID 是独立的记录键。这次抓包确认首轮没有向手机发出可见的 iAP2 拨号，车机内部是跳过该步骤、前置检查失败，还是在向手机发请求之前终止，仍需按车机 ID 对齐日志。
 
 ### HyperCar 首配与回连使用的身份
 
@@ -40,6 +117,64 @@
 HyperCar 以车机及精确 SSID 保存成功会话实测的 BSSID、频率。与本轮信道冲突时跳过历史定向提示；定向请求无关联进展时在原总期限内回退一次 SSID-only。已关联而等地址时继续等待。换网、掉线和新凭据会使先前的 ctrl 证明失效。RFCOMM 的取消、首写、socket 关闭和首个 `0x4301` 交接均按连接归属处理。
 
 关联代码见 [手机身份](../app/src/main/java/io/github/hypercar/net/PhoneIdentitySnapshot.kt)、[ctrl 网络证明](../app/src/main/java/io/github/hypercar/net/CtrlNetworkProof.kt)、[RFCOMM](../app/src/main/java/io/github/hypercar/iap2/Iap2Bluetooth.kt)、[热点选择](../app/src/main/java/io/github/hypercar/net/WifiJoiner.kt)。
+
+### 已配对身份、SDP 和断开状态
+
+- **蓝牙已配对。** `CAPIWrapper::cbPaired` 以 BlueZ `CommonApiInstance` 查找车机记录（`0x764bf8`），将折算后的配对状态写到 `BluetoothDeviceRecord::setPaired`（`0x764fd0`），再更新全局记录。11 月 30 日旧入口也已有可用的蓝牙配对。ACL `0x0002` 上手机在 `10:40:55.493` 收到 HCI Link Key Request 并回复保存的密钥（命令 `0x040b`），`10:40:55.563` 加密成功。后续 ACL `0x0006` 和 `0x0007` 使用同样的 Link Key Request/Reply 流程。
+- **iAP2 服务能力。** `UUIDInterpreter` 将手机的 `00000000-deca-fade-deca-deafdecacafe` 映射到 capability 5（`0x8a303c–0x8a3064`）。`cafe` UUID 标识服务类型，SDP `ProtocolDescriptorList` 给出这次可拨的 RFCOMM 通道。历史 iPhone 6s 二次上车由宝马定向查 `cafe` 后拨通道 1，11 月 30 日 HyperCar 的新列表成功轮用同一个 UUID 拨通道 24。当天旧入口和新列表的通用 SDP 应答都包含 `cafe`、`CarPlay Phone` 和 `CarPlay Discovery` 三个 UUID。历史 iPhone 6s 通用浏览还带 SPP 1.2 描述符（SDP 属性 `0x0009`）。现有对照尚未证明该属性参与 ID8.5 的旧记录匹配。`0x4300` 等会话内字段发生在 iAP2 建链后，无法为本次尚未到手机的拨号提供前置信号。
+- **车机识别断开。** `CAPIWrapper::cbConnected` 按蓝牙实例定位设备并更新 `BluetoothDeviceRecord::setConnected`（`0x761ab8`）。服务级 `cbStatusSub` 对 capability 5 的 `disconnected` 或 `error` 走单独分支（`0x762448–0x7624c0`），对相应设备查询 Cinemo iAP 是否仍打开，满足条件时调用 `closeIAPDevice`（`0x762898–0x762934`）。`CinemoHandler::cbIAPConnectionStatus` 处理 iAP 状态，必要时用旧 ID 映射定位合并后的记录。蓝牙设备连接、iAP2 服务连接和 AirPlay 会话连接各有独立的状态来源。
+
+11 月 12 日 iPhone→ID9 的 PacketLogger 已解析记录提供了可复核的断开样本。保留配对的一次回连在 `06:47:41.565` 回复保存的 Link Key，认证后的链路继续 SDP/RFCOMM 与 iAP2。车机在 `06:47:46.315` 发 RFCOMM `DISC`，iPhone 回 `UA`；随后 iPhone 在 `06:47:47.547` 发控制器 HCI `Disconnect (0x0406)`。同一文件中的上一轮也是车机先结束 RFCOMM、iPhone 随后结束 ACL。两段已解析的 iAP2 帧里没有 `RST`，也没有额外的 iAP2 断开业务消息。该文件属于 ID9，且只覆盖 Bluetooth HCI，无法判断该次关闭是否伴随 Wi‑Fi 上的 AirPlay `TEARDOWN`。11 月 11 日 iPhone 6s 的 SDP 对照见 [实车与盒子连接流程](BMW-BOX-CARPLAY-FLOW.md)，此轮未找到其原始 PacketLogger 文件。
+
+### 合并后的设备 ID 与断开清理
+
+`MainGlobalCommandInterface::mergeDevices` 优先选择带蓝牙技术记录的 ID 作为 `FinalID`（`0x13a15e8–0x13a1674`），另一个作为 `RemoveID`。`GlobalDeviceList::mergeDevices` 将子记录和能力合并到 `FinalID`。复制 USB 子记录时写入 `setOldGlobalID(RemoveID)`（`0x112a834–0x112a850`），复制蓝牙或 Wi‑Fi 子记录的分支均未写此字段。`getIDMatchOld` 逐条比较记录的 `OldGlobalID`（`0x1130628`），它只可找到已有该字段的记录。
+
+#### 合并前后的配对与角色写入
+
+| 操作 | 读取或写入的 ID |
+|---|---|
+| 蓝牙配对回调 | `CAPIWrapper::cbPaired` 用回调的 `CommonApiInstance` 调用 `getRecordByBtCapiInstance`（`0x764bf8`）。它修改返回副本内的配对字段，再以副本自己的全局 ID 更新列表（`0x764fd0 → 0x76501c`，显式目标 ID 为 0）。 |
+| 蓝牙服务和 CarPlay 角色 | `CAPIWrapper::serviceAvail` 将服务实例映射为能力，再用对应的蓝牙设备实例调用同一个查询（`0x75fc6c → 0x75fcc0`）。同一记录副本先写能力和服务实例（`0x75fe38–0x75fe98`），再由 `updateCapableFunctions` 写角色（`0x75febc → 0x760d08 → 0x760e08`）。两个写入都用副本自己的全局 ID。 |
+| 旧设备图标 | `CComDeviceListService::enableCapability` 使用当前条目保存的全局设备 ID。`isEnableCapabilityNeeded` 与 `CarPlayHandler::startConnection` 直接按该 ID 查记录。查找时没有按蓝牙实例反查或套用旧 ID 映射。 |
+
+`getRecordByBtCapiInstance` 遍历当前列表，确认记录有蓝牙部分，然后比较其中保存的实例，匹配后返回副本（`0x11290c0–0x1129118`）。因此只含一条蓝牙记录的 BT/Wi‑Fi 合并，通常保留蓝牙 ID，合并后到达的这两类回调仍能找到 `FinalID`。若两条候选都有蓝牙技术，主合并函数优先选第一个参数（`0x13a1478`、`0x13a15e8–0x13a162c`），没有比较 `paired` 或 `halfPaired`。列表合并也仅在目标蓝牙子记录无效时复制来源的蓝牙子记录（`0x112a778–0x112a7c4`）；复制包含 `paired` 和 `halfPaired`（`0x59f3dc–0x59f3f4`）。如果两个子记录都有效，`FinalID` 保留自己的实例和配对字段。角色状态另按索引合并，`0x112a8e8–0x112a950` 取两个状态值的较大者，因此来源已经存在的 `CARPLAY` 能力状态会随合并保留。
+
+列表的另一个风险是整条记录副本写回。两个回调都给 `updateRecord` 传入显式目标 ID `0`，因此该函数只用副本的 ID 找写入目标（`0x112a540–0x112a568`）。若目标 ID 已移除，`updateRecordInternal` 跳过空记录（`0x112a0e4–0x112a100`）；若 ID 还在而版本已改变，它记录 `List was updated after this copy was fetched! This will overwrite previous changes`，随后仍赋值，包括角色数组（`0x112a104–0x112a180`、`0x5a0010`）。这里确认的是固件的处理方式，尚未在这次实车日志看到写入与合并交错。主合并路径会调用前台合并通知（`0x13a1aa4`）并把 `RemoveID` 交给 `updateDataDeleted`（`0x13a1cd8–0x13a1ce8`），Hmi8 的 `onMergeEvent` 记录 `deviceID` 和 `mergedIDs`。如果旧图标请求确实还带 `RemoveID`，这组日志能直接确认入口和回调用了不同 ID。
+
+`libNmeIAP` 的 `0x4E0C` 处理器读取参数 0 的 UUID 字符串（`0x169298 → 0x159db0`）。`OnDeviceUUID` 将它保存到 iAP 对象（`0x1714d4`），同一字段随后发布为 `NMEMETANAME_DEVICE_IDENTIFICATION`（`0x179ee8–0x179f14`）。`devicemanager` 的 `IAPDeviceHandler::getMetaDeviceInfo` 将此元数据读入 iAP 识别信息（`0xb320d8–0xb32130`）。蓝牙 `openIapConnection` 用它查其他记录的 iAP ID，未命中时存入当前记录（`0x74ee54 → 0x74ef04`、`0x74f070`）。Wi‑Fi `metadataCarPlay` 先按 MAC 或名称查候选，再将 Wi‑Fi iAP 的识别字符串与当前记录的 iAP ID 做逐字节比较。该分支还要求当前记录尚无 Wi‑Fi 子记录（`0x10f2174`、`0x10f2288–0x10f22e4`）。
+
+旧版 App 的 `Iap2DeviceUuid` 在进程重启时重新生成。现在 BMW 档案的蓝牙和 Wi‑Fi 链路在同一安装内共用保存的 UUID。日志在准备 `0x4E0C` 时记录哈希前缀、存储范围和本轮是创建还是读回。首次使用新版建立 iAP2 时会生成首个持久值，旧版的进程内值没有保存。ID9 新协议的最小引导阶段仍按原样省略蓝牙设备问候，随后由 Wi‑Fi iAP2 声明 UUID。11 月 30 日两次成功 iAP2 会话的 `0x4E0C` 一致，当天旧图标报错仍缺少车机记录 ID 和比较结果。
+
+#### 断开通知与旧 ID
+
+合并前的 `updateMergedDeviceId` 由 USB 记录 ID 驱动（`0x13a1794–0x13a193c`）。它按旧 ID 查并迁移 Cinemo USB iAP 实例（`0xaeadb0–0xaeae88`）。`closeIAPDevice` 按传输类型及 ID 查对象，蓝牙用 `CinemoHandler +0x78`，USB 用 `+0x40`，Wi‑Fi 用 `+0xb0`。蓝牙服务级 `cbStatusSub` 还能按 `CommonApiInstance` 重新解析当前记录，因此合并保留原蓝牙子记录时，蓝牙断开通知仍可能更新 `FinalID`。
+
+`cbIAPConnectionStatus` 和 `GlobalSequencer::connectionStatus` 都先查回调携带的 ID，直接查找失败后才调用 `getIDMatchOld`。未匹配时分别记录 `no record found device Id`（`0xaefba0`）和 `Record does not exist`（`0x11d43a0`）。纯蓝牙与 Wi‑Fi 合并后，若迟到的通知仍携带已被移除的 Wi‑Fi 记录 ID，以上分支可能无法将通知归到 `FinalID`。这体现为合并后漏更新，需要实车确认。若蓝牙记录本身是 `FinalID`，其蓝牙断开通知仍可能正确处理。下一轮 `connectIAP`（`0x10edd60 → 0x10edd78`）按 HMI 选中的 ID 读取能力状态；该处不查旧 ID 映射。
+
+11 月 30 日两次实际建立 iAP2 的会话中，蓝牙抓包里的 `0x4E0C` 与 `0x4300` 各自逐字节一致，App 日志里的控制器地址、ctrl TXT `id` 和 AirPlay `deviceID` 也一致。第一次旧图标报错发生在这两次连接之前，手机抓包里没有车机 `FinalID`、`RemoveID` 或断开回调的记录 ID。复测应在同一时间基准下提取 `FinalID/RemoveID`、`cbIAPConnectionStatus` 中的原始 ID 与是否命中旧 ID、以及下一轮 `CarPlayHandler::startConnection` 的 ID 和 `connectIAP` 分支。若旧记录缺失且新记录仍报告 iAP2 已连接，才可将该故障归到合并后的漏清理。
+
+### MGU22 量产日志出口与 OBD 诊断口
+
+`ROOT_rootfs.zip` 中的 `etc/rvp-symlinks.ini` 为 `MGU_02_L` 及其硬件变体选用 `network_mgu22` 和 `dlt_MGU22.conf`。DLT 配置启用 TCP 和 UDP，将组播目标设为 `239.255.42.99`。`etc/systemd/network_mgu22/13-address-vlan73-mgu.network` 为 `vlan73` 配置了 `224.0.0.0/4` 路由，`etc/systemd/system/traffic-control.service` 在 `socnet0` 对发往该组播地址的 UDP 3490 做限速分类。按样本的默认路由，组播从 Linux `vlan73` 发出，经车内 `socnet0` 链路。实车的运行时路由和交换机配置尚未读取。
+
+`etc/ethctrl/ethctrl_mgu.cfg` 的交换机应急配置另外把对应组播 MAC `01:00:5e:7f:2a:63` 配在 VLAN 69，端口成员值为 `32`，与同文件定义的 `bdc` 端口 5 位掩码相符。这说明固件有将该组播送向 BDC 的车内配置线索。该规则适用 VLAN 69，不能用于确认 Linux `vlan73` 在运行时如何映射，也不能证明 BDC 会将该组播复制到 OBD。`etc/nftables/firewall-node0-hw-node0-release.nft` 允许指定车内接口发送 DLT 组播，`external` 上可见的是 DoIP 13400 规则。样本的 `forward` 链没有显式的 DLT 转发规则；这也无法单独证明 BDC 丢包，因为缺少该车 BDC 的运行配置和 OBD 侧抓包。
+
+`usr/bin/log-trace-manager` 包含把已有内部 trace 复制到 USB 的实现标识 `copyInternalTraceFiles`，还包含 `ExportCoreDumps`，两者分别处理运行追踪和崩溃转储。程序包含 Field/Plant 模式因内部追踪 SFA 未激活而拒绝启动追踪的分支，也管理外部追踪 SFA 状态。`etc/dlt-receiver-int.conf` 默认加密并压缩内部 trace。公开 BMW ISTA 资料可以核实车辆测试及故障存储读取，尚未核实 MGU22 原始 DLT/Log & Trace 有通用的只读导出菜单。配对问题复测应保留旧条目，并同步保存旧图标报错和新列表成功两个时间点。
+
+#### CarPlay 热点与 DLT Viewer
+
+`devicemanager` 的 `P2PProperties` 配置 `BridgeName=br67` 和 `Gateway=172.16.222.97`（`0xe3580c–0xe3583c`）。`network_mgu22` 把 `vlan67`、`veth67` 接入 `br67`，并给这个桥配置 `172.16.222.97/27`，与 11 月 30 日手机日志记录的 CarPlay 网关一致。ConnMan 管理 Wi-Fi/P2P。`muap0` 在此固件的默认配置中用于查找蓝牙和 Wi‑Fi 电源启用时要等待的接口（`DELAY_BT_WIFI_POWERON_INTERFACE_SEARCH`），无法凭这个字段确认 CarPlay 热点实际运行的无线接口名。
+
+与车内 DLT 的 `vlan73` 组播路由相比，样本未见面向 `br67`、`vlan67` 或无线接口的 DLT 3490 转发规则，也未发现热点上的 DLT 组播代理。量产规则中出现的 DLT 组播出口是 `vlan73`、`vlan68` 和 `socnet0`。普通热点客户端能否收到 `MGHS` 广播仍需实车验证。COVESA DLT Viewer 可在指定客户端网卡加入 `239.255.42.99`、接收 UDP `3490`，并保存 `.dlt`。加入组播会由操作系统发送 IGMP 成员报告，属于接收订阅，不改变车机日志等级或配对。纯被动检查可先在同一网卡录制 pcapng，再按组播地址及端口过滤。若笔记本作为第二客户端连接，抓包可验证自身收到的组播，但无法用缺失的手机单播判断车机是否发起过邀请。
+
+`ROOT_rootfs/usr/bin/dlt-daemon` 的 UDP 发送 socket 在 `0x15228–0x1525c` 把 `IP_MULTICAST_IF` 设置为 `INADDR_ANY`，发送使用 `sendto`（`0x15440–0x1545c`）。因此默认选出口的是内核组播路由，进程没有在这里指定 `br67`。`firewalldZ` 还包含运行时增删 DLT 3490 放行或阻止规则的逻辑；这类过滤规则本身不把 `vlan73` 的组播复制到热点桥。`dlt-daemon` 启动时还读取 `/run/udpDelayCoding.env` 提供的 `UDP_TRANSFER_DELAY`（`0x5458–0x5490`，由 `dlt-setenv-udp-delay.service` 读取 `COD_NETWORK_UDP_TRANSFER_DELAY`），到期时检查应用日志状态再启用 UDP（`0x9e5c–0x9ea4`）。固件默认缓冲配置为 10 秒，实车编码可覆盖。测得零包时应同时保留监听起止时间和车机启动时序。
+
+#### 直接采集 `vlan73` 的边界
+
+ROOT 样本由模拟器资料打包，包含 MGU 的 `release` 配置，现场 BDC 和车机的运行配置仍需实车证据。`etc/dlt_gateway.conf` 虽有 `PassiveNode1` 模板，`etc/dlt_MGU22.conf` 中的 `GatewayMode = 1` 处于注释状态，不能由此推断 OBD 提供 DLT 中继。`eth-diag.service` 启动的 `EthernetDiagnostics` 包含 `enablePortMirroring`、`initializePortMirroring` 及 `COD_VEHICLE_INFO_MIRRORING`，日志明确指向 APIX 端口的镜像功能。该线索没有证实 VLAN 73 会镜像到 BDC 的 OBD 侧，且启用镜像本身会改变配置状态，不属于被动采集。
+
+已有授权的车机侧抓包环境或车内网络现成镜像时，可从 `vlan73` 或该镜像被动保存 UDP 3490。普通 ENET 只能验证 OBD 侧实际收到的报文，ICOM/ISTA 的已确认公开入口是车辆测试和故障存储读取。需要原始车机日志时，按 VIN 和 I‑Level 向售后确认能否只读导出已有的 MGU Log & Trace。复现期间保留配对，在同一时间轴对照旧条目的 `enableCapability` 请求 ID、新列表的 `selectNewDevice` ID，以及 `cbPaired`、`serviceAvail`、`FinalID/RemoveID`。
 
 ## ACL、RFCOMM 到 Wi-Fi iAP2
 
@@ -78,6 +213,12 @@ HyperCar 以车机及精确 SSID 保存成功会话实测的 BSSID、频率。�
 | 目的地交接 | `carplay +0x53b480` 发起接收，`+0x53b620` 显示原生导航不可用时关闭交接，`+0x5c3170/+0x5c3220` 为目的地处理及 locale 拒绝线索。 | `0x10DA` 订阅，`0x10DB` 发送本轮明确授权的目的地，携带独立交接 ID、坐标组和 locale，可带真实目的地名、地址。`0x10DA` 带空参数 0 请求来源名称时，且名称真实可用，才带 `0x10DB` TLV 7。`0x10DC` 撤回；`0x10DD` 回执只在完整写出及本轮授权确认后提交。 |
 
 HUD 是 iAP2 路线数据，仪表地图是独立视频会话。车机订阅仅建立报文接收范围。导航资源申请由实际路线驱动，原生导航优先。主屏资源、HUD 与仪表的授权分别检查。
+
+### MGU22 HUD 的路线元数据门槛
+
+同一 `ivi_fs.zip` 的 `carplay` 中，`updateServiceStatus`（代码 `0x457664`）调用 `0x45b280`：除当前路口列表非空外，`0x45b1a0` 要求缓存的 ETA、全程剩余距离、全程距离显示文本和单位均存在。缓存复制入口 `0x45cb60` 可将这四个存在标记对应到 `0x5201` 字段 `0x05/0x07/0x08/0x09`。`onRouteGuidanceUpdate`（`0x45790c`）仅在服务状态为 2 时处理路线，否则进入 `Not yet ready to process update` 分支（字符串 `+0x5c8b28`）。因此只有转向和路段距离的 CarWith 消息，即使获得 RTSP 200 和链路 ACK，也不足以启动该固件的 HUD 显示。目的地转换 `0x45e808` 还分别检查 ETA 和剩余时间。
+
+2026-11-30 的同车对照记录中，CarWith 收到 `0x10030`、Wi-Fi 订阅组件 1、发出路口和状态且获得传输回执，但 HUD 未显示；切换自绘后，高德 Link 提供完整真实路线数据，用户确认 HUD 显示。CarWith 的路段总长不能代替全程剩余距离。补充元数据必须先关联同一激活路线的同时新鲜样本，换源、取消或失联时撤回；修复后仍需实车复测。
 
 实现见 [HUD 路线报文](../app/src/main/java/io/github/hypercar/iap2/RouteGuidanceSession.kt)、[目的地交接](../app/src/main/java/io/github/hypercar/iap2/Iap2DestinationSession.kt)和[仪表视频](../rust-core/src/cluster_screen.rs)。
 

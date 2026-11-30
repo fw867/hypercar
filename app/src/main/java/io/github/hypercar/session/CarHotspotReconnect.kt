@@ -99,9 +99,12 @@ internal object CarHotspotReconnect {
             return !profileDrop
         }
 
+        @Synchronized fun currentReceiver(): String? = current?.receiver
+
         @Synchronized fun candidate(target: String?, now: Long): Edge? {
             val edge = current ?: return null
-            if (claimed || !edge.receiver.equals(target, ignoreCase = true) || now - edge.observedAt !in 0..30_000L) return null
+            if (claimed || !edge.receiver.equals(target, ignoreCase = true) ||
+                now - edge.observedAt !in 0..30_000L) return null
             return edge
         }
 
@@ -129,9 +132,12 @@ internal object CarHotspotReconnect {
 
         private var manualClaimed = false
 
-        fun candidate(receiver: String, now: Long): Trigger? {
-            if (autoAcl != null) return autoAcl.candidate(receiver, now)?.let { Trigger(receiver, it) }
-            if (manualClaimed) return null
+        fun candidate(receiver: String?, now: Long): Trigger? {
+            if (autoAcl != null) {
+                val target = receiver ?: autoAcl.currentReceiver()
+                return autoAcl.candidate(target, now)?.let { Trigger(it.receiver, it) }
+            }
+            if (receiver == null || manualClaimed) return null
             manualClaimed = true
             return Trigger(receiver, null)
         }
@@ -526,6 +532,7 @@ internal object CarHotspotReconnect {
         private val state = AtomicReference(State<R, N>())
 
         val cachedRequest: R? get() = state.get().takeIf { it.network != null }?.request
+        val boundReceiver: String? get() = state.get().takeIf { it.network != null }?.receiver
         val provisionalNetwork: N? get() = state.get().takeIf { it.provisional }?.network
 
         fun discoveryToken(): Any? = state.get().takeUnless { it.request != null && (it.network == null || it.provisional) }
@@ -577,6 +584,14 @@ internal object CarHotspotReconnect {
     fun canRemember(
         passphrase: String?, freshHotspot: Boolean, ownedRequest: Boolean, localOnly: Boolean, desktop: Boolean,
     ): Boolean = !passphrase.isNullOrEmpty() && freshHotspot && ownedRequest && localOnly && !desktop
+
+    fun cacheSsidMatchesReceiver(ssid: String, receiver: String, knownNetworks: Set<String>): Boolean {
+        val receiverKey = PairingEvidence.receiverKey(receiver) ?: return false
+        return knownNetworks.none { row ->
+            row.substringBeforeLast('|', "") == ssid &&
+                PairingEvidence.receiverKey(row.substringAfterLast('|', ""))?.let { it != receiverKey } == true
+        }
+    }
 
     fun canUseEndpoint(hasCache: Boolean, carNetworkReady: Boolean, freshCredentials: Boolean): Boolean =
         !hasCache || carNetworkReady || freshCredentials

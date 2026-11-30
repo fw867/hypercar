@@ -503,12 +503,14 @@ impl Controller {
     pub(crate) fn media_stream_type(&self) -> Option<i64> {
         self.session.media_codec.lock().map(AudioCodec::stream_type)
     }
+    pub(crate) const SHUTDOWN_BUDGET_MS: u64 = 4_000;
+
     pub async fn shutdown(&mut self)->Vec<i64> {
         self.stop.requested.store(true,Ordering::Release);self.stop.wake.notify_waiters();
         // Both lanes clean up concurrently. Keep control alive until cleanup or its
         // bounded budget, then include unfinished stream types in final TEARDOWN.
         let wait=async {for task in &mut self.tasks {let _=task.await;}};
-        if tokio::time::timeout(Duration::from_secs(4),wait).await.is_err() {
+        if tokio::time::timeout(Duration::from_millis(Self::SHUTDOWN_BUDGET_MS),wait).await.is_err() {
             for task in &self.tasks {task.abort();}
             crate::emit_log("AUX-AUDIO: cleanup budget exceeded; final session teardown includes pending streams");
         }

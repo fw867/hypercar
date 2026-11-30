@@ -152,6 +152,7 @@ class Iap2SenderSession(
     private val media = Iap2MediaSession(log, onMediaKey)
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log)
     private fun newNavigationSession() = RouteGuidanceSession(log = log,
+        requiresTripMetadata = profile.protocolProfileId == "bmw_id85",
         receiverTripCache = if (profile.protocolProfileId.startsWith("bmw_"))
             RouteGuidanceSession.ReceiverTripCache() else null)
     private var navigation = newNavigationSession()
@@ -1464,7 +1465,7 @@ class Iap2SenderSession(
         }
         for (id in ids) when (id) {
             Iap2MessageIds.WIRELESS_CARPLAY_UPDATE -> sendWirelessCarPlayUpdate()
-            Iap2MessageIds.DEVICE_UUID_UPDATE -> send(id, Iap2Csm.string(0, Iap2DeviceUuid.value))
+            Iap2MessageIds.DEVICE_UUID_UPDATE -> send(id, Iap2DeviceUuid.greetingParameters(profile.id, "bluetooth", log))
             Iap2MessageIds.DEVICE_LANGUAGE_UPDATE -> send(id, Iap2Csm.string(0, "zh"))
             Iap2MessageIds.DEVICE_INFORMATION_UPDATE -> send(id, Iap2Csm.string(0, deviceName))
             Iap2MessageIds.DEVICE_TIME_UPDATE -> send(id,

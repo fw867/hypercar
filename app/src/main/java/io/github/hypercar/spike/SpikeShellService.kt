@@ -598,6 +598,35 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
 
     override fun readDisplayImePolicy(displayId: Int): String = ShellDisplayIme.read(displayId)
 
+    override fun observeCarWithMap(): Array<String>? {
+        val ctx = appContext ?: return null
+        if (android.os.Binder.getCallingUid() != ctx.applicationInfo.uid ||
+            android.os.Process.myUid() !in listOf(0, 2000)) return null
+        val token = android.os.Binder.clearCallingIdentity()
+        return try { ShellCarWithMap.observe(ctx) } catch (_: Exception) { null }
+        catch (_: LinkageError) { null }
+        finally { android.os.Binder.restoreCallingIdentity(token) }
+    }
+
+    override fun captureCarWithMap(owner: IBinder, identity: Array<String>?, maxWidth: Int,
+                                   maxHeight: Int, pixels: android.os.SharedMemory?): IntArray? {
+        if (pixels == null) return null
+        return pixels.use { memory ->
+            val ctx = appContext ?: return null
+            val source = io.github.hypercar.core.CarWithMapIdentity.parse(identity) ?: return null
+            if (android.os.Binder.getCallingUid() != ctx.applicationInfo.uid ||
+                android.os.Process.myUid() !in listOf(0, 2000)) return null
+            val token = android.os.Binder.clearCallingIdentity()
+            try {
+                ShellInstrumentMap.capture(ctx, source.id, source.width, source.height, maxWidth, maxHeight, memory) {
+                    owner.isBinderAlive && ShellCarWithMap.matches(ctx, source)
+                }
+            } catch (_: Exception) { null }
+            catch (_: LinkageError) { null }
+            finally { android.os.Binder.restoreCallingIdentity(token) }
+        }
+    }
+
     override fun captureInstrumentMap(owner: IBinder, displayId: Int, width: Int, height: Int,
                                       maxWidth: Int, maxHeight: Int, pixels: android.os.SharedMemory?): IntArray? {
         if (pixels == null) return null

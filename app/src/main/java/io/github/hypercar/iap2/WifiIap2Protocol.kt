@@ -38,6 +38,7 @@ internal class WifiIap2Protocol(
     private val onCallCommand: (Iap2CallCommand, () -> Boolean) -> Unit = { _, _ -> },
     onCallStateWritten: (Iap2CallState) -> Unit = {},
     confirmedToyotaRoute: Boolean = false,
+    private val deviceUuidProfileId: String = "",
 ) {
     private data class DestinationFragment(val offset: Long, val controlMessage: Boolean, val deadline: Long)
     private data class HudStopFragment(val offset: Long, val controlMessage: Boolean, val deadline: Long)
@@ -104,7 +105,7 @@ internal class WifiIap2Protocol(
     private val hudReplayHistory = HudReplayHistory()
     private val receiverTripCache = if (profileId in setOf("bmw_id85", "bmw_id6", "bmw_id9"))
         RouteGuidanceSession.ReceiverTripCache() else null
-    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log)
+    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, requiresTripMetadata = bmwId85, log = log)
     private val destination = Iap2DestinationSession(log) { destinationTransportCurrent(outputGeneration) }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = callSample, observeCalls = { callStateSource?.setSubscribed(it) }, wifi = true, clock = callClock,
@@ -218,7 +219,7 @@ internal class WifiIap2Protocol(
             holdHudFirstWrite = false
             authenticated = false
             subscriptions.reset()
-            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log)
+            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, requiresTripMetadata = bmwId85, log = log)
             phase = "LINK"
             deadline = now + 15_000
             nextWaitLog = 0
@@ -731,7 +732,7 @@ internal class WifiIap2Protocol(
 
     private fun greetings() {
         val zone = TimeZone.getDefault()
-        send(0x4e0c, Iap2Csm.string(0, Iap2DeviceUuid.value))
+        send(Iap2MessageIds.DEVICE_UUID_UPDATE, Iap2DeviceUuid.greetingParameters(deviceUuidProfileId, "wifi", log))
         // The hotspot is already connected when Wi-Fi iAP2 starts. Credential requests use Bluetooth.
         identification?.let(::subscribeVehicle)
         send(0x4e0a, Iap2Csm.string(0, "zh"))

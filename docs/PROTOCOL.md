@@ -38,7 +38,7 @@ UDP 心跳、feedback 与屏幕保活是不同机制，当前周期分别为 5 �
 
 ParcelFileDescriptor 从 Java Socket 取得原生 FD 后 detach；Rust 接管该 FD，Java 原 Socket 在 finally 中关闭，不再全局永久保留。手机 loopback 已验证 TCP、UDP 的副本仍能工作，原生 TCP FD 关闭后对端收到 EOF。
 
-手动退出调用 `nativeStopGracefully`。停止媒体任务后，按实际已建立的音频与屏幕流做有界 TEARDOWN。控制仍可用时，再尝试零字节正文的整会话 TEARDOWN，最后关闭控制连接。流级请求共用一个预算，整会话请求有独立上限。
+App 主动结束当前连接、重试旧轮次或撤销旧目标的未完成协商时，调用 `nativeStopGracefully`。原生引擎按有界预算收尾媒体，再按已建立的音频与屏幕流做 TEARDOWN。控制仍可用时，再发零字节正文的整会话 TEARDOWN，独立等待最多 1.5 秒，随后关闭控制连接。Wi‑Fi 释放或解绑在该流程返回之后执行。`SESSION-CLOSE` 日志记录会话轮次、退出入口、RTSP 状态码和 CSeq，可与下一次上车的车机日志对照。引擎收尾完成和车机确认 TEARDOWN 是两个独立结果。
 
 故障 nativeStop 不发 TEARDOWN。退出信号持久保存，避免早于等待者时丢失；完成守卫处理正常、取消与异常退出。
 

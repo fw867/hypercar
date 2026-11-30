@@ -6,6 +6,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
+    @Test fun onlyId85SystemCarLifeAddsLinkTripDataWhileXiaomiKeepsItsExistingPolicy() {
+        for (profile in listOf(HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.BMW_ID9, HeadUnitProfiles.GENERIC)) {
+            assertTrue(CarLifeSourcePolicy.allowsLinkTrip("carwith", profile.protocolProfileId))
+            assertEquals(profile == HeadUnitProfiles.BMW_ID85,
+                CarLifeSourcePolicy.allowsLinkTrip("system_carlife", profile.protocolProfileId))
+            assertFalse(CarLifeSourcePolicy.allowsLinkTrip("car_ui", profile.protocolProfileId))
+        }
+    }
     @Test fun id85CanHoldItsReceiversSocketWhileThePhoneSourceStarts() {
         val peer = "20:30:40:50:60:70"
         for (source in listOf("carwith", "system_carlife")) {

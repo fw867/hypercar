@@ -380,7 +380,7 @@ internal object AmapLinkNavigation {
     fun clear() = HudSourceWrites.publish { state.clear() }
     fun accept(token: Long, type: Int, data: org.json.JSONObject?, now: Long) =
         HudSourceWrites.publish {
-            if ((type == 4 || type == 100 || type == 200) && HyperCarRepo.hudNavigationAllowed) {
+            if ((type == 4 || type == 100 || type == 200) && HyperCarRepo.mapNavigationAllowed && HyperCarRepo.hudNavigationAllowed) {
                 state.observeNotification(now, AmapNavigation.clusterRoute(now))
             }
             state.accept(token, type, data, now)

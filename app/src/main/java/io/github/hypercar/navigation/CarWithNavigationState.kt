@@ -9,6 +9,9 @@ internal class CarWithNavigationState {
     private var routeGeneration: Long? = null
     private var guidanceMissing = false
     private var replaySampledAt: Long? = null
+    private var sourceAt = 0L
+    private var routeStartedAt = 0L
+    private val trip = CarWithHudTrip()
     private companion object { const val REPLAY_MAX_AGE_MS = 90_000L }
     enum class Transition { MISSING, RESUMED, CANCELLED, ARRIVED }
     @Synchronized fun begin(): Long { token = ++counter; clearRoute(); return token }
@@ -30,10 +33,15 @@ internal class CarWithNavigationState {
                 clearRoute()
             }
             else -> {
-                if (startsRoute || routeGeneration == null) routeGeneration = NavigationRouteGenerations.next()
+                if (startsRoute || routeGeneration == null) {
+                    routeGeneration = NavigationRouteGenerations.next()
+                    routeStartedAt = now
+                    trip.clear()
+                }
                 if (guidanceMissing) transition(Transition.RESUMED)
                 guidanceMissing = false
                 val sampledAt = replaySampledAt ?: now
+                sourceAt = sampledAt
                 if (store.put(store.generation(), "carwith", cue.copy(routeGeneration = routeGeneration), sampledAt))
                     this.replaySampledAt = replaySampledAt
             }
@@ -47,10 +55,15 @@ internal class CarWithNavigationState {
         return hadRoute
     }
     @Synchronized fun clear() { token = 0; clearRoute() }
-    private fun clearRoute() { routeGeneration = null; guidanceMissing = false; replaySampledAt = null; store.clear() }
+    private fun clearRoute() { routeGeneration = null; guidanceMissing = false; replaySampledAt = null; trip.clear(); store.clear() }
     private fun replayCurrent(now: Long) = replaySampledAt?.let { it in (now - REPLAY_MAX_AGE_MS)..now } != false
     @Synchronized fun ownedRouteGeneration(now: Long): Long? = routeGeneration.takeIf { replayCurrent(now) }
 
-    @Synchronized fun snapshot(now: Long): NavigationCue? = if (replayCurrent(now)) store.snapshot(now) else null
+    @Synchronized fun snapshot(now: Long, link: ClusterRouteObservation? = null): NavigationCue? {
+        val cue = if (replayCurrent(now)) store.snapshot(now) else null
+        if (cue == null) { trip.clear(); return null }
+        return trip.enrich(cue, sourceAt, routeStartedAt,
+            link?.cue?.copy(routeGeneration = link.routeGeneration), link?.guidanceAt, now, link?.confirmedStartedAt)
+    }
 
 }

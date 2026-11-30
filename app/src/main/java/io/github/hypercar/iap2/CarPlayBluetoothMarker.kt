@@ -34,9 +34,15 @@ internal class CarPlayBluetoothMarker(
         fun forProfile(profileId: String): List<Service> =
             if (usesDiscoveryMarker(profileId)) listOf(Service.DISCOVERY, Service.PHONE) else listOf(Service.PHONE)
 
-        // Keep the first unpublished listener running so it can register or retry.
-        fun registrationPrefix(services: List<Service>, published: (Service) -> Boolean): List<Service> {
-            val pending = services.indexOfFirst { !published(it) }
+        // Order the initial attempts. Each listener keeps its own retry lifecycle afterward.
+        fun registrationPrefix(
+            services: List<Service>,
+            diagnostics: (Service) -> RecoveringListener.Diagnostics?,
+        ): List<Service> {
+            val pending = services.indexOfFirst { service ->
+                val status = diagnostics(service)
+                status == null || (status.registrations == 0 && status.registerFailures == 0)
+            }
             return if (pending < 0) services else services.take(pending + 1)
         }
     }
@@ -91,6 +97,7 @@ internal class CarPlayBluetoothMarker(
 
     fun start() = thread.start()
     val isRegistered: Boolean get() = listener.isRegistered
+    val registrationDiagnostics: RecoveringListener.Diagnostics get() = listener.diagnostics
     override fun close() {
         listener.close()
         thread.interrupt()

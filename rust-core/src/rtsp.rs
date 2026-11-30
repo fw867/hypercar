@@ -819,10 +819,17 @@ impl RtspChannel {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn spawn_event(&self, read: OwnedReadHalf, write: OwnedWriteHalf,
         reply: Option<CommandReply>, observer: EventObserver,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<RtspMessage>) {
-        Self::spawn_with_reply(read, write, None, reply, self.view_areas.clone(),
+        self.spawn_event_with_cipher(read, write, None, reply, observer)
+    }
+
+    pub(crate) fn spawn_event_with_cipher(&self, read: OwnedReadHalf, write: OwnedWriteHalf,
+        cipher: Option<ControlCipher>, reply: Option<CommandReply>, observer: EventObserver,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<RtspMessage>) {
+        Self::spawn_with_reply(read, write, cipher, reply, self.view_areas.clone(),
             Some((observer, self.session_end.clone())))
     }
 
@@ -2775,6 +2782,38 @@ mod cancellation_tests {
         let timestamp = |line: &str| line.split_once("mono_ms=").unwrap().1.split_whitespace().next().unwrap().parse::<u64>().unwrap();
         assert!(timestamp(&log[4]) <= timestamp(&log[5]), "{log:?}");
         assert!(timestamp(&log[5]) <= before_cancellation, "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn event_channel_acknowledges_encrypted_request_queued_before_reader_starts() {
+        let (control, _control_peer) = pair().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut peer_cipher = ControlCipher::new([2; 32], [1; 32]);
+        let request = peer_cipher.encrypt(b"OPTIONS / RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n");
+        peer.write_all(&request).await.unwrap();
+        socket.readable().await.unwrap();
+
+        let (read, write) = socket.into_split();
+        let (_event, mut inbound) = control.spawn_event_with_cipher(
+            read, write, Some(ControlCipher::new([1; 32], [2; 32])), None, Arc::new(|_, _| {}),
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let mut header = [0; HEADER_SIZE];
+            peer.read_exact(&mut header).await.unwrap();
+            let mut frame = header.to_vec();
+            frame.resize(HEADER_SIZE + usize::from(u16::from_le_bytes(header)) + TAG_SIZE, 0);
+            peer.read_exact(&mut frame[HEADER_SIZE..]).await.unwrap();
+            let (mut plain, consumed) = peer_cipher.decrypt(&frame).unwrap();
+            assert_eq!(consumed, frame.len());
+            let mut reply = parse_rtsp_messages(&mut plain).unwrap();
+            assert_eq!(reply.len(), 1);
+            let reply = reply.pop().unwrap();
+            assert_eq!(reply.status(), 200);
+            assert_eq!(reply.cseq(), Some(1));
+            assert_eq!(inbound.recv().await.unwrap().cseq(), Some(1));
+        }).await.unwrap();
     }
 
     async fn event_eof_with_queued_request(control: &RtspChannel) -> mpsc::UnboundedReceiver<RtspMessage> {

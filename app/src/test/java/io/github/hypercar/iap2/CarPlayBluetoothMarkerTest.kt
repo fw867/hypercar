@@ -22,16 +22,17 @@ class CarPlayBluetoothMarkerTest {
         }
     }
 
-    @Test fun phoneMarkerWaitsForPublishedDiscoveryEvenAfterAListenerFailure() {
+    @Test fun phoneMarkerStartsAfterTheFirstDiscoveryRegistrationAttempt() {
         val services = CarPlayBluetoothMarker.forProfile("bmw_id85")
-        val published = mutableSetOf<UUID>()
-        fun required() = CarPlayBluetoothMarker.registrationPrefix(services) { it.uuid in published }.map { it.uuid }
-        assertEquals(listOf(discovery), required())
-        published.add(discovery)
-        assertEquals(listOf(discovery, phone), required())
-        published.add(phone)
-        assertEquals(listOf(discovery, phone), required())
-        published.remove(discovery)
-        assertEquals(listOf(discovery), required())
+        fun required(discoveryStatus: RecoveringListener.Diagnostics?) =
+            CarPlayBluetoothMarker.registrationPrefix(services) { service ->
+                discoveryStatus.takeIf { service.uuid == discovery }
+            }.map { it.uuid }
+
+        assertEquals(listOf(discovery), required(null))
+        assertEquals(listOf(discovery), required(RecoveringListener.Diagnostics()))
+        assertEquals(listOf(discovery, phone), required(RecoveringListener.Diagnostics(registrations = 1)))
+        assertEquals(listOf(discovery, phone), required(RecoveringListener.Diagnostics(registerFailures = 1)))
+        assertEquals(listOf(discovery, phone), required(RecoveringListener.Diagnostics(registrations = 1, acceptFailures = 1)))
     }
 }

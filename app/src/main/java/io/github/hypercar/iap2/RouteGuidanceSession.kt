@@ -33,6 +33,7 @@ internal class HudReplayHistory {
 internal class RouteGuidanceSession(
     private val history: HudReplayHistory = HudReplayHistory(),
     private val receiverTripCache: ReceiverTripCache? = null,
+    private val requiresTripMetadata: Boolean = false,
     private val log: (String) -> Unit,
 ) {
     private class Subscription(val source: Boolean, val support: Boolean) {
@@ -146,6 +147,19 @@ internal class RouteGuidanceSession(
             Guidance(it.state, it.sourceName, it.routeGeneration, it.maneuver, it.currentRoad, it.nextRoad, it.instruction)
         }
 
+    private fun waitingForTrip(cue: NavigationCue?): Boolean = requiresTripMetadata &&
+        cue?.requiresCompleteTrip == true && cue.state == 1 &&
+        (cue.estimatedArrivalEpochSeconds?.let { it > 0 } != true ||
+            cue.remainingDistanceMeters?.let { it in 0..0xffff_ffffL } != true)
+
+    private fun hudCue(cue: NavigationCue?): NavigationCue? = if (waitingForTrip(cue)) {
+        // MGU22 retains optional fields after state zero. Keep guidance inactive while
+        // its real trip metadata is unavailable, rather than reactivating cached totals.
+        cue!!.copy(state = 0, maneuver = null, distanceMeters = null, instruction = "",
+            nextRoad = "", currentRoad = "", estimatedArrivalEpochSeconds = null,
+            remainingDistanceMeters = null, remainingTimeSeconds = null, lanes = emptyList())
+    } else cue
+
     internal class ReceiverTripCache {
         internal class Component(
             var trip: TripFields = TripFields(),
@@ -197,7 +211,7 @@ internal class RouteGuidanceSession(
     }
 
     fun refreshLaneSource(enabled: Boolean, cue: NavigationCue?) {
-        val current = cue.takeIf { enabled }
+        val current = hudCue(cue).takeIf { enabled }
         sampledTrip = tripFields(current)
         val currentGuidance = routeGuidance(current)
         if (currentGuidance != guidance) {
@@ -235,6 +249,7 @@ internal class RouteGuidanceSession(
             subscribers.isEmpty() && cue?.state == 1 -> "source_ready_wait_subscription"
             subscribers.isEmpty() -> "wait_source_and_subscription"
             cue == null -> "subscribed_wait_source"
+            waitingForTrip(cue) -> "subscribed_wait_trip_metadata"
             cue.state != 1 -> "subscribed_no_active_route"
             cue.maneuver == null -> "subscribed_unknown_maneuver"
             else -> "source_and_subscription_ready"
@@ -245,7 +260,7 @@ internal class RouteGuidanceSession(
         }
         if (receiveSupport == false) return emptyList()
         if (subscribers.isEmpty()) { published = false; previous = null; publishedComponents.clear(); return emptyList() }
-        val current = cue.takeIf { enabled }
+        val current = hudCue(cue).takeIf { enabled }
         // Box 0x6317c..0x6323c stores the subscription without inventing an initial
         // navigation state. Still clear a route once when a previously published source ends.
         if (current == null && publishedComponents.isEmpty() &&
@@ -322,7 +337,7 @@ internal class RouteGuidanceSession(
                 val sourceCurrent = liveCue?.let { lookup ->
                     {
                         val (liveEnabled, liveCue) = lookup()
-                        val live = liveCue.takeIf { liveEnabled }
+                        val live = hudCue(liveCue).takeIf { liveEnabled }
                         val liveTrip = tripFields(live)
                         liveEnabled == enabled && route == routeGuidance(live) &&
                             canReplay() &&

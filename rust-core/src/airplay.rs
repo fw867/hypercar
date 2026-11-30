@@ -617,15 +617,20 @@ pub async fn negotiate(
         }
         response.map(|reply| reply.body)
     });
-    let (event_channel, event_rx) = channel.spawn_event(ev_r, ev_w, Some(apply_receiver_modes.clone()), observe_event);
+    // The receiver can write the first event as soon as TCP connects. Install the
+    // event cipher before the reader can consume any bytes.
+    let event_cipher = shared_secret.as_ref().map(|shared| {
+        let (read_key, write_key) = derive_event_keys(shared);
+        ControlCipher::new(read_key, write_key)
+    });
+    let event_encrypted = event_cipher.is_some();
+    let (event_channel, event_rx) = channel.spawn_event_with_cipher(
+        ev_r, ev_w, event_cipher, Some(apply_receiver_modes.clone()), observe_event,
+    );
 
-    emit_log(&format!("AIRPLAY: 事件连接 RTSP#{} 建立，port={event_port}", event_channel.trace_id()));
+    emit_log(&format!("AIRPLAY: 事件连接 RTSP#{} 建立，port={event_port} encrypted={event_encrypted}", event_channel.trace_id()));
     if let Some(trace) = channel.id9_trace.get() {
         emit_log(&format!("{trace} control=RTSP#{} event=RTSP#{}", channel.trace_id(), event_channel.trace_id()));
-    }
-    if let Some(shared) = &shared_secret {
-        let (read_key, write_key) = derive_event_keys(shared);
-        event_channel.set_cipher(ControlCipher::new(read_key, write_key));
     }
     let event_for_bootstrap = event_channel.clone();
     let mut keepalive = KeepaliveTasks(Vec::new(), None, None);
@@ -1088,6 +1093,13 @@ fn disable_bluetooth_body(device: &str) -> Vec<u8> {
     ]))
 }
 
+const BUFFERED_CLOSE_WAIT_MS: u64 = 3_000;
+const STREAM_CLOSE_BUDGET_MS: u64 = 900;
+const SESSION_CLOSE_BUDGET_MS: u64 = 1_500;
+const CONTROL_CLOSE_BUDGET_MS: u64 = 200;
+pub(crate) const GRACEFUL_RTSP_CLOSE_BUDGET_MS: u64 = BUFFERED_CLOSE_WAIT_MS
+    + STREAM_CLOSE_BUDGET_MS + SESSION_CLOSE_BUDGET_MS + CONTROL_CLOSE_BUDGET_MS;
+
 /// Retire active resources while control is writable. Reserve a separate deadline for the
 /// session request even when a receiver ignores all stream releases.
 pub(crate) async fn finish_session(control: &RtspChannel, streams: &[Value], graceful: bool) {
@@ -1097,9 +1109,9 @@ pub(crate) async fn finish_session(control: &RtspChannel, streams: &[Value], gra
         // Let an already-written buffered command retire before the final close. A slow
         // or gone control peer still has a bounded shutdown path.
         let _buffered_guard = if buffered {
-            tokio::time::timeout(Duration::from_secs(3), control.buffered_commands.lock()).await.ok()
+            tokio::time::timeout(Duration::from_millis(BUFFERED_CLOSE_WAIT_MS), control.buffered_commands.lock()).await.ok()
         } else { None };
-        let stream_deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+        let stream_deadline = tokio::time::Instant::now() + Duration::from_millis(STREAM_CLOSE_BUDGET_MS);
         let pending = Value::dict(vec![("type", Value::int(103))]);
         let pending_aac = Value::dict(vec![("type", Value::int(102))]);
         let mut ordered: Vec<_> = streams.iter().collect();
@@ -1128,21 +1140,26 @@ pub(crate) async fn finish_session(control: &RtspChannel, streams: &[Value], gra
             send_close_request(control, &format!("stream type={kind:?}"), &body, timeout).await;
         }
         if !control.is_closed() {
-            send_close_request(control, "session", &[], Duration::from_millis(800)).await;
+            send_close_request(control, "session", &[], Duration::from_millis(SESSION_CLOSE_BUDGET_MS)).await;
         } else {
             emit_log("SESSION-CLOSE: peer closed before session TEARDOWN");
         }
+    } else if graceful {
+        emit_log("SESSION-CLOSE: skip TEARDOWN reason=control_closed");
     } else {
-        emit_log("SESSION-CLOSE: 跳过 TEARDOWN（强制停止/控制通道已关闭）");
+        emit_log("SESSION-CLOSE: skip TEARDOWN reason=forced_stop_or_setup_not_accepted");
     }
-    let _ = tokio::time::timeout(Duration::from_millis(200), control.shutdown()).await;
+    let _ = tokio::time::timeout(Duration::from_millis(CONTROL_CLOSE_BUDGET_MS), control.shutdown()).await;
 }
 
 async fn send_close_request(control: &RtspChannel, scope: &str, body: &[u8], timeout: Duration) {
     let content_type = if body.is_empty() { "" } else { "application/x-apple-binary-plist" };
+    let started = tokio::time::Instant::now();
     match control.request("TEARDOWN", "/", body, content_type, &[], timeout).await {
-        Ok(reply) => emit_log(&format!("SESSION-CLOSE: {scope} TEARDOWN status={} CSeq={:?}", reply.status(), reply.cseq())),
-        Err(error) => emit_log(&format!("SESSION-CLOSE: {scope} TEARDOWN failed: {error}")),
+        Ok(reply) => emit_log(&format!("SESSION-CLOSE: {scope} TEARDOWN status={} CSeq={:?} elapsed_ms={}",
+            reply.status(), reply.cseq(), started.elapsed().as_millis())),
+        Err(error) => emit_log(&format!("SESSION-CLOSE: {scope} TEARDOWN failed elapsed_ms={}: {error}",
+            started.elapsed().as_millis())),
     }
 }
 
@@ -2037,10 +2054,24 @@ mod shutdown_tests {
     #[tokio::test]
     async fn silent_receiver_cannot_block_stop() {
         let (control, mut peer) = pair().await;
-        tokio::time::timeout(Duration::from_millis(1_500), finish_session(&control, &[], true)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), finish_session(&control, &[], true)).await.unwrap();
         let mut bytes = Vec::new();
         tokio::time::timeout(Duration::from_millis(500), peer.read_to_end(&mut bytes)).await.unwrap().unwrap();
         assert!(bytes.starts_with(b"TEARDOWN"));
+    }
+    #[tokio::test]
+    async fn manual_exit_keeps_control_open_for_a_delayed_session_reply() {
+        let (control, mut peer) = pair().await;
+        let task = tokio::spawn(async move { finish_session(&control, &[], true).await });
+        let exit = read_request(&mut peer).await;
+        assert!(exit.body.is_empty());
+
+        assert!(tokio::time::timeout(Duration::from_secs(1), peer.read(&mut [0])).await.is_err(),
+            "control must remain open while waiting for the receiver's session reply");
+        peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
+            exit.cseq().unwrap()).as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(400), task).await.unwrap().unwrap();
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
     }
     #[tokio::test]
     async fn forced_stop_closes_without_sending_protocol_messages() {
