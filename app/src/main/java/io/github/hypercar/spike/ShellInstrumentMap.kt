@@ -12,12 +12,13 @@ import android.view.SurfaceControl
 import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.carui.instrumentMapWindow
 import io.github.hypercar.carui.readInstrumentMap
+import io.github.hypercar.carui.visibleInstrumentMapWindow
 
 /** No composed-display readback: SurfaceFlinger filters by UID during composition. */
 internal object ShellInstrumentMap {
     fun capture(
         context: Context, id: Int, width: Int, height: Int, maxWidth: Int, maxHeight: Int,
-        pixels: SharedMemory, bound: () -> Boolean,
+        pixels: SharedMemory, allowUnfocusedMap: Boolean = false, bound: () -> Boolean,
     ): IntArray? {
         if (!bound() || maxWidth !in 1..960 || maxHeight !in 1..540 ||
             width !in 1..16384 || height !in 1..16384 || pixels.size != maxWidth * maxHeight * 4) return null
@@ -29,7 +30,7 @@ internal object ShellInstrumentMap {
         val user = UserHandle::class.java.getMethod("getUserId", Int::class.javaPrimitiveType).invoke(null, uid) as Int
         val scale = minOf(maxWidth.toFloat() / width, maxHeight.toFloat() / height)
         return readInstrumentMap(uid, user,
-            window = { focusedWindow(id)?.takeIf { bound() } },
+            window = { mapWindow(id, allowUnfocusedMap)?.takeIf { bound() } },
             captureUid = { ownerUid -> captureLayers(id, width, height, maxWidth, maxHeight, scale, ownerUid) },
             publish = publish@{ image ->
                 if (image.rowBytes != image.width * 4) return@publish null
@@ -43,12 +44,19 @@ internal object ShellInstrumentMap {
             }, release = Bitmap::recycle)
     }
 
-    private fun focusedWindow(id: Int): io.github.hypercar.carui.InstrumentMapWindow? {
-        val process = ProcessBuilder("/system/bin/timeout", "2", "/system/bin/dumpsys", "-t", "1", "window", "displays")
+    private fun mapWindow(id: Int, allowUnfocusedMap: Boolean): io.github.hypercar.carui.InstrumentMapWindow? {
+        val displays = windowDump("displays") ?: return null
+        return instrumentMapWindow(displays.asSequence(), id) {
+            if (allowUnfocusedMap) windowDump("windows")?.let { visibleInstrumentMapWindow(it, id) } else null
+        }
+    }
+
+    internal fun windowDump(section: String): List<String>? {
+        val process = ProcessBuilder("/system/bin/timeout", "2", "/system/bin/dumpsys", "-t", "1", "window", section)
             .redirectErrorStream(true).start()
         return try {
-            val focus = process.inputStream.bufferedReader().useLines { instrumentMapWindow(it, id) }
-            focus.takeIf { process.waitFor() == 0 }
+            val lines = process.inputStream.bufferedReader().use { it.readLines() }
+            lines.takeIf { process.waitFor() == 0 }
         } finally { process.destroy() }
     }
 

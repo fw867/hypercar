@@ -4,12 +4,22 @@ import android.content.Context
 import android.os.IBinder
 import io.github.hypercar.core.CarWithMapIdentity
 import io.github.hypercar.carui.instrumentMapWindow
+import io.github.hypercar.carui.visibleInstrumentMapWindow
 
 /** One immutable window dump distinguishes a cached card from the active full map. */
-internal fun activeCarWithMapDisplay(candidates: List<CarWithMapIdentity>, windows: List<String>): CarWithMapIdentity? =
-    candidates.filter { source ->
+internal fun activeCarWithMapDisplay(candidates: List<CarWithMapIdentity>, windows: List<String>,
+    visibleWindows: () -> List<String> = { emptyList() }): CarWithMapIdentity? {
+    val focused = candidates.filter { source ->
         instrumentMapWindow(windows.asSequence(), source.id)?.userId == source.ownerUid / 100_000
+    }
+    if (focused.isNotEmpty()) return focused.singleOrNull()
+    val details by lazy(visibleWindows)
+    return candidates.filter { source ->
+        instrumentMapWindow(windows.asSequence(), source.id) {
+            visibleInstrumentMapWindow(details, source.id)
+        }?.userId == source.ownerUid / 100_000
     }.singleOrNull()
+}
 
 /** Read-only discovery. No virtual display, activity, surface or navigation task is created. */
 internal object ShellCarWithMap {
@@ -44,15 +54,12 @@ internal object ShellCarWithMap {
         val matches = ids.asSequence().mapNotNull { read(api, service, it) }.filter { dedicatedOwner(context, it) }.toList()
         if (matches.isEmpty()) return null
         // One bounded query for all candidates, independent of frame capture and off the UI thread.
-        val process = ProcessBuilder("/system/bin/timeout", "2", "/system/bin/dumpsys", "-t", "1", "window", "displays")
-            .redirectErrorStream(true).start()
-        return try {
-            val windows = process.inputStream.bufferedReader().use { it.readLines() }
-            if (process.waitFor() != 0) return null
-            val selected = activeCarWithMapDisplay(matches, windows) ?: return null
-            // A virtual display may have been destroyed/reused while the window snapshot was read.
-            selected.takeIf { read(api, service, it.id) == it && dedicatedOwner(context, it) }?.wire()
-        } finally { process.destroy() }
+        val windows = ShellInstrumentMap.windowDump("displays") ?: return null
+        val selected = activeCarWithMapDisplay(matches, windows) {
+            ShellInstrumentMap.windowDump("windows").orEmpty()
+        } ?: return null
+        // A virtual display may have been destroyed/reused while the window snapshot was read.
+        return selected.takeIf { read(api, service, it.id) == it && dedicatedOwner(context, it) }?.wire()
     }
 
     fun matches(context: Context, source: CarWithMapIdentity): Boolean {

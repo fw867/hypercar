@@ -187,7 +187,7 @@ impl Offer {
 }
 
 struct Encoder(GlobalRef);
-enum Sample { First(u8), Next(bool, u8), Clear }
+enum Sample { First(u8), Next(bool, u8), Clear(bool) }
 
 struct MapFrame {
     bytes: Vec<u8>,
@@ -209,6 +209,7 @@ impl MapStatus {
 }
 trait MapSource: Send + Sync + 'static {
     fn sample(&self, request: Sample) -> Option<Vec<u8>>;
+    fn has_image(_display: &Display, _card: u64) -> bool { true }
     fn sampled_guidance(&self) -> Option<u64> { None }
     fn is_current(&self) -> bool { true }
     fn with_current_card<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
@@ -249,13 +250,21 @@ impl Encoder {
     }
 }
 impl MapSource for Encoder {
+    fn has_image(display: &Display, card: u64) -> bool {
+        let Some(bridge) = crate::TRANSCODER_BRIDGE.read().clone() else { return false; };
+        let [_, _, w, h] = display.safe;
+        crate::with_env(|env| env.call_method(bridge.as_obj(), "clusterMapHasImage", "(JII)Z",
+            &[(card as i64).into(), w.into(), h.into()])?.z()) == Some(true)
+    }
+
     fn sample(&self, request: Sample) -> Option<Vec<u8>> {
         crate::with_env(|env| env.with_local_frame(4,|env| {
             let bytes = match request {
                 Sample::First(options) => env.call_method(self.0.as_obj(),"firstSample","(I)[B",&[i32::from(options).into()])?,
                 Sample::Next(sync, options) => env.call_method(self.0.as_obj(),"nextSample","(ZI)[B",
                     &[sync.into(), i32::from(options).into()])?,
-                Sample::Clear => env.call_method(self.0.as_obj(),"clearSample","()[B",&[])?,
+                Sample::Clear(require_ready) => env.call_method(self.0.as_obj(),"clearSample","(Z)[B",
+                    &[require_ready.into()])?,
             }.l()?;
             if bytes.is_null() { return Ok(None); }
             let array = JByteArray::from(bytes);
@@ -749,8 +758,10 @@ impl SuggestionState {
 
 async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, mut rx: watch::Receiver<Request>,
                            open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus) {
-    let suggest_url = displays.iter().find_map(|display| display.suggest_url.as_deref());
+    let suggestion_target = displays.iter().find_map(|display|
+        display.suggest_url.as_deref().map(|url| (display, url)));
     let mut suggestion = SuggestionState::default();
+    let mut image_probe = None;
     let mut pending_cleanup: Option<Cleanup> = None;
     let mut failed_attempt = None;
     let mut first_write_retry = None;
@@ -758,7 +769,7 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
     let mut recovered_show = None;
     while session.session_is_live() {
         let desired = rx.borrow_and_update().clone();
-        let status = (suggest_url.is_some() || pending_cleanup.is_some() || desired.has_live_grant()).then(map_status);
+        let status = (suggestion_target.is_some() || pending_cleanup.is_some() || desired.has_live_grant()).then(map_status);
         let ready_round = status.and_then(MapStatus::ready_round);
         let card = status.map_or(0, |status| status.card);
         let cleanup_card = if ready_round.is_some() && desired.has_live_grant() { card } else { 0 };
@@ -814,19 +825,37 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                 continue;
             }
         }
-        if let (Some(url), Some(status)) = (suggest_url, status) {
+        if let (Some((suggest_display, url)), Some(status)) = (suggestion_target, status) {
             if !desired.has_live_grant() && pending_cleanup.is_none() && suggestion.suggested_round != Some(status.round) && status.active && status.ready {
                 if let Some(connection) = current_main_connection(&session) {
-                    let check = |write: &mut dyn FnMut() -> io::Result<usize>| {
-                        with_current_main(&session, connection, || {
-                            if map_status().ready_round() != Some(status.round) { return None; }
-                            // Hold the selection only around the nonblocking write. Both readers
-                            // can publish while main ownership or map readiness is being checked.
-                            let current = rx.borrow();
-                            (current.selection == desired.selection && !current.has_live_grant()).then(write)
-                        }).flatten()
+                    let probe = image_probe.get_or_insert_with(|| {
+                        let display = suggest_display.clone();
+                        tokio::task::spawn_blocking(move || {
+                            S::has_image(&display, card).then(|| (card, Instant::now()))
+                        })
+                    });
+                    // A receiver's own showUI must be able to proceed while the probe is in flight.
+                    let result = tokio::select! {
+                        result = probe => result.ok().flatten(),
+                        changed = rx.changed() => {
+                            if changed.is_err() { return; }
+                            continue;
+                        }
                     };
-                    if suggest_ui(&session, url, &check).await { suggestion.suggested_round = Some(status.round); }
+                    image_probe = None;
+                    if let Some((sampled_card, at)) = result.filter(|(sampled_card, _)| *sampled_card == card) {
+                        let check = |write: &mut dyn FnMut() -> io::Result<usize>| {
+                            with_current_main(&session, connection, || {
+                                let map = map_status();
+                                if map.ready_round() != Some(status.round) || map.card != sampled_card ||
+                                    at.elapsed() >= Duration::from_secs(1) { return None; }
+                                // Hold the selection only around the nonblocking write.
+                                let current = rx.borrow();
+                                (current.selection == desired.selection && !current.has_live_grant()).then(write)
+                            }).flatten()
+                        };
+                        if suggest_ui(&session, url, &check).await { suggestion.suggested_round = Some(status.round); }
+                    }
                 }
             }
         }
@@ -902,7 +931,7 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
         tokio::select! {
             changed = rx.changed() => if changed.is_err() { return; },
             _ = tokio::time::sleep_until(retry_at.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(1))),
-                if pending_cleanup.is_some() || suggest_url.is_some() || rx.borrow().has_live_grant() => (),
+                if pending_cleanup.is_some() || suggestion_target.is_some() || rx.borrow().has_live_grant() => (),
         }
     }
 }
@@ -1083,6 +1112,8 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
         // receiver changed the options or SETUP consumed the sample's freshness window.
         let mut sample = Some(first);
         let mut first_written = false;
+        let mut capture_failed_since: Option<Instant> = None;
+        let mut blank_written = false;
         let mut written_keyframe = keyframe_baseline;
         let mut needs_idr = false;
         let mut idr_attempts = 0;
@@ -1103,16 +1134,31 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 (current.map_options.unwrap_or_default(), current.options_revision, current.keyframe)
             };
             let guidance = map_status().guidance;
+            if first_written && !blank_written &&
+                capture_failed_since.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
+                let source = encoder.clone();
+                let sampled_at = Instant::now();
+                let clear = tokio::task::spawn_blocking(move || source.sample(Sample::Clear(true))).await.ok().flatten();
+                // A later live frame must be independent of the clear frame, even if it never reached the peer.
+                needs_idr = true;
+                sample = None;
+                if let Some(bytes) = clear.filter(|frame| first_idr(frame, display)) {
+                    let blank = MapFrame { bytes, options_revision, guidance, sampled_at, keyframe: next_key };
+                    let check = |write: &mut dyn FnMut() -> io::Result<usize>| check_frame(write, &blank, true, None);
+                    blank_written = sender.send_instrument_map_while(&blank.bytes, crate::timing::monotonic_nanos()/1000,
+                        &check, Duration::from_millis(500)).await.map_err(StreamError::VideoWrite)?;
+                }
+            }
             let render_revision = (options_revision, guidance, next_key);
             if idr_revision != Some(render_revision) {
                 idr_revision = Some(render_revision);
                 idr_attempts = 0;
             }
             if idr_attempts >= 3 {
-                // Keep the negotiated stream while waiting for new guidance, options
-                // or a receiver keyframe request to give this encoder another chance.
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if next_key != written_keyframe { idr_attempts = 0; }
+                // An already visible base map can recover from capture interruptions
+                // without a guidance update or a receiver keyframe request.
+                tokio::time::sleep(Duration::from_millis(if first_written { 500 } else { 250 })).await;
+                if first_written || next_key != written_keyframe { idr_attempts = 0; }
                 continue;
             }
             let needs_refresh = sample.as_ref().is_none_or(|frame| frame.keyframe != next_key ||
@@ -1137,6 +1183,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     // A codec may acknowledge the sync request on a later draw.
                     // Bound retries for these exact settings while keeping the stream allocated.
                     needs_idr = true;
+                    capture_failed_since.get_or_insert(Instant::now());
                     idr_attempts += 1;
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     continue;
@@ -1145,7 +1192,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 if first_written && authorized() && missing.round == round && missing.ready_round().is_none() {
                     let source = encoder.clone();
                     let sampled_at = Instant::now();
-                    let clear = tokio::task::spawn_blocking(move ||source.sample(Sample::Clear)).await.ok().flatten();
+                    let clear = tokio::task::spawn_blocking(move ||source.sample(Sample::Clear(false))).await.ok().flatten();
                     if let Some(bytes) = clear.filter(|frame| first_idr(frame, display)) {
                         let blank = MapFrame { bytes, options_revision, guidance: missing.guidance, sampled_at, keyframe: next_key };
                         let check_clear_frame = |write: &mut dyn FnMut() -> io::Result<usize>| check_frame(write, &blank, false, None);
@@ -1160,7 +1207,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     needs_idr = true;
                     continue;
                 }
-                crate::emit_log("CLUSTER: map or maneuver unavailable; closing auxiliary output");
+                crate::emit_log("CLUSTER: map unavailable; closing auxiliary output");
                 break;
             };
             if !before_first_idr_deadline(deadline) { continue; }
@@ -1202,6 +1249,8 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 written_keyframe = frame.keyframe;
             }
             needs_idr = false;
+            capture_failed_since = None;
+            blank_written = false;
             idr_attempts = 0;
             last_written_options = Some(frame.options_revision);
             write_revision = None;
@@ -1424,9 +1473,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_map_suggests_the_advertised_url_and_waits_for_the_display_request() {
+    async fn suggestion_waits_for_usable_pixels_then_requests_the_advertised_display() {
         use crate::screen_resource::tests::{Fixture, read, reply};
         use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}, time::timeout};
+        static PIXELS: AtomicBool = AtomicBool::new(false);
+        static PROBED: AtomicBool = AtomicBool::new(false);
+        struct StartingMap;
+        impl MapSource for StartingMap {
+            fn has_image(_: &Display, _: u64) -> bool {
+                PROBED.store(true, Ordering::Release);
+                PIXELS.load(Ordering::Acquire)
+            }
+            fn sample(&self, _: Sample) -> Option<Vec<u8>> { Some(SAMPLE.to_vec()) }
+        }
         let mut f = Fixture::new(crate::modes::Modes::initial()).await;
         Arc::get_mut(&mut f.session).unwrap().uuid = MAIN.into();
         let mut info = startup_info(None);
@@ -1436,7 +1495,7 @@ mod tests {
         f.session.control.cluster_display.set(Offer::AwaitingDisplays.resolve(&info, &session_reply).unwrap()).unwrap();
         let mut workers = Vec::new();
         let commands = Commands::with_source(&info, &session_reply, f.session.clone(), &mut workers,
-            |_| true, |_, _, _| Some(FixtureMap), ready_map);
+            |_| true, |_, _, _| Some(StartingMap), ready_map);
         let mut byte = [0];
         assert!(timeout(Duration::from_millis(50), f.car.read(&mut byte)).await.is_err());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1445,6 +1504,11 @@ mod tests {
         let mut main = ScreenSender::new(socket.into_split().1, ScreenCipher::ChaCha([1;32]), 64, 48, false);
         main.attach_diagnostics(f.session.params.pipeline.clone(), 47);
         main.send_video_annexb(SAMPLE, 1000).await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            while !PROBED.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        assert!(timeout(Duration::from_millis(100), f.car.read(&mut byte)).await.is_err());
+        PIXELS.store(true, Ordering::Release);
         let suggestion = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
         assert!(suggestion.first_line.starts_with("POST /command "));
         let body = bplist::parse(&suggestion.body).unwrap();
@@ -1694,15 +1758,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn options_round_trip_and_new_guidance_wait_for_an_idr_on_the_same_socket() {
+    async fn instrument_map_keeps_its_socket_across_guidance_and_temporary_capture_loss() {
         use crate::screen_resource::tests::{read, reply};
         use std::sync::atomic::AtomicU64;
         use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
         static GUIDANCE: AtomicU64 = AtomicU64::new(1);
         static DRAWS: AtomicUsize = AtomicUsize::new(0);
+        static MISSED: AtomicUsize = AtomicUsize::new(0);
+        static CLEARED: AtomicBool = AtomicBool::new(false);
         struct DelayedIdr;
         impl MapSource for DelayedIdr {
             fn sample(&self, request: Sample) -> Option<Vec<u8>> {
+                let guidance = GUIDANCE.load(Ordering::Acquire);
+                if guidance == 4 {
+                    if matches!(request, Sample::Clear(true)) {
+                        CLEARED.store(true, Ordering::Release);
+                        return Some(SAMPLE.to_vec());
+                    }
+                    return None;
+                }
+                if guidance == 3 &&
+                    MISSED.fetch_add(1, Ordering::AcqRel) < 4 {
+                    return None;
+                }
                 match request {
                     Sample::Next(true, _) if DRAWS.fetch_add(1, Ordering::AcqRel) == 0 =>
                         Some(vec![0, 0, 1, 0x41, 9]),
@@ -1736,6 +1814,22 @@ mod tests {
             timeout(Duration::from_secs(2), peer.read_exact(&mut body)).await.unwrap().unwrap();
         }
         assert_eq!(DRAWS.load(Ordering::Acquire), 2);
+        GUIDANCE.store(3, Ordering::Release);
+        let mut header = [0; 128];
+        timeout(Duration::from_secs(4), peer.read_exact(&mut header)).await.unwrap().unwrap();
+        assert_eq!(header[4], 0, "the existing stream should resume with the plain map");
+        assert_eq!(MISSED.load(Ordering::Acquire), 5);
+        let mut body = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
+        peer.read_exact(&mut body).await.unwrap();
+        GUIDANCE.store(4, Ordering::Release);
+        timeout(Duration::from_secs(6), peer.read_exact(&mut header)).await.unwrap().unwrap();
+        assert_eq!(header[4], 0, "prolonged capture loss should clear the last frame");
+        assert!(CLEARED.load(Ordering::Acquire));
+        body.resize(u32::from_le_bytes(header[..4].try_into().unwrap()) as usize, 0);
+        peer.read_exact(&mut body).await.unwrap();
+        GUIDANCE.store(5, Ordering::Release);
+        timeout(Duration::from_secs(3), peer.read_exact(&mut header)).await.unwrap().unwrap();
+        assert_eq!(header[4], 0, "the cleared stream should recover on the same socket");
         let mut byte = [0];
         assert!(timeout(Duration::from_millis(40), f.car.read(&mut byte)).await.is_err());
         assert!(commands.handle("stopUI", &command(AUX, "")));

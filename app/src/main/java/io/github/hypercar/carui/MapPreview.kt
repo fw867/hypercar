@@ -56,27 +56,19 @@ object MapPreview {
     private var carMode = false
     private var presentation: MapPresentation? = null
     private val cardInput = MapCardInputState()
-    private val instrumentCard = InstrumentMapCard()
+    private val instrumentMap = InstrumentMapSource()
 
-    private fun clusterCardIsCurrent(card: CardTarget, binding: MapCardInputState.Binding): Boolean =
-        card === visibleTarget && card === target && binding.source === card.texture &&
-            instrumentCard.current === binding && cardInput.accepts(binding)
+    internal fun currentInstrumentMap(): InstrumentMapSource.Binding? = instrumentMap.current
 
-    internal fun currentInstrumentCard(): MapCardInputState.Binding? {
-        val card = visibleTarget ?: return null
-        return instrumentCard.current?.takeIf { clusterCardIsCurrent(card, it) }
-    }
+    internal fun acquireInstrumentMapWrite(binding: InstrumentMapSource.Binding): Long = instrumentMap.tryAcquire(binding)
 
-    internal fun acquireInstrumentCardWrite(binding: MapCardInputState.Binding): Long = instrumentCard.tryAcquire(binding)
+    internal fun releaseInstrumentMapWrite(stamp: Long) = instrumentMap.release(stamp)
 
-    internal fun releaseInstrumentCardWrite(stamp: Long) = instrumentCard.release(stamp)
-
-    /** Encoder thread. A resized/detached card invalidates an in-flight read immediately. */
-    internal fun clusterMap(binding: MapCardInputState.Binding, w: Int, h: Int): android.graphics.Bitmap? {
-        val card = visibleTarget ?: return null
-        if (!clusterCardIsCurrent(card, binding)) return null
+    /** Encoder thread. Reject pixels if the map output changed while capture was in flight. */
+    internal fun clusterMap(binding: InstrumentMapSource.Binding, w: Int, h: Int): android.graphics.Bitmap? {
+        if (instrumentMap.current !== binding) return null
         val image = SpikeShell.captureInstrumentMap(binding.displayId, binding.width, binding.height, w, h) ?: return null
-        if (clusterCardIsCurrent(card, binding)) return image
+        if (instrumentMap.current === binding) return image
         image.recycle()
         return null
     }
@@ -163,19 +155,24 @@ object MapPreview {
     }
 
     private fun clearCardInput() {
-        instrumentCard.update { null }
         cardInput.clear()
         runCatching { cancelInjectedTouch() }
             .onFailure { HyperCarRepo.log("MAP-CARD-TOUCH: 取消手势失败 ${it.message}") }
     }
 
-    private fun bindCardInput(nextPresentation: MapPresentation, w: Int, h: Int) {
+    private fun clearMapOutputs() {
+        instrumentMap.clear()
+        clearCardInput()
+    }
+
+    private fun bindMapOutputs(nextPresentation: MapPresentation, w: Int, h: Int) {
         val card = target
         if (nextPresentation == MapPresentation.CARD && card != null && !stopped && !fullscreen) {
-            instrumentCard.update {
-                cardInput.bind(card.texture, displayId, w, h)
-                cardInput.current.takeIf { visibleTarget === card && carMode && activeProvider == MapProvider.AMAP }
-            }
+            cardInput.bind(card.texture, displayId, w, h)
+        }
+        instrumentMap.bind(displayId, w, h, nextPresentation,
+            nativeAmap = !stopped && carMode && activeProvider == MapProvider.AMAP) {
+            card != null && visibleTarget === card
         }
     }
     private fun displayName(provider: MapProvider) = "hypercar-map-${provider.id}"
@@ -183,7 +180,7 @@ object MapPreview {
     /** Called under the projection lifecycle lock, before creating the new home display. */
     suspend fun prepareProjection(ticket: Long) = lock.withLock {
         parkedMapCheck?.cancel()
-        clearCardInput()
+        clearMapOutputs()
         val provider = appContext?.let { MapApps.selected(it) }
         if (activeProvider != null && activeProvider != provider) releaseMapTask()
         val result = SpikeShell.prepareProjection(provider?.let(::displayName).orEmpty())
@@ -200,9 +197,9 @@ object MapPreview {
 
     fun attach(texture: SurfaceTexture, w: Int, h: Int) {
         val card = CardTarget(texture)
-        instrumentCard.update {
+        instrumentMap.cardVisibilityChanged {
             visibleTarget = card
-            null
+            true
         }
         scope.launch {
             lock.withLock {
@@ -223,11 +220,12 @@ object MapPreview {
     }
 
     fun detach(texture: SurfaceTexture) {
-        instrumentCard.update { binding ->
-            if (visibleTarget?.texture === texture) {
+        instrumentMap.cardVisibilityChanged {
+            if (visibleTarget?.texture !== texture) false
+            else {
                 visibleTarget = null
-                null
-            } else binding
+                true
+            }
         }
         scope.launch {
             lock.withLock {
@@ -248,7 +246,6 @@ object MapPreview {
 
     internal suspend fun showFullscreen(surface: Surface, w: Int, h: Int): Int = lock.withLock {
         check(!stopped) { "地图会话已停止" }
-        clearCardInput()
         fullscreen = true
         route(surface, w, h, MapPresentation.FULLSCREEN)
     }
@@ -271,13 +268,16 @@ object MapPreview {
 
         // UCar only notifies layout listeners when its mode changes. Keep the encoder, display
         // metrics and map task throughout. Restore full mode even if preview delivery was ambiguous.
+        instrumentMap.setFullscreenLayoutReady(false)
         val previewApplied = applyAmapLayout(id, MapPresentation.CARD)
         val restored = applyAmapLayout(id, MapPresentation.FULLSCREEN) || applyAmapLayout(id, MapPresentation.FULLSCREEN)
         presentation = if (restored) MapPresentation.FULLSCREEN else null
+        instrumentMap.setFullscreenLayoutReady(restored)
         "高德原生布局 preview=$previewApplied fullscreen=$restored"
     }
 
     suspend fun resumePreview() = lock.withLock {
+        clearMapOutputs()
         stopped = false
         fullscreen = false
         val output = cardSurface
@@ -289,7 +289,7 @@ object MapPreview {
     }
 
     suspend fun suspendProjection() = lock.withLock {
-        clearCardInput()
+        clearMapOutputs()
         stopped = true
         fullscreen = false
         try {
@@ -359,7 +359,7 @@ object MapPreview {
     }
 
     private suspend fun route(output: Surface, w: Int, h: Int, nextPresentation: MapPresentation, mapDpi: Int = CarUiCaster.DPI): Int {
-        clearCardInput()
+        clearMapOutputs()
         val context = appContext ?: error("地图未初始化")
         val provider = MapApps.selected(context) ?: error("请在手机安装高德地图或百度地图")
         if (activeProvider != null && activeProvider != provider) releaseMapTask()
@@ -377,7 +377,7 @@ object MapPreview {
                     check(applyAmapLayout(displayId, nextPresentation, 12000)) { "地图布局切换失败" }
                 }
                 presentation = nextPresentation
-                bindCardInput(nextPresentation, w, h)
+                bindMapOutputs(nextPresentation, w, h)
                 _status.value = ""
                 MapDiagnostics.start(context, provider, displayId, nextPresentation, carMode)
                 runCatching { io.github.hypercar.navigation.AmapLinkProbe.start(context, mapStarted = true) }
@@ -412,7 +412,7 @@ object MapPreview {
         }
         MapDiagnostics.start(context, provider, displayId, nextPresentation, carMode)
         runCatching { io.github.hypercar.navigation.AmapLinkProbe.start(context, mapStarted = true) }
-        bindCardInput(nextPresentation, w, h)
+        bindMapOutputs(nextPresentation, w, h)
         HyperCarRepo.log("CARUI-PREVIEW: ${provider.label}初次启动 display=$displayId carMode=$carMode ${w}x$h dpi=$mapDpi presentation=$presentation")
         HyperCarRepo.log("CARUI-PREVIEW: 自动巡航跟随${provider.label}原生设置")
         _status.value = ""
@@ -420,7 +420,7 @@ object MapPreview {
     }
 
     private suspend fun releaseMapTask(terminateProvider: Boolean = true) {
-        clearCardInput()
+        clearMapOutputs()
         MapDiagnostics.stop()
         io.github.hypercar.navigation.AmapLinkProbe.stop()
         if (displayId > 0) SpikeShell.releaseDisplay(displayId)

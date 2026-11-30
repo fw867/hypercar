@@ -19,7 +19,9 @@ class CarWithMapDisplaySelectionTest {
     }
     @Test fun fullMapWinsWhenCachedMiniAndParentDisplayCoexist() {
         val dump = display(0, false) + "\n" + display(12, false) + "\n" + display(13, true)
-        assertEquals(full, activeCarWithMapDisplay(listOf(mini, full), dump.lineSequence().toList()))
+        assertEquals(full, activeCarWithMapDisplay(listOf(mini, full), dump.lines()) {
+            error("A focused map does not require the visible-window fallback")
+        })
     }
     @Test fun keyboardOrAmbiguousActiveMapsCannotSupplyPixels() {
         assertNull(activeCarWithMapDisplay(listOf(mini, full), (display(12, false) + "\n" + display(13, true, true)).lines()))
@@ -28,5 +30,24 @@ class CarWithMapDisplaySelectionTest {
     @Test fun onlyTheVerifiedMapCandidateCanBeSelected() {
         assertNull(activeCarWithMapDisplay(listOf(mini), display(13, true).lines()))
         assertEquals(mini, activeCarWithMapDisplay(listOf(mini, full), (display(12, true) + "\n" + display(13, false)).lines()))
+    }
+
+    private fun visibleMapWindow(id: Int, visible: Boolean = true) = """
+        Window #0 Window{a123 u0 com.autonavi.minimap/com.autonavi.map.activity.UcarMapActivity}:
+          mDisplayId=$id mSession=Session{1 123:u0a314}
+          mHasSurface=true isReadyForDisplay()=true mWindowRemovalAllowed=false
+          isOnScreen=$visible
+          isVisible=$visible
+    """.trimIndent()
+
+    @Test fun resumesAnAlreadyVisibleMapWithoutWindowFocus() {
+        val displays = (display(12, false) + "\n" + display(13, false)).lines()
+        assertEquals(mini, activeCarWithMapDisplay(listOf(mini, full), displays) { visibleMapWindow(12).lines() })
+        assertNull(activeCarWithMapDisplay(listOf(mini), displays) { visibleMapWindow(0).lines() })
+        assertNull(activeCarWithMapDisplay(listOf(mini), displays) { visibleMapWindow(12, false).lines() })
+        assertNull(activeCarWithMapDisplay(listOf(mini), display(12, false, ime = true).lines()) { visibleMapWindow(12).lines() })
+        assertNull(activeCarWithMapDisplay(listOf(mini, full), displays) {
+            (visibleMapWindow(12) + "\n" + visibleMapWindow(13)).lines()
+        })
     }
 }

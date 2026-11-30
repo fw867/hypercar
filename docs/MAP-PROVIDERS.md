@@ -1,6 +1,6 @@
 # 地图、全屏与输入法
 
-更新：2026-11-08。首次使用先在手机完成地图应用自身的授权和初始化。
+首次使用先在手机完成地图应用自身的授权和初始化。
 
 | 地图 | 包名 | 已对照的车联入口 |
 |---|---|---|
@@ -43,7 +43,7 @@
 
 虚拟屏的 OWN_FOCUS 并不保证输入法本地显示。Shizuku UserService 创建受信任屏后、启动 Activity 前，设置并读回 DISPLAY_IME_POLICY_LOCAL；创建日志 ime=local 表示设置成功。未获得 TRUSTED 或 ROM 拒绝时记录 unavailable，保留可用画面，不改主屏及 CarWith 的输入法策略。
 
-2026-11-07 现场原地图屏策略为 FALLBACK_DISPLAY，键盘落在手机。运行中临时切换曾导致输入法未绑定、两端都不显示；565 在新屏启动前设置后，用户确认显示，系统读到输入法所在 display=314、mInputShown=true，地图屏 mIsImeShowing=true。设置读回不能代替显示和触摸验证。
+在新地图屏启动前设置输入法路由可避免运行中切换造成的解绑。实车确认输入法能显示在地图屏，系统状态读回与实际显示、触摸需分别核对。
 
 依据：[AOSP 多屏输入法](https://source.android.com/docs/core/display/multi_display/ime-support)。持续回归：搜索输入、收起键盘、卡片/全屏往返、重连及不同输入法。
 

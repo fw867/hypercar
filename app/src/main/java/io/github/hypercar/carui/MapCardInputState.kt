@@ -6,8 +6,6 @@ import java.util.concurrent.locks.StampedLock
 /** One immutable input binding per card surface handoff; a gesture never retargets mid-stream. */
 internal class MapCardInputState {
     class Binding(val source: Any, val displayId: Int, val width: Int, val height: Int) {
-        val generation = nextGeneration.incrementAndGet()
-
         fun scaleFrom(viewWidth: Int, viewHeight: Int): Pair<Float, Float> {
             require(viewWidth > 0 && viewHeight > 0)
             return width.toFloat() / viewWidth to height.toFloat() / viewHeight
@@ -26,25 +24,51 @@ internal class MapCardInputState {
     fun accepts(binding: Binding): Boolean = current === binding
     fun clear() { current = null }
 
-    private companion object {
-        val nextGeneration = AtomicLong()
-    }
 }
 
-/** Orders publication of the visible card with an instrument record's nonblocking first write. */
-internal class InstrumentMapCard {
+/** Publishes the routed AMap display independently of card touch input. */
+internal class InstrumentMapSource {
+    class Binding(val displayId: Int, val width: Int, val height: Int, val presentation: MapPresentation) {
+        val generation = nextGeneration.incrementAndGet()
+    }
+
     private val lock = StampedLock()
-    @Volatile var current: MapCardInputState.Binding? = null
+    private var fullscreenOutput: Binding? = null
+    @Volatile var current: Binding? = null
         private set
 
-    fun update(change: (MapCardInputState.Binding?) -> MapCardInputState.Binding?) {
+    private fun update(change: (Binding?) -> Binding?) {
         val stamp = lock.writeLock()
         try {
             current = change(current)
         } finally { lock.unlockWrite(stamp) }
     }
 
-    fun tryAcquire(expected: MapCardInputState.Binding): Long {
+    fun bind(displayId: Int, width: Int, height: Int, presentation: MapPresentation,
+             nativeAmap: Boolean, cardVisible: () -> Boolean) = update {
+        val binding = if (displayId > 0 && width > 0 && height > 0 && nativeAmap &&
+            (presentation == MapPresentation.FULLSCREEN || cardVisible())
+        ) Binding(displayId, width, height, presentation) else null
+        fullscreenOutput = binding?.takeIf { presentation == MapPresentation.FULLSCREEN }
+        binding
+    }
+
+    // Serialize the visibility change with card publication and the first video write.
+    fun cardVisibilityChanged(change: () -> Boolean) = update { binding ->
+        if (change() && binding?.presentation == MapPresentation.CARD) null else binding
+    }
+
+    fun setFullscreenLayoutReady(ready: Boolean) = update { current ->
+        val output = fullscreenOutput ?: return@update current
+        if (ready) Binding(output.displayId, output.width, output.height, MapPresentation.FULLSCREEN) else null
+    }
+
+    fun clear() = update {
+        fullscreenOutput = null
+        null
+    }
+
+    fun tryAcquire(expected: Binding): Long {
         val stamp = lock.tryReadLock()
         if (stamp == 0L || current === expected) return stamp
         lock.unlockRead(stamp)
@@ -52,6 +76,10 @@ internal class InstrumentMapCard {
     }
 
     fun release(stamp: Long) = lock.unlockRead(stamp)
+
+    private companion object {
+        val nextGeneration = AtomicLong()
+    }
 }
 
 /** Once a finger has dragged or a second pointer joined, lifting cannot become a card click. */

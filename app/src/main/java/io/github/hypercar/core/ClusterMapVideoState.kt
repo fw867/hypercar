@@ -1,0 +1,32 @@
+package io.github.hypercar.core
+
+import io.github.hypercar.navigation.ClusterNavigationRoute
+import io.github.hypercar.navigation.NavigationCue
+import io.github.hypercar.navigation.isUsableInstrumentGuidance
+
+/** The map selection belongs to the AirPlay session. Navigation only changes the overlay. */
+internal class ClusterMapVideoState {
+    data class Observation(val packedStatus: Long, val revision: Long, val cue: NavigationCue?) {
+        val ready: Boolean get() = packedStatus and 1L != 0L
+    }
+
+    private var guidance: ClusterNavigationRoute.Status? = null
+    private var revision = 0L
+
+    fun observe(route: ClusterNavigationRoute.Status, allowed: Boolean, bound: Boolean, blocked: Boolean): Observation {
+        val ready = allowed && bound && !blocked
+        val next = route.takeIf { allowed && !blocked && it.active && it.cue?.isUsableInstrumentGuidance() == true }
+        if (next != guidance) {
+            guidance = next
+            revision++
+        }
+        val packedStatus = (MAP_ROUND shl 2) or (if (allowed) 2L else 0L) or (if (ready) 1L else 0L)
+        return Observation(packedStatus, revision, next?.cue?.takeIf { ready })
+    }
+
+    companion object {
+        // Rust owns one selection state per AirPlay session. Layout changes still invalidate
+        // the binding generation. A route change must never start a new selection round.
+        const val MAP_ROUND = 1L
+    }
+}

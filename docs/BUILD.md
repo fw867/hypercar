@@ -1,6 +1,6 @@
 # 编译、安装与发布
 
-更新：2026-11-14。当前默认分支为 `main`，使用 Android 自绘车机 UI 与 CarPlay / AirPlay。
+当前默认分支为 `main`，使用 Android 自绘车机 UI 与 CarPlay / AirPlay。
 自绘模式需要 Shizuku，无需安装 CarLife、CarWith 或 PC hub；CarWith 模式需要系统已安装并启用 `com.miui.carlink`。
 
 ## 构建环境

@@ -1,12 +1,12 @@
 # CarPlay 接收端参考资料与 HyperCar 流程对照
 
-核对日期为 2026-11-22。HyperCar 基线是 `5000b62` 加当时工作区中的 605（10701）改动，包括型号 TXT、手动 mDNS 重发和旧设备点击诊断。本文描述参考实现、当前代码与已有实车证据，供后续日志逐阶段定位。
+HyperCar 对照基线为 `5000b62` 加 605（10701）的型号 TXT、手动 mDNS 重发和旧设备点击诊断改动。本文按连接阶段对照参考实现和实车证据。
 
 ## 资料与角色
 
 | 本地资料 | 本次核对的范围 |
 | --- | --- |
-| CarPlay Communication Plug-in R14G17，2017-06-19 | 接收端的 Bonjour 浏览、设备归并、连接邀请、AirPlay 接收、iAP2 隧道与流生命周期。优先引用源代码，集成指南解释车机应用应调用的入口。 |
+| CarPlay Communication Plug-in R14G17 | 接收端的 Bonjour 浏览、设备归并、连接邀请、AirPlay 接收、iAP2 隧道与流生命周期。优先引用源代码，集成指南解释车机应用应调用的入口。 |
 | R14G Update 1、R12N Update 2 | 两个版本分支都加入接收端的 Wi‑Fi 站点离开通知。代码对照以 R14G 补丁为准。 |
 | iAP2 Sample Source R1 | 外设侧 Detect、链路同步、窗口、ACK/EAK、重传与文件传输参考。HyperCar 的手机角色和它的外设角色处在链路两端。 |
 | MFIAuthentication 工程、认证流程课件和 USB ATS 接线图 | 外设端的链路与认证教学材料。样例工作流依次进入 Detect、链路协商、认证与识别，I/O 中包含合成的 Detect 应答。该顺序和报文方向只在对应样例的角色与传输上解读。 |
@@ -59,9 +59,9 @@ iAP2 Sample Source R1 的 ACK 处理会拒绝越过半序号空间的旧累计�
 ## 与旧设备点击失败直接相关的发现
 
 1. **设备身份和服务端点有各自的状态。** 参考客户端按 TXT `id` 归并设备；服务离开活动列表后，Wi‑Fi 服务仍可能留在缓存。服务从缓存恢复为活动时会重新解析主机和端口。对活动服务发邀请失败，也会触发重新解析及 Bonjour 确认；非活动服务失败时则清理失效条目。由此可以分别检验「旧条目匹配失败」和「匹配成功但用了旧端点」。参考代码见 `CarPlayControlClient.c` 576、609、643、738、1265、1433、1515 行。
-2. **iPhone 6s 样本把型号 TXT 与控制服务放在同一个应答包。** 2026-11-11 首连与二次连接的原始 IPv4/IPv6 抓包中，带 `model=N71AP` 的应答都同时携带 `_carplay-ctrl._tcp` 的 PTR、SRV 和 TXT。型号是另一个 DNS 名称下的记录。R14G17 集成指南和 Bonjour 说明未要求此记录，参考控制客户端用 `id` 归并设备，盒子的控制服务注册只写 `id` 和 `srcvers`。HyperCar 按盒子注册控制服务，撤除主动发送型号 TXT 的实验。 [盒子 mDNS 对照](BMW-BOX-CARPLAY-FLOW.md#discovery-and-invitation)
+2. **iPhone 6s 样本把型号 TXT 与控制服务放在同一个应答包。** 首连与二次连接的原始 IPv4/IPv6 抓包中，带 `model=N71AP` 的应答都同时携带 `_carplay-ctrl._tcp` 的 PTR、SRV 和 TXT。型号是另一个 DNS 名称下的记录。R14G17 集成指南和 Bonjour 说明未要求此记录，参考控制客户端用 `id` 归并设备，盒子的控制服务注册只写 `id` 和 `srcvers`。HyperCar 按盒子注册控制服务，撤除主动发送型号 TXT 的实验。 [盒子 mDNS 对照](BMW-BOX-CARPLAY-FLOW.md#discovery-and-invitation)
 3. **旧端点假设可以用目的地址和端口证实。** HyperCar 在同一个 advertiser 内尽量复用 listener 端口，网络更换时尝试复用；停止后该对象的前一端口清零。稳定的 TXT `id` 并不保证跨进程继续使用相同的 SRV 主机名或端口。由车机发出的 `known-answer` 先看记录类型：仅有 PTR 表示车机知道服务实例名，带 SRV 才能看到它声明缓存的主机与端口，实际选用端点还要对照 TCP SYN。 [端口复用路径](../app/src/main/java/io/github/hypercar/net/CarPlayCtrlAdvertiser.kt#L140) · [结束清理](../app/src/main/java/io/github/hypercar/net/CarPlayCtrlAdvertiser.kt#L585)
-4. **成功路径证明了阶段顺序。** 11 月 11 日的 iPhone 二次连接先见经典 ACL，再开始发布 ctrl，之后才收到车机的 HTTP 邀请。11 月 22 日 18:04 的 HyperCar 旧样本中，车机的 mDNS 查询已带手机实例 PTR。按用户描述，第一次经典连接和邀请对应「连接新设备」选择手机的阶段；日志没有该车机操作的独立时间戳。这次复用了 Bluetooth Link Key 和 AirPlay 配对。该轮手动重发后来核对为实际跳过，不能用于判断 605 加型号后的结果。相关实车样本位置见下文。
+4. **成功样本给出阶段顺序。** iPhone 回连先建立经典 ACL，再发布 ctrl，随后收到车机 HTTP 邀请。HyperCar 从新设备列表接入的样本复用了 Bluetooth Link Key 和 AirPlay 配对，车机的 mDNS 查询已带手机实例 PTR。该轮手动重发被跳过，型号 TXT 对回连的影响仍未确认。相关实车样本见下文。
 
 ## 下一轮日志的判读顺序
 
