@@ -1,5 +1,6 @@
 package io.github.hypercar.bluetooth
 
+import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHeadset
@@ -9,6 +10,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.SystemClock
@@ -73,6 +75,27 @@ object BtProfiles {
 
     /** profile id → 已获取的代理（进程内复用；代理本身无会话状态）。 */
     private val proxies = HashMap<Int, BluetoothProfile>()
+
+    /** Call off the main thread. Missing permission, proxy or transition state is unknown. */
+    internal fun classicAudioState(context: Context, address: String): Pair<Boolean, Boolean>? {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED) return null
+        val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter ?: return null
+        val device = runCatching { adapter.getRemoteDevice(address.uppercase(Locale.US)) }.getOrNull() ?: return null
+        fun connected(profile: Int): Boolean? {
+            val service = proxy(context, profile) ?: return null
+            return when (runCatching {
+                if (adapter.isEnabled) service.getConnectionState(device) else null
+            }.getOrNull()) {
+                BluetoothProfile.STATE_CONNECTED -> true
+                BluetoothProfile.STATE_DISCONNECTED -> false
+                else -> null
+            }
+        }
+        val hfp = connected(BluetoothProfile.HEADSET) ?: return null
+        val a2dp = connected(BluetoothProfile.A2DP) ?: return null
+        return hfp to a2dp
+    }
 
     /** 该地址当前在线（已连接）的配置文件名称。 */
     fun connectedNames(

@@ -400,6 +400,50 @@ class Iap2MediaBluetoothTest {
         }
     }
 
+    @Test fun mgu55ClassicCarPlayV2RequiresSignatureOverTheCurrentChallenge() {
+        val keys = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
+            .generateKeyPair()
+        for (valid in listOf(true, false)) {
+            val channel = Channel(identificationExchange = legacyBmwIdentification("MGU-55-BMW"),
+                controlVersion = 2, signChallenge = { challenge ->
+                    assertEquals(32, challenge.size)
+                    val signed = challenge.copyOf()
+                    if (!valid) signed[0] = (signed[0].toInt() xor 1).toByte()
+                    Signature.getInstance("NONEwithECDSAinP1363Format").run {
+                        initSign(keys.private)
+                        update(signed)
+                        sign()
+                    }
+                })
+            val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+                nanoTime = { channel.time }, verifyMfi3Certificate = { keys.public as ECPublicKey })
+
+            if (valid) assertEquals("fixture-ap", session.run(10_000).ssid)
+            else assertThrows(java.io.IOException::class.java) { session.run(10_000) }
+            assertEquals(listOf(0xaa00, 0xaa02, if (valid) 0xaa05 else 0xaa04),
+                channel.sent.filter { it in 0xaa00..0xaa05 })
+            assertEquals(valid, 0x5702 in channel.sent)
+        }
+    }
+
+    @Test fun mgu55ClassicCarPlayV2RejectsAnUntrustedCertificateBeforeSendingAChallenge() {
+        val channel = Channel(identificationExchange = legacyBmwIdentification("MGU-55-BMW"), controlVersion = 2)
+        val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+            nanoTime = { channel.time })
+
+        assertThrows(java.io.IOException::class.java) { session.run(10_000) }
+        assertEquals(listOf(0x1d00, 0x1d02, 0xaa00, 0xaa04), channel.sent)
+    }
+
+    @Test fun motorcycleUsingBmwProtocolKeepsClassicV2Compatibility() {
+        val channel = Channel(identificationExchange = legacyBmwIdentification("MGU-55-BMW"), controlVersion = 2)
+        val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.MOTORCYCLE,
+            nanoTime = { channel.time })
+
+        session.run(10_000)
+        assertEquals(listOf(0xaa00, 0xaa02, 0xaa05), channel.sent.filter { it in 0xaa00..0xaa05 })
+    }
+
     @Test fun id85IgnoresTruncatedReidentificationWithoutRetiringTheAcceptedIdentity() {
         val original = legacyBmwIdentification("MGU-55-BMW")
         val truncated = Iap2Csm.encode(0x1d01, byteArrayOf(0, 5, 0, 1))

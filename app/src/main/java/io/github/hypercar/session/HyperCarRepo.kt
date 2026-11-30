@@ -273,7 +273,16 @@ object HyperCarRepo {
                         }
                         io.github.hypercar.iap2.WifiIap2Bridge.start(id, deviceId, deviceName, profileId,
                             confirmedToyotaRoute = toyotaRoute != null,
-                            deviceUuidProfileId = iap2Profile?.takeIf { it.protocolProfileId == profileId }?.id.orEmpty())
+                            deviceUuidProfileId = iap2Profile?.takeIf { it.protocolProfileId == profileId }?.id.orEmpty(),
+                            bluetoothReceiver = receiver?.takeIf {
+                                iap2Profile?.id == HeadUnitProfiles.BMW_ID85.id && profileId == iap2Profile.id &&
+                                    PairingEvidence.receiverKey(it) != null
+                            },
+                            bluetoothReceiverCurrent = {
+                                sessionLive.get() && connectionAttemptId == attempt &&
+                                    sessionSockets === sockets && engineCallbacks.isCurrent(callbackOwner) &&
+                                    receiver.equals(sessionReceiverMac, ignoreCase = true)
+                            })
                     }
 
                     override fun onDisplaySize(width: Int, height: Int, maxFps: Int) = recordDisplaySize(width, height, maxFps, displayKey)

@@ -554,6 +554,14 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeMarkWif
     } else { JNI_FALSE }
 }
 #[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2BarrierReached(
+    _env: JNIEnv, _class: JClass, id: jlong, generation: jlong,
+) -> jboolean {
+    if id > 0 && generation >= 0 && wifi_iap2::barrier_reached(id as u64, generation as u64) {
+        JNI_TRUE
+    } else { JNI_FALSE }
+}
+#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCanKeepWifiSession(
     _env: JNIEnv, _class: JClass,
 ) -> jboolean { if wifi_iap2::can_keep_session() { JNI_TRUE } else { JNI_FALSE } }

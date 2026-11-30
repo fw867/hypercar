@@ -441,7 +441,7 @@ pub(crate) mod tests {
         let setup = tokio::spawn(async move {
             let mut tasks = Vec::new();
             let handoff = crate::airplay::start_mgu_handoff(&mut tasks, session.control.clone(),
-                "phone".into(), || true, Arc::new(Notify::new()));
+                "phone".into(), session.shutdown.clone(), |write| Some(write()));
             assert!(!crate::airplay::activate_screen_before_handoff(&session, &modes, Some(handoff), false).await.unwrap());
             tasks.pop().unwrap()
         });

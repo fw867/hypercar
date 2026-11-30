@@ -164,6 +164,7 @@ object Iap2Messages {
     const val IDENT_RECEIVE_IDS = 7 // 车机声明「它可接收」的 u16 清单
     const val IDENT_EA_GROUP_FIRST = 10 // EA 协议组起始 id（10/11/12 均可能）
     const val IDENT_EA_GROUP_LAST = 12
+    private const val IDENT_BLUETOOTH_COMPONENT = 17
 
     /** 无线 CarPlay 传输组件（BMW 档案 B 才有；值里含热点 SSID 类信息）。 */
     const val IDENT_WIRELESS_CARPLAY_COMPONENT = 24
@@ -211,6 +212,7 @@ object Iap2Messages {
         internal val navigationReceiveIds: Set<Int>? = receiveIds,
         internal val validMessageLists: Boolean = true,
         internal val consistentIdentityFields: Boolean = true,
+        internal val bluetoothComponents: Map<Int, String> = emptyMap(),
     ) {
         /** 车机是否声明会发某消息；null = 未提供清单（未知）。 */
         fun declaresSend(messageId: Int): Boolean? = sendIds?.contains(messageId)
@@ -319,11 +321,29 @@ object Iap2Messages {
             vehicleStatusStopSupported = receiveDeclaration?.contains(Iap2MessageIds.STOP_VEHICLE_STATUS_UPDATES),
             completeIdentification = whole,
             validMessageLists = validMessageLists,
+            bluetoothComponents = if (validMessageLists) bluetoothComponents(params) else emptyMap(),
             consistentIdentityFields = (IDENT_NAME..IDENT_MANUFACTURER).all { id ->
                 val values = params.filter { it.id == id }.map { it.asStringOrNull()?.trim()?.lowercase(java.util.Locale.ROOT) }
                 values.all { !it.isNullOrBlank() } && values.distinct().size <= 1
             },
         )
+    }
+
+    private fun bluetoothComponents(params: List<Iap2Csm.Param>): Map<Int, String> {
+        val components = params.filter { it.id == IDENT_BLUETOOTH_COMPONENT }
+        if (components.size > 32) return emptyMap()
+        // MGU22 Identify_Bluetooth_Transport (0x15d5ec..0x15d67c): u16 field 0, MAC blob field 3.
+        val addresses = mutableMapOf<Int, String>()
+        for (component in components) {
+            val fields = Iap2Csm.parseParams(component.value)
+            if (fields.sumOf { it.value.size + Iap2Csm.PARAM_HEADER_BYTES } != component.value.size) return emptyMap()
+            val id = fields.singleOrNull { it.id == 0 }?.asU16List()?.singleOrNull() ?: return emptyMap()
+            val mac = fields.singleOrNull { it.id == 3 }?.value?.takeIf {
+                it.size == 6 && it[0].toInt() and 1 == 0 && it.any { octet -> octet != 0.toByte() }
+            } ?: return emptyMap()
+            if (addresses.put(id, mac.joinToString(":") { "%02X".format(it) }) != null) return emptyMap()
+        }
+        return addresses
     }
 
     private fun vehicleStatusFields(params: List<Iap2Csm.Param>): Set<Int>? {

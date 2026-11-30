@@ -188,6 +188,7 @@ class Iap2SenderSession(
     private val deferredBmwIdentifications = ArrayDeque<Iap2Csm.Frame>()
     private val bmwCredentialReprobes = mutableSetOf<Int>()
     private var bmwCredentialRecovery: Int? = null
+    private var id85AvailabilitySentWhileWaitingForWifi = false
 
     /** 是否已经打过「开始回应电源更新」的日志（车机周期发 0xAE00，日志只留第一条）。 */
 
@@ -376,10 +377,14 @@ class Iap2SenderSession(
         val identityText = listOfNotNull(initialIdentity.name, initialIdentity.model, initialIdentity.manufacturer).joinToString(" ").lowercase()
         if (!authFirst) {
             enterPhase("MFI_EXCHANGE")
-            if (channel.peerControlVersion == 1 && verifiedAppsV1Required) {
-                authenticatePairedAppsV1(initialIdentity, deadline)
-            } else {
-                authenticateCompatibility(initialIdentity, identityText, deadline)
+            when {
+                channel.peerControlVersion == 1 && verifiedAppsV1Required ->
+                    authenticatePairedAppsV1(initialIdentity, deadline)
+                requiresMgu55CarPlayV2Authentication(initialIdentity) -> {
+                    log("MGU-AUTH: MGU-55 CarPlay classic v2")
+                    authenticateVerifiedMfi3(initialIdentity, deadline)
+                }
+                else -> authenticateCompatibility(initialIdentity, identityText, deadline)
             }
         }
         if (confirmsCredentialIdentification) {
@@ -403,6 +408,7 @@ class Iap2SenderSession(
         val initialWifiGen = ReceiverProfile.classifyWifiGen(ident.sendIds, ident.receiveIds)
         val initialLegacyExchange = initialWifiGen != ReceiverProfile.WifiGen.NEW
         val boxOrderedGreetings = profile.protocolProfileId == "bmw_id85"
+        val id85 = profile.id == HeadUnitProfiles.BMW_ID85.id
 
         // ---- MGU／旧路径设备问候；IDC23新式路径已直接发送4300并跳过问候 ----
         // 设备问候必须在 0xAA05 后、订阅/凭据请求前；ID8.5 的完整次序另按盒子抓包校准。
@@ -515,16 +521,31 @@ class Iap2SenderSession(
             } else {
                 send(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
                 if (!boxOrderedGreetings) sendWirelessCarPlayUpdate()
-                // 只占用本阶段预算，为 0x4300/0x4301 留出时间；4301 早到也立即结束等待。
+                // 只占用本阶段预算，为 0x4300/0x4301 留出时间。
                 val wifiDeadline = rescueDeadline(deadline, WIFI_EXCHANGE_BUDGET_MILLIS)
                 val credentialMessages = setOf(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION, Iap2MessageIds.CARPLAY_START_SESSION)
                 var wifiConfiguration: Iap2Messages.WifiConfiguration? = null
+                var earlyRouteWithAddress: Iap2Csm.Frame? = null
+                var earlyPortOnlyRoute: Iap2Csm.Frame? = null
                 fun awaitCredentials(until: Long) = expectAnyOrNull(credentialMessages, until) { frame ->
-                    if (frame.messageId != Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION) true
-                    else {
-                        wifiConfiguration = decodeWifiConfiguration(frame)
-                        wifiConfiguration != null
+                    if (id85 && peerIdentification !== wifiIdentity && waitsForCarPlayWindow()) {
+                        // Let the caller leave the closed window before publishing any of its queued replies.
+                        return@expectAnyOrNull true
                     }
+                    if (frame.messageId == Iap2MessageIds.CARPLAY_START_SESSION) {
+                        if (!id85) return@expectAnyOrNull true
+                        val reported = Iap2Messages.parseStartSession(frame.body)
+                        val start = resolveStartSessionWhileWaiting(frame, reported) ?: return@expectAnyOrNull false
+                        if (start.wirelessAp != null) return@expectAnyOrNull true
+                        // Prefer addresses carried by the report itself over a replay's cached route.
+                        if (reported?.ipAddresses?.isNotEmpty() == true) earlyRouteWithAddress = frame
+                        else earlyPortOnlyRoute = frame
+                        return@expectAnyOrNull false
+                    }
+                    val configuration = decodeWifiConfiguration(frame) ?: return@expectAnyOrNull false
+                    if (id85 && !publishWifiConfiguration(configuration, null)) return@expectAnyOrNull false
+                    wifiConfiguration = configuration
+                    true
                 }
                 fun stillExpectsLegacyWifi(): Boolean {
                     val latest = checkNotNull(peerIdentification)
@@ -546,6 +567,9 @@ class Iap2SenderSession(
                     enterPhase("WAIT_CARPLAY_WINDOW")
                     return endpointOf(null, null)
                 }
+                if (parsed?.messageId != Iap2MessageIds.CARPLAY_START_SESSION) {
+                    (earlyRouteWithAddress ?: earlyPortOnlyRoute)?.let(pendingFrames::addFirst)
+                }
                 if (parsed == null) {
                     if (confirmsCredentialIdentification && !stillExpectsLegacyWifi()) {
                         log("iap2 新声明切换到 0x4300/0x4301")
@@ -565,7 +589,7 @@ class Iap2SenderSession(
                             "psk=${if (acceptedConfiguration.passphrase.isEmpty()) "(空)" else "***"}",
                     )
                     // 凭据即刻回调：上层据此绑车机网络 + mDNS，0x4301 到达前就能入网
-                    acceptedConfiguration.takeIf { publishWifiConfiguration(it, null) }
+                    acceptedConfiguration.takeIf { id85 || publishWifiConfiguration(it, null) }
                 }
             }
 
@@ -582,7 +606,9 @@ class Iap2SenderSession(
         // **不再看可收清单**——清单只能证明「有」，不能证明「没有」（cardeck 0.1.14 定谳）。
         // 0x4300 里带的是本机蓝牙传输标识：车机靠它把 CarPlay 设备与已配对手机对上，
         // 这也是必须用真实 MAC 的原因（伪 MAC 会对不上任何已配对设备）。
-        if (profile.sendCarPlayAvailability && !earlyAvailability) {
+        if (id85AvailabilitySentWhileWaitingForWifi) {
+            log("iap2 0x4300 already sent for this Wi-Fi capability change")
+        } else if (profile.sendCarPlayAvailability && !earlyAvailability) {
             if (peerIdentification?.declaresReceive(Iap2MessageIds.CARPLAY_AVAILABILITY) == false) {
                 log("iap2 车机清单未声明可收 0x4300，但档案 ${profile.id} 要求发——照发（清单可能不完整）")
             }
@@ -601,7 +627,9 @@ class Iap2SenderSession(
                 log("iap2 车机未声明会发 0x4301——跳过等待（上层可用 mDNS/网关兜底）")
                 null
             } else {
-                expectOrNull(Iap2MessageIds.CARPLAY_START_SESSION, minOf(deadline, nanoTime() + startSessionWindow))
+                expectAnyOrNull(setOf(Iap2MessageIds.CARPLAY_START_SESSION), minOf(deadline, nanoTime() + startSessionWindow)) {
+                    !id85 || resolveStartSessionWhileWaiting(it) != null
+                }
             }
 
         val endpoint =
@@ -848,8 +876,9 @@ class Iap2SenderSession(
                 recovery == null && peer?.declaresReceive(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION) == true) {
                 sendFireAndForget(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION, ByteArray(0))
             }
-            if (recovery == Iap2MessageIds.CARPLAY_AVAILABILITY ||
-                recovery == null && peer?.declaresReceive(Iap2MessageIds.CARPLAY_AVAILABILITY) == true) {
+            val availabilityAlreadySent = phaseName == "WIFI_CREDENTIALS" && id85AvailabilitySentWhileWaitingForWifi
+            if (!availabilityAlreadySent && (recovery == Iap2MessageIds.CARPLAY_AVAILABILITY ||
+                recovery == null && peer?.declaresReceive(Iap2MessageIds.CARPLAY_AVAILABILITY) == true)) {
                 sendFireAndForget(Iap2MessageIds.CARPLAY_AVAILABILITY, carPlayAvailabilityBody())
             }
             if (profile.openEaSessions && eaProtocols.isNotEmpty() && !eaSessions.allConfirmed && pokeCount <= EA_REOPEN_ATTEMPTS) {
@@ -920,6 +949,14 @@ class Iap2SenderSession(
             "WIFI_CREDENTIALS", "CARPLAY_START_SESSION" ->
                 previous?.sendIds != ident.sendIds || previous?.receiveIds != ident.receiveIds
             else -> false
+        }
+        if (id85AvailabilitySentWhileWaitingForWifi && phaseName == "WIFI_CREDENTIALS" &&
+            (ReceiverProfile.classifyWifiGen(previous?.sendIds, previous?.receiveIds) !=
+                ReceiverProfile.classifyWifiGen(ident.sendIds, ident.receiveIds) ||
+                ident.declaresReceive(Iap2MessageIds.CARPLAY_AVAILABILITY) != true ||
+                previous?.declaresSend(Iap2MessageIds.CARPLAY_START_SESSION) !=
+                ident.declaresSend(Iap2MessageIds.CARPLAY_START_SESSION))) {
+            id85AvailabilitySentWhileWaitingForWifi = false
         }
         val declaresWifi = ident.declaresSend(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION) != false
         val declaresStart = ident.declaresSend(Iap2MessageIds.CARPLAY_START_SESSION) != false
@@ -1076,6 +1113,17 @@ class Iap2SenderSession(
     /** 解析 0x4301 → [CarPlayEndpoint] → 回调；返回解析结果。 */
     private var lastStartSession: Iap2Messages.StartSession? = null
 
+    private fun resolveStartSessionWhileWaiting(
+        frame: Iap2Csm.Frame,
+        reported: Iap2Messages.StartSession? = Iap2Messages.parseStartSession(frame.body),
+    ): Iap2Messages.StartSession? {
+        val start = reported?.let { wifiHistory.resolve(it, wifi)?.start }
+        if (start != null && (start.wirelessAp != null || start.airPlayPort > 0 || start.ipAddresses.isNotEmpty())) return start
+        logStartSessionRaw(frame)
+        log("iap2 rx=0x4301 ignored while waiting: invalid, empty or retired endpoint")
+        return null
+    }
+
     private fun emitStartSession(
         frame: Iap2Csm.Frame,
         phase1: Boolean,
@@ -1092,6 +1140,14 @@ class Iap2SenderSession(
         val accepted = publishEndpoint {
             if (channel.linkGeneration != linkGeneration) return@publishEndpoint null
             val resolved = wifiHistory.resolve(parsed, previousWifi) ?: return@publishEndpoint null
+            if (profile.id == HeadUnitProfiles.BMW_ID85.id && previous?.ipAddresses?.isNotEmpty() == true &&
+                parsed.ipAddresses.isEmpty() && parsed.airPlayPort > 0) {
+                val credentials = resolved.credential
+                val sameHotspot = if (previousWifi == null) credentials == null
+                    else credentials != null && previousWifi.matchesCredentials(credentials)
+                // Repeated credentials do not associate the new port with the existing address.
+                if (sameHotspot) return@publishEndpoint null
+            }
             replayedPassword = resolved.replayedPassword
             val remember = { wifiHistory.commitStart(resolved) }
             val endpoint = endpointOf(resolved.start, resolved.credential).copy(
@@ -1175,6 +1231,14 @@ class Iap2SenderSession(
 
     // ---- MFi 挑战 ----
 
+    // Captured MGU-55 Classic v2 legacy CarPlay sessions verify against the pinned MFi 3 CA.
+    private fun requiresMgu55CarPlayV2Authentication(ident: Iap2Messages.Identification): Boolean =
+        profile.id == HeadUnitProfiles.BMW_ID85.id && channel.peerControlVersion == 2 &&
+            ident.model.equals("MGU-55-BMW", ignoreCase = true) &&
+            ident.manufacturer.equals("BMW Group", ignoreCase = true) &&
+            ident.declaresSend(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION) == true &&
+            ident.declaresReceive(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION) == true
+
     private fun rejectMfi(error: IOException): Nothing {
         ensureNotCancelled("MFi 校验失败")
         log("MGU-AUTH: failed: ${error.message}")
@@ -1185,6 +1249,10 @@ class Iap2SenderSession(
 
     private fun authenticatePairedAppsV1(ident: Iap2Messages.Identification?, deadline: Long) {
         log("MGU-AUTH: paired BMW Apps v1 order=${if (ident == null) "authentication-first" else "identification-first"}")
+        authenticateVerifiedMfi3(ident, deadline)
+    }
+
+    private fun authenticateVerifiedMfi3(ident: Iap2Messages.Identification?, deadline: Long) {
         val certificate = requestCertificate(ident, deadline)
         val key = try {
             verifyMfi3Certificate(certificate.frame.body)
@@ -1534,6 +1602,8 @@ class Iap2SenderSession(
             offset = end
         }
         if (messageId == Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED) return // RFCOMM reports each fragment's actual write.
+        if (messageId == Iap2MessageIds.CARPLAY_AVAILABILITY && phaseName == "WIFI_CREDENTIALS" &&
+            profile.id == HeadUnitProfiles.BMW_ID85.id) id85AvailabilitySentWhileWaitingForWifi = true
         if (confirmsCredentialIdentification && (messageId == Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION ||
                 messageId == Iap2MessageIds.CARPLAY_AVAILABILITY)) {
             lastPokeNanos = nanoTime()
@@ -1748,6 +1818,7 @@ class Iap2SenderSession(
         deferredBmwIdentifications.clear()
         bmwCredentialReprobes.clear()
         bmwCredentialRecovery = null
+        id85AvailabilitySentWhileWaitingForWifi = false
         pendingOverflowLogged = false
         peerIdentification = null
         authenticatedAppsV1Early = false

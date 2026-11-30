@@ -998,10 +998,11 @@ impl RtspChannel {
             Duration::from_secs(3), None, purpose, None).await
     }
 
-    pub(crate) async fn bluetooth_handoff(&self, body: &[u8], written: Option<oneshot::Sender<()>>) -> Result<RtspMessage, String> {
+    pub(crate) async fn bluetooth_handoff(&self, body: &[u8], written: Option<oneshot::Sender<()>>,
+        check: Option<CheckedWrite<'_>>) -> Result<RtspMessage, RequestError> {
         let path = self.session_uri.get().map_or_else(|| "/command".into(), |uri| uri.resolve("POST", "/command"));
         self.request_resolved("POST", path, body, "application/x-apple-binary-plist", &[], Duration::from_secs(3),
-            written, RequestPurpose::BluetoothHandoff, None).await.map_err(|error| error.to_string())
+            written, RequestPurpose::BluetoothHandoff, check).await
     }
 
     pub(crate) async fn screen_setup(&self, body: &[u8]) -> Result<RtspMessage, String> {

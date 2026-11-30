@@ -431,6 +431,177 @@ class Id9BluetoothBootstrapTest {
         assertEquals("fixture-ap", ap?.ssid)
     }
 
+    @Test fun id85PreservesEarlyAddressWhenLaterReportOnlyHasPort() {
+        val channel = Channel(legacy = true, replyWithWifi = false, replyWithEndpoint = false)
+        channel.onSend = { frame ->
+            if (frame.messageId == 0x5702) {
+                val route = Iap2Csm.group(1, Iap2Csm.string(3, "192.168.5.2")) +
+                    Iap2Csm.u32(Iap2Messages.START_SESSION_AIRPLAY_PORT, 7200)
+                val portOnly = Iap2Csm.u32(Iap2Messages.START_SESSION_AIRPLAY_PORT, 7300)
+                channel.queue += Iap2Csm.encode(0x4301, route) + Iap2Csm.encode(0x4301, portOnly) + wifiConfiguration()
+            }
+        }
+        val endpoint = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+            nanoTime = { channel.time }).run(10_000)
+        assertEquals("legacy-ap", endpoint.ssid)
+        assertEquals(listOf("192.168.5.2"), endpoint.ipAddresses)
+        assertEquals(7200, endpoint.airPlayPort)
+    }
+
+    @Test fun id85LatePortReportKeepsTheCurrentAddressUntilTheHotspotChanges() {
+        for (password in listOf(null, "fixture-pass", "changed-pass")) {
+            val channel = Channel(legacy = true, replyWithEndpoint = false)
+            channel.onSend = { frame ->
+                if (frame.messageId == 0x4300) {
+                    channel.queue += Iap2Csm.encode(0x4301, Iap2Csm.group(1, Iap2Csm.string(3, "192.168.5.2")) +
+                        Iap2Csm.u32(Iap2Messages.START_SESSION_AIRPLAY_PORT, 7200))
+                }
+            }
+            val reports = mutableListOf<CarPlayEndpoint>()
+            val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+                nanoTime = { channel.time }, onEndpoint = reports::add)
+            assertEquals(listOf("192.168.5.2"), session.run(10_000).ipAddresses)
+
+            val hotspot = if (password == null) byteArrayOf() else
+                Iap2Csm.group(1, Iap2Csm.string(0, "fixture-ap"), Iap2Csm.string(1, password))
+            channel.queue += Iap2Csm.encode(0x4301, hotspot + Iap2Csm.u32(Iap2Messages.START_SESSION_AIRPLAY_PORT, 7300))
+            channel.closeAtNanos = channel.time + 1_000_000_000L
+            session.pumpIncomingForever()
+
+            val endpoint = reports.last()
+            if (password == "changed-pass") {
+                assertEquals(password, endpoint.passphrase)
+                assertTrue(endpoint.ipAddresses.isEmpty())
+                assertEquals(7300, endpoint.airPlayPort)
+            } else {
+                assertEquals(listOf("192.168.5.2"), endpoint.ipAddresses)
+                assertEquals(7200, endpoint.airPlayPort)
+            }
+        }
+    }
+
+    @Test fun id85PreservesReportedAddressWhenPortOnlyReplayInheritsCachedAddress() {
+        val channel = Channel(legacy = true, replyWithWifi = false, replyWithEndpoint = false)
+        val history = Iap2WifiCredentialHistory().forReceiver("00:11:22:33:44:55")
+        val previous = Iap2Messages.WifiConfiguration("fixture-ap", "previous-pass", channel = 1, securityType = 2)
+        history.remember(previous.copy(passphrase = "fixture-pass"))
+        history.remember(previous)
+        history.commitStart(Iap2WifiCredentialHistory.Receiver.Resolution(
+            Iap2Messages.StartSession(7100, null, null, null, listOf("192.168.5.1"), null), previous))
+        channel.onSend = { frame ->
+            if (frame.messageId == 0x5702) {
+                val route = Iap2Csm.group(1, Iap2Csm.string(3, "192.168.5.2")) +
+                    Iap2Csm.u32(Iap2Messages.START_SESSION_AIRPLAY_PORT, 7200)
+                val replay = Iap2Csm.group(1, Iap2Csm.string(0, previous.ssid),
+                    Iap2Csm.string(1, "fixture-pass"), Iap2Csm.u8(2, 1), Iap2Csm.u8(4, 2)) +
+                    Iap2Csm.u32(Iap2Messages.START_SESSION_AIRPLAY_PORT, 7300)
+                channel.queue += Iap2Csm.encode(0x4301, route) + Iap2Csm.encode(0x4301, replay) +
+                    Iap2Csm.encode(0x5703, Iap2Csm.string(1, previous.ssid) + Iap2Csm.string(2, "refreshed-pass"))
+            }
+        }
+        val endpoint = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+            wifiHistory = history, nanoTime = { channel.time }).run(10_000)
+        assertEquals("refreshed-pass", endpoint.passphrase)
+        assertEquals(listOf("192.168.5.2"), endpoint.ipAddresses)
+        assertEquals(7200, endpoint.airPlayPort)
+    }
+
+    @Test fun id85KeepsWaitingAfterReplayedStartSessionCredentials() {
+        val channel = Channel(legacy = true, replyWithWifi = false, replyWithEndpoint = false)
+        val history = Iap2WifiCredentialHistory().forReceiver("00:11:22:33:44:55")
+        history.remember(Iap2Messages.WifiConfiguration("fixture-ap", "fixture-pass", channel = 1, securityType = 2))
+        history.remember(Iap2Messages.WifiConfiguration("fixture-ap", "previous-pass", channel = 1, securityType = 2))
+        val reports = mutableListOf<CarPlayEndpoint>()
+        channel.onSend = { frame ->
+            if (frame.messageId == 0x5702) {
+                channel.queue += if (channel.sent.count { it.messageId == 0x5702 } == 1) startSession()
+                else Iap2Csm.encode(0x5703, Iap2Csm.string(1, "fixture-ap") + Iap2Csm.string(2, "refreshed-pass"))
+            }
+        }
+        val endpoint = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+            wifiHistory = history, nanoTime = { channel.time }, onEndpoint = reports::add).run(10_000)
+        assertEquals("refreshed-pass", endpoint.passphrase)
+        assertEquals(2, channel.sent.count { it.messageId == 0x5702 })
+        assertEquals(listOf("refreshed-pass"), reports.mapNotNull { it.passphrase }.distinct())
+    }
+
+    @Test fun id85KeepsWaitingForCredentialsAfterAddressOnlyStartSession() {
+        val channel = Channel(legacy = true, replyWithWifi = false, replyWithEndpoint = false)
+        channel.onSend = { frame ->
+            if (frame.messageId == 0x5702) {
+                channel.queue += if (channel.sent.count { it.messageId == 0x5702 } == 1)
+                    Iap2Csm.encode(0x4301, Iap2Csm.group(1, Iap2Csm.string(3, "192.168.5.2")) +
+                        Iap2Csm.u32(Iap2Messages.START_SESSION_AIRPLAY_PORT, 7200))
+                else wifiConfiguration()
+            }
+        }
+        val reports = mutableListOf<CarPlayEndpoint>()
+        val endpoint = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+            nanoTime = { channel.time }, onEndpoint = reports::add).run(10_000)
+        assertEquals("legacy-ap", endpoint.ssid)
+        assertEquals(listOf("192.168.5.2"), endpoint.ipAddresses)
+        assertEquals(7200, endpoint.airPlayPort)
+        assertEquals(listOf("legacy-ap"), reports.mapNotNull { it.ssid }.distinct())
+    }
+
+    @Test fun id85KeepsWaitingAfterMalformedEarlyStartSession() {
+        val channel = Channel(legacy = true, replyWithWifi = false, replyWithEndpoint = false)
+        channel.onSend = { frame ->
+            if (frame.messageId == 0x5702) {
+                channel.queue += if (channel.sent.count { it.messageId == 0x5702 } == 1)
+                    Iap2Csm.encode(0x4301, byteArrayOf(0)) else wifiConfiguration()
+            }
+        }
+        val endpoint = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+            nanoTime = { channel.time }).run(10_000)
+        assertEquals("legacy-ap", endpoint.ssid)
+        assertEquals(2, channel.sent.count { it.messageId == 0x5702 })
+    }
+
+    @Test fun id85KeepsWaitingAfterRetiredCredential() {
+        val channel = Channel(legacy = true, replyWithWifi = false, replyWithEndpoint = false)
+        val history = Iap2WifiCredentialHistory().forReceiver("00:11:22:33:44:55")
+        history.retireRecoveryCredential("old-ap", "fixture-pass")
+        val published = mutableListOf<CarPlayEndpoint>()
+        channel.onSend = { frame ->
+            if (frame.messageId == 0x5702) {
+                channel.queue += if (channel.sent.count { it.messageId == 0x5702 } == 1)
+                    Iap2Csm.encode(0x5703, Iap2Csm.string(1, "old-ap") + Iap2Csm.string(2, "fixture-pass"))
+                else wifiConfiguration()
+            }
+        }
+        val endpoint = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+            wifiHistory = history, nanoTime = { channel.time }, onEndpoint = published::add).run(10_000)
+        assertEquals("legacy-ap", endpoint.ssid)
+        assertEquals(listOf("legacy-ap"), published.map { it.ssid })
+    }
+
+    @Test fun id85DoesNotDuplicateAvailabilityOnSameLinkDialectChange() {
+        val channel = Channel(legacy = true, replyWithWifi = false)
+        channel.onSend = { frame ->
+            if (frame.messageId == 0x5702) channel.queue += updatedIdentity(legacy = false)
+        }
+        val endpoint = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+            nanoTime = { channel.time }).run(10_000)
+        assertEquals("fixture-ap", endpoint.ssid)
+        val ids = channel.sent.map { it.messageId }
+        assertEquals(listOf(0x1d02, 0x5702, 0x1d02, 0x4300), ids.filter { it in setOf(0x1d02, 0x5702, 0x4300) })
+    }
+
+    @Test fun id85StillReprobesAvailabilityAfterTheSessionWaitExpires() {
+        val channel = Channel(legacy = true, replyWithWifi = false, replyWithEndpoint = false)
+        channel.onSend = { frame ->
+            if (frame.messageId == 0x5702) channel.queue += updatedIdentity(legacy = false)
+        }
+        val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+            nanoTime = { channel.time })
+        assertNull(session.run(10_000).ssid)
+        assertEquals(1, channel.sent.count { it.messageId == 0x4300 })
+        channel.closeAtNanos = channel.time + 2_500_000_000L
+        session.pumpIncomingForever()
+        assertEquals(2, channel.sent.count { it.messageId == 0x4300 })
+    }
+
     @Test fun id85NewWifiAlsoUsesTheBoxGreetingsBeforeAvailability() {
         val channel = Channel()
         Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.BMW_ID85,nanoTime={channel.time}).run(10_000)

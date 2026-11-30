@@ -26,6 +26,27 @@ class Iap2DetectionRestartTest {
         return link
     }
 
+    @Test fun badPayloadChecksumKeepsTheNextFrameInTheSameRead() = goodFrameSurvivesBadChecksum(splitReads = false)
+
+    @Test fun badPayloadChecksumKeepsTheNextFrameInTheNextRead() = goodFrameSurvivesBadChecksum(splitReads = true)
+
+    private fun goodFrameSurvivesBadChecksum(splitReads: Boolean) {
+        for (reliable in listOf(false, true)) {
+            val link = normal(reliable)
+            val body = Iap2Csm.encode(0x4e09)
+            val valid = packet(0x40, 41, 101, 10, body)
+            val invalid = valid.copyOf().apply { this[lastIndex] = (last().toInt() xor 1).toByte() }
+            if (splitReads) {
+                link.feed(invalid, 3)
+                link.feed(valid, 4)
+            } else {
+                link.feed(invalid + valid, 3)
+            }
+            assertArrayEquals(body, (link.pollEvent() as? Iap2LinkEngine.Event.Control)?.bytes)
+            assertNull(link.pollEvent())
+        }
+    }
+
     @Test fun authenticationOutputRemainsProtectedAcrossWindowWaitAndRetransmit() {
         val link = normal(window = 1)
         val result = Iap2Csm.encode(0xaa05)

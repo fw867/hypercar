@@ -787,8 +787,11 @@ pub async fn negotiate(
     let handoff = mgu_handoff.then(|| async {
         emit_log(&format!("HANDOFF: MGU initial screen decision complete; {}; wifi_phase={} {}",
             modes.lock().diagnostics(), crate::wifi_iap2::phase(wifi_iap_id), crate::wifi_iap2::ingress_summary(wifi_iap_id)));
+        let event = event_channel.clone();
         start_mgu_handoff(&mut keepalive.0, channel.clone(), p.device_id.clone(),
-            move || crate::wifi_iap2::is_active(wifi_iap_id), stop.clone()).await?;
+            screen_session.shutdown.clone(), move |write| {
+                event.while_event_open(|| crate::wifi_iap2::while_rtsp_live(wifi_iap_id, write)).flatten()
+            }).await?;
         if !crate::wifi_iap2::is_active(wifi_iap_id) { return Err("MGU handoff session expired".into()); }
         Ok(())
     });
@@ -1082,41 +1085,39 @@ async fn request_m2pro_handoff(control: &RtspChannel, device: &str, check: crate
 async fn request_bluetooth_handoff(
     control: &RtspChannel, device: &str, current: impl Fn() -> bool, stop: Arc<Notify>,
 ) -> Option<Result<crate::rtsp::RtspMessage, String>> {
-    bluetooth_handoff_transaction(control, device, current, stop, None).await
+    if !current() || control.is_closed() { return None; }
+    let body = disable_bluetooth_body(device);
+    let reply = tokio::select! {
+        biased;
+        _ = stop.notified() => return None,
+        reply = control.bluetooth_handoff(&body, None, None) => reply,
+    };
+    current().then(|| reply.map_err(|error| error.to_string()))
 }
 
 pub(crate) async fn start_mgu_handoff(
     tasks: &mut Vec<tokio::task::JoinHandle<()>>, control: Arc<RtspChannel>, device: String,
-    current: impl Fn() -> bool + Send + 'static, stop: Arc<Notify>,
+    shutdown: Arc<crate::shutdown::EngineShutdown>,
+    current: impl Fn(&mut dyn FnMut() -> std::io::Result<usize>) -> Option<std::io::Result<usize>> + Send + Sync + 'static,
 ) -> Result<(), String> {
     let (written, flushed) = tokio::sync::oneshot::channel();
     tasks.push(crate::callback_context::spawn(async move {
-        match bluetooth_handoff_transaction(&control, &device, current, stop, Some(written)).await {
-            Some(Ok(reply)) => {
+        // MGU can hand off before Wi-Fi iAP authenticates, including when the receiver owns the screen.
+        let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+            shutdown.while_running(|| control.while_session_live(|| current(write))).flatten().flatten()
+        };
+        match control.bluetooth_handoff(&disable_bluetooth_body(&device), Some(written), Some(&check)).await {
+            Ok(reply) => {
                 let status = bplist::parse(&reply.body).ok().and_then(|v| v.get("status").and_then(Value::as_int));
                 emit_log(&format!("HANDOFF: MGU disableBluetooth rtsp_status={} business_status={status:?}", reply.status()));
             }
-            Some(Err(e)) => emit_log(&format!("HANDOFF: MGU disableBluetooth failed: {e}")),
-            None => {}
+            Err(crate::rtsp::RequestError::Withdrawn) => emit_log("HANDOFF: MGU disableBluetooth withdrawn before write"),
+            Err(error) => emit_log(&format!("HANDOFF: MGU disableBluetooth failed: {error}")),
         }
     }));
     flushed.await.map_err(|_| "MGU disableBluetooth cancelled or write failed".to_string())?;
     emit_log("HANDOFF: MGU disableBluetooth written after initial screen decision");
     Ok(())
-}
-
-async fn bluetooth_handoff_transaction(
-    control: &RtspChannel, device: &str, current: impl Fn() -> bool, stop: Arc<Notify>,
-    written: Option<tokio::sync::oneshot::Sender<()>>,
-) -> Option<Result<crate::rtsp::RtspMessage, String>> {
-    if !current() || control.is_closed() { return None; }
-    let body = disable_bluetooth_body(device);
-    let reply=tokio::select! {
-        biased;
-        _=stop.notified()=>return None,
-        reply=control.bluetooth_handoff(&body,written)=>reply,
-    };
-    if current() { Some(reply) } else { None }
 }
 
 fn disable_bluetooth_body(device: &str) -> Vec<u8> {
@@ -1924,6 +1925,41 @@ mod shutdown_tests {
             if !stale { stop.notify_one(); }
             assert!(request_bluetooth_handoff(&control,"test",||!stale,stop).await.is_none());
             assert!(tokio::time::timeout(Duration::from_millis(30),peer.read(&mut [0])).await.is_err());
+        }
+    }
+    #[tokio::test]
+    async fn mgu_handoff_never_writes_after_its_session_becomes_stale_while_queued() {
+        #[derive(Debug)]
+        enum Retire { Shutdown, Control, Event, Iap }
+        for retire in [Retire::Shutdown, Retire::Control, Retire::Event, Retire::Iap] {
+            let (control, mut peer) = pair().await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (_event_peer, _) = listener.accept().await.unwrap();
+            let (read, write) = socket.into_split();
+            let (event, _inbound) = control.spawn_event(read, write, None, Arc::new(|_, _| {}));
+            let shutdown = Arc::new(crate::shutdown::EngineShutdown::new());
+            let iap_live = Arc::new(Mutex::new(true));
+            let current_event = event.clone();
+            let current_iap = iap_live.clone();
+            let writer = control.hold_writer_for_test().await;
+            let mut tasks = Vec::new();
+            let mut startup = Box::pin(start_mgu_handoff(&mut tasks, control.clone(), "phone".into(),
+                shutdown.clone(), move |write| {
+                    current_event.while_event_open(|| (*current_iap.lock()).then(write)).flatten()
+                }));
+            assert!(tokio::time::timeout(Duration::from_millis(30), &mut startup).await.is_err());
+            match retire {
+                Retire::Shutdown => shutdown.request(false),
+                Retire::Control => control.record_feedback_failure(),
+                Retire::Event => event.close(),
+                Retire::Iap => *iap_live.lock() = false,
+            }
+            drop(writer);
+            assert!(startup.await.is_err(), "handoff completed after {retire:?}");
+            assert!(tokio::time::timeout(Duration::from_millis(30), peer.read(&mut [0])).await.is_err(),
+                "control received data or closed after {retire:?}");
+            tasks.pop().unwrap().await.unwrap();
         }
     }
     #[tokio::test]

@@ -174,6 +174,7 @@ object RustCoreBridge {
     /** 主动退出：有界等待 TEARDOWN 和旧引擎资源释放，不用于网络丢失或蓝牙交接。 */
     external fun nativeStopGracefully(): Boolean
     external fun nativeMarkWifiIap2Ready(id: Long, generation: Long, ready: Boolean): Boolean
+    external fun nativeWifiIap2BarrierReached(id: Long, generation: Long): Boolean
     external fun nativeSetWifiIap2Phase(id: Long, phase: String)
     external fun nativeCanKeepWifiSession(): Boolean
     external fun nativeSendIap2(id: Long, generation: Long, bytes: ByteArray, hudMessageId: Int,

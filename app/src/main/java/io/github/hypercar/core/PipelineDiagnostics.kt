@@ -96,6 +96,7 @@ data class PipelineDiagnostics(
         "IDENTIFICATION" -> "设备识别"
         "CERTIFICATE", "CHALLENGE" -> "认证交互"
         "READY_PENDING" -> "等待发送完成"
+        "READY_BARRIER_QUEUED" -> "等待原生传输确认"
         "READY_TRANSPORT" -> "传输就绪"
         "FAILED" -> "握手失败"
         "STOPPED" -> "已停止"

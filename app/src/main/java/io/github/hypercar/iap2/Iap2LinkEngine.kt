@@ -510,14 +510,15 @@ class Iap2LinkEngine(
         awaitAck: Boolean = true,
         hudMessageId: Int = 0,
         onSequenceAssigned: ((Int) -> Unit)? = null,
-    ): Boolean = enqueueControl(bytes, nowMillis, awaitAck, hudMessageId, onSequenceAssigned, mfi = null)
+        onWritten: (() -> Unit)? = null,
+    ): Boolean = enqueueControl(bytes, nowMillis, awaitAck, hudMessageId, onSequenceAssigned, mfi = null, onWritten = onWritten)
 
     internal fun sendMfiControl(bytes: ByteArray, nowMillis: Long, awaitAck: Boolean, result: Boolean = false): Boolean =
         enqueueControl(bytes, nowMillis, awaitAck, 0, null, if (result) MfiControl.RESULT else MfiControl.OTHER)
 
     private fun enqueueControl(
         bytes: ByteArray, nowMillis: Long, awaitAck: Boolean, hudMessageId: Int,
-        onSequenceAssigned: ((Int) -> Unit)?, mfi: MfiControl?,
+        onSequenceAssigned: ((Int) -> Unit)?, mfi: MfiControl?, onWritten: (() -> Unit)? = null,
     ): Boolean {
         if (state == State.DEAD) return false
         val limit = (peerSynchronization?.maxLength ?: 0xFFFF) - HEADER_BYTES - 1
@@ -526,7 +527,7 @@ class Iap2LinkEngine(
             return false
         }
         val packet = Packet(0, bytes.copyOf(), awaitAck = awaitAck, hudMessageId = hudMessageId, mfi = mfi,
-            onSequenceAssigned = onSequenceAssigned)
+            onSequenceAssigned = onSequenceAssigned, onWritten = onWritten)
         // Once a CSM starts, keep its remaining fragments contiguous in the control session.
         val waitingGroup = pendingStart?.packet?.bulk
         val bulkStart = sendBacklog.indexOfFirst { it.bulk?.let { group ->
@@ -695,7 +696,7 @@ class Iap2LinkEngine(
         val frame = receive.take(length)
         val payloadWithChecksum = frame.copyOfRange(HEADER_BYTES, length)
         if (payloadWithChecksum.isNotEmpty() && !checksumValid(payloadWithChecksum)) {
-            receive.discard(1)
+            // The checked header already delimited the rejected frame.
             return true
         }
         val payload =

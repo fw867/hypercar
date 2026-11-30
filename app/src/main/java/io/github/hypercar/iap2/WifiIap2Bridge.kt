@@ -1,10 +1,17 @@
 package io.github.hypercar.iap2
 
 import android.content.Context
+import io.github.hypercar.bluetooth.BtProfiles
 import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 
@@ -23,9 +30,11 @@ object WifiIap2Bridge {
     @Synchronized fun destinationTarget() = active?.takeUnless { it.closed }?.destinationTarget
 
     @Synchronized fun start(id: Long, deviceId: String, deviceName: String, profileId: String,
-        confirmedToyotaRoute: Boolean = false, deviceUuidProfileId: String = "") {
+        confirmedToyotaRoute: Boolean = false, deviceUuidProfileId: String = "",
+        bluetoothReceiver: String? = null, bluetoothReceiverCurrent: () -> Boolean = { true }) {
         active?.close()
-        active = Worker(id, deviceId, deviceName, profileId, confirmedToyotaRoute, deviceUuidProfileId).also { it.thread.start() }
+        active = Worker(id, deviceId, deviceName, profileId, confirmedToyotaRoute, deviceUuidProfileId,
+            bluetoothReceiver, bluetoothReceiverCurrent).also { it.thread.start() }
     }
 
     @Synchronized fun receive(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long): Boolean {
@@ -93,10 +102,12 @@ object WifiIap2Bridge {
     }
 
     private class Worker(val id: Long, deviceId: String, deviceName: String, profileId: String,
-        confirmedToyotaRoute: Boolean, deviceUuidProfileId: String) {
+        confirmedToyotaRoute: Boolean, deviceUuidProfileId: String, private val bluetoothReceiver: String?,
+        private val bluetoothReceiverCurrent: () -> Boolean) {
         private class Output(val bytes: ByteArray, val trace: Iap2LinkEngine.HudFrame?, val ticket: Long,
             val hudFirst: Boolean, val firstWriteDeadline: Long, val liveFirst: Boolean, val hudReplay: HudReplayFrame?,
             val laneAuthority: HudLaneAuthority?)
+        @Volatile private var bluetoothSample: Iap2BluetoothProfileSample? = null
         private val pending = ArrayDeque<Output>()
         // Reserve one slot for the ordered screen SETUP signal.
         val input = ArrayBlockingQueue<Input>(65)
@@ -114,10 +125,16 @@ object WifiIap2Bridge {
             profileId = profileId, onPeerSynAccepted = { RustCoreBridge.nativeWifiIap2PeerSyn(id) },
             deviceUuidProfileId = deviceUuidProfileId,
             confirmedToyotaRoute = confirmedToyotaRoute,
+            bluetoothReceiver = bluetoothReceiver,
+            bluetoothProfiles = { generation ->
+                bluetoothSample?.takeIf { !closed && bluetoothReceiverCurrent() }
+                    ?.forGeneration(generation, System.nanoTime())
+            },
             onVehicleLocation = { publishVehicleLocation(this, it) }, onWheelSpeed = { publishWheelSpeed(this, it) },
             callStateSource = Iap2CallStateSource(fastInitialSample = true,
                 companionContext = callContext.takeIf { callControlEnabled }),
             onTransportReady = { ready, generation -> RustCoreBridge.nativeMarkWifiIap2Ready(id, generation, ready) },
+            transportBarrierReached = { generation -> RustCoreBridge.nativeWifiIap2BarrierReached(id, generation) },
             transportCapacity = { generation -> RustCoreBridge.nativeWifiIap2SendCapacity(id, generation) - pending.size },
             allowBulkStart = { input.isEmpty() && RustCoreBridge.nativeWifiIap2IngressFence(id, 0) == 0L },
             cancelPendingWrite = { generation, ticket -> RustCoreBridge.nativeCancelWifiIap2Write(id, generation, ticket) },
@@ -153,7 +170,24 @@ object WifiIap2Bridge {
             }
         }
 
+        private fun sampleBluetoothProfiles() = bluetoothReceiver?.let { receiver ->
+            val context = callContext ?: return null
+            CoroutineScope(Dispatchers.IO).launch {
+                while (isActive && !closed && bluetoothReceiverCurrent()) {
+                    bluetoothSample = protocol.bluetoothProfileSamplingGeneration?.let { generation ->
+                        val now = System.nanoTime()
+                        runInterruptible { BtProfiles.classicAudioState(context, receiver) }?.let { (hfp, a2dp) ->
+                            Iap2BluetoothProfileSample(generation, Iap2BluetoothProfiles(hfp, a2dp),
+                                now + TimeUnit.SECONDS.toNanos(2))
+                        }
+                    }
+                    delay(500)
+                }
+            }
+        }
+
         val thread = Thread({
+            val bluetoothSampling = sampleBluetoothProfiles()
             var lastPhase = ""
             var queuedFrames = 0L
             var queuedBytes = 0L
@@ -253,6 +287,8 @@ object WifiIap2Bridge {
             } catch (error: Exception) {
                 HyperCarRepo.log("WIFI-IAP#$id: ${error.javaClass.simpleName}: ${error.message}")
             } finally {
+                bluetoothSampling?.cancel()
+                protocol.observeTransportBarrier()
                 protocol.revokeDestinationTransport()
                 closed = true
                 RustCoreBridge.nativeMarkWifiIap2Ready(id, protocol.outputGeneration, false)

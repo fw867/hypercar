@@ -144,7 +144,7 @@ pub(crate) fn while_rtsp_live<T>(id: u64, run: impl FnOnce() -> T) -> Option<T> 
     (state.id == id && state.rtsp_owner == Some(id)).then(run)
 }
 pub fn set_phase(id: u64, phase: &str) {
-    if !matches!(phase,"WAIT_PEER"|"WAIT_PEER_LONG"|"LINK"|"IDENTIFICATION"|"CERTIFICATE"|"CHALLENGE"|"READY_PENDING"|"FAILED"|"STOPPED") { return; }
+    if !matches!(phase,"WAIT_PEER"|"WAIT_PEER_LONG"|"LINK"|"IDENTIFICATION"|"CERTIFICATE"|"CHALLENGE"|"READY_PENDING"|"READY_BARRIER_QUEUED"|"FAILED"|"STOPPED") { return; }
     let mut s=HANDOFF.lock(); if s.id==id { s.phase=phase.into(); }
 }
 pub fn phase(id: u64) -> String {
@@ -158,6 +158,10 @@ pub(crate) fn transport_readiness(id: u64) -> Option<TransportReadiness> {
 
 pub(crate) fn transport_ready(id: u64) -> bool {
     transport_readiness(id).is_some_and(|state| state.ready)
+}
+
+pub(crate) fn barrier_reached(id: u64, generation: u64) -> bool {
+    transport_readiness(id).is_some_and(|state| state.generation == generation && state.ready)
 }
 
 /// Bracket one attempt, so a reset followed by rapid reauthentication remains observable.
@@ -1190,9 +1194,13 @@ mod tests {
         assert!(!mark_ready(77, true));
         match rx.try_recv().unwrap() { Outbound::Frame(0, data, None, 0, false, 0, false, None)=>assert_eq!(data,vec![1,2,3]), _=>panic!("barrier overtook frame") }
         assert!(mark_ready(77, true)); assert!(!can_keep_session());
+        assert!(!barrier_reached(77, 0));
         for _ in 0..3 { assert!(matches!(rx.try_recv().unwrap(), Outbound::Frame(0, _, None, 0, false, 0, false, None))); }
         let token=match rx.try_recv().unwrap() { Outbound::Ready(t)=>t, _=>panic!("expected barrier") };
         ready_written(77,token);
+        assert!(barrier_reached(77, token));
+        assert!(!barrier_reached(76, token));
+        assert!(!barrier_reached(77, token + 1));
         assert!(can_keep_generation(77)); assert!(!can_keep_generation(76));
         clear_handoff(76); assert!(can_keep_session());
         HANDOFF.lock().health = Some(std::time::Instant::now() - Duration::from_secs(6));
