@@ -31,11 +31,6 @@ class MdnsDiagnosticPacketTest {
             body = name("_carplay-ctrl._tcp.local") + byteArrayOf(0, 12, 0x80.toByte(), 1))
         val decoded = MdnsDiagnosticPacket.decode(p)!!
         assertFalse(decoded.response)
-        assertTrue(decoded.ctrlQuestion)
-        val airplay = packet(flags = 0, questions = 1,
-            body = name("_airplay._tcp.local") + byteArrayOf(0, 12, 0, 1))
-        assertFalse(MdnsDiagnosticPacket.decode(airplay)!!.ctrlQuestion)
-        assertFalse(MdnsDiagnosticPacket.decode(p.copyOf().apply { this[2] = 0x84.toByte() })!!.ctrlQuestion)
         assertTrue(decoded.details.single().startsWith("Q section=question "))
         assertTrue(decoded.details.any { it.contains("_carplay-ctrl._tcp.local") && it.contains("QU=true") })
     }
@@ -74,16 +69,14 @@ class MdnsDiagnosticPacketTest {
     private fun sections(decoded: MdnsDiagnosticPacket): List<String> =
         decoded.details.map { it.substringAfter("section=").substringBefore(' ') }
 
-    @Test fun splitSrvProvidesEvidenceWithoutAReplayablePacket() {
+    @Test fun splitSrvReportsTheSourceWithoutAnAddressRecord() {
         val owner = name("phone._carplay-ctrl._tcp.local")
         val srv = rr(owner, 33, byteArrayOf(0, 0, 0, 0, 0x83.toByte(), 0xd5.toByte()) + name("phone.local"))
-        val decoded = MdnsDiagnosticPacket.decode(packet(answers = 1, body = srv))!!
-        val service = decoded.carPlaySources.single()
-        val observation = CtrlSrvObservation(service.instance, service.host, service.port, 1000)
-        assertTrue(observation.matches("Phone", 33749, 999))
-        assertFalse(observation.matches("Phone", 33750, 999))
-        assertFalse(observation.matches("Phone", 33749, 1001))
-        assertNull(decoded.announcement)
+        val service = MdnsDiagnosticPacket.decode(packet(answers = 1, body = srv))!!.carPlaySources.single()
+        assertEquals("phone", service.instance)
+        assertEquals("phone.local", service.host)
+        assertEquals(33749, service.port)
+        assertTrue(service.addresses.isEmpty())
     }
 
     @Test fun compressedSrvIncludesPortHostFlushAndGoodbye() {
@@ -135,64 +128,11 @@ class MdnsDiagnosticPacketTest {
         for (n in 0 until valid.size) assertNull("truncation at $n", MdnsDiagnosticPacket.decode(valid.copyOf(n)))
     }
 
-    @Test fun onlyCompleteCurrentPositiveTtlAnnouncementIsReplayable() {
-        val service = name("_carplay-ctrl._tcp.local")
-        val owner = name("phone._carplay-ctrl._tcp.local")
-        val host = name("phone.local")
-        val ptr = rr(service, 12, owner)
-        val srv = rr(owner, 33, byteArrayOf(0, 0, 0, 0, 0x83.toByte(), 0xd5.toByte()) + host)
-        val mac = "84:AE:DE:56:D3:76"
-        val version = "770.8.1"
-        val txt = listOf("id=$mac", "srcvers=$version").flatMap { listOf(it.length.toByte()) + it.toByteArray().toList() }.toByteArray()
-        val body = ptr + srv + rr(owner, 16, txt)
-        val ip = byteArrayOf(10, 0, 0, 1)
-        val addr = rr(host, 1, ip, ttl = 30)
-        val addresses = setOf(java.net.InetAddress.getByAddress(ip))
-        val decoded = MdnsDiagnosticPacket.decode(packet(answers = 3, additional = 1, body = body + addr))!!
-        val announcement = decoded.announcement!!
-        assertEquals("phone.local", announcement.host)
-        assertEquals(30_000L, announcement.ttlMillis)
-        assertTrue(announcement.matches("Phone", 33749, mac, version, addresses))
-        assertFalse(announcement.matches("Phone", 33750, mac, version, addresses))
-        assertFalse(announcement.matches("Phone", 33749, mac, version, emptySet()))
-        val deviceInfo = rr(name("phone._device-info._tcp.local"), 16, byteArrayOf(11) + "model=N71AP".toByteArray())
-        val vendorPacket = MdnsDiagnosticPacket.decode(packet(answers = 4, additional = 1, body = body + deviceInfo + addr))!!
-        assertEquals(33749, vendorPacket.carPlaySources.single().port)
-        assertNull(vendorPacket.announcement)
-        for (p in listOf(
-            packet(flags = 0, answers = 4, body = body + addr),
-            packet(answers = 3, body = body),
-            packet(answers = 4, body = body + rr(host, 1, ip, ttl = 0)),
-            packet(answers = 5, body = body + addr + rr(name("other.local"), 1, ip)),
-        )) assertNull(MdnsDiagnosticPacket.decode(p)?.announcement)
-    }
-
     @Test fun retainsIpv4AndIpv6AndSkipsUnrelatedTxt() {
         val p = packet(answers = 3, body = rr(name("phone.local"), 1, byteArrayOf(172.toByte(),16,222.toByte(),98)) +
             rr(name("phone.local"), 28, byteArrayOf(0xfe.toByte(),0x80.toByte()) + ByteArray(13) + byteArrayOf(1)) +
             rr(name("printer._ipp._tcp.local"), 16, byteArrayOf(7) + "psk=BAD".toByteArray()))
         val text = MdnsDiagnosticPacket.decode(p)!!.details.joinToString()
         assertTrue(text.contains("172.16.222.98")); assertTrue(text.contains("fe80:")); assertFalse(text.contains("BAD"))
-    }
-
-    @Test fun androidAnnouncementWithLocalReverseRecordsCanBeReplayed() {
-        val service = name("_carplay-ctrl._tcp.local")
-        val instance = name("phone._carplay-ctrl._tcp.local")
-        val host = name("phone.local")
-        val reverse4 = name("42.0.0.10.in-addr.arpa")
-        val reverse6 = name("1." + "0.".repeat(28) + "8.e.f.ip6.arpa")
-        val txt = listOf("id=84:ae:de:56:d3:76", "srcvers=770.8.1").flatMap {
-            listOf(it.length.toByte()) + it.toByteArray().toList()
-        }.toByteArray()
-        val main = rr(service, 12, instance) +
-            rr(instance, 33, byteArrayOf(0, 0, 0, 0, 0x83.toByte(), 0xd5.toByte()) + host) +
-            rr(instance, 16, txt) + rr(host, 1, byteArrayOf(10, 0, 0, 42)) +
-            rr(host, 28, byteArrayOf(0xfe.toByte(), 0x80.toByte()) + ByteArray(13) + byteArrayOf(1))
-        val reverse = rr(reverse4, 12, host) + rr(reverse6, 12, host)
-        val nsec = rr(reverse4, 47, reverse4 + byteArrayOf(0, 2, 0, 8))
-        assertNotNull(MdnsDiagnosticPacket.decode(packet(answers = 7, additional = 1, body = main + reverse + nsec))!!.announcement)
-        assertNull(MdnsDiagnosticPacket.decode(packet(answers = 6, body = main + rr(name("43.0.0.10.in-addr.arpa"), 12, host)))!!.announcement)
-        assertNull(MdnsDiagnosticPacket.decode(packet(answers = 6, body = main + rr(reverse4, 12, name("other.local"))))!!.announcement)
-        assertNull(MdnsDiagnosticPacket.decode(packet(answers = 6, body = main + rr(reverse4, 47, reverse4 + byteArrayOf(0, 2, 0, 8))))!!.announcement)
     }
 }

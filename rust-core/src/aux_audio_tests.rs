@@ -124,6 +124,7 @@ impl Fixture {
         }}).await.unwrap_or_else(|_| panic!("timed out waiting for {expected}, prior requests: {:?}", self.order));
         let value=if message.body.is_empty() { Value::dict(vec![]) } else { bplist::parse(&message.body).unwrap() };
         let actual=if message.first_line == "RECORD / RTSP/1.0" { "record".into() }
+        else if message.first_line == "POST /feedback RTSP/1.0" { "feedback".into() }
         else if message.first_line.starts_with("POST /command ") {value.get("type").and_then(Value::as_str).unwrap().to_string()} else {
             let stream=&value.get("streams").unwrap().as_array().unwrap()[0];
             if message.first_line.starts_with("SETUP "){format!("setup:{}:{}",stream.get("type").unwrap().as_int().unwrap(),stream.get("audioType").unwrap().as_str().unwrap())}
@@ -435,6 +436,62 @@ async fn revoked_phone_endpoint_discards_unread_speaker_pcm() {
     assert!(tokio::time::timeout(Duration::from_millis(100), fixture.data.recv(&mut packet)).await.is_err(),
         "the car received PCM from a revoked phone endpoint");
 
+    let (teardown, _) = fixture.request("teardown:100").await;
+    fixture.ack(&teardown, None).await;
+    let (state, _) = fixture.request("modesChanged").await;
+    fixture.ack(&state, None).await;
+    let (restore, body) = fixture.request("setup:100:media").await;
+    fixture.setup_reply(&restore, &body).await;
+    fixture.stopped().await;
+}
+
+#[tokio::test]
+async fn mgu_call_without_control_port_keeps_handset_output_with_advancing_feedback() {
+    let _guard = CALL_AUDIO_TESTS.lock().await;
+    let mut fixture = Fixture::with_config(|_, info| {
+        let mut formats = info.get("audioFormats").unwrap().as_array().unwrap().clone();
+        formats.push(telephony_formats_row());
+        *info = Value::dict(vec![("model", Value::str("MGU")), ("audioFormats", Value::array(formats))]);
+    }).await;
+    let token = call_audio_token().await;
+    let (offered, mut phone) = tokio::net::UnixStream::pair().unwrap();
+    assert!(crate::call_audio::offer(token, 1, 24_000, offered.into_std().unwrap()));
+    let (pause, _) = fixture.request("teardown:100").await;
+    fixture.ack(&pause, None).await;
+    let (setup, body) = fixture.request("setup:100:telephony").await;
+    let id = body.get("streams").unwrap().as_array().unwrap()[0]
+        .get("streamConnectionID").unwrap().as_int().unwrap();
+    fixture.ack(&setup, Some(Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+        ("type", Value::int(100)), ("dataPort", Value::int(fixture.data.local_addr().unwrap().port().into())),
+        ("streamConnectionID", Value::int(id)),
+    ])]))]))).await;
+    let (state, _) = fixture.request("modesChanged").await;
+    fixture.ack(&state, None).await;
+    assert_eq!(phone.read_u8().await.unwrap(), 1);
+    phone.write_u16(960).await.unwrap();
+    phone.write_all(&123i16.to_le_bytes().repeat(480)).await.unwrap();
+    phone.write_u8(1).await.unwrap();
+    assert_eq!(phone.read_u16().await.unwrap(), crate::call_audio::STARTED_FRAME);
+    let (mut phone_out, mut phone_in) = phone.into_split();
+    let pump = tokio::spawn(async move {
+        phone_in.write_all(&123i16.to_le_bytes().repeat(24_000 * 4)).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let control = fixture.controller.session.control.clone();
+    let pipeline = fixture.controller.session.params.pipeline.clone();
+    let feedback = tokio::spawn(async move { crate::airplay::run_feedback(&control, None, &pipeline).await });
+    for i in 0..3 {
+        let (request, _) = fixture.request("feedback").await;
+        fixture.ack(&request, Some(Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(100)), ("streamConnectionID", Value::int(id)), ("sr", Value::int(24_000)),
+            ("sampleTime", Value::int(i * 24_000)), ("timestampRawNs", Value::int((i + 1) * 1_000_000_000)),
+        ])]))]))).await;
+    }
+    let unexpected = tokio::time::timeout(Duration::from_millis(300), phone_out.read_u16()).await;
+    pump.abort();
+    feedback.abort();
+    assert!(unexpected.is_err(), "unsynchronized call must not send a handset output command: {unexpected:?}");
+    drop(phone_out);
     let (teardown, _) = fixture.request("teardown:100").await;
     fixture.ack(&teardown, None).await;
     let (state, _) = fixture.request("modesChanged").await;

@@ -1,5 +1,6 @@
 package io.github.hypercar.carui
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -17,7 +18,8 @@ import kotlinx.coroutines.launch
 
 /** Buttons are part of the encoded map frame. Android can hide application overlay windows. */
 internal class MapHomeOverlay(
-    private val caster: SpikeCaster, output: Surface, private val width: Int, private val height: Int,
+    private val context: Context, private val caster: SpikeCaster, output: Surface,
+    private val width: Int, private val height: Int,
     private val onFailure: (Exception) -> Unit,
 ) : AutoCloseable {
     private val bridge = CodecSurfaceBridge(output, width, height, width, height, onFailure)
@@ -26,28 +28,72 @@ internal class MapHomeOverlay(
         private set
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var closed = false
-    private val hide = Runnable { if (!closed) bridge.setOverlayVisible(false) }
+    private val hide = Runnable { synchronized(this) { if (!closed && call == null) bridge.setOverlayVisible(false) } }
     private val scope = CoroutineScope(Dispatchers.Default)
     private lateinit var placement: MapButtonPlacement
     private var previouslyShown = false
     @Volatile private var focused: MapControl? = null
+    private var call: CarCallPopup? = null
+    private var callFocus: CarCallAction? = null
+    @Volatile var shownCall: MapCallPopup? = null
+        private set
 
     @Synchronized fun attach(withReset: Boolean) {
         placement = MapButtonPlacement(CarDisplayLayout.contentBounds(width, height), withReset,
             CarUiSettings.mapButtonPosition())
-        install(placement.layout)
+        call = CarCallPopup.current(context)
+        redraw()
         scope.launch {
             CarDisplayLayout.state.collect { display ->
                 // Renegotiation clears the declaration before the receiver sends its next one.
                 val bounds = display?.contentBounds(width, height) ?: return@collect
                 synchronized(this@MapHomeOverlay) {
                     if (!closed && placement.resize(bounds)) {
-                        try { install(placement.layout) } catch (error: Exception) { onFailure(error) }
+                        redrawSafely()
+                    }
+                }
+            }
+        }
+        scope.launch {
+            CarCallPopup.updates(context).collect { next ->
+                synchronized(this@MapHomeOverlay) {
+                    if (!closed && next != call) {
+                        callFocus = null
+                        call = next
+                        focused = null
+                        placement.endDrag(false)
+                        redrawSafely()
+                        peek()
                     }
                 }
             }
         }
         peek()
+    }
+
+    private fun redrawSafely() = try { redraw() } catch (error: Exception) { onFailure(error) }
+
+    private fun redraw() {
+        val currentCall = call
+        if (currentCall == null) {
+            install(placement.layout)
+            return
+        }
+        val popup = MapCallPopup.layout(currentCall, CarDisplayLayout.contentBounds(width, height))
+        val b = popup.bounds
+        val bitmap = Bitmap.createBitmap(b.width, b.height, Bitmap.Config.ARGB_8888)
+        try {
+            popup.draw(Canvas(bitmap), callFocus)
+            synchronized(bridge) {
+                input = null
+                shownCall = null
+                bridge.installOverlay(bitmap, b.x, b.y) { shown, _, _ ->
+                    shownCall = popup.takeIf { shown }
+                    caster.requestSyncFrame()
+                }
+                bridge.setOverlayVisible(true)
+            }
+        } finally { bitmap.recycle() }
     }
 
     private fun install(layout: MapControlBar) {
@@ -90,6 +136,7 @@ internal class MapHomeOverlay(
                 canvas.restore()
             }
             synchronized(bridge) {
+                shownCall = null
                 input = MapOverlayInput(caster, layout)
                 bridge.installOverlay(bitmap, first.x, first.y) { shown, left, top ->
                     input = MapOverlayInput(caster, layout.at(left, top), if (shown) layout.buttons.keys else emptySet())
@@ -101,7 +148,7 @@ internal class MapHomeOverlay(
     }
 
     @Synchronized fun giveFocus(request: ReceiverFocus): Boolean {
-        if (closed || !::placement.isInitialized) return false
+        if (closed || !::placement.isInitialized || call != null) return false
         focused = request.target(placement.layout.buttons, width, height) ?: return false
         install(placement.layout)
         peek(hold = true)
@@ -128,6 +175,25 @@ internal class MapHomeOverlay(
         return true
     }
 
+    @Synchronized fun callKey(key: CarConsoleKey, activate: (CarCallPopup, CarCallAction) -> Unit): Boolean {
+        val popup = call ?: return false
+        val actions = popup.actions
+        if (closed || actions.isEmpty()) return false
+        when (key) {
+            CarConsoleKey.SELECT -> callFocus?.let { action ->
+                if (shownCall?.call == popup) activate(popup, action)
+            }
+            CarConsoleKey.NEXT, CarConsoleKey.DOWN, CarConsoleKey.PREVIOUS, CarConsoleKey.UP -> {
+                val step = if (key == CarConsoleKey.NEXT || key == CarConsoleKey.DOWN) 1 else -1
+                val index = callFocus?.let { actions.indexOf(it) + step } ?: 0
+                callFocus = actions[index.coerceIn(actions.indices)]
+                redrawSafely()
+            }
+            else -> return false
+        }
+        return true
+    }
+
     @Synchronized fun clearFocus() {
         if (focused == null || closed) return
         focused = null
@@ -136,24 +202,26 @@ internal class MapHomeOverlay(
     }
 
     @Synchronized fun move(dx: Int, dy: Int, save: Boolean = false) {
-        if (closed) return
+        if (closed || call != null) return
         placement.dragBy(dx, dy)
         if (save) placement.endDrag(true)?.let(CarUiSettings::saveMapButtonPosition)
         bridge.moveOverlay(placement.layout.left, placement.layout.top)
     }
 
     @Synchronized fun cancelDrag() {
-        if (closed) return
+        if (closed || call != null) return
         placement.endDrag(false)
         bridge.moveOverlay(placement.layout.left, placement.layout.top)
     }
 
     fun peek(hold: Boolean = false) {
         main.post {
-            if (!closed) {
-                bridge.setOverlayVisible(true)
-                main.removeCallbacks(hide)
-                if (!hold) main.postDelayed(hide, 4000)
+            synchronized(this) {
+                if (!closed) {
+                    bridge.setOverlayVisible(true)
+                    main.removeCallbacks(hide)
+                    if (!hold && call == null) main.postDelayed(hide, 4000)
+                }
             }
         }
     }
@@ -164,5 +232,6 @@ internal class MapHomeOverlay(
         main.removeCallbacks(hide)
         bridge.close()
         input = null
+        shownCall = null
     }
 }

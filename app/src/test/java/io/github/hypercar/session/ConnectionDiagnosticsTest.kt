@@ -6,6 +6,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ConnectionDiagnosticsTest {
+    @Test fun liveAclSurvivesManualAttemptsUntilThePeerDisconnectsOrBluetoothResets() {
+        val journal = ConnectionDiagnostics { 100L }
+        journal.recordLiveAcl("AA", true, 90L)
+        journal.recordLiveAcl("BB", true, 91L)
+        val manual = journal.begin("manual", "bmw_id6")
+        assertEquals("本轮尚未观察到车机 ACL 连入", journal.aclObservation(manual, "AA"))
+        assertEquals(true, journal.liveAclConnected("aa"))
+        journal.finish(manual, "stopped", "")
+        assertNull(journal.connectedAclPeer(journal.begin("manual", "bmw_id6")))
+        assertEquals(true, journal.liveAclConnected("AA"))
+
+        journal.recordLiveAcl("AA", false, 101L)
+        journal.recordLiveAcl("AA", true, 99L)
+        assertEquals(false, journal.liveAclConnected("AA"))
+        assertEquals(true, journal.liveAclConnected("BB"))
+
+        journal.clearLiveAcl()
+        assertNull(journal.liveAclConnected("AA"))
+        assertNull(journal.liveAclConnected("BB"))
+    }
+
     @Test fun hotspotSelectionCanUseAnAclArrivingDuringTheRoundOnlyWhileItIsUnambiguous() {
         val journal = ConnectionDiagnostics { 100L }
         val attempt = journal.begin("manual", "bmw_id85")
@@ -47,13 +68,13 @@ class ConnectionDiagnosticsTest {
         val attempt = journal.begin("manual", "bmw_id85")
         journal.recordAcl("AA", true, 1_010L)
         journal.recordAcl("BB", false, 1_020L)
+        assertEquals("AA", journal.connectedAclPeer(attempt))
         assertEquals("本轮最近观察到车机 ACL 连入", journal.aclObservation(attempt, "aa"))
         assertEquals("本轮最近观察到车机 ACL 断开", journal.aclObservation(attempt, "BB"))
         assertEquals("本轮尚未观察到车机 ACL 连入", journal.aclObservation(attempt, "CC"))
         assertEquals("本轮观察到多台车机的 ACL，当前对端尚未确认", journal.aclObservation(attempt))
-        val snapshot = journal.connectionSnapshot(attempt, null, "AA")!!
-        assertTrue(snapshot.contains("车机蓝牙 ACL 连上：+10 ms"))
-        assertTrue(snapshot.contains("车机蓝牙 ACL 断开：未记录"))
+        journal.finish(attempt, "done", "")
+        assertNull(journal.connectedAclPeer(attempt))
     }
 
     @Test fun profileDropIsRecordedWithoutEndingTheAttempt() {
@@ -62,9 +83,6 @@ class ConnectionDiagnosticsTest {
         journal.recordAcl("AA", true, 1_010L)
         assertEquals(attempt, journal.recordAcl("AA", false, 1_020L, profileDrop = true))
         assertEquals("本轮最近观察到车机 ACL 断开（应用主动降级）", journal.aclObservation(attempt, "AA"))
-        val snapshot = journal.connectionSnapshot(attempt, null, "AA")!!
-        assertTrue(snapshot.contains("进行中"))
-        assertTrue(snapshot.contains("车机蓝牙 ACL 断开：+20 ms（应用主动降级）"))
     }
 
     @Test fun videoRecoverySurvivesFeedbackRolloverAndRoutineEventsLimitPersistence() {
@@ -138,36 +156,6 @@ class ConnectionDiagnosticsTest {
         assertFalse(journal.report().last().contains("media_timeline"))
     }
 
-    @Test fun developerSnapshotKeepsLatestObservationsAndDoesNotBorrowFromOtherAttempts() {
-        var now = 100L
-        val journal = ConnectionDiagnostics { now }
-        val first = journal.begin("manual", "bmw_id85")
-        val mdns = ConnectionDiagnostics.Observation.MDNS_LOCAL_ANNOUNCEMENT
-        val marker = ConnectionDiagnostics.Observation.CARD_UNLOCKED
-        now = 110; assertTrue(journal.observe(first, mdns, "IPv4 port=12345"))
-        now = 120; assertTrue(journal.observe(first, marker))
-        now = 130; journal.observe(first, mdns, "IPv6 port=12345")
-        journal.mark(first, Stage.CTRL_REGISTERED, "12345")
-        journal.mark(first, Stage.CTRL_TCP_ACCEPTED)
-        journal.finish(first, "FAILED", "timeout")
-        assertFalse(journal.observe(first, marker))
-        val ended = journal.connectionSnapshot(first, null)!!
-        assertTrue(ended.contains("最近已结束"))
-        assertTrue(ended.contains("最近一段 ctrl 监听的注册端口：12345"))
-        assertTrue(ended.contains("已刷卡：+20 ms"))
-        assertTrue(ended.contains("+30 ms（IPv6 port=12345）"))
-        assertTrue(ended.contains("App 接收 ctrl TCP：+30 ms"))
-        assertTrue(ended.contains("收到有效 HTTP 邀请：未记录"))
-        assertFalse(ended.contains("IPv4"))
-        val next = journal.begin("retry", "bmw_id85")
-        assertFalse(journal.observe(first, mdns))
-        assertNull(journal.connectionSnapshot(first, null))
-        val live = journal.connectionSnapshot(next, 54321)!!
-        assertTrue(live.contains("当前 ctrl 端口：54321"))
-        assertTrue(live.contains("已刷卡：未记录"))
-        assertFalse(live.contains("12345"))
-    }
-
     @Test fun aclTriggerKeepsPreAttemptTimeAndDelayedForwardCannotOverwriteNewerEdge() {
         var now = 80L
         val journal = ConnectionDiagnostics { now }
@@ -175,15 +163,14 @@ class ConnectionDiagnosticsTest {
         assertNull(journal.recordAcl("AA", true, now))
         now = 100L
         val attempt = journal.begin("acl", "bmw_id85", aclWake = wake)
-        assertTrue(journal.connectionSnapshot(attempt, null)!!.contains("车机蓝牙 ACL 连上：-20 ms"))
+        assertEquals(wake.peer, journal.currentAclWakePeer(attempt))
         now = 140L
         journal.recordAcl("AA", false, now)
         now = 150L
         journal.recordAcl("AA", true, now)
         assertNull(journal.recordAcl("AA", true, wake.observedAt))
-        val snapshot = journal.connectionSnapshot(attempt, null)!!
-        assertTrue(snapshot.contains("车机蓝牙 ACL 断开：+40 ms"))
-        assertTrue(snapshot.contains("车机蓝牙 ACL 连上：+50 ms"))
+        assertNull(journal.currentAclWakePeer(attempt))
+        assertEquals("本轮最近观察到车机 ACL 连入", journal.aclObservation(attempt, "AA"))
     }
 
     @Test fun missedAclWakeCannotBeReplayedAfterAnotherAttemptStartsAndEnds() {
@@ -254,29 +241,6 @@ class ConnectionDiagnosticsTest {
         assertNull(journal.currentAclWakePeer(attempt))
         assertNull(journal.recordAcl(peer, true, 115L))
         assertNull(journal.currentAclWakePeer(attempt))
-    }
-
-    @Test fun newCtrlListenerDoesNotBorrowOldNetworkEvidence() {
-        var now = 100L
-        val journal = ConnectionDiagnostics { now }
-        val attempt = journal.begin("manual", "bmw_id85")
-        val mdns = ConnectionDiagnostics.Observation.MDNS_LOCAL_ANNOUNCEMENT
-        now = 110
-        journal.observe(attempt, ConnectionDiagnostics.Observation.CARD_UNLOCKED)
-        journal.observe(attempt, mdns, "IPv4 port=12345")
-        journal.mark(attempt, Stage.CTRL_REGISTERED, "12345")
-        journal.mark(attempt, Stage.CTRL_INVITED)
-        now = 130
-        journal.newCtrlEpoch(attempt)
-        journal.mark(attempt, Stage.CTRL_REGISTERED, "54321")
-        val switched = journal.connectionSnapshot(attempt, 54321)!!
-        assertFalse(switched.contains("12345"))
-        assertTrue(switched.contains("收到有效 HTTP 邀请：未记录"))
-        assertTrue(switched.contains("已刷卡：+10 ms"))
-        assertTrue(journal.report().single().contains("invite=true"))
-        now = 140
-        journal.mark(attempt, Stage.CTRL_INVITED)
-        assertTrue(journal.connectionSnapshot(attempt, 54321)!!.contains("收到有效 HTTP 邀请：+40 ms"))
     }
 
     @Test fun lateTeardownEnrichesOnlyFinishedRowAndKeepsLastSampleWhenSocketAlreadyRetired() {

@@ -100,8 +100,9 @@ data class HeadUnitProfile(
     /** Pin ID6 to its own audio-first bootstrap; stale caches cannot mix receiver strategies.
      * Mercedes keeps the MB_D-PP reference policy, including MB_E-P models. */
     fun connectionPolicy(): HeadUnitProfile = when (id) {
+        // ID6 uses the targeted, one-shot BMW probe instead of the general outbound loop.
         "bmw_id6" -> copy(nbtAudioFirst = true, mbuxScreenBootstrap = false,
-            id9ScreenBootstrap = false, useScreenResourceLifecycle = true)
+            id9ScreenBootstrap = false, useScreenResourceLifecycle = true, allowOutboundIap2 = false)
         "mercedes_mbux" -> copy(nbtAudioFirst = false, mbuxScreenBootstrap = false,
             id9ScreenBootstrap = false, useScreenResourceLifecycle = true)
         else -> if (nbtAudioFirst) copy(nbtAudioFirst = false) else this

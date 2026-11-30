@@ -29,11 +29,12 @@ class BmwId6ProfileTest {
     @Test fun remoteAndCacheCannotReenableCompetingBootstrapOrDowngradeId6Policy() {
         val p = HeadUnitProfiles.BMW_ID6
         val stale = p.copy(nbtAudioFirst = false, id9ScreenBootstrap = true,
-            mbuxScreenBootstrap = true, useScreenResourceLifecycle = false)
+            mbuxScreenBootstrap = true, useScreenResourceLifecycle = false, allowOutboundIap2 = true)
         assertEquals(p, stale.connectionPolicy())
         assertEquals(listOf(p), RemoteProfiles.parse(RemoteProfiles.encode(listOf(p))))
         assertEquals(p, RemoteProfiles.parse("""[{"id":"bmw_id6","nbtAudioFirst":false,
-            "id9ScreenBootstrap":true,"mbuxScreenBootstrap":true,"useScreenResourceLifecycle":false}]""").single())
+            "id9ScreenBootstrap":true,"mbuxScreenBootstrap":true,"useScreenResourceLifecycle":false,
+            "allowOutboundIap2":true}]""").single())
         assertFalse(RemoteProfiles.canOverrideBuiltin(p.id, 10))
         assertTrue(RemoteProfiles.canOverrideBuiltin(p.id, 11))
     }

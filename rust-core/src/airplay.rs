@@ -15,12 +15,13 @@ use parking_lot::Mutex;
 
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 
 use crate::audio_out::AudioOut;
 use crate::bplist::{self, Value};
 use crate::pairing::{ControllerIdentity, PairSetupClient, PairVerifyClient, TlvTransport};
 use crate::rtsp::{ControlCipher, FeedbackFailure, RtspChannel, RtspEndCause};
+use crate::screen_session::{GrantedTransport, MainFrameSignal, ScreenSession};
 use crate::timing::TimingServer;
 use crate::{emit_log, emit_state};
 
@@ -644,7 +645,11 @@ pub async fn negotiate(
     p.pipeline.lock().wifi_id=wifi_iap_id;
     let initially_owned=modes.lock().screen_owned();
     p.pipeline.lock().screen_owned=Some(initially_owned);
-    let screen_session=Arc::new(crate::screen_session::ScreenSession {
+    let (first_frame_written, m2pro_first_frame) = if m2pro_handoff {
+        let (written, first_frame) = watch::channel(None);
+        (Some(MainFrameSignal { modes: modes.clone(), written }), Some(first_frame))
+    } else { (None, None) };
+    let screen_session=Arc::new(ScreenSession {
         control:channel.clone(), shutdown, wifi_iap_id, factory:factory.clone(), params:p.clone(), shared:shared_secret,
         software_receiver:p.desktop_receiver || !use_box_bootstrap(true, &info),
         uuid:main_screen_id.clone(),
@@ -653,6 +658,7 @@ pub async fn negotiate(
         bootstrap_event: if p.id9_screen_bootstrap { Some(event_for_bootstrap) } else { None },
         bootstrap_hids: if p.id9_screen_bootstrap { id9_hid_ids(&info, display_uuid.as_deref()) } else { Vec::new() },
         activated:std::sync::atomic::AtomicBool::new(false), resource_state:tokio::sync::Mutex::new(Default::default()),
+        first_frame_written,
     });
     let cluster = crate::cluster_screen::Commands::new(&info, &root, screen_session.clone(), session_info.setup_accepted_at, &mut keepalive.0);
     let (control_ui_tx, control_ui_rx) = mpsc::unbounded_channel();
@@ -740,19 +746,7 @@ pub async fn negotiate(
     let mgu_handoff = request_handoff && p.bmw_capabilities
         && (receiver_model == "MGU" || receiver_model.starts_with("MGU-"));
     if box_bootstrap && !p.desktop_receiver {
-        if m2pro_handoff {
-            let handoff_current = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
-                screen_session.shutdown.while_running(|| channel.while_session_live(|| {
-                    event_channel.while_event_open(|| crate::wifi_iap2::while_rtsp_live(wifi_iap_id, write))
-                })).flatten().flatten().flatten()
-            };
-            let requested = request_m2pro_handoff(&channel, &p.device_id, &handoff_current).await;
-            if !requested || screen_session.shutdown.requested() || !channel.session_is_live() ||
-                event_channel.while_event_open(|| ()).is_none() ||
-                crate::wifi_iap2::while_rtsp_live(wifi_iap_id, || ()).is_none() {
-                return Err("M2PRO Bluetooth handoff cancelled or session expired".into());
-            }
-        } else if p.skip_bluetooth_handoff {
+        if p.skip_bluetooth_handoff && !m2pro_handoff {
             emit_log("HANDOFF: disableBluetooth skipped by profile");
         } else if request_handoff && !mgu_handoff {
             let result=request_bluetooth_handoff(&channel, &p.device_id,
@@ -774,6 +768,18 @@ pub async fn negotiate(
             let screen = modes.lock().diagnostics();
             emit_log(&format!("M2PRO: control=RTSP#{rtsp_id} startup screen {screen}"));
         }
+    }
+    if let Some(first_frame) = m2pro_first_frame {
+        let session = screen_session.clone();
+        let event = event_channel.clone();
+        let device = p.device_id.clone();
+        emit_log(&format!("M2PRO: RTSP#{rtsp_id} disableBluetooth waiting for first screen frame"));
+        keepalive.0.push(crate::callback_context::spawn(async move {
+            let handoff_current = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+                event.while_event_open(|| crate::wifi_iap2::while_rtsp_live(wifi_iap_id, write)).flatten()
+            };
+            m2pro_handoff_after_screen(&session, &device, first_frame, &handoff_current).await;
+        }));
     }
 
     // On MGU the iPhone publishes the initial screen owner before asking the receiver
@@ -1015,6 +1021,33 @@ fn m2pro_endpoint_matches(
             pin.public_key.as_ref().is_none_or(|key| proof.verifies(key)),
         Ok(None) => can_learn,
         Err(_) => false,
+    }
+}
+
+async fn wait_for_m2pro_first_frame(
+    control: &RtspChannel, shutdown: &crate::shutdown::EngineShutdown,
+    first_frame: &mut watch::Receiver<Option<GrantedTransport>>,
+) -> Option<GrantedTransport> {
+    tokio::select! {
+        biased;
+        _ = shutdown.wait() => None,
+        _ = control.wait_for_session_end() => None,
+        changed = first_frame.changed() => changed.ok().and_then(|_| *first_frame.borrow_and_update()),
+    }
+}
+
+pub(crate) async fn m2pro_handoff_after_screen(
+    session: &ScreenSession, device: &str, mut first_frame: watch::Receiver<Option<GrantedTransport>>,
+    current: crate::rtsp::CheckedWrite<'_>,
+) {
+    let control = &session.control;
+    while let Some(frame) = wait_for_m2pro_first_frame(control, &session.shutdown, &mut first_frame).await {
+        emit_log(&format!("M2PRO: RTSP#{} first screen frame written connId={} grant={}; requesting Bluetooth handoff",
+            control.trace_id(), frame.connection_id, frame.revision));
+        let checked = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+            session.with_current_main_frame(frame, || current(write)).flatten()
+        };
+        if request_m2pro_handoff(control, device, &checked).await { return; }
     }
 }
 
@@ -1894,17 +1927,15 @@ mod shutdown_tests {
         }
     }
     #[tokio::test]
-    async fn m2pro_handoff_writes_once_and_does_not_retry_rejection() {
-        let (control, mut peer) = pair().await;
-        let server = crate::callback_context::spawn(async move {
-            let message = read_request(&mut peer).await;
-            let command = bplist::parse(&message.body).unwrap();
-            assert_eq!(command.get("type").and_then(Value::as_str), Some("disableBluetooth"));
-            peer.write_all(format!("RTSP/1.0 503 Rejected\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n", message.cseq().unwrap()).as_bytes()).await.unwrap();
-            assert!(tokio::time::timeout(Duration::from_millis(60), peer.read(&mut [0])).await.is_err());
-        });
-        assert!(request_m2pro_handoff(&control, "current-phone", &|write| Some(write())).await);
-        server.await.unwrap();
+    async fn m2pro_first_frame_cannot_trigger_after_shutdown_or_rtsp_end() {
+        for stop_engine in [false, true] {
+            let (control, _peer) = pair().await;
+            let shutdown = crate::shutdown::EngineShutdown::new();
+            let (written, mut first_frame) = watch::channel(None);
+            written.send_replace(Some(GrantedTransport { revision: 1, connection_id: 2 }));
+            if stop_engine { shutdown.request(false); } else { control.record_feedback_failure(); }
+            assert!(wait_for_m2pro_first_frame(&control, &shutdown, &mut first_frame).await.is_none());
+        }
     }
     #[tokio::test]
     async fn m2pro_handoff_never_writes_after_rtsp_end() {
@@ -4536,7 +4567,7 @@ fn spawn_keepalive_loops(
     KeepaliveTasks(tasks, None, None)
 }
 
-async fn run_feedback(
+pub(crate) async fn run_feedback(
     channel: &RtspChannel,
     wifi_iap_id: Option<u64>,
     pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>,

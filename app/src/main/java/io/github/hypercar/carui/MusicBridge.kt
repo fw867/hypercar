@@ -24,6 +24,7 @@ import io.github.hypercar.session.EngineCallbackGate
 import io.github.hypercar.shizuku.ShizukuTools
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
 
 internal class ReceiverPauseTarget<P, K>(val player: P, val token: K, val generation: Long, val switchRevision: Long) {
@@ -105,6 +106,8 @@ class MusicNotificationListener : NotificationListenerService() {
         if (connected !== this || !shouldListen()) return
         ensureAttached()
         notification?.let {
+            if (it.notification.category == android.app.Notification.CATEGORY_CALL ||
+                it.key == dialerCall.value?.popup?.id) refreshDialerCall()
             MusicBridge.onNotificationChanged(it.packageName)
             io.github.hypercar.navigation.AmapNavigation.posted(it)
         }
@@ -114,6 +117,7 @@ class MusicNotificationListener : NotificationListenerService() {
         if (connected !== this || !shouldListen()) return
         ensureAttached()
         notification?.let {
+            if (it.key == dialerCall.value?.popup?.id) refreshDialerCall()
             MusicBridge.onNotificationChanged(it.packageName)
             io.github.hypercar.navigation.AmapNavigation.removed(it)
         }
@@ -121,6 +125,16 @@ class MusicNotificationListener : NotificationListenerService() {
 
     private fun replayNavigation() {
         runCatching { activeNotifications?.let(io.github.hypercar.navigation.AmapNavigation::activeSnapshot) }
+        refreshDialerCall()
+    }
+
+    private fun readDialerCall() = runCatching {
+        DialerCallNotification.select(this, activeNotifications.orEmpty())
+    }.getOrNull()
+
+    private fun refreshDialerCall() {
+        val call = readDialerCall()
+        if (connected === this && shouldListen()) mutableDialerCall.value = call
     }
 
     private fun ensureAttached() {
@@ -147,6 +161,7 @@ class MusicNotificationListener : NotificationListenerService() {
     private fun disconnectNavigation() {
         if (connected !== this) return
         connected = null
+        mutableDialerCall.value = null
         io.github.hypercar.navigation.AmapNavigation.listenerDisconnected()
     }
 
@@ -155,6 +170,18 @@ class MusicNotificationListener : NotificationListenerService() {
         // Keep the system-granted listener separate from optional media work. requestUnbind
         // during an idle callback can race requestRebind and leave a bound but idle service.
         @Volatile private var connected: MusicNotificationListener? = null
+        private val mutableDialerCall = MutableStateFlow<DialerCallNotification?>(null)
+        internal val dialerCall = mutableDialerCall.asStateFlow()
+
+        internal fun dispatchCall(popup: CarCallPopup, action: CarCallAction, current: () -> Boolean) {
+            val listener = connected ?: return
+            val expected = dialerCall.value?.takeIf { it.popup == popup } ?: return
+            main.post {
+                if (connected !== listener || !shouldListen() || !current()) return@post
+                val latest = listener.readDialerCall()
+                if (latest != null && latest == expected && current()) runCatching { latest.intent(action)?.send() }
+            }
+        }
 
         internal fun hasNavigationNotification(provider: MapProvider): Boolean? {
             val listener = connected ?: return null
@@ -172,6 +199,7 @@ class MusicNotificationListener : NotificationListenerService() {
             HyperCarRepo.hasCurrentSession
 
         private fun pauseListening() {
+            mutableDialerCall.value = null
             val listener = connected ?: return
             if (MusicBridge.isAttachedTo(listener)) {
                 MusicBridge.detach("连接监听已暂停")

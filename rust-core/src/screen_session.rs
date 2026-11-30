@@ -1,7 +1,7 @@
 //! Video stream creation and pump control, shared by default and resource-driven sessions.
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use parking_lot::Mutex;
-use tokio::sync::{mpsc,oneshot};
+use tokio::sync::{mpsc,oneshot,watch};
 use crate::{airplay::{self,AirplayParams,SocketProvider},bplist::{self,Value},rtsp::RtspChannel,screen::{ScreenSender,ScreenCipher}};
 
 #[path = "setup_stream.rs"]
@@ -11,6 +11,12 @@ pub(crate) mod setup_stream;
 pub(crate) struct GrantedTransport {
     pub revision: u64,
     pub connection_id: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct MainFrameSignal {
+    pub modes: Arc<Mutex<crate::modes::Modes>>,
+    pub written: watch::Sender<Option<GrantedTransport>>,
 }
 
 pub(crate) struct TransportMonitor {
@@ -45,11 +51,25 @@ pub struct ScreenSession {
     pub activated: AtomicBool,
     pub(crate) transport_failures: tokio::sync::watch::Sender<Option<GrantedTransport>>,
     pub(crate) resource_state: tokio::sync::Mutex<crate::screen_resource::ResourceStream>,
+    pub(crate) first_frame_written: Option<MainFrameSignal>,
 }
 
 impl ScreenSession {
     pub(crate) fn session_is_live(&self) -> bool {
         !self.shutdown.requested() && self.control.session_is_live()
+    }
+
+    pub(crate) fn with_current_main_frame<T>(&self, frame: GrantedTransport, write: impl FnOnce() -> T) -> Option<T> {
+        let modes = self.first_frame_written.as_ref()?.modes.lock();
+        if !modes.can_restore_screen(frame.revision) { return None; }
+        // Match the pump's modes -> pipeline lock order and hold both through try_write.
+        let pipeline = self.params.pipeline.lock();
+        if !self.owned.load(Ordering::Acquire)
+            || pipeline.main_video_connection.as_ref().is_none_or(|main| main.id != frame.connection_id)
+        {
+            return None;
+        }
+        self.shutdown.while_running(|| self.control.while_session_live(write)).flatten()
     }
 
     pub async fn open(&self) -> Result<ScreenSender,String> {
@@ -98,6 +118,7 @@ impl ScreenSession {
         sender.attach_diagnostics(self.params.pipeline.clone(),conn_id as u64);
         if self.params.carwith_stretch { sender.set_display_target(self.display.0,self.display.1); }
         sender.set_ownership(self.owned.clone());
+        sender.first_frame_written = self.first_frame_written.clone();
         if self.params.screen_resource_lifecycle {
             sender.transport_monitor = Some(TransportMonitor {
                 control: self.control.clone(), shutdown: self.shutdown.clone(),

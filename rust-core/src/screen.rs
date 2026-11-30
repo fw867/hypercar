@@ -172,6 +172,7 @@ pub struct ScreenSender {
     ownership: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     resource_grant: Option<(std::sync::Arc<parking_lot::Mutex<crate::modes::Modes>>,u64)>,
     pub(crate) transport_monitor: Option<crate::screen_session::TransportMonitor>,
+    pub(crate) first_frame_written: Option<crate::screen_session::MainFrameSignal>,
     source_frames: u64,
     ownership_skips: u64,
     sync_skips: u64,
@@ -227,6 +228,7 @@ impl ScreenSender {
             ownership: None,
             resource_grant: None,
             transport_monitor: None,
+            first_frame_written: None,
             source_frames: 0,
             ownership_skips: 0,
             sync_skips: 0,
@@ -570,6 +572,14 @@ impl ScreenSender {
         self.source_frames += 1;
         self.last_source = Some(tokio::time::Instant::now());
         let owned = self.observe_owner();
+        // Capture the grant before config/frame writes can yield. A later grant cannot
+        // authorize the completion of this frame on the old stream.
+        let handoff_frame = self.first_frame_written.as_ref().filter(|signal| owned && !signal.written.is_closed())
+            .zip(self.connection_id()).and_then(|(signal, connection_id)| {
+                let modes = signal.modes.lock();
+                let revision = self.resource_grant.as_ref().map_or_else(|| modes.screen_grant_generation(), |(_, rev)| *rev);
+                modes.can_restore_screen(revision).then_some(crate::screen_session::GrantedTransport { revision, connection_id })
+            });
         let cutoff = self.keyframe_trace.as_ref().map_or(0, |t| t.watermark());
         let nals = if owned || cutoff != 0 { annexb_nals(annexb) } else { Vec::new() };
         let sync_frame = keyframe::sync_frame(self.codec, &nals);
@@ -713,6 +723,13 @@ impl ScreenSender {
         self.bytes = self.bytes.wrapping_add(plain.len() as u64);
         self.frames_since_keep_alive = self.frames_since_keep_alive.wrapping_add(1);
         self.bytes_since_keep_alive = self.bytes_since_keep_alive.wrapping_add(plain.len() as u64);
+        if let (Some(signal), Some(frame)) = (&self.first_frame_written, handoff_frame) {
+            signal.written.send_if_modified(|last| {
+                if *last == Some(frame) { return false; }
+                *last = Some(frame);
+                true
+            });
+        }
         Ok(true)
     }
 
@@ -1113,10 +1130,18 @@ mod tests {
         let (mut peer, _) = listener.accept().await.unwrap();
         let (_r, write) = client.into_split();
         let mut sender = ScreenSender::new(write, ScreenCipher::ChaCha([7; 32]), 1920, 560, true);
+        let (written, mut first_frame) = tokio::sync::watch::channel(None);
+        let modes = Arc::new(parking_lot::Mutex::new(crate::modes::Modes::initial()));
+        let revision = modes.lock().screen_grant_generation();
+        sender.attach_diagnostics(Arc::new(parking_lot::Mutex::new(crate::pipeline::Pipeline::new())), 7);
+        sender.first_frame_written = Some(crate::screen_session::MainFrameSignal { modes, written });
         sender.send_video_annexb(&[0, 0, 0, 1, 0x41, 9], 1000).await.unwrap();
         assert_eq!(sender.frames_sent(), 0);
+        assert!(!first_frame.has_changed().unwrap());
         let access_unit = [0,0,0,1,0x67,0x42,0,0x1f, 0,0,0,1,0x68,1, 0,0,0,1,0x65,2];
         sender.send_video_annexb(&access_unit, 2000).await.unwrap();
+        assert!(first_frame.has_changed().unwrap());
+        assert_eq!(*first_frame.borrow_and_update(), Some(crate::screen_session::GrantedTransport { revision, connection_id: 7 }));
         let mut header = [0u8; 128];
         peer.read_exact(&mut header).await.unwrap();
         assert_eq!(header[4], OP_CONFIG);
@@ -1141,6 +1166,7 @@ mod tests {
         assert_eq!(sender.frames_sent(), 1);
         sender.send_video_annexb(&access_unit, 5000).await.unwrap();
         assert_eq!(sender.frames_sent(), 2);
+        assert!(!first_frame.has_changed().unwrap());
         assert_eq!(sender.source_frames, 5);
         assert_eq!(sender.ownership_skips, 1);
         assert_eq!(sender.sync_skips, 2);

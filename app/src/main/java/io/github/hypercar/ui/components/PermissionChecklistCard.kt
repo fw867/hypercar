@@ -56,6 +56,7 @@ import io.github.hypercar.ui.theme.TextSecondary
 @Composable
 fun PermissionChecklistCard(
     summary: PermissionSummary,
+    selfDrawn: Boolean,
     locationServiceOn: Boolean,
     onRequest: (PermGroup) -> Unit,
     onRequestAll: () -> Unit,
@@ -75,12 +76,13 @@ fun PermissionChecklistCard(
     // 卡片是否显示：必需项缺失，或还有可优化的项
     val overlayMissing = !summary.overlay
     val batteryMissing = !summary.batteryWhitelisted
-    if (requiredMissing == 0 && !overlayMissing && !batteryMissing && summary.notificationAccess) return
+    val phoneMissing = selfDrawn && !summary.phoneState
+    if (requiredMissing == 0 && !phoneMissing && !overlayMissing && !batteryMissing && summary.notificationAccess) return
 
     // 可选项（自启动/电池）在 HyperOS 上无法回读，用户可主动收起，避免首页常年挂卡
     val context = LocalContext.current
     var optionalDismissed by remember { mutableStateOf(summary.optionalDismissed) }
-    if (requiredMissing == 0 && optionalDismissed) return
+    if (requiredMissing == 0 && !phoneMissing && optionalDismissed) return
 
     GlassPanel(
         modifier = modifier.fillMaxWidth(),
@@ -151,6 +153,15 @@ fun PermissionChecklistCard(
                 onClick = { onRequest(PermGroup.Notification) },
             )
         }
+        if (selfDrawn) {
+            StatusRow(
+                title = "电话状态",
+                detail = "用于自绘界面的来电与通话弹窗",
+                granted = summary.phoneState,
+                required = false,
+                onClick = { onRequest(PermGroup.PhoneState) },
+            )
+        }
         // Music metadata is optional and must not block CarWith or video connection.
         StatusRow(
             title = "通知使用权（音乐卡片）",
@@ -212,7 +223,7 @@ fun PermissionChecklistCard(
             )
         }
 
-        if (requiredMissing == 0) {
+        if (requiredMissing == 0 && !phoneMissing) {
             // 必需项已齐备：给用户一个收起入口（这两项的状态我们永远读不到）
             Spacer(modifier = Modifier.height(4.dp))
             Text(
@@ -229,10 +240,14 @@ fun PermissionChecklistCard(
             )
         }
 
-        if (requiredMissing > 0) {
+        if (requiredMissing > 0 || phoneMissing) {
             Spacer(modifier = Modifier.height(14.dp))
             CapsuleButton(
-                text = "一键授予必需权限",
+                text = when {
+                    !phoneMissing -> "一键授予必需权限"
+                    requiredMissing == 0 -> "申请电话状态权限"
+                    else -> "一键申请权限"
+                },
                 onClick = onRequestAll,
                 modifier = Modifier.fillMaxWidth(),
                 filled = true,

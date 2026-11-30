@@ -40,25 +40,28 @@ class CarBluetoothReceiver : BroadcastReceiver() {
         }
         val app = context.applicationContext
         // 每次都读开关：进程可能刚被广播冷启动，无内存缓存可依赖
-        if (!SettingsStore.autoConnect && !HyperCarRepo.hasCurrentSession) return
+        val shouldForward = SettingsStore.autoConnect || HyperCarRepo.hasCurrentSession
 
         val device = deviceOf(intent)
         if (device == null) {
-            Log.i(TAG, "ACL 广播缺少 EXTRA_DEVICE——放弃")
+            if (shouldForward) Log.i(TAG, "ACL 广播缺少 EXTRA_DEVICE——放弃")
             return
         }
         val transport = intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_AUTO)
         val deviceType = runCatching { device.type }.getOrDefault(BluetoothDevice.DEVICE_TYPE_UNKNOWN)
         if (!CarAclPolicy.isClassicCarLink(transport, deviceType)) {
-            Log.i(TAG, "忽略 LE ACL：数字钥匙/近场连接不触发或结束 CarPlay")
+            if (shouldForward) Log.i(TAG, "忽略 LE ACL：数字钥匙/近场连接不触发或结束 CarPlay")
             return
         }
         // address/name 都要 BLUETOOTH_CONNECT；拿不到（或拿到占位 MAC）无法判断是否目标车机
         val address = runCatching { device.address }.getOrNull()
         if (address == null || address.equals(PLACEHOLDER_MAC, ignoreCase = true)) {
-            Log.i(TAG, "拿不到蓝牙 address（缺 BLUETOOTH_CONNECT？）——放弃")
+            if (shouldForward) Log.i(TAG, "拿不到蓝牙 address（缺 BLUETOOTH_CONNECT？）——放弃")
             return
         }
+        val observedAt = SystemClock.elapsedRealtime()
+        HyperCarRepo.recordLiveCarAcl(address, connected, observedAt)
+        if (!shouldForward) return
         val forwardAcl = connected || HyperCarRepo.onCarAclDisconnected(address, BtProfiles.isSelfDrop(address))
         val name = runCatching { device.name }.getOrNull()
         if (!isTargetCar(device, address, name)) {
@@ -69,7 +72,7 @@ class CarBluetoothReceiver : BroadcastReceiver() {
         // 系统随即广播 ACL 断开——那不是下车，是**我们自己干的**。放行会立刻拆掉刚建的
         // 会话，并与前台服务的 ACTION_STOP 串成刷屏回环（历史故障）。
         if (!forwardAcl) {
-            val now = SystemClock.elapsedRealtime()
+            val now = observedAt
             HyperCarRepo.recordProfileDropAcl(address, now)
             if (now - lastSelfDropLogAt > SELF_DROP_LOG_THROTTLE_MILLIS) {
                 lastSelfDropLogAt = now
@@ -85,7 +88,7 @@ class CarBluetoothReceiver : BroadcastReceiver() {
         // 转交会话层：connected 区分上车/下车。handler 内部决定 startForegroundService/stop，
         // 并做会话重活。这里只兜底捕获异常（如 ForegroundServiceStartNotAllowedException——
         // Android 12+ 后台 FGS 豁免靠 SYSTEM_ALERT_WINDOW，用户没授悬浮窗时会被拦，只记日志不崩）。
-        runCatching { handler(app, device, connected, SystemClock.elapsedRealtime(), null) }
+        runCatching { handler(app, device, connected, observedAt, null) }
             .onFailure { t ->
                 Log.e(
                     TAG,

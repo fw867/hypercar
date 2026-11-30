@@ -91,9 +91,7 @@ internal fun DltViewerSection() {
             Text("UDP ${status.packets} 包 · DLT ${status.messages} 条" +
                 " · 不支持或截断 ${status.unsupported} 包 · 超出容量 ${status.omitted} 条",
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            Text("使用下方连接实验按钮打点。停止后可导出，开始新一轮会清空上轮记录。",
-                color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            if (status.markersOnly) Text("组播监听已结束，下方打点仍会加入本轮记录。",
+            Text("停止后可导出，开始新一轮会清空上轮记录。",
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
             CapsuleButton("导出原始 .dlt", enabled = !status.active && !exporting && status.bytes > 0,
                 onClick = { save.launch("hypercar-${System.currentTimeMillis()}.dlt") })

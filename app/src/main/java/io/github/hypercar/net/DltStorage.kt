@@ -5,7 +5,6 @@ import java.nio.ByteOrder
 
 /** DLT v1 storage headers wrap the original wire messages without re-encoding their payloads. */
 internal object DltStorage {
-    private val appId = "HCAR".encodeToByteArray()
     private val storageMagic = byteArrayOf(0x44, 0x4c, 0x54, 1)
 
     fun records(bytes: ByteArray, size: Int, epochMs: Long): List<ByteArray>? {
@@ -26,18 +25,6 @@ internal object DltStorage {
             offset += length
         }
         return records
-    }
-
-    fun marker(message: String, epochMs: Long, counter: Int): ByteArray {
-        val utf8 = message.encodeToByteArray()
-        val length = 4 + 4 + 10 + 4 + 2 + utf8.size + 1
-        require(length <= 0xffff)
-        return storageHeader(epochMs, appId, length)
-            .order(ByteOrder.BIG_ENDIAN)
-            .put(0x25).put(counter.toByte()).putShort(length.toShort())
-            .put(appId).put(0x41).put(1).put(appId).put("MARK".encodeToByteArray())
-            .order(ByteOrder.LITTLE_ENDIAN)
-            .putInt(0x8200).putShort((utf8.size + 1).toShort()).put(utf8).put(0).array()
     }
 
     private fun storageHeader(epochMs: Long, ecu: ByteArray, length: Int): ByteBuffer =

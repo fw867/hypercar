@@ -64,9 +64,7 @@ import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -245,130 +243,14 @@ private fun DeveloperModeSection(menuVisible: Boolean) {
                 Text("显示开发者菜单", color = TextPrimary, style = MaterialTheme.typography.bodyLarge)
                 Text("在设置首页显示开发者菜单", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
             }
-            Switch(checked = menuVisible, onCheckedChange = {
-                if (!it) HyperCarRepo.disarmBmwCaffExperiment()
-                SettingsStore.developerMenuVisible = it
-            })
+            Switch(checked = menuVisible, onCheckedChange = { SettingsStore.developerMenuVisible = it })
         }
     }
 }
 
 @Composable
 private fun DeveloperMenuSection() {
-    val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboardManager.current
-    val oldDeviceReadiness by HyperCarRepo.oldDeviceReadiness.collectAsStateWithLifecycle()
-    var copying by remember { mutableStateOf(false) }
-    var experimentResult by rememberSaveable { mutableStateOf<String?>(null) }
-    var sending by remember { mutableStateOf(false) }
-    var result by rememberSaveable { mutableStateOf<String?>(null) }
-    val armedTarget by HyperCarRepo.armedBmwCaffExperiment.collectAsStateWithLifecycle()
-    var armError by remember { mutableStateOf<String?>(null) }
-    var dialing by remember { mutableStateOf(false) }
-    var dialResult by rememberSaveable { mutableStateOf<String?>(null) }
     DltViewerSection()
-    SectionLabel("车机发现诊断")
-    GlassPanel(contentPadding = PaddingValues(16.dp)) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("等待车机邀请时，手动补发当前服务的通告。不重新注册服务，也不更换端口。",
-                color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            CapsuleButton(if (sending) "发送中…" else "重发 mDNS 通告", enabled = !sending && !dialing, onClick = send@{
-                if (sending || dialing) return@send
-                sending = true
-                result = null
-                scope.launch {
-                    try {
-                        result = HyperCarRepo.resendCtrlMdnsAnnouncement()
-                    } finally {
-                        sending = false
-                    }
-                }
-            })
-            result?.let { Text(it, color = TextPrimary, style = MaterialTheme.typography.bodySmall) }
-        }
-    }
-    SectionLabel("宝马 iD8.5 主动拨号实验")
-    GlassPanel(contentPadding = PaddingValues(16.dp)) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("显示菜单不改变正常连接。准备实验后，在首页手动发起的新一轮才会暂停自动 …caff，自动上车和自动重连不受影响。",
-                color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            CapsuleButton(if (armedTarget != null) "取消准备" else "准备下一轮手动实验", enabled = !dialing && !sending, onClick = {
-                dialResult = null
-                armError = if (armedTarget == null) HyperCarRepo.armBmwCaffExperiment() else {
-                    HyperCarRepo.disarmBmwCaffExperiment()
-                    null
-                }
-            })
-            if (armedTarget != null) {
-                Text("已准备：到首页手动发起连接；隐藏菜单会取消尚未开始的实验。",
-                    color = TextPrimary, style = MaterialTheme.typography.bodySmall)
-            }
-            armError?.let { Text(it, color = TextPrimary, style = MaterialTheme.typography.bodySmall) }
-            Text("实验开始后，可以先重发 mDNS。重发与拨号不能同时进行；车机邀请已应答但仍在等 Wi-Fi 地址确认时，不拨号，也不消耗机会。只有目标车机的经典蓝牙仍在线时才能拨号，本轮最多一次。离开本页不会中断已经开始的拨号，可在诊断日志查看结果。",
-                color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            CapsuleButton(if (dialing) "探测中…" else "主动拨号 …caff", enabled = !dialing && !sending, onClick = dial@{
-                if (dialing || sending) return@dial
-                dialing = true
-                dialResult = null
-                scope.launch {
-                    try {
-                        dialResult = HyperCarRepo.dialBmwCaffManually()
-                    } finally {
-                        dialing = false
-                    }
-                }
-            })
-            dialResult?.let { Text(it, color = TextPrimary, style = MaterialTheme.typography.bodySmall) }
-        }
-    }
-    SectionLabel("连接实验")
-    GlassPanel(contentPadding = PaddingValues(16.dp)) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            val readiness = oldDeviceReadiness
-            val message = if (readiness == null) "等待连接时显示旧设备就绪状态"
-            else if (readiness.ready) "已就绪，可以点车机里的旧设备 CarPlay"
-            else "等待 ${buildList {
-                if (readiness.network == null) add("车机 Wi-Fi 绑定")
-                if (readiness.srv == null) add("观察到当前 SRV")
-                if (readiness.connectable != true) add("蓝牙可连接")
-                if (!readiness.rfcommAccepting) add("iAP2 入站监听开放")
-            }.joinToString("、")}"
-            Text(message, color = if (readiness?.ready == true) MintGreen else TextSecondary,
-                style = MaterialTheme.typography.bodyMedium)
-            Text("刷卡解锁后和点旧设备 CarPlay 前分别打点。诊断日志会记录点击前 15 秒、点击后 30 秒的发现和邀请证据。",
-                color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            CapsuleButton("已刷卡", onClick = {
-                experimentResult = HyperCarRepo.markConnectionExperiment(HyperCarRepo.ExperimentMarker.CARD_UNLOCKED)
-            })
-            CapsuleButton("即将点旧设备 CarPlay", onClick = {
-                experimentResult = HyperCarRepo.markConnectionExperiment(HyperCarRepo.ExperimentMarker.ABOUT_TO_SELECT_CARPLAY)
-            })
-            CapsuleButton("旧设备 CarPlay 报错", onClick = {
-                experimentResult = HyperCarRepo.markConnectionExperiment(HyperCarRepo.ExperimentMarker.OLD_CARPLAY_ERROR)
-            })
-            CapsuleButton("在连接新设备列表点手机", onClick = {
-                experimentResult = HyperCarRepo.markConnectionExperiment(HyperCarRepo.ExperimentMarker.NEW_LIST_PHONE_SELECTED)
-            })
-            CapsuleButton("复制本轮连接快照", enabled = !copying, onClick = copy@{
-                if (copying) return@copy
-                copying = true
-                scope.launch {
-                    try {
-                        val snapshot = HyperCarRepo.latestConnectionSnapshot()
-                        experimentResult = if (snapshot == null) {
-                            "暂无连接快照，请先发起一次连接"
-                        } else {
-                            clipboard.setText(AnnotatedString(snapshot))
-                            "已复制本轮连接快照"
-                        }
-                    } finally {
-                        copying = false
-                    }
-                }
-            })
-            experimentResult?.let { Text(it, color = TextPrimary, style = MaterialTheme.typography.bodySmall) }
-        }
-    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -755,12 +637,11 @@ private fun PermissionSettingsSection() {
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { version++ }
-    val carCallPermissions = remember(version) {
-        arrayOf(android.Manifest.permission.READ_PHONE_STATE, android.Manifest.permission.CALL_PHONE).filter {
-            context.checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
-        }
-    }
     val carCallAccess = remember(version) { io.github.hypercar.iap2.Iap2InCallService.access(context) }
+    val missingPhonePermissions = buildList {
+        if (!carCallAccess.phoneState) add(Manifest.permission.READ_PHONE_STATE)
+        if (!carCallAccess.callPhone) add(Manifest.permission.CALL_PHONE)
+    }
 
     val essentialsOk = missing.isEmpty()
     val missingNames = buildList {
@@ -849,19 +730,16 @@ private fun PermissionSettingsSection() {
                 onClick = { io.github.hypercar.carui.MusicBridge.openAccessSettings(context) },
             )
             InfoRow(
-                label = "宝马 ID8.5 车机拨号",
-                value = if (carCallAccess.canDial) "电话权限已授予" else "授权电话权限",
-                onClick = {
-                    if (carCallPermissions.isEmpty()) AppPermissions.openAppDetails(context)
-                    else launcher.launch(carCallPermissions.toTypedArray())
-                },
-            )
-            InfoRow(
-                label = "宝马 ID8.5 接听与挂断",
+                label = "电话状态",
                 value = when {
-                    carCallAccess.canManage -> "Telecom 已授权"
-                    carCallAccess.manageOngoingCalls -> "需要电话状态权限"
-                    else -> "系统未提供控制授权"
+                    !carCallAccess.phoneState -> "申请权限"
+                    !carCallAccess.callPhone -> "补授拨号权限"
+                    carCallAccess.canManage -> "已授予 · 支持系统通话控制"
+                    else -> "已授予 · 系统通话控制未授权"
+                },
+                onClick = {
+                    if (missingPhonePermissions.isEmpty()) AppPermissions.openAppDetails(context)
+                    else launcher.launch(missingPhonePermissions.toTypedArray())
                 },
             )
             InfoRow(

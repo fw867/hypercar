@@ -11,7 +11,8 @@ class BmwCaffProbeTest {
 
     @Test fun capturedCloseStaysWithDialAfterPromotion() {
         val probe = BmwCaffProbe(1)
-        assertEquals(dial, probe.poll("BMW", 0, false, manual = true))
+        assertEquals(wait, probe.poll("BMW", 0, false))
+        assertEquals(dial, probe.poll("BMW", BmwCaffProbe.NORMAL_GRACE_MS, false))
         assertTrue(probe.recordSdp(true))
         var closed = false
         val owners = RfcommConnections<java.io.Closeable>()
@@ -93,23 +94,6 @@ class BmwCaffProbeTest {
         assertEquals(dial, q.poll("BMW", 15_000, true))
     }
 
-    @Test fun manualDialSkipsGraceButStillRequiresOnlinePeerAndConsumesOneOpportunity() {
-        val p = BmwCaffProbe(1)
-        assertEquals(wait, p.poll(null, 100, ctrlReady = true, manual = true))
-        assertFalse(p.attempted)
-        assertEquals(dial, p.poll("BMW", 101, ctrlReady = true, manual = true))
-        assertTrue(p.attempted)
-        assertEquals(wait, p.poll("BMW", 102, ctrlReady = true, manual = true))
-        assertEquals(wait, p.poll("BMW", 20_000, ctrlReady = false))
-    }
-
-    @Test fun cancelledProbeCannotBeStartedManually() {
-        val p = BmwCaffProbe(1)
-        p.cancel()
-        assertEquals(wait, p.poll("BMW", 101, ctrlReady = false, manual = true))
-        assertFalse(p.attempted)
-    }
-
     @Test fun realInviteOrInboundCancelsEvenBeforeExtendedGraceExpires() {
         val p = BmwCaffProbe(1)
         assertEquals(extended, p.poll("BMW", 0, true))
@@ -125,6 +109,13 @@ class BmwCaffProbeTest {
         assertNull(BmwCaffProbe.target("bmw_id85", null, "HEADSET", bonded, cars))
         assertNull(BmwCaffProbe.target("bmw_id85", "OLD", null, bonded, cars))
         assertNull(BmwCaffProbe.target("bmw_id9", "CAR", null, bonded, cars))
+    }
+
+    @Test fun id6OnlyUsesAnExplicitlySelectedBondedDevice() {
+        val bonded = setOf("CAR", "OTHER")
+        assertEquals("CAR", BmwCaffProbe.target("bmw_id6", "car", "OTHER", bonded, setOf("CAR")))
+        assertNull(BmwCaffProbe.target("bmw_id6", null, "CAR", bonded, setOf("CAR")))
+        assertNull(BmwCaffProbe.target("bmw_id6", "MISSING", "CAR", bonded, setOf("CAR")))
     }
     @Test fun requiresContinuousClassicProfileAndOnlyQueriesOncePerAttempt() {
         val probe = BmwCaffProbe(4)

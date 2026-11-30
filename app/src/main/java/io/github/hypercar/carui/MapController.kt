@@ -47,6 +47,8 @@ object MapController {
     private var moved = false
     private var exitGesture = false
     private var suppressedGesture = false
+    private var pressedCall: MapCallPopup? = null
+    private var pressedCallAction: CarCallAction? = null
     private var wakingControl = false
     private var pressedOverlay: MapHomeOverlay? = null
     private var pressedControl: MapControl? = null
@@ -109,7 +111,7 @@ object MapController {
         try {
             c.startEncoder()
             val surface = c.encoderSurface ?: error("地图编码器没有 InputSurface")
-            val overlay = MapHomeOverlay(c, surface, W, H) { error ->
+            val overlay = MapHomeOverlay(ctx, c, surface, W, H) { error ->
                 HyperCarRepo.log("CARUI-MAP: 地图画面合成失败 ${error.message}")
                 scope.launch { transitions.withLock { if (mapCaster === c && mapActive) exit() } }
             }
@@ -204,7 +206,22 @@ object MapController {
 
     internal fun overlayKey(key: CarConsoleKey): Boolean {
         val caster = mapCaster ?: return false
-        return mapOverlay?.key(key) { control -> requestControl(caster, control) } == true
+        val overlay = mapOverlay ?: return false
+        val page = touchPage.snapshot()
+        return overlay.callKey(key) { call, action ->
+            dispatchCall(overlay, page, call, action) { true }
+        } || overlay.key(key) { control -> requestControl(caster, control) }
+    }
+
+    private fun dispatchCall(
+        overlay: MapHomeOverlay, page: CarTouchPage.Stamp, call: CarCallPopup, action: CarCallAction,
+        grantCurrent: () -> Boolean,
+    ) {
+        val context = appContext ?: return
+        call.dispatch(context, action) {
+            fullscreenInputActive && touchPage.snapshot() == page && mapOverlay === overlay &&
+                CarReceiverUi.state.value.screenOwned != false && grantCurrent()
+        }
     }
 
     private fun requestControl(caster: SpikeCaster, action: MapControl) {
@@ -241,7 +258,28 @@ object MapController {
                 else if (injectedPage == page) cancelInjectedTouch()
             }
         }
-        if (masked == MotionEvent.ACTION_DOWN) suppressedGesture = false
+        if (masked == MotionEvent.ACTION_DOWN) {
+            suppressedGesture = false
+            pressedCall = mapOverlay?.shownCall?.takeIf { it.contains(x, y) }
+            pressedCallAction = pressedCall?.actionAt(x, y)
+        }
+        pressedCall?.let { popup ->
+            when (masked) {
+                MotionEvent.ACTION_MOVE -> if (popup.actionAt(x, y) != pressedCallAction) pressedCallAction = null
+                MotionEvent.ACTION_POINTER_DOWN -> pressedCallAction = null
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val pressed = pressedCallAction
+                    pressedCall = null
+                    pressedCallAction = null
+                    val overlay = mapOverlay
+                    if (masked == MotionEvent.ACTION_UP && overlay != null && overlay.shownCall == popup &&
+                        pressed != null && popup.actionAt(x, y) == pressed) {
+                        dispatchCall(overlay, page, popup.call, pressed, grantCurrent)
+                    }
+                }
+            }
+            return true
+        }
         if (suppressedGesture) {
             if (masked == MotionEvent.ACTION_UP || masked == MotionEvent.ACTION_CANCEL) suppressedGesture = false
             return true

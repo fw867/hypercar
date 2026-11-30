@@ -47,6 +47,7 @@ object StartupRequirements {
                 PermGroup.Location -> "授予定位权限"
                 PermGroup.Notification -> "允许通知权限"
                 PermGroup.Microphone -> "授予麦克风权限"
+                PermGroup.PhoneState -> "授予电话状态权限"
             }
         },
         bluetoothEnabled = runCatching {

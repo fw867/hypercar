@@ -15,6 +15,8 @@ import android.telecom.InCallService
 import android.telecom.PhoneAccount
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -25,7 +27,7 @@ class Iap2InCallService : InCallService() {
 
     override fun onBind(intent: Intent): IBinder? = super.onBind(intent)?.also {
         active = this
-        reports = null
+        reports.value = null
         confirmedIdleAt = null
     }
 
@@ -61,7 +63,7 @@ class Iap2InCallService : InCallService() {
     private fun clear() {
         if (active === this) {
             active = null
-            reports = null
+            reports.value = null
         }
         entries.forEach { (call, entry) -> call.unregisterCallback(entry.callback) }
         entries.clear()
@@ -70,7 +72,7 @@ class Iap2InCallService : InCallService() {
     private fun publish() {
         if (active === this) {
             if (entries.isNotEmpty()) confirmedIdleAt = null
-            reports = entries.mapNotNull { (call, entry) -> call.report(entry.id) }
+            reports.value = entries.mapNotNull { (call, entry) -> call.report(entry.id) }
                 .takeIf { it.size == entries.size }
         }
     }
@@ -173,11 +175,12 @@ class Iap2InCallService : InCallService() {
         private val handler by lazy { Handler(Looper.getMainLooper()) }
         private val pending = AtomicBoolean()
         @Volatile private var active: Iap2InCallService? = null
-        @Volatile private var reports: List<Iap2CallReport>? = null
+        private val reports = MutableStateFlow<List<Iap2CallReport>?>(null)
+        internal val callReports = reports.asStateFlow()
         @Volatile private var confirmedIdleAt: Long? = null
         private var lastDialAt: Long? = null
 
-        internal fun snapshot(): List<Iap2CallReport>? = reports ?: confirmedIdleAt
+        internal fun snapshot(): List<Iap2CallReport>? = reports.value ?: confirmedIdleAt
             ?.takeIf { millis() - it < 2_500 }?.let { emptyList() }
 
         internal fun hasPhoneStatePermission(context: Context): Boolean =
@@ -195,12 +198,12 @@ class Iap2InCallService : InCallService() {
 
         internal fun dispatch(context: Context, command: Iap2CallCommand, current: () -> Boolean) {
             val service = active
-            val expected = reports
+            val expected = reports.value
             val received = millis()
             if (command !is Iap2CallCommand.Dial && (service == null || expected.isNullOrEmpty())) return
             if (!pending.compareAndSet(false, true)) return
             if (!handler.post {
-                fun mayApply() = millis() - received < 1_000 && active === service && reports == expected && current()
+                fun mayApply() = millis() - received < 1_000 && active === service && reports.value == expected && current()
                 try {
                     runCatching {
                         if (mayApply() && access(context).allows(command) && mayApply()) {

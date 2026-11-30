@@ -301,18 +301,17 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit) {
         HyperCarRepo.onDegradedPermissionResult()
     }
 
-    // 首启自动申请一次必需权限（只一次）：HyperOS 对侧载应用默认拒绝通知等，
+    // 首启自动申请一次权限：HyperOS 对侧载应用默认拒绝通知等，
     // 不主动申请用户根本不知道要授权。必须等 Activity 真正 RESUMED 再弹，
     // 否则系统会直接丢弃请求。
     LaunchedEffect(resumedOnce) {
         if (!resumedOnce || AppPermissions.wasPrompted(context)) return@LaunchedEffect
         AppPermissions.markPrompted(context)
-        val all = AppPermissions.missingRequired(context)
-            .flatMap { AppPermissions.perms(it).toList() }
-            .distinct()
+        val all = AppPermissions.missingForPermissionSetup(context,
+            !showingYadea && SettingsStore.carSourceSelected && SettingsStore.carSource == "car_ui")
         if (all.isEmpty()) return@LaunchedEffect
         delay(300)
-        permissionLauncher.launch(all.toTypedArray())
+        permissionLauncher.launch(all)
     }
 
     fun requestGroup(group: PermGroup) {
@@ -439,10 +438,8 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit) {
                         locationServiceOn = locationServiceOn,
                         onRequestPermission = { requestGroup(it) },
                         onRequestAllPermissions = {
-                            val all = AppPermissions.missingRequired(context)
-                                .flatMap { AppPermissions.perms(it).toList() }
-                                .distinct()
-                            if (all.isNotEmpty()) permissionLauncher.launch(all.toTypedArray())
+                            val all = AppPermissions.missingForPermissionSetup(context, startup.source == "car_ui")
+                            if (all.isNotEmpty()) permissionLauncher.launch(all)
                         },
                         onOpenOverlay = { AppPermissions.openOverlaySettings(context) },
                         onBatteryOptimization = {

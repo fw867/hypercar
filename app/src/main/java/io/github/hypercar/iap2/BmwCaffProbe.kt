@@ -1,5 +1,7 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.headunit.HeadUnitProfiles
+
 /** One opportunity per connection attempt, even when the ordinary profiles reconnect. */
 internal class BmwCaffProbe(val attempt: Long) {
     companion object {
@@ -7,8 +9,9 @@ internal class BmwCaffProbe(val attempt: Long) {
         const val CTRL_GRACE_MS = 15_000L
 
         fun target(profile: String, explicit: String?, hint: String?, bonded: Set<String>, knownBmw: Set<String>): String? {
-            if (profile != "bmw_id85") return null
+            if (profile != HeadUnitProfiles.BMW_ID85.id && profile != HeadUnitProfiles.BMW_ID6.id) return null
             if (!explicit.isNullOrBlank()) return bonded.firstOrNull { it.equals(explicit, true) }
+            if (profile == HeadUnitProfiles.BMW_ID6.id) return null
             val eligible = bonded.intersect(knownBmw)
             return eligible.firstOrNull { it.equals(hint, true) } ?: eligible.singleOrNull()
         }
@@ -31,7 +34,7 @@ internal class BmwCaffProbe(val attempt: Long) {
     /** The caller proves ctrlReady belongs to this attempt's target and current network.
      * Give that listener time even while classic is offline, then retain a fresh inbound
      * window before one dial. An actual invite/inbound cancels the probe separately. */
-    @Synchronized fun poll(connectedPeer: String?, now: Long, ctrlReady: Boolean, manual: Boolean = false): Decision {
+    @Synchronized fun poll(connectedPeer: String?, now: Long, ctrlReady: Boolean): Decision {
         if (finished || attempted) return Decision.WAIT
         if (peer != connectedPeer) {
             if (connectedPeer != null) {
@@ -51,9 +54,9 @@ internal class BmwCaffProbe(val attempt: Long) {
         ctrlReadyLast = ctrlReady
         val windowOnline = now - connectedSince
         val ctrlGraceExpired = ctrlReadySince?.let { now - it >= CTRL_GRACE_MS } == true
-        if (!manual && (windowOnline < NORMAL_GRACE_MS ||
+        if (windowOnline < NORMAL_GRACE_MS ||
                 (windowOnline < CTRL_GRACE_MS && !ctrlGraceExpired &&
-                    (ctrlReady || now - ordinarySince < NORMAL_GRACE_MS)))) {
+                    (ctrlReady || now - ordinarySince < NORMAL_GRACE_MS))) {
             return if (enteringCtrl) Decision.ENTER_CTRL_GRACE else Decision.WAIT
         }
         attempted = true

@@ -64,6 +64,55 @@ class ShellCallAudioTest {
     private fun CallOutputJournal.dispatch(owner: Any, scope: CallOutputRecoveryScope) =
         arm(owner, scope) && commitArm(owner)
 
+    private fun legacyVolumeJournal(marker: Long): JournalDisk {
+        // Historical slot A stores the marker, call, deadline and Telecom PID.
+        val bytes = ByteBuffer.allocate(112)
+        bytes.put(0, 0x41.toByte())
+        bytes.position(56)
+        bytes.putLong(marker).putLong(firstCall.callNumber).putLong(firstCall.expiresAt)
+            .putInt(requireNotNull(firstCall.telecomPid))
+        return JournalDisk(bytes.array())
+    }
+
+    @Test fun handsetVolumeRecoverySurvivesReopeningAndKeepsTheOriginalDevice() {
+        val reduction = CallVolumeReduction(device = 2, original = 9, minimum = 1)
+        val scope = firstCall.copy(volume = reduction)
+        val unconfirmed = legacyVolumeJournal(0x5622090100000007L)
+        val confirmed = legacyVolumeJournal(0x5612090100000007L)
+        assertEquals(CallOutputJournal.Record(CallOutputJournal.State.MUTE_UNCONFIRMED, scope), unconfirmed.open().current())
+        assertEquals(CallOutputJournal.Record(CallOutputJournal.State.RESTORE, scope), confirmed.open().current())
+        assertEquals(CallOutputJournal.State.CLEAR, confirmed.open(bootCount = 7).current().state)
+    }
+
+    @Test fun legacyVolumeRecoveryRetriesSkippedWriteAndOnlyTouchesTheRecordedDevice() {
+        val speaker = 2
+        val earpiece = 1
+        val reduction = CallVolumeReduction(device = speaker, original = 9, minimum = 1)
+        val scope = firstCall.copy(volume = reduction)
+        val reopened = legacyVolumeJournal(0x5612090100000007L).open()
+        val recorded = requireNotNull(reopened.current().scope?.volume)
+        val levels = mutableMapOf(speaker to 1, earpiece to 5)
+        var active = speaker
+        val recovery = reopened.recover({ levels.getValue(recorded.device) == recorded.minimum }) {
+            recorded.restoreIfNeeded(levels::getValue) { device, index ->
+                // AudioService skips the requested device while that device is active.
+                if (device != active) levels[device] = index
+            }
+        }
+        recovery.write(0)
+        assertFalse(recovery.verify())
+        assertEquals(CallOutputJournal.Record(CallOutputJournal.State.RESTORE, scope), reopened.current())
+        active = earpiece
+        recovery.write(0)
+        assertTrue(recovery.verify())
+        assertEquals(mapOf(speaker to 9, earpiece to 5), levels)
+        assertEquals(CallOutputJournal.State.CLEAR, reopened.current().state)
+
+        levels[speaker] = 4
+        recorded.restoreIfNeeded(levels::getValue) { _, _ -> error("superseded volume must not be restored") }
+        assertEquals(4, levels[speaker])
+    }
+
     @Test fun failedTakeoverLeavesConfirmedMuteRecoverableByItsOriginalOwner() {
         val disk = JournalDisk()
         val journal = disk.open()

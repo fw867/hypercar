@@ -54,10 +54,8 @@ class CarPlayCtrlAdvertiser internal constructor(
     private val serviceNameProvider: () -> String = { "sender" },
     private val onNetworkInvitation: (CarPlayCtrlAdvertiser, CtrlInvitation<Network>) -> Unit = { _, _ -> },
     internal val attemptId: Long = 0L,
-    private val onMdnsObservation: (Int, Int?) -> Unit = { _, _ -> },
     /** Diagnostic-only callback under the advertiser monitor; must not do I/O. */
     private val onCtrlEpochChanged: () -> Unit = {},
-    private val traceDiscovery: (String) -> Unit = {},
     requireNetworkProof: Boolean = false,
     private val verifiedBluetoothMacProvider: ((String?) -> String)? = null,
     private val invitationNetworkCurrent: ((Network) -> Boolean)? = null,
@@ -171,9 +169,7 @@ class CarPlayCtrlAdvertiser internal constructor(
     private var registeredAtMillis = 0L
     private var registeredMac: String? = null
     private var registeredName: String? = null
-    private var actualRegisteredName: String? = null
-    private var registrationStartedAt = 0L
-    private val srvEvidence = CtrlSrvEvidence()
+    private var mdnsLocalAddresses: Set<InetAddress>? = null
     private var mdnsObserver: CtrlMdnsObserver? = null
     private var observationGeneration = 0L
     private var observationAttempts = 0
@@ -181,12 +177,6 @@ class CarPlayCtrlAdvertiser internal constructor(
     private val httpHeads = AtomicLong()
     private val httpResponses = AtomicLong()
     @Volatile private var lastTcpAt = 0L
-
-    @Synchronized internal fun currentSrv(network: Network): CtrlSrvObservation? {
-        if (!listeningOn(network)) return null
-        val name = actualRegisteredName ?: return null
-        return srvEvidence.latest?.takeIf { it.matches(name, port, registrationStartedAt) }
-    }
 
     /** Registration is local state; only MDNS-OBS describes datagrams actually delivered to us. */
     @Synchronized fun diagnosticSummary(): String {
@@ -248,7 +238,7 @@ class CarPlayCtrlAdvertiser internal constructor(
         mdnsObserver = null
         observationAttempts = 0
         invites.select(network, replace = networkProof != null)
-        srvEvidence.resetNetwork()
+        mdnsLocalAddresses = null
         if (registrationListener != null) unregisterMdns()
         registeredNetwork = null
         closeListener()
@@ -259,7 +249,10 @@ class CarPlayCtrlAdvertiser internal constructor(
         val epoch = invites.current ?: return
         if (epoch.network == network) {
             addressEvidenceVersion++
-            if (srvEvidence.addressesChanged(addresses, SystemClock.elapsedRealtime())) mdnsObserver?.invalidateLocalAddresses()
+            if (mdnsLocalAddresses != addresses) {
+                mdnsLocalAddresses = addresses
+                mdnsObserver?.invalidateLocalAddresses()
+            }
             invites.addresses(epoch, addresses)
         }
     }
@@ -282,10 +275,6 @@ class CarPlayCtrlAdvertiser internal constructor(
 
     /** 已注册的端口（-1 = 未启动）。 */
     val port: Int get() = serverSocket?.localPort ?: -1
-    /** Pair the current listener with diagnostic evidence under the same epoch lock; read must not do I/O. */
-    @Synchronized internal fun <T> withListeningPortFor(attempt: Long, read: (Int?) -> T): T =
-        read(serverSocket?.takeIf { attemptId == attempt && !it.isClosed }?.localPort?.takeIf { it > 0 })
-
     /** Keep the same service alive across ACL edges and polling; replace only a changed identity or failed registration. */
     @Synchronized
     fun ensureForNetwork(ssid: String, network: Network? = null, verifiedRevision: Long? = null,
@@ -317,7 +306,7 @@ class CarPlayCtrlAdvertiser internal constructor(
         val socket = serverSocket?.takeUnless { it.isClosed }
         if (socket != null && registration.canReuse(same, age, REGISTRATION_TIMEOUT_MILLIS)) {
             ensureAcceptThread(socket, epoch, proof)
-            ensureObserver(epoch, socket)
+            ensureObserver(epoch)
             if (!proofIsCurrent(proof) || !listenerCredentialsCurrent()) return false
             invites.advertise(epoch)
             return true
@@ -346,55 +335,6 @@ class CarPlayCtrlAdvertiser internal constructor(
         return ensured
     }
 
-    private data class MdnsReplaySnapshot(
-        val epoch: CtrlInvitationInbox.Epoch<Network>, val registrationToken: Long,
-        val listener: ServerSocket, val observer: CtrlMdnsObserver?, val name: String, val mac: String,
-        val port: Int, val registeredSince: Long, val publishedInvites: Int,
-    )
-
-    internal data class ResendResult(val status: String, val message: String)
-
-    /** Developer command: never restarts NSD, changes the listener, or initiates a connection. */
-    internal fun resendAnnouncement(network: Network, stillWaiting: () -> Boolean = { true }): ResendResult {
-        val notWaiting = ResendResult("session_changed", "连接状态已变化，不再重发 mDNS 通告")
-        if (!stillWaiting()) return notWaiting
-        val snapshot = synchronized(this) {
-            val epoch = invites.current
-            val listener = serverSocket
-            val name = actualRegisteredName
-            val mac = registeredMac
-            if (!listeningOn(network) || epoch == null || listener == null || name == null || mac == null)
-                return ResendResult("listener_not_ready", "车机 Wi-Fi 控制服务尚未就绪")
-            if (hasUnresolvedOrPublishedInvite)
-                return ResendResult("invite_received", "本轮已收到车机邀请，无需重发")
-            MdnsReplaySnapshot(epoch, registration.currentGeneration, listener, mdnsObserver, name, mac,
-                listener.localPort, registrationStartedAt, inviteCount)
-        }
-        fun canSend(): Boolean = stillWaiting() && synchronized(this) {
-            invites.current === snapshot.epoch && registration.currentGeneration == snapshot.registrationToken &&
-                serverSocket === snapshot.listener && mdnsObserver === snapshot.observer && listeningOn(network) &&
-                inviteCount == snapshot.publishedInvites && !hasUnresolvedOrPublishedInvite
-        }
-        // No Binder, UDP or logging under the advertiser monitor. A real invite takes priority at
-        // the last check before each send; an invite racing the actual send syscall cannot unsend it.
-        traceDiscovery("event=mdns-resend-request attempt=$attemptId network=$network currentPort=${snapshot.port}")
-        var superseded = false
-        val sent = runCatching {
-            snapshot.observer?.resend(snapshot.name, snapshot.port, snapshot.mac, SRCVERS, snapshot.registeredSince) {
-                canSend().also { superseded = !it }
-            }
-        }.getOrElse {
-            logCtrl("MDNS-RESEND: failed network=$network port=${snapshot.port} error=${it.javaClass.simpleName}:${it.message}")
-            return ResendResult("send_exception", "mDNS 通告发送失败，请查看日志")
-        }
-        if (sent != null && sent > 0)
-            return ResendResult("submitted", "已提交 mDNS 通告（$sent 个数据包，端口 ${snapshot.port}）")
-        if (superseded || !canSend()) return notWaiting
-        if (sent == 0) return ResendResult("no_datagrams_sent", "mDNS 通告发送失败，请查看日志")
-        logCtrl("MDNS-RESEND: skipped=no-current-announcement network=$network port=${snapshot.port}")
-        return ResendResult("no_current_announcement", "未发送：未捕获当前服务的完整 mDNS 通告")
-    }
-
     private fun ensureAcceptThread(socket: ServerSocket, epoch: CtrlInvitationInbox.Epoch<Network>,
                                    proof: CtrlNetworkProof.Ticket<Network>?) {
         if (acceptThread?.isAlive != true) {
@@ -406,7 +346,7 @@ class CarPlayCtrlAdvertiser internal constructor(
         }
     }
 
-    private fun ensureObserver(epoch: CtrlInvitationInbox.Epoch<Network>, listener: ServerSocket) {
+    private fun ensureObserver(epoch: CtrlInvitationInbox.Epoch<Network>) {
         if (mdnsObserver?.retryDue() == true && observationAttempts < 3) {
             mdnsObserver?.close()
             mdnsObserver = null
@@ -414,30 +354,12 @@ class CarPlayCtrlAdvertiser internal constructor(
         if (mdnsObserver == null && observationAttempts < 3) {
             observationAttempts++
             val generation = ++observationGeneration
-            mdnsObserver = CtrlMdnsObserver(appContext, epoch.network, generation, log, attemptId,
-                trace = traceDiscovery,
-                onLocalSrv = { srv ->
-                    synchronized(this) {
-                        val name = actualRegisteredName ?: registeredName
-                        if (name != null && invites.current === epoch && registeredNetwork == epoch.network &&
-                            serverSocket === listener && !listener.isClosed && observationGeneration == generation &&
-                            srv.matches(name, listener.localPort, registrationStartedAt)) srvEvidence.record(srv)
-                    }
-                },
-            ) { family, observedPort ->
-                synchronized(this) {
-                    // Serialize evidence with epoch invalidation, not with packet I/O or logging.
-                    if (invites.current === epoch && serverSocket === listener && !listener.isClosed &&
-                        observationGeneration == generation &&
-                        (observedPort == null || observedPort == port)) onMdnsObservation(family, observedPort)
-                }
-            }.also { it.start() }
+            mdnsObserver = CtrlMdnsObserver(appContext, epoch.network, generation, log, attemptId).also { it.start() }
         }
     }
 
     private fun closeListener() {
         serverSocket?.let {
-            traceDiscovery("event=listener-close attempt=$attemptId closedPort=${it.localPort}")
             previousPort = it.localPort
             runCatching { it.close() }
         }
@@ -473,7 +395,6 @@ class CarPlayCtrlAdvertiser internal constructor(
             serverSocket = socket
             listenerProof = proof
             listenerCredentials = credentials
-            traceDiscovery("event=listener-open attempt=$attemptId network=${epoch.network} currentPort=${socket.localPort}")
             // Keep the last evidence while disconnected; reset before a new listener can publish.
             runCatching(onCtrlEpochChanged)
         }
@@ -485,7 +406,7 @@ class CarPlayCtrlAdvertiser internal constructor(
         val socket = openListener(proof) ?: return false
         if (!listenerCredentialsCurrent()) return false
         val epoch = invites.current ?: return false
-        ensureObserver(epoch, socket)
+        ensureObserver(epoch)
         if (registration.ready || registration.pending) return true
         val token = registration.begin()
         return try {
@@ -516,11 +437,8 @@ class CarPlayCtrlAdvertiser internal constructor(
                                 return
                             }
                             registeredAtMillis = SystemClock.uptimeMillis()
-                            actualRegisteredName = serviceInfo.serviceName
                             // Android may return only the registered service name in this callback.
                             runCatching { onDiagnostic(Event.REGISTERED, socket.localPort) }
-                            traceDiscovery("event=nsd-registered attempt=$attemptId network=$registeredNetwork " +
-                                "currentPort=${socket.localPort} instance=${serviceInfo.serviceName}")
                             logCtrl("$TAG: mDNS 注册成功 ${serviceInfo.serviceName} network=$registeredNetwork port=$port")
                             logCtrl("CTRL-DIAG: NSD registered token=$token requested=$name actual=${serviceInfo.serviceName} " +
                                 "type=${serviceInfo.serviceType} callbackPort=${serviceInfo.port} ${diagnosticSummary()}")
@@ -554,8 +472,6 @@ class CarPlayCtrlAdvertiser internal constructor(
             }
             registrationListener = listener
             registrationProof = proof
-            registrationStartedAt = SystemClock.elapsedRealtime()
-            srvEvidence.clear()
             registeredMac = mac
             registeredName = name
             if (!listenerCredentialsCurrent() || !commitWithProof(proof)) {
@@ -591,8 +507,6 @@ class CarPlayCtrlAdvertiser internal constructor(
         registrationProof = null
         registeredMac = null
         registeredName = null
-        actualRegisteredName = null
-        srvEvidence.clear()
         previous?.let { runCatching { nsdManager.unregisterService(it) } }
     }
 
@@ -623,8 +537,6 @@ class CarPlayCtrlAdvertiser internal constructor(
             lastTcpAt = SystemClock.elapsedRealtime()
             logCtrl("CTRL-TCP: accept connection=$connection network=${epoch.network} current=${epoch.isCurrent} " +
                 "peer=${client.remoteSocketAddress} local=${client.localSocketAddress}")
-            traceDiscovery("event=tcp-accepted attempt=$attemptId network=${epoch.network} " +
-                "connection=$connection peer=${client.remoteSocketAddress} acceptedPort=${client.localPort}")
             val receipt = synchronized(this) {
                 if (serverSocket !== socket || !proofIsCurrent(proof) ||
                     (ackGate?.generation() ?: 0) != acceptedCredentials) null
@@ -771,8 +683,6 @@ class CarPlayCtrlAdvertiser internal constructor(
                 logCtrl("CTRL-TCP: invitation-rejected connection=$connection reason=stale-network")
                 return
             }
-            traceDiscovery("event=ctrl-invitation attempt=$attemptId network=${receipt.epoch.network} " +
-                "connection=$connection acceptedPort=${client.localPort}")
             logCtrl("CTRL-TCP: invitation connection=$connection network=${receipt.epoch.network} " +
                 "local=${client.localAddress.hostAddress} published=${invites.latest.get() === candidate} " +
                 "awaitingAddress=${invites.awaitingConfirmation}")
@@ -815,7 +725,7 @@ class CarPlayCtrlAdvertiser internal constructor(
         mdnsObserver?.close()
         mdnsObserver = null
         invites.select(null)
-        srvEvidence.resetNetwork()
+        mdnsLocalAddresses = null
         unregisterMdns()
         registeredSsid = null
         registeredNetwork = null

@@ -26,7 +26,6 @@ internal class DltViewerCapture {
         val unsupported: Long = 0,
         val omitted: Long = 0,
         val bytes: Int = 0,
-        val markersOnly: Boolean = false,
     )
 
     private val _status = MutableStateFlow(Status())
@@ -35,8 +34,6 @@ internal class DltViewerCapture {
     private var socket: MulticastSocket? = null
     private var worker: Thread? = null
     @Volatile private var stopping = false
-    private var acceptingMarkers = false
-    private var markerCount = 0
     private var packets = 0L
     private var messages = 0L
     private var unsupported = 0L
@@ -50,13 +47,11 @@ internal class DltViewerCapture {
             return
         }
         capture = ByteArrayOutputStream()
-        markerCount = 0
         packets = 0
         messages = 0
         unsupported = 0
         omitted = 0
         stopping = false
-        acceptingMarkers = true
         publish(true, "正在加入车机组播")
         worker = Thread({ receive(context.applicationContext, network, currentNetwork) }, "dlt-viewer").apply {
             isDaemon = true
@@ -66,26 +61,10 @@ internal class DltViewerCapture {
 
     @Synchronized
     fun stop() {
-        val hadMarkers = acceptingMarkers
-        acceptingMarkers = false
-        if (worker == null) {
-            if (hadMarkers) publish(false, _status.value.message)
-            return
-        }
+        if (worker == null) return
         stopping = true
         publish(true, "正在停止")
         socket?.close()
-    }
-
-    @Synchronized
-    fun mark(message: String, epochMs: Long): Boolean {
-        if (!acceptingMarkers) return false
-        val record = DltStorage.marker(message, epochMs, markerCount)
-        if (capture.size() + record.size > CAPACITY) return false
-        markerCount++
-        capture.write(record)
-        publish(worker != null, _status.value.message)
-        return true
     }
 
     @Synchronized
@@ -94,7 +73,6 @@ internal class DltViewerCapture {
     private fun receive(context: Context, network: Network, currentNetwork: () -> Network?) {
         var lock: WifiManager.MulticastLock? = null
         var finalStatus = "已停止"
-        var joined = false
         try {
             val cm = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
             if (network != currentNetwork() || cm.getNetworkCapabilities(network)
@@ -124,7 +102,6 @@ internal class DltViewerCapture {
                     .createMulticastLock("hypercar-dlt").apply { setReferenceCounted(false) }
                 lock.acquire()
                 opened.joinGroup(group, networkInterface)
-                joined = true
                 opened.soTimeout = ROUTE_CHECK_MS.toInt()
                 val listening = "监听中 · $interfaceName · 239.255.42.99:3490"
                 synchronized(this) { if (!stopping) publish(true, listening) }
@@ -159,7 +136,7 @@ internal class DltViewerCapture {
                         packets++
                         if (records == null) unsupported++ else records.forEach { record ->
                             messages++
-                            if (capture.size() + record.size <= CAPACITY - MARKER_RESERVE) capture.write(record)
+                            if (capture.size() + record.size <= CAPACITY) capture.write(record)
                             else omitted++
                         }
                         // Publish the first packet immediately, then cap UI updates during bursts.
@@ -178,20 +155,17 @@ internal class DltViewerCapture {
             synchronized(this) {
                 socket = null
                 worker = null
-                if (!joined) acceptingMarkers = false
                 publish(false, finalStatus)
             }
         }
     }
 
     private fun publish(active: Boolean, message: String) {
-        _status.value = Status(active, message, packets, messages, unsupported, omitted, capture.size(),
-            markersOnly = !active && acceptingMarkers)
+        _status.value = Status(active, message, packets, messages, unsupported, omitted, capture.size())
     }
 
     private companion object {
         const val CAPACITY = 8 * 1024 * 1024
-        const val MARKER_RESERVE = 16 * 1024
         const val ROUTE_CHECK_MS = 500L
         const val NETWORK_CHANGED = "车机 Wi‑Fi 已断开或切换"
     }

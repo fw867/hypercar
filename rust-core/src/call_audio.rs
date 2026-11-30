@@ -343,6 +343,10 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
     let output_key = crate::airplay::stream_key(&session.shared, id as u64);
     let mut speaker = AudioOut::new_call_pcm(socket, sync, output_key, format.rate);
     let mut report_socket = speaker.call_report_socket();
+    if report_socket.is_none() {
+        // /feedback clocks can advance even when the unsynchronized receiver is silent.
+        crate::emit_log(&format!("CALL-AUDIO: telephony receiver report socket unavailable token={token} offer={offer} stream={id}; keep handset output"));
+    }
     speaker.set_ownership(session.resource.owned.clone());
     speaker.track_rtp_ownership(&session.control.buffered_ownership);
     let input_key = mic_probe::input_key(&session.shared, id as u64);

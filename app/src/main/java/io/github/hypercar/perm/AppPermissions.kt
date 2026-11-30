@@ -45,6 +45,9 @@ enum class PermGroup {
 
     /** 麦克风（音频采集预留：本机自采自编的音轨）。 */
     Microphone,
+
+    /** 自绘界面的电话状态与通话弹窗。 */
+    PhoneState,
 }
 
 /** 一次性快照，供 UI 判断显示哪些行、是否有待办。 */
@@ -67,6 +70,7 @@ data class PermissionSummary(
      * `MediaSessionManager.getActiveSessions`，没有它就是空的。
      */
     val notificationAccess: Boolean = false,
+    val phoneState: Boolean = false,
 )
 
 object AppPermissions {
@@ -88,6 +92,7 @@ object AppPermissions {
             if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.POST_NOTIFICATIONS) else emptyArray()
 
         PermGroup.Microphone -> arrayOf(Manifest.permission.RECORD_AUDIO)
+        PermGroup.PhoneState -> arrayOf(Manifest.permission.READ_PHONE_STATE)
     }
 
     /** 当前版本下**必需**的运行时权限组。 */
@@ -101,6 +106,11 @@ object AppPermissions {
     /** 缺失的必需组（用于一键申请与连接前预检）。 */
     fun missingRequired(context: Context): List<PermGroup> =
         requiredGroups().filterNot { isGranted(context, it) }
+
+    fun missingForPermissionSetup(context: Context, selfDrawn: Boolean): Array<String> = buildList {
+        addAll(missingRequired(context))
+        if (selfDrawn && !isGranted(context, PermGroup.PhoneState)) add(PermGroup.PhoneState)
+    }.flatMap { perms(it).asList() }.toTypedArray()
 
     /** 首启自动申请只发起一次（避免每次进前台都弹窗骚扰）。 */
     fun wasPrompted(context: Context): Boolean =
@@ -191,6 +201,7 @@ object AppPermissions {
         optionalDismissed = isOptionalDismissed(context),
         autostart = autostartState(context),
         notificationAccess = hasNotificationAccess(context),
+        phoneState = isGranted(context, PermGroup.PhoneState),
     )
 
     /** 通知使用权（只能深链系统页授权，无法用 requestPermissions 申请）。 */

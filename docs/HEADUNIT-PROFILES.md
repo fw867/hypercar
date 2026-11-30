@@ -11,7 +11,7 @@
 | ID | iAP2 前主动断开 HFP/A2DP | 出站 iAP2 | 要求本轮激活 | 连接特点 |
 |---|---|---|---|---|
 | bmw_id85 | false | false | true | 由车机发起连接，支持恢复已配对车机的热点 |
-| bmw_id6 | false | false | true | 校验 NBT Evo 身份，音频和屏幕就绪后激活会话 |
+| bmw_id6 | false | 定向兜底一次 | 等待入站；仅对已选中且已蓝牙配对、当前 SDP 声明 iAP2 的车机主动拨号。音频和屏幕就绪后激活会话 |
 | bmw_id9 | false | true | true | 支持 IPv6，主屏、HID、视频 TCP 在 RECORD 前就绪 |
 | generic | true | true | false | 优先通过 mDNS 找端点，找不到时尝试 7000 端口 |
 | motorcycle_generic | false | false | true | 沿用 BMW 连接流程，跳过 `disableBluetooth` |

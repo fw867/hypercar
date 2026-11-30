@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.SystemClock
 import io.github.hypercar.bluetooth.BtProfiles
 import io.github.hypercar.bluetooth.isBmwBluetoothName
+import io.github.hypercar.headunit.HeadUnitProfiles
 import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -329,14 +330,6 @@ class Iap2Bluetooth(
     val rfcommAccepting: Boolean get() = acceptWorker?.let {
         it.listener.isRegistered && it.thread.isAlive && sessions.inboundTicket() != null
     } == true
-
-    internal fun markerDiagnosticFields(): String = synchronized(markerLock) {
-        val worker = acceptWorker?.takeIf { running && it.generation == generation.get() }
-        val phone = worker != null && carPlayMarkers[CarPlayBluetoothMarker.Service.PHONE]?.isRegistered == true
-        val discovery = worker != null && carPlayMarkers[CarPlayBluetoothMarker.Service.DISCOVERY]?.isRegistered == true
-        "marker_scope=local marker_generation=${worker?.generation ?: "none"} markers_enabled=$markerEnabled " +
-            "phone_marker_registered=$phone discovery_marker_registered=$discovery"
-    }
 
     /** 只变更额外标记，不重建主服务、不打断当前会话。 */
     fun setCarPlayMarkerEnabled(enabled: Boolean) = synchronized(markerLock) {
@@ -763,11 +756,14 @@ class Iap2Bluetooth(
     /** Called on the attempt's IO job. The Bluetooth accept thread remains available during SDP/connect. */
     @SuppressLint("MissingPermission")
     internal fun pollBmwProbe(probe: BmwCaffProbe, device: BluetoothDevice, since: Long, ctrlReady: Boolean,
-                              manual: Boolean, valid: () -> Boolean) {
+                              targetAclOnline: (() -> Boolean?)?, valid: () -> Boolean) {
         val ticket = sessions.ticket() ?: return
+        val id6 = profileId == HeadUnitProfiles.BMW_ID6.id
         fun eligible() = running && isListening && sessions.allowsOutbound(ticket) && valid() &&
             !probe.finished && !isSessionActive && lastInboundAdmission < since &&
+            (!id6 || rfcommAccepting) &&
             device.bondState == BluetoothDevice.BOND_BONDED
+        fun mayContinue() = eligible() && targetAclOnline?.invoke() != false
         if (!eligible()) return
         val profiles = BtProfiles.connectedNames(appContext, device.address, classicOnly = true)
         val origin: AcceptWorker?
@@ -778,29 +774,29 @@ class Iap2Bluetooth(
                 cancelBmwProbe("new attempt")
                 bmwProbe = probe
             }
-            when (probe.poll(device.address.takeIf { profiles.isNotEmpty() }, SystemClock.uptimeMillis(), ctrlReady, manual)) {
+            val online = targetAclOnline?.invoke() ?: profiles.isNotEmpty()
+            when (probe.poll(device.address.takeIf { online }, SystemClock.uptimeMillis(), ctrlReady)) {
                 BmwCaffProbe.Decision.WAIT -> return
                 BmwCaffProbe.Decision.ENTER_CTRL_GRACE -> {
                     logAdmission("BT-CAFF#${probe.attempt}: 本车 Wi-Fi ctrl 已注册并监听；优先等 …cafe/ctrl，ctrl 连续就绪 ${BmwCaffProbe.CTRL_GRACE_MS}ms 或经典配置文件连续在线达到此时长后才兜底，上线至少等 ${BmwCaffProbe.NORMAL_GRACE_MS}ms（尚未收到邀请）")
                     return
                 }
-                BmwCaffProbe.Decision.DIAL -> {
-                    if (manual) logAdmission("BT-CAFF#${probe.attempt}: manual probe started")
-                    Unit
-                }
+                BmwCaffProbe.Decision.DIAL -> Unit
             }
         }
         val tag = "BT-CAFF#${probe.attempt}"
-        // A cached UUID only saves the broad fetch. It never supplies an RFCOMM channel:
-        // the secure UUID socket still resolves its service on the target, or fails closed.
+        // ID6 needs a live SDP result. The existing ID8.5 path can consult the UUID cache
+        // and still uses a secure socket which resolves the service on the target.
         val sdpStarted = SystemClock.elapsedRealtime()
-        val cacheHit = device.uuids?.any { it.uuid == ACCESSORY_IAP2_UUID } == true
-        val service = if (cacheHit) "present" else freshIap2Service(device, ::eligible, tag)
+        val cacheHit = !id6 && device.uuids?.any { it.uuid == ACCESSORY_IAP2_UUID } == true
+        val service = if (cacheHit) "present" else freshIap2Service(device, ::mayContinue, tag)
         logAdmission("$tag: SDP result=$service source=${if (cacheHit) "uuid-cache" else "uuid-fetch"} " +
             "elapsed_ms=${SystemClock.elapsedRealtime() - sdpStarted} profiles=$profiles")
         if (!probe.recordSdp(service == "present")) return
-        if (!eligible() || BtProfiles.connectedNames(appContext, device.address, classicOnly = true).isEmpty()) {
-            logAdmission("$tag: RFCOMM skipped; attempt superseded or classic profiles offline")
+        val stillOnline = targetAclOnline?.invoke()
+            ?: BtProfiles.connectedNames(appContext, device.address, classicOnly = true).isNotEmpty()
+        if (!mayContinue() || !stillOnline) {
+            logAdmission("$tag: RFCOMM skipped; attempt superseded or target Bluetooth offline")
             probe.cancel()
             return
         }
@@ -830,7 +826,7 @@ class Iap2Bluetooth(
         handler.postDelayed(timeout, 8_000)
         var handedToWorker = false
         try {
-            if (!eligible()) return
+            if (!mayContinue()) return
             logAdmission("$tag: RFCOMM stage=connect peer=${device.address} uuid=…caff budget_ms=8000")
             try {
                 socket.connect()
@@ -840,14 +836,14 @@ class Iap2Bluetooth(
                     "elapsed_ms=${SystemClock.elapsedRealtime() - connectStarted} cancelled=${probe.finished} timeout=${timedOut.get()}")
                 return
             }
-            val stillEligible = eligible()
+            val stillEligible = mayContinue()
             logAdmission("$tag: RFCOMM stage=connect result=connected elapsed_ms=${SystemClock.elapsedRealtime() - connectStarted} current=$stillEligible")
             if (!stillEligible) return
             Thread({
                 try {
                     runSession(transport, tag, ticket, caffAttempt = probe.attempt,
                         probeAdmission = {
-                            (eligible() && probe.promote()).also {
+                            (mayContinue() && probe.promote()).also {
                                 logAdmission("$tag: RFCOMM stage=handshake_admission result=${if (it) "accepted" else "withdrawn"}")
                             }
                         }, socketWorker = origin)

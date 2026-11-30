@@ -68,6 +68,7 @@ class CarHomeActivity : ComponentActivity() {
                     CarHomeScreen()
                     CarSpeechPanel(androidx.compose.ui.Modifier.align(androidx.compose.ui.Alignment.TopCenter)
                         .fillMaxWidth(0.8f).padding(top = 16.dp))
+                    CarHomeCallPopup(this@CarHomeActivity, androidx.compose.ui.Modifier.fillMaxSize())
                 }
             }
         }
@@ -84,6 +85,10 @@ class CarHomeActivity : ComponentActivity() {
                 "mode=${display?.mode?.physicalWidth}x${display?.mode?.physicalHeight}",
         )
     }
+
+    internal fun ownsCallPopup(): Boolean =
+        instance === this && expectedDisplayId > 0 && expectedDisplayId == CarUiCaster.currentDisplayId &&
+            !MapController.mapActive && CarReceiverUi.state.value.screenOwned != false
 
     internal fun transferFocus(host: View, request: ReceiverFocus): Boolean {
         if (host.width <= 0 || host.height <= 0 || !host.isAttachedToWindow) return false

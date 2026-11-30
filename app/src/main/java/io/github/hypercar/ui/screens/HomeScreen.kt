@@ -68,6 +68,7 @@ fun HomeScreen(
         val ctx = androidx.compose.ui.platform.LocalContext.current
         PermissionChecklistCard(
             summary = permissions,
+            selfDrawn = startup.source == "car_ui",
             locationServiceOn = locationServiceOn,
             onRequest = onRequestPermission,
             onRequestAll = onRequestAllPermissions,

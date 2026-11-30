@@ -523,16 +523,22 @@ internal class CallOutputJournal(
 
     private fun decode(bytes: ByteArray): Record {
         val fields = ByteBuffer.wrap(bytes)
-        val state = when (fields.long) {
+        val marker = fields.long
+        val change = decodeVolume(marker)
+        val state = when (marker) {
             confirmed -> State.RESTORE
             boot, -boot -> State.MUTE_UNCONFIRMED // Older versions used +boot before dispatch.
-            else -> State.CLEAR
+            else -> when {
+                change == null -> State.CLEAR
+                marker ushr 52 and 15L == 1L -> State.RESTORE
+                else -> State.MUTE_UNCONFIRMED
+            }
         }
         val callNumber = fields.long
         val expiresAt = fields.long
         val pid = fields.int.takeIf { it > 1 }
         val scope = if (state != State.CLEAR && callNumber >= 0 && expiresAt > 0)
-            CallOutputRecoveryScope(callNumber, expiresAt, pid) else null
+            CallOutputRecoveryScope(callNumber, expiresAt, pid, change) else null
         return Record(state, scope)
     }
 
@@ -559,6 +565,7 @@ internal class CallOutputJournal(
 
     private fun stage(state: State, scope: CallOutputRecoveryScope?, finish: (Byte, Byte) -> Unit) {
         require(state == State.CLEAR || scope != null)
+        require(scope?.volume == null)
         val marker = when (state) {
             State.CLEAR -> 0L
             State.RESTORE -> confirmed
@@ -576,7 +583,17 @@ internal class CallOutputJournal(
         finish(previous, (if (next == 0) SELECT_A else SELECT_B).toByte())
     }
 
+    private fun decodeVolume(marker: Long): CallVolumeReduction? {
+        if (marker and 0xffffffffL != boot) return null
+        val header = marker ushr 32
+        if (header and 0xff000000L != VOLUME_TAG || (header ushr 20 and 15L) !in 1L..2L) return null
+        return runCatching {
+            CallVolumeReduction((header ushr 16 and 15L).toInt(), (header ushr 8 and 255L).toInt(), (header and 255L).toInt())
+        }.getOrNull()
+    }
+
     private companion object {
+        const val VOLUME_TAG = 0x56000000L
         const val LEGACY_SIZE = 56 // Active and archived legacy records, including both Telecom PIDs.
         const val RECORD_SIZE = 28
         const val SLOT_SIZE = 2 * RECORD_SIZE
@@ -599,7 +616,8 @@ internal class CallOutputJournal(
     }, retryWhenMuted = retryWhenMuted, waitForMute = current().state == State.MUTE_UNCONFIRMED)
 }
 
-internal data class CallOutputRecoveryScope(val callNumber: Long, val expiresAt: Long, val telecomPid: Int? = null) {
+internal data class CallOutputRecoveryScope(val callNumber: Long, val expiresAt: Long, val telecomPid: Int? = null,
+                                           val volume: CallVolumeReduction? = null) {
     fun remaining(now: Long) = now >= 0 && expiresAt > now && expiresAt - now <= WINDOW_MS
     fun atWriteCompletion(now: Long) = if (telecomPid != null)
         copy(expiresAt = now + WINDOW_MS) else this
@@ -690,12 +708,19 @@ internal class ShellCallAudio(
                 }
                 val recovery = if (pending == CallOutputJournal.State.CLEAR || scope == null) null else {
                     val volume by lazy { audioManager(context) }
+                    val handset by lazy { HandsetCallVolume() }
+                    val change = scope.volume
                     val issuedUnmute = AtomicBoolean(false)
-                    state.recover({ volume.isStreamMute(AudioManager.STREAM_VOICE_CALL) }, retryWhenMuted = false) {
+                    state.recover({ change?.let { handset.reduced(it) }
+                        ?: volume.isStreamMute(AudioManager.STREAM_VOICE_CALL) }, retryWhenMuted = change != null) {
                         val confirmed = pending == CallOutputJournal.State.RESTORE
                         check(canRestoreCallOutput(scope, confirmed, volume) && recoveryWindowOpen())
-                        check(issuedUnmute.compareAndSet(false, true))
-                        setHandsetMute(volume, false)
+                        if (change != null) {
+                            handset.restore(change)
+                        } else {
+                            check(issuedUnmute.compareAndSet(false, true))
+                            setHandsetMute(volume, false)
+                        }
                     }
                 }
                 if (lifetime.whileRunning {

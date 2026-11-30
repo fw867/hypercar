@@ -7,11 +7,9 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class DltStorageTest {
-    @Test fun captureStartsOffAndIgnoresConnectionMarkersUntilEnabled() {
+    @Test fun captureStartsOff() {
         val capture = DltViewerCapture()
         assertFalse(capture.status.value.active)
-        assertFalse(capture.status.value.markersOnly)
-        assertFalse(capture.mark("OLD_CARPLAY_ERROR", 1_234))
         assertEquals(0, capture.export().size)
     }
 
@@ -30,15 +28,5 @@ class DltStorageTest {
         assertNull(DltStorage.records(byteArrayOf(0x24, 0, 0, 7, 0, 0, 0), 7, 0))
         assertNull(DltStorage.records(byteArrayOf(0x20, 0, 0, 4, 0x20, 1, 0, 9), 8, 0))
         assertNull(DltStorage.records(byteArrayOf(0x40, 0, 0, 4), 4, 0))
-    }
-
-    @Test fun recordsMarkersAsLocalVerboseDltWithUtf8Payload() {
-        val record = DltStorage.marker("旧图标", 1_234, 7)
-        assertEquals("HCAR", record.copyOfRange(12, 16).decodeToString())
-        assertEquals(7, record[17].toInt())
-        assertEquals(record.size - 16, record[19].toInt())
-        assertEquals("HCAR", record.copyOfRange(20, 24).decodeToString())
-        assertArrayEquals(byteArrayOf(0, 0x82.toByte(), 0, 0, 10, 0), record.copyOfRange(34, 40))
-        assertEquals("旧图标\u0000", record.copyOfRange(40, record.size).decodeToString())
     }
 }

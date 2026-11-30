@@ -15,55 +15,13 @@ import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 
-internal data class CtrlSrvObservation(
-    val instance: String, val host: String, val port: Int, val receivedAt: Long,
-    val localAddresses: Set<InetAddress> = emptySet(),
-) {
-    fun matches(name: String, listenerPort: Int, registrationStartedAt: Long): Boolean =
-        receivedAt >= registrationStartedAt && port == listenerPort && instance.equals(name, ignoreCase = true)
-}
-
-/** Scoped to a selected network and accessed under the advertiser's monitor. */
-internal class CtrlSrvEvidence {
-    private var addresses: Set<InetAddress>? = null
-    private var changedAt = Long.MIN_VALUE
-    var latest: CtrlSrvObservation? = null
-        private set
-
-    fun addressesChanged(current: Set<InetAddress>, at: Long): Boolean {
-        if (addresses == current) return false
-        addresses = current
-        changedAt = at
-        latest = null
-        return true
-    }
-
-    fun record(srv: CtrlSrvObservation) {
-        if (srv.receivedAt < changedAt || srv.receivedAt < (latest?.receivedAt ?: Long.MIN_VALUE)) return
-        if (addresses != null && addresses != srv.localAddresses) return
-        addresses = srv.localAddresses
-        latest = srv
-    }
-
-    fun clear() { latest = null }
-
-    fun resetNetwork() {
-        addresses = null
-        changedAt = Long.MIN_VALUE
-        clear()
-    }
-}
-
-/** Observe NSD multicast on the selected car network. Raw replay is a manual diagnostic. */
+/** Observe NSD multicast on the selected car network. */
 internal class CtrlMdnsObserver(
     private val context: Context,
     private val network: Network,
     private val generation: Long,
     private val log: (String) -> Unit,
     private val attemptId: Long = 0,
-    private val trace: (String) -> Unit = {},
-    private val onLocalSrv: (CtrlSrvObservation) -> Unit = {},
-    private val onObservation: (family: Int, localAnnouncementPort: Int?) -> Unit = { _, _ -> },
 ) : Closeable {
     private val prefix = "attempt=$attemptId gen=$generation network=$network"
     @Volatile private var closed = false
@@ -71,73 +29,22 @@ internal class CtrlMdnsObserver(
     private var lock: WifiManager.MulticastLock? = null
     private val workers = AtomicInteger()
     private val startedAt = SystemClock.elapsedRealtime()
-    private val localAnnouncements = CtrlMdnsReplayCache(SystemClock::elapsedRealtime)
     // Bound both history and logging across the two receive workers.
     private val foreignCarPlaySources = MdnsSourceLogGate(SystemClock::elapsedRealtime)
     private fun linkProperties() = context.getSystemService(ConnectivityManager::class.java)?.getLinkProperties(network)
-    // Both receive workers share the same short-lived view; replay deliberately bypasses it.
+    // Both receive workers share the same short-lived view.
     private val localAddresses = MdnsLocalAddressCache(SystemClock::elapsedRealtime) {
         runCatching { linkProperties()?.linkAddresses?.map { it.address }?.toSet() }.getOrNull()
     }
 
     fun invalidateLocalAddresses() {
         localAddresses.invalidate()
-        localAnnouncements.invalidate()
     }
 
     private fun multicastGroup(family: Int, nif: NetworkInterface): InetAddress =
         if (family == 4) InetAddress.getByAddress(byteArrayOf(224.toByte(), 0, 0, 251.toByte()))
         else Inet6Address.getByAddress(null,
             byteArrayOf(0xff.toByte(), 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb.toByte()), nif.index)
-
-    /** null = no eligible packet; a nonnegative result is the number of successful family sends. */
-    fun resend(
-        name: String, port: Int, mac: String, version: String, registrationStartedAt: Long,
-        canSend: () -> Boolean,
-    ): Int? {
-        if (closed) return null
-        val link = linkProperties() ?: return null
-        val nif = link.interfaceName?.let(NetworkInterface::getByName) ?: return null
-        val addresses = link.linkAddresses.map { it.address }.toSet()
-        val eligible = localAnnouncements.eligible(name, port, mac, version, addresses, registrationStartedAt, null)
-        if (eligible.isEmpty()) return null
-        var sent = 0
-        for (packet in eligible) {
-            val family = packet.family
-            if (closed || !canSend()) break
-            if (!localAnnouncements.replayDue(packet)) continue
-            try {
-                val submitted = send(family, nif, packet.source, packet.bytes) {
-                    canSend() && localAnnouncements.claimReplay(packet)
-                }
-                if (!submitted) continue
-                sent++
-                log("MDNS-RESEND: $prefix if=${nif.name} IPv$family host=${packet.metadata.host} port=$port bytes=${packet.bytes.size}")
-                trace("event=mdns-resent $prefix family=IPv$family " +
-                    "host=${packet.metadata.host} currentPort=$port")
-            } catch (e: Exception) {
-                log("MDNS-RESEND: $prefix if=${nif.name} IPv$family failed=${e.javaClass.simpleName}:${e.message}")
-            }
-        }
-        return sent
-    }
-
-    private fun send(family: Int, nif: NetworkInterface, source: InetAddress, payload: ByteArray,
-        canSend: () -> Boolean): Boolean {
-        val scopedSource = if (source is Inet6Address && source.isLinkLocalAddress)
-            Inet6Address.getByAddress(null, source.address, nif.index) else source
-        val datagram = DatagramPacket(payload, payload.size, multicastGroup(family, nif), 5353)
-        return MulticastSocket(null).use { socket ->
-            socket.reuseAddress = true
-            network.bindSocket(socket)
-            socket.bind(InetSocketAddress(scopedSource, 5353))
-            socket.networkInterface = nif
-            socket.timeToLive = 255
-            if (closed || !canSend()) return@use false
-            socket.send(datagram)
-            true
-        }
-    }
 
     fun retryDue(): Boolean = !closed && workers.get() == 0 && SystemClock.elapsedRealtime() - startedAt >= 15_000
 
@@ -166,7 +73,6 @@ internal class CtrlMdnsObserver(
         var opened: MulticastSocket? = null
         var received = 0L; var relevant = 0L; var malformed = 0L; var suppressed = 0L
         var window = SystemClock.elapsedRealtime(); var emitted = 0
-        var lastPeerQueryAt: Long? = null
         val label = "$prefix if=${nif.name} IPv$family"
         try {
             val socket = MulticastSocket(null)
@@ -194,28 +100,11 @@ internal class CtrlMdnsObserver(
                 }
                 val packet = DatagramPacket(bytes, bytes.size)
                 try { socket.receive(packet) } catch (_: SocketTimeoutException) { continue }
-                val receivedAt = SystemClock.elapsedRealtime()
-                val replayEpoch = localAnnouncements.epoch()
                 received++
                 val wire = bytes.copyOf(packet.length)
                 val decoded = MdnsDiagnosticPacket.decode(wire)
                 if (decoded == null) { malformed++; continue }
                 val addrs = localAddresses.current()
-                if (addrs != null && !closed) {
-                    val isLocal = packet.address in addrs
-                    if (isLocal && packet.port == 5353) decoded.carPlaySources.forEach { service ->
-                        val srv = CtrlSrvObservation(service.instance, service.host, service.port, receivedAt, addrs)
-                        localAnnouncements.noteLocalSrv(family, "${service.instance}._carplay-ctrl._tcp.local",
-                            service.port, service.host, receivedAt, replayEpoch)
-                        onLocalSrv(srv)
-                    }
-                    val evidence = decoded.details.filter { detail ->
-                        "_carplay-ctrl._tcp.local" in detail || (!isLocal && detail.startsWith("Q "))
-                    }
-                    if (evidence.isNotEmpty()) trace("event=mdns-observed $prefix family=IPv$family " +
-                        "origin=${if (isLocal) "local" else "peer"} peer=${packet.address.hostAddress} " +
-                        "kind=${if (decoded.response) "response" else "query"} ${evidence.take(16).joinToString("; ")}")
-                }
                 if (addrs != null && !(packet.address in addrs) && decoded.carPlaySources.isNotEmpty()) {
                     for (src in decoded.carPlaySources) {
                         if (src.addresses.any { it in addrs }) continue
@@ -227,32 +116,13 @@ internal class CtrlMdnsObserver(
                         }
                     }
                 }
-                if (decoded.announcement != null || decoded.ctrlQuestion) {
-                    val addresses = localAddresses.current()
-                    if (!closed && addresses != null) {
-                        val local = packet.address in addresses
-                        val announcement = decoded.announcement
-                        if (announcement != null && local && packet.port == 5353 && packet.address in announcement.addresses) {
-                            localAnnouncements.record(family, wire, announcement, packet.address, receivedAt, replayEpoch)
-                            onObservation(family, announcement.port)
-                        } else if (decoded.ctrlQuestion && !local && !packet.address.isAnyLocalAddress &&
-                            !packet.address.isMulticastAddress) {
-                            val observedAt = SystemClock.elapsedRealtime()
-                            if (lastPeerQueryAt?.let { observedAt - it < 1_000L } != true) {
-                                lastPeerQueryAt = observedAt
-                                onObservation(family, null)
-                            }
-                        }
-                    }
-                }
                 if (decoded.details.isEmpty()) continue
                 relevant++
                 if (emitted >= 24) { suppressed++; continue }
                 emitted++
                 log("MDNS-OBS: packet $label peer=${packet.address.hostAddress}:${packet.port} bytes=${packet.length} " +
                     "kind=${if (decoded.response) "response" else "query"} " +
-                    decoded.details.take(12).joinToString("; ") + " records=${decoded.details.size} " +
-                    "replayCandidate=${decoded.announcement != null}")
+                    decoded.details.take(12).joinToString("; ") + " records=${decoded.details.size}")
             }
         } catch (e: Exception) {
             if (!closed) log("MDNS-OBS: unavailable $label error=${e.javaClass.simpleName}:${e.message}")
