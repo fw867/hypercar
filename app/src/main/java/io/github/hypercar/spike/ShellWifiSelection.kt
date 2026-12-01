@@ -94,6 +94,7 @@ internal class ShellWifiSelection {
                         try {
                             val since = android.os.SystemClock.elapsedRealtime()
                             val recovered = recovery.recover(ssid,
+                                concurrentSta = runCatching { wifi.isStaConcurrencyForLocalOnlyConnectionsSupported }.getOrNull(),
                                 owned = { lease?.token == token && !selected && selection != null && activeRequestOwned(uid, ssid) },
                                 current = {
                                     val info = wifi.connectionInfo

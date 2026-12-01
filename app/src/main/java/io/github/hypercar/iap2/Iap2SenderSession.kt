@@ -206,8 +206,7 @@ class Iap2SenderSession(
     /** 0x4301 是否已产出过端点（区分「首达」与「重发」日志）。 */
     private var endpointEmitted = false
 
-    /** 0x4301 原始体是否已记录（每轮会话一次，避免周期补发刷屏）。 */
-    private var startSessionRawLogged = false
+    private var startSessionFieldsLogged = false
 
     /** 最近一次晚到 0x4301 的端点指纹（车机周期重发相同内容时不重复打详情）。 */
     private var lastLateStartSessionSignature: Int? = null
@@ -258,9 +257,6 @@ class Iap2SenderSession(
          * 这类车机必须先把热点信息给手机，手机才可能入网——窗口太短等于直接判死。
          */
         const val START_SESSION_WAIT_NEW_PROTOCOL_NANOS = 8_000_000_000L
-
-        /** 0x4301 原始体日志上限（Audi 实测 261B，完整记录；异常大的只截前段）。 */
-        const val START_SESSION_RAW_LOG_BYTES = 1_024
 
         /** 0x5703 分段等待：1.5s 未到先重发问候，再 1.3s 未到重发一次 0x5702（§9j 处置 3/4）。 */
         const val WIFI_RESCUE_GREETING_MILLIS = 1_500L
@@ -838,6 +834,8 @@ class Iap2SenderSession(
 
     /** 每个消息 id 的原始体只记一次（车机私有消息的结构/长度只能靠它定谳）。 */
     private fun dumpBodyOnce(frame: Iap2Csm.Frame) {
+        if (frame.messageId == Iap2MessageIds.CARPLAY_START_SESSION ||
+            frame.messageId == Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION) return
         if (frame.messageId in 0x4154..0x4156 || frame.messageId in 0xfffa..0xfffc) return
         if (!bodyDumped.add(frame.messageId)) return
         if (frame.body.isEmpty()) return
@@ -1119,7 +1117,7 @@ class Iap2SenderSession(
     ): Iap2Messages.StartSession? {
         val start = reported?.let { wifiHistory.resolve(it, wifi)?.start }
         if (start != null && (start.wirelessAp != null || start.airPlayPort > 0 || start.ipAddresses.isNotEmpty())) return start
-        logStartSessionRaw(frame)
+        logStartSessionFields(frame)
         log("iap2 rx=0x4301 ignored while waiting: invalid, empty or retired endpoint")
         return null
     }
@@ -1128,7 +1126,7 @@ class Iap2SenderSession(
         frame: Iap2Csm.Frame,
         phase1: Boolean,
     ): CarPlayEndpoint? {
-        logStartSessionRaw(frame)
+        logStartSessionFields(frame)
         val parsed = Iap2Messages.parseStartSession(frame.body)
         if (parsed == null) {
             log("iap2 rx=0x4301 ignored: incomplete TLVs or conflicting endpoint fields")
@@ -1195,14 +1193,12 @@ class Iap2SenderSession(
         return endpoint
     }
 
-    /** 0x4301 原始体只记一次：车机间端点字段差异（有无 IPv4/端口/公钥）只能靠它定谳。 */
-    private fun logStartSessionRaw(frame: Iap2Csm.Frame) {
-        if (startSessionRawLogged) return
-        startSessionRawLogged = true
-        val body = frame.body
-        val shown = if (body.size <= START_SESSION_RAW_LOG_BYTES) body else body.copyOf(START_SESSION_RAW_LOG_BYTES)
-        val truncated = if (body.size > shown.size) "（前 ${shown.size}/${body.size} 字节）" else ""
-        log("iap2 0x4301 原始体$truncated=" + shown.joinToString("") { "%02x".format(it) })
+    /** The wireless group can contain a hotspot password, including in malformed reports. */
+    private fun logStartSessionFields(frame: Iap2Csm.Frame) {
+        if (startSessionFieldsLogged) return
+        startSessionFieldsLogged = true
+        val fields = Iap2Csm.parseParams(frame.body).joinToString(limit = 16) { "${it.id}/${it.value.size}B" }
+        log("iap2 0x4301 bodyBytes=${frame.body.size} fields=[$fields]")
     }
 
     /** 由 0x4301（可为 null）+ 0x5703 缓存合成对外端点。 */
@@ -1826,7 +1822,7 @@ class Iap2SenderSession(
         lastStartSession = null
         densoOutback = false
         endpointEmitted = false
-        startSessionRawLogged = false
+        startSessionFieldsLogged = false
         lastLateStartSessionSignature = null
         greetingsSent = false
         eaProtocols = emptyList()

@@ -6,16 +6,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HeadUnitPickerTest {
-    @Test fun toyotaIsImmediatelyAboveMotorcycleAndUsesGenericConnectionPolicy() {
+    @Test fun toyotaIsImmediatelyAboveMotorcycleAndKeepsTheGenericBluetoothHandshake() {
         val profiles = HeadUnitProfiles.builtin
         val groups = HeadUnitPicker.groups(profiles)
         val motorcycle = groups.indexOfFirst { it.id == HeadUnitCategory.MOTORCYCLE.key }
         assertEquals("brand:toyota", groups[motorcycle - 1].id)
         val toyota = groups[motorcycle - 1].profiles.single()
         assertEquals(listOf(toyota), HeadUnitPicker.search(profiles, "丰田 威兰达 航盛"))
+        assertTrue(toyota.connectionPolicy().requireAirplayActivation)
         val generic = HeadUnitProfiles.GENERIC
         assertEquals(generic.connectionPolicy(), toyota.connectionPolicy().copy(id = generic.id, label = generic.label,
-            model = generic.model, notes = generic.notes, verified = generic.verified, listing = generic.listing))
+            model = generic.model, notes = generic.notes, verified = generic.verified, listing = generic.listing,
+            requireAirplayActivation = generic.requireAirplayActivation, pairingHint = generic.pairingHint))
     }
 
     @Test fun electricVehicleCategoryFollowsMotorcycleAndHasNoCarPlayProfiles() {

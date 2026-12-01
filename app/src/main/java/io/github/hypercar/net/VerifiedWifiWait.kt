@@ -9,7 +9,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 /** Network callbacks and address/capability publication need not arrive together. */
 internal object VerifiedWifiWait {
     const val ASSOCIATED_ADDRESS_WAIT_MS = 12_000L
-    enum class CallbackWait { SIGNAL, TIMEOUT, HINT_EXPIRED, SUPERSEDED }
+    enum class CallbackWait { SIGNAL, SYSTEM_NETWORK, TIMEOUT, HINT_EXPIRED, SUPERSEDED }
     private class ReplacedRequest : CancellationException("Wi-Fi request replaced")
 
     fun addressBudget(remainingMs: Long, associated: Boolean): Long =
@@ -23,6 +23,7 @@ internal object VerifiedWifiWait {
         hintCheckMillis: Long? = null,
         keepHint: suspend () -> Boolean = { true },
         lateDeliveryGraceMs: () -> Long = { 0 },
+        useVerifiedSystemNetwork: suspend () -> Boolean = { false },
         onWaiting: () -> Unit = {},
     ): CallbackWait {
         val deadline = now() + waitMs
@@ -44,6 +45,10 @@ internal object VerifiedWifiWait {
                 return if (credentialsCurrent()) CallbackWait.SIGNAL else CallbackWait.SUPERSEDED
             }
             onWaiting()
+            if (now() < minOf(deadline, hintExpiry ?: deadline) && useVerifiedSystemNetwork()) {
+                currentCoroutineContext().ensureActive()
+                return if (credentialsCurrent()) CallbackWait.SYSTEM_NETWORK else CallbackWait.SUPERSEDED
+            }
         }
     }
 

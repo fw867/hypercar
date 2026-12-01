@@ -3746,7 +3746,7 @@ object HyperCarRepo {
     }
 
     /** Match this paired Bluetooth peer's fresh AP information before asking Wi-Fi to act. */
-    private suspend fun matchingPairedCarNetwork(context: Context, endpoint: CarPlayEndpoint): Network? {
+    private suspend fun matchingPairedCarNetwork(context: Context, endpoint: CarPlayEndpoint, allowShell: Boolean = true): Network? {
         val coordinator = iap2 ?: return null
         val peer = coordinator.activePeerAddress ?: return null
         val paired = coordinator.isSessionActive && SettingsStore.isCarPaired(peer) &&
@@ -3754,10 +3754,10 @@ object HyperCarRepo {
         if (!paired || endpoint.proactive || endpoint.ssid.isNullOrBlank()) return null
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
         val networks = wifiNetworks(context)
-        val fallbackSsid = if (networks.size == 1) currentWifiSsid(context) else null
         return networks.filter { network ->
             val info = cm.getNetworkCapabilities(network)?.transportInfo as? android.net.wifi.WifiInfo
-            val actual = CarWifiPolicy.visibleSsid(info?.ssid) ?: fallbackSsid
+            val actual = CarWifiPolicy.visibleSsid(info?.ssid)
+                ?: if (networks.size == 1) currentWifiSsid(context, allowShell = allowShell) else null
             io.github.hypercar.net.CarWifiPolicy.samePairedHotspot(paired, !endpoint.proactive, endpoint.ssid, actual)
         }.singleOrNull()
     }
@@ -3833,9 +3833,9 @@ object HyperCarRepo {
 
     /** Recheck the live OS link; a remembered handle or a shared SSID alone is insufficient. */
     private suspend fun reusableCarNetwork(context: Context, endpoint: CarPlayEndpoint, explain: Boolean = false,
-        matchedAssociation: Network? = null): Network? {
+        matchedAssociation: Network? = null, allowShell: Boolean = true): Network? {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
-        val pairedAssociation = matchedAssociation ?: matchingPairedCarNetwork(context, endpoint)
+        val pairedAssociation = matchedAssociation ?: matchingPairedCarNetwork(context, endpoint, allowShell)
         if (pairedAssociation != null) {
             val hasAddress = CarWifiPolicy.hasUsableAddress(cm.getLinkProperties(pairedAssociation))
             if (hasAddress) {
@@ -3858,18 +3858,6 @@ object HyperCarRepo {
             if (explain) log("WIFI-VERIFY: live_request=true credentials_match=true；复用本轮已取得的局域网")
             return owned.single()
         }
-        val fallbackSsid = if (networks.size == 1) currentWifiSsid(context) else null
-        val fallbackInfo = if (networks.size == 1) runCatching {
-            context.getSystemService(android.net.wifi.WifiManager::class.java)?.connectionInfo
-        }.getOrNull() else null
-        var fallbackBssid = fallbackInfo?.bssid
-        if (networks.size == 1 &&
-            io.github.hypercar.net.CarNetworkReuse.mac(fallbackBssid) == null && ShizukuTools.isReady) {
-            fallbackBssid = io.github.hypercar.net.CarNetworkReuse.readBssid {
-                ShizukuTools.exec("cmd wifi status", 3_000).out
-            }
-            if (fallbackBssid == null && explain) log("WIFI-REUSE: 未取得可靠 BSSID，继续正常入网，不中断 iAP2")
-        }
         val verifiedRoute = if (!endpoint.requiresBoundAirplayRoute || endpoint.verifiedAirplayNetworkHandle != null)
             verifyBoundAirplayEndpoint(context, endpoint, boundNetwork) else null
         val peers = (verifiedRoute?.ipAddresses.orEmpty() + listOfNotNull(verifiedRoute?.gateway)).mapNotNull {
@@ -3882,7 +3870,8 @@ object HyperCarRepo {
             val caps = cm.getNetworkCapabilities(network)
             val lp = cm.getLinkProperties(network)
             val info = caps?.transportInfo as? android.net.wifi.WifiInfo
-            val ssid = CarWifiPolicy.visibleSsid(info?.ssid) ?: fallbackSsid
+            val ssid = CarWifiPolicy.visibleSsid(info?.ssid)
+                ?: if (networks.size == 1) currentWifiSsid(context, allowShell = allowShell) else null
             val hasAddress = CarWifiPolicy.hasUsableAddress(lp)
             val route = lp?.routes?.any { r -> r.destination.prefixLength > 0 && peers.any { r.destination.contains(it) } } == true
             val pinnedSame = network == joinedNetwork && !joinedSsid.isNullOrBlank() && joinedSsid == endpoint.ssid
@@ -3890,10 +3879,10 @@ object HyperCarRepo {
             val identity = io.github.hypercar.net.CarWifiPolicy.canReuseDesktop(desktopPeer, endpoint.ssid, ssid, hasAddress,
                     caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) ||
                 io.github.hypercar.net.CarNetworkReuse.accepts(endpoint.ssid, null, endpoint.fromInvite,
-                    io.github.hypercar.net.CarNetworkReuse.Evidence(ssid, io.github.hypercar.net.CarNetworkReuse.mac(info?.bssid) ?: fallbackBssid,
+                    io.github.hypercar.net.CarNetworkReuse.Evidence(ssid, null,
                         hasAddress, route, network == boundNetwork || network == joinedNetwork))
             if (explain) {
-                val actual = io.github.hypercar.net.CarNetworkReuse.mac(info?.bssid) ?: io.github.hypercar.net.CarNetworkReuse.mac(fallbackBssid)
+                val actual = io.github.hypercar.net.CarNetworkReuse.mac(info?.bssid)
                 log("WIFI-VERIFY: safe=$safe identity=$identity ssid_match=${!endpoint.ssid.isNullOrBlank() && endpoint.ssid == ssid} " +
                     "receiver_id_is_ap=false bssid_known=${actual != null} " +
                     "address=$hasAddress route_to_peer=$route ipv6=${lp?.linkAddresses?.any { it.address is java.net.Inet6Address } == true} " +
@@ -4159,7 +4148,10 @@ object HyperCarRepo {
                         association.network
                     }
                 },
-                verifiedFallback = { ensureCurrent(); if (replacingCredentials) null else reusableCarNetwork(context, endpoint) },
+                verifiedFallback = { allowShell ->
+                    ensureCurrent()
+                    if (replacingCredentials) null else reusableCarNetwork(context, endpoint, allowShell = allowShell)
+                },
                 credentialsCurrent = { !credentialsSuperseded() }) {
                 ensureCurrent()
                 latestDeviceIdentifier()
@@ -4545,10 +4537,11 @@ object HyperCarRepo {
         CarWifiPolicy.connectedStationSsid(it.ssid, it.supplicantState)
     }
 
-    private suspend fun currentWifiSsid(context: Context, station: android.net.wifi.WifiInfo? = wifiStationInfo(context)): String? {
+    private suspend fun currentWifiSsid(context: Context, station: android.net.wifi.WifiInfo? = wifiStationInfo(context),
+        allowShell: Boolean = true): String? {
         if (CarWifiPolicy.isStationJoining(station?.supplicantState)) return null
         CarWifiPolicy.connectedStationSsid(station?.ssid, station?.supplicantState)?.let { return it }
-        if (!ShizukuTools.isReady) return null
+        if (!allowShell || !ShizukuTools.isReady) return null
         val out = runCatching { ShizukuTools.exec("cmd wifi status", 3_000) }.getOrNull()?.out
         val match = out?.let { Regex("connected\\s+to\\s+\"([^\"]*)\"").find(it) }
         return match?.groupValues?.get(1)?.ifBlank { null }

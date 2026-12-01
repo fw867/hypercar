@@ -52,6 +52,18 @@ class HeadUnitActivationPolicyTest {
         assertFalse(ReceiverCompatibility.isDesktopReceiver(citroen.id, "Marelli CARLINE_1"))
     }
 
+    @Test fun wildlanderRequiresCurrentActivationEvenWithAnOlderRemoteProfile() {
+        val toyota = HeadUnitProfiles.TOYOTA_WILDLANDER
+        assertTrue(toyota.requireAirplayActivation)
+        val stale = toyota.copy(requireAirplayActivation = false, pairingHint = "旧版首次连接说明").connectionPolicy()
+        assertTrue(stale.requireAirplayActivation)
+        assertFalse(stale.requireFreshCtrlInvite)
+        assertTrue(stale.allowOutboundIap2)
+        assertEquals(listOf(7000), stale.fallbackAirplayPorts)
+        assertEquals(toyota.pairingHint, stale.pairingHint)
+        assertFalse(HeadUnitProfiles.GENERIC.connectionPolicy().requireAirplayActivation)
+    }
+
     @Test fun volkswagenRejectsOldMissingAndFutureInvites() {
         val vw = HeadUnitProfiles.VOLKSWAGEN
         assertFalse(HeadUnitActivationPolicy.acceptsInvitation(vw, 0, 50_000))

@@ -273,13 +273,14 @@
       "aliases": ["WILDLANDER", "Hangsheng"],
       "label": "丰田 Toyota",
       "model": "威兰达（航盛）",
-      "notes": "适用于 2023 款威兰达航盛车机。保留通用连接流程，暂停空媒体库更新以验证掉线问题。",
+      "notes": "适用于威兰达航盛 T1-5500。等待车机发送本轮 CarPlay 端点或邀请后连接。",
       "verified": false,
       "sendCarPlayAvailability": true,
       "openEaSessions": true,
       "sendTransportIdentifier": true,
+      "requireAirplayActivation": true,
       "fallbackAirplayPorts": [7000],
-      "pairingHint": "首次要在车机里把本机选成 CarPlay 手机（部分车机会弹确认）",
+      "pairingHint": "车机首次弹出互联选择时，请在 8 秒内点「Apple CarPlay」。超时后可从车机「更多应用 → 手机互联」重新开启。",
       "minVersionCode": 10741
     }
   ]

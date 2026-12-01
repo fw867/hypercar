@@ -605,13 +605,19 @@ class Iap2MediaBluetoothTest {
                 afterGreetings = frames, wifiReply = byteArrayOf())
                 else Channel(identificationExchange = identification, wifiReply = frames)
             val passwords = mutableListOf<String>()
-            val session = Iap2SenderSession(channel, {}, onEndpoint = { it.passphrase?.let(passwords::add) },
+            val logs = mutableListOf<String>()
+            val session = Iap2SenderSession(channel, logs::add, onEndpoint = { it.passphrase?.let(passwords::add) },
                 receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time })
             assertEquals("bufferedEarly=$bufferedEarly", "final-password", session.run(10_000).passphrase)
             assertEquals("bufferedEarly=$bufferedEarly", listOf("fixture-pass", "updated-password", "final-password"), passwords)
             channel.endWhenEmpty = true
             session.pumpIncomingForever()
             assertEquals("final-password", passwords.last())
+            assertTrue(logs.any { it.contains("0x4301") })
+            for (password in passwords) {
+                val hex = password.encodeToByteArray().joinToString("") { "%02x".format(it) }
+                assertFalse(logs.any { it.contains(password) || it.contains(hex) })
+            }
         }
     }
 

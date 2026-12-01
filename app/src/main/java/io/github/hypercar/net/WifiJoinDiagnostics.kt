@@ -26,7 +26,12 @@ internal class WifiJoinDiagnostics(
     private val target: String,
     private val output: (String) -> Unit,
 ) {
-    enum class StationProgress { ACTIVE, IDLE, UNKNOWN }
+    enum class StationProgress {
+        ACTIVE, IDLE, UNKNOWN;
+
+        // Redacted or secondary STA state still permits verification by Network handle.
+        val mayVerifyNetwork: Boolean get() = this != IDLE
+    }
 
     val id: String = UUID.randomUUID().toString()
     private val started = SystemClock.elapsedRealtime()

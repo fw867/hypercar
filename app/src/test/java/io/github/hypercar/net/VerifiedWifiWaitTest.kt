@@ -10,6 +10,33 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VerifiedWifiWaitTest {
+    @Test fun verifiedSystemNetworkEndsCallbackWaitEarly() = runTest {
+        val now = { testScheduler.currentTime }
+        val result = VerifiedWifiWait.awaitCallback(60_000, now, { true }, poll = {
+            delay(it)
+            false
+        }, useVerifiedSystemNetwork = { now() >= 4_000 })
+        assertEquals(VerifiedWifiWait.CallbackWait.SYSTEM_NETWORK, result)
+        assertEquals(4_000L, now())
+    }
+
+    @Test fun changedCredentialsWinOverSystemNetworkProbe() = runTest {
+        val now = { testScheduler.currentTime }
+        var current = true
+        val result = VerifiedWifiWait.awaitCallback(60_000, now, { current }, poll = {
+            delay(it)
+            false
+        }, useVerifiedSystemNetwork = { current = false; true })
+        assertEquals(VerifiedWifiWait.CallbackWait.SUPERSEDED, result)
+    }
+
+    @Test fun deliveredCallbackWinsOverSystemProbe() = runTest {
+        val now = { testScheduler.currentTime }
+        val result = VerifiedWifiWait.awaitCallback(60_000, now, { true }, poll = { true },
+            useVerifiedSystemNetwork = { error("callback already delivered") })
+        assertEquals(VerifiedWifiWait.CallbackWait.SIGNAL, result)
+    }
+
     @Test fun uncertainCheckpointAcceptsLateDeliveryWithinTheSameBudget() = runTest {
         val now = { testScheduler.currentTime }
         val result = VerifiedWifiWait.awaitCallback(5_000, now, { true }, poll = {

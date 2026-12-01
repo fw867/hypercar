@@ -102,7 +102,7 @@ class WifiJoiner(
      * @param psk  热点密码；空=开放热点；WEP 形态返回 [JoinResult.Unsupported]。
      */
     internal suspend fun joinCarHotspotSilently(ssid: String, psk: String,
-        verifiedFallback: suspend () -> Network? = { null },
+        verifiedFallback: suspend (allowShell: Boolean) -> Network? = { null },
         alreadyAssociated: suspend () -> Network? = { null },
         credentialsCurrent: () -> Boolean = { true },
         submitRequest: (() -> Unit) -> Boolean = { request -> request(); true },
@@ -146,11 +146,7 @@ class WifiJoiner(
             return JoinResult.Failed
         }
         if (ShizukuTools.isReady) withContext(Dispatchers.IO) {
-            val shell = io.github.hypercar.spike.SpikeShell.connect(context)
-            Log.i(TAG, "local-only shell: $shell")
             if (!isWifiEnabled()) ShizukuTools.exec("cmd wifi set-wifi-enabled enabled")
-            // Never tear down a same-car system association or persistently disable its
-            // autojoin before a replacement request has even succeeded.
         }
         Log.i(TAG, "申请 HyperCar 专用局域网；不保存系统热点，不接管其它 App 默认网络")
         // Scan hints help ROMs that abandon SSID-only scans. They are optional evidence,
@@ -172,6 +168,16 @@ class WifiJoiner(
         alreadyAssociated()?.let {
             diagnose("复核扫描期间已连接的车机热点，跳过 requestNetwork")
             return JoinResult.Joined(it)
+        }
+        if (ShizukuTools.isReady && maySubmitRequest() && credentialsCurrent()) withContext(Dispatchers.IO) {
+            try {
+                val shell = io.github.hypercar.spike.SpikeShell.connect(context)
+                Log.i(TAG, "local-only shell: $shell")
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                diagnose("selection=system shell_setup_failed=${error.javaClass.simpleName}")
+            }
         }
         diagnose("scan_hint=${hint != null} freq=${hint?.frequency ?: 0} age_s=${hint?.ageSeconds ?: -1.0} " +
             "remembered_ap=${CarWifiApMemory.normalize(rememberedBssid) != null} " +
@@ -223,7 +229,7 @@ class WifiJoiner(
      * 拿不到句柄（框弹不出/用户拒绝/超时）一律返回 Failed，由调用方降级到「绑定当前网络」。
      */
     private suspend fun joinViaSpecifier(ssid: String, psk: String, security: CarWifiJoinPolicy.Security,
-        target: WifiApRetry.Target, verifiedFallback: suspend () -> Network?,
+        target: WifiApRetry.Target, verifiedFallback: suspend (allowShell: Boolean) -> Network?,
         credentialsCurrent: () -> Boolean, submitRequest: (() -> Unit) -> Boolean, budget: WifiApRetry.Budget,
         preferSuccessfulAp: Boolean, allowShellSelection: Boolean, channelCurrent: () -> Boolean,
         associationInProgress: suspend () -> Boolean, fallbackDecision: WifiApRetry.FallbackDecision,
@@ -273,7 +279,7 @@ class WifiJoiner(
 
     /** 用 specifier 请求拿 Network 句柄；首连时系统确认框的等待时间也算在 [timeoutMs] 内。 */
     private suspend fun awaitSpecifierHandle(request: NetworkRequest, specifier: WifiNetworkSpecifier, ssid: String, target: WifiApRetry.Target, budget: WifiApRetry.Budget,
-        verifiedFallback: suspend () -> Network?, credentialsCurrent: () -> Boolean,
+        verifiedFallback: suspend (allowShell: Boolean) -> Network?, credentialsCurrent: () -> Boolean,
         submitRequest: (() -> Unit) -> Boolean, security: CarWifiJoinPolicy.Security, frequency: Int?,
         preferSuccessfulAp: Boolean, allowShellSelection: Boolean, channelCurrent: () -> Boolean,
         associationInProgress: suspend () -> Boolean, fallbackDecision: WifiApRetry.FallbackDecision,
@@ -402,14 +408,18 @@ class WifiJoiner(
                 selectionToken.set(token)
                 val selected = io.github.hypercar.spike.SpikeShell.startWifiSelection(
                     selectionOwner, token, ssid, target.bssid.orEmpty(), android.os.Process.myUid(), target.protocolFrequency ?: 0)
-                trace.log("selection=shell armed=${selected.startsWith("OK")}")
-                if (association.owner() !== cb || selectionToken.get() != token)
+                if (selected.startsWith("OK")) trace.log("selection=shell armed=true")
+                else trace.log("selection=system shell_selector_unavailable=true")
+                if (!selected.startsWith("OK") || association.owner() !== cb || selectionToken.get() != token) {
+                    selectionToken.compareAndSet(token, null)
                     io.github.hypercar.spike.SpikeShell.stopWifiSelection(token)
+                }
             } else trace.log("selection=system shizuku_ready=$shizukuReady shell_connected=$shellConnected " +
                 "ssid_only_fallback=${!allowShellSelection} approval_ui=unobservable")
             var nextSample = SystemClock.elapsedRealtime() + 2_000
             var sawAssociation = false
             var awaitingVisibility = false
+            var systemNetwork: Network? = null
             val callback = VerifiedWifiWait.awaitCallback(
                 (callbackDeadline - SystemClock.uptimeMillis()).coerceAtLeast(0), SystemClock::uptimeMillis,
                 credentialsCurrent = { credentialsCurrent() && (hintCurrent() || association.network() != null) },
@@ -430,15 +440,30 @@ class WifiJoiner(
                     trace.log("$check station=$station observed_association=$sawAssociation keep_request=$keep")
                     keep
                 }, lateDeliveryGraceMs = { if (awaitingVisibility) 650L else 0L },
-            ) {
-                if (SystemClock.elapsedRealtime() >= nextSample) {
-                    if (trace.station() == WifiJoinDiagnostics.StationProgress.ACTIVE) sawAssociation = true
+                useVerifiedSystemNetwork = probe@{
+                    if (SystemClock.elapsedRealtime() < nextSample) return@probe false
                     nextSample = SystemClock.elapsedRealtime() + 2_000
-                }
-            }
+                    val station = trace.station()
+                    if (station == WifiJoinDiagnostics.StationProgress.ACTIVE) sawAssociation = true
+                    if (!station.mayVerifyNetwork) return@probe false
+                    if (association.network() != null || !credentialsCurrent() || !hintCurrent()) return@probe false
+                    val candidate = verifiedFallback(false)?.takeIf { ready(it) } ?: return@probe false
+                    currentCoroutineContext().ensureActive()
+                    if (!credentialsCurrent() || !hintCurrent() || !cancelPendingRegistration(cb)) return@probe false
+                    systemNetwork = candidate
+                    true
+                },
+            )
             if (!credentialsCurrent()) throw CredentialsSuperseded()
             hintSuperseded = callback == VerifiedWifiWait.CallbackWait.SUPERSEDED
             hintExpired = callback == VerifiedWifiWait.CallbackWait.HINT_EXPIRED
+            if (callback == VerifiedWifiWait.CallbackWait.SYSTEM_NETWORK) {
+                val network = checkNotNull(systemNetwork)
+                if (ready(network)) {
+                    trace.log("verified=true handle=${network.networkHandle} source=existing_wifi phase=callback_wait")
+                    return network
+                }
+            }
             // Do not unregister a potentially live request before checking the actual network.
             // A system Wi-Fi association alone is insufficient: fallback must pass the caller's
             // existing SSID/BSSID/address/route and local-only capability checks.
@@ -448,7 +473,7 @@ class WifiJoiner(
                 hintExpired -> SystemClock.uptimeMillis()
                 else -> callbackDeadline
             }
-            suspend fun probe() = association.network()?.takeIf { ready(it) } ?: verifiedFallback()?.takeIf { ready(it) }
+            suspend fun probe() = association.network()?.takeIf { ready(it) } ?: verifiedFallback(true)?.takeIf { ready(it) }
             val remaining = VerifiedWifiWait.addressBudget(deadline - SystemClock.uptimeMillis(), associated)
             var verified = if (scopedHint && (hintExpired || hintSuperseded)) null
                 else VerifiedWifiWait.await(remaining, SystemClock::uptimeMillis, ::checkCredentials, ::probe)

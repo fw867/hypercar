@@ -13,13 +13,14 @@ internal class WifiHandoffLease {
 
     fun recover(
         targetSsid: String,
+        concurrentSta: Boolean?,
         owned: () -> Boolean,
         current: () -> SavedNetwork?,
         isCurrent: (SavedNetwork) -> Boolean,
         disconnect: () -> Boolean,
         scan: () -> Unit,
     ): Boolean {
-        if (closed || attempted || targetSsid.isBlank() || !owned()) return false
+        if (concurrentSta != false || closed || attempted || targetSsid.isBlank() || !owned()) return false
         val previous = current()?.takeIf { it.id >= 0 && it.ssid.isNotBlank() && it.ssid != targetSsid } ?: return false
         attempted = true
         // Release only the current STA association. A saved network preference outlives the shell.

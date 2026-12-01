@@ -30,6 +30,12 @@ class WifiJoinDiagnosticsTest {
         assertEquals("true", WifiJoinDiagnostics.ssidMatch("\"Car\"", "Car"))
     }
 
+    @Test fun ambiguousStationCanProbeNetworkHandlesWithoutClaimingAssociation() {
+        assertEquals(true, StationProgress.ACTIVE.mayVerifyNetwork)
+        assertEquals(true, StationProgress.UNKNOWN.mayVerifyNetwork)
+        assertEquals(false, StationProgress.IDLE.mayVerifyNetwork)
+    }
+
     @Test fun frameworkCodesKeepSelectionAssociationAndIpFailuresSeparate() {
         val reasons = listOf("unknown", "association", "authentication", "ip_provisioning",
             "ap_not_found", "ap_no_response", "user_reject")

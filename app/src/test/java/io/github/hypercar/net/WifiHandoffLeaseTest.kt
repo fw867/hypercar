@@ -13,7 +13,8 @@ class WifiHandoffLeaseTest {
         var changeNetworkOnRead = false
         var scanFailure = false
         val events = mutableListOf<String>()
-        fun run(lease: WifiHandoffLease, target: String = "car") = lease.recover(target,
+        fun run(lease: WifiHandoffLease, target: String = "car", concurrentSta: Boolean? = false) = lease.recover(target,
+            concurrentSta = concurrentSta,
             owned = { owned }, current = {
                 state.also {
                     if (loseOwnerOnRead) owned = false
@@ -24,6 +25,13 @@ class WifiHandoffLeaseTest {
             disconnect = { events += "disconnect"; allowDisconnect },
             scan = { events += "scan"; if (scanFailure) throw CancellationException("cancelled") },
         )
+    }
+    @Test fun concurrentOrUnknownStationCapabilityKeepsPrimaryWifi() {
+        for (concurrentSta in listOf(true, null)) {
+            val network = Network()
+            assertFalse(network.run(WifiHandoffLease(), concurrentSta = concurrentSta))
+            assertTrue(network.events.isEmpty())
+        }
     }
     @Test fun duplicatedRomConfigurationsResolveOnlyWhenAllIdentityAndAutojoinValuesAgree() {
         val home=WifiHandoffLease.SavedNetwork(7,"home",true)
