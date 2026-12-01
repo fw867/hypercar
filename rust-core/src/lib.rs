@@ -13,6 +13,8 @@ mod nbt;
 mod negotiation_cleanup;
 mod audio_out;
 mod audio_diagnostics;
+mod audio_metrics;
+mod realtime_flush;
 mod audio_pacing;
 mod audio_resample;
 mod aac;
@@ -1152,6 +1154,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushAud
     pcm: JShortArray,
     rate: jint,
     channels: jint,
+    capture_nanos: jlong,
 ) {
     let Ok(len) = env.get_array_length(&pcm) else {
         return;
@@ -1170,6 +1173,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushAud
             rate: rate.max(8000) as u32,
             channels: channels.clamp(1, 2) as u8,
             received_at: std::time::Instant::now(),
+            capture_nanos: u64::try_from(capture_nanos).ok().filter(|value| *value != 0),
             data: bytes,
         });
     }
@@ -1184,7 +1188,7 @@ fn navigation_audio_event(rate:jint,channels:jint,pcm:Option<&[i16]>)->Option<en
     let (rate,channels)=navigation_audio_format(rate,channels,pcm.map(<[i16]>::len))?;
     Some(match pcm {
         None=>engine::SourceEvent::AudioInit{tts:true,rate,channels},
-        Some(pcm)=>engine::SourceEvent::AudioData{received_at:std::time::Instant::now(),tts:true,rate,channels,data:pcm.iter().flat_map(|s|s.to_le_bytes()).collect()},
+        Some(pcm)=>engine::SourceEvent::AudioData{received_at:std::time::Instant::now(),capture_nanos:None,tts:true,rate,channels,data:pcm.iter().flat_map(|s|s.to_le_bytes()).collect()},
     })
 }
 fn send_navigation_audio(event:engine::SourceEvent) {

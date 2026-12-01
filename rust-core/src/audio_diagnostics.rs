@@ -378,7 +378,7 @@ impl RtpPosition {
         }
     }
 
-    fn read(&self, losses: u64) -> Option<u32> {
+    pub(crate) fn read(&self, losses: u64) -> Option<u32> {
         let packed = self.0.load(Ordering::Acquire);
         (packed != u64::MAX && packed >> 32 == losses).then_some(packed as u32)
     }

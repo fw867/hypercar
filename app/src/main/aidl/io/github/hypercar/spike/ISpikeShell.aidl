@@ -89,4 +89,6 @@ interface ISpikeShell {
     String[] observeCarWithMap();
     int[] captureCarWithMap(IBinder owner, in String[] identity,
                            int maxWidth, int maxHeight, in SharedMemory pixels);
+    /** Media pipe includes a byte count and CLOCK_MONOTONIC sample timestamp per block. */
+    ParcelFileDescriptor[] startTimedAudioCapture(IBinder owner, int navigationUid);
 }

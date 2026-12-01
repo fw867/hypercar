@@ -107,6 +107,7 @@ class MusicNotificationListener : NotificationListenerService() {
         ensureAttached()
         notification?.let {
             if (it.notification.category == android.app.Notification.CATEGORY_CALL ||
+                runCatching { DialerCallNotification.isCallStyle(it.notification) }.getOrDefault(false) ||
                 it.key == dialerCall.value?.popup?.id) refreshDialerCall()
             MusicBridge.onNotificationChanged(it.packageName)
             io.github.hypercar.navigation.AmapNavigation.posted(it)
@@ -134,7 +135,14 @@ class MusicNotificationListener : NotificationListenerService() {
 
     private fun refreshDialerCall() {
         val call = readDialerCall()
-        if (connected === this && shouldListen()) mutableDialerCall.value = call
+        if (connected !== this || !shouldListen()) return
+        val previous = mutableDialerCall.value?.popup
+        val next = call?.popup
+        mutableDialerCall.value = call
+        if (previous != next) {
+            HyperCarRepo.log("CARUI-CALL: dialer=${next?.state?.name ?: "none"} " +
+                "number=${next?.number != null} actions=${next?.actions.orEmpty().map { it.name }}")
+        }
     }
 
     private fun ensureAttached() {
@@ -179,7 +187,7 @@ class MusicNotificationListener : NotificationListenerService() {
             main.post {
                 if (connected !== listener || !shouldListen() || !current()) return@post
                 val latest = listener.readDialerCall()
-                if (latest != null && latest == expected && current()) runCatching { latest.intent(action)?.send() }
+                if (latest != null && latest == expected && current()) runCatching { latest.intent(listener, action)?.send() }
             }
         }
 

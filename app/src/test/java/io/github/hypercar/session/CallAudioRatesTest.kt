@@ -79,6 +79,20 @@ class CallAudioRatesTest {
         assertFalse(replacementStarted)
     }
 
+    @Test fun advertisedPhoneRateTakesPriorityOverTheCarRtpRate() {
+        val rates = CallAudioRates(24_000, setOf(8_000, 16_000))
+        assertEquals(16_000, rates.currentRate)
+        assertTrue(rates.retry(2))
+        assertEquals(24_000, rates.currentRate)
+    }
+
+    @Test fun supportedCarRateRemainsPreferredForThePhone() {
+        val rates = CallAudioRates(24_000, setOf(16_000, 24_000, 48_000))
+        assertEquals(24_000, rates.currentRate)
+        assertTrue(rates.retry(2))
+        assertEquals(16_000, rates.currentRate)
+    }
+
     @Test fun readyFailureAdvancesFromTheRateThatActuallyOpened() {
         val rates = CallAudioRates(24_000)
         assertEquals(24_000, rates.currentRate)

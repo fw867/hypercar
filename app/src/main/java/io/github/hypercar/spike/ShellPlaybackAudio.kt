@@ -4,9 +4,32 @@ import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioManager
+import android.media.AudioTimestamp
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
+import java.io.OutputStream
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+
+internal class PlaybackPcmClock(private val record: AudioRecord, private val output: OutputStream) {
+    private val timestamp = AudioTimestamp()
+    private val packet = ByteBuffer.allocate(12 + 3840)
+    private var framesRead = 0L
+
+    fun write(pcm: ByteArray, count: Int) {
+        val captureNanos = runCatching {
+            if (record.getTimestamp(timestamp, AudioTimestamp.TIMEBASE_MONOTONIC) != AudioRecord.SUCCESS) return@runCatching 0L
+            val difference = framesRead - timestamp.framePosition
+            if (difference !in -2L * record.sampleRate..2L * record.sampleRate) return@runCatching 0L
+            val firstFrame = timestamp.nanoTime + difference * 1_000_000_000L / record.sampleRate
+            firstFrame.takeIf { it > 0 && System.nanoTime() - it in 0L..1_000_000_000L } ?: 0L
+        }.getOrDefault(0L)
+        framesRead += count / 4
+        packet.clear()
+        packet.putInt(count).putLong(captureNanos).put(pcm, 0, count)
+        output.write(packet.array(), 0, packet.position())
+    }
+}
 
 /** Shell playback-output capture. REMOTE_SUBMIX routes sound away from the phone speaker. */
 class ShellPlaybackAudio {
@@ -79,7 +102,7 @@ class ShellPlaybackAudio {
     @Synchronized
     // REMOTE_SUBMIX (8) is hidden from the SDK; this service records as shell UID.
     @android.annotation.SuppressLint("MissingPermission", "WrongConstant")
-    fun start(context: Context, owner: IBinder): ParcelFileDescriptor? {
+    fun start(context: Context, owner: IBinder, timedMedia: Boolean = false): ParcelFileDescriptor? {
         stop()
         var recorder: AudioRecord? = null
         var pipe: Array<ParcelFileDescriptor>? = null
@@ -111,6 +134,7 @@ class ShellPlaybackAudio {
             Thread({
                 try {
                     ParcelFileDescriptor.AutoCloseOutputStream(current.output).use { out ->
+                        val clock = if (timedMedia) PlaybackPcmClock(record, out) else null
                         val bytes = ByteArray(3840) // 20ms, bounded pipe provides backpressure.
                         var lastInspect = android.os.SystemClock.elapsedRealtime()
                         var nonzero = false
@@ -127,7 +151,7 @@ class ShellPlaybackAudio {
                                 lastInspect = now
                                 nonzero = false
                             }
-                            out.write(bytes, 0, count)
+                            if (clock != null) clock.write(bytes, count) else out.write(bytes, 0, count)
                         }
                     }
                 } catch (e: Exception) {

@@ -545,7 +545,7 @@ fn preview_wire(cipher: &SharedCipher, plaintext: Vec<u8>) -> (Vec<u8>, Option<u
 pub(crate) enum FeedbackFailure { Timeout, Rejected, EmptyServerError }
 
 #[derive(Clone, Copy)]
-enum RequestPurpose<'a> { Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure), BluetoothHandoff, InstrumentSetup(&'a LateInstrumentSetup) }
+enum RequestPurpose<'a> { Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure), BluetoothHandoff, InstrumentSetup(&'a LateInstrumentSetup), Metrics, RealtimeFlush }
 
 impl RtspEndCause {
     fn detail(self) -> &'static str {
@@ -697,6 +697,10 @@ impl RtspChannel {
     }
     pub(crate) fn enable_bmw_audio_diagnostics(&self) {
         self.session_end.bmw_audio_diagnostics.get_or_init(|| BmwAudioDiagnostics::start(self.trace_id));
+    }
+
+    pub(crate) fn bmw_audio_diagnostics_enabled(&self) -> bool {
+        self.session_end.bmw_audio_diagnostics.get().is_some()
     }
     pub(crate) fn confirmed_navigation(&self, route: u64) -> bool {
         self.with_confirmed_navigation(route, || ()).is_some()
@@ -998,6 +1002,19 @@ impl RtspChannel {
             Duration::from_secs(3), None, purpose, None).await
     }
 
+    pub(crate) async fn request_metrics(&self) -> Result<RtspMessage, RequestError> {
+        self.request_resolved("POST", "/metrics", &[], "", &[], Duration::from_secs(2),
+            None, RequestPurpose::Metrics, None).await
+    }
+
+    pub(crate) async fn flush_realtime_audio(&self, cut: crate::realtime_flush::Cut,
+        check: CheckedWrite<'_>) -> Result<RtspMessage, RequestError> {
+        let path = self.session_uri.get().map_or("/", |uri| uri.as_str());
+        let headers = [("RTP-Info", format!("seq={};rtptime={}", cut.seq, cut.ts))];
+        self.request_resolved("FLUSH", path, &[], "", &headers, Duration::from_millis(250),
+            None, RequestPurpose::RealtimeFlush, Some(check)).await
+    }
+
     pub(crate) async fn bluetooth_handoff(&self, body: &[u8], written: Option<oneshot::Sender<()>>,
         check: Option<CheckedWrite<'_>>) -> Result<RtspMessage, RequestError> {
         let path = self.session_uri.get().map_or_else(|| "/command".into(), |uri| uri.resolve("POST", "/command"));
@@ -1172,8 +1189,13 @@ impl RtspChannel {
         let mut transaction = TransactionGuard { channel: self, cseq, writing: false, retain_reply: false };
 
         // Snapshot after taking the writer so queued requests can use the latest SETUP reply.
-        let mut w = tokio::time::timeout_at(deadline, self.write.lock()).await
-            .map_err(|_| format!("RTSP 等待写锁超时 CSeq={cseq} {method} {path}"))?;
+        let optional_write = matches!(purpose, RequestPurpose::Metrics | RequestPurpose::RealtimeFlush);
+        let mut w = if optional_write {
+            self.write.try_lock().map_err(|_| RequestError::Withdrawn)?
+        } else {
+            tokio::time::timeout_at(deadline, self.write.lock()).await
+                .map_err(|_| format!("RTSP 等待写锁超时 CSeq={cseq} {method} {path}"))?
+        };
         if self.is_closed() { return Err(RequestError::Other("控制通道已关闭".into())); }
         let session_header = if extra_headers.iter().any(|(key,_)| key.eq_ignore_ascii_case("session")) {
             String::new()
@@ -1227,7 +1249,18 @@ impl RtspChannel {
                     plaintext_bytes = plaintext.len();
                     log_packet(&head, &plaintext, body);
                     let (wire, counter) = preview_wire(&self.cipher, plaintext);
-                    let offset = if let Some(check) = check {
+                    let offset = if optional_write {
+                        // Optional requests yield before their first byte on a busy socket.
+                        if self.peer_teardown_pending() { return Ok(false); }
+                        let mut write = || w.try_write(&wire);
+                        let attempt = match check { Some(check) => check(&mut write), None => Some(write()) };
+                        match attempt {
+                            None | Some(Ok(0)) => return Ok(false),
+                            Some(Ok(count)) => count,
+                            Some(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                            Some(Err(error)) => return Err(error),
+                        }
+                    } else if let Some(check) = check {
                         let Some(offset) = checked_prefix(&w, &wire, check).await? else { return Ok(false); };
                         offset
                     } else { 0 };
@@ -2243,6 +2276,75 @@ mod tests {
         let reply=channel.request("POST","/feedback",&[],"application/octet-stream",&[],Duration::from_secs(1)).await.unwrap();
         assert_eq!(reply.status(),200);assert_eq!(reply.body,b"ok");
         assert!(inbound.try_recv().is_err());server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn realtime_flush_carries_the_cut_and_withdraws_before_writing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (read, write) = client.into_split();
+        let (control, _inbound) = RtspChannel::spawn(read, write, None);
+        let cut = crate::realtime_flush::Cut {
+            stream: crate::audio_pacing::StreamId { rtsp: control.trace_id(), stream_id: 82,
+                setup_accepted_at: std::time::Instant::now() },
+            grant: 1, playback_generation: 2, seq: 0, ts: u32::MAX, issued: std::time::Instant::now(),
+        };
+        assert!(matches!(control.flush_realtime_audio(cut, &|_| None).await, Err(RequestError::Withdrawn)));
+        let writer = control.write.lock().await;
+        assert!(matches!(control.flush_realtime_audio(cut, &|write| Some(write())).await, Err(RequestError::Withdrawn)));
+        drop(writer);
+        let server = async {
+            let mut wire = Vec::new();
+            let request = loop {
+                assert_ne!(peer.read_buf(&mut wire).await.unwrap(), 0);
+                if let Some(message) = parse_rtsp_messages(&mut wire).unwrap().pop() { break message; }
+            };
+            assert_eq!(request.first_line, "FLUSH / RTSP/1.0");
+            assert_eq!(request.headers.get("rtp-info").unwrap(), "seq=0;rtptime=4294967295");
+            assert!(request.body.is_empty());
+            peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\nRTP-Info: rtptime=4294967294\r\nContent-Length: 0\r\n\r\n",
+                request.cseq().unwrap()).as_bytes()).await.unwrap();
+        };
+        let (reply, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(control.flush_realtime_audio(cut, &|write| Some(write())), server)
+        }).await.unwrap();
+        let reply = reply.unwrap();
+        assert_eq!(reply.status(), 200);
+        assert_eq!(crate::realtime_flush::reported_position(&reply.headers["rtp-info"]), Some(u32::MAX - 1));
+    }
+
+    #[tokio::test]
+    async fn metrics_skips_a_busy_writer_and_a_pending_sample_does_not_block_feedback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (read, write) = client.into_split();
+        let (control, _inbound) = RtspChannel::spawn(read, write, None);
+        let writer = control.write.lock().await;
+        assert!(matches!(control.request_metrics().await, Err(RequestError::Withdrawn)));
+        drop(writer);
+        let server = async {
+            let mut wire = Vec::new();
+            let mut requests = Vec::new();
+            while requests.len() < 2 {
+                assert_ne!(peer.read_buf(&mut wire).await.unwrap(), 0);
+                requests.extend(parse_rtsp_messages(&mut wire).unwrap());
+            }
+            assert_eq!(requests[0].first_line, "POST /metrics RTSP/1.0");
+            assert!(requests[0].body.is_empty());
+            assert_eq!(requests[1].first_line, "POST /feedback RTSP/1.0");
+            // Answer heartbeat first while the optional metrics request is still pending.
+            for (request, status) in [(&requests[1], "200 OK"), (&requests[0], "404 Not Found")] {
+                peer.write_all(format!("RTSP/1.0 {status}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
+                    request.cseq().unwrap()).as_bytes()).await.unwrap();
+            }
+        };
+        let (metrics, feedback, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(biased; control.request_metrics(), control.request_feedback(None), server)
+        }).await.unwrap();
+        assert_eq!(metrics.unwrap().status(), 404);
+        assert_eq!(feedback.unwrap().status(), 200);
     }
 
     #[tokio::test]

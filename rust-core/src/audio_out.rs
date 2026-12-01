@@ -223,6 +223,67 @@ impl PcmRetryWindow {
     }
 }
 
+pub(crate) struct MediaRecoveryFade {
+    generation: Option<u64>,
+    frames: u32,
+    position: u32,
+    steady_frames: u32,
+    aac_delivery: AacFadeDelivery,
+}
+
+pub(crate) struct PcmRecoveryMix<'a> {
+    pub auxiliary: &'a [i32],
+    pub media_gain: f32,
+}
+
+pub(crate) fn mix_media_sample(media: i16, auxiliary: i32, gain: f32) -> i16 {
+    ((media as f32 * gain) as i32 + auxiliary).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+}
+
+#[derive(PartialEq, Eq)]
+enum AacFadeDelivery {
+    Mixing,
+    Pending(u32),
+    Sent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SampleSchedule {
+    nanos: u64,
+    rate: u32,
+    capture_nanos: Option<u64>,
+}
+
+impl SampleSchedule {
+    fn new(due: Instant, rate: u32, capture_nanos: Option<u64>) -> Self {
+        Self { nanos: crate::timing::monotonic_at(due), rate, capture_nanos }
+    }
+
+    pub(super) fn advance(&mut self, frames: u32) {
+        let span = u64::from(frames) * 1_000_000_000 / u64::from(self.rate);
+        self.nanos += span;
+        if let Some(capture) = &mut self.capture_nanos { *capture += span; }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MainAudioAnchor {
+    pub rtp: u32,
+    pub nanos: u64,
+    pub capture_nanos: Option<u64>,
+    generation: Option<u64>,
+}
+
+impl MediaRecoveryFade {
+    pub(crate) fn gain(&mut self) -> f32 {
+        if self.position >= self.frames { return 1.0; }
+        let phase = self.position as f32 / self.frames as f32;
+        self.position += 1;
+        // Smoothstep keeps the slope flat at both ends of the fade.
+        phase * phase * (3.0 - 2.0 * phase)
+    }
+}
+
 /// CarPlay 音频发送器。
 pub struct AudioOut {
     transport: AudioTransport,
@@ -240,6 +301,16 @@ pub struct AudioOut {
     pub(crate) high_accuracy_timestamps: bool,
     pub(crate) io_costs: Option<crate::audio_pacing::AudioIoCosts>,
     resume_trace: Option<AudioResumeTrace>,
+    media_recovery_fade: Option<MediaRecoveryFade>,
+    pub(crate) scheduled_main_clock: bool,
+    pub(crate) realtime_flush_enabled: bool,
+    pub(crate) main_playback_generation: Option<u64>,
+    realtime_flush_cut: Option<crate::realtime_flush::Cut>,
+    realtime_flush_resync: Option<crate::realtime_flush::Cut>,
+    expired_aac_fade_generation: Option<u64>,
+    pub(crate) main_pcm_capture_nanos: Option<u64>,
+    pcm_packet_capture_nanos: Option<u64>,
+    main_audio_anchor: Option<MainAudioAnchor>,
     /** 流密钥（pair-verify 派生，32 字节）。 */
     key: [u8; 32],
     /** RTP 序号（逐包 wrapping 递增）。 */
@@ -305,6 +376,16 @@ impl AudioOut {
             high_accuracy_timestamps: false,
             io_costs: None,
             resume_trace: None,
+            media_recovery_fade: None,
+            scheduled_main_clock: false,
+            realtime_flush_enabled: false,
+            main_playback_generation: None,
+            realtime_flush_cut: None,
+            realtime_flush_resync: None,
+            expired_aac_fade_generation: None,
+            main_pcm_capture_nanos: None,
+            pcm_packet_capture_nanos: None,
+            main_audio_anchor: None,
             key: stream_key,
             seq: 0,
             ts: 0,
@@ -561,6 +642,79 @@ impl AudioOut {
     pub fn owns_audio(&self) -> bool {
         self.ownership.as_ref().map(|v| v.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(true)
     }
+
+    pub(crate) fn observe_media_tick(&mut self, generation: Option<u64>, missed: bool, dropped_media: bool) {
+        let dropped_before_encoding = self.pt == 102 && self.aac_worker.as_ref()
+            .is_some_and(|worker| worker.take_input_drop(generation));
+        let expired_aac = self.expired_aac_fade_generation.take().is_some_and(|owner| generation == Some(owner)) ||
+            dropped_before_encoding;
+        let missed = missed || expired_aac;
+        let dropped_media = dropped_media || expired_aac;
+        if self.media_recovery_fade.is_none() && !dropped_media { return; }
+        if !self.owns_audio() {
+            self.clear_media_recovery_fade();
+            return;
+        }
+        if self.media_recovery_fade.as_ref().is_some_and(|fade| fade.generation != generation) {
+            self.clear_media_recovery_fade();
+        }
+        if let Some(fade) = &mut self.media_recovery_fade {
+            let rearm_frames = self.sample_rate / 20; // 50 ms of on-time mixer ticks.
+            if missed {
+                fade.steady_frames = 0;
+            } else {
+                fade.steady_frames = (fade.steady_frames + SAMPLES_PER_PACKET as u32).min(rearm_frames);
+                if fade.steady_frames == rearm_frames && fade.position >= fade.frames &&
+                    !matches!(fade.aac_delivery, AacFadeDelivery::Pending(_)) {
+                    self.clear_media_recovery_fade();
+                }
+            }
+            return;
+        }
+        if dropped_media && matches!(self.pt, 100 | 102) && self.opus.is_none() {
+            self.media_recovery_fade = Some(MediaRecoveryFade {
+                generation, frames: self.sample_rate * 5 / 1000, position: 0, steady_frames: 0,
+                aac_delivery: AacFadeDelivery::Mixing,
+            });
+        }
+    }
+
+    pub(crate) fn media_recovery_fade(&mut self) -> Option<&mut MediaRecoveryFade> {
+        self.media_recovery_fade.as_mut().filter(|fade| fade.position < fade.frames)
+    }
+
+    pub(crate) fn clear_media_recovery_fade(&mut self) {
+        self.media_recovery_fade = None;
+        self.expired_aac_fade_generation = None;
+    }
+
+    fn observe_aac_fade_output(&mut self, timestamp: u32, sent: bool) {
+        let Some(fade) = self.media_recovery_fade.as_mut() else { return; };
+        let AacFadeDelivery::Pending(first_sample) = fade.aac_delivery else { return; };
+        let offset = timestamp.wrapping_sub(first_sample) as i32;
+        if offset <= -(crate::aac::FRAMES as i32) { return; }
+        if sent && offset <= 0 {
+            fade.aac_delivery = AacFadeDelivery::Sent;
+        } else {
+            // The AU covering the start of the fade was either dropped here or
+            // skipped upstream. The fade still belongs to the next media mix.
+            fade.aac_delivery = AacFadeDelivery::Mixing;
+            fade.position = 0;
+            fade.steady_frames = 0;
+        }
+    }
+
+    pub(crate) fn confirm_realtime_flush(&mut self, cut: crate::realtime_flush::Cut) {
+        if self.realtime_flush_enabled && self.pacing_id == Some(cut.stream) &&
+            self.rtp_ownership_generation() == Some(cut.grant) &&
+            self.main_playback_generation == Some(cut.playback_generation) {
+            self.realtime_flush_resync = Some(cut);
+        }
+    }
+
+    pub(crate) fn take_realtime_flush(&mut self, playback: Option<u64>) -> Option<crate::realtime_flush::Cut> {
+        self.realtime_flush_cut.take().filter(|cut| playback == Some(cut.playback_generation))
+    }
     pub fn blocked_samples(&self) -> u64 { self.blocked_samples }
 
     /// Retire elapsed source time without sending late packets. Sequence and AEAD nonce
@@ -598,21 +752,30 @@ impl AudioOut {
 
     pub async fn send_pcm_for_generation(&mut self, frames: &[i16], expected_generation: Option<u64>) -> std::io::Result<()> {
         let rtp_generation = self.rtp_ownership_generation();
-        self.send_pcm_recovering(frames, expected_generation, None, rtp_generation).await
+        self.send_pcm_recovering(frames, expected_generation, None, None, rtp_generation, None).await
     }
 
     // Only the paced main sender has a trustworthy boundary for the next new packet.
+    #[cfg(test)]
     pub(crate) async fn send_main_tick(&mut self, frames: &[i16], generation: Option<u64>,
         recover_until: Option<Instant>, due: Instant, rtp_generation: Option<u64>) -> std::io::Result<()> {
-        if self.pt != 100 || self.opus.is_some() {
-            return self.send_pcm_recovering(frames, generation, recover_until, rtp_generation).await;
+        self.send_main_tick_with_recovery(frames, generation, recover_until, due, rtp_generation, None).await
+    }
+
+    pub(crate) fn uses_realtime_pcm(&self) -> bool { self.pt == 100 && self.opus.is_none() }
+
+    pub(crate) async fn send_main_tick_with_recovery(&mut self, frames: &[i16], generation: Option<u64>,
+        recover_until: Option<Instant>, due: Instant, rtp_generation: Option<u64>,
+        pcm_mix: Option<PcmRecoveryMix<'_>>) -> std::io::Result<()> {
+        if !self.uses_realtime_pcm() {
+            return self.send_pcm_recovering(frames, generation, recover_until, Some(due), rtp_generation, None).await;
         }
         let previous = self.pending_pcm.take();
         self.pcm_tick_signal_packets = 0;
         self.pcm_tick_due = Some(due);
         let before = self.packets;
         let initial_drops = self.congestion_drops;
-        let result = self.send_pcm_recovering(frames, generation, recover_until, rtp_generation).await;
+        let result = self.send_pcm_recovering(frames, generation, recover_until, None, rtp_generation, pcm_mix).await;
         self.pcm_tick_due = None;
         if let Some(old) = previous {
             let period = crate::audio_pacing::period(self.sample_rate);
@@ -688,7 +851,8 @@ impl AudioOut {
     }
 
     pub(crate) async fn send_pcm_recovering(&mut self, mut frames: &[i16], expected_generation: Option<u64>,
-        recover_until: Option<std::time::Instant>, rtp_generation: Option<u64>) -> std::io::Result<()> {
+        recover_until: Option<Instant>, current_due: Option<Instant>, rtp_generation: Option<u64>,
+        pcm_mix: Option<PcmRecoveryMix<'_>>) -> std::io::Result<()> {
         let mut fresh = true;
         if let AudioTransport::Buffered(link) = &mut self.transport {
             let generation = link.generation().ok_or_else(buffered::closed)?;
@@ -708,7 +872,7 @@ impl AudioOut {
         if self.aac_worker.is_some() {
             #[cfg(test)]
             if let Some(handover) = self.before_aac_worker_admission.take() { handover(); }
-            return self.pump_encoded_aac(frames, expected_generation, recover_until, rtp_generation).await;
+            return self.pump_encoded_aac(frames, expected_generation, recover_until, current_due, rtp_generation).await;
         }
         if let Some(encoder)=self.opus.as_mut() {
             let sample_frames=encoder.samples_per_packet() as u32;
@@ -730,20 +894,40 @@ impl AudioOut {
                 if !self.write_aac_frame(&payload, expected_generation, rtp_generation).await? { break; }
             }
         } else {
+            let mut offset = 0;
             if frames.len() >= SAMPLES_PER_PACKET * CHANNELS
                 && recover_until.is_some_and(|deadline| std::time::Instant::now() >= deadline)
             {
                 self.expired_pcm_frames += SAMPLES_PER_PACKET as u64;
                 self.skip_source_frames(SAMPLES_PER_PACKET as u64);
                 frames = &frames[SAMPLES_PER_PACKET * CHANNELS..];
+                offset = SAMPLES_PER_PACKET as u64;
+                if pcm_mix.is_some() { self.observe_media_tick(rtp_generation, true, true); }
+                if let Some(due) = self.pcm_tick_due.filter(|_| self.scheduled_main_clock) {
+                    let _ = self.send_main_gap_sync(due).await;
+                }
             }
             let current_due = self.pcm_tick_due;
             let mut chunks = frames.chunks_exact(SAMPLES_PER_PACKET * CHANNELS);
             while let Some(chunk) = chunks.next() {
                 // The last remaining block belongs to the current slot, even if an expired head was trimmed.
                 self.pcm_tick_due = current_due.map(|due| due - crate::audio_pacing::period(self.sample_rate) * chunks.len() as u32);
+                self.pcm_packet_capture_nanos = self.main_pcm_capture_nanos.map(|ns| ns + offset * 1_000_000_000 / u64::from(self.sample_rate));
                 let mut payload = Vec::with_capacity(chunk.len() * 2);
-                for sample in chunk { payload.extend_from_slice(&sample.to_be_bytes()); }
+                if let Some(mix) = &pcm_mix {
+                    let start = offset as usize * CHANNELS;
+                    let auxiliary = &mix.auxiliary[start..start + chunk.len()];
+                    let mut fade = self.media_recovery_fade();
+                    for (media, aux) in chunk.chunks_exact(CHANNELS).zip(auxiliary.chunks_exact(CHANNELS)) {
+                        let gain = mix.media_gain * fade.as_deref_mut().map_or(1.0, MediaRecoveryFade::gain);
+                        for (&media, &aux) in media.iter().zip(aux) {
+                            payload.extend_from_slice(&mix_media_sample(media, aux, gain).to_be_bytes());
+                        }
+                    }
+                } else {
+                    for sample in chunk { payload.extend_from_slice(&sample.to_be_bytes()); }
+                }
+                offset += SAMPLES_PER_PACKET as u64;
                 self.send_payload(&payload, SAMPLES_PER_PACKET as u32, rtp_generation).await?;
             }
         }
@@ -751,7 +935,7 @@ impl AudioOut {
     }
 
     async fn pump_encoded_aac(&mut self, frames: &[i16], expected_generation: Option<u64>,
-        recover_until: Option<std::time::Instant>, rtp_generation: Option<u64>) -> std::io::Result<()> {
+        recover_until: Option<Instant>, current_due: Option<Instant>, rtp_generation: Option<u64>) -> std::io::Result<()> {
         let Some(generation) = self.aac_worker.as_ref().unwrap().generation() else { return Ok(()); };
         // A take/return between mixing and worker admission must not relabel old PCM.
         // Once submitted, the worker also checks the original generation on both sides of encoding.
@@ -769,21 +953,59 @@ impl AudioOut {
             if let Some(payload) = output.payload? {
                 let prepared_generation = output.timing.and_then(|timing| timing.rtp_generation);
                 if track_ownership && prepared_generation != Some(generation) { continue; }
+                let mut flush = None;
+                let mut flush_resync = false;
                 if let Some(timing) = output.timing {
-                    if timing.recover_until.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    let now = Instant::now();
+                    if timing.live_expired(now) || timing.recover_until.is_some_and(|deadline| now >= deadline) {
                         self.expired_aac_frames += crate::aac::FRAMES as u64;
+                        if self.pt == 102 {
+                            self.expired_aac_fade_generation = Some(generation);
+                            self.observe_aac_fade_output(timing.ts, false);
+                        }
                         continue;
                     }
-                    if timing.ts != self.ts {
+                    if self.realtime_flush_enabled &&
+                        timing.playback_generation == self.main_playback_generation &&
+                        prepared_generation.and_then(|generation| self.rtp_position.as_ref()?.0.read(generation))
+                            .is_some_and(|last| crate::realtime_flush::severe_gap(
+                                last.wrapping_add(crate::aac::FRAMES as u32), timing.ts, self.sample_rate)) {
+                        flush = self.pacing_id.zip(prepared_generation).zip(timing.playback_generation)
+                            .map(|((stream, grant), playback_generation)| crate::realtime_flush::Cut {
+                                stream, grant, playback_generation, seq: self.seq, ts: timing.ts, issued: now,
+                            });
+                    }
+                    flush_resync = self.realtime_flush_resync.is_some_and(|cut| {
+                        let playback = Some(cut.playback_generation);
+                        prepared_generation == Some(cut.grant) && timing.playback_generation == playback &&
+                            self.main_playback_generation == playback
+                    });
+                    if timing.ts != self.ts || flush_resync {
                         self.ts = timing.ts;
                         self.marker_pending = true;
                         if self.pt == 102 {
-                            let _ = self.send_sync_now(crate::timing::monotonic_nanos()).await;
+                            let nanos = timing.schedule.map_or_else(crate::timing::monotonic_nanos, |schedule| schedule.nanos);
+                            let _ = self.send_sync_now(nanos).await;
                         }
                     }
                 }
-                if self.aac_worker.as_ref().unwrap().generation() != Some(generation)
-                    || !self.write_aac_frame(&payload, expected_generation, prepared_generation).await? { return Ok(()); }
+                let packets = self.packets;
+                if self.aac_worker.as_ref().unwrap().generation() != Some(generation) { return Ok(()); }
+                let written = self.write_aac_frame(&payload, expected_generation, prepared_generation).await;
+                if let Some(timing) = output.timing.filter(|_| self.pt == 102) {
+                    self.observe_aac_fade_output(timing.ts, packets != self.packets);
+                }
+                if !written? { return Ok(()); }
+                if packets != self.packets {
+                    if flush_resync { self.realtime_flush_resync = None; }
+                    self.realtime_flush_cut = flush;
+                    if let Some(timing) = output.timing {
+                        if let Some(schedule) = timing.schedule {
+                            self.main_audio_anchor = Some(MainAudioAnchor { rtp: timing.ts, nanos: schedule.nanos,
+                                capture_nanos: schedule.capture_nanos, generation: prepared_generation });
+                        }
+                    }
+                }
                 // At most one realtime AU per mixer tick even if MediaCodec
                 // returns a batch. The buffered TCP stream can drain the batch.
                 if self.pt == 102 { break; }
@@ -794,12 +1016,31 @@ impl AudioOut {
         let timing = aac_worker::AacTiming {
             ts: self.aac_input_ts,
             recover_until: if self.pt == 102 { recover_until } else { None },
+            // Queue age is separate from the existing catch-up block deadline.
+            live_until: (self.pt == 102).then(|| current_due.unwrap_or_else(Instant::now) + Duration::from_millis(100)),
+            schedule: current_due.filter(|_| self.pt == 102 && self.scheduled_main_clock).map(|due| {
+                let first = if recover_until.is_some() { due - crate::audio_pacing::period(self.sample_rate) } else { due };
+                SampleSchedule::new(first, self.sample_rate, self.main_pcm_capture_nanos)
+            }),
             rtp_generation,
+            playback_generation: self.main_playback_generation,
         };
         let accepted = self.aac_worker.as_ref().unwrap().submit(generation, frames, timing)?;
+        if self.pt == 102 {
+            if let Some(fade) = self.media_recovery_fade.as_mut().filter(|fade|
+                fade.position > 0 && fade.aac_delivery == AacFadeDelivery::Mixing) {
+                if accepted {
+                    fade.aac_delivery = AacFadeDelivery::Pending(timing.ts);
+                } else {
+                    fade.position = 0;
+                    fade.steady_frames = 0;
+                }
+            }
+        }
         self.aac_input_ts = self.aac_input_ts.wrapping_add(frames_count);
         if !accepted {
             self.aac_queue_dropped_frames = self.aac_queue_dropped_frames.saturating_add(u64::from(frames_count));
+            if self.pt == 102 { self.expired_aac_fade_generation = Some(generation); }
         }
         Ok(())
     }
@@ -887,6 +1128,10 @@ impl AudioOut {
         self.ts = self.ts.wrapping_add(sample_frames);
         if sent.as_ref().is_ok_and(|bytes| *bytes == wire.len()) {
             self.record_media_rtp(rtp_generation, rtp.rtp_ts);
+            if let Some(due) = self.pcm_tick_due.filter(|_| self.scheduled_main_clock) {
+                self.main_audio_anchor = Some(MainAudioAnchor { rtp: rtp.rtp_ts,
+                    nanos: crate::timing::monotonic_at(due), capture_nanos: self.pcm_packet_capture_nanos, generation: rtp_generation });
+            }
         }
         if let Some(due) = self.pcm_tick_due {
             self.pcm_retry.new_writes += 1;
@@ -992,6 +1237,26 @@ impl AudioOut {
         self.send_sync(ts, ntp_nanos).await
     }
 
+    pub(crate) fn main_audio_anchor(&self) -> Option<MainAudioAnchor> {
+        self.main_audio_anchor.filter(|anchor| self.owns_audio() && anchor.generation == self.rtp_ownership_generation())
+    }
+
+    pub(crate) async fn send_main_gap_sync(&mut self, due: Instant) -> std::io::Result<()> {
+        if self.scheduled_main_clock && !self.owns_audio() { return Ok(()); }
+        let nanos = if self.scheduled_main_clock { crate::timing::monotonic_at(due) } else { crate::timing::monotonic_nanos() };
+        self.send_sync_now(nanos).await
+    }
+
+    pub(crate) async fn send_main_periodic_sync(&mut self) -> std::io::Result<()> {
+        if self.scheduled_main_clock && !self.owns_audio() { return Ok(()); }
+        let now = crate::timing::monotonic_nanos();
+        match self.main_audio_anchor() {
+            Some(anchor) if now.saturating_sub(anchor.nanos) <= 1_000_000_000 => self.send_sync(anchor.rtp, anchor.nanos).await,
+            Some(_) => Ok(()),
+            None => self.send_sync_now(now).await,
+        }
+    }
+
     /// 已发送音频包数（对外统计）。
     pub fn packets_sent(&self) -> u64 {
         match &self.transport {
@@ -1092,6 +1357,253 @@ impl Drop for AudioOut {
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn periodic_main_sync_keeps_the_successful_pcm_sample_schedule() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        data.connect(peer.local_addr().unwrap()).await.unwrap();
+        let control = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sync = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sync.connect(control.local_addr().unwrap()).await.unwrap();
+        let mut sender = AudioOut::new_pcm(data, Some(sync), [7; 32], 48_000);
+        sender.scheduled_main_clock = true;
+        sender.skip_source_frames(3 * SAMPLES_PER_PACKET as u64);
+        let due = Instant::now() - Duration::from_millis(30);
+        sender.send_main_tick(&[1; SAMPLES_PER_PACKET * CHANNELS], None, None, due, None).await.unwrap();
+        let anchor = sender.main_audio_anchor().unwrap();
+        assert_eq!(anchor.rtp, 1056);
+        assert!(crate::timing::monotonic_at(due).abs_diff(anchor.nanos) < 1_000_000);
+        sender.send_main_periodic_sync().await.unwrap();
+        let mut packet = [0; SYNC_PACKET_LEN];
+        control.recv(&mut packet).await.unwrap();
+        assert_eq!(&packet[4..8], &1056u32.to_be_bytes());
+        assert_eq!(&packet[8..16], &ntp_be(anchor.nanos));
+    }
+
+    #[tokio::test]
+    async fn realtime_aac_discards_an_old_normal_block_after_expired_catch_up() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        data.connect(peer.local_addr().unwrap()).await.unwrap();
+        let owner = crate::buffered_ownership::BufferedOwnership::default();
+        owner.publish(true);
+        let mut audio = AudioOut::new(data, None, [7; 32], 102);
+        audio.aac_worker = Some(aac_worker::AacWorker::spawn(owner.subscribe(), |_, pcm| {
+            Ok(pcm.chunks_exact(crate::aac::FRAMES * CHANNELS)
+                .map(|au| au[0].to_be_bytes().to_vec()).collect())
+        }).unwrap());
+        let frames = crate::aac::FRAMES;
+        let now = Instant::now();
+        let old_due = now - Duration::from_secs(1);
+        for (value, deadline, due) in [(11, Some(now), old_due), (22, None, old_due), (33, None, now)] {
+            audio.send_main_tick(&vec![value; frames * CHANNELS], None, deadline, due, None).await.unwrap();
+        }
+        let mut wire = [0; 128];
+        let n = tokio::time::timeout(Duration::from_secs(1), async {
+            while audio.packets_sent() == 0 {
+                tokio::task::yield_now().await;
+                audio.send_main_tick(&[], None, None, now, None).await.unwrap();
+            }
+            peer.recv(&mut wire).await.unwrap()
+        }).await.unwrap();
+        let payload = crate::crypto::chacha_open(&[7; 32], &nonce64(0), &wire[12..n-8], &wire[4..12]).unwrap();
+        assert_eq!(payload, 33i16.to_be_bytes(), "ordinary stale audio must not play after an expired catch-up unit");
+        assert_eq!(u32::from_be_bytes(wire[4..8].try_into().unwrap()), (frames * 2) as u32);
+        assert_ne!(wire[1] & 0x80, 0);
+    }
+
+    #[tokio::test]
+    async fn aac_expired_after_encoding_arms_fade_for_the_next_media_mix() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        data.connect(peer.local_addr().unwrap()).await.unwrap();
+        let ownership = crate::buffered_ownership::BufferedOwnership::default();
+        ownership.publish(true);
+        let mut audio = AudioOut::new(data, None, [7; 32], 102);
+        audio.aac_worker = Some(aac_worker::AacWorker::spawn(ownership.subscribe(), |_, pcm| {
+            Ok(pcm.chunks_exact(crate::aac::FRAMES * CHANNELS)
+                .map(|au| au[0].to_be_bytes().to_vec()).collect())
+        }).unwrap());
+        let frames = crate::aac::FRAMES;
+        let now = Instant::now();
+        audio.send_main_tick(&vec![11; frames * CHANNELS], None, Some(now), now, None).await.unwrap();
+        audio.send_main_tick(&vec![22; frames * CHANNELS], None, None, now, None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while audio.packets_sent() == 0 {
+                tokio::task::yield_now().await;
+                audio.send_main_tick(&[], None, None, now, None).await.unwrap();
+            }
+        }).await.unwrap();
+        assert_eq!(audio.expired_aac_frames, frames as u64);
+        assert_eq!(audio.packets_sent(), 1);
+        let mut wire = [0; 128];
+        let n = peer.recv(&mut wire).await.unwrap();
+        assert_eq!(u32::from_be_bytes(wire[4..8].try_into().unwrap()), frames as u32);
+        assert_ne!(wire[1] & 0x80, 0);
+        let payload = crate::crypto::chacha_open(&[7; 32], &nonce64(0), &wire[12..n-8], &wire[4..12]).unwrap();
+        assert_eq!(payload, 22i16.to_be_bytes());
+        assert!(audio.media_recovery_fade().is_none());
+        audio.observe_media_tick(Some(0), false, false);
+        assert_eq!(audio.media_recovery_fade().unwrap().gain(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn aac_fade_is_retried_until_a_faded_access_unit_is_sent() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        data.connect(peer.local_addr().unwrap()).await.unwrap();
+        let ownership = crate::buffered_ownership::BufferedOwnership::default();
+        ownership.publish(true);
+        let mut audio = AudioOut::new(data, None, [7; 32], 102);
+        audio.echo_pcm_through_aac_worker(&ownership);
+        let now = Instant::now();
+        for (attempt, expired) in [true, true, false].into_iter().enumerate() {
+            audio.observe_media_tick(Some(0), attempt == 0, attempt == 0);
+            let fade = audio.media_recovery_fade().expect("unsent fade must be retried");
+            assert_eq!(fade.gain(), 0.0);
+            for _ in 1..240 { fade.gain(); }
+            let old = audio.expired_aac_frames;
+            let deadline = expired.then_some(now);
+            audio.send_main_tick(&[1; crate::aac::FRAMES * CHANNELS], None, deadline, now, None).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while audio.expired_aac_frames == old && audio.packets_sent() == 0 {
+                    tokio::task::yield_now().await;
+                    audio.send_main_tick(&[], None, None, now, None).await.unwrap();
+                }
+            }).await.unwrap();
+        }
+        assert_eq!(audio.packets_sent(), 1);
+        audio.expired_aac_fade_generation = Some(0);
+        audio.observe_media_tick(Some(0), false, false);
+        assert!(audio.media_recovery_fade().is_none(), "an audible fade must not be repeated within the same gap");
+    }
+
+    #[tokio::test]
+    async fn realtime_flush_cut_is_discarded_when_playback_changes_before_publication() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut audio = AudioOut::new(socket, None, [7; 32], 102);
+        let playback = crate::aux_audio::Input::default();
+        let playback_generation = playback.flush_playback_generation().unwrap();
+        let rebuild_generation = playback.playing_generation();
+        let now = Instant::now();
+        let cut = crate::realtime_flush::Cut {
+            stream: crate::audio_pacing::StreamId { rtsp: 1, stream_id: 2, setup_accepted_at: now },
+            grant: 0, playback_generation, seq: 1, ts: 9600, issued: now,
+        };
+        audio.realtime_flush_cut = Some(cut);
+        playback.media_restart();
+        let current = playback.flush_playback_generation().unwrap();
+        assert_ne!(current, playback_generation);
+        assert_eq!(playback.playing_generation(), rebuild_generation);
+        assert!(audio.take_realtime_flush(Some(current)).is_none());
+
+        let fresh = crate::realtime_flush::Cut { playback_generation: current, ..cut };
+        audio.realtime_flush_cut = Some(fresh);
+        assert_eq!(audio.take_realtime_flush(Some(current)), Some(fresh));
+    }
+
+    #[tokio::test]
+    async fn realtime_flush_uses_the_first_packet_written_after_a_failed_recovery_write() {
+        use std::{os::{fd::OwnedFd, unix::net::UnixDatagram}, io::ErrorKind};
+        let (socket, peer) = UnixDatagram::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let filler = socket.try_clone().unwrap();
+        let fd: OwnedFd = socket.into();
+        let socket = UdpSocket::from_std(std::net::UdpSocket::from(fd)).unwrap();
+        let mut audio = AudioOut::new(socket, None, [7; 32], 102);
+        let owner = crate::buffered_ownership::BufferedOwnership::default();
+        owner.publish(true);
+        audio.track_rtp_ownership(&owner);
+        audio.aac_worker = Some(aac_worker::AacWorker::spawn(owner.subscribe(), |_, _| Ok(vec![vec![1]])).unwrap());
+        audio.pacing_id = Some(crate::audio_pacing::StreamId { rtsp: 1, stream_id: 2, setup_accepted_at: Instant::now() });
+        audio.realtime_flush_enabled = true;
+        audio.main_playback_generation = Some(7);
+        audio.send_payload(&[1], crate::aac::FRAMES as u32, Some(0)).await.unwrap();
+        audio.aac_input_ts = audio.ts;
+        let mut wire = [0; 2048];
+        peer.recv(&mut wire).unwrap();
+        while filler.send(&wire).is_ok() {}
+
+        audio.skip_source_frames(9600);
+        let pcm = [1; crate::aac::FRAMES * CHANNELS];
+        audio.send_main_tick(&pcm, None, None, Instant::now(), Some(0)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while audio.congestion_drops == 0 {
+                tokio::task::yield_now().await;
+                audio.send_main_tick(&[], None, None, Instant::now(), Some(0)).await.unwrap();
+            }
+        }).await.unwrap();
+        assert!(audio.take_realtime_flush(Some(7)).is_none());
+        while let Ok(_) = peer.recv(&mut wire) {}
+        assert_eq!(peer.recv(&mut wire).unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        audio.send_main_tick(&pcm, None, None, Instant::now(), Some(0)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while audio.packets_sent() < 2 {
+                tokio::task::yield_now().await;
+                audio.send_main_tick(&[], None, None, Instant::now(), Some(0)).await.unwrap();
+            }
+        }).await.unwrap();
+        let cut = audio.take_realtime_flush(Some(7)).unwrap();
+        assert_eq!((cut.seq, cut.ts), (2, 9600 + 2 * crate::aac::FRAMES as u32));
+    }
+
+    #[tokio::test]
+    async fn pcm_catch_up_expiring_at_send_fades_only_the_retained_media() {
+        let now = Instant::now();
+        for expired in [true, false] {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            data.connect(peer.local_addr().unwrap()).await.unwrap();
+            let mut audio = AudioOut::new(data, None, [7; 32], 100);
+            let mut auxiliary = [777; SAMPLES_PER_PACKET * CHANNELS * 2];
+            auxiliary[SAMPLES_PER_PACKET * CHANNELS..].fill(123);
+            let deadline = if expired { now } else { now + Duration::from_secs(1) };
+            audio.send_main_tick_with_recovery(&[1000; SAMPLES_PER_PACKET * CHANNELS * 2], None,
+                Some(deadline), now, None, Some(PcmRecoveryMix { auxiliary: &auxiliary, media_gain: 0.5 })).await.unwrap();
+            let mut wire = [0; 2048];
+            let n = peer.recv(&mut wire).await.unwrap();
+            let payload = crate::crypto::chacha_open(&[7; 32], &nonce64(0), &wire[12..n-8], &wire[4..12]).unwrap();
+            let sample = |i: usize| i16::from_be_bytes(payload[i * 2..i * 2 + 2].try_into().unwrap());
+            assert_eq!(sample(0), if expired { 123 } else { 1277 });
+            assert_eq!(sample((SAMPLES_PER_PACKET - 1) * CHANNELS), if expired { 623 } else { 1277 });
+            assert_eq!(audio.packets_sent(), if expired { 1 } else { 2 });
+            let expected_ts = if expired { SAMPLES_PER_PACKET as u32 } else { 0 };
+            assert_eq!(u32::from_be_bytes(wire[4..8].try_into().unwrap()), expected_ts);
+        }
+    }
+
+    #[tokio::test]
+    async fn media_recovery_fade_is_scoped_to_realtime_media_and_current_ownership() {
+        for (stream_type, rate) in [(100, 48_000), (102, 44_100), (103, 48_000), (101, 48_000)] {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut output = AudioOut::new(socket, None, [0; 32], stream_type);
+            output.sample_rate = rate;
+            output.observe_media_tick(Some(1), true, true);
+            if !matches!(stream_type, 100 | 102) {
+                assert!(output.media_recovery_fade().is_none());
+                continue;
+            }
+            let fade = output.media_recovery_fade().unwrap();
+            let frames = rate * 5 / 1000;
+            assert_eq!(fade.gain(), 0.0);
+            let mut previous = 0.0;
+            for _ in 1..frames {
+                let gain = fade.gain();
+                assert!(gain > previous && gain < 1.0);
+                previous = gain;
+            }
+            assert!(output.media_recovery_fade().is_none());
+            output.observe_media_tick(Some(1), true, true);
+            assert!(output.media_recovery_fade().is_none());
+            output.clear_media_recovery_fade();
+            output.observe_media_tick(Some(1), true, true);
+            output.observe_media_tick(Some(2), false, false);
+            assert!(output.media_recovery_fade().is_none());
+        }
+    }
     use super::buffered::tests::{accept_start, control_pair};
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
@@ -1196,8 +1708,8 @@ mod ownership_tests {
         let mut out = AudioOut::new_pcm(socket, None, [1; 32], 48000);
         let pcm = [42; SAMPLES_PER_PACKET * CHANNELS * 2];
         let now = std::time::Instant::now();
-        out.send_pcm_recovering(&pcm, None, Some(now + std::time::Duration::from_secs(1)), None).await.unwrap();
-        out.send_pcm_recovering(&pcm, None, Some(now), None).await.unwrap();
+        out.send_pcm_recovering(&pcm, None, Some(now + std::time::Duration::from_secs(1)), None, None, None).await.unwrap();
+        out.send_pcm_recovering(&pcm, None, Some(now), None, None, None).await.unwrap();
         let mut buf = [0; 2048];
         for (seq, expected) in [0u32, 352, 1056].into_iter().enumerate() {
             let size = tokio::time::timeout(std::time::Duration::from_secs(1), peer.recv(&mut buf)).await.unwrap().unwrap();

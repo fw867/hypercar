@@ -81,15 +81,28 @@ pub struct Input {
     realtime_grant_wake: Notify,
     pub(crate) buffered_owner: std::sync::OnceLock<tokio::sync::watch::Receiver<crate::buffered_ownership::Ownership>>,
     pub(crate) buffered_failed: watch::Sender<Option<StreamId>>,
+    pub(crate) realtime_flush: watch::Sender<Option<crate::realtime_flush::Cut>>,
+    pub(crate) realtime_flush_ack: watch::Sender<Option<crate::realtime_flush::Cut>>,
 }
 #[derive(Default)]
 pub(crate) struct RealtimePlayback {
     generation: u64,
+    flush_generation: u64,
     stopped: bool,
     at: Option<std::time::Instant>,
 }
 fn index(kind:Kind)->usize {if kind==Kind::Speech {0}else{1}}
 impl Input {
+    fn without_aux_audio<T>(&self, allocated: &[AtomicBool; 2], run: impl FnOnce() -> T) -> Option<T> {
+        // FLUSH is optional. Yield if an auxiliary source is changing state.
+        let speech = self.lanes[index(Kind::Speech)].try_lock()?;
+        let navigation = self.lanes[index(Kind::Navigation)].try_lock()?;
+        let input_active = [&*speech, &*navigation].iter().any(|lane|
+            lane.format.is_some() && (!lane.ended || !lane.samples.is_empty()));
+        if input_active || allocated.iter().any(|stream| stream.load(Ordering::Acquire)) { return None; }
+        Some(run())
+    }
+
     pub(crate) fn clear_buffered_failure(&self) {
         self.buffered_failed.send_if_modified(|failure| failure.take().is_some());
     }
@@ -157,21 +170,21 @@ impl Input {
     pub fn media_restart(&self) {
         self.media_epoch.fetch_add(1, Ordering::AcqRel);
         self.wake.notify_waiters();
-        self.retry_rejected_media_on_playback_at(std::time::Instant::now());
+        self.update_realtime_playback(std::time::Instant::now(), false, false, true);
     }
     pub(crate) fn retry_rejected_media_on_playback_at(&self, at: std::time::Instant) {
-        self.update_realtime_playback(at, false, true);
+        self.update_realtime_playback(at, false, true, false);
     }
     pub(crate) fn media_stopped(&self) {
         self.media_stopped_at(std::time::Instant::now());
     }
     pub(crate) fn media_stopped_at(&self, at: std::time::Instant) {
-        self.update_realtime_playback(at, true, false);
+        self.update_realtime_playback(at, true, false, false);
     }
     pub(crate) fn observe_phone_playback(&self, playing: bool, at: std::time::Instant) {
-        self.update_realtime_playback(at, !playing, false);
+        self.update_realtime_playback(at, !playing, false, false);
     }
-    fn update_realtime_playback(&self, at: std::time::Instant, stopped: bool, retry_while_playing: bool) {
+    fn update_realtime_playback(&self, at: std::time::Instant, stopped: bool, retry_while_playing: bool, restarted: bool) {
         self.realtime_playback.send_if_modified(|state| {
             if state.at.is_some_and(|previous| at < previous || (at == previous && state.stopped && !stopped)) {
                 return false;
@@ -179,8 +192,9 @@ impl Input {
             state.at = Some(at);
             let changed = state.stopped != stopped;
             if changed { state.generation = state.generation.wrapping_add(1); }
+            if changed || restarted { state.flush_generation = state.flush_generation.wrapping_add(1); }
             state.stopped = stopped;
-            changed || retry_while_playing
+            changed || retry_while_playing || restarted
         });
     }
     pub(crate) fn playing_generation(&self) -> Option<u64> {
@@ -191,6 +205,14 @@ impl Input {
     pub(crate) fn playback_guard(&self, generation: u64) -> Option<watch::Ref<'_, RealtimePlayback>> {
         let state = self.realtime_playback.borrow();
         (!state.stopped && state.generation == generation).then_some(state)
+    }
+    pub(crate) fn flush_playback_generation(&self) -> Option<u64> {
+        let state = self.realtime_playback.borrow();
+        (!state.stopped).then_some(state.flush_generation)
+    }
+    fn flush_playback_guard(&self, generation: u64) -> Option<watch::Ref<'_, RealtimePlayback>> {
+        let state = self.realtime_playback.borrow();
+        (!state.stopped && state.flush_generation == generation).then_some(state)
     }
     pub fn mark_user_intent(&self) {*self.user_intent.lock()=Some(std::time::Instant::now());}
     pub(crate) fn configure(&self,info:&Value,kinds:&[Kind]) {
@@ -444,6 +466,60 @@ impl Controller {
         let mut tasks: Vec<_> = session.kinds.iter().copied().map(|kind| {
             crate::callback_context::spawn(run_lane(kind,session.clone(),input.clone(),commands.clone(),fallback.clone(),stop.clone(),allocated.clone()))
         }).collect();
+        if session.params.head_unit_profile == "bmw_id85" && !session.params.desktop_receiver &&
+            session.params.request_receiver_stats {
+            let session = session.clone();
+            let stopping = stop.clone();
+            let input = input.clone();
+            let allocated = allocated.clone();
+            tasks.push(crate::callback_context::spawn(async move {
+                let mut requests = input.realtime_flush.subscribe();
+                let ownership = session.control.buffered_ownership.subscribe();
+                let mut last_confirmed: Option<(StreamId, Instant)> = None;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stopping.wait() => return,
+                        _ = session.control.wait_for_control_close() => return,
+                        changed = requests.changed() => if changed.is_err() { return; },
+                    }
+                    let Some(cut) = *requests.borrow_and_update() else { continue; };
+                    if last_confirmed.is_some_and(|(stream, at)| stream == cut.stream &&
+                        cut.issued.saturating_duration_since(at) < Duration::from_secs(10)) { continue; }
+                    let Ok(transition) = stopping.main_transition.try_lock() else { continue; };
+                    if transition.call_media_paused || input.without_aux_audio(&allocated, || ()).is_none() { continue; }
+                    let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+                        if stopping.requested.load(Ordering::Acquire) || session.control.peer_teardown_pending() ||
+                            cut.issued.elapsed() > crate::realtime_flush::MAX_QUEUE_AGE {
+                            return None;
+                        }
+                        let grant = ownership.borrow();
+                        if !grant.owned || grant.losses != cut.grant { return None; }
+                        let health = session.params.pipeline.lock();
+                        let current = health.record_accepted && health.audio_ready &&
+                            health.pending_aac_replacement.is_none() &&
+                            health.main_audio_feedback.as_ref().is_some_and(|source|
+                                source.target.rtsp == cut.stream.rtsp && source.target.stream_id == cut.stream.stream_id &&
+                                source.target.stream_type == 102 && source.position.strong_count() != 0);
+                        if !current { return None; }
+                        let _playback = input.flush_playback_guard(cut.playback_generation)?;
+                        input.without_aux_audio(&allocated, write)
+                    };
+                    let result = session.control.flush_realtime_audio(cut, &check).await;
+                    drop(transition);
+                    if matches!(result, Err(crate::rtsp::RequestError::Withdrawn)) { continue; }
+                    let ack = result.as_ref().is_ok_and(|reply| reply.status() == 200 &&
+                        reply.headers.get("rtp-info").is_some_and(|info|
+                            crate::realtime_flush::reported_position(info).is_some()));
+                    crate::emit_log(&format!("AAC-REALTIME-FLUSH: RTSP#{} streamConnectionID={} monoNs={} seq={} rtptime={} status={:?} confirmed={ack}",
+                        cut.stream.rtsp, cut.stream.stream_id, crate::timing::monotonic_nanos(), cut.seq, cut.ts,
+                        result.as_ref().ok().map(|reply| reply.status())));
+                    if !ack { return; }
+                    last_confirmed = Some((cut.stream, Instant::now()));
+                    input.realtime_flush_ack.send_replace(Some(cut));
+                }
+            }));
+        }
         if let Some((trigger, format)) = session.params.microphone_probe.clone().zip(mic_probe::shared_format(&session.info)) {
             let session = session.clone();
             let mix_input = input.clone();
@@ -1153,7 +1229,14 @@ impl Session {
                     // The same receiver return may also have queued a realtime rebuild.
                     transition.restored_unborrow_generation = unborrow;
                     transition.call_media_paused = false;
-                    return commands.send(MainCommand::Install(Some(output))).is_ok();
+                    let marker = self.control.bmw_audio_diagnostics_enabled().then_some(output.pacing_id).flatten();
+                    let queued = commands.send(MainCommand::Install(Some(output))).is_ok();
+                    drop(transition);
+                    if let Some(id) = marker.filter(|_| queued) {
+                        crate::emit_log(&format!("CALL-AUDIO: RTSP#{} phase=media_restore_queued streamConnectionID={} monoNs={}",
+                            id.rtsp, id.stream_id, crate::timing::monotonic_nanos()));
+                    }
+                    return queued;
                 }
                 if stopping() { return true; }
                 if ownership.borrow().losses != losses { continue 'grants; }
@@ -1197,7 +1280,9 @@ impl Cleanup {
     async fn run(&mut self,kind:Kind,session:&Session,commands:&mpsc::UnboundedSender<MainCommand>,allocated:&[AtomicBool;2],stopping:bool)->bool {
         if let Err(error)=self.retire_pending_media(session).await {crate::emit_log(&format!("AUX-AUDIO: pending media teardown: {error}"));return false;}
         if self.close {
-            if let Err(error)=crate::aux_setup::close(&session.control,kind,&mut self.close_state).await {crate::emit_log(&format!("AUX-AUDIO: {:?} pending stream cleanup: {error}",kind));return false;}
+            let media_type = session.media_codec.lock().map(AudioCodec::stream_type);
+            let restore = crate::aux_setup::VolumeRestore::for_session(&session.params,kind,media_type);
+            if let Err(error)=crate::aux_setup::close(&session.control,kind,&mut self.close_state,restore).await {crate::emit_log(&format!("AUX-AUDIO: {:?} pending stream cleanup: {error}",kind));return false;}
             self.close=false;allocated[index(kind)].store(false,Ordering::Release);
         }
         if let Some((input, id)) = self.shared_input {
@@ -1241,12 +1326,18 @@ async fn start(kind:Kind,session:&Session,input:&Input,commands:&mpsc::Unbounded
             return Err(StartError::Refused(format!("media teardown pending; no conflicting SETUP: {error}")));
         }
     }
-    allocated[index(kind)].store(true,Ordering::Release);
+    {
+        // Serialize publishing the allocation with the FLUSH first-byte check.
+        let _lane = input.lanes[index(kind)].lock();
+        allocated[index(kind)].store(true, Ordering::Release);
+    }
     cleanup.close_state=crate::aux_setup::CloseState::default(); // A new stream lifecycle, not a cleanup retry.
     let navigation = match &lease { Lease::Navigation(grant) => Some(grant), _ => None };
     let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| navigation.and_then(|grant| grant.while_valid(write));
     let check = navigation.map(|_| &check as crate::rtsp::CheckedWrite<'_>);
-    match crate::aux_setup::open(&session.control,&session.factory,&session.params,&session.shared,&session.info,kind,check).await {
+    let media_type = session.media_codec.lock().map(AudioCodec::stream_type);
+    let restore = crate::aux_setup::VolumeRestore::for_session(&session.params,kind,media_type);
+    match crate::aux_setup::open(&session.control,&session.factory,&session.params,&session.shared,&session.info,kind,check,restore).await {
         Ok(mut output)=>{
             if !lease.valid(session) {
                 drop(output);cleanup.close=true;
@@ -1433,6 +1524,18 @@ fn fallback_to_mix(input: &Input, kind: Kind, epoch: u64, fallback: &mpsc::Unbou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flush_waits_for_navigation_stream_teardown_after_the_input_drains() {
+        let input = Input::default();
+        let allocated = [AtomicBool::new(false), AtomicBool::new(false)];
+        input.init(Kind::Navigation, 48_000, 2);
+        input.stop(Kind::Navigation);
+        allocated[index(Kind::Navigation)].store(true, Ordering::Release);
+        assert!(input.without_aux_audio(&allocated, || 42).is_none());
+        allocated[index(Kind::Navigation)].store(false, Ordering::Release);
+        assert_eq!(input.without_aux_audio(&allocated, || 42), Some(42));
+    }
     fn capabilities()->Value {Value::dict(vec![("audioFormats",Value::array(vec![
         Value::dict(vec![("type",Value::int(100)),("audioType",Value::str("speechRecognition")),("audioOutputFormats",Value::int(1<<29))]),
         Value::dict(vec![("type",Value::int(101)),("audioType",Value::str("default")),("audioOutputFormats",Value::int(1<<30))]),

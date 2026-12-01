@@ -87,6 +87,8 @@ object SpikeShell {
     fun startAudioCapture(owner: IBinder): android.os.ParcelFileDescriptor? = service?.startAudioCapture(owner)
     fun startSplitAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
         service?.startSplitAudioCapture(owner, navigationUid)
+    fun startTimedAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
+        service?.startTimedAudioCapture(owner, navigationUid)
     fun stopAudioCapture() { service?.stopAudioCapture() }
     internal fun pollCallAudioIdentity(verify: Boolean, log: (String) -> Unit): CallAudioBridgeIdentity? {
         val bound = (if (verify) requestOutputJournal() else service) ?: return null

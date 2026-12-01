@@ -21,32 +21,46 @@ pub(crate) struct DroppedFrames {
 /// media pushes the mixer can only consume the FIFO head or clear the entire queue.
 #[derive(Default)]
 pub(crate) struct MediaQueueTrace {
-    batches: VecDeque<(Instant, usize)>,
+    batches: VecDeque<MediaBatch>,
     frames: usize,
+}
+
+struct MediaBatch {
+    arrival: Instant,
+    capture_nanos: Option<u64>,
+    remaining: usize,
+    consumed: usize,
 }
 
 impl MediaQueueTrace {
     fn remove_front(&mut self, mut count: usize, setup: Option<Instant>) -> usize {
         let mut pre_setup = 0;
         while count > 0 {
-            let Some((arrival, remaining)) = self.batches.front_mut() else { break; };
-            let n = count.min(*remaining);
-            if setup.is_some_and(|at| *arrival < at) { pre_setup += n; }
+            let Some(batch) = self.batches.front_mut() else { break; };
+            let n = count.min(batch.remaining);
+            if setup.is_some_and(|at| batch.arrival < at) { pre_setup += n; }
             count -= n;
             self.frames -= n;
-            *remaining -= n;
-            if *remaining == 0 { self.batches.pop_front(); }
+            batch.remaining -= n;
+            batch.consumed += n;
+            if batch.remaining == 0 { self.batches.pop_front(); }
         }
         pre_setup
     }
 
+    #[cfg(test)]
     pub fn observe_push(&mut self, queued_before: usize, appended: usize, overflow: usize,
         arrival: Instant, setup: Option<Instant>, dropped: &mut DroppedFrames) {
+        self.observe_timed_push(queued_before, appended, overflow, arrival, None, setup, dropped);
+    }
+
+    pub fn observe_timed_push(&mut self, queued_before: usize, appended: usize, overflow: usize,
+        arrival: Instant, capture_nanos: Option<u64>, setup: Option<Instant>, dropped: &mut DroppedFrames) {
         // Mirror prior playback/clears without counting them as overflow or touching PCM.
         debug_assert!(self.frames >= queued_before);
         self.remove_front(self.frames - queued_before, None);
         if appended > 0 {
-            self.batches.push_back((arrival, appended));
+            self.batches.push_back(MediaBatch { arrival, capture_nanos, remaining: appended, consumed: 0 });
             self.frames += appended;
         }
         let old = self.remove_front(overflow, setup);
@@ -55,6 +69,14 @@ impl MediaQueueTrace {
             dropped.media_pre_setup += old as u64;
             dropped.media_post_setup += (overflow - old) as u64;
         }
+    }
+
+    pub fn head_clock(&mut self, queued: usize, rate: u32) -> Option<(u64, Option<u64>)> {
+        self.remove_front(self.frames.saturating_sub(queued), None);
+        self.batches.front().map(|batch| {
+            let capture = batch.capture_nanos.map(|ns| ns + batch.consumed as u64 * 1_000_000_000 / u64::from(rate));
+            (crate::timing::monotonic_at(batch.arrival), capture)
+        })
     }
 }
 
@@ -283,6 +305,18 @@ pub(crate) fn missed_source_frames(scheduled: tokio::time::Instant, now: tokio::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_head_capture_advances_when_playback_or_recovery_removes_samples() {
+        let mut fifo = MediaQueueTrace::default();
+        let mut drops = DroppedFrames::default();
+        let arrival = Instant::now();
+        fifo.observe_timed_push(0, 96, 0, arrival, Some(9_000_000), None, &mut drops);
+        assert_eq!(fifo.head_clock(48, 48_000).unwrap().1, Some(10_000_000));
+        fifo.observe_timed_push(48, 48, 48, arrival, None, None, &mut drops);
+        assert_eq!(fifo.head_clock(48, 48_000).unwrap().1, None);
+        assert_eq!(drops.media, 48);
+    }
 
     #[test]
     fn startup_silence_is_counted_separately_and_resets_on_stream_replacement() {

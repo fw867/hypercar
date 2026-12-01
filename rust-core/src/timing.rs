@@ -63,6 +63,17 @@ pub fn monotonic_nanos() -> u64 {
     PROCESS_START.elapsed().as_nanos() as u64
 }
 
+/// Translate a mixer deadline into the same clock domain as screen PTS and D4.
+pub(crate) fn monotonic_at(at: std::time::Instant) -> u64 {
+    let now = std::time::Instant::now();
+    let nanos = monotonic_nanos();
+    if let Some(elapsed) = now.checked_duration_since(at) {
+        nanos.saturating_sub(elapsed.as_nanos() as u64)
+    } else {
+        nanos.saturating_add(at.duration_since(now).as_nanos() as u64)
+    }
+}
+
 /** timesync 请求 payload type（RTCP）。 */
 const PT_TIMESYNC_REQUEST: u8 = 0xD2;
 /** timesync 应答 payload type。 */

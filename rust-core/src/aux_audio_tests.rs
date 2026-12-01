@@ -1869,8 +1869,41 @@ fn id9_carwith(params: &mut AirplayParams, _: &mut Value) {
     f.stopped().await;
 }
 
-#[tokio::test] async fn navigation_owns_only_alt_stream_and_never_pauses_or_replaces_media(){
-    navigation_duck_cycle(Fixture::new().await).await;
+#[tokio::test] async fn id85_navigation_confirms_volume_restore_after_teardown_and_retries_only_restore() {
+    let mut f = Fixture::with_config(|params, _| params.receiver_id = Some("bt_0200000000A5".into())).await;
+    f.source(Kind::Navigation);
+    let (duck, _) = f.request("duckAudio").await;
+    f.ack(&duck, None).await;
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let (before, _) = f.request("unduckAudio").await;
+    f.ack(&before, None).await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read_u8()).await.is_err(),
+        "PCM restore must give the head unit time to release the navigation overlay");
+    let (after, _) = f.request("unduckAudio").await;
+    f.source(Kind::Navigation);
+    assert!(tokio::time::timeout(Duration::from_millis(75), f.peer.read_u8()).await.is_err());
+    f.reject(&after, 500).await;
+    let (retry, _) = f.request("unduckAudio").await;
+    f.ack(&retry, None).await;
+    let (next_duck, _) = f.request("duckAudio").await;
+    f.ack(&next_duck, None).await;
+    let (next_setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&next_setup, &body).await;
+    f.opus_packet(101).await;
+    let (before, _) = f.request("unduckAudio").await;
+    f.ack(&before, None).await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    let (after, _) = f.request("unduckAudio").await;
+    f.ack(&after, None).await;
+    assert!(f.commands.try_recv().is_err());
+    f.stopped().await;
+    assert_eq!(f.order, ["duckAudio", "setup:101:default", "unduckAudio", "teardown:101", "unduckAudio", "unduckAudio",
+        "duckAudio", "setup:101:default", "unduckAudio", "teardown:101", "unduckAudio"]);
 }
 
 #[tokio::test] async fn id9_navigation_waits_for_pcm_then_restores_music_volume() {
@@ -1969,7 +2002,7 @@ async fn queued_native_navigation_take(f: &Fixture) -> (Arc<RtspChannel>, TcpStr
 
 #[tokio::test]
 async fn native_take_queued_behind_event_ack_blocks_navigation_setup_without_mixing() {
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::with_config(generic_receiver).await;
     let (_event, _event_peer, writer) = queued_native_navigation_take(&f).await;
     f.source(Kind::Navigation);
     assert!(tokio::time::timeout(Duration::from_millis(100), f.peer.read_u8()).await.is_err());
@@ -1982,7 +2015,7 @@ async fn native_take_queued_behind_event_ack_blocks_navigation_setup_without_mix
 
 #[tokio::test]
 async fn native_take_queued_behind_event_ack_stops_navigation_rtp_without_mixing() {
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::with_config(generic_receiver).await;
     f.input.init(Kind::Navigation, 48000, 2);
     assert_eq!(f.input.push(Kind::Navigation, 48000, 2, &4000i16.to_le_bytes().repeat(24_000)), super::Route::Independent);
     let (duck, _) = f.request("duckAudio").await;
@@ -2006,7 +2039,7 @@ async fn native_take_queued_behind_event_ack_stops_navigation_rtp_without_mixing
 
 #[tokio::test]
 async fn native_take_during_duck_ack_withdraws_navigation_setup_and_undoes_duck() {
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::with_config(generic_receiver).await;
     f.source(Kind::Navigation);
     let (duck, _) = f.request("duckAudio").await;
     let (_event, _event_peer, writer) = queued_native_navigation_take(&f).await;
@@ -2022,7 +2055,7 @@ async fn native_take_during_duck_ack_withdraws_navigation_setup_and_undoes_duck(
 
 #[tokio::test]
 async fn navigation_setup_refusal_during_native_take_does_not_fall_back_to_mix() {
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::with_config(generic_receiver).await;
     f.source(Kind::Navigation);
     let (duck, _) = f.request("duckAudio").await;
     f.ack(&duck, None).await;

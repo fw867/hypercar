@@ -131,6 +131,11 @@ pub(crate) enum Offer {
     BmwInstrument,
 }
 
+pub(crate) fn alt_screen_enabled(reply: &Value) -> bool {
+    reply.get("enabledFeatures").and_then(Value::as_array)
+        .is_some_and(|features| features.iter().any(|feature| feature.as_str() == Some("altScreen")))
+}
+
 impl Offer {
     pub(crate) fn prepare(info: &Value, encrypted: bool, minimal_profile: bool, bmw_mgu: bool) -> Option<Self> {
         if !encrypted || minimal_profile { return None; }
@@ -161,15 +166,19 @@ impl Offer {
     }
 
     pub(crate) fn resolve(&self, info: &Value, reply: &Value) -> Option<Vec<Display>> {
-        let enabled = reply.get("enabledFeatures")?.as_array()?.iter().any(|f| f.as_str() == Some("altScreen"));
-        if !enabled { return None; }
+        if !alt_screen_enabled(reply) { return None; }
         let mut displays = Display::candidates(info);
         if matches!(self, Self::BmwInstrument) {
             displays.retain(|display| same_uuid(&display.uuid, BMW_IC_UUID));
-            // Always wait for the IC's own showUI, independent of the Stage declaration.
-            for display in &mut displays { display.initial_map = None; }
-            crate::emit_log(&format!("CLUSTER: authenticated IC uuid={BMW_IC_UUID} confirmed={} stage_session=unsupported",
-                !displays.is_empty()));
+            let use_firmware_url = info.get("altScreenSuggestUIURLs").is_none();
+            for display in &mut displays {
+                // BMW's ICDisplay compares incoming suggestions with its configured URLs.
+                // Stream setup still requires the IC's own showUI.
+                display.initial_map = None;
+                if use_firmware_url { display.suggest_url = Some(MAP_URL.to_owned()); }
+            }
+            crate::emit_log(&format!("CLUSTER: authenticated IC uuid={BMW_IC_UUID} confirmed={} firmware_map_suggestion={} stage_session=unsupported",
+                !displays.is_empty(), !displays.is_empty() && use_firmware_url));
             return (!displays.is_empty()).then_some(displays);
         }
         // Multiple declared targets must wait for the receiver's UUID, even if only one
@@ -591,19 +600,21 @@ impl Commands {
         let ids: Vec<_> = info.get("displays").and_then(Value::as_array).into_iter().flatten()
             .filter(|d| kind(d)==Some(111)).filter_map(|d| uuid_text(d.get("uuid")))
             .filter(|id| !same_uuid(id, &session.uuid)).collect();
-        let enabled = reply.get("enabledFeatures").and_then(Value::as_array)
-            .is_some_and(|f| f.iter().any(|v| v.as_str()==Some("altScreen")));
+        let enabled = alt_screen_enabled(reply);
         let displays: Vec<_> = session.control.cluster_display.get().into_iter().flatten().filter(|d|
             enabled && ids.iter().any(|id| same_uuid(id, &d.uuid)) && available(d)
         ).cloned().collect();
         let initial_display = (ids.len() == 1 && displays.len() == 1).then(|| &displays[0]);
         let initial_map = initial_display.and_then(|d| d.initial_map);
-        crate::emit_log(&format!("CLUSTER: /info type111_ids={} peer_enabled={} request_listener={} initial_map={} source=AMap_MAP_PREVIEW",
+        let suggestion_url = displays.iter().any(|display| display.suggest_url.is_some());
+        crate::emit_log(&format!("CLUSTER: /info type111_ids={} peer_enabled={} request_listener={} initial_map={} suggestion_url={suggestion_url}",
             ids.len(),enabled,!displays.is_empty(),initial_map.is_some()));
         let ingress = session.control.cluster_ingress();
         if !displays.is_empty() {
+            // A BMW IC can stop before its first showUI, even when /info also lists Stage.
+            let single_bmw_ic = matches!(displays.as_slice(), [display] if same_uuid(&display.uuid, BMW_IC_UUID));
             let rx = ingress.attach_displays(displays.iter().map(|d| d.uuid.clone()).collect(), since, Request {
-                display_index: initial_display.map(|_| 0),
+                display_index: (initial_display.is_some() || single_bmw_ic).then_some(0),
                 grant: initial_map.map(|_| Arc::new(AtomicBool::new(true))),
                 grant_since: initial_map.map(|_| since),
                 map_options: initial_map,
@@ -826,7 +837,10 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
             }
         }
         if let (Some((suggest_display, url)), Some(status)) = (suggestion_target, status) {
-            if !desired.has_live_grant() && pending_cleanup.is_none() && suggestion.suggested_round != Some(status.round) && status.active && status.ready {
+            // Once the BMW instrument leaves the map, its next showUI owns the return.
+            let may_suggest = desired.selection == 0 || !same_uuid(&suggest_display.uuid, BMW_IC_UUID);
+            if may_suggest && !desired.has_live_grant() && pending_cleanup.is_none() &&
+                suggestion.suggested_round != Some(status.round) && status.active && status.ready {
                 if let Some(connection) = current_main_connection(&session) {
                     let probe = image_probe.get_or_insert_with(|| {
                         let display = suggest_display.clone();
@@ -1527,22 +1541,24 @@ mod tests {
     }
 
     async fn fixture_with_live_main(suggest: bool) -> (crate::screen_resource::tests::Fixture, Value, ScreenSender, tokio::net::TcpStream) {
-        fixture_with_live_main_display(suggest, AUX).await
+        fixture_with_live_main_display(suggest, AUX, Offer::AwaitingDisplays).await
     }
 
-    async fn fixture_with_live_main_display(suggest: bool, uuid: &str) -> (crate::screen_resource::tests::Fixture, Value, ScreenSender, tokio::net::TcpStream) {
+    async fn fixture_with_live_main_display(suggest: bool, uuid: &str, offer: Offer) -> (crate::screen_resource::tests::Fixture, Value, ScreenSender, tokio::net::TcpStream) {
         use crate::screen_resource::tests::Fixture;
         use tokio::net::{TcpListener, TcpStream};
         let mut f = Fixture::new(crate::modes::Modes::initial()).await;
         Arc::get_mut(&mut f.session).unwrap().uuid = MAIN.into();
-        let mut info = Value::dict(vec![("displays", Value::array(vec![display(110, MAIN),
+        let mut displays = vec![display(110, MAIN),
             Value::dict(vec![("type", Value::int(111)), ("uuid", Value::str(uuid)),
-                ("widthPixels", Value::int(64)), ("heightPixels", Value::int(48))])]))]);
+                ("widthPixels", Value::int(64)), ("heightPixels", Value::int(48))])];
+        if matches!(offer, Offer::BmwInstrument) { displays.push(display(111, BMW_STAGE_UUID)); }
+        let mut info = Value::dict(vec![("displays", Value::array(displays))]);
         if suggest {
             let Value::Dict(fields) = &mut info else { unreachable!() };
             fields.push((Value::str("altScreenSuggestUIURLs"), Value::array(vec![Value::str(MAP_URL)])));
         }
-        f.session.control.cluster_display.set(Offer::AwaitingDisplays.resolve(&info, &accepted_alt_screen()).unwrap()).unwrap();
+        f.session.control.cluster_display.set(offer.resolve(&info, &accepted_alt_screen()).unwrap()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (peer, _) = listener.accept().await.unwrap();
@@ -1553,10 +1569,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bmw_instrument_can_suggest_the_firmware_map_url_without_a_reply_list() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, time::timeout};
+        let (mut f, info, _main, _peer) = fixture_with_live_main_display(false, BMW_IC_UUID, Offer::BmwInstrument).await;
+        let mut workers = Vec::new();
+        let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers,
+            |_| true, |_, _, _| Some(FixtureMap), ready_map);
+        let hint = timeout(Duration::from_secs(1), read(&mut f.car)).await.unwrap();
+        let body = bplist::parse(&hint.body).unwrap();
+        assert_eq!(body.get("type").and_then(Value::as_str), Some("suggestUI"));
+        assert_eq!(body.get("params").and_then(|params| params.get("urls")), Some(&Value::array(vec![Value::str(MAP_URL)])));
+        reply(&mut f.car, &hint, 200, &[]).await;
+        assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err());
+        assert!(commands.handle("showUI", &command(BMW_IC_UUID, BMW_MAP_URL)));
+        let setup = read(&mut f.car).await;
+        let body = bplist::parse(&setup.body).unwrap();
+        assert_eq!(setup_stream::select(&body, 111, false).unwrap().get("uuid").and_then(Value::as_str), Some(BMW_IC_UUID));
+        reply(&mut f.car, &setup, 400, &[]).await;
+        drop(commands);
+        workers.pop().unwrap().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bmw_early_stop_suppresses_suggestions_and_show_resumes_the_instrument_stream() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+        let (mut f, info, _main, _peer) = fixture_with_live_main_display(false, BMW_IC_UUID, Offer::BmwInstrument).await;
+        let since = Instant::now();
+        f.session.control.cluster_ingress().queue("stopUI", &command(BMW_IC_UUID, ""), since, || true);
+        let mut workers = Vec::new();
+        let commands = Commands::with_source_since(&info, &accepted_alt_screen(), f.session.clone(), since, &mut workers,
+            |_| true, |_, _, _| Some(FixtureMap), ready_map);
+        assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err(), "early stop must suppress the first suggestion");
+
+        let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let allocated = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(111)), ("uuid", Value::str(BMW_IC_UUID)),
+            ("dataPort", Value::int(i64::from(video.local_addr().unwrap().port()))),
+        ])]))]));
+        for _ in 0..2 {
+            assert!(commands.handle("showUI", &command(BMW_IC_UUID, MAP_URL)));
+            let setup = read(&mut f.car).await;
+            assert!(setup.first_line.starts_with("SETUP "));
+            reply(&mut f.car, &setup, 200, &allocated).await;
+            let (mut socket, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
+            for opcode in [1, 0] {
+                let mut header = [0; 128];
+                timeout(Duration::from_secs(2), socket.read_exact(&mut header)).await.unwrap().unwrap();
+                assert_eq!(header[4], opcode);
+                let mut body = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
+                timeout(Duration::from_secs(2), socket.read_exact(&mut body)).await.unwrap().unwrap();
+            }
+            assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
+            let teardown = read(&mut f.car).await;
+            assert!(teardown.first_line.starts_with("TEARDOWN "));
+            reply(&mut f.car, &teardown, 200, &[]).await;
+            assert_eq!(timeout(Duration::from_secs(2), socket.read(&mut [0])).await.unwrap().unwrap(), 0);
+            assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err());
+        }
+        drop(commands);
+        workers.pop().unwrap().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn bmw_missing_setup_reply_can_retire_the_original_stream() {
         use crate::screen_resource::tests::{read, reply};
         use tokio::io::AsyncReadExt;
-        let (mut f, info, _main, _peer) = fixture_with_live_main_display(false, BMW_IC_UUID).await;
+        let (mut f, info, _main, _peer) = fixture_with_live_main_display(false, BMW_IC_UUID, Offer::AwaitingDisplays).await;
         let mut workers = Vec::new();
         let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers,
             |_| true, |_, _, _| Some(FixtureMap), ready_map);
@@ -1591,7 +1671,7 @@ mod tests {
     async fn bmw_late_setup_reply_is_retired_with_its_own_id_without_dialing() {
         use crate::screen_resource::tests::{read, reply};
         use tokio::{net::TcpListener, time::timeout};
-        let (mut f, info, _main, _peer) = fixture_with_live_main_display(false, BMW_IC_UUID).await;
+        let (mut f, info, _main, _peer) = fixture_with_live_main_display(false, BMW_IC_UUID, Offer::AwaitingDisplays).await;
         let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut workers = Vec::new();
         let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers,
@@ -3068,6 +3148,14 @@ mod tests {
         let displays = Offer::BmwInstrument.resolve(&info, &reply).unwrap();
         assert_eq!(displays.len(), 1);
         assert!(same_uuid(&displays[0].uuid, BMW_IC_UUID));
+        assert_eq!(displays[0].suggest_url.as_deref(), Some(MAP_URL));
+        let mut explicit = info.clone();
+        let Value::Dict(fields) = &mut explicit else { unreachable!() };
+        fields.push((Value::str("altScreenSuggestUIURLs"), Value::array(vec![])));
+        assert!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_url.is_none());
+        let Value::Dict(fields) = &mut explicit else { unreachable!() };
+        fields.last_mut().unwrap().1 = Value::array(vec![Value::str(BMW_MAP_URL)]);
+        assert_eq!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_url.as_deref(), Some(BMW_MAP_URL));
         let ingress = Ingress::default();
         let since = Instant::now();
         let rx = ingress.attach_displays(vec![displays[0].uuid.clone()], since, Request::default());

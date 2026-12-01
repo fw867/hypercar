@@ -22,7 +22,7 @@ internal class SplitPlaybackAudio {
         private set
 
     @Synchronized
-    fun start(context: Context, owner: IBinder, navigationUid: Int): Array<ParcelFileDescriptor>? {
+    fun start(context: Context, owner: IBinder, navigationUid: Int, timedMedia: Boolean = false): Array<ParcelFileDescriptor>? {
         stop()
         val cleanup = PlaybackCaptureCleanup()
         val current = Session(cleanup, navigationUid)
@@ -86,7 +86,7 @@ internal class SplitPlaybackAudio {
             session = current
             status = "split capturing 48000Hz stereo PCM16; MEDIA excludes UID=$navigationUid NAV includes UID=$navigationUid; policy LOOP_BACK"
             records.forEachIndexed { lane, record ->
-                Thread({ read(current, lane, record, pipes[lane][1]) },
+                Thread({ read(current, lane, record, pipes[lane][1], timedMedia && lane == 0) },
                     if (lane == 0) "hypercar-media-policy" else "hypercar-nav-policy")
                     .apply { isDaemon = true; start() }
             }
@@ -101,9 +101,10 @@ internal class SplitPlaybackAudio {
         }
     }
 
-    private fun read(current: Session, lane: Int, record: AudioRecord, output: ParcelFileDescriptor) {
+    private fun read(current: Session, lane: Int, record: AudioRecord, output: ParcelFileDescriptor, timed: Boolean) {
         try {
             ParcelFileDescriptor.AutoCloseOutputStream(output).use { stream ->
+                val clock = if (timed) PlaybackPcmClock(record, stream) else null
                 val buffer = ByteArray(3840)
                 var lastLog = SystemClock.elapsedRealtime()
                 while (current.live.get()) {
@@ -113,7 +114,7 @@ internal class SplitPlaybackAudio {
                     for (i in 0 until count - 1 step 2) if (buffer[i] != 0.toByte() || buffer[i + 1] != 0.toByte()) nonzero++
                     current.bytes.addAndGet(lane, count.toLong())
                     current.nonzero.addAndGet(lane, nonzero)
-                    stream.write(buffer, 0, count)
+                    if (clock != null) clock.write(buffer, count) else stream.write(buffer, 0, count)
                     val now = SystemClock.elapsedRealtime()
                     if (lane == 0 && now - lastLog >= 5000) {
                         val detail = "split UID=${current.uid} MEDIA bytes=${current.bytes.get(0)} nonzero=${current.nonzero.get(0)} NAV bytes=${current.bytes.get(1)} nonzero=${current.nonzero.get(1)}; cumulative, no content"

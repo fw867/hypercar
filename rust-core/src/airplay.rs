@@ -181,7 +181,7 @@ pub async fn negotiate(
     let mut info = if p.id9_screen_bootstrap {
         emit_log("ID9: pair first; defer /info until authenticated session SETUP");
         Value::dict(vec![])
-    } else { match fetch_info(&channel).await {
+    } else { match fetch_info(&channel, false).await {
         Ok(v) => v,
         Err(e) => {
             emit_log(&format!(
@@ -711,6 +711,10 @@ pub async fn negotiate(
         p.pipeline.clone(),
     );
     keepalive.0.append(&mut heartbeat_tasks.0);
+    if p.head_unit_profile == "bmw_id85" && !desktop && p.request_receiver_stats {
+        keepalive.0.push(crate::callback_context::spawn(crate::audio_metrics::run(
+            channel.clone(), p.pipeline.clone(), stop.clone())));
+    }
     emit_log("AIRPLAY: 事件通道已建立，UDP/feedback 保活已启动（RECORD 前）");
     keepalive.1 = Some(wifi_iap);
     keepalive.2 = Some(timing);
@@ -863,6 +867,10 @@ pub async fn negotiate(
     p.pipeline.lock().audio_ready=audio.is_some();
     if let Some(audio) = audio.as_mut() {
         audio.set_ownership(audio_owned.clone());
+        if shared_secret.is_some() {
+            crate::aux_setup::VolumeRestore::for_session(p, crate::aux_setup::Kind::Navigation, Some(i64::from(audio.stream_type())))
+                .recover_on_reconnect(&channel, &modes).await;
+        }
         emit_log(&format!("AUDIO: actual sender rate={}Hz timestamp clock; SPF={}",audio.sample_rate(),audio.samples_per_packet()));
     }
 
@@ -953,8 +961,6 @@ pub(crate) async fn activate_screen_before_handoff(
 
 pub(crate) fn independent_audio_kinds(_p: &AirplayParams, info: &Value) -> &'static [crate::aux_setup::Kind] {
     use crate::aux_setup::{supports, Kind};
-    // Navigation has the same format and resource lifecycle for every PCM source.
-    // Only this session's declared output capability authorizes its independent lane.
     let navigation = supports(info, Kind::Navigation);
     // Speech still borrows/restores main audio through SpeechResource. Select
     // that implemented lane from its exact output declaration, not identity.
@@ -1632,6 +1638,44 @@ mod shutdown_tests {
                 None,None,Some(crate::cluster_screen::Offer::AwaitingDisplays), false).await.unwrap();
             receiver.await.unwrap();
             assert_eq!(channel.cluster_display.get().is_some(), !withdraw && peer_accepts && fresh_info);
+        }
+    }
+    #[tokio::test]
+    async fn bmw_instrument_map_urls_are_advertised_in_session_info() {
+        for peer_accepts in [true, false] {
+            let (channel, mut peer) = pair().await;
+            let receiver = tokio::spawn(async move {
+                let setup = read_request(&mut peer).await;
+                assert!(setup.first_line.starts_with("SETUP "));
+                let enabled = if peer_accepts { vec![Value::str("altScreen")] } else { vec![] };
+                let reply = bplist::encode(&Value::dict(vec![("enabledFeatures", Value::array(enabled))]));
+                peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",
+                    setup.cseq().unwrap(), reply.len()).as_bytes()).await.unwrap();
+                peer.write_all(&reply).await.unwrap();
+
+                let info = read_request(&mut peer).await;
+                assert!(info.first_line.starts_with("GET /info "));
+                let body = bplist::parse(&info.body).unwrap();
+                let expected = Value::array(vec![Value::str("maps:/car/instrumentcluster/map")]);
+                let advertised = body.get("altScreenURLs") == Some(&expected);
+                let screen = |kind, id| Value::dict(vec![("type", Value::int(kind)), ("uuid", Value::str(id)),
+                    ("widthPixels", Value::int(800)), ("heightPixels", Value::int(480))]);
+                let reply = bplist::encode(&Value::dict(vec![("displays", Value::array(vec![
+                    screen(110, "13997179-6b5c-4b0c-b182-4de0b4b3ff43"),
+                    screen(111, "dd44b566-fa53-4893-b573-b6344b262958"),
+                    screen(111, "513c7fee-d270-4ee2-8c85-514d425899e4"),
+                ]))]));
+                peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",
+                    info.cseq().unwrap(), reply.len()).as_bytes()).await.unwrap();
+                peer.write_all(&reply).await.unwrap();
+                assert_eq!(advertised, peer_accepts);
+                if !peer_accepts { assert_eq!(body, Value::dict(vec![])); }
+            });
+            setup_and_read_info(&channel, "phone", "name", 1234, true, Value::dict(vec![]),
+                false, false, false, true, false, false, None, None,
+                Some(crate::cluster_screen::Offer::BmwInstrument), false).await.unwrap();
+            receiver.await.unwrap();
+            assert_eq!(channel.cluster_display.get().is_some(), peer_accepts);
         }
     }
     #[tokio::test]
@@ -3443,7 +3487,7 @@ mod display_size_tests {
         let socket = TcpStream::connect(addr).await.unwrap();
         let (read, write) = socket.into_split();
         let (channel, _) = RtspChannel::spawn(read, write, None);
-        assert!(fetch_info(&channel).await.is_err());
+        assert!(fetch_info(&channel, false).await.is_err());
         drop(channel);
         let methods = peer.await.unwrap();
         assert_eq!(methods, vec!["GET /info RTSP/1.0", "POST /info RTSP/1.0", "GET /info RTSP/1.0"]);
@@ -3457,8 +3501,13 @@ fn credential_tag<'a>(receiver_id: Option<&'a str>, fallback: &'a str) -> &'a st
         .unwrap_or(fallback)
 }
 
-async fn fetch_info(channel: &Arc<RtspChannel>) -> Result<Value, String> {
-    let body = bplist::encode(&Value::dict(vec![]));
+async fn fetch_info(channel: &Arc<RtspChannel>, advertise_instrument_map: bool) -> Result<Value, String> {
+    let fields = if advertise_instrument_map {
+        vec![("altScreenURLs", Value::array(vec![Value::str(crate::cluster_screen::MAP_URL)]))]
+    } else {
+        vec![]
+    };
+    let body = bplist::encode(&Value::dict(fields));
     // /info 的方法在各代固件上不一样：
     //  - AirPlay 1 / WinPlay：`GET /info`（空 bplist 体 + plist Content-Type）
     //  - AirPlay 2（真车 BMW MGU-55 实测）：只认 **POST /info**，对 GET 直接回
@@ -3752,7 +3801,12 @@ async fn setup_and_read_info(
     let setup = bplist::parse(&reply.body).map_err(|e| format!("SETUP 应答解析失败: {e}"))?;
     // SETUP 前的 455 只说明阶段未就绪，不能据此认定车机没有显示能力。
     emit_log("AIRPLAY: 会话 SETUP 已接受——读取会话内 /info");
-    let (info, info_source) = match fetch_info(channel).await {
+    // MGU22's CopyAltScreenURLs reads the list retained by its /info handler.
+    // Send it on the authenticated control connection before RECORD.
+    let advertise_instrument_map = encrypted && cluster_offered &&
+        matches!(cluster, Some(crate::cluster_screen::Offer::BmwInstrument)) &&
+        crate::cluster_screen::alt_screen_enabled(&setup);
+    let (info, info_source) = match fetch_info(channel, advertise_instrument_map).await {
         Ok(value) if value.as_dict().map(|d| !d.is_empty()).unwrap_or(false) => {
             if let Some(trace) = channel.id9_trace.get() { emit_log(&format!("{trace} INFO_RESULT source=session_info")); }
             emit_log("AIRPLAY: 会话内 /info 成功，采用本轮车机显示能力");
@@ -3781,7 +3835,7 @@ async fn setup_and_read_info(
                 let _ = channel.cluster_display.set(display);
             }
         }
-        emit_log(&format!("CLUSTER: altScreen offered=true awaited_displays={deferred} info_source={info_source} confirmed={}",
+        emit_log(&format!("CLUSTER: altScreen offered=true awaited_displays={deferred} info_source={info_source} map_url_in_info_request={advertise_instrument_map} confirmed={}",
             channel.cluster_display.get().is_some()));
     }
     Ok((setup, SessionInfo { value: info, fresh: info_source == "session_info", setup_accepted_at: reply.received_at }, hevc_proposed, buffered_offered))
@@ -3971,6 +4025,21 @@ mod capability_audio_selection_tests {
                 info(vec![format(100,"speechRecognition","audioOutputFormats",-1)])] {
                 assert!(independent_audio_kinds(&p,&wrong).is_empty(), "{profile}");
             }
+        }
+    }
+
+    #[test]
+    fn id85_keeps_independent_navigation_for_both_sources() {
+        let formats = info(vec![
+            format(100, "speechRecognition", "audioOutputFormats", 1 << 29),
+            format(101, "default", "audioOutputFormats", 1 << 30),
+        ]);
+        let mut params = buffered_profile_params_for_test();
+        let (_rate, carwith_rate) = tokio::sync::watch::channel(Some(48_000));
+        for source_rate in [None, Some(carwith_rate)] {
+            params.carwith_media_rate = source_rate;
+            params.head_unit_profile = "bmw_id85".into();
+            assert_eq!(independent_audio_kinds(&params, &formats), &[Kind::Speech, Kind::Navigation]);
         }
     }
 
@@ -4527,6 +4596,9 @@ pub(crate) async fn negotiate_realtime_audio(
         }
         out.observe_main_stream(channel.trace_id(), conn_id, control_port, resp.received_at, &channel.buffered_ownership, listening);
         out.high_accuracy_timestamps = high_accuracy;
+        out.scheduled_main_clock = p.head_unit_profile == "bmw_id85";
+        out.realtime_flush_enabled = out.scheduled_main_clock && !p.desktop_receiver &&
+            p.request_receiver_stats && codec.stream_type() == 102;
         if p.head_unit_profile == "bmw_id9" {
             out.observe_id9_resume(channel.audio_unborrow_generation.clone());
         }

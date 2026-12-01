@@ -7,6 +7,7 @@ import android.os.SystemClock
 import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.spike.SpikeShell
+import java.io.DataInputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Mutually exclusive MEDIA / map-app playback capture; never records a microphone. */
@@ -16,6 +17,7 @@ object CarAudioCapture {
         val owner: Binder,
         val context: Context,
         val split: Boolean,
+        val timedMedia: Boolean,
     ) {
         val live = AtomicBoolean(true)
         var navigation: NavigationPcmGate? = null
@@ -46,8 +48,11 @@ object CarAudioCapture {
             context.packageManager.getApplicationInfo("com.autonavi.minimap", 0).uid
         }.getOrNull()?.takeIf { it >= 10000 } else null
         var split = false
+        var timed = false
         var inputs = if (uid != null) runCatching {
-            SpikeShell.startSplitAudioCapture(owner, uid)
+            val capture = runCatching { SpikeShell.startTimedAudioCapture(owner, uid) }.getOrNull()
+            timed = capture != null
+            capture ?: SpikeShell.startSplitAudioCapture(owner, uid)
         }.onFailure { HyperCarRepo.log("CARUI-AUDIO: UID split unavailable: ${it.message}") }.getOrNull() else null
         if (inputs != null && inputs.size == 2) split = true
         else {
@@ -55,14 +60,15 @@ object CarAudioCapture {
             // No partial UID policy may coexist with the legacy all-playback sink.
             runCatching { SpikeShell.stopAudioCapture() }
             if (preferSplit) HyperCarRepo.log("CARUI-AUDIO: split unavailable; fallback to one system mix, no separate navigation capture")
-            val legacy = runCatching { SpikeShell.startAudioCapture(owner) }.getOrNull()
-            inputs = legacy?.let { arrayOf(it) }
+            val capture = runCatching { SpikeShell.startTimedAudioCapture(owner, -1) }.getOrNull()
+            timed = capture != null
+            inputs = capture ?: runCatching { SpikeShell.startAudioCapture(owner) }.getOrNull()?.let { arrayOf(it) }
         }
         if (inputs == null) {
             HyperCarRepo.log("CARUI-AUDIO: capture unavailable: ${runCatching { SpikeShell.audioCaptureStatus() }.getOrDefault("shell disconnected")}")
             return
         }
-        val current = Pump(inputs, owner, context, split)
+        val current = Pump(inputs, owner, context, split, timed)
         current.navigation = if (split) NavigationPcmGate(object : NavigationPcmGate.Sink {
             override fun start() = synchronized(this@CarAudioCapture) {
                 if (pump === current && current.live.get()) {
@@ -99,12 +105,16 @@ object CarAudioCapture {
         var nonzeroSamples = 0L
         var lastLog = SystemClock.elapsedRealtime()
         try {
-            ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
+            DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(descriptor)).use { input ->
                 val bytes = ByteArray(3840)
                 while (current.live.get()) {
+                    val timed = lane == 0 && current.timedMedia
+                    val length = if (timed) input.readInt() else bytes.size
+                    check(length in 4..bytes.size && length % 4 == 0) { "invalid capture block size=$length" }
+                    val captureNanos = if (timed) input.readLong() else 0L
                     var count = 0
-                    while (count < bytes.size && current.live.get()) {
-                        val n = input.read(bytes, count, bytes.size - count)
+                    while (count < length && current.live.get()) {
+                        val n = input.read(bytes, count, length - count)
                         check(n > 0) { "capture pipe closed" }
                         count += n
                     }
@@ -122,7 +132,7 @@ object CarAudioCapture {
                     synchronized(this) {
                         if (pump !== current || !current.live.get()) return
                         if (lane == 1) current.navigation?.accept(pcm, SystemClock.elapsedRealtime())
-                        else RustCoreBridge.nativePushAudioPcm(pcm, 48000, 2)
+                        else RustCoreBridge.nativePushAudioPcm(pcm, 48000, 2, captureNanos)
                     }
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastLog >= 5000) {

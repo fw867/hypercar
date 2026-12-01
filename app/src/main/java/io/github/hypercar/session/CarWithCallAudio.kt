@@ -1,6 +1,7 @@
 package io.github.hypercar.session
 
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Binder
 import android.os.SystemClock
@@ -35,8 +36,7 @@ internal object CarWithCallAudio {
         }
     }
 
-    private class ForegroundCall(val retryKey: String, rate: Int, var routeGeneration: Long?, val diagnosticId: Long) {
-        val rates = CallAudioRates(rate)
+    private class ForegroundCall(val retryKey: String, val rates: CallAudioRates, var routeGeneration: Long?, val diagnosticId: Long) {
         var offer: Offer? = null
         var returnedFromHfpPending = false
     }
@@ -213,7 +213,11 @@ internal object CarWithCallAudio {
                     continue
                 }
                 if (identity != null && foreground?.retryKey != identity.retryKey) {
-                    foreground = ForegroundCall(identity.retryKey, rate, checkedRoute, ++callSequence)
+                    val advertisedRates = runCatching {
+                        audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                            .firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }?.sampleRates?.toSet()
+                    }.getOrNull().orEmpty()
+                    foreground = ForegroundCall(identity.retryKey, CallAudioRates(rate, advertisedRates), checkedRoute, ++callSequence)
                 }
                 val call = foreground
                 if (identity == null || call == null) {
@@ -315,8 +319,10 @@ internal class HfpCallHistory {
     }
 }
 
-internal class CallAudioRates(preferred: Int) {
+internal class CallAudioRates(preferred: Int, advertised: Set<Int> = emptySet()) {
+    // App and shell device inventories can differ. The shell still validates every endpoint.
     private val rates = listOf(preferred, 16_000, 24_000, 48_000, 44_100).distinct()
+        .sortedBy { it !in advertised }
     private var index = 0
     private var retriedStream = false
     private var retriedAfterHfp = false

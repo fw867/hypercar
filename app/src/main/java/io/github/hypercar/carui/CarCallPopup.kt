@@ -13,24 +13,26 @@ internal enum class CarCallAction(val label: String, val color: Long) {
 }
 
 internal data class CarCallPopup(
-    val id: String, val state: Iap2CallState, val number: String?, val notificationTime: Long? = null,
-    val controlsAvailable: Boolean = true,
+    val id: String?, val state: Iap2CallState, val number: String?, val notificationTime: Long? = null,
+    val controlsAvailable: Boolean = true, val notificationActions: List<CarCallAction>? = null,
 ) {
     val caller get() = number ?: "号码未显示"
     val title get() = when (state) {
         Iap2CallState.RINGING -> "来电"
         Iap2CallState.ACTIVE -> "通话中"
         Iap2CallState.HELD -> "通话已保持"
+        Iap2CallState.CONNECTING -> if (id == null) "通话" else "呼叫中"
         else -> "呼叫中"
     }
     val actions = when {
         !controlsAvailable -> emptyList()
+        notificationActions != null -> notificationActions
         state == Iap2CallState.RINGING -> listOf(CarCallAction.ANSWER, CarCallAction.END)
         else -> listOf(CarCallAction.END)
     }
 
     fun command(action: CarCallAction): Iap2CallCommand? {
-        if (action !in actions) return null
+        if (id == null || notificationTime != null || action !in actions) return null
         return when (action) {
             CarCallAction.ANSWER -> Iap2CallCommand.Accept(id, endAndAccept = false)
             CarCallAction.END -> Iap2CallCommand.End(id)
@@ -50,23 +52,30 @@ internal data class CarCallPopup(
 
     companion object {
         fun updates(context: Context) =
-            Iap2InCallService.callReports.combine(MusicNotificationListener.dialerCall) { reports, dialer ->
-                select(context, reports, dialer?.popup)
+            combine(Iap2InCallService.callReports, MusicNotificationListener.dialerCall,
+                CarCellularCall.states(context)) { reports, dialer, cellular ->
+                select(context, reports, dialer?.popup, cellular)
             }
 
         fun current(context: Context): CarCallPopup? = select(context, Iap2InCallService.callReports.value,
-            MusicNotificationListener.dialerCall.value?.popup)
+            MusicNotificationListener.dialerCall.value?.popup, CarCellularCall.states(context).value)
 
-        private fun select(context: Context, reports: List<Iap2CallReport>?, dialer: CarCallPopup?) =
-            select(reports, dialer, !reports.isNullOrEmpty() && Iap2InCallService.access(context).canManage)
+        private fun select(context: Context, reports: List<Iap2CallReport>?, dialer: CarCallPopup?,
+            cellular: Iap2CallState?) =
+            select(reports, dialer, !reports.isNullOrEmpty() && Iap2InCallService.access(context).canManage, cellular)
 
-        fun select(reports: List<Iap2CallReport>?, dialer: CarCallPopup? = null, canManage: Boolean = true): CarCallPopup? {
+        fun select(reports: List<Iap2CallReport>?, dialer: CarCallPopup? = null, canManage: Boolean = true,
+            cellular: Iap2CallState? = null): CarCallPopup? {
             if (!canManage && dialer != null) return dialer
             val identified = reports.orEmpty().filter { !it.id.isNullOrBlank() }
-            val report = sequenceOf(Iap2CallState.RINGING, Iap2CallState.ACTIVE,
-                Iap2CallState.SENDING, Iap2CallState.CONNECTING, Iap2CallState.HELD)
-                .firstNotNullOfOrNull { state -> identified.firstOrNull { it.state == state } } ?: return dialer
-            return CarCallPopup(checkNotNull(report.id), report.state, report.number, controlsAvailable = canManage)
+            val report = liveStates.firstNotNullOfOrNull { state -> identified.firstOrNull { it.state == state } }
+            if (report != null) return CarCallPopup(report.id, report.state, report.number, controlsAvailable = canManage)
+            return dialer ?: cellular?.takeIf { it in liveStates }?.let {
+                CarCallPopup(null, it, null, controlsAvailable = false)
+            }
         }
+
+        private val liveStates = listOf(Iap2CallState.RINGING, Iap2CallState.ACTIVE,
+            Iap2CallState.SENDING, Iap2CallState.CONNECTING, Iap2CallState.HELD)
     }
 }

@@ -212,7 +212,7 @@ object RustCoreBridge {
     external fun nativeSetVideoSize(width: Int, height: Int)
 
     /** 投喂一包 PCM（16-bit 小端交错；本机采集的音频）。 */
-    external fun nativePushAudioPcm(pcm: ShortArray, rate: Int, channels: Int)
+    external fun nativePushAudioPcm(pcm: ShortArray, rate: Int, channels: Int, captureNanos: Long)
 
     /** UID-isolated navigation utterances, independent from continuous media PCM. */
     external fun nativeStartNavigationAudio(rate: Int, channels: Int)

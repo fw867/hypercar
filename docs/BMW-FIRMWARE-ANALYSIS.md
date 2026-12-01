@@ -212,6 +212,10 @@ ROOT 样本由模拟器资料打包，包含 MGU 的 `release` 配置，现场 B
 
 HUD 是 iAP2 路线数据，仪表地图是独立视频会话。车机订阅仅建立报文接收范围。导航资源申请由实际路线驱动，原生导航优先。主屏资源、HUD 与仪表的授权分别检查。
 
+MGU22 的 AirTunes 450.14 在会话中的 `/info` 请求解析 `altScreenURLs`，将列表保存到当前控制连接（`libNmeCarPlay.so 0xd2de0、0xd2ee0–0xd2f08`）。`CopyAltScreenURLs` 从同一位置读取（`0xaa730 → 0x8d2ac`）。BMW ID8.5 在本轮接受 `altScreen` 后，随认证会话的 `/info` 声明固件配置中的 `maps:/car/instrumentcluster/map`，再发 `RECORD`。
+
+车机的 `OnSuggestUI` 把来包 URL 转交 `AlternateDisplays`（`libNmeCarPlay.so 0xab114–0xab2b0`，`carplay 0x1054b0–0x105524`）。`ICDisplay::onSuggestUiUrls` 把 URL 与本地配置逐项比较，匹配后可进入 `suggestStream`（`carplay 0x10c3a0–0x10c484`）。接收分支未查询 `/info` 的建议列表。仅在本轮认证确认 BMW 仪表 UUID 且响应省略 `altScreenSuggestUIURLs` 时，App 使用固件地图 URL 发 `suggestUI`。实际建流由仪表 `showUI` 授权。仪表发来 `stopUI` 后，本轮等待新的 `showUI` 恢复，首次授权前收到的停止指令也生效。
+
 ### MGU22 HUD 的路线元数据门槛
 
 同一 `ivi_fs.zip` 的 `carplay` 中，`updateServiceStatus`（代码 `0x457664`）调用 `0x45b280`：除当前路口列表非空外，`0x45b1a0` 要求缓存的 ETA、全程剩余距离、全程距离显示文本和单位均存在。缓存复制入口 `0x45cb60` 可将这四个存在标记对应到 `0x5201` 字段 `0x05/0x07/0x08/0x09`。`onRouteGuidanceUpdate`（`0x45790c`）仅在服务状态为 2 时处理路线，否则进入 `Not yet ready to process update` 分支（字符串 `+0x5c8b28`）。因此只有转向和路段距离的 CarWith 消息，即使获得 RTSP 200 和链路 ACK，也不足以启动该固件的 HUD 显示。目的地转换 `0x45e808` 还分别检查 ETA 和剩余时间。

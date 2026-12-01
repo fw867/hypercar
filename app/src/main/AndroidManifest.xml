@@ -72,6 +72,7 @@
         </intent>
         <intent><action android:name="android.speech.RecognitionService" /></intent>
         <package android:name="com.miui.carlink" />
+        <package android:name="com.android.incallui" />
         <package android:name="com.samsung.android.carlink" />
         <package android:name="com.samsung.android.smartcarlink" />
         <package android:name="com.baidu.carlife.samsung" />
