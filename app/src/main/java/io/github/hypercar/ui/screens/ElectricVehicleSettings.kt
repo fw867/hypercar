@@ -187,7 +187,7 @@ private fun InstrumentNetworkSection(connected: Boolean) {
                 Column(Modifier.weight(1f)) {
                     Text("仅显示雅迪仪表设备")
                     Text(
-                        "P2P 按 ICM 结尾、AP 按 YD…ICM 过滤；关闭后显示全部设备。",
+                        "P2P 和 AP 都按 YD 开头、ICM 结尾过滤。关闭后显示全部扫描结果。",
                         color = TextSecondary,
                         style = MaterialTheme.typography.bodySmall,
                     )

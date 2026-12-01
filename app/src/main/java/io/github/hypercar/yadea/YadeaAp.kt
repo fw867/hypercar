@@ -18,16 +18,17 @@ import android.net.wifi.ScanResult
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
+import android.util.Log
 import io.github.hypercar.settings.SettingsStore
 import java.io.Closeable
 import java.io.IOException
 import java.util.Locale
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -82,15 +83,20 @@ internal object YadeaAp {
         }
     }
 
-    fun permissions(): Array<String> = buildList {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            add(Manifest.permission.NEARBY_WIFI_DEVICES)
-        } else {
-            add(Manifest.permission.ACCESS_FINE_LOCATION)
-            add(Manifest.permission.ACCESS_COARSE_LOCATION)
-        }
-        add(Manifest.permission.BLUETOOTH_CONNECT)
-    }.toTypedArray()
+    fun scanPermissions(): Array<String> =
+        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+
+    fun hasScanPermission(context: Context): Boolean =
+        context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    fun isLocationEnabled(context: Context): Boolean =
+        context.getSystemService(LocationManager::class.java)?.isLocationEnabled == true
+
+    fun scanBlockReason(context: Context): String? = when {
+        !hasScanPermission(context) -> "请授予精确位置权限，再扫描仪表 AP。"
+        !isLocationEnabled(context) -> "请打开系统定位服务，再扫描仪表 AP。"
+        else -> null
+    }
 
     @SuppressLint("MissingPermission")
     fun bondedDevices(context: Context): List<YadeaBleDevice> {
@@ -137,79 +143,60 @@ internal object YadeaAp {
         }.distinctBy { it.bssid }.sortedByDescending { it.rssi }
 }
 
-/** Transient Wi-Fi AP scan for YD…ICM hotspots. */
+/** Reads nearby APs while the scan dialog is open. */
 @SuppressLint("MissingPermission")
-internal class YadeaApScanner(context: Context) : Closeable {
+internal class YadeaApScanner(context: Context) {
     private val app = context.applicationContext
-    private val wifi = app.getSystemService(WifiManager::class.java)
-        ?: throw IOException("无法打开系统 Wi-Fi 服务")
-    private val results = Channel<Unit>(Channel.CONFLATED)
-    private var closed = false
-    private var receiverRegistered = false
 
-    private val receiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == WifiManager.SCAN_RESULTS_AVAILABLE_ACTION) results.trySend(Unit)
-        }
-    }
-
-    suspend fun discover(onCandidates: (List<YadeaApCandidate>) -> Unit) =
+    suspend fun discover(onCandidates: (List<YadeaApCandidate>) -> Unit): Unit =
         withContext(Dispatchers.Main.immediate) {
-            check(!closed) { "AP 扫描已关闭" }
             ensureScanPermission()
+            val wifi = app.getSystemService(WifiManager::class.java)
+                ?: throw IOException("无法打开系统 Wi-Fi 服务")
+            val results = Channel<Boolean>(Channel.CONFLATED)
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    if (intent.action == WifiManager.SCAN_RESULTS_AVAILABLE_ACTION) {
+                        results.trySend(intent.getBooleanExtra(WifiManager.EXTRA_RESULTS_UPDATED, false))
+                    }
+                }
+            }
             val filter = IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
             } else {
                 app.registerReceiver(receiver, filter)
             }
-            receiverRegistered = true
             try {
-                if (!wifi.startScan()) publishCurrent(onCandidates, null)
+                val requested = wifi.startScan()
                 var previous: List<YadeaApCandidate>? = null
+                var freshResults = false
                 withTimeoutOrNull(SCAN_WINDOW_MS) {
                     while (true) {
                         ensureScanPermission()
-                        previous = publishCurrent(onCandidates, previous)
-                        withTimeoutOrNull(REFRESH_MS) { results.receive() }
+                        val current = YadeaAp.candidatesFrom(wifi.scanResults)
+                        if (current != previous) {
+                            previous = current
+                            onCandidates(current)
+                        }
+                        if (withTimeoutOrNull(REFRESH_MS) { results.receive() } == true) freshResults = true
                     }
                 }
+                if (!freshResults && previous.isNullOrEmpty()) {
+                    throw IOException(
+                        if (requested) "系统未返回新的 Wi-Fi 扫描结果，请重试。"
+                        else "系统暂未启动 Wi-Fi 扫描，请稍后重试。",
+                    )
+                }
+            } catch (error: SecurityException) {
+                throw IOException(YadeaAp.scanBlockReason(app) ?: "系统拒绝读取 Wi-Fi 扫描结果，请检查定位权限。", error)
             } finally {
                 runCatching { app.unregisterReceiver(receiver) }
-                receiverRegistered = false
             }
-            Unit
         }
-
-    private fun publishCurrent(
-        onCandidates: (List<YadeaApCandidate>) -> Unit,
-        previous: List<YadeaApCandidate>?,
-    ): List<YadeaApCandidate> {
-        val current = YadeaAp.candidatesFrom(
-            runCatching { wifi.scanResults }.getOrNull().orEmpty(),
-        )
-        if (current != previous) onCandidates(current)
-        return current
-    }
 
     private fun ensureScanPermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (app.checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) !=
-                PackageManager.PERMISSION_GRANTED
-            ) throw IOException("请先授予附近 Wi-Fi 设备权限，再扫描仪表 AP")
-        } else {
-            if (app.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
-                PackageManager.PERMISSION_GRANTED
-            ) throw IOException("请先授予精确位置权限，再扫描仪表 AP")
-            if (app.getSystemService(LocationManager::class.java)?.isLocationEnabled == false) {
-                throw IOException("请先打开手机定位服务，再扫描仪表 AP")
-            }
-        }
-    }
-
-    override fun close() {
-        closed = true
-        if (receiverRegistered) runCatching { app.unregisterReceiver(receiver) }
+        YadeaAp.scanBlockReason(app)?.let { throw IOException(it) }
     }
 
     private companion object {
@@ -226,10 +213,11 @@ internal class YadeaApNetwork(context: Context) : Closeable {
     private val connectivityManager =
         context.applicationContext.getSystemService(ConnectivityManager::class.java)
     private val lock = Any()
-    private var activeCallback: ConnectivityManager.NetworkCallback? = null
-    private var activeNetwork: Network? = null
+    private var activeCallback: ApCallback? = null
+    private var closed = false
 
     suspend fun connect(ssid: String, password: String, bssid: String? = null): Network {
+        currentCoroutineContext().ensureActive()
         require(ssid.isNotBlank() && password.isNotBlank()) { "仪表 AP 名称或密码为空" }
         val specifier = WifiNetworkSpecifier.Builder().apply {
             setSsid(ssid)
@@ -241,69 +229,74 @@ internal class YadeaApNetwork(context: Context) : Closeable {
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .setNetworkSpecifier(specifier)
             .build()
-        return suspendCancellableCoroutine { continuation ->
-            val callback = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    synchronized(lock) {
-                        activeNetwork = network
-                        activeCallback = this
-                    }
-                    if (continuation.isActive) continuation.resume(network)
-                }
-
-                override fun onUnavailable() {
-                    synchronized(lock) {
-                        if (activeCallback === this) activeCallback = null
-                    }
-                    if (continuation.isActive) {
-                        continuation.resumeWithException(
-                            IOException("系统未能连接仪表 AP，请确认 AP 已开启并重试"),
-                        )
-                    }
-                }
-
-                override fun onLost(network: Network) {
-                    synchronized(lock) {
-                        if (activeNetwork == network) activeNetwork = null
-                        if (activeCallback === this) activeCallback = null
-                    }
+        val callback = ApCallback()
+        try {
+            synchronized(lock) {
+                if (closed) throw CancellationException("仪表 AP 连接已关闭")
+                check(activeCallback == null) { "仪表 AP 请求已存在" }
+                activeCallback = callback
+                try {
+                    connectivityManager.requestNetwork(request, callback, REQUEST_TIMEOUT_MS)
+                } catch (error: RuntimeException) {
+                    release(callback)
+                    throw IOException("连接仪表 AP 失败：${error.localizedMessage ?: error.javaClass.simpleName}", error)
                 }
             }
-            try {
-                synchronized(lock) { activeCallback = callback }
-                connectivityManager.requestNetwork(request, callback, REQUEST_TIMEOUT_MS)
-            } catch (error: Throwable) {
-                synchronized(lock) {
-                    if (activeCallback === callback) activeCallback = null
-                }
-                if (continuation.isActive) {
-                    if (error is CancellationException) continuation.cancel(error)
-                    else continuation.resumeWithException(
-                        IOException("连接仪表 AP 失败：${error.localizedMessage ?: error.javaClass.simpleName}", error),
-                    )
-                }
-                return@suspendCancellableCoroutine
+            val network = callback.result.await()
+            currentCoroutineContext().ensureActive()
+            return network
+        } catch (cancelled: CancellationException) {
+            synchronized(lock) { release(callback) }
+            throw cancelled
+        }
+    }
+
+    private inner class ApCallback : ConnectivityManager.NetworkCallback() {
+        val result = CompletableDeferred<Network>()
+        private var connectedNetwork: Network? = null
+
+        override fun onAvailable(network: Network) {
+            synchronized(lock) {
+                if (activeCallback !== this || connectedNetwork != null) return
+                connectedNetwork = network
+                result.complete(network)
             }
-            continuation.invokeOnCancellation {
-                synchronized(lock) {
-                    if (activeCallback === callback) {
-                        runCatching { connectivityManager.unregisterNetworkCallback(callback) }
-                        activeCallback = null
-                        activeNetwork = null
-                    }
-                }
+        }
+
+        override fun onUnavailable() {
+            synchronized(lock) {
+                release(this, IOException("系统未能连接仪表 AP，请确认 AP 已开启并重试"))
+            }
+        }
+
+        override fun onLost(network: Network) {
+            synchronized(lock) {
+                if (connectedNetwork == network) release(this)
             }
         }
     }
 
-    override fun close() {
-        val callback = synchronized(lock) {
-            activeCallback.also {
-                activeCallback = null
-                activeNetwork = null
-            }
+    // Call with lock held so request registration and teardown cannot cross.
+    private fun release(callback: ApCallback, failure: IOException? = null) {
+        if (activeCallback !== callback) return
+        activeCallback = null
+        try {
+            connectivityManager.unregisterNetworkCallback(callback)
+        } catch (_: IllegalArgumentException) {
+            // Android already released the callback after onUnavailable or failed registration.
+        } catch (error: RuntimeException) {
+            Log.w("YadeaApNetwork", "Could not unregister the AP network request", error)
+        } finally {
+            if (failure == null) callback.result.cancel()
+            else callback.result.completeExceptionally(failure)
         }
-        callback?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
+    }
+
+    override fun close() {
+        synchronized(lock) {
+            closed = true
+            activeCallback?.let { release(it) }
+        }
     }
 
     private companion object {
