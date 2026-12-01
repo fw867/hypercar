@@ -1,6 +1,7 @@
 package io.github.hypercar.core
 
 import io.github.hypercar.spike.activeCarWithMapDisplay
+import io.github.hypercar.spike.carWithMapIdentity
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -16,6 +17,20 @@ class CarWithMapDisplaySelectionTest {
     @Test fun recognizesBothRealMapDisplayNames() {
         assertNotNull(CarWithMapIdentity.parse(mini.wire()))
         assertNotNull(CarWithMapIdentity.parse(full.wire()))
+    }
+
+    internal class DisplayInfo(@JvmField val ownerPackageName: String?, source: CarWithMapIdentity) {
+        @JvmField val ownerUid = source.ownerUid
+        @JvmField val uniqueId = source.uniqueId
+        @JvmField val name = source.name
+        @JvmField val type = source.type
+        @JvmField val logicalWidth = source.width
+        @JvmField val logicalHeight = source.height
+    }
+
+    @Test fun ownerlessSystemDisplayDoesNotAbortDiscoveryOfTheNextMap() {
+        val displays = listOf(1 to DisplayInfo(null, mini), mini.id to DisplayInfo(mini.ownerPackage, mini))
+        assertEquals(listOf(mini), displays.mapNotNull { (id, info) -> carWithMapIdentity(id, info) })
     }
     @Test fun fullMapWinsWhenCachedMiniAndParentDisplayCoexist() {
         val dump = display(0, false) + "\n" + display(12, false) + "\n" + display(13, true)

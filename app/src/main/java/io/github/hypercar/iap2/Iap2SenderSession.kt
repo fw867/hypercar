@@ -146,6 +146,7 @@ class Iap2SenderSession(
     },
     private val receiverBluetoothName: String? = null,
 ) {
+    internal val deviceUuidLink = Iap2DeviceUuid.link(profile.id)
     private var parser = Iap2Csm.Parser()
     private var pendingHudStopOffset: Long? = null
     private var pendingHudStopDeadline = 0L
@@ -273,12 +274,6 @@ class Iap2SenderSession(
 
         /** 0xEA00 没被 0xEA03 确认时最多补开几轮（再多会变成骚扰车机）。 */
         const val EA_REOPEN_ATTEMPTS = 6
-        /**
-     * 是否发 0x4E0E（设备传输标识）。
-     *
-     * 真 iPhone 不发它（HCI 实测），MGU-55 也只是 ACK，故默认关闭。
-     */
-        const val SEND_TRANSPORT_IDENTIFIER = false
 
         /** 未知消息体 dump 上限（够看清 TLV 结构，又不刷屏）。 */
         const val BODY_DUMP_BYTES = 256
@@ -316,6 +311,7 @@ class Iap2SenderSession(
             enterPhase("LINK_NEGOTIATION")
             linkGeneration = channel.awaitReadyGeneration(remainingMillis(deadline))
                 ?: throw IOException("iAP2 链路协商超时")
+            deviceUuidLink?.connect()
             endpointGeneration = channel.endpointGeneration(linkGeneration)
             try {
                 return runBusiness(deadline, freshLink || linkGeneration > 0)
@@ -669,23 +665,10 @@ class Iap2SenderSession(
                 }
                 endpointOf(null, wifiOnly)
             }
-        // 真机顺序：0x4301（或只有 0x5703 时也算 Phase 1 末）之后回 0x4E0E，把本机蓝牙
-        // 传输标识告诉车机（车机按它把 iAP2 设备与 RFCOMM 对端关联起来）。
-        // Audi 实测车机「接受但从不 ACK」→ 必须发后不管，否则重传看门狗在 +20s 杀链路。
-        //
-        // **不能按清单声明拦**（cardeck 2026-10-22 定谳：清单只能证明「有」）：
-        // 同日日志里 0x4E0D/0x4E0B/0x4E0E 三条不在清单里，车机逐条 ACK 到位。
-        //
-        // 但 2026-10-24 用真 iPhone 的 HCI 日志对照：真 iPhone **不发 0x4E0E**
-        // （只发 4E09/4E0A/4E0B/4E0C），MGU-55 也只是 ACK 掉。
-        // 为减少与真机行为的差异，默认不发；需要时把 SEND_TRANSPORT_IDENTIFIER 改 true。
-        if (profile.sendTransportIdentifier) {
-            // MGU libNmeIAP decodes parameter 0 as USB serial number and 1 as Bluetooth address.
-            val bluetoothField = if (profile.id == HeadUnitProfiles.BMW_ID85.id) 1 else 0
-            sendFireAndForget(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER, Iap2Csm.string(bluetoothField, bluetoothMac))
+        // ID8.5 reports both transport identifiers during the declared greetings.
+        if (!id85 && profile.sendTransportIdentifier) {
+            sendFireAndForget(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER, Iap2Csm.string(0, bluetoothMac))
             log("iap2 tx=0x4e0e 设备传输标识（mac=$bluetoothMac）")
-        } else {
-            log("iap2 跳过 0x4e0e 传输标识（档案 ${profile.id} 不要求，对齐真 iPhone 行为）")
         }
         log(
             if (endpoint.ssid.isNullOrEmpty() && endpoint.ipAddresses.isEmpty()) {
@@ -924,6 +907,9 @@ class Iap2SenderSession(
         if (acknowledgeBeforeApply) send(Iap2MessageIds.IDENTIFICATION_ACCEPTED)
         rememberAppsAuthenticationPolicy(ident)
         applyIdentification(ident)
+        if (greetingsSent && previous?.requestsTransportIdentifier != true && bmwTransportIdentifierRequested()) {
+            sendBmwTransportIdentifier()
+        }
         log(
             "iap2 rx=0x1d01（重新识别）name=${ident.name} 发送清单=${ident.sendIds?.sorted()?.joinToString { "0x%04x".format(it) }} " +
                 "可收清单=${ident.receiveIds?.sorted()?.joinToString { "0x%04x".format(it) }}",
@@ -1506,6 +1492,12 @@ class Iap2SenderSession(
         )
     }
 
+    private fun bmwTransportIdentifierRequested() = profile.id == HeadUnitProfiles.BMW_ID85.id &&
+        profile.sendTransportIdentifier && peerIdentification?.requestsTransportIdentifier == true
+
+    private fun sendBmwTransportIdentifier() =
+        sendFireAndForget(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER, Iap2Messages.deviceTransportIdentifier(bluetoothMac))
+
     private fun sendDeviceStateGreetings(force: Boolean = false, includeWirelessUpdate: Boolean = true) {
         if (usesId9MinimalBootstrap()) return
         if (greetingsSent && !force) return
@@ -1515,9 +1507,14 @@ class Iap2SenderSession(
         // 盒子 MGU-55 抓包：AA05 -> 4E0C/4E0D/4E0A/4E09/4E0B -> 5702。
         // ID9 最小引导仍在上面直接返回；其它档案的问候及正文保持原样。
         val ids = if (profile.protocolProfileId == "bmw_id85") {
-            listOf(Iap2MessageIds.DEVICE_UUID_UPDATE, Iap2MessageIds.WIRELESS_CARPLAY_UPDATE,
-                Iap2MessageIds.DEVICE_LANGUAGE_UPDATE, Iap2MessageIds.DEVICE_INFORMATION_UPDATE,
-                Iap2MessageIds.DEVICE_TIME_UPDATE)
+            buildList {
+                add(Iap2MessageIds.DEVICE_UUID_UPDATE)
+                add(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE)
+                add(Iap2MessageIds.DEVICE_LANGUAGE_UPDATE)
+                add(Iap2MessageIds.DEVICE_INFORMATION_UPDATE)
+                if (!force && bmwTransportIdentifierRequested()) add(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER)
+                add(Iap2MessageIds.DEVICE_TIME_UPDATE)
+            }
         } else {
             buildList {
                 if (includeWirelessUpdate) add(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE)
@@ -1529,7 +1526,8 @@ class Iap2SenderSession(
         }
         for (id in ids) when (id) {
             Iap2MessageIds.WIRELESS_CARPLAY_UPDATE -> sendWirelessCarPlayUpdate()
-            Iap2MessageIds.DEVICE_UUID_UPDATE -> send(id, Iap2DeviceUuid.greetingParameters(profile.id, "bluetooth", log))
+            Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER -> sendBmwTransportIdentifier()
+            Iap2MessageIds.DEVICE_UUID_UPDATE -> send(id, Iap2DeviceUuid.greetingParameters(deviceUuidLink, "bluetooth", log))
             Iap2MessageIds.DEVICE_LANGUAGE_UPDATE -> send(id, Iap2Csm.string(0, "zh"))
             Iap2MessageIds.DEVICE_INFORMATION_UPDATE -> send(id, Iap2Csm.string(0, deviceName))
             Iap2MessageIds.DEVICE_TIME_UPDATE -> send(id,

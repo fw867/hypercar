@@ -11,14 +11,24 @@ use std::{sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}}, time::{Durat
 use tokio::sync::watch;
 
 pub(crate) const MAP_URL: &str = "maps:/car/instrumentcluster/map";
+const BMW_IC_URL: &str = "maps:/car/instrumentcluster";
+
+pub(crate) fn bmw_instrument_urls() -> Value {
+    Value::array(vec![Value::str(BMW_IC_URL), Value::str(MAP_URL)])
+}
 const BMW_IC_UUID: &str = "dd44b566-fa53-4893-b573-b6344b262958";
 const BMW_FIRST_IDR_WINDOW: Duration = Duration::from_secs(3);
 const BMW_FIRST_IDR_RECOVERY_WAIT: Duration = Duration::from_secs(15);
 const BMW_STAGE_UUID: &str = "513c7fee-d270-4ee2-8c85-514d425899e4";
 
 fn map_url_options(url: &str) -> Option<u8> {
-    let Some((path, query)) = url.split_once('?') else { return (url == MAP_URL).then_some(0); };
-    if path != MAP_URL { return None; }
+    instrument_url_options(url, false)
+}
+
+fn instrument_url_options(url: &str, bmw_ic: bool) -> Option<u8> {
+    let (path, query) = url.split_once('?').map_or((url, None), |(p, q)| (p, Some(q)));
+    if path != MAP_URL && !(bmw_ic && path == BMW_IC_URL) { return None; }
+    let Some(query) = query else { return Some(0); };
     // MGU22 appends these display options in ICDisplay::setShowUiUrl.
     let mut options = 0;
     for option in query.split('&') {
@@ -43,7 +53,8 @@ pub(crate) struct Display {
     safe: [i32; 4],
     encoder_fps: i32,
     initial_map: Option<u8>,
-    suggest_url: Option<String>,
+    suggest_urls: Vec<String>,
+    bmw_instrument: bool,
 }
 
 fn kind(d: &Value) -> Option<i64> { d.get("type")?.as_int() }
@@ -112,7 +123,7 @@ impl Display {
             .map(str::to_owned);
         (safe[2]>=64 && safe[3]>=48).then_some(Self {
             uuid, width, height, safe, encoder_fps: airplay::display_max_fps(d).unwrap_or(2).min(2) as i32,
-            initial_map, suggest_url,
+            initial_map, suggest_urls: suggest_url.into_iter().collect(), bmw_instrument: false,
         })
     }
 
@@ -175,7 +186,15 @@ impl Offer {
                 // BMW's ICDisplay compares incoming suggestions with its configured URLs.
                 // Stream setup still requires the IC's own showUI.
                 display.initial_map = None;
-                if use_firmware_url { display.suggest_url = Some(MAP_URL.to_owned()); }
+                display.bmw_instrument = true;
+                // ICDisplay compares complete strings against the bare firmware URLs. Its
+                // HUD status determines which one it will put in showUI, with options.
+                let accepts_map = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
+                    .is_some_and(|urls| urls.iter().filter_map(Value::as_str)
+                        .any(|url| instrument_url_options(url, true).is_some()));
+                display.suggest_urls = if use_firmware_url || accepts_map {
+                    vec![BMW_IC_URL.to_owned(), MAP_URL.to_owned()]
+                } else { Vec::new() };
             }
             crate::emit_log(&format!("CLUSTER: authenticated IC uuid={BMW_IC_UUID} confirmed={} firmware_map_suggestion={} stage_session=unsupported",
                 !displays.is_empty(), !displays.is_empty() && use_firmware_url));
@@ -219,6 +238,11 @@ impl MapStatus {
 trait MapSource: Send + Sync + 'static {
     fn sample(&self, request: Sample) -> Option<Vec<u8>>;
     fn has_image(_display: &Display, _card: u64) -> bool { true }
+    fn projected_route() -> Option<Option<u64>> { None }
+    fn with_projected_route_write(route: Option<u64>, write: &mut dyn FnMut() -> io::Result<usize>)
+        -> Option<io::Result<usize>> {
+        (Self::projected_route() == Some(route)).then(write)
+    }
     fn sampled_guidance(&self) -> Option<u64> { None }
     fn is_current(&self) -> bool { true }
     fn with_current_card<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
@@ -259,6 +283,12 @@ impl Encoder {
     }
 }
 impl MapSource for Encoder {
+    fn projected_route() -> Option<Option<u64>> { crate::speech_resource::projected_route_generation() }
+    fn with_projected_route_write(route: Option<u64>, write: &mut dyn FnMut() -> io::Result<usize>)
+        -> Option<io::Result<usize>> {
+        crate::speech_resource::with_projected_route_write(route, write)
+    }
+
     fn has_image(display: &Display, card: u64) -> bool {
         let Some(bridge) = crate::TRANSCODER_BRIDGE.read().clone() else { return false; };
         let [_, _, w, h] = display.safe;
@@ -316,6 +346,7 @@ impl MapSource for Encoder {
 
 #[derive(Default, Clone)]
 struct Request {
+    bmw_instrument: bool,
     display_index: Option<usize>,
     grant: Option<Arc<AtomicBool>>,
     grant_since: Option<Instant>,
@@ -359,32 +390,41 @@ fn before_first_idr_deadline(deadline: Option<Instant>) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct Selection { received_at: Instant, map_options: Option<u8> }
+struct Selection { received_at: Instant, map_options: Option<u8>, bmw_root: bool }
 
 impl Selection {
     fn parse(command: &str, body: &Value, received_at: Instant) -> Option<(String, Self)> {
+        let id = crate::receiver_ui::display_target(body).ok()??;
+        let options_for = |url| instrument_url_options(url, same_uuid(&id, BMW_IC_UUID));
         let params = body.get("params");
         if params.is_some_and(|value| value.as_dict().is_none()) { return None; }
+        let nested = params.and_then(|p| p.get("url"));
+        let top = body.get("url");
+        let bmw_root = nested.or(top).and_then(Value::as_str).and_then(|url| url.split('?').next()) == Some(BMW_IC_URL);
         let map_options = match command {
             "stopUI" => None,
             "showUI" => {
-                let nested = params.and_then(|p| p.get("url"));
-                let top = body.get("url");
                 match (nested, top) {
                     (Some(a), Some(b)) if a != b => {
-                        let options = map_url_options(a.as_str()?)?;
-                        if map_url_options(b.as_str()?) != Some(options) { return None; }
+                        let (a, b) = (a.as_str()?, b.as_str()?);
+                        let options = options_for(a)?;
+                        if a.split('?').next() != b.split('?').next() || options_for(b) != Some(options) { return None; }
                         Some(options)
                     }
                     _ => match nested.or(top) {
-                        Some(url) => map_url_options(url.as_str()?),
+                        Some(url) => options_for(url.as_str()?),
                         None => None,
                     },
                 }
             }
             _ => return None,
         };
-        Some((crate::receiver_ui::display_target(body).ok()??, Self { received_at, map_options }))
+        Some((id, Self { received_at, map_options, bmw_root }))
+    }
+
+    fn for_profile(mut self, bmw_instrument: bool) -> Self {
+        if self.bmw_root && !bmw_instrument { self.map_options = None; }
+        self
     }
 
     fn follows(self, previous: Self) -> bool {
@@ -501,6 +541,7 @@ impl Ingress {
             }
             IngressState::Active { uuids, latest, since, request } if received_at >= *since => {
                 if let Some(index) = uuids.iter().position(|uuid| same_uuid(uuid, &id)) {
+                    let selection = selection.for_profile(request.borrow().bmw_instrument);
                     if first_request() && latest[index].is_none_or(|previous| selection.follows(previous)) {
                         latest[index] = Some(selection);
                         if request.send_if_modified(|desired| {
@@ -534,8 +575,9 @@ impl Ingress {
             entries.sort_by_key(|(_, selected)| selected.received_at);
             for (id, selection) in entries.iter().filter(|(_, selected)| selected.received_at >= since) {
                 if let Some(index) = uuids.iter().position(|uuid| same_uuid(uuid, id)) {
+                    let selection = selection.for_profile(initial.bmw_instrument);
                     if latest[index].is_none_or(|previous| selection.follows(previous)) {
-                        latest[index] = Some(*selection);
+                        latest[index] = Some(selection);
                         selection.apply_to_display(index, &mut initial);
                     }
                 }
@@ -606,7 +648,7 @@ impl Commands {
         ).cloned().collect();
         let initial_display = (ids.len() == 1 && displays.len() == 1).then(|| &displays[0]);
         let initial_map = initial_display.and_then(|d| d.initial_map);
-        let suggestion_url = displays.iter().any(|display| display.suggest_url.is_some());
+        let suggestion_url = displays.iter().any(|display| !display.suggest_urls.is_empty());
         crate::emit_log(&format!("CLUSTER: /info type111_ids={} peer_enabled={} request_listener={} initial_map={} suggestion_url={suggestion_url}",
             ids.len(),enabled,!displays.is_empty(),initial_map.is_some()));
         let ingress = session.control.cluster_ingress();
@@ -614,6 +656,7 @@ impl Commands {
             // A BMW IC can stop before its first showUI, even when /info also lists Stage.
             let single_bmw_ic = matches!(displays.as_slice(), [display] if same_uuid(&display.uuid, BMW_IC_UUID));
             let rx = ingress.attach_displays(displays.iter().map(|d| d.uuid.clone()).collect(), since, Request {
+                bmw_instrument: matches!(displays.as_slice(), [display] if display.bmw_instrument),
                 display_index: (initial_display.is_some() || single_bmw_ic).then_some(0),
                 grant: initial_map.map(|_| Arc::new(AtomicBool::new(true))),
                 grant_since: initial_map.map(|_| since),
@@ -725,15 +768,54 @@ impl Cleanup {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavigationPhase { Cruising, Guiding(u64) }
+
+fn instrument_phase(control: &crate::rtsp::RtspChannel, route: Option<u64>) -> Option<NavigationPhase> {
+    let modes = control.bound_modes()?.try_lock()?;
+    control.with_instrument_navigation(&modes, route, || route.map_or(NavigationPhase::Cruising, NavigationPhase::Guiding))
+}
+
+fn write_instrument_hint<S: MapSource>(control: &crate::rtsp::RtspChannel, modes: Option<&crate::modes::Modes>,
+    phase: Option<NavigationPhase>, write: &mut dyn FnMut() -> io::Result<usize>) -> Option<io::Result<usize>> {
+    let Some(phase) = phase else {
+        // The initial capability hint can precede route confirmation. If a phase
+        // became eligible while queued, let the worker send and record that phase.
+        let now_eligible = modes.zip(S::projected_route()).is_some_and(|(modes, route)|
+            control.with_instrument_navigation(modes, route, || ()).is_some());
+        return (!now_eligible).then(write);
+    };
+    let route = match phase { NavigationPhase::Guiding(id) => Some(id), NavigationPhase::Cruising => None };
+    control.with_instrument_navigation(modes?, route, || S::with_projected_route_write(route, write)).flatten()
+}
+
 #[derive(Default)]
 struct SuggestionState {
     active_round: Option<u64>,
     suggested_round: Option<u64>,
     selection: u64,
     show_round: Option<(u64, u64)>,
+    last_suggested_route: Option<u64>,
+    suggested_while_guiding: bool,
 }
 
 impl SuggestionState {
+    fn phase_changed(&self, phase: Option<NavigationPhase>) -> bool {
+        match phase {
+            Some(NavigationPhase::Guiding(route)) => self.last_suggested_route.is_none_or(|last| route > last),
+            Some(NavigationPhase::Cruising) => self.suggested_while_guiding,
+            None => false,
+        }
+    }
+
+    fn mark_suggested(&mut self, round: u64, phase: Option<NavigationPhase>) {
+        self.suggested_round = Some(round);
+        if let Some(phase) = phase {
+            self.suggested_while_guiding = matches!(phase, NavigationPhase::Guiding(_));
+            if let NavigationPhase::Guiding(route) = phase { self.last_suggested_route = Some(route); }
+        }
+    }
+
     fn needs_update(&self, desired: &Request) -> bool {
         desired.selection != self.selection ||
             (desired.has_live_grant() && self.show_round.is_none_or(|(revision, _)| revision != desired.show_revision))
@@ -769,8 +851,7 @@ impl SuggestionState {
 
 async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, mut rx: watch::Receiver<Request>,
                            open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus) {
-    let suggestion_target = displays.iter().find_map(|display|
-        display.suggest_url.as_deref().map(|url| (display, url)));
+    let suggestion_target = displays.iter().find(|display| !display.suggest_urls.is_empty());
     let mut suggestion = SuggestionState::default();
     let mut image_probe = None;
     let mut pending_cleanup: Option<Cleanup> = None;
@@ -836,12 +917,15 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                 continue;
             }
         }
-        if let (Some((suggest_display, url)), Some(status)) = (suggestion_target, status) {
+        if let (Some(suggest_display), Some(status)) = (suggestion_target, status) {
             // Once the BMW instrument leaves the map, its next showUI owns the return.
-            let may_suggest = desired.selection == 0 || !same_uuid(&suggest_display.uuid, BMW_IC_UUID);
-            if may_suggest && !desired.has_live_grant() && pending_cleanup.is_none() &&
-                suggestion.suggested_round != Some(status.round) && status.active && status.ready {
-                if let Some(connection) = current_main_connection(&session) {
+            let bmw_ic = suggest_display.bmw_instrument;
+            let may_suggest = !same_uuid(&suggest_display.uuid, BMW_IC_UUID) || desired.selection == 0;
+            if may_suggest && !desired.has_live_grant() && pending_cleanup.is_none() && status.active && status.ready {
+                let phase = bmw_ic.then(S::projected_route).flatten()
+                    .and_then(|route| instrument_phase(&session.control, route));
+                let needs_hint = suggestion.suggested_round != Some(status.round) || suggestion.phase_changed(phase);
+                if let Some(connection) = needs_hint.then(|| current_main_connection(&session)).flatten() {
                     let probe = image_probe.get_or_insert_with(|| {
                         let display = suggest_display.clone();
                         tokio::task::spawn_blocking(move || {
@@ -859,16 +943,21 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                     image_probe = None;
                     if let Some((sampled_card, at)) = result.filter(|(sampled_card, _)| *sampled_card == card) {
                         let check = |write: &mut dyn FnMut() -> io::Result<usize>| {
-                            with_current_main(&session, connection, || {
+                            let nav_modes = if bmw_ic { session.control.bound_modes() } else { None };
+                            with_current_main_modes(&session, connection, nav_modes, |modes| {
                                 let map = map_status();
                                 if map.ready_round() != Some(status.round) || map.card != sampled_card ||
                                     at.elapsed() >= Duration::from_secs(1) { return None; }
                                 // Hold the selection only around the nonblocking write.
                                 let current = rx.borrow();
-                                (current.selection == desired.selection && !current.has_live_grant()).then(write)
+                                if current.selection != desired.selection || current.has_live_grant() { return None; }
+                                if bmw_ic { write_instrument_hint::<S>(&session.control, modes, phase, write) }
+                                else { Some(write()) }
                             }).flatten()
                         };
-                        if suggest_ui(&session, url, &check).await { suggestion.suggested_round = Some(status.round); }
+                        if suggest_ui(&session, &suggest_display.suggest_urls, &check).await {
+                            suggestion.mark_suggested(status.round, phase);
+                        }
                     }
                 }
             }
@@ -950,10 +1039,10 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
     }
 }
 
-async fn suggest_ui(session: &ScreenSession, url: &str, check: crate::rtsp::CheckedWrite<'_>) -> bool {
+async fn suggest_ui(session: &ScreenSession, urls: &[String], check: crate::rtsp::CheckedWrite<'_>) -> bool {
     let body = bplist::encode(&Value::dict(vec![
         ("type", Value::str("suggestUI")),
-        ("params", Value::dict(vec![("urls", Value::array(vec![Value::str(url)]))])),
+        ("params", Value::dict(vec![("urls", Value::array(urls.iter().map(|url| Value::str(url)).collect()))])),
     ]));
     let started = AtomicBool::new(false);
     let track_write = |write: &mut dyn FnMut() -> io::Result<usize>| check(&mut || {
@@ -992,14 +1081,24 @@ fn current_main_connection(session: &ScreenSession) -> Option<u64> {
 }
 
 fn with_current_main<T>(session: &ScreenSession, connection: u64, run: impl FnOnce() -> T) -> Option<T> {
+    with_current_main_modes(session, connection, None, |_| run())
+}
+
+fn with_current_main_modes<T>(session: &ScreenSession, connection: u64,
+    navigation_modes: Option<&Arc<parking_lot::Mutex<crate::modes::Modes>>>,
+    run: impl FnOnce(Option<&crate::modes::Modes>) -> T) -> Option<T> {
     let main = session.params.pipeline.lock().main_video_connection.clone()?;
     if main.id != connection { return None; }
     // Match the main sender's mode -> pipeline lock order. Hold both only around try_write.
-    let mode = main.resource_grant.as_ref().map(|(modes, revision)| (modes.lock(), *revision));
-    if mode.as_ref().is_some_and(|(modes, revision)| !modes.can_restore_screen(*revision)) { return None; }
+    let screen_modes = main.resource_grant.as_ref().map(|(modes, _)| modes);
+    if screen_modes.zip(navigation_modes).is_some_and(|(a,b)| !Arc::ptr_eq(a,b)) { return None; }
+    let modes = screen_modes.or(navigation_modes).map(|modes| modes.lock());
+    if let Some((_, revision)) = &main.resource_grant {
+        if !modes.as_ref()?.can_restore_screen(*revision) { return None; }
+    }
     let pipeline = session.params.pipeline.lock();
     if !session.owned.load(Ordering::Acquire) || pipeline.main_video_connection.as_ref()?.id != connection { return None; }
-    session.shutdown.while_running(|| session.control.while_session_live(run)).flatten()
+    session.shutdown.while_running(|| session.control.while_session_live(|| run(modes.as_deref()))).flatten()
 }
 
 enum StreamError {
@@ -1569,7 +1668,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bmw_instrument_can_suggest_the_firmware_map_url_without_a_reply_list() {
+    async fn bmw_instrument_suggests_bare_firmware_urls_and_accepts_root_show_with_options() {
         use crate::screen_resource::tests::{read, reply};
         use tokio::{io::AsyncReadExt, time::timeout};
         let (mut f, info, _main, _peer) = fixture_with_live_main_display(false, BMW_IC_UUID, Offer::BmwInstrument).await;
@@ -1579,16 +1678,133 @@ mod tests {
         let hint = timeout(Duration::from_secs(1), read(&mut f.car)).await.unwrap();
         let body = bplist::parse(&hint.body).unwrap();
         assert_eq!(body.get("type").and_then(Value::as_str), Some("suggestUI"));
-        assert_eq!(body.get("params").and_then(|params| params.get("urls")), Some(&Value::array(vec![Value::str(MAP_URL)])));
+        assert_eq!(body.get("params").and_then(|params| params.get("urls")), Some(&Value::array(vec![Value::str("maps:/car/instrumentcluster"), Value::str(MAP_URL)])));
         reply(&mut f.car, &hint, 200, &[]).await;
         assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err());
-        assert!(commands.handle("showUI", &command(BMW_IC_UUID, BMW_MAP_URL)));
+        assert!(commands.handle("showUI", &command(BMW_IC_UUID, "maps:/car/instrumentcluster?showCompass=user&showETA=yes")));
         let setup = read(&mut f.car).await;
         let body = bplist::parse(&setup.body).unwrap();
         assert_eq!(setup_stream::select(&body, 111, false).unwrap().get("uuid").and_then(Value::as_str), Some(BMW_IC_UUID));
         reply(&mut f.car, &setup, 400, &[]).await;
         drop(commands);
         workers.pop().unwrap().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn instrument_phase_uses_the_mixed_route_with_no_audio_claim() {
+        let f = crate::screen_resource::tests::Fixture::new(crate::modes::Modes::initial()).await;
+        let control = &f.session.control;
+        let modes = Arc::new(parking_lot::Mutex::new(crate::modes::Modes::initial()));
+        control.bind_modes(modes.clone());
+        control.set_unclaimed_hud_route(Some(7), modes.lock().navigation_receiver_epoch());
+        assert!(!control.confirmed_navigation(7));
+        assert!(matches!(instrument_phase(control, Some(7)), Some(NavigationPhase::Guiding(7))));
+        assert!(instrument_phase(control, Some(8)).is_none());
+    }
+
+    #[tokio::test]
+    async fn instrument_phase_returns_to_cruising_after_native_take_and_release() {
+        let f = crate::screen_resource::tests::Fixture::new(crate::modes::Modes::initial()).await;
+        let control = &f.session.control;
+        let modes = Arc::new(parking_lot::Mutex::new(crate::modes::Modes::initial()));
+        control.bind_modes(modes.clone());
+        let lease = {
+            let mut state = modes.lock();
+            let (claim, lease) = state.navigation_begin().unwrap();
+            assert!(state.commit_aux(&claim));
+            lease
+        };
+        *control.navigation_confirmation.lock() = Some((7, lease));
+        assert!(matches!(instrument_phase(control, Some(7)), Some(NavigationPhase::Guiding(7))));
+        for active in [true, false] {
+            assert!(modes.lock().change(&Value::dict(vec![("appStates", Value::array(vec![Value::dict(vec![
+                ("appStateID", Value::int(3)), ("state", Value::Bool(active)),
+            ])]))])));
+            assert_eq!(matches!(instrument_phase(control, None), Some(NavigationPhase::Cruising)), !active);
+        }
+    }
+
+    #[tokio::test]
+    async fn instrument_hint_withdraws_a_route_replaced_during_the_final_map_check() {
+        use tokio::{io::AsyncReadExt, time::timeout};
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        static ROUTE: AtomicUsize = AtomicUsize::new(7);
+        struct RouteMap;
+        impl MapSource for RouteMap {
+            fn sample(&self, _: Sample) -> Option<Vec<u8>> { Some(SAMPLE.to_vec()) }
+            fn projected_route() -> Option<Option<u64>> { Some(Some(ROUTE.load(Ordering::Acquire) as u64)) }
+        }
+        let (mut f, info, _main, _peer) = fixture_with_live_main_display(true, BMW_IC_UUID, Offer::BmwInstrument).await;
+        let modes = Arc::new(parking_lot::Mutex::new(crate::modes::Modes::initial()));
+        f.session.control.bind_modes(modes.clone());
+        f.session.control.set_unclaimed_hud_route(Some(7), modes.lock().navigation_receiver_epoch());
+        let mut workers = Vec::new();
+        let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers,
+            |_| true, |_, _, _| Some(RouteMap), || {
+                if CHECKS.fetch_add(1, Ordering::AcqRel) == 1 { ROUTE.store(8, Ordering::Release); }
+                ready_map()
+            });
+        timeout(Duration::from_secs(2), async {
+            while ROUTE.load(Ordering::Acquire) != 8 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err());
+        drop(commands);
+        workers.pop().unwrap().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bmw_can_refresh_an_unanswered_hint_when_guidance_starts_and_ends() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, time::timeout};
+        static PHASE: AtomicUsize = AtomicUsize::new(0);
+        struct RouteMap;
+        impl MapSource for RouteMap {
+            fn sample(&self, _: Sample) -> Option<Vec<u8>> { Some(SAMPLE.to_vec()) }
+            fn projected_route() -> Option<Option<u64>> {
+                match PHASE.load(Ordering::Acquire) {
+                    0 => Some(None),
+                    1 => None,
+                    route => Some(Some(route as u64)),
+                }
+            }
+        }
+        let (mut f, info, _main, _peer) = fixture_with_live_main_display(true, BMW_IC_UUID, Offer::BmwInstrument).await;
+        let modes = Arc::new(parking_lot::Mutex::new(crate::modes::Modes::initial()));
+        f.session.control.bind_modes(modes.clone());
+        let mut workers = Vec::new();
+        let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers,
+            |_| true, |_, _, _| Some(RouteMap), ready_map);
+        for phase in [0, 2, 0] {
+            let route = (phase > 1).then_some(phase as u64);
+            f.session.control.set_unclaimed_hud_route(route, modes.lock().navigation_receiver_epoch());
+            PHASE.store(phase, Ordering::Release);
+            let hint = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+            let body = bplist::parse(&hint.body).unwrap();
+            assert_eq!(body.get("type").and_then(Value::as_str), Some("suggestUI"));
+            assert_eq!(body.get("params").and_then(|p| p.get("urls")), Some(&bmw_instrument_urls()));
+            reply(&mut f.car, &hint, 200, &[]).await;
+            PHASE.store(1, Ordering::Release);
+            assert!(timeout(Duration::from_millis(1100), f.car.read_u8()).await.is_err());
+        }
+        assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
+        PHASE.store(3, Ordering::Release);
+        assert!(timeout(Duration::from_millis(1200), f.car.read_u8()).await.is_err());
+        drop(commands);
+        workers.pop().unwrap().await.unwrap();
+    }
+
+    #[test]
+    fn a_root_show_requires_the_negotiated_bmw_instrument_and_valid_options() {
+        for bmw in [false, true] {
+            let ingress = Ingress::default();
+            let now = Instant::now();
+            ingress.queue("showUI", &command(BMW_IC_UUID, BMW_IC_URL), now, || true);
+            let requests = ingress.attach(BMW_IC_UUID.into(), now, Request { bmw_instrument: bmw, ..Default::default() });
+            assert_eq!(requests.borrow().has_live_grant(), bmw);
+            ingress.queue("showUI", &command(BMW_IC_UUID, "maps:/car/instrumentcluster?showETA=maybe"),
+                now + Duration::from_millis(1), || true);
+            assert!(!requests.borrow().has_live_grant());
+        }
     }
 
     #[tokio::test]
@@ -2747,13 +2963,13 @@ mod tests {
         let mut suggestion = SuggestionState::default();
         let mut request = Request::default();
         let now = Instant::now();
-        assert!(Selection { received_at: now, map_options: Some(0) }.apply_to_display(0, &mut request));
+        assert!(Selection { bmw_root: false, received_at: now, map_options: Some(0) }.apply_to_display(0, &mut request));
         suggestion.observe(&request, ready_map(), None);
         let cleanup = Cleanup::new(123, Some(0), request.show_revision, 1);
-        assert!(Selection { received_at: now + Duration::from_millis(1), map_options: Some(1) }.apply_to_display(1, &mut request));
+        assert!(Selection { bmw_root: false, received_at: now + Duration::from_millis(1), map_options: Some(1) }.apply_to_display(1, &mut request));
         assert!(suggestion.needs_update(&request));
         suggestion.observe(&request, MapStatus { round: 1, ..ready_map() }, Some(&cleanup));
-        assert!(Selection { received_at: now + Duration::from_millis(2), map_options: None }.apply(&mut request));
+        assert!(Selection { bmw_root: false, received_at: now + Duration::from_millis(2), map_options: None }.apply(&mut request));
         suggestion.observe(&request, MapStatus { round: 2, ..ready_map() }, Some(&cleanup));
         assert_eq!(suggestion.suggested_round, Some(1));
     }
@@ -2998,7 +3214,7 @@ mod tests {
         use crate::screen_resource::tests::{Fixture, read, reply};
         use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}, time::timeout};
         let mut f = Fixture::new(crate::modes::Modes::initial()).await;
-        let display = Display { width:64, height:48, safe:[0,0,64,48], uuid:AUX.into(), encoder_fps:2, initial_map:None, suggest_url:None };
+        let display = Display { width:64, height:48, safe:[0,0,64,48], uuid:AUX.into(), encoder_fps:2, initial_map:None, suggest_urls:Vec::new(), bmw_instrument:false };
         let (commands, rx) = test_commands(Instant::now());
         let worker = tokio::spawn(run(vec![display], f.session.clone(), rx, |_, _, _| Some(FixtureMap), ready_map));
         let request = command(AUX,MAP_URL);
@@ -3053,7 +3269,7 @@ mod tests {
     async fn independent_avc_frame_is_written_with_its_own_connection_key() {
         use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}};
         let sample = SAMPLE;
-        let display = Display { width:64, height:48, safe:[0,0,64,48], uuid:AUX.into(), encoder_fps:2, initial_map:None, suggest_url:None };
+        let display = Display { width:64, height:48, safe:[0,0,64,48], uuid:AUX.into(), encoder_fps:2, initial_map:None, suggest_urls:Vec::new(), bmw_instrument:false };
         assert!(first_idr(sample, &display));
         assert!(!first_idr(sample, &aux()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3148,14 +3364,14 @@ mod tests {
         let displays = Offer::BmwInstrument.resolve(&info, &reply).unwrap();
         assert_eq!(displays.len(), 1);
         assert!(same_uuid(&displays[0].uuid, BMW_IC_UUID));
-        assert_eq!(displays[0].suggest_url.as_deref(), Some(MAP_URL));
+        assert_eq!(displays[0].suggest_urls, [BMW_IC_URL, MAP_URL]);
         let mut explicit = info.clone();
         let Value::Dict(fields) = &mut explicit else { unreachable!() };
         fields.push((Value::str("altScreenSuggestUIURLs"), Value::array(vec![])));
-        assert!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_url.is_none());
+        assert!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_urls.is_empty());
         let Value::Dict(fields) = &mut explicit else { unreachable!() };
         fields.last_mut().unwrap().1 = Value::array(vec![Value::str(BMW_MAP_URL)]);
-        assert_eq!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_url.as_deref(), Some(BMW_MAP_URL));
+        assert_eq!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_urls, [BMW_IC_URL, MAP_URL]);
         let ingress = Ingress::default();
         let since = Instant::now();
         let rx = ingress.attach_displays(vec![displays[0].uuid.clone()], since, Request::default());

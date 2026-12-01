@@ -40,15 +40,24 @@ internal fun shouldDiscoverForCarAcl(
 internal typealias SystemDiscoverabilityPrompt = suspend (() -> Boolean, SystemDiscoverabilityRequest) -> Unit
 
 /** The Activity owns a request once accepted; cancelling the watch cannot discard its result. */
-internal class SystemDiscoverabilityRequest(private val onResult: (Int?) -> Unit) {
+internal class SystemDiscoverabilityRequest(
+    private val onUnpresented: () -> Unit = {},
+    private val onResult: (Int?) -> Unit,
+) {
     private enum class State { NEW, OWNED, FINISHED }
     private var state = State.NEW
+    private var promptLaunched = false
     private val result = CompletableDeferred<Int?>()
 
     @Synchronized fun takeOwnership(): Boolean {
         if (state != State.NEW) return false
         state = State.OWNED
         return true
+    }
+
+    /** Includes the runtime permission dialog preceding the discoverability confirmation. */
+    @Synchronized fun notePromptLaunched() {
+        promptLaunched = true
     }
 
     /** null = unavailable/destroyed, 0 = rejected, positive = granted duration. */
@@ -66,6 +75,7 @@ internal class SystemDiscoverabilityRequest(private val onResult: (Int?) -> Unit
         state = State.FINISHED
         try {
             onResult(seconds)
+            if (seconds == null && !promptLaunched) onUnpresented()
         } finally {
             result.complete(seconds)
         }
@@ -262,6 +272,65 @@ internal object ReconnectDiscoverability {
     private val reservation = DiscoverabilityReservation()
     private val windowScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val bmwInvitations = BmwInvitationDiscovery()
+    val bmwInvitationOffer = bmwInvitations.offer
+
+    suspend fun offerBmwInvitationWindow(
+        attempt: Long, current: () -> Boolean, waiting: () -> Boolean, prepared: () -> Boolean, log: (String) -> Unit,
+    ) {
+        val job = currentCoroutineContext().job
+        fun ready() = !ShizukuTools.isReady && prepared()
+        val prompt = bmwInvitations.awaitSelection(attempt, current, waiting) {
+            reservation.phase == DiscoverabilityReservation.Phase.IDLE && ready()
+        } ?: return
+        if (!reservation.acquire()) return
+        log("BT-DISCOVERY: attempt=$attempt 前台请求短暂可发现，保持本轮邀请监听")
+        try {
+            confirmReservedWindow(prompt, { job.isActive && current() && waiting() && ready() }, log)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            log("BT-DISCOVERY: 可发现确认失败：${error.message}，继续等待车机")
+        }
+    }
+
+    /** Once the Activity accepts the request it owns the reservation through the system result. */
+    private suspend fun confirmReservedWindow(
+        prompt: SystemDiscoverabilityPrompt, stillWaiting: () -> Boolean, log: (String) -> Unit,
+        onUnpresented: () -> Unit = {},
+    ): Int? {
+        val request = SystemDiscoverabilityRequest(onUnpresented) { seconds ->
+            when {
+                seconds == null -> {
+                    reservation.release()
+                    log("BT-DISCOVERY: 未弹出系统可发现确认，继续等待车机")
+                }
+                seconds <= 0 -> {
+                    reservation.release()
+                    log("BT-DISCOVERY: 未同意系统可发现请求，继续等待车机")
+                }
+                else -> {
+                    reservation.start()
+                    val expiresAt = SystemClock.elapsedRealtime() + seconds * 1_000L
+                    windowScope.launch {
+                        try {
+                            delay((expiresAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+                        } finally {
+                            reservation.release()
+                        }
+                    }
+                    log("BT-DISCOVERY: 系统已允许蓝牙可发现 ${seconds}s，由系统到时关闭")
+                }
+            }
+        }
+        try {
+            prompt(stillWaiting, request)
+        } finally {
+            request.abandonIfUnowned()
+        }
+        return request.await()
+    }
+
     @Synchronized
     private fun commitShellStart(policy: ReconnectDiscoverabilityPolicy, job: Job): Boolean {
         if (activePolicy !== policy || !job.isActive) return false
@@ -284,6 +353,7 @@ internal object ReconnectDiscoverability {
         takeAclPreparationKey: () -> String? = { null },
         aclPreparationStillValid: (String) -> Boolean = { false },
         suppressManualWindow: Boolean = false,
+        onForegroundUnavailable: () -> Unit = {},
     ) {
         val watchJob = currentCoroutineContext().job
         val policy = ReconnectDiscoverabilityPolicy(immediatePreparation, suppressManualWindow)
@@ -341,40 +411,13 @@ internal object ReconnectDiscoverability {
                                 preparation != null, systemPrompt != null)) {
                             DiscoverabilityRoute.SKIP -> {
                                 log("BT-DISCOVERY: 跳过短暂可发现，Shizuku 未就绪")
+                                onForegroundUnavailable()
                                 return
                             }
                             DiscoverabilityRoute.SYSTEM_CONFIRMATION -> {
-                                val request = SystemDiscoverabilityRequest { seconds ->
-                                    when {
-                                        seconds == null -> {
-                                            reservation.release()
-                                            log("BT-DISCOVERY: 未弹出系统可发现确认，继续等待车机")
-                                        }
-                                        seconds <= 0 -> {
-                                            reservation.release()
-                                            log("BT-DISCOVERY: 未同意系统可发现请求，继续等待车机")
-                                        }
-                                        else -> {
-                                            reservation.start()
-                                            val expiresAt = SystemClock.elapsedRealtime() + seconds * 1_000L
-                                            windowScope.launch {
-                                                try {
-                                                    delay((expiresAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
-                                                } finally {
-                                                    reservation.release()
-                                                }
-                                            }
-                                            log("BT-DISCOVERY: 系统已允许蓝牙可发现 ${seconds}s，由系统到时关闭")
-                                        }
-                                    }
-                                }
                                 handedOff = true
-                                try {
-                                    systemPrompt?.invoke({ !ShizukuTools.isReady && canStart() }, request)
-                                } finally {
-                                    request.abandonIfUnowned()
-                                }
-                                val seconds = request.await()
+                                val seconds = confirmReservedWindow(checkNotNull(systemPrompt),
+                                    { !ShizukuTools.isReady && canStart() }, log, onForegroundUnavailable)
                                 if (seconds != null && seconds > 0) {
                                     withTimeoutOrNull(seconds * 1_000L) {
                                         while (!sessionStarted() && readyForWindow()) delay(250)

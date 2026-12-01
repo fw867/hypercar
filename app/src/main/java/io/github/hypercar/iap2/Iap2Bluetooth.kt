@@ -60,7 +60,7 @@ class Iap2Bluetooth(
     context: Context,
     /** 用户选定车机 MAC；null = 自动（全部已配对且声明 iAP2 服务的设备）。 */
     private val targetProvider: () -> String?,
-    /** 本机真实蓝牙 MAC（会话里 0x4300/0x4E0C/0x4E0E 用）。 */
+    /** 本机真实蓝牙 MAC（会话里 0x4300/0x4E0E 用）。 */
     private val bluetoothMacProvider: (String?) -> String,
     private val profile: io.github.hypercar.headunit.HeadUnitProfile,
     private val canStartSession: () -> Boolean,
@@ -773,6 +773,11 @@ class Iap2Bluetooth(
             if (bmwProbe !== probe) {
                 cancelBmwProbe("new attempt")
                 bmwProbe = probe
+                if (!id6) {
+                    logAdmission("BT-CAFF#${probe.attempt}: stage=first_profile_sample peer=${device.address} " +
+                        "classic_profiles=$profiles ctrl_ready=$ctrlReady " +
+                        "dial_gate=${if (profiles.isEmpty()) "waiting_for_classic_profile" else "inbound_grace"}")
+                }
             }
             val online = targetAclOnline?.invoke() ?: profiles.isNotEmpty()
             when (probe.poll(device.address.takeIf { online }, SystemClock.uptimeMillis(), ctrlReady)) {
@@ -1250,9 +1255,12 @@ class Iap2Bluetooth(
                     onMediaKey = { usage -> io.github.hypercar.session.HyperCarRepo.onIap2MediaKey(usage, wifiIap2 = false, ::ownsSession) },
                     profile = profile,
                 )
-            session.run(SESSION_TIMEOUT_MILLIS)
-            // Phase 1 完成：进入保活泵，直到链路断开（0x4301 等生命周期消息在此处理）
-            session.pumpIncomingForever()
+            try {
+                session.run(SESSION_TIMEOUT_MILLIS)
+                session.pumpIncomingForever()
+            } finally {
+                session.deviceUuidLink?.close()
+            }
             onSessionEnded("链路断开")
         } catch (profileA: NoCarPlayWindowException) {
             // 档案 A（仅在 profile.abortWhenCarPlayWindowClosed=true 时抛出）：这一轮车机

@@ -254,9 +254,13 @@ internal class RouteGuidanceSession(
             cue.maneuver == null -> "subscribed_unknown_maneuver"
             else -> "source_and_subscription_ready"
         }
-        if (diagnostic != status) {
-            diagnostic = status
-            log("HUD: status=$status subscribers=${subscribers.size}; source readiness is separate from vehicle subscription and display")
+        val sourceStatus = if (requiresTripMetadata && enabled && cue?.state == 1 && subscribers.isNotEmpty()) {
+            val fields = tripFields(cue)
+            "$status eta_present=${fields.eta} total_distance_present=${fields.distance != null}"
+        } else status
+        if (diagnostic != sourceStatus) {
+            diagnostic = sourceStatus
+            log("HUD: status=$sourceStatus subscribers=${subscribers.size}; source readiness is separate from vehicle subscription and display")
         }
         if (receiveSupport == false) return emptyList()
         if (subscribers.isEmpty()) { published = false; previous = null; publishedComponents.clear(); return emptyList() }

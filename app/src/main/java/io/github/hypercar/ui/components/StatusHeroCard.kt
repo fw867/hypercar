@@ -85,6 +85,7 @@ fun StatusHeroCard(
     startBlockReason: String? = null,
     onStartClick: () -> Unit,
     onStopClick: () -> Unit,
+    onMakeDiscoverable: (() -> Unit)? = null,
     /** Same automatic-connection preference and prerequisites as the settings page. */
     onToggleAutoConnect: ((Boolean) -> Unit)? = null,
     autoConnectToggleEnabled: Boolean = true,
@@ -131,6 +132,13 @@ fun StatusHeroCard(
                 // A touch-down on Start must never become Stop when automatic connection wins.
                 key(connectionAttemptId, link.javaClass) {
                     HeroAction(link = link, onStartClick = onStartClick, onStopClick = onStopClick, startEnabled = startEnabled)
+                }
+                if (onMakeDiscoverable != null && link is LinkState.Negotiating) {
+                    Text("尚未收到宝马车机邀请。可让车机重新搜索本机，或在车机上重新选择本设备。",
+                        color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                    key(connectionAttemptId) {
+                        CapsuleButton("允许蓝牙可发现 30 秒", onClick = onMakeDiscoverable, filled = false)
+                    }
                 }
                 if (!startEnabled && link !is LinkState.Connected && link !is LinkState.Negotiating) {
                     Text(startBlockReason ?: "请先完成使用引导", color = AmberWarning,

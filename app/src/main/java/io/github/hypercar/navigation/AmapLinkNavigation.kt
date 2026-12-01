@@ -24,6 +24,7 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
     private var endedRouteGeneration: Long? = null
     private var bindingGuidanceAt: Long? = null
     private var lastUsableGuidanceAt: Long? = null
+    private var sameRoadJunctionChangedAt: Long? = null
     private var lastUsableGuidance: NavigationCue? = null
     private var notificationTakeover: NotificationTakeover? = null
     private var routeHadUsableGuidance = false
@@ -96,6 +97,11 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
                         val progressing = routeDistance != null && previousTotal != null && routeDistance < previousTotal
                         increase < 50 && (it > 15 || increase < if (progressing) 3 else 10)
                     } != false
+                if (distance != null && !sameJunction) {
+                    // CarWith can still report the preceding turn with the same maneuver and road.
+                    sameRoadJunctionChangedAt = now.takeIf { previous?.state == 1 && rawManeuver == maneuver &&
+                        road.isNotEmpty() && road == previous.nextRoad }
+                }
                 if ((previous != null && !sameJunction) || !lanesFresh(now)) clearLanes()
                 val lanes = if (previous == null) initialLanes else previous.lanes.takeIf { sameJunction && lanesFresh(now) }.orEmpty()
                 initialLanes = emptyList()
@@ -190,7 +196,7 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
         return ClusterRouteObservation(if (stoppedByNotification || guidanceExpired(now)) null else snapshot(now), bindingGuidanceAt,
             lastExplicitRouteEnd.takeIf { it != 0L }, endedRouteStartedAt = endedRouteStartedAt,
             guidanceAt = lastUsableGuidanceAt, routeGeneration = routeGeneration,
-            notificationGuidanceFloor = notificationGuidanceFloor)
+            notificationGuidanceFloor = notificationGuidanceFloor, sameRoadJunctionChangedAt = sameRoadJunctionChangedAt)
     }
 
     @Synchronized fun observeNotification(now: Long, notification: ClusterRouteObservation) {
@@ -261,6 +267,7 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
     private fun resetBindingGuidance() {
         bindingGuidanceAt = null
         lastUsableGuidanceAt = null
+        sameRoadJunctionChangedAt = null
     }
 
     private fun guidanceExpired(now: Long) = cue?.state == 1 && now - fullGuidanceAt !in 0..GUIDANCE_MAX_AGE_MS

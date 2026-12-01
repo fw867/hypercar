@@ -39,12 +39,13 @@ class CarHomeActivity : ComponentActivity() {
         // ① `am start --display N` 失败时系统回退到 display 0；
         // ② 虚显被销毁（会话结束 / 建屏失败 / shell 重建）后，系统把残留 task 迁回默认屏。
         // 这里直接结束自己：手机端只应有 MainActivity，车机 UI 只存在于虚显上。
-        if (dId == android.view.Display.DEFAULT_DISPLAY) {
-            HyperCarRepo.log("CARUI: CarHomeActivity 落在主屏（display=0）→ 立即结束，避免手机端出现车机界面")
+        if (dId <= 0 || dId != CarUiCaster.currentDisplayId) {
+            HyperCarRepo.log("CARUI: CarHomeActivity 不在本次投屏副屏 display=$dId → 结束")
             finishAndRemoveTask()
             return
         }
         expectedDisplayId = dId
+        setShowWhenLocked(true)
         val dm = getSystemService(android.hardware.display.DisplayManager::class.java)
         if (dm != null) {
             val listener = object : android.hardware.display.DisplayManager.DisplayListener {
@@ -53,7 +54,7 @@ class CarHomeActivity : ComponentActivity() {
                 override fun onDisplayRemoved(displayId: Int) {
                     if (displayId == expectedDisplayId) {
                         HyperCarRepo.log("CARUI: 虚显 $displayId 已移除 → 结束车机界面")
-                        runOnUiThread { finishAndRemoveTask() }
+                        runOnUiThread { finishProjection() }
                     }
                 }
             }
@@ -103,8 +104,26 @@ class CarHomeActivity : ComponentActivity() {
         }
     }
 
+    private fun finishProjection() {
+        setShowWhenLocked(false)
+        finishAndRemoveTask()
+    }
+
+    private fun checkProjectionDisplay() {
+        if (!isFinishing && (display?.displayId != expectedDisplayId || expectedDisplayId != CarUiCaster.currentDisplayId)) {
+            finishProjection()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        checkProjectionDisplay()
+    }
+
     override fun onResume() {
         super.onResume()
+        checkProjectionDisplay()
+        if (isFinishing) return
         HyperCarRepo.log("CARUI: onResume display=${display?.displayId}")
         MusicBridge.refresh()
     }

@@ -126,6 +126,12 @@ object CarUiCaster {
             for (sample in activitySamples) {
                 fun currentDisplay() = isActive && active() && displayId == sample.displayId
                 if (!currentDisplay()) continue
+                val windows = ShizukuTools.exec("timeout 2 dumpsys window windows", timeoutMs = 2_500,
+                    canStart = ::currentDisplay)
+                if (!currentDisplay()) continue
+                val topWindow = if (windows.ok) ProjectedActivityDiagnostics.describeWindow(windows.out, sample.displayId)
+                    else "topWindow=unknown queryExit=${windows.code}"
+                log("event=window_visibility displayId=${sample.displayId} sampledForMs=${sample.sampledForMs} ${sample.state} $topWindow")
                 val result = ShizukuTools.exec("timeout 2 dumpsys activity -a activities", timeoutMs = 2_500,
                     canStart = ::currentDisplay)
                 if (!currentDisplay()) continue
@@ -153,6 +159,7 @@ object CarUiCaster {
                 val userService = SpikeShell.userServiceBinder
                 val id = displayId
                 val display = displays?.getDisplay(id)
+                val displayFlags = display?.let { "0x${it.flags.toString(16)}" } ?: "unknown"
                 val displayState = when (display?.state) {
                     Display.STATE_ON -> "ON"
                     Display.STATE_OFF -> "OFF"
@@ -177,12 +184,12 @@ object CarUiCaster {
                 }
                 val lockState = "interactive=${power?.isInteractive} locked=${keyguard?.isDeviceLocked} keyguard=${keyguard?.isKeyguardLocked}"
                 val state = "$lockState shizukuMain=$mainAlive shizukuUser=${userService != null} " +
-                    "displayId=$id displayState=$displayState screenOwner=$screenOwner video=${pipeline.videoStream}"
+                    "displayId=$id displayState=$displayState displayFlags=$displayFlags screenOwner=$screenOwner video=${pipeline.videoStream}"
                 if (event != null || state != previous) {
                     log("event=${event?.first ?: "state_changed"} eventElapsedMs=${event?.second ?: SystemClock.elapsedRealtime()} $state")
                     previous = state
                 }
-                val activityState = "$lockState displayState=$displayState"
+                val activityState = "$lockState displayState=$displayState displayFlags=$displayFlags"
                 val activityKey = "$id $mainAlive $activityState"
                 if (activityKey != previousActivityState) {
                     previousActivityState = activityKey

@@ -6,6 +6,16 @@ import io.github.hypercar.core.CarWithMapIdentity
 import io.github.hypercar.carui.instrumentMapWindow
 import io.github.hypercar.carui.visibleInstrumentMapWindow
 
+internal fun carWithMapIdentity(id: Int, info: Any): CarWithMapIdentity? {
+    fun field(name: String) = info.javaClass.getField(name).get(info)?.toString()
+    // Physical and system virtual displays can have no owner. They are normal entries
+    // in the same enumeration as CarWith's displays.
+    if (field("ownerPackageName") != "com.miui.carlink") return null
+    return CarWithMapIdentity.parse(arrayOf(id.toString(), field("uniqueId") ?: return null,
+        field("name") ?: return null, field("ownerUid") ?: return null, "com.miui.carlink",
+        field("type") ?: return null, field("logicalWidth") ?: return null, field("logicalHeight") ?: return null))
+}
+
 /** One immutable window dump distinguishes a cached card from the active full map. */
 internal fun activeCarWithMapDisplay(candidates: List<CarWithMapIdentity>, windows: List<String>,
     visibleWindows: () -> List<String> = { emptyList() }): CarWithMapIdentity? {
@@ -35,9 +45,7 @@ internal object ShellCarWithMap {
     private fun read(api: Class<*>, service: Any, id: Int): CarWithMapIdentity? {
         if (id <= 0) return null
         val info = api.getMethod("getDisplayInfo", Int::class.javaPrimitiveType).invoke(service, id) ?: return null
-        fun value(name: String) = info.javaClass.getField(name).get(info).toString()
-        return CarWithMapIdentity.parse(arrayOf(id.toString(), value("uniqueId"), value("name"),
-            value("ownerUid"), value("ownerPackageName"), value("type"), value("logicalWidth"), value("logicalHeight")))
+        return carWithMapIdentity(id, info)
     }
 
     private fun dedicatedOwner(context: Context, source: CarWithMapIdentity): Boolean {

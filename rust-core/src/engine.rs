@@ -499,8 +499,15 @@ pub async fn run_engine(
             let mut last_audio_tick=tokio::time::Instant::now();
             let mut last_log=tokio::time::Instant::now()-Duration::from_secs(10);
             loop {
+                let (packets, signal_packets, payload_bytes) = {
+                    let audio = aus.lock();
+                    (audio.packets, audio.signal_packets, audio.payload_bytes)
+                };
                 let (mut snapshot, queue_report) = {
                     let mut health = health.lock();
+                    // The route-change diagnostic reads these same session totals.
+                    health.audio_packets_written = packets;
+                    health.audio_signal_packets = signal_packets;
                     let report = video_queue_observer.report(health.video_tcp.as_ref().map(|tcp| tcp.connection_id));
                     (health.snapshot(), report)
                 };
@@ -510,14 +517,10 @@ pub async fn run_engine(
                     snapshot.video_actual_fps = Some(snapshot.video_frames_written.saturating_sub(previous) as f64 /
                         now.duration_since(then).as_secs_f64().max(0.001));
                 }
-                {
-                    let a=aus.lock();
-                    snapshot.audio_packets_written=a.packets; snapshot.audio_signal_packets=a.signal_packets;
-                    snapshot.audio_kbps=(a.payload_bytes.saturating_sub(last_audio_bytes) as f64 * 8.0 /
-                        last_audio_tick.elapsed().as_secs_f64().max(0.001) / 1000.0).round() as u64;
-                    last_audio_bytes=a.payload_bytes;
-                    last_audio_tick=tokio::time::Instant::now();
-                }
+                snapshot.audio_kbps=(payload_bytes.saturating_sub(last_audio_bytes) as f64 * 8.0 /
+                    last_audio_tick.elapsed().as_secs_f64().max(0.001) / 1000.0).round() as u64;
+                last_audio_bytes=payload_bytes;
+                last_audio_tick=tokio::time::Instant::now();
                 snapshot.wifi_iap2=crate::wifi_iap2::phase(snapshot.wifi_id);
                 let now_ms=crate::timing::monotonic_nanos()/1_000_000;
                 if let Some(report) = queue_report { report.log(snapshot.generation, now_ms); }

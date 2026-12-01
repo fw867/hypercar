@@ -695,6 +695,9 @@ impl RtspChannel {
     pub(crate) fn bind_modes(&self, modes: Arc<Mutex<crate::modes::Modes>>) {
         let _ = self.session_end.modes.set(modes);
     }
+    pub(crate) fn bound_modes(&self) -> Option<&Arc<Mutex<crate::modes::Modes>>> {
+        self.session_end.modes.get()
+    }
     pub(crate) fn enable_bmw_audio_diagnostics(&self) {
         self.session_end.bmw_audio_diagnostics.get_or_init(|| BmwAudioDiagnostics::start(self.trace_id));
     }
@@ -716,6 +719,13 @@ impl RtspChannel {
         if !self.session_is_live() { return None; }
         // A HUD writer may hold the navigation source stamp while checking this lease.
         let modes = self.session_end.modes.get()?.try_lock()?;
+        self.with_navigation_owner(&modes, route, grant, allow_unclaimed_hud, |token|
+            self.without_pending_native_navigation_take(|| self.while_session_live(|| write(token))).flatten()
+        ).flatten()
+    }
+
+    fn with_navigation_owner<T>(&self, modes: &crate::modes::Modes, route: u64, grant: Option<u64>,
+        allow_unclaimed_hud: bool, write: impl FnOnce(u64) -> T) -> Option<T> {
         if allow_unclaimed_hud && grant.is_none_or(|id| id & UNCLAIMED_HUD_GRANT != 0) {
             let state = self.unclaimed_hud.lock();
             if state.route == Some(route) && state.receiver_epoch == modes.navigation_receiver_epoch() &&
@@ -723,16 +733,26 @@ impl RtspChannel {
                 let token = UNCLAIMED_HUD_GRANT | (state.revision & (UNCLAIMED_HUD_GRANT - 1));
                 if grant.is_some_and(|id| id != token) { return None; }
                 // Native navigation still has priority. This token does not confirm app-state ownership.
-                return self.without_pending_native_navigation_take(|| self.while_session_live(|| write(token))).flatten();
+                return Some(write(token));
             }
         }
         let confirmed = self.navigation_confirmation.lock();
         let (generation, lease) = confirmed.as_ref()?;
-        if *generation != route || !lease.valid(&modes) || modes.wire_navigation(false) != Some(1) ||
+        if *generation != route || !lease.valid(modes) || modes.wire_navigation(false) != Some(1) ||
             grant.is_some_and(|id| id != lease.generation()) {
             return None;
         }
-        self.without_pending_native_navigation_take(|| self.while_session_live(|| write(lease.generation()))).flatten()
+        Some(write(lease.generation()))
+    }
+
+    pub(crate) fn with_instrument_navigation<T>(&self, modes: &crate::modes::Modes, route: Option<u64>,
+        write: impl FnOnce() -> T) -> Option<T> {
+        match route {
+            Some(route) => self.with_navigation_owner(modes, route, None, true, |_|
+                self.without_pending_native_navigation(write)).flatten(),
+            None if modes.wire_navigation(false) == Some(0) => self.without_pending_native_navigation(write),
+            None => None,
+        }
     }
     pub(crate) fn set_unclaimed_hud_route(&self, route: Option<u64>, receiver_epoch: u64) {
         let mut state = self.unclaimed_hud.lock();
@@ -2237,6 +2257,8 @@ mod tests {
         let pending = control.session_end.register_native_navigation(&take).unwrap();
         assert!(control.with_confirmed_navigation(7, || panic!("replay passed a pending native take")).is_none());
         assert!(control.with_navigation_grant(7, Some(grant), |_| panic!("lane reference passed native take")).is_none());
+        assert!(control.with_instrument_navigation(&modes.lock(), Some(7),
+            || panic!("instrument suggestion passed a pending native take")).is_none());
         drop(pending);
         assert_eq!(control.with_confirmed_navigation(7, || 1), Some(1));
         let _teardown = control.session_end.begin_teardown();

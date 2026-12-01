@@ -544,6 +544,21 @@ class Iap2MediaBluetoothTest {
         assertEquals(4,java.util.UUID.fromString(channel.deviceUuids.first()).version())
     }
 
+    @Test fun bmwBluetoothGreetingUsesTheConnectedWifiUuid() {
+        val wifi = checkNotNull(Iap2DeviceUuid.link("bmw_id85"))
+        val channel = Channel()
+        val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+            nanoTime = { channel.time })
+        try {
+            val expected = wifi.connect()
+            session.run(10_000)
+            assertEquals(listOf(expected), channel.deviceUuids.distinct())
+        } finally {
+            session.deviceUuidLink?.close()
+            wifi.close()
+        }
+    }
+
     @Test fun bluetoothKeepAliveServicesTheBmwMediaLibraryExchange() {
         val channel = Channel()
         val session = Iap2SenderSession(channel, {}, onEndpoint = {}, profile = HeadUnitProfiles.WINPLAY,

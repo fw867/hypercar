@@ -865,12 +865,17 @@ pub async fn negotiate(
         keepalive.0.push(task);
     }
     p.pipeline.lock().audio_ready=audio.is_some();
+    if shared_secret.is_some() && p.head_unit_profile == "bmw_id85" && p.receiver_id.is_some() {
+        // The receiver may keep main audio across reconnect. Wait independently
+        // so the new session can finish setup and process the eventual return.
+        let (params, channel, modes) = (p.clone(), channel.clone(), modes.clone());
+        keepalive.0.push(crate::callback_context::spawn(async move {
+            crate::aux_setup::VolumeRestore::for_session(&params, crate::aux_setup::Kind::Navigation, None)
+                .recover_on_reconnect(&channel, &modes).await;
+        }));
+    }
     if let Some(audio) = audio.as_mut() {
         audio.set_ownership(audio_owned.clone());
-        if shared_secret.is_some() {
-            crate::aux_setup::VolumeRestore::for_session(p, crate::aux_setup::Kind::Navigation, Some(i64::from(audio.stream_type())))
-                .recover_on_reconnect(&channel, &modes).await;
-        }
         emit_log(&format!("AUDIO: actual sender rate={}Hz timestamp clock; SPF={}",audio.sample_rate(),audio.samples_per_packet()));
     }
 
@@ -1656,7 +1661,8 @@ mod shutdown_tests {
                 let info = read_request(&mut peer).await;
                 assert!(info.first_line.starts_with("GET /info "));
                 let body = bplist::parse(&info.body).unwrap();
-                let expected = Value::array(vec![Value::str("maps:/car/instrumentcluster/map")]);
+                let expected = Value::array(vec![Value::str("maps:/car/instrumentcluster"), Value::str("maps:/car/instrumentcluster/map")]);
+                assert_eq!(bplist::parse(&setup.body).unwrap().get("altScreenURLs"), Some(&expected));
                 let advertised = body.get("altScreenURLs") == Some(&expected);
                 let screen = |kind, id| Value::dict(vec![("type", Value::int(kind)), ("uuid", Value::str(id)),
                     ("widthPixels", Value::int(800)), ("heightPixels", Value::int(480))]);
@@ -3503,7 +3509,7 @@ fn credential_tag<'a>(receiver_id: Option<&'a str>, fallback: &'a str) -> &'a st
 
 async fn fetch_info(channel: &Arc<RtspChannel>, advertise_instrument_map: bool) -> Result<Value, String> {
     let fields = if advertise_instrument_map {
-        vec![("altScreenURLs", Value::array(vec![Value::str(crate::cluster_screen::MAP_URL)]))]
+        vec![("altScreenURLs", crate::cluster_screen::bmw_instrument_urls())]
     } else {
         vec![]
     };
@@ -3759,7 +3765,10 @@ async fn setup_and_read_info(
             *features=Value::array(offer);
         }
         if cluster_offered {
-            fields.push((Value::str("altScreenURLs"), Value::array(vec![Value::str(crate::cluster_screen::MAP_URL)])));
+            let urls = if matches!(cluster, Some(crate::cluster_screen::Offer::BmwInstrument)) {
+                crate::cluster_screen::bmw_instrument_urls()
+            } else { Value::array(vec![Value::str(crate::cluster_screen::MAP_URL)]) };
+            fields.push((Value::str("altScreenURLs"), urls));
         }
     }
     let body=bplist::encode(&request);

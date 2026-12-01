@@ -31,10 +31,11 @@ object WifiIap2Bridge {
 
     @Synchronized fun start(id: Long, deviceId: String, deviceName: String, profileId: String,
         confirmedToyotaRoute: Boolean = false, deviceUuidProfileId: String = "",
+        sendTransportIdentifier: Boolean = false,
         bluetoothReceiver: String? = null, bluetoothReceiverCurrent: () -> Boolean = { true }) {
         active?.close()
         active = Worker(id, deviceId, deviceName, profileId, confirmedToyotaRoute, deviceUuidProfileId,
-            bluetoothReceiver, bluetoothReceiverCurrent).also { it.thread.start() }
+            sendTransportIdentifier, bluetoothReceiver, bluetoothReceiverCurrent).also { it.thread.start() }
     }
 
     @Synchronized fun receive(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long): Boolean {
@@ -102,7 +103,7 @@ object WifiIap2Bridge {
     }
 
     private class Worker(val id: Long, deviceId: String, deviceName: String, profileId: String,
-        confirmedToyotaRoute: Boolean, deviceUuidProfileId: String, private val bluetoothReceiver: String?,
+        confirmedToyotaRoute: Boolean, deviceUuidProfileId: String, sendTransportIdentifier: Boolean, private val bluetoothReceiver: String?,
         private val bluetoothReceiverCurrent: () -> Boolean) {
         private class Output(val bytes: ByteArray, val trace: Iap2LinkEngine.HudFrame?, val ticket: Long,
             val hudFirst: Boolean, val firstWriteDeadline: Long, val liveFirst: Boolean, val hudReplay: HudReplayFrame?,
@@ -124,6 +125,7 @@ object WifiIap2Bridge {
             onMediaKey = { usage -> HyperCarRepo.onIap2MediaKey(usage, wifiIap2 = true) { isCurrent(id) } },
             profileId = profileId, onPeerSynAccepted = { RustCoreBridge.nativeWifiIap2PeerSyn(id) },
             deviceUuidProfileId = deviceUuidProfileId,
+            sendTransportIdentifier = sendTransportIdentifier,
             confirmedToyotaRoute = confirmedToyotaRoute,
             bluetoothReceiver = bluetoothReceiver,
             bluetoothProfiles = { generation ->

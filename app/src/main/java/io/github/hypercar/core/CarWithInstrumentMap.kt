@@ -106,11 +106,15 @@ internal object CarWithInstrumentMap {
                     // Complete the request so its timeout does not retire a successful observation.
                     revisions.incrementAndGet()
                     if (source == null) {
+                        if (published != null) HyperCarRepo.log("CARWITH-MAP: native map display no longer available")
                         published = null
                         state.clear()
                     } else {
                         val ticket = state.update(source, binder)
-                        if (published?.ticket !== ticket) published = Binding(ticket)
+                        if (published?.ticket !== ticket) {
+                            published = Binding(ticket)
+                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} name=${source.name} size=${source.width}x${source.height}")
+                        }
                     }
                 }
             } finally { observing.set(false) }

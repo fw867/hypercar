@@ -40,7 +40,7 @@ object Iap2MessageIds {
     const val STOP_BLUETOOTH_CONNECTION_UPDATES = 0x4E05
     const val DEVICE_LANGUAGE_UPDATE = 0x4E0A // 手机 → 配件：语言
     const val DEVICE_TIME_UPDATE = 0x4E0B // 手机 → 配件：时间（u64 epoch + s16 tz + u8 dst）
-    const val DEVICE_UUID_UPDATE = 0x4E0C // 手机 → 配件：无线会话标识 UUID
+    const val DEVICE_UUID_UPDATE = 0x4E0C // 手机 → 配件：关联同一设备的多条 iAP2 传输
 
     // ---- WiFi 配置交换 ----
     const val REQUEST_ACCESSORY_WIFI_CONFIGURATION = 0x5702 // 手机 → 配件
@@ -219,6 +219,9 @@ object Iap2Messages {
 
         /** 车机是否声明能收某消息；null = 未提供清单（未知）。 */
         fun declaresReceive(messageId: Int): Boolean? = receiveIds?.contains(messageId)
+
+        val requestsTransportIdentifier: Boolean
+            get() = validMessageLists && declaresReceive(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER) == true
     }
 
     data class HidComponent(val identifier: Int, val function: Int)
@@ -591,13 +594,18 @@ object Iap2Messages {
     fun carPlayAvailability(bluetoothMac: String, includeWiredGroup: Boolean = false): ByteArray {
         val wireless = Iap2Csm.group(1, Iap2Csm.u8(0, 1), Iap2Csm.string(1, bluetoothMac))
         if (!includeWiredGroup) return wireless
-        // ID9 A/B experiment only: reproduce the observed 24-character group-0 shape
-        // with this phone's stable local identity. This is not an Apple USB identifier.
+        return Iap2Csm.group(0, Iap2Csm.u8(0, 1), Iap2Csm.string(1, wiredTransportIdentifier(bluetoothMac))) + wireless
+    }
+
+    fun deviceTransportIdentifier(bluetoothMac: String): ByteArray =
+        Iap2Csm.string(0, bluetoothMac) + Iap2Csm.string(1, wiredTransportIdentifier(bluetoothMac))
+
+    // The projected device's logical wired identifier is shared by 0x4300 and 0x4E0E.
+    private fun wiredTransportIdentifier(bluetoothMac: String): String {
         val source = "HyperCar:iAP2:4300:group0:" + bluetoothMac.trim().uppercase(java.util.Locale.ROOT)
-        val identifier = java.security.MessageDigest.getInstance("SHA-256")
+        return java.security.MessageDigest.getInstance("SHA-256")
             .digest(source.toByteArray(Charsets.US_ASCII)).take(12)
             .joinToString("") { "%02X".format(java.util.Locale.ROOT, it.toInt() and 0xff) }
-        return Iap2Csm.group(0, Iap2Csm.u8(0, 1), Iap2Csm.string(1, identifier)) + wireless
     }
 
     /** 0x4E0B 设备时间：u64 epoch 秒 + s16 时区分钟 + u8 夏令时。 */

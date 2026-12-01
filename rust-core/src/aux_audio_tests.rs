@@ -1869,8 +1869,56 @@ fn id9_carwith(params: &mut AirplayParams, _: &mut Value) {
     f.stopped().await;
 }
 
+#[tokio::test] async fn id85_phone_media_plays_independent_guidance_without_ducking_the_receiver() {
+    for codec in [AudioCodec::Pcm, AudioCodec::Aac] {
+        let mut f = Fixture::with_codec(codec, |_, _| {}).await;
+        f.source(Kind::Navigation);
+        let (setup, body) = f.request("setup:101:default").await;
+        f.setup_reply(&setup, &body).await;
+        f.opus_packet(101).await;
+        let (teardown, _) = f.request("teardown:101").await;
+        f.ack(&teardown, None).await;
+        f.stopped().await;
+        assert!(f.commands.try_recv().is_err());
+        assert_eq!(f.order, ["setup:101:default", "teardown:101"]);
+    }
+}
+
+#[tokio::test] async fn id85_live_navigation_tracks_main_ownership_in_both_directions() {
+    let mut f = Fixture::new().await;
+    f.input.init(Kind::Navigation, 48000, 2);
+    f.input.push(Kind::Navigation, 48000, 2, &4000i16.to_le_bytes().repeat(19200));
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    f.controller.session.resource.modes.lock().set_phone_entity(2);
+    receiver_changes_call_resources(&f, vec![Value::dict(vec![
+        ("resourceID", Value::int(2)), ("transferType", Value::int(3)),
+        ("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(100)),
+    ])]);
+    assert!(tokio::time::timeout(Duration::from_millis(220), f.peer.read_u8()).await.is_err(),
+        "native call gain must stay under the receiver's control");
+    f.controller.session.resource.modes.lock().set_phone_entity(0);
+    let (duck, _) = f.request("duckAudio").await;
+    // Guidance RTP continues while the receiver is processing the command.
+    let mut packet = [0; 2048];
+    while f.data.try_recv(&mut packet).is_ok() {}
+    f.opus_packet(101).await;
+    f.ack(&duck, None).await;
+    receiver_changes_call_resources(&f, vec![Value::dict(vec![
+        ("resourceID", Value::int(2)), ("transferType", Value::int(4)),
+    ])]);
+    let (unduck, _) = f.request("unduckAudio").await;
+    f.ack(&unduck, None).await;
+    f.input.stop(Kind::Navigation);
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    f.stopped().await;
+}
+
 #[tokio::test] async fn id85_navigation_confirms_volume_restore_after_teardown_and_retries_only_restore() {
     let mut f = Fixture::with_config(|params, _| params.receiver_id = Some("bt_0200000000A5".into())).await;
+    receiver_takes_call_resources(&f, 100);
     f.source(Kind::Navigation);
     let (duck, _) = f.request("duckAudio").await;
     f.ack(&duck, None).await;
@@ -1904,6 +1952,29 @@ fn id9_carwith(params: &mut AirplayParams, _: &mut Value) {
     f.stopped().await;
     assert_eq!(f.order, ["duckAudio", "setup:101:default", "unduckAudio", "teardown:101", "unduckAudio", "unduckAudio",
         "duckAudio", "setup:101:default", "unduckAudio", "teardown:101", "unduckAudio"]);
+}
+
+#[tokio::test] async fn id85_main_audio_returns_during_receiver_duck_before_navigation_setup() {
+    let mut f = Fixture::new().await;
+    receiver_changes_call_resources(&f, vec![Value::dict(vec![
+        ("resourceID", Value::int(2)), ("transferType", Value::int(3)),
+        ("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(100)),
+    ])]);
+    f.source(Kind::Navigation);
+    let (duck, _) = f.request("duckAudio").await;
+    receiver_changes_call_resources(&f, vec![Value::dict(vec![
+        ("resourceID", Value::int(2)), ("transferType", Value::int(4)),
+    ])]);
+    f.ack(&duck, None).await;
+    let (unduck, _) = f.request("unduckAudio").await;
+    f.ack(&unduck, None).await;
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    f.stopped().await;
+    assert!(f.commands.try_recv().is_err());
 }
 
 #[tokio::test] async fn id9_navigation_waits_for_pcm_then_restores_music_volume() {

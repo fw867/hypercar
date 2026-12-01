@@ -1,88 +1,140 @@
 package io.github.hypercar.iap2
 
+import android.app.ActivityManager
+import android.app.Application
+import android.content.Context
+import android.os.Process
+import android.os.SystemClock
+import android.provider.Settings
+import android.util.AtomicFile
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
-import java.nio.file.Files
-import java.nio.file.NoSuchFileException
-import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 
-private fun usesPersistentUuid(profileId: String): Boolean = profileId.startsWith("bmw_")
+private const val GRACE_MS = 60_000L
+private fun randomDeviceUuid() = UUID.randomUUID().toString().uppercase(Locale.ROOT)
 
 internal object Iap2DeviceUuid {
-    val value: String = UUID.randomUUID().toString().uppercase(Locale.ROOT)
+    val value = randomDeviceUuid() // Existing identity policy for non-BMW profiles.
+    private var store = Iap2DeviceUuidStore()
 
-    @Volatile private var store = Iap2DeviceUuidStore(null, value)
-
-    fun init(directory: File) {
-        store = Iap2DeviceUuidStore(File(directory, "bmw-iap2-device-uuid"), value)
+    fun init(context: Context) {
+        val file = AtomicFile(File(context.noBackupFilesDir, "bmw-iap2-device-uuid"))
+        val boot by lazy {
+            try { Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1) }
+            catch (_: SecurityException) { -1 }
+        }
+        store = Iap2DeviceUuidStore(
+            now = SystemClock::elapsedRealtime, pid = Process.myPid(), bootCount = { boot },
+            read = {
+                try {
+                    file.openRead().use { input ->
+                        if (input.channel.size() in 1..160) input.readBytes().decodeToString() else null
+                    }
+                } catch (_: IOException) { null }
+            },
+            write = { record ->
+                try {
+                    val out = file.startWrite()
+                    try {
+                        out.write(record.encodeToByteArray())
+                        file.finishWrite(out)
+                    } catch (error: IOException) {
+                        file.failWrite(out)
+                    }
+                } catch (_: IOException) { /* The live links still share their in-memory UUID. */ }
+            },
+            exitAgeMs = { pid ->
+                // A killed process cannot record its last socket closing.
+                val manager = context.getSystemService(ActivityManager::class.java)
+                val exit = try {
+                    manager?.getHistoricalProcessExitReasons(context.packageName, pid, 1)?.firstOrNull()
+                } catch (_: SecurityException) { null }
+                exit?.takeIf { it.pid == pid && it.processName == Application.getProcessName() }
+                    ?.let { System.currentTimeMillis() - it.timestamp }
+            }
+        )
     }
 
-    fun greetingParameters(profileId: String, transport: String, log: (String) -> Unit): ByteArray {
-        val identity = store.resolve(profileId)
-        if (usesPersistentUuid(profileId)) {
-            log("IAP2-ID: prepare=0x4e0c transport=$transport ${identity.diagnosticFields()}")
+    fun link(profileId: String) = if (profileId.startsWith("bmw_")) store.link() else null
+
+    fun greetingParameters(link: Iap2DeviceUuidStore.Link?, transport: String, log: (String) -> Unit): ByteArray {
+        val uuid = link?.connect() ?: value
+        if (link != null) {
+            val fingerprint = MessageDigest.getInstance("SHA-256").digest(uuid.encodeToByteArray())
+                .take(8).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            log("IAP2-ID: prepare=0x4e0c transport=$transport uuid_scope=connection uuid_fingerprint=$fingerprint")
         }
-        return identity.parameters()
+        return Iap2Csm.string(0, uuid)
     }
 }
 
-internal class Iap2DeviceUuidStore(private val file: File?, private val processUuid: String) {
-    data class Identity(val value: String, val scope: String, val storage: String) {
-        fun parameters(): ByteArray = Iap2Csm.string(0, value)
+/** One UUID across overlapping BMW iAP2 transports and the first minute after the last one closes. */
+internal class Iap2DeviceUuidStore(
+    private val now: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val randomUuid: () -> String = ::randomDeviceUuid,
+    private val bootCount: () -> Int = { -1 },
+    private val pid: Int = 1,
+    private val read: () -> String? = { null },
+    private val write: (String) -> Unit = {},
+    private val exitAgeMs: (Int) -> Long? = { null },
+) {
+    private var uuid: String? = null
+    private var connected = 0
+    private var disconnectedAt = 0L
 
-        fun diagnosticFields(): String {
-            val fingerprint = MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray())
-                .take(8).joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 0xff) }
-            return "uuid_scope=$scope uuid_storage=$storage uuid_fingerprint=$fingerprint"
+    inner class Link internal constructor() {
+        private var held: String? = null
+        fun connect(): String = synchronized(this@Iap2DeviceUuidStore) {
+            held ?: acquire().also { held = it }
         }
-    }
 
-    private val processIdentity = Identity(processUuid, "process", "disabled")
-    private var installationIdentity: Identity? = null
-
-    fun resolve(profileId: String): Identity {
-        if (!usesPersistentUuid(profileId) || file == null) return processIdentity
-        return synchronized(this) {
-            val previous = installationIdentity
-            if (previous?.scope == "installation") return@synchronized previous
-            loadOrSave(file, previous).also { installationIdentity = it }
-        }
-    }
-
-    private fun loadOrSave(target: File, previous: Identity?): Identity = try {
-        val path = target.toPath()
-        val size = try { Files.size(path) } catch (_: NoSuchFileException) { null }
-        val saved = if (size == 36L) Files.readAllBytes(path).decodeToString().takeIf(UUID_PATTERN::matches) else null
-        when {
-            saved == null -> Identity(save(target), "installation", if (size == null) "created" else "recovered")
-            previous != null && previous.value != saved -> previous.copy(storage = "conflict")
-            else -> Identity(saved, "installation", "loaded")
-        }
-    } catch (_: IOException) {
-        Identity(processUuid, "persistence_failed", "unavailable")
-    } catch (_: SecurityException) {
-        Identity(processUuid, "persistence_failed", "unavailable")
-    }
-
-    private fun save(target: File): String {
-        val temporary = File.createTempFile(target.name, ".tmp", target.parentFile)
-        try {
-            FileOutputStream(temporary).use { stream ->
-                stream.write(processUuid.encodeToByteArray())
-                stream.fd.sync()
+        fun close() = synchronized(this@Iap2DeviceUuidStore) {
+            if (held != null) {
+                held = null
+                if (--connected == 0) {
+                    disconnectedAt = now()
+                    save(0, disconnectedAt)
+                }
             }
-            Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            return processUuid
-        } finally {
-            temporary.delete()
         }
     }
 
-    private companion object {
-        val UUID_PATTERN = Regex("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+    fun link() = Link()
+
+    private fun acquire(): String {
+        if (connected == 0) {
+            val time = now()
+            uuid = when {
+                uuid == null -> restore(time) ?: randomUuid()
+                time - disconnectedAt !in 0 until GRACE_MS -> randomUuid()
+                else -> uuid
+            }
+            save(pid, time)
+        }
+        connected++
+        return checkNotNull(uuid)
+    }
+
+    private fun save(ownerPid: Int, time: Long) {
+        val boot = bootCount()
+        if (boot >= 0) write("$uuid $boot $ownerPid $time")
+    }
+
+    private fun restore(time: Long): String? {
+        // The old install-wide file had only a UUID and cannot establish a disconnect time.
+        val fields = read()?.split(' ') ?: return null
+        val boot = bootCount()
+        if (fields.size != 4 || boot < 0 || fields[1].toIntOrNull() != boot) return null
+        val ownerPid = fields[2].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        val recorded = fields[3].toLongOrNull()?.takeIf { it in 0..time } ?: return null
+        val elapsed = time - recorded
+        // A recent open also bounds the disconnect age when Android has no exit record.
+        val age = if (ownerPid == 0 || elapsed < GRACE_MS) elapsed
+            else exitAgeMs(ownerPid)?.takeIf { it in 0..elapsed } ?: return null
+        if (age !in 0 until GRACE_MS) return null
+        return fields[0].takeIf { runCatching { UUID.fromString(it).toString().equals(it, true) }.getOrDefault(false) }
     }
 }

@@ -85,6 +85,19 @@ class ReconnectDiscoverabilityPolicyTest {
         assertEquals(listOf<Int?>(null), recorded)
     }
 
+    @Test fun missingManualActivityAllowsAnOfferButLaunchedOrAnsweredPromptsConsumeIt() {
+        var offers = 0
+        fun request() = SystemDiscoverabilityRequest(onUnpresented = { offers++ }) { }
+        request().abandonIfUnowned()
+        assertEquals(1, offers)
+        request().apply { takeOwnership(); finish(null) } // launcher failed before display
+        assertEquals(2, offers)
+        for (result in listOf(null, 0, 30)) {
+            request().apply { takeOwnership(); notePromptLaunched(); finish(result) }
+        }
+        assertEquals(2, offers)
+    }
+
     @Test fun automaticUsesOnlyTheUniqueCurrentlyBondedSuccessfulBmw() {
         val bonded = mapOf(bmw to "BMW 53636", second to "BMW 12345", desktop to "ZS1-PC")
         val history = setOf("${bmw.lowercase()}|车机|10", "$desktop|BMW|20")

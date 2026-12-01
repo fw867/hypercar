@@ -7,13 +7,76 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WifiRequestAssociationTest {
+    @Test fun observingAMonitorLossKeepsTheSpecifierRequestUntilConfirmation() {
+        val state = WifiRequestAssociation<Any, Int>(1)
+        val callback = Any()
+        state.register(callback)
+        state.available(callback, 7)
+        state.monitorLost(1, 7)
+        assertEquals(7, state.finish(keepConnected = true) { fail("withdrew a still-delivered request") })
+    }
+
+    @Test fun retainingAnUninterruptedDeliveryPreservesTheAdoptersRealSpecifierLoss() {
+        val state = WifiRequestAssociation<Any, Int>(1)
+        val callback = Any()
+        state.register(callback)
+        state.available(callback, 7)
+        state.monitorLost(1, 7)!!.retain()
+        assertTrue(state.adopt(7, 2) { true })
+        assertEquals(2L, state.lost(callback, 7))
+        assertNull(state.network())
+    }
+
+    @Test fun deferredMonitorCannotClearARedeliveryOrAttributeItsOldSpecifierLossToTheSuccessor() {
+        for (replacement in listOf(7, 8)) for (retain in listOf(false, true)) {
+            val state = WifiRequestAssociation<Any, Int>(1)
+            val callback = Any()
+            state.register(callback)
+            state.available(callback, 7)
+            val old = state.monitorLost(1, 7)!!
+            state.available(callback, replacement)
+            if (retain) old.retain() else old.confirm()
+            assertTrue(state.owns(replacement))
+            assertNull(state.lost(callback, 7, boundFallback = true))
+            assertTrue(state.owns(replacement))
+            assertEquals(1L, state.lost(callback, replacement))
+        }
+    }
+
+    @Test fun monitorRetentionCannotRestoreAnAssociationAlreadyLostByTheSpecifier() {
+        val state = WifiRequestAssociation<Any, Int>(1)
+        val callback = Any()
+        state.register(callback)
+        state.available(callback, 7)
+        val monitor = state.monitorLost(1, 7)!!
+        assertEquals(1L, state.lost(callback, 7))
+        monitor.retain()
+        assertNull(state.finish(keepConnected = true) {})
+    }
+
+    @Test fun anUnresolvedObservationCannotClearTheAdoptersLeaseOrConsumeItsOwnLoss() {
+        for (retain in listOf(false, true)) {
+            val state = WifiRequestAssociation<Any, Int>(1)
+            val callback = Any()
+            state.register(callback)
+            state.available(callback, 7)
+            val old = state.monitorLost(1, 7)!!
+            assertTrue(state.adopt(7, 2) { true })
+            if (retain) old.retain() else old.confirm()
+            assertTrue(state.owns(7))
+            assertNull(state.lost(callback, 7))
+            assertTrue(state.owns(7))
+            assertEquals(2L, state.lost(callback, 7))
+        }
+    }
+
     @Test fun eitherAndroidLossCallbackMakesTheLostHandleIneligibleForAdoption() {
         for (monitorFirst in listOf(true, false)) {
             val state = WifiRequestAssociation<Any, Int>(1)
             val callback = Any()
             state.register(callback)
             state.available(callback, 7)
-            if (monitorFirst) state.monitorLost(1, 7)
+            if (monitorFirst) state.monitorLost(1, 7)!!.confirm()
             else assertEquals(1L, state.lost(callback, 7))
             assertFalse(state.adopt(7, 2) { true })
             assertNull(state.finish(keepConnected = true) {})
@@ -41,10 +104,10 @@ class WifiRequestAssociationTest {
         val callback = Any()
         state.register(callback)
         state.available(callback, 7)
-        state.monitorLost(1, 7)
+        state.monitorLost(1, 7)!!.confirm()
         state.available(callback, 8)
         assertTrue(state.adopt(8, 2) { true })
-        state.monitorLost(2, 8)
+        state.monitorLost(2, 8)!!.confirm()
         assertNull(state.lost(callback, 7, boundFallback = true))
         assertEquals(2L, state.lost(callback, 8))
     }
@@ -54,10 +117,10 @@ class WifiRequestAssociationTest {
         val callback = Any()
         state.register(callback)
         state.available(callback, 7)
-        state.monitorLost(1, 7)
+        state.monitorLost(1, 7)!!.confirm()
         state.available(callback, 7)
         assertTrue(state.adopt(7, 2) { true })
-        state.monitorLost(2, 7)
+        state.monitorLost(2, 7)!!.confirm()
         assertNull(state.lost(callback, 7))
         assertEquals(2L, state.lost(callback, 7))
     }
