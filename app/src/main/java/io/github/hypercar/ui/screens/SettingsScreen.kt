@@ -197,7 +197,7 @@ fun SettingsScreen(
                     }
                     SettingsPage.Car -> {
                         AutoConnectSection(startup)
-                        HeadUnitSection(connected = linkConnected && target == ProjectionTarget.CarPlay,
+                        HeadUnitSection(target = target, connected = linkConnected && target == ProjectionTarget.CarPlay,
                             onOpenPicker = { open(SettingsPage.HeadUnitPicker) })
                         TargetCarSection()
                     }
@@ -1461,9 +1461,19 @@ private fun agoText(atMillis: Long): String {
 /* ---------- 车机档案（品牌/型号） ---------- */
 
 @Composable
-private fun HeadUnitSection(connected: Boolean, onOpenPicker: () -> Unit) {
+private fun HeadUnitSection(
+    target: ProjectionTarget,
+    connected: Boolean,
+    onOpenPicker: () -> Unit,
+) {
     val selection = remember(SettingsRevision.value) { io.github.hypercar.headunit.HeadUnitProfiles.selection() }
     val current = selection.profile ?: selection.lockedProfile
+    val yadeaSelected = target == ProjectionTarget.Yadea
+    val displayId = if (yadeaSelected) ElectricVehicleProfile.Yadea.id else current?.id.orEmpty()
+    val displayLabel = if (yadeaSelected) ElectricVehicleProfile.Yadea.label else selection.label
+    val displayModel = if (yadeaSelected) ElectricVehicleProfile.Yadea.model else current?.model
+    val displayDescription = if (yadeaSelected) "雅迪仪表连接与自动匹配"
+        else selection.blockReason ?: current?.notes.orEmpty()
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel(text = "车机档案")
         GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
@@ -1475,16 +1485,15 @@ private fun HeadUnitSection(connected: Boolean, onOpenPicker: () -> Unit) {
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                CarBrandBadge(current?.id.orEmpty(), selection.label, size = 48.dp)
+                CarBrandBadge(displayId, displayLabel, size = 48.dp)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(selection.label, color = TextPrimary, style = MaterialTheme.typography.titleMedium)
-                    current?.model?.takeIf { it.isNotBlank() }?.let {
+                    Text(displayLabel, color = TextPrimary, style = MaterialTheme.typography.titleMedium)
+                    displayModel?.takeIf { it.isNotBlank() }?.let {
                         Text(it, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                     }
-                    val description = selection.blockReason ?: current?.notes.orEmpty()
-                    if (description.isNotBlank()) {
-                        Text(description, style = MaterialTheme.typography.bodySmall,
-                            color = if (selection.blockReason == null) TextSecondary else AmberWarning)
+                    if (displayDescription.isNotBlank()) {
+                        Text(displayDescription, style = MaterialTheme.typography.bodySmall,
+                            color = if (yadeaSelected || selection.blockReason == null) TextSecondary else AmberWarning)
                     }
                 }
                 Text("›", color = if (connected) TextSecondary else ElectricCyan,
