@@ -30,9 +30,13 @@ type100 表示取消，type200 表示到达。type7 导航模式快照和同批 
 
 已核实的 BMW ID8.5 / MGU22 在缺少 ETA 或全程剩余距离时保持 HUD inactive，等待有效关联恢复。该固件会保留已接收的可选字段，单次 inactive 后再发送不完整 active 可能重新展示旧路线数据，因此不这样恢复。其它档案继续按自身协议能力发送基础转向提示。详见 [BMW 固件分析](BMW-FIRMWARE-ANALYSIS.md)。
 
-系统 CarLife+ 在 BMW ID8.5 档案下也使用同一路线关联与完整路线等待。系统引擎需要实际提供结构化转向，且高德 Link 需要提供匹配的真实路线数据。来源通过当前会话标记识别。自绘高德和其它接收端仍走各自原有的 HUD 路径。
+在 BMW、BMW ID9 和 WinPlay（含 DiPlay）档案下，系统 CarLife+ 可以将当前会话的结构化转向与匹配的高德 Link 路线关联，补充 ETA 和全程剩余距离。BMW ID8.5 / MGU22 继续等待完整路线。DiPlay 经本轮 iAP2 明确标识身份并订阅后，已有的有效转向和路口距离即可用于 HUD。
 
-DiPlay 实测收到蓝牙订阅组件 42，手机在模块 0 查询和订阅成功后发来 `0x10030`。记录中的 36 米掉头经 JNI 转成 CarPlay maneuver=4，随后发送 `0x5202` 和 `0x5201`。这份记录验证到 iAP2 发送，实际仪表显示仍需车内观察。
+DiPlay 通过 iAP2 组件 42 订阅导航，可从 `0x5202` 和 `0x5201` 解析出转向和路口距离。Beam Pro 上可以验证这一接收过程，实体 HUD 的显示还取决于车端输出服务。
+
+DiPlay 在认证后的 `/info` 中声明自己的 type 111 副屏 UUID。若该屏的 `initialURL` 已选择 `maps:/car/instrumentcluster/map`，自绘或 CarWith 的高德画面就绪后即可建流，无需等到发起导航。其他页面按车机对该 UUID 的 `showUI` 或 `stopUI` 处理。BMW MGU22 的仪表仍使用其专属 UUID 和 `suggestUI` / `showUI` 流程。
+
+DiPlay 会把副屏视频 TCP 的意外 EOF 视为整场投屏断开。地图卡和全屏切换需要更换画面源时，应先让接收端确认只拆除 type 111，再释放旧副屏连接，随后用新画面的关键帧恢复。
 
 ## 车机订阅及发送
 

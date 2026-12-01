@@ -1,5 +1,6 @@
 package io.github.hypercar.net
 
+import io.github.hypercar.settings.PhoneMacSource
 import io.github.hypercar.settings.SavedPhoneMac
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -14,47 +15,78 @@ internal class PhoneIdentitySnapshot(
     private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
     private val rememberHardwareMac: (Long, String) -> Unit = { _, _ -> },
     private val onBudgetExpired: (Long) -> Unit = {},
+    private val readId85HardwareMac: () -> String? = { null },
+    private val rememberId85HardwareMac: (Long, String) -> Unit = { _, _ -> },
 ) {
-    data class Identity(val address: String, val settingsRevision: Long, val confirmedReceiver: String? = null)
-    data class CarConfirmation(val receiver: String, val address: String)
+    data class Identity(
+        val address: String, val settingsRevision: Long, val confirmedReceiver: String? = null,
+        val source: PhoneMacSource = PhoneMacSource.HISTORY, val controllerMatched: Boolean = false,
+    )
+    data class CarConfirmation(
+        val receiver: String, val address: String,
+        val source: PhoneMacSource = PhoneMacSource.HISTORY, val controllerMatched: Boolean = false,
+    )
 
     private class Round {
         val gate = Mutex()
         var deadline: Long? = null
         var selection: SavedPhoneMac.Selection? = null
         var identity: Identity? = null
-        val receiverIdentities = mutableMapOf<String, Identity>()
+        val receiverIdentities = mutableMapOf<String?, Identity>()
+        var observedHardware: Identity? = null
         @Volatile var pinned = false
     }
 
     @Volatile private var round = Round()
     @Synchronized fun invalidate() { round = Round() }
 
+    /** The adopted RFCOMM socket has already selected its transport ID in the retiring round. */
+    @Synchronized fun invalidateForRfcomm(receiver: String?) {
+        val key = receiver?.let(::receiverKey)
+        val retiring = round
+        round = Round().also { fresh ->
+            retiring.receiverIdentities[key]?.let { fresh.receiverIdentities[key] = it }
+        }
+    }
+
     suspend fun prefetch(selection: () -> SavedPhoneMac.Selection, provider: suspend () -> String?): String? =
         select(selection, provider, fallback = null)?.address
 
     suspend fun pinForReceiver(
-        receiver: String,
+        receiver: String?,
         selection: () -> SavedPhoneMac.Selection, provider: suspend () -> String?,
         stable: () -> String, confirmation: () -> CarConfirmation?,
     ): Identity {
         val current = round
-        val key = receiverKey(receiver)
+        val key = receiver?.let(::receiverKey)
         currentCoroutineContext().ensureActive()
-        synchronized(this) {
+        val ticket = synchronized(this) {
             checkCurrent(current)
             current.receiverIdentities[key]?.let { return it }
-            availableIdentity(current, selection(), confirmation(), key)?.let {
+            val selected = selection()
+            id85Identity(current, selected, confirmation(), key, stable = null)?.let {
                 current.receiverIdentities[key] = it
                 return it
             }
+            selected.revision
         }
-        val shared = checkNotNull(select(selection, provider, stable, current)) { "No valid stable phone identity" }
+        observeId85Hardware(current, selection, provider)
+        currentCoroutineContext().ensureActive()
         return synchronized(this) {
             checkCurrent(current)
-            current.receiverIdentities.getOrPut(key) { shared.copy() }
+            current.receiverIdentities.getOrPut(key) {
+                val latest = selection()
+                val identity = checkNotNull(id85Identity(current, latest, confirmation(), key, stable))
+                if (identity.source == PhoneMacSource.GENERATED && current.deadline?.let { nowMillis() >= it } == true)
+                    onBudgetExpired(MAC_QUERY_BUDGET_MS)
+                if (latest.address == null && latest.revision != ticket) identity.copy(settingsRevision = ticket)
+                else identity
+            }
         }
     }
+
+    suspend fun prefetchForId85(selection: () -> SavedPhoneMac.Selection, provider: suspend () -> String?): String? =
+        observeId85Hardware(round, selection, provider)
 
     suspend fun pin(selection: () -> SavedPhoneMac.Selection, provider: suspend () -> String?, stable: () -> String): Identity =
         checkNotNull(select(selection, provider, stable)) { "No valid stable phone identity" }
@@ -62,37 +94,82 @@ internal class PhoneIdentitySnapshot(
     /** Wi-Fi publication must use a current pin, saved ID, or local fallback without waiting for lookup. */
     @Synchronized fun pinWithoutLookup(
         receiver: String?, selection: () -> SavedPhoneMac.Selection, stable: () -> String,
-        confirmation: () -> CarConfirmation?,
+        id85: Boolean = receiver != null, confirmation: () -> CarConfirmation?,
     ): Identity {
         val current = round
-        val key = receiver?.let(::receiverKey)
-        if (key != null) current.receiverIdentities[key]?.let { return it }
-        else if (current.pinned) return checkNotNull(current.identity)
-        val selected = selection()
-        val identity = availableIdentity(current, selected, confirmation(), key)
-            ?: Identity(checkNotNull(normalize(stable())), selected.revision)
-        if (key != null) current.receiverIdentities[key] = identity
-        else {
-            current.selection = selected
-            current.identity = identity
-            current.pinned = true
+        if (id85) {
+            val key = receiver?.let(::receiverKey)
+            return current.receiverIdentities.getOrPut(key) {
+                checkNotNull(id85Identity(current, selection(), confirmation(), key, stable))
+            }
         }
+        if (current.pinned) return checkNotNull(current.identity)
+        val selected = selection()
+        val identity = normalize(selected.address)?.let { Identity(it, selected.revision, source = selected.source) }
+            ?: current.identity?.takeIf { current.selection == selected }
+            ?: Identity(checkNotNull(normalize(stable())), selected.revision, source = PhoneMacSource.GENERATED)
+        current.selection = selected
+        current.identity = identity
+        current.pinned = true
         return identity
     }
 
     @Synchronized fun withReceiverIdentity(receiver: String, expected: Identity, action: () -> Boolean): Boolean =
         round.receiverIdentities[receiverKey(receiver)] === expected && action()
 
-    private fun availableIdentity(
+    /** A null stable provider requests a decisive candidate before waiting on the controller. */
+    private fun id85Identity(
         current: Round, selected: SavedPhoneMac.Selection, confirmation: CarConfirmation?, key: String?,
+        stable: (() -> String)?,
     ): Identity? {
-        val savedAddress = normalize(selected.address)
-        if (selected.explicit && savedAddress != null) return Identity(savedAddress, selected.revision)
-        if (confirmation != null && receiverKey(confirmation.receiver) == key) {
-            normalize(confirmation.address)?.let { return Identity(it, selected.revision, confirmation.receiver) }
+        val hardware = knownId85Hardware(current, selected)
+        val saved = normalize(selected.address)?.let {
+            Identity(it, selected.revision, source = selected.source, controllerMatched = it == hardware)
         }
-        if (savedAddress != null) return Identity(savedAddress, selected.revision)
-        return current.identity?.takeIf { current.selection == selected }?.let { if (key != null) it.copy() else it }
+        if (selected.explicit && saved != null) return saved
+        // A previously successful manual address has authority only while the user override is active.
+        val confirmed = confirmation?.takeIf { it.source != PhoneMacSource.EXPLICIT && receiverKey(it.receiver) == key }?.let { record ->
+            normalize(record.address)?.let {
+                Identity(it, selected.revision, record.receiver, record.source, record.controllerMatched || it == hardware)
+            }
+        }
+        if (confirmed != null) {
+            if (confirmed.source != PhoneMacSource.GENERATED || confirmed.controllerMatched) return confirmed
+        } else if (saved != null && saved.source != PhoneMacSource.GENERATED && saved.source != PhoneMacSource.HARDWARE) {
+            return saved
+        }
+        if (hardware != null) return Identity(hardware, selected.revision, source = PhoneMacSource.HARDWARE, controllerMatched = true)
+        if (stable == null) return null
+        return confirmed ?: saved ?: Identity(checkNotNull(normalize(stable())), selected.revision, source = PhoneMacSource.GENERATED)
+    }
+
+    private fun knownId85Hardware(current: Round, selected: SavedPhoneMac.Selection): String? =
+        current.observedHardware?.takeIf { it.settingsRevision == selected.revision }?.address
+            ?: normalize(readId85HardwareMac())
+            ?: normalize(selected.address).takeIf { selected.source == PhoneMacSource.HARDWARE }
+
+    /** Keep the observation even when Wi-Fi publishes a fallback while the lookup is running. */
+    private suspend fun observeId85Hardware(
+        current: Round, selection: () -> SavedPhoneMac.Selection, provider: suspend () -> String?,
+    ): String? = current.gate.withLock {
+        currentCoroutineContext().ensureActive()
+        val ticket = synchronized(this) {
+            checkCurrent(current)
+            val selected = selection()
+            knownId85Hardware(current, selected)?.let { return@withLock it }
+            selected.revision
+        }
+        val queried = query(current, provider)
+        currentCoroutineContext().ensureActive()
+        synchronized(this) {
+            checkCurrent(current)
+            if (selection().revision != ticket || queried == null || nowMillis() >= checkNotNull(current.deadline)) null
+            else {
+                rememberId85HardwareMac(ticket, queried)
+                current.observedHardware = Identity(queried, ticket, source = PhoneMacSource.HARDWARE, controllerMatched = true)
+                queried
+            }
+        }
     }
 
     private suspend fun select(readSelection: () -> SavedPhoneMac.Selection, provider: suspend () -> String?,
@@ -125,7 +202,12 @@ internal class PhoneIdentitySnapshot(
                 // A clear during lookup also revokes this attempt's first-frame auto-save.
                 val revision = if (latest.address != null) latest.revision else selection.revision
                 current.selection = latest
-                current.identity = address?.let { Identity(it, revision) }
+                val source = when {
+                    latest.address != null -> latest.source
+                    candidate != null -> if (accepted != null) PhoneMacSource.HARDWARE else current.identity?.source ?: selection.source
+                    else -> PhoneMacSource.GENERATED
+                }
+                current.identity = address?.let { Identity(it, revision, source = source) }
                 current.pinned = fallback != null && current.identity != null
                 if (current.pinned && expired && latest.address == null && candidate == null)
                     onBudgetExpired(MAC_QUERY_BUDGET_MS)

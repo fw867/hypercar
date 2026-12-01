@@ -80,6 +80,8 @@ import io.github.hypercar.carui.CarUiSettings
 import io.github.hypercar.headunit.ElectricVehicleProfile
 import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.settings.PhoneMacSource
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.settings.ProjectionTarget
@@ -443,9 +445,10 @@ private fun ShizukuState.hint(): String = when (this) {
 @Composable
 private fun IdentitySection() {
     var dialogVisible by remember { mutableStateOf(false) }
-    val version = io.github.hypercar.settings.SettingsRevision.value
-    val manual = remember(version) { SettingsStore.manualBtMac }
+    val version = SettingsRevision.value
+    val saved = remember(version) { SettingsStore.savedPhoneMac.selection() }
     val pseudo = remember(version) { SettingsStore.stableDeviceId }
+    val id85 = remember(version) { HeadUnitProfiles.current().id == HeadUnitProfiles.BMW_ID85.id }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel(text = "设备身份（蓝牙 MAC）")
@@ -455,19 +458,20 @@ private fun IdentitySection() {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = manual ?: "自动",
+                        text = saved.address ?: "自动",
                         style = MaterialTheme.typography.titleMedium.copy(
                             fontFamily = FontFamily.Monospace,
                         ),
-                        color = if (manual != null) ElectricCyan else TextPrimary,
+                        color = if (saved.address != null) ElectricCyan else TextPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = if (manual != null) {
-                            "已保存，下次连接继续使用此地址"
-                        } else {
-                            "自动获取地址；备用标识为 $pseudo"
+                        text = when {
+                            saved.address == null -> "备用标识为 $pseudo"
+                            saved.source == PhoneMacSource.EXPLICIT -> "手动指定的地址"
+                            saved.source == PhoneMacSource.HISTORY -> "之前保存的地址"
+                            else -> "自动保存的默认地址"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
@@ -487,8 +491,8 @@ private fun IdentitySection() {
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Shizuku 读到真实地址后自动保存。使用备用标识时，首次成功写出视频帧后保存。" +
-                    "可手动修改或清除，改动在下次连接生效。",
+                text = if (id85) "手动填写优先，下次连接生效。自动模式下，读到本机地址会填入空白设置，重连时优先复用这台车成功使用的地址。"
+                    else "手动填写优先，下次连接生效。自动模式下，读到本机地址或用备用标识成功输出首帧后，会填入空白设置。",
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary.copy(alpha = 0.75f),
                 maxLines = 3,
@@ -499,7 +503,7 @@ private fun IdentitySection() {
 
     if (dialogVisible) {
         ManualBtMacDialog(
-            initial = manual.orEmpty(),
+            initial = saved.address.orEmpty(),
             onDismiss = { dialogVisible = false },
             onCleared = {
                 SettingsStore.manualBtMac = null

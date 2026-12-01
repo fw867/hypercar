@@ -58,6 +58,7 @@ import io.github.hypercar.net.SpecifierPermissions
 import io.github.hypercar.net.WifiJoiner
 import io.github.hypercar.net.BluetoothHotspot
 import io.github.hypercar.settings.SettingsStore
+import io.github.hypercar.settings.PhoneMacSource
 import io.github.hypercar.settings.ProjectionTarget
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.yadea.YadeaP2p
@@ -2612,16 +2613,15 @@ object HyperCarRepo {
         }.getOrNull() else null
         try {
             if (!precheckDegradedMode(context)) return
-            // Shizuku 从「必须」降级为「可选增强」：没有它照样能连，只是两条路径降级——
-            //  WiFi 走 WifiNetworkSpecifier（热点首连弹一次系统确认框）+ deviceID 用稳定伪 MAC。
+            // 无 Shizuku 时由系统处理入网确认。手机身份在下面单独解析。
             if (!ShizukuTools.isReady) {
                 // 降级模式预检：权限缺失/定位服务关闭时提前失败并给出可操作原因，
                 // 不要等 requestNetwork 静默 onUnavailable 才让用户一头雾水。
                 val first = !SettingsStore.degradedFirstConnectDone
                 log(
                     "SHIZUKU: 未就绪——降级模式" +
-                        if (first) "（热点首连需在系统确认框点「连接」，deviceID 用稳定伪 MAC）"
-                        else "（热点已批准过，应静默；deviceID 用稳定伪 MAC）"
+                        if (first) "（热点首连需在系统确认框点「连接」）"
+                        else "（热点已获系统批准）"
                 )
             }
             push(link = LinkState.Negotiating("解析本机蓝牙身份"))
@@ -2633,7 +2633,7 @@ object HyperCarRepo {
             val probeSessionBaseline = if (id6Probe) coordinator.sessionStartCount else caffBaseline
             val phoneIdentity = coordinator.identityForSession(sessionTargetCar() ?: coordinator.activePeerAddress ?: wakePeer)
             val deviceMac = phoneIdentity.address
-            val usesFallbackPhoneIdentity = deviceMac == SettingsStore.stableDeviceId
+            val usesFallbackPhoneIdentity = phoneIdentity.source == PhoneMacSource.GENERATED
             fallbackToRemember = phoneIdentity.takeIf { headUnitProfile.id != HeadUnitProfiles.BMW_ID85.id &&
                 SettingsStore.manualBtMac == null && usesFallbackPhoneIdentity }
             if (sessionCarLifeMode && !prepareCarWithSource(context, diagnosticId, deviceMac, wakePeer)) {
@@ -2641,8 +2641,10 @@ object HyperCarRepo {
                 return
             }
             log(when {
+                headUnitProfile.id == HeadUnitProfiles.BMW_ID85.id ->
+                    "BT: 手机身份候选来源=${phoneIdentity.source}，已有控制器地址匹配记录=${phoneIdentity.controllerMatched}"
                 SettingsStore.manualBtMac.equals(deviceMac, ignoreCase = true) -> "BT: 使用高级设置已保存的手机标识；iAP2、mDNS 与 AirPlay 共用"
-                deviceMac == SettingsStore.stableDeviceId -> "BT: 使用已有稳定手机标识；真实蓝牙地址未取得，严格接收端仍可能拒绝"
+                usesFallbackPhoneIdentity -> "BT: 使用已有稳定手机标识；真实蓝牙地址未取得，严格接收端仍可能拒绝"
                 else -> "BT: 使用已解析手机标识；iAP2、mDNS 与 AirPlay 共用"
             })
 
@@ -2662,17 +2664,33 @@ object HyperCarRepo {
                     }
                 })
             }
+            val observedController = AtomicReference<String?>()
+            fun controllerCheck(address: String?): String {
+                val controller = observedController.get()
+                return when {
+                    controller == null || address == null -> "unavailable"
+                    controller.equals(address, true) -> "match"
+                    else -> "mismatch"
+                }
+            }
             if (p.id == HeadUnitProfiles.BMW_ID85.id) {
                 CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).launch {
                     val controller = kotlinx.coroutines.withTimeoutOrNull(2_000) { BluetoothMac.resolve() }
                     if (sessionLive.get() && connectionAttemptId == diagnosticId && iap2 === coordinator) {
-                        val check = when {
-                            controller == null -> "unavailable"
-                            controller.equals(deviceMac, true) -> "match"
-                            else -> "mismatch"
+                        if (controller != null) {
+                            observedController.set(controller)
+                            SettingsStore.rememberId85ObservedHardwareMac(phoneIdentity.settingsRevision, controller)
+                            // RECORD may precede this lookup. Only enrich the still-current successful receiver.
+                            if (projectionOwner.value != null) sessionPhoneIdentity?.takeIf {
+                                it.first == diagnosticId && it.second.equals(sessionReceiverMac, true) &&
+                                    it.third.address.equals(controller, true)
+                            }?.let { (_, receiver, identity) ->
+                                if (SettingsStore.confirmedId85PhoneIdentity(receiver)?.address == controller)
+                                    coordinator.rememberConfirmedPhoneIdentity(receiver, identity)
+                            }
                         }
                         ctrlDiscoveryTrace.enqueue("BMW-IDENTITY: attempt=$diagnosticId stage=phone " +
-                            "controllerBt=${controller ?: "-"} advertisedBt=$deviceMac check=$check " +
+                            "controllerBt=${controller ?: "-"} candidateBt=$deviceMac source=${phoneIdentity.source} check=${controllerCheck(deviceMac)} " +
                             "elapsedMs=${SystemClock.elapsedRealtime()}")
                     }
                 }
@@ -2699,8 +2717,9 @@ object HyperCarRepo {
             advertiser = CarPlayCtrlAdvertiser(context, { deviceMac }, ::log, onDiagnostic = { event, port ->
                 if (p.id == HeadUnitProfiles.BMW_ID85.id && event in setOf(
                         CarPlayCtrlAdvertiser.Event.REGISTERED, CarPlayCtrlAdvertiser.Event.INVITED)) {
+                    val txtId = advertiser.advertisedPhoneIdentity()
                     ctrlDiscoveryTrace.enqueue("BMW-IDENTITY: attempt=$diagnosticId stage=${event.name.lowercase()} " +
-                        "txtId=${advertiser.advertisedPhoneIdentity() ?: "-"} network=#$boundNetwork port=$port elapsedMs=${SystemClock.elapsedRealtime()}")
+                        "txtId=${txtId ?: "-"} check=${controllerCheck(txtId)} network=#$boundNetwork port=$port elapsedMs=${SystemClock.elapsedRealtime()}")
                 }
                 if (event == CarPlayCtrlAdvertiser.Event.INVITED && invited.compareAndSet(false, true)) {
                     caffProbe.cancel()
@@ -3335,7 +3354,8 @@ object HyperCarRepo {
                         val sessionJson = if (densoPeer) org.json.JSONObject(json).put("denso_outback_hint", true).toString() else json
                         if (p.id == HeadUnitProfiles.BMW_ID85.id) {
                             ctrlDiscoveryTrace.enqueue("BMW-IDENTITY: attempt=$diagnosticId stage=airplay_start " +
-                                "deviceID=$engineDeviceMac peer=${receiver ?: "-"} network=#${sockets.network} " +
+                                "deviceID=$engineDeviceMac source=${enginePhoneIdentity.source} check=${controllerCheck(engineDeviceMac)} " +
+                                "peer=${receiver ?: "-"} network=#${sockets.network} " +
                                 "paired=${receiver?.let(SettingsStore::isCarPaired) == true} elapsedMs=${SystemClock.elapsedRealtime()}")
                         }
                         log("SESSION-ORIGIN: ctrlInvite=${advertiser.lastInvitation != null} endpointFromInvite=${endpoint.fromInvite} " +
@@ -3736,7 +3756,7 @@ object HyperCarRepo {
         if (previousNetwork != null && cm?.boundNetworkForProcess == previousNetwork)
             runCatching { cm.bindProcessToNetwork(null) }
         fallbackToRemember = null
-        iap2?.invalidatePhoneIdentity()
+        iap2?.invalidatePhoneIdentity(if (keepListening) endOldRfcomm else null, keepListening)
         boundNetwork = null
         wifiReceiverMac = null
         sessionReceiverMac = null
@@ -5159,7 +5179,7 @@ object HyperCarRepo {
                 connectionDiagnostics.mark(connectionAttemptId, ConnectionDiagnostics.Stage.FIRST_VIDEO_FRAME)
                 fallbackToRemember?.let { identity ->
                     fallbackToRemember = null
-                    if (SettingsStore.savedPhoneMac.remember(identity.settingsRevision, identity.address))
+                    if (SettingsStore.savedPhoneMac.remember(identity.settingsRevision, identity.address, identity.source))
                         log("BT: 已将成功推流的稳定手机标识保存到高级设置")
                 }
             }
@@ -5300,7 +5320,9 @@ object HyperCarRepo {
                             sessionPhoneIdentity?.takeIf { it.first == diagnosticId && it.second.equals(mac, true) &&
                                 it.second.equals(sessionReceiverMac, true) }?.let { (_, receiver, identity) ->
                                 if (iap2?.rememberConfirmedPhoneIdentity(receiver, identity) == true) {
-                                    ctrlDiscoveryTrace.enqueue("BMW-IDENTITY: attempt=$diagnosticId stage=confirmed peer=$receiver")
+                                    ctrlDiscoveryTrace.enqueue("BMW-IDENTITY: attempt=$diagnosticId stage=confirmed peer=$receiver " +
+                                        "address=${identity.address} source=${identity.source} " +
+                                        "controllerMatched=${SettingsStore.confirmedId85PhoneIdentity(receiver)?.controllerMatched == true}")
                                 }
                             }
                             val candidate = pendingCarHotspot.getAndSet(null)

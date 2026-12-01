@@ -159,6 +159,32 @@ class Id9BluetoothBootstrapTest {
         assertEquals(1,ids.count { it==0x4300 })
         assertTrue(ids.none { it in 0x4e09..0x4e0e || it==0xea00 || it==0x5702 })
     }
+
+    @Test fun diPlayHudSubscriptionSurvivesBluetoothBringUpOnEachSelectedProfile() {
+        val cue = io.github.hypercar.navigation.NavigationCue("右转", 2, 100,
+            sourceName = "CarWith", requiresCompleteTrip = true)
+        for (profile in listOf(HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.BMW_ID9, HeadUnitProfiles.WINPLAY)) {
+            val channel = Channel(model = "DiPlay", manufacturer = "DiPlay",
+                extraReceiveIds = byteArrayOf(0x52, 1, 0x52, 2))
+            val subscribe = Iap2Csm.encode(0x5200, Iap2Csm.u16(0, 42))
+            channel.onSend = { frame ->
+                if (frame.messageId == 0xaa02) channel.queue.addLast(channel.queue.removeLast() + subscribe)
+            }
+            val session = Iap2SenderSession(channel, {}, profile = profile, nanoTime = { channel.time },
+                navigationEnabled = { true }, navigationCue = { cue })
+            session.run(10_000)
+            channel.closeAtNanos = channel.time + 1_000_000_000L
+            session.pumpIncomingForever()
+
+            val ids = channel.sent.map { it.messageId }
+            val hud = channel.sent.filter { it.messageId in 0x5201..0x5204 }.take(2)
+            assertEquals(profile.id, listOf(0x5202, 0x5201), hud.map { it.messageId })
+            assertTrue(profile.id, hud.all { Iap2Csm.parseParams(it.body).first().asU16List() == listOf(42) })
+            assertTrue(profile.id, ids.indexOf(0xaa05) < ids.indexOf(0x5202))
+            if (profile == HeadUnitProfiles.BMW_ID9) assertEquals(0x4300, ids[ids.indexOf(0xaa05) + 1])
+        }
+    }
+
     @Test fun audi5703IdentifiesTheHotspotForFirstConnection() {
         val channel = Channel(legacy = true, model = "MIB3", manufacturer = "Audi", replyWithEndpoint = false)
         assertBluetoothHotspot(channel, HeadUnitProfiles.AUDI_MIB3)

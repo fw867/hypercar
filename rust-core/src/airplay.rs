@@ -1588,6 +1588,51 @@ mod shutdown_tests {
     }
 
     #[tokio::test]
+    async fn diplay_instrument_negotiates_the_display_returned_after_setup() {
+        for (bmw_mgu, id9, early_info) in [(true, false, true), (true, false, false),
+            (false, true, false), (false, false, true)] {
+            let screen = |kind, id| Value::dict(vec![("type", Value::int(kind)), ("uuid", Value::str(id)),
+                ("widthPixels", Value::int(800)), ("heightPixels", Value::int(480))]);
+            let info = Value::dict(vec![("name", Value::str("Beam Pro")), ("displays", Value::array(vec![
+                screen(110, "b7e6c5a0-1111-4000-8000-000000000001"),
+                screen(111, "b7e6c5a0-2222-4000-8000-000000000002"),
+            ]))]);
+            let previous = if early_info { info.clone() } else { Value::dict(vec![]) };
+            let (channel, mut peer) = pair().await;
+            let server = tokio::spawn(async move {
+                let accepted = Value::dict(vec![("enabledFeatures", Value::array(vec![Value::str("altScreen")]))]);
+                let mut requests = Vec::new();
+                for response in [accepted, info] {
+                    let request = read_request(&mut peer).await;
+                    let body = bplist::encode(&response);
+                    peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",
+                        request.cseq().unwrap(), body.len()).as_bytes()).await.unwrap();
+                    peer.write_all(&body).await.unwrap();
+                    requests.push(request);
+                }
+                requests
+            });
+            let offer = if bmw_mgu { crate::cluster_screen::Offer::BmwInstrument }
+                else { crate::cluster_screen::Offer::AwaitingDisplays };
+            setup_and_read_info(&channel, "phone", "name", 1234, true, previous,
+                false, id9, false, bmw_mgu || id9, false, false, None, None, Some(offer), false).await.unwrap();
+            let requests = server.await.unwrap();
+            assert!(requests[0].first_line.starts_with("SETUP "));
+            assert!(requests[1].first_line.starts_with("GET /info "));
+            let request = bplist::parse(&requests[0].body).unwrap();
+            let mut features = video_session_features(false, id9, false, bmw_mgu || id9, false);
+            features.push(Value::str("altScreen"));
+            assert_eq!(request.get("features"), Some(&Value::array(features)));
+            let expected_urls = if bmw_mgu && !early_info { crate::cluster_screen::bmw_instrument_urls() }
+                else { Value::array(vec![Value::str(crate::cluster_screen::MAP_URL)]) };
+            assert_eq!(request.get("altScreenURLs"), Some(&expected_urls));
+            let info_request = bplist::parse(&requests[1].body).unwrap();
+            assert_eq!(info_request.get("altScreenURLs").is_some(), bmw_mgu && !early_info);
+            assert_eq!(channel.cluster_display.get().map(Vec::len), Some(1));
+        }
+    }
+
+    #[tokio::test]
     async fn late_instrument_declaration_requires_an_accepted_offer_and_fresh_info() {
         for (withdraw, peer_accepts, fresh_info) in [
             (false, true, true), (false, false, true), (true, true, true), (false, true, false),
@@ -3744,6 +3789,7 @@ async fn setup_and_read_info(
     emit_log(&format!("AIRPLAY: session device name={device_name} statsCollectionEnabled={request_receiver_stats}"));
     let mut buffered_offered = propose_buffered;
     let mut cluster_offered = cluster.is_some();
+    let bmw_instrument_urls = cluster.as_ref().is_some_and(|offer| offer.advertises_bmw_urls(&previous_info));
     let mut request = bplist::parse(&build_session_setup(device_id, device_name, timing_port, encrypted, mbux, id9, media_compat, request_receiver_stats)).map_err(|e|e.to_string())?;
     if let Value::Dict(fields) = &mut request {
         if bmw && !id9 && !mbux && use_box_bootstrap(true, &previous_info) {
@@ -3765,7 +3811,7 @@ async fn setup_and_read_info(
             *features=Value::array(offer);
         }
         if cluster_offered {
-            let urls = if matches!(cluster, Some(crate::cluster_screen::Offer::BmwInstrument)) {
+            let urls = if bmw_instrument_urls {
                 crate::cluster_screen::bmw_instrument_urls()
             } else { Value::array(vec![Value::str(crate::cluster_screen::MAP_URL)]) };
             fields.push((Value::str("altScreenURLs"), urls));
@@ -3812,8 +3858,7 @@ async fn setup_and_read_info(
     emit_log("AIRPLAY: 会话 SETUP 已接受——读取会话内 /info");
     // MGU22's CopyAltScreenURLs reads the list retained by its /info handler.
     // Send it on the authenticated control connection before RECORD.
-    let advertise_instrument_map = encrypted && cluster_offered &&
-        matches!(cluster, Some(crate::cluster_screen::Offer::BmwInstrument)) &&
+    let advertise_instrument_map = encrypted && cluster_offered && bmw_instrument_urls &&
         crate::cluster_screen::alt_screen_enabled(&setup);
     let (info, info_source) = match fetch_info(channel, advertise_instrument_map).await {
         Ok(value) if value.as_dict().map(|d| !d.is_empty()).unwrap_or(false) => {

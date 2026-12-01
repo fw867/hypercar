@@ -35,14 +35,17 @@ internal class BluetoothMacLookup(private val read: () -> String?) {
 }
 
 internal object BluetoothMac {
-    private val macPattern = Regex("([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")
+    private val settingsValue = Regex("""(?:^|[,\s])value=([^,\s]+)""")
     private val lookup = BluetoothMacLookup {
         PhoneIdentitySnapshot.normalize(localAddress()) ?: ShizukuTools.readBluetoothAddress().let {
-            if (it.ok) macPattern.find(it.out)?.value else null
+            if (it.ok) addressFromSettings(it.out) else null
         }
     }
 
     suspend fun resolve(): String? = lookup.resolve()
+
+    internal fun addressFromSettings(output: String): String? =
+        PhoneIdentitySnapshot.normalize(settingsValue.find(output)?.groupValues?.get(1) ?: output)
 
     @Suppress("DEPRECATION")
     private fun localAddress(): String? = runCatching {

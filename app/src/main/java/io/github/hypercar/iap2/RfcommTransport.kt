@@ -1,12 +1,14 @@
 package io.github.hypercar.iap2
 
 import io.github.hypercar.navigation.HudSourceWrites
+import io.github.hypercar.net.PhoneIdentitySnapshot
 import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.io.OutputStream
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -267,6 +269,53 @@ internal class RfcommConnections<S : Closeable> {
     val current = AtomicReference<RfcommTransport<S>?>()
     val pending = AtomicReference<RfcommTransport<S>?>()
     private val awaitingHandshake = mutableSetOf<RfcommTransport<S>>()
+    private data class ReportedIdentity<S : Closeable>(val owner: RfcommTransport<S>, val receiver: String?,
+        val hasEndpoint: () -> Boolean, var handedOff: Boolean = false)
+    private var reportedIdentity: ReportedIdentity<S>? = null
+    private var identityRevision = 0L
+
+    /** A hardware lookup can cross teardown. Publish only the result for the owner's current round. */
+    fun phoneIdentityFor(owner: RfcommTransport<S>, receiver: String?, hasEndpoint: () -> Boolean,
+                         resolve: () -> PhoneIdentitySnapshot.Identity): PhoneIdentitySnapshot.Identity {
+        fun checkOwner() {
+            if (session.get() !== owner || owner.localStopRequested || owner.endedByIo)
+                throw InterruptedIOException("RFCOMM identity owner retired")
+        }
+        while (true) {
+            val revision = synchronized(this) { checkOwner(); identityRevision }
+            val identity = try { resolve() } catch (e: CancellationException) {
+                if (synchronized(this) { revision == identityRevision }) throw e
+                continue
+            }
+            synchronized(this) {
+                checkOwner()
+                if (identityRevision == revision) {
+                    reportedIdentity = ReportedIdentity(owner, receiver, hasEndpoint)
+                    return identity
+                }
+            }
+        }
+    }
+
+    @Synchronized fun invalidatePhoneIdentity(retired: RfcommClose?, snapshot: PhoneIdentitySnapshot,
+                                              keepListening: Boolean = true) {
+        identityRevision++
+        val pin = reportedIdentity
+        val owner = pin?.owner
+        val live = owner != null && session.get() === owner && !owner.endedByIo
+        // An EOF can leave an accepted endpoint in the handoff inbox for exactly one successor attempt.
+        val eligible = owner != null && !owner.localStopRequested &&
+            (live || !pin.handedOff && pin.hasEndpoint()) && (retired == null ||
+            owner.registration > retired.registrationCutoff && owner.registration != retired.exactRegistration)
+        if (keepListening && pin != null && eligible) {
+            snapshot.invalidateForRfcomm(pin.receiver)
+            pin.handedOff = true
+            if (!live) reportedIdentity = null
+        } else {
+            reportedIdentity = null
+            snapshot.invalidate()
+        }
+    }
 
     @Synchronized fun register(socket: S): RfcommTransport<S> =
         RfcommTransport(socket, ::removePendingHandshake).also { awaitingHandshake.add(it) }
@@ -276,6 +325,7 @@ internal class RfcommConnections<S : Closeable> {
     }
 
     @Synchronized fun admit(owner: RfcommTransport<S>) {
+        reportedIdentity = null
         session.set(owner)
         current.set(owner)
         awaitingHandshake.remove(owner)

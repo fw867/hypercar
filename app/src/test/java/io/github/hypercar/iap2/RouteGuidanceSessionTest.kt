@@ -6,6 +6,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RouteGuidanceSessionTest {
+    @Test fun bmwTripRequirementReturnsWhenDiPlayIdentificationIsMissingOrContradictory() {
+        val receive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2))
+        val model = Iap2Csm.string(Iap2Messages.IDENT_MODEL, "DiPlay")
+        val manufacturer = Iap2Csm.string(Iap2Messages.IDENT_MANUFACTURER, "DiPlay")
+        val bmw = Iap2Csm.string(Iap2Messages.IDENT_MANUFACTURER, "BMW Group")
+        val valid = Iap2Messages.parseIdentification(model + manufacturer + receive)
+        val partialTrip = cue.copy(sourceName = "CarWith", requiresCompleteTrip = true)
+        val malformedReceive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52))
+        for (identity in listOf(receive, model + receive, manufacturer + receive, model + bmw + receive,
+            model + manufacturer + bmw + receive, model + manufacturer + malformedReceive,
+            model + manufacturer + receive + byteArrayOf(0))) {
+            val session = RouteGuidanceSession(requiresTripMetadata = true) {}
+            session.declareReceiveSupport(valid)
+            session.handle(start(42))
+            val pending = session.queuedUpdates(0, true, partialTrip)
+            assertTrue(pending.any { it.frame.messageId == 0x5202 && it.canStart() })
+
+            session.declareReceiveSupport(Iap2Messages.parseIdentification(identity))
+            assertTrue(pending.none { it.canStart() })
+            assertTrue(session.updates(1_100, true, partialTrip).none { it.messageId == 0x5202 })
+        }
+    }
+
     @Test fun unmarkedCarLifeSourceDoesNotInheritXiaomiTripRequirement() {
         val session = RouteGuidanceSession(requiresTripMetadata = true) {}
         session.handle(start(1))

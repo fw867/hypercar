@@ -1402,6 +1402,27 @@ class WifiIap2ProtocolTest {
         assertEquals(listOf(0x5202, 0x5201), car.message(0x1234).map { it.messageId })
     }
 
+    @Test fun diPlayWifiHudFollowsItsOwnComponentSubscriptionOnEachSelectedProfile() {
+        val receive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2))
+        for (profile in listOf("bmw_id85", "bmw_id9", "winplay")) {
+            val car = Car(profileId = profile)
+            car.navigationAllowed = true
+            car.navigationCue = io.github.hypercar.navigation.NavigationCue("右转", 2, 100,
+                sourceName = "CarWith", requiresCompleteTrip = true)
+            car.ready(Iap2Csm.string(Iap2Messages.IDENT_MODEL, "DiPlay") +
+                Iap2Csm.string(Iap2Messages.IDENT_MANUFACTURER, "DiPlay") + receive)
+            assertTrue(profile, car.authenticationOutput.none { it.messageId in 0x5201..0x5204 })
+            val component = Iap2Csm.u16(0, 42)
+            val hud = car.message(0x5200, component)
+            assertEquals(profile, listOf(0x5202, 0x5201), hud.map { it.messageId })
+            assertTrue(profile, hud.all { Iap2Csm.parseParams(it.body).first().asU16List() == listOf(42) })
+            car.message(0x5203, component)
+            car.navigationCue = io.github.hypercar.navigation.NavigationCue("左转", 1, 50)
+            car.time += 2_000
+            assertTrue(profile, car.message(0x1234).none { it.messageId in 0x5201..0x5204 })
+        }
+    }
+
     @Test fun largeHudBatchObservesCapacityAndOnlyFinishesTheStartedCsmAfterStop() {
         val car = Car(packetLength = 32, profileId = "bmw_id85")
         val receive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2, 0x52, 4))
