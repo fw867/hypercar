@@ -96,6 +96,7 @@ class YadeaProjectionService : Service() {
         val apSsid = intent.getStringExtra(EXTRA_AP_SSID)
         val apPsk = intent.getStringExtra(EXTRA_AP_PSK)
         val apBssid = intent.getStringExtra(EXTRA_AP_BSSID)
+        val bluetoothAddress = intent.getStringExtra(EXTRA_BLUETOOTH_ADDRESS)
         val source = YadeaSource.entries.firstOrNull { it.name == intent.getStringExtra(EXTRA_SOURCE) }
         val scanner = pendingP2p.getAndSet(null)
         if ((host == null && peer == null && apSsid == null) || source == null) {
@@ -113,7 +114,7 @@ class YadeaProjectionService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val next = Session(host, peer, scanner, source, route, stopTicket, apSsid, apPsk, apBssid)
+        val next = Session(host, peer, scanner, source, route, stopTicket, apSsid, apPsk, apBssid, bluetoothAddress)
         session = next
         current.set(next)
         if (state.value.link == LinkState.Stopping) next.requestStop()
@@ -172,6 +173,7 @@ class YadeaProjectionService : Service() {
         private val apSsid: String?,
         private val apPsk: String?,
         private val apBssid: String?,
+        private val bluetoothAddress: String?,
     ) {
         private val stopping = AtomicBoolean(false)
         private val connected = AtomicBoolean(false)
@@ -406,7 +408,9 @@ class YadeaProjectionService : Service() {
                         jpeg.getAndSet(null)?.let { frame ->
                             transport.sendJpeg(frame)
                             nextFrameAt = nowNs + intervalNs
-                            lastFrame.set(SystemClock.elapsedRealtime())
+                            if (lastFrame.getAndSet(SystemClock.elapsedRealtime()) == 0L && !stopping.get()) {
+                                rememberInstrument()
+                            }
                             if (state.value.link is LinkState.Negotiating) update {
                                 if (it.link is LinkState.Negotiating) {
                                     it.copy(link = LinkState.Connected("雅迪仪表", System.currentTimeMillis()),
@@ -450,6 +454,18 @@ class YadeaProjectionService : Service() {
             return outcome
         }
 
+        private fun rememberInstrument() {
+            val address = bluetoothAddress ?: return
+            when {
+                peer != null -> SettingsStore.yadea.rememberTarget(
+                    YadeaConnectionMode.P2p, address, YadeaRememberedTarget(peer.name, peer.address),
+                )
+                apSsid != null -> SettingsStore.yadea.rememberTarget(
+                    YadeaConnectionMode.Ap, address, YadeaRememberedTarget(apSsid, apBssid),
+                )
+            }
+        }
+
         private fun launchCarWith() {
             launchScope.launch {
                 if (stopping.get()) return@launch
@@ -484,6 +500,7 @@ class YadeaProjectionService : Service() {
         private const val EXTRA_AP_SSID = "ap_ssid"
         private const val EXTRA_AP_PSK = "ap_psk"
         private const val EXTRA_AP_BSSID = "ap_bssid"
+        private const val EXTRA_BLUETOOTH_ADDRESS = "vehicle_bluetooth_address"
         private const val EXTRA_ROUTE = "route"
         private const val ACTION_STOP = "io.github.hypercar.yadea.STOP"
         private val current = AtomicReference<YadeaProjectionService.Session?>()
@@ -504,8 +521,14 @@ class YadeaProjectionService : Service() {
             begin(context, source, host, null, null)
         }
 
-        internal fun startP2p(context: Context, source: YadeaSource, peer: YadeaP2pPeer, scanner: YadeaP2p) {
-            begin(context, source, null, peer, scanner)
+        internal fun startP2p(
+            context: Context,
+            source: YadeaSource,
+            peer: YadeaP2pPeer,
+            scanner: YadeaP2p,
+            bluetoothAddress: String? = null,
+        ) {
+            begin(context, source, null, peer, scanner, bluetoothAddress = bluetoothAddress)
         }
 
         internal fun startAp(
@@ -514,8 +537,9 @@ class YadeaProjectionService : Service() {
             ssid: String,
             password: String,
             bssid: String?,
+            bluetoothAddress: String? = null,
         ) {
-            begin(context, source, null, null, null, ssid, password, bssid)
+            begin(context, source, null, null, null, ssid, password, bssid, bluetoothAddress)
         }
 
         private fun begin(
@@ -527,6 +551,7 @@ class YadeaProjectionService : Service() {
             apSsid: String? = null,
             apPsk: String? = null,
             apBssid: String? = null,
+            bluetoothAddress: String? = null,
         ) {
             val ip = host?.trim().orEmpty()
             if (state.value.active) {
@@ -547,6 +572,7 @@ class YadeaProjectionService : Service() {
             state.value = YadeaSessionState(link = LinkState.Negotiating("正在启动投屏…"))
             val intent = Intent(context, YadeaProjectionService::class.java)
                 .putExtra(EXTRA_SOURCE, source.name).putExtra(EXTRA_ROUTE, route ?: -1)
+            if (bluetoothAddress != null) intent.putExtra(EXTRA_BLUETOOTH_ADDRESS, bluetoothAddress)
             when {
                 apSsid != null -> intent.putExtra(EXTRA_AP_SSID, apSsid).putExtra(EXTRA_AP_PSK, apPsk.orEmpty())
                     .also { if (apBssid != null) it.putExtra(EXTRA_AP_BSSID, apBssid) }

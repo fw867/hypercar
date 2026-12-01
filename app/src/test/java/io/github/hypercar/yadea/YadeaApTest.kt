@@ -8,6 +8,21 @@ import org.junit.Test
 
 class YadeaApTest {
     @Test
+    fun `instrument recommendation uses the original Bluetooth name after renaming`() {
+        val device = YadeaBleDevice("YD02030405", "AA:01:02:03:04:05", "我的电动车")
+        assertTrue(device.matchesInstrumentName("yd02030405ICM"))
+        assertFalse(device.matchesInstrumentName("我的电动车ICM"))
+    }
+
+    @Test
+    fun `a same name from a different address cannot reuse a remembered target`() {
+        val target = YadeaRememberedTarget("YD02030405ICM", "AA:01:02:03:04:05")
+        assertTrue(target.matches("YD02030405ICM", "aa:01:02:03:04:05"))
+        assertFalse(target.matches("YD02030405ICM", "AA:01:02:03:04:06"))
+        assertFalse(target.copy(address = null).matches("YD02030405ICM", "AA:01:02:03:04:05"))
+    }
+
+    @Test
     fun `matches yadea instrument name`() {
         assertTrue(matchesYadeaName("YD02030405ICM"))
         assertTrue(matchesYadeaName("yd0000icm"))

@@ -19,6 +19,7 @@ import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
 import android.util.Log
+import io.github.hypercar.bluetooth.BtProfiles
 import io.github.hypercar.settings.SettingsStore
 import java.io.Closeable
 import java.io.IOException
@@ -38,10 +39,13 @@ internal data class YadeaApCandidate(val ssid: String, val bssid: String, val pa
 /** Wi-Fi credentials derived from a paired Bluetooth device's MAC. */
 internal data class YadeaApProfile(val ssid: String, val password: String, val wifiMac: String)
 
-internal data class YadeaBleDevice(val name: String, val address: String)
+internal data class YadeaBleDevice(val name: String, val address: String, val label: String = name)
 
 internal fun matchesYadeaName(name: String): Boolean =
     name.length >= 5 && name.startsWith("YD", ignoreCase = true) && name.endsWith("ICM", ignoreCase = true)
+
+internal fun YadeaBleDevice.matchesInstrumentName(name: String): Boolean =
+    this.name != address && name.equals("${this.name}ICM", ignoreCase = true)
 
 internal object YadeaAp {
     const val TARGET_IP = "192.168.7.1"
@@ -113,9 +117,17 @@ internal object YadeaAp {
             val address = runCatching { device.address }.getOrNull()?.trim().orEmpty().uppercase(Locale.US)
                 .takeIf(::validMac) ?: return@mapNotNull null
             val name = runCatching { device.name }.getOrNull()?.trim().orEmpty().ifBlank { address }
-            YadeaBleDevice(name, address)
-        }.distinctBy { it.address }.sortedBy { it.name.lowercase(Locale.US) }
+            val label = runCatching { device.alias }.getOrNull()?.trim().orEmpty().ifBlank { name }
+            YadeaBleDevice(name, address, label)
+        }.distinctBy { it.address }.sortedBy { it.label.lowercase(Locale.US) }
     }
+
+    suspend fun connectedBondedDevices(context: Context): List<YadeaBleDevice> =
+        withContext(Dispatchers.IO) {
+            bondedDevices(context).filter { device ->
+                BtProfiles.connectedNames(context, device.address).isNotEmpty()
+            }
+        }
 
     private fun validMac(address: String): Boolean =
         MAC.matches(address) && !address.equals("02:00:00:00:00:00", ignoreCase = true) &&

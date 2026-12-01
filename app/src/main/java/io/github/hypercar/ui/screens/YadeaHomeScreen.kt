@@ -1,7 +1,6 @@
 package io.github.hypercar.ui.screens
 
 import android.Manifest
-import android.content.Context
 import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -39,6 +38,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import io.github.hypercar.headunit.ElectricVehicleProfile
+import io.github.hypercar.core.LinkState
 import io.github.hypercar.net.SpecifierPermissions
 import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.session.HyperCarRepo
@@ -63,6 +63,7 @@ import io.github.hypercar.yadea.YadeaProjectionService
 import io.github.hypercar.yadea.YadeaSessionState
 import io.github.hypercar.yadea.YadeaSource
 import io.github.hypercar.yadea.matchesYadeaName
+import io.github.hypercar.yadea.matchesInstrumentName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -77,6 +78,21 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
     val mode = remember(revision) { SettingsStore.yadea.connectionMode }
     var showScan by remember(mode, source) { mutableStateOf(false) }
     var showApScan by remember(mode, source) { mutableStateOf(false) }
+    var allowAutomaticMatch by remember(mode, source) { mutableStateOf(true) }
+    var automaticAttempt by remember(mode, source) { mutableStateOf(false) }
+    LaunchedEffect(state.link, automaticAttempt) {
+        if (!automaticAttempt) return@LaunchedEffect
+        when (state.link) {
+            is LinkState.Failed -> {
+                automaticAttempt = false
+                allowAutomaticMatch = false
+                showScan = mode == YadeaConnectionMode.P2p
+                showApScan = mode == YadeaConnectionMode.Ap
+            }
+            is LinkState.Connected, LinkState.Stopping, LinkState.Idle -> automaticAttempt = false
+            else -> Unit
+        }
+    }
     val sourceAvailable = when (source) {
         YadeaSource.CarWith -> startup.carWithInstalled
         YadeaSource.SystemCarLife -> source.installed(context)
@@ -101,14 +117,14 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
             profileLabel = "雅迪仪表 · ${mode.label}",
             profileId = ElectricVehicleProfile.Yadea.id,
             idleHint = when (mode) {
-                YadeaConnectionMode.P2p -> "启动后扫描并选择仪表。"
-                YadeaConnectionMode.Ap -> "启动后扫描仪表 AP 或选择已配对的蓝牙设备。"
+                YadeaConnectionMode.P2p, YadeaConnectionMode.Ap -> "启动后匹配已连接的雅迪车辆。"
                 else -> "手机接入仪表 Wi-Fi 后启动连接。"
             },
             connectedLabel = "投屏中",
             manualRetryHint = "检查仪表网络和导航来源后重试。",
             onStartClick = {
                 if (source != null && startBlocked == null && !YadeaProjectionService.sessionState.value.active) {
+                    allowAutomaticMatch = true
                     when (mode) {
                         YadeaConnectionMode.P2p -> showScan = true
                         YadeaConnectionMode.Ap -> showApScan = true
@@ -134,26 +150,39 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
                 horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(16.dp)) { ConnectionCard() }
-                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { PreviewPanel(state) }
+                Column(
+                    Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    PreviewPanel(state)
+                    YadeaAudioOutputPanel(sectionTitle = "输出设备")
+                }
             }
         } else {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 ConnectionCard()
-                if (showPreview) PreviewPanel(state)
+                if (showPreview) {
+                    PreviewPanel(state)
+                    YadeaAudioOutputPanel(sectionTitle = "输出设备")
+                }
             }
         }
     }
     if (showScan && source != null && !state.active) {
-        P2pScanDialog(onDismiss = { showScan = false }, onSelect = { peer, scanner ->
+        P2pScanDialog(allowAutomaticMatch, onDismiss = { showScan = false }, onSelect = { peer, scanner, address, automatic ->
             showScan = false
-            YadeaProjectionService.startP2p(context, source, peer, scanner)
+            YadeaProjectionService.startP2p(context, source, peer, scanner, address)
+            automaticAttempt = automatic
         })
     }
     if (showApScan && source != null && !state.active) {
-        ApConnectionDialog(onDismiss = { showApScan = false }, onSelect = { ssid, password, bssid ->
+        ApConnectionDialog(allowAutomaticMatch, onDismiss = { showApScan = false }, onSelect = { selection ->
             showApScan = false
-            YadeaProjectionService.startAp(context, source, ssid, password, bssid)
+            YadeaProjectionService.startAp(
+                context, source, selection.ssid, selection.password, selection.bssid, selection.bluetoothAddress,
+            )
+            automaticAttempt = selection.automatic
         })
     }
 }
@@ -177,7 +206,11 @@ private fun PreviewPanel(state: YadeaSessionState) {
 }
 
 @Composable
-private fun P2pScanDialog(onDismiss: () -> Unit, onSelect: (YadeaP2pPeer, YadeaP2p) -> Unit) {
+private fun P2pScanDialog(
+    allowAutomaticMatch: Boolean,
+    onDismiss: () -> Unit,
+    onSelect: (YadeaP2pPeer, YadeaP2p, bluetoothAddress: String?, automatic: Boolean) -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val permissions = remember { YadeaP2p.permissions() }
@@ -190,6 +223,31 @@ private fun P2pScanDialog(onDismiss: () -> Unit, onSelect: (YadeaP2pPeer, YadeaP
     var scanJob by remember { mutableStateOf<Job?>(null) }
     val scanner = remember(context) { YadeaP2p(context) }
     var handedOff by remember(scanner) { mutableStateOf(false) }
+    var bluetoothGranted by remember { mutableStateOf(hasBluetoothConnect(context)) }
+    val bluetoothLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        bluetoothGranted = hasBluetoothConnect(context)
+    }
+    val vehicle = connectedYadeaVehicle(bluetoothGranted)
+    val saved = vehicle?.let { SettingsStore.yadea.rememberedTarget(YadeaConnectionMode.P2p, it.address) }
+    val rememberedPeer = peers.singleOrNull { saved?.matches(it.name, it.address) == true }
+    val recommendedPeer = rememberedPeer?.takeIf { it in visiblePeers }
+        ?: visiblePeers.singleOrNull { vehicle?.matchesInstrumentName(it.name) == true }
+
+    fun connect(peer: YadeaP2pPeer, automatic: Boolean) {
+        if (selecting) return
+        selecting = true
+        val address = vehicle?.address
+        scanner.finishScanForConnection()
+        scope.launch {
+            scanJob?.cancelAndJoin()
+            handedOff = true
+            onSelect(peer, scanner, address, automatic)
+        }
+    }
+
+    LaunchedEffect(rememberedPeer, scanning) {
+        if (allowAutomaticMatch && scanning && rememberedPeer != null) connect(rememberedPeer, automatic = true)
+    }
 
     fun startScan() {
         if (scanning || selecting) return
@@ -234,23 +292,24 @@ private fun P2pScanDialog(onDismiss: () -> Unit, onSelect: (YadeaP2pPeer, YadeaP
         text = {
             Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
                 InstrumentNameFilter(filterNames, enabled = !selecting)
+                if (!allowAutomaticMatch) Text("自动连接失败，请选择仪表。")
+                VehicleForMatching(vehicle, bluetoothGranted, enabled = !selecting) {
+                    bluetoothLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                }
                 Text(error ?: when {
                     selecting -> "正在连接所选仪表…"
                     scanning -> "正在扫描。请先让仪表开启投屏 Wi-Fi Direct。"
                     visiblePeers.isEmpty() -> if (filterNames) "未发现 YD…ICM 仪表。" else "未发现 Wi-Fi Direct 设备。"
                     else -> "选择要连接的仪表。"
                 })
-                visiblePeers.forEach { peer ->
-                    TextButton(enabled = !selecting, onClick = {
-                        selecting = true
-                        scanner.finishScanForConnection()
-                        scope.launch {
-                            scanJob?.cancelAndJoin()
-                            handedOff = true
-                            onSelect(peer, scanner)
-                        }
-                    }, modifier = Modifier.fillMaxWidth()) {
-                        Text("${peer.name} · ${peer.address}")
+                visiblePeers.sortedByDescending { it == recommendedPeer }.forEach { peer ->
+                    TextButton(
+                        enabled = !selecting,
+                        onClick = { connect(peer, automatic = false) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        val label = if (peer == recommendedPeer) "确认连接 ${peer.name}" else peer.name
+                        Text("$label · ${peer.address}")
                     }
                 }
             }
@@ -262,8 +321,9 @@ private fun P2pScanDialog(onDismiss: () -> Unit, onSelect: (YadeaP2pPeer, YadeaP
 
 @Composable
 private fun ApConnectionDialog(
+    allowAutomaticMatch: Boolean,
     onDismiss: () -> Unit,
-    onSelect: (ssid: String, password: String, bssid: String?) -> Unit,
+    onSelect: (ApSelection) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -280,6 +340,14 @@ private fun ApConnectionDialog(
     var showLocationSettings by remember { mutableStateOf(false) }
     var scanJob by remember { mutableStateOf<Job?>(null) }
     val scanner = remember(context) { YadeaApScanner(context) }
+    val vehicle = connectedYadeaVehicle(bluetoothGranted)
+    val profile = vehicle?.let { YadeaAp.profileFromBleMac(it.address) }
+    val saved = vehicle?.let { SettingsStore.yadea.rememberedTarget(YadeaConnectionMode.Ap, it.address) }
+    val canScan = YadeaAp.scanBlockReason(context) == null
+    val savedProfile = profile?.takeIf { saved?.address == null && saved?.name == it.ssid }
+    val recommended = visibleCandidates.singleOrNull { saved?.matches(it.ssid, it.bssid) == true }
+        ?: visibleCandidates.singleOrNull { vehicle?.matchesInstrumentName(it.ssid) == true }
+        ?: visibleCandidates.singleOrNull { it.ssid.equals(profile?.ssid, ignoreCase = true) }
 
     val bluetoothLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         bluetoothGranted = hasBluetoothConnect(context)
@@ -325,7 +393,7 @@ private fun ApConnectionDialog(
         connectionError = SpecifierPermissions.degradeBlockReason(context)
         if (connectionError == null) {
             scanJob?.cancel()
-            onSelect(selection.ssid, selection.password, selection.bssid)
+            onSelect(selection)
         }
     }
     val connectionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -345,12 +413,37 @@ private fun ApConnectionDialog(
         }
     }
 
+    LaunchedEffect(vehicle, saved) {
+        if (vehicle == null || pending != null) return@LaunchedEffect
+        if (allowAutomaticMatch && saved != null && SpecifierPermissions.isReady(context)) {
+            val password = saved.address?.let { YadeaAp.passwordFromAp(saved.name, it) }
+                ?: savedProfile?.password
+            if (password != null) {
+                connect(ApSelection(saved.name, password, saved.address, vehicle.address, automatic = true))
+                return@LaunchedEffect
+            }
+        }
+        if (!scanStarted && canScan) startScan()
+    }
+
+    LaunchedEffect(savedProfile, scanning, scanError, candidates) {
+        if (!allowAutomaticMatch || savedProfile == null || scanning || scanError != null || pending != null ||
+            !SpecifierPermissions.isReady(context)
+        ) return@LaunchedEffect
+        val candidate = candidates.singleOrNull { it.ssid == savedProfile.ssid } ?: return@LaunchedEffect
+        connect(ApSelection(candidate.ssid, savedProfile.password, candidate.bssid, vehicle.address, automatic = true))
+    }
+
     AlertDialog(
         onDismissRequest = { if (pending == null) onDismiss() },
         title = { Text("连接雅迪仪表 AP") },
         text = {
             Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
                 InstrumentNameFilter(filterNames, enabled = pending == null)
+                if (!allowAutomaticMatch) Text("自动连接失败，请选择仪表。")
+                VehicleForMatching(vehicle, bluetoothGranted, enabled = pending == null) {
+                    bluetoothLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                }
                 connectionError?.let {
                     Text(it, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                     if (!showLocationSettings && !SpecifierPermissions.isLocationEnabled(context)) {
@@ -368,34 +461,34 @@ private fun ApConnectionDialog(
                 if (showLocationSettings) {
                     TextButton(onClick = { AppPermissions.openLocationSettings(context) }) { Text("打开系统定位设置") }
                 }
-                visibleCandidates.forEach { candidate ->
+                visibleCandidates.sortedByDescending { it == recommended }.forEach { candidate ->
                     TextButton(
                         enabled = pending == null,
-                        onClick = { select(ApSelection(candidate.ssid, candidate.password, candidate.bssid)) },
+                        onClick = {
+                            select(ApSelection(candidate.ssid, candidate.password, candidate.bssid, vehicle?.address))
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("${candidate.ssid} · ${candidate.rssi} dBm")
+                        val label = if (candidate == recommended) "确认连接 ${candidate.ssid}" else candidate.ssid
+                        Text("$label · ${candidate.rssi} dBm")
                     }
                 }
                 Spacer(Modifier.height(8.dp))
                 Text("已配对蓝牙设备", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
-                if (!bluetoothGranted) {
-                    TextButton(enabled = pending == null, onClick = {
-                        bluetoothLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
-                    }) { Text("授权查看已配对设备") }
-                } else if (bonded.isEmpty()) {
+                if (bluetoothGranted && bonded.isEmpty()) {
                     Text("未找到已配对设备。", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                 }
-                bonded.forEach { device ->
+                bonded.sortedByDescending { it.address == vehicle?.address }.forEach { device ->
                     TextButton(enabled = pending == null, onClick = {
                         val profile = YadeaAp.profileFromBleMac(device.address)
                         if (profile == null) {
                             connectionError = "无法从该设备 MAC 派生热点信息。"
                         } else {
-                            select(ApSelection(profile.ssid, profile.password, null))
+                            select(ApSelection(profile.ssid, profile.password, null, device.address))
                         }
                     }, modifier = Modifier.fillMaxWidth()) {
-                        Text("${device.name} · ${device.address}")
+                        val label = if (device.address == vehicle?.address) "确认连接 ${device.label}" else device.label
+                        Text("$label · ${device.address}")
                     }
                 }
             }
@@ -409,10 +502,48 @@ private fun ApConnectionDialog(
     )
 }
 
-private data class ApSelection(val ssid: String, val password: String, val bssid: String?)
+private data class ApSelection(
+    val ssid: String,
+    val password: String,
+    val bssid: String?,
+    val bluetoothAddress: String? = null,
+    val automatic: Boolean = false,
+)
 
-private fun hasBluetoothConnect(context: Context): Boolean =
+@Composable
+private fun connectedYadeaVehicle(bluetoothGranted: Boolean): YadeaBleDevice? {
+    val context = LocalContext.current
+    var vehicle by remember(context, bluetoothGranted) { mutableStateOf<YadeaBleDevice?>(null) }
+    LaunchedEffect(context, bluetoothGranted) {
+        vehicle = if (bluetoothGranted) {
+            YadeaAp.connectedBondedDevices(context).singleOrNull()
+        } else {
+            null
+        }
+    }
+    return vehicle
+}
+
+private fun hasBluetoothConnect(context: android.content.Context): Boolean =
     ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+
+@Composable
+private fun VehicleForMatching(
+    vehicle: YadeaBleDevice?,
+    bluetoothGranted: Boolean,
+    enabled: Boolean,
+    onRequestBluetooth: () -> Unit,
+) {
+    if (!bluetoothGranted) {
+        TextButton(enabled = enabled, onClick = onRequestBluetooth) { Text("授权蓝牙以匹配车辆") }
+    } else if (vehicle != null) {
+        Text(
+            "当前车辆 ${vehicle.label}。选择的仪表将在投屏成功后与这台车关联。",
+            color = TextSecondary,
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+}
 
 @Composable
 private fun InstrumentNameFilter(checked: Boolean, enabled: Boolean) {
