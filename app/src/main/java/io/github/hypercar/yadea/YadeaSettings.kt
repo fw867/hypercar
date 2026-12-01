@@ -4,14 +4,17 @@ import android.content.Context
 import android.content.SharedPreferences
 import io.github.hypercar.session.StartupRequirements
 import io.github.hypercar.settings.ProjectionTarget
+import io.github.hypercar.shizuku.ShizukuTools
 import java.util.Locale
 import org.json.JSONObject
 
 internal enum class YadeaSource(val key: String, val title: String) {
+    SelfDraw("car_ui", "自绘界面"),
     CarWith("carwith", "CarWith"),
     SystemCarLife("system_carlife", "CarLife+");
 
     fun installed(context: Context): Boolean = when (this) {
+        SelfDraw -> ShizukuTools.isReady
         CarWith -> StartupRequirements.carWithInstalled(context)
         SystemCarLife -> StartupRequirements.systemCarLifePackage(context) != null
     }

@@ -1,6 +1,6 @@
 # HyperCar
 
-让 Android 手机连接无线 CarPlay 车机或雅迪仪表，将地图、音乐和应用画面送到车机屏幕，并转发声音与触摸操作。无线 CarPlay 支持 **自绘车机 UI**、**小米 CarWith** 和 **系统 CarLife+** 三种画面来源。雅迪仪表支持 CarWith 和 CarLife+ 导航投屏，可在手机预览上操作。
+让 Android 手机连接无线 CarPlay 车机或雅迪仪表，将地图、音乐和应用画面送到车机屏幕，并转发声音与触摸操作。无线 CarPlay 支持 **自绘车机 UI**、**小米 CarWith** 和 **系统 CarLife+** 三种画面来源；雅迪仪表也可使用自绘界面、CarWith 或 CarLife+ 导航投屏，并在手机预览上操作。
 
 [下载 APK](https://github.com/fw867/hypercar/releases/latest) · [使用与开发文档](docs/README.md) · [验证范围](docs/VALIDATION.md) · [反馈问题](https://github.com/fw867/hypercar/issues)
 
@@ -67,7 +67,7 @@ CarWith 是否可用取决于系统是否提供该组件，不仅取决于手机
 ## 雅迪仪表投屏
 
 1. 在「设置 → 我的车机 → 车机档案 → 电动车」打开「雅迪仪表」，选择「使用雅迪仪表」，再选择「AP 扫描」「P2P 扫描」或「手动 IP」。手动 IP 默认填写 `192.168.7.1`，先让手机接入仪表网络，再按需修改。
-2. 在「雅迪仪表」选择 CarWith 或 CarLife+，回主页点「启动连接」。AP 模式下可扫描 `YD…ICM` 热点，或选择已配对的蓝牙设备由 MAC 派生热点；P2P 模式下，请先在仪表上开启投屏 Wi-Fi Direct，再从扫描结果中选择仪表。
+2. 在「设置 → 画面与声音 → 画面来源」选择自绘界面、CarWith 或 CarLife+，再回到主页点「启动连接」。自绘界面需要 Shizuku 授权。AP 模式下可扫描 `YD…ICM` 热点，或选择已配对的蓝牙设备由 MAC 派生热点；P2P 模式下，请先在仪表上开启投屏 Wi-Fi Direct，再从扫描结果中选择仪表。
 3. 使用 CarLife+ 时，按主页提示点「打开手机车联」，进入 CarLife+ 无线连接页开始连接，再返回 HyperCar。出画后，直接在主页的「手机导航预览」上点按或拖动。结束时可在主页或前台通知中停止投屏。
 
 手动 IP 模式下，可在「雅迪仪表」点「Ping 仪表」。如果仪表未回应 Ping 或手机系统不允许应用发出 Ping，HyperCar 会继续尝试连接投屏端口 `TCP 8888`，并分别显示结果。

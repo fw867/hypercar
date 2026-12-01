@@ -22,6 +22,8 @@ import android.view.MotionEvent
 import io.github.hypercar.R
 import io.github.hypercar.core.LinkState
 import io.github.hypercar.core.RustCoreBridge
+import io.github.hypercar.carui.CarHomeActivity
+import io.github.hypercar.carui.CarUiCaster
 import io.github.hypercar.session.CarWithEntryGate
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.settings.ProjectionTarget
@@ -185,6 +187,7 @@ class YadeaProjectionService : Service() {
         private val requestedRoute = AtomicReference(route)
         private val sourceSize = AtomicReference<Pair<Int, Int>?>()
         private val previewReady = AtomicBoolean(false)
+        private val selfDrawAudioFormat = AtomicReference<Pair<Int, Int>?>(null)
         private val launchScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         @Volatile private var owner = 0L
         @Volatile private var audio: YadeaAudio? = null
@@ -220,6 +223,13 @@ class YadeaProjectionService : Service() {
         fun touch(action: Int, x: Float, y: Float): Boolean {
             val (width, height) = sourceSize.get() ?: return false
             if (stopping.get() || !previewReady.get()) return false
+            if (source == YadeaSource.SelfDraw) {
+                val activity = CarHomeActivity.instance ?: return false
+                val pixelX = (x.coerceIn(0f, 1f) * width).toInt().coerceAtMost(width - 1)
+                val pixelY = (y.coerceIn(0f, 1f) * height).toInt().coerceAtMost(height - 1)
+                activity.dispatchYadeaTouch(action, pixelX, pixelY)
+                return true
+            }
             val accepted = RustCoreBridge.nativeYadeaTouch(owner, action,
                 (x.coerceIn(0f, 1f) * width).toInt().coerceAtMost(width - 1),
                 (y.coerceIn(0f, 1f) * height).toInt().coerceAtMost(height - 1))
@@ -303,8 +313,11 @@ class YadeaProjectionService : Service() {
                 val scale = minOf(1.0, 2560.0 / maxOf(display.width, display.height))
                 val sourceWidth = ((display.width * scale).toInt() / 2 * 2).coerceAtLeast(2)
                 val sourceHeight = ((display.height * scale).toInt() / 2 * 2).coerceAtLeast(2)
-                val waiting = if (source == YadeaSource.SystemCarLife)
-                    "请在手机车联中打开 CarLife+ 无线连接，然后返回此页。" else "正在启动 CarWith…"
+                val waiting = when (source) {
+                    YadeaSource.SelfDraw -> "正在启动自绘界面…"
+                    YadeaSource.SystemCarLife -> "请在手机车联中打开 CarLife+ 无线连接，然后返回此页。"
+                    YadeaSource.CarWith -> "正在启动 CarWith…"
+                }
                 update { it.copy(link = LinkState.Negotiating(waiting), display = display,
                     requestedSize = sourceWidth to sourceHeight) }
                 HyperCarRepo.log("YADEA: instrument=${display.width}x${display.height}@${display.fps} " +
@@ -322,16 +335,22 @@ class YadeaProjectionService : Service() {
                     },
                     onJpeg = { data -> if (!stopping.get()) jpeg.set(data) },
                     onError = { error -> failure.compareAndSet(null, error) },
-                    requestKeyFrame = { if (!stopping.get()) RustCoreBridge.nativeYadeaRequestKeyFrame(owner) },
+                    requestKeyFrame = {
+                        if (!stopping.get()) {
+                            if (source == YadeaSource.SelfDraw) CarUiCaster.requestKeyFrame()
+                            else RustCoreBridge.nativeYadeaRequestKeyFrame(owner)
+                        }
+                    },
                 )
                 video = decoder
-                entry.begin(owner)
+                if (source != YadeaSource.SelfDraw) entry.begin(owner)
                 val deviceId = SettingsStore.manualBtMac ?: SettingsStore.stableDeviceId
                 val config = JSONObject()
                     .put("device_id", deviceId)
                     .put("car_ip", "127.0.0.1").put("airplay_port", 0).put("identity_path", "")
                     .put("width", sourceWidth).put("height", sourceHeight).put("fps", display.fps)
-                    .put("carlife_source", true).put("system_carlife_source", source == YadeaSource.SystemCarLife)
+                    .put("carlife_source", source != YadeaSource.SelfDraw)
+                    .put("system_carlife_source", source == YadeaSource.SystemCarLife)
                     .put("hu_bt_address", deviceId).put("hu_bt_name", "HyperCar")
                     .put("hu_manufacturer", "HyperCar").put("hu_model", "HyperCar HU")
                     .put("carwith_cached_canvas", display.negotiated)
@@ -385,10 +404,27 @@ class YadeaProjectionService : Service() {
                     }
                 }
                 if (stopping.get()) return outcome
-                if (!RustCoreBridge.nativeStartYadeaSource(config.toString(), owner, sourceWidth, sourceHeight,
+                if (source == YadeaSource.SelfDraw) {
+                    val startedSource = CarUiCaster.startForYadea(
+                        this@YadeaProjectionService,
+                        onVideo = { data, ptsUs, codec -> if (!stopping.get()) decoder.offerVideo(data, ptsUs, codec) },
+                        onAudio = { pcm, rate, channels ->
+                            if (!stopping.get()) {
+                                val format = rate to channels
+                                if (selfDrawAudioFormat.getAndSet(format) != format) player.configure(false, rate, channels)
+                                player.offer(false, rate, channels, pcm.toYadeaPcmBytes())
+                            }
+                        },
+                    )
+                    if (!CarUiCaster.running) error("无法启动自绘界面：" + startedSource)
+                    val canvas = CarUiCaster.yadeaCanvasSize()
+                    sourceSize.set(canvas)
+                    decoder.setSourceSize(canvas.first, canvas.second)
+                    update { it.copy(sourceSize = canvas) }
+                } else if (!RustCoreBridge.nativeStartYadeaSource(config.toString(), owner, sourceWidth, sourceHeight,
                         display.fps, display.negotiated, listener)) error("无法启动 ${source.title} 导航来源")
                 if (source == YadeaSource.CarWith) launchCarWith()
-                else update { it.copy(awaitingSystemCarLife = true) }
+                else if (source == YadeaSource.SystemCarLife) update { it.copy(awaitingSystemCarLife = true) }
                 val started = SystemClock.elapsedRealtime()
                 val timeoutMs = if (source == YadeaSource.SystemCarLife) 120_000L else 60_000L
                 val intervalNs = 1_000_000_000L / display.fps
@@ -435,7 +471,8 @@ class YadeaProjectionService : Service() {
             } finally {
                 stopping.set(true)
                 launchScope.cancel()
-                if (owner > 0) runCatching { entry.retire(owner) }
+                if (owner > 0 && source != YadeaSource.SelfDraw) runCatching { entry.retire(owner) }
+                if (source == YadeaSource.SelfDraw) runCatching { CarUiCaster.stopForYadea() }
                 runCatching { video?.close() }
                 runCatching { audio?.close() }
                 runCatching { if (connected.get()) transport.finish() }
@@ -463,6 +500,14 @@ class YadeaProjectionService : Service() {
                 apSsid != null -> SettingsStore.yadea.rememberTarget(
                     YadeaConnectionMode.Ap, address, YadeaRememberedTarget(apSsid, apBssid),
                 )
+            }
+        }
+
+        private fun ShortArray.toYadeaPcmBytes(): ByteArray = ByteArray(size * 2).also { bytes ->
+            for (index in indices) {
+                val sample = this[index].toInt()
+                bytes[index * 2] = sample.toByte()
+                bytes[index * 2 + 1] = (sample shr 8).toByte()
             }
         }
 

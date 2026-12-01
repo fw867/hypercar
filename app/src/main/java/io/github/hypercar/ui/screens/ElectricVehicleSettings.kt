@@ -34,19 +34,16 @@ import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.ui.components.CapsuleButton
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.SectionLabel
-import io.github.hypercar.ui.theme.AmberWarning
 import io.github.hypercar.ui.theme.TextSecondary
 import io.github.hypercar.yadea.YadeaConnectionMode
 import io.github.hypercar.yadea.YadeaInstrumentNetwork
 import io.github.hypercar.yadea.YadeaProjectionService
-import io.github.hypercar.yadea.YadeaSource
 import kotlinx.coroutines.launch
 
 @Composable
 internal fun ElectricVehicleSettings(selected: Boolean, connected: Boolean) {
     ProjectionTargetControl(ProjectionTarget.Yadea, selected, connected)
     InstrumentNetworkSection(connected)
-    InstrumentSourceSection(connected)
     YadeaDisplayAndAudioSection()
 }
 
@@ -64,42 +61,6 @@ private fun ProjectionTargetControl(target: ProjectionTarget, selected: Boolean,
                 onClick = { HyperCarRepo.setProjectionTarget(context, target) },
                 modifier = Modifier.fillMaxWidth(),
             )
-        }
-    }
-}
-
-@Composable
-private fun InstrumentSourceSection(connected: Boolean) {
-    val context = LocalContext.current
-    val revision = SettingsRevision.value
-    val selected = remember(revision) { SettingsStore.yadea.source }
-    val available = remember(context, revision) { YadeaSource.entries.filter { it.installed(context) } }
-    SectionLabel("画面来源")
-    GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-            YadeaSource.entries.forEachIndexed { index, source ->
-                SegmentedButton(
-                    selected = selected == source,
-                    enabled = !connected && source in available,
-                    onClick = {
-                        if (!connected && source.installed(context)) {
-                            SettingsStore.yadea.source = source
-                            SettingsRevision.bump()
-                        }
-                    },
-                    shape = SegmentedButtonDefaults.itemShape(index, YadeaSource.entries.size),
-                    label = { Text(source.title) },
-                )
-            }
-        }
-        if (available.isEmpty() || selected != null && selected !in available) {
-            Text("请先安装或启用手机上的 CarWith 或 CarLife+。", color = AmberWarning,
-                style = MaterialTheme.typography.bodySmall)
-        }
-        when (selected) {
-            YadeaSource.CarWith -> if (selected in available) CarWithSettingsShortcut()
-            YadeaSource.SystemCarLife -> SystemCarLifeSettingsShortcut(!connected)
-            null -> Unit
         }
     }
 }

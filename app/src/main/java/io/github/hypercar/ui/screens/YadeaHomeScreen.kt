@@ -74,7 +74,19 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
     val context = LocalContext.current
     val revision = SettingsRevision.value
     val host = remember(revision) { SettingsStore.yadea.instrumentIp }
-    val source = remember(revision) { SettingsStore.yadea.source }
+    val source = remember(revision) {
+        if (!SettingsStore.carSourceSelected) {
+            // 兼容升级前只在雅迪设置中保存过来源的安装。
+            SettingsStore.yadea.source
+        } else {
+            when (SettingsStore.carSource) {
+                "car_ui" -> YadeaSource.SelfDraw
+                "carwith" -> YadeaSource.CarWith
+                "system_carlife" -> YadeaSource.SystemCarLife
+                else -> null
+            }
+        }
+    }
     val mode = remember(revision) { SettingsStore.yadea.connectionMode }
     var showScan by remember(mode, source) { mutableStateOf(false) }
     var showApScan by remember(mode, source) { mutableStateOf(false) }
@@ -96,10 +108,12 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
     val sourceAvailable = when (source) {
         YadeaSource.CarWith -> startup.carWithInstalled
         YadeaSource.SystemCarLife -> source.installed(context)
+        YadeaSource.SelfDraw -> source.installed(context)
         null -> false
     }
     val startBlocked = when {
-        source == null -> "在「车机档案 → 电动车 → 雅迪仪表」选择 CarWith 或 CarLife+。"
+        source == null -> "在「画面与声音 → 画面来源」选择自绘界面、CarWith 或 CarLife+。"
+        !sourceAvailable && source == YadeaSource.SelfDraw -> "请先在「权限与后台」完成 Shizuku 授权。"
         !sourceAvailable -> "本机未安装或未启用 ${source.title}。"
         mode == YadeaConnectionMode.Manual && !YadeaProjectionService.isValidInstrumentIp(host) ->
             "在「车机档案 → 电动车 → 雅迪仪表」填写仪表 IP。"

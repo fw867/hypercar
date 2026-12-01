@@ -129,6 +129,18 @@ class CarHomeActivity : ComponentActivity() {
         dispatchCarEvent(frame.obtain(downTime, now), frame.action, frame.x.toFloat(), frame.y.toFloat())
     }
 
+    internal fun dispatchYadeaTouch(action: Int, x: Int, y: Int) {
+        if (display?.displayId != CarUiCaster.currentDisplayId) return
+        runOnUiThread {
+            if (display?.displayId != CarUiCaster.currentDisplayId) return@runOnUiThread
+            val now = SystemClock.uptimeMillis()
+            if (action == MotionEvent.ACTION_DOWN) downTime = now
+            if (downTime == 0L) return@runOnUiThread
+            val event = MotionEvent.obtain(downTime, now, action, x.toFloat(), y.toFloat(), 0)
+            dispatchCarEvent(event, action, x.toFloat(), y.toFloat())
+        }
+    }
+
     private fun dispatchCarEvent(ev: MotionEvent, action: Int, x: Float, y: Float) {
         val masked = ev.actionMasked
         if (touchLogs++ < 12) {
