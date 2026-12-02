@@ -162,6 +162,15 @@ object RustCoreBridge {
 
     external fun nativeStartYadeaSource(configJson: String, owner: Long, width: Int, height: Int, fps: Int,
                                         confirmed: Boolean, listener: YadeaSourceListener): Boolean
+    external fun nativePackNv21(
+        y: java.nio.ByteBuffer, yBase: Int,
+        u: java.nio.ByteBuffer, uBase: Int,
+        v: java.nio.ByteBuffer, vBase: Int,
+        left: Int, top: Int, width: Int, height: Int,
+        yRowStride: Int, yPixelStride: Int,
+        uRowStride: Int, uPixelStride: Int,
+        vRowStride: Int, vPixelStride: Int,
+    ): ByteArray?
     external fun nativeYadeaTouch(owner: Long, action: Int, x: Int, y: Int): Boolean
     external fun nativeYadeaRequestKeyFrame(owner: Long)
 

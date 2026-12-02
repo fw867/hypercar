@@ -93,13 +93,18 @@ internal object YadeaWire {
         }
     }
 
+    private val crcTable = IntArray(256) { index ->
+        var value = index
+        repeat(8) {
+            value = (value ushr 1) xor (if (value and 1 == 1) 0xA001 else 0)
+        }
+        value
+    }
+
     private fun imageCrc(jpeg: ByteArray): Int {
         var crc = 0xFFFF
         for (byte in jpeg) {
-            crc = crc xor byte.unsigned()
-            repeat(8) {
-                crc = (crc ushr 1) xor (if (crc and 1 == 1) 0xA001 else 0)
-            }
+            crc = (crc ushr 8) xor crcTable[(crc xor byte.unsigned()) and 0xFF]
         }
         return crc
     }

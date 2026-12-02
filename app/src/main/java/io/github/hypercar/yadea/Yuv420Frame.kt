@@ -1,5 +1,7 @@
 package io.github.hypercar.yadea
 
+import android.util.Log
+import io.github.hypercar.core.RustCoreBridge
 import java.nio.ByteBuffer
 
 internal data class PackedYuvFrame(val width: Int, val height: Int, val bytes: ByteArray)
@@ -12,6 +14,8 @@ internal data class YuvPlane(
 )
 
 internal object Yuv420Frame {
+    @Volatile private var nativeFailureReported = false
+
     fun pack(
         left: Int,
         top: Int,
@@ -23,6 +27,37 @@ internal object Yuv420Frame {
     ): PackedYuvFrame {
         require(left >= 0 && top >= 0 && width > 0 && height > 0)
         require(width % 2 == 0 && height % 2 == 0)
+        if (listOf(y, u, v).all { it.buffer.isDirect }) {
+            val native = runCatching {
+                RustCoreBridge.nativePackNv21(
+                    y.buffer, y.base, u.buffer, u.base, v.buffer, v.base,
+                    left, top, width, height,
+                    y.rowStride, y.pixelStride,
+                    u.rowStride, u.pixelStride,
+                    v.rowStride, v.pixelStride,
+                )
+            }.onFailure {
+                if (!nativeFailureReported) {
+                    nativeFailureReported = true
+                    Log.w("YadeaVideo", "native NV21 packer unavailable; using Java fallback", it)
+                }
+            }.getOrNull()
+            if (native != null && native.size == width * height * 3 / 2) {
+                return PackedYuvFrame(width, height, native)
+            }
+        }
+        return packSoftware(left, top, width, height, y, u, v)
+    }
+
+    private fun packSoftware(
+        left: Int,
+        top: Int,
+        width: Int,
+        height: Int,
+        y: YuvPlane,
+        u: YuvPlane,
+        v: YuvPlane,
+    ): PackedYuvFrame {
         val output = ByteArray(width * height * 3 / 2)
         var offset = 0
         for (row in 0 until height) {

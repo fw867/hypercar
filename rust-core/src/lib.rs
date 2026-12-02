@@ -34,6 +34,7 @@ mod crypto;
 mod carlife;
 mod carwith_source;
 mod yadea_source;
+mod yadea_yuv;
 mod engine;
 mod modes;
 mod pairing;

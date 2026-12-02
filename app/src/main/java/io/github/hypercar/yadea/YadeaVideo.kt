@@ -51,6 +51,7 @@ class YadeaVideo(
     private var keyFramePending = false
     private var lastKeyFrameRequestNs: Long? = null
     private var pendingFrame: YuvFrame? = null
+    @Volatile private var captureNextOutput = false
 
     @Volatile private var sourceSize: Size? = null
     val sourceWidth: Int get() = sourceSize?.width ?: 0
@@ -151,6 +152,15 @@ class YadeaVideo(
         }
     }
 
+    /** Select the next decoded output without changing the instrument-side send limit. */
+    fun requestLatestFrame() {
+        synchronized(lock) {
+            if (closed) return
+            captureNextOutput = true
+            lock.notifyAll()
+        }
+    }
+
     /** Signals both workers to release their resources. An in-flight callback may finish. */
     override fun close() {
         synchronized(lock) {
@@ -168,6 +178,7 @@ class YadeaVideo(
         awaitingSync = true
         dropRasl = false
         keyFramePending = false
+        captureNextOutput = false
         if (clearParameters) parameterSets = emptyList()
         pendingFrame = null
         lock.notifyAll()
@@ -239,8 +250,10 @@ class YadeaVideo(
                     val now = System.nanoTime()
                     val frameDeadline = nextFrameNs ?: now
                     val lag = now - frameDeadline
-                    val frame = drainDecoder(codec, outputInfo, converter, lag >= 0)
+                    val captureNow = captureNextOutput
+                    val frame = drainDecoder(codec, outputInfo, converter, captureNow || lag >= 0)
                     if (frame != null) {
+                        if (captureNow) captureNextOutput = false
                         // Skip elapsed slots without shifting the cadence when a frame arrives late.
                         nextFrameNs = now + frameIntervalNs - lag % frameIntervalNs
                         enqueueDecoded(frame, work.generation)

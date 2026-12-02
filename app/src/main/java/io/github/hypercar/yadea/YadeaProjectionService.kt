@@ -179,7 +179,7 @@ class YadeaProjectionService : Service() {
     ) {
         private val stopping = AtomicBoolean(false)
         private val connected = AtomicBoolean(false)
-        private val jpeg = AtomicReference<ByteArray?>()
+        @Volatile private var frameSink: MaxFpsFrameSink? = null
         private val lastFrame = AtomicLong()
         private val failure = AtomicReference<Throwable?>()
         private val transport = YadeaTransport()
@@ -191,6 +191,7 @@ class YadeaProjectionService : Service() {
         private val launchScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         @Volatile private var owner = 0L
         @Volatile private var audio: YadeaAudio? = null
+        @Volatile private var video: YadeaVideo? = null
         private val p2pConnectJob = AtomicReference<kotlinx.coroutines.Job?>()
         private val apConnectJob = AtomicReference<kotlinx.coroutines.Job?>()
         @Volatile private var apNetwork: YadeaApNetwork? = null
@@ -234,13 +235,13 @@ class YadeaProjectionService : Service() {
                 (x.coerceIn(0f, 1f) * width).toInt().coerceAtMost(width - 1),
                 (y.coerceIn(0f, 1f) * height).toInt().coerceAtMost(height - 1))
             if (accepted && action != MotionEvent.ACTION_MOVE) {
+                video?.requestLatestFrame()
                 android.util.Log.i("YadeaTouch", "owner=$owner ${MotionEvent.actionToString(action)} queued")
             }
             return accepted
         }
 
         suspend fun run(): String? {
-            var video: YadeaVideo? = null
             var wakeLock: PowerManager.WakeLock? = null
             val p2p = scannedLink
             var outcome: String? = null
@@ -323,6 +324,8 @@ class YadeaProjectionService : Service() {
                 HyperCarRepo.log("YADEA: instrument=${display.width}x${display.height}@${display.fps} " +
                     "confirmed=${display.negotiated} format=${display.imageFormat} capabilities=${display.capabilities} " +
                     "request=${sourceWidth}x${sourceHeight} source=${source.title}")
+                val outgoing = MaxFpsFrameSink(display.fps)
+                frameSink = outgoing
                 val player = YadeaAudio(this@YadeaProjectionService) { route -> update { it.copy(route = route) } }
                 audio = player
                 player.setPreferredDevice(requestedRoute.get())
@@ -335,7 +338,7 @@ class YadeaProjectionService : Service() {
                             } else bitmap.recycle()
                         } else bitmap.recycle()
                     },
-                    onJpeg = { data -> if (!stopping.get()) jpeg.set(data) },
+                    onJpeg = { data -> if (!stopping.get()) frameSink?.offer(data) },
                     onError = { error -> failure.compareAndSet(null, error) },
                     requestKeyFrame = {
                         if (!stopping.get()) {
@@ -368,7 +371,7 @@ class YadeaProjectionService : Service() {
                         val previousSize = sourceSize.getAndSet(size)
                         if (previousSize != null && previousSize != size) {
                             previewReady.set(false)
-                            jpeg.set(null)
+                            frameSink?.clear()
                             preview.value = null
                         }
                         decoder.setSourceSize(width, height)
@@ -381,7 +384,7 @@ class YadeaProjectionService : Service() {
                         decoder.reset()
                         player.stop(false)
                         player.stop(true)
-                        jpeg.set(null)
+                        frameSink?.clear()
                         preview.value = null
                         update { it.copy(link = LinkState.Negotiating(waiting), sourceSize = null,
                             awaitingSystemCarLife = source == YadeaSource.SystemCarLife) }
@@ -390,7 +393,7 @@ class YadeaProjectionService : Service() {
                         previewReady.set(false)
                         decoder.reset()
                         sourceSize.get()?.let { (width, height) -> decoder.setSourceSize(width, height) }
-                        jpeg.set(null)
+                        frameSink?.clear()
                         preview.value = null
                         update { it.copy(link = LinkState.Negotiating("导航画面已断开，正在等待恢复…"),
                             awaitingSystemCarLife = source == YadeaSource.SystemCarLife) }
@@ -430,8 +433,6 @@ class YadeaProjectionService : Service() {
                 else if (source == YadeaSource.SystemCarLife) update { it.copy(awaitingSystemCarLife = true) }
                 val started = SystemClock.elapsedRealtime()
                 val timeoutMs = if (source == YadeaSource.SystemCarLife) 120_000L else 60_000L
-                val intervalNs = 1_000_000_000L / display.fps
-                var nextFrameAt = 0L
                 var nextNetworkCheck = 0L
                 var statsStarted = SystemClock.elapsedRealtime()
                 var statsFrames = 0
@@ -447,14 +448,12 @@ class YadeaProjectionService : Service() {
                         check(networkConnected) { "仪表网络已断开" }
                         nextNetworkCheck = nowNs + 1_000_000_000L
                     }
-                    if (nowNs >= nextFrameAt) {
-                        jpeg.getAndSet(null)?.let { frame ->
+                    outgoing.take()?.let { frame ->
                             val sendStarted = System.nanoTime()
                             transport.sendJpeg(frame)
                             statsSendNanos += System.nanoTime() - sendStarted
                             statsFrames++
                             statsBytes += frame.size
-                            nextFrameAt = nowNs + intervalNs
                             if (lastFrame.getAndSet(SystemClock.elapsedRealtime()) == 0L && !stopping.get()) {
                                 rememberInstrument()
                             }
@@ -464,7 +463,6 @@ class YadeaProjectionService : Service() {
                                         awaitingSystemCarLife = false)
                                 } else it
                             }
-                        }
                     }
                     val statsNow = SystemClock.elapsedRealtime()
                     if (statsNow - statsStarted >= 5_000L) {
@@ -483,8 +481,7 @@ class YadeaProjectionService : Service() {
                     }
                     val since = SystemClock.elapsedRealtime() - lastFrame.get().takeIf { it > 0 }.let { it ?: started }
                     if (since > timeoutMs) error("等待 ${source.title} 画面超时，请检查手机车联后重试")
-                    val untilFrame = nextFrameAt - SystemClock.elapsedRealtimeNanos()
-                    delay(if (untilFrame > 0) (untilFrame / 1_000_000L).coerceIn(1L, 20L) else 10L)
+                    delay(10L)
                 }
             } catch (error: Exception) {
                 if (!stopping.get()) {
@@ -500,6 +497,7 @@ class YadeaProjectionService : Service() {
                 if (owner > 0 && source != YadeaSource.SelfDraw) runCatching { entry.retire(owner) }
                 if (source == YadeaSource.SelfDraw) runCatching { CarUiCaster.stopForYadea() }
                 runCatching { video?.close() }
+                video = null
                 runCatching { audio?.close() }
                 runCatching { if (connected.get()) transport.finish() }
                 runCatching { transport.close() }
