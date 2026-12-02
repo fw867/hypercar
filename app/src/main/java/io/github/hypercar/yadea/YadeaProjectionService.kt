@@ -329,9 +329,11 @@ class YadeaProjectionService : Service() {
                 val decoder = YadeaVideo(display.width, display.height, display.fps,
                     onPreview = { bitmap ->
                         if (!stopping.get()) {
-                            previewReady.set(true)
-                            preview.value = bitmap
-                        }
+                            if (preview.subscriptionCount.value > 0) {
+                                previewReady.set(true)
+                                preview.value = bitmap
+                            } else bitmap.recycle()
+                        } else bitmap.recycle()
                     },
                     onJpeg = { data -> if (!stopping.get()) jpeg.set(data) },
                     onError = { error -> failure.compareAndSet(null, error) },
@@ -341,6 +343,7 @@ class YadeaProjectionService : Service() {
                             else RustCoreBridge.nativeYadeaRequestKeyFrame(owner)
                         }
                     },
+                    previewWanted = { preview.subscriptionCount.value > 0 },
                 )
                 video = decoder
                 if (source != YadeaSource.SelfDraw) entry.begin(owner)
@@ -430,6 +433,10 @@ class YadeaProjectionService : Service() {
                 val intervalNs = 1_000_000_000L / display.fps
                 var nextFrameAt = 0L
                 var nextNetworkCheck = 0L
+                var statsStarted = SystemClock.elapsedRealtime()
+                var statsFrames = 0
+                var statsBytes = 0L
+                var statsSendNanos = 0L
                 while (!stopping.get()) {
                     failure.get()?.let { throw it }
                     transport.checkConnection()
@@ -442,7 +449,11 @@ class YadeaProjectionService : Service() {
                     }
                     if (nowNs >= nextFrameAt) {
                         jpeg.getAndSet(null)?.let { frame ->
+                            val sendStarted = System.nanoTime()
                             transport.sendJpeg(frame)
+                            statsSendNanos += System.nanoTime() - sendStarted
+                            statsFrames++
+                            statsBytes += frame.size
                             nextFrameAt = nowNs + intervalNs
                             if (lastFrame.getAndSet(SystemClock.elapsedRealtime()) == 0L && !stopping.get()) {
                                 rememberInstrument()
@@ -454,6 +465,21 @@ class YadeaProjectionService : Service() {
                                 } else it
                             }
                         }
+                    }
+                    val statsNow = SystemClock.elapsedRealtime()
+                    if (statsNow - statsStarted >= 5_000L) {
+                        val seconds = (statsNow - statsStarted) / 1_000.0
+                        val fps = if (seconds > 0) statsFrames / seconds else 0.0
+                        val averageBytes = if (statsFrames > 0) statsBytes / statsFrames else 0L
+                        val averageSendMs = if (statsFrames > 0) statsSendNanos / statsFrames / 1_000_000.0 else 0.0
+                        HyperCarRepo.log(
+                            "YADEA-PERF: fps=${"%.1f".format(fps)} jpeg_avg=${averageBytes}B " +
+                                "udp_send_avg=${"%.1f".format(averageSendMs)}ms",
+                        )
+                        statsStarted = statsNow
+                        statsFrames = 0
+                        statsBytes = 0
+                        statsSendNanos = 0
                     }
                     val since = SystemClock.elapsedRealtime() - lastFrame.get().takeIf { it > 0 }.let { it ?: started }
                     if (since > timeoutMs) error("等待 ${source.title} 画面超时，请检查手机车联后重试")

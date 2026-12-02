@@ -62,12 +62,12 @@ internal object YadeaWire {
         val dimensions = ByteBuffer.wrap(payload)
         val width = dimensions.short.toInt() and 0xFFFF
         val height = dimensions.short.toInt() and 0xFFFF
-        val fps = payload[7].unsigned()
+        val reportedFps = payload[7].unsigned()
         return YadeaDisplay(
             width.takeIf { it in 320..4096 } ?: fallbackDisplay.width,
             height.takeIf { it in 160..2160 } ?: fallbackDisplay.height,
-            fps.takeIf { it in 1..30 } ?: fallbackDisplay.fps,
-            negotiated = width in 320..4096 && height in 160..2160 && fps in 1..30,
+            reportedFps.takeIf { it in 1..120 }?.coerceAtMost(30) ?: fallbackDisplay.fps,
+            negotiated = width in 320..4096 && height in 160..2160 && reportedFps in 1..30,
             imageFormat = payload[4].unsigned(),
             capabilities = payload[6].unsigned(),
         )

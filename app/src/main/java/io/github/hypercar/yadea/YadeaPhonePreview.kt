@@ -39,6 +39,7 @@ private class YadeaPreview(context: Context) : View(context) {
     fun show(frame: Bitmap?) {
         if (frame === bitmap) return
         if (frame == null || frame.width != bitmap?.width || frame.height != bitmap?.height) cancelGesture()
+        bitmap?.takeIf { it !== frame && !it.isRecycled }?.recycle()
         bitmap = frame
         updateContent()
         invalidate()
