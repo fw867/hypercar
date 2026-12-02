@@ -406,6 +406,8 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
     let (first_rtp_sent, mut first_rtp) = tokio::sync::oneshot::channel();
     let speaker_receipt = Mutex::new(CallSpeakerReceipt::default());
     let expect_reports = report_socket.is_some();
+    let mut downlink_reads = 1_u64;
+    let mut downlink_nonzero_reads = u64::from(initial_pcm.iter().any(|byte| *byte != 0));
     let down = async {
         let mut first_rtp_sent = Some(first_rtp_sent);
         let phone_frames = (format.frames() * phone_rate as usize).div_ceil(format.rate as usize);
@@ -427,6 +429,8 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
                         std::io::ErrorKind::UnexpectedEof => "phone downlink PCM endpoint closed".into(),
                         _ => format!("phone downlink PCM read failed: {error}"),
                     })?;
+                downlink_reads += 1;
+                downlink_nonzero_reads += u64::from(pcm.iter().any(|byte| *byte != 0));
                 resampler.push(&pcm, phone_rate, format.rate, &mut samples);
             }
             let now = tokio::time::Instant::now();
@@ -452,7 +456,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
             }
             let sent_at = expect_reports.then(receipt_clock);
             if let Some(sequence) = speaker.send_call_audio(&payload, format.frames() as u32, loss_generation, phone_fd).await
-                .map_err(|error| format!("car speaker RTP send failed: {error}"))? {
+                .map_err(|error| format!("telephony downlink stopped: {error}"))? {
                 if let Some(started) = first_rtp_sent.take() {
                     let _ = started.send(());
                     crate::emit_log(&format!("CALL-AUDIO: telephony first downlink RTP written token={token} offer={offer} stream={id} data_port={data} reports={expect_reports}; receiver playback unconfirmed"));
@@ -553,7 +557,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
         result = down => result,
         result = up => result,
     };
-    crate::emit_log(&format!("CALL-AUDIO: telephony downlink RTP writes token={token} offer={offer} stream={id} packets={}", speaker.packets_sent()));
+    crate::emit_log(&format!("CALL-AUDIO: telephony downlink RTP writes token={token} offer={offer} stream={id} packets={} phone_pcm_reads={downlink_reads} phone_pcm_nonzero_reads={downlink_nonzero_reads}", speaker.packets_sent()));
     result
 }
 

@@ -6,10 +6,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
-    @Test fun onlyId85SystemCarLifeAddsLinkTripDataWhileXiaomiKeepsItsExistingPolicy() {
-        for (profile in listOf(HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.BMW_ID9, HeadUnitProfiles.GENERIC)) {
+    @Test fun systemCarLifeCanEnrichHudTripsForBmwMguId9AndWinPlay() {
+        val systemCarLifeProfiles = setOf(HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.BMW_ID9, HeadUnitProfiles.WINPLAY)
+        for (profile in listOf(HeadUnitProfiles.BMW_ID9, HeadUnitProfiles.WINPLAY, HeadUnitProfiles.BMW_ID85,
+            HeadUnitProfiles.BMW_ID6, HeadUnitProfiles.GENERIC)) {
             assertTrue(CarLifeSourcePolicy.allowsLinkTrip("carwith", profile.protocolProfileId))
-            assertEquals(profile == HeadUnitProfiles.BMW_ID85,
+            assertEquals(profile.id, profile in systemCarLifeProfiles,
                 CarLifeSourcePolicy.allowsLinkTrip("system_carlife", profile.protocolProfileId))
             assertFalse(CarLifeSourcePolicy.allowsLinkTrip("car_ui", profile.protocolProfileId))
         }

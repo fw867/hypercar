@@ -1,5 +1,6 @@
 package io.github.hypercar.navigation
 
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -21,6 +22,54 @@ class CarWithHudTripTest {
 
     @Test fun liveCarWithRefreshMayFollowTheLinkSampleWithinTheSameRouteWindow() {
         assertEquals(3200L, CarWithHudTrip().enrich(source, 1200, 1000, link, 1100, 1200).remainingDistanceMeters)
+    }
+
+    @Test fun stoppedAtJunctionAndStaggeredMovingSamplesCanEstablishTrip() {
+        val join = CarWithHudTrip()
+        val stopped = source.copy(distanceMeters = 0)
+        val near = link.copy(distanceMeters = 7)
+        assertEquals(3200L, join.enrich(stopped, 1000, 1000, near, 1400, 1400).remainingDistanceMeters)
+        assertEquals(3200L, join.enrich(stopped, 1000, 1000, near, 8500, 8500).remainingDistanceMeters)
+        val moving = source.copy(distanceMeters = 516)
+        val advanced = link.copy(distanceMeters = 507)
+        assertEquals(3200L, join.enrich(moving, 9000, 1000, advanced, 9600, 9600).remainingDistanceMeters)
+        assertEquals(3200L, join.enrich(moving, 9000, 1000, advanced, 15200, 15200).remainingDistanceMeters)
+        assertEquals(moving, join.enrich(moving, 9000, 1000, advanced.copy(distanceMeters = 506), 15210, 15210))
+        assertEquals(moving, join.enrich(moving, 16000, 1000, advanced, 16000, 16000))
+        assertEquals(moving, join.enrich(moving, 17000, 1000, advanced.copy(distanceMeters = 450), 18000, 18000))
+        assertEquals(stopped, join.enrich(stopped, 19000, 1000, near.copy(nextRoad = "另一路口"), 19400, 19400))
+    }
+
+    @Test fun aChangedLinkDistanceNeedsFreshCarWithEvidenceAtTheJunction() {
+        val join = CarWithHudTrip()
+        val stopped = source.copy(distanceMeters = 0)
+        val near = link.copy(distanceMeters = 7)
+        assertEquals(3200L, join.enrich(stopped, 1000, 1000, near, 1000, 1000).remainingDistanceMeters)
+        assertEquals(3200L, join.enrich(stopped, 1000, 1000, near, 7000, 7000).remainingDistanceMeters)
+        assertNull(join.enrich(stopped, 1000, 1000, near.copy(distanceMeters = 6), 7100, 7100).remainingDistanceMeters)
+    }
+
+    @Test fun sameRoadLinkJunctionChangeWaitsForNewCarWithGuidance() {
+        val car = CarWithNavigationState()
+        val carToken = car.begin()
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val linkToken = amap.begin()
+        fun guidance(distance: Int, total: Int) = JSONObject().put("curManeuverID", 3)
+            .put("nextRouteName", "测试路").put("segmentRemainDist", distance)
+            .put("routeRemainDist", total).put("routeRemainTime", 20)
+        car.update(carToken, source.copy(distanceMeters = 0), 1000)
+        amap.accept(linkToken, 4, guidance(0, 60), 1100)
+        assertEquals(60L, car.snapshot(1100, amap.clusterRoute(1100))?.remainingDistanceMeters)
+
+        // Source callbacks can land in the same elapsedRealtime millisecond.
+        car.update(carToken, source.copy(distanceMeters = 0), 1200)
+        assertEquals(60L, car.snapshot(1200, amap.clusterRoute(1200))?.remainingDistanceMeters)
+        amap.accept(linkToken, 4, guidance(9, 50), 1200)
+        assertNull(car.snapshot(1200, amap.clusterRoute(1200))?.remainingDistanceMeters)
+        amap.accept(linkToken, 4, guidance(9, 50), 1300)
+        assertNull(car.snapshot(1300, amap.clusterRoute(1300))?.remainingDistanceMeters)
+        car.update(carToken, source.copy(distanceMeters = 9), 1400)
+        assertEquals(50L, car.snapshot(1400, amap.clusterRoute(1400))?.remainingDistanceMeters)
     }
 
     @Test fun rejectsOldSamplesSimilarRoadsWrongTurnsAndDifferentJunctionDistances() {

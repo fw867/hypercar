@@ -80,13 +80,17 @@ CarWith 的 `CARWITH-CHANNEL` 每 5 秒记录 MEDIA、TTS 及 VR 接收字节、
 
 独立导航按本轮 `/info` 能力启用。同一条 `audioFormats` 记录须声明 `type=101`、`audioType=default` 且 `audioOutputFormats` 含 bit30（Opus48k 单声道）。独立助手/SIRI 要求同一条记录的 `type=100`、`audioType=speechRecognition`、`audioOutputFormats` bit29（Opus24k 单声道）。只有收到对应 PCM 才申请资源并建立独立流。语音经过主音频借用、暂停或关闭、语音流释放、结束资源确认和按原编码及采样率恢复媒体。未声明对应输出格式时沿用媒体混音。SETUP 拒绝时确认清理并恢复媒体后只回退一次。清理未完成则保留有界 PCM 等待，资源归属拒绝不绕过。
 
-MGU22 的 `OnSessionUnDuckAudio` 转交车载音频服务异步恢复音量，`onAudioStop` 另行处理 type 101 的 Overlay 释放。实车偶发无声时，App 已收到首个恢复请求的 RTSP 200，主媒体仍有采样和 RTP。ID8.5 使用 PCM type 100 时，在 type 101 拆除确认后等一个 100 ms 音量渐变周期，再补发 `unduckAudio`。同一连接的下一段播报等待清理，跨连接按配对车机串行发送音量命令，旧连接的重试在新连接发出降音量请求后失效。若连接在清理过程中断，同一进程按配对车机保留恢复状态和等待截止时间，下次认证后等剩余时间，并在手机持有媒体输出权且通话空闲时补发。`NAV-VOLUME` 记录会话编号、CSeq 和等待时间，RTSP 确认代表请求被接收，实车听感仍需复核。
+R14G17 的 AirPlayReceiverSession 接口将车机降音量回调用于手机未持有主音频的场景。ID8.5 在手机持有主音频时直接建立独立 type 101，主媒体保留投屏源提交的音量。车机持有主音频时，播报仍按原流程发送 `duckAudio` 并在结束时恢复。播报中途切到车载音源时，对正在播放的车载音源降音量。主音频交还手机或播报结束时，按实际已发送的车机降音量命令恢复。
+
+MGU22 的 `OnSessionUnDuckAudio` 转交车载音频服务异步恢复音量，`onAudioStop` 另行处理 type 101 的 Overlay 释放。ID8.5 的 PCM type 100 在 type 101 拆除确认后仍等一个 100 ms 渐变周期。需要恢复车机音量时，拆除后补发 `unduckAudio`。同一连接的下一段播报等待清理，跨连接按配对车机串行发送音量命令。中断的恢复状态按车机保留，重连后保留剩余等待时间，等手机取得媒体输出权且通话空闲时补发，无需再次发起导航播报。`NAV-VOLUME` 记录音量处理方或车机命令应答，`AUDIO-SOURCE` 读最近一次每秒统计的会话发包和有信号包数。12 月 1 日实车样本中，自绘 PCM 播报结束后媒体采集幅度回升，CarWith 继续转发非零媒体，车机对音量命令已应答。听感仍需实车复核。
 
 | 输入类别 | AirPlay流 | 编码与时钟 | 生命周期 |
 |---|---|---|---|
 | 媒体MEDIA | 原media type100/102 | 保留用户选定PCM/AAC；当前PCM不改成AAC | 仍受主音频资源门禁 |
 | 助手VR回复 | type100 / speechRecognition，audioFormat bit29 | OPUS24k、mono、SPF480、20ms；RTP每包+480 | Speaking及临时mainAudio借用；暂停/退掉旧媒体，结束后重新SETUP原媒体 |
-| 导航TTS | type101 / default，audioFormat bit30 | OPUS48k、mono、SPF960、20ms；RTP每包+960 | 仅导航appState；duck→SETUP；停UDP→unduck→TEARDOWN |
+| 导航TTS | type101 / default，audioFormat bit30 | OPUS48k、mono、SPF960、20ms；RTP每包+960 | 单独建立并拆除导航流；ID8.5 按主音频归属选择是否请求车机降音量 |
+
+BMW ID8.5 的实时 AAC type 102 在手机控制导航降音时，收到 type 101 拆除确认后等待 100 ms，再尝试补发一次 `unduckAudio`。写出首字节前复核会话、播报代次、媒体输出权、通话状态及原导航授权。下一句播报到达时，取消尚未写出的恢复命令。命令已开始写出时先写完整帧，下一句即可建流，无需等待该命令回包。
 
 OPUS使用随APK静态链接的libopus，输入仍为48k立体声，编码前下混为单声道，24k路径保留跨调用转换相位；不依赖Android私有`libopus.so`。每条流独立连接ID、流密钥、nonce、序号、采样时钟及同步socket。SETUP不虚构AAC的sr/ct/spf字段，延迟从对应`audioLatencies.outputLatencyMicros`读取。导航命令沿固件`durationMs=100.0`，duck volume=-12.0、unduck volume=0.2。
 

@@ -17,6 +17,8 @@ internal object CarWithInstrumentMap {
         val generation get() = ticket.generation
     }
     private val state = CarWithMapBindingState<IBinder>()
+    private val foreground = CarWithForegroundEntry()
+    val foregroundEntry: Long get() = foreground.current
     private val lifecycle = Any()
     private val revisions = AtomicLong()
     private val observing = AtomicBoolean()
@@ -53,6 +55,8 @@ internal object CarWithInstrumentMap {
             active = false
             revisions.incrementAndGet()
             published = null
+            // A source reset can occur without the projected page actually changing.
+            foreground.observe(null, null)
             state.clear()
             nextProbe = 0L
         }
@@ -93,24 +97,31 @@ internal object CarWithInstrumentMap {
             synchronized(lifecycle) {
                 if (revisions.compareAndSet(request, request + 1)) {
                     published = null
+                    foreground.observe(null, null)
                     state.clear()
                 }
             }
         }, 2500, TimeUnit.MILLISECONDS)
         worker.execute {
             try {
-                val source = CarWithMapIdentity.parse(SpikeShell.observeCarWithMap(binder))
+                val observation = CarWithMapObservation.parse(SpikeShell.observeCarWithMap(binder))
+                val source = observation.source
                 synchronized(lifecycle) {
                     if (revisions.get() != request || !active || !canCapture() ||
                         SpikeShell.userServiceBinder !== binder) return@synchronized
                     // Complete the request so its timeout does not retire a successful observation.
                     revisions.incrementAndGet()
+                    foreground.observe(observation.focused, observation.parentId)
                     if (source == null) {
+                        if (published != null) HyperCarRepo.log("CARWITH-MAP: native map display no longer available")
                         published = null
                         state.clear()
                     } else {
                         val ticket = state.update(source, binder)
-                        if (published?.ticket !== ticket) published = Binding(ticket)
+                        if (published?.ticket !== ticket) {
+                            published = Binding(ticket)
+                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} name=${source.name} size=${source.width}x${source.height}")
+                        }
                     }
                 }
             } finally { observing.set(false) }

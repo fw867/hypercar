@@ -2,6 +2,7 @@
 
 import android.content.Context
 import android.content.SharedPreferences
+import io.github.hypercar.net.PhoneIdentitySnapshot
 import io.github.hypercar.yadea.YadeaSettings
 
 internal data class CarWithDisplay(val width: Int, val height: Int, val maxFps: Int? = null)
@@ -41,6 +42,8 @@ object SettingsStore {
     private const val KEY_AUTO_CONNECT = "auto_connect_on_bt"
     private const val KEY_MANUAL_BT_MAC = "manual_bt_mac"
     private const val KEY_MANUAL_BT_MAC_EXPLICIT = "manual_bt_mac_explicit"
+    private const val KEY_MANUAL_BT_MAC_SOURCE = "manual_bt_mac_source"
+    private const val KEY_BMW_ID85_OBSERVED_HARDWARE_MAC = "bmw_id85_observed_hardware_mac"
     private const val KEY_HEAD_UNIT = "head_unit_profile"
     private const val KEY_REMOTE_PROFILES = "head_unit_remote_json"
     private const val KEY_REMOTE_PROFILES_AT = "head_unit_remote_at"
@@ -241,19 +244,32 @@ object SettingsStore {
         return pairedCars.any { it.substringBefore('|').equals(m, ignoreCase = true) }
     }
 
-    internal fun confirmedId85PhoneIdentity(receiver: String?): String? {
+    @Synchronized internal fun confirmedId85PhoneIdentity(receiver: String?): ConfirmedPhoneMac? {
         val key = io.github.hypercar.session.PairingEvidence.receiverKey(receiver) ?: return null
         if (receiver == null || !isCarPaired(receiver)) return null
-        return io.github.hypercar.net.PhoneIdentitySnapshot.normalize(p().getString(KEY_BMW_ID85_PHONE_IDENTITY + key, null))
+        val preference = KEY_BMW_ID85_PHONE_IDENTITY + key
+        val address = PhoneIdentitySnapshot.normalize(p().getString(preference, null)) ?: return null
+        // Keep the original address readable by older releases. Evidence applies only to that exact address.
+        val fields = p().getString("$preference.evidence", null)?.split('|')
+        if (fields == null || fields.size != 3 || fields[0] != address)
+            return ConfirmedPhoneMac(address, PhoneMacSource.HISTORY, false)
+        return ConfirmedPhoneMac(address, PhoneMacSource.stored(fields[1]), fields[2] == "true")
     }
 
-    @Synchronized internal fun rememberConfirmedId85PhoneIdentity(receiver: String, address: String): Boolean {
+    @Synchronized internal fun rememberConfirmedId85PhoneIdentity(
+        receiver: String, address: String, source: PhoneMacSource, controllerMatched: Boolean,
+    ): Boolean {
         val key = io.github.hypercar.session.PairingEvidence.receiverKey(receiver) ?: return false
-        val value = io.github.hypercar.net.PhoneIdentitySnapshot.normalize(address) ?: return false
+        val value = PhoneIdentitySnapshot.normalize(address) ?: return false
         if (!isCarPaired(receiver)) return false
+        val previous = confirmedId85PhoneIdentity(receiver)?.takeIf { it.address == value }
+        val record = ConfirmedPhoneMac(value,
+            if (source == PhoneMacSource.HISTORY && previous != null) previous.source else source,
+            controllerMatched || previous?.controllerMatched == true)
+        if (previous == record) return false
         val preference = KEY_BMW_ID85_PHONE_IDENTITY + key
-        if (p().getString(preference, null) == value) return false
-        p().edit().putString(preference, value).apply()
+        p().edit().putString(preference, value)
+            .putString("$preference.evidence", "$value|${record.source.name}|${record.controllerMatched}").apply()
         return true
     }
 
@@ -290,6 +306,7 @@ object SettingsStore {
             .putStringSet("known_car_networks", io.github.hypercar.session.PairingResetRecords.networks(knownCarNetworks, mac))
             .remove("${KEY_PAIRING_IDENTITY}_$key")
             .remove(KEY_BMW_ID85_PHONE_IDENTITY + key)
+            .remove("${KEY_BMW_ID85_PHONE_IDENTITY}$key.evidence")
             .remove("toyota_library_route.$key")
             .apply()
     }
@@ -380,6 +397,10 @@ object SettingsStore {
         get() = p().getString("audio_codec", "auto")?.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto"
         set(v) { p().edit().putString("audio_codec", v.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto").apply() }
 
+    var independentNavigationAudio: Boolean
+        get() = p().getBoolean("independent_navigation_audio", true)
+        set(value) = p().edit().putBoolean("independent_navigation_audio", value).apply()
+
     /** 车机 /info 声明 keepAliveSendStatsAsBody 时置 true（屏幕 keepAlive 带统计体）。 */
     var keepAliveStats: Boolean
         get() = p().getBoolean(KEY_KEEP_ALIVE_STATS, false)
@@ -396,7 +417,7 @@ object SettingsStore {
      * Android 11+ 把本机真实蓝牙 MAC 锁死（无 root/Shizuku 拿不到）。AirPlay 会话级
      * SETUP 的 deviceID、iAP2 0x4300/0x4E0E 的传输标识都要它。
      */
-    val stableDeviceId: String
+    @get:Synchronized val stableDeviceId: String
         get() {
             p().getString(KEY_STABLE_DEVICE_ID, null)?.let { return it }
             // 首次生成：本地管理位置位(0x02) + 单播位清零，规避与真实 MAC 撞车
@@ -407,22 +428,48 @@ object SettingsStore {
             return mac
         }
 
-    // Use the existing preference so addresses entered in older versions retain priority.
     internal val savedPhoneMac = SavedPhoneMac(
         read = { manualBtMac },
-        write = { value ->
-            p().edit().putString(KEY_MANUAL_BT_MAC, value).putBoolean(KEY_MANUAL_BT_MAC_EXPLICIT, false).apply()
+        writeExplicit = { value ->
+            p().edit().putString(KEY_MANUAL_BT_MAC, value)
+                .putBoolean(KEY_MANUAL_BT_MAC_EXPLICIT, value != null)
+                .remove(KEY_MANUAL_BT_MAC_SOURCE).remove(KEY_BMW_ID85_OBSERVED_HARDWARE_MAC).apply()
             SettingsRevision.bump()
         },
-        readExplicit = { p().getBoolean(KEY_MANUAL_BT_MAC_EXPLICIT, true) },
-        writeExplicit = { value ->
-            p().edit().putString(KEY_MANUAL_BT_MAC, value).putBoolean(KEY_MANUAL_BT_MAC_EXPLICIT, value != null).apply()
+        readSelection = { address, revision ->
+            val prefs = p()
+            // Keep pre-flag manual priority without treating old addresses as verified.
+            val explicit = prefs.getBoolean(KEY_MANUAL_BT_MAC_EXPLICIT, true)
+            val evidence = prefs.getString(KEY_MANUAL_BT_MAC_SOURCE, null)
+            val source = when {
+                explicit && prefs.contains(KEY_MANUAL_BT_MAC_EXPLICIT) -> PhoneMacSource.EXPLICIT
+                evidence != null && evidence.substringBefore('|') == address -> PhoneMacSource.stored(evidence.substringAfter('|'))
+                else -> PhoneMacSource.HISTORY
+            }
+            SavedPhoneMac.Selection(address, revision, explicit, source)
+        },
+        writeAutomatic = { value, source ->
+            p().edit().putString(KEY_MANUAL_BT_MAC, value).putBoolean(KEY_MANUAL_BT_MAC_EXPLICIT, false)
+                .putString(KEY_MANUAL_BT_MAC_SOURCE, "$value|${source.name}").apply()
             SettingsRevision.bump()
         },
     )
 
+    internal val id85ObservedHardwareMac: String?
+        get() = PhoneIdentitySnapshot.normalize(p().getString(KEY_BMW_ID85_OBSERVED_HARDWARE_MAC, null))
+
+    internal fun rememberId85ObservedHardwareMac(ticket: Long, address: String): Boolean {
+        val value = PhoneIdentitySnapshot.normalize(address) ?: return false
+        return savedPhoneMac.rememberForRevision(ticket) {
+            val observationChanged = id85ObservedHardwareMac != value
+            if (observationChanged)
+                p().edit().putString(KEY_BMW_ID85_OBSERVED_HARDWARE_MAC, value).apply()
+            savedPhoneMac.remember(ticket, value, PhoneMacSource.HARDWARE) || observationChanged
+        }
+    }
+
     var manualBtMac: String?
-        get() = io.github.hypercar.net.PhoneIdentitySnapshot.normalize(p().getString(KEY_MANUAL_BT_MAC, null))
+        get() = PhoneIdentitySnapshot.normalize(p().getString(KEY_MANUAL_BT_MAC, null))
         set(v) {
             savedPhoneMac.edit(v)
         }
@@ -525,6 +572,7 @@ object SettingsStore {
             append("\"video_codec\":\"").append(VideoCodecPolicy.forHardware(videoCodec, VideoHardwareCapabilities.hevcEncoderAvailable)).append("\",")
             append("\"bmw_capabilities\":").append(profile.protocolProfileId.startsWith("bmw_")).append(",")
             append("\"audio_codec\":\"").append(audioCodec).append("\",")
+            append("\"independent_navigation_audio\":").append(independentNavigationAudio).append(",")
             append("\"self_microphone_asr\":").append(profile.airplayAudioEnabled && carVoiceRecognition && !carWithSource).append(",")
             append("\"keep_alive_stats\":").append(keepAliveStats).append(",")
             append("\"request_receiver_stats\":").append(debugLogEnabled).append(",")

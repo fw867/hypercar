@@ -79,7 +79,7 @@ object CarAudioCapture {
             override fun start() = synchronized(this@CarAudioCapture) {
                 if (pump === current && current.live.get()) {
                     RustCoreBridge.nativeStartNavigationAudio(48000, 2)
-                    HyperCarRepo.log("CARUI-NAV-AUDIO: segment start source=map-uid; requesting independent navigation output")
+                    HyperCarRepo.log("CARUI-NAV-AUDIO: segment start source=map-uid")
                 }
             }
             override fun pcm(samples: ShortArray) = synchronized(this@CarAudioCapture) {

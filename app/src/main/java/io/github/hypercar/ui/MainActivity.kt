@@ -62,6 +62,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -69,6 +70,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hypercar.bluetooth.DISCOVERABLE_WINDOW_SECONDS
+import io.github.hypercar.bluetooth.ReconnectDiscoverability
 import io.github.hypercar.bluetooth.SystemDiscoverabilityPrompt
 import io.github.hypercar.bluetooth.SystemDiscoverabilityRequest
 import io.github.hypercar.core.LinkState
@@ -162,6 +164,7 @@ class MainActivity : ComponentActivity() {
         runCatching {
             discoverabilityLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
                 .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, DISCOVERABLE_WINDOW_SECONDS))
+            request.state.notePromptLaunched()
         }.onFailure {
             HyperCarRepo.log("BT-DISCOVERY: 系统可发现确认无法启动：${it.javaClass.simpleName}")
             finishDiscoverability(request, null)
@@ -177,7 +180,10 @@ class MainActivity : ComponentActivity() {
             if (checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED) {
                 launchDiscoverability(request)
             } else {
-                runCatching { advertisePermissionLauncher.launch(Manifest.permission.BLUETOOTH_ADVERTISE) }
+                runCatching {
+                    advertisePermissionLauncher.launch(Manifest.permission.BLUETOOTH_ADVERTISE)
+                    request.state.notePromptLaunched()
+                }
                     .onFailure { finishDiscoverability(request, null) }
             }
         }
@@ -226,6 +232,7 @@ class MainActivity : ComponentActivity() {
                 MainContent(
                     projectionHomeRequest = projectionHomeRequest.intValue,
                     onStart = { HyperCarRepo.connect(applicationContext, systemPrompt) },
+                    systemPrompt = systemPrompt,
                 )
             }
         }
@@ -240,8 +247,9 @@ private enum class AppTab(val title: String, val icon: ImageVector) {
 }
 
 @Composable
-private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit) {
+private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemPrompt: SystemDiscoverabilityPrompt) {
     val snapshot by HyperCarRepo.snapshots.collectAsStateWithLifecycle()
+    val discoveryOffer by ReconnectDiscoverability.bmwInvitationOffer.collectAsStateWithLifecycle()
     val yadea by YadeaProjectionService.sessionState.collectAsStateWithLifecycle()
     val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
     val showingYadea = target == ProjectionTarget.Yadea || yadea.active
@@ -429,6 +437,8 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit) {
                         onRefreshSetup = { permVersion++ },
                         snapshot = snapshot,
                         onStart = onStart,
+                        onMakeDiscoverable = discoveryOffer?.takeIf { it.attempt == visibleConnectionAttempt }
+                            ?.let { offer -> { offer.choose(systemPrompt) } },
                         onStop = { HyperCarRepo.disconnect(visibleConnectionAttempt) },
                         onToggleAutoConnect = { HyperCarRepo.setAutoConnect(context, it) },
                         onRequestDegradedPermission = {
@@ -519,14 +529,18 @@ private fun StatusStrip(link: LinkState, modifier: Modifier = Modifier) {
             ),
             color = TextPrimary,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(2f),
         )
-        Spacer(modifier = Modifier.weight(1f))
+        Spacer(modifier = Modifier.width(8.dp))
         Text(
             text = carAbbreviation,
             style = MaterialTheme.typography.labelSmall,
             color = TextSecondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f),
         )
     }
 }

@@ -2,10 +2,57 @@ package io.github.hypercar.net
 
 import java.io.Closeable
 import java.io.IOException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import org.junit.Assert.*
 import org.junit.Test
 
 class SessionSocketLeaseTest {
+    @Test fun nativeTerminalWhileAndroidLossIsPendingKeepsTheLossEvidence() {
+        val lease = SessionSocketLease("car")
+        assertTrue(lease.beginWifiLossCheck())
+        assertTrue(lease.beginWifiLossCheck())
+        lease.finishWifiLossCheck()
+        lease.noteTransportEnded()
+        lease.finishWifiLossCheck()
+        assertTrue(lease.endedDuringWifiLossCheck)
+        assertFalse(lease.beginWifiLossCheck())
+        val healthy = SessionSocketLease("car")
+        assertTrue(healthy.beginWifiLossCheck())
+        healthy.finishWifiLossCheck()
+        healthy.noteTransportEnded()
+        assertFalse(healthy.endedDuringWifiLossCheck)
+    }
+
+    @Test fun graceWaitAllowsTheNativeFeedbackRetryButStopsOnActualRouteLoss() = kotlinx.coroutines.test.runTest {
+        val lease = SessionSocketLease("car")
+        var active = true
+        var route = true
+        val lateReply = async { lease.verifyWifiLoss(100, { active }, { route }) }
+        delay(5_000)
+        assertFalse(lateReply.isCompleted)
+        lease.noteFeedbackReply(105)
+        assertEquals(SessionSocketLease.WifiLossResult.KEEP, lateReply.await())
+        route = false
+        assertEquals(SessionSocketLease.WifiLossResult.ROUTE_LOST, lease.verifyWifiLoss(100, { active }, { route }))
+        route = true
+        assertEquals(SessionSocketLease.WifiLossResult.NO_REPLY, lease.verifyWifiLoss(105, { active }, { route }))
+        active = false
+        assertEquals(SessionSocketLease.WifiLossResult.STALE, lease.verifyWifiLoss(105, { active }, { error("obsolete") }))
+    }
+    @Test fun onlyPostLossFeedbackOnTheLiveSocketLeaseCanPreserveItsRoute() {
+        val lease = SessionSocketLease("old network")
+        lease.noteFeedbackReply(100)
+        assertFalse(lease.hasFeedbackAfter(100))
+        lease.noteFeedbackReply(105)
+        lease.noteFeedbackReply(99) // Older queued diagnostics can arrive later.
+        assertTrue(lease.hasFeedbackAfter(100))
+        assertFalse(SessionSocketLease("new network").hasFeedbackAfter(100))
+        lease.noteTransportEnded()
+        assertFalse(lease.hasFeedbackAfter(100))
+        lease.noteFeedbackReply(110)
+        assertFalse(lease.hasFeedbackAfter(100))
+    }
     @Test fun anEndedAirPlayLeaseCanOnlyReleaseItsActualRfcommOwner() {
         val old = SessionSocketLease("car", 12)
         old.bindRfcomm(13)

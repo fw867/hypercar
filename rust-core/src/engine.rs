@@ -53,6 +53,7 @@ pub enum SourceEvent {
     VoiceAudioInit { rate:u32, channels:u8 },
     VoiceAudioData { rate:u32, channels:u8, data:Vec<u8> },
     VoiceAudioStop,
+    ResetNavigationAudio,
     AuxFallback { kind:crate::aux_setup::Kind, samples:Vec<i16> },
     /// 音频流停止。
     AudioStop { tts: bool },
@@ -75,6 +76,8 @@ pub struct EngineConfig {
     pub fps: u32,
     #[serde(default = "default_true")]
     pub enable_audio: bool,
+    #[serde(default = "default_true")]
+    pub independent_navigation_audio: bool,
     #[serde(default)]
     pub audio_codec: String,
     #[serde(default)]
@@ -316,7 +319,7 @@ pub async fn run_engine(
                                 crate::emit_carwith_navigation(navigation_token, None, true, None);
                                 let _ = voice_keys.send(crate::voice_key::RESET); let _ = vtx.send(SourceEvent::ResetVideoSource);
                                 let _=atx.send(SourceEvent::AudioStop{tts:false});
-                                let _=atx.send(SourceEvent::AudioStop{tts:true});
+                                let _=atx.send(SourceEvent::ResetNavigationAudio);
                                 let _=atx.send(SourceEvent::VoiceAudioStop);
                             }
                             CarLifeEvent::VideoReplay => {let _=vtx.send(SourceEvent::ReplayVideoSource);}
@@ -457,6 +460,7 @@ pub async fn run_engine(
                                     | SourceEvent::VoiceAudioInit { .. }
                                     | SourceEvent::VoiceAudioData { .. }
                                     | SourceEvent::VoiceAudioStop
+                                    | SourceEvent::ResetNavigationAudio
                                     | SourceEvent::AuxFallback{..}
                                     | SourceEvent::AudioStop { .. }
                                     | SourceEvent::AudioData { .. }
@@ -499,8 +503,15 @@ pub async fn run_engine(
             let mut last_audio_tick=tokio::time::Instant::now();
             let mut last_log=tokio::time::Instant::now()-Duration::from_secs(10);
             loop {
+                let (packets, signal_packets, payload_bytes) = {
+                    let audio = aus.lock();
+                    (audio.packets, audio.signal_packets, audio.payload_bytes)
+                };
                 let (mut snapshot, queue_report) = {
                     let mut health = health.lock();
+                    // The route-change diagnostic reads these same session totals.
+                    health.audio_packets_written = packets;
+                    health.audio_signal_packets = signal_packets;
                     let report = video_queue_observer.report(health.video_tcp.as_ref().map(|tcp| tcp.connection_id));
                     (health.snapshot(), report)
                 };
@@ -510,14 +521,10 @@ pub async fn run_engine(
                     snapshot.video_actual_fps = Some(snapshot.video_frames_written.saturating_sub(previous) as f64 /
                         now.duration_since(then).as_secs_f64().max(0.001));
                 }
-                {
-                    let a=aus.lock();
-                    snapshot.audio_packets_written=a.packets; snapshot.audio_signal_packets=a.signal_packets;
-                    snapshot.audio_kbps=(a.payload_bytes.saturating_sub(last_audio_bytes) as f64 * 8.0 /
-                        last_audio_tick.elapsed().as_secs_f64().max(0.001) / 1000.0).round() as u64;
-                    last_audio_bytes=a.payload_bytes;
-                    last_audio_tick=tokio::time::Instant::now();
-                }
+                snapshot.audio_kbps=(payload_bytes.saturating_sub(last_audio_bytes) as f64 * 8.0 /
+                    last_audio_tick.elapsed().as_secs_f64().max(0.001) / 1000.0).round() as u64;
+                last_audio_bytes=payload_bytes;
+                last_audio_tick=tokio::time::Instant::now();
                 snapshot.wifi_iap2=crate::wifi_iap2::phase(snapshot.wifi_id);
                 let now_ms=crate::timing::monotonic_nanos()/1_000_000;
                 if let Some(report) = queue_report { report.log(snapshot.generation, now_ms); }
@@ -548,6 +555,7 @@ pub async fn run_engine(
         receiver_model: cfg.receiver_model.clone(),
         receiver_previously_connected: cfg.receiver_previously_connected,
         enable_audio: cfg.enable_audio,
+        independent_navigation_audio: cfg.independent_navigation_audio,
         audio_codec: cfg.audio_codec.clone(),
         video_codec: cfg.video_codec.clone(),
         bmw_capabilities: cfg.bmw_capabilities,
@@ -1026,16 +1034,17 @@ async fn audio_pump(
                     }
                     stats.lock().playing = true;
                 }
-                Some(SourceEvent::AudioStop { tts }) => {
-                    if tts {
-                        auxiliary.stop(crate::aux_setup::Kind::Navigation);
-                        tts_mix.clear(); tts_remain.clear();
-                    } else {
-                        auxiliary.media_stopped();
-                        media_mix.clear(); media_remain.clear();
-                        if let Some(sender) = out.as_mut() { sender.clear_media_recovery_fade(); }
-                        if tts_mix.is_empty() && voice.mix.is_empty() { last_audio_at = None; }
-                    }
+                Some(end @ (SourceEvent::AudioStop { tts: true } | SourceEvent::ResetNavigationAudio)) => {
+                    auxiliary.stop(crate::aux_setup::Kind::Navigation);
+                    tts_remain.clear();
+                    // Normal STOP closes input. Completed stereo frames still belong to this source.
+                    if matches!(end, SourceEvent::ResetNavigationAudio) { tts_mix.clear(); }
+                }
+                Some(SourceEvent::AudioStop { tts: false }) => {
+                    auxiliary.media_stopped();
+                    media_mix.clear(); media_remain.clear();
+                    if let Some(sender) = out.as_mut() { sender.clear_media_recovery_fade(); }
+                    if tts_mix.is_empty() && voice.mix.is_empty() { last_audio_at = None; }
                 }
                 Some(SourceEvent::AudioData { tts, rate, channels, data, received_at, capture_nanos }) => {
                     let intake = std::time::Instant::now();
@@ -2533,6 +2542,47 @@ mod main_audio_command_tests {
                 let _ = task.await;
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mixed_navigation_drains_completed_utterances_in_order() {
+        let (sender, peer, _) = output().await;
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let (events, audio) = mpsc::unbounded_channel();
+        let (_commands, cmd) = mpsc::unbounded_channel();
+        let (claims, mut claimed) = mpsc::channel(4);
+        let task = tokio::spawn(audio_pump(Arc::default(), Arc::default(), claims, rx, audio, cmd,
+            Arc::default(), test_pipeline()));
+        assert!(ready.send(sender).is_ok());
+        let mut packet = [0; 4096];
+        peer.recv(&mut packet).await.unwrap();
+
+        let pcm = |value: i16| SourceEvent::AudioData { tts: true, rate: 48_000, channels: 2,
+            data: value.to_le_bytes().repeat(SPF * 2), capture_nanos: None, received_at: std::time::Instant::now() };
+        events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
+        events.send(pcm(9000)).unwrap();
+        events.send(SourceEvent::ResetNavigationAudio).unwrap();
+        for sample in [1234i16, 2345] {
+            events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
+            events.send(pcm(sample)).unwrap();
+            events.send(SourceEvent::AudioStop { tts: true }).unwrap();
+            events.send(pcm(-1000)).unwrap(); // Late PCM after STOP must stay silent.
+        }
+        // The media claim confirms the pump consumed both STOPs before the next tick.
+        events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+        claimed.recv().await.unwrap();
+        for expected in [1234i16, 2345, 0] {
+            tokio::time::advance(crate::audio_pacing::period(48_000)).await;
+            let n = peer.recv(&mut packet).await.unwrap();
+            let nonce = u64::from_le_bytes(packet[n-8..n].try_into().unwrap());
+            let pcm = crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce),
+                &packet[12..n-8], &packet[4..12]).unwrap();
+            assert_eq!(pcm.len(), SPF * 4);
+            assert!(pcm.chunks_exact(2).all(|value| value == expected.to_be_bytes()),
+                "expected a full RTP packet of {expected}, got first sample {}", i16::from_be_bytes([pcm[0], pcm[1]]));
+        }
+        task.abort();
+        let _ = task.await;
     }
 
     #[tokio::test]

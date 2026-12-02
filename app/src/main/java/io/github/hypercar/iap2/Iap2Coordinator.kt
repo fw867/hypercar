@@ -178,6 +178,8 @@ class Iap2Coordinator(
     private val phoneIdentity = PhoneIdentitySnapshot(
         nowMillis = android.os.SystemClock::elapsedRealtime,
         rememberHardwareMac = { revision, mac -> SettingsStore.savedPhoneMac.remember(revision, mac) },
+        readId85HardwareMac = { SettingsStore.id85ObservedHardwareMac },
+        rememberId85HardwareMac = { revision, mac -> SettingsStore.rememberId85ObservedHardwareMac(revision, mac) },
         onBudgetExpired = { log("BT-MAC: 查询总预算 ${it}ms 已耗尽，本轮使用稳定手机标识") },
     )
 
@@ -278,7 +280,12 @@ class Iap2Coordinator(
         phoneIdentity.invalidate()
     }
 
-    fun invalidatePhoneIdentity() = phoneIdentity.invalidate()
+    internal fun invalidatePhoneIdentity(retired: RfcommClose?, keepListening: Boolean) {
+        val bt = bluetooth
+        if (profile.id == HeadUnitProfiles.BMW_ID85.id && bt != null)
+            bt.invalidatePhoneIdentity(retired, phoneIdentity, keepListening)
+        else phoneIdentity.invalidate()
+    }
 
     /** Adopt an already active iAP2 identity; never resolve a different identity for AirPlay. */
     internal suspend fun identityForSession(receiver: String? = null) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -288,13 +295,15 @@ class Iap2Coordinator(
     /** Wi-Fi publication uses the verified receiver and never waits for the hardware lookup. */
     internal fun identityForReceiver(receiver: String?): PhoneIdentitySnapshot.Identity =
         phoneIdentity.pinWithoutLookup(receiver.takeIf { profile.id == HeadUnitProfiles.BMW_ID85.id },
-            SettingsStore.savedPhoneMac::selection, { SettingsStore.stableDeviceId }) { confirmationFor(receiver) }
+            SettingsStore.savedPhoneMac::selection, { SettingsStore.stableDeviceId },
+            id85 = profile.id == HeadUnitProfiles.BMW_ID85.id) { confirmationFor(receiver) }
 
     /** Call only after the engine confirms this receiver and its current AirPlay session. */
     internal fun rememberConfirmedPhoneIdentity(receiver: String, identity: PhoneIdentitySnapshot.Identity): Boolean =
         profile.id == HeadUnitProfiles.BMW_ID85.id && phoneIdentity.withReceiverIdentity(receiver, identity) {
             SettingsStore.savedPhoneMac.rememberForRevision(identity.settingsRevision) {
-                SettingsStore.rememberConfirmedId85PhoneIdentity(receiver, identity.address)
+                SettingsStore.rememberConfirmedId85PhoneIdentity(receiver, identity.address, identity.source,
+                    identity.controllerMatched || identity.address.equals(SettingsStore.id85ObservedHardwareMac, true))
             }
         }
 
@@ -314,22 +323,27 @@ class Iap2Coordinator(
     /** Both prefetch and live handshakes use the injected provider and the same snapshot. */
     private fun confirmationFor(receiver: String?): PhoneIdentitySnapshot.CarConfirmation? =
         if (profile.id == HeadUnitProfiles.BMW_ID85.id && receiver != null) {
-            SettingsStore.confirmedId85PhoneIdentity(receiver)?.let { PhoneIdentitySnapshot.CarConfirmation(receiver, it) }
+            SettingsStore.confirmedId85PhoneIdentity(receiver)?.let {
+                PhoneIdentitySnapshot.CarConfirmation(receiver, it.address, it.source, it.controllerMatched)
+            }
         } else null
 
     private suspend fun resolvePhoneIdentity(receiver: String?): PhoneIdentitySnapshot.Identity =
-        if (profile.id == HeadUnitProfiles.BMW_ID85.id && receiver != null) {
+        if (profile.id == HeadUnitProfiles.BMW_ID85.id) {
             phoneIdentity.pinForReceiver(receiver, SettingsStore.savedPhoneMac::selection, deviceMacProvider,
                 { SettingsStore.stableDeviceId }) { confirmationFor(receiver) }
         } else {
             phoneIdentity.pin(SettingsStore.savedPhoneMac::selection, deviceMacProvider) { SettingsStore.stableDeviceId }
         }
 
-    private fun currentBluetoothMac(receiver: String?): String = runBlocking { resolvePhoneIdentity(receiver).address }
+    private fun currentBluetoothMac(receiver: String?): PhoneIdentitySnapshot.Identity = runBlocking { resolvePhoneIdentity(receiver) }
 
     private fun prefetchDeviceMac() {
         runCatching { runBlocking {
-            if (phoneIdentity.prefetch(SettingsStore.savedPhoneMac::selection, deviceMacProvider) == null)
+            val prefetched = if (profile.id == HeadUnitProfiles.BMW_ID85.id)
+                phoneIdentity.prefetchForId85(SettingsStore.savedPhoneMac::selection, deviceMacProvider)
+            else phoneIdentity.prefetch(SettingsStore.savedPhoneMac::selection, deviceMacProvider)
+            if (prefetched == null)
                 log("IAP2: 待机预取未取得真实蓝牙地址，握手时按剩余查询预算解析")
         } }
             .onFailure { log("IAP2: 手机身份预解析未完成，握手时将重新解析") }

@@ -140,7 +140,9 @@ iPhone 与 ID9 的 HCI 样本确认车机先发 RFCOMM `DISC`，iPhone 回 `UA` 
 
 `libNmeIAP` 的 `0x4E0C` 处理器读取参数 0 的 UUID 字符串（`0x169298 → 0x159db0`）。`OnDeviceUUID` 将它保存到 iAP 对象（`0x1714d4`），同一字段随后发布为 `NMEMETANAME_DEVICE_IDENTIFICATION`（`0x179ee8–0x179f14`）。`devicemanager` 的 `IAPDeviceHandler::getMetaDeviceInfo` 将此元数据读入 iAP 识别信息（`0xb320d8–0xb32130`）。蓝牙 `openIapConnection` 用它查其他记录的 iAP ID，未命中时存入当前记录（`0x74ee54 → 0x74ef04`、`0x74f070`）。Wi‑Fi `metadataCarPlay` 先按 MAC 或名称查候选，再将 Wi‑Fi iAP 的识别字符串与当前记录的 iAP ID 做逐字节比较。该分支还要求当前记录尚无 Wi‑Fi 子记录（`0x10f2174`、`0x10f2288–0x10f22e4`）。
 
-旧版 App 的 `Iap2DeviceUuid` 在进程重启时重新生成。现在 BMW 档案的蓝牙和 Wi‑Fi 链路在同一安装内共用保存的 UUID。日志在准备 `0x4E0C` 时记录哈希前缀、存储范围和本轮是创建还是读回。首次使用新版建立 iAP2 时会生成首个持久值，旧版的进程内值没有保存。ID9 新协议的最小引导阶段仍按原样省略蓝牙设备问候，随后由 Wi‑Fi iAP2 声明 UUID。实车验证了 App 重启后两条链路的 `0x4E0C` 一致，以及配对复用后的自动回连。
+按《Accessory Interface Specification R32》§34.2，`0x4E0C` 用于关联同时连接的 iAP2 传输。BMW 档案在蓝牙与 Wi‑Fi 交接、重认证和短暂断线时共用一个 UUID；最后一条链路断开满 60 秒后，下次建链生成新值。短时恢复记录使用手机启动次数和单调时钟，旧安装级 UUID 在升级后首次建链时被替换。诊断日志只记录 UUID 指纹。ID9 最小引导阶段仍由 Wi‑Fi iAP2 声明 UUID。
+
+ID8.5 的 `0x4E0E` 由各条 iAP2 链路独立协商。车机识别消息的可接收清单明确列出它时，HyperCar 在设备问候中发送；重新识别首次加入它时也会上报。参数 0 是本轮手机蓝牙 MAC，参数 1 复用投射设备的 24 位逻辑有线标识，以同一蓝牙身份生成。固件 `libNmeIAP` 将两者分别发布为 `DTIN_BLUETOOTH_MAC_ADDR` 和 `DTIN_USB_SERIAL_NUMBER`。
 
 #### 断开通知与旧 ID
 
@@ -212,9 +214,19 @@ ROOT 样本由模拟器资料打包，包含 MGU 的 `release` 配置，现场 B
 
 HUD 是 iAP2 路线数据，仪表地图是独立视频会话。车机订阅仅建立报文接收范围。导航资源申请由实际路线驱动，原生导航优先。主屏资源、HUD 与仪表的授权分别检查。
 
-MGU22 的 AirTunes 450.14 在会话中的 `/info` 请求解析 `altScreenURLs`，将列表保存到当前控制连接（`libNmeCarPlay.so 0xd2de0、0xd2ee0–0xd2f08`）。`CopyAltScreenURLs` 从同一位置读取（`0xaa730 → 0x8d2ac`）。BMW ID8.5 在本轮接受 `altScreen` 后，随认证会话的 `/info` 声明固件配置中的 `maps:/car/instrumentcluster/map`，再发 `RECORD`。
+MGU22 的 AirTunes 450.14 在会话中的 `/info` 请求解析 `altScreenURLs`，将列表保存到当前控制连接（`libNmeCarPlay.so 0xd2de0、0xd2ee0–0xd2f08`）。`CopyAltScreenURLs` 从同一位置读取（`0xaa730 → 0x8d2ac`）。BMW ID8.5 在本轮接受 `altScreen` 后，随认证会话的 `/info` 声明本机可输出的 IC 地址，再发 `RECORD`。
 
-车机的 `OnSuggestUI` 把来包 URL 转交 `AlternateDisplays`（`libNmeCarPlay.so 0xab114–0xab2b0`，`carplay 0x1054b0–0x105524`）。`ICDisplay::onSuggestUiUrls` 把 URL 与本地配置逐项比较，匹配后可进入 `suggestStream`（`carplay 0x10c3a0–0x10c484`）。接收分支未查询 `/info` 的建议列表。仅在本轮认证确认 BMW 仪表 UUID 且响应省略 `altScreenSuggestUIURLs` 时，App 使用固件地图 URL 发 `suggestUI`。实际建流由仪表 `showUI` 授权。仪表发来 `stopUI` 后，本轮等待新的 `showUI` 恢复，首次授权前收到的停止指令也生效。
+同一个 `/info` 处理器把 `uiContextURLs` 存到会话的另一个字段（`0xd2f1c–0xd2f40 → CopyUIContextURLs 0x8d340`）。盒子 `xiap2` 在会话内首次查询发送 `X-Apple-ProtocolVersion: 1`，并独立按 `uiContext` 协商结果上报这组地址（`0x2610c、0x2627c–0x26344`）。HyperCar 在 BMW ID8.5 认证会话中沿用这个顺序，协商成功后上报 `maps:`、`mobilephone:` 和 `nowplaying:`。回包的 `uiContextLastOnDisplayURLs`、`uiContextNowOnDisplayURLs` 用于诊断。
+
+车机的 `AlternateDisplays::onUiContextOwnersUpdate` 将地图归属变化交给 IC，IC 根据归属和当前状态决定是否复位（`carplay 0x107324–0x10733c → 0x1097d0`）。仪表选中状态仍由接收端的 `showUI` 和 `stopUI` 管理。
+
+车机的 `OnSuggestUI` 把来包 URL 转交 `AlternateDisplays`（`libNmeCarPlay.so 0xab114–0xab2b0`，`carplay 0x1054b0–0x105524`）。`carplay.conf` 给 IC 配置了两个地址。IC 构造函数通过配置虚表槽 `+0x48/+0x50` 读取 `2ND_VIDEO_MAIN_SUGGEST_URL` 和 `2ND_VIDEO_MAP_SUGGEST_URL`，分别存入 `+0x138/+0x158`（配置加载 `0x4ad8ec–0x4ad9b4`，构造 `0x10e810–0x10e874`）。`ICDisplay::onSuggestUiUrls` 总是查找根地址 `maps:/car/instrumentcluster`，仅在配置标志 `+0x50` 置位时还查找 `maps:/car/instrumentcluster/map`。比较函数先核对字符串长度，再用 `memcmp` 比较全部字节（`0x10f99c–0x10f9b8`），因此建议使用配置里的裸地址。匹配后根据 IC 状态记录建议或调用 `suggestStream`（`0x10c3a0–0x10c484`）。
+
+`onStatusHUDChanged` 更新 HUD active 标志，`setShowUiUrl` 在 HUD 关闭时取根地址，开启时取地图地址，再附加 IC 选项（`0x10d060–0x10d130`、`0x10cb8c–0x10cbc4`）。两个地址属于同一台仪表。手机收到当前 IC 的有效 `showUI` 后才能建立 type 111 流。切走时的 `stopUI` 撤销授权，恢复需要新的 `showUI`。单独的 RTSP 200 只能确认命令已收到。
+
+`ICDisplay::onSuggestUiUrls` 会保存 URL 匹配结果。IC 尚未就绪时只记录建议（`0x10c3dc–0x10c438`）。`suggestStream` 也会在本机流状态为 2、3 或已有待处理操作时返回（`0x1095b8–0x109628`）。诊断记录实际发送的 URL、同一 RTSP 连接和 CSeq 的回包，以及等待 `showUI` 的结果。空字典回包不授予副屏，也不能用 HUD 的 iAP2 回执代替。
+
+盒子发送端 `xiap2` 的 `0x49378` 将主屏上下文编码为 `changeUIContext`，地址位于 `params.url`。HyperCar 在协商了 `uiContext` 并确认 BMW IC 后，每次高德实际进入投影主屏全屏时上报一次 `maps:`。地图卡继续走原有的 `suggestUI`。会话内 `/info` 日志按 IC 和 Stage 区分 `initialURL`；实车是否因此返回 IC 的 `showUI` 仍需对照同一会话验证。
 
 ### MGU22 HUD 的路线元数据门槛
 

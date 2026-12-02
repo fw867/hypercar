@@ -1,17 +1,21 @@
 package io.github.hypercar.net
 
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Pick a channel for each request and share one deadline across the initial join and fallback. */
 internal object WifiApRetry {
     private const val HISTORICAL_CHECK_MS = 4_000L
     private const val PROTOCOL_CHECK_MS = 12_000L
+    private const val MISSING_AP_BACKOFF_MS = 2_000L
 
     fun matchingSuccessfulAp(ap: CarWifiApMemory.AccessPoint?, declaredFrequency: Int?): CarWifiApMemory.AccessPoint? =
         ap?.takeIf { it.frequency != null && (declaredFrequency == null || it.frequency == declaredFrequency) }
 
-    data class Budget(val associationWaitMs: Long, val deadlineMillis: Long, val hintCheckMillis: Long? = null)
+    data class Budget(val associationWaitMs: Long, val deadlineMillis: Long, val hintCheckMillis: Long? = null,
+        val repeatedFullScan: Boolean = false)
 
     data class Target(val ap: WifiApHint?, val protocolFrequency: Int? = null, val successfulAp: CarWifiApMemory.AccessPoint? = null) {
         val bssid: String? get() = successfulAp?.bssid ?: ap?.bssid
@@ -32,6 +36,7 @@ internal object WifiApRetry {
         mayStartRequest: suspend () -> Boolean = { true },
         preferSuccessfulAp: Boolean = false, successfulAp: CarWifiApMemory.AccessPoint? = null,
         declaredFrequency: Int? = protocolFrequency,
+        fullScanFailure: FallbackDecision? = null, associationInProgress: suspend () -> Boolean = { false },
         attempt: suspend (Target, Budget) -> T?): T? {
         val started = now()
         val deadline = started + normalWaitMs
@@ -56,35 +61,63 @@ internal object WifiApRetry {
         val hintCheck = checkAfter?.let { started + it }?.takeIf { it < deadline }
         if (!mayStartRequest()) return null
         // Android applies the requestNetwork timeout before the app can inspect STA progress.
-        val result = attempt(first, Budget(normalWaitMs, deadline, hintCheck))
-        if (result != null || fallback == null) return result
-        currentCoroutineContext().ensureActive()
+        attempt(first, Budget(normalWaitMs, deadline, hintCheck))?.let { return it }
         // A delivered request, including one still waiting for DHCP/capabilities, belongs
         // to the Wi-Fi lifetime. Do not withdraw or replace it to retry an AP hint.
-        if (!current() || associated() || !retryAllowed() || !mayStartRequest()) return null
-        currentCoroutineContext().ensureActive()
-        if (!current() || associated() || !retryAllowed()) return null
-        val fallbackWait = (deadline - now()).coerceIn(0, normalWaitMs)
-        if (fallbackWait == 0L) return null
-        return attempt(fallback, Budget(fallbackWait, deadline))
+        suspend fun remainingForRetry(allowed: () -> Boolean): Long {
+            currentCoroutineContext().ensureActive()
+            if (!current() || associated() || !allowed() || !mayStartRequest()) return 0
+            currentCoroutineContext().ensureActive()
+            if (!current() || associated() || !allowed()) return 0
+            return (deadline - now()).coerceIn(0, normalWaitMs)
+        }
+        if (fallback != null) {
+            val remaining = remainingForRetry(retryAllowed)
+            if (remaining == 0L) return null
+            attempt(fallback, Budget(remaining, deadline))?.let { return it }
+        }
+        val lastTarget = fallback ?: first
+        if (fullScanFailure == null || lastTarget.bssid != null || lastTarget.frequency != null ||
+            !fullScanFailure.mayAwaitMissingAp() || !current() || associated()) return null
+        val remaining = deadline - now()
+        if (remaining <= MISSING_AP_BACKOFF_MS) return null
+        // Android reports the reason and onUnavailable independently. Keep the failed
+        // request's listener through the backoff, including the final submission decision.
+        val systemIdle = withTimeoutOrNull(remaining) {
+            delay(MISSING_AP_BACKOFF_MS)
+            current() && !associated() && fullScanFailure.canRepeatFullScan() && !associationInProgress()
+        } == true
+        if (!systemIdle) return null
+        val retryWait = remainingForRetry(fullScanFailure::canRepeatFullScan)
+        if (retryWait == 0L) return null
+        return attempt(Target(null), Budget(retryWait, deadline, repeatedFullScan = true))
     }
 
-    /** A terminal failure from the first request and the fallback submission share one decision. */
+    /** A framework failure and the submission that would replace its request share one lock. */
     class FallbackDecision {
         private var blocked = false
         private var submitted = false
+        private var detachedUnavailable = false
+        private var missingAp = false
 
         @Synchronized fun record(stage: String) {
-            if (!submitted && !CarWifiJoinPolicy.canRetryHint(stage, timedOut = true)) blocked = true
+            if (submitted) return
+            if (!CarWifiJoinPolicy.canRetryHint(stage, timedOut = true)) blocked = true
+            if (stage != "unknown") missingAp = stage == "ap_not_found"
         }
 
-        @Synchronized fun submit(request: () -> Boolean): Boolean {
-            if (blocked || submitted) return false
+        @Synchronized fun detachedUnavailable() { detachedUnavailable = true }
+        @Synchronized fun observingFailure(): Boolean = !submitted
+        @Synchronized fun mayAwaitMissingAp(): Boolean = detachedUnavailable && !blocked && !submitted
+        @Synchronized fun canRepeatFullScan(): Boolean = mayAwaitMissingAp() && missingAp
+
+        @Synchronized fun submit(requireMissingAp: Boolean = false, request: () -> Boolean): Boolean {
+            if (blocked || submitted || requireMissingAp && !canRepeatFullScan()) return false
             return request().also { submitted = it }
         }
     }
 
-    /** Both network requests belong to one admitted join, not two automatic ACL attempts. */
+    /** All network requests in this join share the same automatic ACL admission. */
     class Admission(private val current: () -> Boolean, private val claim: (() -> Unit) -> Boolean) {
         private var admitted = false
         fun isCurrent(): Boolean = admitted && current()

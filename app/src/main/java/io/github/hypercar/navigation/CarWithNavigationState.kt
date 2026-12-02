@@ -62,6 +62,10 @@ internal class CarWithNavigationState {
     @Synchronized fun snapshot(now: Long, link: ClusterRouteObservation? = null): NavigationCue? {
         val cue = if (replayCurrent(now)) store.snapshot(now) else null
         if (cue == null) { trip.clear(); return null }
+        if (link?.sameRoadJunctionChangedAt?.let { sourceAt <= it } == true) {
+            trip.clear()
+            return cue
+        }
         return trip.enrich(cue, sourceAt, routeStartedAt,
             link?.cue?.copy(routeGeneration = link.routeGeneration), link?.guidanceAt, now, link?.confirmedStartedAt)
     }

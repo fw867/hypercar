@@ -8,9 +8,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -31,6 +28,7 @@ import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.settings.ProjectionTarget
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
+import io.github.hypercar.ui.components.AdaptiveChoiceGroup
 import io.github.hypercar.ui.components.CapsuleButton
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.SectionLabel
@@ -76,20 +74,15 @@ private fun InstrumentNetworkSection(connected: Boolean) {
     var pingResult by remember { mutableStateOf<Pair<String, String>?>(null) }
     SectionLabel(text = "雅迪仪表网络")
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-            YadeaConnectionMode.entries.forEachIndexed { index, option ->
-                SegmentedButton(
-                    selected = option == mode,
-                    enabled = !connected,
-                    onClick = {
-                        SettingsStore.yadea.connectionMode = option
-                        SettingsRevision.bump()
-                    },
-                    shape = SegmentedButtonDefaults.itemShape(index, YadeaConnectionMode.entries.size),
-                    label = { Text(option.label) },
-                )
-            }
-        }
+        AdaptiveChoiceGroup(
+            options = YadeaConnectionMode.entries.map { it to it.label },
+            selected = mode,
+            enabled = { !connected },
+            onSelect = {
+                SettingsStore.yadea.connectionMode = it
+                SettingsRevision.bump()
+            },
+        )
         if (mode == YadeaConnectionMode.Manual) {
             OutlinedTextField(
                 value = address,

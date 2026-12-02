@@ -101,6 +101,7 @@ class Id9BluetoothBootstrapTest {
         val model: String = "IDC23-fixture",
         val manufacturer: String = "BMW Group",
         val cancelOnChallenge: Boolean = false,
+        val extraReceiveIds: ByteArray = byteArrayOf(),
     ) : Iap2LinkChannel {
         override var isCancelled = false
             private set
@@ -131,7 +132,7 @@ class Id9BluetoothBootstrapTest {
                         Iap2Csm.param(6,byteArrayOf(0xaa.toByte(),1,0xaa.toByte(),3,0x43,1) +
                             (if(serial!=null) byteArrayOf(0xaa.toByte(),6) else byteArrayOf()) +
                             (if(legacy) byteArrayOf(0x57,3) else byteArrayOf())) +
-                        Iap2Csm.param(7,byteArrayOf(0xaa.toByte(),0,0xaa.toByte(),2,0x43,0) +
+                        Iap2Csm.param(7,byteArrayOf(0xaa.toByte(),0,0xaa.toByte(),2,0x43,0) + extraReceiveIds +
                             (if(legacy) byteArrayOf(0x57,2) else byteArrayOf())))
                     0xaa00 -> queue += if(serial!=null && frame.body.isNotEmpty())
                         Iap2Csm.encode(0xaa06,serialOverride ?: Iap2Csm.param(0,serial))
@@ -158,6 +159,32 @@ class Id9BluetoothBootstrapTest {
         assertEquals(1,ids.count { it==0x4300 })
         assertTrue(ids.none { it in 0x4e09..0x4e0e || it==0xea00 || it==0x5702 })
     }
+
+    @Test fun diPlayHudSubscriptionSurvivesBluetoothBringUpOnEachSelectedProfile() {
+        val cue = io.github.hypercar.navigation.NavigationCue("右转", 2, 100,
+            sourceName = "CarWith", requiresCompleteTrip = true)
+        for (profile in listOf(HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.BMW_ID9, HeadUnitProfiles.WINPLAY)) {
+            val channel = Channel(model = "DiPlay", manufacturer = "DiPlay",
+                extraReceiveIds = byteArrayOf(0x52, 1, 0x52, 2))
+            val subscribe = Iap2Csm.encode(0x5200, Iap2Csm.u16(0, 42))
+            channel.onSend = { frame ->
+                if (frame.messageId == 0xaa02) channel.queue.addLast(channel.queue.removeLast() + subscribe)
+            }
+            val session = Iap2SenderSession(channel, {}, profile = profile, nanoTime = { channel.time },
+                navigationEnabled = { true }, navigationCue = { cue })
+            session.run(10_000)
+            channel.closeAtNanos = channel.time + 1_000_000_000L
+            session.pumpIncomingForever()
+
+            val ids = channel.sent.map { it.messageId }
+            val hud = channel.sent.filter { it.messageId in 0x5201..0x5204 }.take(2)
+            assertEquals(profile.id, listOf(0x5202, 0x5201), hud.map { it.messageId })
+            assertTrue(profile.id, hud.all { Iap2Csm.parseParams(it.body).first().asU16List() == listOf(42) })
+            assertTrue(profile.id, ids.indexOf(0xaa05) < ids.indexOf(0x5202))
+            if (profile == HeadUnitProfiles.BMW_ID9) assertEquals(0x4300, ids[ids.indexOf(0xaa05) + 1])
+        }
+    }
+
     @Test fun audi5703IdentifiesTheHotspotForFirstConnection() {
         val channel = Channel(legacy = true, model = "MIB3", manufacturer = "Audi", replyWithEndpoint = false)
         assertBluetoothHotspot(channel, HeadUnitProfiles.AUDI_MIB3)
@@ -363,13 +390,14 @@ class Id9BluetoothBootstrapTest {
     private fun bmwSession(channel: Channel, profile: HeadUnitProfile, onEndpoint: (CarPlayEndpoint) -> Unit = {}) =
         Iap2SenderSession(channel, {}, onEndpoint = onEndpoint, profile = profile, nanoTime = { channel.time })
 
-    private fun updatedIdentity(legacy: Boolean, start: Boolean = true, optionalHid: Boolean = false): ByteArray {
+    private fun updatedIdentity(legacy: Boolean, start: Boolean = true, optionalHid: Boolean = false,
+        extraReceiveIds: ByteArray = byteArrayOf()): ByteArray {
         val sends = byteArrayOf(0xaa.toByte(), 1, 0xaa.toByte(), 3) +
             (if (start) byteArrayOf(0x43, 1) else byteArrayOf()) +
             (if (optionalHid) byteArrayOf(0x68, 0) else byteArrayOf()) +
             (if (legacy) byteArrayOf(0x57, 3) else byteArrayOf())
         val receives = byteArrayOf(0xaa.toByte(), 0, 0xaa.toByte(), 2, 0x43, 0) +
-            (if (legacy) byteArrayOf(0x57, 2) else byteArrayOf())
+            (if (legacy) byteArrayOf(0x57, 2) else byteArrayOf()) + extraReceiveIds
         return Iap2Csm.encode(0x1d01, Iap2Csm.string(0, "BMW-fixture") + Iap2Csm.string(1, "IDC23-fixture") +
             Iap2Csm.string(2, "BMW Group") + Iap2Csm.param(6, sends) + Iap2Csm.param(7, receives))
     }
@@ -613,12 +641,37 @@ class Id9BluetoothBootstrapTest {
         assertFalse(0x5702 in ids)
     }
 
-    @Test fun id85ReportsBluetoothAddressInTransportIdentifierFieldOne() {
-        val channel = Channel()
+    @Test fun id85ReportsBothTransportIdentifiersOnlyWhenDeclared() {
         val mac = "02:13:24:35:46:57"
-        Iap2SenderSession(channel, {}, bluetoothMac = mac, onEndpoint = {},
-            profile = HeadUnitProfiles.BMW_ID85, nanoTime = { channel.time }).run(10_000)
-        assertArrayEquals(Iap2Csm.string(1, mac), channel.sent.single { it.messageId == 0x4e0e }.body)
+        for (declared in listOf(false, true)) {
+            val channel = Channel(extraReceiveIds = if (declared) byteArrayOf(0x4e, 0x0e) else byteArrayOf())
+            Iap2SenderSession(channel, {}, bluetoothMac = mac, profile = HeadUnitProfiles.BMW_ID85,
+                nanoTime = { channel.time }).run(10_000)
+            val reports = channel.sent.filter { it.messageId == 0x4e0e }
+            if (declared) {
+                assertArrayEquals(Iap2Csm.string(0, mac) + Iap2Csm.string(1, "84B958C48A71A5C6DDB03B11"),
+                    reports.single().body)
+                val ids = channel.sent.map { it.messageId }
+                assertTrue(ids.indexOf(0x4e0e) in (ids.indexOf(0xaa05) + 1) until ids.indexOf(0x4300))
+            } else assertTrue(reports.isEmpty())
+        }
+    }
+
+    @Test fun id85ReportsOnceWhenReidentificationAddsTransportIdentifier() {
+        val channel = Channel()
+        val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+            bluetoothMac = "02:13:24:35:46:57", nanoTime = { channel.time })
+        try {
+            session.run(10_000)
+            val requested = updatedIdentity(legacy = false, extraReceiveIds = byteArrayOf(0x4e, 0x0e))
+            channel.queue += requested
+            channel.queue += requested
+            channel.closeAtNanos = channel.time + 1_000_000_000L
+            session.pumpIncomingForever()
+            assertEquals(1, channel.sent.count { it.messageId == 0x4e0e })
+        } finally {
+            session.deviceUuidLink?.close()
+        }
     }
 
     @Test fun id85SilentChallengeReportsFailureBeforeAnyCarplayStatus() {

@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -37,9 +38,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -65,6 +63,7 @@ import android.bluetooth.BluetoothAdapter
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -80,11 +79,14 @@ import io.github.hypercar.carui.CarUiSettings
 import io.github.hypercar.headunit.ElectricVehicleProfile
 import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.settings.PhoneMacSource
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.settings.ProjectionTarget
 import io.github.hypercar.shizuku.ShizukuState
 import io.github.hypercar.shizuku.ShizukuTools
+import io.github.hypercar.ui.components.AdaptiveChoiceGroup
 import io.github.hypercar.ui.components.CarBrandBadge
 import io.github.hypercar.ui.components.CapsuleButton
 import io.github.hypercar.ui.components.GlassPanel
@@ -259,13 +261,12 @@ private fun AppearanceSection() {
     val mode = remember(io.github.hypercar.settings.SettingsRevision.value) { SettingsStore.appThemeMode }
     SectionLabel("主题模式")
     GlassPanel(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-            io.github.hypercar.settings.AppThemeMode.entries.forEachIndexed { index, option ->
-                SegmentedButton(selected = mode == option, onClick = { SettingsStore.appThemeMode = option },
-                    shape = SegmentedButtonDefaults.itemShape(index, count = 3),
-                    label = { Text(option.label, style = MaterialTheme.typography.labelMedium) })
-            }
-        }
+        AdaptiveChoiceGroup(
+            options = io.github.hypercar.settings.AppThemeMode.entries.map { it to it.label },
+            selected = mode,
+            onSelect = { SettingsStore.appThemeMode = it },
+            labelStyle = MaterialTheme.typography.labelMedium,
+        )
         Spacer(Modifier.height(12.dp))
         Text("跟随手机系统自动切换；手动选择即时生效。", color = TextSecondary,
             style = MaterialTheme.typography.bodySmall)
@@ -443,9 +444,10 @@ private fun ShizukuState.hint(): String = when (this) {
 @Composable
 private fun IdentitySection() {
     var dialogVisible by remember { mutableStateOf(false) }
-    val version = io.github.hypercar.settings.SettingsRevision.value
-    val manual = remember(version) { SettingsStore.manualBtMac }
+    val version = SettingsRevision.value
+    val saved = remember(version) { SettingsStore.savedPhoneMac.selection() }
     val pseudo = remember(version) { SettingsStore.stableDeviceId }
+    val id85 = remember(version) { HeadUnitProfiles.current().id == HeadUnitProfiles.BMW_ID85.id }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel(text = "设备身份（蓝牙 MAC）")
@@ -455,19 +457,20 @@ private fun IdentitySection() {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = manual ?: "自动",
+                        text = saved.address ?: "自动",
                         style = MaterialTheme.typography.titleMedium.copy(
                             fontFamily = FontFamily.Monospace,
                         ),
-                        color = if (manual != null) ElectricCyan else TextPrimary,
+                        color = if (saved.address != null) ElectricCyan else TextPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = if (manual != null) {
-                            "已保存，下次连接继续使用此地址"
-                        } else {
-                            "自动获取地址；备用标识为 $pseudo"
+                        text = when {
+                            saved.address == null -> "备用标识为 $pseudo"
+                            saved.source == PhoneMacSource.EXPLICIT -> "手动指定的地址"
+                            saved.source == PhoneMacSource.HISTORY -> "之前保存的地址"
+                            else -> "自动保存的默认地址"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
@@ -487,8 +490,8 @@ private fun IdentitySection() {
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Shizuku 读到真实地址后自动保存。使用备用标识时，首次成功写出视频帧后保存。" +
-                    "可手动修改或清除，改动在下次连接生效。",
+                text = if (id85) "手动填写优先，下次连接生效。自动模式下，读到本机地址会填入空白设置，重连时优先复用这台车成功使用的地址。"
+                    else "手动填写优先，下次连接生效。自动模式下，读到本机地址或用备用标识成功输出首帧后，会填入空白设置。",
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary.copy(alpha = 0.75f),
                 maxLines = 3,
@@ -499,7 +502,7 @@ private fun IdentitySection() {
 
     if (dialogVisible) {
         ManualBtMacDialog(
-            initial = manual.orEmpty(),
+            initial = saved.address.orEmpty(),
             onDismiss = { dialogVisible = false },
             onCleared = {
                 SettingsStore.manualBtMac = null
@@ -1289,16 +1292,12 @@ private fun ResolutionSection() {
             }
             Spacer(modifier = Modifier.height(12.dp))
             Text("视频编码（下次连接生效）", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                listOf("h264" to "H.264", "hevc" to "HEVC 优先").forEachIndexed { index, (value, label) ->
-                    SegmentedButton(
-                        selected = videoCodec == value,
-                        onClick = { videoCodec = value; SettingsStore.videoCodec = value },
-                        shape = SegmentedButtonDefaults.itemShape(index = index, count = 2),
-                        label = { Text(label) },
-                    )
-                }
-            }
+            AdaptiveChoiceGroup(
+                options = listOf("h264" to "H.264", "hevc" to "HEVC 优先"),
+                selected = videoCodec,
+                onSelect = { videoCodec = it; SettingsStore.videoCodec = it },
+                labelStyle = MaterialTheme.typography.labelMedium,
+            )
             Text("HEVC 需要车机和手机支持；CarWith 可硬件转码并铺满车机主屏，不可用时回退 H.264。",
                 style = MaterialTheme.typography.bodySmall, color = TextSecondary)
 
@@ -1315,21 +1314,12 @@ private fun FpsSegment(fps: Int, onFpsChanged: (Int) -> Unit) {
         color = TextSecondary,
     )
     Spacer(modifier = Modifier.height(8.dp))
-    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-        FpsOptions.forEachIndexed { index, option ->
-            SegmentedButton(
-                selected = fps == option,
-                onClick = { onFpsChanged(option) },
-                shape = SegmentedButtonDefaults.itemShape(index = index, count = FpsOptions.size),
-                label = {
-                    Text(
-                        text = "$option fps",
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                },
-            )
-        }
-    }
+    AdaptiveChoiceGroup(
+        options = FpsOptions.map { it to "$it fps" },
+        selected = fps,
+        onSelect = onFpsChanged,
+        labelStyle = MaterialTheme.typography.labelMedium,
+    )
     Text(
         text = "所选帧率为目标值。车机声明的帧率上限更低时，以车机上限为准。",
         style = MaterialTheme.typography.bodySmall,
@@ -1384,19 +1374,28 @@ private fun ScreenResourceSection() {
 @Composable
 private fun AudioSection() {
     var codec by rememberSaveable { mutableStateOf(SettingsStore.audioCodec) }
+    var independentNavigationAudio by rememberSaveable { mutableStateOf(SettingsStore.independentNavigationAudio) }
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
         Text("音频格式", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
         Spacer(Modifier.height(8.dp))
-        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-            listOf("auto" to "自动", "pcm" to "PCM", "aac" to "AAC 优先").forEachIndexed { index, (value, label) ->
-                SegmentedButton(selected = codec == value,
-                    onClick = { codec = value; SettingsStore.audioCodec = value },
-                    shape = SegmentedButtonDefaults.itemShape(index, 3), label = { Text(label) })
-            }
-        }
+        AdaptiveChoiceGroup(
+            options = listOf("auto" to "自动", "pcm" to "PCM", "aac" to "AAC优先"),
+            selected = codec,
+            onSelect = { codec = it; SettingsStore.audioCodec = it },
+            labelStyle = MaterialTheme.typography.labelMedium,
+        )
         Text("自动保留已验证的 PCM；ID9 按能力选择。AAC 优先需车机声明支持，下次连接生效。",
             style = MaterialTheme.typography.bodySmall, color = TextSecondary,
             modifier = Modifier.padding(vertical = 10.dp))
+        SwitchRow(
+            title = "导航独立声道",
+            subtitle = "如果导航后音乐无声，请关闭此开关。关闭后导航与音乐混音，播报时压低音乐。下次连接生效。",
+            checked = independentNavigationAudio,
+            onCheckedChange = {
+                SettingsStore.independentNavigationAudio = it
+                independentNavigationAudio = it
+            },
+        )
     }
 }
 
@@ -1410,39 +1409,39 @@ private fun SwitchRow(
 ) {
     // 依赖项关闭时整行置灰、不可点（例如「待机通知」依赖「上车自动连接」）
     val rowAlpha = if (enabled) 1f else 0.45f
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
             .heightIn(min = 56.dp)
             .padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleSmall,
                 color = TextPrimary.copy(alpha = rowAlpha),
+                modifier = Modifier.weight(1f),
             )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = TextSecondary.copy(alpha = rowAlpha),
+            Switch(
+                checked = checked,
+                onCheckedChange = null,
+                enabled = enabled,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = ElectricCyan,
+                    checkedTrackColor = ElectricCyan.copy(alpha = 0.28f),
+                    checkedBorderColor = ElectricCyan,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = SurfaceInset,
+                    uncheckedBorderColor = StrokeGlass,
+                ),
             )
         }
-        Spacer(modifier = Modifier.width(12.dp))
-        Switch(
-            checked = checked,
-            onCheckedChange = if (enabled) onCheckedChange else null,
-            enabled = enabled,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = ElectricCyan,
-                checkedTrackColor = ElectricCyan.copy(alpha = 0.28f),
-                checkedBorderColor = ElectricCyan,
-                uncheckedThumbColor = TextSecondary,
-                uncheckedTrackColor = SurfaceInset,
-                uncheckedBorderColor = StrokeGlass,
-            ),
+        Text(
+            text = subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary.copy(alpha = rowAlpha),
         )
     }
 }
@@ -1530,17 +1529,17 @@ fun CarSourceSection(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             SectionLabel(text = title)
             GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    listOf("car_ui" to "自绘界面", "carwith" to "CarWith", "system_carlife" to "CarLife+").forEachIndexed { index, (source, label) ->
-                        SegmentedButton(
-                            selected = current == source,
-                            enabled = !connected && when(source) { "car_ui" -> startup.shizukuReady; "carwith" -> startup.carWithInstalled; else -> true },
-                            onClick = { selectSource(source) },
-                            shape = SegmentedButtonDefaults.itemShape(index = index, count = 3),
-                            label = { Text(label, style = MaterialTheme.typography.labelMedium) },
-                        )
-                    }
-                }
+                AdaptiveChoiceGroup(
+                    options = listOf("car_ui" to "自绘界面", "carwith" to "CarWith", "system_carlife" to "CarLife+"),
+                    selected = current,
+                    onSelect = ::selectSource,
+                    enabled = { source -> !connected && when (source) {
+                        "car_ui" -> startup.shizukuReady
+                        "carwith" -> startup.carWithInstalled
+                        else -> true
+                    } },
+                    labelStyle = MaterialTheme.typography.labelMedium,
+                )
                 Spacer(Modifier.height(8.dp))
                 Text(when {
                     connected -> "断开连接后可切换画面来源。"

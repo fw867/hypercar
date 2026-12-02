@@ -79,6 +79,18 @@ class InstrumentMapWindowTest {
         assertTrue(detail(-16777216, -16777216, -1))
     }
 
+    @Test fun aNewDisplayMirrorGetsOneChanceToLatchBeforeCaptureEnds() {
+        fun capture(vararg frames: String?): Triple<String?, Int, Int> {
+            var waits = 0
+            var reads = 0
+            val result = ShellInstrumentMap.captureLatchedMirror(waitForCommit = { waits++ }) { frames[reads++] }
+            return Triple(result, waits, reads)
+        }
+        assertEquals(Triple("ready", 0, 1), capture("ready"))
+        assertEquals(Triple("latched", 1, 2), capture(null, "latched"))
+        assertEquals(Triple(null, 1, 2), capture(null, null))
+    }
+
     @Test fun rejectsImeFocusAndWindowReplacementDuringReadAndDisposesUnpublishedFrame() {
         val initial = "$card\n$map\nmImeWindow=null"
         for (after in listOf(initial.replace("abc23", "abc77"), initial.replace("mImeWindow=null", "type=ime visible=true"),

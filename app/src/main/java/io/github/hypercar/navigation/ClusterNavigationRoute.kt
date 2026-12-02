@@ -15,6 +15,7 @@ internal data class ClusterRouteObservation(
     val notificationGuidanceFloor: Long? = null,
     val removedAt: Long? = null,
     val previousRouteRemovedAt: Long? = null,
+    val sameRoadJunctionChangedAt: Long? = null,
 ) {
     fun activeStartAfter(ended: Long): Long? {
         if (cue?.state != 1 && cue?.state != 5) return null

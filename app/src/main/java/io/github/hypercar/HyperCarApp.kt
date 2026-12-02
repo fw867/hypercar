@@ -15,7 +15,7 @@ class HyperCarApp : Application() {
         super.onCreate()
         io.github.hypercar.iap2.Iap2PowerSource.init(this)
         io.github.hypercar.iap2.Iap2CommunicationsSource.init(this)
-        io.github.hypercar.iap2.Iap2DeviceUuid.init(noBackupFilesDir)
+        io.github.hypercar.iap2.Iap2DeviceUuid.init(this)
         io.github.hypercar.iap2.WifiIap2Bridge.init(this)
         io.github.hypercar.iap2.Iap2MediaLibrary.init(this)
         SettingsStore.init(this)

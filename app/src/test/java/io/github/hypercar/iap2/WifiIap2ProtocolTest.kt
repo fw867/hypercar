@@ -350,7 +350,8 @@ class WifiIap2ProtocolTest {
 
     private inner class Car(val window: Int = 32, val controlSession: Int = 1, val deviceName: String = "HyperCar",
         val packetLength: Int = 65535, profileId: String = "", val managedWrites: Boolean = false,
-        confirmedToyotaRoute: Boolean = false, deviceUuidProfileId: String = "", bluetoothReceiver: String? = null) {
+        confirmedToyotaRoute: Boolean = false, deviceUuidProfileId: String = "", bluetoothReceiver: String? = null,
+        deviceId: String = "test-device") {
         val logs = mutableListOf<String>()
         val mediaKeys = mutableListOf<Int>()
         var authenticationOutput = emptyList<Iap2Csm.Frame>()
@@ -372,7 +373,7 @@ class WifiIap2ProtocolTest {
         var navigationCue: io.github.hypercar.navigation.NavigationCue? = null
         private val managedBmw = managedWrites && profileId == "bmw_id85" &&
             deviceUuidProfileId.ifEmpty { profileId } == "bmw_id85"
-        val protocol = WifiIap2Protocol("test-device", { logs += it }, { size -> ByteArray(size) { 7 } },
+        val protocol = WifiIap2Protocol(deviceId, { logs += it }, { size -> ByteArray(size) { 7 } },
             navigationEnabled = { navigationAllowed }, navigationCue = { navigationCue }, deviceName = deviceName, onMediaKey = mediaKeys::add,
             nowPlayingProvider = { nowPlaying }, onVehicleStatus = vehicleUpdates::add, profileId = profileId,
             onVehicleLocation = { locationUpdates.add(it) }, onWheelSpeed = { wheelSpeedUpdates.add(it) },
@@ -420,6 +421,7 @@ class WifiIap2ProtocolTest {
         fun message(id: Int, body: ByteArray = byteArrayOf()): List<Iap2Csm.Frame> =
             messages(feed(packet(0x40, ++sequence, ack, controlSession, Iap2Csm.encode(id, body))))
         fun ready(identificationBody: ByteArray = byteArrayOf(), beforeChallenge: () -> Unit = {},
+            expectTransportIdentifier: Boolean = false,
             beforeIdentification: () -> Unit = {}) {
             assertEquals(listOf(0x1d00), start().map { it.messageId })
             beforeIdentification()
@@ -439,7 +441,8 @@ class WifiIap2ProtocolTest {
                 greetings += messages(feed(packet(0x40, sequence, ack)))
             }
             authenticationOutput = greetings
-            assertEquals(listOf(0xaa05, 0x4e0c, 0x4e0a, 0x4e09, 0x4e0b),
+            val transportIds = if (expectTransportIdentifier) listOf(0x4e0e) else emptyList()
+            assertEquals(listOf(0xaa05, 0x4e0c, 0x4e0a) + transportIds + listOf(0x4e09, 0x4e0b),
                 greetings.filterNot { it.messageId in listOf(0x5201, 0xa100, 0xfffa) }.map { it.messageId })
             val name = Iap2Csm.parseParams(greetings.single { it.messageId == 0x4e09 }.body).single()
             assertEquals(deviceName, name.asStringOrNull())
@@ -1397,6 +1400,27 @@ class WifiIap2ProtocolTest {
         assertTrue(car.authenticationOutput.none { it.messageId in 0x5201..0x5204 })
         car.protocol.outputEnqueued()
         assertEquals(listOf(0x5202, 0x5201), car.message(0x1234).map { it.messageId })
+    }
+
+    @Test fun diPlayWifiHudFollowsItsOwnComponentSubscriptionOnEachSelectedProfile() {
+        val receive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2))
+        for (profile in listOf("bmw_id85", "bmw_id9", "winplay")) {
+            val car = Car(profileId = profile)
+            car.navigationAllowed = true
+            car.navigationCue = io.github.hypercar.navigation.NavigationCue("右转", 2, 100,
+                sourceName = "CarWith", requiresCompleteTrip = true)
+            car.ready(Iap2Csm.string(Iap2Messages.IDENT_MODEL, "DiPlay") +
+                Iap2Csm.string(Iap2Messages.IDENT_MANUFACTURER, "DiPlay") + receive)
+            assertTrue(profile, car.authenticationOutput.none { it.messageId in 0x5201..0x5204 })
+            val component = Iap2Csm.u16(0, 42)
+            val hud = car.message(0x5200, component)
+            assertEquals(profile, listOf(0x5202, 0x5201), hud.map { it.messageId })
+            assertTrue(profile, hud.all { Iap2Csm.parseParams(it.body).first().asU16List() == listOf(42) })
+            car.message(0x5203, component)
+            car.navigationCue = io.github.hypercar.navigation.NavigationCue("左转", 1, 50)
+            car.time += 2_000
+            assertTrue(profile, car.message(0x1234).none { it.messageId in 0x5201..0x5204 })
+        }
     }
 
     @Test fun largeHudBatchObservesCapacityAndOnlyFinishesTheStartedCsmAfterStop() {
@@ -2832,6 +2856,41 @@ class WifiIap2ProtocolTest {
         assertEquals(Iap2DeviceUuid.value,id)
         assertEquals(4,java.util.UUID.fromString(id).version())
         assertNotEquals(java.util.UUID.nameUUIDFromBytes("test-device".toByteArray()).toString().uppercase(),id)
+    }
+
+    @Test fun bmwWifiGreetingUsesTheActiveBluetoothLinkUuid() {
+        val bluetooth = checkNotNull(Iap2DeviceUuid.link("bmw_id85"))
+        val wifi = Car(profileId = "bmw_id85", deviceUuidProfileId = "bmw_id85")
+        try {
+            val expected = bluetooth.connect()
+            wifi.ready()
+            val greeting = wifi.authenticationOutput.single { it.messageId == 0x4e0c }
+            assertEquals(expected, Iap2Csm.parseParams(greeting.body).single().asStringOrNull())
+            assertNotEquals(Iap2DeviceUuid.value, expected)
+        } finally {
+            bluetooth.close()
+            wifi.protocol.end()
+        }
+    }
+
+    @Test fun bmwWifiUsesItsOwnReceiveDeclarationForTransportIdentifiers() {
+        val mac = "02:13:24:35:46:57"
+        val request = Iap2Csm.param(7, byteArrayOf(0x4e, 0x0e))
+        for (requestedAtStart in listOf(true, false)) {
+            val car = Car(profileId = "bmw_id85", deviceUuidProfileId = "bmw_id85", deviceId = mac)
+            try {
+                car.ready(if (requestedAtStart) request else Iap2Csm.param(6, byteArrayOf(0x4e, 0x0e)),
+                    expectTransportIdentifier = requestedAtStart)
+                val initial = car.authenticationOutput.filter { it.messageId == 0x4e0e }
+                assertEquals(if (requestedAtStart) 1 else 0, initial.size)
+                val report = if (requestedAtStart) initial.single()
+                    else car.message(0x1d01, request).single { it.messageId == 0x4e0e }
+                assertArrayEquals(Iap2Csm.string(0, mac) + Iap2Csm.string(1, "84B958C48A71A5C6DDB03B11"), report.body)
+                assertFalse(car.message(0x1d01, request).any { it.messageId == 0x4e0e })
+            } finally {
+                car.protocol.end()
+            }
+        }
     }
 
     @Test fun wifiListReplyUsesBoxFieldsThroughAuthenticatedLink() {

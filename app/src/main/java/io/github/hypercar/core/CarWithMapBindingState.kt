@@ -26,6 +26,47 @@ internal data class CarWithMapIdentity(
     }
 }
 
+internal data class CarWithMapObservation(
+    val source: CarWithMapIdentity?, val focused: Boolean?, val parentId: String?,
+) {
+    companion object {
+        fun parse(fields: Array<String>?): CarWithMapObservation {
+            if (fields?.size == 2 && fields[0] == "focused" && fields[1].isNotBlank())
+                return CarWithMapObservation(null, true, fields[1])
+            // Older shell services return just the capture identity.
+            val source = CarWithMapIdentity.parse(if (fields?.size == 9) fields.copyOfRange(0, 8) else fields)
+            val parent = source?.takeIf { it.name == "com.miui.carlink" }?.uniqueId
+            val focused = when (fields?.takeIf { it.size == 1 || it.size == 9 }?.last()) {
+                "focused" -> true.takeIf { parent != null }
+                "away" -> false
+                else -> null
+            }
+            return CarWithMapObservation(source, focused, parent)
+        }
+    }
+}
+
+/** Written by the serialized observer. A missed sample withdraws permission without inventing a new page entry. */
+internal class CarWithForegroundEntry {
+    private var display: String? = null
+    private var revision = 0L
+    @Volatile var current = 0L
+        private set
+
+    fun observe(focused: Boolean?, parentId: String?) {
+        if (focused == false) display = null
+        if (focused != true || parentId.isNullOrBlank()) {
+            current = 0
+            return
+        }
+        if (display != parentId) {
+            display = parentId
+            revision++
+        }
+        current = revision
+    }
+}
+
 internal class CarWithMapBindingState<T : Any> {
     class Binding<T : Any>(val source: CarWithMapIdentity, val service: T) {
         val generation = generations.incrementAndGet()

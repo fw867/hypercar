@@ -18,6 +18,15 @@ class LateBluetoothMacTest {
     private val manual = "02:66:77:88:99:00"
     private val fallback = "F6:6F:1B:BF:FC:CE"
 
+    @Test fun settingsProviderMustReturnAUsableControllerAddress() {
+        val row = "Row: 0 _id=413, name=bluetooth_address, value="
+        assertEquals(old, BluetoothMac.addressFromSettings(row + old.lowercase() + ", is_preserved_in_restore=false"))
+        assertEquals(old, BluetoothMac.addressFromSettings(old.lowercase()))
+        assertNull(BluetoothMac.addressFromSettings(row + "02:00:00:00:00:00"))
+        assertNull(BluetoothMac.addressFromSettings(row + "FF:FF:FF:FF:FF:FF"))
+        assertNull(BluetoothMac.addressFromSettings("Unexpected peer $old"))
+    }
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test fun blockedBinderCannotDelayEitherTransportOrPublishAcrossASamePeerReinvite() = runTest {
         for (bluetoothFirst in listOf(true, false)) {

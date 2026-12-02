@@ -1,5 +1,6 @@
 package io.github.hypercar.net
 
+import io.github.hypercar.settings.PhoneMacSource
 import io.github.hypercar.settings.SavedPhoneMac
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -150,6 +151,155 @@ class PhoneIdentitySnapshotTest {
             val snapshot = PhoneIdentitySnapshot()
             assertEquals(b, snapshot.resolve(null, provider) { b })
             assertEquals(b, snapshot.resolve(null, { a }) { b })
+        }
+    }
+
+    @Test fun receiverHardwareLookupReportsTheObservedAddressWithItsSettingsRevision() = runTest {
+        val reported = mutableListOf<Pair<Long, String>>()
+        val snapshot = PhoneIdentitySnapshot(rememberId85HardwareMac = { ticket, mac -> reported += ticket to mac })
+        val identity = snapshot.pinForReceiver(confirmed.receiver, { SavedPhoneMac.Selection(null, 7) }, { a }, { b }) { null }
+        assertEquals(a, identity.address)
+        assertEquals(listOf(7L to a), reported)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun generatedReceiverPinUsesBoundedControllerLookupAndKeepsTheOriginalOnTimeout() = runTest {
+        val expired = mutableListOf<Long>()
+        val snapshot = PhoneIdentitySnapshot(nowMillis = { testScheduler.currentTime }, onBudgetExpired = { expired += it })
+        val record = confirmed.copy(source = PhoneMacSource.GENERATED)
+        val selection = { SavedPhoneMac.Selection(second.address, 0, source = PhoneMacSource.GENERATED) }
+        assertNull(snapshot.prefetchForId85(selection) { delay(650); null })
+        val timedOut = snapshot.pinForReceiver(record.receiver, selection, { delay(1_500); a }, { second.address }) { record }
+        assertEquals(2_000L, testScheduler.currentTime)
+        assertEquals(listOf(2_000L), expired)
+        assertEquals(record.address, timedOut.address)
+        assertEquals(PhoneMacSource.GENERATED, timedOut.source)
+        assertFalse(timedOut.controllerMatched)
+        snapshot.invalidate()
+        val corrected = snapshot.pinForReceiver(record.receiver, selection, { a }, { second.address }) { record }
+        assertEquals(a, corrected.address)
+        assertEquals(PhoneMacSource.HARDWARE, corrected.source)
+        assertTrue(corrected.controllerMatched)
+        assertSame(corrected, snapshot.pinWithoutLookup(record.receiver, selection, { second.address }) { record })
+    }
+
+    @Test fun firstWifiPublicationDefersLateControllerEvidenceUntilTheNextRound() = runTest {
+        var observed: String? = null
+        val snapshot = PhoneIdentitySnapshot(readId85HardwareMac = { observed }, rememberId85HardwareMac = { _, mac -> observed = mac })
+        val record = confirmed.copy(source = PhoneMacSource.GENERATED)
+        val select = { SavedPhoneMac.Selection(b, 0, source = PhoneMacSource.GENERATED) }
+        val entered = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val standby = async { snapshot.prefetchForId85(select) { entered.complete(Unit); finish.await(); a } }
+        entered.await()
+        val wifi = snapshot.pinWithoutLookup(record.receiver, select, { second.address }) { record }
+        assertEquals(b, wifi.address)
+        finish.complete(Unit)
+        assertEquals(a, standby.await())
+        assertEquals(a, observed)
+        assertSame(wifi, snapshot.pinForReceiver(record.receiver, select, { error("already published") }, { second.address }) { record })
+        snapshot.invalidate()
+        val corrected = snapshot.pinWithoutLookup(record.receiver, select, { second.address }) { record }
+        assertEquals(a, corrected.address)
+        assertTrue(corrected.controllerMatched)
+    }
+
+    @Test fun historicalManualAndControllerMatchedConfirmationsKeepTheirProvenance() = runTest {
+        val snapshot = PhoneIdentitySnapshot(readId85HardwareMac = { a })
+        val auto = { SavedPhoneMac.Selection(second.address, 0, source = PhoneMacSource.GENERATED) }
+        for (record in listOf(confirmed, confirmed.copy(source = PhoneMacSource.GENERATED, controllerMatched = true))) {
+            val kept = snapshot.pinForReceiver(record.receiver, auto, { error("existing confirmation") }, { b }) { record }
+            assertEquals(b, kept.address) // History may coincide with the stable device ID.
+            assertEquals(record.source, kept.source)
+            assertEquals(record.controllerMatched, kept.controllerMatched)
+            snapshot.invalidate()
+        }
+        val manual = { SavedPhoneMac.Selection(second.address, 1, source = PhoneMacSource.EXPLICIT) }
+        val selected = snapshot.pinForReceiver(confirmed.receiver, manual, { error("manual priority") }, { b }) { confirmed }
+        assertEquals(second.address, selected.address)
+        assertEquals(PhoneMacSource.EXPLICIT, selected.source)
+        assertFalse(selected.controllerMatched)
+    }
+
+    @Test fun clearingAnExplicitOverrideRevokesItsCarConfirmationOnTheNextConnection() = runTest {
+        for (controller in listOf(a, null)) {
+            var preference: String? = b
+            val settings = SavedPhoneMac({ preference }, { preference = it })
+            val snapshot = PhoneIdentitySnapshot()
+            val manual = snapshot.pinForReceiver(confirmed.receiver, settings::selection,
+                { error("manual selection is available") }, { second.address }) { null }
+            val record = confirmed.copy(address = manual.address, source = manual.source)
+            assertEquals(PhoneMacSource.EXPLICIT, record.source)
+            settings.edit(null)
+            assertSame(manual, snapshot.pinWithoutLookup(confirmed.receiver, settings::selection, { second.address }) { record })
+            snapshot.invalidate()
+            val next = snapshot.pinForReceiver(confirmed.receiver, settings::selection, { controller }, { second.address }) { record }
+            assertEquals(controller ?: second.address, next.address)
+            assertEquals(if (controller != null) PhoneMacSource.HARDWARE else PhoneMacSource.GENERATED, next.source)
+            assertNull(next.confirmedReceiver)
+        }
+    }
+
+    @Test fun unknownTargetAndVerifiedReceiversKeepIndependentPins() = runTest {
+        val snapshot = PhoneIdentitySnapshot(readId85HardwareMac = { a })
+        val select = { SavedPhoneMac.Selection(b, 0, source = PhoneMacSource.GENERATED) }
+        val unknown = snapshot.pinForReceiver(null, select, { error("trusted hardware cached") }, { b }) { null }
+        assertEquals(a, unknown.address)
+        assertSame(unknown, snapshot.pinWithoutLookup(null, select, { b }, id85 = true) { null })
+        val car = snapshot.pinWithoutLookup(confirmed.receiver, select, { b }) { confirmed }
+        assertEquals(b, car.address)
+        assertSame(car, snapshot.pinForReceiver(confirmed.receiver, select, { error("already pinned") }, { b }) { confirmed })
+    }
+
+    @Test fun legacySharedIdentityRetainsItsOriginalPriorityWhileControllerMatchIsMeasuredSeparately() = runTest {
+        val snapshot = PhoneIdentitySnapshot(readId85HardwareMac = { a })
+        val oldManual = { SavedPhoneMac.Selection(second.address, 0, explicit = true, source = PhoneMacSource.HISTORY) }
+        val manual = snapshot.pinWithoutLookup(confirmed.receiver, oldManual, { b }) { confirmed }
+        assertEquals(second.address, manual.address)
+        assertEquals(PhoneMacSource.HISTORY, manual.source)
+        assertFalse(manual.controllerMatched)
+        snapshot.invalidate()
+        val oldAutomatic = { SavedPhoneMac.Selection(a, 0, explicit = false, source = PhoneMacSource.HISTORY) }
+        val knownCar = snapshot.pinWithoutLookup(confirmed.receiver, oldAutomatic, { b }) { confirmed }
+        assertEquals(b, knownCar.address)
+        val newCar = snapshot.pinWithoutLookup(second.receiver, oldAutomatic, { b }) { null }
+        assertEquals(PhoneMacSource.HISTORY, newCar.source)
+        assertTrue(newCar.controllerMatched)
+    }
+
+    @Test fun rfcommHandoffCarriesOnlyTheSocketWhoseIdentityWasAlreadyPublished() = runTest {
+        val snapshot = PhoneIdentitySnapshot()
+        val empty = { SavedPhoneMac.Selection(null, 0) }
+        val adopted = snapshot.pinWithoutLookup(confirmed.receiver, empty, { b }) { confirmed }
+        val previous = snapshot.pinWithoutLookup(second.receiver, empty, { b }) { second }
+        snapshot.invalidateForRfcomm(confirmed.receiver.lowercase())
+        assertTrue(snapshot.withReceiverIdentity(confirmed.receiver, adopted) { true })
+        assertFalse(snapshot.withReceiverIdentity(second.receiver, previous) { true })
+        val manual = { SavedPhoneMac.Selection(a, 1) }
+        assertSame(adopted, snapshot.pinWithoutLookup(confirmed.receiver, manual, { b }) { null })
+        assertEquals(a, snapshot.pinWithoutLookup(second.receiver, manual, { b }) { null }.address)
+        snapshot.invalidate()
+        assertEquals(a, snapshot.pinWithoutLookup(confirmed.receiver, manual, { b }) { null }.address)
+    }
+
+    @Test fun forgottenOrEditedRoundCannotRememberItsHardwareObservation() = runTest {
+        for (invalidate in listOf(false, true)) {
+            var observed: String? = null
+            val snapshot = PhoneIdentitySnapshot(rememberId85HardwareMac = { _, mac -> observed = mac })
+            val settings = SavedPhoneMac({ null }, {})
+            val entered = CompletableDeferred<Unit>()
+            val finish = CompletableDeferred<Unit>()
+            val standby = async {
+                try {
+                    snapshot.prefetchForId85(settings::selection) { entered.complete(Unit); finish.await(); a }
+                } catch (_: CancellationException) { null }
+            }
+            entered.await()
+            if (invalidate) snapshot.invalidate() else settings.edit(null)
+            finish.complete(Unit)
+            assertNull(standby.await())
+            assertNull(observed)
+            assertEquals(b, snapshot.pinWithoutLookup(confirmed.receiver, settings::selection, { b }) { null }.address)
         }
     }
 

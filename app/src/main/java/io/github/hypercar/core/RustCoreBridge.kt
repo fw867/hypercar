@@ -105,6 +105,7 @@ object RustCoreBridge {
     fun clusterMapAvailable(w: Int, h: Int) = ClusterMapEncoder.available(w, h)
     fun clusterMapCapable() = ClusterMapEncoder.capable()
     fun clusterMapObservation() = ClusterMapEncoder.mapObservation()
+    fun clusterMapForegroundEntry() = ClusterMapEncoder.foregroundEntry()
     fun clusterMapHasImage(cardGeneration: Long, w: Int, h: Int) = ClusterMapEncoder.hasMapImage(cardGeneration, w, h)
     fun acquireClusterMapWrite(round: Long, requireReady: Boolean, guidance: Long): Long =
         io.github.hypercar.navigation.HudSourceWrites.tryAcquireIfCurrent {

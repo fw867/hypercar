@@ -81,7 +81,8 @@ internal object ShellInstrumentMap {
             builderType.getMethod("setSourceCrop", Rect::class.java).invoke(builder, Rect(0, 0, w, h))
             builderType.getMethod("setFrameScale", Float::class.javaPrimitiveType).invoke(builder, scale)
             val args = filteredArgs(builder, uid)
-            val shot = api.getMethod("captureLayers", argsType).invoke(null, args) ?: return null
+            val capture = api.getMethod("captureLayers", argsType)
+            val shot = captureLatchedMirror { capture.invoke(null, args) } ?: return null
             val shotType = shot.javaClass
             val buffer = shotType.getMethod("getHardwareBuffer").invoke(shot) as? HardwareBuffer ?: return null
             buffer.use {
@@ -92,6 +93,14 @@ internal object ShellInstrumentMap {
                 try { return image.copy(Bitmap.Config.ARGB_8888, false) } finally { image.recycle() }
             }
         } finally { mirror.release() }
+    }
+
+    // WMS returns the mirror before SurfaceFlinger commits its layers. Keep the same
+    // mirror and UID-filtered arguments. A non-null shot still undergoes all checks.
+    internal inline fun <T> captureLatchedMirror(waitForCommit: () -> Unit = { Thread.sleep(40) }, capture: () -> T?): T? {
+        capture()?.let { return it }
+        waitForCommit()
+        return capture()
     }
 
     internal fun filteredArgs(builder: Any, uid: Int, policyValues: () -> Class<*> = {

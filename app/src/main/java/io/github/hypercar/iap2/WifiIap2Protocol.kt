@@ -39,7 +39,8 @@ internal class WifiIap2Protocol(
     private val onCallCommand: (Iap2CallCommand, () -> Boolean) -> Unit = { _, _ -> },
     onCallStateWritten: (Iap2CallState) -> Unit = {},
     confirmedToyotaRoute: Boolean = false,
-    private val deviceUuidProfileId: String = "",
+    deviceUuidProfileId: String = "",
+    private val sendTransportIdentifier: Boolean = deviceUuidProfileId == "bmw_id85" && profileId == "bmw_id85",
     private val transportBarrierReached: (Long) -> Boolean = { false },
     bluetoothReceiver: String? = null,
     bluetoothProfiles: (Long) -> Iap2BluetoothProfiles? = { null },
@@ -54,6 +55,7 @@ internal class WifiIap2Protocol(
     @Volatile private var holdHudFirstWrite = false
     private var hudStopFragment: HudStopFragment? = null
 
+    private val deviceUuidLink = Iap2DeviceUuid.link(deviceUuidProfileId)
     private val audiMib3 = profileId == "audi_mib3"
     private val bmwId85 = profileId == "bmw_id85"
     private val requireBmwChallengeProof = bmwId85 && deviceUuidProfileId.ifEmpty { profileId } == "bmw_id85"
@@ -253,6 +255,7 @@ internal class WifiIap2Protocol(
         engine.onFrameReceived = { ctl, seq, ack, session, size -> trace("RX", ctl, seq, ack, session, size) }
         engine.onFrameSent = { ctl, seq, ack, session, size -> trace("TX", ctl, seq, ack, session, size) }
         engine.onPeerSynchronizationAdopted = { sync ->
+            deviceUuidLink?.connect()
             peerSynSeen = true
             if (audiMib3) onPeerSynAccepted()
             log("LINK sessions=${sync.sessions.joinToString { "${it.id}/${it.kind}/${it.version}" }} peerWindow=${sync.maxOutgoing} localWindow=32 maxLength=${sync.maxLength} retry=${sync.retransmissionTimeoutMillis} maxRetries=${sync.maxRetransmissions} ack=${sync.acknowledgementTimeoutMillis} maxCumAck=${sync.maxAcknowledgements}")
@@ -320,6 +323,7 @@ internal class WifiIap2Protocol(
     }
 
     fun end() {
+        deviceUuidLink?.close()
         challengeResponsePendingWrite = null
         mfi3Observation = null
         callCommandGeneration = null
@@ -756,9 +760,11 @@ internal class WifiIap2Protocol(
         awaitingPostAuthIdentification = false
         identificationRequestSequence = null
         declareBluetoothUpdateSupport(peer)
+        val previouslyRequestedIdentifier = identification?.requestsTransportIdentifier == true
         applyIdentification(peer)
         when {
             phase == "READY" -> {
+                if (!previouslyRequestedIdentifier) sendDeclaredTransportIdentifier(peer)
                 subscribeVehicle(peer)
                 subscribeLocation(peer)
             }
@@ -803,13 +809,20 @@ internal class WifiIap2Protocol(
 
     private fun greetings() {
         val zone = TimeZone.getDefault()
-        send(Iap2MessageIds.DEVICE_UUID_UPDATE, Iap2DeviceUuid.greetingParameters(deviceUuidProfileId, "wifi", log))
+        send(Iap2MessageIds.DEVICE_UUID_UPDATE, Iap2DeviceUuid.greetingParameters(deviceUuidLink, "wifi", log))
         // The hotspot is already connected when Wi-Fi iAP2 starts. Credential requests use Bluetooth.
         identification?.let(::subscribeVehicle)
         send(0x4e0a, Iap2Csm.string(0, "zh"))
+        identification?.let(::sendDeclaredTransportIdentifier)
         send(0x4e09, Iap2Csm.string(0, deviceName))
         log("device name=$deviceName")
         send(0x4e0b, Iap2Messages.deviceTime(System.currentTimeMillis() / 1000, zone.getOffset(System.currentTimeMillis()) / 60_000, 0))
+    }
+
+    private fun sendDeclaredTransportIdentifier(peer: Iap2Messages.Identification) {
+        if (sendTransportIdentifier && peer.requestsTransportIdentifier) {
+            send(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER, Iap2Messages.deviceTransportIdentifier(deviceId))
+        }
     }
 
     private fun subscribeVehicle(peer: Iap2Messages.Identification) {

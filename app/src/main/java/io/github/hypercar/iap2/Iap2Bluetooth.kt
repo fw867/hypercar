@@ -17,6 +17,7 @@ import android.os.SystemClock
 import io.github.hypercar.bluetooth.BtProfiles
 import io.github.hypercar.bluetooth.isBmwBluetoothName
 import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.net.PhoneIdentitySnapshot
 import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -56,12 +57,12 @@ data class RfcommStamp(val attempt: Long, val uptime: Long)
  *     防止「stop 后线程残活、新旧两代并发连车机」（多僵尸线程并发 RFCOMM 会让
  *     车机频繁拆链）。connect 前登记 socket，保证 stop 能打断阻塞的 connect。
  */
-class Iap2Bluetooth(
+class Iap2Bluetooth internal constructor(
     context: Context,
     /** 用户选定车机 MAC；null = 自动（全部已配对且声明 iAP2 服务的设备）。 */
     private val targetProvider: () -> String?,
-    /** 本机真实蓝牙 MAC（会话里 0x4300/0x4E0C/0x4E0E 用）。 */
-    private val bluetoothMacProvider: (String?) -> String,
+    /** 本机真实蓝牙 MAC（会话里 0x4300/0x4E0E 用）。 */
+    private val bluetoothMacProvider: (String?) -> PhoneIdentitySnapshot.Identity,
     private val profile: io.github.hypercar.headunit.HeadUnitProfile,
     private val canStartSession: () -> Boolean,
     private val preferredProvider: () -> String? = { null },
@@ -515,6 +516,9 @@ class Iap2Bluetooth(
 
     internal fun captureWifiClose(registration: Long): RfcommClose = rfcomm.captureWifiClose(registration)
 
+    internal fun invalidatePhoneIdentity(retired: RfcommClose?, snapshot: PhoneIdentitySnapshot, keepListening: Boolean) =
+        rfcomm.invalidatePhoneIdentity(retired, snapshot, keepListening)
+
     private fun dropCurrentSession() = closeAfterAdmission(captureSessionClose())
 
     @Synchronized fun onTargetChanged() {
@@ -773,6 +777,11 @@ class Iap2Bluetooth(
             if (bmwProbe !== probe) {
                 cancelBmwProbe("new attempt")
                 bmwProbe = probe
+                if (!id6) {
+                    logAdmission("BT-CAFF#${probe.attempt}: stage=first_profile_sample peer=${device.address} " +
+                        "classic_profiles=$profiles ctrl_ready=$ctrlReady " +
+                        "dial_gate=${if (profiles.isEmpty()) "waiting_for_classic_profile" else "inbound_grace"}")
+                }
             }
             val online = targetAclOnline?.invoke() ?: profiles.isNotEmpty()
             when (probe.poll(device.address.takeIf { online }, SystemClock.uptimeMillis(), ctrlReady)) {
@@ -1208,11 +1217,19 @@ class Iap2Bluetooth(
             val openedChannel = RfcommLinkChannel(transport, sessionLog)
             channel = openedChannel
             transport.channel = openedChannel
+            val phoneIdentity = if (profile.id == HeadUnitProfiles.BMW_ID85.id) {
+                rfcomm.phoneIdentityFor(transport, receiverAddress, { workerEndpoints.hasCurrentEndpoint }) {
+                    bluetoothMacProvider(receiverAddress)
+                }.also { identity ->
+                    sessionLog("BMW-IDENTITY: stage=rfcomm registration=${transport.registration} peer=${receiverAddress ?: "-"} " +
+                        "address=${identity.address} source=${identity.source} controllerMatched=${identity.controllerMatched}")
+                }
+            } else bluetoothMacProvider(receiverAddress)
             val session =
                 Iap2SenderSession(
                     channel = openedChannel,
                     log = sessionLog,
-                    bluetoothMac = bluetoothMacProvider(receiverAddress),
+                    bluetoothMac = phoneIdentity.address,
                 nowPlayingProvider = Iap2NowPlayingSource::snapshot,
                     deviceName = deviceName,
                     onIdentification = { ident ->
@@ -1250,9 +1267,12 @@ class Iap2Bluetooth(
                     onMediaKey = { usage -> io.github.hypercar.session.HyperCarRepo.onIap2MediaKey(usage, wifiIap2 = false, ::ownsSession) },
                     profile = profile,
                 )
-            session.run(SESSION_TIMEOUT_MILLIS)
-            // Phase 1 完成：进入保活泵，直到链路断开（0x4301 等生命周期消息在此处理）
-            session.pumpIncomingForever()
+            try {
+                session.run(SESSION_TIMEOUT_MILLIS)
+                session.pumpIncomingForever()
+            } finally {
+                session.deviceUuidLink?.close()
+            }
             onSessionEnded("链路断开")
         } catch (profileA: NoCarPlayWindowException) {
             // 档案 A（仅在 profile.abortWhenCarPlayWindowClosed=true 时抛出）：这一轮车机

@@ -5,8 +5,30 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
     private var callback: O? = null
     private var association: N? = null
     private var finished = false
-    // Keep the observer's attempt until the specifier delivers its matching onLost.
-    private val monitoredLosses = mutableMapOf<N, ArrayDeque<Long>>()
+    private var delivery = 0L
+    private val monitoredLosses = mutableMapOf<N, ArrayDeque<ObservedLoss>>()
+
+    interface MonitorLoss {
+        fun confirm()
+        fun retain()
+    }
+
+    private inner class ObservedLoss(val observedAttempt: Long, val observedDelivery: Long, val network: N) : MonitorLoss {
+        override fun confirm() = synchronized(this@WifiRequestAssociation) {
+            if (attempt == observedAttempt && delivery == observedDelivery && association == network)
+                association = null
+        }
+
+        override fun retain() = synchronized(this@WifiRequestAssociation) {
+            // A redelivery or adoption can precede the older specifier onLost. Keep its
+            // marker in that case. An uninterrupted, verified delivery has no loss to consume.
+            if (attempt == observedAttempt && delivery == observedDelivery && association == network) {
+                val pending = monitoredLosses[network]
+                pending?.remove(this)
+                if (pending?.isEmpty() == true) monitoredLosses.remove(network)
+            }
+        }
+    }
 
     @Synchronized fun register(owner: O): Boolean {
         if (finished || callback != null) return false
@@ -18,6 +40,7 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
     @Synchronized fun owns(network: N): Boolean = callback != null && association == network
     @Synchronized fun available(owner: O, network: N): Boolean {
         if (callback !== owner) return false
+        delivery++
         association = network
         return true
     }
@@ -30,11 +53,11 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
         return true
     }
 
-    @Synchronized fun monitorLost(monitorAttempt: Long, network: N) {
-        if (attempt == monitorAttempt && association == network) {
-            monitoredLosses.getOrPut(network) { ArrayDeque() }.addLast(attempt)
-            association = null
-        }
+    @Synchronized fun monitorLost(monitorAttempt: Long, network: N): MonitorLoss? {
+        if (attempt != monitorAttempt || association != network) return null
+        val pending = monitoredLosses.getOrPut(network) { ArrayDeque() }
+        return pending.lastOrNull()?.takeIf { it.observedAttempt == attempt && it.observedDelivery == delivery }
+            ?: ObservedLoss(attempt, delivery, network).also(pending::addLast)
     }
 
     @Synchronized fun lost(owner: O, network: N, boundFallback: Boolean = false): Long? {
@@ -44,7 +67,7 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
             if (pending.isEmpty()) monitoredLosses.remove(network)
             first
         }
-        if (monitored != null && monitored != attempt) return null
+        if (monitored != null && (monitored.observedAttempt != attempt || monitored.observedDelivery != delivery)) return null
         if (association != network && (association != null || (!boundFallback && monitored == null))) return null
         association = null
         return attempt

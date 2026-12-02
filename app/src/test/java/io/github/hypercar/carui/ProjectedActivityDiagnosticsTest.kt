@@ -4,6 +4,43 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ProjectedActivityDiagnosticsTest {
+    @Test fun describesVisibleWindowAboveHomeOnOnlyTheProjectedDisplay() {
+        val windows = """
+            Window #0 Window{aaa u0 com.example.phone/.Home}:
+              mDisplayId=0
+              isVisible=true
+            Window #1 Window{bbb u0 InputMethod}:
+              mDisplayId=37
+              isVisible=false
+            Window #2 Window{ccc u0 KeyguardPresentation}:
+              mDisplayId=37
+              mOwnerUid=1000 showForAllUsers=true package=com.android.systemui appop=NONE
+              mAttrs={(0,0)(fillxfill) ty=KEYGUARD_DIALOG}
+              isVisible=true
+            Window #3 Window{ddd u0 io.github.hypercar/.carui.CarHomeActivity}:
+              mDisplayId=37
+              isVisible=true
+        """.trimIndent()
+        assertEquals("topWindow=KeyguardPresentation owner=com.android.systemui type=KEYGUARD_DIALOG",
+            ProjectedActivityDiagnostics.describeWindow(windows, 37))
+        assertEquals("topWindow=unknown", ProjectedActivityDiagnostics.describeWindow(windows, 3))
+    }
+
+    @Test fun identifiesOrdinaryWindowsWithoutExportingFreeFormTitles() {
+        val window = """
+            Window #0 Window{abc u0 Private message text}:
+              mDisplayId=4
+              mOwnerUid=1000 showForAllUsers=true package=com.example.app appop=NONE
+              mAttrs={(0,0)(fillxfill) ty=APPLICATION}
+              isVisible=true
+        """.trimIndent()
+        assertEquals("topWindow=unnamed owner=com.example.app type=APPLICATION",
+            ProjectedActivityDiagnostics.describeWindow(window, 4))
+        assertEquals("topWindow=com.example.app/.Home owner=com.example.app type=APPLICATION",
+            ProjectedActivityDiagnostics.describeWindow(window.replace("Private message text", "com.example.app/.Home"), 4))
+        assertEquals("topWindow=unknown", ProjectedActivityDiagnostics.describeWindow(window.substringBefore("isVisible="), 4))
+    }
+
     @Test fun describesTopActivityAndItsVisibilityOnOnlyTheRequestedDisplay() {
         val dump = """
             Display #0 (activities from top to bottom):

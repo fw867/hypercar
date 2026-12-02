@@ -2,19 +2,38 @@ package io.github.hypercar.navigation
 
 /** Joins real Link trip metadata to the current CarLife turn; never invents trip totals. */
 internal class CarWithHudTrip {
-    private data class Match(val source: Long, val link: Long, val binding: Long?)
+    private class Match(val source: NavigationCue, val sourceAt: Long, val linkRoute: Long,
+                        val binding: Long?, val linkDistance: Long?)
     private var matched: Match? = null
 
     fun clear() { matched = null }
+
+    private fun sameJunctionDistance(source: Long?, sourceAt: Long, link: Long?, linkAt: Long?): Boolean {
+        if (source == null || link == null || linkAt == null || source !in 0..0xffff_ffffL || link !in 0..0xffff_ffffL) return false
+        val difference = kotlin.math.abs(source - link)
+        if (difference <= 5 || minOf(source, link) == 0L && difference <= 10) return true
+        // The two publishers sample independently. Only allow additional distance in
+        // the direction of travel, with fresh samples and a bounded allowance.
+        val newerIsCloser = if (sourceAt > linkAt) source < link else link < source
+        val skewMillis = kotlin.math.abs(sourceAt - linkAt)
+        return newerIsCloser && difference <= 5 + minOf(15L, skewMillis / 50)
+    }
 
     fun enrich(source: NavigationCue, sourceAt: Long, routeStartedAt: Long,
         link: NavigationCue?, linkAt: Long?, now: Long, linkBinding: Long? = null): NavigationCue {
         val sourceRoute = source.routeGeneration
         val linkRoute = link?.routeGeneration
+        val previous = matched
+        val sameRoute = previous != null && previous.source.routeGeneration == sourceRoute &&
+            previous.linkRoute == linkRoute && previous.binding == linkBinding
+        // CarWith only emits changes. A fresh Link repeat while stopped can
+        // reaffirm exactly the distance pair we already observed together.
+        val repeated = sameRoute && previous.sourceAt == sourceAt &&
+            previous.source == source && previous.linkDistance == link?.distanceMeters
         val matchingTurn = source.state == 1 && link?.state == 1 && source.maneuver != null &&
             source.maneuver == link.maneuver && source.nextRoad.isNotBlank() && source.nextRoad == link.nextRoad &&
-            source.distanceMeters != null && link.distanceMeters != null &&
-            kotlin.math.abs(source.distanceMeters - link.distanceMeters) <= 5
+            (repeated || now - sourceAt in 0..5000 &&
+                sameJunctionDistance(source.distanceMeters, sourceAt, link.distanceMeters, linkAt))
         val fresh = linkAt != null && linkAt >= routeStartedAt && now - linkAt in 0..5000
         val complete = link?.estimatedArrivalEpochSeconds?.let { it > 0 } == true &&
             link.remainingDistanceMeters?.let { it in 0..0xffff_ffffL && it >= (link.distanceMeters ?: Long.MAX_VALUE) } == true
@@ -22,13 +41,7 @@ internal class CarWithHudTrip {
             clear()
             return source
         }
-        val match = Match(sourceRoute, linkRoute, linkBinding)
-        if (matched != match) {
-            clear()
-            // A previous route/binding's cached turn cannot attest to a new CarWith route.
-            if (sourceAt > now || now - sourceAt > 5000) return source
-            matched = match
-        }
+        if (!repeated) matched = Match(source, sourceAt, linkRoute, linkBinding, link!!.distanceMeters)
         return source.copy(estimatedArrivalEpochSeconds = link!!.estimatedArrivalEpochSeconds,
             remainingDistanceMeters = link.remainingDistanceMeters, remainingTimeSeconds = link.remainingTimeSeconds,
             currentRoad = link.currentRoad)

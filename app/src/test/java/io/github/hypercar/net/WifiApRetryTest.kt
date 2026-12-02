@@ -3,12 +3,57 @@ package io.github.hypercar.net
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WifiApRetryTest {
+    @Test fun missingApRepeatsTheFullScanOnceWithinTheOriginalJoinDeadline() = runTest {
+        for (channel in listOf(null, 5785)) {
+            val failure = WifiApRetry.FallbackDecision()
+            val requests = mutableListOf<WifiApRetry.Target>()
+            val waits = mutableListOf<Long>()
+            val start = testScheduler.currentTime
+            WifiApRetry.join<String>(null, 60_000, { true }, { false }, protocolFrequency = channel,
+                preferSuccessfulAp = true, fullScanFailure = failure, now = { testScheduler.currentTime }) { target, budget ->
+                requests += target
+                waits += budget.associationWaitMs
+                assertEquals(start + 60_000, budget.deadlineMillis)
+                if (target.frequency != null) delay(4_000)
+                else if (!budget.repeatedFullScan) {
+                    delay(35_000)
+                    failure.detachedUnavailable()
+                    launch { delay(300); failure.record("ap_not_found") }
+                }
+                null
+            }
+            assertEquals(if (channel == null) listOf(null, null) else listOf(channel, null, null), requests.map { it.frequency })
+            assertTrue(requests.all { it.bssid == null })
+            assertEquals(if (channel == null) 23_000L else 19_000L, waits.last())
+        }
+    }
+
+    @Test fun fullScanRetryRequiresDetachedRequestExactReasonCurrentOwnerAndIdleSystem() = runTest {
+        for (stop in listOf("unknown", "authentication", "user_reject", "association", "no_reason", "live", "superseded", "system", "deadline")) {
+            var current = true
+            var calls = 0
+            val failure = WifiApRetry.FallbackDecision()
+            val timeout = if (stop == "deadline") 2_000L else 60_000L
+            WifiApRetry.join<String>(null, timeout, { current }, { false }, fullScanFailure = failure,
+                associationInProgress = { stop == "system" }, now = { testScheduler.currentTime }) { _, _ ->
+                calls++
+                if (stop != "live") failure.detachedUnavailable()
+                if (stop !in listOf("no_reason", "unknown", "association")) failure.record("ap_not_found")
+                if (stop in listOf("unknown", "authentication", "user_reject", "association")) failure.record(stop)
+                if (stop == "superseded") launch { delay(500); current = false }
+                null
+            }
+            assertEquals(stop, 1, calls)
+        }
+    }
+
     @Test fun definitiveLateFailureBlocksTheFallbackAndCannotBeOverwrittenByAnUnknownReason() {
         val denied = WifiApRetry.FallbackDecision()
         denied.record("authentication")
@@ -18,6 +63,16 @@ class WifiApRetryTest {
         accepted.record("ap_not_found")
         assertTrue(accepted.submit { true })
         assertFalse(accepted.submit { fail("fallback submitted twice"); true })
+    }
+
+    @Test fun lateUserRejectionAfterBackoffWinsBeforeFullScanSubmission() {
+        val decision = WifiApRetry.FallbackDecision()
+        decision.record("ap_not_found")
+        decision.detachedUnavailable()
+        assertTrue(decision.canRepeatFullScan())
+        decision.record("user_reject")
+        decision.record("ap_not_found")
+        assertFalse(decision.submit(requireMissingAp = true) { fail("submitted after user rejection"); true })
     }
 
     @Test fun channelChangeWhileFallbackAdmissionSuspendsPreventsTheSecondRequest() = runTest {

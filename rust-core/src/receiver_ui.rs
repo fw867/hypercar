@@ -59,6 +59,29 @@ pub(crate) fn destination(command: &Value) -> Option<&'static str> {
         .find(|target| scheme.eq_ignore_ascii_case(target.trim_end_matches(':')))
 }
 
+pub(crate) fn info_context_summary(info: &Value, include_missing: bool) -> Option<String> {
+    fn summarize(value: Option<&Value>) -> String {
+        match value {
+            None => "absent".into(),
+            Some(Value::Array(urls)) => {
+                let schemes = urls.iter().take(8).map(|url| {
+                    let Some((scheme, _)) = url.as_str().and_then(|url| url.split_once(':')) else {
+                        return "invalid";
+                    };
+                    ["maps", "mobilephone", "nowplaying", "messages", "music"].into_iter()
+                        .find(|known| scheme.eq_ignore_ascii_case(known)).unwrap_or("other")
+                }).collect::<Vec<_>>();
+                format!("{}:{schemes:?}", urls.len())
+            }
+            Some(_) => "invalid".into(),
+        }
+    }
+    let last = info.get("uiContextLastOnDisplayURLs");
+    let now = info.get("uiContextNowOnDisplayURLs");
+    (include_missing || last.is_some() || now.is_some()).then(||
+        format!("uiContextLastOnDisplayURLs={} uiContextNowOnDisplayURLs={}", summarize(last), summarize(now)))
+}
+
 pub(crate) fn focus(command: &Value, display: (u32,u32)) -> Option<Json> {
     let number = |key| field(command, key).and_then(Value::as_int);
     let (dw, dh) = (i64::from(display.0), i64::from(display.1));
@@ -76,6 +99,24 @@ pub(crate) fn focus(command: &Value, display: (u32,u32)) -> Option<Json> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn info_context_diagnostics_distinguish_missing_and_malformed_values_without_logging_urls() {
+        let info = Value::dict(vec![
+            ("uiContextLastOnDisplayURLs", Value::array(vec![
+                Value::str("MAPS:/private/address?token=private"), Value::str("private-scheme:/destination"),
+                Value::int(5),
+            ])),
+            ("uiContextNowOnDisplayURLs", Value::str("not-an-array")),
+        ]);
+        let summary = info_context_summary(&info, false).unwrap();
+        assert!(summary.contains("3:[\"maps\", \"other\", \"invalid\"]"));
+        assert!(summary.contains("uiContextNowOnDisplayURLs=invalid"));
+        assert!(!summary.contains("private"));
+        let empty = Value::dict(vec![]);
+        assert!(info_context_summary(&empty, false).is_none());
+        assert!(info_context_summary(&empty, true).unwrap().contains("uiContextNowOnDisplayURLs=absent"));
+    }
 
     #[test]
     fn keyframes_default_to_main_only_when_untargeted() {

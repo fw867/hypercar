@@ -58,6 +58,7 @@ internal class RouteGuidanceSession(
     private var currentRoadLimits = emptyMap<Int, Int>()
     private var laneGuidanceSupported = false
     private var maneuverSupported = true
+    private var peerRequiresTripMetadata = requiresTripMetadata
     private var declarationVersion = 0L
     private var laneSource: LaneSource? = null
     private var guidance: Guidance? = null
@@ -66,9 +67,12 @@ internal class RouteGuidanceSession(
 
     fun declareReceiveSupport(peer: Iap2Messages.Identification) {
         val ids = peer.navigationReceiveIds
+        val identifiedDiPlay = peer.completeIdentification && peer.validMessageLists && peer.consistentIdentityFields &&
+            peer.model.equals("DiPlay", ignoreCase = true) && peer.manufacturer.equals("DiPlay", ignoreCase = true)
         declareReceiveSupport(peer.acceptsRouteGuidance, peer.currentRoadLimits,
             laneGuidanceSupported = ids?.containsAll(listOf(0x5201, 0x5202, 0x5204)) == true,
-            maneuverSupported = ids?.contains(0x5202) != false)
+            maneuverSupported = ids?.contains(0x5202) != false,
+            tripMetadataRequired = requiresTripMetadata && !identifiedDiPlay)
     }
 
     fun declareReceiveSupport(
@@ -76,10 +80,12 @@ internal class RouteGuidanceSession(
         roadLimits: Map<Int, Int> = emptyMap(),
         laneGuidanceSupported: Boolean = false,
         maneuverSupported: Boolean = true,
+        tripMetadataRequired: Boolean = requiresTripMetadata,
     ) {
         val lanesChanged = this.laneGuidanceSupported != laneGuidanceSupported
         val maneuversChanged = this.maneuverSupported != maneuverSupported
-        if (receiveSupport == supported && currentRoadLimits == roadLimits && !lanesChanged && !maneuversChanged) return
+        if (receiveSupport == supported && currentRoadLimits == roadLimits && !lanesChanged && !maneuversChanged &&
+            peerRequiresTripMetadata == tripMetadataRequired) return
         declarationVersion++
         // Freshly permitted consumers need the maneuver again before any reference.
         dirty = true
@@ -88,6 +94,7 @@ internal class RouteGuidanceSession(
         currentRoadLimits = roadLimits
         this.laneGuidanceSupported = laneGuidanceSupported
         this.maneuverSupported = maneuverSupported
+        peerRequiresTripMetadata = tripMetadataRequired
         log("HUD: 0x1d01 receive_52xx=${supported?.toString() ?: "unknown"} receive_5204=$laneGuidanceSupported")
     }
 
@@ -147,7 +154,7 @@ internal class RouteGuidanceSession(
             Guidance(it.state, it.sourceName, it.routeGeneration, it.maneuver, it.currentRoad, it.nextRoad, it.instruction)
         }
 
-    private fun waitingForTrip(cue: NavigationCue?): Boolean = requiresTripMetadata &&
+    private fun waitingForTrip(cue: NavigationCue?): Boolean = peerRequiresTripMetadata &&
         cue?.requiresCompleteTrip == true && cue.state == 1 &&
         (cue.estimatedArrivalEpochSeconds?.let { it > 0 } != true ||
             cue.remainingDistanceMeters?.let { it in 0..0xffff_ffffL } != true)
@@ -254,9 +261,13 @@ internal class RouteGuidanceSession(
             cue.maneuver == null -> "subscribed_unknown_maneuver"
             else -> "source_and_subscription_ready"
         }
-        if (diagnostic != status) {
-            diagnostic = status
-            log("HUD: status=$status subscribers=${subscribers.size}; source readiness is separate from vehicle subscription and display")
+        val sourceStatus = if (peerRequiresTripMetadata && enabled && cue?.state == 1 && subscribers.isNotEmpty()) {
+            val fields = tripFields(cue)
+            "$status eta_present=${fields.eta} total_distance_present=${fields.distance != null}"
+        } else status
+        if (diagnostic != sourceStatus) {
+            diagnostic = sourceStatus
+            log("HUD: status=$sourceStatus subscribers=${subscribers.size}; source readiness is separate from vehicle subscription and display")
         }
         if (receiveSupport == false) return emptyList()
         if (subscribers.isEmpty()) { published = false; previous = null; publishedComponents.clear(); return emptyList() }
