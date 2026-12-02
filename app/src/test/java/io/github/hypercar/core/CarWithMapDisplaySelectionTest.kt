@@ -2,6 +2,7 @@ package io.github.hypercar.core
 
 import io.github.hypercar.spike.activeCarWithMapDisplay
 import io.github.hypercar.spike.carWithMapIdentity
+import io.github.hypercar.spike.carWithForeground
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -17,6 +18,46 @@ class CarWithMapDisplaySelectionTest {
     @Test fun recognizesBothRealMapDisplayNames() {
         assertNotNull(CarWithMapIdentity.parse(mini.wire()))
         assertNotNull(CarWithMapIdentity.parse(full.wire()))
+    }
+
+    @Test fun mainContextRequiresFocusOnTheParentDisplay() {
+        val windows = (display(12, true) + "\n" + display(13, false)).lines()
+        assertEquals(false, carWithForeground(listOf(mini, full), windows))
+        assertEquals(true, carWithForeground(listOf(full), display(13, true).lines()))
+        assertNull(carWithForeground(listOf(full), display(13, true, true).lines()))
+        assertNull(carWithForeground(listOf(full), display(13, true).replace("u0 ", "u1 ").lines()))
+        assertNull(carWithForeground(listOf(full), listOf("DUMP TIMEOUT")))
+    }
+
+    @Test fun foregroundEntrySurvivesUncertainSamplesAndRearmsAfterLeaving() {
+        val focus = CarWithForegroundEntry()
+        focus.observe(true, full.uniqueId)
+        val first = focus.current
+        assertTrue(first > 0L)
+        focus.observe(null, null)
+        assertEquals(0L, focus.current)
+        focus.observe(true, full.uniqueId)
+        assertEquals(first, focus.current)
+        focus.observe(false, null)
+        assertEquals(0L, focus.current)
+        focus.observe(true, full.uniqueId)
+        assertTrue(focus.current > first)
+    }
+
+    @Test fun twoFocusedMapsKeepParentContextWithoutSelectingPixels() {
+        val displays = (display(12, true) + "\n" + display(13, true)).lines()
+        val candidates = listOf(mini, full)
+        val pixels = activeCarWithMapDisplay(candidates, displays)
+        assertNull(pixels)
+        assertEquals(true, carWithForeground(candidates, displays))
+        val observation = CarWithMapObservation.parse(arrayOf("focused", full.uniqueId))
+        assertNull(observation.source)
+        val entry = CarWithForegroundEntry()
+        entry.observe(observation.focused, observation.parentId)
+        assertTrue(entry.current > 0)
+        val legacy = CarWithMapObservation.parse(mini.wire())
+        assertEquals(mini, legacy.source)
+        assertNull(legacy.focused)
     }
 
     internal class DisplayInfo(@JvmField val ownerPackageName: String?, source: CarWithMapIdentity) {

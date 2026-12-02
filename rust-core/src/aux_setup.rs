@@ -44,16 +44,20 @@ impl<'a> VolumeRestore<'a> {
         Self { phone_handles_gain, ..self }
     }
 
+    pub(crate) fn restores_realtime_gain(self, media_type: Option<i64>) -> bool {
+        self.after_teardown && self.phone_handles_gain && media_type == Some(102)
+    }
+
     async fn command(self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let receiver = self.receiver?.to_ascii_lowercase();
         let command = RECEIVER_VOLUME.lock().entry(receiver).or_default().command.clone();
         Some(command.lock_owned().await)
     }
 
-    fn can_write(self, trace_id: u64, duck: bool) -> bool {
+    fn can_write(self, trace_id: u64, allow_clean_generation: bool) -> bool {
         let Some(receiver) = self.receiver else { return true };
         RECEIVER_VOLUME.lock().get(&receiver.to_ascii_lowercase()).is_none_or(|state|
-            state.latest_duck < trace_id || state.latest_duck == trace_id && (duck || state.restore_pending))
+            state.latest_duck < trace_id || state.latest_duck == trace_id && (allow_clean_generation || state.restore_pending))
     }
 
     fn mark(self, trace_id: u64) {
@@ -114,6 +118,32 @@ impl<'a> VolumeRestore<'a> {
 
     async fn unduck(self, control: &RtspChannel, phase: &str) -> Result<(), RequestError> {
         self.change_gain(control, false, phase, None).await.0
+    }
+
+    pub(crate) async fn restore_realtime_gain(self, control: &RtspChannel, allowed: CheckedWrite<'_>,
+        cancel: impl std::future::Future<Output = ()>) {
+        tokio::pin!(cancel);
+        crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=realtime_aac_overlay_settle wait_ms={DUCK_RAMP_MS} monoNs={}",
+            control.trace_id(), crate::timing::monotonic_nanos()));
+        let _command = tokio::select! {
+            biased;
+            _ = &mut cancel => return,
+            command = async {
+                tokio::time::sleep(Duration::from_millis(DUCK_RAMP_MS)).await;
+                self.command().await
+            } => command,
+        };
+        let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+            self.can_write(control.trace_id(), true).then(|| allowed(write)).flatten()
+        };
+        // command_while finishes a partially written RTSP frame before relinquishing its ACK.
+        let result = control.command_while(&gain_command(false), Duration::from_secs(3), &check, cancel).await
+            .and_then(|reply| gain_ack(control, &reply, false, "realtime_aac_overlay_release"));
+        if let Err(error) = result {
+            if !matches!(error, RequestError::Withdrawn) {
+                crate::emit_log(&format!("NAV-VOLUME: RTSP#{} realtime AAC restore unconfirmed: {error}", control.trace_id()));
+            }
+        }
     }
 
     pub(crate) async fn recover_on_reconnect(self, control: &RtspChannel, modes: &parking_lot::Mutex<crate::modes::Modes>) {
@@ -228,15 +258,20 @@ fn response(reply:&RtspMessage,kind:Kind,id:i64)->Result<(u16,Option<u16>),Strin
     }else{None};
     Ok((data,control))
 }
-async fn duck(control:&RtspChannel,enabled:bool,check:Option<CheckedWrite<'_>>,phase:&str)->Result<(),RequestError> {
+fn gain_command(enabled: bool) -> Vec<u8> {
     // xiap2 0x41bc0/0x42188: values are command parameters, not RTSP headers.
-    let body=bplist::encode(&Value::dict(vec![("type",Value::str(if enabled{"duckAudio"}else{"unduckAudio"})),
-        ("params",Value::dict(vec![("durationMs",Value::real(DUCK_RAMP_MS as f64)),("volume",Value::real(if enabled{-12.0}else{0.2}))]))]));
-    let reply=control.request_plist_while("POST","/command",&body,Duration::from_secs(3),check).await?;
-    let result = ack(&reply).map_err(RequestError::from);
+    bplist::encode(&Value::dict(vec![("type",Value::str(if enabled{"duckAudio"}else{"unduckAudio"})),
+        ("params",Value::dict(vec![("durationMs",Value::real(DUCK_RAMP_MS as f64)),("volume",Value::real(if enabled{-12.0}else{0.2}))]))]))
+}
+fn gain_ack(control: &RtspChannel, reply: &RtspMessage, enabled: bool, phase: &str) -> Result<(), RequestError> {
+    let result = ack(reply).map_err(RequestError::from);
     crate::emit_log(&format!("NAV-VOLUME: RTSP#{} cseq={:?} phase={phase} duck={enabled} acknowledged={} monoNs={}",
         control.trace_id(), reply.cseq(), result.is_ok(), crate::timing::monotonic_nanos()));
     result
+}
+async fn duck(control:&RtspChannel,enabled:bool,check:Option<CheckedWrite<'_>>,phase:&str)->Result<(),RequestError> {
+    let reply=control.request_plist_while("POST","/command",&gain_command(enabled),Duration::from_secs(3),check).await?;
+    gain_ack(control, &reply, enabled, phase)
 }
 async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host:&str,port:u16,shared:&[u8;32],info:&Value,kind:Kind,check:Option<CheckedWrite<'_>>,restore:VolumeRestore<'_>)->Result<AudioOut,OpenError> {
     let before_write = |message, withdrawn| OpenError { message, withdrawn, cleanup_confirmed: true, cleanup_state: CloseState::default() };
@@ -311,7 +346,7 @@ pub async fn close(control:&Arc<RtspChannel>,kind:Kind,state:&mut CloseState,res
         }
     }
     // MGU dispatches Overlay release and the volume ramp separately. Give the
-    // PCM path one ramp interval after the ACK before reasserting media gain.
+    // selected media paths one ramp interval after the ACK before reasserting gain.
     let after = if state.torn_down && restore.after_teardown && !state.restored_after_teardown {
         if let Some(ready_at) = state.post_teardown_ready_at {
             tokio::select! {

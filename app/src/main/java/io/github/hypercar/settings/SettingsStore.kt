@@ -397,6 +397,10 @@ object SettingsStore {
         get() = p().getString("audio_codec", "auto")?.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto"
         set(v) { p().edit().putString("audio_codec", v.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto").apply() }
 
+    var independentNavigationAudio: Boolean
+        get() = p().getBoolean("independent_navigation_audio", true)
+        set(value) = p().edit().putBoolean("independent_navigation_audio", value).apply()
+
     /** 车机 /info 声明 keepAliveSendStatsAsBody 时置 true（屏幕 keepAlive 带统计体）。 */
     var keepAliveStats: Boolean
         get() = p().getBoolean(KEY_KEEP_ALIVE_STATS, false)
@@ -568,6 +572,7 @@ object SettingsStore {
             append("\"video_codec\":\"").append(VideoCodecPolicy.forHardware(videoCodec, VideoHardwareCapabilities.hevcEncoderAvailable)).append("\",")
             append("\"bmw_capabilities\":").append(profile.protocolProfileId.startsWith("bmw_")).append(",")
             append("\"audio_codec\":\"").append(audioCodec).append("\",")
+            append("\"independent_navigation_audio\":").append(independentNavigationAudio).append(",")
             append("\"self_microphone_asr\":").append(profile.airplayAudioEnabled && carVoiceRecognition && !carWithSource).append(",")
             append("\"keep_alive_stats\":").append(keepAliveStats).append(",")
             append("\"request_receiver_stats\":").append(debugLogEnabled).append(",")

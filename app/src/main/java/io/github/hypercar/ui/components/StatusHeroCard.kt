@@ -10,6 +10,9 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.clickable
@@ -50,6 +53,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
@@ -117,16 +121,18 @@ fun StatusHeroCard(
         glowColor = accent,
     ) {
         // The top-right shortcut changes automatic mode without replacing the session action.
-        Box(modifier = Modifier.fillMaxWidth()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val shortcutWidth = if (onToggleAutoConnect != null) 48.dp else 0.dp
+            val compact = maxWidth - shortcutWidth - 106.dp < 136.dp * LocalDensity.current.fontScale
             Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
                 Crossfade(
                     targetState = link,
                     animationSpec = tween(300),
                     label = "hero-state",
-                    modifier = Modifier.padding(end = if (onToggleAutoConnect != null) 48.dp else 0.dp),
+                    modifier = Modifier.padding(end = if (compact) 0.dp else shortcutWidth),
                 ) { state ->
                     HeroHeadline(state, nowMillis, profileId, profileLabel, autoConnectEnabled,
-                        idleHint, connectedLabel, manualRetryHint)
+                        idleHint, connectedLabel, manualRetryHint, compact)
                 }
                 // Replacing the action/attempt cancels a press that began on the old button.
                 // A touch-down on Start must never become Stop when automatic connection wins.
@@ -182,122 +188,140 @@ private fun HeroHeadline(
     idleHint: String?,
     connectedLabel: String,
     manualRetryHint: String,
+    compact: Boolean,
+) {
+    val headline: @Composable (Modifier) -> Unit = { modifier ->
+        HeroHeadlineText(link, nowMillis, profileLabel, autoConnectEnabled,
+            idleHint, connectedLabel, manualRetryHint, modifier)
+    }
+    if (compact) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            HeroGlyph(link, profileId, profileLabel.orEmpty())
+            headline(Modifier.fillMaxWidth())
+        }
+    } else {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+            HeroGlyph(link, profileId, profileLabel.orEmpty())
+            headline(Modifier.weight(1f))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun HeroHeadlineText(
+    link: LinkState,
+    nowMillis: Long,
+    profileLabel: String?,
+    autoConnectEnabled: Boolean,
+    idleHint: String?,
+    connectedLabel: String,
+    manualRetryHint: String,
+    modifier: Modifier,
 ) {
     val pauseRemaining = io.github.hypercar.session.HyperCarRepo.automaticPauseRemaining
     val paused = autoConnectEnabled && pauseRemaining > 0
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(18.dp),
-    ) {
-        HeroGlyph(link, profileId, profileLabel.orEmpty())
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            when (link) {
-                is LinkState.Idle -> {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        when (link) {
+            is LinkState.Idle -> {
+                Text(
+                    text = if (paused) "自动连接已暂停" else if (autoConnectEnabled) "等待上车" else "手动连接",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = TextPrimary,
+                )
+                Text(
+                    text = idleHint ?: if (paused) "约 ${(pauseRemaining + 59_999) / 60_000} 分钟后恢复，仍可手动启动连接"
+                        else if (autoConnectEnabled) "正在监听车机，也可手动启动连接" else "自动监听已关闭，仍可手动启动连接",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary,
+                )
+
+            }
+
+            is LinkState.Negotiating -> {
+                Text(
+                    text = "正在协商",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = TextPrimary,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = if (paused) "自动连接已暂停" else if (autoConnectEnabled) "等待上车" else "手动连接",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = TextPrimary,
-                    )
-                    Text(
-                        text = idleHint ?: if (paused) "约 ${(pauseRemaining + 59_999) / 60_000} 分钟后恢复，仍可手动启动连接"
-                            else if (autoConnectEnabled) "正在监听车机，也可手动启动连接" else "自动监听已关闭，仍可手动启动连接",
+                        text = link.step,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = TextSecondary,
-                    )
-
-                }
-
-                is LinkState.Negotiating -> {
-                    Text(
-                        text = "正在协商",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = TextPrimary,
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = link.step,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = ElectricCyan,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        BreathingDots()
-                    }
-                }
-
-                is LinkState.Connected -> {
-                    Text(
-                        text = link.carName,
-                        style = MaterialTheme.typography.titleLarge,
-                        color = TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = connectedLabel,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MintGreen.copy(alpha = 0.9f),
-                        )
-                        Text(
-                            text = "·",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = TextSecondary,
-                        )
-                        Text(
-                            text = formatDuration(nowMillis - link.sinceMillis),
-                            style = MonoDuration,
-                            color = TextPrimary,
-                        )
-                    }
-                }
-
-                is LinkState.Failed -> {
-                    Text(
-                        text = "连接失败",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = CoralError,
-                    )
-                    Text(
-                        text = link.reason,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TextSecondary,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = if (link.recoverable) "将自动重试，也可点击下方手动重连" else manualRetryHint,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = AmberWarning.copy(alpha = 0.9f),
+                        color = ElectricCyan,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
+                    BreathingDots()
                 }
+            }
 
-                is LinkState.Stopping -> {
+            is LinkState.Connected -> {
+                Text(
+                    text = link.carName,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = TextPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     Text(
-                        text = "正在断开",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = TextPrimary,
+                        text = connectedLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MintGreen.copy(alpha = 0.9f),
                     )
                     Text(
-                        text = "正在释放会话…",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TextSecondary,
+                        text = formatDuration(nowMillis - link.sinceMillis),
+                        style = MonoDuration,
+                        color = TextPrimary,
+                        maxLines = 1,
                     )
                 }
             }
-            if (!profileLabel.isNullOrBlank()) {
-                Text(profileLabel, style = MaterialTheme.typography.labelMedium,
-                    color = TextSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+
+            is LinkState.Failed -> {
+                Text(
+                    text = "连接失败",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = CoralError,
+                )
+                Text(
+                    text = link.reason,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (link.recoverable) "将自动重试，也可点击下方手动重连" else manualRetryHint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AmberWarning.copy(alpha = 0.9f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
+
+            is LinkState.Stopping -> {
+                Text(
+                    text = "正在断开",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = TextPrimary,
+                )
+                Text(
+                    text = "正在释放会话…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary,
+                )
+            }
+        }
+        if (!profileLabel.isNullOrBlank()) {
+            Text(profileLabel, style = MaterialTheme.typography.labelMedium,
+                color = TextSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }
 }

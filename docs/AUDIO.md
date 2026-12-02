@@ -90,6 +90,8 @@ MGU22 的 `OnSessionUnDuckAudio` 转交车载音频服务异步恢复音量，`o
 | 助手VR回复 | type100 / speechRecognition，audioFormat bit29 | OPUS24k、mono、SPF480、20ms；RTP每包+480 | Speaking及临时mainAudio借用；暂停/退掉旧媒体，结束后重新SETUP原媒体 |
 | 导航TTS | type101 / default，audioFormat bit30 | OPUS48k、mono、SPF960、20ms；RTP每包+960 | 单独建立并拆除导航流；ID8.5 按主音频归属选择是否请求车机降音量 |
 
+BMW ID8.5 的实时 AAC type 102 在手机控制导航降音时，收到 type 101 拆除确认后等待 100 ms，再尝试补发一次 `unduckAudio`。写出首字节前复核会话、播报代次、媒体输出权、通话状态及原导航授权。下一句播报到达时，取消尚未写出的恢复命令。命令已开始写出时先写完整帧，下一句即可建流，无需等待该命令回包。
+
 OPUS使用随APK静态链接的libopus，输入仍为48k立体声，编码前下混为单声道，24k路径保留跨调用转换相位；不依赖Android私有`libopus.so`。每条流独立连接ID、流密钥、nonce、序号、采样时钟及同步socket。SETUP不虚构AAC的sr/ct/spf字段，延迟从对应`audioLatencies.outputLatencyMicros`读取。导航命令沿固件`durationMs=100.0`，duck volume=-12.0、unduck volume=0.2。
 
 资源变化共用串行发布锁，ACK和业务成功后才提交。普通回复使用Nice优先级，实际语音按键触发的短期会话意图可使用UserInitiated；不因收到PCM而抢永久音频归属，也不为回复主动抢主屏。receiver重新接管会撤销旧lease；结束仅归还本次借用、清理仍由本段持有的appState，保留途中屏幕、导航和receiver所有权变化。

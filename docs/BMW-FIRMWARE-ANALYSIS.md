@@ -216,9 +216,17 @@ HUD 是 iAP2 路线数据，仪表地图是独立视频会话。车机订阅仅�
 
 MGU22 的 AirTunes 450.14 在会话中的 `/info` 请求解析 `altScreenURLs`，将列表保存到当前控制连接（`libNmeCarPlay.so 0xd2de0、0xd2ee0–0xd2f08`）。`CopyAltScreenURLs` 从同一位置读取（`0xaa730 → 0x8d2ac`）。BMW ID8.5 在本轮接受 `altScreen` 后，随认证会话的 `/info` 声明本机可输出的 IC 地址，再发 `RECORD`。
 
+同一个 `/info` 处理器把 `uiContextURLs` 存到会话的另一个字段（`0xd2f1c–0xd2f40 → CopyUIContextURLs 0x8d340`）。盒子 `xiap2` 在会话内首次查询发送 `X-Apple-ProtocolVersion: 1`，并独立按 `uiContext` 协商结果上报这组地址（`0x2610c、0x2627c–0x26344`）。HyperCar 在 BMW ID8.5 认证会话中沿用这个顺序，协商成功后上报 `maps:`、`mobilephone:` 和 `nowplaying:`。回包的 `uiContextLastOnDisplayURLs`、`uiContextNowOnDisplayURLs` 用于诊断。
+
+车机的 `AlternateDisplays::onUiContextOwnersUpdate` 将地图归属变化交给 IC，IC 根据归属和当前状态决定是否复位（`carplay 0x107324–0x10733c → 0x1097d0`）。仪表选中状态仍由接收端的 `showUI` 和 `stopUI` 管理。
+
 车机的 `OnSuggestUI` 把来包 URL 转交 `AlternateDisplays`（`libNmeCarPlay.so 0xab114–0xab2b0`，`carplay 0x1054b0–0x105524`）。`carplay.conf` 给 IC 配置了两个地址。IC 构造函数通过配置虚表槽 `+0x48/+0x50` 读取 `2ND_VIDEO_MAIN_SUGGEST_URL` 和 `2ND_VIDEO_MAP_SUGGEST_URL`，分别存入 `+0x138/+0x158`（配置加载 `0x4ad8ec–0x4ad9b4`，构造 `0x10e810–0x10e874`）。`ICDisplay::onSuggestUiUrls` 总是查找根地址 `maps:/car/instrumentcluster`，仅在配置标志 `+0x50` 置位时还查找 `maps:/car/instrumentcluster/map`。比较函数先核对字符串长度，再用 `memcmp` 比较全部字节（`0x10f99c–0x10f9b8`），因此建议使用配置里的裸地址。匹配后根据 IC 状态记录建议或调用 `suggestStream`（`0x10c3a0–0x10c484`）。
 
 `onStatusHUDChanged` 更新 HUD active 标志，`setShowUiUrl` 在 HUD 关闭时取根地址，开启时取地图地址，再附加 IC 选项（`0x10d060–0x10d130`、`0x10cb8c–0x10cbc4`）。两个地址属于同一台仪表。手机收到当前 IC 的有效 `showUI` 后才能建立 type 111 流。切走时的 `stopUI` 撤销授权，恢复需要新的 `showUI`。单独的 RTSP 200 只能确认命令已收到。
+
+`ICDisplay::onSuggestUiUrls` 会保存 URL 匹配结果。IC 尚未就绪时只记录建议（`0x10c3dc–0x10c438`）。`suggestStream` 也会在本机流状态为 2、3 或已有待处理操作时返回（`0x1095b8–0x109628`）。诊断记录实际发送的 URL、同一 RTSP 连接和 CSeq 的回包，以及等待 `showUI` 的结果。空字典回包不授予副屏，也不能用 HUD 的 iAP2 回执代替。
+
+盒子发送端 `xiap2` 的 `0x49378` 将主屏上下文编码为 `changeUIContext`，地址位于 `params.url`。HyperCar 在协商了 `uiContext` 并确认 BMW IC 后，每次高德实际进入投影主屏全屏时上报一次 `maps:`。地图卡继续走原有的 `suggestUI`。会话内 `/info` 日志按 IC 和 Stage 区分 `initialURL`；实车是否因此返回 IC 的 `showUI` 仍需对照同一会话验证。
 
 ### MGU22 HUD 的路线元数据门槛
 

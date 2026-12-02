@@ -12,6 +12,8 @@ import android.os.SystemClock
 import android.text.TextPaint
 import android.text.TextUtils
 import io.github.hypercar.carui.InstrumentMapSource
+import io.github.hypercar.carui.MapController
+import io.github.hypercar.carui.MapPresentation
 import io.github.hypercar.carui.MapPreview
 import io.github.hypercar.carui.CarReceiverUi
 import io.github.hypercar.iap2.WifiIap2Bridge
@@ -78,6 +80,17 @@ class ClusterMapEncoder private constructor(
         private fun currentMap(): MapInput? = if (HyperCarRepo.carWithInstrumentMapAllowed)
             CarWithInstrumentMap.current()?.let(::CarWithMap)
         else MapPreview.currentInstrumentMap()?.let(::SelfMap)
+
+        internal fun foregroundEntry(): Long {
+            if (CarReceiverUi.state.value.limits.blockMapApp) return 0
+            if (HyperCarRepo.carWithInstrumentMapAllowed) return CarWithInstrumentMap.foregroundEntry * 2
+            if (!HyperCarRepo.mapNavigationAllowed) return 0
+            val page = MapController.touchPageStamp()
+            val binding = MapPreview.currentInstrumentMap() ?: return 0
+            return if (page.map && MapController.fullscreenInputActive && binding.presentation == MapPresentation.FULLSCREEN &&
+                binding.displayId == MapController.fullscreenDisplayId && page == MapController.touchPageStamp())
+                page.revision * 2 + 1 else 0
+        }
 
         internal fun mapObservation(): LongArray {
             val card = currentMap()

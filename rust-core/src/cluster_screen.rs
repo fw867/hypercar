@@ -71,6 +71,32 @@ fn declares_display(info: &Value, stream_type: i64, id: &str) -> bool {
         kind(d) == Some(stream_type) && uuid_text(d.get("uuid")).is_some_and(|uuid| same_uuid(&uuid, id))))
 }
 
+pub(crate) fn declares_diplay_displays(info: &Value) -> bool {
+    declares_display(info, 110, DIPLAY_MAIN_UUID) && declares_display(info, 111, DIPLAY_ALT_UUID)
+}
+
+/// Read the receiver's declaration before display filtering. Only known URLs and options may be logged.
+pub(crate) fn bmw_initial_urls(info: &Value) -> String {
+    fn initial(info: &Value, uuid: &str) -> String {
+        let Some(displays) = info.get("displays").and_then(Value::as_array) else { return "displays_unavailable".into(); };
+        let mut panels = displays.iter().filter(|d| kind(d) == Some(111) &&
+            uuid_text(d.get("uuid")).is_some_and(|id| same_uuid(&id, uuid)));
+        let Some(panel) = panels.next() else { return "display_absent".into(); };
+        if panels.next().is_some() { return "duplicate_display".into(); }
+        let mut urls = panel.as_dict().into_iter().flatten().filter(|(key, _)| key.as_str() == Some("initialURL"));
+        let Some((_, url)) = urls.next() else { return "absent".into(); };
+        if urls.next().is_some() { return "duplicate_field".into(); }
+        match url.as_str() {
+            None => "invalid_type".into(),
+            Some("") => "empty".into(),
+            Some(url) if instrument_url_options(url, true).is_some() => url.to_owned(),
+            Some(url) if matches!(url.split('?').next(), Some(MAP_URL | BMW_IC_URL)) => "instrument_url_unknown_options".into(),
+            _ => "other".into(),
+        }
+    }
+    format!("IC.initialURL={} Stage.initialURL={}", initial(info, BMW_IC_UUID), initial(info, BMW_STAGE_UUID))
+}
+
 impl Display {
     #[cfg(test)]
     pub(crate) fn declared(info: &Value) -> Option<Self> {
@@ -187,8 +213,7 @@ impl Offer {
     pub(crate) fn advertises_bmw_urls(&self, info: &Value) -> bool {
         if !matches!(self, Self::BmwInstrument) { return false; }
         if declares_display(info, 111, BMW_IC_UUID) || declares_display(info, 111, BMW_STAGE_UUID) { return true; }
-        let diplay_displays = declares_display(info, 110, DIPLAY_MAIN_UUID) && declares_display(info, 111, DIPLAY_ALT_UUID);
-        !(airplay::is_diplay_receiver(info) || diplay_displays)
+        !(airplay::is_diplay_receiver(info) || declares_diplay_displays(info))
     }
 
     pub(crate) fn resolve(&self, info: &Value, reply: &Value) -> Option<Vec<Display>> {
@@ -639,9 +664,9 @@ impl Drop for Commands {
     }
 }
 impl Commands {
-    pub(crate) fn new(info: &Value, reply: &Value, session: Arc<ScreenSession>, since: Instant,
+    pub(crate) fn new(info: &Value, reply: &Value, session: Arc<ScreenSession>, since: Instant, map_context: bool,
         tasks: &mut Vec<tokio::task::JoinHandle<()>>) -> Self {
-        Self::with_source_since(info, reply, session, since, tasks, Display::source_available, Encoder::open, Encoder::map_status)
+        Self::with_source_since(info, reply, session, since, tasks, Display::source_available, Encoder::open, Encoder::map_status, map_context)
     }
 
     #[cfg(test)]
@@ -649,12 +674,12 @@ impl Commands {
         tasks: &mut Vec<tokio::task::JoinHandle<()>>, available: fn(&Display) -> bool,
         open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus,
     ) -> Self {
-        Self::with_source_since(info, reply, session, Instant::now(), tasks, available, open_source, map_status)
+        Self::with_source_since(info, reply, session, Instant::now(), tasks, available, open_source, map_status, false)
     }
 
     fn with_source_since<S: MapSource>(info: &Value, reply: &Value, session: Arc<ScreenSession>, since: Instant,
         tasks: &mut Vec<tokio::task::JoinHandle<()>>, available: fn(&Display) -> bool,
-        open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus,
+        open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus, map_context: bool,
     ) -> Self {
         let ids: Vec<_> = info.get("displays").and_then(Value::as_array).into_iter().flatten()
             .filter(|d| kind(d)==Some(111)).filter_map(|d| uuid_text(d.get("uuid")))
@@ -680,6 +705,10 @@ impl Commands {
                 map_options: initial_map,
                 ..Default::default()
             });
+            if map_context && matches!(displays.as_slice(), [display] if display.bmw_instrument) {
+                tasks.push(crate::callback_context::spawn(report_foreground_map(session.clone(), rx.clone(),
+                    foreground_map_entry, Duration::from_millis(300))));
+            }
             tasks.push(crate::callback_context::spawn(run(displays,session,rx,open_source,map_status)));
             Self { ids, ingress: Some(ingress) }
         } else {
@@ -785,11 +814,24 @@ impl Cleanup {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NavigationPhase { Cruising, Guiding(u64) }
+enum NavigationPhase {
+    Cruising,
+    Guiding { route: u64, receiver_epoch: u64, confirmed: bool },
+}
+
+impl NavigationPhase {
+    fn from_route(route: Option<u64>, receiver_epoch: u64, confirmed: bool) -> Self {
+        match route {
+            Some(route) => Self::Guiding { route, receiver_epoch, confirmed },
+            None => Self::Cruising,
+        }
+    }
+}
 
 fn instrument_phase(control: &crate::rtsp::RtspChannel, route: Option<u64>) -> Option<NavigationPhase> {
     let modes = control.bound_modes()?.try_lock()?;
-    control.with_instrument_navigation(&modes, route, || route.map_or(NavigationPhase::Cruising, NavigationPhase::Guiding))
+    control.with_instrument_navigation(&modes, route, |confirmed|
+        NavigationPhase::from_route(route, modes.navigation_receiver_epoch(), confirmed))
 }
 
 fn write_instrument_hint<S: MapSource>(control: &crate::rtsp::RtspChannel, modes: Option<&crate::modes::Modes>,
@@ -798,11 +840,25 @@ fn write_instrument_hint<S: MapSource>(control: &crate::rtsp::RtspChannel, modes
         // The initial capability hint can precede route confirmation. If a phase
         // became eligible while queued, let the worker send and record that phase.
         let now_eligible = modes.zip(S::projected_route()).is_some_and(|(modes, route)|
-            control.with_instrument_navigation(modes, route, || ()).is_some());
+            control.with_instrument_navigation(modes, route, |_| ()).is_some());
         return (!now_eligible).then(write);
     };
-    let route = match phase { NavigationPhase::Guiding(id) => Some(id), NavigationPhase::Cruising => None };
-    control.with_instrument_navigation(modes?, route, || S::with_projected_route_write(route, write)).flatten()
+    let modes = modes?;
+    let route = match phase { NavigationPhase::Guiding { route, .. } => Some(route), NavigationPhase::Cruising => None };
+    control.with_instrument_navigation(modes, route, |confirmed| {
+        if phase != NavigationPhase::from_route(route, modes.navigation_receiver_epoch(), confirmed) {
+            return None;
+        }
+        S::with_projected_route_write(route, write)
+    }).flatten()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EarlyGuidanceSuggestion {
+    route: u64,
+    receiver_epoch: u64,
+    round: u64,
+    connection: u64,
 }
 
 #[derive(Default)]
@@ -813,22 +869,39 @@ struct SuggestionState {
     show_round: Option<(u64, u64)>,
     last_suggested_route: Option<u64>,
     suggested_while_guiding: bool,
+    early_guidance: Option<EarlyGuidanceSuggestion>,
 }
 
 impl SuggestionState {
     fn phase_changed(&self, phase: Option<NavigationPhase>) -> bool {
         match phase {
-            Some(NavigationPhase::Guiding(route)) => self.last_suggested_route.is_none_or(|last| route > last),
+            Some(NavigationPhase::Guiding { route, .. }) => self.last_suggested_route.is_none_or(|last| route > last),
             Some(NavigationPhase::Cruising) => self.suggested_while_guiding,
             None => false,
         }
     }
 
-    fn mark_suggested(&mut self, round: u64, phase: Option<NavigationPhase>) {
+    fn confirmation_retry(&self, round: u64, connection: u64, phase: Option<NavigationPhase>) -> bool {
+        let Some(NavigationPhase::Guiding { route, receiver_epoch, confirmed: true }) = phase else { return false; };
+        self.early_guidance == Some(EarlyGuidanceSuggestion { route, receiver_epoch, round, connection })
+    }
+
+    fn mark_suggested(&mut self, round: u64, connection: u64, phase: Option<NavigationPhase>) {
         self.suggested_round = Some(round);
-        if let Some(phase) = phase {
-            self.suggested_while_guiding = matches!(phase, NavigationPhase::Guiding(_));
-            if let NavigationPhase::Guiding(route) = phase { self.last_suggested_route = Some(route); }
+        match phase {
+            Some(NavigationPhase::Guiding { route, receiver_epoch, confirmed }) => {
+                if confirmed || self.last_suggested_route != Some(route) {
+                    self.early_guidance = (!confirmed).then_some(
+                        EarlyGuidanceSuggestion { route, receiver_epoch, round, connection });
+                }
+                self.last_suggested_route = Some(route);
+                self.suggested_while_guiding = true;
+            }
+            Some(NavigationPhase::Cruising) => {
+                self.early_guidance = None;
+                self.suggested_while_guiding = false;
+            }
+            None => {}
         }
     }
 
@@ -840,6 +913,7 @@ impl SuggestionState {
     fn observe(&mut self, desired: &Request, status: MapStatus, cleanup: Option<&Cleanup>) {
         let current_round = status.active.then_some(status.round);
         if desired.selection != self.selection {
+            self.early_guidance = None;
             let granted_round = self.show_round.filter(|(revision, _)| *revision == desired.revoked_show_revision)
                 .map(|(_, round)| round);
             let stopped_round = match cleanup {
@@ -853,6 +927,7 @@ impl SuggestionState {
         }
         self.active_round = current_round.or(self.active_round);
         if desired.has_live_grant() {
+            self.early_guidance = None;
             if self.show_round.is_none_or(|(revision, _)| revision != desired.show_revision) {
                 if let Some(round) = current_round {
                     self.show_round = Some((desired.show_revision, round));
@@ -875,8 +950,20 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
     let mut first_write_retry = None;
     let mut recovery_window = None;
     let mut recovered_show = None;
+    let mut selection_notice = None;
+    let mut reported_no_selection = false;
     while session.session_is_live() {
         let desired = rx.borrow_and_update().clone();
+        if let Some((cseq, sent_at)) = selection_notice {
+            if desired.has_live_grant() || desired.selection != 0 {
+                selection_notice = None;
+            } else if Instant::now().saturating_duration_since(sent_at) >= Duration::from_secs(2) {
+                crate::emit_log(&format!("CLUSTER: RTSP#{} BMW instrument selection not received after suggestUI CSeq={cseq}; waiting for showUI",
+                    session.control.trace_id()));
+                selection_notice = None;
+                reported_no_selection = true;
+            }
+        }
         let status = (suggestion_target.is_some() || pending_cleanup.is_some() || desired.has_live_grant()).then(map_status);
         let ready_round = status.and_then(MapStatus::ready_round);
         let card = status.map_or(0, |status| status.card);
@@ -941,7 +1028,11 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                 let phase = bmw_ic.then(S::projected_route).flatten()
                     .and_then(|route| instrument_phase(&session.control, route));
                 let needs_hint = suggestion.suggested_round != Some(status.round) || suggestion.phase_changed(phase);
-                if let Some(connection) = needs_hint.then(|| current_main_connection(&session)).flatten() {
+                if let Some((connection, confirmation_retry)) = (needs_hint || suggestion.early_guidance.is_some())
+                    .then(|| current_main_connection(&session)).flatten().and_then(|connection| {
+                        let confirmation_retry = suggestion.confirmation_retry(status.round, connection, phase);
+                        (needs_hint || confirmation_retry).then_some((connection, confirmation_retry))
+                    }) {
                     let probe = image_probe.get_or_insert_with(|| {
                         let display = suggest_display.clone();
                         tokio::task::spawn_blocking(move || {
@@ -971,8 +1062,17 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                                 else { Some(write()) }
                             }).flatten()
                         };
-                        if suggest_ui(&session, &suggest_display.suggest_urls, &check).await {
-                            suggestion.mark_suggested(status.round, phase);
+                        let (started, cseq) = suggest_ui(&session, &suggest_display.suggest_urls, &check).await;
+                        if started {
+                            suggestion.mark_suggested(status.round, connection, phase);
+                            if let (true, Some(cseq), Some(NavigationPhase::Guiding { route, .. })) =
+                                (confirmation_retry, cseq, phase) {
+                                crate::emit_log(&format!("CLUSTER: RTSP#{} repeated BMW map suggestion after navigation confirmation CSeq={cseq} route={route}",
+                                    session.control.trace_id()));
+                            }
+                        }
+                        if bmw_ic && !reported_no_selection && selection_notice.is_none() {
+                            selection_notice = cseq.map(|cseq| (cseq, Instant::now()));
                         }
                     }
                 }
@@ -1053,7 +1153,61 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
     }
 }
 
-async fn suggest_ui(session: &ScreenSession, urls: &[String], check: crate::rtsp::CheckedWrite<'_>) -> bool {
+fn foreground_map_entry() -> i64 {
+    let Some(bridge) = crate::TRANSCODER_BRIDGE.read().clone() else { return 0; };
+    crate::with_env(|env| env.call_method(bridge.as_obj(), "clusterMapForegroundEntry", "()J", &[])?.j()).unwrap_or(0)
+}
+
+async fn report_foreground_map(session: Arc<ScreenSession>, rx: watch::Receiver<Request>,
+    foreground: impl Fn() -> i64 + Sync, interval: Duration) {
+    let body = bplist::encode(&Value::dict(vec![("type", Value::str("changeUIContext")),
+        ("params", Value::dict(vec![("url", Value::str("maps:"))]))]));
+    let mut reported = 0;
+    let mut retried_before_write = 0;
+    loop {
+        tokio::time::sleep(interval).await;
+        if rx.has_changed().is_err() || !session.session_is_live() { return; }
+        let entry = foreground();
+        if entry <= 0 || entry == reported { continue; }
+        let Some(connection) = current_main_connection(&session) else { continue; };
+        let selection = {
+            let current = rx.borrow();
+            if current.selection != 0 && !current.has_live_grant() { continue; }
+            current.selection
+        };
+        let started = AtomicBool::new(false);
+        let check = |write: &mut dyn FnMut() -> io::Result<usize>| {
+            with_current_main(&session, connection, || {
+                let current = rx.borrow();
+                if current.selection != selection || foreground() != entry { return None; }
+                let result = write();
+                if result.as_ref().is_ok_and(|count| *count > 0) { started.store(true, Ordering::Release); }
+                Some(result)
+            }).flatten()
+        };
+        let result = session.control.request_plist_while("POST", "/command", &body, Duration::from_secs(2), Some(&check)).await;
+        match result {
+            Ok(reply) => {
+                let status = crate::resource_trace::validate_ack("MAP_CONTEXT", &reply);
+                crate::emit_log(&format!("CLUSTER: RTSP#{} changeUIContext maps: CSeq={:?} RTSP={} ack={status:?}",
+                    session.control.trace_id(), reply.cseq(), reply.status()));
+            }
+            Err(crate::rtsp::RequestError::Withdrawn) => continue,
+            Err(error) => {
+                let written = started.load(Ordering::Acquire);
+                crate::emit_log(&format!("CLUSTER: RTSP#{} changeUIContext maps: started={written} {error}", session.control.trace_id()));
+                if !written && retried_before_write != entry && !session.control.is_closed() {
+                    retried_before_write = entry;
+                    continue;
+                }
+            }
+        }
+        // A rejection or uncertain delivery must not repeat on the same page.
+        reported = entry;
+    }
+}
+
+async fn suggest_ui(session: &ScreenSession, urls: &[String], check: crate::rtsp::CheckedWrite<'_>) -> (bool, Option<i32>) {
     let body = bplist::encode(&Value::dict(vec![
         ("type", Value::str("suggestUI")),
         ("params", Value::dict(vec![("urls", Value::array(urls.iter().map(|url| Value::str(url)).collect()))])),
@@ -1064,15 +1218,16 @@ async fn suggest_ui(session: &ScreenSession, urls: &[String], check: crate::rtsp
         if result.as_ref().is_ok_and(|count| *count > 0) { started.store(true, Ordering::Release); }
         result
     });
-    match session.control.post_while("/command", &body, "application/x-apple-binary-plist", &track_write).await {
-        Ok(None) => false,
+    match session.control.post_map_suggestion(&body, &track_write).await {
+        Ok(None) => (false, None),
         Ok(Some(cseq)) => {
-            crate::emit_log(&format!("CLUSTER: map suggestion written CSeq={cseq}; waiting for receiver showUI"));
-            true
+            crate::emit_log(&format!("CLUSTER: map suggestion written RTSP#{} CSeq={cseq} urls={urls:?}; waiting for receiver showUI",
+                session.control.trace_id()));
+            (true, Some(cseq))
         }
         Err(error) => {
             crate::emit_log(&format!("CLUSTER: map suggestion write failed: {error}"));
-            started.load(Ordering::Acquire)
+            (started.load(Ordering::Acquire), None)
         }
     }
 }
@@ -1504,7 +1659,7 @@ mod tests {
         let info = Value::dict(vec![("displays", Value::array(vec![
             display(110, MAIN), display(111, &MAIN.to_uppercase()), display(111, AUX),
         ]))]);
-        let commands = Commands::new(&info, &Value::Null, f.session.clone(), Instant::now(), &mut Vec::new());
+        let commands = Commands::new(&info, &Value::Null, f.session.clone(), Instant::now(), false, &mut Vec::new());
         let main = command(MAIN, "");
         assert!(!commands.handle("forceKeyFrame", &main));
         assert!(crate::receiver_ui::main_target(&main, Some(MAIN)));
@@ -1698,6 +1853,88 @@ mod tests {
         (f, info, main, peer)
     }
 
+    #[test]
+    fn bmw_initial_urls_distinguish_panels_and_redact_unknown_values() {
+        let panel = |uuid, urls: Vec<&str>| {
+            let mut fields = vec![("type", Value::int(111)), ("uuid", Value::str(uuid))];
+            fields.extend(urls.into_iter().map(|url| ("initialURL", Value::str(url))));
+            Value::dict(fields)
+        };
+        let info = |entries| Value::dict(vec![("displays", Value::array(entries))]);
+        let summary = bmw_initial_urls(&info(vec![panel(BMW_IC_UUID, vec![MAP_URL]), panel(BMW_STAGE_UUID, vec!["maps:/private?token=x"])]));
+        assert!(summary.contains(&format!("IC.initialURL={MAP_URL}")));
+        assert!(summary.contains("Stage.initialURL=other"));
+        assert!(!summary.contains("private"));
+        let summary = bmw_initial_urls(&info(vec![panel(BMW_IC_UUID, vec![])]));
+        assert!(summary.contains("IC.initialURL=absent"));
+        assert!(summary.contains("Stage.initialURL=display_absent"));
+        let summary = bmw_initial_urls(&info(vec![panel(BMW_IC_UUID, vec![BMW_IC_URL, MAP_URL])]));
+        assert!(summary.contains("IC.initialURL=duplicate_field"));
+    }
+
+    #[tokio::test]
+    async fn foreground_context_is_once_per_page_and_never_opens_the_cluster() {
+        use crate::screen_resource::tests::{read, reply};
+        use std::sync::atomic::AtomicI64;
+        use tokio::{io::AsyncReadExt, time::timeout};
+        let (mut f, _info, _main, _peer) = fixture_with_live_main_display(false, BMW_IC_UUID, Offer::BmwInstrument).await;
+        let (selection, rx) = watch::channel(Request::default());
+        let entry = Arc::new(AtomicI64::new(0));
+        let observed = entry.clone();
+        let worker = tokio::spawn(report_foreground_map(f.session.clone(), rx, move || observed.load(Ordering::Acquire),
+            Duration::from_millis(10)));
+        assert!(timeout(Duration::from_millis(50), f.car.read_u8()).await.is_err());
+        for revision in [1, 3] {
+            entry.store(revision, Ordering::Release);
+            let msg = read(&mut f.car).await;
+            assert_eq!(msg.first_line, "POST /command RTSP/1.0");
+            let body = bplist::parse(&msg.body).unwrap();
+            assert_eq!(body, Value::dict(vec![("type", Value::str("changeUIContext")),
+                ("params", Value::dict(vec![("url", Value::str("maps:"))]))]));
+            reply(&mut f.car, &msg, 200, &[]).await;
+            assert!(timeout(Duration::from_millis(50), f.car.read_u8()).await.is_err());
+            entry.store(0, Ordering::Release);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            entry.store(revision, Ordering::Release);
+            assert!(timeout(Duration::from_millis(50), f.car.read_u8()).await.is_err());
+        }
+        selection.send_modify(|r| r.selection += 1);
+        entry.store(5, Ordering::Release);
+        assert!(timeout(Duration::from_millis(50), f.car.read_u8()).await.is_err());
+        drop(selection);
+        timeout(Duration::from_secs(1), worker).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_foreground_context_rechecks_the_page_main_connection_and_instrument_stop() {
+        use std::sync::atomic::AtomicI64;
+        use tokio::{io::AsyncReadExt, time::timeout};
+        for revoke in ["home", "stopUI", "main", "disconnect"] {
+            let (mut f, _, _main, _peer) = fixture_with_live_main_display(false, BMW_IC_UUID, Offer::BmwInstrument).await;
+            let channel = f.session.control.clone();
+            let writer = channel.hold_writer_for_test().await;
+            let before = channel.last_cseq_for_test();
+            let (selection, rx) = watch::channel(Request::default());
+            let entry = Arc::new(AtomicI64::new(1));
+            let observed = entry.clone();
+            let worker = tokio::spawn(report_foreground_map(f.session.clone(), rx, move || observed.load(Ordering::Acquire),
+                Duration::from_millis(10)));
+            timeout(Duration::from_secs(1), async {
+                while channel.last_cseq_for_test() == before { tokio::task::yield_now().await; }
+            }).await.unwrap();
+            match revoke {
+                "home" => entry.store(0, Ordering::Release),
+                "stopUI" => selection.send_modify(|r| r.selection += 1),
+                "main" => f.session.params.pipeline.lock().main_video_connection = None,
+                _ => f.session.shutdown.request(true),
+            }
+            drop(writer);
+            assert!(timeout(Duration::from_millis(75), f.car.read_u8()).await.is_err(), "{revoke}");
+            drop(selection);
+            timeout(Duration::from_secs(1), worker).await.unwrap().unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn bmw_instrument_suggests_bare_firmware_urls_and_accepts_root_show_with_options() {
         use crate::screen_resource::tests::{read, reply};
@@ -1722,6 +1959,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bmw_repeats_an_early_hint_once_after_navigation_confirmation() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, time::timeout};
+
+        struct RouteMap;
+        impl MapSource for RouteMap {
+            fn sample(&self, _: Sample) -> Option<Vec<u8>> { Some(SAMPLE.to_vec()) }
+            fn projected_route() -> Option<Option<u64>> { Some(Some(7)) }
+        }
+
+        for (confirmed_before_hint, stopped_before_confirmation) in [(false, false), (true, false), (false, true)] {
+            let (mut f, info, _main, _peer) = fixture_with_live_main_display(true, BMW_IC_UUID, Offer::BmwInstrument).await;
+            let modes = Arc::new(parking_lot::Mutex::new(crate::modes::Modes::initial()));
+            let control = &f.session.control;
+            control.bind_modes(modes.clone());
+            control.set_unclaimed_hud_route(Some(7), modes.lock().navigation_receiver_epoch());
+            let confirm = || {
+                let mut state = modes.lock();
+                let (claim, lease) = state.navigation_begin().unwrap();
+                assert!(state.commit_aux(&claim));
+                *control.navigation_confirmation.lock() = Some((7, lease));
+            };
+            if confirmed_before_hint { confirm(); }
+            let mut workers = Vec::new();
+            let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers,
+                |_| true, |_, _, _| Some(RouteMap), ready_map);
+            let hint = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+            let body = bplist::parse(&hint.body).unwrap();
+            assert_eq!(body.get("type").and_then(Value::as_str), Some("suggestUI"));
+            reply(&mut f.car, &hint, 200, &[]).await;
+
+            if stopped_before_confirmation {
+                assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
+            }
+            if !confirmed_before_hint { confirm(); }
+            if !confirmed_before_hint && !stopped_before_confirmation {
+                let retried = timeout(Duration::from_secs(3), read(&mut f.car)).await
+                    .expect("an early hint must be repeated once the same route is confirmed");
+                assert_eq!(retried.body, hint.body);
+                reply(&mut f.car, &retried, 200, &[]).await;
+            }
+            assert!(timeout(Duration::from_millis(1200), f.car.read_u8()).await.is_err());
+            drop(commands);
+            workers.pop().unwrap().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn instrument_phase_uses_the_mixed_route_with_no_audio_claim() {
         let f = crate::screen_resource::tests::Fixture::new(crate::modes::Modes::initial()).await;
         let control = &f.session.control;
@@ -1729,7 +2014,7 @@ mod tests {
         control.bind_modes(modes.clone());
         control.set_unclaimed_hud_route(Some(7), modes.lock().navigation_receiver_epoch());
         assert!(!control.confirmed_navigation(7));
-        assert!(matches!(instrument_phase(control, Some(7)), Some(NavigationPhase::Guiding(7))));
+        assert!(matches!(instrument_phase(control, Some(7)), Some(NavigationPhase::Guiding { route: 7, confirmed: false, .. })));
         assert!(instrument_phase(control, Some(8)).is_none());
     }
 
@@ -1746,7 +2031,7 @@ mod tests {
             lease
         };
         *control.navigation_confirmation.lock() = Some((7, lease));
-        assert!(matches!(instrument_phase(control, Some(7)), Some(NavigationPhase::Guiding(7))));
+        assert!(matches!(instrument_phase(control, Some(7)), Some(NavigationPhase::Guiding { route: 7, confirmed: true, .. })));
         for active in [true, false] {
             assert!(modes.lock().change(&Value::dict(vec![("appStates", Value::array(vec![Value::dict(vec![
                 ("appStateID", Value::int(3)), ("state", Value::Bool(active)),
@@ -1847,7 +2132,7 @@ mod tests {
         f.session.control.cluster_ingress().queue("stopUI", &command(BMW_IC_UUID, ""), since, || true);
         let mut workers = Vec::new();
         let commands = Commands::with_source_since(&info, &accepted_alt_screen(), f.session.clone(), since, &mut workers,
-            |_| true, |_, _, _| Some(FixtureMap), ready_map);
+            |_| true, |_, _, _| Some(FixtureMap), ready_map, false);
         assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err(), "early stop must suppress the first suggestion");
 
         let video = TcpListener::bind("127.0.0.1:0").await.unwrap();

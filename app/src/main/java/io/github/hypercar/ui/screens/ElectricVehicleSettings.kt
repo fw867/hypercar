@@ -13,9 +13,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -30,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import io.github.hypercar.ui.components.AdaptiveChoiceGroup
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.settings.ProjectionTarget
@@ -81,22 +79,17 @@ private fun InstrumentSourceSection(connected: Boolean) {
     val available = remember(context, revision) { YadeaSource.entries.filter { it.installed(context) } }
     SectionLabel("画面来源")
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-            YadeaSource.entries.forEachIndexed { index, source ->
-                SegmentedButton(
-                    selected = selected == source,
-                    enabled = !connected && source in available,
-                    onClick = {
-                        if (!connected && source.installed(context)) {
-                            SettingsStore.yadea.source = source
-                            SettingsRevision.bump()
-                        }
-                    },
-                    shape = SegmentedButtonDefaults.itemShape(index, YadeaSource.entries.size),
-                    label = { Text(source.title) },
-                )
-            }
-        }
+        AdaptiveChoiceGroup(
+            options = YadeaSource.entries.map { it to it.title },
+            selected = selected,
+            enabled = { source -> !connected && source in available },
+            onSelect = { source ->
+                if (!connected && source.installed(context)) {
+                    SettingsStore.yadea.source = source
+                    SettingsRevision.bump()
+                }
+            },
+        )
         if (available.isEmpty() || selected != null && selected !in available) {
             Text("请先安装或启用手机上的 CarWith 或 CarLife+。", color = AmberWarning,
                 style = MaterialTheme.typography.bodySmall)
@@ -120,20 +113,15 @@ private fun InstrumentNetworkSection(connected: Boolean) {
     var pingResult by remember { mutableStateOf<Pair<String, String>?>(null) }
     SectionLabel(text = "雅迪仪表网络")
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-            YadeaConnectionMode.entries.forEachIndexed { index, option ->
-                SegmentedButton(
-                    selected = option == mode,
-                    enabled = !connected,
-                    onClick = {
-                        SettingsStore.yadea.connectionMode = option
-                        SettingsRevision.bump()
-                    },
-                    shape = SegmentedButtonDefaults.itemShape(index, YadeaConnectionMode.entries.size),
-                    label = { Text(option.label) },
-                )
-            }
-        }
+        AdaptiveChoiceGroup(
+            options = YadeaConnectionMode.entries.map { it to it.label },
+            selected = mode,
+            enabled = { !connected },
+            onSelect = {
+                SettingsStore.yadea.connectionMode = it
+                SettingsRevision.bump()
+            },
+        )
         if (mode == YadeaConnectionMode.Manual) {
             OutlinedTextField(
                 value = address,

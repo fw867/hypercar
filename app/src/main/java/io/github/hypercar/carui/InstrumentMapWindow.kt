@@ -10,35 +10,37 @@ private val imeVisibility = Regex("""\btype=ime\b.*?\bvisible=(true|false)\b""")
 
 internal data class InstrumentMapWindow(val token: String, val userId: Int)
 
+/** Xiaomi can join the end of one display and the next display header on one line. */
+internal fun forDisplayLines(lines: Sequence<String>, displayId: Int, visit: (String) -> Unit): Boolean {
+    var display: Int? = null
+    for (line in lines) {
+        if ("DUMP TIMEOUT" in line) return false
+        val header = displayHeader.find(line)
+        if (display == displayId) visit(if (header == null) line else line.substring(0, header.range.first))
+        if (header != null) {
+            display = header.groupValues[1].toIntOrNull()
+            if (display == displayId) visit(line.substring(header.range.last + 1))
+        }
+    }
+    return true
+}
+
 internal fun instrumentMapWindow(lines: Sequence<String>, displayId: Int,
     visibleMap: (() -> InstrumentMapWindow?)? = null): InstrumentMapWindow? {
-    var display: Int? = null
     var map: InstrumentMapWindow? = null
     var hidden = false
     var visible = false
-    fun fields(line: String) {
-        if (display == displayId) {
-            if (line.contains("mCurrentFocus=")) map = mapFocus.find(line)?.let { match ->
-                match.groupValues[2].toIntOrNull()?.let { InstrumentMapWindow(match.groupValues[1], it) }
-            }
-            if (line.trim() == "mImeWindow=null") hidden = true
-            when (imeVisibility.find(line)?.groupValues?.get(1)) {
-                "true" -> visible = true
-                "false" -> hidden = true
-            }
+    val complete = forDisplayLines(lines, displayId) { line ->
+        if (line.contains("mCurrentFocus=")) map = mapFocus.find(line)?.let { match ->
+            match.groupValues[2].toIntOrNull()?.let { InstrumentMapWindow(match.groupValues[1], it) }
+        }
+        if (line.trim() == "mImeWindow=null") hidden = true
+        when (imeVisibility.find(line)?.groupValues?.get(1)) {
+            "true" -> visible = true
+            "false" -> hidden = true
         }
     }
-    for (line in lines) {
-        if ("DUMP TIMEOUT" in line) return null
-        val header = displayHeader.find(line)
-        if (header == null) fields(line) else {
-            // Xiaomi joins the previous display's last mImeWindow and the next header on one line.
-            fields(line.substring(0, header.range.first))
-            display = header.groupValues[1].toIntOrNull()
-            fields(line.substring(header.range.last + 1))
-        }
-    }
-    if (!hidden || visible) return null
+    if (!complete || !hidden || visible) return null
     return map ?: visibleMap?.invoke()
 }
 

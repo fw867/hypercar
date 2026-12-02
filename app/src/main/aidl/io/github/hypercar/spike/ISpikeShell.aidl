@@ -85,7 +85,7 @@ interface ISpikeShell {
     boolean attachCallAudioBroker(IBinder broker);
     /** Watches the app process, independently of the Shizuku daemon binder. */
     boolean attachHost(IBinder host);
-    /** Read only: exact CarWith virtual map display identity; never the CarWith composed screen. */
+    /** Capture identity plus main-page status, status alone, or ["focused", parentUniqueId] for focus without pixels. */
     String[] observeCarWithMap();
     int[] captureCarWithMap(IBinder owner, in String[] identity,
                            int maxWidth, int maxHeight, in SharedMemory pixels);

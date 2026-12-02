@@ -293,6 +293,7 @@ struct SessionEnd {
     iap_ingress: Arc<crate::wifi_iap2::Ingress>,
     trace_library: AtomicBool,
     library_posts: Mutex<VecDeque<LibraryPost>>,
+    map_suggestion_replies: Mutex<VecDeque<(u64, i32)>>,
     cluster_ingress: Arc<crate::cluster_screen::Ingress>,
     native_navigation_pending: Mutex<NativeNavigationPending>,
     modes: std::sync::OnceLock<Arc<Mutex<crate::modes::Modes>>>,
@@ -659,10 +660,14 @@ impl std::fmt::Display for RequestError {
 
 // Removal is also required when a request future is cancelled by its caller. A partially
 // written encrypted transaction cannot be resumed: its cipher counter has already advanced.
-struct TransactionGuard<'a> { channel: &'a RtspChannel, cseq: i32, writing: bool, retain_reply: bool }
+struct TransactionGuard<'a> { channel: &'a RtspChannel, cseq: i32, writing: bool, retain_reply: bool, map_suggestion: bool }
 impl Drop for TransactionGuard<'_> {
     fn drop(&mut self) {
         if !self.retain_reply { self.channel.pending.lock().remove(&self.cseq); }
+        if self.map_suggestion && !self.retain_reply {
+            let key = (self.channel.trace_id, self.cseq);
+            self.channel.session_end.map_suggestion_replies.lock().retain(|entry| *entry != key);
+        }
         if self.writing {
             self.channel.record_close("local_write_cancelled");
             self.channel.close();
@@ -746,11 +751,21 @@ impl RtspChannel {
     }
 
     pub(crate) fn with_instrument_navigation<T>(&self, modes: &crate::modes::Modes, route: Option<u64>,
-        write: impl FnOnce() -> T) -> Option<T> {
+        write: impl FnOnce(bool) -> T) -> Option<T> {
         match route {
-            Some(route) => self.with_navigation_owner(modes, route, None, true, |_|
-                self.without_pending_native_navigation(write)).flatten(),
-            None if modes.wire_navigation(false) == Some(0) => self.without_pending_native_navigation(write),
+            Some(route) => {
+                // Keep the confirmation stable through the checked first write. HUD eligibility
+                // alone allows a suggestion, but does not count as a navigation mode reply.
+                let unclaimed = self.unclaimed_hud.lock();
+                let confirmation = self.navigation_confirmation.lock();
+                let confirmed = confirmation.as_ref().is_some_and(|(generation, lease)|
+                    *generation == route && lease.valid(modes) && modes.wire_navigation(false) == Some(1));
+                let can_use_unclaimed = unclaimed.route == Some(route)
+                    && unclaimed.receiver_epoch == modes.navigation_receiver_epoch() && modes.navigation_audio().is_some();
+                if !confirmed && !can_use_unclaimed { return None; }
+                self.without_pending_native_navigation(|| write(confirmed))
+            }
+            None if modes.wire_navigation(false) == Some(0) => self.without_pending_native_navigation(|| write(false)),
             None => None,
         }
     }
@@ -1206,7 +1221,7 @@ impl RtspChannel {
             log(format!("RTSP#{} TXQ CSeq={cseq} {method} {path} body={}B encrypted={} timeout={}ms", self.trace_id, body.len(), encrypted, timeout.as_millis()));
         }
         let (tx, rx) = oneshot::channel();
-        let mut transaction = TransactionGuard { channel: self, cseq, writing: false, retain_reply: false };
+        let mut transaction = TransactionGuard { channel: self, cseq, writing: false, retain_reply: false, map_suggestion: false };
 
         // Snapshot after taking the writer so queued requests can use the latest SETUP reply.
         let optional_write = matches!(purpose, RequestPurpose::Metrics | RequestPurpose::RealtimeFlush);
@@ -1439,18 +1454,19 @@ impl RtspChannel {
             Some(start), None, Some(library)).await
     }
 
-    pub(crate) async fn post_while(&self, path: &str, body: &[u8], content_type: &str,
-        check: CheckedWrite<'_>) -> Result<Option<i32>, String> {
-        self.post_with_first_write(path, body, content_type, None, None, Some(check), None).await
+    pub(crate) async fn post_map_suggestion(&self, body: &[u8], check: CheckedWrite<'_>) -> Result<Option<i32>, String> {
+        self.post_with_first_write("/command", body, "application/x-apple-binary-plist", None, None, Some(check), None).await
     }
 
     async fn post_with_first_write(&self, path: &str, body: &[u8], content_type: &str, hud: Option<HudPostTrace>,
-        start: Option<&crate::wifi_iap2::WriteStart>, check: Option<CheckedWrite<'_>>,
+        start: Option<&crate::wifi_iap2::WriteStart>, suggestion_check: Option<CheckedWrite<'_>>,
         library: Option<LibraryPostTrace>) -> Result<Option<i32>, String> {
         if self.is_closed() { return Err("控制通道已关闭".into()); }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let cseq = self.next_cseq();
-        let mut transaction = TransactionGuard { channel: self, cseq, writing: false, retain_reply: false };
+        let mut transaction = TransactionGuard {
+            channel: self, cseq, writing: false, retain_reply: false, map_suggestion: suggestion_check.is_some(),
+        };
         let lock = tokio::time::timeout_at(deadline, self.write.lock());
         let mut w = if let Some(start) = start {
             tokio::select! {
@@ -1477,6 +1493,11 @@ impl RtspChannel {
             let mut replies = self.hud_replies.lock();
             if replies.len() >= 256 { replies.pop_front(); }
             replies.push_back((cseq, hud));
+        }
+        if suggestion_check.is_some() {
+            let mut replies = self.session_end.map_suggestion_replies.lock();
+            if replies.len() >= 8 { replies.pop_front(); }
+            replies.push_back((self.trace_id, cseq));
         }
         if self.session_header.mbux.load(Ordering::Relaxed) {
             let mut state = self.session_header.state.lock();
@@ -1510,7 +1531,7 @@ impl RtspChannel {
                     Some(count) => count,
                     None => return Ok(false),
                 }
-            } else if let Some(check) = check {
+            } else if let Some(check) = suggestion_check {
                 let Some(count) = checked_prefix(&w, &wire, check).await? else { return Ok(false); };
                 count
             } else { 0 };
@@ -1547,6 +1568,7 @@ impl RtspChannel {
             let trace = library.expect("registered library trace");
             LibraryPost { channel: self.trace_id, cseq, trace, written: true }.log("written");
         }
+        transaction.retain_reply = transaction.map_suggestion;
         Ok(Some(cseq))
     }
 
@@ -1559,6 +1581,7 @@ impl RtspChannel {
         self.closed.send_replace(true);
         self.reader.abort();
         self.pending.lock().clear();
+        self.session_end.map_suggestion_replies.lock().retain(|(channel, _)| *channel != self.trace_id);
         self.finish_library_posts("local_close");
     }
 
@@ -1591,6 +1614,7 @@ impl Drop for RtspChannel {
     fn drop(&mut self) {
         self.record_close("local_drop");
         self.reader.abort();
+        self.session_end.map_suggestion_replies.lock().retain(|(channel, _)| *channel != self.trace_id);
         self.finish_library_posts("local_drop");
     }
 }
@@ -1826,8 +1850,8 @@ async fn read_messages<'a>(
                     } else {
                         // iAP output intentionally does not await RTSP replies; still expose rejection.
                         unsolicited_responses += 1;
-                        let business_status = crate::bplist::parse(&msg.body).ok()
-                            .and_then(|v| v.get("status").and_then(crate::bplist::Value::as_int));
+                        let body = crate::bplist::parse(&msg.body).ok();
+                        let business_status = body.as_ref().and_then(|v| v.get("status").and_then(crate::bplist::Value::as_int));
                         let hud = {
                             let mut replies = hud_replies.lock();
                             replies.iter().position(|(seq, _)| *seq == c)
@@ -1838,7 +1862,15 @@ async fn read_messages<'a>(
                             posts.iter().position(|p| p.channel == trace_id && p.cseq == c)
                                 .and_then(|i| posts.remove(i))
                         } else { None };
-                        if let Some(post) = library {
+                        let map_suggestion = {
+                            let mut replies = session_end.map_suggestion_replies.lock();
+                            replies.iter().position(|entry| *entry == (trace_id, c))
+                                .and_then(|index| replies.remove(index)).is_some()
+                        };
+                        if map_suggestion {
+                            let empty_plist = body.as_ref().and_then(crate::bplist::Value::as_dict).is_some_and(|dict| dict.is_empty());
+                            crate::emit_log(&format!("CLUSTER: suggestUI response RTSP#{trace_id} CSeq={c} status={} business_status={business_status:?} empty_plist={empty_plist} body={}B; selection separate", msg.status(), msg.body.len()));
+                        } else if let Some(post) = library {
                             post.log(&format!("result=rtsp_reply status={} business_status={business_status:?}; link ACK separate", msg.status()));
                         } else if let Some(hud) = hud {
                             crate::emit_log(&format!("HUD {hud} RTSP#{trace_id} CSeq={c} response status={} business_status={business_status:?} body={}B",
@@ -2258,7 +2290,7 @@ mod tests {
         assert!(control.with_confirmed_navigation(7, || panic!("replay passed a pending native take")).is_none());
         assert!(control.with_navigation_grant(7, Some(grant), |_| panic!("lane reference passed native take")).is_none());
         assert!(control.with_instrument_navigation(&modes.lock(), Some(7),
-            || panic!("instrument suggestion passed a pending native take")).is_none());
+            |_| panic!("instrument suggestion passed a pending native take")).is_none());
         drop(pending);
         assert_eq!(control.with_confirmed_navigation(7, || 1), Some(1));
         let _teardown = control.session_end.begin_teardown();
@@ -3311,6 +3343,25 @@ mod cancellation_tests {
             }
         }).await.unwrap();
         assert_eq!(channel.hud_replies.lock().front().map(|(seq, trace)| (*seq, trace.serial)), Some((cseq, 3)));
+    }
+
+    #[tokio::test]
+    async fn map_suggestion_reply_tracking_is_nonblocking_and_scoped_to_cseq() {
+        let (channel, mut peer) = pair().await;
+        let allow = |write: &mut dyn FnMut() -> std::io::Result<usize>| Some(write());
+        let cseq = channel.post_map_suggestion(b"map", &allow).await.unwrap().unwrap();
+        assert_eq!(read_request(&mut peer).await.cseq(), Some(cseq));
+        let other = channel.post_traced("/command", b"other", "application/octet-stream", None).await.unwrap();
+        assert_eq!(read_request(&mut peer).await.cseq(), Some(other));
+        peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {other}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        assert_eq!(channel.session_end.map_suggestion_replies.lock().front().copied(), Some((channel.trace_id(), cseq)));
+        peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !channel.session_end.map_suggestion_replies.lock().is_empty() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let deny = |_: &mut dyn FnMut() -> std::io::Result<usize>| None;
+        assert_eq!(channel.post_map_suggestion(b"map", &deny).await.unwrap(), None);
+        assert!(channel.session_end.map_suggestion_replies.lock().is_empty());
     }
 
     #[tokio::test]
