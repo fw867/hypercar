@@ -35,6 +35,9 @@ object RustCoreBridge {
         /** 状态迁移：[state] 为机器码，[detail] 为人话（见 engine.rs 的 emit 调用）。 */
         fun onState(state: String, detail: String)
 
+        fun verifyMfiSap(certificate: ByteArray, transcript: ByteArray, signature: ByteArray): Boolean =
+            io.github.hypercar.iap2.Mfi3AccessoryVerifier.verifySap(certificate, transcript, signature)
+
         fun onLog(line: String)
         fun onCarWithReopen(attempt: Long, startup: Boolean) {}
         fun onPipeline(json: String) {}
@@ -70,8 +73,9 @@ object RustCoreBridge {
         fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) {
             io.github.hypercar.iap2.WifiIap2Bridge.start(id, deviceId, deviceName, profileId)
         }
-        fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long = 0): Boolean =
-            io.github.hypercar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck)
+        fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long = 0,
+            receivedAtMillis: Long = System.nanoTime() / 1_000_000, eventChannel: Boolean = true): Boolean =
+            io.github.hypercar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck, receivedAtMillis, eventChannel)
         fun acquireHudIap2Write(id: Long, generation: Long, ticket: Long): Long =
             io.github.hypercar.navigation.HudSourceWrites.acquireIfCurrent {
                 io.github.hypercar.iap2.WifiIap2Bridge.canStartHudWrite(id, generation, ticket)
@@ -175,6 +179,7 @@ object RustCoreBridge {
     /** 主动退出：有界等待 TEARDOWN 和旧引擎资源释放，不用于网络丢失或蓝牙交接。 */
     external fun nativeStopGracefully(): Boolean
     external fun nativeMarkWifiIap2Ready(id: Long, generation: Long, ready: Boolean): Boolean
+    external fun nativeWifiIap2TransportRejection(id: Long, generation: Long, seenTunnelCutoff: Long): Long
     external fun nativeWifiIap2BarrierReached(id: Long, generation: Long): Boolean
     external fun nativeSetWifiIap2Phase(id: Long, phase: String)
     external fun nativeCanKeepWifiSession(): Boolean
@@ -195,6 +200,7 @@ object RustCoreBridge {
     external fun nativeWifiIap2PeerSyn(id: Long)
     external fun nativeSendWifiIap2Detect(id: Long, generation: Long): Boolean
 
+    external fun nativeOfferFocus(token: Long, x: Int, y: Int, w: Int, h: Int, heading: Int): Boolean
     external fun nativeRequestViewArea(revision: Long, uuid: String, target: Int): Boolean
 
     /** Request native head-unit UI without tearing down CarPlay or its audio route. */

@@ -182,7 +182,7 @@ ROOT 样本由模拟器资料打包，包含 MGU 的 `release` 配置，现场 B
 4. **控制邀请与 AirPlay。** 在本轮网络上发布 `_carplay-ctrl._tcp` 并监听，按本轮证明接受 `/ctrl-int/1/connect`。NSD 注册、车机解析、TCP 接入、HTTP 200 写出和邀请移交是不同阶段。AirPlay 配对、会话 SETUP、资源与媒体继续按档案进行。
 5. **Wi-Fi iAP2。** AirPlay 事件和控制入口都可能承载 `iAPSendMessage`，业务数据进入同一轮链路。重认证时，首个 ACK 必须对应本轮实际写完的 SYN|ACK。MFi 期间有效识别更新暂存，认证完成后按顺序回 `0x1D02`。保留 `0x4E0C` 和 READY 顺序；所有档案在 Wi-Fi 首次认证及重认证均省略 `0x5702`。蓝牙入网前的凭据请求仍按档案工作。
 
-   MGU 的盒子抓包在 Wi-Fi iAP2 上显示 32 字节挑战和 64 字节签名，记录只保留报文头。BMW ID8.5 使用 32 字节挑战时，App 在本轮应答通过链路关联后运行 MFi 3 证书和签名校验，仅记录校验结果。强制校验需先确认实车样本。
+   MGU 的盒子抓包在 Wi-Fi iAP2 上显示 32 字节挑战和 64 字节签名。ID8.5 实车日志中记录过 MFi 3 验签通过。蓝牙及 Wi-Fi 只有在配件证书和本轮挑战签名均通过时才回复认证成功。AirPlay 的 SAP 另行验证配件对本轮两个临时公钥的签名；iAP2 验证结果不能代替 SAP 验证。
 
 报文实现见 [CSM 字段与数组解析](../app/src/main/java/io/github/hypercar/iap2/Iap2Messages.kt)、[蓝牙会话](../app/src/main/java/io/github/hypercar/iap2/Iap2SenderSession.kt)、[Wi-Fi iAP2](../app/src/main/java/io/github/hypercar/iap2/WifiIap2Protocol.kt)。
 
@@ -214,6 +214,10 @@ ROOT 样本由模拟器资料打包，包含 MGU 的 `release` 配置，现场 B
 
 HUD 是 iAP2 路线数据，仪表地图是独立视频会话。车机订阅仅建立报文接收范围。导航资源申请由实际路线驱动，原生导航优先。主屏资源、HUD 与仪表的授权分别检查。
 
+MGU22 的 `libNmeCarPlay.so` 在构造每个显示声明时写入 `viewAreas` 和 `initialViewArea`（`0x4f048/0x4f20c → 0x975e0`），在同一字典写入 `uiAppearanceMode/Setting`（`0x979e0`），按该屏配置写入 `mapAppearanceMode/Setting`（`0x97a48`）。切换时，`UpdateUIAppearance`（`0xa8f64 → 0x95d40`）和 `UpdateMapAppearance`（`0xa92a0 → 0x95f48`）分别构造 `uiAppearanceUpdate` 和 `mapAppearanceUpdate`，在 `params` 携带目标 `uuid`、`appearanceMode` 和 `appearanceSetting`。其中模式 0 为浅色，1 为深色。盒子 `xiap2` 的 `videoNightMode(bool)`（`0x46ba0`）另外保留了整车日夜通知。Apple 公开演示了仪表布局切换、分屏 UI 与地图外观，以及双向焦点交接。[WWDC19 显示集成](https://developer.apple.com/videos/play/wwdc2019/252/) · [WWDC23 车辆系统集成](https://developer.apple.com/videos/play/wwdc2023/10150/)
+
+MGU22 在 `/command` 解析 `type` 和 `params`（`0xd4394–0xd443c`），将 `deviceOfferFocus` 交给焦点处理器（`0x95270 → 0xcfb90`）。处理器读取 `originXPixels`、`originYPixels`、`widthPixels`、`heightPixels`、`focusHeading`，再通知车机 HMI（`0xcfe80`）。车机接管后另发 `accessoryAcquireFocus`，该命令只含 `type`（`0xa8d74 → 0x95950`）。HyperCar 自绘界面保留高亮直至取得接管通知。焦点所有权和主屏视频所有权分别处理。
+
 MGU22 的 AirTunes 450.14 在会话中的 `/info` 请求解析 `altScreenURLs`，将列表保存到当前控制连接（`libNmeCarPlay.so 0xd2de0、0xd2ee0–0xd2f08`）。`CopyAltScreenURLs` 从同一位置读取（`0xaa730 → 0x8d2ac`）。BMW ID8.5 在本轮接受 `altScreen` 后，随认证会话的 `/info` 声明本机可输出的 IC 地址，再发 `RECORD`。
 
 同一个 `/info` 处理器把 `uiContextURLs` 存到会话的另一个字段（`0xd2f1c–0xd2f40 → CopyUIContextURLs 0x8d340`）。盒子 `xiap2` 在会话内首次查询发送 `X-Apple-ProtocolVersion: 1`，并独立按 `uiContext` 协商结果上报这组地址（`0x2610c、0x2627c–0x26344`）。HyperCar 在 BMW ID8.5 认证会话中沿用这个顺序，协商成功后上报 `maps:`、`mobilephone:` 和 `nowplaying:`。回包的 `uiContextLastOnDisplayURLs`、`uiContextNowOnDisplayURLs` 用于诊断。
@@ -225,6 +229,8 @@ MGU22 的 AirTunes 450.14 在会话中的 `/info` 请求解析 `altScreenURLs`�
 `onStatusHUDChanged` 更新 HUD active 标志，`setShowUiUrl` 在 HUD 关闭时取根地址，开启时取地图地址，再附加 IC 选项（`0x10d060–0x10d130`、`0x10cb8c–0x10cbc4`）。两个地址属于同一台仪表。手机收到当前 IC 的有效 `showUI` 后才能建立 type 111 流。切走时的 `stopUI` 撤销授权，恢复需要新的 `showUI`。单独的 RTSP 200 只能确认命令已收到。
 
 `ICDisplay::onSuggestUiUrls` 会保存 URL 匹配结果。IC 尚未就绪时只记录建议（`0x10c3dc–0x10c438`）。`suggestStream` 也会在本机流状态为 2、3 或已有待处理操作时返回（`0x1095b8–0x109628`）。诊断记录实际发送的 URL、同一 RTSP 连接和 CSeq 的回包，以及等待 `showUI` 的结果。空字典回包不授予副屏，也不能用 HUD 的 iAP2 回执代替。
+
+MGU 的建议列表构造函数（`carplay 0x4a6950`）按状态提供空列表、根地址，或依次提供根地址和地图地址。HyperCar 对认证 IC 按收到的顺序选取支持的地址，同一路径只建议一次，按固件匹配规则使用裸地址；缺少整个字段时才使用配置里的两个地址兜底。可按同一 RTSP 连接比对 `/info altScreenSuggestUIURLs` 与 `map suggestion written`。前者保留已识别地址及其参数，其他值以占位符记录。
 
 盒子发送端 `xiap2` 的 `0x49378` 将主屏上下文编码为 `changeUIContext`，地址位于 `params.url`。HyperCar 在协商了 `uiContext` 并确认 BMW IC 后，每次高德实际进入投影主屏全屏时上报一次 `maps:`。地图卡继续走原有的 `suggestUI`。会话内 `/info` 日志按 IC 和 Stage 区分 `initialURL`；实车是否因此返回 IC 的 `showUI` 仍需对照同一会话验证。
 

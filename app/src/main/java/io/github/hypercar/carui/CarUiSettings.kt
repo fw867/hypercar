@@ -31,10 +31,6 @@ object CarUiSettings {
         private set
     var wallpaper: CarWallpaper by mutableStateOf(CarWallpaper.GUANGYING)
         private set
-    /** 车机最近的日夜信号；null = 还没收到，自动主题回退到手机系统深色模式。 */
-    var carNight: Boolean? by mutableStateOf(null)
-        private set
-
     fun init(context: Context) {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -81,10 +77,6 @@ object CarUiSettings {
         val selected = if (enabled) projectionPackages + packageName else projectionPackages - packageName
         projectionPackages = selected
         prefs?.edit()?.putStringSet("projection_packages", selected)?.apply()
-    }
-
-    fun onCarNight(night: Boolean) {
-        carNight = night
     }
 
     fun updateWallpaper(wallpaper: CarWallpaper) {

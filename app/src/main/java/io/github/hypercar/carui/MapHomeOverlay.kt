@@ -41,6 +41,10 @@ internal class MapHomeOverlay(
     @Synchronized fun attach(withReset: Boolean) {
         placement = MapButtonPlacement(CarDisplayLayout.contentBounds(width, height), withReset,
             CarUiSettings.mapButtonPosition())
+        bridge.setMapNight(CarReceiverUi.state.value.effectiveMapNight == true)
+        scope.launch {
+            CarReceiverUi.state.collect { bridge.setMapNight(it.effectiveMapNight == true) }
+        }
         call = CarCallPopup.current(context)
         redraw()
         scope.launch {
@@ -163,11 +167,26 @@ internal class MapHomeOverlay(
             CarConsoleKey.SELECT -> if (selected in input?.drawn.orEmpty()) activate(selected)
             CarConsoleKey.NEXT, CarConsoleKey.DOWN, CarConsoleKey.PREVIOUS, CarConsoleKey.UP -> {
                 val step = if (key == CarConsoleKey.NEXT || key == CarConsoleKey.DOWN) 1 else -1
-                focused = buttons[(buttons.indexOf(selected) + step).coerceIn(buttons.indices)]
+                val next = buttons.indexOf(selected) + step
+                if (next !in buttons.indices) {
+                    val heading = when (key) {
+                        CarConsoleKey.UP -> 1
+                        CarConsoleKey.DOWN -> 2
+                        CarConsoleKey.NEXT -> 16
+                        else -> 32
+                    }
+                    input?.layout?.buttons?.get(selected)?.let {
+                        if (CarReceiverUi.offerFocus(it, width, height, heading)) return true
+                    }
+                }
+                focused = buttons[next.coerceIn(buttons.indices)]
                 install(placement.layout)
                 peek(hold = true)
             }
             else -> {
+                val heading = when (key) { CarConsoleKey.LEFT -> 4; CarConsoleKey.RIGHT -> 8; else -> 0 }
+                val rect = input?.layout?.buttons?.get(selected)
+                if (heading != 0 && rect != null && CarReceiverUi.offerFocus(rect, width, height, heading)) return true
                 clearFocus()
                 return false
             }

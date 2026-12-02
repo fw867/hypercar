@@ -61,7 +61,7 @@ struct RtpHeader {
 
 #[derive(Clone, Copy)]
 struct SyncHeader {
-    seq: u16,
+    ordinal: u64,
     rtp_ts: u32,
     ntp_nanos: u64,
 }
@@ -98,8 +98,8 @@ impl AudioResumeTrace {
         } else {
             self.emit(format_args!("phase=last_before_rtp written=false"));
         }
-        if let Some(SyncHeader { seq, rtp_ts, ntp_nanos }) = self.last_sync {
-            self.emit(format_args!("phase=last_before_sync written=true syncSeq={seq} rtpTimestamp={rtp_ts} ntpMonoNs={ntp_nanos}"));
+        if let Some(SyncHeader { ordinal, rtp_ts, ntp_nanos }) = self.last_sync {
+            self.emit(format_args!("phase=last_before_sync written=true syncOrdinal={ordinal} rtpTimestamp={rtp_ts} ntpMonoNs={ntp_nanos}"));
         } else {
             self.emit(format_args!("phase=last_before_sync written=false"));
         }
@@ -117,17 +117,17 @@ impl AudioResumeTrace {
     }
 
     fn sync_result(&mut self, packet: SyncHeader, result: &std::io::Result<usize>) {
-        let SyncHeader { seq, rtp_ts, ntp_nanos } = packet;
+        let SyncHeader { ordinal, rtp_ts, ntp_nanos } = packet;
         match result {
             Ok(_) => {
                 if std::mem::take(&mut self.first_sync_pending) {
-                    self.emit(format_args!("phase=first_after_sync written=true syncSeq={seq} rtpTimestamp={rtp_ts} ntpMonoNs={ntp_nanos}"));
+                    self.emit(format_args!("phase=first_after_sync written=true syncOrdinal={ordinal} rtpTimestamp={rtp_ts} ntpMonoNs={ntp_nanos}"));
                 }
                 self.last_sync = Some(packet);
             }
             Err(error) if self.first_sync_pending && !self.logged_sync_error => {
                 self.logged_sync_error = true;
-                self.emit(format_args!("phase=sync_after_unborrow_attempt written=false syncSeq={seq} errorKind={:?} osError={:?}",
+                self.emit(format_args!("phase=sync_after_unborrow_attempt written=false syncOrdinal={ordinal} errorKind={:?} osError={:?}",
                     error.kind(), error.raw_os_error()));
             }
             Err(_) => {}
@@ -332,7 +332,7 @@ pub struct AudioOut {
     pcm_ownership: Option<tokio::sync::watch::Receiver<crate::buffered_ownership::Ownership>>,
     payload_bytes: u64,
     /** 同步包自己的序号（与音频 RTP 序号无关，独立递增）。 */
-    sync_seq: u16,
+    sync_count: u64,
     /** 首包 Marker 待打标记（打完即清）。 */
     marker_pending: bool,
     ownership: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -345,6 +345,7 @@ pub struct AudioOut {
     pub(crate) expired_pcm_frames: u64,
     pub(crate) aac_queue_dropped_frames: u64,
     opus: Option<crate::opus_encode::OpusEncoder>,
+    pub(crate) navigation_eld: Option<crate::navigation_eld::NavigationEncoder>,
     aac_needs_reset: bool,
     sample_rate: u32,
 }
@@ -400,7 +401,7 @@ impl AudioOut {
             pcm_retry: Default::default(),
             pcm_ownership: None,
             payload_bytes: 0,
-            sync_seq: 0,
+            sync_count: 0,
             marker_pending: true,
             ownership: None,
             navigation_grant: None,
@@ -412,6 +413,7 @@ impl AudioOut {
             expired_pcm_frames: 0,
             aac_queue_dropped_frames: 0,
             opus: None,
+            navigation_eld: None,
             aac_needs_reset: false,
             sample_rate: 48000,
         }
@@ -466,10 +468,15 @@ impl AudioOut {
         output.aac = Some(encoder);
         output
     }
+    #[cfg(test)]
     pub fn new_opus(data: UdpSocket, sync: Option<UdpSocket>, key: [u8;32], sample_rate:u32, samples_per_packet:usize, stream_type:u8) -> std::io::Result<Self> {
         let encoder=crate::opus_encode::OpusEncoder::new(sample_rate,samples_per_packet)?;
         let mut output=Self::new(data,sync,key,stream_type);
-        output.sample_rate=encoder.sample_rate();output.opus=Some(encoder);Ok(output)
+        output.install_opus(encoder); Ok(output)
+    }
+    pub(crate) fn install_opus(&mut self, encoder: crate::opus_encode::OpusEncoder) {
+        self.sample_rate = encoder.sample_rate();
+        self.opus = Some(encoder);
     }
     pub(crate) fn set_resend_active(&self, active: bool) {
         if let Some(observer) = &self.control_observer { observer.set_resend_active(active); }
@@ -609,14 +616,14 @@ impl AudioOut {
     }
 
     fn is_aac(&self) -> bool { matches!(self.pt, 102 | 103) && self.opus.is_none() }
-    pub fn codec_name(&self) -> &'static str { if self.opus.is_some() { "OPUS" } else if self.is_aac() { "AAC" } else if self.pt==100 { "PCM" } else { "" } }
+    pub fn codec_name(&self) -> &'static str { if self.opus.is_some() { "OPUS" } else if self.navigation_eld.is_some() { "AAC-ELD" } else if self.is_aac() { "AAC" } else if self.pt==100 { "PCM" } else { "" } }
     pub fn payload_bytes_sent(&self) -> u64 {
         match &self.transport {
             AudioTransport::Buffered(link) => link.payload_bytes,
             AudioTransport::Realtime(_) => self.payload_bytes,
         }
     }
-    pub fn samples_per_packet(&self) -> usize { if let Some(opus)=self.opus.as_ref() {opus.samples_per_packet()} else if self.is_aac() { crate::aac::FRAMES } else { SAMPLES_PER_PACKET } }
+    pub fn samples_per_packet(&self) -> usize { if let Some(opus)=self.opus.as_ref() {opus.samples_per_packet()} else if self.navigation_eld.is_some() { crate::call_aac_eld::SAMPLES_PER_AU } else if self.is_aac() { crate::aac::FRAMES } else { SAMPLES_PER_PACKET } }
     pub fn buffered_loss_generation(&self) -> Option<u64> {
         match &self.transport {
             AudioTransport::Realtime(_) => None,
@@ -737,6 +744,16 @@ impl AudioOut {
         // can itself miss the next deadline and repeatedly starve AAC before 1024 frames.
         // Expired PCM is retired in the mix queues; no elapsed ticks enter this encoder.
         true
+    }
+
+    pub(crate) async fn send_aux_pcm(&mut self, frames: &mut Vec<i16>) -> std::io::Result<()> {
+        if let Some(eld) = self.navigation_eld.as_mut() {
+            let au = eld.encode(frames)?;
+            self.send_payload(&au, crate::call_aac_eld::SAMPLES_PER_AU as u32, None).await
+        } else {
+            frames.resize(1920, 0);
+            self.send_pcm(frames).await
+        }
     }
 
     pub async fn send_pcm(&mut self, frames: &[i16]) -> std::io::Result<()> {
@@ -1211,7 +1228,7 @@ impl AudioOut {
             }
             return Ok(()); // 车机没下发 controlPort（旧车机）：只发音频
         };
-        let packet = build_sync_packet_for_frames(self.sync_seq, rtp_ts, ntp_nanos, frames);
+        let packet = build_sync_packet_for_frames(self.sync_count == 0, rtp_ts, ntp_nanos, frames);
         // Sync shares the audio pump with media. A full socket must not stall the next tick.
         let write = || socket2::SockRef::from(sync).send_with_flags(&packet, libc::MSG_DONTWAIT);
         let result = if let Some(grant) = &self.navigation_grant {
@@ -1224,10 +1241,10 @@ impl AudioOut {
         if let Some(d4) = &mut self.d4 { d4.written(&result, packet.len()); }
         if let (Some(trace), Some(generation)) = (&mut self.resume_trace, generation) {
             trace.observe_unborrow(generation, true);
-            trace.sync_result(SyncHeader { seq: self.sync_seq, rtp_ts, ntp_nanos }, &result);
+            trace.sync_result(SyncHeader { ordinal: self.sync_count, rtp_ts, ntp_nanos }, &result);
         }
         result?;
-        self.sync_seq = self.sync_seq.wrapping_add(1);
+        self.sync_count = self.sync_count.saturating_add(1);
         Ok(())
     }
 
@@ -1294,8 +1311,12 @@ mod opus_output_tests {
             assert_eq!(out.packets_sent(),2);
             out.send_sync_now(1_000_000_000).await.unwrap();
             let n=sync_receiver.recv(&mut packet).await.unwrap();assert_eq!(n,20);
+            assert_eq!(&packet[..4], &[0x90, 0xd4, 0, 4]);
             assert_eq!(u32::from_be_bytes(packet[4..8].try_into().unwrap()),frames as u32*2);
             assert_eq!(u32::from_be_bytes(packet[16..20].try_into().unwrap()),frames as u32*3);
+            out.send_sync_now(2_000_000_000).await.unwrap();
+            assert_eq!(sync_receiver.recv(&mut packet).await.unwrap(),20);
+            assert_eq!(&packet[..4], &[0x80, 0xd4, 0, 4]);
         }
     }
     #[tokio::test]
@@ -1319,21 +1340,13 @@ mod opus_output_tests {
     }
 }
 
-/// 组 RTP↔NTP 同步包（格式对齐 AudioSyncPacket.kt，20 字节、无 SSRC 字段）：
-/// ```text
-/// 0      1      2..3        4..7                8..15      16..19
-/// 0x80   0xD4   seq(BE)     RTP ts(BE,当前)     NTP(BE)    RTP ts(BE,下一包)
-/// ```
-///  - 字节 0：V=2（0x80）；**首个同步包（seq==0，RECORD/FLUSH 之后）置扩展位 X = 0x90**
-///  - 字节 1：M=1 + PT=84 → 0xD4（AirPlay 私有 RTCP 时间同步类型）
-///  - 字节 8..15：当前 NTP 时间（秒<<32 | 2^32 分数，大端），与 TimingServer 应答
-///    给车机的同一时间基（单调时钟）
-///  - 「下一包」时间戳 = 当前 + 每包样本帧数（352），对照 AudioSyncPacket.build
-fn build_sync_packet_for_frames(seq: u16, rtp_ts: u32, ntp_nanos: u64, sample_frames: u32) -> Vec<u8> {
+/// R14G17 RTCPTimeAnnouncePacket marks the first successful send.
+/// The RTCP length counts 32-bit words minus one, followed by the RTP/NTP anchors.
+fn build_sync_packet_for_frames(first: bool, rtp_ts: u32, ntp_nanos: u64, sample_frames: u32) -> Vec<u8> {
     let mut packet = vec![0u8; SYNC_PACKET_LEN];
-    packet[0] = 0x80 | if seq == 0 { 0x10 } else { 0x00 };
+    packet[0] = if first { 0x90 } else { 0x80 };
     packet[1] = 0xD4;
-    packet[2..4].copy_from_slice(&seq.to_be_bytes());
+    packet[2..4].copy_from_slice(&((SYNC_PACKET_LEN / 4 - 1) as u16).to_be_bytes());
     packet[4..8].copy_from_slice(&rtp_ts.to_be_bytes());
     packet[8..16].copy_from_slice(&ntp_be(ntp_nanos));
     let next = rtp_ts.wrapping_add(sample_frames);
@@ -1783,7 +1796,7 @@ mod ownership_tests {
             assert_eq!(&packet[n-8..n],&(i as u64).to_le_bytes());
             assert_eq!(crate::crypto::chacha_open(&key,&nonce64(i as u64),&packet[12..n-8],&packet[4..12]).unwrap(),payload);
         }
-        let sync=build_sync_packet_for_frames(0,1024,123456,1024);
+        let sync=build_sync_packet_for_frames(true,1024,123456,1024);
         assert_eq!(u32::from_be_bytes(sync[16..20].try_into().unwrap()),2048);
     }
     #[cfg(target_os="android")]

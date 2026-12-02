@@ -2251,6 +2251,65 @@ async fn navigation_setup_refusal_during_native_take_does_not_fall_back_to_mix()
     assert!(f.commands.try_recv().is_err());
 }
 
+#[tokio::test]
+async fn navigation_eld_only_uses_480_sample_rtp_and_drains_before_teardown() {
+    let kind = Kind::Navigation;
+    let mut f = Fixture::with_config(|params, info| {
+        let rows = fixture_audio_formats(info);
+        rows.retain(|row| row.get("type").and_then(Value::as_int) != Some(101));
+        rows.push(Value::dict(vec![("type", Value::int(101)), ("audioType", Value::str("default")),
+            ("audioOutputFormats", Value::int(1_i64<<32))]));
+        params.independent_navigation_audio = false;
+        assert!(!crate::airplay::independent_audio_kinds(params, info).contains(&Kind::Navigation));
+        params.independent_navigation_audio = true;
+    }).await;
+    let frames = 12 * 480 - 13;
+    let tone: Vec<u8> = (0..frames).flat_map(|i| {
+        let phase = std::f64::consts::TAU * 1000.0 * f64::from(i) / 48_000.0;
+        ((phase.sin() * 8000.0) as i16).to_le_bytes()
+    }).collect();
+    f.input.init(kind, 48_000, 1);
+    assert_eq!(f.input.push(kind, 48_000, 1, &tone), super::Route::Independent);
+    f.input.stop(kind);
+    let (request, body) = f.request("setup:101:default").await;
+    let stream = &body.get("streams").unwrap().as_array().unwrap()[0];
+    assert_eq!(stream.get("audioFormat").and_then(Value::as_int), Some(1_i64<<32));
+    let id = stream.get("streamConnectionID").unwrap().as_int().unwrap() as u64;
+    f.setup_reply(&request, &body).await;
+    let mut aus = Vec::new();
+    for index in 0..13u32 { // Twelve content AUs and the final analysis overlap.
+        let mut wire = [0; 8192];
+        let len = tokio::time::timeout(Duration::from_secs(1), f.data.recv(&mut wire)).await.unwrap().unwrap();
+        assert_eq!(wire[1], if index == 0 { 0xe5 } else { 101 });
+        assert_eq!(&wire[4..8], &(index * 480).to_be_bytes());
+        let au = crate::crypto::chacha_open(&crate::airplay::stream_key(&[9;32], id),
+            &crate::crypto::nonce64(u64::from(index)), &wire[12..len-8], &wire[4..12]).unwrap();
+        assert!(crate::call_aac_eld::valid_au_size(au.len()));
+        aus.push(au);
+    }
+    let (request, _) = f.request("teardown:101").await;
+    f.ack(&request, None).await;
+    assert!(f.commands.try_recv().is_err());
+    f.stopped().await;
+    #[cfg(target_os = "android")]
+    {
+        let samples = crate::call_aac_eld::decode_navigation_test_packets(&aus);
+        let steady = &samples[3*480..10*480];
+        let amplitude = |hz: f64| {
+            let (mut cosine, mut sine) = (0.0, 0.0);
+            for (i, &sample) in steady.iter().enumerate() {
+                let phase = std::f64::consts::TAU * hz * i as f64 / 48_000.0;
+                cosine += phase.cos() * f64::from(sample);
+                sine += phase.sin() * f64::from(sample);
+            }
+            2.0 * cosine.hypot(sine) / steady.len() as f64
+        };
+        let tone = amplitude(1000.0);
+        assert!(tone > 2000.0 && tone > 10.0 * amplitude(1700.0), "decoded tone amplitude {tone}");
+        eprintln!("Android decoded {} samples from {} AUs; 1 kHz tone amplitude {tone:.1}", samples.len(), aus.len());
+    }
+}
+
 #[tokio::test] async fn id9_rejected_navigation_setup_returns_pcm_to_mix_after_cleanup() {
     navigation_setup_failure(false, id9_carwith).await;
 }

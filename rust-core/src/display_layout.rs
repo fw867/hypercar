@@ -164,7 +164,7 @@ impl ViewAreas {
         let full = Rect { x: 0, y: 0, w: width as i32, h: height as i32 };
         let layouts: Vec<_> = source.get("viewAreas").and_then(Value::as_array).into_iter().flatten().map(|area| {
             if let Some(owner) = area.get("displayUUID") {
-                if !crate::airplay::uuid_text(Some(owner)).zip(uuid).is_some_and(|(a,b)| a.eq_ignore_ascii_case(b)) {
+                if !crate::airplay::uuid_text(Some(owner)).zip(uuid).is_some_and(|(a,b)| crate::receiver_ui::same_uuid(&a, b)) {
                     return None;
                 }
             }
@@ -177,6 +177,13 @@ impl ViewAreas {
         Self { width, height, uuid: uuid.map(str::to_owned), layouts, negotiated, right_hand_drive,
             outback: None,
             active: Mutex::new(ActiveArea { index, adjacent, pending: false, revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed) }) }
+    }
+
+    pub(crate) fn with_focus_permission<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        let active = self.active.lock();
+        let allowed = active.index.and_then(|i| self.layouts.get(i)).and_then(Option::as_ref)
+            .is_none_or(|layout| layout.allows_focus);
+        allowed.then(action)
     }
 
     pub fn with_outback_pipeline(mut self, pipeline: Option<std::sync::Arc<Mutex<crate::pipeline::Pipeline>>>) -> Self {
@@ -226,7 +233,7 @@ impl ViewAreas {
 
     pub fn request(&self, request: &ViewRequest) -> Option<Value> {
         let uuid = self.uuid.as_deref()?;
-        if !self.negotiated || !uuid.eq_ignore_ascii_case(&request.uuid) { return None; }
+        if !self.negotiated || !crate::receiver_ui::same_uuid(uuid, &request.uuid) { return None; }
         let mut active = self.active.lock();
         if active.pending || active.revision != request.revision || !active.adjacent.contains(&request.target) { return None; }
         active.pending = true;
@@ -249,7 +256,7 @@ impl ViewAreas {
 
     fn select(&self, uuid: Option<&str>, index: Option<i64>) -> Result<&Layout, &'static str> {
         let uuid = uuid.ok_or("missing_or_invalid_uuid")?;
-        if !self.uuid.as_ref().ok_or("missing_main_uuid")?.eq_ignore_ascii_case(uuid) {
+        if !crate::receiver_ui::same_uuid(self.uuid.as_ref().ok_or("missing_main_uuid")?, uuid) {
             return Err("uuid_mismatch");
         }
         let index = usize::try_from(index.ok_or("missing_or_invalid_index")?).map_err(|_| "index_out_of_range")?;
@@ -332,7 +339,7 @@ pub(crate) fn match_update<'a>(areas: Option<&'a ViewAreas>, params: Option<&Val
 fn initial_index(info: &Value, uuid: Option<&str>) -> Option<usize> {
     let areas = info.get("viewAreas")?.as_array()?;
     let owned = |area: &Value| crate::airplay::uuid_text(area.get("displayUUID")).zip(uuid)
-        .is_some_and(|(owner, main)| owner.eq_ignore_ascii_case(main));
+        .is_some_and(|(owner, main)| crate::receiver_ui::same_uuid(&owner, main));
     if let Some(raw) = info.get("initialViewArea") {
         let index = usize::try_from(raw.as_int()?).ok()?;
         let area = areas.get(index)?;

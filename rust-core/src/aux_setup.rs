@@ -216,24 +216,38 @@ impl Kind {
     pub fn label(self)->&'static str {match self {Self::Speech=>"speechRecognition",Self::Navigation=>"default"}}
     fn format(self)->i64 {match self {Self::Speech=>1<<29,Self::Navigation=>1<<30}}
 }
-pub fn supports(info:&Value,kind:Kind)->bool {
-    info.get("audioFormats").and_then(Value::as_array).into_iter().flatten().any(|f|
-        f.get("type").and_then(Value::as_int)==Some(kind.stream_type()) &&
-        f.get("audioType").and_then(Value::as_str)==Some(kind.label()) &&
-        f.get("audioOutputFormats").and_then(Value::as_int).is_some_and(|bits|bits>=0 && bits & kind.format()!=0))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Codec { Opus, Eld }
+
+impl Codec {
+    fn mask(self, kind: Kind) -> i64 {
+        match self { Self::Opus => kind.format(), Self::Eld => 1_i64 << 32 }
+    }
+    fn select(info: &Value, kind: Kind) -> Option<Self> {
+        let formats = info.get("audioFormats")?.as_array()?;
+        let mask = formats.iter().filter(|row|
+            row.get("type").and_then(Value::as_int) == Some(kind.stream_type()) &&
+            row.get("audioType").and_then(Value::as_str) == Some(kind.label()))
+            .filter_map(|row| row.get("audioOutputFormats")?.as_int().filter(|bits| *bits >= 0))
+            .fold(0, |mask, bits| mask | bits);
+        if mask & kind.format() != 0 { Some(Self::Opus) }
+        else if kind == Kind::Navigation && mask & Self::Eld.mask(kind) != 0 { Some(Self::Eld) }
+        else { None }
+    }
 }
+pub fn supports(info: &Value, kind: Kind) -> bool { Codec::select(info, kind).is_some() }
 pub async fn open(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,params:&AirplayParams,shared:&[u8;32],info:&Value,kind:Kind,check:Option<CheckedWrite<'_>>,restore:VolumeRestore<'_>)->Result<AudioOut,OpenError> {
     open_at(control,factory,&params.car_ip,params.airplay_port,shared,info,kind,check,restore).await
 }
-fn latency_ms(info:&Value,kind:Kind)->i64 {
-    // Both negotiated Opus formats decode to 16-bit mono. 32 is the R14G17 Opus compression selector.
+fn latency_ms(info:&Value,kind:Kind, codec: Codec)->i64 {
+    let compression = match codec { Codec::Opus => 32, Codec::Eld => 8 };
     crate::airplay::output_audio_latency_ms(info, kind.stream_type(), kind.label(),
-        [i64::from(kind.rate()), 16, 1, 32], true).unwrap_or_default()
+        [i64::from(kind.rate()), 16, 1, compression], true).unwrap_or_default()
 }
-fn setup(info:&Value,kind:Kind,id:i64)->Vec<u8> {
+fn setup(info:&Value,kind:Kind,codec:Codec,id:i64)->Vec<u8> {
     bplist::encode(&Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![
         ("type",Value::int(kind.stream_type())),("streamConnectionID",Value::int(id)),
-        ("audioFormat",Value::int(kind.format())),("audioLatencyMs",Value::int(latency_ms(info,kind))),
+        ("audioFormat",Value::int(codec.mask(kind))),("audioLatencyMs",Value::int(latency_ms(info,kind,codec))),
         ("audioType",Value::str(kind.label())),
     ])]))]))
 }
@@ -243,12 +257,12 @@ fn ack(reply:&RtspMessage)->Result<(),String> {
 fn check_status(v:&Value)->Result<(),String>{
     match v.get("status"){None|Some(Value::Int(0))=>Ok(()),_=>Err("invalid/rejected stream business status".into())}
 }
-fn response(reply:&RtspMessage,kind:Kind,id:i64)->Result<(u16,Option<u16>),String> {
+fn response(reply:&RtspMessage,kind:Kind,codec:Codec,id:i64)->Result<(u16,Option<u16>),String> {
     ack(reply)?;
     let value=bplist::parse(&reply.body).map_err(|e|format!("invalid SETUP plist: {e:?}"))?;
     let stream=crate::screen_session::setup_stream::select(&value,kind.stream_type(),false)?;
     check_status(stream)?;
-    for (field,expected) in [("streamConnectionID",id),("audioFormat",kind.format())] {
+    for (field,expected) in [("streamConnectionID",id),("audioFormat",codec.mask(kind))] {
         if let Some(actual)=stream.get(field){if actual.as_int()!=Some(expected){return Err(format!("SETUP {field} mismatch"));}}
     }
     if let Some(actual)=stream.get("audioType"){if actual.as_str()!=Some(kind.label()){return Err("SETUP audioType mismatch".into());}}
@@ -275,9 +289,15 @@ async fn duck(control:&RtspChannel,enabled:bool,check:Option<CheckedWrite<'_>>,p
 }
 async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host:&str,port:u16,shared:&[u8;32],info:&Value,kind:Kind,check:Option<CheckedWrite<'_>>,restore:VolumeRestore<'_>)->Result<AudioOut,OpenError> {
     let before_write = |message, withdrawn| OpenError { message, withdrawn, cleanup_confirmed: true, cleanup_state: CloseState::default() };
-    if !supports(info,kind){return Err(before_write(format!("{} output format unsupported",kind.label()), false));}
-    // Fail before muting the receiver or allocating its stream if local Opus is unavailable.
-    let _preflight=crate::opus_encode::OpusEncoder::new(kind.rate(),kind.spf()).map_err(|e| before_write(format!("Opus preflight: {e}"), false))?;
+    let codec = Codec::select(info,kind).ok_or_else(|| before_write(format!("{} output format unsupported",kind.label()), false))?;
+    // Verify the actual local component before ducking or allocating a receiver stream.
+    enum Encoder { Opus(crate::opus_encode::OpusEncoder), Eld(crate::navigation_eld::NavigationEncoder) }
+    let encoder = match codec {
+        Codec::Eld => Encoder::Eld(crate::navigation_eld::NavigationEncoder::new()
+            .map_err(|e| before_write(format!("navigation AAC-ELD preflight: {e}"), false))?),
+        Codec::Opus => Encoder::Opus(crate::opus_encode::OpusEncoder::new(kind.rate(), kind.spf())
+            .map_err(|e| before_write(format!("Opus preflight: {e}"), false))?),
+    };
     if restore.phone_handles_gain {
         crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=start gain_owner=phone",control.trace_id()));
     } else if kind==Kind::Navigation {
@@ -291,12 +311,12 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
         }
     }
     let id=crate::airplay::random_positive_i64();
-    let body=setup(info,kind,id);
+    let body=setup(info,kind,codec,id);
     let reply=control.request_plist_while("SETUP",&crate::rtsp_uri::audio_uri(host,port),&body,Duration::from_secs(8),check).await;
     let withdrawn = matches!(reply, Err(RequestError::Withdrawn));
     let result: Result<AudioOut, String> = (|| {
         let reply=reply.map_err(|e|e.to_string())?;
-        let (data_port,control_port)=response(&reply,kind,id)?;
+        let (data_port,control_port)=response(&reply,kind,codec,id)?;
         control.udp_media.set(kind.stream_type(), true);
         let data=factory.open_udp(host,data_port).ok_or("cannot open audio data socket")?;
         let sync = match control_port {
@@ -309,8 +329,12 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
             },
             None => None,
         };
-        let mut output = AudioOut::new_opus(data,sync,crate::airplay::stream_key(shared,id as u64),kind.rate(),kind.spf(),kind.stream_type() as u8)
-            .map_err(|e| e.to_string())?;
+        let key = crate::airplay::stream_key(shared,id as u64);
+        let mut output = AudioOut::new(data, sync, key, kind.stream_type() as u8);
+        match encoder {
+            Encoder::Opus(encoder) => output.install_opus(encoder),
+            Encoder::Eld(encoder) => output.navigation_eld = Some(encoder),
+        }
         output.observe_d4(control.trace_id(), id, control_port.unwrap_or(0));
         Ok(output)
     })();
@@ -543,6 +567,26 @@ mod tests {
         opening.abort();
         let _ = opening.await;
     }
+    #[test]
+    fn navigation_accepts_only_declared_eld_mono_output_and_prefers_opus() {
+        let row = |stream, label, field, mask| Value::dict(vec![
+            ("type", Value::int(stream)), ("audioType", Value::str(label)), (field, Value::int(mask))]);
+        let info = |rows| Value::dict(vec![("audioFormats", Value::array(rows))]);
+        let mask = 1_i64 << 32;
+        let nav = |bits| row(101, "default", "audioOutputFormats", bits);
+        for (rows, expected) in [(vec![nav(mask)], mask), (vec![nav(mask), nav(1<<30)], 1<<30)] {
+            let receiver = info(rows);
+            assert!(supports(&receiver, Kind::Navigation));
+            let body = bplist::parse(&setup(&receiver, Kind::Navigation, Codec::select(&receiver, Kind::Navigation).unwrap(), 42)).unwrap();
+            let stream = &body.get("streams").unwrap().as_array().unwrap()[0];
+            assert_eq!(stream.get("audioFormat").and_then(Value::as_int), Some(expected));
+        }
+        let mismatches = info(vec![row(100, "default", "audioOutputFormats", mask),
+            row(101, "media", "audioOutputFormats", mask), row(101, "default", "audioInputFormats", mask),
+            nav(1<<25)]);
+        assert!(!supports(&mismatches, Kind::Navigation));
+        assert!(!supports(&info(vec![row(100, "speechRecognition", "audioOutputFormats", mask)]), Kind::Speech));
+    }
     #[test] fn capability_requires_matching_output_type_audio_type_and_mask(){
         for k in [Kind::Speech,Kind::Navigation]{assert!(supports(&info(k),k));assert!(!supports(&info(k),if k==Kind::Speech{Kind::Navigation}else{Kind::Speech}));}
         assert!(!supports(&Value::dict(vec![]),Kind::Speech));
@@ -558,11 +602,11 @@ mod tests {
             wire.extend(bplist::encode(&Value::dict(body)));crate::rtsp::parse_rtsp_messages(&mut wire).unwrap().remove(0)
         };
         let valid=||vec![("type",Value::int(100)),("dataPort",Value::int(5555))];
-        assert_eq!(response(&make(vec![],valid()),Kind::Speech,42).unwrap(),(5555,None));
-        for status in [Value::int(1),Value::str("0"),Value::bool(false)] {assert!(response(&make(vec![("status",status)],valid()),Kind::Speech,42).is_err());}
+        assert_eq!(response(&make(vec![],valid()),Kind::Speech,Codec::Opus,42).unwrap(),(5555,None));
+        for status in [Value::int(1),Value::str("0"),Value::bool(false)] {assert!(response(&make(vec![("status",status)],valid()),Kind::Speech,Codec::Opus,42).is_err());}
         for (field,bad) in [("type",Value::int(101)),("streamConnectionID",Value::int(43)),("streamConnectionID",Value::str("42")),("audioFormat",Value::int(1<<30)),("audioType",Value::str("default")),("dataPort",Value::int(0)),("dataPort",Value::int(65536)),("controlPort",Value::str("5555")),("status",Value::int(2))] {
             let mut fields=valid();fields.retain(|(key,_)|*key!=field);fields.push((field,bad));
-            assert!(response(&make(vec![],fields),Kind::Speech,42).is_err(),"must reject {field}");
+            assert!(response(&make(vec![],fields),Kind::Speech,Codec::Opus,42).is_err(),"must reject {field}");
         }
     }
     #[test] fn receiver_latency_matches_type_and_output_and_converts_microseconds(){
@@ -570,11 +614,11 @@ mod tests {
         let info=Value::dict(vec![("audioLatencies",Value::array(vec![
             entry(101,"default","outputLatencyMicros",98000),entry(100,"speechRecognition","inputLatencyMicros",98000),
             entry(100,"speechRecognition","outputLatencyMicros",72555)]))]);
-        assert_eq!(latency_ms(&info,Kind::Speech),72);assert_eq!(latency_ms(&info,Kind::Navigation),98);
-        assert_eq!(latency_ms(&Value::dict(vec![]),Kind::Speech),0);
+        assert_eq!(latency_ms(&info,Kind::Speech,Codec::Opus),72);assert_eq!(latency_ms(&info,Kind::Navigation,Codec::Opus),98);
+        assert_eq!(latency_ms(&Value::dict(vec![]),Kind::Speech,Codec::Opus),0);
     }
     #[test]
-    fn setup_latency_uses_the_negotiated_mono_opus_format_and_wildcards() {
+    fn setup_latency_uses_the_negotiated_mono_codec_and_wildcards() {
         let row = |selectors: &[(&str, i64)], micros| {
             let mut fields = vec![("outputLatencyMicros", Value::int(micros))];
             fields.extend(selectors.iter().map(|&(key, value)| (key, Value::int(value))));
@@ -587,9 +631,11 @@ mod tests {
             row(&[("type", 100), ("ct", 4)], 666_000),
             row(&[("streamType", 100), ("sr", 24_000), ("ss", 16), ("ch", 1), ("ct", 32)], 72_555),
             row(&[("sr", 48_000), ("ct", 32)], 98_000),
+            row(&[("type", 101), ("sr", 48_000), ("ch", 1), ("ct", 8)], 42_000),
         ]))]);
-        for (kind, expected) in [(Kind::Speech, 72), (Kind::Navigation, 98)] {
-            let body = bplist::parse(&setup(&info, kind, 42)).unwrap();
+        for (kind, codec, expected) in [(Kind::Speech, Codec::Opus, 72),
+            (Kind::Navigation, Codec::Opus, 98), (Kind::Navigation, Codec::Eld, 42)] {
+            let body = bplist::parse(&setup(&info, kind, codec, 42)).unwrap();
             let stream = &body.get("streams").unwrap().as_array().unwrap()[0];
             assert_eq!(stream.get("audioLatencyMs").and_then(Value::as_int), Some(expected));
         }

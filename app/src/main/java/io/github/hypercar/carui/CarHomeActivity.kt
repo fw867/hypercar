@@ -7,11 +7,12 @@ import androidx.compose.ui.unit.dp
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.KeyEvent
 import android.view.View
 import android.widget.FrameLayout
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
+import androidx.compose.ui.platform.ComposeView
 import androidx.core.view.WindowCompat
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.ui.theme.HyperCarTheme
@@ -63,7 +64,15 @@ class CarHomeActivity : ComponentActivity() {
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        setContent {
+        val focusHost = object : FrameLayout(this) {
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                val previous = dispatchHeading
+                dispatchHeading = focusHeading(event)
+                return try { super.dispatchKeyEvent(event) } finally { dispatchHeading = previous }
+            }
+        }
+        val content = ComposeView(this)
+        content.setContent {
             HyperCarTheme {
                 androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.fillMaxSize()) {
                     CarHomeScreen()
@@ -79,13 +88,28 @@ class CarHomeActivity : ComponentActivity() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             isFocusable = false
         }
-        addContentView(focusAnchor, FrameLayout.LayoutParams(1, 1))
+        focusHost.addView(content, FrameLayout.LayoutParams(-1, -1))
+        focusHost.addView(focusAnchor, FrameLayout.LayoutParams(1, 1))
+        setContentView(focusHost)
         instance = this
         HyperCarRepo.log(
             "CARUI: CarHomeActivity onCreate display=${display?.displayId} " +
                 "mode=${display?.mode?.physicalWidth}x${display?.mode?.physicalHeight}",
         )
     }
+
+    internal var dispatchHeading = 0
+        private set
+
+    private fun focusHeading(event: KeyEvent): Int =
+        if (event.action == KeyEvent.ACTION_DOWN) when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP -> 1
+            KeyEvent.KEYCODE_DPAD_DOWN -> 2
+            KeyEvent.KEYCODE_DPAD_LEFT -> 4
+            KeyEvent.KEYCODE_DPAD_RIGHT -> 8
+            KeyEvent.KEYCODE_TAB -> if (event.isShiftPressed) 32 else 16
+            else -> 0
+        } else 0
 
     internal fun ownsCallPopup(): Boolean =
         instance === this && expectedDisplayId > 0 && expectedDisplayId == CarUiCaster.currentDisplayId &&

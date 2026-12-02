@@ -4,6 +4,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarReceiverUiTest {
+    @Test fun accessoryAcquisitionClearsFocusAndOlderCallbacksCannotRestoreIt() {
+        val ui = ReceiverUiStore()
+        ui.handle("focusOwner", """{"phone":true,"token":23}""")
+        ui.handle("accessoryGiveFocus", """{"originXPixels":1,"originYPixels":1,"widthPixels":2,"heightPixels":2,"focusHeading":8,"displayWidth":12,"displayHeight":12}""")
+        assertNotNull(ui.state.value.focus)
+        ui.handle("focusOwner", """{"phone":false,"token":24}""")
+        ui.handle("focusOwner", """{"phone":true,"token":23}""")
+        assertEquals(false, ui.state.value.phoneFocus)
+        assertNull(ui.state.value.focus)
+        ui.reset()
+        assertNull(ui.state.value.phoneFocus)
+    }
+
+    @Test fun displayAppearanceOverridesLegacyIndependentlyAndResetsWithTheSession() {
+        val ui = ReceiverUiStore()
+        ui.setLegacyNight(true)
+        ui.handle("mapAppearanceUpdate", """{"night":false}""")
+        assertEquals(true, ui.state.value.effectiveUiNight)
+        assertEquals(false, ui.state.value.effectiveMapNight)
+        ui.handle("uiAppearanceUpdate", """{"night":false}""")
+        ui.setLegacyNight(true)
+        ui.handle("mapAppearanceUpdate", """{"night":7}""")
+        assertEquals(false, ui.state.value.effectiveUiNight)
+        assertEquals(false, ui.state.value.effectiveMapNight)
+        ui.reset()
+        assertNull(ui.state.value.effectiveUiNight)
+        assertNull(ui.state.value.effectiveMapNight)
+    }
+
     @Test fun unclassifiedProjectionObeysEveryDeclaredRestrictionAndUnlocksWhenRestored() {
         val ui = ReceiverUiStore()
         for (element in listOf("musicLists", "softPhoneKeypad", "japanMaps", "nonMusicLists", "softKeyboard")) {

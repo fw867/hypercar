@@ -17,7 +17,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha512};
@@ -174,7 +174,7 @@ pub fn ed25519_verify(public: &[u8; 32], data: &[u8], signature: &[u8; 64]) -> b
     };
     // ed25519-dalek 2.2：Signature::from_bytes 直接返回 Signature（长度固定，编译期保证）
     let signature = Signature::from_bytes(signature);
-    verifying.verify(data, &signature).is_ok()
+    verifying.verify_strict(data, &signature).is_ok()
 }
 
 type Aes128Ctr = Ctr128BE<Aes128>;

@@ -1271,7 +1271,7 @@ class Iap2Bluetooth internal constructor(
                 session.run(SESSION_TIMEOUT_MILLIS)
                 session.pumpIncomingForever()
             } finally {
-                session.deviceUuidLink?.close()
+                session.deviceUuidLink.close()
             }
             onSessionEnded("链路断开")
         } catch (profileA: NoCarPlayWindowException) {
@@ -1362,16 +1362,15 @@ private class RfcommLinkChannel(
     private val log: (String) -> Unit,
 ) : Iap2LinkChannel, Closeable {
     private val socket = transport.socket
-    private val engine = Iap2LinkEngine(rfcommHudWriteFeedback = true, rfcommSynchronizationWriteFeedback = true)
+    private val engine = Iap2LinkEngine(rfcommHudWriteFeedback = true, rfcommWriteFeedback = true)
     private val lock = Any()
     private val openedAt = SystemClock.elapsedRealtime()
     private var socketReadBytes = 0L
     private var socketWriteBytes = 0L
-    @Volatile private var writtenSynAck = 0L
     private val files = java.util.concurrent.ArrayBlockingQueue<ByteArray>(64)
     private val controls = LinkedBlockingQueue<ByteArray?>()
     private var readyLatch = CountDownLatch(1)
-    private var workerGeneration: Long? = null
+    @Volatile private var workerGeneration: Long? = null
     // Endpoint commits can hold the application inbox lock. Keep that lock order
     // independent of the RFCOMM engine lock used by Android socket I/O.
     private var endpointSource = transport.endpointGeneration()
@@ -1400,11 +1399,12 @@ private class RfcommLinkChannel(
     init {
         engine.hudLog = log
         engine.mfiLog = log
-        engine.onDetectionRestart = {
+        engine.onLinkRestart = { trigger ->
             endpointSource.retire()
             linkGeneration++
+            transport.discardPendingMfiFailure()
             endpointSource = transport.endpointGeneration()
-            log("LINK: DETECT restart; retain RFCOMM, clear old control queue and sequence/window state")
+            log("LINK: $trigger restart; retain RFCOMM, clear old control queue and sequence/window state")
             readyLatch.countDown()
             readyLatch = CountDownLatch(1)
             files.clear()
@@ -1535,6 +1535,13 @@ private class RfcommLinkChannel(
 
     override fun sendMfiResult(bytes: ByteArray, awaitAck: Boolean) = sendMfi(bytes, awaitAck, result = true)
 
+    override fun sendMfiFailure(bytes: ByteArray, timeoutMillis: Long): Boolean {
+        val generation = workerGeneration ?: return false
+        return transport.sendMfiFailure(bytes, timeoutMillis) {
+            !terminated && linkGeneration == generation
+        }
+    }
+
     private fun sendMfi(bytes: ByteArray, awaitAck: Boolean, result: Boolean): Boolean = synchronized(lock) {
         if (!workerCanSendLocked()) {
             if (result) log("MFi RFCOMM ${if (localStopRequested) "cancelled" else "rejected"} id=0xaa05 before_enqueue")
@@ -1580,14 +1587,15 @@ private class RfcommLinkChannel(
                     throw IOException("RFCOMM 对端关闭（EOF）")
                 }
                 if (count == 0) continue
-                val ingressSynAck = writtenSynAck
+                val ingressSynAck = transport.synchronizationAtRead()
                 transport.setSocketReadPending(true)
                 synchronized(lock) {
                     try {
                         if (terminated) return
                         if (socketReadBytes == 0L) log("RFCOMM-IO: first-read bytes=$count elapsed=${SystemClock.elapsedRealtime() - openedAt}ms")
                         socketReadBytes += count
-                        engine.feed(buffer.copyOf(count), nowMillis(), writtenSynAck = ingressSynAck)
+                        engine.feed(buffer.copyOf(count), nowMillis(),
+                            writtenSynAck = transport.confirmedSynchronizationAtRead(ingressSynAck))
                         processEventsLocked()
                     } finally {
                         transport.setSocketReadPending(false)
@@ -1606,11 +1614,16 @@ private class RfcommLinkChannel(
             val deadline: Long?
             synchronized(lock) {
                 if (terminated) return
-                engine.advanceTime(nowMillis())
-                processEventsLocked()
-                drainOutputLocked()
-                signalReadyLocked()
-                deadline = engine.nextDeadlineMillis()
+                val now = nowMillis()
+                val deferRetry = transport.deferRetryForPendingRead(engine.nextRetryDeadlineMillis(), now)
+                if (!deferRetry) {
+                    engine.advanceTime(now)
+                    processEventsLocked()
+                    transport.queuePendingMfiFailure(engine, now, workerCanSendLocked())
+                    drainOutputLocked()
+                    signalReadyLocked()
+                }
+                deadline = if (deferRetry) null else engine.nextDeadlineMillis()
             }
             val sleep =
                 if (deadline == null) {
@@ -1653,11 +1666,9 @@ private class RfcommLinkChannel(
 
     private fun drainOutputLocked(): IOException? {
         val hud = engine.takeHudOutput()
-        val synAck = engine.pendingSynchronizationWrite()
         try {
             val written = transport.writeOutputFrom(engine) { socket.outputStream }
             if (written == 0) return null
-            if (synAck != 0L) writtenSynAck = synAck
             hud.filter { it.offset < written }.forEach { log("HUD RFCOMM written CSeq=NA ${it.label}") }
             if (socketWriteBytes == 0L) log("RFCOMM-IO: first-write-returned bytes=$written elapsed=${SystemClock.elapsedRealtime() - openedAt}ms; peer reception unconfirmed")
             socketWriteBytes += written

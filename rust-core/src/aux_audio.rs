@@ -1496,7 +1496,9 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
             _=sync.tick()=>{if let Some(a)=active.as_mut() {let _=a.output.send_sync_now(crate::timing::monotonic_nanos()).await;} false},
             scheduled=tick.tick()=>{
                 if let Some(a)=active.as_mut() {
-                    let missed=(tokio::time::Instant::now().saturating_duration_since(scheduled).as_millis()/20) as u64*960;
+                    let period_ms = tick.period().as_millis();
+                    let missed = (tokio::time::Instant::now().saturating_duration_since(scheduled).as_millis() /
+                        period_ms * period_ms * 48) as u64;
                     if missed>0 && !awaiting_native_take() {
                         if input.retire_late(kind,handled,missed) {
                             a.output.skip_source_frames(missed);skipped+=missed;
@@ -1540,7 +1542,7 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
         if awaiting_native_take() { continue; }
         if let Some(current)=active.as_ref() {
             let stale=epoch!=handled || !current.lease.valid(&session);
-            let drained=ended && queued==0;
+            let drained=ended && queued==0 && !current.output.navigation_eld.as_ref().is_some_and(|eld| eld.overlap_pending());
             let idle=queued==0 && last_data.elapsed()>Duration::from_secs(5);
             if stale || drained || idle {
                 let idle_navigation = match &current.lease {
@@ -1569,9 +1571,14 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                         Lease::Navigation(grant) => Some(grant.lease.clone()),
                         Lease::Speech(_) => None,
                     };
+                    let samples = output.output.samples_per_packet();
+                    let rate = output.output.sample_rate();
+                    let codec = output.output.codec_name();
+                    tick = tokio::time::interval(Duration::from_micros(samples as u64 * 1_000_000 / u64::from(rate)));
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     active=Some(output);tick.reset();sync.reset();last_data=tokio::time::Instant::now();
                     input.set_navigation_output_installed(kind, epoch, navigation);
-                    crate::emit_log(&format!("AUX-AUDIO: {:?} independent type={} OPUS {}Hz mono SPF{} ready; receiver audibility unconfirmed",kind,kind.stream_type(),kind.rate(),kind.spf()));
+                    crate::emit_log(&format!("AUX-AUDIO: {:?} independent type={} {codec} {rate}Hz mono SPF{samples} ready; receiver audibility unconfirmed",kind,kind.stream_type()));
                 }
                 Err(error)=>{
                     let (message,route)=match error {
@@ -1595,12 +1602,18 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                 // samples with the preceding resource/stream generation.
                 let mut frame={let mut p=input.lanes[index(kind)].lock();
                     if p.epoch!=handled {continue;}
-                    let count=p.samples.len().min(1920);p.samples.drain(..count).collect::<Vec<_>>()};
+                    let count=p.samples.len().min(tick.period().as_millis() as usize * 48 * 2);
+                    p.samples.drain(..count).collect::<Vec<_>>()};
                 if !frame.is_empty() {last_data=tokio::time::Instant::now();}
-                frame.resize(1920,0); // Pad the final 20ms packet, including short replies.
-                if let Err(error)=a.output.send_pcm(&frame).await {
+                if let Err(error)=a.output.send_aux_pcm(&mut frame).await {
                     crate::emit_log(&format!("AUX-AUDIO: {:?} send failed: {error}",kind));
-                    input.fail(kind,handled,Route::Drop);
+                    if let (Some(_), Lease::Navigation(grant)) = (&a.output.navigation_eld, &a.lease) {
+                        let mut lane = input.lanes[index(kind)].lock();
+                        if lane.epoch == handled {
+                            for sample in frame.into_iter().rev() { lane.samples.push_front(sample); }
+                        }
+                        fallback_after_cleanup = Some((handled, grant.clone()));
+                    } else { input.fail(kind,handled,Route::Drop); }
                     input.set_navigation_output_installed(kind, handled, None);
                     finish(kind,active.take().unwrap(),&session,&commands,&allocated,&mut cleanup,false).await;
                     continue;

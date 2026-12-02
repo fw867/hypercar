@@ -1,5 +1,24 @@
 use crate::bplist::Value;
 use serde_json::{json, Value as Json};
+use std::time::Instant;
+
+#[derive(Default)]
+pub(crate) struct AppearanceOrder {
+    ui: Option<Instant>,
+    map: Option<Instant>,
+}
+
+impl AppearanceOrder {
+    pub(crate) fn accept(&mut self, map: bool, at: Instant) -> bool {
+        accept_timestamp(if map { &mut self.map } else { &mut self.ui }, at)
+    }
+}
+
+pub(crate) fn accept_timestamp(last: &mut Option<Instant>, at: Instant) -> bool {
+    if last.is_some_and(|previous| at < previous) { return false; }
+    *last = Some(at);
+    true
+}
 
 const LIMITED_ELEMENTS: [&str; 5] =
     ["softKeyboard", "softPhoneKeypad", "nonMusicLists", "musicLists", "japanMaps"];
@@ -8,12 +27,17 @@ fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.get("params").and_then(|params| params.get(key)).or_else(|| value.get(key))
 }
 
+pub(crate) fn same_uuid(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || uuid::Uuid::parse_str(a).ok()
+        .zip(uuid::Uuid::parse_str(b).ok()).is_some_and(|(a, b)| a == b)
+}
+
 pub(crate) fn display_target(command: &Value) -> Result<Option<String>, ()> {
     let decode = |value| crate::airplay::uuid_text(Some(value)).ok_or(());
     let nested = command.get("params").and_then(|p| p.get("uuid")).map(decode).transpose()?;
     let top = command.get("uuid").map(decode).transpose()?;
     if let (Some(a), Some(b)) = (&nested, &top) {
-        if !a.eq_ignore_ascii_case(b) { return Err(()); }
+        if !same_uuid(a,b) { return Err(()); }
     }
     Ok(nested.or(top))
 }
@@ -21,14 +45,102 @@ pub(crate) fn display_target(command: &Value) -> Result<Option<String>, ()> {
 pub(crate) fn main_target(command: &Value, main_uuid: Option<&str>) -> bool {
     match display_target(command) {
         Ok(None) => true,
-        Ok(Some(target)) => main_uuid.is_some_and(|main| main.eq_ignore_ascii_case(&target)),
+        Ok(Some(target)) => main_uuid.is_some_and(|main| same_uuid(main, &target)),
         Err(()) => false,
     }
+}
+
+fn resolved_mode(fields: &Value, mode: &str, setting: &str) -> Option<bool> {
+    if fields.get(setting).is_some_and(|v| !matches!(v.as_int(), Some(0..=2))) { return None; }
+    match fields.get(mode)?.as_int()? { 0 => Some(false), 1 => Some(true), _ => None }
+}
+
+pub(crate) fn declared_appearance(display: &Value) -> (Option<bool>, Option<bool>) {
+    (resolved_mode(display, "uiAppearanceMode", "uiAppearanceSetting"),
+     resolved_mode(display, "mapAppearanceMode", "mapAppearanceSetting"))
+}
+
+// BMW libNmeCarPlay constructs both updates with the same per-display parameters.
+pub(crate) fn appearance(command: &Value) -> Option<(String, bool, bool)> {
+    let map = match command.get("type")?.as_str()? {
+        "uiAppearanceUpdate" => false, "mapAppearanceUpdate" => true, _ => return None,
+    };
+    let params = command.get("params")?;
+    params.get("uuid")?;
+    let uuid = display_target(command).ok()??;
+    let dark = resolved_mode(params, "appearanceMode", "appearanceSetting")?;
+    Some((uuid, map, dark))
 }
 
 fn elements(value: Option<&Value>) -> Vec<&'static str> {
     LIMITED_ELEMENTS.into_iter().filter(|name| value.and_then(Value::as_array)
         .is_some_and(|entries| entries.iter().any(|entry| entry.as_str() == Some(*name)))).collect()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FocusOffer {
+    pub token: i64,
+    pub rect: [i32; 4],
+    pub heading: i32,
+}
+
+struct FocusOwner {
+    token: i64,
+    phone: bool,
+    screen_grant: u64,
+    received_at: std::time::Instant,
+}
+
+pub(crate) struct FocusSession {
+    display: (u32, u32),
+    // The token expires on any subsequent transfer, including a second give to this phone.
+    owner: parking_lot::Mutex<FocusOwner>,
+}
+
+impl FocusSession {
+    pub(crate) fn new(display: (u32, u32), since: std::time::Instant) -> Self {
+        Self { display, owner: parking_lot::Mutex::new(FocusOwner { token: 0, phone: false, screen_grant: 0, received_at: since }) }
+    }
+
+    pub(crate) fn update(&self, phone: bool, screen_grant: u64, at: std::time::Instant) -> bool {
+        static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+        let mut owner = self.owner.lock();
+        if at < owner.received_at { return false; }
+        let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *owner = FocusOwner { token, phone, screen_grant, received_at: at };
+        drop(owner);
+        crate::emit_receiver_ui("focusOwner", json!({"phone":phone,"token":token}));
+        true
+    }
+
+    fn command(&self, offer: FocusOffer) -> Option<Value> {
+        let [x,y,w,h] = offer.rect;
+        if x < 0 || y < 0 || w <= 0 || h <= 0 || i64::from(x) + i64::from(w) > i64::from(self.display.0)
+            || i64::from(y) + i64::from(h) > i64::from(self.display.1) || !matches!(offer.heading, 1|2|4|8|16|32) {
+            return None;
+        }
+        let params = Value::dict(vec![("originXPixels", Value::int(x.into())), ("originYPixels", Value::int(y.into())),
+            ("widthPixels", Value::int(w.into())), ("heightPixels", Value::int(h.into())),
+            ("focusHeading", Value::int(offer.heading.into()))]);
+        Some(Value::dict(vec![("type", Value::str("deviceOfferFocus")), ("params", params)]))
+    }
+
+    pub(crate) async fn send(&self, control: &crate::rtsp::RtspChannel, offer: FocusOffer) {
+        let Some(command) = self.command(offer) else { return; };
+        let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+            control.while_session_live(|| {
+                let modes = control.bound_modes()?.lock();
+                let owner = self.owner.lock();
+                if !owner.phone || owner.token != offer.token || !modes.screen_owned()
+                    || modes.screen_grant_generation() != owner.screen_grant { return None; }
+                if let Some(areas) = control.view_areas.get() { return areas.with_focus_permission(write); }
+                Some(write())
+            }).flatten()
+        };
+        // The RTSP reply acknowledges the offer. Only accessoryAcquireFocus relinquishes local focus.
+        let _ = control.command_while(&crate::bplist::encode(&command), std::time::Duration::from_secs(2),
+            &check, std::future::pending()).await;
+    }
 }
 
 pub(crate) struct LimitedUi {
@@ -116,6 +228,69 @@ mod tests {
         let empty = Value::dict(vec![]);
         assert!(info_context_summary(&empty, false).is_none());
         assert!(info_context_summary(&empty, true).unwrap().contains("uiContextNowOnDisplayURLs=absent"));
+    }
+
+    #[tokio::test]
+    async fn focus_offer_uses_main_coordinates_and_waits_for_separate_acquisition() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let phone = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (read, write) = phone.into_split();
+        let (control, _inbound) = crate::rtsp::RtspChannel::spawn(read, write, None);
+        let modes = crate::modes::Modes::from_info(&Value::dict(vec![]), true, false);
+        let grant = modes.screen_grant_generation();
+        control.bind_modes(std::sync::Arc::new(parking_lot::Mutex::new(modes)));
+        let start = Instant::now();
+        let focus = FocusSession::new((800,480), start);
+        assert!(focus.update(true, grant, start));
+        let token = focus.owner.lock().token;
+        let offer = FocusOffer { token, rect: [12,24,64,32], heading: 4 };
+        assert!(focus.command(FocusOffer { rect:[795,0,10,1], ..offer }).is_none());
+        let peer_task = tokio::spawn(async move {
+            let mut wire = Vec::new();
+            let request = loop {
+                let mut chunk = [0;512];
+                let n = peer.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                wire.extend_from_slice(&chunk[..n]);
+                if let Some(message) = crate::rtsp::parse_rtsp_messages(&mut wire).unwrap().pop() { break message; }
+            };
+            assert!(request.first_line.starts_with("POST /command "));
+            let value = crate::bplist::parse(&request.body).unwrap();
+            assert_eq!(value.get("type").and_then(Value::as_str), Some("deviceOfferFocus"));
+            let params = value.get("params").unwrap();
+            for (key, value) in [("originXPixels",12),("originYPixels",24),("widthPixels",64),
+                ("heightPixels",32),("focusHeading",4)] {
+                assert_eq!(params.get(key).and_then(Value::as_int), Some(value));
+            }
+            assert!(params.get("uuid").is_none());
+            peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",request.cseq().unwrap()).as_bytes()).await.unwrap();
+            peer
+        });
+        focus.send(&control, offer).await;
+        let mut peer = tokio::time::timeout(Duration::from_secs(3), peer_task).await.unwrap().unwrap();
+        assert!(focus.owner.lock().phone);
+        assert!(focus.update(false, grant, start + Duration::from_millis(1)));
+        assert!(!focus.update(true, grant, start));
+        focus.send(&control, offer).await;
+        assert!(tokio::time::timeout(Duration::from_millis(60), peer.read_u8()).await.is_err());
+    }
+
+    #[test]
+    fn appearance_resolves_each_display_field_and_rejects_conflicting_targets() {
+        let panel = Value::dict(vec![("uiAppearanceMode", Value::int(1)), ("uiAppearanceSetting", Value::int(2)),
+            ("mapAppearanceMode", Value::int(0)), ("mapAppearanceSetting", Value::int(0))]);
+        assert_eq!(declared_appearance(&panel), (Some(true), Some(false)));
+        let params = Value::dict(vec![("uuid", Value::str("instrument")), ("appearanceMode", Value::int(0)),
+            ("appearanceSetting", Value::int(1))]);
+        let command = Value::dict(vec![("type", Value::str("mapAppearanceUpdate")), ("params", params.clone())]);
+        assert_eq!(appearance(&command), Some(("instrument".to_owned(), true, false)));
+        let conflict = Value::dict(vec![("type", Value::str("mapAppearanceUpdate")), ("params", params),
+            ("uuid", Value::str("main"))]);
+        assert!(appearance(&conflict).is_none());
     }
 
     #[test]

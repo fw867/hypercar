@@ -378,7 +378,8 @@ object CarUiCaster {
     }
 
     internal fun onConsoleKey(key: CarConsoleKey) {
-        if (!running) return
+        val receiver = CarReceiverUi.state.value
+        if (!running || (receiver.allowsFocusTransfer && receiver.phoneFocus == false)) return
         val target = if (MapController.mapActive) {
             if (key == CarConsoleKey.BACK) {
                 MapController.requestExit()

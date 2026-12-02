@@ -66,7 +66,7 @@ internal class RouteGuidanceSession(
     private var sampledTrip = TripFields()
 
     fun declareReceiveSupport(peer: Iap2Messages.Identification) {
-        val ids = peer.navigationReceiveIds
+        val ids = peer.declaredReceiveIds
         val identifiedDiPlay = peer.completeIdentification && peer.validMessageLists && peer.consistentIdentityFields &&
             peer.model.equals("DiPlay", ignoreCase = true) && peer.manufacturer.equals("DiPlay", ignoreCase = true)
         declareReceiveSupport(peer.acceptsRouteGuidance, peer.currentRoadLimits,

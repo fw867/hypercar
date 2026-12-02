@@ -20,7 +20,7 @@ class Iap2MediaBluetoothTest {
         val channel = Channel(identificationExchange = invalid + identity())
         val models = mutableListOf<String?>()
         val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
-            onIdentification = { models += it.model }, nanoTime = { channel.time })
+            onIdentification = { models += it.model }, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
         sender.run(10_000)
         channel.queue += invalid
         channel.endWhenEmpty = true
@@ -35,11 +35,11 @@ class Iap2MediaBluetoothTest {
         val channel = Channel(wifiReply = invalid + wifiCredentials("fixture-ap"))
         val endpoints = mutableListOf<CarPlayEndpoint>()
         val sender = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add, profile = HeadUnitProfiles.WINPLAY,
-            nanoTime = { channel.time })
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
         assertEquals("fixture-pass", sender.run(10_000).passphrase)
         channel.queue += Iap2Csm.encode(0x4301, Iap2Csm.group(1, Iap2Csm.string(3, "192.168.5.2")) +
-            Iap2Csm.u32(2, 7000)) + Iap2Csm.encode(0x5703, Iap2Csm.string(1, "fixture-ap") +
-            Iap2Csm.string(2, "fixture-pass") + Iap2Csm.u8(3, 4)) + Iap2Csm.encode(0x4301,
+            Iap2Csm.u32(2, 7000)) + Iap2Csm.encode(0x4301, Iap2Csm.group(1,
+            Iap2Csm.string(0, "fixture-ap"), Iap2Csm.string(1, "fixture-pass"), Iap2Csm.u8(4, 4))) + Iap2Csm.encode(0x4301,
             Iap2Csm.group(1, Iap2Csm.string(0, "fixture-ap"), Iap2Csm.string(1, "fixture-pass"),
                 Iap2Csm.string(3, "192.168.5.2"), Iap2Csm.u8(4, 2)) + Iap2Csm.u32(2, 7000))
         channel.endWhenEmpty = true
@@ -180,7 +180,7 @@ class Iap2MediaBluetoothTest {
                 }
             }
             val sender = Iap2SenderSession(incoming, {}, pairedReceiver = true, nanoTime = { channel.time },
-                navigationEnabled = { true }, navigationCue = { cue })
+                navigationEnabled = { true }, navigationCue = { cue }, verifyAccessory = ::fixtureProof)
             sender.run(10_000L)
             channel.queue += subscribe
             channel.queue += prefix
@@ -208,7 +208,7 @@ class Iap2MediaBluetoothTest {
                     }
                 })
             val session = Iap2SenderSession(channel, {}, pairedReceiver = true, bondedBmwInbound = true,
-                nanoTime = { channel.time }, verifyMfi3Certificate = { keys.public as ECPublicKey })
+                nanoTime = { channel.time }, verifyMfi3Certificate = { keys.public as ECPublicKey }, verifyAccessory = ::fixtureProof)
             session.run(10_000)
             val originalMessages = channel.sent.size
             channel.queue += byteArrayOf()
@@ -224,19 +224,33 @@ class Iap2MediaBluetoothTest {
             assertEquals(0, channel.closeCount)
         }
     }
-    @Test fun onlyPairedAppsV1RequiresVerifiedCertificateOnTheIdentificationFirstPath() {
+    @Test fun bmwId85V1RequiresVerifiedCertificateBeforeIdentificationRegardlessOfPairingHistory() {
         for ((paired, version) in listOf(true to 1, true to 2, false to 1)) {
             val channel = Channel(identificationExchange = appsIdentification(), controlVersion = version)
-            val session = Iap2SenderSession(channel, {}, onEndpoint = {}, pairedReceiver = paired, nanoTime = { channel.time })
+            val session = Iap2SenderSession(channel, {}, onEndpoint = {}, pairedReceiver = paired, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
             val result = runCatching { session.run(10_000) }
-            assertEquals(listOf(0x1d00, 0x1d02, 0xaa00), channel.sent.take(3))
-            if (paired && version == 1) {
+            if (version == 1) {
                 assertTrue(result.exceptionOrNull() is java.io.IOException)
-                assertEquals(0xaa04, channel.sent.last())
-                assertFalse(0xaa02 in channel.sent || 0xaa05 in channel.sent)
+                assertEquals(listOf(0xaa00, 0xaa04), channel.sent)
             } else {
+                assertEquals(listOf(0x1d00, 0x1d02, 0xaa00), channel.sent.take(3))
                 assertTrue(0xaa05 in channel.sent)
             }
+        }
+    }
+
+    @Test fun bmwId85V1AuthenticatesBeforeIdentificationOnFirstPairingAndOutboundReconnect() {
+        val keys = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
+            .generateKeyPair()
+        for (paired in listOf(false, true)) {
+            val channel = Channel(identificationExchange = appsIdentification(), controlVersion = 1, signChallenge = {
+                Signature.getInstance("NONEwithECDSAinP1363Format").run { initSign(keys.private); update(it); sign() }
+            })
+            val session = Iap2SenderSession(channel, {}, onEndpoint = {}, profile = HeadUnitProfiles.BMW_ID85,
+                pairedReceiver = paired, nanoTime = { channel.time },
+                verifyMfi3Certificate = { keys.public as ECPublicKey }, verifyAccessory = ::fixtureProof)
+            assertNull(session.run(10_000).ssid)
+            assertEquals(listOf(0xaa00, 0xaa02, 0xaa05, 0x1d00, 0x1d02), channel.sent.take(5))
         }
     }
 
@@ -253,7 +267,7 @@ class Iap2MediaBluetoothTest {
                 } else ByteArray(64)
             })
         val session = Iap2SenderSession(channel, {}, pairedReceiver = true,
-            nanoTime = { channel.time }, verifyMfi3Certificate = { keys.public as ECPublicKey })
+            nanoTime = { channel.time }, verifyMfi3Certificate = { keys.public as ECPublicKey }, verifyAccessory = ::fixtureProof)
         session.run(10_000)
         assertEquals(1, channel.sent.count { it == 0xaa05 })
         val originalMessages = channel.sent.size
@@ -278,7 +292,7 @@ class Iap2MediaBluetoothTest {
             })
             val session = Iap2SenderSession(channel, {}, onEndpoint = {}, profile = HeadUnitProfiles.BMW_ID6,
                 pairedReceiver = true, nanoTime = { channel.time }, bondedBmwInbound = true,
-                verifyMfi3Certificate = { keys.public as ECPublicKey })
+                verifyMfi3Certificate = { keys.public as ECPublicKey }, verifyAccessory = ::fixtureProof)
             val endpoint = session.run(10_000)
             assertEquals(listOf(0xaa00, 0xaa02, 0xaa05, 0x1d00, 0x1d02), channel.sent.take(5))
             assertEquals(1, channel.sent.count { it == 0xaa00 })
@@ -293,9 +307,9 @@ class Iap2MediaBluetoothTest {
             val channel = Channel(identificationExchange = appsIdentification(), controlVersion = 1,
                 certificateBody = Iap2Csm.param(0, leaf), signatureBody = Iap2Csm.param(0, ByteArray(64)),
                 silentChallenge = silent)
-            val session = Iap2SenderSession(channel, {}, onEndpoint = {}, pairedReceiver = true, nanoTime = { channel.time })
+            val session = Iap2SenderSession(channel, {}, onEndpoint = {}, pairedReceiver = true, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
             assertThrows(java.io.IOException::class.java) { session.run(10_000) }
-            assertEquals(listOf(0x1d00, 0x1d02, 0xaa00, 0xaa02, 0xaa04), channel.sent)
+            assertEquals(listOf(0xaa00, 0xaa02, 0xaa04), channel.sent)
         }
     }
 
@@ -315,9 +329,9 @@ class Iap2MediaBluetoothTest {
         for ((profile, paired, version) in cases) {
             val channel = Channel(identificationExchange = appsIdentification(), controlVersion = version)
             val session = Iap2SenderSession(channel, {}, onEndpoint = {}, profile = profile,
-                pairedReceiver = paired, nanoTime = { channel.time }, bondedBmwInbound = true)
+                pairedReceiver = paired, nanoTime = { channel.time }, bondedBmwInbound = true, verifyAccessory = ::fixtureProof)
             val result = runCatching { session.run(10_000) }
-            if (profile.id.startsWith("bmw_") && paired && version == 1) {
+            if (version == 1 && (profile.id == HeadUnitProfiles.BMW_ID85.id || profile.id.startsWith("bmw_") && paired)) {
                 assertTrue(result.exceptionOrNull() is java.io.IOException)
                 assertEquals(listOf(0xaa00, 0xaa04), channel.sent)
             } else {
@@ -331,7 +345,7 @@ class Iap2MediaBluetoothTest {
         val channel = Channel(identificationExchange = appsIdentification(), controlVersion = 1,
             certificateBody = Iap2Csm.param(0, leaf), signatureBody = Iap2Csm.param(0, ByteArray(64)))
         val session = Iap2SenderSession(channel, {}, onEndpoint = {}, pairedReceiver = true,
-            nanoTime = { channel.time }, bondedBmwInbound = true)
+            nanoTime = { channel.time }, bondedBmwInbound = true, verifyAccessory = ::fixtureProof)
         assertThrows(java.io.IOException::class.java) { session.run(10_000) }
         assertEquals(listOf(0xaa00, 0xaa02, 0xaa04), channel.sent)
     }
@@ -340,7 +354,7 @@ class Iap2MediaBluetoothTest {
         val channel = Channel(identificationExchange = appsIdentification())
         val endpoints = mutableListOf<CarPlayEndpoint>()
         val session = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add, profile = HeadUnitProfiles.BMW_ID85,
-            nanoTime = { channel.time }, pairedReceiver = true)
+            nanoTime = { channel.time }, pairedReceiver = true, verifyAccessory = ::fixtureProof)
         assertNull(session.run(10_000).ssid)
         assertTrue(channel.isAlive)
         assertTrue(channel.sent.none { it in setOf(0xea00, 0x4300, 0x5702, 0x4e0e) })
@@ -359,7 +373,7 @@ class Iap2MediaBluetoothTest {
         val channel = Channel(identificationExchange = appsIdentification(), controlVersion = 2,
             duringChallenge = legacyBmwIdentification("MGU-55-BMW"))
         val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
-            nanoTime = { channel.time }, pairedReceiver = true)
+            nanoTime = { channel.time }, pairedReceiver = true, verifyAccessory = ::fixtureProof)
 
         assertEquals("fixture-ap", session.run(10_000).ssid)
         assertEquals(listOf(0x1d02, 0xaa02, 0x1d02, 0xaa05, 0x5702),
@@ -370,14 +384,14 @@ class Iap2MediaBluetoothTest {
         val update = legacyBmwIdentification("MGU-55-BMW")
         val channel = Channel(identificationExchange = update, wifiReply = update + wifiCredentials("fixture-ap"))
         val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
-            nanoTime = { channel.time }, pairedReceiver = true)
+            nanoTime = { channel.time }, pairedReceiver = true, verifyAccessory = ::fixtureProof)
 
         assertEquals("fixture-ap", session.run(10_000).ssid)
         assertEquals(listOf(0x1d02, 0x5702, 0x1d02, 0x4300),
             channel.sent.filter { it in setOf(0x1d02, 0x5702, 0x4300) })
     }
 
-    @Test fun id85AppsIdentityArrivingDuringV1ChallengeStillRequiresVerifiedSignature() {
+    @Test fun id85V1UsesSolicitedIdentityAfterAuthenticationEvenWhenAppsIdentityArrivesEarly() {
         val keys = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
             .generateKeyPair()
         for (valid in listOf(true, false)) {
@@ -390,13 +404,16 @@ class Iap2MediaBluetoothTest {
                     }
                 })
             val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
-                nanoTime = { channel.time }, pairedReceiver = true, verifyMfi3Certificate = { keys.public as ECPublicKey })
+                nanoTime = { channel.time }, pairedReceiver = true, verifyMfi3Certificate = { keys.public as ECPublicKey }, verifyAccessory = ::fixtureProof)
 
-            if (valid) assertNull(session.run(10_000).ssid)
-            else assertThrows(java.io.IOException::class.java) { session.run(10_000) }
-            assertEquals(listOf(0x1d02, 0xaa02, 0x1d02, if (valid) 0xaa05 else 0xaa04),
-                channel.sent.filter { it in setOf(0x1d02, 0xaa02, 0xaa04, 0xaa05) })
-            assertFalse(0x5702 in channel.sent)
+            if (valid) {
+                assertEquals("fixture-ap", session.run(10_000).ssid)
+                assertEquals(listOf(0xaa00, 0xaa02, 0xaa05, 0x1d02, 0x1d00, 0x1d02), channel.sent.take(6))
+                assertTrue(0x5702 in channel.sent)
+            } else {
+                assertThrows(java.io.IOException::class.java) { session.run(10_000) }
+                assertEquals(listOf(0xaa00, 0xaa02, 0xaa04), channel.sent)
+            }
         }
     }
 
@@ -416,7 +433,7 @@ class Iap2MediaBluetoothTest {
                     }
                 })
             val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
-                nanoTime = { channel.time }, verifyMfi3Certificate = { keys.public as ECPublicKey })
+                nanoTime = { channel.time }, verifyMfi3Certificate = { keys.public as ECPublicKey }, verifyAccessory = ::fixtureProof)
 
             if (valid) assertEquals("fixture-ap", session.run(10_000).ssid)
             else assertThrows(java.io.IOException::class.java) { session.run(10_000) }
@@ -429,7 +446,7 @@ class Iap2MediaBluetoothTest {
     @Test fun mgu55ClassicCarPlayV2RejectsAnUntrustedCertificateBeforeSendingAChallenge() {
         val channel = Channel(identificationExchange = legacyBmwIdentification("MGU-55-BMW"), controlVersion = 2)
         val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
-            nanoTime = { channel.time })
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
 
         assertThrows(java.io.IOException::class.java) { session.run(10_000) }
         assertEquals(listOf(0x1d00, 0x1d02, 0xaa00, 0xaa04), channel.sent)
@@ -438,7 +455,7 @@ class Iap2MediaBluetoothTest {
     @Test fun motorcycleUsingBmwProtocolKeepsClassicV2Compatibility() {
         val channel = Channel(identificationExchange = legacyBmwIdentification("MGU-55-BMW"), controlVersion = 2)
         val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.MOTORCYCLE,
-            nanoTime = { channel.time })
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
 
         session.run(10_000)
         assertEquals(listOf(0xaa00, 0xaa02, 0xaa05), channel.sent.filter { it in 0xaa00..0xaa05 })
@@ -449,7 +466,7 @@ class Iap2MediaBluetoothTest {
         val truncated = Iap2Csm.encode(0x1d01, byteArrayOf(0, 5, 0, 1))
         val channel = Channel(identificationExchange = original, duringChallenge = truncated)
         val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
-            nanoTime = { channel.time }, pairedReceiver = true)
+            nanoTime = { channel.time }, pairedReceiver = true, verifyAccessory = ::fixtureProof)
 
         assertEquals("fixture-ap", session.run(10_000).ssid)
         assertEquals(1, channel.sent.count { it == 0x1d02 })
@@ -460,7 +477,7 @@ class Iap2MediaBluetoothTest {
             wifiReply = appsIdentification() + wifiCredentials("retired-ap"))
         val endpoints = mutableListOf<CarPlayEndpoint>()
         val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
-            nanoTime = { channel.time }, pairedReceiver = true, onEndpoint = endpoints::add)
+            nanoTime = { channel.time }, pairedReceiver = true, onEndpoint = endpoints::add, verifyAccessory = ::fixtureProof)
 
         assertNull(session.run(10_000).ssid)
         assertTrue(endpoints.isEmpty())
@@ -471,11 +488,11 @@ class Iap2MediaBluetoothTest {
         val channel = Channel()
         val endpoints = mutableListOf<CarPlayEndpoint>()
         val sender = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add,
-            receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time })
+            receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
         sender.run(10_000)
-        channel.queue += Iap2Csm.encode(0x5703,
-            Iap2Csm.string(1, "new-ap") + Iap2Csm.string(2, "new-password") +
-                Iap2Csm.u8(3, 4) + Iap2Csm.u8(4, 157)) +
+        channel.queue += Iap2Csm.encode(0x4301, Iap2Csm.group(1,
+            Iap2Csm.string(0, "new-ap"), Iap2Csm.string(1, "new-password"),
+            Iap2Csm.u8(2, 157), Iap2Csm.u8(4, 4))) +
             Iap2Csm.encode(0x4301, Iap2Csm.group(1, Iap2Csm.string(3, "192.168.6.2")) +
                 Iap2Csm.u32(Iap2Messages.START_SESSION_AIRPLAY_PORT, 7200))
         channel.endWhenEmpty = true
@@ -492,7 +509,7 @@ class Iap2MediaBluetoothTest {
             val channel = Channel(identificationExchange = legacyBmwIdentification(model))
             val start = channel.time
             val session = Iap2SenderSession(channel, {}, onEndpoint = {}, profile = HeadUnitProfiles.BMW_ID85,
-                nanoTime = { channel.time }, pairedReceiver = true)
+                nanoTime = { channel.time }, pairedReceiver = true, verifyAccessory = ::fixtureProof)
             assertEquals("fixture-ap", session.run(10_000).ssid)
             assertEquals(100L, (channel.time - start) / 1_000_000)
             assertFalse(0xea00 in channel.sent)
@@ -509,7 +526,7 @@ class Iap2MediaBluetoothTest {
             val keys = mutableListOf<Int>()
             val startTime = channel.time
             val session = Iap2SenderSession(channel, logs::add, onEndpoint = {},
-                profile = HeadUnitProfiles.BMW_ID85, nanoTime = { channel.time }, onMediaKey = keys::add)
+                profile = HeadUnitProfiles.BMW_ID85, nanoTime = { channel.time }, onMediaKey = keys::add, verifyAccessory = ::fixtureProof)
             assertEquals("fixture-ap", session.run(10_000).ssid)
             assertEquals(model, expectedDelayMs, (channel.time - startTime) / 1_000_000)
             assertEquals(1, channel.sent.count { it == 0x5702 })
@@ -527,7 +544,7 @@ class Iap2MediaBluetoothTest {
                 afterGreetings = if (early) wifiCredentials("early") else null, wifiReply = byteArrayOf())
             val endpoints = mutableListOf<CarPlayEndpoint>()
             val session = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add,
-                profile = HeadUnitProfiles.BMW_ID85, nanoTime = { channel.time })
+                profile = HeadUnitProfiles.BMW_ID85, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
             assertEquals(if (early) "early" else null, session.run(10_000).ssid)
             if (!early) channel.queue += wifiCredentials("late")
             channel.endWhenEmpty = true
@@ -538,23 +555,23 @@ class Iap2MediaBluetoothTest {
     @Test fun bluetoothUsesTheSameRandomDeviceUuidAsTheWifiTransport() {
         val channel=Channel()
         Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.WINPLAY,
-            nanoTime={channel.time}).run(10_000)
+            nanoTime={channel.time}, verifyAccessory = ::fixtureProof).run(10_000)
         assertTrue(channel.deviceUuids.isNotEmpty())
-        assertTrue(channel.deviceUuids.all { it==Iap2DeviceUuid.value })
+        assertEquals(1, channel.deviceUuids.distinct().size)
         assertEquals(4,java.util.UUID.fromString(channel.deviceUuids.first()).version())
     }
 
     @Test fun bmwBluetoothGreetingUsesTheConnectedWifiUuid() {
-        val wifi = checkNotNull(Iap2DeviceUuid.link("bmw_id85"))
+        val wifi = Iap2DeviceUuid.link()
         val channel = Channel()
         val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
-            nanoTime = { channel.time })
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
         try {
             val expected = wifi.connect()
             session.run(10_000)
             assertEquals(listOf(expected), channel.deviceUuids.distinct())
         } finally {
-            session.deviceUuidLink?.close()
+            session.deviceUuidLink.close()
             wifi.close()
         }
     }
@@ -562,7 +579,7 @@ class Iap2MediaBluetoothTest {
     @Test fun bluetoothKeepAliveServicesTheBmwMediaLibraryExchange() {
         val channel = Channel()
         val session = Iap2SenderSession(channel, {}, onEndpoint = {}, profile = HeadUnitProfiles.WINPLAY,
-            nanoTime = { channel.time })
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
         session.run(10_000)
         val flags = intArrayOf(4, 5, 6).map { Iap2Csm.param(it, byteArrayOf()) }
         channel.queue += Iap2Csm.encode(0x4c00) + Iap2Csm.encode(0x4c03,
@@ -575,14 +592,14 @@ class Iap2MediaBluetoothTest {
     @Test fun bluetoothEarlyCommunicationsSubscriptionUsesTheSharedFilteredReply() {
         val channel = Channel(statusEarly=true, communicationsBody=byteArrayOf(0,4,0,17,0,4,0,6))
         Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.WINPLAY,
-            nanoTime={channel.time}).run(10_000)
+            nanoTime={channel.time}, verifyAccessory = ::fixtureProof).run(10_000)
         assertArrayEquals(byteArrayOf(0,5,0,6,0,0,5,0,17,0),
             channel.statusUpdates.single { it.messageId==0x4158 }.body)
     }
 
     @Test fun identificationRejectionFailsImmediatelyInsteadOfWaitingForTimeout() {
         val channel=Channel(rejectIdentification=true)
-        val session=Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.WINPLAY,nanoTime={channel.time})
+        val session=Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.WINPLAY,nanoTime={channel.time}, verifyAccessory = ::fixtureProof)
         try {session.run(10_000);fail("rejected identity") } catch(expected:java.io.IOException) {
             assertTrue(expected.message!!.contains("拒绝"))
         }
@@ -592,7 +609,7 @@ class Iap2MediaBluetoothTest {
 
     @Test fun serialCertificateFlowAndEarlyStatusesSurviveBluetoothBringup() {
         val channel=Channel(serial=true,statusEarly=true)
-        val session=Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.WINPLAY,nanoTime={channel.time})
+        val session=Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.WINPLAY,nanoTime={channel.time}, verifyAccessory = ::fixtureProof)
         session.run(10_000)
         assertEquals(2,channel.sent.count{it==0xaa00})
         assertEquals(1,channel.sent.count{it==0x4155})
@@ -604,7 +621,7 @@ class Iap2MediaBluetoothTest {
     @Test fun malformedCertificateOrSignatureNeverProducesAuthenticationSuccess() {
         for(channel in listOf(Channel(certificateBody=byteArrayOf()),Channel(signatureBody=byteArrayOf()),
                 Channel(signatureBody=Iap2Csm.param(0,byteArrayOf(1))+byteArrayOf(0)))) {
-            val session=Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.WINPLAY,nanoTime={channel.time})
+            val session=Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.WINPLAY,nanoTime={channel.time}, verifyAccessory = ::fixtureProof)
             try { session.run(10_000);fail("invalid auth data must fail") } catch(expected:java.io.IOException) { }
             assertFalse(0xaa05 in channel.sent)
         }
@@ -622,7 +639,7 @@ class Iap2MediaBluetoothTest {
             val passwords = mutableListOf<String>()
             val logs = mutableListOf<String>()
             val session = Iap2SenderSession(channel, logs::add, onEndpoint = { it.passphrase?.let(passwords::add) },
-                receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time })
+                receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
             assertEquals("bufferedEarly=$bufferedEarly", "final-password", session.run(10_000).passphrase)
             assertEquals("bufferedEarly=$bufferedEarly", listOf("fixture-pass", "updated-password", "final-password"), passwords)
             channel.endWhenEmpty = true
@@ -644,7 +661,7 @@ class Iap2MediaBluetoothTest {
         val channel = Channel()
         val endpoints = mutableListOf<CarPlayEndpoint>()
         val session = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add,
-            receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time })
+            receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
         session.run(10_000)
         channel.queue += startSession("192.168.5.1", 7000) +
             wifiCredentials("fixture-ap", "new-password") + startSession("192.168.5.2", 7100)
@@ -659,7 +676,7 @@ class Iap2MediaBluetoothTest {
         val channel = Channel()
         val endpoints = mutableListOf<CarPlayEndpoint>()
         val session = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add,
-            receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time })
+            receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
         session.run(10_000)
         endpoints.clear()
         val rejected = Iap2Csm.group(1, Iap2Csm.string(0, "wrong-ap"), Iap2Csm.string(1, "wrong-password"),
@@ -684,7 +701,7 @@ class Iap2MediaBluetoothTest {
         val channel = Channel()
         val endpoints = mutableListOf<CarPlayEndpoint>()
         val session = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add,
-            receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time })
+            receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
         session.run(10_000)
         channel.queue += startSession("older-passphrase", "192.168.5.1", 7000, "900.0") +
             startSession("interim-passphrase", "192.168.5.1", 7100, "901.0") +
@@ -711,7 +728,7 @@ class Iap2MediaBluetoothTest {
         fun publish(channel: Channel, peer: String, frames: ByteArray, scope: Iap2WifiCredentialHistory = history): CarPlayEndpoint {
             val endpoints = mutableListOf<CarPlayEndpoint>()
             val sender = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add, receiverAddress = peer,
-                profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, wifiHistory = scope.forReceiver(peer))
+                profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, wifiHistory = scope.forReceiver(peer), verifyAccessory = ::fixtureProof)
             sender.run(10_000)
             channel.queue += frames
             channel.endWhenEmpty = true
@@ -814,7 +831,7 @@ class Iap2MediaBluetoothTest {
         val sender = Iap2SenderSession(channel, {}, onEndpoint = { endpoint ->
             endpoints.add(endpoint)
             if (endpoint.ssid == "replacement-ap") receiver.finishCacheBinding(binding, bound = false)
-        }, receiverAddress = peer, profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, wifiHistory = receiver)
+        }, receiverAddress = peer, profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, wifiHistory = receiver, verifyAccessory = ::fixtureProof)
         fun start(ssid: String, password: String, host: String, port: Long) = Iap2Csm.encode(0x4301,
             Iap2Csm.group(1, Iap2Csm.string(0, ssid), Iap2Csm.string(1, password),
                 Iap2Csm.u8(2, 1), Iap2Csm.u8(4, 2), Iap2Csm.string(3, host)) +
@@ -836,7 +853,7 @@ class Iap2MediaBluetoothTest {
         assertEquals(7200, after.last().airPlayPort)
     }
 
-    @Test fun selectingRecoveryCredentialsRepairsHistoryAfterAQueuedOld5703() = runTest {
+    @Test fun queuedOld5703DoesNotReplaceTheCredentialsSelectedForRecovery() = runTest {
         val peer = "00:11:22:33:44:55"
         val ssid = "fixture-ap"
         val old = "fixture-pass"
@@ -851,8 +868,8 @@ class Iap2MediaBluetoothTest {
             wifiReply = wifiCredentials(ssid, old) + wifiCredentials(ssid, fresh) + wifiCredentials(ssid, old))
         val sender = Iap2SenderSession(channel, {}, receiverAddress = peer, profile = HeadUnitProfiles.WINPLAY,
             nanoTime = { channel.time }, wifiHistory = history,
-            publishEndpoint = { propose -> propose()?.let { inbox.offer(it.endpoint, onAccept = it.commit) } == true })
-        assertEquals(old, sender.run(10_000).passphrase)
+            publishEndpoint = { propose -> propose()?.let { inbox.offer(it.endpoint, onAccept = it.commit) } == true }, verifyAccessory = ::fixtureProof)
+        assertEquals(fresh, sender.run(10_000).passphrase)
         assertEquals(fresh, inbox.awaitReplacementCredentials(lost, 12_000, onSelected = {
             history.restoreSelected(checkNotNull(it.ssid), checkNotNull(it.passphrase))
         })?.passphrase)
@@ -875,7 +892,7 @@ class Iap2MediaBluetoothTest {
         val channel = Channel(wifiReply = wifiCredentials("old-ap"))
         val endpoints = mutableListOf<CarPlayEndpoint>()
         val sender = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add,
-            receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time })
+            receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
         sender.run(10_000)
         fun addressOnly(address: String, port: Long) = Iap2Csm.encode(0x4301,
             Iap2Csm.group(1, Iap2Csm.string(3, address)) + Iap2Csm.u32(Iap2Messages.START_SESSION_AIRPLAY_PORT, port))
@@ -915,7 +932,7 @@ class Iap2MediaBluetoothTest {
                 reports.add(update.endpoint)
                 if (update.endpoint.addressOnlyAirplayReport) network = 12L
                 true
-            })
+            }, verifyAccessory = ::fixtureProof)
         sender.run(10_000)
         channel.queue += Iap2Csm.encode(0x4301, Iap2Csm.group(1, Iap2Csm.string(3, "192.168.5.2")) +
             Iap2Csm.u32(Iap2Messages.START_SESSION_AIRPLAY_PORT, 7200)) + wifiCredentials(ssid)
@@ -957,6 +974,131 @@ class Iap2MediaBluetoothTest {
         assertNull(history.resolve(route.copy(wirelessAp = wpa2), null))
     }
 
+    @Test fun securityUpdateFrom4301RejectsAReplayOfTheEarlierSecurityMode() {
+        val history = Iap2WifiCredentialHistory().forReceiver("00:11:22:33:44:55")
+        val wpa2 = Iap2Messages.WifiConfiguration("fixture-ap", "fixture-pass", 6, 2)
+        val sae = wpa2.copy(securityType = 4)
+        val route = Iap2Messages.StartSession(7200, null, null, null, listOf("192.168.5.2"), null)
+        history.commitStart(checkNotNull(history.resolve(route.copy(wirelessAp = wpa2), null)))
+        history.commitStart(checkNotNull(history.resolve(route.copy(wirelessAp = sae), null)))
+
+        assertNull(history.resolve(route.copy(wirelessAp = wpa2), null))
+        assertNull(history.resolve(route.copy(wirelessAp = wpa2.copy(securityType = 3)), null))
+        assertEquals(sae, history.resolve(route.copy(wirelessAp = sae), null)?.credential)
+        assertEquals(sae, history.resolve(route, null)?.credential)
+    }
+
+    @Test fun omitted4301SecurityAndLate5703CannotReplaceKnownSae() {
+        val history = Iap2WifiCredentialHistory().forReceiver("00:11:22:33:44:55")
+        val wpa2 = Iap2Messages.WifiConfiguration("fixture-ap", "fixture-pass", 6, 2)
+        val sae = wpa2.copy(securityType = 4)
+        val route = Iap2Messages.StartSession(7200, null, null, null, listOf("192.168.5.2"), null)
+        history.remember(wpa2)
+        history.commitStart(checkNotNull(history.resolve(route.copy(wirelessAp = sae), null)))
+        val omittedSecurity = checkNotNull(Iap2Messages.parseStartSession(Iap2Csm.group(1,
+            Iap2Csm.string(0, sae.ssid), Iap2Csm.string(1, sae.passphrase), Iap2Csm.u8(2, 6))))
+        assertEquals(4, history.resolve(omittedSecurity, null)?.credential?.securityType)
+        history.remember(wpa2)
+        assertEquals(sae, history.resolve(route, null)?.credential)
+    }
+
+    @Test fun oldPasswordCannotReplaceTheCurrentSameSsidThrough5703() {
+        val history = Iap2WifiCredentialHistory().forReceiver("00:11:22:33:44:55")
+        val old = Iap2Messages.WifiConfiguration("fixture-ap", "fixture-old", 6, 2)
+        val fresh = old.copy(passphrase = "fixture-new")
+        history.remember(old)
+        history.remember(fresh)
+        assertNull(history.resolveLegacy(old))
+        history.remember(old)
+        assertEquals(fresh, history.resolve(Iap2Messages.StartSession(7200, null, null, null,
+            listOf("192.168.5.2"), null), null)?.credential)
+    }
+
+    @Test fun partialChannelCompletesOnlyTheCurrentUnknownChannel() {
+        val history = Iap2WifiCredentialHistory().forReceiver("00:11:22:33:44:55")
+        val current = Iap2Messages.WifiConfiguration("test-net", "fixture-pass", 0, 2)
+        history.remember(current)
+        fun report(channel: Int, ssid: String = current.ssid) = checkNotNull(Iap2Messages.parseStartSession(
+            Iap2Csm.group(1, Iap2Csm.string(0, ssid), Iap2Csm.u8(2, channel), Iap2Csm.string(3, "192.168.5.2"))))
+        assertNull(history.resolve(report(36, "another-net"), null))
+        val accepted = history.acceptStart(report(36), null)
+        assertEquals(listOf("192.168.5.2"), accepted.start.ipAddresses)
+        assertEquals(current.copy(channel = 36), accepted.credential)
+        assertNull(history.resolve(report(48), null))
+    }
+
+    @Test fun partial4301MustAgreeWithCurrentHotspotBeforeLendingAddresses() {
+        val history = Iap2WifiCredentialHistory().forReceiver("00:11:22:33:44:55")
+        val live = Iap2Messages.WifiConfiguration("fixture-ap", "fixture-pass", 6, 2, bssid = "12:00:00:00:00:AA")
+        history.remember(live)
+        val address = Iap2Csm.string(3, "192.168.5.2")
+        fun resolve(vararg fields: ByteArray) = history.resolve(
+            checkNotNull(Iap2Messages.parseStartSession(Iap2Csm.group(1, *fields))), null)
+        assertNull(resolve(Iap2Csm.string(0, "another-ap"), address))
+        assertNull(resolve(Iap2Csm.string(1, "another-password"), address))
+        assertNull(resolve(Iap2Csm.u8(4, 4), address))
+        assertNull(resolve(Iap2Csm.param(0, byteArrayOf(0x12, 0, 0, 0, 0, 0xBB.toByte())),
+            Iap2Csm.string(5, "192.168.5.2")))
+        assertEquals(live, resolve(Iap2Csm.string(0, live.ssid), address)?.credential)
+        assertEquals(live, resolve(address)?.credential)
+    }
+
+    @Test fun unsupportedSecurityNeverPublishesOrReplacesTheCurrentRoute() {
+        val peer = "00:11:22:33:44:55"
+        val history = Iap2WifiCredentialHistory().forReceiver(peer)
+        val reports = mutableListOf<CarPlayEndpoint>()
+        val channel = Channel()
+        val sender = Iap2SenderSession(channel, {}, onEndpoint = reports::add, receiverAddress = peer,
+            profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, wifiHistory = history,
+            verifyAccessory = ::fixtureProof, wifiSecuritySupported = { security, _ -> security == 2 })
+        assertEquals("fixture-ap", sender.run(10_000).ssid)
+        reports.clear()
+        channel.queue += Iap2Csm.encode(0x5703, Iap2Csm.string(1, "other-ap") + Iap2Csm.string(2, "fixture-wep") +
+            Iap2Csm.u8(3, 1)) + Iap2Csm.encode(0x4301, Iap2Csm.group(1,
+            Iap2Csm.string(0, "fixture-ap"), Iap2Csm.string(1, "fixture-sae"), Iap2Csm.u8(4, 4))) +
+            Iap2Csm.encode(0x4301, Iap2Csm.group(1, Iap2Csm.string(3, "192.168.5.2")) + Iap2Csm.u32(2, 7000))
+        channel.endWhenEmpty = true
+        sender.pumpIncomingForever()
+        val route = reports.single()
+        assertEquals("fixture-pass", route.passphrase)
+        assertEquals(2, route.wifiSecurityType)
+        assertEquals(listOf("192.168.5.2"), route.ipAddresses)
+    }
+
+    @Test fun completeHotspotReportsOnlyPinTheirOwnBssid() {
+        val history = Iap2WifiCredentialHistory().forReceiver("00:11:22:33:44:55")
+        val old = Iap2Messages.WifiConfiguration("fixture-ap", "fixture-pass", 6, 2, bssid = "12:00:00:00:00:AA")
+        history.remember(old)
+        val renewed = old.copy(channel = 36, bssid = null)
+        val start = Iap2Messages.StartSession(7000, null, null, null, emptyList(), renewed)
+        assertEquals(renewed, history.resolveLegacy(renewed))
+        assertEquals(renewed, history.resolve(start, old)?.credential)
+        val explicit = renewed.copy(bssid = "12:00:00:00:00:BB")
+        assertEquals(explicit, history.resolve(start.copy(wirelessAp = explicit), old)?.credential)
+        history.remember(renewed)
+        assertEquals(renewed, history.resolve(start.copy(wirelessAp = null), old)?.credential)
+        fun endpoint(ap: Iap2Messages.WifiConfiguration) = CarPlayEndpoint(ap.ssid, ap.passphrase, 0,
+            null, null, null, emptyList(), null, bluetoothHotspot =
+                io.github.hypercar.net.BluetoothHotspot.fromPeer("00:11:22:33:44:55", ap.ssid, ap.bssid))
+        assertFalse(endpoint(old).matchesHotspotRequest(endpoint(renewed)))
+        assertTrue(endpoint(old).matchesHotspotRequest(endpoint(renewed), associated = true))
+        assertFalse(endpoint(old).matchesHotspotRequest(endpoint(explicit), associated = true))
+    }
+
+    @Test fun historyRetiresOnlyTheKnownLostBssidWhenTheNewReportNamesAnotherOne() {
+        val history = Iap2WifiCredentialHistory().forReceiver("00:11:22:33:44:55")
+        val live = Iap2Messages.WifiConfiguration("fixture-ap", "fixture-pass", 6, 2, bssid = "12:00:00:00:00:AA")
+        history.remember(live)
+        history.retireRecoveryCredential(live.ssid, live.passphrase, live.securityType, live.bssid)
+        val start = Iap2Messages.StartSession(7000, null, null, null, listOf("192.168.5.2"), live)
+        assertNull(history.resolve(start, null))
+        assertNull(history.resolve(start.copy(wirelessAp = live.copy(bssid = null)), null))
+        val replacement = live.copy(bssid = "12:00:00:00:00:BB")
+        history.acceptStart(start.copy(wirelessAp = replacement), null)
+        assertNull(history.resolve(start, null))
+        assertEquals(replacement, history.resolve(start.copy(wirelessAp = null), null)?.credential)
+    }
+
     @Test fun retired5703AndItsFollowing4301CannotUndoTheRecoveryHandoff() {
         val ssid = "fixture-ap"
         val peer = "00:11:22:33:44:55"
@@ -966,7 +1108,7 @@ class Iap2MediaBluetoothTest {
         val channel = Channel(wifiReply = wifiCredentials(ssid, newPassword))
         val reports = mutableListOf<CarPlayEndpoint>()
         val sender = Iap2SenderSession(channel, {}, onEndpoint = reports::add, receiverAddress = peer,
-            profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, wifiHistory = history)
+            profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, wifiHistory = history, verifyAccessory = ::fixtureProof)
         sender.run(10_000)
         history.retireRecoveryCredential(ssid, oldPassword)
         reports.clear()
@@ -1021,7 +1163,7 @@ class Iap2MediaBluetoothTest {
                         if (it && update.endpoint.passphrase == selectedPassword) time = 12_001
                     }
                 } == true
-            })
+            }, verifyAccessory = ::fixtureProof)
         assertEquals(selectedPassword, sender.run(10_000).passphrase)
         val selected = checkNotNull(inbox.awaitReplacementCredentials(lost, 12_000, onSelected = {
             history.restoreSelected(ssid, checkNotNull(it.passphrase))
@@ -1067,7 +1209,7 @@ class Iap2MediaBluetoothTest {
                         if (it && update.endpoint.passphrase == selectedPassword) time = 12_001
                     }
                 } == true
-            })
+            }, verifyAccessory = ::fixtureProof)
         assertEquals(selectedPassword, sender.run(10_000).passphrase)
         val selected = checkNotNull(inbox.awaitReplacementCredentials(lost, 12_000))
 
@@ -1100,7 +1242,7 @@ class Iap2MediaBluetoothTest {
             wifiCredentials(ssid, fresh) + startWithNewPassword(7000, "192.168.5.1"))
         val sender = Iap2SenderSession(channel, {}, onEndpoint = {}, receiverAddress = receiver,
             profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, wifiHistory = history,
-            publishEndpoint = { propose -> propose()?.let { inbox.offer(it.endpoint, onAccept = it.commit) } == true })
+            publishEndpoint = { propose -> propose()?.let { inbox.offer(it.endpoint, onAccept = it.commit) } == true }, verifyAccessory = ::fixtureProof)
         assertEquals(fresh, sender.run(10_000).passphrase)
         assertEquals(fresh, inbox.awaitReplacementCredentials(CarWifiRequestIdentity(ssid, initial), 12_000)?.passphrase)
         while (inbox.poll() != null) { }
@@ -1118,7 +1260,7 @@ class Iap2MediaBluetoothTest {
     @Test fun lateStartSessionApOverridesPreviousConfigurationFromSameBluetoothSession() {
         val channel=Channel();val endpoints=mutableListOf<CarPlayEndpoint>()
         val session=Iap2SenderSession(channel,{},onEndpoint=endpoints::add,receiverAddress="00:11:22:33:44:55",
-            profile=HeadUnitProfiles.WINPLAY,nanoTime={channel.time})
+            profile=HeadUnitProfiles.WINPLAY,nanoTime={channel.time}, verifyAccessory = ::fixtureProof)
         session.run(10_000)
         assertEquals("fixture-ap",endpoints.last().ssid)
         channel.queue+=Iap2Csm.encode(0x4301,Iap2Csm.group(1,Iap2Csm.string(0,"new-ap"),
@@ -1132,7 +1274,7 @@ class Iap2MediaBluetoothTest {
         val channel=Channel(subscribeEarly=true)
         var state=Iap2NowPlaying(title="track",artist="artist",album="album",status=1)
         val session=Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.WINPLAY,
-            nanoTime={channel.time},nowPlayingProvider={state})
+            nanoTime={channel.time},nowPlayingProvider={state}, verifyAccessory = ::fixtureProof)
         session.run(10_000)
         assertEquals(1,channel.updates.size)
         val item=Iap2Csm.parseParams(Iap2Csm.parseParams(channel.updates.single().body).first { it.id==0 }.value)
@@ -1148,7 +1290,7 @@ class Iap2MediaBluetoothTest {
     @Test fun authenticatedBluetoothVoiceEdgesUseTheSameCallbackAsWifiCsm() {
         val channel=Channel();val keys=mutableListOf<Int>()
         val session=Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.WINPLAY,
-            nanoTime={channel.time},onMediaKey={keys+=it})
+            nanoTime={channel.time},onMediaKey={keys+=it}, verifyAccessory = ::fixtureProof)
         session.run(10_000);keys.clear()
         val voice=byteArrayOf(5,12,9,1,0xa1.toByte(),1,0x15,0,0x25,1,0x75,1,0x95.toByte(),1,9,0xcf.toByte(),0x81.toByte(),2,0xc0.toByte())
         channel.queue+=start(voice)+report(1)+report(1)+report(0)
@@ -1162,7 +1304,7 @@ class Iap2MediaBluetoothTest {
             profile=HeadUnitProfiles.WINPLAY, nanoTime={channel.time}, onMediaKey={
                 assertTrue("Media must not dispatch before authentication",0xaa05 in channel.sent)
                 keys+=it
-            })
+            }, verifyAccessory = ::fixtureProof)
         val endpoint=session.run(10_000)
         assertEquals("fixture-ap",endpoint.ssid)
         assertEquals(listOf(0xb5),keys)

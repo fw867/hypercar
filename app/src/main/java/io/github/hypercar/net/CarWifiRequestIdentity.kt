@@ -1,7 +1,8 @@
 package io.github.hypercar.net
 
 /** Credentials identify the live local-only request; never persist or log its password. */
-internal class CarWifiRequestIdentity(val ssid: String, val passphrase: String, val securityType: Int? = null) {
+internal class CarWifiRequestIdentity(val ssid: String, val passphrase: String, val securityType: Int? = null,
+    val bssid: String? = null) {
     fun requiresDifferentHotspot(requestedSsid: String?): Boolean =
         !requestedSsid.isNullOrBlank() && requestedSsid != ssid
     fun matches(requestedSsid: String?, requestedPassphrase: String?): Boolean =
@@ -9,6 +10,12 @@ internal class CarWifiRequestIdentity(val ssid: String, val passphrase: String, 
 
     fun matchesRequest(requestedSsid: String?, requestedPassphrase: String?, requestedSecurity: Int?, associated: Boolean = false): Boolean =
         matches(requestedSsid, requestedPassphrase) && (associated || securityMatches(requestedSecurity))
+
+    /** An omitted AP address alone is insufficient to prove that the hotspot changed. */
+    fun matchesRecoveryRequest(requestedSsid: String?, requestedPassphrase: String?, requestedSecurity: Int?,
+        requestedBssid: String?): Boolean =
+        (bssid == null || requestedBssid == null || bssid.equals(requestedBssid, ignoreCase = true)) &&
+            matchesRequest(requestedSsid, requestedPassphrase, requestedSecurity)
 
     private fun securityMatches(requestedSecurity: Int?): Boolean {
         if (requestedSecurity == null || requestedSecurity == securityType) return true

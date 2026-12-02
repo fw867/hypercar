@@ -1,9 +1,20 @@
 package io.github.hypercar.iap2
 
 /** One authenticated CSM transport owns its components, descriptors and key edges. */
-internal class Iap2MediaSession(private val log: (String) -> Unit, private val key: (Int) -> Unit, private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L }) {
+internal class Iap2MediaSession(
+    private val log: (String) -> Unit,
+    private val keyWithRegistration: (Int, () -> Boolean) -> Unit,
+    private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    constructor(log: (String) -> Unit, key: (Int) -> Unit,
+        nowMillis: () -> Long = { System.nanoTime() / 1_000_000L }) : this(log, { usage, _ -> key(usage) }, nowMillis)
+
+    private class Registration(val decoder: ConsumerReport) {
+        @Volatile var active = true
+    }
+
     private val components = linkedSetOf<Int>()
-    private val devices = mutableMapOf<Int, ConsumerReport>()
+    private val devices = mutableMapOf<Int, Registration>()
     private val deferred = ArrayDeque<Iap2Csm.Frame>()
     private var identified = false
     private var ready = false
@@ -20,20 +31,27 @@ internal class Iap2MediaSession(private val log: (String) -> Unit, private val k
 
     private var voiceDown = false
     private fun releaseVoice() {
-        if (voiceDown) { voiceDown = false; key(ConsumerReport.VOICE_UP) }
+        if (voiceDown) {
+            voiceDown = false
+            keyWithRegistration(ConsumerReport.VOICE_UP) { true }
+        }
     }
-    private fun dispatch(edges: List<Int>) {
-        edges.filter { it != ConsumerReport.VOICE_DOWN && it != ConsumerReport.VOICE_UP }.forEach(key)
-        val down = devices.values.any { it.voicePressed }
+    private fun dispatch(edges: List<Int>, registration: Registration? = null) {
+        val current = { registration?.active == true }
+        edges.filter { it != ConsumerReport.VOICE_DOWN && it != ConsumerReport.VOICE_UP }
+            .forEach { keyWithRegistration(it, current) }
+        val down = devices.values.any { it.decoder.voicePressed }
         if (down != voiceDown) {
-            voiceDown = down
-            key(if (down) ConsumerReport.VOICE_DOWN else ConsumerReport.VOICE_UP)
+            if (down) {
+                voiceDown = true
+                keyWithRegistration(ConsumerReport.VOICE_DOWN, current)
+            } else releaseVoice()
         }
     }
 
     fun identify(hids: List<Iap2Messages.HidComponent>) {
         val next = hids.filter { it.function == 1 }.take(32).map { it.identifier }.toSet()
-        if (identified && components != next) { releaseVoice(); devices.clear(); deferred.clear() }
+        if (identified && components != next) restartLink()
         identified = true
         components.clear()
         components.addAll(next)
@@ -46,7 +64,12 @@ internal class Iap2MediaSession(private val log: (String) -> Unit, private val k
         try { queued.forEach(::handle) } finally { replaying = false }
     }
     /** Link-only resync keeps the business auth context; reports require a new StartHID. */
-    fun restartLink() { releaseVoice(); devices.clear(); deferred.clear() }
+    fun restartLink() {
+        devices.values.forEach { it.active = false }
+        devices.clear()
+        deferred.clear()
+        releaseVoice()
+    }
     fun reset() { restartLink(); components.clear(); identified = false; ready = false }
 
     fun handle(frame: Iap2Csm.Frame): Boolean {
@@ -77,8 +100,10 @@ internal class Iap2MediaSession(private val log: (String) -> Unit, private val k
             0x6800 -> {
                 val descriptor = params.singleOrNull { it.id == 4 }?.value
                 val parsed = descriptor?.let(ConsumerReport::parse)
-                if (parsed == null) { rejected++; devices.remove(component); dispatch(emptyList()); note("StartHID component=$component descriptorBytes=${descriptor?.size ?: 0} reason=invalid-or-unsupported-descriptor"); return true }
-                if (devices[component]?.descriptor?.contentEquals(descriptor) != true) devices[component] = parsed
+                if (parsed == null) { rejected++; devices.remove(component)?.active = false; dispatch(emptyList()); note("StartHID component=$component descriptorBytes=${descriptor?.size ?: 0} reason=invalid-or-unsupported-descriptor"); return true }
+                if (devices[component]?.decoder?.descriptor?.contentEquals(descriptor) != true) {
+                    devices.put(component, Registration(parsed))?.active = false
+                }
                 dispatch(emptyList())
                 note("StartHID component=$component descriptor=${descriptor.size}B registered; no fabricated DeviceHIDReport")
             }
@@ -86,14 +111,14 @@ internal class Iap2MediaSession(private val log: (String) -> Unit, private val k
                 val report = params.singleOrNull { it.id == 1 }?.value
                 val device = devices[component]
                 if (device == null || report == null) { rejected++; note("report component=$component bytes=${report?.size ?: 0} reason=${if (device == null) "not-registered" else "missing-or-duplicate-report-parameter"}"); return true }
-                val reason = device.reportRejection(report)
+                val reason = device.decoder.reportRejection(report)
                 if (reason != null) { rejected++; note("report component=$component bytes=${report.size} reason=$reason"); return true }
-                val edges = device.report(report)
+                val edges = device.decoder.report(report)
                 parsedReports++; keyEdges += edges.size
                 note("report component=$component bytes=${report.size} result=parsed edges=${edges.size}")
-                runCatching { dispatch(edges) }.onFailure { note("dispatch failed component=$component error=${it.javaClass.simpleName}") }
+                runCatching { dispatch(edges, device) }.onFailure { note("dispatch failed component=$component error=${it.javaClass.simpleName}") }
             }
-            0x6803 -> { devices.remove(component); dispatch(emptyList()); note("StopHID component=$component") }
+            0x6803 -> { devices.remove(component)?.active = false; dispatch(emptyList()); note("StopHID component=$component") }
         }
         return true
     }

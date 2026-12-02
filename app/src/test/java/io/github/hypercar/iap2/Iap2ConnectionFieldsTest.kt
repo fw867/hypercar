@@ -17,6 +17,16 @@ class Iap2ConnectionFieldsTest {
         assertNull(Iap2Messages.parseWifiConfiguration(valid + Iap2Csm.u16(4, 6)))
         assertNull(Iap2Messages.parseWifiConfiguration(ssid))
         assertEquals("", Iap2Messages.parseWifiConfiguration(ssid + Iap2Csm.string(2, ""))?.passphrase)
+        assertEquals("", Iap2Messages.parseWifiConfiguration(ssid + Iap2Csm.u8(3, 0))?.passphrase)
+        assertNull(Iap2Messages.parseWifiConfiguration(ssid + security))
+    }
+
+    @Test fun legacyAndStartSessionSecurityUseDifferentWireValues() {
+        val legacy = Iap2Csm.string(1, "known-ap") + Iap2Csm.string(2, "known-pass")
+        assertNotNull(Iap2Messages.parseWifiConfiguration(legacy + Iap2Csm.u8(3, 2)))
+        for (reserved in 3..4) assertNull(Iap2Messages.parseWifiConfiguration(legacy + Iap2Csm.u8(3, reserved)))
+        assertNull(Iap2Messages.parseStartSession(Iap2Csm.group(1, standard(security = 1))))
+        assertEquals(4, Iap2Messages.parseStartSession(Iap2Csm.group(1, standard(security = 4)))?.wirelessAp?.securityType)
     }
     private fun params(body:ByteArray)=Iap2Csm.parseParams(body)
     private fun standard(ssid:String="fixture",password:String="fixture-pass",channel:Int=6,security:Int=2)=
@@ -103,13 +113,31 @@ class Iap2ConnectionFieldsTest {
         assertNull(Iap2Messages.parseStartSession(complete + Iap2Csm.group(1, Iap2Csm.u8(4, 0), address)))
     }
 
+    @Test fun textualAndBinaryBssidProduceTheSamePartialRoute() {
+        val name = Iap2Csm.string(1, "test-net")
+        val address = Iap2Csm.string(5, "192.168.5.2")
+        fun parse(mac: ByteArray) = checkNotNull(Iap2Messages.parseStartSession(Iap2Csm.group(1, mac, name, address)))
+        val binary = parse(Iap2Csm.param(0, byteArrayOf(18, 0, 0, 0, 0, 1)))
+        val text = parse(Iap2Csm.string(0, "12:00:00:00:00:01"))
+        assertNull(text.wirelessAp)
+        assertEquals(binary.partialWirelessAp, text.partialWirelessAp)
+        assertEquals(binary.ipAddresses, text.ipAddresses)
+        val macName = Iap2Csm.string(0, "12:00:00:00:00:01")
+        assertNull(Iap2Messages.parseStartSession(Iap2Csm.group(1, macName, name))?.wirelessAp)
+        val standard = Iap2Messages.parseStartSession(Iap2Csm.group(1, macName, name,
+            Iap2Csm.u8(2, 36), Iap2Csm.string(3, "192.168.5.2")))
+        assertEquals("12:00:00:00:00:01", standard?.wirelessAp?.ssid)
+    }
+
     @Test fun partialWifiConfigurationGroupMustMatchExplicitBssid() {
         val bssid = byteArrayOf(2, 3, 4, 5, 6, 7)
         val complete = Iap2Csm.group(1, Iap2Csm.param(0, bssid), Iap2Csm.string(1, "fixture"),
             Iap2Csm.string(2, "fixture-pass"), Iap2Csm.u8(3, 2), Iap2Csm.u8(4, 1))
         val address = Iap2Csm.string(5, "192.168.77.2")
         val matching = Iap2Csm.group(1, Iap2Csm.string(0, "02:03:04:05:06:07"), Iap2Csm.u8(4, 1), address)
-        assertEquals(listOf("192.168.77.2"), requireNotNull(Iap2Messages.parseStartSession(complete + matching)).ipAddresses)
+        val matched = requireNotNull(Iap2Messages.parseStartSession(complete + matching))
+        assertEquals(listOf("192.168.77.2"), matched.ipAddresses)
+        assertEquals("02:03:04:05:06:07", matched.wirelessAp?.bssid)
         val changedBssid = Iap2Csm.group(1, Iap2Csm.param(0, byteArrayOf(2, 3, 4, 5, 6, 8)), address)
         assertNull(Iap2Messages.parseStartSession(complete + changedBssid))
         assertNull(Iap2Messages.parseStartSession(complete + Iap2Csm.group(1, Iap2Csm.u8(4, 2), address)))
@@ -123,5 +151,21 @@ class Iap2ConnectionFieldsTest {
         assertEquals(36, endpoint.wirelessAp?.channel)
         assertEquals(2, endpoint.wirelessAp?.securityType)
         assertEquals(listOf("192.168.77.2", "192.168.77.1"), endpoint.ipAddresses)
+    }
+
+    @Test fun startSessionDistinguishesMissingSecurityFromAnExplicitInvalidField() {
+        val standardAp = Iap2Csm.string(0, "fixture-ap") + Iap2Csm.string(1, "fixture-pass") + Iap2Csm.u8(2, 6)
+        val wifiConfigAp = Iap2Csm.param(0, byteArrayOf(2, 3, 4, 5, 6, 7)) +
+            Iap2Csm.string(1, "fixture-ap") + Iap2Csm.string(2, "fixture-pass") + Iap2Csm.u8(4, 6)
+        for ((ap, securityField) in listOf(standardAp to 4, wifiConfigAp to 3)) {
+            assertEquals(0, Iap2Messages.parseStartSession(Iap2Csm.group(1, ap))?.wirelessAp?.securityType)
+            assertEquals(4, Iap2Messages.parseStartSession(Iap2Csm.group(1, ap, Iap2Csm.u8(securityField, 4)))
+                ?.wirelessAp?.securityType)
+            for (invalid in listOf(Iap2Csm.u8(securityField, 5), Iap2Csm.u16(securityField, 2),
+                Iap2Csm.param(securityField, byteArrayOf()))) {
+                assertNull(Iap2Messages.parseStartSession(Iap2Csm.group(1, ap, invalid)))
+                assertNull(Iap2Messages.parseWirelessAp(params(ap + invalid)))
+            }
+        }
     }
 }

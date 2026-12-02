@@ -4,10 +4,11 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Iap2SynchronizationTest {
-    private fun frame(control: Int, sequence: Int, acknowledgement: Int, payload: ByteArray = byteArrayOf()): ByteArray {
+    private fun frame(control: Int, sequence: Int, acknowledgement: Int,
+                      payload: ByteArray = byteArrayOf(), session: Int = 0): ByteArray {
         val length = 9 + if (payload.isEmpty()) 0 else payload.size + 1
         val header = byteArrayOf(0xff.toByte(), 0x5a, (length shr 8).toByte(), length.toByte(),
-            control.toByte(), sequence.toByte(), acknowledgement.toByte(), 0, 0)
+            control.toByte(), sequence.toByte(), acknowledgement.toByte(), session.toByte(), 0)
         header[8] = checksum(header)
         return if (payload.isEmpty()) header else header + payload + checksum(payload)
     }
@@ -61,6 +62,8 @@ class Iap2SynchronizationTest {
         val valid = offer(control).encode()
         val invalidOffers = listOf(
             valid + byteArrayOf(3),
+            offer(Iap2LinkEngine.SessionDescriptor(2, 2, 1)).encode(),
+            offer(Iap2LinkEngine.SessionDescriptor(0, 0, 2)).encode(),
             offer(control, Iap2LinkEngine.SessionDescriptor(1, 1, 2)).encode(),
             offer(control, Iap2LinkEngine.SessionDescriptor(3, 0, 1)).encode(),
         )
@@ -79,20 +82,416 @@ class Iap2SynchronizationTest {
         assertEquals(Iap2LinkEngine.State.NORMAL, engine.state)
     }
 
+    @Test fun reservedOptionalSessionIsOmittedFromTheEcho() {
+        val control = Iap2LinkEngine.SessionDescriptor(10, 0, 2)
+        val engine = Iap2LinkEngine()
+        engine.start(0, passive = true)
+        val proposal = offer(control, Iap2LinkEngine.SessionDescriptor(0, 1, 2))
+        engine.feed(frame(0x80, 40, 0, proposal.encode()), 1)
+        val echo = engine.takeOutput()
+        assertEquals(listOf(control),
+            Iap2LinkEngine.SynchronizationPayload.decode(echo.copyOfRange(9, echo.lastIndex))?.sessions)
+    }
+
+    @Test fun wifiAdvertisesOnlySessionsItCanDispatch() {
+        val control = Iap2LinkEngine.SessionDescriptor(10, 0, 2)
+        val file = Iap2LinkEngine.SessionDescriptor(5, 1, 2)
+        val proposal = offer(
+            control,
+            Iap2LinkEngine.SessionDescriptor(2, 1, 1),
+            Iap2LinkEngine.SessionDescriptor(3, 2, 1),
+            Iap2LinkEngine.SessionDescriptor(4, 7, 1),
+            file,
+            Iap2LinkEngine.SessionDescriptor(6, 1, 2),
+            Iap2LinkEngine.SessionDescriptor(7, 1, 3),
+        )
+        val wifi = Iap2LinkEngine(reliableTransport = true, declaredWindow = 32)
+        val echo = establishPassiveLink(wifi, proposal)
+        val reply = Iap2LinkEngine.SynchronizationPayload.decode(echo.copyOfRange(9, echo.lastIndex))!!
+        assertEquals(listOf(control, file), reply.sessions)
+        assertEquals(proposal.maxOutgoing, wifi.peerReceiveWindow)
+        assertEquals(32, reply.maxOutgoing)
+        assertEquals(proposal.maxLength, reply.maxLength)
+        assertEquals(file.id, wifi.fileTransferSession)
+
+        val classicEcho = establishPassiveLink(Iap2LinkEngine(), proposal)
+        val classicReply = Iap2LinkEngine.SynchronizationPayload.decode(
+            classicEcho.copyOfRange(9, classicEcho.lastIndex),
+        )!!
+        assertEquals(proposal.sessions, classicReply.sessions)
+    }
+
+    @Test fun wifiKeepsKnownControlVersionsAndOffersV2ForAnUnknownVersion() {
+        for ((offered, accepted) in listOf(0 to 0, 1 to 1, 2 to 2, 3 to 3, 7 to 2)) {
+            val wifi = Iap2LinkEngine(reliableTransport = true)
+            val control = Iap2LinkEngine.SessionDescriptor(7, 0, offered)
+            val echo = establishPassiveLink(wifi, offer(control))
+            val reply = Iap2LinkEngine.SynchronizationPayload.decode(echo.copyOfRange(9, echo.lastIndex))!!
+            assertEquals(listOf(control.copy(version = accepted)), reply.sessions)
+            assertEquals(accepted, wifi.controlSessionVersion)
+            assertNull(wifi.fileTransferSession)
+        }
+    }
+
+    @Test fun activeWifiSynAdvertisesImplementedSessions() {
+        val wifi = Iap2LinkEngine(reliableTransport = true)
+        wifi.start(0)
+        val output = wifi.takeOutput()
+        val offset = Iap2LinkEngine.MARKER.size + Iap2LinkEngine.HEADER_BYTES
+        val proposal = Iap2LinkEngine.SynchronizationPayload.decode(output.copyOfRange(offset, output.lastIndex))!!
+        assertEquals(listOf(
+            Iap2LinkEngine.SessionDescriptor(Iap2LinkEngine.SESSION_CONTROL, 0, 2),
+            Iap2LinkEngine.SessionDescriptor(Iap2LinkEngine.SESSION_FILE_TRANSFER, 1, 2),
+        ), proposal.sessions)
+    }
+
+    @Test fun wifiWithNoRetriesBoundsOnlyTheBlockedSendAndRecognizesAdvancingAcks() {
+        val wifi = Iap2LinkEngine(reliableTransport = true)
+        val proposal = offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2)).copy(
+            maxOutgoing = 1, maxRetransmissions = 0, retransmissionTimeoutMillis = 0,
+        )
+        establishPassiveLink(wifi, proposal)
+        val message = Iap2Csm.encode(0x1d00)
+        assertTrue(wifi.sendControl(message, 10))
+        val firstSequence = sequence(wifi.takeOutput())
+        assertNull(wifi.nextRetryDeadlineMillis())
+        wifi.advanceTime(6_000)
+        assertFalse(wifi.isDead)
+
+        assertTrue(wifi.sendControl(message, 6_001))
+        assertTrue(wifi.takeOutput().isEmpty())
+        assertEquals(11_001L, wifi.nextRetryDeadlineMillis())
+        wifi.feed(frame(0x40, 40, firstSequence + 1), 6_002)
+        wifi.feed(frame(0x40, 40, firstSequence - 1), 6_003)
+        assertEquals(11_001L, wifi.nextRetryDeadlineMillis())
+        assertEquals(1, wifi.queuedControlPackets)
+        wifi.feed(frame(0x40, 40, firstSequence), 10_999)
+        assertEquals(firstSequence + 1, sequence(wifi.takeOutput()))
+        assertNull(wifi.nextRetryDeadlineMillis())
+        assertEquals(0, wifi.queuedControlPackets)
+        wifi.advanceTime(11_001)
+        assertFalse(wifi.isDead)
+
+        assertTrue(wifi.sendControl(message, 11_002))
+        wifi.feed(frame(0x40, 40, firstSequence), 16_001)
+        assertEquals(16_002L, wifi.nextRetryDeadlineMillis())
+        wifi.advanceTime(16_002)
+        assertEquals("send window stalled without a cumulative acknowledgement",
+            (wifi.pollEvent() as Iap2LinkEngine.Event.Dead).reason)
+    }
+
+    @Test fun wifiWithAllZeroRetryAndAckFieldsDoesNotWaitForSendWindowAcks() {
+        val wifi = Iap2LinkEngine(reliableTransport = true)
+        val proposal = offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2)).copy(
+            maxOutgoing = 1, maxRetransmissions = 0, retransmissionTimeoutMillis = 0,
+            acknowledgementTimeoutMillis = 0, maxAcknowledgements = 0,
+        )
+        establishPassiveLink(wifi, proposal)
+        repeat(3) { assertTrue(wifi.sendControl(Iap2Csm.encode(0x1d00), 10L + it)) }
+        assertEquals(0, wifi.queuedControlPackets)
+        assertNull(wifi.nextRetryDeadlineMillis())
+        wifi.advanceTime(25_000)
+        assertFalse(wifi.isDead)
+    }
+
+    private fun establishPassiveLink(engine: Iap2LinkEngine, proposal: Iap2LinkEngine.SynchronizationPayload): ByteArray {
+        engine.start(0, passive = true)
+        engine.feed(frame(0x80, 40, 0, proposal.encode()), 1)
+        val echo = engine.takeOutput()
+        engine.feed(frame(0x40, 40, sequence(echo)), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, engine.state)
+        return echo
+    }
+
+    @Test fun syncRejectsOutOfRangePacketLengthAndWindowButKeepsZeroAckTiming() {
+        val valid = offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2))
+        for (invalid in listOf(valid.copy(maxLength = 23), valid.copy(maxOutgoing = 0),
+            valid.copy(maxOutgoing = 128))) {
+            val engine = Iap2LinkEngine()
+            engine.start(0, passive = true)
+            engine.feed(frame(0x80, 40, 0, invalid.encode()), 1)
+            assertNull(engine.peerSynchronization)
+            assertTrue(engine.takeOutput().isEmpty())
+        }
+        val minimum = valid.copy(maxLength = 24, maxOutgoing = 1, maxRetransmissions = 0,
+            retransmissionTimeoutMillis = 0, acknowledgementTimeoutMillis = 0, maxAcknowledgements = 0)
+        assertEquals(minimum, Iap2LinkEngine.SynchronizationPayload.decode(minimum.encode()))
+    }
+
+    @Test fun rfcommRejectsSynAckWithoutAMatchingLocalSyn() {
+        val proposal = offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2)).encode()
+        val passive = Iap2LinkEngine(rfcommWriteFeedback = true)
+        passive.start(0, passive = true)
+        passive.feed(frame(0xc0, 40, 99, proposal), 1)
+        assertEquals(Iap2LinkEngine.State.NEGOTIATING, passive.state)
+        assertNull(passive.peerSynchronization)
+
+        val active = Iap2LinkEngine()
+        active.start(0)
+        val localSynSequence = active.takeOutput()[Iap2LinkEngine.MARKER.size + 5].toInt() and 255
+        active.feed(frame(0xc0, 40, (localSynSequence - 1) and 255, proposal), 1)
+        assertEquals(Iap2LinkEngine.State.NEGOTIATING, active.state)
+        assertNull(active.peerSynchronization)
+        active.feed(frame(0xc0, 40, localSynSequence, proposal), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, active.state)
+    }
+
     @Test fun rfcommAlsoRequiresTheWriteToFinishBeforeTheFirstAck() {
-        val engine = Iap2LinkEngine(rfcommSynchronizationWriteFeedback = true)
+        val engine = Iap2LinkEngine(rfcommWriteFeedback = true)
         val transport = RfcommTransport(java.io.Closeable {})
         engine.start(0, passive = true)
         val proposal = offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2)).encode()
         engine.feed(frame(0x80, 40, 0, proposal), 1)
-        val ticket = engine.pendingSynchronizationWrite()
-        assertNotEquals(0L, ticket)
+        val beforeWrite = transport.synchronizationAtRead()
+        assertEquals(0L, beforeWrite)
         var echo: ByteArray? = null
-        transport.writeOutput(engine) { echo = it }
-        val ack = frame(0x40, 40, sequence(checkNotNull(echo)))
-        engine.feed(ack, 2)
+        var duringWrite = 0L
+        transport.writeOutput(engine) {
+            echo = it
+            duringWrite = transport.synchronizationAtRead()
+            assertNotEquals(0L, duringWrite)
+            assertEquals(0L, transport.confirmedSynchronizationAtRead(duringWrite))
+        }
+        val firstControl = Iap2Csm.encode(0x1d01)
+        val ack = frame(0x40, 41, sequence(checkNotNull(echo)), firstControl, session = 10)
+        engine.feed(ack, 2, transport.confirmedSynchronizationAtRead(beforeWrite))
         assertEquals(Iap2LinkEngine.State.NEGOTIATING, engine.state)
-        engine.feed(ack, 3, ticket)
+        engine.feed(ack, 3, transport.confirmedSynchronizationAtRead(duringWrite))
         assertEquals(Iap2LinkEngine.State.NORMAL, engine.state)
+        assertArrayEquals(firstControl, (engine.pollEvent() as Iap2LinkEngine.Event.Control).bytes)
+    }
+
+    @Test fun rfcommCanNeverConfirmAFailedSynchronizationWrite() {
+        val engine = Iap2LinkEngine(rfcommWriteFeedback = true)
+        val transport = RfcommTransport(java.io.Closeable {})
+        engine.start(0, passive = true)
+        engine.feed(frame(0x80, 40, 0, offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2)).encode()), 1)
+        assertThrows(java.io.IOException::class.java) {
+            transport.writeOutput(engine) {
+                assertNotEquals(0L, transport.synchronizationAtRead())
+                throw java.io.IOException("write failed")
+            }
+        }
+        assertEquals(0L, transport.confirmedSynchronizationAtRead(transport.synchronizationAtRead()))
+        assertEquals(Iap2LinkEngine.State.NEGOTIATING, engine.state)
+    }
+
+    @Test fun detectRetiresAnRfcommNegotiationEvenBeforeItsFinalAck() {
+        val engine = Iap2LinkEngine(rfcommWriteFeedback = true)
+        val syn = frame(0x80, 40, 0, offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2)).encode())
+        engine.start(0, passive = true)
+        engine.feed(syn, 1)
+        val oldEcho = engine.takeOutput()
+        val oldTicket = engine.takeSocketWrites().single().ticket
+        engine.socketWriteFinished(oldTicket, 2)
+
+        engine.feed(Iap2LinkEngine.MARKER, 3, oldTicket)
+        assertNull(engine.peerSynchronization)
+        assertNull(engine.nextRetryDeadlineMillis())
+        assertArrayEquals(Iap2LinkEngine.MARKER, engine.takeOutput())
+        engine.feed(syn, 4, oldTicket)
+        val freshEcho = engine.takeOutput()
+        val freshTicket = engine.takeSocketWrites().single().ticket
+        assertNotEquals(sequence(oldEcho), sequence(freshEcho))
+        assertNotEquals(oldTicket, freshTicket)
+        engine.socketWriteFinished(freshTicket, 5)
+        engine.feed(frame(0x40, 40, sequence(oldEcho)), 6, oldTicket)
+        engine.feed(frame(0x40, 40, sequence(freshEcho)), 7, oldTicket)
+        assertEquals(Iap2LinkEngine.State.NEGOTIATING, engine.state)
+        engine.feed(frame(0x40, 40, sequence(freshEcho)), 8, freshTicket)
+        assertEquals(Iap2LinkEngine.State.NORMAL, engine.state)
+    }
+
+    @Test fun onlyLinkAckOrTheFirstInOrderControlFrameCanCompleteRfcommNegotiation() {
+        val engine = Iap2LinkEngine(rfcommWriteFeedback = true)
+        val offer = offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2), Iap2LinkEngine.SessionDescriptor(11, 2, 1))
+        engine.start(0, passive = true)
+        engine.feed(frame(0x80, 40, 0, offer.encode()), 1)
+        val echoSequence = sequence(engine.takeOutput())
+        val ticket = engine.takeSocketWrites().single().ticket
+        engine.socketWriteFinished(ticket, 2)
+
+        val control = Iap2Csm.encode(0x1d01)
+        val invalid = listOf(
+            frame(0x60, 40, echoSequence, byteArrayOf(1)),
+            frame(0x40, 41, echoSequence, control, session = 11),
+            frame(0x40, 42, echoSequence, control, session = 10),
+            frame(0x40, 40, echoSequence, session = 10),
+            frame(0x40, 39, echoSequence),
+        )
+        for (packet in invalid) {
+            engine.feed(packet, 3, ticket)
+            assertEquals(Iap2LinkEngine.State.NEGOTIATING, engine.state)
+            assertNull(engine.pollEvent())
+        }
+        engine.feed(frame(0x40, 41, echoSequence, control, session = 10), 4, ticket)
+        assertEquals(Iap2LinkEngine.State.NORMAL, engine.state)
+        assertArrayEquals(control, (engine.pollEvent() as Iap2LinkEngine.Event.Control).bytes)
+    }
+
+    @Test fun rfcommAdvertisesItsOwnReceiveLimitAndUsesThePeerLimitForSending() {
+        val engine = Iap2LinkEngine()
+        val peer = offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2)).copy(maxLength = 24)
+        engine.start(0, passive = true)
+        engine.feed(frame(0x80, 40, 0, peer.encode()), 1)
+        val echo = engine.takeOutput()
+        assertEquals(65535, Iap2LinkEngine.SynchronizationPayload.decode(echo.copyOfRange(9, echo.lastIndex))?.maxLength)
+        assertEquals(24, engine.peerSynchronization?.maxLength)
+        engine.feed(frame(0x40, 40, sequence(echo)), 2)
+        val largerThanPeerLimit = ByteArray(15)
+        engine.feed(frame(0x40, 41, sequence(echo), largerThanPeerLimit, session = 10), 3)
+        assertArrayEquals(largerThanPeerLimit, (engine.pollEvent() as Iap2LinkEngine.Event.Control).bytes)
+        assertFalse(engine.sendControl(largerThanPeerLimit, 4))
+    }
+
+    @Test fun rfcommSkipsAnOversizedFrameWithoutConsumingItsSequenceOrPayloadMarkers() {
+        val engine = Iap2LinkEngine(rfcommReceivePacketLimit = 24)
+        engine.start(0, passive = true)
+        engine.feed(frame(0x80, 40, 0, offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2)).encode()), 1)
+        val echo = engine.takeOutput()
+        val echoSequence = sequence(echo)
+        assertEquals(24, Iap2LinkEngine.SynchronizationPayload.decode(echo.copyOfRange(9, echo.lastIndex))?.maxLength)
+        engine.feed(frame(0x40, 40, echoSequence), 2)
+        val tooLarge = Iap2LinkEngine.MARKER + ByteArray(9)
+        val fits = ByteArray(14)
+        val oversizedFrame = frame(0x40, 41, echoSequence, tooLarge, session = 10)
+        engine.feed(oversizedFrame.copyOfRange(0, 11), 3)
+        engine.feed(oversizedFrame.copyOfRange(11, oversizedFrame.size) +
+            frame(0x40, 41, echoSequence, fits, session = 10), 4)
+        assertEquals(Iap2LinkEngine.State.NORMAL, engine.state)
+        assertArrayEquals(fits, (engine.pollEvent() as Iap2LinkEngine.Event.Control).bytes)
+        assertNull(engine.pollEvent())
+    }
+
+    @Test fun rfcommRetriesTheSameSynAckOnlyAfterACompletedWrite() {
+        val engine = Iap2LinkEngine(rfcommWriteFeedback = true)
+        engine.start(0, passive = true)
+        engine.feed(frame(0x80, 40, 0, offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2)).encode()), 1)
+        val firstEcho = engine.takeOutput()
+        val ticket = engine.takeSocketWrites().single().ticket
+        engine.advanceTime(10_000)
+        assertTrue(engine.takeOutput().isEmpty())
+
+        engine.socketWriteFinished(ticket, 11_000)
+        engine.advanceTime(14_999)
+        assertTrue(engine.takeOutput().isEmpty())
+        engine.advanceTime(15_000)
+        assertArrayEquals(firstEcho, engine.takeOutput())
+        assertEquals(ticket, engine.takeSocketWrites().single().ticket)
+
+        engine.socketWriteFinished(ticket, 16_000)
+        engine.feed(frame(0x40, 40, sequence(firstEcho)), 16_001, ticket)
+        assertEquals(Iap2LinkEngine.State.NORMAL, engine.state)
+        assertFalse(engine.retryDeadlineReached(20_000))
+    }
+
+    @Test fun rfcommNormalizesTimingFieldsWithoutChangingWifiNegotiation() {
+        val proposal = offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2)).copy(
+            retransmissionTimeoutMillis = 1, acknowledgementTimeoutMillis = 65535,
+            maxRetransmissions = 31, maxAcknowledgements = 255,
+        )
+        val engine = Iap2LinkEngine(rfcommWriteFeedback = true)
+        engine.start(0, passive = true)
+        engine.feed(frame(0x80, 40, 0, proposal.encode()), 1)
+        val echo = engine.takeOutput()
+        val reply = checkNotNull(Iap2LinkEngine.SynchronizationPayload.decode(echo.copyOfRange(9, echo.lastIndex)))
+        assertEquals(1000, reply.retransmissionTimeoutMillis)
+        assertEquals(32767, reply.acknowledgementTimeoutMillis)
+        assertEquals(30, reply.maxRetransmissions)
+        assertEquals(127, reply.maxAcknowledgements)
+        assertEquals(reply.retransmissionTimeoutMillis, engine.peerSynchronization?.retransmissionTimeoutMillis)
+
+        val wifi = Iap2LinkEngine(reliableTransport = true, socketWriteFeedback = true)
+        val zeroAck = proposal.copy(retransmissionTimeoutMillis = 0, acknowledgementTimeoutMillis = 0,
+            maxRetransmissions = 0, maxAcknowledgements = 0)
+        wifi.start(0, passive = true)
+        wifi.feed(frame(0x80, 40, 0, zeroAck.encode()), 1)
+        val wifiEcho = wifi.takeOutput()
+        assertEquals(zeroAck.copy(maxOutgoing = 127),
+            Iap2LinkEngine.SynchronizationPayload.decode(wifiEcho.copyOfRange(9, wifiEcho.lastIndex)))
+    }
+
+    @Test fun rfcommRetriesOnlyTheCurrentOfferAndStopsAtTheNegotiatedLimit() {
+        val engine = Iap2LinkEngine(rfcommWriteFeedback = true)
+        val proposal = offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2)).copy(
+            retransmissionTimeoutMillis = 20, maxRetransmissions = 1,
+        )
+        engine.start(0, passive = true)
+        engine.feed(frame(0x80, 40, 0, proposal.encode()), 1)
+        val oldEcho = engine.takeOutput()
+        val old = engine.takeSocketWrites().single().ticket
+        engine.socketWriteFinished(old, 2)
+
+        engine.feed(frame(0x80, 50, 0, proposal.encode()), 3)
+        val currentEcho = engine.takeOutput()
+        val current = engine.takeSocketWrites().single().ticket
+        assertNotEquals(old, current)
+        engine.socketWriteFinished(old, 4)
+        engine.advanceTime(30)
+        assertTrue(engine.takeOutput().isEmpty())
+
+        engine.socketWriteFinished(current, 31)
+        engine.feed(frame(0x40, 40, sequence(oldEcho)), 32, old)
+        engine.advanceTime(51)
+        assertArrayEquals(currentEcho, engine.takeOutput())
+        assertEquals(current, engine.takeSocketWrites().single().ticket)
+        engine.socketWriteFinished(current, 52)
+        engine.advanceTime(72)
+        assertEquals(Iap2LinkEngine.State.DEAD, engine.state)
+        assertTrue(engine.takeOutput().isEmpty())
+    }
+
+    @Test fun anOverdueRetryYieldsOnceForBytesThatAreAlreadyRead() {
+        val transport = RfcommTransport(java.io.Closeable {})
+        val engine = Iap2LinkEngine(rfcommWriteFeedback = true)
+        val proposal = offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2)).copy(
+            retransmissionTimeoutMillis = 20, maxRetransmissions = 1,
+        )
+        engine.start(0, passive = true)
+        engine.feed(frame(0x80, 40, 0, proposal.encode()), 1)
+        val echo = engine.takeOutput()
+        val echoTicket = engine.takeSocketWrites().single().ticket
+        engine.socketWriteFinished(echoTicket, 2)
+        engine.feed(frame(0x40, 40, sequence(echo)), 3, echoTicket)
+
+        assertTrue(engine.sendControl(byteArrayOf(1), 4))
+        val dataSequence = sequence(engine.takeOutput())
+        engine.socketWriteFinished(engine.takeSocketWrites().single().ticket, 5)
+        engine.advanceTime(25)
+        engine.takeOutput()
+        engine.socketWriteFinished(engine.takeSocketWrites().single().ticket, 26)
+
+        transport.setSocketReadPending(true)
+        assertTrue(transport.deferRetryForPendingRead(engine.nextRetryDeadlineMillis(), 46))
+        assertTrue(transport.deferRetryForPendingRead(engine.nextRetryDeadlineMillis(), 65))
+        assertFalse(transport.deferRetryForPendingRead(engine.nextRetryDeadlineMillis(), 66))
+        engine.feed(frame(0x40, 40, dataSequence), 65)
+        transport.setSocketReadPending(false)
+        assertFalse(transport.deferRetryForPendingRead(engine.nextRetryDeadlineMillis(), 66))
+        engine.advanceTime(66)
+        assertEquals(Iap2LinkEngine.State.NORMAL, engine.state)
+        assertTrue(engine.takeOutput().isEmpty())
+    }
+
+    @Test fun checksumWithoutPayloadCannotCompleteNegotiationOrConsumeTheFirstDataSequence() {
+        val engine = Iap2LinkEngine()
+        engine.start(0, passive = true)
+        engine.feed(frame(0x80, 40, 0, offer(Iap2LinkEngine.SessionDescriptor(10, 0, 2)).encode()), 1)
+        val echoSequence = sequence(engine.takeOutput())
+        val empty = (frame(0x40, 41, echoSequence, session = 10) + 0.toByte()).apply {
+            this[3] = size.toByte()
+            this[8] = 0
+            this[8] = checksum(this)
+        }
+        engine.feed(empty, 2)
+        assertEquals(Iap2LinkEngine.State.NEGOTIATING, engine.state)
+        assertTrue(engine.takeOutput().isEmpty())
+        assertNull(engine.pollEvent())
+
+        engine.feed(frame(0x40, 40, echoSequence), 3)
+        val control = Iap2Csm.encode(0x1d01)
+        engine.feed(empty + frame(0x40, 41, echoSequence, control, session = 10), 4)
+        assertArrayEquals(control, (engine.pollEvent() as Iap2LinkEngine.Event.Control).bytes)
+        assertNull(engine.pollEvent())
     }
 }

@@ -25,6 +25,7 @@ mod aux_audio;
 mod aux_setup;
 mod mic_probe;
 mod call_aac_eld;
+mod navigation_eld;
 mod call_audio;
 mod audio_resource;
 mod bplist;
@@ -371,12 +372,13 @@ pub(crate) fn emit_iap2_start(id: u64, device: &str, device_name: &str, profile_
     });
 }
 
-pub(crate) fn emit_iap2_ingress(id: u64, ticket: u64, written_syn_ack: u64, bytes: &[u8]) -> bool {
+pub(crate) fn emit_iap2_ingress(id: u64, ticket: u64, written_syn_ack: u64, received_at_ms: u64, bytes: &[u8], event: bool) -> bool {
     let mut accepted = false;
     call_listener("onIap2Ingress", |env, obj| {
         let data = env.byte_array_from_slice(bytes)?;
-        accepted = env.call_method(obj, "onIap2Ingress", "(JJ[BJ)Z",
-            &[(id as jlong).into(), (ticket as jlong).into(), (&data).into(), (written_syn_ack as jlong).into()])?.z()?;
+        accepted = env.call_method(obj, "onIap2Ingress", "(JJ[BJJZ)Z",
+            &[(id as jlong).into(), (ticket as jlong).into(), (&data).into(), (written_syn_ack as jlong).into(),
+              (received_at_ms as jlong).into(), (event as jboolean).into()])?.z()?;
         Ok(())
     });
     accepted
@@ -556,6 +558,14 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeMarkWif
     } else { JNI_FALSE }
 }
 #[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2TransportRejection(
+    _env: JNIEnv, _class: JClass, id: jlong, generation: jlong, seen_cutoff: jlong,
+) -> jlong {
+    if id > 0 && generation >= 0 {
+        wifi_iap2::transport_rejection(id as u64, generation as u64, seen_cutoff)
+    } else { -2 }
+}
+#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2BarrierReached(
     _env: JNIEnv, _class: JClass, id: jlong, generation: jlong,
 ) -> jboolean {
@@ -664,6 +674,19 @@ fn call_listener(method: &str, f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::err
     let guard = LISTENER.read();
     let Some(global) = guard.as_ref() else { return };
     let _ = with_env(|env| f(env, global.as_obj()));
+}
+
+fn verify_mfi_sap(certificate: &[u8], transcript: &[u8; 64], signature: &[u8]) -> bool {
+    let mut verified = false;
+    call_listener("verifyMfiSap", |env, obj| env.with_local_frame(3, |env| {
+        let certificate = env.byte_array_from_slice(certificate)?;
+        let transcript = env.byte_array_from_slice(transcript)?;
+        let signature = env.byte_array_from_slice(signature)?;
+        verified = env.call_method(obj, "verifyMfiSap", "([B[B[B)Z",
+            &[(&certificate).into(), (&transcript).into(), (&signature).into()])?.z()?;
+        Ok(())
+    }));
+    verified
 }
 
 /// All self-rendered gestures use the same generation-aware callback.
@@ -1268,6 +1291,15 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyM
         && h.source_tx.send(engine::SourceEvent::PhoneMediaPlayback {
             playing: playing == JNI_TRUE, at: std::time::Instant::now(),
         }).is_ok()) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeOfferFocus(
+    _env: JNIEnv, _class: JClass, token: jlong, x: jint, y: jint, w: jint, h: jint, heading: jint,
+) -> jboolean {
+    let offer = receiver_ui::FocusOffer { token, rect: [x,y,w,h], heading };
+    ENGINE.lock().as_ref().is_some_and(|engine| !engine.shutdown.requested()
+        && engine.source_tx.send(engine::SourceEvent::OfferFocus(offer)).is_ok()) as jboolean
 }
 
 /// Queue a choice from the receiver's last active view-area declaration.

@@ -32,6 +32,8 @@ internal object CarHotspotReconnect {
     private const val KEY_ALIAS = "bmw-local-wifi"
     private const val NONCE_BYTES = 12
     private const val SYSTEM_AUTOJOIN_GRACE_MILLIS = 8_000L
+    private const val ACL_CACHE_WINDOW_MILLIS = 30_000L
+    private const val SHORT_ACL_MILLIS = 1_000L
 
     fun systemAutojoinWaitMillis(edge: AclTrigger.Edge?, now: Long, savedAutojoin: Boolean): Long =
         if (edge == null || !savedAutojoin) 0L
@@ -83,28 +85,47 @@ internal object CarHotspotReconnect {
 
         private var current: Edge? = null
         private var claimed = false
+        private var connectedAt: Long? = null
+        private var wake: ProjectionTargetEpoch.Wake.Acl? = null
 
-        @Synchronized fun connected(receiver: String, observedAt: Long) {
-            if (current?.receiver.equals(receiver, ignoreCase = true)) return
-            current = Edge(receiver, observedAt)
-            claimed = false
+        @Synchronized fun connected(receiver: String, observedAt: Long, source: ProjectionTargetEpoch.Wake.Acl? = null) {
+            val edge = current
+            if (edge == null || !edge.receiver.equals(receiver, ignoreCase = true) ||
+                connectedAt == null && !edge.isRecent(observedAt)) {
+                current = Edge(receiver, observedAt)
+                claimed = false
+                connectedAt = observedAt
+            } else if (connectedAt == null) {
+                connectedAt = observedAt
+            }
+            wake = source
         }
 
         @Synchronized fun disconnected(receiver: String? = null) {
-            if (receiver == null || current?.receiver.equals(receiver, ignoreCase = true)) current = null
+            if (receiver == null || current?.receiver.equals(receiver, ignoreCase = true)) {
+                current = null
+                connectedAt = null
+                wake = null
+            }
         }
 
-        fun onDisconnect(receiver: String, profileDrop: Boolean): Boolean {
-            disconnected(receiver)
+        @Synchronized fun onDisconnect(receiver: String, profileDrop: Boolean, observedAt: Long): Boolean {
+            val started = connectedAt
+            if (started != null && current?.receiver.equals(receiver, ignoreCase = true)) {
+                if (observedAt - started in 0L..SHORT_ACL_MILLIS) connectedAt = null
+                else disconnected(receiver)
+            }
             return !profileDrop
         }
 
-        @Synchronized fun currentReceiver(): String? = current?.receiver
+        private fun Edge.isRecent(now: Long): Boolean = now - observedAt in 0L..ACL_CACHE_WINDOW_MILLIS
+
+        @Synchronized fun currentReceiver(now: Long): String? =
+            current?.takeIf { isCurrent(it, now) }?.receiver
 
         @Synchronized fun candidate(target: String?, now: Long): Edge? {
             val edge = current ?: return null
-            if (claimed || !edge.receiver.equals(target, ignoreCase = true) ||
-                now - edge.observedAt !in 0..30_000L) return null
+            if (claimed || !edge.receiver.equals(target, ignoreCase = true) || !edge.isRecent(now)) return null
             return edge
         }
 
@@ -124,7 +145,12 @@ internal object CarHotspotReconnect {
             }
         }
 
-        @Synchronized fun isCurrent(edge: Edge): Boolean = current === edge
+        @Synchronized fun isCurrent(edge: Edge, now: Long): Boolean =
+            current === edge && (connectedAt != null || edge.isRecent(now))
+
+        /** A service start may round-trip after the ACL has already disappeared. */
+        @Synchronized fun matchesWake(source: ProjectionTargetEpoch.Wake.Acl, now: Long): Boolean =
+            connectedAt == null && wake == source && current?.isRecent(now) == true
     }
 
     class RestoreAttempt(private val autoAcl: AclTrigger?) {
@@ -134,7 +160,7 @@ internal object CarHotspotReconnect {
 
         fun candidate(receiver: String?, now: Long): Trigger? {
             if (autoAcl != null) {
-                val target = receiver ?: autoAcl.currentReceiver()
+                val target = receiver ?: autoAcl.currentReceiver(now)
                 return autoAcl.candidate(target, now)?.let { Trigger(it.receiver, it) }
             }
             if (receiver == null || manualClaimed) return null
@@ -202,9 +228,10 @@ internal object CarHotspotReconnect {
 
         private companion object {
             fun matchesLostRequest(lost: CarWifiRequestIdentity?, endpoint: CarPlayEndpoint): Boolean =
-                lost?.matchesRequest(endpoint.ssid, endpoint.passphrase, endpoint.wifiSecurityType) == true ||
+                lost?.matchesRecoveryRequest(endpoint.ssid, endpoint.passphrase, endpoint.wifiSecurityType,
+                    endpoint.bluetoothHotspot?.bssid) == true ||
                     endpoint.replayedWifiConfiguration?.let {
-                        lost?.matchesRequest(it.ssid, it.passphrase, it.securityType)
+                        lost?.matchesRecoveryRequest(it.ssid, it.passphrase, it.securityType, it.bssid)
                     } == true
         }
 
@@ -242,11 +269,18 @@ internal object CarHotspotReconnect {
                                 it.endpoint.sourceIsCurrent && it.endpoint.bluetoothHotspot?.peer?.equals(peer, ignoreCase = true) == true
                         }
                         if (future != null) {
+                            if (endpoint.partialWirelessApReport &&
+                                (!endpoint.matchesHotspotRequest(future.endpoint) ||
+                                    endpoint.bluetoothHotspot != future.endpoint.bluetoothHotspot ||
+                                    (endpoint.wifiChannel ?: 0) > 0 && (future.endpoint.wifiChannel ?: 0) > 0 &&
+                                    endpoint.wifiChannel != future.endpoint.wifiChannel)) return@synchronized false
                             // A route-only report received behind pending credentials is
                             // provisional until the matching network has actually bound.
                             val route = endpoint.copy(
                                 ssid = future.endpoint.ssid, passphrase = future.endpoint.passphrase,
-                                wifiSecurityType = future.endpoint.wifiSecurityType, wifiChannel = future.endpoint.wifiChannel,
+                                wifiSecurityType = future.endpoint.wifiSecurityType,
+                                wifiChannel = future.endpoint.wifiChannel?.takeIf { it > 0 }
+                                    ?: endpoint.wifiChannel.takeIf { endpoint.partialWirelessApReport } ?: future.endpoint.wifiChannel,
                                 bluetoothHotspot = future.endpoint.bluetoothHotspot,
                                 requiresBoundAirplayRoute = true,
                                 requiresMatchingAirplayCredentials = true,
@@ -351,6 +385,8 @@ internal object CarHotspotReconnect {
             while (next != null && !canQueue(next.endpoint)) next = pending.removeFirstOrNull()
             next?.endpoint
         }
+
+        fun signalStateChanged() { wake.trySend(Unit) }
 
         suspend fun receive(timeoutMillis: Long, networkChanges: ReceiveChannel<Unit>? = null): CarPlayEndpoint? {
             poll()?.let { return it }

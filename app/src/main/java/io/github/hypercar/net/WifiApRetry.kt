@@ -17,12 +17,14 @@ internal object WifiApRetry {
     data class Budget(val associationWaitMs: Long, val deadlineMillis: Long, val hintCheckMillis: Long? = null,
         val repeatedFullScan: Boolean = false)
 
-    data class Target(val ap: WifiApHint?, val protocolFrequency: Int? = null, val successfulAp: CarWifiApMemory.AccessPoint? = null) {
-        val bssid: String? get() = successfulAp?.bssid ?: ap?.bssid
+    data class Target(val ap: WifiApHint?, val protocolFrequency: Int? = null, val successfulAp: CarWifiApMemory.AccessPoint? = null,
+        val advertisedBssid: String? = null) {
+        val bssid: String? get() = advertisedBssid ?: successfulAp?.bssid ?: ap?.bssid
         val frequency: Int? get() = protocolFrequency ?: successfulAp?.frequency ?: ap?.takeIf {
             it.ageSeconds <= WifiApHint.MAX_SCAN_AGE_SECONDS && it.frequency in 2400..7125
         }?.frequency
         val source: String get() = when {
+            advertisedBssid != null -> "iap2_ap"
             successfulAp != null -> "successful_ap"
             protocolFrequency != null -> "iap2"
             frequency != null -> "scan"
@@ -37,9 +39,16 @@ internal object WifiApRetry {
         preferSuccessfulAp: Boolean = false, successfulAp: CarWifiApMemory.AccessPoint? = null,
         declaredFrequency: Int? = protocolFrequency,
         fullScanFailure: FallbackDecision? = null, associationInProgress: suspend () -> Boolean = { false },
+        advertisedBssid: String? = null,
         attempt: suspend (Target, Budget) -> T?): T? {
         val started = now()
         val deadline = started + normalWaitMs
+        val advertised = CarWifiApMemory.normalize(advertisedBssid)
+        if (advertised != null) {
+            if (!mayStartRequest()) return null
+            // Search for the exact AP without imposing a potentially ambiguous channel number.
+            return attempt(Target(null, advertisedBssid = advertised), Budget(normalWaitMs, deadline))
+        }
         // Only pin the AP on the first request if its scan agrees with the supplied channel.
         // An exact BSSID can otherwise go straight through Android's cached approval path.
         val confirmed = if (preferSuccessfulAp) matchingSuccessfulAp(successfulAp, declaredFrequency) else null

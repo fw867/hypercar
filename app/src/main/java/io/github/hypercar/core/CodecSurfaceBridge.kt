@@ -24,6 +24,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     private var textureId = 0
     private var overlayId = 0
     private var overlayBounds = FloatArray(4)
+    private var mapNight = false
     private var showOverlay = false
     private var presentedOverlay: Boolean? = null
     private var onPresented: ((Boolean, Int, Int) -> Unit)? = null
@@ -71,9 +72,10 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                 uniform sampler2D toolbar;
                 uniform vec4 bounds;
                 uniform bool showToolbar;
+                uniform float mapBrightness;
                 varying vec2 t;
                 void main(){
-                    vec3 map = texture2D(image,t).rgb;
+                    vec3 map = texture2D(image,t).rgb * mapBrightness;
                     vec2 pixel = gl_FragCoord.xy - bounds.xy;
                     if (showToolbar && all(greaterThanEqual(pixel,vec2(0.))) && all(lessThan(pixel,bounds.zw))) {
                         vec2 uv = pixel / bounds.zw;
@@ -152,6 +154,17 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         worker?.let { it.removeCallbacks(redrawPosition); it.post(redrawPosition) }
     }
 
+    fun setMapNight(night: Boolean) {
+        worker?.post {
+            synchronized(this) {
+                if (texture != null && mapNight != night) {
+                    mapNight = night
+                    if (hasFrame) renderProjection(false)
+                }
+            }
+        }
+    }
+
     fun setOverlayVisible(visible: Boolean) {
         worker?.post {
             synchronized(this) {
@@ -209,6 +222,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             if (projectionFailure != null) {
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, overlayId)
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "mapBrightness"), if (mapNight) .75f else 1f)
                 GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "toolbar"), 1)
                 GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "showToolbar"), if (showOverlay) 1 else 0)
                 GLES20.glUniform4fv(GLES20.glGetUniformLocation(program, "bounds"), 1, overlayBounds, 0)

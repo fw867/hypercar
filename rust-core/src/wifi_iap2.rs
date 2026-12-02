@@ -6,11 +6,14 @@ use std::time::Duration;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch, Notify};
-use crate::{bplist::{self, Value}, rtsp::RtspChannel};
+use crate::{bplist::{self, Value}, rtsp::RtspChannel, shutdown::EngineShutdown};
 
 #[derive(Default)]
 struct Handoff {
     id: u64, ready: bool, health: Option<std::time::Instant>, ready_token: u64, phase: String,
+    rejected: bool,
+    tunnel_recovering: bool,
+    tunnel_reset_cutoff: Option<u64>,
     event_packets: u64, event_bytes: u64, control_packets: u64, control_bytes: u64,
     rtsp_owner: Option<u64>,
     startup_detect: Option<StartupDetect>,
@@ -19,11 +22,14 @@ struct Handoff {
     writes: Vec<i64>,
     hud_replay: HudReplayHistory,
     started_hud_ticket: Option<u64>,
-    ingress: BTreeMap<u64, bool>,
+    ingress: BTreeMap<u64, RestartFence>,
     next_ingress: u64,
-    detect_prefix: usize,
+    link_ingress: LinkIngress,
+    link_established: bool,
+    link_previously_established: bool,
     written_syn_ack: u64,
     channel: Weak<RtspChannel>,
+    shutdown: Weak<EngineShutdown>,
 }
 
 #[derive(Clone, Copy)]
@@ -72,6 +78,159 @@ struct StartupDetect {
     queued: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct RestartFence {
+    reset: bool,
+    established_only: bool,
+}
+
+#[derive(Default)]
+struct LinkIngress {
+    // Each RTSP reader has its own ordered byte stream. Link identity is shared.
+    partial: [Vec<u8>; 2],
+    retired_suffix: [usize; 2],
+    candidate_headers: [VecDeque<usize>; 2],
+    peer_syn: Option<PeerSyn>,
+    peer_syn_ticket: u64,
+}
+
+#[derive(PartialEq, Eq)]
+struct PeerSyn {
+    sequence: u8,
+    offer: Vec<u8>,
+}
+
+impl PeerSyn {
+    fn parse(sequence: u8, payload: &[u8]) -> Option<Self> {
+        // Match Iap2LinkEngine.SynchronizationPayload.decode, including its
+        // ignored link-session alias, so a retransmission compares the same way.
+        if !(13..=778).contains(&payload.len()) || (payload.len() - 10) % 3 != 0 ||
+            payload[0] != 1 || !(1..=127).contains(&payload[1]) || u16::from_be_bytes([payload[2], payload[3]]) < 24 {
+            return None;
+        }
+        let mut offer = payload[..10].to_vec();
+        let mut seen = [false; 256];
+        let mut control = false;
+        for session in payload[10..].chunks_exact(3) {
+            let (id, kind) = (session[0], session[1]);
+            if seen[usize::from(id)] || (kind == 0 && (id == 0 || control)) { return None; }
+            seen[usize::from(id)] = true;
+            control |= kind == 0;
+            if id != 0 { offer.extend_from_slice(session); }
+        }
+        control.then_some(Self { sequence, offer })
+    }
+}
+
+impl LinkIngress {
+    fn retire_partial(&mut self, event: bool) {
+        let lane = usize::from(event);
+        self.candidate_headers[lane].clear();
+        let partial = &mut self.partial[lane];
+        if partial.len() >= 9 && partial.starts_with(&[0xff, 0x5a]) && Self::checksum_valid(&partial[..9]) {
+            self.retired_suffix[lane] = usize::from(u16::from_be_bytes([partial[2], partial[3]])).saturating_sub(partial.len());
+        }
+        partial.clear();
+    }
+
+    fn register(&mut self, ticket: u64, event: bool, bytes: &[u8], defer_initial_detect: bool) -> RestartFence {
+        const HEADER: usize = 9;
+        let mut fence = RestartFence::default();
+        // A checked FF5A header delimits the entire record even when its body
+        // is invalid. Retain at most one incomplete 16-bit-length frame.
+        let lane = usize::from(event);
+        let remaining = &mut self.retired_suffix[lane];
+        let partial = &mut self.partial[lane];
+        let candidates = &mut self.candidate_headers[lane];
+        if *remaining != 0 && bytes.first() == Some(&0xff) { candidates.push_back(partial.len()); }
+        partial.extend_from_slice(bytes);
+        let mut offset = 0;
+        if *remaining != 0 {
+            // A bare Detect (or its prefix) can be file data. Only a checked
+            // replacement header at the boundary can supersede the old length.
+            while let Some(&start) = candidates.front() {
+                if start >= *remaining { break; }
+                let data = &partial[start..];
+                if data == [0xff] || data.starts_with(&[0xff, 0x5a]) {
+                    if data.len() < HEADER {
+                        partial.drain(..start);
+                        *remaining -= start;
+                        for candidate in candidates { *candidate -= start; }
+                        return fence;
+                    }
+                    if u16::from_be_bytes([data[2], data[3]]) >= HEADER as u16 && Self::checksum_valid(&data[..HEADER]) {
+                        offset = start;
+                        *remaining = 0;
+                        break;
+                    }
+                }
+                candidates.pop_front();
+            }
+            candidates.clear();
+            if *remaining != 0 {
+                offset = (*remaining).min(partial.len());
+                *remaining -= offset;
+            }
+        }
+        while offset < partial.len() {
+            let data = &partial[offset..];
+            if data[0] != 0xff {
+                offset += 1;
+            } else if data.len() == 1 {
+                break;
+            } else if data[1] == DETECT[1] {
+                if data.len() < DETECT.len() { break; }
+                if !data.starts_with(&DETECT) {
+                    offset += 1;
+                    continue;
+                }
+                if self.peer_syn.is_some() {
+                    if defer_initial_detect {
+                        fence.established_only = true;
+                    } else {
+                        self.peer_syn = None;
+                        fence.reset = true;
+                    }
+                }
+                offset += DETECT.len();
+            } else if data[1] == 0x5a {
+                if data.len() < HEADER { break; }
+                let length = usize::from(u16::from_be_bytes([data[2], data[3]]));
+                if length < HEADER || !Self::checksum_valid(&data[..HEADER]) {
+                    offset += 1;
+                    continue;
+                }
+                if data.len() < length { break; }
+                if data[7] == 0 {
+                    match data[4] {
+                        0x10 if length == HEADER && self.peer_syn.take().is_some() => fence.reset = true,
+                        0x80 if (HEADER + 14..=HEADER + 779).contains(&length) &&
+                            Self::checksum_valid(&data[HEADER..length]) => {
+                            if let Some(syn) = PeerSyn::parse(data[5], &data[HEADER..length - 1]) {
+                                self.peer_syn_ticket = ticket;
+                                if self.peer_syn.as_ref() != Some(&syn) {
+                                    fence.established_only = true;
+                                    self.peer_syn = Some(syn);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                offset += length;
+            } else {
+                offset += 1;
+            }
+        }
+        partial.drain(..offset);
+        fence
+    }
+
+    fn checksum_valid(bytes: &[u8]) -> bool {
+        bytes.iter().copied().fold(0u8, u8::wrapping_add) == 0
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct TransportReadiness {
     generation: u64,
@@ -97,28 +256,27 @@ impl Handoff {
     fn readiness(&self, id: u64) -> Option<TransportReadiness> {
         (self.id == id && self.rtsp_owner == Some(id)).then_some(TransportReadiness {
             generation: self.ready_token,
-            ready: self.ready,
+            ready: self.ready && !self.restart_pending(),
         })
     }
 
-    fn detect_pending(&self) -> bool { self.ingress.values().any(|&detect| detect) }
+    fn restart_pending(&self) -> bool {
+        self.ingress.values().any(|fence| fence.reset || (fence.established_only && self.link_established))
+    }
 
-    fn register_ingress(&mut self, data: &[u8]) -> u64 {
-        // Fence a possible DETECT across command boundaries. Kotlin checks link framing.
-        let mut detect = false;
-        for &byte in data {
-            if byte == DETECT[self.detect_prefix] {
-                self.detect_prefix += 1;
-                if self.detect_prefix == DETECT.len() {
-                    detect = true;
-                    self.detect_prefix = 0;
-                }
-            } else {
-                self.detect_prefix = usize::from(byte == DETECT[0]);
-            }
-        }
+    fn note_established(&mut self) {
+        self.link_established = true;
+        self.link_previously_established = true;
+    }
+
+    fn register_ingress(&mut self, event: bool, data: &[u8]) -> u64 {
+        let defer_initial_detect = self.startup_detect.is_some() && !self.link_previously_established;
         self.next_ingress += 1;
-        self.ingress.insert(self.next_ingress, detect);
+        let fence = self.link_ingress.register(self.next_ingress, event, data, defer_initial_detect);
+        if fence.reset || (fence.established_only && self.link_established) {
+            self.link_ingress.retire_partial(!event);
+        }
+        self.ingress.insert(self.next_ingress, fence);
         self.next_ingress
     }
 
@@ -150,10 +308,22 @@ pub fn set_phase(id: u64, phase: &str) {
 pub fn phase(id: u64) -> String {
     let s=HANDOFF.lock();
     if id==0 { "WAIT_SESSION".into() } else if s.id!=id { "STOPPED".into() }
-    else if s.ready { "READY_TRANSPORT".into() } else if s.phase.is_empty() { "WAIT_PEER".into() } else { s.phase.clone() }
+    else if s.readiness(id).is_some_and(|state| state.ready) { "READY_TRANSPORT".into() }
+    else if s.phase.is_empty() { "WAIT_PEER".into() } else { s.phase.clone() }
 }
+
+fn transport_state(id: Option<u64>) -> Option<(TransportReadiness, Option<std::time::Instant>)> {
+    let (view, channel) = {
+        let state = HANDOFF.lock();
+        ((state.readiness(id.unwrap_or(state.id))?, state.health), state.channel.upgrade())
+    };
+    // RTSP gates take the session lock before HANDOFF. Read the channel after releasing HANDOFF.
+    if channel.is_some_and(|channel| !channel.session_is_live()) { return None; }
+    Some(view)
+}
+
 pub(crate) fn transport_readiness(id: u64) -> Option<TransportReadiness> {
-    HANDOFF.lock().readiness(id)
+    transport_state(Some(id)).map(|(readiness, _)| readiness)
 }
 
 pub(crate) fn transport_ready(id: u64) -> bool {
@@ -170,7 +340,7 @@ pub(crate) async fn watch_media_attempt<T>(snapshot: impl Fn() -> Option<Transpo
     let before = snapshot();
     let result = attempt.await;
     let crossed_readiness = before.zip(snapshot()).is_some_and(|(before, after)|
-        !before.ready || before.generation != after.generation);
+        !before.ready || !after.ready || before.generation != after.generation);
     (result, crossed_readiness)
 }
 /// Readiness is a local write barrier, not certificate/signature verification.
@@ -204,6 +374,13 @@ pub fn mark_ready_generation(id: u64, generation: Option<u64>, ready: bool) -> b
         }
         if !ready {
             state.ready = false;
+            if state.rejected && !state.ingress.contains_key(&state.link_ingress.peer_syn_ticket) {
+                // A local rejection discards an adopted offer. A SYN still in
+                // the ingress queue can be adopted by the replacement link.
+                state.link_ingress.peer_syn = None;
+            }
+            state.rejected = false;
+            state.link_established = false;
             state.ready_token = state.ready_token.wrapping_add(1);
             state.cancelled_writes.clear();
             state.completed_cancellable = 0;
@@ -214,7 +391,8 @@ pub fn mark_ready_generation(id: u64, generation: Option<u64>, ready: bool) -> b
             wake_writer();
             return true;
         }
-        if state.rtsp_owner != Some(id) { return false; }
+        if state.rtsp_owner != Some(id) || state.rejected || state.tunnel_recovering { return false; }
+        state.note_established();
         state.ready_token
     };
     // FIFO barrier: only become transport-ready after earlier authentication/greeting writes.
@@ -224,21 +402,27 @@ pub fn mark_ready_generation(id: u64, generation: Option<u64>, ready: bool) -> b
 fn ready_written(id: u64, token: u64) -> bool {
     let reached_at = {
         let mut state = HANDOFF.lock();
-        if state.id != id || state.rtsp_owner != Some(id) || state.ready_token != token || state.detect_pending() { None }
-        else { state.ready=true; Some(crate::timing::monotonic_nanos() / 1_000_000) }
+        if !write_is_current(&state, id, token, false) { return false; }
+        state.note_established();
+        if state.restart_pending() { return false; }
+        state.ready = true;
+        crate::timing::monotonic_nanos() / 1_000_000
     };
-    if let Some(mono_ms) = reached_at {
-        crate::emit_hid_log(&format!("HFP-NATIVE: wifi_iap2_ready mono_ms={mono_ms} iap={id} generation={token}"));
-        crate::emit_log(&format!("WIFI-IAP#{id}: READY transport barrier reached (peer authentication acceptance is separate)"));
-    }
-    reached_at.is_some()
+    crate::emit_hid_log(&format!("HFP-NATIVE: wifi_iap2_ready mono_ms={reached_at} iap={id} generation={token}"));
+    crate::emit_log(&format!("WIFI-IAP#{id}: READY transport barrier reached (peer authentication acceptance is separate)"));
+    true
 }
 pub fn feedback(id: u64, healthy: bool) { let mut s = HANDOFF.lock(); if s.id == id { s.health = if healthy { Some(std::time::Instant::now()) } else { None }; } }
 pub fn can_keep_session() -> bool {
-    let s = HANDOFF.lock(); s.id != 0 && s.ready && s.health.map(|t| t.elapsed() < Duration::from_secs(5)).unwrap_or(false)
+    can_keep(None)
 }
 pub fn can_keep_generation(id: u64) -> bool {
-    let s = HANDOFF.lock(); s.id == id && s.ready && s.health.map(|t| t.elapsed() < Duration::from_secs(5)).unwrap_or(false)
+    can_keep(Some(id))
+}
+fn can_keep(id: Option<u64>) -> bool {
+    transport_state(id).is_some_and(|(readiness, health)| {
+        readiness.ready && health.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+    })
 }
 fn clear_handoff(id: u64) { HANDOFF.lock().clear_writer(id); wake_writer(); }
 
@@ -262,11 +446,14 @@ pub fn command_bytes(command: &Value) -> Option<&[u8]> {
 
 struct IngressFrame {
     event: bool, bytes: Vec<u8>, ticket: u64, written_syn_ack: u64, count: u64,
+    received_at_ms: u64,
 }
 
 impl IngressFrame {
     fn register(&mut self, handoff: &mut Handoff) {
-        self.ticket = handoff.register_ingress(&self.bytes);
+        // Publish the arrival time with its ticket so expiry cannot race an unregistered timestamp.
+        self.received_at_ms = crate::timing::monotonic_nanos() / 1_000_000;
+        self.ticket = handoff.register_ingress(self.event, &self.bytes);
         self.written_syn_ack = handoff.written_syn_ack;
         let (count, bytes) = if self.event {
             (&mut handoff.event_packets, &mut handoff.event_bytes)
@@ -298,17 +485,22 @@ impl Ingress {
     pub(crate) fn queue(&self, event: bool, bytes: &[u8]) {
         let mut ingress = self.state.lock();
         if ingress.stopped || ingress.overflow { return; }
+        let mut bound = ingress.owner.map(|id| (id, HANDOFF.lock()));
+        if bound.as_ref().is_some_and(|(id, state)|
+            state.id != *id || state.rtsp_owner != Some(*id) || state.tunnel_recovering) {
+            return;
+        }
         if ingress.frames.len() >= 64 {
             ingress.overflow = true;
         } else {
-            let mut frame = IngressFrame { event, bytes: bytes.to_vec(), ticket: 0, written_syn_ack: 0, count: 0 };
-            if let Some(id) = ingress.owner {
-                let mut handoff = HANDOFF.lock();
-                if handoff.id != id || handoff.rtsp_owner != Some(id) { return; }
-                frame.register(&mut handoff);
+            let mut frame = IngressFrame { event, bytes: bytes.to_vec(), ticket: 0, written_syn_ack: 0, count: 0,
+                received_at_ms: 0 };
+            if let Some((_, handoff)) = &mut bound {
+                frame.register(handoff);
             }
             ingress.frames.push_back(frame);
         }
+        drop(bound);
         drop(ingress);
         wake_writer();
         self.wake.notify_one();
@@ -326,6 +518,28 @@ impl Ingress {
         if handoff.id == id && handoff.rtsp_owner == Some(id) {
             for frame in &mut ingress.frames { frame.register(&mut handoff); }
         }
+    }
+
+    fn set_tunnel_recovering(&self, id: u64, recovering: bool) -> bool {
+        let mut ingress = self.state.lock();
+        let mut state = HANDOFF.lock();
+        if ingress.owner != Some(id) || ingress.stopped || state.id != id || state.rtsp_owner != Some(id) {
+            return false;
+        }
+        state.tunnel_recovering = recovering;
+        if recovering {
+            state.ready = false;
+            state.rejected = true; // Reuse the Kotlin link reset and require fresh peer synchronization.
+            state.tunnel_reset_cutoff = Some(state.next_ingress);
+            state.link_ingress = LinkIngress::default();
+            for frame in ingress.frames.drain(..) {
+                state.ingress.remove(&frame.ticket);
+            }
+        }
+        drop(state);
+        drop(ingress);
+        wake_writer();
+        true
     }
 
     fn close(&self, id: u64) {
@@ -359,7 +573,7 @@ impl Ingress {
                 crate::emit_log(&format!("WIFI-IAP#{id}: ingress source={source} count={} bytes={}; payload omitted",
                     frame.count, frame.bytes.len()));
             }
-            if !crate::emit_iap2_ingress(id, frame.ticket, frame.written_syn_ack, &frame.bytes) {
+            if !crate::emit_iap2_ingress(id, frame.ticket, frame.written_syn_ack, frame.received_at_ms, &frame.bytes, frame.event) {
                 finish_ingress(id, frame.ticket);
             }
         }
@@ -443,8 +657,8 @@ async fn run_control_ingress(
         } else {
             let kind=command.get("type").and_then(Value::as_str).unwrap_or("unknown");
             // updateViewArea is applied once by the RTSP reader on either socket.
-            if matches!(kind, "showUI" | "stopUI" | "setLimitedUI" | "accessoryGiveFocus" |
-                "forceKeyFrame" | "requestUI" | "changeUIContext" | "setNightMode") {
+            if matches!(kind, "showUI" | "stopUI" | "setLimitedUI" | "accessoryGiveFocus" | "accessoryAcquireFocus" |
+                "forceKeyFrame" | "requestUI" | "changeUIContext" | "setNightMode" | "uiAppearanceUpdate" | "mapAppearanceUpdate") {
                 if message.received_at >= ui_since { ui(message); }
                 continue;
             }
@@ -521,19 +735,24 @@ pub fn peer_syn_accepted(id: u64) {
 }
 
 pub fn queue_startup_detect(id: u64, generation: u64) -> bool {
-    {
-        let mut handoff = HANDOFF.lock();
-        if handoff.ready_token != generation || handoff.rtsp_owner != Some(id) { return false; }
-        let Some(detect) = handoff.startup_detect_for(id) else { return false; };
-        if !detect.screen_setup_seen || detect.peer_syn_seen || detect.queued { return false; }
-        detect.queued = true;
-    }
-    OUTPUT.lock().as_ref().filter(|(current, _)| *current == id)
-        .is_some_and(|(_, tx)| tx.try_send(Outbound::StartupDetect(generation)).is_ok())
+    let sender = OUTPUT.lock().as_ref().filter(|(current, _)| *current == id).map(|(_, tx)| tx.clone());
+    let Some(sender) = sender else { return false; };
+    let mut handoff = HANDOFF.lock();
+    if !write_is_current(&handoff, id, generation, true) { return false; }
+    let Some(detect) = handoff.startup_detect_for(id) else { return false; };
+    if !detect.screen_setup_seen || detect.queued { return false; }
+    detect.queued = sender.try_send(Outbound::StartupDetect(generation)).is_ok();
+    detect.queued
 }
 
 pub fn send_capacity(id: u64, generation: u64) -> Option<usize> {
-    if !current_write(id, generation, false) { return None; }
+    {
+        let state = HANDOFF.lock();
+        if state.id == id && state.rtsp_owner == Some(id) && state.ready_token == generation && state.tunnel_recovering {
+            return Some(0);
+        }
+        if !write_is_current(&state, id, generation, false) { return None; }
+    }
     OUTPUT.lock().as_ref().filter(|(current, _)| *current == id)
         .map(|(_, tx)| tx.capacity())
 }
@@ -543,9 +762,33 @@ fn current_write(id: u64, token: u64, startup_detect: bool) -> bool {
 }
 
 fn write_is_current(state: &Handoff, id: u64, token: u64, startup_detect: bool) -> bool {
-    state.id == id && state.rtsp_owner == Some(id) && state.ready_token == token &&
+    state.id == id && state.rtsp_owner == Some(id) && state.ready_token == token && !state.rejected && !state.tunnel_recovering &&
         (!startup_detect || state.startup_detect.as_ref().is_some_and(|detect| !detect.peer_syn_seen))
 }
+
+pub(crate) fn reject_command(id: u64, generation: u64) -> bool {
+    let mut state = HANDOFF.lock();
+    if !write_is_current(&state, id, generation, false) { return false; }
+    state.rejected = true;
+    state.ready = false;
+    drop(state);
+    wake_writer();
+    true
+}
+
+/// -2 means unchanged, -1 means in-band RTSP rejection, and a nonnegative
+/// value is the last ingress ticket from an abandoned type 130 transport.
+pub fn transport_rejection(id: u64, generation: u64, seen_cutoff: i64) -> i64 {
+    let state = HANDOFF.lock();
+    if state.id != id || state.rtsp_owner != Some(id) { return -2; }
+    if let Some(cutoff) = state.tunnel_reset_cutoff.map(|ticket| ticket as i64).filter(|&ticket| ticket > seen_cutoff) {
+        return cutoff;
+    }
+    if state.ready_token == generation && state.rejected { -1 } else { -2 }
+}
+
+#[cfg(test)]
+fn command_rejected(id: u64, generation: u64) -> bool { transport_rejection(id, generation, i64::MAX) == -1 }
 
 pub(crate) struct WriteStart {
     id: u64, generation: u64, startup_detect: bool, ticket: i64,
@@ -557,6 +800,13 @@ pub(crate) struct WriteStart {
 }
 
 impl WriteStart {
+    pub(crate) fn identity(&self) -> (u64, u64) { (self.id, self.generation) }
+
+    fn shutdown(&self) -> Option<Arc<EngineShutdown>> {
+        let state = HANDOFF.lock();
+        (state.id == self.id).then(|| state.shutdown.upgrade()).flatten()
+    }
+
     fn allowed(&self, state: &Handoff) -> bool {
         write_is_current(state, self.id, self.generation, self.startup_detect) &&
             (self.first_write_deadline == 0 || crate::timing::monotonic_nanos() / 1_000_000 < self.first_write_deadline) &&
@@ -564,6 +814,16 @@ impl WriteStart {
     }
 
     pub(crate) async fn cancelled(&self) {
+        let retired = self.wait_until_retired();
+        let Some(shutdown) = self.shutdown() else { return retired.await; };
+        tokio::select! {
+            biased;
+            _ = shutdown.wait() => (),
+            _ = retired => (),
+        }
+    }
+
+    async fn wait_until_retired(&self) {
         let mut changes = WRITE_CHANGED.subscribe();
         while self.allowed(&HANDOFF.lock()) {
             if self.first_write_deadline == 0 {
@@ -579,7 +839,7 @@ impl WriteStart {
     }
 
     fn blocked_by_ingress(&self, state: &Handoff) -> bool {
-        state.detect_pending()
+        state.restart_pending()
     }
 
     async fn wait_for_ingress(&self) -> bool {
@@ -594,7 +854,8 @@ impl WriteStart {
         }
     }
 
-    fn try_first_write(&self, remaining: usize, write: impl FnOnce() -> std::io::Result<usize>) -> Option<std::io::Result<usize>> {
+    fn try_first_write_while(&self, remaining: usize, write: impl FnOnce() -> std::io::Result<usize>,
+        control: Option<&RtspChannel>) -> Option<std::io::Result<usize>> {
         // Acquire the source read stamp before HANDOFF and release it after this
         // nonblocking write attempt, so route publication and byte one are ordered.
         let _hud_permit = if let Some(revoked) = self.hud_start.as_ref().filter(|_| !self.live_first) {
@@ -606,30 +867,39 @@ impl WriteStart {
                 }
             }
         } else { None };
-        if let Some(replay) = self.hud_replay {
-            let channel = {
-                let state = HANDOFF.lock();
-                if !self.allowed(&state) { return None; }
-                state.channel.upgrade()
-            };
-            // Receiver-native navigation admission and the replay's first byte share
-            // the same gate. Ordinary HUD and continuations use the existing path.
-            let result = channel.and_then(|channel| {
-                let write = |_| self.write_if_current(remaining, write);
-                if replay.grant.is_some() { channel.with_hud_lane_grant(replay.route, replay.grant, write) }
-                else { channel.with_navigation_grant(replay.route, None, write) }
-            });
-            if result.is_none() {
-                if let Some(revoked) = self.hud_start.as_ref() { revoked.store(true, Ordering::Release); }
+        let attempt = || {
+            if let Some(replay) = self.hud_replay {
+                let channel = {
+                    let state = HANDOFF.lock();
+                    if !self.allowed(&state) { return None; }
+                    state.channel.upgrade()
+                };
+                // Receiver-native navigation admission and the replay's first byte share
+                // the same gate. Ordinary HUD and continuations use the existing path.
+                let result = channel.and_then(|channel| {
+                    let write = |_| self.write_if_current(remaining, write);
+                    if replay.grant.is_some() { channel.with_hud_lane_grant(replay.route, replay.grant, write) }
+                    else { channel.with_navigation_grant(replay.route, None, write) }
+                });
+                if result.is_none() {
+                    if let Some(revoked) = self.hud_start.as_ref() { revoked.store(true, Ordering::Release); }
+                }
+                return result.flatten();
             }
-            return result.flatten();
+            match control {
+                Some(control) => control.while_session_live(|| self.write_if_current(remaining, write)).flatten(),
+                None => self.write_if_current(remaining, write),
+            }
+        };
+        match self.shutdown() {
+            Some(shutdown) => shutdown.while_running(attempt).flatten(),
+            None => attempt(),
         }
-        self.write_if_current(remaining, write)
     }
 
     fn write_if_current(&self, remaining: usize, write: impl FnOnce() -> std::io::Result<usize>)
         -> Option<std::io::Result<usize>> {
-        // A single non-blocking socket attempt shares the lock with DETECT and cancellation.
+        // A single nonblocking socket attempt shares the lock with ingress and cancellation.
         let mut state = HANDOFF.lock();
         if !self.allowed(&state) { return None; }
         if self.blocked_by_ingress(&state) {
@@ -660,22 +930,34 @@ impl WriteStart {
 
     pub(crate) async fn prefix<F, Fut>(
         &self, wire_len: usize, writable: F, write: impl Fn() -> std::io::Result<usize>,
+        control: Option<&RtspChannel>,
     ) -> std::io::Result<Option<usize>>
     where F: Fn() -> Fut, Fut: std::future::Future<Output = std::io::Result<()>> {
-        loop {
-            if !self.wait_for_ingress().await { return Ok(None); }
-            tokio::select! {
-                biased;
-                _ = self.cancelled() => return Ok(None),
-                result = writable() => result?,
+        let start = async {
+            loop {
+                if !self.wait_for_ingress().await { return Ok(None); }
+                writable().await?;
+                match self.try_first_write_while(wire_len, &write, control) {
+                    None => return Ok(None),
+                    Some(Ok(0)) => return Err(std::io::ErrorKind::WriteZero.into()),
+                    Some(Ok(count)) => return Ok(Some(count)),
+                    Some(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Some(Err(error)) => return Err(error),
+                }
             }
-            match self.try_first_write(wire_len, &write) {
-                None => return Ok(None),
-                Some(Ok(0)) => return Err(std::io::ErrorKind::WriteZero.into()),
-                Some(Ok(count)) => return Ok(Some(count)),
-                Some(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Some(Err(error)) => return Err(error),
+        };
+        let rtsp_ended = async {
+            match control {
+                Some(control) => control.wait_for_session_end().await,
+                None => std::future::pending().await,
             }
+        };
+        // A waiting POST can own the control writer. Release it for TEARDOWN.
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => Ok(None),
+            _ = rtsp_ended => Ok(None),
+            result = start => result,
         }
     }
 
@@ -751,7 +1033,7 @@ pub fn cancel_pending_start(id: u64, generation: u64, ticket: u64) {
 pub fn take_write_completions(id: u64, generation: u64) -> Vec<i64> {
     let mut state = HANDOFF.lock();
     if !write_is_current(&state, id, generation, false) { return Vec::new(); }
-    if state.detect_pending() { return Vec::new(); }
+    if state.restart_pending() { return Vec::new(); }
     std::mem::take(&mut state.writes)
 }
 
@@ -764,7 +1046,15 @@ pub fn send_packet(id: u64, generation: u64, data: Vec<u8>, hud_message_id: i32,
     ticket: i64, hud_first: bool, first_write_deadline: u64, live_first: bool, replay_target: Option<(u64, u16)>,
     lane_authority: Option<(u64, u64)>) -> bool {
     if data.is_empty() || data.len() > 65535 { return false; }
-    if !current_write(id, generation, false) { return false; }
+    {
+        let mut state = HANDOFF.lock();
+        if !write_is_current(&state, id, generation, false) { return false; }
+        // The passive Kotlin engine only emits ordinary link frames in NORMAL.
+        // Publish this before exposing the first such frame to the socket writer.
+        if data.starts_with(&[0xff, 0x5a]) && data.get(4).is_some_and(|control| control & 0x80 == 0) {
+            state.note_established();
+        }
+    }
     let hud = match (hud_message_id, data.get(5)) {
         (0x5201 | 0x5202 | 0x5204, Some(&seq)) if hud_serial > 0 => Some(crate::rtsp::HudPostTrace {
             link_id: id, message_id: hud_message_id as u16, seq, serial: hud_serial as u64,
@@ -794,38 +1084,119 @@ pub struct WifiIap2 {
     ingress_task: tokio::task::JoinHandle<()>,
 }
 
+async fn open_type_130(
+    id: u64, target: crate::iap2_tunnel::Target, channel: &Arc<RtspChannel>, shutdown: &Arc<EngineShutdown>,
+) -> Option<Result<crate::iap2_tunnel::Tunnel, crate::iap2_tunnel::OpenError>> {
+    let replaced = async {
+        let mut changes = WRITE_CHANGED.subscribe();
+        while while_rtsp_live(id, || ()).is_some() {
+            if changes.changed().await.is_err() { break; }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.wait() => None,
+        _ = channel.wait_for_session_end() => None,
+        _ = replaced => None,
+        result = target.open(channel.clone(), shutdown.clone()) => Some(result),
+    }
+}
+
 impl WifiIap2 {
-    pub fn start(channel: Arc<RtspChannel>, device: &str, device_name: &str, profile_id: &str, stop: Arc<Notify>,
+    pub(crate) const DRAIN_BUDGET: Duration = Duration::from_secs(3);
+
+    pub(crate) async fn drain_until(&mut self, deadline: tokio::time::Instant) {
+        let _ = tokio::time::timeout_at(deadline, &mut self.task).await;
+    }
+
+    pub fn start(channel: Arc<RtspChannel>, device: &str, device_name: &str, profile_id: &str, shutdown: Arc<EngineShutdown>,
         tunnel: Option<crate::iap2_tunnel::Target>) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::channel::<Outbound>(64);
         *OUTPUT.lock() = Some((id, tx));
         let mut handoff = Handoff::new_session(id);
         handoff.channel = Arc::downgrade(&channel);
+        handoff.shutdown = Arc::downgrade(&shutdown);
         if profile_id == "audi_mib3" { handoff.startup_detect = Some(StartupDetect::default()); }
         *HANDOFF.lock() = handoff;
         let ingress = channel.iap_ingress();
         ingress.bind(id);
+        let writer_ingress = ingress.clone();
         let trace_library = profile_id == "toyota_wildlander";
         if trace_library { crate::emit_log(&format!("IAP2-LIBRARY: WIFI-IAP#{id} RTSP#{} bound", channel.trace_id())); }
         wake_writer();
         let task = crate::callback_context::spawn(async move {
-            let mut tunnel = if let Some(target) = tunnel {
-                let result = tokio::select! { _ = stop.notified() => None, result = target.open(&channel) => Some(result) };
+            let finish_writer = || {
+                close_output(id);
+                clear_handoff(id);
+                crate::emit_iap2_stop(id);
+            };
+            let mut active_tunnel = if let Some(target) = &tunnel {
+                let result = open_type_130(id, target.clone(), &channel, &shutdown).await;
                 match result {
                     Some(Ok(tunnel)) => Some(tunnel),
-                    Some(Err(error)) => {
-                        crate::emit_log(&format!("WIFI-IAP#{id}: type 130 unavailable: {error}; using RTSP commands"));
+                    Some(Err(error)) if error.allows_fallback => {
+                        crate::emit_log(&format!("WIFI-IAP#{id}: type 130 unavailable: {}; using RTSP commands", error.message));
                         None
                     }
-                    None => return,
+                    Some(Err(error)) => {
+                        crate::emit_log(&format!("WIFI-IAP#{id}: type 130 unavailable: {}; RTSP iAP fallback disabled", error.message));
+                        finish_writer();
+                        return;
+                    }
+                    None => {
+                        finish_writer();
+                        return;
+                    }
                 }
             } else { None };
             let mut sent = 0u64;
             let mut last_written = String::from("none");
+            let mut tunnel_reopened = false;
+            let mut tunnel_failure = None;
             loop {
+                if shutdown.requested() { break; }
+                if let Some(error) = tunnel_failure.take() {
+                    crate::emit_log(&format!("WIFI-IAP#{id}: type 130 transport failed: {error}"));
+                    if !writer_ingress.set_tunnel_recovering(id, true) || tunnel_reopened { break; }
+                    let (Some(old), Some(target)) = (active_tunnel.take(), tunnel.as_ref()) else { break; };
+                    let retired = tokio::select! {
+                        biased;
+                        _ = shutdown.wait() => break,
+                        _ = channel.wait_for_session_end() => break,
+                        result = old.retire() => result,
+                    };
+                    if let Err(error) = retired {
+                        crate::emit_log(&format!("WIFI-IAP#{id}: type 130 recovery stopped: {error}"));
+                        break;
+                    }
+                    if !writer_ingress.set_tunnel_recovering(id, false) { break; }
+                    match open_type_130(id, target.clone(), &channel, &shutdown).await {
+                        Some(Ok(reopened)) => {
+                            active_tunnel = Some(reopened);
+                            tunnel_reopened = true;
+                        }
+                        Some(Err(error)) => {
+                            crate::emit_log(&format!("WIFI-IAP#{id}: type 130 reopen failed: {}", error.message));
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                let failed_tunnel = async {
+                    match active_tunnel.as_ref() {
+                        Some(tunnel) => tunnel.wait_for_failure().await,
+                        None => std::future::pending().await,
+                    }
+                };
                 let data = tokio::select! {
-                    _ = stop.notified() => break,
+                    biased;
+                    _ = shutdown.wait() => break,
+                    _ = channel.wait_for_session_end() => break,
+                    error = failed_tunnel => {
+                        tunnel_failure = Some(error);
+                        continue;
+                    },
                     bytes = rx.recv() => match bytes { Some(b) => b, None => break },
                 };
                 let (token, data, hud, startup_detect, ticket, hud_first, first_write_deadline, live_first, hud_replay) = match data {
@@ -839,7 +1210,12 @@ impl WifiIap2 {
                                 if ready_written(id, token) { break; }
                             }
                         };
-                        tokio::select! { _ = stop.notified() => break, _ = publish => {} }
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.wait() => break,
+                            _ = channel.wait_for_session_end() => break,
+                            _ = publish => {}
+                        }
                         continue;
                     }
                     Outbound::StartupDetect(token) => (token, DETECT.to_vec(), None, true, 0, false, 0, false, None),
@@ -855,19 +1231,17 @@ impl WifiIap2 {
                         crate::rtsp::LibraryPostTrace { link: id, generation: token, message, seq: data[5] }
                     })
                 } else { None };
-                if let Some(tunnel) = tunnel.as_mut() {
-                    let write = tokio::select! {
-                        _ = stop.notified() => break,
-                        result = tunnel.write_guarded(&data, Some(&start)) => result,
-                    };
-                    match write {
+                if let Some(tunnel) = active_tunnel.as_mut() {
+                    // Only the prefix is cancellable. Finish a started encrypted record
+                    // within the tunnel write timeout before allowing teardown.
+                    match tunnel.write_guarded(&data, Some(&start)).await {
                         Ok(written) => {
                             if !written { start.complete(false); }
                             if !written { continue; }
                         }
                         Err(error) => {
-                            crate::emit_log(&format!("WIFI-IAP#{id}: type 130 transport failed: {error}"));
-                            break;
+                            tunnel_failure = Some(error);
+                            continue;
                         }
                     }
                     sent += 1;
@@ -913,9 +1287,7 @@ impl WifiIap2 {
                 }
             }
             crate::emit_log(&format!("WIFI-IAP#{id}: writer ended written_frames={sent} output_pending={} last_written=[{last_written}]; queue acceptance is not socket write or peer acceptance",rx.len()));
-            close_output(id);
-            clear_handoff(id);
-            crate::emit_iap2_stop(id);
+            finish_writer();
         });
         crate::emit_iap2_start(id, device, device_name, profile_id);
         let receive = ingress.clone();
@@ -937,9 +1309,15 @@ impl Drop for WifiIap2 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    static OUTPUT_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    pub(crate) static OUTPUT_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    impl WriteStart {
+        fn try_first_write(&self, remaining: usize, write: impl FnOnce() -> std::io::Result<usize>) -> Option<std::io::Result<usize>> {
+            self.try_first_write_while(remaining, write, None)
+        }
+    }
+
     #[test]
     fn writer_failure_preserves_exactly_one_rtsp_end_for_the_current_session() {
         let mut state = Handoff::new_session(17);
@@ -969,6 +1347,117 @@ mod tests {
     fn iap(data:Vec<u8>)->Vec<u8> {
         bplist::encode(&Value::dict(vec![("type",Value::str("iAPSendMessage")),("params",Value::dict(vec![("data",Value::Data(data))]))]))
     }
+
+    #[tokio::test]
+    async fn local_stop_withdraws_queued_iap_posts_and_preserves_teardown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (read, write) = local.into_split();
+        let (channel, _inbound) = RtspChannel::spawn(read, write, None);
+        let shutdown = Arc::new(EngineShutdown::new());
+        let link = WifiIap2::start(channel.clone(), "test", "test", "", shutdown.clone(), None);
+        let held = channel.hold_writer_for_test().await;
+        let before = channel.last_cseq_for_test();
+        for _ in 0..2 {
+            assert!(send(link.id, 0, DETECT.to_vec(), 0, 0));
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while channel.last_cseq_for_test() == before { tokio::task::yield_now().await; }
+        }).await.expect("ordinary iAP POST did not queue behind the writer lock");
+        shutdown.request(true);
+        assert!(channel.session_is_live());
+        drop(held);
+
+        let teardown = channel.request("TEARDOWN", "/", &[], "", &[], Duration::from_secs(1));
+        let answer = async {
+            let requests = tokio::time::timeout(Duration::from_secs(1), async {
+                let mut pending = Vec::new();
+                loop {
+                    let mut bytes = [0; 1024];
+                    let count = peer.read(&mut bytes).await.unwrap();
+                    assert!(count > 0);
+                    pending.extend_from_slice(&bytes[..count]);
+                    let requests = crate::rtsp::parse_rtsp_messages(&mut pending).unwrap();
+                    if !requests.is_empty() { break requests; }
+                }
+            }).await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let request = &requests[0];
+            assert_eq!(request.first_line, "TEARDOWN / RTSP/1.0");
+            let cseq = request.cseq().unwrap();
+            peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n").as_bytes()).await.unwrap();
+        };
+        let (response, ()) = tokio::join!(teardown, answer);
+        assert_eq!(response.unwrap().status(), 200);
+        assert!(tokio::time::timeout(Duration::from_millis(30), peer.read(&mut [0])).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn local_stop_fences_the_next_record_and_allows_a_started_record_to_finish() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let shutdown = Arc::new(EngineShutdown::new());
+        let id = 793;
+        let mut state = Handoff::new_session(id);
+        state.shutdown = Arc::downgrade(&shutdown);
+        *HANDOFF.lock() = state;
+        let start = WriteStart { id, generation: 0, startup_detect: false, ticket: 4, syn_ack: false,
+            hud_start: None, first_write_deadline: 0, live_first: false, hud_replay: None };
+        assert_eq!(start.try_first_write(2, || Ok(1)).unwrap().unwrap(), 1);
+        shutdown.request(true);
+        assert!(start.try_first_write(2, || panic!("a stopped first byte reached the socket")).is_none());
+        start.finish_tracked(2, 1, || std::future::ready(Ok(())), |offset| {
+            assert_eq!(offset, 1);
+            Ok(1)
+        }).await.unwrap();
+        assert_eq!(take_write_completions(id, 0)[0], 4);
+        clear_handoff(id);
+    }
+
+    #[tokio::test]
+    async fn peer_teardown_fences_iap_on_the_other_socket_before_handoff_retirement() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut car_control, _) = listener.accept().await.unwrap();
+        let (r, w) = socket.into_split();
+        let (control, mut inbound) = RtspChannel::spawn(r, w, None);
+        control.set_session_uri(crate::rtsp_uri::SessionUri::new("127.0.0.1", 77).unwrap()).unwrap();
+        let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut car_event, _) = listener.accept().await.unwrap();
+        let (r, w) = socket.into_split();
+        let (_event, _event_inbound) = control.spawn_event(r, w, None, Arc::new(|_, _| {}));
+        let id = 792;
+        let mut state = Handoff::new_session(id);
+        state.channel = Arc::downgrade(&control);
+        *HANDOFF.lock() = state;
+        let iap_ingress = control.iap_ingress();
+        iap_ingress.bind(id);
+        assert!(ready_written(id, 0));
+        feedback(id, true);
+        assert!(can_keep_generation(id));
+
+        car_event.write_all(b"TEARDOWN / RTSP/1.0\r\nCSeq: 1\r\n\r\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), control.wait_for_session_end()).await.unwrap();
+        assert!(while_rtsp_live(id, || ()).is_some());
+
+        let body = iap(DETECT.to_vec());
+        car_control.write_all(format!("POST /command RTSP/1.0\r\nCSeq: 2\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+        car_control.write_all(&body).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), inbound.recv()).await.unwrap().unwrap();
+        let start = WriteStart { id, generation: 0, startup_detect: false, ticket: 0, syn_ack: false,
+            hud_start: None, first_write_deadline: 0, live_first: false, hud_replay: None };
+        let written = control.post_guarded("/command", &body, "application/x-apple-binary-plist", None, Some(&start)).await.unwrap();
+        let control_packets = HANDOFF.lock().control_packets;
+        let kept = can_keep_generation(id);
+        iap_ingress.close(id);
+        clear_handoff(id);
+        assert_eq!((control_packets, written, kept), (0, None, false));
+    }
     #[tokio::test]
     async fn acknowledged_control_ui_reaches_the_session_dispatcher_in_order() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -980,10 +1469,11 @@ mod tests {
         let (to_dispatch, mut ui) = mpsc::unbounded_channel();
         let receiver = tokio::spawn(run_control_ingress(requests, 1, Arc::new(Notify::new()), std::time::Instant::now(), || true,
             |_| panic!("unexpected iAP"), move |message| { to_dispatch.send(message).unwrap(); }));
-        let expected = ["setLimitedUI","showUI","forceKeyFrame","stopUI","accessoryGiveFocus","requestUI","setNightMode"];
+        let expected = ["setLimitedUI","showUI","forceKeyFrame","stopUI","accessoryGiveFocus","accessoryAcquireFocus","requestUI","setNightMode","uiAppearanceUpdate","mapAppearanceUpdate"];
         for (seq, kind) in expected.iter().enumerate() {
             let body = bplist::encode(&Value::dict(vec![("type", Value::str(kind)),("params",Value::dict(vec![
-                ("uuid",Value::str("target")), ("nightMode",Value::bool(true)), ("limitedUI", Value::bool(true))
+                ("uuid",Value::str("target")), ("nightMode",Value::bool(true)), ("limitedUI", Value::bool(true)),
+                ("appearanceMode", Value::int(1)), ("appearanceSetting", Value::int(0))
             ]))]));
             peer.write_all(format!("POST /command RTSP/1.0\r\nCSeq: {seq}\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
             peer.write_all(&body).await.unwrap();
@@ -1050,6 +1540,69 @@ mod tests {
         assert_eq!(delivered,vec![payload]);
     }
     #[tokio::test]
+    async fn explicit_command_rejection_retires_only_its_current_iap_generation() {
+        let _test_lock = OUTPUT_TEST_LOCK.lock();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn receive(peer: &mut tokio::net::TcpStream) -> crate::rtsp::RtspMessage {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut data = Vec::new();
+                let mut chunk = [0; 1024];
+                loop {
+                    let count = peer.read(&mut chunk).await.unwrap();
+                    assert!(count > 0);
+                    data.extend_from_slice(&chunk[..count]);
+                    if let Some(message) = crate::rtsp::parse_rtsp_messages(&mut data).unwrap().pop() { return message; }
+                }
+            }).await.unwrap()
+        }
+        async fn reply(peer: &mut tokio::net::TcpStream, cseq: i32, status: &str, body: &[u8]) {
+            peer.write_all(format!("RTSP/1.0 {status}\r\nCSeq: {cseq}\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+            peer.write_all(body).await.unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let phone = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut car, _) = listener.accept().await.unwrap();
+        let (reader, writer) = phone.into_split();
+        let (channel, _) = RtspChannel::spawn(reader, writer, None);
+        let link = WifiIap2::start(channel.clone(), "test", "Test phone", "", Arc::new(EngineShutdown::new()), None);
+        assert!(send(link.id, 0, vec![1], 0, 0));
+        let old = receive(&mut car).await.cseq().unwrap();
+        assert!(mark_ready_generation(link.id, Some(0), false));
+        assert!(send(link.id, 1, vec![2], 0, 0));
+        let current = receive(&mut car).await.cseq().unwrap();
+        assert!(mark_ready_generation(link.id, Some(1), true));
+        assert!(wait_transport_ready(link.id, Arc::new(Notify::new()), Duration::from_secs(2)).await);
+
+        reply(&mut car, old, "400 Bad Request", &[]).await;
+        reply(&mut car, current + 100, "400 Bad Request", &[]).await;
+        car.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 950\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        assert_eq!(receive(&mut car).await.cseq(), Some(950));
+        assert!(!command_rejected(link.id, 1));
+        assert!(barrier_reached(link.id, 1));
+
+        for (generation, sequence, status, body) in [
+            (1, Some(current), "200 OK", bplist::encode(&Value::dict(vec![("status", Value::int(-1))]))),
+            (2, None, "400 Bad Request", Vec::new()),
+        ] {
+            let sequence = if let Some(sequence) = sequence { sequence } else {
+                assert!(send(link.id, generation, vec![3], 0, 0));
+                receive(&mut car).await.cseq().unwrap()
+            };
+            reply(&mut car, sequence, status, &body).await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !command_rejected(link.id, generation) { tokio::task::yield_now().await; }
+            }).await.unwrap();
+            assert!(!barrier_reached(link.id, generation));
+            assert!(!send(link.id, generation, vec![4], 0, 0));
+            assert!(channel.session_is_live());
+            assert!(mark_ready_generation(link.id, Some(generation), false));
+        }
+        assert!(send(link.id, 3, vec![5], 0, 0));
+        assert_eq!(command_bytes(&bplist::parse(&receive(&mut car).await.body).unwrap()), Some(&[5][..]));
+    }
+
+    #[tokio::test]
     async fn link_output_does_not_wait_for_previous_rtsp_response() {
         let _test_lock = OUTPUT_TEST_LOCK.lock();
         use tokio::io::AsyncReadExt;
@@ -1058,7 +1611,7 @@ mod tests {
         let (mut car, _) = listener.accept().await.unwrap();
         let (r,w) = phone.into_split();
         let (channel, _) = RtspChannel::spawn(r,w,None);
-        let guard = WifiIap2::start(channel, "unit-test", "Test phone", "", Arc::new(Notify::new()), None);
+        let guard = WifiIap2::start(channel, "unit-test", "Test phone", "", Arc::new(EngineShutdown::new()), None);
         // The old write remains in the same RTSP FIFO when the iAP2 link detects a restart.
         assert!(send(guard.id, 0, vec![0xff], 0, 0));
         assert!(mark_ready(guard.id, false));
@@ -1082,6 +1635,28 @@ mod tests {
         assert!(!send(id, 1, vec![7], 0, 0));
     }
 
+    #[test]
+    fn audi_startup_detect_retries_after_full_queue_until_syn() {
+        let _test_lock = OUTPUT_TEST_LOCK.lock();
+        for peer_syn in [false, true] {
+            let id = 932;
+            *HANDOFF.lock() = Handoff::new_session(id);
+            HANDOFF.lock().startup_detect = Some(StartupDetect { screen_setup_seen: true, ..Default::default() });
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            assert!(tx.try_send(Outbound::Ready(0)).is_ok());
+            *OUTPUT.lock() = Some((id, tx));
+            assert!(!queue_startup_detect(id, 0));
+            if peer_syn { peer_syn_accepted(id); }
+            assert!(matches!(rx.try_recv(), Ok(Outbound::Ready(0))));
+            assert_eq!(queue_startup_detect(id, 0), !peer_syn);
+            if !peer_syn { assert!(matches!(rx.try_recv(), Ok(Outbound::StartupDetect(0)))); }
+            assert!(!queue_startup_detect(id, 0));
+            assert!(rx.try_recv().is_err());
+            clear_handoff(id);
+            *OUTPUT.lock() = None;
+        }
+    }
+
     #[tokio::test]
     async fn audi_startup_detect_is_single_use_and_old_or_syn_ready_writes_are_skipped() {
         let _test_lock = OUTPUT_TEST_LOCK.lock();
@@ -1091,7 +1666,7 @@ mod tests {
         let (mut car, _) = listener.accept().await.unwrap();
         let (r, w) = phone.into_split();
         let (channel, _rx) = RtspChannel::spawn(r, w, None);
-        let start = || WifiIap2::start(channel.clone(), "phone", "Test phone", "audi_mib3", Arc::new(Notify::new()), None);
+        let start = || WifiIap2::start(channel.clone(), "phone", "Test phone", "audi_mib3", Arc::new(EngineShutdown::new()), None);
         let old = start();
         let old_id = old.id;
         assert!(!queue_startup_detect(old.id, 0));
@@ -1182,6 +1757,34 @@ mod tests {
         assert!(!crossing, "a retired AirPlay session cannot retry");
     }
 
+    #[tokio::test]
+    async fn media_attempt_observes_not_ready_before_the_generation_changes() {
+        use std::cell::Cell;
+        let ready = TransportReadiness { generation: 3, ready: true };
+        let snapshot = Cell::new(Some(ready));
+        let (_, crossing) = watch_media_attempt(|| snapshot.get(), async {
+            snapshot.set(Some(TransportReadiness { ready: false, ..ready }));
+        }).await;
+        assert!(crossing, "the native RTSP reader clears ready before Kotlin advances the generation");
+    }
+
+    #[test]
+    fn a_registered_restart_invalidates_ready_before_kotlin_handles_it() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let id = 791;
+        *HANDOFF.lock() = Handoff::new_session(id);
+        let syn = HANDOFF.lock().register_ingress(true, &peer_syn(6, 24));
+        finish_ingress(id, syn);
+        assert!(ready_written(id, 0));
+        feedback(id, true);
+        assert!(can_keep_session());
+        HANDOFF.lock().register_ingress(true, &DETECT);
+        assert!(!barrier_reached(id, 0));
+        assert!(!can_keep_session());
+        assert!(!can_keep_generation(id));
+        clear_handoff(id);
+    }
+
     #[test]
     fn bluetooth_retirement_requires_current_ready_and_fresh_health() {
         let _guard = OUTPUT_TEST_LOCK.lock();
@@ -1254,6 +1857,7 @@ mod tests {
             1,
             std::future::pending::<std::io::Result<()>>,
             || panic!("cancelled packet reached the socket"),
+            None,
         );
         let cancel = async { tokio::task::yield_now().await; cancel_pending_start(id, 0, 4); };
         let (written, ()) = tokio::join!(waiting, cancel);
@@ -1264,7 +1868,7 @@ mod tests {
         let old = WriteStart { id, generation: 0, startup_detect: false, ticket: 7, syn_ack: false, hud_start: None, first_write_deadline: 0, live_first: false, hud_replay: None };
         assert!(old.try_first_write(1, || panic!("retired packet reached the socket")).is_none());
         let current = WriteStart { id, generation: 1, startup_detect: false, ticket: -8, syn_ack: false, hud_start: None, first_write_deadline: 0, live_first: false, hud_replay: None };
-        assert_eq!(current.prefix(1, || std::future::ready(Ok(())), || Ok(1)).await.unwrap(), Some(1));
+        assert_eq!(current.prefix(1, || std::future::ready(Ok(())), || Ok(1), None).await.unwrap(), Some(1));
         current.complete(true);
         let completed = take_write_completions(id, 1);
         assert_eq!(completed[0], 8);
@@ -1308,15 +1912,17 @@ mod tests {
         *HANDOFF.lock() = Handoff::new_session(id);
         let optional = WriteStart { id, generation: 0, startup_detect: false, ticket: -4, syn_ack: false, hud_start: None, first_write_deadline: 0, live_first: false, hud_replay: None };
         let required = WriteStart { id, generation: 0, startup_detect: false, ticket: 0, syn_ack: false, hud_start: None, first_write_deadline: 0, live_first: false, hud_replay: None };
-        let stop = HANDOFF.lock().register_ingress(&[0x52, 0x03]);
+        let stop = HANDOFF.lock().register_ingress(true, &[0x52, 0x03]);
         assert!(optional.try_first_write(1, || panic!("optional write overtook STOP")).is_none());
         assert_eq!(required.try_first_write(1, || Ok(1)).unwrap().unwrap(), 1);
         cancel_pending_start(id, 0, 4);
         finish_ingress(id, stop);
         assert!(optional.try_first_write(1, || panic!("cancelled write reached the socket")).is_none());
 
-        let first = HANDOFF.lock().register_ingress(&DETECT[..2]);
-        let last = HANDOFF.lock().register_ingress(&DETECT[2..]);
+        let syn = HANDOFF.lock().register_ingress(true, &peer_syn(6, 24));
+        finish_ingress(id, syn);
+        let first = HANDOFF.lock().register_ingress(true, &DETECT[..2]);
+        let last = HANDOFF.lock().register_ingress(true, &DETECT[2..]);
         finish_ingress(id, first);
         assert_eq!(required.try_first_write(1, || panic!("old write overtook DETECT")).unwrap().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock);
@@ -1324,6 +1930,188 @@ mod tests {
         finish_ingress(id, last);
         assert!(required.try_first_write(1, || panic!("retired write reached the socket")).is_none());
         clear_handoff(id);
+    }
+
+    #[tokio::test]
+    async fn a_split_reset_fences_first_bytes_and_ready_without_truncating_a_started_record() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let id = 784;
+        *HANDOFF.lock() = Handoff::new_session(id);
+        let start = WriteStart { id, generation: 0, startup_detect: false, ticket: 4, syn_ack: false,
+            hud_start: None, first_write_deadline: 0, live_first: false, hud_replay: None };
+        let syn = HANDOFF.lock().register_ingress(true, &peer_syn(6, 24));
+        finish_ingress(id, syn);
+        assert_eq!(start.try_first_write(2, || Ok(1)).unwrap().unwrap(), 1);
+
+        let reset = link_packet(0x10, 6, 0, &[]);
+        let first = HANDOFF.lock().register_ingress(true, &reset[..4]);
+        finish_ingress(id, first);
+        let last = HANDOFF.lock().register_ingress(true, &reset[4..]);
+        assert_eq!(start.try_first_write(1, || Ok(1)).unwrap().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert!(!ready_written(id, 0));
+        assert!(mark_ready_generation(id, Some(0), false));
+        start.finish_tracked(2, 1, || std::future::ready(Ok(())), |offset| {
+            assert_eq!(offset, 1);
+            Ok(1)
+        }).await.unwrap();
+        finish_ingress(id, last);
+        assert!(start.try_first_write(1, || Ok(1)).is_none());
+        clear_handoff(id);
+    }
+
+    #[test]
+    fn a_fresh_valid_syn_fences_an_established_link_and_negotiating_syns_do_not() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let id = 785;
+        *HANDOFF.lock() = Handoff::new_session(id);
+        let start = WriteStart { id, generation: 0, startup_detect: false, ticket: 0, syn_ack: false,
+            hud_start: None, first_write_deadline: 0, live_first: false, hud_replay: None };
+        for (sequence, maximum) in [(6, 24), (7, 24), (7, 24)] {
+            let ticket = HANDOFF.lock().register_ingress(true, &peer_syn(sequence, maximum));
+            assert_eq!(start.try_first_write(1, || Ok(1)).unwrap().unwrap(), 1);
+            finish_ingress(id, ticket);
+        }
+        assert!(ready_written(id, 0));
+        let duplicate = HANDOFF.lock().register_ingress(true, &peer_syn(7, 24));
+        assert_eq!(start.try_first_write(1, || Ok(1)).unwrap().unwrap(), 1);
+        finish_ingress(id, duplicate);
+
+        let next = peer_syn(7, 25);
+        let first = HANDOFF.lock().register_ingress(true, &next[..16]);
+        finish_ingress(id, first);
+        let last = HANDOFF.lock().register_ingress(true, &next[16..]);
+        assert_eq!(start.try_first_write(1, || Ok(1)).unwrap().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert!(!ready_written(id, 0));
+        finish_ingress(id, last);
+        clear_handoff(id);
+    }
+
+    #[test]
+    fn rtsp_readers_keep_independent_frame_prefixes_and_one_link_identity() {
+        let mut state = Handoff::new_session(1);
+        let mut register = |event, bytes: &[u8]| {
+            let mut frame = IngressFrame { event, bytes: bytes.to_vec(), ticket: 0, written_syn_ack: 0,
+                count: 0, received_at_ms: 0 };
+            frame.register(&mut state);
+            state.ingress[&frame.ticket]
+        };
+        let syn = peer_syn(6, 24);
+        assert!(!register(true, &syn[..8]).established_only);
+        assert!(!register(false, &link_packet(0x40, 8, 1, &[1, 2])).reset);
+        assert!(register(true, &syn[8..]).established_only);
+        assert!(register(false, &DETECT).reset);
+    }
+
+    #[test]
+    fn retired_file_tail_is_skipped_even_when_it_starts_with_detect() {
+        for finish_old in [true, false] {
+            let mut state = LinkIngress::default();
+            let old = link_packet(0x40, 8, 2, &[&[1, 2][..], &DETECT, &[0; 64]].concat());
+            state.register(1, false, &old[..11], false);
+            state.retire_partial(false);
+            state.register(2, true, &peer_syn(8, 24), false);
+            let new = peer_syn(9, 24);
+            if !finish_old {
+                state.register(3, false, &old[11..16], false);
+                state.register(3, false, &[0xff], false);
+            }
+            let wire = if finish_old { [&old[11..], new.as_slice()].concat() } else { new };
+            state.register(3, false, &wire[..1], false);
+            let fence = state.register(4, false, &wire[1..], false);
+            assert!(!fence.reset);
+            assert!(fence.established_only);
+        }
+    }
+
+    #[test]
+    fn valid_link_payload_does_not_create_a_detect_reset_or_syn_fence() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let id = 786;
+        *HANDOFF.lock() = Handoff::new_session(id);
+        let start = WriteStart { id, generation: 0, startup_detect: false, ticket: 0, syn_ack: false,
+            hud_start: None, first_write_deadline: 0, live_first: false, hud_replay: None };
+        let syn = HANDOFF.lock().register_ingress(true, &peer_syn(6, 24));
+        finish_ingress(id, syn);
+        assert!(ready_written(id, 0));
+        let embedded = [DETECT.as_slice(), &link_packet(0x10, 7, 0, &[]), &peer_syn(8, 24)].concat();
+        let data = link_packet(0x40, 7, 10, &embedded);
+        let first = HANDOFF.lock().register_ingress(true, &data[..12]);
+        finish_ingress(id, first);
+        let last = HANDOFF.lock().register_ingress(true, &data[12..]);
+        assert_eq!(start.try_first_write(1, || Ok(1)).unwrap().unwrap(), 1);
+        finish_ingress(id, last);
+        // A complete marker immediately after the packet is a link restart.
+        let last = HANDOFF.lock().register_ingress(true, &[data.as_slice(), DETECT.as_slice()].concat());
+        assert_eq!(start.try_first_write(1, || Ok(1)).unwrap().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        finish_ingress(id, last);
+        clear_handoff(id);
+    }
+
+    #[test]
+    fn first_normal_output_activates_a_fresh_syn_fence_already_in_the_ingress_queue() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let id = 787;
+        *HANDOFF.lock() = Handoff::new_session(id);
+        let (send_frames, mut frames) = mpsc::channel(2);
+        *OUTPUT.lock() = Some((id, send_frames));
+        let first = HANDOFF.lock().register_ingress(true, &peer_syn(6, 24));
+        finish_ingress(id, first);
+        let pending = HANDOFF.lock().register_ingress(true, &peer_syn(7, 24));
+
+        let syn_ack = link_packet(0xc0, 100, 0, &[1, 8, 0, 24, 0, 0, 0, 0, 0, 0, 10, 0, 2]);
+        assert!(send(id, 0, syn_ack, 0, 0));
+        assert!(!HANDOFF.lock().restart_pending());
+        assert!(send(id, 0, link_packet(0x40, 100, 10, &[0x40, 0x40]), 0, 0));
+        assert!(HANDOFF.lock().restart_pending());
+        assert!(!ready_written(id, 0));
+
+        assert!(mark_ready_generation(id, Some(0), false));
+        finish_ingress(id, pending);
+        assert!(!HANDOFF.lock().restart_pending());
+        assert!(matches!(frames.try_recv(), Ok(Outbound::Frame(0, ..))));
+        assert!(matches!(frames.try_recv(), Ok(Outbound::Frame(0, ..))));
+        close_output(id);
+        clear_handoff(id);
+    }
+
+    #[test]
+    fn a_rejected_generation_keeps_transport_framing_for_its_replacement() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let id = 788;
+        *HANDOFF.lock() = Handoff::new_session(id);
+        let syn = HANDOFF.lock().register_ingress(true, &peer_syn(6, 24));
+        finish_ingress(id, syn);
+        let data = link_packet(0x40, 7, 10, &DETECT);
+        let prefix = HANDOFF.lock().register_ingress(true, &data[..11]);
+        finish_ingress(id, prefix);
+        assert!(reject_command(id, 0));
+        assert!(mark_ready_generation(id, Some(0), false));
+
+        let suffix = [&data[11..], peer_syn(7, 24).as_slice()].concat();
+        let syn = HANDOFF.lock().register_ingress(true, &suffix);
+        assert!(!HANDOFF.lock().restart_pending());
+        finish_ingress(id, syn);
+        let reset = HANDOFF.lock().register_ingress(true, &link_packet(0x10, 7, 0, &[]));
+        assert!(HANDOFF.lock().restart_pending());
+        finish_ingress(id, reset);
+        clear_handoff(id);
+    }
+
+    fn link_packet(control: u8, sequence: u8, session: u8, payload: &[u8]) -> Vec<u8> {
+        let length = 9 + if payload.is_empty() { 0 } else { payload.len() + 1 };
+        let [hi, lo] = (length as u16).to_be_bytes();
+        let checksum = |data: &[u8]| data.iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte));
+        let mut data = vec![0xff, 0x5a, hi, lo, control, sequence, 0, session];
+        data.push(checksum(&data));
+        if !payload.is_empty() {
+            data.extend_from_slice(payload);
+            data.push(checksum(payload));
+        }
+        data
+    }
+
+    fn peer_syn(sequence: u8, maximum: u8) -> Vec<u8> {
+        link_packet(0x80, sequence, 0, &[1, 8, 0, maximum, 0, 0, 0, 0, 0, 0, 10, 0, 2])
     }
 
     #[test]
@@ -1416,8 +2204,9 @@ mod tests {
         let (mut event_peer, _) = listener.accept().await.unwrap();
         let (r, w) = event.into_split();
         let (_event, mut event_inbound) = control.spawn_event(r, w, None, Arc::new(|_, _| {}));
+        let syn = peer_syn(6, 24);
         for (bytes, peer, inbound) in [
-            (&[0x40][..], &mut control_peer, &mut control_inbound),
+            (syn.as_slice(), &mut control_peer, &mut control_inbound),
             (&DETECT[..], &mut event_peer, &mut event_inbound),
         ] {
             let body = iap(bytes.to_vec());
@@ -1430,7 +2219,7 @@ mod tests {
         let state = ingress.state.lock();
         assert_eq!(state.frames.iter().map(|frame| frame.event).collect::<Vec<_>>(), vec![false, true]);
         assert_eq!(ingress_fence(id, 0), 2);
-        assert!(HANDOFF.lock().detect_pending());
+        assert!(HANDOFF.lock().restart_pending());
         drop(state);
         clear_handoff(id);
     }
@@ -1438,13 +2227,13 @@ mod tests {
     #[test]
     fn retry_fence_waits_for_all_preexisting_acks_and_excludes_future_arrivals() {
         let mut state = Handoff::new_session(780);
-        let duplicate = state.register_ingress(&[0x40, 0]);
-        let current = state.register_ingress(&[0x40, 1]);
+        let duplicate = state.register_ingress(true, &[0x40, 0]);
+        let current = state.register_ingress(true, &[0x40, 1]);
         let boundary = state.ingress_fence(0);
         assert_eq!(boundary, current);
         state.ingress.remove(&duplicate);
         assert_eq!(state.ingress_fence(boundary), boundary);
-        state.register_ingress(&[0x40, 2]);
+        state.register_ingress(true, &[0x40, 2]);
         state.ingress.remove(&current);
         assert_eq!(state.ingress_fence(boundary), 0);
     }

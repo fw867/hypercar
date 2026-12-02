@@ -16,6 +16,9 @@ internal object CarWifiApMemory {
 
     fun normalize(bssid: String?): String? = WifiStationIdentity.normalize(bssid)
 
+    fun matchesAdvertised(expected: String?, observed: String?, exactRequest: String? = null): Boolean =
+        expected == null || (normalize(observed) ?: exactRequest) == expected
+
     fun observed(bssid: String?, frequency: Int?): AccessPoint? =
         normalize(bssid)?.let { AccessPoint(it, frequency?.takeIf { mhz -> mhz in 2400..7125 }) }
 

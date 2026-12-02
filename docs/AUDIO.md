@@ -60,6 +60,8 @@ BMW ID8.5 的 MGU 接收端没有返回通话控制端口时，继续桥接通�
 
 BMW ID8.5 开启调试日志后，每隔约 5 秒在当前实时主媒体流上读取 `POST /metrics`。按固件返回的十进制 `streamConnectionID` 键和 `stty` 匹配 type100/102，拒绝流或授权切换后到达的旧回包。 `AUDIO-METRICS` 首次记基线，后续记计数增量，计数回退时重建该字段的基线。`abms` 按当次缓冲毫秒数记录。用同一个 RTSP 会话、流 ID 和 `monoNs` 对齐 `AUDIO-PACING`、`NAV-VOLUME` 及 `CALL-AUDIO phase=media_restore_queued`。
 
+R14G17 的 20 字节 D4 时间同步包依 RTCP 长度公式填写长度 4，首包头为 `90 D4 00 04`，后续为 `80 D4 00 04`。
+
 BMW ID8.5 的实时主媒体跳帧时，用 PCM 节拍或 AAC 首样本的原定时刻建立 D4 锚点，周期同步复用最近写入的样本锚点。`AV-CLOCK` 同时记录主视频 PTS、TCP 写入时刻和音频 RTP 样本时间。自绘的媒体采集在 AudioRecord 提供有效单调时钟时记录实际采集时刻。CarWith 和无法提供采集时间的设备只记录可用的到达时间。车机实际呈现时间需上车测量。
 
 BMW ID8.5 开启调试日志时，可实验性清理实时 AAC type102 的接收队列。成功写出的 AAC 包相对上一包成功写出的媒体末尾前跳至少 200 ms 时，按该帧序号和时间戳请求 RTSP `FLUSH`。请求跟随当前控制会话、音频授权和该 AU 在编码前所属的播放代次，通话切换、辅助音频活跃或辅助流仍在拆除时跳过。有效回执后，同一播放代次的下一帧用现有 RTP 时间线刷新 D4 并置 marker。控制写锁或套接字忙时跳过这次申请。收到回执后，同一条流至少等 10 秒再申请。如果请求已发出但未获得有效回执，暂停本轮实验。用 `AAC-REALTIME-FLUSH` 与 `AUDIO-METRICS` 核对实车表现。
@@ -78,7 +80,7 @@ CarWith 的 `CARWITH-CHANNEL` 每 5 秒记录 MEDIA、TTS 及 VR 接收字节、
 
 ## 独立助手和导航输出
 
-独立导航按本轮 `/info` 能力启用。同一条 `audioFormats` 记录须声明 `type=101`、`audioType=default` 且 `audioOutputFormats` 含 bit30（Opus48k 单声道）。独立助手/SIRI 要求同一条记录的 `type=100`、`audioType=speechRecognition`、`audioOutputFormats` bit29（Opus24k 单声道）。只有收到对应 PCM 才申请资源并建立独立流。语音经过主音频借用、暂停或关闭、语音流释放、结束资源确认和按原编码及采样率恢复媒体。未声明对应输出格式时沿用媒体混音。SETUP 拒绝时确认清理并恢复媒体后只回退一次。清理未完成则保留有界 PCM 等待，资源归属拒绝不绕过。
+独立导航按本轮 `/info` 能力启用。同一条 `audioFormats` 记录须声明 `type=101`、`audioType=default` 且 `audioOutputFormats` 含 bit30（Opus 48 kHz 单声道）或 bit32（AAC-ELD 48 kHz 单声道）。优先使用 Opus。仅声明 AAC-ELD 时，使用随 APK 分发的 OxideAV 软件编码器，在降音和 SETUP 前检查实际 AudioSpecificConfig。每 10 ms 发送一个 480 采样的原始访问单元，播报最后一个短帧补零，并发出末尾重叠帧后拆流。编码器不兼容时，将待播导航 PCM 按本轮资源授权退回媒体混音。独立助手/SIRI 要求同一条记录的 `type=100`、`audioType=speechRecognition`、`audioOutputFormats` bit29（Opus24k 单声道）。只有收到对应 PCM 才申请资源并建立独立流。语音经过主音频借用、暂停或关闭、语音流释放、结束资源确认和按原编码及采样率恢复媒体。未声明对应输出格式时沿用媒体混音。SETUP 拒绝时确认清理并恢复媒体后只回退一次。清理未完成则保留有界 PCM 等待，资源归属拒绝不绕过。
 
 R14G17 的 AirPlayReceiverSession 接口将车机降音量回调用于手机未持有主音频的场景。ID8.5 在手机持有主音频时直接建立独立 type 101，主媒体保留投屏源提交的音量。车机持有主音频时，播报仍按原流程发送 `duckAudio` 并在结束时恢复。播报中途切到车载音源时，对正在播放的车载音源降音量。主音频交还手机或播报结束时，按实际已发送的车机降音量命令恢复。
 
@@ -88,7 +90,7 @@ MGU22 的 `OnSessionUnDuckAudio` 转交车载音频服务异步恢复音量，`o
 |---|---|---|---|
 | 媒体MEDIA | 原media type100/102 | 保留用户选定PCM/AAC；当前PCM不改成AAC | 仍受主音频资源门禁 |
 | 助手VR回复 | type100 / speechRecognition，audioFormat bit29 | OPUS24k、mono、SPF480、20ms；RTP每包+480 | Speaking及临时mainAudio借用；暂停/退掉旧媒体，结束后重新SETUP原媒体 |
-| 导航TTS | type101 / default，audioFormat bit30 | OPUS48k、mono、SPF960、20ms；RTP每包+960 | 单独建立并拆除导航流；ID8.5 按主音频归属选择是否请求车机降音量 |
+| 导航TTS | type101 / default，audioFormat bit30 或 bit32 | 48 kHz 单声道，Opus 每包 960 帧（20 ms），AAC-ELD 每包 480 帧（10 ms） | 单独建立并拆除导航流；ID8.5 按主音频归属选择是否请求车机降音量 |
 
 BMW ID8.5 的实时 AAC type 102 在手机控制导航降音时，收到 type 101 拆除确认后等待 100 ms，再尝试补发一次 `unduckAudio`。写出首字节前复核会话、播报代次、媒体输出权、通话状态及原导航授权。下一句播报到达时，取消尚未写出的恢复命令。命令已开始写出时先写完整帧，下一句即可建流，无需等待该命令回包。
 

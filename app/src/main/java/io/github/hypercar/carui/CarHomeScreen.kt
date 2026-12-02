@@ -23,6 +23,9 @@ import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -80,6 +83,13 @@ fun CarHomeScreen() {
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge: CarDockEdge) {
     val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
+    val focusManager = LocalFocusManager.current
+    LaunchedEffect(receiver.phoneFocus) {
+        if (receiver.phoneFocus == false) {
+            focusManager.clearFocus(force = true)
+            MapController.clearReceiverFocus()
+        }
+    }
     val limits = receiver.limits
     val destination = receiver.destination
     val density = LocalDensity.current
@@ -262,7 +272,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
     val dark = when (CarUiSettings.themeMode) {
         CarThemeMode.LIGHT -> false
         CarThemeMode.DARK -> true
-        CarThemeMode.AUTO -> CarUiSettings.carNight ?: systemDark
+        CarThemeMode.AUTO -> receiver.effectiveUiNight ?: systemDark
     }
     CarThemeState.dark = dark
     val wallpaper = remember(CarUiSettings.wallpaper, dark) {
@@ -272,7 +282,26 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
     val pulse by rememberInfiniteTransition(label = "homeFrames").animateFloat(
         0.3f, 1f, infiniteRepeatable(tween(1200), RepeatMode.Reverse), label = "frame",
     )
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    val edgeFocus = if (receiver.phoneFocus == true && receiver.allowsFocusTransfer) Modifier.focusProperties {
+        exit = { direction ->
+            val heading = when (direction) {
+                FocusDirection.Up -> 1
+                FocusDirection.Down -> 2
+                FocusDirection.Left -> 4
+                FocusDirection.Right -> 8
+                FocusDirection.Next -> 16
+                FocusDirection.Previous -> 32
+                else -> 0
+            }
+            val rect = android.graphics.Rect()
+            host.getFocusedRect(rect)
+            if (heading != 0 && CarHomeActivity.instance?.dispatchHeading == heading &&
+                !MapController.fullscreenInputActive && !rect.isEmpty &&
+                CarReceiverUi.offerFocus(DisplayRect(rect.left, rect.top, rect.width(), rect.height()),
+                    host.width, host.height, heading)) FocusRequester.Cancel else FocusRequester.Default
+        }
+    }.focusGroup() else Modifier
+    Box(Modifier.fillMaxSize().then(edgeFocus).background(Color.Black)) {
       Box(bounds(background).background(CarBg)) {
         wallpaper?.let {
             Image(it.asImageBitmap(), "壁纸", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -550,6 +579,7 @@ private fun DockButton(
 
 @Composable
 private fun MapCard(modifier: Modifier, limited: Boolean) {
+    val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
     val status by MapPreview.status.collectAsStateWithLifecycle()
     val guidance by produceState<io.github.hypercar.navigation.NavigationCue?>(null) {
         while (true) {
@@ -561,6 +591,9 @@ private fun MapCard(modifier: Modifier, limited: Boolean) {
     }
     Box(modifier.clip(CardShape).background(Color(0xFF1B2637))) {
         MapPreviewView(Modifier.fillMaxSize(), interactive = !limited)
+        if (receiver.effectiveMapNight == true) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .25f)))
+        }
         guidance?.takeIf { status.isEmpty() && it.state == 1 }?.let { cue ->
             MapGuidanceOverlay(cue, Modifier.fillMaxSize())
         }

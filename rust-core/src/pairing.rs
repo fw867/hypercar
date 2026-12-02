@@ -117,6 +117,7 @@ impl PairSetupClient {
             },
         ]);
         let m2 = tlv8::decode(&transport.exchange("/pair-setup", &request)?);
+        validate_pair_reply("pair-setup", &m2, 2)?;
         let salt = m2
             .get(&tlv8::TYPE_SALT)
             .ok_or_else(|| "pair-setup M2 缺少 salt".to_string())?;
@@ -149,6 +150,7 @@ impl PairSetupClient {
             },
         ]);
         let m4 = tlv8::decode(&transport.exchange("/pair-setup", &request)?);
+        validate_pair_reply("pair-setup", &m4, 4)?;
         let server_proof = m4
             .get(&tlv8::TYPE_PROOF)
             .ok_or_else(|| "pair-setup M4 缺少 proof".to_string())?;
@@ -212,6 +214,7 @@ impl PairSetupClient {
             },
         ]);
         let m6 = tlv8::decode(&transport.exchange("/pair-setup", &request)?);
+        validate_pair_reply("pair-setup", &m6, 6)?;
         let state = m6.get(&tlv8::TYPE_STATE).and_then(|v| v.first().copied());
         if state != Some(6) {
             let error = m6.get(&tlv8::TYPE_ERROR).and_then(|v| v.first().copied());
@@ -258,7 +261,6 @@ impl PairSetupClient {
         verified.extend_from_slice(&accessory_sign_key);
         verified.extend_from_slice(receiver_id);
         verified.extend_from_slice(receiver_key);
-        // 与 Kotlin 版一致：签名无效只记日志、不中断（pair-verify 阶段自然会失败）
         let valid = crypto::ed25519_verify(&receiver_public, &verified, &signature_array);
         log(&format!(
             "pair-setup: 接收端身份 id={} pub={}… 签名校验={}",
@@ -266,6 +268,7 @@ impl PairSetupClient {
             hex_prefix(receiver_key, 8),
             valid
         ));
+        if !valid { return Err(RECEIVER_PROOF_REJECTED.into()); }
         Ok(receiver_public)
     }
 }
@@ -273,6 +276,8 @@ impl PairSetupClient {
 /// AirPlay `/pair-verify` 客户端（M1/M3）：每次会话的临时 X25519 + 长期 ed25519
 /// 签名，完成后得到控制通道的 ChaCha20 密钥（write=我们发出的方向）。
 pub struct PairVerifyClient;
+
+pub(crate) const RECEIVER_PROOF_REJECTED: &str = "invalid receiver identity proof";
 
 /// 控制通道密钥：write_key 是我们**发出**方向，read_key 是我们**接收**方向
 /// （对照接收端实现：接收端 readKey = "Control-Write-…"，即我们发出的方向）。
@@ -304,11 +309,27 @@ impl ReceiverProof {
 
 impl PairVerifyClient {
     /// M1..M4；完成后 transport 上层即可切换控制通道加密。
-    /// `receiver_static_public`（mDNS/0x4301 提供的接收端长期公钥）有则验签、无则跳过。
+    /// Regular pairing always verifies the receiver before answering M2.
     pub fn run<T: TlvTransport>(
         identity: &ControllerIdentity,
         transport: &mut T,
         receiver_static_public: Option<&[u8; 32]>,
+        log: &dyn Fn(&str),
+    ) -> Result<ControlKeys, String> {
+        let key = receiver_static_public.ok_or("pair-verify: no authenticated receiver key")?;
+        Self::exchange(identity, transport, Some(key), log)
+    }
+
+    /// An old pairing record can defer M2 verification until encrypted session /info.
+    /// The caller must attribute and verify the receiver key before media or pin persistence.
+    pub(crate) fn begin_legacy_migration<T: TlvTransport>(
+        identity: &ControllerIdentity, transport: &mut T, log: &dyn Fn(&str),
+    ) -> Result<ControlKeys, String> {
+        Self::exchange(identity, transport, None, log)
+    }
+
+    fn exchange<T: TlvTransport>(
+        identity: &ControllerIdentity, transport: &mut T, receiver_static_public: Option<&[u8; 32]>,
         log: &dyn Fn(&str),
     ) -> Result<ControlKeys, String> {
         // M1: 临时 X25519 公钥
@@ -324,7 +345,7 @@ impl PairVerifyClient {
             },
         ]);
         let m2 = tlv8::decode(&transport.exchange("/pair-verify", &request)?);
-        validate_verify_reply(&m2, 2)?;
+        validate_pair_reply("pair-verify", &m2, 2)?;
         let receiver_ephemeral_bytes = m2
             .get(&tlv8::TYPE_PUBLIC_KEY)
             .ok_or_else(|| "pair-verify M2 缺少 publicKey".to_string())?;
@@ -337,6 +358,7 @@ impl PairVerifyClient {
             .ok_or_else(|| "pair-verify M2 缺少 encryptedData".to_string())?;
 
         let shared = ephemeral.shared(&receiver_ephemeral);
+        if shared == [0; 32] { return Err(RECEIVER_PROOF_REJECTED.into()); }
         let encryption_key = crypto::hkdf_sha512(
             &shared,
             b"Pair-Verify-Encrypt-Salt",
@@ -348,28 +370,25 @@ impl PairVerifyClient {
             &crypto::nonce_label("PV-Msg02"),
             encrypted,
             &[],
-        )?;
+        ).map_err(|_| RECEIVER_PROOF_REJECTED)?;
         let inner = tlv8::decode(&inner_bytes);
         let receiver_id = inner
             .get(&tlv8::TYPE_IDENTIFIER)
-            .ok_or_else(|| "pair-verify M2 信封缺少 identifier".to_string())?;
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+            .ok_or(RECEIVER_PROOF_REJECTED)?;
         let receiver_signature = inner
             .get(&tlv8::TYPE_SIGNATURE)
-            .ok_or_else(|| "pair-verify M2 信封缺少 signature".to_string())?;
+            .ok_or(RECEIVER_PROOF_REJECTED)?;
 
         let mut signed = Vec::with_capacity(receiver_ephemeral.len() + receiver_id.len() + ephemeral.public.len());
         signed.extend_from_slice(&receiver_ephemeral);
         signed.extend_from_slice(receiver_id);
         signed.extend_from_slice(&ephemeral.public);
         let receiver = ReceiverProof::new(receiver_id.clone(), signed, receiver_signature.clone());
-        // Existing profiles retain their compatibility behavior. A profile that pins a key
-        // can use this proof to require the signature independently of that behavior.
+        if receiver_signature.len() != 64 { return Err(RECEIVER_PROOF_REJECTED.into()); }
         if let Some(static_public) = receiver_static_public {
-            if receiver_signature.len() != 64 {
-                return Err("pair-verify: 接收端签名长度非 64 字节".to_string());
-            }
-            let valid = receiver.verifies(static_public);
-            log(&format!("pair-verify: 接收端签名校验（对照 pk）={}", valid));
+            if !receiver.verifies(static_public) { return Err(RECEIVER_PROOF_REJECTED.into()); }
+            log("pair-verify: receiver signature verified");
         }
 
         // M3: 我们的长期签名（临时公钥 || 控制器 ID || 接收端临时公钥）
@@ -407,8 +426,8 @@ impl PairVerifyClient {
             },
         ]);
         let m4 = tlv8::decode(&transport.exchange("/pair-verify", &request)?);
-        validate_verify_reply(&m4, 4)?;
-        log("pair-verify: ✓ 完成，派生控制通道密钥");
+        validate_pair_reply("pair-verify", &m4, 4)?;
+        log("pair-verify: M4 accepted, control keys derived");
 
         // 方向对照接收端实现：接收端 readKey="Control-Write-…"（即我们发出的方向）
         let write_key: [u8; 32] = crypto::hkdf_sha512(
@@ -467,12 +486,12 @@ fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
 
 // A state number identifies the reply step, including replies that reject that step.
 // WinPlay returns State=4, Error=2 when the controller is unknown or its signature fails.
-fn validate_verify_reply(reply: &std::collections::HashMap<u8, Vec<u8>>, expected: u8) -> Result<(), String> {
+fn validate_pair_reply(operation: &str, reply: &std::collections::HashMap<u8, Vec<u8>>, expected: u8) -> Result<(), String> {
     if let Some(error) = reply.get(&tlv8::TYPE_ERROR) {
-        return Err(format!("pair-verify M{expected} 接收端拒绝：error={:?}", error));
+        return Err(format!("{operation} M{expected} 接收端拒绝：error={:?}", error));
     }
     if reply.get(&tlv8::TYPE_STATE).map(Vec::as_slice) != Some(&[expected][..]) {
-        return Err(format!("pair-verify M{expected} 状态无效"));
+        return Err(format!("{operation} M{expected} 状态无效"));
     }
     Ok(())
 }
@@ -482,6 +501,7 @@ mod verify_tests {
     use super::*;
 
     struct Receiver {
+        signing: Ed25519KeyPair,
         reject: bool,
         ephemeral: X25519KeyPair,
         shared: Option<[u8; 32]>,
@@ -498,7 +518,9 @@ mod verify_tests {
                 let key = crypto::hkdf_sha512(&shared, b"Pair-Verify-Encrypt-Salt", b"Pair-Verify-Encrypt-Info", 32);
                 let inner = tlv8::encode(&[
                     Item { t: tlv8::TYPE_IDENTIFIER, v: b"test-receiver".to_vec() },
-                    Item { t: tlv8::TYPE_SIGNATURE, v: vec![0; 64] },
+                    Item { t: tlv8::TYPE_SIGNATURE, v: self.signing.sign(&[
+                        self.ephemeral.public.as_slice(), b"test-receiver", &peer,
+                    ].concat()).to_vec() },
                 ]);
                 Ok(tlv8::encode(&[
                     Item { t: tlv8::TYPE_STATE, v: vec![2] },
@@ -517,12 +539,31 @@ mod verify_tests {
     }
 
     #[test]
+    fn normal_pair_verification_requires_a_receiver_key() {
+        let pair = Ed25519KeyPair::generate();
+        let identity = ControllerIdentity { pairing_id: "controller".into(), private_key: pair.private, public_key: pair.public };
+        let mut receiver = Receiver { signing: Ed25519KeyPair::generate(), reject: false, ephemeral: X25519KeyPair::generate(), shared: None };
+        assert!(PairVerifyClient::run(&identity, &mut receiver, None, &|_| {}).is_err());
+        assert!(receiver.shared.is_none());
+    }
+
+    #[test]
+    fn a_bad_signature_against_a_known_receiver_key_cannot_reach_m3() {
+        let pair = Ed25519KeyPair::generate();
+        let identity = ControllerIdentity { pairing_id: "controller".into(), private_key: pair.private, public_key: pair.public };
+        let mut receiver = Receiver { signing: Ed25519KeyPair::generate(), reject: false, ephemeral: X25519KeyPair::generate(), shared: None };
+        let err = PairVerifyClient::run(&identity, &mut receiver, Some(&pair.public), &|_| {}).err();
+        assert_eq!(err.as_deref(), Some(RECEIVER_PROOF_REJECTED));
+    }
+
+    #[test]
     fn rejected_m4_never_produces_control_keys() {
         let pair = Ed25519KeyPair::generate();
         let identity = ControllerIdentity { pairing_id: "test-controller".into(), private_key: pair.private, public_key: pair.public };
         for reject in [true, false] {
-            let mut receiver = Receiver { reject, ephemeral: X25519KeyPair::generate(), shared: None };
-            let result = PairVerifyClient::run(&identity, &mut receiver, None, &|_| {});
+            let mut receiver = Receiver { signing: Ed25519KeyPair::generate(), reject, ephemeral: X25519KeyPair::generate(), shared: None };
+            let receiver_key = receiver.signing.public;
+            let result = PairVerifyClient::run(&identity, &mut receiver, Some(&receiver_key), &|_| {});
             if reject {
                 let error = result.err().expect("State=4 plus Error=2 is a refusal");
                 assert!(error.contains("M4") && error.contains("[2]"));
@@ -538,9 +579,9 @@ mod verify_tests {
     fn verify_requires_exact_state_and_no_error_tlv() {
         for step in [2, 4] {
             let good = tlv8::decode(&[6, 1, step]);
-            assert!(validate_verify_reply(&good, step).is_ok());
+            assert!(validate_pair_reply("pair-verify", &good, step).is_ok());
             for wire in [vec![6, 1, step, 7, 1, 2], vec![6, 1, step, 7, 0], vec![6, 1, step + 1], vec![6, 2, step, 0], vec![]] {
-                assert!(validate_verify_reply(&tlv8::decode(&wire), step).is_err());
+                assert!(validate_pair_reply("pair-verify", &tlv8::decode(&wire), step).is_err());
             }
         }
     }

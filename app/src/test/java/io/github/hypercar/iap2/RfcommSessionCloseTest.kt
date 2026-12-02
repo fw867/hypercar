@@ -103,6 +103,52 @@ class RfcommSessionCloseTest {
         }
     }
 
+    @Test(timeout = 4_000) fun mfiFailureDeadlineIncludesWaitingForABlockedWriter() {
+        val writing = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val owner = RfcommTransport(Closeable { closed.countDown() })
+        val engine = Iap2LinkEngine()
+        engine.start(0, passive = true)
+        engine.feed(Iap2LinkEngine.MARKER, 1)
+        val channelLock = Any()
+        val writer = thread(isDaemon = true) {
+            synchronized(channelLock) {
+                owner.writeOutput(engine) {
+                    writing.countDown()
+                    closed.await()
+                }
+            }
+        }
+        try {
+            assertTrue(writing.await(2, TimeUnit.SECONDS))
+            assertFalse(owner.sendMfiFailure(Iap2Csm.encode(0xaa04), 100) { true })
+            assertTrue(owner.socketClosed)
+            assertTrue(owner.endedByIo)
+            assertFalse(owner.localStopRequested)
+        } finally {
+            closed.countDown()
+            writer.join(1_000)
+        }
+    }
+
+    @Test(timeout = 4_000) fun expiredMfiFailureFromRetiredGenerationLeavesTheSocketOpen() {
+        val owner = RfcommTransport(Closeable {})
+        val checked = CountDownLatch(1)
+        val current = java.util.concurrent.atomic.AtomicBoolean(true)
+        val result = java.util.concurrent.FutureTask {
+            owner.sendMfiFailure(Iap2Csm.encode(0xaa04), 200) {
+                val belongs = current.get()
+                checked.countDown()
+                belongs
+            }
+        }
+        thread(isDaemon = true) { result.run() }
+        assertTrue(checked.await(1, TimeUnit.SECONDS))
+        current.set(false)
+        assertFalse(result.get(2, TimeUnit.SECONDS))
+        assertFalse(owner.socketClosed)
+    }
+
     @Test fun acceptBeforeWorkerLaunchBelongsToTheStopSnapshot() {
         val closed = mutableListOf<String>()
         val owners = RfcommConnections<Closeable>()

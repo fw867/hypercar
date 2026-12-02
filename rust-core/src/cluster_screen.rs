@@ -9,6 +9,7 @@ use jni::objects::{GlobalRef, JByteArray, JLongArray};
 use std::io;
 use std::{sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}}, time::{Duration, Instant}};
 use tokio::sync::watch;
+use crate::receiver_ui::same_uuid;
 
 pub(crate) const MAP_URL: &str = "maps:/car/instrumentcluster/map";
 const BMW_IC_URL: &str = "maps:/car/instrumentcluster";
@@ -54,6 +55,8 @@ pub(crate) struct Display {
     width: i32,
     height: i32,
     safe: [i32; 4],
+    view_areas: Vec<Option<[i32; 4]>>,
+    initial_appearance: (Option<bool>, Option<bool>),
     encoder_fps: i32,
     initial_map: Option<u8>,
     suggest_urls: Vec<String>,
@@ -61,10 +64,6 @@ pub(crate) struct Display {
 }
 
 fn kind(d: &Value) -> Option<i64> { d.get("type")?.as_int() }
-fn same_uuid(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b) || uuid::Uuid::parse_str(a).ok()
-        .zip(uuid::Uuid::parse_str(b).ok()).is_some_and(|(a, b)| a == b)
-}
 
 fn declares_display(info: &Value, stream_type: i64, id: &str) -> bool {
     info.get("displays").and_then(Value::as_array).is_some_and(|entries| entries.iter().any(|d|
@@ -73,6 +72,18 @@ fn declares_display(info: &Value, stream_type: i64, id: &str) -> bool {
 
 pub(crate) fn declares_diplay_displays(info: &Value) -> bool {
     declares_display(info, 110, DIPLAY_MAIN_UUID) && declares_display(info, 111, DIPLAY_ALT_UUID)
+}
+
+pub(crate) fn bmw_suggestion_list(info: &Value) -> String {
+    let Some(value) = info.get("altScreenSuggestUIURLs") else { return "absent".into(); };
+    let Some(urls) = value.as_array() else { return "invalid_type".into(); };
+    let entries: Vec<_> = urls.iter().take(16).map(|entry| match entry.as_str() {
+        Some(url) if instrument_url_options(url, true).is_some() => url,
+        Some(url) if matches!(url.split('?').next(), Some(MAP_URL | BMW_IC_URL)) => "<unknown_options>",
+        Some(_) => "<other_url>",
+        None => "<invalid_type>",
+    }).collect();
+    format!("count={} first={entries:?}", urls.len())
 }
 
 /// Read the receiver's declaration before display filtering. Only known URLs and options may be logged.
@@ -120,9 +131,10 @@ impl Display {
         }
         let (w, h) = (d.get("widthPixels")?.as_int()?, d.get("heightPixels")?.as_int()?);
         if !(64..=16384).contains(&w) || !(48..=16384).contains(&h) { return None; }
-        // The map has a single stable viewport; dynamically retargeted instrument panels need a separate contract.
-        if d.get("viewAreas").is_some_and(|areas| areas.as_array().is_none_or(|a| a.len() > 1))
-            || d.get("initialViewArea").is_some_and(|index| index.as_int() != Some(0)) { return None; }
+        // The canvas stays constant while the receiver selects another declared viewport.
+        let scale = (960.0 / w as f64).min(540.0 / h as f64).min(1.0);
+        let width = ((w as f64 * scale) as i32 / 16) * 16;
+        let height = ((h as f64 * scale) as i32 / 16) * 16;
         let rect = |r: &Value| -> Option<[i64; 4]> {
             let coordinate = |field| match r.get(field) { None => Some(0), Some(v) => v.as_int() };
             let box_ = [coordinate("originXPixels")?, coordinate("originYPixels")?,
@@ -130,25 +142,31 @@ impl Display {
             let [x,y,rw,rh] = box_;
             (x >= 0 && y >= 0 && rw > 0 && rh > 0 && rw <= w && rh <= h && x <= w-rw && y <= h-rh).then_some(box_)
         };
-        let mut effective = [0,0,w,h];
-        if let Some(view) = d.get("viewAreas").and_then(Value::as_array).and_then(|areas| areas.first()) {
+        let scaled_safe = |view: &Value| {
             if view.get("displayUUID").is_some() && !uuid_text(view.get("displayUUID")).is_some_and(|s| same_uuid(&s,&uuid)) { return None; }
-            effective = rect(view)?;
+            let mut effective = rect(view)?;
             if let Some(raw) = view.get("safeArea") {
                 let safe = rect(raw)?;
                 if safe[0] < effective[0] || safe[1] < effective[1] || safe[0]+safe[2] > effective[0]+effective[2]
                     || safe[1]+safe[3] > effective[1]+effective[3] { return None; }
                 effective = safe;
             }
-        }
-        // Scale both axes proportionally, aligning the small independent AVC canvas for hardware encoders.
-        let scale = (960.0 / w as f64).min(540.0 / h as f64).min(1.0);
-        let width = ((w as f64 * scale) as i32 / 16) * 16;
-        let height = ((h as f64 * scale) as i32 / 16) * 16;
-        let [x,y,rw,rh] = effective;
-        let left = ((x * width as i64 + w - 1)/w) as i32;
-        let top = ((y * height as i64 + h - 1)/h) as i32;
-        let safe = [left,top,((x+rw)*width as i64/w) as i32-left,((y+rh)*height as i64/h) as i32-top];
+            let [x,y,rw,rh] = effective;
+            let left = ((x * width as i64 + w - 1)/w) as i32;
+            let top = ((y * height as i64 + h - 1)/h) as i32;
+            let safe = [left,top,((x+rw)*width as i64/w) as i32-left,((y+rh)*height as i64/h) as i32-top];
+            (safe[2] >= 64 && safe[3] >= 48).then_some(safe)
+        };
+        let view_areas: Vec<_> = match d.get("viewAreas") {
+            Some(areas) => areas.as_array()?.iter().map(scaled_safe).collect(),
+            None => Vec::new(),
+        };
+        let safe = match d.get("initialViewArea") {
+            Some(value) if view_areas.is_empty() && value.as_int() == Some(0) => [0,0,width,height],
+            Some(value) => (*view_areas.get(usize::try_from(value.as_int()?).ok()?)?)?,
+            None if view_areas.is_empty() => [0,0,width,height],
+            None => view_areas.iter().find_map(|area| *area)?,
+        };
         let mut urls = d.as_dict()?.iter().filter(|(key, _)| key.as_str() == Some("initialURL"));
         let initial_map = urls.next().and_then(|(_, value)| value.as_str()).and_then(map_url_options)
             .filter(|_| urls.next().is_none());
@@ -156,7 +174,8 @@ impl Display {
             .and_then(|urls| urls.iter().filter_map(Value::as_str).find(|url| map_url_options(url).is_some()))
             .map(str::to_owned);
         (safe[2]>=64 && safe[3]>=48).then_some(Self {
-            uuid, width, height, safe, encoder_fps: airplay::display_max_fps(d).unwrap_or(2).min(2) as i32,
+            uuid, width, height, safe, view_areas, initial_appearance: crate::receiver_ui::declared_appearance(d),
+            encoder_fps: airplay::display_max_fps(d).unwrap_or(2).min(2) as i32,
             initial_map, suggest_urls: suggest_url.into_iter().collect(), bmw_instrument: false,
         })
     }
@@ -229,14 +248,19 @@ impl Offer {
                 // Stream setup still requires the IC's own showUI.
                 display.initial_map = None;
                 display.bmw_instrument = true;
-                // ICDisplay compares complete strings against the bare firmware URLs. Its
-                // HUD status determines which one it will put in showUI, with options.
-                let accepts_map = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
-                    .is_some_and(|urls| urls.iter().filter_map(Value::as_str)
-                        .any(|url| instrument_url_options(url, true).is_some()));
-                display.suggest_urls = if use_firmware_url || accepts_map {
-                    vec![BMW_IC_URL.to_owned(), MAP_URL.to_owned()]
-                } else { Vec::new() };
+                display.suggest_urls.clear();
+                if use_firmware_url {
+                    display.suggest_urls.extend([BMW_IC_URL.to_owned(), MAP_URL.to_owned()]);
+                } else if let Some(urls) = info.get("altScreenSuggestUIURLs").and_then(Value::as_array) {
+                    for url in urls.iter().filter_map(Value::as_str) {
+                        // ICDisplay compares bare paths byte for byte. HUD options belong to showUI.
+                        if instrument_url_options(url, true).is_none() { continue; }
+                        let path = url.split('?').next().unwrap_or(url);
+                        if !display.suggest_urls.iter().any(|seen| seen == path) {
+                            display.suggest_urls.push(path.to_owned());
+                        }
+                    }
+                }
             }
             crate::emit_log(&format!("CLUSTER: authenticated IC uuid={BMW_IC_UUID} confirmed={} firmware_map_suggestion={} stage_session=unsupported",
                 !displays.is_empty(), !displays.is_empty() && use_firmware_url));
@@ -249,8 +273,8 @@ impl Offer {
         if multiple {
             for display in &mut displays { display.initial_map = None; }
         } else if let Self::Declared(early) = self {
-            displays.retain(|display| same_uuid(&early.uuid, &display.uuid) && (early.width, early.height, early.safe)
-                == (display.width, display.height, display.safe));
+            displays.retain(|display| same_uuid(&early.uuid, &display.uuid) && (early.width, early.height) == (display.width, display.height)
+                && (early.safe == display.safe || early.view_areas == display.view_areas));
         }
         (!displays.is_empty()).then_some(displays)
     }
@@ -279,6 +303,7 @@ impl MapStatus {
 }
 trait MapSource: Send + Sync + 'static {
     fn sample(&self, request: Sample) -> Option<Vec<u8>>;
+    fn set_presentation(&self, _presentation: Presentation) -> bool { true }
     fn has_image(_display: &Display, _card: u64) -> bool { true }
     fn projected_route() -> Option<Option<u64>> { None }
     fn with_projected_route_write(route: Option<u64>, write: &mut dyn FnMut() -> io::Result<usize>)
@@ -325,6 +350,13 @@ impl Encoder {
     }
 }
 impl MapSource for Encoder {
+    fn set_presentation(&self, presentation: Presentation) -> bool {
+        let [x, y, w, h] = presentation.safe;
+        let mode = |night: Option<bool>| night.map_or(-1, i32::from);
+        crate::with_env(|env| env.call_method(self.0.as_obj(), "setPresentation", "(IIIIII)V",
+            &[x.into(), y.into(), w.into(), h.into(), mode(presentation.ui_night.or(presentation.legacy_night)).into(),
+              mode(presentation.map_night.or(presentation.legacy_night)).into()]).map(|_| ())).is_some()
+    }
     fn projected_route() -> Option<Option<u64>> { crate::speech_resource::projected_route_generation() }
     fn with_projected_route_write(route: Option<u64>, write: &mut dyn FnMut() -> io::Result<usize>)
         -> Option<io::Result<usize>> {
@@ -395,6 +427,7 @@ struct Request {
     first_idr_written: Arc<AtomicBool>,
     first_idr_recovery_request: Option<Instant>,
     map_options: Option<u8>,
+    presentations: Vec<(String, Presentation)>,
     options_revision: u64,
     keyframe: u64,
     keyframe_baseline: u64,
@@ -405,6 +438,10 @@ struct Request {
 }
 
 impl Request {
+    fn presentation(&self, display: &Display) -> Presentation {
+        self.presentations.iter().find(|(id, _)| same_uuid(id, &display.uuid))
+            .map_or_else(|| Presentation::from_display(display), |(_, p)| *p)
+    }
     fn has_live_grant(&self) -> bool {
         self.grant.as_ref().is_some_and(|grant| grant.load(Ordering::Acquire))
     }
@@ -524,24 +561,107 @@ enum IngressState {
     Disabled,
 }
 
-/// The control and event readers share this mailbox for one negotiated display.
-pub(crate) struct Ingress(parking_lot::Mutex<IngressState>, AtomicUsize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Presentation {
+    safe: [i32; 4],
+    ui_night: Option<bool>,
+    map_night: Option<bool>,
+    legacy_night: Option<bool>,
+}
+
+impl Presentation {
+    fn from_display(display: &Display) -> Self {
+        let (ui_night, map_night) = display.initial_appearance;
+        Self { safe: display.safe, ui_night, map_night, legacy_night: None }
+    }
+}
+
+struct PanelView {
+    uuid: String,
+    areas: Vec<Option<[i32; 4]>>,
+    presentation: Presentation,
+    appearance_order: crate::receiver_ui::AppearanceOrder,
+}
+
+/// One mailbox for the control and event sockets of this session.
+pub(crate) struct Ingress {
+    state: parking_lot::Mutex<IngressState>,
+    trace_count: AtomicUsize,
+    panels: parking_lot::Mutex<Vec<PanelView>>,
+}
 
 impl Default for Ingress {
-    fn default() -> Self { Self(parking_lot::Mutex::new(IngressState::Waiting(Vec::new())), AtomicUsize::new(0)) }
+    fn default() -> Self {
+        Self { state: parking_lot::Mutex::new(IngressState::Waiting(Vec::new())),
+            trace_count: AtomicUsize::new(0), panels: Default::default() }
+    }
 }
 
 impl Ingress {
+    pub(crate) fn configure_views(&self, displays: &[Display]) {
+        *self.panels.lock() = displays.iter().map(|d| PanelView { uuid: d.uuid.clone(),
+            areas: d.view_areas.clone(), presentation: Presentation::from_display(d),
+            appearance_order: Default::default() }).collect();
+    }
+
+    // A viewport or appearance update changes drawing only. It never grants the map.
+    fn change_view(&self, uuid: &str, change: impl FnOnce(&mut PanelView) -> bool) -> Option<bool> {
+        let state = self.state.lock();
+        if matches!(*state, IngressState::Disabled) { return None; }
+        let mut views = self.panels.lock();
+        let panel = views.iter_mut().find(|p| same_uuid(&p.uuid, uuid))?;
+        let before = panel.presentation;
+        if !change(panel) { return Some(false); }
+        if panel.presentation != before {
+            if let IngressState::Active { request, uuids, .. } = &*state {
+                request.send_modify(|r| {
+                    if let Some((_, value)) = r.presentations.iter_mut().find(|(id, _)| same_uuid(id, uuid)) {
+                        *value = panel.presentation;
+                    }
+                    if r.display_index.and_then(|i| uuids.get(i)).is_some_and(|id| same_uuid(id, uuid)) {
+                        r.options_revision = r.options_revision.wrapping_add(1);
+                    }
+                });
+            }
+        }
+        Some(true)
+    }
+
+    pub(crate) fn update_area(&self, params: &Value) -> Option<bool> {
+        let uuid = uuid_text(params.get("uuid"))?;
+        self.change_view(&uuid, |view| {
+            let index = params.get("viewAreaIndex").and_then(Value::as_int).and_then(|n| usize::try_from(n).ok());
+            let Some(safe) = index.and_then(|i| view.areas.get(i)).copied().flatten() else { return false; };
+            if params.get("adjacentViewAreas").is_some_and(|v| v.as_array().is_none()) { return false; }
+            view.presentation.safe = safe;
+            true
+        })
+    }
+
+    pub(crate) fn set_legacy_night(&self, dark: bool) {
+        let ids: Vec<_> = self.panels.lock().iter().map(|p| p.uuid.clone()).collect();
+        for id in ids {
+            self.change_view(&id, |panel| { panel.presentation.legacy_night = Some(dark); true });
+        }
+    }
+
+    pub(crate) fn appearance(&self, uuid: &str, map: bool, dark: bool, received_at: Instant) -> bool {
+        self.change_view(uuid, |view| {
+            if !view.appearance_order.accept(map, received_at) { return false; }
+            if map { view.presentation.map_night = Some(dark); } else { view.presentation.ui_night = Some(dark); }
+            true
+        }) == Some(true)
+    }
     fn trace_selection(&self, command: &str, body: &Value, reason: &str) {
         let target = crate::receiver_ui::display_target(body).ok().flatten();
         let url = body.get("params").and_then(|params| params.get("url")).or_else(|| body.get("url"));
         let path = url.and_then(Value::as_str).map(|value| value.split('?').next().unwrap_or(value));
         let instrument_target = target.as_ref().is_some_and(|id| {
             same_uuid(id, BMW_IC_UUID) || same_uuid(id, BMW_STAGE_UUID) ||
-                matches!(&*self.0.lock(), IngressState::Active { uuids, .. } if uuids.iter().any(|uuid| same_uuid(uuid, id)))
+                matches!(&*self.state.lock(), IngressState::Active { uuids, .. } if uuids.iter().any(|uuid| same_uuid(uuid, id)))
         });
         if !instrument_target && !matches!(path, Some(MAP_URL | "maps:/car/instrumentcluster")) { return; }
-        if self.1.fetch_add(1, Ordering::Relaxed) >= 12 { return; }
+        if self.trace_count.fetch_add(1, Ordering::Relaxed) >= 12 { return; }
         let uuid = target.and_then(|id| uuid::Uuid::parse_str(&id).ok());
         let kind = match url.and_then(Value::as_str) {
             Some(value) if map_url_options(value).is_some() => "instrument_map",
@@ -563,7 +683,7 @@ impl Ingress {
             self.trace_selection(command, body, "stage_target");
             return;
         }
-        let result = match &mut *self.0.lock() {
+        let result = match &mut *self.state.lock() {
             IngressState::Waiting(entries) => {
                 if !first_request() { return; }
                 // Preserve a short command history so a show on B followed by a stop
@@ -611,7 +731,8 @@ impl Ingress {
     }
 
     fn attach_displays(&self, uuids: Vec<String>, since: Instant, mut initial: Request) -> watch::Receiver<Request> {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
+        initial.presentations = self.panels.lock().iter().map(|p| (p.uuid.clone(), p.presentation)).collect();
         let mut latest = vec![None; uuids.len()];
         if let IngressState::Waiting(entries) = &mut *state {
             entries.sort_by_key(|(_, selected)| selected.received_at);
@@ -631,7 +752,7 @@ impl Ingress {
     }
 
     fn keyframe(&self, id: &str, received_at: Instant) {
-        if let IngressState::Active { uuids, since, request, .. } = &*self.0.lock() {
+        if let IngressState::Active { uuids, since, request, .. } = &*self.state.lock() {
             if received_at < *since { return; }
             request.send_if_modified(|desired| {
                 if !desired.has_live_grant() || desired.grant_since.is_some_and(|since| received_at < since) ||
@@ -646,7 +767,7 @@ impl Ingress {
     }
 
     fn disable(&self) {
-        if let IngressState::Active { request, .. } = std::mem::take(&mut *self.0.lock()) {
+        if let IngressState::Active { request, .. } = std::mem::take(&mut *self.state.lock()) {
             request.send_modify(|desired| {
                 desired.selection = desired.selection.wrapping_add(1);
                 if let Some(grant) = desired.grant.take() { grant.store(false, Ordering::Release); }
@@ -1108,11 +1229,13 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
             if let (None, Some(attempt @ (main_connection, ..))) = (retry_at, attempt) {
                 let d = display.clone();
                 let options = desired.map_options.unwrap_or_default();
+                let presentation = desired.presentation(display);
                 let options_revision = desired.options_revision;
                 let keyframe = desired.keyframe;
                 let source = tokio::task::spawn_blocking(move || {
                     if !before_first_idr_deadline(first_deadline) { return None; }
                     let encoder = Arc::new(open_source(&d, round, card)?);
+                    if !encoder.set_presentation(presentation) { return None; }
                     if !before_first_idr_deadline(first_deadline) { return None; }
                     let guidance = map_status().guidance;
                     let sampled_at = Instant::now();
@@ -1423,9 +1546,9 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 crate::emit_log("CLUSTER: first IDR window expired; retiring type111 allocation");
                 break;
             }
-            let (options, options_revision, next_key) = {
+            let (options, options_revision, next_key, presentation) = {
                 let current = rx.borrow();
-                (current.map_options.unwrap_or_default(), current.options_revision, current.keyframe)
+                (current.map_options.unwrap_or_default(), current.options_revision, current.keyframe, current.presentation(display))
             };
             let guidance = map_status().guidance;
             if first_written && !blank_written &&
@@ -1464,6 +1587,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 needs_idr |= !first_written || sample.is_some() || last_written_options != Some(options_revision);
                 let sync = needs_idr || next_key != written_keyframe;
                 sample = tokio::task::spawn_blocking(move || {
+                    if !source.set_presentation(presentation) { return None; }
                     let bytes = source.sample(Sample::Next(sync, options))?;
                     let guidance = source.sampled_guidance().unwrap_or(guidance);
                     Some(MapFrame { bytes, options_revision, guidance, sampled_at, keyframe: next_key })
@@ -1760,7 +1884,7 @@ mod tests {
             let available: fn(&Display) -> bool = if available { |_| true } else { |_| false };
             let commands = Commands::with_source(&info, &reply, f.session.clone(), &mut workers,
                 available, |_, _, _| Some(FixtureMap), ready_map);
-            let seeded = commands.ingress.as_ref().map(|ingress| match &*ingress.0.lock() {
+            let seeded = commands.ingress.as_ref().map(|ingress| match &*ingress.state.lock() {
                 IngressState::Active { request, .. } => request.borrow().grant.is_some(),
                 _ => unreachable!(),
             });
@@ -2097,7 +2221,8 @@ mod tests {
             let hint = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
             let body = bplist::parse(&hint.body).unwrap();
             assert_eq!(body.get("type").and_then(Value::as_str), Some("suggestUI"));
-            assert_eq!(body.get("params").and_then(|p| p.get("urls")), Some(&bmw_instrument_urls()));
+            assert_eq!(body.get("params").and_then(|p| p.get("urls")),
+                Some(&Value::array(vec![Value::str(MAP_URL)])));
             reply(&mut f.car, &hint, 200, &[]).await;
             PHASE.store(1, Ordering::Release);
             assert!(timeout(Duration::from_millis(1100), f.car.read_u8()).await.is_err());
@@ -2627,7 +2752,7 @@ mod tests {
         let teardown = read(&mut f.car).await;
         assert!(teardown.first_line.starts_with("TEARDOWN "));
         {
-            let ingress = commands.ingress.as_ref().unwrap().0.lock();
+            let ingress = commands.ingress.as_ref().unwrap().state.lock();
             let IngressState::Active { request, .. } = &*ingress else { unreachable!() };
             assert!(request.borrow().has_live_grant(), "the error revoked the peer's showUI");
         }
@@ -2807,7 +2932,7 @@ mod tests {
         assert!(commands.handle("showUI", &command(AUX, MAP_URL)));
         assert!(timeout(Duration::from_millis(1_250), f.car.read(&mut byte)).await.is_err());
         {
-            let ingress = commands.ingress.as_ref().unwrap().0.lock();
+            let ingress = commands.ingress.as_ref().unwrap().state.lock();
             let IngressState::Active { request, .. } = &*ingress else { unreachable!() };
             assert!(request.borrow().has_live_grant());
         }
@@ -2863,7 +2988,7 @@ mod tests {
         let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers,
             |_| true, |_, _, _| None::<FixtureMap>, ready_map);
         let current = || {
-            let state = commands.ingress.as_ref().unwrap().0.lock();
+            let state = commands.ingress.as_ref().unwrap().state.lock();
             let IngressState::Active { request, .. } = &*state else { unreachable!() };
             let selection = request.borrow();
             (selection.has_live_grant(), selection.show_revision, selection.selection)
@@ -3094,7 +3219,7 @@ mod tests {
             let mut workers = Vec::new();
             let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers,
                 |_| true, |_, _, _| Some(FixtureMap), ready_map);
-            let mut rx = match &*commands.ingress.as_ref().unwrap().0.lock() {
+            let mut rx = match &*commands.ingress.as_ref().unwrap().state.lock() {
                 IngressState::Active { request, .. } => request.subscribe(),
                 _ => unreachable!(),
             };
@@ -3184,7 +3309,7 @@ mod tests {
         let mut workers = Vec::new();
         let commands = Commands::with_source::<FixtureMap>(&info, &accepted_alt_screen(), f.session.clone(),
             &mut workers, |_| true, |_, _, _| None, ready_map);
-        let mut observed = match &*commands.ingress.as_ref().unwrap().0.lock() {
+        let mut observed = match &*commands.ingress.as_ref().unwrap().state.lock() {
             IngressState::Active { request, .. } => request.subscribe(),
             _ => unreachable!(),
         };
@@ -3402,7 +3527,7 @@ mod tests {
         let mut byte = [0];
         assert!(timeout(Duration::from_millis(1_250), f.car.read(&mut byte)).await.is_err());
         let ingress = commands.ingress.as_ref().unwrap();
-        if let IngressState::Active { request, .. } = &*ingress.0.lock() {
+        if let IngressState::Active { request, .. } = &*ingress.state.lock() {
             assert!(request.borrow().grant.as_ref().unwrap().load(Ordering::Acquire));
         } else { unreachable!(); }
         assert!(commands.handle("showUI", &command(AUX, BMW_MAP_URL)));
@@ -3611,7 +3736,7 @@ mod tests {
         use crate::screen_resource::tests::{Fixture, read, reply};
         use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}, time::timeout};
         let mut f = Fixture::new(crate::modes::Modes::initial()).await;
-        let display = Display { width:64, height:48, safe:[0,0,64,48], uuid:AUX.into(), encoder_fps:2, initial_map:None, suggest_urls:Vec::new(), bmw_instrument:false };
+        let display = Display { width:64, height:48, safe:[0,0,64,48], view_areas:Vec::new(), initial_appearance:(None, None), uuid:AUX.into(), encoder_fps:2, initial_map:None, suggest_urls:Vec::new(), bmw_instrument:false };
         let (commands, rx) = test_commands(Instant::now());
         let worker = tokio::spawn(run(vec![display], f.session.clone(), rx, |_, _, _| Some(FixtureMap), ready_map));
         let request = command(AUX,MAP_URL);
@@ -3666,7 +3791,7 @@ mod tests {
     async fn independent_avc_frame_is_written_with_its_own_connection_key() {
         use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}};
         let sample = SAMPLE;
-        let display = Display { width:64, height:48, safe:[0,0,64,48], uuid:AUX.into(), encoder_fps:2, initial_map:None, suggest_urls:Vec::new(), bmw_instrument:false };
+        let display = Display { width:64, height:48, safe:[0,0,64,48], view_areas:Vec::new(), initial_appearance:(None, None), uuid:AUX.into(), encoder_fps:2, initial_map:None, suggest_urls:Vec::new(), bmw_instrument:false };
         assert!(first_idr(sample, &display));
         assert!(!first_idr(sample, &aux()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3749,6 +3874,44 @@ mod tests {
     }
 
     #[test]
+    fn instrument_initial_view_area_selects_its_declared_safe_rectangle() {
+        let mut instrument = display(111, AUX);
+        let area = |width| Value::dict(vec![("widthPixels", Value::int(width)), ("heightPixels", Value::int(600))]);
+        if let Value::Dict(fields) = &mut instrument {
+            fields.push((Value::str("viewAreas"), Value::array(vec![area(900), area(800)])));
+            fields.push((Value::str("initialViewArea"), Value::int(1)));
+        }
+        let panel = declared(vec![display(110, MAIN), instrument]).unwrap();
+        assert_eq!(panel.safe, [0, 0, 600, 440]);
+        let ingress = Ingress::default();
+        ingress.configure_views(std::slice::from_ref(&panel));
+        let update = |uuid: &str, index| Value::dict(vec![("uuid", Value::str(uuid)), ("viewAreaIndex", Value::int(index))]);
+        assert_eq!(ingress.update_area(&update(AUX, 0)), Some(true));
+        let rx = ingress.attach(panel.uuid.clone(), Instant::now(), Request::default());
+        assert_eq!(rx.borrow().presentation(&panel).safe, [0, 0, 675, 440]);
+        assert!(!rx.borrow().has_live_grant());
+        let rev = rx.borrow().options_revision;
+        assert_eq!(ingress.update_area(&update(MAIN, 1)), None);
+        assert_eq!(ingress.update_area(&update(AUX, 2)), Some(false));
+        assert_eq!(rx.borrow().options_revision, rev);
+        assert_eq!(ingress.update_area(&update(AUX, 1)), Some(true));
+        assert_eq!(rx.borrow().presentation(&panel).safe, panel.safe);
+        assert_eq!(rx.borrow().options_revision, rev + 1);
+        let early = Instant::now();
+        let late = early + Duration::from_millis(1);
+        assert!(!ingress.appearance(MAIN, true, true, late));
+        assert!(ingress.appearance(AUX, true, true, late));
+        ingress.appearance(AUX, true, false, early);
+        assert!(ingress.appearance(AUX, false, false, early));
+        ingress.set_legacy_night(false);
+        let current = rx.borrow();
+        let p = current.presentation(&panel);
+        assert_eq!(p.ui_night.or(p.legacy_night), Some(false));
+        assert_eq!(p.map_night.or(p.legacy_night), Some(true));
+        assert!(!current.has_live_grant());
+    }
+
+    #[test]
     fn diplay_instrument_uses_the_receivers_display_and_map_selection_in_every_profile() {
         let main = "b7e6c5a0-1111-4000-8000-000000000001";
         let instrument = "b7e6c5a0-2222-4000-8000-000000000002";
@@ -3814,6 +3977,16 @@ mod tests {
     }
 
     #[test]
+    fn bmw_info_keeps_wire_order_and_known_options_in_diagnostics() {
+        let info = Value::dict(vec![("altScreenSuggestUIURLs", Value::array(vec![
+            Value::str(BMW_MAP_URL), Value::str("stage:/private?key=secret"),
+            Value::str(BMW_IC_URL), Value::str(BMW_MAP_URL),
+        ]))]);
+        assert_eq!(bmw_suggestion_list(&info),
+            format!("count=4 first=[{BMW_MAP_URL:?}, \"<other_url>\", {BMW_IC_URL:?}, {BMW_MAP_URL:?}]"));
+    }
+
+    #[test]
     fn bmw_instrument_uses_only_the_authenticated_ic_and_ignores_stage_show_ui() {
         let reply = accepted_alt_screen();
         let stage_only = Value::dict(vec![("displays", Value::array(vec![
@@ -3834,7 +4007,11 @@ mod tests {
         assert!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_urls.is_empty());
         let Value::Dict(fields) = &mut explicit else { unreachable!() };
         fields.last_mut().unwrap().1 = Value::array(vec![Value::str(BMW_MAP_URL)]);
-        assert_eq!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_urls, [BMW_IC_URL, MAP_URL]);
+        assert_eq!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_urls, [MAP_URL]);
+        let Value::Dict(fields) = &mut explicit else { unreachable!() };
+        fields.last_mut().unwrap().1 = Value::array(vec![Value::str(MAP_URL), Value::str("stage:/"),
+            Value::str(BMW_IC_URL)]);
+        assert_eq!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_urls, [MAP_URL, BMW_IC_URL]);
         let ingress = Ingress::default();
         let since = Instant::now();
         let rx = ingress.attach_displays(vec![displays[0].uuid.clone()], since, Request::default());
@@ -3867,9 +4044,9 @@ mod tests {
             ingress.queue("iAPSendMessage", &Value::Null, now, || panic!("non-UI request registered"));
             ingress.queue("showUI", &command(MAIN, "music:"), now, || true);
         }
-        assert_eq!(ingress.1.load(Ordering::Relaxed), 0);
+        assert_eq!(ingress.trace_count.load(Ordering::Relaxed), 0);
         ingress.queue("stopUI", &command(BMW_STAGE_UUID, ""), now, || panic!("Stage request registered"));
-        assert_eq!(ingress.1.load(Ordering::Relaxed), 1);
+        assert_eq!(ingress.trace_count.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

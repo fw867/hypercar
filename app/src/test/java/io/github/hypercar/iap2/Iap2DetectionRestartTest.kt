@@ -10,8 +10,8 @@ class Iap2DetectionRestartTest {
         h[8] = (-h.sumOf { it.toInt() and 255 }).toByte()
         return if (body.isEmpty()) h else h + body + (-body.sumOf { it.toInt() and 255 }).toByte()
     }
-    private fun syn(session: Int = 10, seq: Int = 40, zeroRetryAndAck: Boolean = false) = packet(0x80, seq, 0, body =
-        Iap2LinkEngine.SynchronizationPayload(4, 65535,
+    private fun syn(session: Int = 10, seq: Int = 40, zeroRetryAndAck: Boolean = false, maxLength: Int = 65535) =
+        packet(0x80, seq, 0, body = Iap2LinkEngine.SynchronizationPayload(4, maxLength,
             if (zeroRetryAndAck) 0 else 4000, if (zeroRetryAndAck) 0 else 1000,
             if (zeroRetryAndAck) 0 else 4, if (zeroRetryAndAck) 0 else 1,
             listOf(Iap2LinkEngine.SessionDescriptor(session, 0, 2))).encode())
@@ -29,6 +29,118 @@ class Iap2DetectionRestartTest {
     @Test fun badPayloadChecksumKeepsTheNextFrameInTheSameRead() = goodFrameSurvivesBadChecksum(splitReads = false)
 
     @Test fun badPayloadChecksumKeepsTheNextFrameInTheNextRead() = goodFrameSurvivesBadChecksum(splitReads = true)
+
+    @Test fun extendedAcknowledgementFitsThePeerPacketLimit() {
+        val link = Iap2LinkEngine()
+        link.start(0, passive = true)
+        link.feed(syn(maxLength = 24), 1)
+        val echoSequence = link.takeOutput()[5].toInt() and 255
+        link.feed(packet(0x40, 40, echoSequence), 2)
+        link.takeOutput()
+        var response = ByteArray(0)
+        for (sequence in 42..57) {
+            link.feed(packet(0x40, sequence, echoSequence, 10, byteArrayOf(1)), 3)
+            response = link.takeOutput()
+        }
+        assertArrayEquals(packet(0x60, echoSequence, 40, body = ByteArray(14) { (42 + it).toByte() }), response)
+    }
+
+    @Test fun rfcommStartsEachRetryIntervalOnlyAfterTheCorrespondingWriteReturns() {
+        val link = Iap2LinkEngine(rfcommWriteFeedback = true)
+        val transport = RfcommTransport(java.io.Closeable {})
+        link.start(0, passive = true)
+        link.feed(syn(), 1)
+        var echoSequence = 0
+        transport.writeOutput(link) { echoSequence = it[5].toInt() and 255 }
+        link.feed(packet(0x40, 40, echoSequence), 2,
+            writtenSynAck = transport.confirmedSynchronizationAtRead(transport.synchronizationAtRead()))
+        assertEquals(Iap2LinkEngine.State.NORMAL, link.state)
+
+        assertTrue(link.sendControl(byteArrayOf(1), 3))
+        assertFalse(link.retryDeadlineReached(4_003))
+        var wire = ByteArray(0)
+        var beforeWrite = System.nanoTime() / 1_000_000
+        transport.writeOutput(link) { wire = it }
+        var afterWrite = System.nanoTime() / 1_000_000
+        assertFalse(link.retryDeadlineReached(beforeWrite + 3_999))
+        assertTrue(link.retryDeadlineReached(afterWrite + 4_000))
+
+        link.advanceTime(afterWrite + 4_000)
+        assertFalse(link.retryDeadlineReached(afterWrite + 8_000))
+        beforeWrite = System.nanoTime() / 1_000_000
+        transport.writeOutput(link) { assertArrayEquals(wire, it.copyOf(wire.size)) }
+        afterWrite = System.nanoTime() / 1_000_000
+        assertFalse(link.retryDeadlineReached(beforeWrite + 3_999))
+        assertTrue(link.retryDeadlineReached(afterWrite + 4_000))
+    }
+
+    @Test fun rfcommRespectsThePeerWindowWhileAdvertisingItsOwnReceiveCapacity() {
+        for (zeroRetry in listOf(false, true)) {
+            val link = normal(zeroRetryAndAck = zeroRetry)
+            repeat(5) { link.sendControl(byteArrayOf(it.toByte()), 4) }
+            assertEquals(4, link.outstandingPackets)
+            link.takeOutput()
+            link.feed(packet(0x40, 40, 101), 5)
+            assertTrue(link.takeOutput().isNotEmpty())
+        }
+    }
+
+    @Test fun controlsQueuedDuringNegotiationRespectTheFirstPeerWindow() {
+        val link = Iap2LinkEngine(declaredWindow = 127)
+        link.start(0, passive = true)
+        link.feed(syn(), 1)
+        val echoSequence = link.takeOutput()[5].toInt() and 255
+        repeat(7) { link.sendControl(byteArrayOf(it.toByte()), 2) }
+        link.feed(packet(0x40, 40, echoSequence), 3)
+        assertEquals(4, link.outstandingPackets)
+        link.feed(packet(0x40, 40, (echoSequence + 4) and 255), 4)
+        assertEquals(3, link.outstandingPackets)
+    }
+
+    @Test fun fullWindowWithoutRetryablePacketsClosesWithinABoundedTime() {
+        val link = normal()
+        repeat(4) { link.sendControl(byteArrayOf(it.toByte()), 3, awaitAck = false) }
+        link.takeOutput()
+        link.advanceTime(60_000)
+        assertFalse(link.isDead)
+
+        link.sendControl(byteArrayOf(99), 60_001)
+        assertEquals(0, link.takeOutput().size)
+        link.advanceTime(120_001)
+        assertTrue(link.isDead)
+        assertTrue(link.pollEvent() is Iap2LinkEngine.Event.Dead)
+    }
+
+    @Test fun cumulativeAckUnblocksTheFullWindowAndCancelsItsDeadline() {
+        val link = normal()
+        repeat(4) { link.sendControl(byteArrayOf(it.toByte()), 3, awaitAck = false) }
+        val sent = link.takeOutput()
+        val finalSequence = sent[sent.size - 6].toInt() and 255
+        link.sendControl(byteArrayOf(99), 4)
+        assertEquals(0, link.takeOutput().size)
+        link.feed(packet(0x40, 40, finalSequence), 5)
+        val resumed = link.takeOutput()
+        assertEquals(99, resumed[9].toInt())
+        link.feed(packet(0x40, 40, resumed[5].toInt() and 255), 6)
+        link.advanceTime(60_000)
+        assertFalse(link.isDead)
+    }
+
+    @Test fun corruptFrameCannotBeAcknowledgedByALaterFrame() {
+        val link = normal()
+        val first = packet(0x40, 41, 100, 10, byteArrayOf(1))
+        val second = packet(0x40, 42, 100, 10, byteArrayOf(2))
+        link.feed(first.copyOf().apply { this[lastIndex]++ } + second, 3)
+        assertNull(link.pollEvent())
+        val eak = link.takeOutput()
+        assertEquals(0x60, eak[4].toInt() and 255)
+        assertEquals(40, eak[6].toInt() and 255)
+        assertEquals(42, eak[9].toInt() and 255)
+        link.feed(first, 4)
+        assertArrayEquals(byteArrayOf(1), (link.pollEvent() as Iap2LinkEngine.Event.Control).bytes)
+        assertArrayEquals(byteArrayOf(2), (link.pollEvent() as Iap2LinkEngine.Event.Control).bytes)
+        assertEquals(42, link.takeOutput()[6].toInt() and 255)
+    }
 
     private fun goodFrameSurvivesBadChecksum(splitReads: Boolean) {
         for (reliable in listOf(false, true)) {
@@ -116,6 +228,42 @@ class Iap2DetectionRestartTest {
         assertTrue(lines[1].contains("RFCOMM write_failed id=0xaa05 seq=101 retry=0 "))
     }
 
+    @Test fun mfiFailureWaitsForAWindowSlotAndOnlyCompletesAfterSocketWrite() {
+        val link = normal(window = 1)
+        val transport = RfcommTransport(java.io.Closeable {})
+        link.sendControl(Iap2Csm.encode(0xaa02), 3)
+        val sequence = link.takeOutput()[5].toInt() and 255
+        val failure = Iap2Csm.encode(0xaa04)
+        val written = java.util.concurrent.CountDownLatch(1)
+
+        assertTrue(link.sendMfiFailure(failure, 4, written::countDown))
+        assertEquals(0, transport.writeOutput(link) { fail("window is full") })
+        assertEquals(1L, written.count)
+        link.feed(packet(0x40, 40, sequence), 5)
+        assertEquals(1L, written.count)
+        transport.writeOutput(link) { wire ->
+            assertArrayEquals(failure, wire.copyOfRange(9, wire.lastIndex))
+            assertEquals(1L, written.count)
+        }
+        assertEquals(0L, written.count)
+    }
+
+    @Test fun resetAndFailedSocketWriteCannotConfirmMfiFailure() {
+        val failure = Iap2Csm.encode(0xaa04)
+        val written = java.util.concurrent.CountDownLatch(1)
+        val link = normal()
+        val transport = RfcommTransport(java.io.Closeable {})
+        assertTrue(link.sendMfiFailure(failure, 3, written::countDown))
+        assertThrows(java.io.IOException::class.java) {
+            transport.writeOutput(link) { throw java.io.IOException("write failed") }
+        }
+        assertEquals(1L, written.count)
+        assertTrue(link.sendMfiFailure(failure, 4, written::countDown))
+        link.feed(syn(seq = 90), 5)
+        transport.writeOutput(link) { echo -> assertEquals(0xc0, echo[4].toInt() and 255) }
+        assertEquals(1L, written.count)
+    }
+
     @Test fun delayedFragmentAndRetryAreReportedOnlyAfterTheirWritesReturn() {
         val link = normal(window = 1)
         val transport = RfcommTransport(java.io.Closeable {})
@@ -176,7 +324,7 @@ class Iap2DetectionRestartTest {
         for (reliable in listOf(false, true)) for (cut in 1..5) {
             val link = normal(reliable)
             var restarts = 0
-            link.onDetectionRestart = { restarts++ }
+            link.onLinkRestart = { restarts++ }
             repeat(8) { link.sendControl(Iap2Csm.encode(0x4300), 3) }
             if (reliable) assertTrue(link.queuedControlPackets > 0)
             link.takeOutput()
@@ -214,6 +362,37 @@ class Iap2DetectionRestartTest {
         assertEquals(1, output[7].toInt()) // New control session, not stale session 10.
     }
 
+    @Test fun newRfcommSynRestartsAnEstablishedLinkWithoutDetect() {
+        val link = normal()
+        var restarts = 0
+        link.onLinkRestart = { restarts++ }
+        link.feed(syn(), 3) // Duplicate from the original handshake.
+        assertEquals(0, restarts)
+        assertTrue(link.takeOutput().isEmpty())
+        link.sendControl(Iap2Csm.encode(0x4e09), 4)
+        link.feed(syn(session = 1, seq = 90), 5)
+        assertEquals(1, restarts)
+        assertEquals(Iap2LinkEngine.State.NEGOTIATING, link.state)
+        val echo = link.takeOutput()
+        assertEquals(0xc0, echo[4].toInt() and 255)
+        assertEquals(0, link.outstandingPackets)
+        val control = Iap2Csm.encode(0x1d01)
+        link.feed(packet(0x40, 91, echo[5].toInt() and 255, 1, control), 6)
+        assertEquals(Iap2LinkEngine.State.NORMAL, link.state)
+        assertArrayEquals(control, (link.pollEvent() as Iap2LinkEngine.Event.Control).bytes)
+    }
+
+    @Test fun rfcommDetectDoesNotReuseThePreviousSynAckSequence() {
+        val link = normal()
+        link.feed(Iap2LinkEngine.MARKER + syn(seq = 90), 3)
+        val echo = link.takeOutput()[Iap2LinkEngine.MARKER.size + 5].toInt() and 255
+        assertNotEquals(100, echo)
+        link.feed(packet(0x40, 90, 100), 4)
+        assertEquals(Iap2LinkEngine.State.NEGOTIATING, link.state)
+        link.feed(packet(0x40, 90, echo), 5)
+        assertEquals(Iap2LinkEngine.State.NORMAL, link.state)
+    }
+
     @Test fun aRetiredProductiveEndpointNoLongerBlocksReplacementRfcomm() {
         val admission = Iap2RfcommEndpointState()
         val oldGeneration = Iap2EndpointGeneration()
@@ -237,7 +416,7 @@ class Iap2DetectionRestartTest {
     @Test fun repeatedMarkerIsBoundedButPeerCanRetry() {
         val link = normal()
         var restarts = 0
-        link.onDetectionRestart = { restarts++ }
+        link.onLinkRestart = { restarts++ }
         link.feed(Iap2LinkEngine.MARKER, 10)
         assertArrayEquals(Iap2LinkEngine.MARKER, link.takeOutput())
         repeat(20) { link.feed(Iap2LinkEngine.MARKER, 11) }
@@ -250,7 +429,7 @@ class Iap2DetectionRestartTest {
     @Test fun markerInsideDataAndMalformedMarkerDoNotRestart() {
         val link = normal()
         var restarts = 0
-        link.onDetectionRestart = { restarts++ }
+        link.onLinkRestart = { restarts++ }
         val csm = Iap2Csm.encode(0x5000, Iap2LinkEngine.MARKER)
         link.feed(packet(0x40, 41, 100, 10, csm), 3)
         assertArrayEquals(csm, (link.pollEvent() as Iap2LinkEngine.Event.Control).bytes)
@@ -298,18 +477,78 @@ class Iap2DetectionRestartTest {
         assertEquals(4, link.outstandingPackets)
     }
 
-    @Test fun cumulativeAckKeepsUnconfirmedBluetoothPacketsPastPeerReceiveWindowHint() {
+    @Test fun cumulativeAckDrainsBluetoothBurstInPeerWindowSizedBatches() {
         val link = normal()
         repeat(20) { link.sendControl(Iap2Csm.encode(0x4e09), 3) }
-        val sent = WifiIap2Framing.split(link.takeOutput())
-        assertEquals(20, sent.size)
-        fun seq(index: Int) = sent[index][5].toInt() and 255
-        link.feed(packet(0x40, 40, seq(0)), 4)
-        link.feed(packet(0x40, 40, seq(14)), 5)
-        assertEquals(5, link.outstandingPackets)
-        link.advanceTime(4003)
-        val retried = WifiIap2Framing.split(link.takeOutput()).single { it.size > 9 }
-        assertEquals(seq(15), retried[5].toInt() and 255)
+        repeat(5) { batch ->
+            val frames = WifiIap2Framing.split(link.takeOutput())
+            assertEquals((101 + batch * 4..104 + batch * 4).toList(), frames.map { it[5].toInt() and 255 })
+            link.feed(packet(0x40, 40, 104 + batch * 4), 4L + batch)
+        }
+        assertEquals(0, link.outstandingPackets)
+    }
+
+    @Test fun extendedAckRetransmitsOnlyMissingPacketsAndSuppressesRepeatedReports() {
+        for (reportedSequences in listOf(byteArrayOf(102, 104), byteArrayOf(104, 102), byteArrayOf(104, 102, 104))) {
+            val link = normal()
+            repeat(4) { link.sendControl(byteArrayOf(it.toByte()), 3) }
+            link.takeOutput()
+            val eak = packet(0x60, 40, 100, body = reportedSequences)
+            link.feed(eak, 4)
+            assertEquals(listOf(101, 103), WifiIap2Framing.split(link.takeOutput()).map { it[5].toInt() and 255 })
+            link.feed(eak, 5)
+            assertTrue(link.takeOutput().isEmpty())
+        }
+    }
+
+    @Test fun extendedAckCannotConfirmAPacketThatWasStillQueuedAtIngress() {
+        val link = normal()
+        repeat(5) { link.sendControl(byteArrayOf(it.toByte()), 3) }
+        link.takeOutput()
+        link.feed(packet(0x60, 40, 101, body = byteArrayOf(105)), 4)
+        assertEquals(listOf(105), WifiIap2Framing.split(link.takeOutput()).map { it[5].toInt() and 255 })
+    }
+
+    @Test fun rfcommSkipsOnlyTheGapRetriesConfirmedLaterInTheSameRead() {
+        val link = Iap2LinkEngine(rfcommWriteFeedback = true)
+        val transport = RfcommTransport(java.io.Closeable {})
+        link.start(0, passive = true)
+        link.feed(syn(), 1)
+        var echoSequence = 0
+        transport.writeOutput(link) { echoSequence = it[5].toInt() and 255 }
+        link.feed(packet(0x40, 40, echoSequence), 2,
+            writtenSynAck = transport.confirmedSynchronizationAtRead(transport.synchronizationAtRead()))
+        assertEquals(Iap2LinkEngine.State.NORMAL, link.state)
+        val bootstrap = Iap2Csm.encode(0x4300,
+            Iap2Messages.carPlayAvailability("02:00:00:00:00:01", includeWiredGroup = true))
+        assertTrue(link.sendControl(bootstrap, 3))
+        repeat(3) { assertTrue(link.sendControl(byteArrayOf(it.toByte()), 3)) }
+        transport.writeOutput(link) {}
+
+        link.feed(packet(0x60, 40, 100, body = byteArrayOf(102, 104)) + packet(0x40, 40, 102), 4)
+        transport.writeOutput(link) { wire ->
+            assertEquals(listOf(103), WifiIap2Framing.split(wire).map { it[5].toInt() and 255 })
+        }
+        link.feed(packet(0x40, 40, 104), 5)
+        assertEquals(0, link.outstandingPackets)
+        assertEquals(0, transport.writeOutput(link) { fail("an acknowledged retry reached the socket") })
+
+        assertTrue(link.sendControl(bootstrap, 6))
+        assertTrue(link.sendControl(byteArrayOf(1), 6))
+        transport.writeOutput(link) {}
+        link.feed(packet(0x60, 40, 104, body = byteArrayOf(106)), 7)
+        assertTrue(transport.writeOutput(link) { wire ->
+            assertArrayEquals(packet(0x40, 105, 40, 10, bootstrap), wire)
+        } > 0)
+    }
+
+    @Test fun rfcommResetKeepsTheCloseBehaviorAndReportsItsLinkContext() {
+        val link = normal()
+        link.feed(packet(0x10, 41, 100), 3)
+        assertEquals(Iap2LinkEngine.State.DEAD, link.state)
+        val event = link.pollEvent() as Iap2LinkEngine.Event.Dead
+        assertEquals("peer sent reset transport=RFCOMM state=NORMAL control=0x10 seq=41 ack=100 session=0 payload=0",
+            event.reason)
     }
 
     @Test fun cumulativeAckAdvancesThroughSequenceWrap() {

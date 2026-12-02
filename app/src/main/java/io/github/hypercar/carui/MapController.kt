@@ -181,6 +181,8 @@ object MapController {
         mapCaster?.requestSyncFrame()
     }
 
+    internal fun clearReceiverFocus() { mapOverlay?.clearFocus() }
+
     internal fun transferFocus(request: ReceiverFocus): Boolean = mapOverlay?.giveFocus(request) == true
 
     internal fun cancelMapGesture() {

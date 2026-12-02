@@ -4,7 +4,8 @@ import io.github.hypercar.navigation.NavigationCue
 import io.github.hypercar.navigation.NavigationDestinationTarget
 import java.io.IOException
 import java.security.SecureRandom
-import java.util.TimeZone
+
+private const val MFI_FAILURE_WRITE_TIMEOUT_MILLIS = 750L
 
 /** One Wi-Fi link per AirPlay generation. All methods run on the bridge's single worker. */
 internal class WifiIap2Protocol(
@@ -14,7 +15,7 @@ internal class WifiIap2Protocol(
     private val navigationEnabled: () -> Boolean = { false },
     private val navigationCue: () -> NavigationCue? = { null },
     private val deviceName: String = "HyperCar",
-    private val onMediaKey: (Int) -> Unit = {},
+    private val onMediaKey: (Int, () -> Boolean) -> Unit = { _, _ -> },
     private val nowPlayingProvider: () -> Iap2NowPlaying = { Iap2NowPlaying() },
     private val nowPlayingTrack: () -> Iap2NowPlayingTrack = { nowPlayingProvider().track() },
     onVehicleStatus: (Iap2VehicleStatus) -> Unit = {},
@@ -44,33 +45,56 @@ internal class WifiIap2Protocol(
     private val transportBarrierReached: (Long) -> Boolean = { false },
     bluetoothReceiver: String? = null,
     bluetoothProfiles: (Long) -> Iap2BluetoothProfiles? = { null },
+    private val verifyAccessory: (ByteArray) -> MfiAccessoryProof = Mfi3AccessoryVerifier::proof,
 ) {
-    private data class DestinationFragment(val offset: Long, val controlMessage: Boolean, val deadline: Long)
-    private data class HudStopFragment(val offset: Long, val controlMessage: Boolean, val deadline: Long)
+    private class ControlPrefixDeadlines {
+        private data class Prefix(val offset: Long, val controlMessage: Boolean)
+        private val deadlines = mutableMapOf<Prefix, Long>()
+        val isEmpty get() = deadlines.isEmpty()
+
+        fun update(linkOffsets: List<Long>, messageOffset: Long?, now: Long): Boolean {
+            if (linkOffsets.isEmpty() && messageOffset == null) {
+                clear()
+                return false
+            }
+            val current = linkOffsets.mapTo(mutableSetOf()) { Prefix(it, false) }
+            messageOffset?.let { current += Prefix(it, true) }
+            deadlines.keys.retainAll(current)
+            val newPrefixes = current.filterNot(deadlines::containsKey)
+            newPrefixes.forEach { deadlines[it] = now + 1_000 }
+            return newPrefixes.isNotEmpty()
+        }
+
+        fun hasActive(now: Long) = deadlines.values.any { now < it }
+        fun hasExpired(now: Long) = deadlines.values.any { now >= it }
+        fun clear() = deadlines.clear()
+    }
     private data class HudWrite(val generation: Long, val ticket: Long, val sourceCurrent: () -> Boolean,
         val replay: HudReplayFrame? = null, val retainFields: (() -> Unit)? = null,
         val laneAuthority: HudLaneAuthority? = null)
     @Volatile private var hudWrite: HudWrite? = null
     @Volatile private var liveWrite: HudWrite? = null
     @Volatile private var holdHudFirstWrite = false
-    private var hudStopFragment: HudStopFragment? = null
+    private val hudStopFragments = ControlPrefixDeadlines()
 
-    private val deviceUuidLink = Iap2DeviceUuid.link(deviceUuidProfileId)
+    private val deviceUuidLink = Iap2DeviceUuid.link()
     private val audiMib3 = profileId == "audi_mib3"
     private val bmwId85 = profileId == "bmw_id85"
     private val requireBmwChallengeProof = bmwId85 && deviceUuidProfileId.ifEmpty { profileId } == "bmw_id85"
     private val engine = Iap2LinkEngine(reliableTransport = true, declaredWindow = 32, socketWriteFeedback = socketWriteFeedback)
     private var parser = Iap2Csm.Parser()
-    private val media = Iap2MediaSession(log, onMediaKey)
+    private val media = Iap2MediaSession(log, keyWithRegistration = ::forwardMediaKey)
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, initializeArtworkWithEmptyFile = true)
+    @Volatile private var mediaControlPending = false
     private val artworkOutput = object : Iap2NowPlayingSession.WifiFiles {
         override fun queueMetadata(metadata: ByteArray, canStart: () -> Boolean,
             onDiscarded: () -> Unit, onWritten: () -> Unit): Boolean {
-            if (!readyReported) return false
+            if (!readyReported || mediaControlPending) return false
             val generation = outputGeneration
+            val current = { !mediaControlPending && canStart() }
             val accepted = engine.queueBulkControl(Iap2Csm.encode(Iap2MessageIds.NOW_PLAYING_UPDATE, metadata),
-                true, 0, canStart, onWritten = onWritten, onDiscarded = onDiscarded,
-                authorizeFirstWrite = { ticket -> authorizeLiveWrite(generation, ticket, canStart) },
+                true, 0, current, onWritten = onWritten, onDiscarded = onDiscarded,
+                authorizeFirstWrite = { ticket -> authorizeLiveWrite(generation, ticket, current) },
                 // Keep text ahead of optional image/navigation work, with the native ingress fence
                 // still applied before the first byte reaches the socket.
                 ordered = true, firstWriteDeadline = now + 5_000)
@@ -80,10 +104,11 @@ internal class WifiIap2Protocol(
 
         override fun queueSetup(metadata: ByteArray, setup: ByteArray, canStart: () -> Boolean,
             onDiscarded: () -> Unit, onWritten: (Long) -> Unit): Boolean {
-            if (!readyReported) return false
+            if (!readyReported || mediaControlPending) return false
             val generation = outputGeneration
+            val current = { !mediaControlPending && canStart() }
             return engine.queueArtworkSetup(Iap2Csm.encode(Iap2MessageIds.NOW_PLAYING_UPDATE, metadata),
-                setup, canStart, { ticket -> authorizeLiveWrite(generation, ticket, canStart) }, onDiscarded, onWritten)
+                setup, current, { ticket -> authorizeLiveWrite(generation, ticket, current) }, onDiscarded, onWritten)
                 .also { if (it) queuedNowPlayingUpdates++ }
         }
 
@@ -106,8 +131,10 @@ internal class WifiIap2Protocol(
     private var awaitingPostAuthIdentification = false
     private var identificationRequestSequence: Int? = null
     private var pendingControlAcknowledgement: Int? = null
+    private var pendingControlStart = 0L
+    private var pendingControlArrival = 0L
     private var destinationReceiveEnabled = true // Preserve peers that never declare a receive list.
-    private var destinationFragment: DestinationFragment? = null
+    private val destinationFragments = ControlPrefixDeadlines()
     private var authenticated = false
     private val hudReplayHistory = HudReplayHistory()
     private val receiverTripCache = if (profileId in setOf("bmw_id85", "bmw_id6", "bmw_id9"))
@@ -124,6 +151,7 @@ internal class WifiIap2Protocol(
         requireConfirmedBluetoothProfiles = requireBmwChallengeProof)
     val bluetoothProfileSamplingGeneration get() = subscriptions.bluetoothProfileSamplingGeneration
     private var started = false
+    private var awaitingFreshSyn = false
     private var phase = "LINK"
     private var deadline = 0L
     private var nextWaitLog = 0L
@@ -142,8 +170,10 @@ internal class WifiIap2Protocol(
     private var challengeAckWatermark: Int? = null
     private var challengeWritten = false
     private var challengeResponsePendingWrite: ByteArray? = null
-    private data class Mfi3Observation(val certificateBody: ByteArray, val challenge: ByteArray)
-    private var mfi3Observation: Mfi3Observation? = null
+    private data class PendingProof(val verifier: MfiAccessoryProof, val challenge: ByteArray)
+    private var pendingProof: PendingProof? = null
+    private data class AuthenticationFailure(val reason: String, val deadline: Long, var written: Boolean = false)
+    private var authenticationFailure: AuthenticationFailure? = null
     private var challengeResponseReceived = false
     private var screenSetupSeen = false
     private var startupDetectTaken = false
@@ -186,6 +216,7 @@ internal class WifiIap2Protocol(
         engine.hudLog = log
         engine.deferInitialDetectEcho = audiMib3
         engine.onPeerAcknowledgement = { ack, lastSent ->
+            location.onPeerAcknowledgement(ack, lastSent)
             val sequence = challengeSequence
             if (sequence != null && phase == "CHALLENGE") {
                 // Accept only cumulative ACKs that cover AA02 without acknowledging unsent bytes.
@@ -199,8 +230,9 @@ internal class WifiIap2Protocol(
                 }
             }
         }
-        engine.onDetectionRetiring = {
+        engine.onLinkRetiring = {
             callCommandGeneration = null
+            media.reset()
             // Native DETECT admission already fences first writes. Carry over optional
             // fields if the status started before DETECT retired its completion ticket.
             hudWrite?.let { pending ->
@@ -210,8 +242,10 @@ internal class WifiIap2Protocol(
             }
             onTransportReady(false, outputGeneration)
         }
-        engine.onDetectionRestart = {
+        engine.onLinkRestart = { trigger ->
+            mediaControlPending = false
             outputGeneration++
+            deviceUuidLink.close()
             hudWrite = null
             liveWrite = null
             readyReported = false
@@ -223,11 +257,11 @@ internal class WifiIap2Protocol(
             challengeAckWatermark = null
             challengeWritten = false
             challengeResponsePendingWrite = null
-            mfi3Observation = null
+            pendingProof = null
+            authenticationFailure = null
             challengeResponseReceived = false
-            log("LINK DETECT restart phase=$phase; reset old CSM/auth/subscriptions, retain AirPlay transport")
+            log("LINK $trigger restart phase=$phase; reset old CSM/auth/subscriptions, retain AirPlay transport")
             parser = Iap2Csm.Parser()
-            media.reset()
             nowPlaying.reset()
             vehicle.reset()
             location.reset()
@@ -237,15 +271,17 @@ internal class WifiIap2Protocol(
             awaitingPostAuthIdentification = false
             identificationRequestSequence = null
             pendingControlAcknowledgement = null
+            pendingControlStart = 0L
+            pendingControlArrival = 0L
             destinationReceiveEnabled = true
-            destinationFragment = null
-            hudStopFragment = null
+            destinationFragments.clear()
+            hudStopFragments.clear()
             holdHudFirstWrite = false
             authenticated = false
             subscriptions.reset()
             navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, requiresTripMetadata = bmwId85, log = log)
             phase = "LINK"
-            deadline = now + 15_000
+            awaitingFreshSyn = true
             nextWaitLog = 0
             retriedCertificate = false
             seen.clear()
@@ -255,7 +291,11 @@ internal class WifiIap2Protocol(
         engine.onFrameReceived = { ctl, seq, ack, session, size -> trace("RX", ctl, seq, ack, session, size) }
         engine.onFrameSent = { ctl, seq, ack, session, size -> trace("TX", ctl, seq, ack, session, size) }
         engine.onPeerSynchronizationAdopted = { sync ->
-            deviceUuidLink?.connect()
+            if (awaitingFreshSyn) {
+                awaitingFreshSyn = false
+                deadline = now + 15_000
+            }
+            deviceUuidLink.connect()
             peerSynSeen = true
             if (audiMib3) onPeerSynAccepted()
             log("LINK sessions=${sync.sessions.joinToString { "${it.id}/${it.kind}/${it.version}" }} peerWindow=${sync.maxOutgoing} localWindow=32 maxLength=${sync.maxLength} retry=${sync.retransmissionTimeoutMillis} maxRetries=${sync.maxRetransmissions} ack=${sync.acknowledgementTimeoutMillis} maxCumAck=${sync.maxAcknowledgements}")
@@ -268,16 +308,17 @@ internal class WifiIap2Protocol(
         if (peerSynSeen) log("LINK startup DETECT skipped: peer SYN already accepted")
     }
 
-    fun takeStartupDetect(): Boolean {
+    fun tryQueueStartupDetect(enqueue: () -> Boolean): Boolean {
         if (!screenSetupSeen || startupDetectTaken || peerSynSeen || engine.hasPartialInput || failed) return false
-        startupDetectTaken = true
-        return true
+        startupDetectTaken = enqueue()
+        return startupDetectTaken
     }
 
     fun takeHudOutput() = engine.takeHudOutput()
     fun takeSocketWrites() = engine.takeSocketWrites()
-    val awaitingTrackedWrite get() = (requireBmwChallengeProof && phase == "CHALLENGE" && !challengeWritten) ||
-        vehicle.awaitingStartWrite || nowPlaying.awaitingFileWrite
+    val awaitingTrackedWrite get() = authenticationFailure != null ||
+        (requireBmwChallengeProof && phase == "CHALLENGE" && !challengeWritten) ||
+        vehicle.awaitingStartWrite || location.awaitingStartWrite || nowPlaying.awaitingFileWrite
     fun socketWriteFinished(ticket: Long, writtenAt: Long?, sourceRevoked: Boolean = false) {
         if (hudWrite?.ticket == ticket) hudWrite = null
         if (liveWrite?.ticket == ticket) liveWrite = null
@@ -323,9 +364,11 @@ internal class WifiIap2Protocol(
     }
 
     fun end() {
-        deviceUuidLink?.close()
+        deviceUuidLink.close()
+        media.reset()
         challengeResponsePendingWrite = null
-        mfi3Observation = null
+        pendingProof = null
+        authenticationFailure = null
         callCommandGeneration = null
         revokeDestinationTransport()
         deferredIdentifications.clear()
@@ -339,12 +382,21 @@ internal class WifiIap2Protocol(
         destinationTarget = null
     }
 
-    fun feed(bytes: ByteArray, nowMillis: Long, writtenSynAck: Long = 0): ByteArray {
-        ingest(bytes, nowMillis, writtenSynAck)
+    private fun forwardMediaKey(usage: Int, registrationCurrent: () -> Boolean) {
+        val generation = outputGeneration
+        onMediaKey(usage) {
+            usage == ConsumerReport.VOICE_UP ||
+                (outputGeneration == generation && registrationCurrent() && destinationTransportCurrent(generation))
+        }
+    }
+
+    fun feed(bytes: ByteArray, nowMillis: Long, writtenSynAck: Long = 0, eventChannel: Boolean? = null): ByteArray {
+        ingest(bytes, nowMillis, writtenSynAck, eventChannel = eventChannel)
         return advance(nowMillis)
     }
 
-    fun ingest(bytes: ByteArray, nowMillis: Long, writtenSynAck: Long = 0) {
+    fun ingest(bytes: ByteArray, nowMillis: Long, writtenSynAck: Long = 0, receivedAtMillis: Long = nowMillis,
+        eventChannel: Boolean? = null) {
         if (failed || bytes.isEmpty()) return
         now = nowMillis
         if (!started) {
@@ -354,15 +406,32 @@ internal class WifiIap2Protocol(
             log("LINK peer bytes=${bytes.size}; " +
                 if (audiMib3) "parse immediately; startup DETECT gated on screen SETUP" else "reply DETECT, await peer SYN")
         }
-        engine.feed(bytes, now, writtenSynAck)
-        processInbound()
+        engine.feed(bytes, now, writtenSynAck, receivedAtMillis, eventChannel)
+        if (engine.awaitingOrderedControl && !mediaControlPending) {
+            mediaControlPending = true
+            nowPlaying.holdQueuedFileData()
+            cancelStaleOutput()
+        }
+        processInbound(receivedAtMillis)
+        mediaControlPending = engine.awaitingOrderedControl
+    }
+
+    fun transportRejected(nowMillis: Long, tunnelReplaced: Boolean = false) {
+        if (failed) return
+        now = nowMillis
+        started = true
+        engine.restartAfterTransportRejection(now, tunnelReplaced)
     }
 
     fun retryDeadlineReached(nowMillis: Long) = engine.retryDeadlineReached(nowMillis)
+    fun handshakeDeadlineReached(nowMillis: Long): Boolean =
+        started && !awaitingFreshSyn && authenticationFailure == null && phase != "READY" && nowMillis > deadline
     val hasWrittenDestinationOffer get() = destination.hasWrittenOffer
+    fun artworkResponseDeadlineReached(nowMillis: Long) = nowPlaying.responseDeadlineReached(nowMillis)
 
     fun advance(
         nowMillis: Long, allowRetryExpiry: Boolean = true, allowDestinationConfirmation: Boolean = true,
+        allowHandshakeExpiry: Boolean = true, allowArtworkResponseExpiry: Boolean = true,
     ): ByteArray {
         if (failed) return ByteArray(0)
         now = nowMillis
@@ -378,8 +447,14 @@ internal class WifiIap2Protocol(
         }
         engine.advanceTime(now, allowRetryExpiry)
         processInbound()
-        if (phase == "CHALLENGE" && challengeWritten && now <= deadline)
+        if (phase == "CHALLENGE" && challengeWritten)
             challengeResponsePendingWrite?.let(::acceptChallengeResponse)
+        authenticationFailure?.let { failure ->
+            if (failure.written || now >= failure.deadline) {
+                fail("${failure.reason}; AA04 write confirmed=${failure.written}")
+            }
+            return engine.takeOutput()
+        }
         if (phase == "POST_AUTH" && !failed) finishAuthentication()
         val enabled = phase == "READY" && navigationEnabled()
         val cue = if (enabled) navigationCue() else null
@@ -388,7 +463,7 @@ internal class WifiIap2Protocol(
             log("WAIT phase=$phase remaining=${(deadline-now).coerceAtLeast(0)}ms pending=${engine.queuedControlPackets} outstanding=${engine.outstandingPackets}; RTSP write/200 does not prove peer link acceptance")
             nextWaitLog = now + 2_000
         }
-        if (started && phase != "READY" && now > deadline) fail("phase=$phase timeout")
+        if (allowHandshakeExpiry && handshakeDeadlineReached(now)) fail("phase=$phase timeout")
         // Release queued greetings before deciding whether an early subscription can reply.
         if (phase == "READY" && !readyReported && !failed && engine.hasNonBulkControl) {
             engine.flushBulkControl(now, transportCapacity(outputGeneration), allowBulkStart(), reserveForNewBulk = 2)
@@ -401,7 +476,8 @@ internal class WifiIap2Protocol(
                 else send(it.messageId, it.body)
             }
             val limit = (engine.peerSynchronization?.maxLength ?: 0xffff) - Iap2LinkEngine.HEADER_BYTES - 1
-            nowPlaying.poll(now, limit, engine.fileTransferSession != null, wifi = artworkOutput)
+            nowPlaying.poll(now, limit, engine.fileTransferSession != null, wifi = artworkOutput,
+                allowResponseExpiry = allowArtworkResponseExpiry, allowFileData = !mediaControlPending)
         }
         if (readyReported && !failed) {
             refreshDestination(cue, enabled)
@@ -420,7 +496,7 @@ internal class WifiIap2Protocol(
                         { route -> if (outputGeneration == generation) grant(generation, route) else null }
                     }).forEach(::queueBulkControl)
                 }
-                destination.offer { destinationFragment == null }?.let(::queueBulkControl)
+                destination.offer { destinationFragments.isEmpty }?.let(::queueBulkControl)
             }
         }
         // A100 is part of the greeting FIFO, ahead of language/name/time, even before READY is published.
@@ -428,12 +504,16 @@ internal class WifiIap2Protocol(
             engine.flushBulkControl(now, transportCapacity(outputGeneration), allowBulkStart(), reserveForNewBulk = 2,
                 allowHudStart = !holdHudFirstWrite)
         }
-        if (!failed && allowDestinationConfirmation && destinationFragment == null) destination.confirmWrittenOffer()
+        if (!failed && allowDestinationConfirmation && destinationFragments.isEmpty) destination.confirmWrittenOffer()
         return engine.takeOutput()
     }
 
-    private fun processInbound() {
+    private fun processInbound(receivedAtMillis: Long = now) {
         if (phase == "LINK" && engine.state == Iap2LinkEngine.State.NORMAL) {
+            if (handshakeDeadlineReached(receivedAtMillis)) {
+                fail("phase=LINK acknowledgement arrived after deadline")
+                return
+            }
             // xiap2 0x6b530 selects the opening CSM from the accepted control session version.
             if (engine.controlSessionVersion == 1) requestCertificate() else requestIdentification()
         }
@@ -445,63 +525,66 @@ internal class WifiIap2Protocol(
         while (event != null) {
             when (event) {
                 is Iap2LinkEngine.Event.Control -> handleControl(event)
-                is Iap2LinkEngine.Event.FileTransfer -> nowPlaying.fileResponse(event.bytes, now)
+                is Iap2LinkEngine.Event.FileTransfer -> {
+                    if (nowPlaying.fileResponse(event.bytes, now, event.receivedAtMillis)) cancelStaleOutput()
+                }
                 is Iap2LinkEngine.Event.Dead -> fail(event.reason ?: "link closed")
             }
             event = engine.pollEvent()
         }
-        updateDestinationFragment()
-        updateHudStopFragment()
+        val linkOffsets = engine.partialControlInputOffsets
+        updateDestinationFragments(linkOffsets)
+        updateHudStopFragments(linkOffsets)
     }
 
     private fun handleControl(event: Iap2LinkEngine.Event.Control) {
         val previousOffset = parser.pendingFrameOffset
         val previousAcknowledgement = pendingControlAcknowledgement
+        val previousStart = pendingControlStart
+        val previousArrival = pendingControlArrival
+        fun start(offset: Long): Long = if (offset == previousOffset) previousStart else event.receivedAtMillis
+        fun completion(offset: Long): Long =
+            if (offset == previousOffset) maxOf(previousArrival, event.receivedAtMillis) else event.receivedAtMillis
         parser.offerWithOffsets(event.bytes) { frame, offset ->
             // Correlate a split frame with the ACK that accompanied its first fragment.
             val acknowledgement = if (offset == previousOffset) previousAcknowledgement else event.precedingPeerAcknowledgement
-            handle(frame, acknowledgement)
+            handle(frame, acknowledgement, completion(offset), start(offset))
         }
         pendingControlAcknowledgement = parser.pendingFrameOffset?.let { offset ->
             if (offset == previousOffset) previousAcknowledgement else event.precedingPeerAcknowledgement
         }
+        pendingControlStart = parser.pendingFrameOffset?.let(::start) ?: 0L
+        pendingControlArrival = parser.pendingFrameOffset?.let(::completion) ?: 0L
     }
 
-    private fun updateDestinationFragment() {
+    private fun updateDestinationFragments(linkOffsets: List<Long>) {
         if (!readyReported || !destination.isSubscribed) {
-            destinationFragment = null
+            destinationFragments.clear()
             return
         }
         val controlOffset = parser.pendingFrameOffset?.takeIf {
             parser.pendingMayBe(0x10da) || parser.pendingMayBe(0x10dc) || parser.pendingMayBe(0x1d01)
         }
-        val offset = controlOffset ?: engine.partialControlInputOffset
-        val controlMessage = controlOffset != null
-        val previous = destinationFragment
-        if (offset == null) {
-            destinationFragment = null
-        } else if (previous == null || previous.offset != offset || previous.controlMessage != controlMessage) {
-            // Revoke an unwritten 10DB before the bridge releases this ingress ticket.
-            destinationFragment = DestinationFragment(offset, controlMessage, now + 1_000)
-            cancelStaleOutput()
-        } else if (now >= previous.deadline) {
+        val added = destinationFragments.update(linkOffsets, controlOffset, now)
+        if (destinationFragments.hasExpired(now)) {
             // A stalled withdrawal must never release the old subscription on timeout.
             destination.unsubscribe(::cancelStaleOutput)
-            destinationFragment = null
+            destinationFragments.clear()
             log("DESTINATION: incomplete control message timed out; waiting for a new subscription")
+        } else if (added) {
+            // Revoke an unwritten 10DB before the bridge releases this ingress ticket.
+            cancelStaleOutput()
         }
     }
 
-    private fun updateHudStopFragment() {
-        val csm = parser.pendingFrameOffset?.takeIf { parser.pendingMayBe(0x5203) }
-        val offset = if (readyReported) csm ?: engine.partialControlInputOffset else null
-        val previous = hudStopFragment
-        hudStopFragment = when {
-            offset == null -> null
-            previous?.offset == offset && previous.controlMessage == (csm != null) -> previous
-            else -> HudStopFragment(offset, csm != null, now + 1_000)
+    private fun updateHudStopFragments(linkOffsets: List<Long>) {
+        if (readyReported) {
+            val csm = parser.pendingFrameOffset?.takeIf { parser.pendingMayBe(0x5203) }
+            hudStopFragments.update(linkOffsets, csm, now)
+        } else {
+            hudStopFragments.clear()
         }
-        val hold = hudStopFragment?.let { now < it.deadline } == true
+        val hold = hudStopFragments.hasActive(now)
         if (hold && !holdHudFirstWrite) {
             holdHudFirstWrite = true
             // Withdraw unstarted HUD so it cannot sit ahead of necessary control replies.
@@ -538,7 +621,8 @@ internal class WifiIap2Protocol(
         }
         if (!engine.queueBulkControl(Iap2Csm.encode(frame.messageId, frame.body), true, hud,
                 message.canStart, message.commitStart, message.onWritten, message.onDiscarded, authorizeWrite, ordered,
-                message.onFinalSequenceAssigned, firstWriteDeadline = message.firstWriteDeadline)) {
+                message.onFinalSequenceAssigned, firstWriteDeadline = message.firstWriteDeadline,
+                onWrittenAt = message.onWrittenAt)) {
             fail("link refused optional CSM id=0x${frame.messageId.toString(16)}")
         }
     }
@@ -547,9 +631,19 @@ internal class WifiIap2Protocol(
         engine.discardUnstartedBulkControl()
     }
 
-    private fun handle(frame: Iap2Csm.Frame, acknowledgement: Int?) {
-        if (failed) return
+    private fun handle(frame: Iap2Csm.Frame, acknowledgement: Int?, completedAtMillis: Long, startedAtMillis: Long) {
+        if (failed || authenticationFailure != null) return
         val id = frame.messageId
+        val handshakeResponse = when (phase) {
+            "IDENTIFICATION" -> id == 0x1d01
+            "CERTIFICATE" -> id == 0xaa01 || id == 0xaa06
+            "CHALLENGE" -> id == 0xaa03
+            else -> false
+        }
+        if (handshakeResponse && completedAtMillis > deadline) {
+            fail("phase=$phase response arrived after deadline")
+            return
+        }
         lastReceivedMessage = id
         if (callControlEnabled && Iap2CallCommand.handles(id)) {
             val generation = callCommandGeneration
@@ -571,7 +665,7 @@ internal class WifiIap2Protocol(
             if (phase == "READY") {
                 val wasFixed = location.hasFix
                 val hadWheelSpeed = location.wheelSpeed != null
-                location.receive(frame.body, now)
+                location.receive(frame.body, startedAtMillis, completedAtMillis, now)
                 locationFrames++
                 val wheelSpeed = location.wheelSpeed
                 if (locationFrames <= 3 || locationFrames % 60 == 0L || location.hasFix != wasFixed ||
@@ -615,14 +709,18 @@ internal class WifiIap2Protocol(
                     return
                 }
                 val certificateParamBytes = certificate.value.size + Iap2Csm.PARAM_HEADER_BYTES
-                val challengeSize = mfiChallengeLengthForCertificateParam(certificateParamBytes)
+                val verifier = try {
+                    verifyAccessory(frame.body)
+                } catch (error: IOException) {
+                    return rejectAuthentication("MFi certificate rejected: ${error.message}")
+                }
+                val challengeSize = verifier.challengeSize
                 phase = "CHALLENGE"
                 deadline = now + 10_000
                 nextWaitLog = now + 2_000
                 val challenge = nonce(challengeSize)
                 require(challenge.size == challengeSize)
-                if (requireBmwChallengeProof && challengeSize == 32)
-                    mfi3Observation = Mfi3Observation(frame.body, challenge)
+                pendingProof = PendingProof(verifier, challenge)
                 log("AUTH AA02 selected certificateParamBytes=$certificateParamBytes challengeBytes=$challengeSize")
                 send(0xaa02, Iap2Csm.param(0, challenge))
             }
@@ -654,30 +752,18 @@ internal class WifiIap2Protocol(
 
     private fun acceptChallengeResponse(body: ByteArray) {
         challengeResponsePendingWrite = null
-        mfi3Observation?.let { observeMfi3(it, body) }
-        mfi3Observation = null
+        val proof = pendingProof ?: return fail("missing MFi challenge")
+        pendingProof = null
+        try {
+            proof.verifier.verify(proof.challenge, body)
+        } catch (error: IOException) {
+            return rejectAuthentication("MFi signature rejected: ${error.message}")
+        }
         send(0xaa05)
         if (failed) return
         authenticated = true
         // A 1D01 already in this ingress batch cannot answer a 1D00 we have yet to send.
         phase = "POST_AUTH"
-    }
-
-    private fun observeMfi3(observation: Mfi3Observation, body: ByteArray) {
-        // Collect only the verification outcome until the WLAN certificate and signature are confirmed in-car.
-        val key = try {
-            Mfi3AccessoryVerifier.verifyCertificate(observation.certificateBody)
-        } catch (_: IOException) {
-            log("AUTH MFi3 observation=certificate_rejected")
-            return
-        }
-        val result = try {
-            Mfi3AccessoryVerifier.verifyResponse(key, observation.challenge, body)
-            "verified"
-        } catch (_: IOException) {
-            "signature_rejected"
-        }
-        log("AUTH MFi3 observation=$result")
     }
 
     private fun requestIdentification(postAuth: Boolean = false) {
@@ -696,11 +782,14 @@ internal class WifiIap2Protocol(
             return
         }
         deferredIdentifications.addLast(peer)
+        // Save subscription policy in wire order, including V1 updates preceding the
+        // solicited identification. No media output is possible before READY.
+        nowPlaying.declareReceiveSupport(peer.declaredReceiveIds)
         // With the initial identification in place, admit subscriptions in ingress order.
         // Their replies still wait for authentication and the READY barrier.
         if (identification != null) declareBluetoothUpdateSupport(peer)
         // A withdrawal blocks early requests immediately. A declaration can restore support after its ACK.
-        if (peer.navigationReceiveIds?.contains(0x10db) == false) declareDestinationReceiveSupport(peer)
+        if (peer.declaredReceiveIds?.contains(0x10db) == false) declareDestinationReceiveSupport(peer)
     }
 
     private fun finishAuthentication() {
@@ -736,23 +825,18 @@ internal class WifiIap2Protocol(
         if (awaitingPostAuthIdentification && !requestAcknowledged) {
             // A late, unsolicited update still deserves a reply, without finishing the requested exchange.
             if (body.isNotEmpty() && peer.validMessageLists) {
-                if (peer.navigationReceiveIds?.contains(0x10db) == false) declareDestinationReceiveSupport(peer)
+                nowPlaying.declareReceiveSupport(peer.declaredReceiveIds)
+                if (peer.declaredReceiveIds?.contains(0x10db) == false) declareDestinationReceiveSupport(peer)
                 send(0x1d02)
             }
             return
         }
-        if (phase == "READY" && !peer.completeIdentification) {
-            if (unknown.add(Iap2MessageIds.IDENTIFICATION_INFORMATION)) {
-                log("RX ignored truncated identification update in READY")
+        if (!peer.validMessageLists) {
+            if (phase != "READY" && !bmwId85 && engine.controlSessionVersion == 1 && !peer.completeIdentification) {
+                fail("invalid identification parameters")
+            } else if (unknown.add(Iap2MessageIds.IDENTIFICATION_INFORMATION)) {
+                log("RX ignored invalid identification parameters in $phase")
             }
-            return
-        }
-        if (bmwId85 && !peer.validMessageLists) {
-            log("RX ignored invalid BMW identification lists in $phase")
-            return
-        }
-        if (engine.controlSessionVersion == 1 && !peer.completeIdentification) {
-            fail("invalid identification parameters")
             return
         }
         send(0x1d02)
@@ -760,6 +844,7 @@ internal class WifiIap2Protocol(
         awaitingPostAuthIdentification = false
         identificationRequestSequence = null
         declareBluetoothUpdateSupport(peer)
+        nowPlaying.declareReceiveSupport(peer.declaredReceiveIds)
         val previouslyRequestedIdentifier = identification?.requestsTransportIdentifier == true
         applyIdentification(peer)
         when {
@@ -792,14 +877,14 @@ internal class WifiIap2Protocol(
     }
 
     private fun declareDestinationReceiveSupport(peer: Iap2Messages.Identification) {
-        val supported = peer.navigationReceiveIds?.contains(0x10db) ?: return
+        val supported = peer.declaredReceiveIds?.contains(0x10db) ?: return
         if (destinationReceiveEnabled && !supported) destination.reset()
         destinationReceiveEnabled = supported
     }
 
     private fun enterReady() {
         phase = "READY"
-        log("READY challenge response received and identification accepted; compatibility result only, certificate/signature not verified")
+        log("READY MFi challenge response verified and identification accepted; waiting for outbound transport barrier")
         greetings()
         media.authenticated()
         nowPlaying.authenticated()
@@ -808,15 +893,14 @@ internal class WifiIap2Protocol(
     }
 
     private fun greetings() {
-        val zone = TimeZone.getDefault()
         send(Iap2MessageIds.DEVICE_UUID_UPDATE, Iap2DeviceUuid.greetingParameters(deviceUuidLink, "wifi", log))
         // The hotspot is already connected when Wi-Fi iAP2 starts. Credential requests use Bluetooth.
         identification?.let(::subscribeVehicle)
-        send(0x4e0a, Iap2Csm.string(0, "zh"))
+        send(0x4e0a, Iap2Messages.deviceLanguage())
         identification?.let(::sendDeclaredTransportIdentifier)
         send(0x4e09, Iap2Csm.string(0, deviceName))
         log("device name=$deviceName")
-        send(0x4e0b, Iap2Messages.deviceTime(System.currentTimeMillis() / 1000, zone.getOffset(System.currentTimeMillis()) / 60_000, 0))
+        send(0x4e0b, Iap2Messages.deviceTime())
     }
 
     private fun sendDeclaredTransportIdentifier(peer: Iap2Messages.Identification) {
@@ -833,7 +917,11 @@ internal class WifiIap2Protocol(
     }
 
     private fun subscribeLocation(peer: Iap2Messages.Identification) {
-        if (!failed) location.subscribe(peer).forEach { send(it.messageId, it.body) }
+        if (failed) return
+        val change = location.subscribe(peer) ?: return
+        cancelStaleOutput()
+        if (change.stopPrevious) send(Iap2MessageIds.STOP_LOCATION_INFORMATION)
+        change.start?.let { queueBulkControl(it, ordered = true) }
     }
 
     private fun send(id: Int, vararg parts: ByteArray) {
@@ -882,9 +970,20 @@ internal class WifiIap2Protocol(
         else if (tracedFrames == 129) log("LINK trace limit reached; terminal summary continues counting all frames")
     }
 
+    private fun rejectAuthentication(reason: String) {
+        challengeResponsePendingWrite = null
+        pendingProof = null
+        val failure = AuthenticationFailure(reason, now + MFI_FAILURE_WRITE_TIMEOUT_MILLIS)
+        authenticationFailure = failure
+        val reply = Iap2Csm.encode(Iap2MessageIds.MFI_AUTHENTICATION_FAILED)
+        // Keep the generation alive for the normal link window and native writer to drain AA04.
+        if (!engine.sendMfiFailure(reply, now) { failure.written = true }) fail(reason)
+    }
+
     private fun fail(reason: String) {
         challengeResponsePendingWrite = null
-        mfi3Observation = null
+        pendingProof = null
+        authenticationFailure = null
         if (!failed) log("FAILED $reason")
         failed = true
         callCommandGeneration = null
@@ -892,6 +991,7 @@ internal class WifiIap2Protocol(
         destinationTarget = null
         destination.reset()
         location.reset()
+        media.reset()
         engine.feedEof()
     }
 }

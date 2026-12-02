@@ -40,6 +40,7 @@ pub enum SourceEvent {
     VideoBacklogDropped { frames: usize, bytes: usize, oldest_ms: u64 },
     RequestHostUi,
     RequestViewArea(crate::display_layout::ViewRequest),
+    OfferFocus(crate::receiver_ui::FocusOffer),
     CancelSelfAsr(u64),
     RequestAudioOwnership(PlaybackIntent, std::time::Instant),
     PhoneMediaPlayback { playing: bool, at: std::time::Instant },
@@ -273,6 +274,7 @@ pub async fn run_engine(
 
     // ---- 分发器：外部事件 → 视频泵 / 音频泵 ----
     let (host_ui_tx, mut host_ui_rx) = mpsc::channel::<()>(1);
+    let (focus_tx, mut focus_rx) = mpsc::channel(1);
     let (view_tx, view_rx) = mpsc::channel::<crate::display_layout::ViewRequest>(1);
     let (audio_claim_tx, mut audio_claim_rx) = mpsc::channel::<(PlaybackIntent, std::time::Instant)>(4);
     let (video_tx, video_rx) = crate::video_queue::channel();
@@ -444,6 +446,7 @@ pub async fn run_engine(
                             if let Some(mic)=&microphone_cancel {mic.cancel_asr(id);}
                         }
                         Some(SourceEvent::RequestHostUi) => { let _ = host_ui_tx.try_send(()); }
+                        Some(SourceEvent::OfferFocus(offer)) => { let _ = focus_tx.try_send(offer); }
                         Some(SourceEvent::RequestViewArea(request)) => { let _ = view_tx.try_send(request); }
                         Some(SourceEvent::RequestAudioOwnership(intent, at)) => {
                             if let Err(error) = claims.try_send((intent, at)) {
@@ -599,8 +602,12 @@ pub async fn run_engine(
     let outcome = tokio::select! {
         biased;
         _ = shutdown.wait() => {
+            let iap_deadline = tokio::time::Instant::now() + crate::wifi_iap2::WifiIap2::DRAIN_BUDGET;
             audio_task.stop().await;
             if let Some(mut cleanup) = pending_cleanup {
+                if shutdown.graceful() {
+                    if let Some(iap) = cleanup.wifi_iap2.as_mut() { iap.drain_until(iap_deadline).await; }
+                }
                 cleanup.stop(shutdown.graceful()).await;
             }
             return Ok(());
@@ -633,7 +640,7 @@ pub async fn run_engine(
         if cfg.call_audio_enabled() { controller.arm_calls(main_audio_tx); }
         controller
     });
-    let keepalive = outcome.keepalive;
+    let mut keepalive = outcome.keepalive;
     let mut teardown = outcome.teardown_streams;
     let resource_session = outcome.resource_session;
     let audio_stream_type = outcome.audio.as_ref().map(|audio| audio.stream_type());
@@ -681,6 +688,10 @@ pub async fn run_engine(
         loop {
             tokio::select! {
                 _ = stop_ui.notified() => return,
+                offer = focus_rx.recv() => {
+                    let Some(offer) = offer else { return; };
+                    if let Some(session) = control.focus_transfer.get() { session.send(&control, offer).await; }
+                }
                 request = host_ui_rx.recv() => {
                     if request.is_none() { return; }
                     let body = crate::bplist::encode(&crate::bplist::Value::dict(vec![
@@ -730,6 +741,7 @@ pub async fn run_engine(
 
     // 等待停止信号
     shutdown.wait().await;
+    let iap_deadline = tokio::time::Instant::now() + crate::wifi_iap2::WifiIap2::DRAIN_BUDGET;
     emit_state("stopping", "引擎停止");
     // 停媒体泵后才发业务 TEARDOWN，控制通道保留到应答/超时，最后再解绑网络。
     let remaining_auxiliary=if let Some(auxiliary)=auxiliary.as_mut() {auxiliary.shutdown().await} else {Vec::new()};
@@ -740,6 +752,11 @@ pub async fn run_engine(
     }
     audio_task.stop().await;
     tasks.shutdown().await;
+    if shutdown.graceful() {
+        // The iAP writer drains concurrently with the media workers. Keep their existing
+        // shutdown budget and do not extend the subsequent RTSP teardown deadlines.
+        keepalive.drain_iap2_until(iap_deadline).await;
+    }
     drop(keepalive);
     if let Some(session) = resource_session {
         if let Ok(current) = tokio::time::timeout(Duration::from_millis(RESOURCE_SNAPSHOT_BUDGET_MS), session.resource_teardown(final_audio_type)).await {
