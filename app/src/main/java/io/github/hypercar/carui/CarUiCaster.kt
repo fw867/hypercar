@@ -16,7 +16,10 @@ import androidx.core.content.ContextCompat
 import io.github.hypercar.core.PipelineDiagnostics
 import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.settings.HardwareVideoSupport
 import io.github.hypercar.settings.SettingsStore
+import io.github.hypercar.settings.VideoEncodingSelection
+import io.github.hypercar.settings.VideoHardwareCapabilities
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.spike.SpikeCaster
 import io.github.hypercar.spike.SpikeDisplay
@@ -67,12 +70,15 @@ object CarUiCaster {
     @Volatile
     var running: Boolean = false
         private set
+    @Volatile internal var videoEncoding: VideoEncodingSelection? = null
+        private set
 
     val currentDisplayId: Int get() = displayId
 
     private val lifecycle = SessionResourceLifecycle()
     private enum class RecoveryResult { SKIPPED, FAILED, REBUILT }
     private data class ActivitySample(val displayId: Int, val sampledForMs: Long, val state: String)
+    internal class EncoderFallbackExhausted(cause: Exception?) : IllegalStateException("所有主屏编码档都无法启动", cause)
 
     suspend fun start(context: Context, current: () -> Boolean = { true }): String {
         val ticket = lifecycle.ticket()
@@ -82,10 +88,15 @@ object CarUiCaster {
     }
 
     /** Observe and recover the source owned by this engine. The native screen gate still controls video. */
-    suspend fun monitor(context: Context, attempt: Long, engine: Long, current: () -> Boolean) = coroutineScope {
+    suspend fun monitor(context: Context, attempt: Long, engine: Long, current: () -> Boolean,
+                        onVideoStatus: (VideoEncodingSelection?, Boolean) -> Unit) = coroutineScope {
         val app = context.applicationContext
         val ticket = lifecycle.ticket()
         fun active() = lifecycle.isCurrent(ticket) && current()
+        suspend fun stopForRecovery(keepAudio: Boolean = false) {
+            if (active()) onVideoStatus(null, false)
+            stopLocked(keepAudio)
+        }
         val power = app.getSystemService(PowerManager::class.java)
         val keyguard = app.getSystemService(KeyguardManager::class.java)
         val displays = app.getSystemService(DisplayManager::class.java)
@@ -221,7 +232,7 @@ object CarUiCaster {
                                 return@async if (retryFrame) RecoveryResult.FAILED else RecoveryResult.SKIPPED
                             }
                             val result = if (stalledSource) {
-                                lifecycle.start(ticket, ::active, { stopLocked(keepAudio = true) }) {
+                                lifecycle.start(ticket, ::active, { stopForRecovery(keepAudio = true) }) {
                                     val latest = HyperCarRepo.snapshots.value.pipeline
                                     val checkedAt = SystemClock.elapsedRealtime()
                                     if (running == retryFrame || displayId != id || !videoOnline(latest, checkedAt) ||
@@ -230,16 +241,17 @@ object CarUiCaster {
                                         latest.sourceUnits != pipeline.sourceUnits) return@start null
                                     frameRestartStarted = true
                                     log("recovery rebuilding source reason=frame_stall retry=$retryFrame oldDisplayId=$id sourceUnits=${latest.sourceUnits} writtenFrames=${latest.writtenFrames}")
-                                    stopLocked(keepAudio = true)
+                                    stopForRecovery(keepAudio = true)
                                     startLocked(app, ticket, keepAudio = true, current = ::active)
                                 }
                             } else {
                                 log("recovery rebuilding source oldDisplayId=$id")
-                                lifecycle.restart(ticket, ::active, { stopLocked() }) {
+                                lifecycle.restart(ticket, ::active, { stopForRecovery() }) {
                                     startLocked(app, ticket, current = ::active)
                                 }
                             }
                             val rebuilt = result != null && running
+                            if (rebuilt && active()) onVideoStatus(videoEncoding, false)
                             if (active()) log("recovery rebuilt=$rebuilt displayId=$displayId result=$result")
                             when {
                                 rebuilt -> RecoveryResult.REBUILT
@@ -249,6 +261,7 @@ object CarUiCaster {
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (error: Exception) {
+                            if (error is EncoderFallbackExhausted && active()) onVideoStatus(null, true)
                             if (active()) log("recovery failed: ${error.message}")
                             if (frameRestartStarted || retryFrame || !stalledSource) RecoveryResult.FAILED else RecoveryResult.SKIPPED
                         }
@@ -266,6 +279,7 @@ object CarUiCaster {
 
     private suspend fun startLocked(context: Context, ticket: Long, keepAudio: Boolean = false, current: () -> Boolean): String {
         val desiredCodec = SettingsStore.preferredVideoCodec
+        val configuredFps = SettingsStore.videoFps
         val requested = SettingsStore.encodingPlan
         val limited = SettingsStore.receiverMaxFps != null
         if (running && (caster?.preferredCodec != desiredCodec || encoderTargetFps != requested.fps ||
@@ -291,26 +305,29 @@ object CarUiCaster {
         }
         var lastError: Exception? = null
         var encoder = ""
-        for (candidate in requested.encoderCandidates()) {
+        var realtimeGuaranteed = false
+        for ((candidate, codec, mode, support) in requested.encoderAttempts(desiredCodec, VideoHardwareCapabilities::encoderSupport)) {
             if (!current()) return "会话已停止，取消编码启动"
             val next = SpikeCaster(width = candidate.width, height = candidate.height, fps = candidate.fps,
-                bitrate = candidate.bitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited)
+                bitrate = candidate.bitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
+                encoderMode = mode)
             try {
-                encoder = next.startEncoder()
+                encoder = if (support == null) next.startEncoder() else next.startHardwareEncoder(codec, support)
             } catch (e: Exception) {
                 next.stop()
                 lastError = e
-                HyperCarRepo.log("CARUI: encoder rejected ${candidate.width}x${candidate.height}@${candidate.fps} codec=${next.actualCodec} error=${e.message}")
+                HyperCarRepo.log("CARUI: encoder rejected ${candidate.width}x${candidate.height}@${candidate.fps} mode=$mode codec=$codec support=$support error=${e.message}")
                 continue
             }
             caster = next
+            realtimeGuaranteed = support == HardwareVideoSupport.GUARANTEED
             encoderTargetFps = requested.fps
             plan = candidate
             width = candidate.width
             height = candidate.height
             break
         }
-        val c = caster ?: return "编码器启动失败: ${lastError?.message}"
+        val c = caster ?: throw EncoderFallbackExhausted(lastError)
         HyperCarRepo.log("CARUI: requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=${SettingsStore.videoFps} declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} encoder_fps=${plan.fps} dpi=$DPI $encoder")
         val surface = c.encoderSurface ?: run {
             c.stop()
@@ -356,6 +373,7 @@ object CarUiCaster {
                 }
         }
 
+        videoEncoding = VideoEncodingSelection(requested, plan, c.encoderMode, configuredFps, realtimeGuaranteed)
         running = true
         if (!keepAudio) CarAudioCapture.start(context)
         // 引擎刚起时 nativeSetVideoSize 可能落在 ENGINE 句柄安装之前；延迟补报一次
@@ -486,6 +504,7 @@ object CarUiCaster {
         release("encoder") { caster?.stop() }
         caster = null
         running = false
+        videoEncoding = null
 
         release("wake lock") { cpuLock?.takeIf { it.isHeld }?.release() }
         cpuLock = null

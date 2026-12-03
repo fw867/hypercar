@@ -99,6 +99,7 @@ pub struct TouchInput {
     pub x: u32,
     pub y: u32,
     pub pointers: Vec<TouchPoint>,
+    pub(crate) mapped_size: Option<(u32, u32)>,
     pub(crate) grant: Option<TouchGrant>,
 }
 
@@ -244,15 +245,22 @@ async fn negotiate_connection(
     let early_display = if p.id9_screen_bootstrap { select_id9_display(&info) } else { select_display(&info) };
     let early_rate = early_display.and_then(|d| Some((uuid_text(d.get("uuid")), display_max_fps(d)?)));
     let preliminary_outback = p.denso_outback_hint || is_denso_outback(&info, false);
-    let early_carwith_size = p.carwith_display.as_ref().zip(early_display).map(|(requested, display)| {
-        let size = read_display_size(display);
-        let max_fps = early_rate.as_ref().map(|(_, fps)| *fps);
-        requested.send_modify(|d| {
-            if !preliminary_outback && size.0 >= 2 && size.1 >= 2 { d.size = size; }
-            d.max_fps = max_fps;
-            d.confirmed = false;
-        });
-        emit_log(&format!("CARWITH-SIZE: pre-SETUP /info display={}x{} maxFPS={max_fps:?}", size.0, size.1));
+    let early_carwith_size = p.carwith_display.as_ref().and_then(|requested| {
+        let size = early_display.map(read_display_size);
+        let preserve = preliminary_outback && !p.system_carlife_source;
+        if let Some((width, height)) = size.or_else(|| preserve.then_some((0, 0))) {
+            let max_fps = early_rate.as_ref().map(|(_, fps)| *fps);
+            requested.send_modify(|d| {
+                if p.system_carlife_source {
+                    if !preliminary_outback && width >= 2 && height >= 2 { d.size = (width, height); }
+                    d.max_fps = max_fps;
+                    d.confirmed = false;
+                } else {
+                    d.update_carwith((width, height), max_fps, preserve, false);
+                }
+            });
+            emit_log(&format!("CARWITH-SIZE: pre-SETUP /info display={width}x{height} maxFPS={max_fps:?}"));
+        }
         size
     });
     let receiver_pk = info
@@ -574,12 +582,13 @@ async fn negotiate_connection(
     }
     if let Some(requested) = &p.carwith_display {
         requested.send_modify(|d| {
-            // An unknown live canvas leaves the prewarm dimensions available as
-            // the source's INIT fallback. It is not a confirmed resize target.
-            if !outback_carwith { d.size = (disp_w, disp_h); }
-            d.preserve_source_canvas = outback_carwith;
-            d.max_fps = max_fps;
-            d.confirmed = true;
+            if p.system_carlife_source {
+                d.size = (disp_w, disp_h);
+                d.max_fps = max_fps;
+                d.confirmed = true;
+            } else {
+                d.update_carwith((disp_w, disp_h), max_fps, outback_carwith, true);
+            }
         });
     }
     // 车机能力位图：判断是否支持 HEVC 等能力，只能靠它（codec 由本机编码器决定）
@@ -2895,6 +2904,17 @@ mod display_size_tests {
         assert_eq!(rx.try_recv().unwrap().action, 0);
         drop(touch);
         assert_eq!(rx.try_recv().unwrap().action, 3);
+    }
+
+    #[test]
+    fn reduced_carwith_canvas_maps_receiver_pixels_only_after_source_ack() {
+        let display = (2736, 800);
+        assert!(TouchSurface::Display.mapping(display, (0, 0)).is_none());
+        let mapping = TouchSurface::Display.mapping(display, (1920, 560)).unwrap();
+        let center = mapping.point(1, 1368, 400);
+        assert_eq!((center.x, center.y), (960, 280));
+        let corner = mapping.point(2, 2735, 799);
+        assert_eq!((corner.x, corner.y), (1919, 559));
     }
 
     #[test]
@@ -5574,6 +5594,7 @@ impl TouchSurface {
     }
 
     fn mapping(&self, (dw, dh): (u32, u32), target: (u32, u32)) -> Option<TouchMapping> {
+        if target.0 < 2 || target.1 < 2 { return None; }
         let (dw, dh) = (dw.max(1), dh.max(1));
         let (viewport, config_generation) = match *self {
             Self::Display => ((0, 0, dw, dh), 0),
@@ -5607,7 +5628,7 @@ enum TouchContact {
 impl TouchContact {
     fn cancel(&mut self, sender: &mpsc::UnboundedSender<TouchInput>) {
         if let Self::Active { x, y, grant, .. } = self {
-            let _ = sender.send(TouchInput { action: 3, x: *x, y: *y, pointers: Vec::new(), grant: grant.clone() });
+            let _ = sender.send(TouchInput { action: 3, x: *x, y: *y, pointers: Vec::new(), mapped_size: None, grant: grant.clone() });
             *self = Self::Ignored;
         }
     }
@@ -5660,7 +5681,8 @@ impl TouchContacts {
     fn send(&self, action: u32, changed: usize) {
         let point = self.active[changed].1;
         let pointers = self.active.iter().map(|(_, point)| *point).collect();
-        let _ = self.sender.send(TouchInput { action, x: point.x, y: point.y, pointers, grant: self.grant.clone() });
+        let _ = self.sender.send(TouchInput { action, x: point.x, y: point.y, pointers,
+            mapped_size: self.mapping.map(|mapping| mapping.target), grant: self.grant.clone() });
     }
 
     fn cancel(&mut self) {
@@ -5812,7 +5834,7 @@ fn handle_touch_sample(
         let (tw,th) = mapping.target;
         crate::emit_hid_log(&format!("TOUCH: 车机({x_raw},{y_raw}) 空间 {dw}x{dh} 画面 ({left},{top}) {width}x{height} → 画布 {tw}x{th} = ({x},{y})（第 {logged} 次）"));
     }
-    let _ = touch_tx.send(TouchInput { action, x, y, pointers: Vec::new(), grant });
+    let _ = touch_tx.send(TouchInput { action, x, y, pointers: Vec::new(), mapped_size: Some(mapping.target), grant });
 }
 // ---------------------------------------------------------------- 工具
 

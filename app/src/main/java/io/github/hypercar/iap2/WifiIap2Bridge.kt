@@ -147,6 +147,7 @@ object WifiIap2Bridge {
             deviceName = deviceName,
             nowPlayingProvider = Iap2NowPlayingSource::snapshot,
             nowPlayingTrack = Iap2NowPlayingSource::liveTrack,
+            nowPlayingStatus = Iap2NowPlayingSource::liveStatus,
             onVehicleStatus = { publishVehicle(this, it) },
             onMediaKey = { usage, current ->
                 if (usage == ConsumerReport.VOICE_DOWN || usage == ConsumerReport.VOICE_UP) {

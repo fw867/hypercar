@@ -4,6 +4,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VideoCodecPolicyTest {
+    @Test fun triesSecondMatchingHardwareComponentInTheSameMode() {
+        val tried = mutableListOf<String>()
+        VideoCodecPolicy.startFirstAvailable(listOf("first", "second", "third")) { name ->
+            tried += name
+            if (name == "first") error("configure rejected")
+        }
+        assertEquals(listOf("first", "second"), tried)
+    }
+
     @Test fun missingPreferenceDefaultsToHevcButExplicitAvcAndInvalidValuesArePreservedSafely() {
         assertEquals("hevc", VideoCodecPolicy.storedPreference(null))
         assertEquals("h264", VideoCodecPolicy.storedPreference("h264"))

@@ -144,6 +144,8 @@ pub struct EngineConfig {
     #[serde(default)]
     pub carwith_cached_max_fps: Option<u32>,
     #[serde(default)]
+    pub carwith_source_max_edge: Option<u32>,
+    #[serde(default)]
     pub carwith_navigation_token: u64,
     #[serde(default)]
     pub carwith_navigation_enabled: bool,
@@ -182,6 +184,13 @@ pub struct EngineConfig {
 impl EngineConfig {
     pub(crate) fn carwith_fps(&self) -> u32 {
         self.fps.clamp(1, 60)
+    }
+
+    pub(crate) fn carwith_source_max_edge(&self) -> Option<u32> {
+        self.carwith_source_max_edge.filter(|edge| {
+            self.carlife_source && !self.system_carlife_source && !self.denso_outback_hint &&
+                (640..=1920).contains(edge)
+        })
     }
 
     fn carlife_call_audio_enabled(&self) -> bool {
@@ -486,7 +495,7 @@ pub async fn run_engine(
     let video_stats = Arc::new(Mutex::new(PumpStat::default()));
     tasks.spawn(video_pump(stop.clone(), video_stats.clone(), cfg.screen_resource_lifecycle,
         pipeline.clone(), screen_ready_rx, video_rx, cfg.carlife_source.then(|| cfg.head_unit_profile.clone()), cfg.carwith_fps(),
-        cfg.carlife_source.then_some(cfg.carwith_source_owner)));
+        cfg.carlife_source.then_some(cfg.carwith_source_owner), cfg.carwith_source_max_edge()));
 
     // ---- 音频泵：重采样 + 闪避混音 + RTP ----
     let (audio_out_tx, audio_out_rx) = tokio::sync::oneshot::channel::<AudioOut>();
@@ -1335,12 +1344,15 @@ pub(crate) async fn video_pump(
     mut screen_ready_rx: mpsc::Receiver<crate::screen_session::ScreenCommand>,
     video_rx: crate::video_queue::Receiver,
     carwith_profile: Option<String>, fps:u32, source_owner:Option<u64>,
+    carwith_source_max_edge: Option<u32>,
 ) {
     let diagnostic_phase = VideoLogLease(source_owner.and_then(crate::carwith_source::diagnostic_phase));
     let transcode = carwith_profile.is_some();
     let mut converter = crate::video_transcode::Router::for_carwith_profile(
         carwith_profile.as_deref(), fps, crate::video_transcode::hardware_factory(),
     );
+    converter.source_max_edge = carwith_source_max_edge;
+    let source_budget = source_owner.and_then(crate::carwith_source::observe_source_budget);
     let mut converted=std::collections::VecDeque::new();
     let mut sender: Option<ScreenSender> = None;
     let mut commands_open = true;
@@ -1355,9 +1367,15 @@ pub(crate) async fn video_pump(
     let mut recovering_backlog = false;
     let mut waiting_for_live_sync = false;
     let mut last_backlog_request = None;
+    let mut capacity_warning_shown = false;
+    let mut capacity_reported_ready = false;
     // 16ms tick：仅用于 keepAlive 节拍（真帧由视频泵推送）
     let mut tick = tokio::time::interval(Duration::from_millis(16));
     loop {
+        if !capacity_warning_shown && sender.is_some() && converter.hardware_capacity_blocks_video() {
+            capacity_warning_shown = true;
+            emit_state("carwith_video_capacity", "unavailable");
+        }
         let outback_projection = video_pipeline.lock().outback_projection;
         if converter.set_outback_projection(outback_projection) {
             converted.clear();
@@ -1511,6 +1529,16 @@ pub(crate) async fn video_pump(
                                 crate::screen::RecoveryAccessUnit::Skip => continue,
                             }
                         }
+                        if let (Some(budget), Some(s)) = (&source_budget, sender.as_mut()) {
+                            let selected = *budget.borrow();
+                            if converter.set_source_budget(selected) {
+                                s.reset_source();
+                                if origin == FrameOrigin::Live {
+                                    s.note_keyframe_request("source_budget");
+                                    if let Some(owner) = source_owner { crate::carwith_source::request_fresh_video(owner); }
+                                }
+                            }
+                        }
                         if let Some(s) = &sender {
                             s.observe_source_sync(&data, pts_us, codec, origin, video_rx.last_dequeue_age_ms());
                         }
@@ -1574,6 +1602,11 @@ pub(crate) async fn video_pump(
                         }
                         let written_frames = s.frames_sent() - before_frames;
                         if written_frames > 0 {
+                            if capacity_warning_shown || (converter.is_source_limited() && !capacity_reported_ready) {
+                                capacity_warning_shown = false;
+                                capacity_reported_ready = true;
+                                emit_state("carwith_video_capacity", "available");
+                            }
                             {
                                 let mut pipeline = video_pipeline.lock();
                                 if let Some(conn) = s.connection_id() {
@@ -1693,7 +1726,7 @@ mod video_pump_tests {
         let stats = Arc::new(Mutex::new(PumpStat::default()));
         let stop = Arc::new(Notify::new());
         let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
-        let pump = tokio::spawn(video_pump(stop, stats, true, pipeline, rx, video_rx, None, 30, None));
+        let pump = tokio::spawn(video_pump(stop, stats, true, pipeline, rx, video_rx, None, 30, None, None));
         commands.send(crate::screen_session::ScreenCommand::Install(ScreenSender::new(
             phone.into_split().1, crate::screen::ScreenCipher::ChaCha([7; 32]), 1920, 720, false,
         ))).await.unwrap();
@@ -1742,7 +1775,7 @@ mod video_pump_tests {
         sender.attach_diagnostics(pipeline.clone(), 8);
         commands.send(crate::screen_session::ScreenCommand::Install(sender)).await.unwrap();
         let pump = tokio::spawn(video_pump(Arc::new(Notify::new()), stats.clone(), true, pipeline.clone(),
-            rx, video_rx, None, 30, None));
+            rx, video_rx, None, 30, None, None));
         tokio::task::yield_now().await;
         let trace = pipeline.lock().keyframe_trace.upgrade().expect("installed sender trace");
 
@@ -1768,7 +1801,7 @@ mod video_pump_tests {
             let (commands,rx)=mpsc::channel(2);let (source,video_rx)=crate::video_queue::channel();
             let stats=Arc::new(Mutex::new(PumpStat::default()));let stop=Arc::new(Notify::new());
             let pipeline=Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
-            let pump=crate::callback_context::spawn(video_pump(stop.clone(),stats.clone(),recovery,pipeline,rx,video_rx,None,30,None));
+            let pump=crate::callback_context::spawn(video_pump(stop.clone(),stats.clone(),recovery,pipeline,rx,video_rx,None,30,None,None));
             commands.send(crate::screen_session::ScreenCommand::Install(ScreenSender::new(
                 write,crate::screen::ScreenCipher::ChaCha([7;32]),1920,720,false,
             ))).await.unwrap();

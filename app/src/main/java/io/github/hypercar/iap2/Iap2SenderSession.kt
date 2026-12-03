@@ -1703,8 +1703,8 @@ class Iap2SenderSession(
             serviceControlUpdates()
             val pollMillis = when {
                 channel.hasQueuedHudMessages -> 50L
-                nowPlaying.hasFileWork -> 100L
-                else -> 1_000L
+                nowPlaying.hasFileWork || nowPlaying.metadataUpdatesActive -> Iap2NowPlayingSession.POLL_INTERVAL_MS
+                else -> IDLE_POLL_MILLIS
             }
             val bytes = channel.recvControl(minOf(remaining, pollMillis))
             ensureCurrentLink()

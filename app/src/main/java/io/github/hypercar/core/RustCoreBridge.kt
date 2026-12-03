@@ -1,5 +1,8 @@
 package io.github.hypercar.core
 
+import io.github.hypercar.settings.VideoEncodingPlan
+import io.github.hypercar.settings.VideoHardwareCapabilities
+
 /**
  * Rust 核心层 JNI 桥（libhypercar_core.so）。
  *
@@ -151,6 +154,12 @@ object RustCoreBridge {
     external fun nativePrepareCarWith(configJson: String, owner: Long, cachedWidth: Int, cachedHeight: Int,
                                       validator: CarWithCanvasValidator?): Boolean
     external fun nativeStopCarWith(owner: Long)
+
+    // JNI asks only when a cached or live receiver viewport becomes available.
+    private fun resolveCarWithSourceMode(width: Int, height: Int, fps: Int): IntArray {
+        val mode = VideoHardwareCapabilities.carWithSourcePlan(VideoEncodingPlan(width, height, fps, 160))
+        return intArrayOf(mode.width, mode.height, mode.fps)
+    }
 
     interface YadeaSourceListener {
         fun onVideo(data: ByteArray, ptsUs: Long, codec: Int)

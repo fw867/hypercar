@@ -7,6 +7,18 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class PairingEvidenceTest {
+    @Test fun assessmentPrefersTheSelectedVehicleThenTheLatestSuccessfulConnection() {
+        val a = "32:11:22:33:44:55"
+        val b = "32:11:22:33:44:66"
+        val paired = setOf("$a|车机甲|1", "$b|车机乙|2")
+        assertEquals(a, PairingEvidence.assessmentReceiver(a, paired))
+        assertEquals(b, PairingEvidence.assessmentReceiver(null, paired))
+        assertEquals(a, PairingEvidence.assessmentReceiver(null, setOf("$a|车机甲|11", "$b|车机乙|2")))
+        assertEquals(b, PairingEvidence.assessmentReceiver(null, paired + "invalid|无效车机|3"))
+        assertNull(PairingEvidence.assessmentReceiver(b, setOf("$a|车机甲|1")))
+        assertNull(PairingEvidence.assessmentReceiver(null, emptySet()))
+    }
+
     @Test fun prewarmReadsTheIdentifiedCarsDisplayAndRateFromTheSameRecord() {
         val id9 = "bmw_id9:bt_112233445566"
         val id85 = "bmw_id85:bt_112233445566"

@@ -378,6 +378,7 @@ class Iap2LinkEngine(
         val peerOffer: SynchronizationPayload,
         val ownSequence: Int,
         val writeTicket: Long,
+        val reply: SynchronizationPayload,
     )
     private var synchronizationEcho: SynchronizationEcho? = null
 
@@ -934,9 +935,11 @@ class Iap2LinkEngine(
                     (echo.writeTicket != 0L && writtenSynAck == echo.writeTicket)
                 if (control != CONTROL_ACKNOWLEDGEMENT || ack != echo.ownSequence || !echoWasWritten) return
                 val linkAck = payload == null && sessionId == 0 && sequence == echo.peerSequence
-                val firstControl = payload != null && sessionId == controlSessionId() &&
+                val negotiatedEa = reliableTransport && sessionId == EA_COMPATIBILITY_SESSION.id &&
+                    EA_COMPATIBILITY_SESSION in echo.reply.sessions
+                val firstSessionData = payload != null && (sessionId == controlSessionId() || negotiatedEa) &&
                     sequence == nextSequence(echo.peerSequence)
-                if (!linkAck && !firstControl) return
+                if (!linkAck && !firstSessionData) return
             }
             handleAcknowledgement(ack, nowMillis)
         }
@@ -977,7 +980,7 @@ class Iap2LinkEngine(
             // A trailing old ACK/data packet after DETECT cannot establish the new link.
             if (peerSynchronization == null) return
             // 序号属于整条链路；控制、EA、文件会话共同推进接收水位后再分派。
-            // 但协商状态只能由控制会话推进：EA/文件会话早到不能把链路提前切到 NORMAL。
+            // Early session data cannot bypass the ACK gate above.
             if (sessionId == controlSessionId()) completeNegotiationIfPending(nowMillis)
             handleData(sequence, payload!!, sessionId, receivedAtMillis, eventChannel)
         }
@@ -998,7 +1001,10 @@ class Iap2LinkEngine(
         return firstAdoption
     }
 
-    private fun wifiSessions(sessions: List<SessionDescriptor>): List<SessionDescriptor> {
+    private fun wifiSessions(
+        sessions: List<SessionDescriptor>,
+        includeEaCompatibility: Boolean = false,
+    ): List<SessionDescriptor> {
         val file = fileTransferDescriptor(sessions)
         return sessions.mapNotNull { session ->
             when {
@@ -1008,6 +1014,7 @@ class Iap2LinkEngine(
                     if (session.version in 0..3) session else session.copy(version = DEFAULT_CONTROL_VERSION)
                 }
                 session == file -> session
+                includeEaCompatibility && session == EA_COMPATIBILITY_SESSION -> session
                 else -> null
             }
         }
@@ -1047,15 +1054,21 @@ class Iap2LinkEngine(
             syncEchoDeadline = null
             syncEchoRetries = 0
             val ticket = if (trackPacketWrites) ++nextWriteTicket else 0L
-            SynchronizationEcho(peerSequence, sync, sentSequence, ticket).also { synchronizationEcho = it }
+            val reply = ownSyncOf(checkNotNull(peerSynchronization))
+            // Only advertise 3/2/1 if the complete Wi-Fi frame fits the peer's limit.
+            val wifiReply = if (reliableTransport) {
+                reply.copy(sessions = wifiSessions(sync.sessions, includeEaCompatibility = true))
+                    .takeIf { it.encode().size + HEADER_BYTES + 1 <= it.maxLength }
+            } else null
+            SynchronizationEcho(peerSequence, sync, sentSequence, ticket, wifiReply ?: reply)
+                .also { synchronizationEcho = it }
         }
         writeSynchronizationEcho(echo)
     }
 
     private fun writeSynchronizationEcho(echo: SynchronizationEcho) {
         if (echo.writeTicket != 0L) socketWrites += SocketWrite(output.size(), echo.writeTicket, cancellable = false)
-        val reply = ownSyncOf(checkNotNull(peerSynchronization))
-        writePacket(reply.encode(), echo.ownSequence, CONTROL_SYNCHRONIZE or CONTROL_ACKNOWLEDGEMENT, 0)
+        writePacket(echo.reply.encode(), echo.ownSequence, CONTROL_SYNCHRONIZE or CONTROL_ACKNOWLEDGEMENT, 0)
     }
 
     /**
@@ -1573,6 +1586,7 @@ class Iap2LinkEngine(
         /** 会话描述符里的类型字段：0 = 控制会话（xcertplay/extractor/catplay 一致）。 */
         private const val CONTROL_KIND = 0
         private const val FILE_TRANSFER_KIND = 1
+        private val EA_COMPATIBILITY_SESSION = SessionDescriptor(3, 2, 1)
         private const val DEFAULT_CONTROL_VERSION = 2
         private const val FILE_TRANSFER_VERSION = 2
 

@@ -5,12 +5,80 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.view.Surface
+import io.github.hypercar.settings.HardwareVideoSupport
+import io.github.hypercar.settings.VideoHardwareCapabilities
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.Semaphore
+
+internal fun <T> rankTranscodeComponents(candidates: Sequence<T>, supportFor: (T) -> HardwareVideoSupport): List<T> =
+    candidates.map { it to supportFor(it) }
+        .filter { (_, support) -> support != HardwareVideoSupport.UNSUPPORTED }
+        .sortedByDescending { (_, support) -> support }
+        .map { (component, _) -> component }
+        .toList()
+
+internal class TranscodeHardwareUnavailable(detail: String, cause: Throwable? = null) : IllegalStateException(detail, cause)
+
+internal fun <T> startTranscodeComponents(
+    encoders: List<T>, decoders: List<T>, isOpen: () -> Boolean,
+    startEncoder: (T) -> Unit, startDecoder: (T) -> Unit,
+    resetEncoder: () -> Unit, resetDecoder: () -> Unit,
+): Pair<T, T>? {
+    if (!isOpen()) return null
+    if (encoders.isEmpty() || decoders.isEmpty()) throw TranscodeHardwareUnavailable("No compatible hardware transcode pair")
+    var unavailable: TranscodeHardwareUnavailable? = null
+    var otherFailure: Exception? = null
+
+    fun start(open: () -> Unit, reset: () -> Unit): Boolean {
+        return try {
+            open()
+            true
+        } catch (error: Exception) {
+            reset()
+            when (error) {
+                is InterruptedException -> throw error
+                is TranscodeHardwareUnavailable -> unavailable = error
+                else -> otherFailure = error
+            }
+            false
+        }
+    }
+
+    for (encoder in encoders) {
+        if (!isOpen()) return null
+        if (!start({ startEncoder(encoder) }, resetEncoder)) continue
+        for (decoder in decoders) {
+            if (!isOpen()) {
+                resetEncoder()
+                return null
+            }
+            if (start({ startDecoder(decoder) }, resetDecoder)) return encoder to decoder
+        }
+        resetEncoder()
+    }
+    if (!isOpen()) return null
+    throw checkNotNull(otherFailure ?: unavailable)
+}
+
+private inline fun <T> startMediaCodec(name: String, action: () -> T): T = try {
+    action()
+} catch (error: MediaCodec.CodecException) {
+    // An occupied or reclaimed hardware instance says nothing about the phone's capabilities.
+    if (error.isTransient || error.errorCode == MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE ||
+        error.errorCode == MediaCodec.CodecException.ERROR_RECLAIMED) throw error
+    throw TranscodeHardwareUnavailable("Codec $name rejected the stream", error)
+} catch (error: IllegalArgumentException) {
+    throw TranscodeHardwareUnavailable("Codec $name rejected the format", error)
+} catch (error: IllegalStateException) {
+    throw TranscodeHardwareUnavailable("Codec $name could not start", error)
+} catch (error: IOException) {
+    throw TranscodeHardwareUnavailable("Could not open codec $name", error)
+}
 
 /** One source round. Called serially by the native video pump, never from the UI thread. */
 class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) : AutoCloseable {
@@ -74,30 +142,54 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
                 val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-                fun hardware(mime: String, encode: Boolean, f: MediaFormat): MediaCodecInfo =
-                    infos.firstOrNull { item ->
+                fun hardware(mime: String, encode: Boolean, f: MediaFormat): List<MediaCodecInfo> {
+                    val codecWidth = f.getInteger(MediaFormat.KEY_WIDTH)
+                    val codecHeight = f.getInteger(MediaFormat.KEY_HEIGHT)
+                    val candidates = infos.asSequence().filter { item ->
                         item.isEncoder == encode && item.isHardwareAccelerated && !item.isSoftwareOnly &&
-                            item.supportedTypes.any { it.equals(mime, true) } && runCatching {
-                                val caps = item.getCapabilitiesForType(mime)
-                                caps.videoCapabilities.areSizeAndRateSupported(if (encode) targetWidth else width, if (encode) targetHeight else height, fps.toDouble()) &&
-                                    (!encode || caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) &&
-                                    caps.isFormatSupported(f)
-                            }.getOrDefault(false)
-                    } ?: error("No hardware $mime ${if (encode) "encoder" else "decoder"} for ${f.getInteger(MediaFormat.KEY_WIDTH)}x${f.getInteger(MediaFormat.KEY_HEIGHT)}@$fps")
-                val enc = hardware(outputMime, true, format)
-                val dec = hardware(sourceMime, false, decoderFormat)
-                pair.encoder = MediaCodec.createByCodecName(enc.name)
-                pair.encoder!!.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                pair.surface = pair.encoder!!.createInputSurface()
+                            item.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+                    }
+                    return rankTranscodeComponents(candidates) { item ->
+                        runCatching {
+                            val caps = item.getCapabilitiesForType(mime)
+                            if ((encode && MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface !in caps.colorFormats) ||
+                                !caps.isFormatSupported(f)) HardwareVideoSupport.UNSUPPORTED
+                            else VideoHardwareCapabilities.realtimeSupport(caps.videoCapabilities, codecWidth, codecHeight, fps)
+                        }.getOrDefault(HardwareVideoSupport.UNSUPPORTED)
+                    }.also {
+                        if (it.isEmpty()) throw TranscodeHardwareUnavailable(
+                            "No hardware $mime ${if (encode) "encoder" else "decoder"} for ${codecWidth}x$codecHeight@$fps")
+                    }
+                }
                 val contentRect = content.takeIf { it.size == 4 }?.let { (x, y, w, h) ->
                     android.graphics.Rect(x, y, x + w, y + h)
                 }
-                pair.bridge = CodecSurfaceBridge(checkNotNull(pair.surface), width, height, targetWidth, targetHeight,
-                    contentRect = contentRect)
-                pair.encoder!!.start()
-                pair.decoder = MediaCodec.createByCodecName(dec.name)
-                pair.decoder!!.configure(decoderFormat, checkNotNull(pair.bridge).input, null, 0)
-                pair.decoder!!.start()
+                val (enc, dec) = startTranscodeComponents(hardware(outputMime, true, format), hardware(sourceMime, false, decoderFormat),
+                    isOpen = { !pair.closed },
+                    startEncoder = { component ->
+                        val encoder = startMediaCodec(component.name) {
+                            val codec = MediaCodec.createByCodecName(component.name)
+                            pair.encoder = codec
+                            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                            pair.surface = codec.createInputSurface()
+                            codec
+                        }
+                        pair.bridge = CodecSurfaceBridge(checkNotNull(pair.surface), width, height, targetWidth, targetHeight,
+                            contentRect = contentRect)
+                        startMediaCodec(component.name) { encoder.start() }
+                    },
+                    startDecoder = { component ->
+                        val input = checkNotNull(pair.bridge).input
+                        startMediaCodec(component.name) {
+                            val decoder = MediaCodec.createByCodecName(component.name)
+                            pair.decoder = decoder
+                            decoder.configure(decoderFormat, input, null, 0)
+                            decoder.start()
+                        }
+                    },
+                    resetEncoder = pair::cleanupEncoder,
+                    resetDecoder = pair::cleanupDecoder,
+                ) ?: return@Thread
                 android.util.Log.i("HyperCar-Transcode", "hardware ${dec.name} ${width}x$height -> GPU full-screen stretch/sharpen -> ${enc.name} ${targetWidth}x$targetHeight@$fps")
                 if (!pair.closed) pair.startWorkers()
               } catch (error: Throwable) {
@@ -136,6 +228,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
         }
     }
     fun needsKeyFrame(): Boolean = keyframeNeeded.getAndSet(false)
+    fun lacksHardwareCodec(): Boolean = failure.get() is TranscodeHardwareUnavailable
     private fun hasIdr(data: ByteArray): Boolean {
         for (i in 0 until data.size - 4) {
             if (data[i] == 0.toByte() && data[i+1] == 0.toByte()) {
@@ -299,11 +392,17 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
     }
 
     private fun releaseLease() { if (lease.compareAndSet(true,false)) lifecycle.release() }
-    private fun cleanupUnstarted() {
+    private fun cleanupDecoder() {
         decoder?.let { runCatching { it.stop() }; runCatching { it.release() } }; decoder = null
+    }
+    private fun cleanupEncoder() {
         runCatching { bridge?.close() }; bridge = null
         encoder?.let { runCatching { it.stop() }; runCatching { it.release() } }; encoder = null
-        surface?.release(); surface = null
+        runCatching { surface?.release() }; surface = null
+    }
+    private fun cleanupUnstarted() {
+        cleanupDecoder()
+        cleanupEncoder()
     }
     override fun close() {
         closed = true

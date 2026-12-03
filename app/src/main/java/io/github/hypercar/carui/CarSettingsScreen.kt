@@ -28,6 +28,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = true, onBack: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -56,7 +57,7 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
         SettingsGroup("导航") {
             Text("默认地图", color = CarInk, fontSize = 16.sp)
             Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 maps.forEach { provider ->
                     FilterChip(
                         selected = provider == selectedMap,
@@ -68,20 +69,22 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
             }
             Text(
                 when (maps.size) {
-                    0 -> "请先在手机安装高德地图或百度地图"
+                    0 -> MapApps.INSTALL_HINT
                     1 -> "当前使用${maps.first().label}"
-                    else -> "切换后返回首页生效，当前地图导航将结束"
+                    else -> "切换后返回首页生效，请先结束当前导航"
                 }, color = CarMuted, fontSize = 12.sp,
             )
-            Spacer(Modifier.height(8.dp))
-            HorizontalDivider(color = CarMuted.copy(alpha = .18f))
-            Spacer(Modifier.height(12.dp))
-            Text("自动巡航跟随地图", color = CarInk, fontSize = 16.sp)
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "请在高德或百度地图的车机设置中，调整“投屏后自动巡航”。",
-                color = CarMuted, fontSize = 14.sp,
-            )
+            if (selectedMap?.usesCarInterface == true) {
+                Spacer(Modifier.height(8.dp))
+                HorizontalDivider(color = CarMuted.copy(alpha = .18f))
+                Spacer(Modifier.height(12.dp))
+                Text("自动巡航跟随地图", color = CarInk, fontSize = 16.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "请在高德或百度地图的车机设置中，调整“投屏后自动巡航”。",
+                    color = CarMuted, fontSize = 14.sp,
+                )
+            }
         }
 
         Spacer(Modifier.height(14.dp))

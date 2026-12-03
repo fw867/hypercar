@@ -451,7 +451,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
                     CarAboutPage(Modifier.weight(1f)) { about = false }
                 } else if (apps && !limits.nonMusicLists) {
                     val selected = CarUiSettings.projectionPackages
-                    val customApps = remember(context, selected) { ProjectionApps.installed(context, selected) }
+                    val customApps = remember(context, selected, CarUiSettings.defaultMap) { ProjectionApps.installed(context, selected) }
                     val media = (musicApps + videoApps + customApps).filter { limits.allowsProjection(it.packageName, dialer) }
                     AppsPage(Modifier.weight(1f), media,
                         onSettings = { settings = true }, onAbout = { about = true },

@@ -15,11 +15,11 @@ class Iap2NowPlayingTest {
         val dataWritten = mutableListOf<((Long) -> Unit)?>()
         var rejectFiles = false
         var rejectMetadata = false
-        data class Metadata(val body: ByteArray, val canStart: () -> Boolean, val discard: () -> Unit, val written: () -> Unit)
+        data class Metadata(val body: ByteArray, val canStart: () -> Boolean, val discard: () -> Unit, val written: (Long) -> Unit)
         val metadata = mutableListOf<Metadata>()
 
-        override fun queueMetadata(metadata: ByteArray, canStart: () -> Boolean,
-            onDiscarded: () -> Unit, onWritten: () -> Unit): Boolean {
+        override fun queueMetadata(metadata: ByteArray, progressOnly: Boolean, canStart: () -> Boolean,
+            onDiscarded: () -> Unit, onWritten: (Long) -> Unit): Boolean {
             if (rejectMetadata) return false
             this.metadata += Metadata(metadata, canStart, onDiscarded, onWritten)
             return true
@@ -96,7 +96,7 @@ class Iap2NowPlayingTest {
         state = state.copy(title = "uncovered", artwork = null, artworkPending = true)
         session.poll(100, 2048, true, wifi)
         assertEquals(1, wifi.setups.size)
-        wifi.metadata.single().written()
+        wifi.metadata.single().written(100)
         state = state.copy(artworkPending = false)
         session.poll(200, 2048, true, wifi)
         val (empty, wroteSetup) = wifi.setups.last()
@@ -656,7 +656,7 @@ class Iap2NowPlayingTest {
         state = Iap2NowPlaying(title="new",status=1)
         assertEquals(1,controls(session.poll(3000,2048,false)).size)
         state = state.copy(elapsedMs=1500)
-        assertTrue(session.poll(4500,2048,false).isEmpty())
+        assertEquals(1,controls(session.poll(4500,2048,false)).size)
         assertEquals(1,controls(session.poll(9000,2048,false)).size)
         session.handle(frame(0x5002));state=state.copy(title="later")
         assertTrue(session.poll(12000,2048,false).isEmpty())

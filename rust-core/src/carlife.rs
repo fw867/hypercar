@@ -166,6 +166,8 @@ pub struct CarLifeConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub(crate) source_max_edge: Option<u32>,
+    pub(crate) source_budget: Option<CarWithSourcePolicy>,
     pub(crate) cached_system_canvas: Option<SystemCanvasHint>,
     pub navigation_updates: bool,
     pub microphone: Option<Arc<crate::mic_probe::ProbeControl>>,
@@ -174,6 +176,87 @@ pub struct CarLifeConfig {
     pub bt_address: String,
     /// `HU_INFO` 里 required 的 `btname`（车机蓝牙名）。
     pub bt_name: String,
+}
+
+impl CarLifeConfig {
+    fn source_canvas(&self, width: u32, height: u32) -> (u32, u32) {
+        fit_video_canvas(width, height, self.source_max_edge.unwrap_or(2560))
+    }
+
+    fn source_fps(&self, fps: u32) -> u32 {
+        if self.source_max_edge.is_some() { fps.min(30) } else { fps }
+    }
+
+    fn select_source(&self, size: (u32, u32), fps: u32, declared: bool, preserve_canvas: bool) -> (CarWithVideoMode, Option<CarWithSourceBudget>) {
+        if preserve_canvas {
+            let size = fit_video_canvas(size.0, size.1, 2560);
+            // An explicit mode overrides the router's provisional cap. None
+            // would ask it to keep using that cap.
+            return ((size, fps), Some(CarWithSourceBudget { size, fps, limited: false }));
+        }
+        let budget = self.source_budget.as_ref().filter(|_| declared)
+            .and_then(|policy| policy.select(size, fps));
+        let mode = budget.map(|budget| (budget.size, budget.fps))
+            .unwrap_or_else(|| (self.source_canvas(size.0, size.1), self.source_fps(fps)));
+        (mode, budget)
+    }
+
+    fn publish_source_budget(&self, budget: Option<CarWithSourceBudget>) {
+        if let Some(policy) = &self.source_budget { policy.publish(budget); }
+    }
+}
+
+pub(crate) type CarWithVideoMode = ((u32, u32), u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CarWithSourceBudget {
+    pub size: (u32, u32),
+    pub fps: u32,
+    pub limited: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct CarWithSourcePolicy {
+    resolve: Arc<dyn Fn((u32, u32), u32) -> Option<CarWithVideoMode> + Send + Sync>,
+    last: Arc<Mutex<Option<(CarWithVideoMode, Option<CarWithSourceBudget>)>>>,
+    selected: watch::Sender<Option<CarWithSourceBudget>>,
+}
+
+impl CarWithSourcePolicy {
+    pub(crate) fn new(resolve: impl Fn((u32, u32), u32) -> Option<CarWithVideoMode> + Send + Sync + 'static) -> Self {
+        Self { resolve: Arc::new(resolve), last: Arc::new(Mutex::new(None)), selected: watch::Sender::new(None) }
+    }
+
+    fn select(&self, size: (u32, u32), fps: u32) -> Option<CarWithSourceBudget> {
+        let mut last = self.last.lock();
+        if let Some((input, result)) = *last {
+            if input == (size, fps) { return result; }
+        }
+        let result = (self.resolve)(size, fps).map(|(selected_size, selected_fps)| CarWithSourceBudget {
+            size: selected_size,
+            fps: selected_fps,
+            limited: selected_size != fit_video_canvas(size.0, size.1, 2560) || selected_fps < fps,
+        });
+        *last = Some(((size, fps), result));
+        result
+    }
+
+    fn publish(&self, budget: Option<CarWithSourceBudget>) {
+        self.selected.send_if_modified(|previous| {
+            if *previous == budget { return false; }
+            *previous = budget;
+            true
+        });
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<CarWithSourceBudget>> { self.selected.subscribe() }
+}
+
+pub(crate) fn fit_video_canvas(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let (width, height) = if width < 2 || height < 2 { (1280, 720) } else { (width, height) };
+    let divisor = u64::from(width.max(height).max(max_edge));
+    let even = |px: u32| ((u64::from(px) * u64::from(max_edge) / divisor) as u32 & !1).max(2);
+    (even(width), even(height))
 }
 
 #[derive(Clone)]
@@ -205,6 +288,17 @@ pub struct ReceiverDisplay {
 }
 impl ReceiverDisplay {
     pub fn effective_fps(&self, requested: u32) -> u32 { self.max_fps.unwrap_or(requested).min(requested) }
+
+    pub(crate) fn update_carwith(&mut self, reported_size: (u32, u32), reported_fps: Option<u32>,
+        preserve_source_canvas: bool, confirmed: bool) {
+        let valid_size = reported_size.0 >= 2 && reported_size.1 >= 2;
+        if valid_size && !preserve_source_canvas { self.size = reported_size; }
+        // Missing dimensions leave the accepted INIT hints in place. A separately
+        // reported frame-rate ceiling can still take effect on that canvas.
+        if valid_size || reported_fps.is_some() || preserve_source_canvas { self.max_fps = reported_fps; }
+        self.preserve_source_canvas = preserve_source_canvas;
+        self.confirmed = confirmed;
+    }
 }
 pub type DisplayRequest = tokio::sync::watch::Sender<ReceiverDisplay>;
 
@@ -485,11 +579,14 @@ impl CarLifeHub {
     /// Single-point input used by the source transport probes.
     #[cfg(test)]
     pub fn inject_touch(&self, action: u32, x: u32, y: u32) {
-        self.inject_touch_report(&crate::airplay::TouchInput { action, x, y, pointers: Vec::new(), grant: None });
+        self.inject_touch_report(&crate::airplay::TouchInput { action, x, y, pointers: Vec::new(), mapped_size: None, grant: None });
     }
 
     pub(crate) fn inject_touch_report(&self, report: &crate::airplay::TouchInput) {
         let size = *self.encoder_size.lock();
+        if report.action & 0xff != session::TOUCH_CANCEL && report.mapped_size.is_some_and(|mapped| mapped != size) {
+            return;
+        }
         let _ = self.enqueue_control(QueuedControl {
             bytes: Vec::new(), expires: None, touch: Some(QueuedTouch::Report(report.clone(), size)),
         });
@@ -1260,6 +1357,26 @@ mod input_lease_tests {
             keyframe_request: Arc::new(Notify::new()),
         }), pending)
     }
+
+    #[test]
+    fn mapped_carwith_touch_requires_the_acknowledged_canvas_at_enqueue() {
+        let (hub, mut pending) = hub();
+        let mut report = TouchInput { action: TOUCH_DOWN, x: 960, y: 280, pointers: vec![],
+            mapped_size: Some((1920, 560)), grant: None };
+        hub.inject_touch_report(&report);
+        assert!(pending.try_recv().is_err());
+        *hub.encoder_size.lock() = (0, 0);
+        hub.inject_touch_report(&report);
+        assert!(pending.try_recv().is_err());
+        *hub.encoder_size.lock() = (1920, 560);
+        hub.inject_touch_report(&report);
+        assert!(matches!(pending.try_recv().unwrap().touch,
+            Some(QueuedTouch::Report(TouchInput { x: 960, y: 280, .. }, (1920, 560)))));
+        *hub.encoder_size.lock() = (1280, 374);
+        report.action = session::TOUCH_CANCEL;
+        hub.inject_touch_report(&report);
+        assert!(pending.try_recv().is_ok());
+    }
     #[test]
     fn round_retirement_clears_all_accepted_input_without_a_forwarding_backlog() {
         let (hub,mut pending)=hub();
@@ -1294,7 +1411,7 @@ mod input_lease_tests {
         let queue = Arc::new(Mutex::new(Vec::new()));
         let state = session::microphone_test_session();
         let writer = tokio::spawn(session::control(socket, queue.clone(), state.clone(), Arc::new(Notify::new())));
-        let touch = |action, x, y| hub.inject_touch_report(&TouchInput { action, x, y, pointers: vec![], grant: None });
+        let touch = |action, x, y| hub.inject_touch_report(&TouchInput { action, x, y, pointers: vec![], mapped_size: None, grant: None });
         touch(TOUCH_DOWN, 33, 44);
         touch(TOUCH_MOVE, 45, 67);
         queue.lock().extend(std::iter::from_fn(|| rx.try_recv().ok()));
@@ -1328,7 +1445,7 @@ mod input_lease_tests {
             assert!(state.screen_owned());
         };
         let touch = |action, x, grant: &TouchGrant| hub.inject_touch_report(&TouchInput {
-            action, x, y: 100, pointers: vec![], grant: Some(grant.clone()),
+            action, x, y: 100, pointers: vec![], mapped_size: None, grant: Some(grant.clone()),
         });
         let old = stamp();
         touch(TOUCH_DOWN, 20, &old);

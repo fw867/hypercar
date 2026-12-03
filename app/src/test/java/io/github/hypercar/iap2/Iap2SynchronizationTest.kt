@@ -23,10 +23,15 @@ class Iap2SynchronizationTest {
     @Test fun onlyTheSameOfferReplaysAndChangedTableNeedsItsOwnWrittenEcho() {
         val engine = Iap2LinkEngine(reliableTransport = true, socketWriteFeedback = true)
         engine.start(0, passive = true)
-        val firstOffer = offer(Iap2LinkEngine.SessionDescriptor(1, 0, 2))
+        val firstOffer = offer(
+            Iap2LinkEngine.SessionDescriptor(1, 0, 2),
+            Iap2LinkEngine.SessionDescriptor(3, 2, 1),
+        )
         val firstSyn = frame(0x80, 40, 0, firstOffer.encode())
         engine.feed(firstSyn, 1)
         val firstEcho = engine.takeOutput()
+        assertEquals(firstOffer.sessions,
+            Iap2LinkEngine.SynchronizationPayload.decode(firstEcho.copyOfRange(9, firstEcho.lastIndex))?.sessions)
         val firstTicket = engine.takeSocketWrites().single().ticket
         engine.feed(firstSyn, 2)
         assertArrayEquals(firstEcho, engine.takeOutput())
@@ -93,13 +98,14 @@ class Iap2SynchronizationTest {
             Iap2LinkEngine.SynchronizationPayload.decode(echo.copyOfRange(9, echo.lastIndex))?.sessions)
     }
 
-    @Test fun wifiAdvertisesOnlySessionsItCanDispatch() {
+    @Test fun wifiEchoKeepsTheEaCompatibilityDescriptorAndFiltersOtherUnsupportedSessions() {
         val control = Iap2LinkEngine.SessionDescriptor(10, 0, 2)
         val file = Iap2LinkEngine.SessionDescriptor(5, 1, 2)
+        val ea = Iap2LinkEngine.SessionDescriptor(3, 2, 1)
         val proposal = offer(
             control,
             Iap2LinkEngine.SessionDescriptor(2, 1, 1),
-            Iap2LinkEngine.SessionDescriptor(3, 2, 1),
+            ea,
             Iap2LinkEngine.SessionDescriptor(4, 7, 1),
             file,
             Iap2LinkEngine.SessionDescriptor(6, 1, 2),
@@ -108,7 +114,7 @@ class Iap2SynchronizationTest {
         val wifi = Iap2LinkEngine(reliableTransport = true, declaredWindow = 32)
         val echo = establishPassiveLink(wifi, proposal)
         val reply = Iap2LinkEngine.SynchronizationPayload.decode(echo.copyOfRange(9, echo.lastIndex))!!
-        assertEquals(listOf(control, file), reply.sessions)
+        assertEquals(listOf(control, ea, file), reply.sessions)
         assertEquals(proposal.maxOutgoing, wifi.peerReceiveWindow)
         assertEquals(32, reply.maxOutgoing)
         assertEquals(proposal.maxLength, reply.maxLength)
@@ -119,6 +125,21 @@ class Iap2SynchronizationTest {
             classicEcho.copyOfRange(9, classicEcho.lastIndex),
         )!!
         assertEquals(proposal.sessions, classicReply.sessions)
+    }
+
+    @Test fun wifiEchoOnlyAddsEaWhenTheFullFrameFitsThePeerLimit() {
+        val control = Iap2LinkEngine.SessionDescriptor(1, 0, 2)
+        val file = Iap2LinkEngine.SessionDescriptor(2, 1, 2)
+        val ea = Iap2LinkEngine.SessionDescriptor(3, 2, 1)
+        for (limit in 26..29) {
+            val peer = offer(control, file, ea).copy(maxLength = limit)
+            val engine = Iap2LinkEngine(reliableTransport = true)
+            val echo = establishPassiveLink(engine, peer)
+            assertTrue("limit=$limit actual=${echo.size}", echo.size <= limit)
+            assertEquals(if (limit == 29) peer.sessions else listOf(control, file),
+                Iap2LinkEngine.SynchronizationPayload.decode(echo.copyOfRange(9, echo.lastIndex))?.sessions)
+            assertEquals(file.id, engine.fileTransferSession)
+        }
     }
 
     @Test fun wifiKeepsKnownControlVersionsAndOffersV2ForAnUnknownVersion() {

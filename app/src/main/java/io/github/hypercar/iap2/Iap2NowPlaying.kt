@@ -1,6 +1,7 @@
 package io.github.hypercar.iap2
 
 import io.github.hypercar.carui.MediaPlaybackDetails
+import io.github.hypercar.carui.MediaPlaybackPositionAnchor
 import java.io.ByteArrayOutputStream
 import kotlin.math.roundToInt
 
@@ -14,8 +15,12 @@ data class Iap2NowPlaying(
     val appBundleId: String = "",
     val details: MediaPlaybackDetails = MediaPlaybackDetails(),
     val artworkPending: Boolean = false,
+    val positionAnchor: MediaPlaybackPositionAnchor? = null,
 ) {
     internal fun track() = Iap2NowPlayingTrack(appBundleId, details.itemId, title, artist, album)
+    internal fun elapsedParameter() = Iap2Csm.u32(1, elapsedMs.coerceIn(0, 0xffff_ffffL))
+    internal fun atPollTime(nowMs: Long): Iap2NowPlaying =
+        if (status == 1 && positionAnchor != null) copy(elapsedMs = positionAnchor.positionAt(nowMs, durationMs)) else this
 
     fun body(artworkId: Int?, explicitPlayback: Boolean = false): ByteArray {
         // Bound UTF-8 fields as well as numeric values; a bad player must not exhaust CSM u16.
@@ -44,7 +49,7 @@ data class Iap2NowPlaying(
         }
         val playback = ByteArrayOutputStream().apply {
             write(Iap2Csm.u8(0, status.coerceIn(0, 2)))
-            write(Iap2Csm.u32(1, millis(elapsedMs)))
+            write(elapsedParameter())
             if (explicitPlayback) {
                 details.queueIndex?.let { write(Iap2Csm.u32(2, it.toLong())) }
                 write(Iap2Csm.u32(3, details.queueCount?.toLong() ?: 0))
@@ -69,8 +74,8 @@ internal class Iap2NowPlayingSession(
     private val initializeArtworkWithEmptyFile: Boolean = false,
 ) {
     interface WifiFiles {
-        fun queueMetadata(metadata: ByteArray, canStart: () -> Boolean,
-            onDiscarded: () -> Unit, onWritten: () -> Unit): Boolean
+        fun queueMetadata(metadata: ByteArray, progressOnly: Boolean, canStart: () -> Boolean,
+            onDiscarded: () -> Unit, onWritten: (Long) -> Unit): Boolean
         fun queueSetup(metadata: ByteArray, setup: ByteArray, canStart: () -> Boolean,
             onDiscarded: () -> Unit, onWritten: (Long) -> Unit): Boolean
         fun queueFile(bytes: ByteArray, onWritten: ((Long) -> Unit)? = null): Boolean
@@ -130,6 +135,9 @@ internal class Iap2NowPlayingSession(
         val finalWritten get() = finalWrittenAt != null
     }
     val hasFileWork: Boolean get() = pending != null || cancelId != null
+    val metadataUpdatesActive: Boolean get() = authenticated && subscribed &&
+        receivePolicy != ReceivePolicy.WITHDRAWN &&
+        (receivePolicy != ReceivePolicy.FIRST_SNAPSHOT_ONLY || !firstUpdateSent)
     val awaitingSetupWrite: Boolean get() = pending?.setupWritten == false
     val awaitingFileWrite: Boolean get() = pending?.let { it.wifi && !it.finalWritten } == true
     fun authenticated() { authenticated = true }
@@ -156,7 +164,7 @@ internal class Iap2NowPlayingSession(
         lastBody = null; lastSample = null; pending = null; cancelId = null; artwork = null; artworkId = null
         cancellationWriting = null; wifiTrack = null; retriedArtwork = null
         subscriptionGeneration++; metadataWriting = null
-        firstUpdateSent = false
+        firstUpdateSent = false; lastProgressAt = 0L
         artworkInitializationAttempted = false
         publishedRealArtwork = false; artworkClearAttempted = false
         // Preserve the allocation cursor across link resynchronization on the same transport.
@@ -266,12 +274,10 @@ internal class Iap2NowPlayingSession(
         val out = mutableListOf<Output>()
         expirePending(now, allowResponseExpiry)
         if (wifi != null && (queueWifiCancellation(wifi) || awaitingSetupWrite || metadataWriting != null)) return out
-        val canUpdate = receivePolicy != ReceivePolicy.WITHDRAWN &&
-            (receivePolicy != ReceivePolicy.FIRST_SNAPSHOT_ONLY || !firstUpdateSent)
-        if (subscribed && canUpdate && (force || now >= nextPoll)) {
+        if (metadataUpdatesActive && (force || now >= nextPoll)) {
             // Observe track changes, paused seeks and completed JPEG work promptly.
-            // Playing progress retains its independent five-second wire cadence below.
-            nextPoll = now + 100
+            // Playing progress has a separate one-second send interval.
+            nextPoll = now + POLL_INTERVAL_MS
             val np = try { snapshot() } catch (error: Exception) {
                 note("snapshot unavailable: ${error.javaClass.simpleName}"); return out
             }
@@ -317,7 +323,8 @@ internal class Iap2NowPlayingSession(
                     val transfer = Transfer(id, nextArt, (now + FILE_REPLY_WAIT_MS).takeIf { wifi == null }, wifi != null)
                     if (wifi != null) {
                         val first = firstUpdateSent
-                        val body = select(np.body(id, explicitPlayback = requested != null), includeInitialDefaults = !first)
+                        val body = select(np.atPollTime(now).body(id, explicitPlayback = requested != null),
+                            includeInitialDefaults = !first)
                         pending = transfer
                         queuedSetup = wifi.queueSetup(body, bytes,
                             canStart = { pending === transfer && !transfer.stopped &&
@@ -335,6 +342,8 @@ internal class Iap2NowPlayingSession(
                                 if (pending === transfer) {
                                     transfer.setupWrittenAt = it
                                     transfer.deadline = it + FILE_REPLY_WAIT_MS
+                                    // The setup follows its metadata on the same write queue.
+                                    if (subscriptionGeneration == subscription) lastProgressAt = it
                                     if (nextArt.isNotEmpty()) {
                                         publishedRealArtwork = true
                                         artworkClearAttempted = false
@@ -357,7 +366,7 @@ internal class Iap2NowPlayingSession(
                 }
             }
             val artworkChanged = artwork !== previousArtwork
-            val progressDue = wants(1,1) && np.status == 1 && now - lastProgressAt >= 5_000
+            val progressDue = wants(1,1) && np.status == 1 && now - lastProgressAt >= PROGRESS_UPDATE_MS
             // Paused position changes are seeks, not the playing clock. Compare wire values
             // before replacing lastSample, without changing the normal metadata deduplication.
             val pausedSeek = wants(1,1) && np.status == 2 && lastSample?.let {
@@ -365,42 +374,53 @@ internal class Iap2NowPlayingSession(
             } == true
             if (force || progressDue || artworkChanged || np != lastSample) {
                 val content = select(np.copy(elapsedMs = 0).body(artworkId, explicitPlayback = requested != null))
-                if (force || progressDue || pausedSeek || !content.contentEquals(lastBody)) {
+                val contentChanged = !content.contentEquals(lastBody)
+                if (force || progressDue || pausedSeek || contentChanged) {
                     val referencedArtwork = artworkId
-                    val body = select(np.body(referencedArtwork, explicitPlayback = requested != null),
-                        includeInitialDefaults = !firstUpdateSent)
-                    fun commitUpdate() {
+                    val current = np.atPollTime(now)
+                    val progressOnly = progressDue && !force && !contentChanged
+                    val body = if (progressOnly) {
+                        // A clock update does not re-advertise the artwork transfer ID.
+                        Iap2Csm.group(1, current.elapsedParameter())
+                    } else {
+                        select(current.body(referencedArtwork, explicitPlayback = requested != null),
+                            includeInitialDefaults = !firstUpdateSent)
+                    }
+                    fun commitUpdate(writtenAt: Long) {
                         if (body.isNotEmpty()) firstUpdateSent = true
                         if (subscriptionGeneration == subscription) {
                             lastSample = np
                             // Excluding first-only defaults keeps ordinary polling deduplication stable.
                             lastBody = content
-                            lastProgressAt = now
+                            lastProgressAt = writtenAt
                             force = false
                         }
                         note("update status=${np.status} artwork=${referencedArtwork != null}; text omitted")
                     }
                     if (wifi == null || queuedSetup || body.isEmpty()) {
                         if (wifi == null && body.isNotEmpty()) out += Output.Control(body)
-                        commitUpdate()
+                        commitUpdate(now)
                     } else {
                         val ticket = Any()
                         metadataWriting = ticket
-                        if (!wifi.queueMetadata(body,
+                        if (!wifi.queueMetadata(body, progressOnly,
                                 canStart = { subscriptionGeneration == subscription &&
                                     artworkId == referencedArtwork && wifi.isCurrentTrack(track) },
                                 onDiscarded = {
                                     if (metadataWriting === ticket) {
-                                        metadataWriting = null; force = subscribed
+                                        metadataWriting = null
+                                        // The next poll can project a new elapsed-only tick. A
+                                        // dropped tick must not force resend of the full snapshot.
+                                        if (!progressOnly) force = subscribed
                                     }
                                 },
-                                onWritten = {
+                                onWritten = { writtenAt ->
                                     if (metadataWriting === ticket) {
-                                        metadataWriting = null; commitUpdate()
+                                        metadataWriting = null; commitUpdate(writtenAt)
                                     }
                                 })) {
                             metadataWriting = null
-                            force = true
+                            if (!progressOnly) force = true
                         }
                     }
                 } else lastSample = np
@@ -529,6 +549,8 @@ internal class Iap2NowPlayingSession(
     private fun note(message: String) { if (diagnostics++ < 64) log("IAP2-NOWPLAYING: $message") }
     companion object {
         private val EMPTY_ARTWORK = byteArrayOf()
+        const val POLL_INTERVAL_MS = 100L
+        private const val PROGRESS_UPDATE_MS = 1_000L
         private const val FILE_REPLY_WAIT_MS = 5_000L
         private const val FILE_WRITE_WAIT_MS = 12_000L
         const val MAX_ARTWORK = 256 * 1024

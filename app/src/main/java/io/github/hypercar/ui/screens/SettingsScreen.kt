@@ -1511,6 +1511,7 @@ fun CarSourceSection(
         if (connected) return
         if (source == "car_ui" && !ShizukuTools.isReady) return
         if (source == "carwith" && !io.github.hypercar.session.StartupRequirements.carWithInstalled(ctx)) return
+        if (source != current) HyperCarRepo.clearVideoAssessment()
         SettingsStore.carSource = source
         io.github.hypercar.settings.SettingsRevision.bump()
         HyperCarRepo.log("STARTUP: 画面来源=$source，重新检查启动条件")

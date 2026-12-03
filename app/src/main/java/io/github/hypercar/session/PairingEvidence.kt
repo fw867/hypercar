@@ -20,6 +20,18 @@ data class PairingEvidence(val identityPresent: Boolean, val receiverCredentialP
         fun canvasKey(profile: String, vararg candidates: String?): String? =
             candidates.firstNotNullOfOrNull(::receiverKey)?.let { "$profile:$it" }
 
+        internal fun assessmentReceiver(selected: String?, paired: Set<String>): String? {
+            val receivers = paired.filter { receiverKey(it.substringBefore('|')) != null }
+            if (!selected.isNullOrBlank()) {
+                val selectedKey = receiverKey(selected)
+                return receivers.firstOrNull { receiverKey(it.substringBefore('|')) == selectedKey }?.substringBefore('|')
+            }
+            // Existing pairing records refresh their timestamp on every successful connection.
+            return receivers.maxByOrNull { it.substringAfterLast('|').toLongOrNull() ?: Long.MIN_VALUE }
+                ?.takeIf { it.substringAfterLast('|').toLongOrNull() != null || receivers.size == 1 }
+                ?.substringBefore('|')
+        }
+
         /** The same BMW display may have been observed using the other MGU/IDC23 profile. */
         internal fun cachedDisplay(key: String?, read: (String) -> CarWithDisplay?): CarWithDisplay? {
             if (key == null) return null

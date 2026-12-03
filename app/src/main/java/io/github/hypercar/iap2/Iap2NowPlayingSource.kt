@@ -1,6 +1,7 @@
 package io.github.hypercar.iap2
 
 import android.graphics.Bitmap
+import android.os.SystemClock
 import io.github.hypercar.carui.MusicBridge
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
@@ -24,6 +25,8 @@ internal object Iap2NowPlayingSource {
         return if (state.available) Iap2NowPlayingTrack(state.packageName, state.mediaDetails.itemId,
             state.title, state.artist, state.album) else Iap2NowPlayingTrack("", null, "", "", "")
     }
+
+    internal fun liveStatus(): Int = MusicBridge.state.value.let { if (it.available) it.playbackStatus else 0 }
 
     fun snapshot(): Iap2NowPlaying = synchronized(lock) {
         val state = MusicBridge.state.value
@@ -52,9 +55,16 @@ internal object Iap2NowPlayingSource {
             }
         }
         if (!state.available) return@synchronized Iap2NowPlaying()
+        val positionAnchor = state.positionAnchor?.let {
+            // Both transports poll with nanoTime. Convert from elapsedRealtime on each read
+            // so the offset reflects any suspend since the player published its position.
+            val offsetMs = (System.nanoTime() - SystemClock.elapsedRealtimeNanos()) / 1_000_000L
+            it.copy(updatedAtMs = it.updatedAtMs + offsetMs)
+        }
         Iap2NowPlaying(state.title, state.artist, state.album, state.appLabel,
             state.durationMs, state.positionMs, state.playbackStatus, encoded, appBundleId = state.packageName,
-            details = state.mediaDetails, artworkPending = state.artworkPending || encodingPending && encoded == null)
+            details = state.mediaDetails, artworkPending = state.artworkPending || encodingPending && encoded == null,
+            positionAnchor = positionAnchor)
     }
     private fun encode(image: Bitmap): ByteArray? {
         val scale = minOf(1.0, 320.0 / maxOf(image.width, image.height))

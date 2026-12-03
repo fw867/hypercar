@@ -106,7 +106,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeYadeaTo
     if owner <= 0 || !(0..=3).contains(&action) || x < 0 || y < 0 { return JNI_FALSE; }
     carwith_source::with_hub(owner as u64, |hub| {
         hub.inject_touch_report(&TouchInput {
-            action: action as u32, x: x as u32, y: y as u32, pointers: Vec::new(), grant: None,
+            action: action as u32, x: x as u32, y: y as u32, pointers: Vec::new(), mapped_size: None, grant: None,
         });
     }).into()
 }

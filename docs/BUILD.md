@@ -70,7 +70,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
    尝试一次最多 30 秒经典可发现窗口。连接开始、停止或到期后清理；无 Shizuku 时跳过。
    详见 [会话控制](SESSION-CONTROL.md)与[验证记录](VALIDATION.md)。
 
-自绘模式连接后 HyperCar 自动创建首页；地图使用安装版高德或百度，音乐从 MediaSession 获取元数据与控制能力。CarWith 模式使用系统 CarWith 的画面与音频。
+自绘模式连接后 HyperCar 自动创建首页。地图使用手机已安装的高德地图、百度地图或 Google 地图，音乐通过 MediaSession 获取元数据与控制能力。CarWith 模式使用系统 CarWith 的画面与音频。
 无需再进入 CarLife 的“无线连接”入口。首页／全屏地图切换保留导航；“返回车机”保持 CarPlay 连接。
 
 ## 分辨率与帧率

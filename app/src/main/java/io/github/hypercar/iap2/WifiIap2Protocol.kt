@@ -6,6 +6,7 @@ import java.io.IOException
 import java.security.SecureRandom
 
 private const val MFI_FAILURE_WRITE_TIMEOUT_MILLIS = 750L
+private const val PROGRESS_WRITE_MAX_AGE_MS = 250L
 
 /** One Wi-Fi link per AirPlay generation. All methods run on the bridge's single worker. */
 internal class WifiIap2Protocol(
@@ -18,6 +19,7 @@ internal class WifiIap2Protocol(
     private val onMediaKey: (Int, () -> Boolean) -> Unit = { _, _ -> },
     private val nowPlayingProvider: () -> Iap2NowPlaying = { Iap2NowPlaying() },
     private val nowPlayingTrack: () -> Iap2NowPlayingTrack = { nowPlayingProvider().track() },
+    private val nowPlayingStatus: () -> Int = { nowPlayingProvider().status },
     onVehicleStatus: (Iap2VehicleStatus) -> Unit = {},
     profileId: String = "",
     private val onPeerSynAccepted: () -> Unit = {},
@@ -87,17 +89,20 @@ internal class WifiIap2Protocol(
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, initializeArtworkWithEmptyFile = true)
     @Volatile private var mediaControlPending = false
     private val artworkOutput = object : Iap2NowPlayingSession.WifiFiles {
-        override fun queueMetadata(metadata: ByteArray, canStart: () -> Boolean,
-            onDiscarded: () -> Unit, onWritten: () -> Unit): Boolean {
+        override fun queueMetadata(metadata: ByteArray, progressOnly: Boolean, canStart: () -> Boolean,
+            onDiscarded: () -> Unit, onWritten: (Long) -> Unit): Boolean {
             if (!readyReported || mediaControlPending) return false
             val generation = outputGeneration
-            val current = { !mediaControlPending && canStart() }
+            val deadline = now + if (progressOnly) PROGRESS_WRITE_MAX_AGE_MS else 5_000L
+            val current = {
+                !mediaControlPending && canStart() && (!progressOnly || now < deadline && nowPlayingStatus() == 1)
+            }
             val accepted = engine.queueBulkControl(Iap2Csm.encode(Iap2MessageIds.NOW_PLAYING_UPDATE, metadata),
-                true, 0, current, onWritten = onWritten, onDiscarded = onDiscarded,
+                true, 0, current, onWrittenAt = onWritten, onDiscarded = onDiscarded,
                 authorizeFirstWrite = { ticket -> authorizeLiveWrite(generation, ticket, current) },
-                // Keep text ahead of optional image/navigation work, with the native ingress fence
-                // still applied before the first byte reaches the socket.
-                ordered = true, firstWriteDeadline = now + 5_000)
+                // Metadata keeps priority over optional work. A sampled clock value expires
+                // quickly in both the local and native write queues so it cannot arrive stale.
+                ordered = !progressOnly, firstWriteDeadline = deadline)
             if (accepted) queuedNowPlayingUpdates++
             return accepted
         }
@@ -186,7 +191,7 @@ internal class WifiIap2Protocol(
         "last_rx_csm=${lastReceivedMessage?.let { "0x${it.toString(16)}" } ?: "none"} " +
         "last_queued_csm=${lastQueuedMessage?.let { "0x${it.toString(16)}" } ?: "none"} " +
         "$challengeDiagnostic; link output/queue only, RTSP acceptance separate"
-    private var now = 0L
+    @Volatile private var now = 0L
     private var peerWaitSince: Long? = null
     private var nextPeerWaitLog = 0L
     val diagnosticPhase: String get() = when {

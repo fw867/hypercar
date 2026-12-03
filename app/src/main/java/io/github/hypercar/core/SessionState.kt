@@ -1,5 +1,8 @@
 package io.github.hypercar.core
 
+import io.github.hypercar.settings.VideoReceiverTarget
+import io.github.hypercar.settings.VideoSourceStatus
+
 /**
  * 会话状态模型 —— UI（Compose）与 Orchestrator 之间的唯一契约。
  *
@@ -43,6 +46,8 @@ data class SessionSnapshot(
     val pipeline: PipelineDiagnostics = PipelineDiagnostics(),
     val link: LinkState = LinkState.Idle,
     val video: VideoStats = VideoStats(),
+    val videoSourceStatus: VideoSourceStatus? = null,
+    val receiverVideoTarget: VideoReceiverTarget? = null,
     val audio: AudioStats = AudioStats(),
     val shizukuReady: Boolean = false,
     val targetCar: String? = null,
@@ -61,4 +66,14 @@ data class SessionSnapshot(
     val lastExportPath: String? = null,
     /** 最近日志（环形缓冲，供「诊断」页展示，无需 adb）。 */
     val recentLogs: List<String> = emptyList(),
-)
+) {
+    internal fun receiverTargetFor(source: String): VideoReceiverTarget? =
+        receiverVideoTarget?.takeIf { it.source == source && (link is LinkState.Connected || link is LinkState.Negotiating) }
+
+    internal fun videoSourceStatusFor(source: String?, peer: String?): VideoSourceStatus? =
+        videoSourceStatus?.takeIf {
+            peer != null && peer.equals(it.peer, ignoreCase = true) && source == it.source && link is LinkState.Connected
+        }
+
+    internal fun clearVideoAssessment() = copy(videoSourceStatus = null, receiverVideoTarget = null)
+}

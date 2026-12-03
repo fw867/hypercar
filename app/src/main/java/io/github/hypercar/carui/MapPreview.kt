@@ -188,7 +188,7 @@ object MapPreview {
         val retainedId = Regex("id=(-?\\d+)").find(result)?.groupValues?.get(1)?.toInt() ?: -1
         if (retainedId != displayId) {
             presentation = null
-            carMode = retainedId > 0
+            carMode = retainedId > 0 && provider?.usesCarInterface == true
         }
         mapDisplay = ProjectionDisplay(ticket, retainedId)
         activeProvider = provider.takeIf { displayId > 0 }
@@ -361,7 +361,7 @@ object MapPreview {
     private suspend fun route(output: Surface, w: Int, h: Int, nextPresentation: MapPresentation, mapDpi: Int = CarUiCaster.DPI): Int {
         clearMapOutputs()
         val context = appContext ?: error("地图未初始化")
-        val provider = MapApps.selected(context) ?: error("请在手机安装高德地图或百度地图")
+        val provider = MapApps.selected(context) ?: error(MapApps.INSTALL_HINT)
         if (activeProvider != null && activeProvider != provider) releaseMapTask()
         activeProvider = provider
         HyperCarRepo.log("MAP-SCENE: request provider=${provider.id} display=$displayId from=$presentation to=$nextPresentation size=${w}x$h carMode=$carMode fullscreen=$fullscreen")
@@ -380,7 +380,9 @@ object MapPreview {
                 bindMapOutputs(nextPresentation, w, h)
                 _status.value = ""
                 MapDiagnostics.start(context, provider, displayId, nextPresentation, carMode)
-                runCatching { io.github.hypercar.navigation.AmapLinkProbe.start(context, mapStarted = true) }
+                if (provider.usesCarInterface) runCatching {
+                    io.github.hypercar.navigation.AmapLinkProbe.start(context, mapStarted = true)
+                }
                 HyperCarRepo.log("CARUI-PREVIEW: 复用地图任务 $update presentation=$presentation")
                 return displayId
             }
@@ -394,27 +396,30 @@ object MapPreview {
         val result = SpikeShell.createDisplay(output, w, h, mapDpi, 0, displayName(provider))
         displayId = Regex("id=(\\d+)").find(result)?.groupValues?.get(1)?.toIntOrNull() ?: -1
         check(displayId > 0) { "无法创建地图窗口: $result" }
-        val carLaunch = ShizukuTools.exec(provider.carLaunchCommand(displayId, nextPresentation, true), 12000)
-        carMode = carLaunch.ok && !carLaunch.err.contains("Error") && !carLaunch.out.contains("Error")
+        val launch = ShizukuTools.exec(provider.carLaunchCommand(displayId, nextPresentation, true), 12000)
+        val started = launch.ok && !launch.err.contains("Error") && !launch.out.contains("Error")
+        carMode = provider.usesCarInterface && started
         presentation = nextPresentation
-        if (!carMode) {
-            check(provider == MapProvider.AMAP) { "${provider.label}车联入口不可用，请检查地图版本或首次授权：${carLaunch.err}" }
-            HyperCarRepo.log("CARUI-PREVIEW: 车联入口不可用，回退手机地图 ${carLaunch.err}")
+        if (!started) {
+            check(provider == MapProvider.AMAP) { "${provider.label}启动失败，请检查地图版本或首次授权：${launch.err.ifBlank { launch.out }}" }
+            HyperCarRepo.log("CARUI-PREVIEW: 车联入口不可用，回退手机地图 ${launch.err}")
             // Native Ucar activities already support landscape. Compat changes kill the app,
             // so only the portrait-locked phone fallback needs them, once before its launch.
             if (compatProvider != provider) {
                 compatProvider = provider
                 HyperCarRepo.log("CARUI-PREVIEW: ${MapCompat.enable(provider.packageName)}")
             }
-            val launch = ShizukuTools.exec("am start --activity-clear-task " +
+            val fallback = ShizukuTools.exec("am start --activity-clear-task " +
                 "-n ${provider.packageName}/com.autonavi.map.activity.SplashActivity --display $displayId", 12000)
-            check(launch.ok && !launch.err.contains("Error")) { "${provider.label}启动失败: ${launch.err}" }
+            check(fallback.ok && !fallback.err.contains("Error")) { "${provider.label}启动失败: ${fallback.err}" }
         }
         MapDiagnostics.start(context, provider, displayId, nextPresentation, carMode)
-        runCatching { io.github.hypercar.navigation.AmapLinkProbe.start(context, mapStarted = true) }
+        if (provider.usesCarInterface) runCatching {
+            io.github.hypercar.navigation.AmapLinkProbe.start(context, mapStarted = true)
+        }
         bindMapOutputs(nextPresentation, w, h)
         HyperCarRepo.log("CARUI-PREVIEW: ${provider.label}初次启动 display=$displayId carMode=$carMode ${w}x$h dpi=$mapDpi presentation=$presentation")
-        HyperCarRepo.log("CARUI-PREVIEW: 自动巡航跟随${provider.label}原生设置")
+        if (provider.usesCarInterface) HyperCarRepo.log("CARUI-PREVIEW: 自动巡航跟随${provider.label}原生设置")
         _status.value = ""
         return displayId
     }
@@ -428,7 +433,7 @@ object MapPreview {
         carMode = false
         presentation = null
         if (terminateProvider) {
-            activeProvider?.let { provider ->
+            activeProvider?.takeIf { it.usesCarInterface }?.let { provider ->
                 ShizukuTools.exec("am force-stop ${provider.packageName}", 5000)
             }
             compatProvider?.let { MapCompat.disable(it.packageName) }

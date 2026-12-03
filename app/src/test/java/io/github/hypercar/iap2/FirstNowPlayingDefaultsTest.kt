@@ -147,16 +147,16 @@ class FirstNowPlayingDefaultsTest {
         assertTrue(session.poll(300,2048,true).isEmpty())
     }
 
-    @Test fun elapsedOnlyUpdatesKeepExistingCadenceAndCurrentRealValues() {
+    @Test fun elapsedOnlyUpdatesStaySparseAndStateChangesCarryCurrentRealValues() {
         var state = Iap2NowPlaying(title="playing",status=1,elapsedMs=1000)
         val session = Iap2NowPlayingSession({ state })
         session.authenticated(); start(session)
         firstBody(session)
         state = state.copy(elapsedMs=2000)
         assertTrue(session.poll(100,2048,true).isEmpty())
-        state = state.copy(elapsedMs=6000)
-        assertArrayEquals(state.body(null,explicitPlayback=true),firstBody(session,5000))
-        state = state.copy(status=2,elapsedMs=6100)
-        assertArrayEquals(state.body(null,explicitPlayback=true),firstBody(session,5100))
+        assertTrue(session.poll(900,2048,true).isEmpty())
+        assertArrayEquals(Iap2Csm.group(1,Iap2Csm.u32(1,2000)),firstBody(session,1000))
+        state = state.copy(status=2,elapsedMs=2100)
+        assertArrayEquals(state.body(null,explicitPlayback=true),firstBody(session,1100))
     }
 }

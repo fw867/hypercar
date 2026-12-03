@@ -1,17 +1,23 @@
 package io.github.hypercar.carui
 
 import android.content.Context
+import android.os.SystemClock
 
 enum class MapPresentation(val mode: Int) { CARD(2), FULLSCREEN(1) }
 
 enum class MapProvider(val id: String, val label: String, val packageName: String) {
     AMAP("amap", "高德地图", "com.autonavi.minimap"),
-    BAIDU("baidu", "百度地图", "com.baidu.BaiduMap");
+    BAIDU("baidu", "百度地图", "com.baidu.BaiduMap"),
+    GOOGLE("google", "Google 地图", "com.google.android.apps.maps");
+
+    internal val usesCarInterface: Boolean get() = this != GOOGLE
 
     fun carLaunchCommand(displayId: Int, presentation: MapPresentation, initial: Boolean): String {
         val activity = when (this) {
             AMAP -> "com.autonavi.map.activity." + if (initial) "UcarSplashActivity" else "UcarMapActivity"
             BAIDU -> "com.baidu.hicar.HiCarWelcomeScreen"
+            GOOGLE -> return "am start --activity-single-top -a android.intent.action.MAIN " +
+                "-c android.intent.category.LAUNCHER -p $packageName --display $displayId"
         }
         // CarWith uses the native preview contract, not a crop of the full map scene.
         val category = if (this == AMAP && presentation == MapPresentation.CARD) "MAP_PREVIEW" else "UCAR"
@@ -42,13 +48,30 @@ internal fun hasResumedUcarActivity(summary: String, displayId: Int): Boolean {
 }
 
 object MapApps {
+    internal const val INSTALL_HINT = "请在手机安装高德地图、百度地图或 Google 地图"
+    private const val NAVIGATION_PACKAGE_CHECK_MS = 1_000L
+    private data class InstalledMaps(val providers: List<MapProvider>, val checkedAt: Long)
+    @Volatile private var installedMaps: InstalledMaps? = null
+
     fun installed(context: Context): List<MapProvider> = MapProvider.entries.filter { provider ->
         runCatching { context.packageManager.getApplicationInfo(provider.packageName, 0).enabled }.getOrDefault(false)
-    }
+    }.also { installedMaps = InstalledMaps(it, SystemClock.elapsedRealtime()) }
 
     fun resolve(preferred: MapProvider, installed: List<MapProvider>): MapProvider? =
         preferred.takeIf { it in installed } ?: installed.firstOrNull()
 
     fun selected(context: Context): MapProvider? = resolve(CarUiSettings.defaultMap, installed(context))
+
+    internal fun supportsAmapOutputs(context: Context): Boolean {
+        // The navigation and encoder callbacks poll this gate frequently.
+        val now = SystemClock.elapsedRealtime()
+        val providers = installedMaps?.takeIf { now - it.checkedAt < NAVIGATION_PACKAGE_CHECK_MS }?.providers
+            ?: installed(context)
+        return supportsAmapOutputs(CarUiSettings.defaultMap, providers)
+    }
+
+    internal fun supportsAmapOutputs(preferred: MapProvider, installed: List<MapProvider>): Boolean =
+        resolve(preferred, installed) == MapProvider.AMAP
+
     fun fromId(id: String?): MapProvider = MapProvider.entries.firstOrNull { it.id == id } ?: MapProvider.AMAP
 }

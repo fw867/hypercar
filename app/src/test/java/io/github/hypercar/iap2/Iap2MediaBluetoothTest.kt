@@ -1,5 +1,6 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.carui.MediaPlaybackPositionAnchor
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.navigation.NavigationCue
 import io.github.hypercar.net.CarWifiRequestIdentity
@@ -87,6 +88,7 @@ class Iap2MediaBluetoothTest {
         val statusUpdates=mutableListOf<Iap2Csm.Frame>()
         val maneuverInstructions = mutableListOf<String>()
         var time=1_000_000L
+        var onIdleRead: (() -> Unit)? = null
         var open=true
         var endWhenEmpty=false
         override var linkGeneration = 0L
@@ -103,6 +105,7 @@ class Iap2MediaBluetoothTest {
         override fun recvControl(timeoutMillis:Long):ByteArray? {
             if(queue.isNotEmpty())return queue.removeFirst()
             time+=timeoutMillis*1_000_000
+            onIdleRead?.invoke()
             if(endWhenEmpty)open=false
             return null
         }
@@ -1285,6 +1288,51 @@ class Iap2MediaBluetoothTest {
         state=state.copy(title="next");channel.endWhenEmpty=true
         session.pumpIncomingForever()
         assertEquals(1,channel.updates.size)
+    }
+
+    @Test fun idleBluetoothLinkPublishesProgressPauseSeekAndTrackChangesPromptly() {
+        val channel = Channel(subscribeEarly = true)
+        var state = Iap2NowPlaying(title = "first", status = 1)
+        val session = Iap2SenderSession(channel, {}, onEndpoint = {}, profile = HeadUnitProfiles.WINPLAY,
+            nanoTime = { channel.time }, nowPlayingProvider = { state }, verifyAccessory = ::fixtureProof)
+        session.run(10_000)
+        val started = channel.time
+        channel.onIdleRead = {
+            val elapsed = (channel.time - started) / 1_000_000
+            state = when {
+                elapsed >= 1700 -> Iap2NowPlaying(title = "next", status = 1)
+                elapsed >= 1500 -> Iap2NowPlaying(title = "first", status = 2, elapsedMs = 23_000)
+                elapsed >= 1300 -> Iap2NowPlaying(title = "first", status = 2, elapsedMs = 1_000)
+                elapsed >= 1000 -> Iap2NowPlaying(title = "first", status = 1, elapsedMs = 1_000)
+                else -> state
+            }
+            if (elapsed >= 1900) channel.open = false
+        }
+        session.pumpIncomingForever()
+
+        assertEquals(5, channel.updates.size)
+        assertArrayEquals(Iap2Csm.group(1, Iap2Csm.u32(1, 1000)), channel.updates[1].body)
+        assertArrayEquals(Iap2NowPlaying(title = "first", status = 2, elapsedMs = 1000).body(null), channel.updates[2].body)
+        assertArrayEquals(Iap2NowPlaying(title = "first", status = 2, elapsedMs = 23000).body(null), channel.updates[3].body)
+        assertArrayEquals(state.body(null), channel.updates[4].body)
+    }
+
+    @Test fun idleBluetoothLinkAdvancesTheSamePlaybackSampleAtThePlayerRate() {
+        val channel = Channel(subscribeEarly = true)
+        val state = Iap2NowPlaying(title = "track", status = 1, durationMs = 3_400, elapsedMs = 1_500,
+            positionAnchor = MediaPlaybackPositionAnchor(1_500, channel.time / 1_000_000, 1.5f))
+        val session = Iap2SenderSession(channel, {}, onEndpoint = {}, profile = HeadUnitProfiles.WINPLAY,
+            nanoTime = { channel.time }, nowPlayingProvider = { state }, verifyAccessory = ::fixtureProof)
+        session.run(10_000)
+        val started = channel.time
+        channel.onIdleRead = {
+            if (channel.time - started >= 2_200_000_000L) channel.open = false
+        }
+        session.pumpIncomingForever()
+
+        assertEquals(3, channel.updates.size)
+        assertArrayEquals(Iap2Csm.group(1, Iap2Csm.u32(1, 3_000)), channel.updates[1].body)
+        assertArrayEquals(Iap2Csm.group(1, Iap2Csm.u32(1, 3_400)), channel.updates[2].body)
     }
 
     @Test fun authenticatedBluetoothVoiceEdgesUseTheSameCallbackAsWifiCsm() {

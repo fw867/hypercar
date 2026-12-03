@@ -2,8 +2,11 @@ package io.github.hypercar.spike
 
 import android.media.MediaCodec
 import android.media.MediaCodecList
+import io.github.hypercar.settings.HardwareVideoSupport
 import io.github.hypercar.settings.VideoCodec
 import io.github.hypercar.settings.VideoCodecPolicy
+import io.github.hypercar.settings.VideoEncoderMode
+import io.github.hypercar.settings.VideoHardwareCapabilities
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Handler
@@ -31,6 +34,7 @@ class SpikeCaster(
     val preferredCodec: VideoCodec = VideoCodec.H264,
     val receiverRateLimited: Boolean = false,
     private val independentOutput: ((ByteArray, Long) -> Unit)? = null,
+    val encoderMode: VideoEncoderMode = VideoEncoderMode.PLATFORM,
 ) {
 
     private val lock = Any()
@@ -109,34 +113,39 @@ class SpikeCaster(
     /** 只启编码器，不建屏（建屏交给 shell UserService / 调用方）。 */
     fun startEncoder(): String {
         if (running) return "已经在跑"
-        VideoCodecPolicy.start(preferredCodec) { selected ->
-            try { startEncoder(selected) }
+        val requestedCodec = if (encoderMode == VideoEncoderMode.SOFTWARE_ONLY) VideoCodec.H264 else preferredCodec
+        VideoCodecPolicy.start(requestedCodec) { selected ->
+            try { startEncoderForCodec(selected) }
             catch (error: Exception) {
                 if (selected == VideoCodec.HEVC) SpikeReport.add(tag, "HEVC 硬件编码不可用，重建 H.264: ${error.message}")
                 throw error
             }
         }
-        return "编码器启动：${width}x${height}@${fps} codec=$actualCodec encoder=${codec?.name}"
+        return encoderStarted()
     }
 
-    private fun startEncoder(selected: VideoCodec) {
+    internal fun startHardwareEncoder(selected: VideoCodec, support: HardwareVideoSupport): String {
+        check(encoderMode == VideoEncoderMode.HARDWARE_ONLY)
+        if (running) return "已经在跑"
+        startEncoderForCodec(selected, support)
+        return encoderStarted()
+    }
+
+    private fun encoderStarted(): String =
+        "编码器启动：${width}x${height}@${fps} codec=$actualCodec encoder=${codec?.name} mode=$encoderMode"
+
+    private fun startEncoderForCodec(selected: VideoCodec, support: HardwareVideoSupport? = null) {
         actualCodec = selected
-        synchronized(lock) {
-            csdFromConfig.reset()
-            csdFromFormat.reset()
-            awaitingKeyFrame = true
-        }
         fun surfaceFormat() = MediaFormat.createVideoFormat(selected.mime, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            if (receiverRateLimited) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+            if (receiverRateLimited || independentOutput == null) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
         val format = surfaceFormat().apply {
             // The independent instrument sender paces output and may need to replace an
             // unsent keyframe immediately after a showUI options update.
-            if (independentOutput == null) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
             setInteger(MediaFormat.KEY_PROFILE, if (selected == VideoCodec.HEVC) MediaCodecInfo.CodecProfileLevel.HEVCProfileMain else MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
             // Let MediaCodec choose the level required by the native size and frame rate.
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
@@ -150,25 +159,49 @@ class SpikeCaster(
                 runCatching { setInteger(MediaFormat.KEY_LATENCY, 0) }
             }
         }
-        val candidate = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
-            if (!info.isEncoder || !info.isHardwareAccelerated ||
-                info.supportedTypes.none { it.equals(selected.mime, true) }) return@firstOrNull false
+        val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.asSequence().filter { info ->
+            val matchingMode = when (encoderMode) {
+                VideoEncoderMode.SOFTWARE_ONLY -> info.isSoftwareOnly
+                else -> info.isHardwareAccelerated && !info.isSoftwareOnly
+            }
+            if (!info.isEncoder || !matchingMode ||
+                info.supportedTypes.none { it.equals(selected.mime, true) }) return@filter false
             runCatching {
                 val caps = info.getCapabilitiesForType(selected.mime)
                 val supportsHevc = selected != VideoCodec.HEVC ||
                     (caps.profileLevels.any { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain } &&
                         caps.isFormatSupported(format))
                 supportsHevc && caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) &&
-                    caps.videoCapabilities.areSizeAndRateSupported(width, height, fps.toDouble())
+                    if (support == null) caps.videoCapabilities.areSizeAndRateSupported(width, height, fps.toDouble())
+                    else VideoHardwareCapabilities.realtimeSupport(caps.videoCapabilities, width, height, fps) == support
             }.getOrDefault(false)
+        }.map { it.name }
+        if (encoderMode == VideoEncoderMode.PLATFORM) {
+            val name = candidates.firstOrNull()
+            val encoder = when {
+                name != null -> MediaCodec.createByCodecName(name)
+                selected == VideoCodec.HEVC -> error("no hardware HEVC Main Surface encoder for ${width}x${height}@$fps")
+                else -> MediaCodec.createEncoderByType(selected.mime)
+            }
+            startCodec(encoder, selected, format, ::surfaceFormat)
+            return
         }
-        var enc = when {
-            candidate != null -> MediaCodec.createByCodecName(candidate.name)
-            selected == VideoCodec.HEVC -> error("no hardware HEVC Main Surface encoder for ${width}x${height}@$fps")
-            else -> MediaCodec.createEncoderByType(selected.mime)
+        val names = candidates.toList()
+        check(names.isNotEmpty()) { "no $encoderMode ${selected.mime} Surface encoder for ${width}x${height}@$fps" }
+        VideoCodecPolicy.startFirstAvailable(names) { name ->
+            startCodec(MediaCodec.createByCodecName(name), selected, format, ::surfaceFormat)
         }
+    }
+
+    private fun startCodec(encoder: MediaCodec, selected: VideoCodec, format: MediaFormat, surfaceFormat: () -> MediaFormat) {
+        var enc = encoder
         codec = enc
         try {
+            synchronized(lock) {
+                csdFromConfig.reset()
+                csdFromFormat.reset()
+                awaitingKeyFrame = true
+            }
             try {
                 enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             } catch (t: Exception) {

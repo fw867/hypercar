@@ -103,9 +103,11 @@ object MapController {
         if (mapActive) return "already active"
         val ctx = appContext ?: return "未初始化"
         val home = homeCaster ?: return "home caster 不在"
-        val provider = MapApps.selected(ctx) ?: return "请在手机安装高德地图或百度地图"
+        val provider = MapApps.selected(ctx) ?: return MapApps.INSTALL_HINT
 
-        val c = SpikeCaster(width = W, height = H, fps = CarUiCaster.plan.fps, bitrate = CarUiCaster.plan.bitrate, tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited)
+        val c = SpikeCaster(width = W, height = H, fps = CarUiCaster.plan.fps, bitrate = CarUiCaster.plan.bitrate,
+            tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
+            encoderMode = home.encoderMode)
         mapCaster = c
         c.setPushing(false)
         try {

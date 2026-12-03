@@ -74,7 +74,7 @@ mod wire_compat;
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::sync::Arc;
 
-use jni::objects::{GlobalRef, JByteArray, JClass, JLongArray, JObject, JShortArray, JString};
+use jni::objects::{GlobalRef, JByteArray, JClass, JIntArray, JLongArray, JObject, JShortArray, JString};
 use jni::sys::{jboolean, jint, jlong, jlongArray, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use once_cell::sync::Lazy;
@@ -856,7 +856,26 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSetTouc
     };
 }
 
-/// 启动全链路网关：controlFd（已连车机 AirPlay 端口）+ socket 供给器 + 引擎配置 JSON。
+fn resolve_carwith_source_mode(size: (u32, u32), fps: u32) -> Option<carlife::CarWithVideoMode> {
+    let (width, height) = size;
+    if !(2..=16_384).contains(&width) || !(2..=16_384).contains(&height) || !(1..=60).contains(&fps) {
+        return None;
+    }
+    let bridge = TRANSCODER_BRIDGE.read().clone()?;
+    let [w, h, rate] = with_env(|env| env.with_local_frame(2, |env| {
+        let result = env.call_method(bridge.as_obj(), "resolveCarWithSourceMode", "(III)[I",
+            &[(width as jint).into(), (height as jint).into(), (fps as jint).into()])?.l()?;
+        let mut mode = [0; 3];
+        env.get_int_array_region(&JIntArray::from(result), 0, &mut mode)?;
+        Ok(mode)
+    }))?;
+    if !(2..=width.min(2560) as jint).contains(&w) || !(2..=height.min(2560) as jint).contains(&h) ||
+        w % 2 != 0 || h % 2 != 0 || !(1..=fps as jint).contains(&rate) {
+        return None;
+    }
+    Some(((w as u32, h as u32), rate as u32))
+}
+
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePrepareCarWith(
     mut env:JNIEnv, _class:JClass, json:JString, owner:jlong, cached_width:jint, cached_height:jint, validator:JObject,
@@ -874,8 +893,10 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePrepare
                 ).unwrap_or(false)),
             })
         } else { None };
+        let source_budget = (cfg.carlife_source && !cfg.system_carlife_source && !cfg.denso_outback_hint)
+            .then(|| carlife::CarWithSourcePolicy::new(resolve_carwith_source_mode));
         let _entered=TOKIO_RT.enter();
-        carwith_source::prepare(owner as u64,&cfg,canvas)
+        carwith_source::prepare(owner as u64,&cfg,canvas,source_budget)
     }));
     match result {Ok(Ok(()))=>JNI_TRUE, error=>{emit_log(&format!("CARWITH-SOURCE: prepare failed: {error:?}"));JNI_FALSE}}
 }
@@ -1007,10 +1028,11 @@ fn native_start_impl(
     // Self-rendered media still uses source_tx/source_rx; CarWith routes only its own input above.
     // 触摸坐标目标：手机实际编码尺寸（nativeSetVideoSize 直接更新）；
     // 与 /info 的 encoder_size 分开，避免车机显示参数覆盖后 HID 坐标被缩放错。
-    let touch_size = Arc::new(parking_lot::Mutex::new((
-        cfg.width.max(2),
-        cfg.height.max(2),
-    )));
+    let touch_size = Arc::new(parking_lot::Mutex::new(if carwith_source {
+        (0, 0)
+    } else {
+        (cfg.width.max(2), cfg.height.max(2))
+    }));
     let touch_size_engine = touch_size.clone();
     let pipeline = Arc::new(parking_lot::Mutex::new(pipeline::Pipeline::new()));
     let engine_pipeline = pipeline.clone();

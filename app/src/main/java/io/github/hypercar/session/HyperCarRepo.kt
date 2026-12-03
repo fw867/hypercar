@@ -61,6 +61,8 @@ import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.settings.PhoneMacSource
 import io.github.hypercar.settings.ProjectionTarget
 import io.github.hypercar.settings.SettingsRevision
+import io.github.hypercar.settings.VideoEncodingSelection
+import io.github.hypercar.settings.VideoSourceStatus
 import io.github.hypercar.yadea.YadeaP2p
 import io.github.hypercar.yadea.YadeaProjectionService
 import io.github.hypercar.yadea.YadeaScanHandoff
@@ -238,6 +240,9 @@ object HyperCarRepo {
                 val videoGeneration = videoCapabilityGeneration.incrementAndGet()
                 SettingsStore.videoCapabilities.begin(videoGeneration)
                 val receiver = sessionReceiverMac
+                val assessmentSource = sessionCarSource
+                var assessmentHevc: Boolean? = null
+                _snapshots.update { it.clearVideoAssessment() }
                 val hfpTrace = appContext()?.takeIf { sessionProfile?.id == HeadUnitProfiles.BMW_ID85.id }
                     ?.let { hfpTimeline.start(it, attempt, callbackOwner, receiver, sessionCallAudioEnabled) }
                 val displayPeer = receiver?.takeIf { !sessionSystemCarLife || it.equals(iap2?.activePeerAddress, true) }
@@ -260,7 +265,7 @@ object HyperCarRepo {
                                 }
                             }
                         }
-                        rustListener.onEngineState(state, detail, callbackOwner, engineLosses, sockets)
+                        rustListener.onEngineState(state, detail, callbackOwner, engineLosses, sockets, displayPeer)
                     }
 
                     override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
@@ -289,7 +294,16 @@ object HyperCarRepo {
                             })
                     }
 
-                    override fun onDisplaySize(width: Int, height: Int, maxFps: Int) = recordDisplaySize(width, height, maxFps, displayKey)
+                    override fun onDisplaySize(width: Int, height: Int, maxFps: Int) {
+                        recordDisplaySize(width, height, maxFps, displayKey)
+                        _snapshots.update {
+                            if (it.connectionAttemptId == attempt) it.copy(receiverVideoTarget =
+                                io.github.hypercar.settings.VideoReceiverTarget(assessmentSource, width, height,
+                                    maxFps.takeIf { fps -> fps > 0 }, displayPeer, assessmentHevc)
+                                    .takeIf { target -> target.width in 320..8192 && target.height in 240..8192 })
+                            else it
+                        }
+                    }
 
                     override fun onReceiverUi(kind: String, payload: String) {
                         if (kind != "densoOutbackCanvas") {
@@ -370,8 +384,16 @@ object HyperCarRepo {
                     override fun onVideoCapabilities(hevcAllowed: Boolean) {
                         if (!sessionLive.get() || connectionAttemptId != attempt || sessionSockets !== sockets ||
                             videoCapabilityGeneration.get() != videoGeneration) return
-                        if (SettingsStore.videoCapabilities.accept(videoGeneration, hevcAllowed))
+                        if (SettingsStore.videoCapabilities.accept(videoGeneration, hevcAllowed)) {
+                            assessmentHevc = hevcAllowed
+                            if (displayKey != null && hevcAllowed) SettingsStore.rememberReceiverHevc(displayKey)
+                            _snapshots.update {
+                                if (it.connectionAttemptId == attempt) it.copy(
+                                    receiverVideoTarget = it.receiverVideoTarget?.copy(hevcAllowed = hevcAllowed)
+                                ) else it
+                            }
                             log("VIDEO: receiver HEVC allowed=$hevcAllowed preference=${SettingsStore.videoCodec}")
+                        }
                     }
                 }))
                 connectionDiagnostics.mark(attempt, ConnectionDiagnostics.Stage.AIRPLAY_START)
@@ -839,12 +861,14 @@ object HyperCarRepo {
 
     /** Source eligibility. Each iAP2 link checks its peer's declaration and subscriptions. */
     @Volatile private var hudSessionEnabled = false
+    private val selfAmapOutputsAvailable: Boolean get() =
+        appContext()?.let(io.github.hypercar.carui.MapApps::supportsAmapOutputs) == true
     internal val hudNavigationAllowed: Boolean get() = hudSessionEnabled && hasCurrentSession &&
         sessionCarSource == SettingsStore.carSource &&
-        (sessionCarLifeMode || io.github.hypercar.carui.CarUiSettings.defaultMap == io.github.hypercar.carui.MapProvider.AMAP)
+        (sessionCarLifeMode || selfAmapOutputsAvailable)
     internal val carWithHudNavigationAllowed: Boolean get() = hudNavigationAllowed && sessionCarLifeMode
     internal val mapNavigationAllowed: Boolean get() = hasCurrentSession && !sessionCarLifeMode &&
-        !SettingsStore.carLifeMode && io.github.hypercar.carui.CarUiSettings.defaultMap == io.github.hypercar.carui.MapProvider.AMAP
+        !SettingsStore.carLifeMode && selfAmapOutputsAvailable
     internal val carWithInstrumentMapAllowed: Boolean get() = carWithHudNavigationAllowed && sessionCarSource == "carwith"
     internal val carLifeLinkTripAllowed: Boolean get() = carWithHudNavigationAllowed &&
         CarLifeSourcePolicy.allowsLinkTrip(sessionCarSource, headUnitProfile.protocolProfileId)
@@ -1165,6 +1189,7 @@ object HyperCarRepo {
         sessionHadLink = false
         roundSessionBaseline = iap2?.sessionStartCount ?: 0
         sessionCarSource = SettingsStore.carSource
+        clearVideoAssessment()
         sessionBmwSelfCallAudio = CarLifeSourcePolicy.allowsBmwSelfCallAudio(
             sessionCarSource, profile, SettingsStore.bmwId85SelfCallAudio)
         sessionCallAudioEnabled = sessionBmwSelfCallAudio ||
@@ -1309,6 +1334,7 @@ object HyperCarRepo {
         val changed = !target.orEmpty().equals(SettingsStore.targetCarMac.orEmpty(), ignoreCase = true)
         if (changed) {
             projectionTargetEpoch.advanceCarSelection()
+            clearVideoAssessment()
             SettingsStore.lastAirplayEndpoint = "" // Legacy endpoint had no receiver association.
             cachedHotspotAcl.disconnected()
         }
@@ -3571,7 +3597,7 @@ object HyperCarRepo {
         if (!engineCallbacks.endConnection { sessionLive.compareAndSet(true, false) }) {
             _snapshots.update { s ->
                 if (s.link is LinkState.Connected) {
-                    s.copy(link = LinkState.Idle, pipeline = s.pipeline.copy(active = false))
+                    s.clearVideoAssessment().copy(link = LinkState.Idle, pipeline = s.pipeline.copy(active = false))
                 } else {
                     s
                 }
@@ -3594,7 +3620,7 @@ object HyperCarRepo {
         releaseSessionResources(endOldRfcomm, keepListening, graceful, stopOrigin)
         log("SESSION: 已断开（$reason）")
         _snapshots.update { s ->
-            s.copy(
+            s.clearVideoAssessment().copy(
                 link = LinkState.Idle,
                 pipeline = s.pipeline.copy(active = false),
                 video = VideoStats(),
@@ -5263,7 +5289,7 @@ object HyperCarRepo {
         }
 
         fun onEngineState(state: String, detail: String, callbackOwner: Long, losses: WifiLossSnapshots<Network>,
-                          sockets: SessionSocketLease<Network>?) {
+                          sockets: SessionSocketLease<Network>?, assessmentPeer: String? = null) {
             if (state == "call_audio_stopping") {
                 val token = detail.substringBefore(' ').toLongOrNull() ?: return
                 val offer = detail.substringAfter(" offer=", "").toLongOrNull() ?: return
@@ -5305,6 +5331,16 @@ object HyperCarRepo {
                 }
             }
             when (state) {
+                "carwith_video_capacity" -> {
+                    if (assessmentPeer == null || detail !in setOf("unavailable", "available")) return
+                    _snapshots.update {
+                        if (it.connectionAttemptId == losses.attempt && sessionLive.get() &&
+                            sessionCarSource == "carwith" && engineCallbacks.isCurrent(callbackOwner)) {
+                            it.copy(videoSourceStatus = if (detail == "unavailable")
+                                VideoSourceStatus("carwith", assessmentPeer, unavailable = true) else null)
+                        } else it
+                    }
+                }
                 "call_audio_armed" -> {
                     if (!sessionLive.get() || !sessionCallAudioEnabled) return
                     val context = appContext() ?: return
@@ -5439,14 +5475,25 @@ object HyperCarRepo {
                         sessionUiJob = scope.launch {
                             fun current() = sessionLive.get() && streaming && connectionAttemptId == diagnosticId &&
                                 engineCallbacks.current() == callbackOwner
+                            fun publishVideoStatus(encoding: VideoEncodingSelection?, unavailable: Boolean) {
+                                val peer = assessmentPeer ?: return
+                                _snapshots.update {
+                                    if (it.connectionAttemptId == diagnosticId && current()) {
+                                        it.copy(videoSourceStatus = VideoSourceStatus("car_ui", peer, encoding, unavailable))
+                                    } else it
+                                }
+                            }
                             if (!current()) return@launch
                             val result = runCatching { CarUiCaster.start(ctx, ::current) }
-                                .getOrElse { "启动失败: ${it.javaClass.simpleName}: ${it.message}" }
-                            log("CARUI: $result")
+                            val error = result.exceptionOrNull()
+                            if (error is kotlinx.coroutines.CancellationException) throw error
+                            publishVideoStatus(CarUiCaster.videoEncoding.takeIf { result.isSuccess && CarUiCaster.running },
+                                error is CarUiCaster.EncoderFallbackExhausted)
+                            log("CARUI: ${result.getOrElse { "启动失败: ${it.javaClass.simpleName}: ${it.message}" }}")
                             if (CarUiCaster.running) {
                                 connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.UI_STARTED)
                                 io.github.hypercar.navigation.AmapLinkProbe.start(ctx)
-                                CarUiCaster.monitor(ctx, diagnosticId, callbackOwner, ::current)
+                                CarUiCaster.monitor(ctx, diagnosticId, callbackOwner, ::current, ::publishVideoStatus)
                             }
                         }
                     }
@@ -6316,7 +6363,7 @@ object HyperCarRepo {
                 }
                 log("SESSION 失败: $reason")
                 releaseSessionResources(endOldRfcomm, AutomaticConnectionPolicy.keepListeningAfterStop(SettingsStore.autoConnect, automaticPauseRemaining > 0))
-                _snapshots.update { it.copy(link = LinkState.Failed(reason)) }
+                _snapshots.update { it.clearVideoAssessment().copy(link = LinkState.Failed(reason)) }
                 if (if (wifiLost) wifiRetry != null else allowReconnect)
                     scheduleAutoReconnect("失败: $reason", hadLink, receiver, wifiRetry)
                 if (SettingsStore.autoConnect) scheduleStandbyAfterCleanup()
@@ -6355,6 +6402,10 @@ object HyperCarRepo {
      */
     fun refreshSystemState() {
         push()
+    }
+
+    internal fun clearVideoAssessment() {
+        _snapshots.update { it.clearVideoAssessment() }
     }
 
     /** 专属局域网请求所需的权限；有 Shizuku 时也需要。 */
