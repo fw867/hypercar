@@ -559,7 +559,7 @@ object HyperCarRepo {
     private var sessionUiJob: Job? = null
     @Volatile private var sessionCarSource = "car_ui"
     @Volatile private var sessionCallAudioEnabled = false
-    private var sessionBmwSelfCallAudio = false
+    private var sessionSelfCallAudio = false
     private val sessionCarLifeMode: Boolean get() = CarLifeSourcePolicy.isGateway(sessionCarSource)
     private val sessionSystemCarLife: Boolean get() = sessionCarSource == "system_carlife"
     @Volatile private var sessionIdentity: PairingIdentityFiles.Location? = null
@@ -1186,9 +1186,8 @@ object HyperCarRepo {
         roundSessionBaseline = iap2?.sessionStartCount ?: 0
         sessionCarSource = SettingsStore.carSource
         clearVideoAssessment()
-        sessionBmwSelfCallAudio = CarLifeSourcePolicy.allowsBmwSelfCallAudio(
-            sessionCarSource, profile, SettingsStore.bmwId85SelfCallAudio)
-        sessionCallAudioEnabled = sessionBmwSelfCallAudio ||
+        sessionSelfCallAudio = CarLifeSourcePolicy.allowsSelfCallAudio(sessionCarSource, SettingsStore.selfCallAudio)
+        sessionCallAudioEnabled = sessionSelfCallAudio ||
             CarLifeSourcePolicy.allowsCallAudio(sessionCarSource, SettingsStore.systemCarLifeCallAudio)
         hudSessionEnabled = true
         io.github.hypercar.navigation.NavigationSources.clear()
@@ -3432,7 +3431,7 @@ object HyperCarRepo {
                                 ?.let { io.github.hypercar.iap2.Iap2Peer.modelFor(it) } ?: mdnsEndpoint?.model,
                             headUnitProfile = headUnitProfile, systemCarLifeSource = sessionSystemCarLife,
                             systemCarLifeCallAudio = sessionCallAudioEnabled,
-                            bmwSelfCallAudio = sessionBmwSelfCallAudio,
+                            selfCallAudio = sessionSelfCallAudio,
                             bondedReceiverName = m2proReceiver?.let(::bondedNameOf),
                             m2proCanLearn = m2proCanLearn)
                         val densoPeer = receiver != null &&

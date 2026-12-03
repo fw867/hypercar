@@ -95,7 +95,7 @@ iAP2 累计 ACK 有时由后续业务包携带。MGU-55 样本分别出现 `0x50
 | iAP2 HID | `0x626d8–0x62740` 读 6800 参数 0/1/2/4，`0x64f94–0x64fe0` 建 HID 后直接返回。`0x64504–0x64558 → 0x654b0` 从 6802 取组件 0 和报告 1，再进入 `HidSim_Input`，`0x8a6a8` 用描述符位偏移和宽度取值。盒子两轮均注册 B0/B5/B6，样本未录到实际的 6802 按键边沿。 |
 | AirPlay HID 与桥接 | `eventCommand (0x45df4)` 将 `hidSendReport` 的 uuid 和报告送入 `HidSim_Input (0x36c50)`，`0x36cf8 → 0x35e70 → 0x35de0 → 0x8a1e0` 解码并映射。根据来源走 Linux 虚拟输入或 `0x8fec0` 的 `XZ_KEY`，后者在 `zlink_server:0x2ac40` 进入对应源分支。盒子手机侧 `iap2_sim_hid_start` 另用 `/dev/hidg0`。 |
 | Usage 表 | `0xb1a68` 与桥接表 `0xbcf94` 可对照 B5→Linux 0xa3、B6→0xa5、CD→0xa4，XZ_KEY 分别为 4/5/3。Consumer 0224 为返回，Button 01 为确认，方向轴独立处理。原始表 `0xb1ac8` 的 B0 与 `0xb1af0` 的 B9 均映射到 0xcf（播放）。`0xb1ae8` 的 B7 映射到 0x80（停止）。 |
-| Siri 与导航音频 | `audio_start (0x1ea34)` 和 `0x1ed20` 区分 MEDIA/TEL/SIRI/NAVI/REC/RING，导航用独立 alt AudioDef。`0x41998` 写 SETUP 的 audioType。Siri 为 type 100/speechRecognition，导航为 type 101/default。libAirPlay 的 `AirPlayAudioFormatToASBD (0x1dc64)` 中，`0x1df3a` 为 bit 29/24 kHz/480 帧，`0x1df4e` 为 bit 30/48 kHz/960 帧，均为 20 ms。`_AirPlay_SendAudio (0x40bc8)` 用 ASBD 的帧数推进 RTP 时钟。现有成功日志只覆盖能力和监听，未采集独立 Siri/导航播放闭环。 |
+| Siri 与导航音频 | `audio_start (0x1ea34)` 和 `0x1ed20` 区分 MEDIA/TEL/SIRI/NAVI/REC/RING，导航用独立 alt AudioDef。`0x41998` 写 SETUP 的 audioType。Siri 为 type 100/speechRecognition，导航为 type 101/default。type 101 在 SETUP 前发 `duckAudio`（`0x41670 → 0x41bc0`），在 TEARDOWN 前发 `unduckAudio`（`0x41f40 → 0x42188`）。两个命令的渐变参数均为 100 ms。libAirPlay 的 `AirPlayAudioFormatToASBD (0x1dc64)` 中，`0x1df3a` 为 bit 29/24 kHz/480 帧，`0x1df4e` 为 bit 30/48 kHz/960 帧，均为 20 ms。`_AirPlay_SendAudio (0x40bc8)` 用 ASBD 的帧数推进 RTP 时钟。现有成功日志只覆盖能力和监听，未采集独立 Siri/导航播放闭环。 |
 
 ## 收屏、会话停止与重新邀请
 

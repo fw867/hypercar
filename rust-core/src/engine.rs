@@ -127,8 +127,8 @@ pub struct EngineConfig {
     pub system_carlife_source: bool,
     #[serde(default)]
     pub system_carlife_call_audio: bool,
-    #[serde(default)]
-    pub bmw_id85_self_call_audio: bool,
+    #[serde(default, alias = "bmw_id85_self_call_audio")]
+    pub self_call_audio: bool,
     #[serde(default)]
     pub hu_bt_address: String,
     #[serde(default)]
@@ -198,7 +198,7 @@ impl EngineConfig {
     }
 
     fn call_audio_enabled(&self) -> bool {
-        self.carlife_call_audio_enabled() || (!self.carlife_source && self.bmw_id85_self_call_audio)
+        self.carlife_call_audio_enabled() || (!self.carlife_source && self.self_call_audio)
     }
 }
 
@@ -228,6 +228,9 @@ fn carlife_call_audio_is_opt_in_for_the_system_source() {
     assert!(enabled(&json));
     json["carlife_source"] = false.into();
     json["bmw_id85_self_call_audio"] = true.into();
+    assert!(enabled(&json));
+    json.as_object_mut().unwrap().remove("bmw_id85_self_call_audio");
+    json["self_call_audio"] = true.into();
     assert!(enabled(&json));
     json["carlife_source"] = true.into();
     json["system_carlife_call_audio"] = false.into();
@@ -556,6 +559,7 @@ pub async fn run_engine(
     // 编码画布尺寸：/info 报到车机真实尺寸后写入，编码器回报后覆盖
     let encoder_size: Arc<Mutex<(u32, u32)>> =
         Arc::new(Mutex::new((cfg.width.max(2), cfg.height.max(2))));
+    let call_audio_enabled = cfg.call_audio_enabled();
     let params = AirplayParams {
         car_ip: cfg.car_ip.clone(),
         airplay_port: cfg.airplay_port,
@@ -567,6 +571,7 @@ pub async fn run_engine(
         receiver_model: cfg.receiver_model.clone(),
         receiver_previously_connected: cfg.receiver_previously_connected,
         enable_audio: cfg.enable_audio,
+        call_audio_enabled,
         independent_navigation_audio: cfg.independent_navigation_audio,
         audio_codec: cfg.audio_codec.clone(),
         video_codec: cfg.video_codec.clone(),
@@ -646,7 +651,7 @@ pub async fn run_engine(
     // Requests share the encrypted control channel, with their own CSeq; feedback continues independently.
     let mut auxiliary=outcome.aux_audio.map(|session| {
         let mut controller = crate::aux_audio::Controller::spawn(session,auxiliary_input.clone(),main_audio_tx.clone(),fallback_audio_tx,shutdown.clone());
-        if cfg.call_audio_enabled() { controller.arm_calls(main_audio_tx); }
+        if call_audio_enabled { controller.arm_calls(main_audio_tx); }
         controller
     });
     let mut keepalive = outcome.keepalive;

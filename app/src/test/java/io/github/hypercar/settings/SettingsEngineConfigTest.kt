@@ -38,7 +38,7 @@ class SettingsEngineConfigTest {
         }
     }
 
-    @Test fun emitsBmwCallAudioOnlyForEnabledSelfRenderedId85() {
+    @Test fun emitsCallAudioForEnabledSelfRenderedProjectionOnEveryProfile() {
         val prefs = SettingsStore::class.java.getDeclaredField("prefs").apply { isAccessible = true }
         val original = prefs.get(SettingsStore)
         try {
@@ -54,14 +54,15 @@ class SettingsEngineConfigTest {
                        system: Boolean = false) = JSONObject(SettingsStore.engineConfigJson(
                 "127.0.0.1", 7000, "11:22:33:44:55:66", "/identity",
                 headUnitProfile = profile, carWithSource = gateway, systemCarLifeSource = system,
-                bmwSelfCallAudio = enabled,
-            )).optBoolean("bmw_id85_self_call_audio")
+                selfCallAudio = enabled,
+            )).optBoolean("self_call_audio")
 
-            assertTrue(config(HeadUnitProfiles.BMW_ID85))
-            assertFalse(config(HeadUnitProfiles.BMW_ID85, enabled = false))
-            assertFalse(config(HeadUnitProfiles.BMW_ID85, gateway = true))
-            assertFalse(config(HeadUnitProfiles.BMW_ID85, gateway = true, system = true))
-            assertFalse(config(HeadUnitProfiles.BMW_ID9))
+            for (profile in HeadUnitProfiles.builtin + HeadUnitProfiles.GENERIC.copy(id = "remote_test")) {
+                assertTrue(profile.id, config(profile))
+                assertFalse(profile.id, config(profile, enabled = false))
+                assertFalse(profile.id, config(profile, gateway = true))
+                assertFalse(profile.id, config(profile, gateway = true, system = true))
+            }
         } finally {
             prefs.set(SettingsStore, original)
         }

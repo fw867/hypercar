@@ -385,7 +385,8 @@ object SettingsStore {
         get() = p().getBoolean("system_carlife_call_audio", false)
         set(value) = p().edit().putBoolean("system_carlife_call_audio", value).apply()
 
-    var bmwId85SelfCallAudio: Boolean
+    // Retain the stored opt-in from versions that offered this only on BMW ID8.5.
+    var selfCallAudio: Boolean
         get() = p().getBoolean("bmw_id85_self_call_audio", false)
         set(value) = p().edit().putBoolean("bmw_id85_self_call_audio", value).apply()
 
@@ -503,7 +504,7 @@ object SettingsStore {
         headUnitProfile: io.github.hypercar.headunit.HeadUnitProfile,
         systemCarLifeSource: Boolean = systemCarLifeMode,
         systemCarLifeCallAudio: Boolean = false,
-        bmwSelfCallAudio: Boolean = false,
+        selfCallAudio: Boolean = false,
         bondedReceiverName: String? = null,
         m2proCanLearn: Boolean = false,
     ): String {
@@ -538,8 +539,8 @@ object SettingsStore {
             append("\"head_unit_profile\":").append(org.json.JSONObject.quote(profile.protocolProfileId)).append(",")
             if (headUnitProfile.id == io.github.hypercar.headunit.HeadUnitProfiles.BMW_ID85.id) {
                 append("\"bmw_id85_siri_prewarm\":true,")
-                if (!carWithSource && bmwSelfCallAudio) append("\"bmw_id85_self_call_audio\":true,")
             }
+            if (!carWithSource && selfCallAudio) append("\"self_call_audio\":true,")
             if (profile.mbuxMediaCompat && !receiverModel.isNullOrBlank()) {
                 append("\"receiver_model\":").append(org.json.JSONObject.quote(receiverModel)).append(",")
             }

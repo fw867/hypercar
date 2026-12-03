@@ -48,6 +48,7 @@ pub struct AirplayParams {
     pub receiver_model: Option<String>,
     pub receiver_previously_connected: bool,
     pub enable_audio: bool,
+    pub call_audio_enabled: bool,
     pub independent_navigation_audio: bool,
     pub audio_codec: String,
     pub video_codec: String,
@@ -975,9 +976,9 @@ async fn negotiate_connection(
         keepalive.0.push(task);
     }
     p.pipeline.lock().audio_ready=audio.is_some();
-    if shared_secret.is_some() && p.head_unit_profile == "bmw_id85" && p.receiver_id.is_some() {
+    if shared_secret.is_some() && p.receiver_id.is_some() {
         // The receiver may keep main audio across reconnect. Wait independently
-        // so the new session can finish setup and process the eventual return.
+        // even when the new session uses mixed navigation audio.
         let (params, channel, modes) = (p.clone(), channel.clone(), modes.clone());
         keepalive.0.push(crate::callback_context::spawn(async move {
             crate::aux_setup::VolumeRestore::for_session(&params, crate::aux_setup::Kind::Navigation, None)
@@ -1004,8 +1005,7 @@ async fn negotiate_connection(
     let realtime_media_rebuild = supports_realtime_media_rebuild(p, &info, desktop);
     let realtime_media = realtime_media_rebuild && audio.as_ref().is_some_and(|out| out.stream_type() == 102);
     let shared_input = p.microphone_probe.is_some() && crate::mic_probe::shared_format(&info).is_some();
-    let call_input = p.carwith_media_rate.is_some() && crate::call_audio::formats(&info).next().is_some();
-    let aux_audio=if shared_input || p.enable_audio && (!kinds.is_empty() || buffered_media || realtime_media || call_input) {
+    let aux_audio=if shared_input || p.can_bridge_calls(&info) || p.enable_audio && (!kinds.is_empty() || buffered_media || realtime_media) {
         shared_secret.map(|shared|crate::aux_audio::Session {
             kinds,
             control:channel.clone(),factory:factory.clone(),params:p.clone(),shared,info:info.clone(),resource:speech_resource.clone(),
@@ -4329,6 +4329,10 @@ pub(crate) fn effective_desktop(p: &AirplayParams, info: &Value) -> bool {
 }
 
 impl AirplayParams {
+    fn can_bridge_calls(&self, info: &Value) -> bool {
+        self.enable_audio && self.call_audio_enabled && crate::call_audio::formats(info).next().is_some()
+    }
+
     fn allows_buffered_media(&self) -> bool {
         self.enable_audio && self.audio_codec != "pcm"
     }
@@ -4346,7 +4350,7 @@ fn buffered_profile_params_for_test() -> AirplayParams {
     AirplayParams {
         car_ip:"127.0.0.1".into(), airplay_port:7000, device_id:String::new(), device_name:String::new(),
         wifi_mac_address:None, identity_path:String::new(), receiver_id:None, receiver_model:None, receiver_previously_connected:true,
-        enable_audio:true, independent_navigation_audio:true, audio_codec:"auto".into(), video_codec:"h264".into(), bmw_capabilities:true,
+        enable_audio:true, call_audio_enabled:false, independent_navigation_audio:true, audio_codec:"auto".into(), video_codec:"h264".into(), bmw_capabilities:true,
         microphone_probe:None, keep_alive_stats:false, request_receiver_stats:false, bmw_box_bootstrap:true, skip_bluetooth_handoff:false, m2pro_bluetooth_handoff:false, m2pro_can_learn:false,denso_outback_hint:false, head_unit_profile:"bmw_id9".into(),
         mbux_screen_bootstrap:false, id9_screen_bootstrap:true, nbt_audio_first:false, mbux_media_compat:false,
         desktop_receiver:false, width:1920, height:720, touch_display:None, touch_rect:None,
@@ -4448,6 +4452,30 @@ mod capability_audio_selection_tests {
         Value::dict(vec![("type",Value::int(kind)),("audioType",Value::str(role)),(direction,Value::int(bits))])
     }
     fn info(formats: Vec<Value>) -> Value { Value::dict(vec![("audioFormats",Value::array(formats))]) }
+
+    #[test]
+    fn telephony_alone_can_create_an_auxiliary_controller_for_any_enabled_profile() {
+        let bidirectional = info(vec![Value::dict(vec![
+            ("type", Value::int(100)), ("audioType", Value::str("telephony")),
+            ("audioInputFormats", Value::int(1 << 4)), ("audioOutputFormats", Value::int(1 << 4)),
+        ])]);
+        let output_only = info(vec![format(100, "telephony", "audioOutputFormats", 1 << 4)]);
+        let mut params = buffered_profile_params_for_test();
+        params.independent_navigation_audio = false;
+        assert!(params.carwith_media_rate.is_none());
+        assert!(independent_audio_kinds(&params, &bidirectional).is_empty());
+        for profile in ["bmw_id85", "bmw_id9", "bmw_id6", "mercedes_mbux", "generic", "desktop", "remote"] {
+            params.head_unit_profile = profile.into();
+            params.enable_audio = true;
+            params.call_audio_enabled = false;
+            assert!(!params.can_bridge_calls(&bidirectional), "{profile}");
+            params.call_audio_enabled = true;
+            assert!(params.can_bridge_calls(&bidirectional), "{profile}");
+            assert!(!params.can_bridge_calls(&output_only), "{profile}");
+            params.enable_audio = false;
+            assert!(!params.can_bridge_calls(&bidirectional), "{profile}");
+        }
+    }
 
     #[test]
     fn speech_requires_declared_output_for_every_profile() {

@@ -1,8 +1,19 @@
 //! Assistant/navigation output negotiation; resource ownership is managed by the caller.
-use std::{collections::HashMap, sync::{Arc, LazyLock}, time::Duration};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::{atomic::{AtomicBool, Ordering}, Arc, LazyLock}, time::Duration};
+use tokio::sync::oneshot;
 use crate::{airplay::{AirplayParams,SocketProvider},audio_out::AudioOut,bplist::{self,Value},rtsp::{CheckedWrite,RequestError,RtspChannel,RtspMessage}};
 
 const DUCK_RAMP_MS: u64 = 100;
+const GAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const DUCK_ACK_GRACE: Duration = Duration::from_millis(100);
+const NEXT_PROMPT_UNDUCK_GRACE: Duration = Duration::from_millis(100);
+
+enum GainWait<'a> {
+    Ack,
+    SignalWrite { written: oneshot::Sender<()>, superseded: oneshot::Receiver<()>, confirms_restore: bool },
+    Until(Pin<&'a mut (dyn Future<Output = ()> + Send)>),
+    Start(Pin<&'a mut (dyn Future<Output = ()> + Send)>, oneshot::Sender<()>),
+}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Kind { Speech, Navigation }
@@ -10,6 +21,7 @@ pub enum Kind { Speech, Navigation }
 pub(crate) struct VolumeRestore<'a> {
     after_teardown: bool,
     wait_for_pcm_overlay: bool,
+    media_type: Option<i64>,
     receiver: Option<&'a str>,
     phone_handles_gain: bool,
 }
@@ -17,8 +29,10 @@ pub(crate) struct VolumeRestore<'a> {
 #[derive(Default)]
 struct ReceiverVolume {
     latest_duck: u64,
+    duck_revision: u64,
     restore_pending: bool,
     restore_ready_at: Option<tokio::time::Instant>,
+    buffered_overlay: Option<u64>,
     command: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -34,18 +48,19 @@ static RECEIVER_VOLUME: LazyLock<parking_lot::Mutex<HashMap<String, ReceiverVolu
 
 impl<'a> VolumeRestore<'a> {
     pub(crate) fn for_session(params: &'a AirplayParams, kind: Kind, media_type: Option<i64>) -> Self {
-        if kind != Kind::Navigation || params.head_unit_profile != "bmw_id85" { return Self::default(); }
+        if kind != Kind::Navigation { return Self::default(); }
         let receiver = params.receiver_id.as_deref().filter(|id| id.strip_prefix("bt_")
             .is_some_and(|mac| mac.len() == 12 && mac.bytes().all(|byte| byte.is_ascii_hexdigit())));
-        Self { after_teardown: true, wait_for_pcm_overlay: media_type == Some(100), receiver, ..Self::default() }
+        let after_teardown = params.head_unit_profile == "bmw_id85";
+        Self { after_teardown, wait_for_pcm_overlay: after_teardown && media_type == Some(100), media_type, receiver, ..Self::default() }
     }
 
     pub(crate) fn with_phone_gain(self, phone_handles_gain: bool) -> Self {
         Self { phone_handles_gain, ..self }
     }
 
-    pub(crate) fn restores_realtime_gain(self, media_type: Option<i64>) -> bool {
-        self.after_teardown && self.phone_handles_gain && media_type == Some(102)
+    pub(crate) fn restores_realtime_gain(self) -> bool {
+        self.phone_handles_gain && matches!(self.media_type, Some(100 | 102))
     }
 
     async fn command(self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
@@ -57,17 +72,59 @@ impl<'a> VolumeRestore<'a> {
     fn can_write(self, trace_id: u64, allow_clean_generation: bool) -> bool {
         let Some(receiver) = self.receiver else { return true };
         RECEIVER_VOLUME.lock().get(&receiver.to_ascii_lowercase()).is_none_or(|state|
-            state.latest_duck < trace_id || state.latest_duck == trace_id && (allow_clean_generation || state.restore_pending))
+            state.buffered_overlay.is_none_or(|overlay| overlay <= trace_id)
+                && (state.latest_duck < trace_id || state.latest_duck == trace_id && (allow_clean_generation || state.restore_pending)))
+    }
+
+    pub(crate) fn can_restore_realtime_gain(self, control: &RtspChannel) -> bool {
+        self.can_write(control.trace_id(), true)
     }
 
     fn mark(self, trace_id: u64) {
         if let Some(receiver) = self.receiver {
             let mut receivers = RECEIVER_VOLUME.lock();
             let state = receivers.entry(receiver.to_ascii_lowercase()).or_default();
+            if state.latest_duck > trace_id { return; }
             state.latest_duck = trace_id;
+            state.duck_revision = state.duck_revision.wrapping_add(1);
             state.restore_pending = true;
             state.restore_ready_at = None;
+            state.buffered_overlay = None;
         }
+    }
+
+    fn observe_overlay(self, trace_id: u64, needs_restore: bool) {
+        if needs_restore {
+            self.mark(trace_id);
+        } else if let Some(receiver) = self.receiver {
+            let mut receivers = RECEIVER_VOLUME.lock();
+            let state = receivers.entry(receiver.to_ascii_lowercase()).or_default();
+            if state.latest_duck < trace_id {
+                // A buffered overlay cannot pay an older session's volume debt.
+                // Let it finish before attempting that restore on this session.
+                if state.restore_pending {
+                    state.buffered_overlay = Some(trace_id);
+                } else {
+                    state.latest_duck = trace_id;
+                }
+            }
+        }
+    }
+
+    fn release_overlay(self, trace_id: u64) {
+        let Some(receiver) = self.receiver else { return };
+        if let Some(state) = RECEIVER_VOLUME.lock().get_mut(&receiver.to_ascii_lowercase()) {
+            if state.buffered_overlay == Some(trace_id) {
+                state.buffered_overlay = None;
+            }
+        }
+    }
+
+    fn pending_revision(self, trace_id: u64) -> Option<u64> {
+        let receiver = self.receiver?.to_ascii_lowercase();
+        let receivers = RECEIVER_VOLUME.lock();
+        let state = receivers.get(&receiver)?;
+        (state.restore_pending && state.latest_duck == trace_id).then_some(state.duck_revision)
     }
 
     fn defer(self, trace_id: u64, ready_at: tokio::time::Instant) {
@@ -80,9 +137,13 @@ impl<'a> VolumeRestore<'a> {
     }
 
     pub(crate) fn clear(self, trace_id: u64) {
+        self.clear_revision(trace_id, None);
+    }
+
+    fn clear_revision(self, trace_id: u64, revision: Option<u64>) {
         if let Some(receiver) = self.receiver {
             if let Some(state) = RECEIVER_VOLUME.lock().get_mut(&receiver.to_ascii_lowercase()) {
-                if state.latest_duck == trace_id {
+                if state.latest_duck == trace_id && revision.is_none_or(|expected| state.duck_revision == expected) {
                     state.restore_pending = false;
                     state.restore_ready_at = None;
                 }
@@ -90,70 +151,124 @@ impl<'a> VolumeRestore<'a> {
         }
     }
 
-    pub(crate) async fn change_gain(self, control: &RtspChannel, enabled: bool, phase: &str,
-        allowed: Option<CheckedWrite<'_>>) -> (Result<(), RequestError>, bool) {
-        let _command = self.command().await;
-        let started = std::sync::atomic::AtomicBool::new(false);
+    async fn change_gain(self, control: &RtspChannel, enabled: bool, phase: &str,
+        allowed: Option<CheckedWrite<'_>>, mut wait: GainWait<'_>) -> (Result<(), RequestError>, bool) {
+        let mut command = match &mut wait {
+            GainWait::Until(cancel) | GainWait::Start(cancel, _) => tokio::select! {
+                biased;
+                _ = cancel => return (Err(RequestError::Withdrawn), false),
+                command = self.command() => command,
+            },
+            _ => self.command().await,
+        };
+        let allow_unconfirmed_duck = matches!(&wait, GainWait::Start(..));
+        let started = AtomicBool::new(false);
         let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
             if !self.can_write(control.trace_id(), enabled) { return None; }
             let mut track = || {
                 let result = write();
                 if matches!(result, Ok(bytes) if bytes > 0) {
-                    started.store(true, std::sync::atomic::Ordering::Relaxed);
+                    started.store(true, Ordering::Relaxed);
                     if enabled { self.mark(control.trace_id()); }
                 }
                 result
             };
             match allowed { Some(allowed) => allowed(&mut track), None => control.while_session_live(track) }
         };
-        let result = match duck(control, enabled, Some(&check), phase).await {
+        let body = gain_command(enabled);
+        let mut late_revision = None;
+        let reply = match wait {
+            GainWait::Ack => control.request_plist_while("POST", "/command", &body, GAIN_TIMEOUT, Some(&check)).await,
+            GainWait::SignalWrite { written, mut superseded, confirms_restore } => {
+                let revision = self.pending_revision(control.trace_id());
+                let request = control.checked_command_with_write_signal(&body, GAIN_TIMEOUT, &check, written);
+                tokio::pin!(request);
+                tokio::select! {
+                    biased;
+                    Ok(()) = &mut superseded => {
+                        // The command and its TEARDOWN are already on the wire.
+                        // Keep this CSeq alive while allowing the next prompt to write.
+                        drop(command.take());
+                        if confirms_restore { late_revision = revision; }
+                        request.await
+                    }
+                    reply = &mut request => reply,
+                }
+            }
+            GainWait::Until(cancel) => control.command_while(&body, GAIN_TIMEOUT, &check, cancel).await,
+            GainWait::Start(cancel, written) =>
+                control.command_while_with_write_signal(&body, GAIN_TIMEOUT, &check, cancel, Some(written)).await,
+        };
+        let result = match reply.and_then(|reply| gain_ack(control, &reply, enabled, phase)) {
+            Err(RequestError::ReplyTimeout(_)) if allow_unconfirmed_duck && started.load(Ordering::Relaxed) => {
+                crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=start duck ACK timed out after write", control.trace_id()));
+                Ok(())
+            }
             Err(RequestError::Withdrawn) if !enabled && !self.can_write(control.trace_id(), false) => {
                 crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase={phase} superseded", control.trace_id()));
                 Ok(())
             }
             result => result,
         };
+        if let (Ok(()), Some(revision)) = (&result, late_revision) {
+            self.clear_revision(control.trace_id(), Some(revision));
+        }
         (result, started.into_inner())
     }
 
+    pub(crate) async fn change_gain_until(self, control: &RtspChannel, enabled: bool, checked: CheckedWrite<'_>,
+        cancel: impl Future<Output = ()> + Send) -> (Result<(), RequestError>, bool) {
+        tokio::pin!(cancel);
+        self.change_gain(control, enabled, "main_audio_handoff", Some(checked), GainWait::Until(cancel)).await
+    }
+
     async fn unduck(self, control: &RtspChannel, phase: &str) -> Result<(), RequestError> {
-        self.change_gain(control, false, phase, None).await.0
+        self.change_gain(control, false, phase, None, GainWait::Ack).await.0
     }
 
     pub(crate) async fn restore_realtime_gain(self, control: &RtspChannel, allowed: CheckedWrite<'_>,
-        cancel: impl std::future::Future<Output = ()>) {
+        cancel: impl Future<Output = ()>) -> Result<(), RequestError> {
         tokio::pin!(cancel);
-        crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=realtime_aac_overlay_settle wait_ms={DUCK_RAMP_MS} monoNs={}",
-            control.trace_id(), crate::timing::monotonic_nanos()));
+        let phase = if self.media_type == Some(100) { "realtime_pcm_overlay_release" } else { "realtime_aac_overlay_release" };
         let _command = tokio::select! {
             biased;
-            _ = &mut cancel => return,
+            _ = &mut cancel => return Err(RequestError::Withdrawn),
             command = async {
-                tokio::time::sleep(Duration::from_millis(DUCK_RAMP_MS)).await;
+                // close() has already waited one ramp interval for BMW PCM.
+                if !self.wait_for_pcm_overlay {
+                    let phase = if self.media_type == Some(100) { "realtime_pcm_overlay_settle" } else { "realtime_aac_overlay_settle" };
+                    crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase={phase} wait_ms={DUCK_RAMP_MS} monoNs={}",
+                        control.trace_id(), crate::timing::monotonic_nanos()));
+                    tokio::time::sleep(Duration::from_millis(DUCK_RAMP_MS)).await;
+                }
                 self.command().await
             } => command,
         };
         let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
-            self.can_write(control.trace_id(), true).then(|| allowed(write)).flatten()
+            self.can_restore_realtime_gain(control).then(|| allowed(write)).flatten()
         };
         // command_while finishes a partially written RTSP frame before relinquishing its ACK.
-        let result = control.command_while(&gain_command(false), Duration::from_secs(3), &check, cancel).await
-            .and_then(|reply| gain_ack(control, &reply, false, "realtime_aac_overlay_release"));
-        if let Err(error) = result {
-            if !matches!(error, RequestError::Withdrawn) {
-                crate::emit_log(&format!("NAV-VOLUME: RTSP#{} realtime AAC restore unconfirmed: {error}", control.trace_id()));
+        let result = control.command_while(&gain_command(false), GAIN_TIMEOUT, &check, cancel).await
+            .and_then(|reply| gain_ack(control, &reply, false, phase));
+        match &result {
+            Ok(()) => self.clear(control.trace_id()),
+            Err(RequestError::Withdrawn) => (),
+            Err(error) => {
+                crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase={phase} restore unconfirmed: {error}", control.trace_id()));
             }
         }
+        result
     }
 
     pub(crate) async fn recover_on_reconnect(self, control: &RtspChannel, modes: &parking_lot::Mutex<crate::modes::Modes>) {
         let Some(key) = self.receiver.map(str::to_ascii_lowercase) else { return };
-        let pending = || RECEIVER_VOLUME.lock().get(&key).and_then(ReceiverVolume::pending);
+        let pending = || RECEIVER_VOLUME.lock().get(&key).and_then(|state|
+            state.pending().map(|pending| (pending, state.buffered_overlay == Some(control.trace_id()))));
         let eligible = |modes: &crate::modes::Modes| modes.phone_entity() == 0 && modes.media_rebuild_epoch().is_some();
         let mut ownership = control.buffered_ownership.subscribe();
         loop {
             let command = self.command().await;
-            let Some((previous, ready_at)) = pending().filter(|(id, _)| *id < control.trace_id()) else { return };
+            let Some(((previous, ready_at), blocked)) = pending().filter(|((id, _), _)| *id < control.trace_id()) else { return };
             if let Some(ready_at) = ready_at.filter(|at| *at > tokio::time::Instant::now()) {
                 drop(command);
                 tokio::select! {
@@ -162,7 +277,7 @@ impl<'a> VolumeRestore<'a> {
                     _ = tokio::time::sleep_until(ready_at) => continue,
                 }
             }
-            if !eligible(&modes.lock()) || control.without_pending_native_navigation_take(|| ()).is_none() {
+            if blocked || !eligible(&modes.lock()) || control.without_pending_native_navigation_take(|| ()).is_none() {
                 drop(command);
                 tokio::select! {
                     _ = control.wait_for_session_end() => return,
@@ -177,7 +292,8 @@ impl<'a> VolumeRestore<'a> {
                 if !eligible(&modes) { return None; }
                 control.while_session_live(|| control.without_pending_native_navigation_take(|| {
                     let receivers = RECEIVER_VOLUME.lock();
-                    (receivers.get(&key).and_then(ReceiverVolume::pending) == Some((previous, ready_at))).then(write)
+                    receivers.get(&key).is_some_and(|state| state.pending() == Some((previous, ready_at))
+                        && state.buffered_overlay != Some(control.trace_id())).then(write)
                 })).flatten().flatten()
             };
             match duck(control, false, Some(&check), "reconnect").await {
@@ -236,8 +352,9 @@ impl Codec {
     }
 }
 pub fn supports(info: &Value, kind: Kind) -> bool { Codec::select(info, kind).is_some() }
-pub async fn open(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,params:&AirplayParams,shared:&[u8;32],info:&Value,kind:Kind,check:Option<CheckedWrite<'_>>,restore:VolumeRestore<'_>)->Result<AudioOut,OpenError> {
-    open_at(control,factory,&params.car_ip,params.airplay_port,shared,info,kind,check,restore).await
+pub(crate) async fn open(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,params:&AirplayParams,shared:&[u8;32],
+    info:&Value,kind:Kind,check:Option<CheckedWrite<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<AudioOut,OpenError> {
+    open_at(control,factory,&params.car_ip,params.airplay_port,shared,info,kind,check,restore,cancel).await
 }
 fn latency_ms(info:&Value,kind:Kind, codec: Codec)->i64 {
     let compression = match codec { Codec::Opus => 32, Codec::Eld => 8 };
@@ -284,10 +401,58 @@ fn gain_ack(control: &RtspChannel, reply: &RtspMessage, enabled: bool, phase: &s
     result
 }
 async fn duck(control:&RtspChannel,enabled:bool,check:Option<CheckedWrite<'_>>,phase:&str)->Result<(),RequestError> {
-    let reply=control.request_plist_while("POST","/command",&gain_command(enabled),Duration::from_secs(3),check).await?;
+    let reply=control.request_plist_while("POST","/command",&gain_command(enabled),GAIN_TIMEOUT,check).await?;
     gain_ack(control, &reply, enabled, phase)
 }
-async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host:&str,port:u16,shared:&[u8;32],info:&Value,kind:Kind,check:Option<CheckedWrite<'_>>,restore:VolumeRestore<'_>)->Result<AudioOut,OpenError> {
+
+enum NavigationSetup {
+    DuckFailed { error: RequestError, started: bool },
+    Setup { reply: Result<RtspMessage, RequestError>, duck_error: Option<RequestError> },
+}
+
+async fn setup_with_duck(control: &RtspChannel, uri: &str, body: &[u8], check: Option<CheckedWrite<'_>>,
+    restore: VolumeRestore<'_>, cancel: impl Future<Output = ()> + Send) -> NavigationSetup {
+    let (written, write_finished) = oneshot::channel();
+    tokio::pin!(cancel);
+    let gain = restore.change_gain(control, true, "start", check, GainWait::Start(cancel, written));
+    tokio::pin!(gain);
+    let early = tokio::select! {
+        biased;
+        result = &mut gain => Some(result),
+        Ok(()) = write_finished => tokio::select! {
+            biased;
+            result = &mut gain => Some(result),
+            _ = tokio::time::sleep(DUCK_ACK_GRACE) => None,
+        },
+    };
+    let setup = |check| control.request_plist_while("SETUP", uri, body, Duration::from_secs(8), check);
+    match early {
+        Some((Err(error), started)) => NavigationSetup::DuckFailed { error, started },
+        Some((Ok(()), _)) => NavigationSetup::Setup { reply: setup(check).await, duck_error: None },
+        None => {
+            crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=start duck ACK pending; proceeding to SETUP", control.trace_id()));
+            let refused = AtomicBool::new(false);
+            let checked = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+                if refused.load(Ordering::Relaxed) { return None; }
+                match check { Some(check) => check(write), None => control.while_session_live(write) }
+            };
+            let setup = control.request_plist_while("SETUP", uri, body, Duration::from_secs(8), Some(&checked));
+            tokio::pin!(setup);
+            tokio::select! {
+                biased;
+                (result, _) = &mut gain => {
+                    let duck_error = result.err();
+                    refused.store(duck_error.is_some(), Ordering::Relaxed);
+                    NavigationSetup::Setup { reply: setup.await, duck_error }
+                }
+                reply = &mut setup => NavigationSetup::Setup { reply, duck_error: None },
+            }
+        }
+    }
+}
+
+async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host:&str,port:u16,shared:&[u8;32],
+    info:&Value,kind:Kind,check:Option<CheckedWrite<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<AudioOut,OpenError> {
     let before_write = |message, withdrawn| OpenError { message, withdrawn, cleanup_confirmed: true, cleanup_state: CloseState::default() };
     let codec = Codec::select(info,kind).ok_or_else(|| before_write(format!("{} output format unsupported",kind.label()), false))?;
     // Verify the actual local component before ducking or allocating a receiver stream.
@@ -298,23 +463,50 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
         Codec::Opus => Encoder::Opus(crate::opus_encode::OpusEncoder::new(kind.rate(), kind.spf())
             .map_err(|e| before_write(format!("Opus preflight: {e}"), false))?),
     };
-    if restore.phone_handles_gain {
-        crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=start gain_owner=phone",control.trace_id()));
-    } else if kind==Kind::Navigation {
-        let (result, _) = restore.change_gain(control, true, "start", check).await;
-        if let Err(error)=result {
-            if matches!(error, RequestError::Withdrawn) { return Err(before_write(error.to_string(), true)); }
-            let cleanup=restore.unduck(control,"failed_duck").await;
-            if cleanup.is_ok() { restore.clear(control.trace_id()); }
-            return Err(OpenError{message:format!("duck failed: {error}; unduck cleanup={cleanup:?}"),withdrawn:false,cleanup_confirmed:cleanup.is_ok(),
-                cleanup_state:CloseState{unducked:cleanup.is_ok(),torn_down:true,restored_after_teardown:true,..CloseState::default()}}); // SETUP was never attempted.
-        }
-    }
     let id=crate::airplay::random_positive_i64();
     let body=setup(info,kind,codec,id);
-    let reply=control.request_plist_while("SETUP",&crate::rtsp_uri::audio_uri(host,port),&body,Duration::from_secs(8),check).await;
-    let withdrawn = matches!(reply, Err(RequestError::Withdrawn));
+    let uri = crate::rtsp_uri::audio_uri(host, port);
+    let mut phone_setup_written = false;
+    let (reply, duck_error) = if restore.phone_handles_gain {
+        crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=start gain_owner=phone",control.trace_id()));
+        let _command = restore.command().await;
+        let started = AtomicBool::new(false);
+        let checked = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+            if !restore.can_write(control.trace_id(), true) { return None; }
+            let mut track = || {
+                let result = write();
+                if matches!(result, Ok(n) if n > 0) {
+                    started.store(true, Ordering::Relaxed);
+                    restore.observe_overlay(control.trace_id(), restore.restores_realtime_gain());
+                }
+                result
+            };
+            match check { Some(check) => check(&mut track), None => control.while_session_live(track) }
+        };
+        let reply = control.request_plist_while("SETUP", &uri, &body, Duration::from_secs(8), Some(&checked)).await;
+        phone_setup_written = started.into_inner();
+        (reply, None)
+    } else if kind == Kind::Navigation {
+        match setup_with_duck(control, &uri, &body, check, restore, cancel).await {
+            NavigationSetup::Setup { reply, duck_error } => (reply, duck_error),
+            NavigationSetup::DuckFailed { error, started } => {
+                let withdrawn = matches!(error, RequestError::Withdrawn);
+                if withdrawn && !started { return Err(before_write(error.to_string(), true)); }
+                let cleanup = restore.unduck(control, "failed_duck").await;
+                if cleanup.is_ok() { restore.clear(control.trace_id()); }
+                return Err(OpenError { message: format!("duck failed: {error}; unduck cleanup={cleanup:?}"),
+                    withdrawn, cleanup_confirmed: cleanup.is_ok(), cleanup_state: CloseState {
+                        unducked: cleanup.is_ok(), torn_down: true, restored_after_teardown: true, ..CloseState::default()
+                    } });
+            }
+        }
+    } else {
+        (control.request_plist_while("SETUP", &uri, &body, Duration::from_secs(8), check).await, None)
+    };
+    let setup_unwritten = matches!(reply, Err(RequestError::Withdrawn));
+    let withdrawn = duck_error.as_ref().map_or(setup_unwritten, |error| matches!(error, RequestError::Withdrawn));
     let result: Result<AudioOut, String> = (|| {
+        if let Some(error) = duck_error { return Err(format!("duck failed during SETUP: {error}")); }
         let reply=reply.map_err(|e|e.to_string())?;
         let (data_port,control_port)=response(&reply,kind,codec,id)?;
         control.udp_media.set(kind.stream_type(), true);
@@ -342,33 +534,145 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
         Ok(out)=>Ok(out),
         // Even a malformed 200 or lost reply may have allocated a receiver stream.
         Err(error)=>{
+            if phone_setup_written && restore.restores_realtime_gain() {
+                // The lane owns both teardown and the guarded post-teardown volume
+                // restore. Doing the teardown here would hide it from that path.
+                return Err(OpenError { message: format!("{} SETUP failed: {error}", kind.label()),
+                    withdrawn, cleanup_confirmed: false, cleanup_state: CloseState::default() });
+            }
             // A withdrawn SETUP wrote no bytes. Any preceding duck still needs
             // restoration, but no overlay was allocated to retire or settle.
-            let mut cleanup_state=CloseState { torn_down: withdrawn, restored_after_teardown: withdrawn, ..CloseState::default() };
+            let mut cleanup_state=CloseState { torn_down: setup_unwritten, restored_after_teardown: setup_unwritten, ..CloseState::default() };
             let cleanup=close(control,kind,&mut cleanup_state,restore).await;
             Err(OpenError{message:format!("{} SETUP failed: {error}; cleanup={cleanup:?}",kind.label()),withdrawn,cleanup_confirmed:cleanup.is_ok(),cleanup_state})
         }
     }
 }
 pub async fn close(control:&Arc<RtspChannel>,kind:Kind,state:&mut CloseState,restore:VolumeRestore<'_>)->Result<(),String> {
-    // Caller drops/stops AudioOut first. Firmware restores duck before retiring AltAudio.
-    let unduck=if kind==Kind::Navigation && !restore.phone_handles_gain && !state.unducked {restore.unduck(control,"before_teardown").await}else{Ok(())};
-    if unduck.is_ok() {state.unducked=true;}
-    let body=bplist::encode(&Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![("type",Value::int(kind.stream_type()))])]))]));
-    control.udp_media.set(kind.stream_type(), false);
-    let teardown=if state.torn_down {Ok(())}else{match control.request("TEARDOWN","/",&body,"application/x-apple-binary-plist",&[],Duration::from_secs(3)).await {
-        Ok(reply)=>ack(&reply),Err(error)=>Err(error.to_string()),
-    }};
-    if teardown.is_ok() && !state.torn_down {
+    close_before_next_prompt(control, kind, state, restore, std::future::pending()).await
+}
+
+struct CleanupUnduck {
+    reply: Pin<Box<dyn Future<Output = Result<(), RequestError>> + Send>>,
+    written: oneshot::Receiver<()>,
+    supersede: oneshot::Sender<()>,
+}
+
+impl CleanupUnduck {
+    fn start(control: &Arc<RtspChannel>, restore: VolumeRestore<'_>, phase: &'static str, confirms_restore: bool) -> Self {
+        let (written, write_finished) = oneshot::channel();
+        let (supersede, superseded) = oneshot::channel();
+        let channel = control.clone();
+        let receiver = restore.receiver.map(str::to_owned);
+        let unscoped = VolumeRestore { receiver: None, ..restore };
+        let reply = Box::pin(async move {
+            let restore = VolumeRestore { receiver: receiver.as_deref(), ..unscoped };
+            let wait = GainWait::SignalWrite { written, superseded, confirms_restore };
+            restore.change_gain(&channel, false, phase, None, wait).await.0
+        });
+        Self { reply, written: write_finished, supersede }
+    }
+
+    async fn wait(mut self, next: Pin<&mut impl Future<Output = ()>>) -> (Result<(), RequestError>, bool) {
+        tokio::select! {
+            biased;
+            result = &mut self.reply => (result, false),
+            Ok(()) = &mut self.written => self.wait_after_write(next).await,
+        }
+    }
+
+    async fn wait_after_write(mut self, next: Pin<&mut impl Future<Output = ()>>) -> (Result<(), RequestError>, bool) {
+        tokio::select! {
+            biased;
+            result = &mut self.reply => (result, false),
+            _ = next => {
+                tokio::select! {
+                    biased;
+                    result = &mut self.reply => (result, false),
+                    _ = tokio::time::sleep(NEXT_PROMPT_UNDUCK_GRACE) => {
+                        if self.supersede.send(()).is_ok() {
+                            crate::callback_context::spawn(self.reply);
+                            (Ok(()), true)
+                        } else {
+                            (self.reply.await, false)
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+pub(crate) async fn close_before_next_prompt(control: &Arc<RtspChannel>, kind: Kind, state: &mut CloseState,
+    restore: VolumeRestore<'_>, next_prompt: impl Future<Output = ()> + Send) -> Result<(), String> {
+    tokio::pin!(next_prompt);
+    let mut prompt_ready = false;
+    let next = std::future::poll_fn(|cx| {
+        if !prompt_ready { prompt_ready = next_prompt.as_mut().poll(cx).is_ready(); }
+        if prompt_ready { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+    });
+    tokio::pin!(next);
+    let already_torn_down = state.torn_down;
+    let teardown = async {
+        control.udp_media.set(kind.stream_type(), false);
+        if already_torn_down { return Ok(None); }
+        let body = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(kind.stream_type())),
+        ])]))]));
+        let reply = control.request("TEARDOWN", "/", &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3))
+            .await.map_err(|error| error.to_string())?;
+        ack(&reply)?;
+        restore.release_overlay(control.trace_id());
+        Ok::<_, String>(Some(tokio::time::Instant::now()))
+    };
+    let mut advanced = false;
+    // Keep command order on the wire without waiting for an ACK before TEARDOWN.
+    let (unduck, teardown) = if kind == Kind::Navigation && !restore.phone_handles_gain && !state.unducked {
+        let mut gain = CleanupUnduck::start(control, restore, "before_teardown", !restore.after_teardown);
+        if state.torn_down {
+            let (unduck, superseded) = gain.wait(next.as_mut()).await;
+            advanced = superseded;
+            (unduck, Ok(None))
+        } else {
+            tokio::pin!(teardown);
+            tokio::select! {
+                biased;
+                result = &mut gain.reply => (result, teardown.await),
+                Ok(()) = &mut gain.written => tokio::select! {
+                    biased;
+                    result = &mut gain.reply => (result, teardown.await),
+                    retired = &mut teardown => {
+                        let unduck = if retired.is_ok() {
+                            let (unduck, superseded) = gain.wait_after_write(next.as_mut()).await;
+                            advanced = superseded;
+                            unduck
+                        } else { gain.reply.await };
+                        (unduck, retired)
+                    }
+                }
+            }
+        }
+    } else {
+        (Ok(()), teardown.await)
+    };
+    if let Ok(Some(torn_down_at)) = teardown {
         state.torn_down = true;
+        let ready_at = torn_down_at + Duration::from_millis(DUCK_RAMP_MS);
+        if restore.wait_for_pcm_overlay || restore.restores_realtime_gain() {
+            restore.defer(control.trace_id(), ready_at);
+        }
         if restore.wait_for_pcm_overlay {
-            let ready_at = tokio::time::Instant::now() + Duration::from_millis(DUCK_RAMP_MS);
             state.post_teardown_ready_at = Some(ready_at);
-            if !restore.phone_handles_gain { restore.defer(control.trace_id(), ready_at); }
             crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=pcm_overlay_settle wait_ms={DUCK_RAMP_MS} monoNs={}",
                 control.trace_id(), crate::timing::monotonic_nanos()));
         }
     }
+    if advanced {
+        // The successor owns volume changes from this point. The older worker
+        // can still record its ACK, but has no remaining writes.
+        return Ok(());
+    }
+    if unduck.is_ok() {state.unducked=true;}
     // MGU dispatches Overlay release and the volume ramp separately. Give the
     // selected media paths one ramp interval after the ACK before reasserting gain.
     let after = if state.torn_down && restore.after_teardown && !state.restored_after_teardown {
@@ -380,7 +684,11 @@ pub async fn close(control:&Arc<RtspChannel>,kind:Kind,state:&mut CloseState,res
             }
             state.post_teardown_ready_at = None;
         }
-        let result = if restore.phone_handles_gain { Ok(()) } else { restore.unduck(control,"after_teardown").await };
+        let result = if restore.phone_handles_gain { Ok(()) } else {
+            let (result, superseded) = CleanupUnduck::start(control, restore, "after_teardown", true).wait(next.as_mut()).await;
+            if superseded { return Ok(()); }
+            result
+        };
         if result.is_ok() { state.restored_after_teardown = true; state.unducked = true; }
         result
     } else { Ok(()) };
@@ -451,6 +759,44 @@ mod tests {
         assert!(!RECEIVER_VOLUME.lock()["bt_0200000000a1"].restore_pending);
         restore.recover_on_reconnect(&new, &modes).await;
         assert!(tokio::time::timeout(Duration::from_millis(30), peer.read_u8()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejected_buffered_navigation_preserves_the_previous_session_restore() {
+        let restore = VolumeRestore {
+            receiver: Some("bt_0200000000FA"), after_teardown: true,
+            media_type: Some(103), phone_handles_gain: true, ..VolumeRestore::default()
+        };
+        let (old, _peer) = channel().await;
+        let (new, mut peer) = channel().await;
+        restore.mark(old.trace_id());
+        let modes = parking_lot::Mutex::new(crate::modes::Modes::initial());
+        modes.lock().set_phone_entity(2);
+        let opening = tokio::spawn({
+            let new = new.clone();
+            async move {
+                let factory: Arc<dyn SocketProvider> = Arc::new(Factory { fail: false });
+                open_at(&new, &factory, "127.0.0.1", 7000, &[1;32], &info(Kind::Navigation), Kind::Navigation, None,
+                    restore, std::future::pending()).await
+            }
+        });
+        let mut buffer = Vec::new();
+        let setup = next(&mut peer, &mut buffer).await;
+        assert!(setup.first_line.starts_with("SETUP "));
+        peer.write_all(format!("RTSP/1.0 403 Rejected\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n", setup.cseq().unwrap()).as_bytes()).await.unwrap();
+        let teardown = next(&mut peer, &mut buffer).await;
+        assert!(teardown.first_line.starts_with("TEARDOWN "));
+        reply(&mut peer, &teardown, None).await;
+        assert!(opening.await.unwrap().err().unwrap().cleanup_confirmed);
+        modes.lock().set_phone_entity(0);
+        let receiver = async {
+            let request = tokio::time::timeout(Duration::from_millis(600), next(&mut peer, &mut buffer)).await
+                .expect("failed buffered navigation must not erase the old volume restore");
+            assert_eq!(bplist::parse(&request.body).unwrap().get("type").and_then(Value::as_str), Some("unduckAudio"));
+            reply(&mut peer, &request, None).await;
+        };
+        tokio::join!(restore.recover_on_reconnect(&new, &modes), receiver);
+        assert!(RECEIVER_VOLUME.lock()["bt_0200000000fa"].pending().is_none());
     }
 
     #[tokio::test]
@@ -557,7 +903,7 @@ mod tests {
         let opening = tokio::spawn(async move {
             let factory: Arc<dyn SocketProvider> = Arc::new(Factory{fail:false});
             open_at(&new, &factory, "127.0.0.1", 7000, &[1;32], &info(Kind::Navigation),
-                Kind::Navigation, None, restore).await
+                Kind::Navigation, None, restore, std::future::pending()).await
         });
         assert!(tokio::time::timeout(Duration::from_millis(75), new_peer.read_u8()).await.is_err());
         reply(&mut old_peer, &old_request, None).await;
@@ -642,7 +988,7 @@ mod tests {
     }
     #[tokio::test] async fn rejected_duck_is_undone_without_setup_and_close_still_tears_down_on_unduck_error(){
         let(c,mut peer)=channel().await;let cc=c.clone();let mut buf=Vec::new();
-        let task=tokio::spawn(async move{let f:Arc<dyn SocketProvider>=Arc::new(Factory{fail:false});open_at(&cc,&f,"127.0.0.1",7000,&[1;32],&info(Kind::Navigation),Kind::Navigation,None,VolumeRestore::default()).await});
+        let task=tokio::spawn(async move{let f:Arc<dyn SocketProvider>=Arc::new(Factory{fail:false});open_at(&cc,&f,"127.0.0.1",7000,&[1;32],&info(Kind::Navigation),Kind::Navigation,None,VolumeRestore::default(),std::future::pending()).await});
         let m=next(&mut peer,&mut buf).await;reply(&mut peer,&m,Some(Value::dict(vec![("status",Value::int(1))]))).await;
         let m=next(&mut peer,&mut buf).await;assert_eq!(bplist::parse(&m.body).unwrap().get("type").and_then(Value::as_str),Some("unduckAudio"));reply(&mut peer,&m,None).await;
         assert!(task.await.unwrap().err().unwrap().cleanup_confirmed);
@@ -655,7 +1001,7 @@ mod tests {
         for (kind,fail,bad_echo,cleanup_failure) in [(Kind::Speech,false,false,false),(Kind::Navigation,false,false,false),(Kind::Navigation,true,false,false),(Kind::Speech,false,true,false),(Kind::Speech,true,false,true)] {
             let(c,mut peer)=channel().await;let task_c=c.clone();
             let factory:Arc<dyn SocketProvider>=Arc::new(Factory{fail});
-            let mut task=Some(tokio::spawn(async move{open_at(&task_c,&factory,"127.0.0.1",7000,&[7;32],&info(kind),kind,None,VolumeRestore::default()).await}));
+            let mut task=Some(tokio::spawn(async move{open_at(&task_c,&factory,"127.0.0.1",7000,&[7;32],&info(kind),kind,None,VolumeRestore::default(),std::future::pending()).await}));
             let mut buf=Vec::new();
             if kind==Kind::Navigation {
                 let m=next(&mut peer,&mut buf).await;assert!(m.first_line.starts_with("POST /command "));

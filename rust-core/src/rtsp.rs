@@ -1121,30 +1121,43 @@ impl RtspChannel {
 
     pub(crate) async fn command_while(&self, body: &[u8], timeout: Duration, check: CheckedWrite<'_>,
         cancel: impl std::future::Future<Output = ()>) -> Result<RtspMessage, RequestError> {
+        self.command_while_with_write_signal(body, timeout, check, cancel, None).await
+    }
+
+    pub(crate) async fn command_while_with_write_signal(&self, body: &[u8], timeout: Duration, check: CheckedWrite<'_>,
+        cancel: impl std::future::Future<Output = ()>, written_signal: Option<oneshot::Sender<()>>) -> Result<RtspMessage, RequestError> {
         let started = AtomicBool::new(false);
         let track_first_write = |write: &mut dyn FnMut() -> io::Result<usize>| check(&mut || {
             let result = write();
             if result.as_ref().is_ok_and(|&count| count > 0) { started.store(true, Ordering::Relaxed); }
             result
         });
-        let (written, write_finished) = oneshot::channel();
+        let (written, mut write_finished) = oneshot::channel();
         let request = self.request_resolved("POST", "/command", body, "application/x-apple-binary-plist", &[],
             timeout, Some(written), RequestPurpose::Ordinary, Some(&track_first_write));
-        tokio::pin!(request);
+        tokio::pin!(request, cancel);
         tokio::select! {
             biased;
-            _ = cancel => {
+            _ = &mut cancel => {
                 if started.load(Ordering::Relaxed) {
                     // Preserve a frame whose first byte was written, then cancel its ACK wait.
                     tokio::select! {
                         biased;
-                        _ = write_finished => (),
+                        _ = &mut write_finished => (),
                         _ = &mut request => (),
                     }
                 }
                 Err(RequestError::Withdrawn)
             }
             result = &mut request => result,
+            Ok(()) = &mut write_finished, if written_signal.is_some() => {
+                if let Some(written) = written_signal { let _ = written.send(()); }
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel => Err(RequestError::Withdrawn),
+                    result = &mut request => result,
+                }
+            }
         }
     }
 

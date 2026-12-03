@@ -1518,8 +1518,8 @@ fun CarSourceSection(
                     SystemCarLifeSettingsShortcut(!connected)
                     SystemCarLifeCallAudioSwitch(!connected)
                 }
-                if (current == "car_ui" && SettingsStore.headUnitProfileId == "bmw_id85") {
-                    BmwSelfCallAudioSwitch(!connected)
+                if (current == "car_ui") {
+                    SelfCallAudioSwitch(!connected)
                 }
                 if (!startup.carWithInstalled && current != "system_carlife") {
                     Text("未安装系统 CarWith，此选项不可用。", color = AmberWarning,
@@ -1540,8 +1540,8 @@ fun CarSourceSection(
             Text(if (compact) "地图与音乐界面，需要 Shizuku 已启动并授权。"
                 else "地图、音乐卡片与 Dock。必须先完成 Shizuku 安装、启动和授权。",
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            if (current == "car_ui" && SettingsStore.headUnitProfileId == "bmw_id85") {
-                BmwSelfCallAudioSwitch(!connected)
+            if (current == "car_ui") {
+                SelfCallAudioSwitch(!connected)
             }
             Spacer(Modifier.height(8.dp))
             if (startup.shizukuReady) {
@@ -1609,14 +1609,14 @@ fun CarSourceSection(
 }
 
 @Composable
-private fun BmwSelfCallAudioSwitch(enabled: Boolean) {
-    var checked by remember { mutableStateOf(SettingsStore.bmwId85SelfCallAudio) }
+private fun SelfCallAudioSwitch(enabled: Boolean) {
+    var checked by remember { mutableStateOf(SettingsStore.selfCallAudio) }
     SwitchRow(
-        title = "宝马 ID8.5 自绘通话（实验）",
-        subtitle = "使用车机扬声器和麦克风。需要 Shizuku 授权，下次连接生效。",
+        title = "自绘车机通话（实验）",
+        subtitle = "使用车机扬声器和麦克风。需手机与车机支持，并授权 Shizuku。下次连接生效。",
         checked = checked,
         onCheckedChange = {
-            SettingsStore.bmwId85SelfCallAudio = it
+            SettingsStore.selfCallAudio = it
             checked = it
         },
         enabled = enabled,

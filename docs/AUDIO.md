@@ -2,7 +2,7 @@
 
 ## 蜂窝通话
 
-CarWith、开启[车机通话实验](SYSTEM-CARLIFE-SOURCE.md#使用)的系统 CarLife+，以及在设置中开启「宝马 ID8.5 自绘通话（实验）」的 ID8.5 自绘会话，在手机进入普通蜂窝通话、Shizuku 已授权、本机支持 Android PSTN 双向接口且车机 `/info` 声明同一条 type100 `telephony` 双向格式时，暂停媒体流并建立通话主音频。支持 24/16 kHz 单声道 PCM、48/44.1 kHz 立体声 PCM 和 24/16 kHz 单声道 Opus。若车机声明 24/16 kHz 单声道 AAC‑ELD，先用 Android MediaCodec 验证双向每包 480 个采样，验证通过才使用。SETUP 的 `dataPort` 用于手机接收车机麦克风，响应的 `dataPort` 用于向车机扬声器发送音频。已有主音频授权时，SETUP 确认后公布 `phoneCall` 并启动端点。车机持有主音频时，按其约束临时借用，在借用确认后建流，通话结束归还。iAP2 通话状态独立上报。
+CarWith、开启[车机通话实验](SYSTEM-CARLIFE-SOURCE.md#使用)的系统 CarLife+，以及在设置中开启「自绘车机通话（实验）」的自绘会话，均可按本轮能力协商蜂窝通话。手机进入普通蜂窝通话、Shizuku 已授权、本机支持 Android PSTN 双向接口且车机 `/info` 声明同一条 type 100 `telephony` 双向格式时，暂停媒体流并建立通话主音频。支持 24/16 kHz 单声道 PCM、48/44.1 kHz 立体声 PCM 和 24/16 kHz 单声道 Opus。若车机声明 24/16 kHz 单声道 AAC‑ELD，先用 Android MediaCodec 验证双向每包 480 个采样，验证通过才使用。SETUP 的 `dataPort` 用于手机接收车机麦克风，响应的 `dataPort` 用于向车机扬声器发送音频。已有主音频授权时，SETUP 确认后公布 `phoneCall` 并启动端点。车机持有主音频时，按其约束临时借用，在借用确认后建流，通话结束归还。iAP2 通话状态独立上报。
 
 电话 SETUP 校验流级状态及车机回填的音频参数。遇到明确的 RTSP 400、451、461 时，先用同一格式只省略 `controlPort`，再次被拒后再试省略 `ct`、`sr`、`spf`、`supportsRTPPacketRedundancy` 的精简请求，随后按 `/info` 声明尝试下一种双方支持的格式。麦克风 `dataPort` 在重试期间保持一致。车机未声明匹配的延迟时省略 `audioLatencyMs`。应答超时或内容不一致时先清理可能占用的主音频槽，再恢复媒体。
 
@@ -82,9 +82,9 @@ CarWith 的 `CARWITH-CHANNEL` 每 5 秒记录 MEDIA、TTS 及 VR 接收字节、
 
 独立导航按本轮 `/info` 能力启用。同一条 `audioFormats` 记录须声明 `type=101`、`audioType=default` 且 `audioOutputFormats` 含 bit30（Opus 48 kHz 单声道）或 bit32（AAC-ELD 48 kHz 单声道）。优先使用 Opus。仅声明 AAC-ELD 时，使用随 APK 分发的 OxideAV 软件编码器，在降音和 SETUP 前检查实际 AudioSpecificConfig。每 10 ms 发送一个 480 采样的原始访问单元，播报最后一个短帧补零，并发出末尾重叠帧后拆流。编码器不兼容时，将待播导航 PCM 按本轮资源授权退回媒体混音。独立助手/SIRI 要求同一条记录的 `type=100`、`audioType=speechRecognition`、`audioOutputFormats` bit29（Opus24k 单声道）。只有收到对应 PCM 才申请资源并建立独立流。语音经过主音频借用、暂停或关闭、语音流释放、结束资源确认和按原编码及采样率恢复媒体。未声明对应输出格式时沿用媒体混音。SETUP 拒绝时确认清理并恢复媒体后只回退一次。清理未完成则保留有界 PCM 等待，资源归属拒绝不绕过。
 
-R14G17 的 AirPlayReceiverSession 接口将车机降音量回调用于手机未持有主音频的场景。ID8.5 在手机持有主音频时直接建立独立 type 101，主媒体保留投屏源提交的音量。车机持有主音频时，播报仍按原流程发送 `duckAudio` 并在结束时恢复。播报中途切到车载音源时，对正在播放的车载音源降音量。主音频交还手机或播报结束时，按实际已发送的车机降音量命令恢复。
+R14G17 的 AirPlayReceiverSession 接口将车机降音量回调用于手机未持有主音频的场景。ID8.5 在手机持有主音频时直接建立独立 type 101，主媒体保留投屏源提交的音量。完整写出 `duckAudio` 后最多等待 100 ms 即可发送 SETUP。SETUP 等待期间仍接收降音量应答，发现明确拒绝时清理可能分配的流并回退混音。两条命令写出前均检查当前播报，旧播报已经写出的降音进入清理。播报中途切到车载音源时，对正在播放的车载音源降音量。主音频交还手机或播报结束时，按实际已发送的车机降音量命令恢复。
 
-MGU22 的 `OnSessionUnDuckAudio` 转交车载音频服务异步恢复音量，`onAudioStop` 另行处理 type 101 的 Overlay 释放。ID8.5 的 PCM type 100 在 type 101 拆除确认后仍等一个 100 ms 渐变周期。需要恢复车机音量时，拆除后补发 `unduckAudio`。同一连接的下一段播报等待清理，跨连接按配对车机串行发送音量命令。中断的恢复状态按车机保留，重连后保留剩余等待时间，等手机取得媒体输出权且通话空闲时补发，无需再次发起导航播报。`NAV-VOLUME` 记录音量处理方或车机命令应答，`AUDIO-SOURCE` 读最近一次每秒统计的会话发包和有信号包数。12 月 1 日实车样本中，自绘 PCM 播报结束后媒体采集幅度回升，CarWith 继续转发非零媒体，车机对音量命令已应答。听感仍需实车复核。
+MGU22 的 `OnSessionUnDuckAudio` 转交车载音频服务异步恢复音量，`onAudioStop` 另行处理 type 101 的 Overlay 释放。ID8.5 的 PCM type 100 在 type 101 拆除确认后仍等一个 100 ms 渐变周期。拆流前的 `unduckAudio` 完整写出后即可发送 `TEARDOWN`，两条命令按各自的 CSeq 和超时处理应答。拆流确认且下一句 PCM 已入队时，最多再等 100 ms 让已写出的恢复命令应答，之后继续建流，同时在后台跟踪原 CSeq。未确认的恢复按配对车机保留，重连后等手机持有主音频且通话空闲时补发。新会话改用混音或缓冲 AAC 时，上一轮待恢复记录仍有效。缓冲 AAC 会话中的 type 101 拆流确认后再恢复。`NAV-VOLUME` 记录处理方和命令应答，`AUDIO-SOURCE` 记录发包和有信号包数。
 
 | 输入类别 | AirPlay流 | 编码与时钟 | 生命周期 |
 |---|---|---|---|
@@ -92,7 +92,7 @@ MGU22 的 `OnSessionUnDuckAudio` 转交车载音频服务异步恢复音量，`o
 | 助手VR回复 | type100 / speechRecognition，audioFormat bit29 | OPUS24k、mono、SPF480、20ms；RTP每包+480 | Speaking及临时mainAudio借用；暂停/退掉旧媒体，结束后重新SETUP原媒体 |
 | 导航TTS | type101 / default，audioFormat bit30 或 bit32 | 48 kHz 单声道，Opus 每包 960 帧（20 ms），AAC-ELD 每包 480 帧（10 ms） | 单独建立并拆除导航流；ID8.5 按主音频归属选择是否请求车机降音量 |
 
-BMW ID8.5 的实时 AAC type 102 在手机控制导航降音时，收到 type 101 拆除确认后等待 100 ms，再尝试补发一次 `unduckAudio`。写出首字节前复核会话、播报代次、媒体输出权、通话状态及原导航授权。下一句播报到达时，取消尚未写出的恢复命令。命令已开始写出时先写完整帧，下一句即可建流，无需等待该命令回包。
+实时 PCM type 100 和实时 AAC type 102 在手机控制导航降音时，收到 type 101 拆除确认后等待 100 ms，再尝试补发一次 `unduckAudio`。SETUP 已写出但返回的音频端口不可用时，清理可能分配的流，并经过同一条恢复路径后再回退混音。写出首字节前复核会话、播报代次、媒体输出权、通话状态及原导航授权。通话占用主音频时暂停恢复，等通话结束且替换后的媒体发送器安装完成后重试。下一句播报到达时，取消尚未写出的恢复命令。已经开始写出的命令会写完，随后下一句即可建流。
 
 OPUS使用随APK静态链接的libopus，输入仍为48k立体声，编码前下混为单声道，24k路径保留跨调用转换相位；不依赖Android私有`libopus.so`。每条流独立连接ID、流密钥、nonce、序号、采样时钟及同步socket。SETUP不虚构AAC的sr/ct/spf字段，延迟从对应`audioLatencies.outputLatencyMicros`读取。导航命令沿固件`durationMs=100.0`，duck volume=-12.0、unduck volume=0.2。
 

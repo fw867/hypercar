@@ -78,6 +78,7 @@ pub struct Input {
     lanes:[Mutex<Pending>;2],supported:AtomicU8,media_epoch:AtomicU64,wake:Notify,user_intent:Mutex<Option<std::time::Instant>>,
     shared_voice_wait:AtomicBool,
     navigation_epoch: watch::Sender<u64>,
+    navigation_pcm_epoch: watch::Sender<u64>,
     realtime_playback: watch::Sender<RealtimePlayback>,
     realtime_grant_wake: Notify,
     pub(crate) buffered_owner: std::sync::OnceLock<tokio::sync::watch::Receiver<crate::buffered_ownership::Ownership>>,
@@ -126,6 +127,14 @@ impl Input {
             remain.push(data,rate,channels,48000,samples);
             let overflow=samples.len().saturating_sub(cap);
             if overflow>0 {samples.drain(..overflow);}
+            if kind == Kind::Navigation && route == Route::Independent && !samples.is_empty() {
+                let epoch = pending.epoch;
+                self.navigation_pcm_epoch.send_if_modified(|current| {
+                    if *current == epoch { return false; }
+                    *current = epoch;
+                    true
+                });
+            }
         }
         drop(pending);self.wake.notify_waiters();route
     }
@@ -606,13 +615,14 @@ pub(crate) struct NavigationAudioGrant {
     lease: crate::modes::NavigationAudioLease,
     prompt_epoch: u64,
     current_prompt: watch::Receiver<u64>,
+    queued_prompt: watch::Receiver<u64>,
     stop: Arc<Stop>,
 }
 impl NavigationAudioGrant {
     fn valid(&self) -> bool { self.lease.valid(&self.resource.modes.lock()) }
 
     pub(crate) fn while_valid<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
-        self.while_valid_if(|_| true, write)
+        self.while_valid_if(|_| true, || self.while_current_prompt(write)).flatten()
     }
 
     fn while_valid_if<T>(&self, allowed: impl FnOnce(&crate::modes::Modes) -> bool, write: impl FnOnce() -> T) -> Option<T> {
@@ -625,22 +635,82 @@ impl NavigationAudioGrant {
         (modes.phone_entity() == 0 && modes.media_rebuild_epoch().is_some()).then(|| modes.call_audio_epochs())
     }
 
-    async fn restore_realtime_gain(&self, restore: crate::aux_setup::VolumeRestore<'_>, epochs: (u64, u64)) {
+    fn with_media_sender<T>(&self, pipeline: &Mutex<crate::pipeline::Pipeline>, media_type: Option<i64>,
+        run: impl FnOnce() -> T) -> Option<T> {
+        // The call holds this transition while it retires or negotiates the
+        // sender. The media worker publishes the replacement after Install.
+        let transition = self.stop.main_transition.try_lock().ok()?;
+        if transition.call_media_paused || media_type.is_none() || pipeline.lock().main_audio_stream_type != media_type {
+            return None;
+        }
+        Some(run())
+    }
+
+    fn current_media_gain_epochs(&self, pipeline: &Mutex<crate::pipeline::Pipeline>, media_type: Option<i64>)
+        -> Option<(u64, u64)> {
+        self.with_media_sender(pipeline, media_type, || Self::media_gain_epochs(&self.resource.modes.lock())).flatten()
+    }
+
+    fn while_current_prompt<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        let prompt = self.current_prompt.borrow();
+        (*prompt == self.prompt_epoch && !self.stop.requested.load(Ordering::Acquire)).then(write)
+    }
+
+    async fn wait_for_prompt_end(&self) {
+        tokio::select! {
+            _ = self.wait_for_next_prompt() => (),
+            _ = self.stop.wait() => (),
+            _ = self.resource.control.wait_for_session_end() => (),
+        }
+    }
+
+    async fn wait_for_next_prompt(&self) {
+        let mut prompt = self.current_prompt.clone();
+        if prompt.wait_for(|epoch| *epoch != self.prompt_epoch).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    async fn wait_for_next_prompt_pcm(&self) {
+        let mut queued = self.queued_prompt.clone();
+        if queued.wait_for(|epoch| *epoch != self.prompt_epoch).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    async fn restore_realtime_gain(&self, restore: crate::aux_setup::VolumeRestore<'_>, epochs: (u64, u64),
+        pipeline: &Mutex<crate::pipeline::Pipeline>, media_type: Option<i64>)
+        -> Result<(), crate::rtsp::RequestError> {
         let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
-            self.while_valid_if(|modes| Self::media_gain_epochs(modes) == Some(epochs), || {
-                let prompt = self.current_prompt.borrow();
-                (*prompt == self.prompt_epoch && !self.stop.requested.load(Ordering::Acquire)).then(write)
+            self.with_media_sender(pipeline, media_type, || {
+                self.while_valid_if(|modes| Self::media_gain_epochs(modes) == Some(epochs),
+                    || self.while_current_prompt(write)).flatten()
             }).flatten()
         };
-        let mut prompt = self.current_prompt.clone();
-        let cancel = async {
-            tokio::select! {
-                _ = prompt.wait_for(|epoch| *epoch != self.prompt_epoch) => (),
-                _ = self.stop.wait() => (),
-                _ = self.resource.control.wait_for_session_end() => (),
+        restore.restore_realtime_gain(&self.resource.control, &check, self.wait_for_prompt_end()).await
+    }
+
+    fn resume_gain_after_interruption(&self, params: AirplayParams, media_type: Option<i64>) {
+        let grant = self.clone();
+        crate::callback_context::spawn(async move {
+            let restore = crate::aux_setup::VolumeRestore::for_session(&params, Kind::Navigation, media_type)
+                .with_phone_gain(true);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = grant.wait_for_prompt_end() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => (),
+                }
+                if grant.while_valid(|| ()).is_none() || !restore.can_restore_realtime_gain(&grant.resource.control) { return; }
+                let epochs = grant.current_media_gain_epochs(&params.pipeline, media_type);
+                if let Some(epochs) = epochs {
+                    let result = grant.restore_realtime_gain(restore, epochs, &params.pipeline, media_type).await;
+                    if !matches!(result, Err(crate::rtsp::RequestError::Withdrawn)) {
+                        return;
+                    }
+                }
             }
-        };
-        restore.restore_realtime_gain(&self.resource.control, &check, cancel).await;
+        });
     }
 }
 
@@ -672,7 +742,6 @@ impl NavigationGain {
         let (mut alive, lifetime) = oneshot::channel();
         let worker = crate::callback_context::spawn(async move {
             let control = &session.control;
-            let restore = crate::aux_setup::VolumeRestore::for_session(&session.params, Kind::Navigation, None);
             let mut ownership = control.buffered_ownership.subscribe();
             loop {
                 let desired = {
@@ -682,12 +751,29 @@ impl NavigationGain {
                 let mut retry = Duration::from_millis(100);
                 if let Some(duck) = desired.filter(|desired| *desired != receiver_ducked) {
                     let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| grant.while_valid_if(
-                        |modes| !alive.is_closed() && modes.phone_entity() == 0 && needs_receiver_duck(modes) == duck, write);
-                    let (result, started) = restore.change_gain(control, duck, "main_audio_handoff", Some(&check)).await;
+                        |modes| modes.phone_entity() == 0 && needs_receiver_duck(modes) == duck,
+                        || grant.while_current_prompt(write)).flatten();
+                    let media_type = session.media_codec.lock().map(AudioCodec::stream_type);
+                    let restore = crate::aux_setup::VolumeRestore::for_session(&session.params, Kind::Navigation, media_type);
+                    let cancel = async {
+                        tokio::select! {
+                            _ = alive.closed() => (),
+                            _ = grant.wait_for_prompt_end() => (),
+                        }
+                    };
+                    let (result, started) = restore.change_gain_until(control, duck, &check, cancel).await;
                     match result {
                         Ok(()) => {
                             receiver_ducked = duck;
-                            if !duck { restore.clear(control.trace_id()); }
+                            if !duck && !restore.with_phone_gain(true).restores_realtime_gain() { restore.clear(control.trace_id()); }
+                        }
+                        Err(crate::rtsp::RequestError::Withdrawn) if started => {
+                            // The ordered cleanup can restore a written handoff duck.
+                            // With realtime media, an unconfirmed unduck can be
+                            // retried after the overlay releases.
+                            if duck || restore.with_phone_gain(true).restores_realtime_gain() {
+                                receiver_ducked = duck;
+                            }
                         }
                         Err(crate::rtsp::RequestError::Withdrawn) => (),
                         Err(error) => {
@@ -1370,14 +1456,29 @@ impl Cleanup {
             let restore = crate::aux_setup::VolumeRestore::for_session(&session.params,kind,media_type)
                 .with_phone_gain(self.phone_handles_gain);
             let realtime_gain = match &self.lease {
-                Some(Lease::Navigation(grant)) if !stopping && restore.restores_realtime_gain(media_type) &&
-                    !session.params.desktop_receiver && !crate::airplay::is_diplay_receiver(&session.info) =>
-                    NavigationAudioGrant::media_gain_epochs(&session.resource.modes.lock()).map(|epochs| (grant, epochs)),
+                Some(Lease::Navigation(grant)) if !stopping && restore.restores_realtime_gain() =>
+                    Some((grant, grant.current_media_gain_epochs(&session.params.pipeline, media_type))),
                 _ => None,
             };
-            if let Err(error)=crate::aux_setup::close(&session.control,kind,&mut self.close_state,restore).await {crate::emit_log(&format!("AUX-AUDIO: {:?} pending stream cleanup: {error}",kind));return false;}
+            let next_prompt = async {
+                if let Some(Lease::Navigation(grant)) = &self.lease {
+                    grant.wait_for_next_prompt_pcm().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            if let Err(error)=crate::aux_setup::close_before_next_prompt(&session.control,kind,&mut self.close_state,restore,next_prompt).await {crate::emit_log(&format!("AUX-AUDIO: {:?} pending stream cleanup: {error}",kind));return false;}
             self.close=false;allocated[index(kind)].store(false,Ordering::Release);
-            if let Some((grant, epochs)) = realtime_gain { grant.restore_realtime_gain(restore, epochs).await; }
+            if let Some((grant, epochs)) = realtime_gain {
+                let interrupted = match epochs {
+                    Some(epochs) => matches!(grant.restore_realtime_gain(restore, epochs, &session.params.pipeline, media_type).await,
+                        Err(crate::rtsp::RequestError::Withdrawn)),
+                    None => true,
+                };
+                if interrupted && grant.while_valid(|| ()).is_some() {
+                    grant.resume_gain_after_interruption(session.params.clone(), media_type);
+                }
+            }
         }
         if let Some((input, id)) = self.shared_input {
             if let Err(error) = mic_probe::close(&session.control, input, id).await {
@@ -1409,7 +1510,8 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
             let lease = session.resource.modes.lock().navigation_audio()
                 .ok_or_else(||StartError::Refused("receiver owns navigation".into()))?;
             Lease::Navigation(NavigationAudioGrant { resource: session.resource.clone(), lease,
-                prompt_epoch: epoch, current_prompt: input.navigation_epoch.subscribe(), stop: stop.clone() })
+                prompt_epoch: epoch, current_prompt: input.navigation_epoch.subscribe(),
+                queued_prompt: input.navigation_pcm_epoch.subscribe(), stop: stop.clone() })
         }
     };
     cleanup.lease=Some(lease.clone());
@@ -1433,17 +1535,29 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
         .then(|| needs_receiver_duck(&session.resource.modes.lock()));
     cleanup.phone_handles_gain = receiver_duck == Some(false);
     let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| navigation.and_then(|grant| grant.while_valid_if(
-        |modes| receiver_duck.is_none_or(|duck| duck == needs_receiver_duck(modes)), write));
+        |modes| receiver_duck.is_none_or(|duck| duck == needs_receiver_duck(modes)),
+        || grant.while_current_prompt(write)).flatten());
     let check = navigation.map(|_| &check as crate::rtsp::CheckedWrite<'_>);
+    let cancel = async {
+        match navigation {
+            Some(grant) => grant.wait_for_prompt_end().await,
+            None => std::future::pending().await,
+        }
+    };
     let media_type = session.media_codec.lock().map(AudioCodec::stream_type);
     let restore = crate::aux_setup::VolumeRestore::for_session(&session.params,kind,media_type)
         .with_phone_gain(cleanup.phone_handles_gain);
-    match crate::aux_setup::open(&session.control,&session.factory,&session.params,&session.shared,&session.info,kind,check,restore).await {
+    match crate::aux_setup::open(&session.control,&session.factory,&session.params,&session.shared,&session.info,kind,check,restore,cancel).await {
         Ok(mut output)=>{
             if !lease.valid(session) {
                 drop(output);cleanup.close=true;
                 cleanup.run(kind,session,commands,allocated,false).await;
                 return Err(StartError::Refused("resource changed during SETUP".into()));
+            }
+            if navigation.is_some_and(|grant| grant.while_current_prompt(|| ()).is_none()) {
+                drop(output);cleanup.close=true;
+                cleanup.run(kind,session,commands,allocated,stop.requested.load(Ordering::Acquire)).await;
+                return Err(StartError::NavigationDeferred);
             }
             if kind==Kind::Speech {output.set_ownership(session.resource.owned.clone());}
             if let Some(grant) = navigation { output.set_navigation_grant(grant.clone()); }

@@ -22,8 +22,7 @@ internal object CarLifeSourcePolicy {
     fun allowsCallAudio(source: String, systemCallAudio: Boolean) =
         source == "carwith" || source == "system_carlife" && systemCallAudio
 
-    fun allowsBmwSelfCallAudio(source: String, profile: HeadUnitProfile, enabled: Boolean) =
-        enabled && source == "car_ui" && profile.id == HeadUnitProfiles.BMW_ID85.id
+    fun allowsSelfCallAudio(source: String, enabled: Boolean) = enabled && source == "car_ui"
 
     fun shouldReopen(source: String, startup: Boolean) =
         source == "carwith" || source == "system_carlife" && startup
