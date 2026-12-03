@@ -787,7 +787,8 @@ impl Drop for Commands {
 impl Commands {
     pub(crate) fn new(info: &Value, reply: &Value, session: Arc<ScreenSession>, since: Instant, map_context: bool,
         tasks: &mut Vec<tokio::task::JoinHandle<()>>) -> Self {
-        Self::with_source_since(info, reply, session, since, tasks, Display::source_available, Encoder::open, Encoder::map_status, map_context)
+        Self::with_source_since(info, reply, session, since, tasks, Display::source_available, Encoder::open, Encoder::map_status,
+            map_context.then_some(foreground_map_entry))
     }
 
     #[cfg(test)]
@@ -795,12 +796,12 @@ impl Commands {
         tasks: &mut Vec<tokio::task::JoinHandle<()>>, available: fn(&Display) -> bool,
         open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus,
     ) -> Self {
-        Self::with_source_since(info, reply, session, Instant::now(), tasks, available, open_source, map_status, false)
+        Self::with_source_since(info, reply, session, Instant::now(), tasks, available, open_source, map_status, None)
     }
 
     fn with_source_since<S: MapSource>(info: &Value, reply: &Value, session: Arc<ScreenSession>, since: Instant,
         tasks: &mut Vec<tokio::task::JoinHandle<()>>, available: fn(&Display) -> bool,
-        open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus, map_context: bool,
+        open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus, foreground: Option<fn() -> i64>,
     ) -> Self {
         let ids: Vec<_> = info.get("displays").and_then(Value::as_array).into_iter().flatten()
             .filter(|d| kind(d)==Some(111)).filter_map(|d| uuid_text(d.get("uuid")))
@@ -826,11 +827,14 @@ impl Commands {
                 map_options: initial_map,
                 ..Default::default()
             });
-            if map_context && matches!(displays.as_slice(), [display] if display.bmw_instrument) {
-                tasks.push(crate::callback_context::spawn(report_foreground_map(session.clone(), rx.clone(),
-                    foreground_map_entry, Duration::from_millis(300))));
-            }
-            tasks.push(crate::callback_context::spawn(run(displays,session,rx,open_source,map_status)));
+            let map_context = foreground.filter(|_| matches!(displays.as_slice(), [display] if display.bmw_instrument))
+                .map(|foreground| {
+                    let (ack, received) = watch::channel(None);
+                    tasks.push(crate::callback_context::spawn(report_foreground_map::<S>(session.clone(), rx.clone(),
+                        foreground, Duration::from_millis(300), Some(ack))));
+                    ForegroundMapContext { foreground, received }
+                });
+            tasks.push(crate::callback_context::spawn(run(displays,session,rx,open_source,map_status,map_context)));
             Self { ids, ingress: Some(ingress) }
         } else {
             ingress.disable();
@@ -982,6 +986,18 @@ struct EarlyGuidanceSuggestion {
     connection: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ForegroundMapAck {
+    entry: i64,
+    connection: u64,
+    route: Option<u64>,
+}
+
+struct ForegroundMapContext {
+    foreground: fn() -> i64,
+    received: watch::Receiver<Option<ForegroundMapAck>>,
+}
+
 #[derive(Default)]
 struct SuggestionState {
     active_round: Option<u64>,
@@ -991,6 +1007,7 @@ struct SuggestionState {
     last_suggested_route: Option<u64>,
     suggested_while_guiding: bool,
     early_guidance: Option<EarlyGuidanceSuggestion>,
+    suggested_after_context: Option<(u64, ForegroundMapAck)>,
 }
 
 impl SuggestionState {
@@ -1062,7 +1079,8 @@ impl SuggestionState {
 }
 
 async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, mut rx: watch::Receiver<Request>,
-                           open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus) {
+    open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus,
+    mut map_context: Option<ForegroundMapContext>) {
     let suggestion_target = displays.iter().find(|display| !display.suggest_urls.is_empty());
     let mut suggestion = SuggestionState::default();
     let mut image_probe = None;
@@ -1075,6 +1093,7 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
     let mut reported_no_selection = false;
     while session.session_is_live() {
         let desired = rx.borrow_and_update().clone();
+        let context_ack = map_context.as_mut().and_then(|context| *context.received.borrow_and_update());
         if let Some((cseq, sent_at)) = selection_notice {
             if desired.has_live_grant() || desired.selection != 0 {
                 selection_notice = None;
@@ -1149,10 +1168,21 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                 let phase = bmw_ic.then(S::projected_route).flatten()
                     .and_then(|route| instrument_phase(&session.control, route));
                 let needs_hint = suggestion.suggested_round != Some(status.round) || suggestion.phase_changed(phase);
-                if let Some((connection, confirmation_retry)) = (needs_hint || suggestion.early_guidance.is_some())
+                let matching_context = |context: &ForegroundMapContext, ack: Option<ForegroundMapAck>, connection| {
+                    let Some(NavigationPhase::Guiding { route, .. }) = phase else { return None; };
+                    let ack = ack?;
+                    (ack.connection == connection && ack.route.is_none_or(|known| known == route) &&
+                        suggestion.suggested_after_context.is_none_or(|(last_route, last_ack)|
+                            last_route != route && last_ack != ack) &&
+                        (context.foreground)() == ack.entry).then_some((route, ack))
+                };
+                if let Some((connection, confirmation_retry)) =
+                    (needs_hint || suggestion.early_guidance.is_some() || context_ack.is_some())
                     .then(|| current_main_connection(&session)).flatten().and_then(|connection| {
                         let confirmation_retry = suggestion.confirmation_retry(status.round, connection, phase);
-                        (needs_hint || confirmation_retry).then_some((connection, confirmation_retry))
+                        let context_retry = map_context.as_ref().is_some_and(|context|
+                            matching_context(context, context_ack, connection).is_some());
+                        (needs_hint || confirmation_retry || context_retry).then_some((connection, confirmation_retry))
                     }) {
                     let probe = image_probe.get_or_insert_with(|| {
                         let display = suggest_display.clone();
@@ -1170,6 +1200,7 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                     };
                     image_probe = None;
                     if let Some((sampled_card, at)) = result.filter(|(sampled_card, _)| *sampled_card == card) {
+                        let covered_context = parking_lot::Mutex::new(None);
                         let check = |write: &mut dyn FnMut() -> io::Result<usize>| {
                             let nav_modes = if bmw_ic { session.control.bound_modes() } else { None };
                             with_current_main_modes(&session, connection, nav_modes, |modes| {
@@ -1179,13 +1210,31 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                                 // Hold the selection only around the nonblocking write.
                                 let current = rx.borrow();
                                 if current.selection != desired.selection || current.has_live_grant() { return None; }
-                                if bmw_ic { write_instrument_hint::<S>(&session.control, modes, phase, write) }
-                                else { Some(write()) }
+                                if !bmw_ic { return Some(write()); }
+                                // A context reply can arrive while sampling or waiting for the writer.
+                                // Keep the latest reply stable through the first nonblocking write.
+                                let received = map_context.as_ref().map(|context| context.received.borrow());
+                                let covered = map_context.as_ref().and_then(|context|
+                                    matching_context(context, received.as_deref().copied().flatten(), connection));
+                                if covered.is_none() && !needs_hint && !confirmation_retry { return None; }
+                                let result = write_instrument_hint::<S>(&session.control, modes, phase, write);
+                                if covered.is_some() && result.as_ref().is_some_and(|result|
+                                    result.as_ref().is_ok_and(|count| *count > 0)) {
+                                    *covered_context.lock() = covered;
+                                }
+                                result
                             }).flatten()
                         };
                         let (started, cseq) = suggest_ui(&session, &suggest_display.suggest_urls, &check).await;
                         if started {
                             suggestion.mark_suggested(status.round, connection, phase);
+                            if let Some((route, ack)) = covered_context.into_inner() {
+                                suggestion.suggested_after_context = Some((route, ack));
+                                if !needs_hint && !confirmation_retry {
+                                    crate::emit_log(&format!("CLUSTER: RTSP#{} repeated BMW map suggestion after map context CSeq={cseq:?} route={route}",
+                                        session.control.trace_id()));
+                                }
+                            }
                             if let (true, Some(cseq), Some(NavigationPhase::Guiding { route, .. })) =
                                 (confirmation_retry, cseq, phase) {
                                 crate::emit_log(&format!("CLUSTER: RTSP#{} repeated BMW map suggestion after navigation confirmation CSeq={cseq} route={route}",
@@ -1270,6 +1319,12 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
         }
         tokio::select! {
             changed = rx.changed() => if changed.is_err() { return; },
+            _ = async {
+                match map_context.as_mut() {
+                    Some(context) if context.received.has_changed().is_ok() => { let _ = context.received.changed().await; }
+                    _ => std::future::pending().await,
+                }
+            } => (),
             _ = tokio::time::sleep_until(retry_at.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(1))),
                 if pending_cleanup.is_some() || suggestion_target.is_some() || rx.borrow().has_live_grant() => (),
         }
@@ -1281,23 +1336,28 @@ fn foreground_map_entry() -> i64 {
     crate::with_env(|env| env.call_method(bridge.as_obj(), "clusterMapForegroundEntry", "()J", &[])?.j()).unwrap_or(0)
 }
 
-async fn report_foreground_map(session: Arc<ScreenSession>, rx: watch::Receiver<Request>,
-    foreground: impl Fn() -> i64 + Sync, interval: Duration) {
+async fn report_foreground_map<S: MapSource>(session: Arc<ScreenSession>, rx: watch::Receiver<Request>,
+    foreground: impl Fn() -> i64 + Sync, interval: Duration, ack: Option<watch::Sender<Option<ForegroundMapAck>>>) {
     let body = bplist::encode(&Value::dict(vec![("type", Value::str("changeUIContext")),
         ("params", Value::dict(vec![("url", Value::str("maps:"))]))]));
-    let mut reported = 0;
-    let mut retried_before_write = 0;
+    let mut reported = None;
+    let mut retried_before_write = None;
     loop {
         tokio::time::sleep(interval).await;
         if rx.has_changed().is_err() || !session.session_is_live() { return; }
         let entry = foreground();
-        if entry <= 0 || entry == reported { continue; }
+        if entry <= 0 { continue; }
         let Some(connection) = current_main_connection(&session) else { continue; };
+        let context = (entry, connection);
+        if reported == Some(context) { continue; }
         let selection = {
             let current = rx.borrow();
             if current.selection != 0 && !current.has_live_grant() { continue; }
             current.selection
         };
+        // Bind to a known route when possible. The accepted map context is still
+        // useful when the route source temporarily has no generation to report.
+        let route = (selection == 0 && ack.is_some()).then(S::projected_route).flatten().flatten();
         let started = AtomicBool::new(false);
         let check = |write: &mut dyn FnMut() -> io::Result<usize>| {
             with_current_main(&session, connection, || {
@@ -1314,19 +1374,22 @@ async fn report_foreground_map(session: Arc<ScreenSession>, rx: watch::Receiver<
                 let status = crate::resource_trace::validate_ack("MAP_CONTEXT", &reply);
                 crate::emit_log(&format!("CLUSTER: RTSP#{} changeUIContext maps: CSeq={:?} RTSP={} ack={status:?}",
                     session.control.trace_id(), reply.cseq(), reply.status()));
+                if let (Ok(()), 0, Some(ack)) = (status, selection, &ack) {
+                    ack.send_replace(Some(ForegroundMapAck { entry, connection, route }));
+                }
             }
             Err(crate::rtsp::RequestError::Withdrawn) => continue,
             Err(error) => {
                 let written = started.load(Ordering::Acquire);
                 crate::emit_log(&format!("CLUSTER: RTSP#{} changeUIContext maps: started={written} {error}", session.control.trace_id()));
-                if !written && retried_before_write != entry && !session.control.is_closed() {
-                    retried_before_write = entry;
+                if !written && retried_before_write != Some(context) && !session.control.is_closed() {
+                    retried_before_write = Some(context);
                     continue;
                 }
             }
         }
-        // A rejection or uncertain delivery must not repeat on the same page.
-        reported = entry;
+        // A rejection or uncertain delivery must not repeat on the same connection and page.
+        reported = Some(context);
     }
 }
 
@@ -2005,8 +2068,8 @@ mod tests {
         let (selection, rx) = watch::channel(Request::default());
         let entry = Arc::new(AtomicI64::new(0));
         let observed = entry.clone();
-        let worker = tokio::spawn(report_foreground_map(f.session.clone(), rx, move || observed.load(Ordering::Acquire),
-            Duration::from_millis(10)));
+        let worker = tokio::spawn(report_foreground_map::<FixtureMap>(f.session.clone(), rx, move || observed.load(Ordering::Acquire),
+            Duration::from_millis(10), None));
         assert!(timeout(Duration::from_millis(50), f.car.read_u8()).await.is_err());
         for revision in [1, 3] {
             entry.store(revision, Ordering::Release);
@@ -2041,8 +2104,8 @@ mod tests {
             let (selection, rx) = watch::channel(Request::default());
             let entry = Arc::new(AtomicI64::new(1));
             let observed = entry.clone();
-            let worker = tokio::spawn(report_foreground_map(f.session.clone(), rx, move || observed.load(Ordering::Acquire),
-                Duration::from_millis(10)));
+            let worker = tokio::spawn(report_foreground_map::<FixtureMap>(f.session.clone(), rx, move || observed.load(Ordering::Acquire),
+                Duration::from_millis(10), None));
             timeout(Duration::from_secs(1), async {
                 while channel.last_cseq_for_test() == before { tokio::task::yield_now().await; }
             }).await.unwrap();
@@ -2130,6 +2193,204 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn bmw_repeats_the_mixed_route_hint_once_after_foreground_context() {
+        use crate::screen_resource::tests::{read, reply};
+        use std::sync::atomic::AtomicI64;
+        use tokio::{io::AsyncReadExt, time::timeout};
+
+        static ENTRY: AtomicI64 = AtomicI64::new(0);
+        struct MixedRouteMap;
+        impl MapSource for MixedRouteMap {
+            fn sample(&self, _: Sample) -> Option<Vec<u8>> { Some(SAMPLE.to_vec()) }
+            fn projected_route() -> Option<Option<u64>> { Some(Some(7)) }
+        }
+
+        let (mut f, info, _main, _peer) = fixture_with_live_main_display(true, BMW_IC_UUID, Offer::BmwInstrument).await;
+        let modes = Arc::new(parking_lot::Mutex::new(crate::modes::Modes::initial()));
+        f.session.control.bind_modes(modes.clone());
+        f.session.control.set_unclaimed_hud_route(Some(7), modes.lock().navigation_receiver_epoch());
+        let mut workers = Vec::new();
+        let commands = Commands::with_source_since(&info, &accepted_alt_screen(), f.session.clone(), Instant::now(),
+            &mut workers, |_| true, |_, _, _| Some(MixedRouteMap), ready_map, Some(|| ENTRY.load(Ordering::Acquire)));
+        let hint = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        assert_eq!(bplist::parse(&hint.body).unwrap().get("type").and_then(Value::as_str), Some("suggestUI"));
+        reply(&mut f.car, &hint, 200, &[]).await;
+
+        ENTRY.store(1, Ordering::Release);
+        let context = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        assert_eq!(bplist::parse(&context.body).unwrap().get("type").and_then(Value::as_str), Some("changeUIContext"));
+        let rejection = bplist::encode(&Value::dict(vec![("status", Value::int(-1))]));
+        reply(&mut f.car, &context, 200, &rejection).await;
+        assert!(timeout(Duration::from_millis(400), f.car.read_u8()).await.is_err());
+
+        ENTRY.store(2, Ordering::Release);
+        let context = read(&mut f.car).await;
+        ENTRY.store(0, Ordering::Release);
+        reply(&mut f.car, &context, 200, &[]).await;
+        assert!(timeout(Duration::from_millis(400), f.car.read_u8()).await.is_err());
+
+        // The original hint preceded a main-screen loss. Use the newly opened connection.
+        f.session.params.pipeline.lock().main_video_connection.as_mut().unwrap().id += 1;
+        ENTRY.store(3, Ordering::Release);
+        let context = read(&mut f.car).await;
+        assert_eq!(bplist::parse(&context.body).unwrap().get("type").and_then(Value::as_str), Some("changeUIContext"));
+        assert!(timeout(Duration::from_millis(400), f.car.read_u8()).await.is_err());
+        reply(&mut f.car, &context, 200, &[]).await;
+        let retried = timeout(Duration::from_secs(3), read(&mut f.car)).await
+            .expect("the accepted map context must allow a second suggestion for the existing mixed route");
+        assert_eq!(retried.body, hint.body);
+        reply(&mut f.car, &retried, 200, &[]).await;
+
+        ENTRY.store(4, Ordering::Release);
+        let context = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        assert_eq!(bplist::parse(&context.body).unwrap().get("type").and_then(Value::as_str), Some("changeUIContext"));
+        reply(&mut f.car, &context, 200, &[]).await;
+        assert!(timeout(Duration::from_millis(1200), f.car.read_u8()).await.is_err());
+        assert!(!f.session.control.confirmed_navigation(7));
+        drop(commands);
+        for worker in workers { worker.await.unwrap(); }
+    }
+
+    #[tokio::test]
+    async fn bmw_retries_the_same_page_after_main_reconnect_or_delayed_route_eligibility() {
+        use crate::screen_resource::tests::{read, reply};
+        use std::sync::atomic::AtomicI64;
+        use tokio::{io::AsyncReadExt, time::timeout};
+
+        static ENTRY: AtomicI64 = AtomicI64::new(0);
+        struct MixedRouteMap;
+        impl MapSource for MixedRouteMap {
+            fn sample(&self, _: Sample) -> Option<Vec<u8>> { Some(SAMPLE.to_vec()) }
+            fn projected_route() -> Option<Option<u64>> { Some(Some(7)) }
+        }
+
+        for wait_for_route in [false, true] {
+            ENTRY.store(0, Ordering::Release);
+            let (mut f, info, _main, _peer) = fixture_with_live_main_display(true, BMW_IC_UUID, Offer::BmwInstrument).await;
+            let modes = Arc::new(parking_lot::Mutex::new(crate::modes::Modes::initial()));
+            f.session.control.bind_modes(modes.clone());
+            let epoch = modes.lock().navigation_receiver_epoch();
+            f.session.control.set_unclaimed_hud_route(Some(7), epoch);
+            let mut workers = Vec::new();
+            let commands = Commands::with_source_since(&info, &accepted_alt_screen(), f.session.clone(), Instant::now(),
+                &mut workers, |_| true, |_, _, _| Some(MixedRouteMap), ready_map, Some(|| ENTRY.load(Ordering::Acquire)));
+            let hint = read(&mut f.car).await;
+            assert_eq!(bplist::parse(&hint.body).unwrap().get("type").and_then(Value::as_str), Some("suggestUI"));
+            reply(&mut f.car, &hint, 200, &[]).await;
+
+            if wait_for_route {
+                f.session.control.set_unclaimed_hud_route(None, epoch);
+            }
+            ENTRY.store(1, Ordering::Release);
+            let context = read(&mut f.car).await;
+            assert_eq!(bplist::parse(&context.body).unwrap().get("type").and_then(Value::as_str), Some("changeUIContext"));
+            if !wait_for_route {
+                f.session.params.pipeline.lock().main_video_connection.as_mut().unwrap().id += 1;
+            }
+            reply(&mut f.car, &context, 200, &[]).await;
+
+            if wait_for_route {
+                assert!(timeout(Duration::from_millis(400), f.car.read_u8()).await.is_err());
+                f.session.control.set_unclaimed_hud_route(Some(7), epoch);
+            } else {
+                let reopened_context = read(&mut f.car).await;
+                assert_eq!(reopened_context.body, context.body);
+                assert!(timeout(Duration::from_millis(400), f.car.read_u8()).await.is_err());
+                reply(&mut f.car, &reopened_context, 200, &[]).await;
+            }
+            let retry = read(&mut f.car).await;
+            assert_eq!(retry.body, hint.body);
+            reply(&mut f.car, &retry, 200, &[]).await;
+            drop(commands);
+            for worker in workers { worker.await.unwrap(); }
+        }
+    }
+
+    #[tokio::test]
+    async fn bmw_counts_the_first_hint_written_after_a_context_ack() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, time::timeout};
+
+        static PROBING: AtomicBool = AtomicBool::new(false);
+        static RESUME: AtomicBool = AtomicBool::new(false);
+        struct PausedImage;
+        impl MapSource for PausedImage {
+            fn sample(&self, _: Sample) -> Option<Vec<u8>> { Some(SAMPLE.to_vec()) }
+            fn projected_route() -> Option<Option<u64>> { Some(Some(7)) }
+            fn has_image(_: &Display, _: u64) -> bool {
+                PROBING.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !RESUME.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                RESUME.load(Ordering::Acquire)
+            }
+        }
+
+        let (mut f, _, _main, _peer) = fixture_with_live_main_display(true, BMW_IC_UUID, Offer::BmwInstrument).await;
+        let modes = Arc::new(parking_lot::Mutex::new(crate::modes::Modes::initial()));
+        f.session.control.bind_modes(modes.clone());
+        f.session.control.set_unclaimed_hud_route(Some(7), modes.lock().navigation_receiver_epoch());
+        let display = f.session.control.cluster_display.get().unwrap()[0].clone();
+        let (commands, rx) = test_commands(Instant::now());
+        let (ack, received) = watch::channel(None);
+        let worker = tokio::spawn(run(vec![display], f.session.clone(), rx, |_, _, _| Some(PausedImage), ready_map,
+            Some(ForegroundMapContext { foreground: || 1, received })));
+        timeout(Duration::from_secs(2), async {
+            while !PROBING.load(Ordering::Acquire) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        ack.send_replace(Some(ForegroundMapAck { entry: 1, connection: 47, route: Some(7) }));
+        RESUME.store(true, Ordering::Release);
+        let hint = read(&mut f.car).await;
+        assert_eq!(bplist::parse(&hint.body).unwrap().get("type").and_then(Value::as_str), Some("suggestUI"));
+        reply(&mut f.car, &hint, 200, &[]).await;
+        assert!(timeout(Duration::from_millis(1400), f.car.read_u8()).await.is_err(),
+            "the suggestion first written after the acknowledgement already covers this context");
+        drop(commands);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bmw_retains_the_context_ack_while_the_route_is_unavailable() {
+        use crate::screen_resource::tests::{read, reply};
+        use std::sync::atomic::{AtomicI64, AtomicU64};
+        use tokio::time::timeout;
+
+        static ENTRY: AtomicI64 = AtomicI64::new(0);
+        static ROUTE: AtomicU64 = AtomicU64::new(7);
+        struct RestoredRoute;
+        impl MapSource for RestoredRoute {
+            fn sample(&self, _: Sample) -> Option<Vec<u8>> { Some(SAMPLE.to_vec()) }
+            fn projected_route() -> Option<Option<u64>> {
+                let route = ROUTE.load(Ordering::Acquire);
+                Some((route != 0).then_some(route))
+            }
+        }
+
+        let (mut f, info, _main, _peer) = fixture_with_live_main_display(true, BMW_IC_UUID, Offer::BmwInstrument).await;
+        let modes = Arc::new(parking_lot::Mutex::new(crate::modes::Modes::initial()));
+        f.session.control.bind_modes(modes.clone());
+        f.session.control.set_unclaimed_hud_route(Some(7), modes.lock().navigation_receiver_epoch());
+        let mut workers = Vec::new();
+        let commands = Commands::with_source_since(&info, &accepted_alt_screen(), f.session.clone(), Instant::now(),
+            &mut workers, |_| true, |_, _, _| Some(RestoredRoute), ready_map, Some(|| ENTRY.load(Ordering::Acquire)));
+        let hint = read(&mut f.car).await;
+        assert_eq!(bplist::parse(&hint.body).unwrap().get("type").and_then(Value::as_str), Some("suggestUI"));
+        reply(&mut f.car, &hint, 200, &[]).await;
+        ROUTE.store(0, Ordering::Release);
+        ENTRY.store(1, Ordering::Release);
+        let context = read(&mut f.car).await;
+        assert_eq!(bplist::parse(&context.body).unwrap().get("type").and_then(Value::as_str), Some("changeUIContext"));
+        ROUTE.store(7, Ordering::Release);
+        reply(&mut f.car, &context, 200, &[]).await;
+        let retried = timeout(Duration::from_secs(3), read(&mut f.car)).await
+            .expect("the existing route must retry after its source becomes available again");
+        assert_eq!(retried.body, hint.body);
+        reply(&mut f.car, &retried, 200, &[]).await;
+        drop(commands);
+        for worker in workers { worker.await.unwrap(); }
+    }
     #[tokio::test]
     async fn instrument_phase_uses_the_mixed_route_with_no_audio_claim() {
         let f = crate::screen_resource::tests::Fixture::new(crate::modes::Modes::initial()).await;
@@ -2257,7 +2518,7 @@ mod tests {
         f.session.control.cluster_ingress().queue("stopUI", &command(BMW_IC_UUID, ""), since, || true);
         let mut workers = Vec::new();
         let commands = Commands::with_source_since(&info, &accepted_alt_screen(), f.session.clone(), since, &mut workers,
-            |_| true, |_, _, _| Some(FixtureMap), ready_map, false);
+            |_| true, |_, _, _| Some(FixtureMap), ready_map, None);
         assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err(), "early stop must suppress the first suggestion");
 
         let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3738,7 +3999,7 @@ mod tests {
         let mut f = Fixture::new(crate::modes::Modes::initial()).await;
         let display = Display { width:64, height:48, safe:[0,0,64,48], view_areas:Vec::new(), initial_appearance:(None, None), uuid:AUX.into(), encoder_fps:2, initial_map:None, suggest_urls:Vec::new(), bmw_instrument:false };
         let (commands, rx) = test_commands(Instant::now());
-        let worker = tokio::spawn(run(vec![display], f.session.clone(), rx, |_, _, _| Some(FixtureMap), ready_map));
+        let worker = tokio::spawn(run(vec![display], f.session.clone(), rx, |_, _, _| Some(FixtureMap), ready_map, None));
         let request = command(AUX,MAP_URL);
         let pipeline = &f.session.params.pipeline;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4059,7 +4320,7 @@ mod tests {
         let second = Display { uuid: other.into(), ..first.clone() };
         let ingress = Ingress::default();
         let rx = ingress.attach_displays(vec![AUX.into(), other.into()], Instant::now(), Request::default());
-        let worker = tokio::spawn(run(vec![first, second], f.session.clone(), rx, |_, _, _| Some(FixtureMap), ready_map));
+        let worker = tokio::spawn(run(vec![first, second], f.session.clone(), rx, |_, _, _| Some(FixtureMap), ready_map, None));
         let mut byte = [0];
         assert!(timeout(Duration::from_millis(50), f.car.read(&mut byte)).await.is_err());
         ingress.queue("showUI", &command(other, MAP_URL), Instant::now(), || true);

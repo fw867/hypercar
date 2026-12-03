@@ -42,18 +42,18 @@ internal object Mfi3AccessoryVerifier {
         return field.value
     }
 
-    fun verifyCertificate(body: ByteArray): ECPublicKey {
-        return verifiedKey(parameter(body)) as? ECPublicKey ?: throw IOException("需要 MFi 3 EC 配件证书")
-    }
+    fun verifyHardwareCertificate(body: ByteArray): PublicKey = verifiedKey(parameter(body))
 
     fun proof(body: ByteArray): MfiAccessoryProof {
         fun value(parameters: ByteArray) = Iap2Csm.nonEmptyParameter(parameters, 0)?.value
             ?: throw IOException("MFi 参数 0 不完整或重复")
         val key = verifiedKey(value(body))
-        return MfiAccessoryProof(if (key is ECPublicKey) 32 else 20) { challenge, response ->
+        return MfiAccessoryProof(challengeSize(key)) { challenge, response ->
             verifyDigest(key, challenge, value(response))
         }
     }
+
+    fun challengeSize(key: PublicKey): Int = if (key is RSAPublicKey) 20 else 32
 
     fun verifySap(certificate: ByteArray, transcript: ByteArray, signature: ByteArray): Boolean {
         if (transcript.size != 64) return false
@@ -101,6 +101,10 @@ internal object Mfi3AccessoryVerifier {
             val params = PKIXParameters(issuers).apply {
                 isRevocationEnabled = false // Offline accessory link, no online revocation service.
                 if (key is ECPublicKey) addCertPathChecker(CapabilitiesChecker())
+                // Apple's hardware iAP policy checks the issuance cutoff but not the phone clock.
+                // Use the issuance date for a legacy RSA leaf under a pinned iAP issuer.
+                // PKIX still verifies the certificate signature and other constraints.
+                if (key is RSAPublicKey) date = leaf.notBefore
             }
             CertPathValidator.getInstance("PKIX").validate(factory.generateCertPath(listOf(leaf)), params)
             return key
@@ -123,7 +127,7 @@ internal object Mfi3AccessoryVerifier {
         }
     }
 
-    fun verifyResponse(key: ECPublicKey, challenge: ByteArray, body: ByteArray) {
+    fun verifyResponse(key: PublicKey, challenge: ByteArray, body: ByteArray) {
         verifyDigest(key, challenge, parameter(body))
     }
 

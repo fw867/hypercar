@@ -232,9 +232,11 @@ MGU22 的 AirTunes 450.14 在会话中的 `/info` 请求解析 `altScreenURLs`�
 
 `ICDisplay::onSuggestUiUrls` 会保存 URL 匹配结果。IC 尚未就绪时只记录建议（`0x10c3dc–0x10c438`）。`suggestStream` 也会在本机流状态为 2、3 或已有待处理操作时返回（`0x1095b8–0x109628`）。诊断记录实际发送的 URL、同一 RTSP 连接和 CSeq 的回包，以及等待 `showUI` 的结果。空字典回包不授予副屏，也不能用 HUD 的 iAP2 回执代替。
 
+在已核对的 IC 分支中，`ProjectedModeStreamCommand` 的建流分支先校验流配置，再调用 `requestStream`（`carplay 0x10e404–0x10e458 → 0x10d3a4`）。`requestStream` 根据 IC 流状态和显示选项决定是否调用 `ShowUI`（`0x10d424–0x10d568`），这里与 `suggestStream` 都未直接检查 `appStateID=3`。`AudioHandler::reportModesChanged` 通过单独的音频管理代理分发应用与资源状态（`0x20fb68–0x20fc14`）。
+
 MGU 的建议列表构造函数（`carplay 0x4a6950`）按状态提供空列表、根地址，或依次提供根地址和地图地址。HyperCar 对认证 IC 按收到的顺序选取支持的地址，同一路径只建议一次，按固件匹配规则使用裸地址；缺少整个字段时才使用配置里的两个地址兜底。可按同一 RTSP 连接比对 `/info altScreenSuggestUIURLs` 与 `map suggestion written`。前者保留已识别地址及其参数，其他值以占位符记录。
 
-盒子发送端 `xiap2` 的 `0x49378` 将主屏上下文编码为 `changeUIContext`，地址位于 `params.url`。HyperCar 在协商了 `uiContext` 并确认 BMW IC 后，每次高德实际进入投影主屏全屏时上报一次 `maps:`。地图卡继续走原有的 `suggestUI`。会话内 `/info` 日志按 IC 和 Stage 区分 `initialURL`；实车是否因此返回 IC 的 `showUI` 仍需对照同一会话验证。
+盒子发送端 `xiap2` 的 `0x49378` 将主屏上下文编码为 `changeUIContext`，地址位于 `params.url`。HyperCar 在协商了 `uiContext` 并确认 BMW IC 后，按实际全屏地图页面和主屏连接上报 `maps:`，主屏重建后会重新上报仍打开的地图页。车机接受上下文后，只要同一路线和主屏画面仍有效，App 等导航恢复可用后可为该路线补发一次 `suggestUI`。车机发来 `showUI` 或 `stopUI` 后由车机控制仪表地图。地图卡继续走原有的 `suggestUI`。会话内 `/info` 日志按 IC 和 Stage 区分 `initialURL`。
 
 ### MGU22 HUD 的路线元数据门槛
 

@@ -10,11 +10,19 @@ import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 
 class Mfi3AccessoryVerifierTest {
+    @Test fun legacyHardwareProofStillValidatesTheSignatureOfAnExpiredLeaf() {
+        // Apple's public Security iAPTests_data.h, _leaf0, expires in 2015.
+        val leaf = javaClass.getResourceAsStream("/io/github/hypercar/iap2/mfi2-leaf.der")!!.use { it.readBytes() }
+        org.junit.Assert.assertEquals(20, Mfi3AccessoryVerifier.proof(Iap2Csm.param(0, leaf)).challengeSize)
+        leaf[leaf.lastIndex] = (leaf.last().toInt() xor 1).toByte()
+        assertThrows(IOException::class.java) { Mfi3AccessoryVerifier.proof(Iap2Csm.param(0, leaf)) }
+    }
+
     @Test fun alteredCertificateCannotChainToPinnedIssuer() {
         val bytes = javaClass.getResourceAsStream("/io/github/hypercar/iap2/mfi3-leaf.der")!!.use { it.readBytes() }
-        Mfi3AccessoryVerifier.verifyCertificate(Iap2Csm.param(0, bytes))
+        Mfi3AccessoryVerifier.verifyHardwareCertificate(Iap2Csm.param(0, bytes))
         bytes[bytes.lastIndex] = (bytes.last().toInt() xor 1).toByte()
-        assertThrows(IOException::class.java) { Mfi3AccessoryVerifier.verifyCertificate(Iap2Csm.param(0, bytes)) }
+        assertThrows(IOException::class.java) { Mfi3AccessoryVerifier.verifyHardwareCertificate(Iap2Csm.param(0, bytes)) }
     }
 
     @Test fun compatibleCertificateAcceptsOneIntactParameterAndRejectsDuplicates() {

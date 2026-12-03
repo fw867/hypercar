@@ -11,7 +11,6 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.security.KeyPairGenerator
 import java.security.Signature
-import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 
 class Iap2MediaBluetoothTest {
@@ -211,7 +210,7 @@ class Iap2MediaBluetoothTest {
                     }
                 })
             val session = Iap2SenderSession(channel, {}, pairedReceiver = true, bondedBmwInbound = true,
-                nanoTime = { channel.time }, verifyMfi3Certificate = { keys.public as ECPublicKey }, verifyAccessory = ::fixtureProof)
+                nanoTime = { channel.time }, verifyHardwareCertificate = { keys.public }, verifyAccessory = ::fixtureProof)
             session.run(10_000)
             val originalMessages = channel.sent.size
             channel.queue += byteArrayOf()
@@ -242,6 +241,55 @@ class Iap2MediaBluetoothTest {
         }
     }
 
+    @Test fun mgu48LegacyCertificateReachesTheTwentyByteChallengeAndRejectsAnInvalidSignature() {
+        val leaf = javaClass.getResourceAsStream("/io/github/hypercar/iap2/mfi2-leaf.der")!!.use { it.readBytes() }
+        val channel = Channel(controlVersion = 1, certificateBody = Iap2Csm.param(0, leaf),
+            identificationExchange = legacyBmwIdentification("MGU-48-P"), signChallenge = {
+                assertEquals(20, it.size)
+                ByteArray(128)
+            })
+        val session = Iap2SenderSession(channel, {}, pairedReceiver = true, nanoTime = { channel.time })
+        assertThrows(java.io.IOException::class.java) { session.run(10_000) }
+        assertEquals(listOf(0xaa00, 0xaa02, 0xaa04), channel.sent)
+    }
+
+    @Test fun bmwAppsAndClassicCarPlayChooseMfi2FromTheVerifiedRsaKey() {
+        val keys = KeyPairGenerator.getInstance("RSA").apply { initialize(1024) }.generateKeyPair()
+        val digestInfo = byteArrayOf(0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0, 0x04, 0x14)
+        val cases = listOf(
+            Triple(1, appsIdentification(), null),
+            Triple(1, legacyBmwIdentification("MGU-48-P"), "fixture-ap"),
+            Triple(2, legacyBmwIdentification("MGU-55-BMW"), "fixture-ap"),
+        )
+        for ((version, identity, ssid) in cases) {
+            for (valid in listOf(true, false)) {
+                val channel = Channel(controlVersion = version, identificationExchange = identity,
+                    signChallenge = { challenge ->
+                        assertEquals(20, challenge.size)
+                        val signed = challenge.copyOf()
+                        if (!valid) signed[0] = (signed[0].toInt() xor 1).toByte()
+                        Signature.getInstance("NONEwithRSA").run {
+                            initSign(keys.private)
+                            update(digestInfo + signed)
+                            sign()
+                        }
+                    })
+                val session = Iap2SenderSession(channel, {}, pairedReceiver = true, nanoTime = { channel.time },
+                    verifyHardwareCertificate = { keys.public })
+                val resultId = if (valid) 0xaa05 else 0xaa04
+                if (valid) assertEquals(ssid, session.run(10_000).ssid)
+                else assertThrows(java.io.IOException::class.java) { session.run(10_000) }
+                val authentication = listOf(0xaa00, 0xaa02, resultId)
+                val identification = listOf(0x1d00, 0x1d02)
+                val expected = if (version == 2) identification + authentication
+                    else authentication + if (valid) identification else emptyList()
+                assertEquals(expected, channel.sent.take(expected.size))
+                assertEquals(valid && ssid != null, 0x5702 in channel.sent)
+                assertEquals(valid, 0xaa05 in channel.sent)
+            }
+        }
+    }
+
     @Test fun bmwId85V1AuthenticatesBeforeIdentificationOnFirstPairingAndOutboundReconnect() {
         val keys = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
             .generateKeyPair()
@@ -251,7 +299,7 @@ class Iap2MediaBluetoothTest {
             })
             val session = Iap2SenderSession(channel, {}, onEndpoint = {}, profile = HeadUnitProfiles.BMW_ID85,
                 pairedReceiver = paired, nanoTime = { channel.time },
-                verifyMfi3Certificate = { keys.public as ECPublicKey }, verifyAccessory = ::fixtureProof)
+                verifyHardwareCertificate = { keys.public }, verifyAccessory = ::fixtureProof)
             assertNull(session.run(10_000).ssid)
             assertEquals(listOf(0xaa00, 0xaa02, 0xaa05, 0x1d00, 0x1d02), channel.sent.take(5))
         }
@@ -270,7 +318,7 @@ class Iap2MediaBluetoothTest {
                 } else ByteArray(64)
             })
         val session = Iap2SenderSession(channel, {}, pairedReceiver = true,
-            nanoTime = { channel.time }, verifyMfi3Certificate = { keys.public as ECPublicKey }, verifyAccessory = ::fixtureProof)
+            nanoTime = { channel.time }, verifyHardwareCertificate = { keys.public }, verifyAccessory = ::fixtureProof)
         session.run(10_000)
         assertEquals(1, channel.sent.count { it == 0xaa05 })
         val originalMessages = channel.sent.size
@@ -295,7 +343,7 @@ class Iap2MediaBluetoothTest {
             })
             val session = Iap2SenderSession(channel, {}, onEndpoint = {}, profile = HeadUnitProfiles.BMW_ID6,
                 pairedReceiver = true, nanoTime = { channel.time }, bondedBmwInbound = true,
-                verifyMfi3Certificate = { keys.public as ECPublicKey }, verifyAccessory = ::fixtureProof)
+                verifyHardwareCertificate = { keys.public }, verifyAccessory = ::fixtureProof)
             val endpoint = session.run(10_000)
             assertEquals(listOf(0xaa00, 0xaa02, 0xaa05, 0x1d00, 0x1d02), channel.sent.take(5))
             assertEquals(1, channel.sent.count { it == 0xaa00 })
@@ -407,7 +455,7 @@ class Iap2MediaBluetoothTest {
                     }
                 })
             val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
-                nanoTime = { channel.time }, pairedReceiver = true, verifyMfi3Certificate = { keys.public as ECPublicKey }, verifyAccessory = ::fixtureProof)
+                nanoTime = { channel.time }, pairedReceiver = true, verifyHardwareCertificate = { keys.public }, verifyAccessory = ::fixtureProof)
 
             if (valid) {
                 assertEquals("fixture-ap", session.run(10_000).ssid)
@@ -436,7 +484,7 @@ class Iap2MediaBluetoothTest {
                     }
                 })
             val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
-                nanoTime = { channel.time }, verifyMfi3Certificate = { keys.public as ECPublicKey }, verifyAccessory = ::fixtureProof)
+                nanoTime = { channel.time }, verifyHardwareCertificate = { keys.public }, verifyAccessory = ::fixtureProof)
 
             if (valid) assertEquals("fixture-ap", session.run(10_000).ssid)
             else assertThrows(java.io.IOException::class.java) { session.run(10_000) }

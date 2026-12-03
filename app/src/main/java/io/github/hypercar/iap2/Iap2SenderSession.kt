@@ -3,7 +3,8 @@ package io.github.hypercar.iap2
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.net.BluetoothHotspot
 import java.io.IOException
-import java.security.interfaces.ECPublicKey
+import java.security.PublicKey
+import java.security.interfaces.RSAPublicKey
 import java.io.InterruptedIOException
 import java.security.SecureRandom
 
@@ -135,7 +136,7 @@ class Iap2SenderSession(
     private val nowPlayingProvider: () -> Iap2NowPlaying = { Iap2NowPlaying() },
     private val pairedReceiver: Boolean = false,
     private val bondedBmwInbound: Boolean = false,
-    private val verifyMfi3Certificate: (ByteArray) -> ECPublicKey = Mfi3AccessoryVerifier::verifyCertificate,
+    private val verifyHardwareCertificate: (ByteArray) -> PublicKey = Mfi3AccessoryVerifier::verifyHardwareCertificate,
     private val wifiHistory: Iap2WifiCredentialHistory.Receiver = Iap2WifiCredentialHistory.Receiver(),
     private val publishEndpoint: (Iap2EndpointProposal) -> Boolean = { propose ->
         propose()?.let { update ->
@@ -373,7 +374,7 @@ class Iap2SenderSession(
                     authenticateBmwV1(initialIdentity, deadline)
                 requiresMgu55CarPlayV2Authentication(initialIdentity) -> {
                     log("MGU-AUTH: MGU-55 CarPlay classic v2")
-                    authenticateVerifiedMfi3(initialIdentity, deadline)
+                    authenticateVerifiedBmwAccessory(initialIdentity, deadline)
                 }
                 else -> authenticateCompatibility(initialIdentity, identityText, deadline)
             }
@@ -1236,7 +1237,7 @@ class Iap2SenderSession(
 
     // ---- MFi 挑战 ----
 
-    // Captured MGU-55 Classic v2 legacy CarPlay sessions verify against the pinned MFi 3 CA.
+    // Preserve the strict MFi exchange used by captured MGU-55 Classic v2 sessions.
     private fun requiresMgu55CarPlayV2Authentication(ident: Iap2Messages.Identification): Boolean =
         profile.id == HeadUnitProfiles.BMW_ID85.id && channel.peerControlVersion == 2 &&
             ident.model.equals("MGU-55-BMW", ignoreCase = true) &&
@@ -1257,21 +1258,22 @@ class Iap2SenderSession(
 
     private fun authenticateBmwV1(ident: Iap2Messages.Identification?, deadline: Long) {
         log("MGU-AUTH: BMW control v1 order=${if (ident == null) "authentication-first" else "identification-first"}")
-        authenticateVerifiedMfi3(ident, deadline)
+        authenticateVerifiedBmwAccessory(ident, deadline)
     }
 
-    private fun authenticateVerifiedMfi3(ident: Iap2Messages.Identification?, deadline: Long) {
+    private fun authenticateVerifiedBmwAccessory(ident: Iap2Messages.Identification?, deadline: Long) {
         val certificate = requestCertificate(ident, deadline)
         val key = try {
-            verifyMfi3Certificate(certificate.frame.body)
+            verifyHardwareCertificate(certificate.frame.body)
         } catch (error: IOException) {
             rejectMfi(error)
         }
-        log("MGU-AUTH: certificate-chain=verified")
-        val challenge = ByteArray(32).also(random::nextBytes)
+        val challenge = ByteArray(Mfi3AccessoryVerifier.challengeSize(key)).also(random::nextBytes)
+        log("MGU-AUTH: certificate-chain=verified key=${key.algorithm} challengeBytes=${challenge.size}")
         send(Iap2MessageIds.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge))
         val response = expectAnyOrNull(setOf(Iap2MessageIds.MFI_RESPONSE, Iap2MessageIds.MFI_AUTHENTICATION_FAILED),
-            rescueDeadline(deadline, 3_000L)) ?: rejectMfi(IOException("MFi 3 挑战应答超时"))
+            rescueDeadline(deadline, if (key is RSAPublicKey) 6_000L else 3_000L))
+            ?: rejectMfi(IOException("MFi 挑战应答超时"))
         if (response.messageId == Iap2MessageIds.MFI_AUTHENTICATION_FAILED)
             throw IOException("MGU-AUTH: 对端报告认证失败")
         try {
@@ -1312,9 +1314,10 @@ class Iap2SenderSession(
             if (response.messageId == Iap2MessageIds.MFI_AUTHENTICATION_FAILED)
                 throw IOException("对端报告 MFi 认证失败")
             try {
-                // Control-v1 BMW Apps can identify itself during the exchange and requires an EC leaf.
+                // BMW Apps can identify itself during the exchange. Retain its strict parameter parsing.
                 if (profile.id == HeadUnitProfiles.BMW_ID85.id && channel.peerControlVersion == 1 && verifiedAppsV1Required)
-                    Mfi3AccessoryVerifier.verifyResponse(verifyMfi3Certificate(certificate.frame.body), challenge, response.body)
+                    Mfi3AccessoryVerifier.verifyResponse(verifyHardwareCertificate(certificate.frame.body),
+                        challenge, response.body)
                 else verifier.verify(challenge, response.body)
             } catch (error: IOException) {
                 rejectMfi(error)
