@@ -115,8 +115,7 @@ private enum class SettingsPage(val title: String) {
     Display("画面与声音"),
     Permissions("权限与后台"),
     Advanced("高级设置"),
-    Appearance("主题与外观"),
-    Developer("开发者菜单");
+    Appearance("主题与外观");
 
     val parent: SettingsPage get() = when (this) {
         ElectricVehicle -> HeadUnitPicker
@@ -137,11 +136,8 @@ fun SettingsScreen(
     var electricProfile by rememberSaveable { mutableStateOf(ElectricVehicleProfile.Yadea.name) }
     val pickerState = rememberSaveableStateHolder()
     var showProjectionApps by rememberSaveable { mutableStateOf(false) }
-    val developerMode = remember(SettingsRevision.value) { SettingsStore.developerModeEnabled }
-    val showDeveloperMenu = remember(SettingsRevision.value) { SettingsStore.developerMenuVisible }
     val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
-    val page = SettingsPage.entries.firstOrNull { it.name == pageName }
-        ?.takeUnless { it == SettingsPage.Developer && !showDeveloperMenu } ?: SettingsPage.Main
+    val page = SettingsPage.entries.firstOrNull { it.name == pageName } ?: SettingsPage.Main
     fun open(destination: SettingsPage) { pageName = destination.name }
     BackHandler(enabled = page != SettingsPage.Main && page != SettingsPage.HeadUnitPicker) { open(page.parent) }
 
@@ -191,10 +187,6 @@ fun SettingsScreen(
                             SettingsMenuItem("权限与后台", "系统权限、后台运行与 Shizuku 授权") { open(SettingsPage.Permissions) }
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
                             SettingsMenuItem("高级设置", "手动蓝牙地址与清除全部配对身份") { open(SettingsPage.Advanced) }
-                            if (showDeveloperMenu) {
-                                HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
-                                SettingsMenuItem("开发者菜单", "连接诊断工具") { open(SettingsPage.Developer) }
-                            }
                         }
                     }
                     SettingsPage.Car -> {
@@ -222,9 +214,7 @@ fun SettingsScreen(
                     SettingsPage.Advanced -> {
                         IdentitySection()
                         ResetPairingSection()
-                        if (developerMode) DeveloperModeSection(showDeveloperMenu)
                     }
-                    SettingsPage.Developer -> DeveloperMenuSection()
                     SettingsPage.HeadUnitPicker -> Unit
                 }
                 Spacer(Modifier.height(8.dp))
@@ -234,25 +224,6 @@ fun SettingsScreen(
     if (page == SettingsPage.Main && showProjectionApps) {
         ProjectionAppsDialog { showProjectionApps = false }
     }
-}
-
-@Composable
-private fun DeveloperModeSection(menuVisible: Boolean) {
-    SectionLabel("开发者模式")
-    GlassPanel(contentPadding = PaddingValues(16.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("显示开发者菜单", color = TextPrimary, style = MaterialTheme.typography.bodyLarge)
-                Text("在设置首页显示开发者菜单", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            }
-            Switch(checked = menuVisible, onCheckedChange = { SettingsStore.developerMenuVisible = it })
-        }
-    }
-}
-
-@Composable
-private fun DeveloperMenuSection() {
-    DltViewerSection()
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

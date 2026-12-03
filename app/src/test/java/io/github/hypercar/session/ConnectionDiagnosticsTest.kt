@@ -300,6 +300,109 @@ class ConnectionDiagnosticsTest {
         assertTrue(journal.report().last().contains("event_rtsp=unknown"))
     }
 
+    @Test fun linkObservationsKeepFirstAndLatestEdgesOnTheOwningEngine() {
+        val journal = ConnectionDiagnostics { 0L }
+        val active = journal.begin("manual", "bmw_id85")
+        journal.engineStarted(active, 7, "AA", 100, 1_500, networkHandle = 31)
+        journal.eventChannel(active, 7, 20, 110, "open", "")
+        journal.rfcommAccepted(active, "AA", 140)
+        val radio = ConnectionDiagnostics.WifiRadioReading("baseline", null, 5_220, -69)
+
+        assertFalse(journal.ctrlInvitationReceived(active, 8, 31, 120, "wrong-engine"))
+        assertFalse(journal.ctrlInvitationReceived(active, 7, 31, 99, "too-early"))
+        val firstRadio = checkNotNull(journal.wifiRadio(active, 31, 130, radio))
+        assertTrue(journal.ctrlInvitationReceived(active, 7, 31, 145, "same-network"))
+        val samples = List(12) { i -> checkNotNull(journal.wifiRadio(active, 31, 146L + i, radio.copy(capabilities = "sample-$i"))) }
+        val lastRadio = samples.last()
+        assertNull(journal.wifiRadio(active, 31, 149, radio.copy(capabilities = "stale-callback")))
+        journal.eventChannel(active, 7, 20, 160, "peer_eof", "")
+        assertEquals(7L, journal.wifiLost(active, 31, 7, 161, "network-monitor"))
+        journal.finish(active, "STOPPED", "事件通道关闭", endedUptime = 162)
+        val next = journal.begin("retry", "bmw_id85")
+        journal.engineStarted(next, 8, "AA", 175, 1_600, networkHandle = 31)
+        assertFalse(journal.ctrlInvitationReceived(active, 7, 31, 180, "old-attempt"))
+
+        val timeline = "link_timeline=[130ms wifi_radio ${firstRadio.detail} | 145ms live_ctrl_invite same-network | " +
+            "157ms wifi_radio ${lastRadio.detail} | 161ms wifi_lost network-monitor]"
+        assertTrue(journal.report().first().contains(timeline))
+        assertTrue(journal.report().first().contains("event_close_ms=160"))
+        val saved = journal.mediaSummaries().values.single()
+        assertTrue(saved.contains(timeline))
+        assertTrue(saved.contains("rfcomm_reentry_ms=140"))
+        assertFalse(journal.report().last().contains("link_timeline="))
+    }
+
+    @Test fun wifiBaselineReceivedBeforeTheEngineIsSeededOnlyOnTheSameNetwork() {
+        val journal = ConnectionDiagnostics { 0L }
+        val attempt = journal.begin("manual", "bmw_id85")
+        val reading = ConnectionDiagnostics.WifiRadioReading("validated=false", "11:22:33:44:55:66", 5_220, -69)
+        assertNull(journal.wifiRadio(attempt, 31, 95, reading))
+        assertNull(journal.engineStarted(attempt, 7, "AA", 100, 1_500, networkHandle = 32))
+        val baseline = checkNotNull(journal.engineStarted(attempt, 8, "AA", 140, 1_540, networkHandle = 31))
+        assertEquals(8L, baseline.engine)
+        assertEquals(140L, baseline.at)
+        assertTrue(baseline.detail.contains("sample_uptime_ms=95"))
+        assertTrue(baseline.detail.contains("rssi_dbm=-69 frequency_mhz=5220"))
+        assertFalse(journal.report().last().contains(reading.bssid!!))
+        assertNull(journal.wifiRadio(attempt, 31, 150, reading))
+        val roam = checkNotNull(journal.wifiRadio(attempt, 31, 160, reading.copy(bssid = "11:22:33:44:55:77")))
+        assertTrue(roam.detail.contains("bssid_changed=true"))
+    }
+
+    @Test fun lateWifiLossEnrichesTheStoppedEngineWithinItsOwnNetworkAndAttempt() {
+        var now = 100L
+        val journal = ConnectionDiagnostics { now }
+        val attempt = journal.begin("manual", "bmw_id85")
+        journal.engineStarted(attempt, 7, "AA", 10, 1_500, networkHandle = 31)
+        journal.eventChannel(attempt, 7, 1, 20, "peer_eof", "")
+        now = 115
+        journal.finish(attempt, "STOPPED", "EOF")
+        now = 125
+        assertNull(journal.wifiLost(attempt, 32, 7, 26, "other network"))
+        assertNull(journal.wifiLost(attempt, 31, 8, 26, "other engine"))
+        assertEquals(7L, journal.wifiLost(attempt, 31, 0, 26, "source=session_monitor"))
+        assertTrue(journal.mediaSummaries().values.single().contains("26ms wifi_lost source=session_monitor"))
+        now = 5_000
+        assertNull(journal.wifiLost(attempt, 31, 0, 30, "too late"))
+        val next = journal.begin("retry", "bmw_id85")
+        journal.engineStarted(next, 8, "AA", 31, 1_800, networkHandle = 31)
+        assertNull(journal.wifiLost(attempt, 31, 0, 36, "previous attempt"))
+        assertFalse(journal.report().last().contains("wifi_lost"))
+    }
+
+    @Test fun liveCtrlHeadKeepsItsReceiptTimeEvenWhenTheEngineClosesBeforeItIsLogged() {
+        val journal = ConnectionDiagnostics { 100L }
+        val attempt = journal.begin("manual", "bmw_id85")
+        journal.engineStarted(attempt, 7, "AA", 10, 1_500, networkHandle = 31)
+        journal.eventChannel(attempt, 7, 1, 30, "peer_eof", "")
+        journal.finish(attempt, "STOPPED", "EOF", endedUptime = 31)
+        val next = journal.begin("retry", "bmw_id85", startedUptime = 40)
+        journal.engineStarted(next, 8, "AA", 41, 1_531, networkHandle = 31)
+
+        assertFalse(journal.ctrlInvitationReceived(attempt, 7, 32, 29, "other network"))
+        assertFalse(journal.ctrlInvitationReceived(attempt, 8, 31, 29, "other engine"))
+        assertFalse(journal.ctrlInvitationReceived(attempt, 7, 31, 31, "after EOF"))
+        assertTrue(journal.ctrlInvitationReceived(attempt, 7, 31, 29, "phase=head_received"))
+        assertTrue(journal.mediaSummaries().values.single().contains("29ms live_ctrl_invite phase=head_received"))
+        assertFalse(journal.report().last().contains("live_ctrl_invite"))
+    }
+
+    @Test fun wifiLossKeepsTheOnLostTimeInsteadOfTheLaterJournalWriteTime() {
+        var now = 101L
+        val journal = ConnectionDiagnostics { now }
+        val attempt = journal.begin("manual", "bmw_id85")
+        journal.engineStarted(attempt, 7, "AA", 10, 1_500, networkHandle = 31)
+        val receivedUptime = 19L
+        journal.eventChannel(attempt, 7, 1, 20, "peer_eof", "")
+        journal.finish(attempt, "STOPPED", "EOF")
+        assertEquals(7L, journal.wifiLost(attempt, 31, 7, 25, "source=session_monitor"))
+        now = 180
+        assertEquals(7L, journal.wifiLost(attempt, 31, 7, receivedUptime, "source=specifier"))
+        val row = journal.mediaSummaries().values.single()
+        assertTrue(row.contains("event_close_ms=20"))
+        assertTrue(row.contains("19ms wifi_lost source=specifier | 25ms wifi_lost source=session_monitor"))
+    }
+
     @Test fun recordAcceptedButResourceDeclarationClosedIsNotStreaming() {
         var now = 0L
         val journal = ConnectionDiagnostics { now }

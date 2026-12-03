@@ -32,12 +32,14 @@ object MapController {
     @Volatile private var imeDiagnostics: MapImeDiagnostics? = null
     private var mapDisplayId = -1
     internal val fullscreenDisplayId: Int get() = if (mapActive) mapDisplayId else -1
+    internal val lastFullscreenFrameAtMs: Long? get() = mapOverlay?.lastFrameAtMs
     @Volatile private var fullscreenRequested = false
     internal val fullscreenInputActive get() = mapActive && fullscreenRequested
 
     private val touchPage = CarTouchPage()
     val mapActive: Boolean get() = touchPage.snapshot().map
     internal fun touchPageStamp() = touchPage.snapshot()
+    internal fun invalidateHomeLayoutTouch() = touchPage.invalidateHomeLayout()
 
     private var downX = 0
     private var downY = 0

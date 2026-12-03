@@ -22,6 +22,9 @@ internal class MapCardInputState {
 
     fun acquire(source: Any): Binding? = current?.takeIf { it.source === source }
     fun accepts(binding: Binding): Boolean = current === binding
+    fun accepts(binding: Binding, down: CarTouchPage.Stamp, currentPage: CarTouchPage.Stamp): Boolean =
+        !down.map && down == currentPage && accepts(binding)
+
     fun clear() { current = null }
 
 }

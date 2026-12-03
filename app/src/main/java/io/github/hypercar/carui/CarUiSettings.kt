@@ -29,6 +29,8 @@ object CarUiSettings {
         private set
     var themeMode: CarThemeMode by mutableStateOf(CarThemeMode.AUTO)
         private set
+    internal var drivingMode: CarDrivingMode by mutableStateOf(CarDrivingMode.AUTO)
+        private set
     var wallpaper: CarWallpaper by mutableStateOf(CarWallpaper.GUANGYING)
         private set
     fun init(context: Context) {
@@ -44,6 +46,7 @@ object CarUiSettings {
         themeMode = runCatching {
             CarThemeMode.valueOf(p.getString("theme_mode", CarThemeMode.AUTO.name)!!)
         }.getOrDefault(CarThemeMode.AUTO)
+        drivingMode = CarDrivingMode.fromPreference(p.getString("driving_mode", null))
         wallpaper = CarWallpapers.fromId(p.getString("wallpaper", CarWallpaper.GUANGYING.id))
     }
 
@@ -87,5 +90,11 @@ object CarUiSettings {
     fun updateThemeMode(mode: CarThemeMode) {
         themeMode = mode
         prefs?.edit()?.putString("theme_mode", mode.name)?.apply()
+    }
+
+    internal fun updateDrivingMode(mode: CarDrivingMode) {
+        if (drivingMode == mode) return
+        drivingMode = mode
+        prefs?.edit()?.putString("driving_mode", mode.name)?.apply()
     }
 }

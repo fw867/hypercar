@@ -59,7 +59,7 @@ object CarUiCaster {
 
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var touchListener: CastTouchListener? = null
+    @Volatile private var touchListener: CastTouchListener? = null
 
     private var caster: SpikeCaster? = null
     private var encoderTargetFps = 0
@@ -77,7 +77,10 @@ object CarUiCaster {
 
     private val lifecycle = SessionResourceLifecycle()
     private enum class RecoveryResult { SKIPPED, FAILED, REBUILT }
-    private data class ActivitySample(val displayId: Int, val sampledForMs: Long, val state: String)
+    private data class ActivitySample(
+        val displayId: Int, val sampledForMs: Long, val state: String,
+        val map: MapPreview.ProjectionDisplay?, val mapState: String?,
+    )
     internal class EncoderFallbackExhausted(cause: Exception?) : IllegalStateException("所有主屏编码档都无法启动", cause)
 
     suspend fun start(context: Context, current: () -> Boolean = { true }): String {
@@ -129,7 +132,8 @@ object CarUiCaster {
                 (pipeline.tcpSampleAgeMs ?: Long.MAX_VALUE) <= 3_000 &&
                 now - snapshotAt.get() <= 3_000
         fun log(message: String) = HyperCarRepo.log(
-            "CARUI-LIFECYCLE: attempt=$attempt engine=$engine elapsedMs=${SystemClock.elapsedRealtime()} $message")
+            "CARUI-LIFECYCLE: attempt=$attempt engine=$engine elapsedMs=${SystemClock.elapsedRealtime()} " +
+                "uptimeMs=${SystemClock.uptimeMillis()} $message")
         val activitySamples = Channel<ActivitySample>(Channel.CONFLATED)
         // The shell dump can outlive cancellation briefly. Keep its wait out of
         // the session monitor's child jobs so it cannot delay reconnect cleanup.
@@ -137,21 +141,56 @@ object CarUiCaster {
             for (sample in activitySamples) {
                 fun currentDisplay() = isActive && active() && displayId == sample.displayId
                 if (!currentDisplay()) continue
+                fun logVisibility(event: String, describe: (Int) -> String) {
+                    log("event=$event displayId=${sample.displayId} sampledForMs=${sample.sampledForMs} ${sample.state} ${describe(sample.displayId)}")
+                    val map = sample.map?.takeIf { it === MapPreview.diagnosticDisplay() } ?: return
+                    log("event=$event displayRole=map displayId=${map.id} sampledForMs=${sample.sampledForMs} ${sample.mapState} ${describe(map.id)}")
+                }
+                if (sample.map != null || SettingsStore.debugLogEnabled) {
+                    val configuration = SpikeShell.status()
+                    if (!currentDisplay()) continue
+                    log("event=display_configuration sampledForMs=${sample.sampledForMs} $configuration")
+                }
                 val windows = ShizukuTools.exec("timeout 2 dumpsys window windows", timeoutMs = 2_500,
                     canStart = ::currentDisplay)
                 if (!currentDisplay()) continue
-                val topWindow = if (windows.ok) ProjectedActivityDiagnostics.describeWindow(windows.out, sample.displayId)
+                logVisibility("window_visibility") { id -> if (windows.ok) ProjectedActivityDiagnostics.describeWindow(windows.out, id)
                     else "topWindow=unknown queryExit=${windows.code}"
-                log("event=window_visibility displayId=${sample.displayId} sampledForMs=${sample.sampledForMs} ${sample.state} $topWindow")
+                }
                 val result = ShizukuTools.exec("timeout 2 dumpsys activity -a activities", timeoutMs = 2_500,
                     canStart = ::currentDisplay)
                 if (!currentDisplay()) continue
-                val visibility = if (result.ok) ProjectedActivityDiagnostics.describe(result.out, sample.displayId)
+                logVisibility("activity_visibility") { id -> if (result.ok) ProjectedActivityDiagnostics.describe(result.out, id)
                     else "topActivity=unknown visibility=unknown queryExit=${result.code}"
-                log("event=activity_visibility displayId=${sample.displayId} sampledForMs=${sample.sampledForMs} ${sample.state} $visibility")
+                }
             }
         }
         var previousActivityState: String? = null
+        var lastLockState: String? = null
+        var lastMapMode: MapPresentation? = null
+        var followUpFrameAt = 0L
+        fun displayState(id: Int, display: Display?): String {
+            val state = when (display?.state) {
+                Display.STATE_ON -> "ON"
+                Display.STATE_OFF -> "OFF"
+                Display.STATE_DOZE -> "DOZE"
+                Display.STATE_DOZE_SUSPEND -> "DOZE_SUSPEND"
+                null -> if (id > 0) "REMOVED" else "NONE"
+                else -> display.state.toString()
+            }
+            val flags = display?.let { "0x${it.flags.toString(16)}" } ?: "unknown"
+            return "displayState=$state displayFlags=$flags"
+        }
+        fun mapMode(map: MapPreview.ProjectionDisplay) =
+            if (MapController.fullscreenDisplayId == map.id) MapPresentation.FULLSCREEN else MapPresentation.CARD
+        fun logMapFrame(map: MapPreview.ProjectionDisplay, reason: String, lockState: String) {
+            if (map !== MapPreview.diagnosticDisplay()) return
+            val mode = mapMode(map)
+            val lastFrame = if (mode == MapPresentation.FULLSCREEN) MapController.lastFullscreenFrameAtMs else MapPreview.lastCardFrameAtMs()
+            val age = lastFrame?.let { (SystemClock.uptimeMillis() - it).coerceAtLeast(0) }
+            log("event=map_frame displayId=${map.id} reason=$reason mode=$mode " +
+                "$lockState surfaceFrameAgeMs=${age ?: "unknown"}")
+        }
         try {
             while (active()) {
                 recovery?.takeIf { it.isCompleted }?.let {
@@ -170,15 +209,7 @@ object CarUiCaster {
                 val userService = SpikeShell.userServiceBinder
                 val id = displayId
                 val display = displays?.getDisplay(id)
-                val displayFlags = display?.let { "0x${it.flags.toString(16)}" } ?: "unknown"
-                val displayState = when (display?.state) {
-                    Display.STATE_ON -> "ON"
-                    Display.STATE_OFF -> "OFF"
-                    Display.STATE_DOZE -> "DOZE"
-                    Display.STATE_DOZE_SUSPEND -> "DOZE_SUSPEND"
-                    null -> if (id > 0) "REMOVED" else "NONE"
-                    else -> display.state.toString()
-                }
+                val homeState = displayState(id, display)
                 val pipeline = HyperCarRepo.snapshots.value.pipeline
                 val now = SystemClock.elapsedRealtime()
                 if (pipeline !== lastSnapshot) {
@@ -195,16 +226,31 @@ object CarUiCaster {
                 }
                 val lockState = "interactive=${power?.isInteractive} locked=${keyguard?.isDeviceLocked} keyguard=${keyguard?.isKeyguardLocked}"
                 val state = "$lockState shizukuMain=$mainAlive shizukuUser=${userService != null} " +
-                    "displayId=$id displayState=$displayState displayFlags=$displayFlags screenOwner=$screenOwner video=${pipeline.videoStream}"
+                    "displayId=$id $homeState screenOwner=$screenOwner video=${pipeline.videoStream}"
                 if (event != null || state != previous) {
                     log("event=${event?.first ?: "state_changed"} eventElapsedMs=${event?.second ?: SystemClock.elapsedRealtime()} $state")
                     previous = state
                 }
-                val activityState = "$lockState displayState=$displayState displayFlags=$displayFlags"
-                val activityKey = "$id $mainAlive $activityState"
+                val activityState = "$lockState $homeState"
+                val map = if (SettingsStore.debugLogEnabled) MapPreview.diagnosticDisplay() else null
+                val mode = map?.let(::mapMode)
+                val mapState = map?.let { "$lockState mode=$mode ${displayState(it.id, displays?.getDisplay(it.id))}" }
+                val activityKey = "$id $mainAlive $activityState map=${map?.id} $mapState"
                 if (activityKey != previousActivityState) {
                     previousActivityState = activityKey
-                    if (mainAlive && id > 0) activitySamples.trySend(ActivitySample(id, now, activityState))
+                    if (mainAlive && id > 0) activitySamples.trySend(ActivitySample(id, now, activityState, map, mapState))
+                }
+                if (lockState != lastLockState || mode != lastMapMode) {
+                    followUpFrameAt = 0L
+                    if (lastLockState != null && map != null) {
+                        logMapFrame(map, if (lockState != lastLockState) "lock_changed" else "map_mode_changed", lockState)
+                        followUpFrameAt = now + 2_000
+                    }
+                    lastLockState = lockState
+                    lastMapMode = mode
+                } else if (followUpFrameAt != 0L && now >= followUpFrameAt) {
+                    followUpFrameAt = 0L
+                    if (map != null) logMapFrame(map, "follow_up", lockState)
                 }
                 val originalService = displayService
                 if (recovery == null && originalService != null &&
@@ -444,6 +490,8 @@ object CarUiCaster {
             main.post { gesture.cancel() }
         }
 
+        fun cancelGesture() = gesture.cancel()
+
         private fun targetForDown(page: CarTouchPage.Stamp, grantCurrent: () -> Boolean): CarTouchGesture.Target? {
             if (CarReceiverUi.state.value.screenOwned == false) return null
             fun samePage() = MapController.touchPageStamp() == page
@@ -470,6 +518,13 @@ object CarUiCaster {
                 send = activity::dispatchCarTouch,
             )
         }
+    }
+
+    /** The home layout changes on the main thread. Fullscreen map gestures use their own page. */
+    internal fun cancelHomeLayoutTouches() {
+        if (!MapController.invalidateHomeLayoutTouch()) return
+        touchListener?.cancelGesture()
+        MapPreview.cancelRetiredCardGesture()
     }
 
     /** Retire synchronously; all cleanup stays off the UI thread. */

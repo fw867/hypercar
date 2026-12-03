@@ -114,7 +114,7 @@ DiPlay 实测两次建立并排空 type101 / Opus 48 kHz 单声道导航流，�
 
 独立 ID6 档案只接受 NBT Evo 身份，并按本轮 `/info` 的 media 输出能力依次选择 AAC-LC 44.1 kHz、AAC-LC 48 kHz、PCM 48 kHz、PCM 44.1 kHz；缺失声明不猜测格式。手动 PCM 只尝试声明的 PCM 两采样率。顺序为屏幕 TCP、音频 SETUP、单次成功 RECORD，失败不能伪装激活。
 
-ID6 的采集以 48 kHz 为基准，媒体协商 44.1 kHz 时使用保留相位的流式重采样。MediaCodec、SETUP 与 RTP 样本时钟采用实际协商采样率，AAC 每包 1024 帧、PCM 每包 352 帧。资源接管时丢弃旧缓存，归还时按协商采样率重建编码器。实车音画仍待验证。
+ID6 的采集以 48 kHz 为基准，媒体协商 44.1 kHz 时使用保留相位的流式重采样。MediaCodec、SETUP 与 RTP 样本时钟采用实际协商采样率，AAC 每包 1024 帧、PCM 每包 352 帧。车机借用主音频时丢弃旧缓存，归还时按协商采样率刷新 AAC 编码器并复用原有 RTP 流。首次连接维持单次 `RECORD`，归还主音频时无需再次 `SETUP` 或 `RECORD`（#197）。实车音画仍待验证。
 
 ## 资源归属与恢复
 

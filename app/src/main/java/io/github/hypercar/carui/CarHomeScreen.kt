@@ -69,19 +69,21 @@ fun CarHomeScreen() {
         val full = DisplayRect(0, 0, canvasWidth, canvasHeight)
         val safe = layout?.contentBounds(canvasWidth, canvasHeight) ?: full
         val background = layout?.backgroundBounds(canvasWidth, canvasHeight) ?: full
+        val drivingArrangement = CarUiSettings.drivingMode.arrangement(layout)
         val base = LocalDensity.current
         val scale = minOf(maxWidth.value / 1280f, maxHeight.value / 480f).coerceIn(0.75f, 2.0f)
+        LaunchedEffect(drivingArrangement) { CarUiCaster.cancelHomeLayoutTouches() }
         CompositionLocalProvider(
             LocalDensity provides Density(base.density * scale, base.fontScale),
         ) {
-            CarHomeContent(safe = safe, background = background, dockEdge = layout?.dockEdge ?: CarDockEdge.AUTO)
+            CarHomeContent(safe = safe, background = background, drivingArrangement = drivingArrangement)
         }
     }
 }
 
 @Composable
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
-private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge: CarDockEdge) {
+private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingArrangement: CarHomeArrangement) {
     val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
     val focusManager = LocalFocusManager.current
     LaunchedEffect(receiver.phoneFocus) {
@@ -314,9 +316,8 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
         }
       }
       Box(bounds(safe)) {
-        val bottomDock = dockEdge == CarDockEdge.BOTTOM
-        val dockOnRight = dockEdge == CarDockEdge.RIGHT ||
-            (dockEdge == CarDockEdge.AUTO && LocalLayoutDirection.current == LayoutDirection.Rtl)
+        val bottomDock = drivingArrangement.dockEdge == CarDockEdge.BOTTOM
+        val dockOnRight = drivingArrangement.dockEdge == CarDockEdge.RIGHT
         val dockShape = when {
             bottomDock -> RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
             dockOnRight -> androidx.compose.foundation.shape.AbsoluteRoundedCornerShape(topLeft = 30.dp, bottomLeft = 30.dp)
@@ -468,14 +469,21 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
                         }
                     }
                 } else {
-                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                        MapCard(Modifier.weight(1f).fillMaxHeight(), limits.blockMapApp)
-                        MusicCard(music, musicApps + videoApps.filter { limits.allowsProjection(it.packageName, dialer) }, displayedPackage, musicLabel, musicIcon,
-                            Modifier.width(musicCardWidth).fillMaxHeight(), musicPicker, ::openMusicPicker,
-                            onClosePicker = { musicPicker = false }, projectedApp = projectedApp, limits = limits,
-                            projectionInteractive = projectionInteractive,
-                            projection = projection, onCloseProjection = { selectProjection(null) },
-                            onSelectApp = { selectMediaApp(it, fromAppsPage = false) })
+                    val contentDirection = LocalLayoutDirection.current
+                    val cardOrder = if (drivingArrangement.mapOnRight) LayoutDirection.Rtl else LayoutDirection.Ltr
+                    // Keep both card compositions and their surfaces at the same slots when changing sides.
+                    CompositionLocalProvider(LocalLayoutDirection provides cardOrder) {
+                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                            CompositionLocalProvider(LocalLayoutDirection provides contentDirection) {
+                                MapCard(Modifier.weight(1f).fillMaxHeight(), limits.blockMapApp)
+                                MusicCard(music, musicApps + videoApps.filter { limits.allowsProjection(it.packageName, dialer) }, displayedPackage, musicLabel, musicIcon,
+                                    Modifier.width(musicCardWidth).fillMaxHeight(), musicPicker, ::openMusicPicker,
+                                    onClosePicker = { musicPicker = false }, projectedApp = projectedApp, limits = limits,
+                                    projectionInteractive = projectionInteractive,
+                                    projection = projection, onCloseProjection = { selectProjection(null) },
+                                    onSelectApp = { selectMediaApp(it, fromAppsPage = false) })
+                            }
+                        }
                     }
                 }
                 if (!expandedPane) {

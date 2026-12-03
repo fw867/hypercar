@@ -54,6 +54,21 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
         }
         Spacer(Modifier.height(18.dp))
 
+        SettingsGroup("驾驶位") {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                CarDrivingMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = mode == CarUiSettings.drivingMode,
+                        onClick = { CarUiSettings.updateDrivingMode(mode) },
+                        label = { Text(mode.label, fontSize = 16.sp) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                }
+            }
+            Text("自动跟随车机，未识别时使用左舵布局。", color = CarMuted, fontSize = 12.sp)
+        }
+
+        Spacer(Modifier.height(14.dp))
         SettingsGroup("导航") {
             Text("默认地图", color = CarInk, fontSize = 16.sp)
             Spacer(Modifier.height(8.dp))

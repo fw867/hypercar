@@ -1,8 +1,15 @@
 package io.github.hypercar.carui
 
 import android.view.MotionEvent
+import io.github.hypercar.spike.sendIfMapCardLayoutCurrent
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit.SECONDS
+import kotlin.concurrent.thread
 
 class CarTouchGestureTest {
     private fun frame(action: Int) = requireNotNull(CarTouchFrame.fromNative(action, intArrayOf(0, 30, 90)))
@@ -53,6 +60,73 @@ class CarTouchGestureTest {
         queuedUp()
         events += MotionEvent.ACTION_CANCEL
         assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL), events)
+    }
+
+    @Test fun homeLayoutChangeFencesOldTapsWithoutRetiringFullscreenMapInput() {
+        val page = CarTouchPage()
+        val home = page.snapshot()
+        assertTrue(page.invalidateHomeLayout())
+        val newHome = page.snapshot()
+        assertFalse(newHome.map)
+        val events = mutableListOf<String>()
+        page.dispatch(home) { events += "old home" }
+        page.dispatch(newHome) { events += "new home" }
+        page.showMap(true)
+        val map = page.snapshot()
+        assertFalse(page.invalidateHomeLayout())
+        page.dispatch(map) { events += "fullscreen map" }
+        assertEquals(listOf("new home", "fullscreen map"), events)
+    }
+
+    @Test fun homeLayoutChangeDoesNotWaitForFullscreenInjection() {
+        val page = CarTouchPage()
+        page.showMap(true)
+        val injecting = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val mapWorker = thread(isDaemon = true) {
+            page.dispatch(page.snapshot()) {
+                injecting.countDown()
+                release.await()
+            }
+        }
+        try {
+            assertTrue(injecting.await(2, SECONDS))
+            val changed = FutureTask { page.invalidateHomeLayout() }
+            thread(isDaemon = true) { changed.run() }
+            assertFalse(changed.get(2, SECONDS))
+        } finally {
+            release.countDown()
+            mapWorker.join(2_000)
+        }
+    }
+
+    @Test fun shellRechecksTheLayoutForAnUpThatWasAlreadyDispatched() {
+        val page = CarTouchPage()
+        val old = page.snapshot()
+        val shellLock = Any()
+        val submitted = CountDownLatch(1)
+        val injected = mutableListOf<Int>()
+        val pending = FutureTask {
+            val current = { page.snapshot() == old }
+            check(current())
+            submitted.countDown()
+            synchronized(shellLock) {
+                sendIfMapCardLayoutCurrent(current) { injected += MotionEvent.ACTION_UP; true }
+            }
+        }
+        synchronized(shellLock) {
+            thread(isDaemon = true) { pending.run() }
+            assertTrue(submitted.await(2, SECONDS))
+            assertTrue(page.invalidateHomeLayout())
+        }
+        assertFalse(pending.get(2, SECONDS))
+        assertTrue(injected.isEmpty())
+        val replacement = page.snapshot()
+        assertTrue(sendIfMapCardLayoutCurrent({ page.snapshot() == replacement }) {
+            injected += MotionEvent.ACTION_DOWN
+            true
+        })
+        assertEquals(listOf(MotionEvent.ACTION_DOWN), injected)
     }
 
     @Test fun singleFingerCancellationStaysOnThePageThatReceivedDown() {

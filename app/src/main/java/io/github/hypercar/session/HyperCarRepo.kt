@@ -53,7 +53,6 @@ import io.github.hypercar.net.VerifiedWifiWait
 import io.github.hypercar.net.WifiReconnectSignals
 import io.github.hypercar.net.CtrlInvitation
 import io.github.hypercar.net.CtrlDiscoveryTrace
-import io.github.hypercar.net.DltViewerCapture
 import io.github.hypercar.net.SpecifierPermissions
 import io.github.hypercar.net.WifiJoiner
 import io.github.hypercar.net.BluetoothHotspot
@@ -118,7 +117,7 @@ object HyperCarRepo {
     private val carWithEntries = CarWithEntryGate { RustCoreBridge.nativeStopCarWith(it) }
 
     private fun finishDiagnostic(outcome: String, reason: String) {
-        connectionDiagnostics.finish(connectionAttemptId, outcome, reason)
+        connectionDiagnostics.finish(connectionAttemptId, outcome, reason, endedUptime = SystemClock.uptimeMillis())
         mediaSummaryWrites.trySend(Unit)
         connectionDiagnostics.report().lastOrNull()?.let { log(it) }
     }
@@ -247,7 +246,12 @@ object HyperCarRepo {
                     ?.let { hfpTimeline.start(it, attempt, callbackOwner, receiver, sessionCallAudioEnabled) }
                 val displayPeer = receiver?.takeIf { !sessionSystemCarLife || it.equals(iap2?.activePeerAddress, true) }
                 val displayKey = PairingEvidence.canvasKey(headUnitProfile.protocolProfileId, displayPeer)
-                connectionDiagnostics.engineStarted(attempt, callbackOwner, receiver, SystemClock.uptimeMillis(), System.currentTimeMillis())
+                 val diagnosticNetwork = sockets.network.takeIf { iap2Profile?.id == HeadUnitProfiles.BMW_ID85.id }
+                 connectionDiagnostics.engineStarted(attempt, callbackOwner, receiver, SystemClock.uptimeMillis(),
+                     System.currentTimeMillis(), diagnosticNetwork?.networkHandle)?.let { baseline ->
+                     publishBmwLinkObservation(attempt, baseline.engine, baseline.at,
+                         ConnectionDiagnostics.LinkObservation.WIFI_RADIO, baseline.detail)
+                 }
                 RustCoreBridge.setListener(EngineEventListener(engineCallbacks, callbackOwner, object : RustCoreBridge.EventListener by rustListener {
                     override fun onState(state: String, detail: String) {
                         if (toyotaDiagnostics && sessionSockets === sockets && connectionAttemptId == attempt &&
@@ -879,14 +883,6 @@ object HyperCarRepo {
             suppressManualWindow = ReconnectDiscoverability.windowOpenAtManualClick())
 
     private val ctrlDiscoveryTrace = CtrlDiscoveryTrace(scope, ::log)
-    internal val dltViewer = DltViewerCapture()
-
-    internal fun startDltViewer(context: Context) {
-        fun currentCarNetwork(): Network? = boundNetwork?.takeIf { network ->
-            network != unverifiedInvitationNetwork && network == joinedNetwork
-        }
-        dltViewer.start(context, currentCarNetwork(), ::currentCarNetwork)
-    }
 
     private fun aclDiagnosticPeer(coordinator: Iap2Coordinator? = iap2): String? =
         sessionReceiverMac ?: coordinator?.activePeerAddress ?: SettingsStore.targetCarMac
@@ -2270,6 +2266,19 @@ object HyperCarRepo {
         }
     }
 
+    private fun publishBmwLinkObservation(attempt: Long, engine: Long, at: Long,
+                                          kind: ConnectionDiagnostics.LinkObservation, detail: String) {
+        mediaLog.offer("BMW-LINK: attempt=$attempt engine=$engine uptime_ms=$at ${kind.label} $detail")
+        mediaSummaryWrites.trySend(Unit)
+    }
+
+    private fun noteBmwWifiLoss(attempt: Long, network: Network, at: Long, observedEngine: Long, source: String) {
+        // The diagnostic transport owns the BMW network handle even while the live route is being cleared.
+        val detail = "source=$source session_live=${sessionLive.get()}"
+        val engine = connectionDiagnostics.wifiLost(attempt, network.networkHandle, observedEngine, at, detail) ?: return
+        publishBmwLinkObservation(attempt, engine, at, ConnectionDiagnostics.LinkObservation.WIFI_LOST, detail)
+    }
+
     private fun watchSessionNetwork(context: Context, expected: Network,
         announcedCredentials: CarWifiRequestIdentity? = null) {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
@@ -2297,15 +2306,28 @@ object HyperCarRepo {
             }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 if (network != expected || sessionNetworkMonitor !== this) return
+                val wifiInfo = if (id85) caps.transportInfo as? android.net.wifi.WifiInfo else null
                 if (id85 && boundNetwork == network && reusedSsid != null) {
-                    val info = caps.transportInfo as? android.net.wifi.WifiInfo
-                    val ssid = CarWifiPolicy.visibleSsid(info?.ssid)
+                    val ssid = CarWifiPolicy.visibleSsid(wifiInfo?.ssid)
                     if (ssid != null && ssid != reusedSsid) {
                         ctrlAdvertiser?.takeIf { it.attemptId == losses.attempt }?.revokeNetworkProof(network)
                     }
                 }
                 val state = "wifi=${caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)} validated=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)} internet=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)}"
+                if (id85 && boundNetwork == network && wifiLosses === losses) noteRadio(network, wifiInfo, state)
                 if (state != lastCapabilities) { lastCapabilities = state; log("NET-WATCH: network=#$network $state") }
+            }
+
+            private fun noteRadio(network: Network, info: android.net.wifi.WifiInfo?, state: String) {
+                val at = SystemClock.uptimeMillis()
+                val bssid = info?.bssid?.takeUnless { it.isBlank() || it == "02:00:00:00:00:00" || it == "00:00:00:00:00:00" }
+                val frequency = info?.frequency?.takeIf { it > 0 }
+                val rssi = info?.rssi?.takeIf { it in -126..0 }
+                val reading = ConnectionDiagnostics.WifiRadioReading(state, bssid, frequency, rssi)
+                connectionDiagnostics.wifiRadio(losses.attempt, network.networkHandle, at, reading)?.let { sample ->
+                    publishBmwLinkObservation(losses.attempt, sample.engine, sample.at,
+                        ConnectionDiagnostics.LinkObservation.WIFI_RADIO, sample.detail)
+                }
             }
             override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) {
                 if (network != expected || sessionNetworkMonitor !== this) return
@@ -2319,9 +2341,14 @@ object HyperCarRepo {
                 if (state != lastLink) { lastLink = state; log("NET-WATCH: network=#$network $state") }
             }
             override fun onLost(network: Network) {
+                val observedUptime = SystemClock.uptimeMillis()
+                val observedAt = SystemClock.elapsedRealtimeNanos()
                 if (network != expected || sessionNetworkMonitor !== this) return
                 val owner = this
-                val observedAt = SystemClock.elapsedRealtimeNanos()
+                if (id85 && wifiLosses === losses) {
+                    noteBmwWifiLoss(losses.attempt, network, observedUptime,
+                        engineCallbacks.diagnosticOwner(), "session_monitor")
+                }
                 // Discovery can install the network monitor before the engine claims its socket.
                 val lostSockets = if ((audi || id85) && wifiLosses === losses && boundNetwork == network)
                     sessionSockets?.takeIf { it.network == network } else observedSockets
@@ -2785,6 +2812,22 @@ object HyperCarRepo {
                 }) else null,
                 verifiedBluetoothMacProvider = { receiver -> coordinator.identityForReceiver(receiver).address },
                 onCtrlEpochChanged = { connectionDiagnostics.newCtrlEpoch(diagnosticId) },
+                activeProjectionEngine = if (p.id == HeadUnitProfiles.BMW_ID85.id) ({ projectionOwner.value }) else null,
+                onLiveConnectHead = { engine, receivedAt, network, verifiedReceiver ->
+                    val current = connectionAttemptId == diagnosticId && engineCallbacks.isCurrent(engine)
+                    val sockets = sessionSockets.takeIf { current }
+                    val pipeline = _snapshots.value.takeIf { current && it.connectionAttemptId == diagnosticId }?.pipeline
+                    val receiver = sessionReceiverMac.takeIf { current }
+                    val sameReceiver = verifiedReceiver?.let { receiver?.equals(it, true) }
+                    val sameBoundNetwork = boundNetwork.takeIf { current }?.let { it == network }
+                    val detail = "phase=head_received projection_active_at_receipt=true " +
+                        "same_bound_network=${sameBoundNetwork ?: "unknown"} same_socket_network=${sockets?.let { it.network == network } ?: "unknown"} " +
+                        "same_verified_receiver=${sameReceiver ?: "unknown"} wifi_iap2=${pipeline?.wifiIap2 ?: "unknown"} " +
+                        "video=${pipeline?.videoStream ?: "unknown"} feedback_recent=${sockets?.hasFeedbackAfter(receivedAt - 2_000) ?: "unknown"}"
+                    if (connectionDiagnostics.ctrlInvitationReceived(diagnosticId, engine, network.networkHandle, receivedAt, detail)) {
+                        publishBmwLinkObservation(diagnosticId, engine, receivedAt, ConnectionDiagnostics.LinkObservation.CTRL_INVITE, detail)
+                    }
+                },
                 onNetworkInvitation = { source, invite ->
                 if (p.id == "audi_mib3") audiDiscovery.cancelQuery {
                     sessionLive.get() && connectionAttemptId == diagnosticId && ctrlAdvertiser === source &&
@@ -4433,7 +4476,12 @@ object HyperCarRepo {
                 } finally { autoConnectChanges.unlock() }
             }
         }
-        joiner = WifiJoiner(context, connectionAttemptId, diagnostic = ::log, maySubmitRequest = { maySubmitRequest(joiner) }) { attempt, network, unbind ->
+        joiner = WifiJoiner(context, connectionAttemptId, diagnostic = ::log, maySubmitRequest = { maySubmitRequest(joiner) },
+            onLossObserved = { attempt, network, observedUptime ->
+                if (wifiJoiner === joiner) {
+                    noteBmwWifiLoss(attempt, network, observedUptime, engineCallbacks.diagnosticOwner(), "specifier")
+                }
+            }) { attempt, network, unbind ->
             val losses = wifiLosses
             if (wifiJoiner !== joiner) return@WifiJoiner
             val sockets = sessionSockets
@@ -5555,6 +5603,7 @@ object HyperCarRepo {
                 io.github.hypercar.carui.DisplayRect(viewX, viewY, viewWidth, viewHeight),
                 io.github.hypercar.carui.DisplayRect(safeX, safeY, safeWidth, safeHeight), drawOutside,
                 io.github.hypercar.carui.CarDockEdge.fromReceiver(statusBarEdge, rightHandDrive),
+                rightHandDrive = rightHandDrive,
             )
         }
 

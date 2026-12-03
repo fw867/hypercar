@@ -20,10 +20,17 @@ class ProjectedActivityDiagnosticsTest {
             Window #3 Window{ddd u0 io.github.hypercar/.carui.CarHomeActivity}:
               mDisplayId=37
               isVisible=true
+            Window #4 Window{eee u0 com.autonavi.minimap/.activity.UcarMapActivity}:
+              mDisplayId=38
+              mOwnerUid=1001 package=com.autonavi.minimap
+              mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION}
+              isVisible=true
         """.trimIndent()
         assertEquals("topWindow=KeyguardPresentation owner=com.android.systemui type=KEYGUARD_DIALOG",
             ProjectedActivityDiagnostics.describeWindow(windows, 37))
         assertEquals("topWindow=unknown", ProjectedActivityDiagnostics.describeWindow(windows, 3))
+        assertEquals("topWindow=com.autonavi.minimap/.activity.UcarMapActivity owner=com.autonavi.minimap type=BASE_APPLICATION",
+            ProjectedActivityDiagnostics.describeWindow(windows, 38))
     }
 
     @Test fun identifiesOrdinaryWindowsWithoutExportingFreeFormTitles() {

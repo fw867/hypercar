@@ -4078,6 +4078,8 @@ fn build_session_setup(device_id: &str, device_name: &str, timing_port: u16, enc
 }
 
 pub(crate) fn supports_realtime_media_rebuild(p: &AirplayParams, info: &Value, desktop: bool) -> bool {
+    // NBT Evo closes the session after a second RECORD on main-audio unborrow (#197).
+    if p.head_unit_profile == "bmw_id6" { return false; }
     // The shared MBUX policy uses a single RECORD, even without a model in /info.
     let mercedes = p.head_unit_profile == "mercedes_mbux"
         || info.get("manufacturer").and_then(Value::as_str)

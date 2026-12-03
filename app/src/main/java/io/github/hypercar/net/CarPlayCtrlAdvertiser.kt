@@ -59,6 +59,8 @@ class CarPlayCtrlAdvertiser internal constructor(
     requireNetworkProof: Boolean = false,
     private val verifiedBluetoothMacProvider: ((String?) -> String)? = null,
     private val invitationNetworkCurrent: ((Network) -> Boolean)? = null,
+    private val activeProjectionEngine: (() -> Long?)? = null,
+    private val onLiveConnectHead: (engine: Long, atUptime: Long, network: Network, verifiedReceiver: String?) -> Unit = { _, _, _, _ -> },
 ) {
     private fun logCtrl(message: String) = log("$message attempt=$attemptId")
     enum class Event { REGISTERED, TCP_ACCEPTED, INVITE_HEAD, INVITE_ACK, INVITED }
@@ -578,6 +580,12 @@ class CarPlayCtrlAdvertiser internal constructor(
                 }
             })
             val read = CtrlHttpHead.read(input) { SystemClock.elapsedRealtime() < headDeadline }
+            val headAtUptime = SystemClock.uptimeMillis()
+            val engineAtHead = activeProjectionEngine?.invoke()?.takeIf { invitationCurrent() }
+            val decision = read.decide()
+            if (engineAtHead != null && decision.reply == CtrlHttpHead.Reply.OK) {
+                runCatching { onLiveConnectHead(engineAtHead, headAtUptime, receipt.epoch.network, proof?.receiver) }
+            }
             val head = read.text
             logCtrl("CTRL-TCP: read connection=$connection termination=${read.termination} bytes=${head.length} " +
                 "elapsedMs=${SystemClock.elapsedRealtime() - started}")
@@ -587,7 +595,6 @@ class CarPlayCtrlAdvertiser internal constructor(
                 return
             }
             httpHeads.incrementAndGet()
-            val decision = read.decide()
             decision.request?.let { request ->
                 val headers = request.diagnosticHeaders.joinToString("; ") { (name, value) -> "$name: $value" }
                 val safeRequest = request.line.substringBefore('?').take(256)

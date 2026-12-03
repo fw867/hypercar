@@ -29,6 +29,7 @@ class WifiJoiner(
     private val initialAttempt: Long,
     private val diagnostic: (String) -> Unit = {},
     private val maySubmitRequest: () -> Boolean,
+    private val onLossObserved: (attempt: Long, network: Network, atUptime: Long) -> Unit = { _, _, _ -> },
     private val onRequestLost: (Long, Network, unbind: () -> Unit) -> Unit,
 ) {
     private class CredentialsSuperseded : kotlinx.coroutines.CancellationException()
@@ -342,6 +343,7 @@ class WifiJoiner(
             }
 
             override fun onLost(network: Network) {
+                val atUptime = SystemClock.uptimeMillis()
                 val at = SystemClock.elapsedRealtimeNanos()
                 val bound = boundNetwork.get() == network
                 val attempt = association.lost(this, network, boundFallback = bound)
@@ -350,6 +352,7 @@ class WifiJoiner(
                     return
                 }
                 result.compareAndSet(network, null)
+                runCatching { onLossObserved(attempt, network, atUptime) }
                 trace.lost(connectivityManager, network, bound, "specifier", at)
                 onRequestLost(attempt, network) {
                     synchronized(bindLock) {

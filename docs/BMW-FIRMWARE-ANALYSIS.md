@@ -162,6 +162,8 @@ ID8.5 的 `0x4E0E` 由各条 iAP2 链路独立协商。车机识别消息的可�
 
 #### CarPlay 热点与 DLT Viewer
 
+实车测试中，HyperCar 在 CarPlay 热点上监听 UDP 3490 未收到数据，应用内 DLT Viewer 已移除。
+
 `devicemanager` 的 `P2PProperties` 配置 `BridgeName=br67` 和 `Gateway=172.16.222.97`（`0xe3580c–0xe3583c`）。`network_mgu22` 把 `vlan67`、`veth67` 接入 `br67`，并给这个桥配置 `172.16.222.97/27`，与实车记录的 CarPlay 网关一致。ConnMan 管理 Wi-Fi/P2P。`muap0` 在此固件的默认配置中用于查找蓝牙和 Wi‑Fi 电源启用时要等待的接口（`DELAY_BT_WIFI_POWERON_INTERFACE_SEARCH`），无法凭这个字段确认 CarPlay 热点实际运行的无线接口名。
 
 与车内 DLT 的 `vlan73` 组播路由相比，样本未见面向 `br67`、`vlan67` 或无线接口的 DLT 3490 转发规则，也未发现热点上的 DLT 组播代理。量产规则中出现的 DLT 组播出口是 `vlan73`、`vlan68` 和 `socnet0`。普通热点客户端能否收到 `MGHS` 广播仍需实车验证。COVESA DLT Viewer 可在指定客户端网卡加入 `239.255.42.99`、接收 UDP `3490`，并保存 `.dlt`。加入组播会由操作系统发送 IGMP 成员报告，属于接收订阅，不改变车机日志等级或配对。纯被动检查可先在同一网卡录制 pcapng，再按组播地址及端口过滤。若笔记本作为第二客户端连接，抓包可验证自身收到的组播，但无法用缺失的手机单播判断车机是否发起过邀请。

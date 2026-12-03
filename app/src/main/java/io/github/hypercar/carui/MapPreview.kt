@@ -2,6 +2,7 @@ package io.github.hypercar.carui
 
 import android.graphics.SurfaceTexture
 import android.graphics.Matrix
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.ViewConfiguration
@@ -11,6 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.shizuku.ShizukuTools
+import io.github.hypercar.spike.IMapCardTouchAdmission
 import io.github.hypercar.spike.MapCompat
 import io.github.hypercar.spike.SpikeShell
 import kotlinx.coroutines.*
@@ -48,7 +50,9 @@ object MapPreview {
     private var cardSurface: Surface? = null
     private var width = 0
     private var height = 0
-    private class CardTarget(val texture: SurfaceTexture)
+    private class CardTarget(val texture: SurfaceTexture) {
+        @Volatile var lastFrameAtMs = 0L
+    }
     @Volatile private var visibleTarget: CardTarget? = null
     @Volatile private var target: CardTarget? = null
     private var fullscreen = false
@@ -59,6 +63,15 @@ object MapPreview {
     private val instrumentMap = InstrumentMapSource()
 
     internal fun currentInstrumentMap(): InstrumentMapSource.Binding? = instrumentMap.current
+
+    internal fun diagnosticDisplay(): ProjectionDisplay? = mapDisplay.takeIf { it.id > 0 }
+
+    internal fun lastCardFrameAtMs(): Long? = visibleTarget?.takeIf { it === target }
+        ?.lastFrameAtMs?.takeIf { it > 0L }
+
+    internal fun onCardFrame(texture: SurfaceTexture) {
+        visibleTarget?.takeIf { it.texture === texture }?.lastFrameAtMs = SystemClock.uptimeMillis()
+    }
 
     internal fun acquireInstrumentMapWrite(binding: InstrumentMapSource.Binding): Long = instrumentMap.tryAcquire(binding)
 
@@ -72,7 +85,15 @@ object MapPreview {
         image.recycle()
         return null
     }
-    private data class CardTouch(val binding: MapCardInputState.Binding, val event: MotionEvent)
+    internal data class CardGesture(val binding: MapCardInputState.Binding, val page: CarTouchPage.Stamp) {
+        val admission: IMapCardTouchAdmission by lazy(LazyThreadSafetyMode.NONE) {
+            object : IMapCardTouchAdmission.Stub() {
+                // The shell calls back while holding its display lock. Only read app-side state here.
+                override fun isCurrent(): Boolean = acceptsCardGesture(this@CardGesture)
+            }
+        }
+    }
+    private data class CardTouch(val gesture: CardGesture, val event: MotionEvent)
     private val cardTouches = Channel<CardTouch>(Channel.UNLIMITED)
     private val queuedTouches = java.util.concurrent.atomic.AtomicInteger()
     private var injectedTouch: CardTouch? = null
@@ -85,33 +106,43 @@ object MapPreview {
             for (packet in cardTouches) {
                 try {
                     lock.withLock {
-                        if (!cardInput.accepts(packet.binding)) return@withLock
+                        val gesture = packet.gesture
+                        if (!acceptsCardGesture(gesture)) {
+                            if (injectedTouch?.gesture == gesture) cancelInjectedTouch()
+                            return@withLock
+                        }
                         if (CarReceiverUi.state.value.limits.blockMapApp) {
                             cancelInjectedTouch()
                             return@withLock
                         }
                         val action = packet.event.actionMasked
                         if (action == MotionEvent.ACTION_DOWN) cancelInjectedTouch()
-                        else if (injectedTouch?.binding !== packet.binding) return@withLock
-                        val result = SpikeShell.touchEvent(packet.binding.displayId, packet.event)
+                        else if (injectedTouch?.gesture != gesture) return@withLock
+                        val binding = gesture.binding
+                        if (!acceptsCardGesture(gesture)) {
+                            if (injectedTouch?.gesture == gesture) cancelInjectedTouch()
+                            return@withLock
+                        }
+                        val result = SpikeShell.touchMapCard(binding.displayId, packet.event, gesture.admission)
                         if (result.startsWith("OK")) {
                             injectedTouch?.event?.recycle()
                             val remaining = when (action) {
                                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> null
                                 MotionEvent.ACTION_POINTER_UP -> {
-                                    val (width, height) = packet.binding.width to packet.binding.height
+                                    val (width, height) = binding.width to binding.height
                                     CarTouchFrame.fromView(packet.event, width, height, width, height)
                                         ?.cancelAfter()?.obtain(packet.event.downTime, packet.event.eventTime)
                                 }
                                 else -> MotionEvent.obtainNoHistory(packet.event)
                             }
-                            injectedTouch = remaining?.let { CardTouch(packet.binding, it) }
+                            injectedTouch = remaining?.let { CardTouch(gesture, it) }
+                            if (!acceptsCardGesture(gesture)) cancelInjectedTouch()
                             if (action == MotionEvent.ACTION_DOWN && touchLogs++ < 6) {
-                                HyperCarRepo.log("MAP-CARD-TOUCH: DOWN display=${packet.binding.displayId} local=(${packet.event.x.toInt()},${packet.event.y.toInt()}) canvas=${packet.binding.width}x${packet.binding.height}")
+                                HyperCarRepo.log("MAP-CARD-TOUCH: DOWN display=${binding.displayId} local=(${packet.event.x.toInt()},${packet.event.y.toInt()}) canvas=${binding.width}x${binding.height}")
                             }
                         } else {
                             cancelInjectedTouch()
-                            if (touchLogs++ < 12) HyperCarRepo.log("MAP-CARD-TOUCH: 注入失败 $result")
+                            if (acceptsCardGesture(gesture) && touchLogs++ < 12) HyperCarRepo.log("MAP-CARD-TOUCH: 注入失败 $result")
                         }
                     }
                 } catch (error: Exception) {
@@ -124,21 +155,36 @@ object MapPreview {
         }
     }
 
-    internal fun acquireCardTouch(texture: SurfaceTexture): MapCardInputState.Binding? = cardInput.acquire(texture)
+    internal fun acquireCardTouch(texture: SurfaceTexture): CardGesture? {
+        val page = MapController.touchPageStamp()
+        return cardInput.acquire(texture)?.takeUnless { page.map }?.let { CardGesture(it, page) }
+    }
+
+    internal fun acceptsCardGesture(gesture: CardGesture): Boolean =
+        visibleTarget?.texture === gesture.binding.source &&
+            cardInput.accepts(gesture.binding, gesture.page, MapController.touchPageStamp())
 
     internal fun cancelCardGesture() {
         scope.launch { lock.withLock { cancelInjectedTouch() } }
     }
 
-    internal fun forwardCardTouch(binding: MapCardInputState.Binding, event: MotionEvent, w: Int, h: Int) {
-        if (!cardInput.accepts(binding) || w <= 0 || h <= 0) return
+    internal fun cancelRetiredCardGesture() {
+        scope.launch {
+            lock.withLock {
+                if (injectedTouch?.gesture?.let(::acceptsCardGesture) == false) cancelInjectedTouch()
+            }
+        }
+    }
+
+    internal fun forwardCardTouch(gesture: CardGesture, event: MotionEvent, w: Int, h: Int) {
+        if (!acceptsCardGesture(gesture) || w <= 0 || h <= 0) return
         // Skip excess intermediate moves if the shell is briefly slow; never drop gesture edges.
         if (event.actionMasked == MotionEvent.ACTION_MOVE && queuedTouches.get() >= 32) return
         val copy = MotionEvent.obtainNoHistory(event)
-        val (sx, sy) = binding.scaleFrom(w, h)
+        val (sx, sy) = gesture.binding.scaleFrom(w, h)
         copy.transform(Matrix().apply { setScale(sx, sy) })
         queuedTouches.incrementAndGet()
-        if (!cardTouches.trySend(CardTouch(binding, copy)).isSuccess) {
+        if (!cardTouches.trySend(CardTouch(gesture, copy)).isSuccess) {
             queuedTouches.decrementAndGet()
             copy.recycle()
         }
@@ -150,7 +196,7 @@ object MapPreview {
         injectedTouch = null
         try {
             active.event.action = MotionEvent.ACTION_CANCEL
-            SpikeShell.touchEvent(active.binding.displayId, active.event)
+            SpikeShell.touchEvent(active.gesture.binding.displayId, active.event)
         } finally { active.event.recycle() }
     }
 
@@ -460,69 +506,74 @@ fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean = true) {
             isOpaque = false
             val config = ViewConfiguration.get(context)
             val tap = MapCardTap(config.scaledTouchSlop, ViewConfiguration.getLongPressTimeout())
-            var gesture: MapCardInputState.Binding? = null
+            var gesture: MapPreview.CardGesture? = null
             var firstDown: MotionEvent? = null
             var pendingDown: MotionEvent? = null
             var pendingUp: MotionEvent? = null
-            var pendingBinding: MapCardInputState.Binding? = null
+            var pendingGesture: MapPreview.CardGesture? = null
             var doubleTap = false
             fun clearPending() {
                 pendingDown?.recycle()
                 pendingUp?.recycle()
                 pendingDown = null
                 pendingUp = null
-                pendingBinding = null
+                pendingGesture = null
             }
             setOnClickListener { if (!CarReceiverUi.state.value.limits.blockMapApp) MapController.requestEnter() }
             contentDescription = "全屏地图"
             val confirmTap = Runnable {
-                val binding = pendingBinding
+                val pending = pendingGesture
                 clearPending()
-                if (binding != null && surfaceTexture?.let(MapPreview::acquireCardTouch) === binding) performClick()
+                if (pending != null && surfaceTexture === pending.binding.source && MapPreview.acceptsCardGesture(pending)) performClick()
             }
             setOnTouchListener { view, event ->
                 val action = event.actionMasked
                 if (action == MotionEvent.ACTION_DOWN) {
+                    if (pendingGesture?.let(MapPreview::acceptsCardGesture) == false) {
+                        removeCallbacks(confirmTap)
+                        clearPending()
+                    }
                     gesture = surfaceTexture?.let(MapPreview::acquireCardTouch)
                     tap.down(event.x, event.y)
                     firstDown?.recycle()
                     firstDown = MotionEvent.obtainNoHistory(event)
                     val up = pendingUp
                     val down = pendingDown
-                    val binding = gesture
+                    val currentGesture = gesture
                     val dx = event.x - (down?.x ?: event.x)
                     val dy = event.y - (down?.y ?: event.y)
                     val radius = config.scaledDoubleTapSlop.toFloat()
-                    doubleTap = binding != null && pendingBinding === binding && up != null &&
+                    doubleTap = currentGesture != null && pendingGesture == currentGesture && up != null &&
                         event.eventTime - up.eventTime in 0..ViewConfiguration.getDoubleTapTimeout().toLong() &&
                         dx * dx + dy * dy <= radius * radius
-                    if (doubleTap && binding != null && down != null && up != null) {
+                    if (doubleTap && currentGesture != null && down != null && up != null) {
                         // Replay the withheld first tap with its original times before the second DOWN.
                         removeCallbacks(confirmTap)
-                        MapPreview.forwardCardTouch(binding, down, width, height)
-                        MapPreview.forwardCardTouch(binding, up, width, height)
+                        MapPreview.forwardCardTouch(currentGesture, down, width, height)
+                        MapPreview.forwardCardTouch(currentGesture, up, width, height)
                         clearPending()
                     } else if (up != null) {
                         removeCallbacks(confirmTap)
                         confirmTap.run()
                     }
                 }
-                val binding = gesture ?: return@setOnTouchListener false
+                val currentGesture = gesture ?: return@setOnTouchListener false
                 if (action == MotionEvent.ACTION_DOWN) view.parent?.requestDisallowInterceptTouchEvent(true)
                 tap.observe(event.x, event.y, event.pointerCount)
-                if (action == MotionEvent.ACTION_UP && !doubleTap && tap.isTap(event.eventTime - event.downTime)) {
+                if (action == MotionEvent.ACTION_UP && !doubleTap && MapPreview.acceptsCardGesture(currentGesture) &&
+                    tap.isTap(event.eventTime - event.downTime)) {
                     // The native view saw DOWN for responsive drag/long press. Never select a POI on a card click.
                     val cancel = MotionEvent.obtainNoHistory(event)
                     cancel.action = MotionEvent.ACTION_CANCEL
-                    MapPreview.forwardCardTouch(binding, cancel, width, height)
+                    MapPreview.forwardCardTouch(currentGesture, cancel, width, height)
                     cancel.recycle()
                     pendingDown = firstDown
                     firstDown = null
                     pendingUp = MotionEvent.obtainNoHistory(event)
-                    pendingBinding = binding
+                    pendingGesture = currentGesture
                     postDelayed(confirmTap, ViewConfiguration.getDoubleTapTimeout().toLong())
                 } else {
-                    MapPreview.forwardCardTouch(binding, event, width, height)
+                    MapPreview.forwardCardTouch(currentGesture, event, width, height)
                 }
                 if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                     firstDown?.recycle()
@@ -548,7 +599,7 @@ fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean = true) {
                     MapPreview.detach(texture)
                     return false
                 }
-                override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+                override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = MapPreview.onCardFrame(texture)
             }
         }
     }, update = { it.isEnabled = interactive })

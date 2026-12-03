@@ -71,6 +71,25 @@ class MapCardInputStateTest {
         assertNull(state.acquire(card))
     }
 
+    @Test fun movingTheSameMapCardRetiresQueuedInputUntilTheNextDown() {
+        val state = MapCardInputState()
+        val page = CarTouchPage()
+        val card = Any()
+        state.bind(card, 44, 1782, 701)
+        val binding = checkNotNull(state.acquire(card))
+        val oldDown = page.snapshot()
+
+        assertTrue(state.accepts(binding, oldDown, page.snapshot()))
+        assertTrue(page.invalidateHomeLayout())
+        val nextDown = page.snapshot()
+        assertSame(binding, state.acquire(card))
+        assertFalse(state.accepts(binding, oldDown, nextDown))
+        assertTrue(state.accepts(binding, nextDown, nextDown))
+        page.showMap(true)
+        assertFalse(state.accepts(binding, nextDown, page.snapshot()))
+        assertFalse(state.accepts(binding, page.snapshot(), page.snapshot()))
+    }
+
     @Test fun returningToSameDisplayAndTextureCannotReviveOldGesture() {
         val state = MapCardInputState()
         val card = Any()

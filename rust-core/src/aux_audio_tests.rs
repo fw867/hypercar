@@ -1430,18 +1430,22 @@ async fn reject_mgu103_aac_replacement(f: &mut Fixture, generation: u64) {
 #[tokio::test]
 async fn non_id9_profiles_rebuild_realtime_audio_unless_receiver_uses_single_record() {
     use std::sync::atomic::Ordering;
-    for (profile, model, manufacturer, can_rebuild) in [
-        ("bmw_id85", Some("MGU-55"), None, true),
-        ("mercedes_mbux", Some("MB_E-P-4"), None, false),
-        ("mercedes_mbux", Some("MB_D-PP-4"), None, false),
-        ("mercedes_mbux", Some("Future model"), None, false),
-        ("mercedes_mbux", None, None, false),
-        ("auto", Some("MB_E-P-4"), None, false),
-        ("auto", None, Some("Mercedes-Benz"), false),
-        ("auto", Some("Other car"), None, true),
+    use AudioCodec::{Aac, Aac441};
+    for (profile, model, manufacturer, codec, can_rebuild) in [
+        ("bmw_id6", Some("F35-NBTEvo-0716"), Some("BMW"), Aac441, false),
+        ("bmw_id6", None, None, Aac, false),
+        ("bmw_id85", Some("MGU-55"), None, Aac, true),
+        ("mercedes_mbux", Some("MB_E-P-4"), None, Aac, false),
+        ("mercedes_mbux", Some("MB_D-PP-4"), None, Aac, false),
+        ("mercedes_mbux", Some("Future model"), None, Aac, false),
+        ("mercedes_mbux", None, None, Aac, false),
+        ("auto", Some("MB_E-P-4"), None, Aac, false),
+        ("auto", None, Some("Mercedes-Benz"), Aac, false),
+        ("auto", Some("Other car"), None, Aac, true),
     ] {
-        let mut f = Fixture::with_codec(AudioCodec::Aac, |p, info| {
+        let mut f = Fixture::with_codec(codec, |p, info| {
             p.head_unit_profile = profile.into();
+            p.nbt_audio_first = profile == "bmw_id6";
             if let Value::Dict(fields) = info {
                 for (key, value) in [("model", model), ("manufacturer", manufacturer)] {
                     if let Some(value) = value {
@@ -1462,7 +1466,9 @@ async fn non_id9_profiles_rebuild_realtime_audio_unless_receiver_uses_single_rec
             f.ack(&record, None).await;
             assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("replace"));
         } else {
-            assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read_u8()).await.is_err());
+            assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read_u8()).await.is_err(),
+                "{profile} {model:?} must keep its existing {codec:?} stream on unborrow");
+            assert!(f.commands.try_recv().is_err());
         }
         f.stopped().await;
     }

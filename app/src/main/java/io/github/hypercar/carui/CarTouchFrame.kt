@@ -146,6 +146,16 @@ internal class CarTouchPage {
         if (map != current.map) current = Stamp(map, current.revision + 1)
     }
 
+    fun invalidateHomeLayout(): Boolean {
+        // A fullscreen injection can hold the page lock during a shell call.
+        if (current.map) return false
+        return synchronized(this) {
+            if (current.map) return@synchronized false
+            current = Stamp(false, current.revision + 1)
+            true
+        }
+    }
+
     @Synchronized fun dispatch(stamp: Stamp, action: () -> Unit) {
         if (current == stamp) action()
     }

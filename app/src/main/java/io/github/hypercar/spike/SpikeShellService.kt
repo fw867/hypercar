@@ -401,7 +401,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                             display = vd
                             displays[vd.display.displayId] = vd
                             displaySizes[vd.display.displayId] = Triple(width, height, dpi)
-                            flagsUsed = candidate
+                            displayCreationFlags[vd.display.displayId] = candidate
                             // Trusted secondary displays still default to FALLBACK_DISPLAY on some ROMs.
                             // Set this before launching any activity so search keyboards join the encoded display.
                             val ime = ShellDisplayIme.configure(vd.display.displayId, candidate and trusted != 0)
@@ -460,8 +460,8 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         }
         displays.remove(displayId)
         displaySizes.remove(displayId)
+        displayCreationFlags.remove(displayId)
         if (display === vd) display = displays.values.lastOrNull()
-        if (displays.isEmpty()) flagsUsed = 0
         "OK released=${vd != null} remaining=${displays.size}"
     }
 
@@ -599,7 +599,12 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         val vd = display ?: return "OK no display"
         val displayId = vd.display.displayId
         val state = runCatching { vd.display.state }.getOrDefault(-1)
-        "OK id=$displayId state=$state flags=0x${flagsUsed.toString(16)} count=${displays.size}"
+        val details = displays.entries.joinToString(" | ") { (id, virtualDisplay) ->
+            val displayFlags = runCatching { "0x${virtualDisplay.display.flags.toString(16)}" }.getOrDefault("unknown")
+            "$id:creationFlags=0x${displayCreationFlags.getValue(id).toString(16)},displayFlags=$displayFlags"
+        }
+        "OK id=$displayId state=$state flags=0x${displayCreationFlags.getValue(displayId).toString(16)} " +
+            "count=${displays.size} displays=[$details]"
     }
 
     // ------------------------------------------------------------ 触摸注入（shell 身份）
@@ -713,7 +718,12 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         return if (ok) "OK" else "ERR $inputError"
     }
 
-    override fun touchEvent(displayId: Int, event: MotionEvent): String = synchronized(lock) {
+    override fun touchEvent(displayId: Int, event: MotionEvent): String = injectTouchEvent(displayId, event)
+
+    override fun touchMapCard(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission?): String =
+        injectTouchEvent(displayId, event) { admission?.isCurrent() == true }
+
+    private fun injectTouchEvent(displayId: Int, event: MotionEvent, isCurrent: (() -> Boolean)? = null): String = synchronized(lock) {
         if (!displays.containsKey(displayId)) {
             event.recycle()
             return@synchronized "ERR display=$displayId missing"
@@ -724,7 +734,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         }
         event.source = InputDevice.SOURCE_TOUCHSCREEN
         // This is the service's unmarshalled copy; sendAsync recycles it after injection.
-        if (sendAsync(displayId, event)) "OK" else "ERR $inputError"
+        if (sendAsync(displayId, event, isCurrent)) "OK" else "ERR $inputError"
     }
 
     override fun consoleKey(displayId: Int, keyCode: Int, metaState: Int): String = synchronized(lock) {
@@ -743,13 +753,15 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         }.getOrElse { "ERR ${it.javaClass.simpleName}" }
     }
 
-    private fun sendAsync(displayId: Int, event: MotionEvent): Boolean {
+    private fun sendAsync(displayId: Int, event: MotionEvent, isCurrent: (() -> Boolean)? = null): Boolean {
         if (!ensureInput()) return false
         return try {
             setDisplayIdMethod!!.invoke(event, displayId)
             // 0 = INJECT_INPUT_EVENT_MODE_ASYNC：立即返回，不阻塞触摸线程
-            val result = injectMethod!!.invoke(inputManager, event, 0)
-            result !is Boolean || result
+            sendIfMapCardLayoutCurrent(isCurrent) {
+                val result = injectMethod!!.invoke(inputManager, event, 0)
+                result !is Boolean || result
+            }
         } catch (t: Throwable) {
             inputError = "${t.javaClass.simpleName}: ${t.message}"
             Log.w(TAG, "inject(async) 失败: $t")
@@ -957,19 +969,18 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         private var display: VirtualDisplay? = null
         private val displays = LinkedHashMap<Int, VirtualDisplay>()
         private val displaySizes = LinkedHashMap<Int, Triple<Int, Int, Int>>()
+        private val displayCreationFlags = LinkedHashMap<Int, Int>()
         private val displayLease = DisplayOwnerLease<IBinder>(lock) {
             val count = displays.size
             releaseDisplaysLocked()
             Log.i(TAG, "display owner retired released=$count")
         }
-        private var flagsUsed: Int = 0
-
         private fun releaseDisplaysLocked() {
             displays.values.forEach { runCatching { it.release() } }
             displays.clear()
             displaySizes.clear()
+            displayCreationFlags.clear()
             display = null
-            flagsUsed = 0
         }
 
         /** SurfaceControl 显示电源模式：OFF=硬件断电，NORMAL=正常点亮。 */
@@ -979,3 +990,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         private var physicalScreenOff = false
     }
 }
+
+/** Called with the shell display lock held, immediately before the input-manager transaction. */
+internal inline fun sendIfMapCardLayoutCurrent(noinline isCurrent: (() -> Boolean)?, inject: () -> Boolean): Boolean =
+    isCurrent?.invoke() != false && inject()
