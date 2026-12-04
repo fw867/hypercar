@@ -50,7 +50,7 @@ internal class YadeaSettings(private val preferences: () -> SharedPreferences) {
 
     /** 是否按仪表命名规则过滤 P2P 与 AP 候选；关闭后显示全部设备/热点。 */
     var filterInstrumentNames: Boolean
-        get() = preferences().getBoolean("yadea_filter_instrument_names", true)
+        get() = preferences().getBoolean("yadea_filter_instrument_names", false)
         set(value) = preferences().edit().putBoolean("yadea_filter_instrument_names", value).apply()
 
     fun rememberedTarget(mode: YadeaConnectionMode, bluetoothAddress: String): YadeaRememberedTarget? {

@@ -11,6 +11,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class YadeaCleanupTest {
+    @Test fun rejectedSelfDrawClaimCannotStopExistingCarPlayCaster() = runTest {
+        val lease = YadeaSelfDrawLease()
+        val callbacks = mutableListOf<String>()
+        runCatching { lease.start(0) { callbacks += "start" } }
+        lease.close { callbacks += "stop" }
+        assertTrue(callbacks.isEmpty())
+    }
+
+    @Test fun ownedSelfDrawCasterIsReleasedEvenIfStartupFailsPartway() = runTest {
+        val lease = YadeaSelfDrawLease()
+        val callbacks = mutableListOf<String>()
+        runCatching { lease.start(1) { callbacks += "start"; error("encoder failed") } }
+        lease.close { callbacks += "stop" }
+        lease.close { callbacks += "stop again" }
+        assertEquals(listOf("start", "stop"), callbacks)
+    }
+
     @Test fun delayedStopOnlyMatchesItsOwnSession() {
         val old = YadeaStopTicket()
         val current = YadeaStopTicket()

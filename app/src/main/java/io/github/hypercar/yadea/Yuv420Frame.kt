@@ -59,9 +59,10 @@ internal object Yuv420Frame {
         v: YuvPlane,
     ): PackedYuvFrame {
         val output = ByteArray(width * height * 3 / 2)
+        val luma = if (y.pixelStride == 1) y.copy(buffer = y.buffer.duplicate()) else y
         var offset = 0
         for (row in 0 until height) {
-            y.copyRow(top + row, left, width, output, offset)
+            luma.copyRow(top + row, left, width, output, offset)
             offset += width
         }
         val chromaWidth = width / 2
@@ -85,7 +86,8 @@ internal object Yuv420Frame {
         val start = base + row * rowStride + x * pixelStride
         if (interleaveWith == null) {
             if (pixelStride == 1) {
-                buffer.get(start, output, offset, width)
+                buffer.position(start)
+                buffer.get(output, offset, width)
             } else {
                 for (index in 0 until width) {
                     output[offset + index] = buffer.get(start + index * pixelStride)

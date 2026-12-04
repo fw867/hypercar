@@ -189,6 +189,7 @@ class YadeaProjectionService : Service() {
         private val previewReady = AtomicBoolean(false)
         private val selfDrawAudioFormat = AtomicReference<Pair<Int, Int>?>(null)
         private val launchScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        private val selfDrawLease = YadeaSelfDrawLease()
         @Volatile private var owner = 0L
         @Volatile private var audio: YadeaAudio? = null
         @Volatile private var video: YadeaVideo? = null
@@ -409,17 +410,19 @@ class YadeaProjectionService : Service() {
                 }
                 if (stopping.get()) return outcome
                 if (source == YadeaSource.SelfDraw) {
-                    val startedSource = CarUiCaster.startForYadea(
-                        this@YadeaProjectionService,
-                        onVideo = { data, ptsUs, codec -> if (!stopping.get()) decoder.offerVideo(data, ptsUs, codec) },
-                        onAudio = { pcm, rate, channels ->
-                            if (!stopping.get()) {
-                                val format = rate to channels
-                                if (selfDrawAudioFormat.getAndSet(format) != format) player.configure(false, rate, channels)
-                                player.offer(false, rate, channels, pcm.toYadeaPcmBytes())
-                            }
-                        },
-                    )
+                    val startedSource = selfDrawLease.start(owner) {
+                        CarUiCaster.startForYadea(
+                            this@YadeaProjectionService,
+                            onVideo = { data, ptsUs, codec -> if (!stopping.get()) decoder.offerVideo(data, ptsUs, codec) },
+                            onAudio = { pcm, rate, channels ->
+                                if (!stopping.get()) {
+                                    val format = rate to channels
+                                    if (selfDrawAudioFormat.getAndSet(format) != format) player.configure(false, rate, channels)
+                                    player.offer(false, rate, channels, pcm.toYadeaPcmBytes())
+                                }
+                            },
+                        )
+                    }
                     if (!CarUiCaster.running) error("无法启动自绘界面：" + startedSource)
                     val canvas = CarUiCaster.yadeaCanvasSize()
                     sourceSize.set(canvas)
@@ -493,7 +496,7 @@ class YadeaProjectionService : Service() {
                 stopping.set(true)
                 launchScope.cancel()
                 if (owner > 0 && source != YadeaSource.SelfDraw) runCatching { entry.retire(owner) }
-                if (source == YadeaSource.SelfDraw) runCatching { CarUiCaster.stopForYadea() }
+                withContext(NonCancellable) { runCatching { selfDrawLease.close(CarUiCaster::stopForYadea) } }
                 runCatching { video?.close() }
                 video = null
                 runCatching { audio?.close() }
