@@ -18,6 +18,7 @@ object CarAudioCapture {
         val context: Context,
         val split: Boolean,
         val timedMedia: Boolean,
+        val externalSink: ((ShortArray, Int, Int) -> Unit)?,
     ) {
         val live = AtomicBoolean(true)
         var navigation: NavigationPcmGate? = null
@@ -30,19 +31,24 @@ object CarAudioCapture {
     internal fun navigationCapturePath(): Int = navigationCapturePath
 
     @Synchronized
-    fun start(context: Context) {
+    fun start(context: Context, externalSink: ((ShortArray, Int, Int) -> Unit)? = null) {
         wanted = true
         pump?.let {
+            if (it.externalSink !== externalSink) {
+                retireLocked(it)
+                startLocked(context.applicationContext, externalSink == null, externalSink)
+                return
+            }
             // A new native engine has no previous TTS INIT, even if the shell
             // capture survived a control reconnection. Begin a fresh audio segment.
             it.navigation?.reset()
             MusicBridge.onCarAudioReady()
             return
         }
-        startLocked(context.applicationContext, preferSplit = true)
+        startLocked(context.applicationContext, externalSink == null, externalSink)
     }
 
-    private fun startLocked(context: Context, preferSplit: Boolean) {
+    private fun startLocked(context: Context, preferSplit: Boolean, externalSink: ((ShortArray, Int, Int) -> Unit)? = null) {
         val owner = Binder()
         val uid = if (preferSplit) runCatching {
             context.packageManager.getApplicationInfo("com.autonavi.minimap", 0).uid
@@ -68,7 +74,7 @@ object CarAudioCapture {
             HyperCarRepo.log("CARUI-AUDIO: capture unavailable: ${runCatching { SpikeShell.audioCaptureStatus() }.getOrDefault("shell disconnected")}")
             return
         }
-        val current = Pump(inputs, owner, context, split, timed)
+        val current = Pump(inputs, owner, context, split, timed,externalSink)
         current.navigation = if (split) NavigationPcmGate(object : NavigationPcmGate.Sink {
             override fun start() = synchronized(this@CarAudioCapture) {
                 if (pump === current && current.live.get()) {
@@ -131,7 +137,8 @@ object CarAudioCapture {
                     windowSamples += pcm.size
                     synchronized(this) {
                         if (pump !== current || !current.live.get()) return
-                        if (lane == 1) current.navigation?.accept(pcm, SystemClock.elapsedRealtime())
+                        if (current.externalSink != null) current.externalSink.invoke(pcm, 48000, 2)
+                        else if (lane == 1) current.navigation?.accept(pcm, SystemClock.elapsedRealtime())
                         else RustCoreBridge.nativePushAudioPcm(pcm, 48000, 2, captureNanos)
                     }
                     val now = SystemClock.elapsedRealtime()
@@ -151,7 +158,7 @@ object CarAudioCapture {
                     retireLocked(current)
                     if (wanted && current.split) {
                         HyperCarRepo.log("CARUI-AUDIO: split lane lost; retire both sinks and fall back to one system mix")
-                        startLocked(current.context, preferSplit = false)
+                        startLocked(current.context, current.externalSink == null, current.externalSink)
                     }
                 }
             }

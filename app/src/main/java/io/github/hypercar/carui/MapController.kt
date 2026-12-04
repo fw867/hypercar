@@ -102,7 +102,8 @@ object MapController {
 
     /** 引擎重连后重新上报编码尺寸（触摸目标），否则坐标按旧画布缩放。 */
     fun refreshVideoSize() {
-        if (mapActive) runCatching { io.github.hypercar.core.RustCoreBridge.nativeSetVideoSize(W, H) }
+        if (mapActive && !CarUiCaster.isYadeaSource)
+            runCatching { io.github.hypercar.core.RustCoreBridge.nativeSetVideoSize(W, H) }
     }
 
     fun requestEnter() = requestEnter(touchPage.snapshot())
@@ -239,8 +240,8 @@ object MapController {
         val home = homeCaster ?: return "home caster 不在"
         val provider = MapApps.selected(ctx) ?: return MapApps.INSTALL_HINT
 
-        val c = SpikeCaster(width = W, height = H, fps = CarUiCaster.plan.fps, bitrate = CarUiCaster.plan.bitrate,
-            tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
+        val c = SpikeCaster(width = W, height = H, fps = CarUiCaster.plan.fps, bitrate = CarUiCaster.plan.bitrate, tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
+            independentOutput = if (CarUiCaster.isYadeaSource) ({ frame, ptsUs -> CarUiCaster.offerYadeaVideo(frame, ptsUs, home.actualCodec) }) else null,
             encoderMode = home.encoderMode)
         mapCaster = c
         c.setPushing(false)
@@ -320,11 +321,8 @@ object MapController {
         homeCaster?.setPushing(true)
         homeCaster?.requestSyncFrame()
         // 回首页后触摸目标必须切回 D1 画布；否则地图尺寸残留会让音乐卡点不中。
-        runCatching {
-            io.github.hypercar.core.RustCoreBridge.nativeSetVideoSize(
-                CarUiCaster.plan.width,
-                CarUiCaster.plan.height,
-            )
+        if (!CarUiCaster.isYadeaSource) runCatching {
+            io.github.hypercar.core.RustCoreBridge.nativeSetVideoSize(CarUiCaster.plan.width, CarUiCaster.plan.height)
         }
     }
 

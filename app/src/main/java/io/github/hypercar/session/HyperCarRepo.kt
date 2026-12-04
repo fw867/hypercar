@@ -812,6 +812,7 @@ object HyperCarRepo {
 
     val hasCurrentSession: Boolean get() = sessionLive.get() || connecting || streaming
     private val yadeaOwner = java.util.concurrent.atomic.AtomicLong()
+    internal val yadeaSourceOwned: Boolean get() = yadeaOwner.get() != 0L
     private val yadeaScanHandoff = YadeaScanHandoff(YadeaP2p::closeAndAwait)
 
     internal suspend fun registerYadeaScanner(scanner: YadeaP2p): Boolean = autoConnectChanges.withLock {

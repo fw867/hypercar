@@ -66,6 +66,8 @@ object CarUiCaster {
     private var privateFallbackTicket = -1L
     @Volatile private var displayService: IBinder? = null
     private var cpuLock: PowerManager.WakeLock? = null
+    @Volatile private var independentFrameSink: ((ByteArray, Long, Int) -> Unit)? = null
+    @Volatile private var independentAudioSink: ((ShortArray, Int, Int) -> Unit)? = null
 
     @Volatile
     var running: Boolean = false
@@ -74,6 +76,7 @@ object CarUiCaster {
         private set
 
     val currentDisplayId: Int get() = displayId
+    internal val isYadeaSource: Boolean get() = independentFrameSink != null
 
     private val lifecycle = SessionResourceLifecycle()
     private enum class RecoveryResult { SKIPPED, FAILED, REBUILT }
@@ -92,6 +95,37 @@ object CarUiCaster {
             startLocked(context.applicationContext, ticket) { lifecycle.isCurrent(ticket) && current() }
         } ?: "会话已停止，取消界面启动"
     }
+
+    suspend fun startForYadea(
+        context: Context,
+        onVideo: (ByteArray, Long, Int) -> Unit,
+        onAudio: (ShortArray, Int, Int) -> Unit,
+    ): String {
+        independentFrameSink = onVideo
+        independentAudioSink = onAudio
+        val result = start(context) { io.github.hypercar.session.HyperCarRepo.yadeaSourceOwned }
+        if (!running) {
+            independentFrameSink = null
+            independentAudioSink = null
+        }
+        return result
+    }
+
+    suspend fun stopForYadea() {
+        val retired = lifecycle.retire()
+        lifecycle.stop(retired) {
+            stopLocked()
+            MapPreview.release()
+        }
+        independentFrameSink = null
+        independentAudioSink = null
+    }
+
+    internal fun offerYadeaVideo(data: ByteArray, ptsUs: Long, codec: io.github.hypercar.settings.VideoCodec) {
+        independentFrameSink?.invoke(data, ptsUs, codec.wireId)
+    }
+
+    internal fun yadeaCanvasSize(): Pair<Int, Int> = width to height
 
     /** Observe and recover the source owned by this engine. The native screen gate still controls video. */
     suspend fun monitor(context: Context, attempt: Long, engine: Long, current: () -> Boolean,
@@ -459,17 +493,21 @@ object CarUiCaster {
         }
         if (running) {
             // A new native engine needs the touch callback and source dimensions again.
-            installTouchListener()
-            if (!keepAudio) CarAudioCapture.start(context)
+            if (independentFrameSink == null) installTouchListener()
+            if (!keepAudio) CarAudioCapture.start(context, independentAudioSink)
             // 引擎重连会新建一个 encoder_size（初始值来自设置，可能是 2560x744）；
             // 画面尺寸必须重新上报，否则 Rust 触摸坐标按 2560x744 缩放，D1/D2 上点不动。
-            runCatching { RustCoreBridge.nativeSetVideoSize(width, height) }
-            if (MapController.mapActive) MapController.refreshVideoSize()
+            if (independentFrameSink == null) {
+                runCatching { RustCoreBridge.nativeSetVideoSize(width, height) }
+                if (MapController.mapActive) MapController.refreshVideoSize()
+            }
             scope.launch {
                 kotlinx.coroutines.delay(900)
                 if (!current()) return@launch
-                runCatching { RustCoreBridge.nativeSetVideoSize(width, height) }
-                if (MapController.mapActive) MapController.refreshVideoSize()
+                if (independentFrameSink == null) {
+                    runCatching { RustCoreBridge.nativeSetVideoSize(width, height) }
+                    if (MapController.mapActive) MapController.refreshVideoSize()
+                }
             }
             return "已经在跑（display=$displayId，已重新上报 ${width}x$height）"
         }
@@ -480,6 +518,9 @@ object CarUiCaster {
             if (!current()) return "会话已停止，取消编码启动"
             val next = SpikeCaster(width = candidate.width, height = candidate.height, fps = candidate.fps,
                 bitrate = candidate.bitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
+                independentOutput = if (independentFrameSink == null) null else { frame, ptsUs ->
+                    independentFrameSink?.invoke(frame, ptsUs, caster?.actualCodec?.wireId ?: desiredCodec.wireId)
+                },
                 encoderMode = mode)
             try {
                 encoder = if (support == null) next.startEncoder() else next.startHardwareEncoder(codec, support)
@@ -527,7 +568,7 @@ object CarUiCaster {
             stopLocked(keepAudio)
             return "首页启动已取消"
         }
-        installTouchListener()
+        if (independentFrameSink == null) installTouchListener()
         MapController.init(context, c)
 
         // 会话期 CPU 常醒 + 虚拟屏独立显示组：锁屏/息屏后车机 UI 仍保持 60fps，
@@ -543,13 +584,15 @@ object CarUiCaster {
 
         videoEncoding = VideoEncodingSelection(requested, plan, c.encoderMode, configuredFps, realtimeGuaranteed)
         running = true
-        if (!keepAudio) CarAudioCapture.start(context)
+        if (!keepAudio) CarAudioCapture.start(context, independentAudioSink)
         // 引擎刚起时 nativeSetVideoSize 可能落在 ENGINE 句柄安装之前；延迟补报一次
         scope.launch {
             kotlinx.coroutines.delay(900)
             if (!current()) return@launch
-            runCatching { RustCoreBridge.nativeSetVideoSize(width, height) }
-            if (MapController.mapActive) MapController.refreshVideoSize()
+            if (independentFrameSink == null) {
+                runCatching { RustCoreBridge.nativeSetVideoSize(width, height) }
+                if (MapController.mapActive) MapController.refreshVideoSize()
+            }
         }
         val msg = "启动 ok display=$displayId | ${width}x${height} | $encoder | bind=$bind | create=$created | launch=$launch"
         HyperCarRepo.log("CARUI: $msg")
@@ -752,7 +795,7 @@ object CarUiCaster {
         if (!running && displayId < 0 && caster == null) return
         // Await surface detachment before destroying encoders; keep the map/navigation alive.
         release("map") { MapController.stop() }
-        release("touch") {
+        if (touchListener != null) release("touch") {
             touchListener?.retire()
             touchListener = null
             RustCoreBridge.setTouchListener(null)

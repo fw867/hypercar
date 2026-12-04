@@ -1,10 +1,10 @@
 package io.github.hypercar.yadea
 
 import android.graphics.Bitmap
-import android.graphics.Canvas
+import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
-import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.YuvImage
 import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -14,10 +14,10 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
-import kotlin.math.roundToInt
 
 /**
  * Converts one ordered Annex B video stream to instrument JPEGs and phone previews.
+ * Decoded frames stay in YUV until JPEG compression; the phone preview is sampled separately.
  * Callbacks run on background workers. The preview recipient owns the delivered bitmap.
  * After a source reset, supply the new encoder size before or alongside its first video units.
  */
@@ -29,6 +29,7 @@ class YadeaVideo(
     private val onJpeg: (ByteArray) -> Unit,
     private val onError: (Throwable) -> Unit,
     private val requestKeyFrame: () -> Unit = {},
+    private val previewWanted: () -> Boolean = { true },
 ) : Closeable {
     init {
         require(width > 0 && height > 0 && fps > 0)
@@ -49,7 +50,8 @@ class YadeaVideo(
     private var dropRasl = false
     private var keyFramePending = false
     private var lastKeyFrameRequestNs: Long? = null
-    private var pendingFrame: DecodedFrame? = null
+    private var pendingFrame: YuvFrame? = null
+    @Volatile private var captureNextOutput = false
 
     @Volatile private var sourceSize: Size? = null
     val sourceWidth: Int get() = sourceSize?.width ?: 0
@@ -150,6 +152,15 @@ class YadeaVideo(
         }
     }
 
+    /** Select the next decoded output without changing the instrument-side send limit. */
+    fun requestLatestFrame() {
+        synchronized(lock) {
+            if (closed) return
+            captureNextOutput = true
+            lock.notifyAll()
+        }
+    }
+
     /** Signals both workers to release their resources. An in-flight callback may finish. */
     override fun close() {
         synchronized(lock) {
@@ -167,8 +178,8 @@ class YadeaVideo(
         awaitingSync = true
         dropRasl = false
         keyFramePending = false
+        captureNextOutput = false
         if (clearParameters) parameterSets = emptyList()
-        pendingFrame?.bitmap?.recycle()
         pendingFrame = null
         lock.notifyAll()
     }
@@ -239,11 +250,13 @@ class YadeaVideo(
                     val now = System.nanoTime()
                     val frameDeadline = nextFrameNs ?: now
                     val lag = now - frameDeadline
-                    val bitmap = drainDecoder(codec, outputInfo, converter, lag >= 0)
-                    if (bitmap != null) {
+                    val captureNow = captureNextOutput
+                    val frame = drainDecoder(codec, outputInfo, converter, captureNow || lag >= 0)
+                    if (frame != null) {
+                        if (captureNow) captureNextOutput = false
                         // Skip elapsed slots without shifting the cadence when a frame arrives late.
                         nextFrameNs = now + frameIntervalNs - lag % frameIntervalNs
-                        enqueueDecoded(bitmap, work.generation)
+                        enqueueDecoded(frame, work.generation)
                     }
                     if (unit == null || !isCurrent(work.generation)) continue
 
@@ -284,81 +297,68 @@ class YadeaVideo(
         }
     }
 
-    private fun enqueueDecoded(bitmap: Bitmap, frameGeneration: Long) {
+    private fun enqueueDecoded(frame: YuvFrame, frameGeneration: Long) {
         synchronized(lock) {
             if (closed || generation != frameGeneration) {
-                bitmap.recycle()
                 return
             }
-            pendingFrame?.bitmap?.recycle()
-            pendingFrame = DecodedFrame(frameGeneration, bitmap)
+            pendingFrame = frame.copy(generation = frameGeneration)
             lock.notifyAll()
         }
     }
 
     private fun outputLoop() {
-        var instrument: Bitmap? = null
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-        val destination = Rect(0, 0, width, height)
         val jpeg = ByteArrayOutputStream(IMAGE_HARD_LIMIT)
-        try {
-            while (true) {
-                val frame = synchronized(lock) {
-                    while (!closed && pendingFrame == null) lock.wait()
-                    if (closed) return
-                    checkNotNull(pendingFrame).also { pendingFrame = null }
-                }
-                val source = frame.bitmap
-                var preview: Bitmap? = null
-                var delivered = false
-                try {
-                    if (!isCurrent(frame.generation)) continue
-                    val target = instrument ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                        .also { instrument = it }
-                    Canvas(target).drawBitmap(source, centerCrop(source), destination, paint)
-
-                    val scale = minOf(1.0, PREVIEW_MAX_EDGE.toDouble() / maxOf(source.width, source.height))
-                    val phoneFrame = Bitmap.createScaledBitmap(
-                        source,
-                        (source.width * scale).roundToInt().coerceAtLeast(1),
-                        (source.height * scale).roundToInt().coerceAtLeast(1),
-                        true,
-                    )
-                    preview = phoneFrame
-                    if (isCurrent(frame.generation)) {
-                        delivered = true
-                        runCatching { onPreview(phoneFrame) }.onFailure { reportError(frame.generation, it) }
-                    }
-                    if (isCurrent(frame.generation)) {
-                        val bytes = encodeJpeg(target, jpeg)
-                        if (bytes != null && isCurrent(frame.generation)) onJpeg(bytes)
-                    }
-                } catch (error: Exception) {
-                    reportError(frame.generation, error)
-                } finally {
-                    if (!delivered && preview !== source) preview?.recycle()
-                    if (!delivered || preview !== source) source.recycle()
-                }
+        var lastPreviewNs = 0L
+        while (true) {
+            val frame = synchronized(lock) {
+                while (!closed && pendingFrame == null) lock.wait()
+                if (closed) return
+                checkNotNull(pendingFrame).also { pendingFrame = null }
             }
-        } finally {
-            instrument?.recycle()
+            try {
+                if (!isCurrent(frame.generation)) continue
+                val bytes = encodeJpeg(frame, jpeg) ?: continue
+                if (!isCurrent(frame.generation)) continue
+
+                // Keep the instrument stream ahead of the optional local preview work.
+                onJpeg(bytes)
+                val now = System.nanoTime()
+                if (previewWanted() &&
+                    (lastPreviewNs == 0L || now - lastPreviewNs >= PREVIEW_INTERVAL_NS)
+                ) {
+                    lastPreviewNs = now
+                    previewBitmap(bytes, frame)?.let { bitmap ->
+                        if (isCurrent(frame.generation)) {
+                            runCatching { onPreview(bitmap) }.onFailure {
+                                bitmap.recycle()
+                                reportError(frame.generation, it)
+                            }
+                        } else {
+                            bitmap.recycle()
+                        }
+                    }
+                }
+            } catch (error: Exception) {
+                reportError(frame.generation, error)
+            }
         }
     }
 
-    private fun centerCrop(source: Bitmap): Rect {
-        val cropWidth = minOf(source.width.toLong(), source.height.toLong() * width / height)
-            .toInt().coerceAtLeast(1)
-        val cropHeight = minOf(source.height.toLong(), source.width.toLong() * height / width)
-            .toInt().coerceAtLeast(1)
-        val x = (source.width - cropWidth) / 2
-        val y = (source.height - cropHeight) / 2
-        return Rect(x, y, x + cropWidth, y + cropHeight)
+    private fun previewBitmap(jpeg: ByteArray, frame: YuvFrame): Bitmap? {
+        var sample = 1
+        while (maxOf(frame.width, frame.height) / sample > PREVIEW_MAX_EDGE) sample *= 2
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, options)
     }
 
-    private fun encodeJpeg(bitmap: Bitmap, output: ByteArrayOutputStream): ByteArray? {
+    private fun encodeJpeg(frame: YuvFrame, output: ByteArrayOutputStream): ByteArray? {
+        val image = YuvImage(frame.bytes, ImageFormat.NV21, frame.width, frame.height, null)
         for (quality in jpegQualities) {
             output.reset()
-            check(bitmap.compress(Bitmap.CompressFormat.JPEG, quality, output)) { "Yadea JPEG encoding failed" }
+            check(image.compressToJpeg(Rect(0, 0, frame.width, frame.height), quality, output)) {
+                "Yadea JPEG encoding failed"
+            }
             if (output.size() in 1..IMAGE_HARD_LIMIT) return output.toByteArray()
         }
         return null
@@ -414,9 +414,9 @@ class YadeaVideo(
         info: MediaCodec.BufferInfo,
         converter: YuvConverter,
         publish: Boolean,
-    ): Bitmap? {
+    ): YuvFrame? {
         var latest = -1
-        var bitmap: Bitmap? = null
+        var frame: YuvFrame? = null
         try {
             // Only decoded output can be skipped without breaking reference dependencies.
             while (true) {
@@ -433,25 +433,21 @@ class YadeaVideo(
                 if (older >= 0) codec.releaseOutputBuffer(older, false)
             }
             if (latest >= 0) {
-                val format = codec.getOutputFormat(latest)
                 val image = checkNotNull(codec.getOutputImage(latest)) { "Yadea decoder did not provide a YUV image" }
-                image.use { bitmap = converter.toBitmap(it, format) }
+                image.use { frame = converter.toFrame(it, width, height) }
             }
         } catch (error: Throwable) {
-            bitmap?.recycle()
-            bitmap = null
             throw error
         } finally {
             if (latest >= 0) {
                 try {
                     codec.releaseOutputBuffer(latest, false)
                 } catch (error: Exception) {
-                    bitmap?.recycle()
                     throw error
                 }
             }
         }
-        return bitmap
+        return frame
     }
 
     private fun releaseDecoder(codec: MediaCodec?) {
@@ -459,75 +455,42 @@ class YadeaVideo(
     }
 
     private class YuvConverter {
-        private var pixels = IntArray(0)
-
-        fun toBitmap(image: Image, format: MediaFormat): Bitmap {
+        fun toFrame(image: Image, targetWidth: Int, targetHeight: Int): YuvFrame {
             check(image.format == ImageFormat.YUV_420_888 && image.planes.size == 3) {
                 "Yadea decoder output must be 8-bit YUV 4:2:0"
             }
             val crop = image.cropRect
             check(!crop.isEmpty && Rect(0, 0, image.width, image.height).contains(crop))
-            val yPlane = Plane(image.planes[0], crop.right - 1, crop.bottom - 1)
-            val uPlane = Plane(image.planes[1], (crop.right - 1) / 2, (crop.bottom - 1) / 2)
-            val vPlane = Plane(image.planes[2], (crop.right - 1) / 2, (crop.bottom - 1) / 2)
-            val color = YuvMatrix.from(format)
-            val count = Math.multiplyExact(crop.width(), crop.height())
-            if (pixels.size < count) pixels = IntArray(count)
-
-            var pixel = 0
-            for (y in crop.top until crop.bottom) {
-                val yRow = yPlane.row(y)
-                val uRow = uPlane.row(y / 2)
-                val vRow = vPlane.row(y / 2)
-                for (x in crop.left until crop.right) {
-                    val luma = (yPlane.sample(yRow, x) - color.yOffset).coerceAtLeast(0) * color.yScale
-                    val u = uPlane.sample(uRow, x / 2) - 128
-                    val v = vPlane.sample(vRow, x / 2) - 128
-                    val r = ((luma + color.redV * v + 128) shr 8).coerceIn(0, 255)
-                    val g = ((luma - color.greenU * u - color.greenV * v + 128) shr 8).coerceIn(0, 255)
-                    val b = ((luma + color.blueU * u + 128) shr 8).coerceIn(0, 255)
-                    pixels[pixel++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-                }
-            }
-            return Bitmap.createBitmap(pixels, 0, crop.width(), crop.width(), crop.height(), Bitmap.Config.ARGB_8888)
-        }
-    }
-
-    private class Plane(plane: Image.Plane, lastX: Int, lastY: Int) {
-        private val buffer = plane.buffer
-        private val base = buffer.position()
-        private val rowStride = plane.rowStride
-        private val pixelStride = plane.pixelStride
-
-        init {
-            val last = base + lastY.toLong() * rowStride + lastX.toLong() * pixelStride
-            check(rowStride > 0 && pixelStride > 0 && last < buffer.limit()) { "Invalid Yadea YUV plane layout" }
+            val cropWidth = minOf(
+                crop.width().toLong(),
+                crop.height().toLong() * targetWidth / targetHeight,
+            ).toInt().coerceAtLeast(2) and -2
+            val cropHeight = minOf(
+                crop.height().toLong(),
+                crop.width().toLong() * targetHeight / targetWidth,
+            ).toInt().coerceAtLeast(2) and -2
+            val left = evenOffset(crop.left, crop.width(), cropWidth)
+            val top = evenOffset(crop.top, crop.height(), cropHeight)
+            val packed = Yuv420Frame.pack(
+                left, top, cropWidth, cropHeight,
+                image.planes[0].toYuvPlane(),
+                image.planes[1].toYuvPlane(),
+                image.planes[2].toYuvPlane(),
+            )
+            return YuvFrame(packed.width, packed.height, packed.bytes)
         }
 
-        fun row(y: Int): Int = base + y * rowStride
-        fun sample(row: Int, x: Int): Int = buffer.get(row + x * pixelStride).toInt() and 0xFF
-    }
+        private fun evenOffset(start: Int, available: Int, selected: Int): Int {
+            val centered = start + (available - selected) / 2
+            var even = centered and -2
+            if (even < start) even += 2
+            if (even + selected > start + available) even -= 2
+            return even
+        }
 
-    private data class YuvMatrix(
-        val yOffset: Int,
-        val yScale: Int,
-        val redV: Int,
-        val greenU: Int,
-        val greenV: Int,
-        val blueU: Int,
-    ) {
-        companion object {
-            fun from(format: MediaFormat): YuvMatrix {
-                val full = format.getInteger(MediaFormat.KEY_COLOR_RANGE, 0) == MediaFormat.COLOR_RANGE_FULL
-                return when (format.getInteger(MediaFormat.KEY_COLOR_STANDARD, 0)) {
-                    MediaFormat.COLOR_STANDARD_BT709 -> if (full) YuvMatrix(0, 256, 403, 48, 120, 475)
-                        else YuvMatrix(16, 298, 459, 55, 136, 541)
-                    MediaFormat.COLOR_STANDARD_BT2020 -> if (full) YuvMatrix(0, 256, 377, 42, 146, 482)
-                        else YuvMatrix(16, 298, 430, 48, 167, 548)
-                    else -> if (full) YuvMatrix(0, 256, 359, 88, 183, 454)
-                        else YuvMatrix(16, 298, 409, 100, 208, 516)
-                }
-            }
+        private fun Image.Plane.toYuvPlane(): YuvPlane {
+            check(rowStride > 0 && pixelStride > 0 && buffer.limit() > buffer.position())
+            return YuvPlane(buffer, buffer.position(), rowStride, pixelStride)
         }
     }
 
@@ -546,7 +509,12 @@ class YadeaVideo(
         val configuration: List<ByteArray>?,
     )
     private data class DecodeWork(val generation: Long, val size: Size?, val unit: AccessUnit?, val requestSync: Boolean)
-    private data class DecodedFrame(val generation: Long, val bitmap: Bitmap)
+    private data class YuvFrame(
+        val width: Int,
+        val height: Int,
+        val bytes: ByteArray,
+        val generation: Long = -1,
+    )
     private data class ParsedUnit(
         val bytes: ByteArray,
         val pictureSize: Int,
@@ -557,6 +525,7 @@ class YadeaVideo(
     private companion object {
         const val IMAGE_HARD_LIMIT = 81_920
         const val PREVIEW_MAX_EDGE = 1280
+        const val PREVIEW_INTERVAL_NS = 200_000_000L
         const val MAX_ACCESS_UNIT_BYTES = 4 * 1024 * 1024
         const val MAX_QUEUED_BYTES = 8 * 1024 * 1024
         const val MAX_QUEUED_UNITS = 12

@@ -63,6 +63,9 @@ internal class YadeaTransport(
                 throw IOException("无法连接仪表投屏端口 TCP $tcpPort（${error.localizedMessage}）", error)
             }
             opened.udp.connect(InetSocketAddress(address, udpPort))
+            runCatching {
+                opened.udp.sendBufferSize = maxOf(opened.udp.sendBufferSize, UDP_SEND_BUFFER_BYTES)
+            }
 
             val active = Session(opened)
             active.write(YadeaWire.startup(LocalDateTime.now()))
@@ -213,6 +216,7 @@ internal class YadeaTransport(
         const val STOP_TIMEOUT_MS = 5_000L
         const val HEALTH_READ_TIMEOUT_MS = 1
         const val HEARTBEAT_INTERVAL_NANOS = 1_000_000_000L
+        const val UDP_SEND_BUFFER_BYTES = 1_048_576
         val stopTimer = ScheduledThreadPoolExecutor(1) { task ->
             Thread(task, "yadea-stop-deadline").apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }

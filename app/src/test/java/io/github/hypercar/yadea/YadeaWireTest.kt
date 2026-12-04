@@ -47,6 +47,14 @@ class YadeaWireTest {
     }
 
     @Test
+    fun clampsARecoverableHighReportedRateInsteadOfFallingBackToTenFps() {
+        assertEquals(
+            YadeaDisplay(1024, 600, 30, false, imageFormat = 0, capabilities = 0xF6),
+            YadeaWire.display(hex("04 00 02 58 00 00 F6 3C")),
+        )
+    }
+
+    @Test
     fun encodesImageCrcAndTimestampInTheirWireByteOrders() {
         val datagrams = mutableListOf<ByteArray>()
         YadeaWire.forEachImageDatagram("123456789".encodeToByteArray(), 1, 0x0123456789L) {
