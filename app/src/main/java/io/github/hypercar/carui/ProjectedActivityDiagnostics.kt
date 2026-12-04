@@ -14,8 +14,17 @@ internal object ProjectedActivityDiagnostics {
     private val windowOwner = Regex("""(?m)^\s*mOwnerUid=[^\n]*?\bpackage=([\w.]+)\b""")
     private val windowType = Regex("""\bty=([A-Z_0-9]+)\b""")
 
+    internal data class VisibleWindow(val label: String, val owner: String, val type: String) {
+        val isKeyguard: Boolean get() = owner == "com.android.systemui" &&
+            (type == "KEYGUARD_DIALOG" || label == "KeyguardPresentation" || label == "Keyguard")
+    }
+
+    fun describeWindow(dump: String, displayId: Int): String = visibleWindow(dump, displayId)?.let {
+        "topWindow=${it.label} owner=${it.owner} type=${it.type}"
+    } ?: "topWindow=unknown"
+
     /** WindowManager lists windows in descending Z order, including non-activity overlays. */
-    fun describeWindow(dump: String, displayId: Int): String {
+    fun visibleWindow(dump: String, displayId: Int): VisibleWindow? {
         for (window in windowHeader.splitToSequence(dump).drop(1)) {
             if (windowDisplay.find(window)?.groupValues?.get(1)?.toIntOrNull() != displayId) continue
             when (windowVisibility.find(window)?.groupValues?.get(1)) {
@@ -31,9 +40,9 @@ internal object ProjectedActivityDiagnostics {
             }
             val owner = windowOwner.find(window)?.groupValues?.get(1) ?: "unknown"
             val type = windowType.find(window)?.groupValues?.get(1) ?: "unknown"
-            return "topWindow=$label owner=$owner type=$type"
+            return VisibleWindow(label, owner, type)
         }
-        return "topWindow=unknown"
+        return null
     }
 
     fun describe(dump: String, displayId: Int): String {

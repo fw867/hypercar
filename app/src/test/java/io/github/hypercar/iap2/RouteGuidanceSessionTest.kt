@@ -95,6 +95,24 @@ class RouteGuidanceSessionTest {
         assertArrayEquals(byteArrayOf(1), fields(packets.last())[1])
     }
 
+    @Test fun bmwCarWithSendsANewTurnImmediatelyWhileDistanceOnlyUpdatesStayPaced() {
+        val session = RouteGuidanceSession(requiresTripMetadata = true) {}
+        session.handle(start(1))
+        val first = cue.copy(sourceName = "CarWith", requiresCompleteTrip = true, routeGeneration = 100,
+            estimatedArrivalEpochSeconds = 2_000_000, remainingDistanceMeters = 2700)
+        session.updates(0, true, first)
+        assertTrue(session.updates(100, true, first.copy(distanceMeters = 20)).isEmpty())
+
+        val next = first.copy(maneuver = 1, instruction = "左转", distanceMeters = 51,
+            remainingDistanceMeters = 2400)
+        val turn = session.updates(200, true, next)
+        assertEquals(listOf(0x5202, 0x5201), turn.map { it.messageId })
+        assertArrayEquals(byteArrayOf(1), fields(turn.first())[3])
+        assertArrayEquals(byteArrayOf(0, 0, 0, 51), fields(turn.last())[0x0a])
+        assertArrayEquals(byteArrayOf(0, 0, 9, 0x60), fields(turn.last())[0x07])
+        assertTrue(session.updates(300, true, next.copy(distanceMeters = 45)).isEmpty())
+    }
+
     @Test fun bmwInactiveKeepsMergedFieldsAcrossReauthenticationUntilTheReceiverStops() {
         val cache = RouteGuidanceSession.ReceiverTripCache()
         var session = RouteGuidanceSession(receiverTripCache = cache) {}

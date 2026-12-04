@@ -95,4 +95,7 @@ interface ISpikeShell {
 
     /** Consult the app after acquiring the shell display lock and just before injection. */
     String touchMapCard(int displayId, in MotionEvent event, IMapCardTouchAdmission admission);
+
+    /** Deliver a guarded AMap activity intent directly to ActivityManager. */
+    String startAmapActivity(int displayId, int layout, int entry, IMapCardTouchAdmission admission);
 }

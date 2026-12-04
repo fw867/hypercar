@@ -59,6 +59,8 @@ class SpikeCaster(
     private var statsAtNs = System.nanoTime()
     private var startedAtNs = 0L
     private var awaitingKeyFrame = true
+    @Volatile internal var encodedFrameCount = 0L
+        private set
     private var sourceFrames = 0L
     private var sourceFramesAtStats = 0L
     private var sourceFps = 60.0
@@ -301,7 +303,9 @@ class SpikeCaster(
                         if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                             synchronized(lock) { csdFromConfig.write(data) }
                             SpikeReport.add(tag, "codec-config ${data.size}B")
-                        } else if (pushing) {
+                        } else {
+                            encodedFrameCount++
+                            if (!pushing) return
                             val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                             val prefix = if (key) synchronized(lock) {
                                 when {

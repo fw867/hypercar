@@ -6,6 +6,36 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class MapCardInputStateTest {
+    @Test fun aCardTapCanJoinADoubleTapOnlyOnTheSameBindingAndScreenCycle() {
+        val card = Any()
+        val state = MapCardInputState()
+        val page = CarTouchPage()
+        state.bind(card, 44, 800, 400)
+        val binding = checkNotNull(state.current)
+        val first = MapPreview.CardGesture(binding, page.snapshot())
+        val second = MapPreview.CardGesture(binding, page.snapshot())
+        assertNotSame(first, second)
+        assertTrue(first.sharesTarget(second))
+
+        page.advanceScreenCycle()
+        assertFalse(first.sharesTarget(MapPreview.CardGesture(binding, page.snapshot())))
+        assertFalse(state.accepts(binding, first.page, page.snapshot()))
+    }
+    @Test fun lockPauseRetiresCapturedFramesAndRepublishesOnlyTheLatestSurface() {
+        val map = InstrumentMapSource()
+        map.bind(2, 800, 400, MapPresentation.CARD, true) { true }
+        val old = checkNotNull(map.current)
+        map.setPausedForLock(true)
+        assertNull(map.current)
+        assertEquals(0L, map.tryAcquire(old))
+        map.bind(2, 1600, 800, MapPresentation.FULLSCREEN, true) { false }
+        assertNull(map.current)
+        map.setPausedForLock(false)
+        val restored = checkNotNull(map.current)
+        assertEquals(MapPresentation.FULLSCREEN, restored.presentation)
+        assertEquals(0L, map.tryAcquire(old))
+        assertTrue(restored.generation > old.generation)
+    }
     @Test fun fullscreenResetCanRecoverAfterFailureWithoutReusingTheRetiredBinding() {
         val map = InstrumentMapSource()
         map.bind(44, 1920, 720, MapPresentation.FULLSCREEN, nativeAmap = true) { false }

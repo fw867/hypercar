@@ -14,9 +14,56 @@ import kotlin.concurrent.thread
 class CarTouchGestureTest {
     private fun frame(action: Int) = requireNotNull(CarTouchFrame.fromNative(action, intArrayOf(0, 30, 90)))
 
+    @Test fun staleUpAfterRoundTripAndUnlockDoesNotCancelNewDownWithTheSameGrant() {
+        val page = CarTouchPage()
+        val gesture = CarTouchGesture()
+        val events = mutableListOf<Int>()
+        val original = page.snapshot()
+        fun dispatch(action: Int, stamp: CarTouchPage.Stamp) {
+            gesture.dispatch(frame(action), CarTouchGesture.Grant(1, 11, stamp), page.snapshot() == stamp) {
+                CarTouchGesture.Target({ page.snapshot() == stamp }, { events += it.masked })
+            }
+        }
+        dispatch(MotionEvent.ACTION_DOWN, original)
+        page.showMap(true)
+        page.advanceScreenCycle()
+        page.showMap(false)
+        page.advanceScreenCycle()
+        val replacement = page.snapshot()
+        dispatch(MotionEvent.ACTION_DOWN, replacement)
+        dispatch(MotionEvent.ACTION_UP, original)
+        dispatch(MotionEvent.ACTION_UP, replacement)
+        assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL,
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP), events)
+    }
+
+    @Test fun lockAdvancesTheInputEpochWhileTheShellIsStillHoldingThePageLock() {
+        val page = CarTouchPage()
+        page.showMap(true)
+        val previous = page.snapshot()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val worker = thread(isDaemon = true) {
+            page.dispatch(previous) { entered.countDown(); release.await() }
+        }
+        try {
+            assertTrue(entered.await(2, SECONDS))
+            val lock = FutureTask { page.advanceScreenCycle() }
+            thread(isDaemon = true) { lock.run() }
+            lock.get(2, SECONDS)
+            assertTrue(page.snapshot().map)
+            assertFalse(previous == page.snapshot())
+            assertFalse(sendIfMapCardLayoutCurrent({ page.snapshot() == previous }) { true })
+        } finally {
+            release.countDown()
+            worker.join(2_000)
+        }
+    }
+
     @Test fun takesAndReturnsWhileDownAndUpAreWaitingOnMain() {
         val gesture = CarTouchGesture()
-        var current = CarTouchGesture.Grant(1, 11)
+        val page = CarTouchPage().snapshot()
+        var current = CarTouchGesture.Grant(1, 11, page)
         val old = current
         val events = mutableListOf<Int>()
         val target = { CarTouchGesture.Target({ true }, { events += it.masked }) }
@@ -24,7 +71,7 @@ class CarTouchGestureTest {
             { gesture.dispatch(frame(MotionEvent.ACTION_DOWN), old, old == current, target) },
             { gesture.dispatch(frame(MotionEvent.ACTION_UP), old, old == current, target) },
         )
-        current = CarTouchGesture.Grant(1, 13)
+        current = CarTouchGesture.Grant(1, 13, page)
         queue.forEach { it() }
         assertEquals(emptyList<Int>(), events)
 
@@ -46,6 +93,22 @@ class CarTouchGestureTest {
         page.showMap(false)
         gesture.dispatch(frame(MotionEvent.ACTION_UP), target)
         assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL), events)
+    }
+
+    @Test fun lateHomeLayoutCancellationDoesNotCancelTheReplacementGesture() {
+        val page = CarTouchPage()
+        val gesture = CarTouchGesture()
+        val events = mutableListOf<Int>()
+        fun target(): CarTouchGesture.Target {
+            val stamp = page.snapshot()
+            return CarTouchGesture.Target({ page.snapshot() == stamp }, { events += it.masked })
+        }
+        gesture.dispatch(frame(MotionEvent.ACTION_DOWN), ::target)
+        assertTrue(page.invalidateHomeLayout())
+        gesture.dispatch(frame(MotionEvent.ACTION_DOWN), ::target)
+        gesture.cancelIfRetired()
+        gesture.dispatch(frame(MotionEvent.ACTION_UP), ::target)
+        assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP), events)
     }
 
     @Test fun leavingMapDropsQueuedUpBeforeCancellingTheInjectedDown() {

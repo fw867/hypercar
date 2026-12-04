@@ -59,15 +59,14 @@ internal class CarWithNavigationState {
     private fun replayCurrent(now: Long) = replaySampledAt?.let { it in (now - REPLAY_MAX_AGE_MS)..now } != false
     @Synchronized fun ownedRouteGeneration(now: Long): Long? = routeGeneration.takeIf { replayCurrent(now) }
 
-    @Synchronized fun snapshot(now: Long, link: ClusterRouteObservation? = null): NavigationCue? {
+    @Synchronized fun snapshot(now: Long, link: ClusterRouteObservation? = null,
+        allowRouteContinuity: Boolean = false): NavigationCue? {
         val cue = if (replayCurrent(now)) store.snapshot(now) else null
         if (cue == null) { trip.clear(); return null }
-        if (link?.sameRoadJunctionChangedAt?.let { sourceAt <= it } == true) {
-            trip.clear()
-            return cue
-        }
         return trip.enrich(cue, sourceAt, routeStartedAt,
-            link?.cue?.copy(routeGeneration = link.routeGeneration), link?.guidanceAt, now, link?.confirmedStartedAt)
+            link?.cue?.copy(routeGeneration = link.routeGeneration), link?.guidanceAt, now, link?.confirmedStartedAt,
+            allowRouteContinuity = allowRouteContinuity,
+            canMatchJunction = link?.sameRoadJunctionChangedAt?.let { sourceAt > it } != false)
     }
 
 }

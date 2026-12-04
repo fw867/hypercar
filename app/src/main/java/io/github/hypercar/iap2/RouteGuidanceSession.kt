@@ -222,8 +222,14 @@ internal class RouteGuidanceSession(
         sampledTrip = tripFields(current)
         val currentGuidance = routeGuidance(current)
         if (currentGuidance != guidance) {
-            if (guidance?.active == true &&
-                (currentGuidance?.active != true || currentGuidance.state == 5 && guidance?.state != 5)) nextUpdate = 0
+            val previousGuidance = guidance
+            val newCarLifeTurn = peerRequiresTripMetadata && current?.requiresCompleteTrip == true &&
+                currentGuidance?.state == 1 && currentGuidance.maneuver != null &&
+                (previousGuidance == null || currentGuidance.maneuver != previousGuidance.maneuver ||
+                    currentGuidance.nextRoad != previousGuidance.nextRoad ||
+                    currentGuidance.routeGeneration != previousGuidance.routeGeneration)
+            if (newCarLifeTurn || previousGuidance?.active == true &&
+                (currentGuidance?.active != true || currentGuidance.state == 5 && previousGuidance.state != 5)) nextUpdate = 0
             guidanceVersion++
             guidance = currentGuidance
             dirty = true
@@ -513,7 +519,10 @@ internal class RouteGuidanceSession(
             }
         }
         if (needsInactive || replayOnly) return frames
-        log("HUD: QUEUED components=${subscribers.keys} state=${current?.state ?: 0} maneuver=${current?.maneuver} frames=${frames.size} heartbeat=$heartbeat; awaiting vehicle display validation")
+        val carLifeDistances = if (peerRequiresTripMetadata && cue?.requiresCompleteTrip == true) {
+            " segment_m=${trip.segment} route_remaining_m=${trip.distance}"
+        } else ""
+        log("HUD: QUEUED components=${subscribers.keys} state=${current?.state ?: 0} maneuver=${current?.maneuver} frames=${frames.size} heartbeat=$heartbeat$carLifeDistances; awaiting vehicle display validation")
         previous = current
         previousEnabled = enabled
         published = current != null

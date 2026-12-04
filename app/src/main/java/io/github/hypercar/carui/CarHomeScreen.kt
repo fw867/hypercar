@@ -186,6 +186,11 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
     }
     val host = LocalView.current
     val inputMode = LocalInputModeManager.current
+    LaunchedEffect(apps, settings, about, expandedMedia, musicPicker) {
+        if (apps || settings || about || expandedMedia || musicPicker) {
+            MapController.cancelPendingFullscreen()
+        }
+    }
     LaunchedEffect(limits) {
         if (limits.blockMapApp) MapController.cancelMapGesture()
         io.github.hypercar.session.HyperCarRepo.log("CARUI: limitedUI applied enabled=${limits.enabled} elements=${limits.elements}")
@@ -207,8 +212,8 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
         val request = receiver.focus ?: return@LaunchedEffect
         if (receiver.route != null) return@LaunchedEffect
         withFrameNanos { }
-        val owner = CarHomeActivity.instance ?: return@LaunchedEffect
-        if (host.display?.displayId != CarUiCaster.currentDisplayId || owner.display?.displayId != host.display?.displayId ||
+        val owner = CarHomeWindow.current ?: return@LaunchedEffect
+        if (host.display?.displayId != CarUiCaster.currentDisplayId || owner.displayId != host.display?.displayId ||
             !CarReceiverUi.consumeFocus(request)) return@LaunchedEffect
         val applied = if (MapController.fullscreenInputActive) MapController.transferFocus(request.value) else {
             inputMode.requestInputMode(InputMode.Keyboard)
@@ -297,7 +302,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
             }
             val rect = android.graphics.Rect()
             host.getFocusedRect(rect)
-            if (heading != 0 && CarHomeActivity.instance?.dispatchHeading == heading &&
+            if (heading != 0 && CarHomeWindow.current?.dispatchHeading == heading &&
                 !MapController.fullscreenInputActive && !rect.isEmpty &&
                 CarReceiverUi.offerFocus(DisplayRect(rect.left, rect.top, rect.width(), rect.height()),
                     host.width, host.height, heading)) FocusRequester.Cancel else FocusRequester.Default
@@ -375,6 +380,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
                         buttonSize = 68, bitmap = mapIcon) { enterMap() }
                     DockButton(Icons.Rounded.MusicNote, musicLabel, Color(0xFF7B51EB),
                         buttonSize = 68, bitmap = musicIcon) {
+                        MapController.cancelPendingFullscreen()
                         CarReceiverUi.showDestination(null)
                         apps = false
                         settings = false
@@ -398,6 +404,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
                         }
                     }
                     if (!limits.nonMusicLists) DockButton(Icons.Rounded.Settings, "设置", Color(0xFF5B5675), buttonSize = 68) {
+                        MapController.cancelPendingFullscreen()
                         CarReceiverUi.showDestination(null)
                         settings = true
                         apps = false
@@ -413,6 +420,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
                         .size(68.dp)
                         .clip(RoundedCornerShape(22.dp))
                         .clickable {
+                            MapController.cancelPendingFullscreen()
                             if (onHome) {
                                 apps = true
                             } else {
@@ -589,6 +597,8 @@ private fun DockButton(
 private fun MapCard(modifier: Modifier, limited: Boolean) {
     val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
     val status by MapPreview.status.collectAsStateWithLifecycle()
+    val lockState by MapController.mapLockState.collectAsStateWithLifecycle()
+    val pausedForLock = lockState != MapController.LockState.NORMAL
     val guidance by produceState<io.github.hypercar.navigation.NavigationCue?>(null) {
         while (true) {
             value = if (io.github.hypercar.session.HyperCarRepo.mapNavigationAllowed)
@@ -598,19 +608,31 @@ private fun MapCard(modifier: Modifier, limited: Boolean) {
         }
     }
     Box(modifier.clip(CardShape).background(Color(0xFF1B2637))) {
-        MapPreviewView(Modifier.fillMaxSize(), interactive = !limited)
-        if (receiver.effectiveMapNight == true) {
+        // Keep the SurfaceTexture attached so a new map frame can be observed after unlock.
+        MapPreviewView(Modifier.fillMaxSize(), interactive = !limited && !pausedForLock)
+        if (pausedForLock) {
+            Box(Modifier.fillMaxSize().background(Color(0xFF1B2637)))
+        } else if (receiver.effectiveMapNight == true) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .25f)))
         }
-        guidance?.takeIf { status.isEmpty() && it.state == 1 }?.let { cue ->
+        guidance?.takeIf { (status.isEmpty() || pausedForLock) && it.state == 1 }?.let { cue ->
             MapGuidanceOverlay(cue, Modifier.fillMaxSize())
         }
-        if (status != "") {
+        val message = when (lockState) {
+            MapController.LockState.NORMAL -> status
+            MapController.LockState.LOCKED -> "地图暂不可用，解锁手机后恢复"
+            MapController.LockState.RECOVERING -> "正在恢复地图…"
+            MapController.LockState.RETRY -> "地图暂未恢复"
+        }
+        if (message.isNotEmpty()) {
             Column(Modifier.align(Alignment.Center).clip(RoundedCornerShape(18.dp))
                 .background(if (CarThemeState.dark) Color(0xDD10141F) else Color(0xEAF6FAFF)).padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(Icons.Rounded.Navigation, null, tint = CarAccent, modifier = Modifier.size(40.dp))
                 Spacer(Modifier.height(12.dp))
-                Text(status, color = CarInk, fontSize = 15.sp)
+                Text(message, color = CarInk, fontSize = 15.sp)
+                if (lockState == MapController.LockState.RETRY && !limited) {
+                    TextButton(onClick = MapController::requestMapUnlockRetry) { Text("重试地图") }
+                }
             }
         }
     }

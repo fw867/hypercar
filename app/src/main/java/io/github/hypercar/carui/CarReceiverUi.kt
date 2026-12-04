@@ -52,17 +52,19 @@ internal data class ReceiverFocus(val rect: DisplayRect, val direction: Int, val
     }
 
     companion object {
+        fun directionForHeading(heading: Int): Int? = when (heading) {
+            1 -> View.FOCUS_UP
+            2 -> View.FOCUS_DOWN
+            4 -> View.FOCUS_LEFT
+            8 -> View.FOCUS_RIGHT
+            16 -> View.FOCUS_FORWARD
+            32 -> View.FOCUS_BACKWARD
+            else -> null
+        }
+
         fun from(p: JSONObject): ReceiverFocus? {
             fun number(key: String) = (p.opt(key) as? Number)?.toLong()?.takeIf { it in -65535L..65535L }?.toInt()
-            val direction = when (number("focusHeading")) {
-                1 -> View.FOCUS_UP
-                2 -> View.FOCUS_DOWN
-                4 -> View.FOCUS_LEFT
-                8 -> View.FOCUS_RIGHT
-                16 -> View.FOCUS_FORWARD
-                32 -> View.FOCUS_BACKWARD
-                else -> return null
-            }
+            val direction = number("focusHeading")?.let(::directionForHeading) ?: return null
             val rect = DisplayRect(number("originXPixels") ?: return null, number("originYPixels") ?: return null,
                 number("widthPixels")?.takeIf { it >= 0 } ?: return null,
                 number("heightPixels")?.takeIf { it >= 0 } ?: return null)
