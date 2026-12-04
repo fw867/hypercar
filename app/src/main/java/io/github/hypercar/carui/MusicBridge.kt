@@ -1002,17 +1002,18 @@ object MusicBridge {
         val track = musicTrackText { md?.getString(it) }
         val art = MusicArtwork.resolve(ctx, pkg, md, track) { publish() }
         val rating = md?.getRating(MediaMetadata.METADATA_KEY_USER_RATING)?.takeIf { it.isRated }
-        val likeAction = favoriteAction(ps)
         val actions = ps?.actions ?: 0L
         val itemId = md?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)?.takeIf { it.isNotBlank() }?.let {
             java.util.UUID.nameUUIDFromBytes("$pkg\u0000$it".encodeToByteArray()).mostSignificantBits
         }
         fun trackValue(key: String) = md?.getLong(key)?.takeIf { it in 1..65535 }?.toInt()
-        val liked = when (rating?.ratingStyle) {
+        val rated = when (rating?.ratingStyle) {
             Rating.RATING_HEART -> rating.hasHeart()
             Rating.RATING_THUMB_UP_DOWN -> rating.isThumbUp
-            else -> likeAction?.name?.toString()?.let(FavoriteActionLabels::liked)
+            else -> null
         }
+        val likeAction = favoriteAction(ps, rated)
+        val liked = rated ?: likeAction?.name?.toString()?.let(FavoriteActionLabels::liked)
         val activeQueueId = ps?.activeQueueItemId?.takeUnless { it == android.media.session.MediaSession.QueueItem.UNKNOWN_ID.toLong() }
         val durationMs = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
         val nowMs = SystemClock.elapsedRealtime()
@@ -1166,20 +1167,19 @@ object MusicBridge {
         controller?.transportControls?.seekTo(positionMs)
     }
 
-    private fun favoriteAction(ps: PlaybackState?): PlaybackState.CustomAction? =
-        ps?.customActions?.firstOrNull {
-            FavoriteActionLabels.supported(it.name.toString())
-        }
+    private fun favoriteAction(ps: PlaybackState?, rated: Boolean?): PlaybackState.CustomAction? =
+        FavoriteActionLabels.select(ps?.customActions.orEmpty(), rated) { it.name.toString() }
 
     fun toggleFavorite() = onMusicThread {
         val c = controller ?: return@onMusicThread
         if (!_state.value.canLike) return@onMusicThread
         runCatching {
-            val custom = favoriteAction(playback)
-            if (custom != null) c.transportControls.sendCustomAction(custom.action, custom.extras)
-            else when (ratingType) {
-                Rating.RATING_HEART -> c.transportControls.setRating(Rating.newHeartRating(!_state.value.liked))
-                Rating.RATING_THUMB_UP_DOWN -> c.transportControls.setRating(Rating.newThumbRating(!_state.value.liked))
+            val liked = _state.value.liked
+            val canRate = ((playback?.actions ?: 0L) and PlaybackState.ACTION_SET_RATING) != 0L
+            when {
+                canRate && ratingType == Rating.RATING_HEART -> c.transportControls.setRating(Rating.newHeartRating(!liked))
+                canRate && ratingType == Rating.RATING_THUMB_UP_DOWN -> c.transportControls.setRating(Rating.newThumbRating(!liked))
+                else -> favoriteAction(playback, liked)?.let { c.transportControls.sendCustomAction(it.action, it.extras) }
             }
         }.onFailure { HyperCarRepo.log("MUSIC: 喜欢操作失败 ${it.message}") }
     }

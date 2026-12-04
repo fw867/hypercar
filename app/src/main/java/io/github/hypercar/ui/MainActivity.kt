@@ -1,6 +1,9 @@
 ﻿@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
 package io.github.hypercar.ui
 
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
@@ -60,7 +63,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -69,11 +71,14 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.hypercar.R
 import io.github.hypercar.bluetooth.DISCOVERABLE_WINDOW_SECONDS
 import io.github.hypercar.bluetooth.ReconnectDiscoverability
 import io.github.hypercar.bluetooth.SystemDiscoverabilityPrompt
 import io.github.hypercar.bluetooth.SystemDiscoverabilityRequest
 import io.github.hypercar.core.LinkState
+import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.headunit.displayText
 import io.github.hypercar.core.SessionSnapshot
 import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.perm.PermGroup
@@ -239,25 +244,40 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class AppTab(val title: String, val icon: ImageVector) {
-    Home("主页", Icons.Rounded.Home),
-    Settings("设置", Icons.Rounded.Settings),
-    Diagnostics("诊断", Icons.Rounded.BugReport),
-    About("关于", Icons.Rounded.Info),
+private enum class AppTab(@androidx.annotation.StringRes val title: Int, val icon: ImageVector) {
+    Home(R.string.phone_home, Icons.Rounded.Home),
+    Settings(R.string.phone_settings, Icons.Rounded.Settings),
+    Diagnostics(R.string.phone_diagnostics, Icons.Rounded.BugReport),
+    About(R.string.phone_about, Icons.Rounded.Info),
 }
 
 @Composable
 private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemPrompt: SystemDiscoverabilityPrompt) {
-    val snapshot by HyperCarRepo.snapshots.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    LocalConfiguration.current // The activity handles locale changes without recreation.
+    val session by HyperCarRepo.snapshots.collectAsStateWithLifecycle()
+    val connected = session.link as? LinkState.Connected
+    val profileId = connected?.fallbackProfileId
+    val nameProfile = remember(profileId, SettingsRevision.value) {
+        if (profileId == null) null else HeadUnitProfiles.selection().let {
+            (it.profile ?: it.lockedProfile)?.takeIf { profile -> profile.id == profileId }
+        }
+    }
+    val snapshot = if (connected != null && nameProfile != null) {
+        session.copy(link = connected.copy(carName = nameProfile.displayText(context).label))
+    } else session
     val discoveryOffer by ReconnectDiscoverability.bmwInvitationOffer.collectAsStateWithLifecycle()
-    val yadea by YadeaProjectionService.sessionState.collectAsStateWithLifecycle()
+    val dashboardState by YadeaProjectionService.sessionState.collectAsStateWithLifecycle()
+    val yadea = when (val link = dashboardState.link) {
+        is LinkState.Connected -> dashboardState.copy(link = link.copy(carName = stringResource(R.string.status_yadea)))
+        else -> dashboardState
+    }
     val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
     val showingYadea = target == ProjectionTarget.Yadea || yadea.active
     val currentLink = if (showingYadea) yadea.link else snapshot.link
     val projectionBusy = currentLink is LinkState.Connected || currentLink is LinkState.Negotiating ||
         currentLink is LinkState.Stopping
     val visibleConnectionAttempt = snapshot.connectionAttemptId
-    val context = LocalContext.current
     var tabIndex by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(projectionHomeRequest) {
         if (projectionHomeRequest > 0) tabIndex = AppTab.Home.ordinal
@@ -342,14 +362,14 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
             containerColor = SurfaceInset,
             title = {
                 Text(
-                    text = "发现新版本 ${newRelease.version}",
+                    text = stringResource(R.string.phone_new_version_available, newRelease.version),
                     color = TextPrimary,
                 )
             },
             text = {
                 Text(
                     text = buildString {
-                        append("当前版本 ${UpdateCenter.currentVersion}。")
+                        append(stringResource(R.string.phone_installed_version, UpdateCenter.currentVersion))
                         if (newRelease.notes.isNotBlank()) {
                             append("\n\n")
                             append(newRelease.notes.take(600))
@@ -369,13 +389,13 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                         )
                     }
-                }) { Text("去下载", color = ElectricCyan) }
+                }) { Text(stringResource(R.string.phone_download), color = ElectricCyan) }
             },
             dismissButton = {
                 TextButton(onClick = {
                     updateDialogClosed = true
                     UpdateCenter.dismiss(context, newRelease.tag)
-                }) { Text("稍后", color = TextSecondary) }
+                }) { Text(stringResource(R.string.phone_later), color = TextSecondary) }
             },
         )
     }
@@ -395,13 +415,13 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                         icon = {
                             Icon(
                                 imageVector = tab.icon,
-                                contentDescription = tab.title,
+                                contentDescription = stringResource(tab.title),
                                 modifier = Modifier.size(22.dp),
                             )
                         },
                         label = {
                             Text(
-                                text = tab.title,
+                                text = stringResource(tab.title),
                                 style = MaterialTheme.typography.labelSmall,
                                 maxLines = 1,
                             )
@@ -501,10 +521,10 @@ private fun StatusStrip(link: LinkState, modifier: Modifier = Modifier) {
         ?.uppercase()
         ?.take(4)
         ?: when (link) {
-            is LinkState.Negotiating -> "协商中"
-            is LinkState.Failed -> "连接失败"
-            is LinkState.Stopping -> "断开中"
-            else -> "待机"
+            is LinkState.Negotiating -> stringResource(R.string.phone_negotiating)
+            is LinkState.Failed -> stringResource(R.string.phone_connection_failed)
+            is LinkState.Stopping -> stringResource(R.string.phone_disconnecting_status)
+            else -> stringResource(R.string.phone_standby)
         }
 
     Row(

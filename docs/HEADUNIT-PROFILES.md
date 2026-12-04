@@ -36,6 +36,9 @@ MGU BMW/generic/Audi 启用0x4300、EA及0x4E0E；大众/奔驰启用0x4300、0x
 | 画面 | touchDisplay、useScreenResourceLifecycle、mbuxScreenBootstrap、id9ScreenBootstrap |
 | 说明 | id、label、model、notes、verified、pairingHint |
 | 选择页 | category、brandId、brandName、vehicleModels、platformName、aliases |
+| 多语言显示 | 可选的 `translations` 对象，以 BCP 47 语言标签为键。每种语言可写 `label`、`model`、`notes`、`pairingHint`、`brandName`、`platformName` 和字符串数组 `vehicleModels` |
+
+例如，远程条目可添加 `"translations": {"en": {"label": "Ford SYNC", "vehicleModels": ["Mondeo"]}}`。按字段先选当前地区（如 `en-GB`），再选通用语言（`en`）；缺少译文时，随包提供的已知车型用语仍可离线翻译，自定义文字按原文显示。各语言的远程品牌、车型和别名均可搜索。档案 ID、配对记录和连接策略与显示语言无关。
 
 useScreenResourceLifecycle 默认false；有效值为档案值 OR 用户开关，不改用户偏好。奔驰为true时设置页显示档案已启用且不可在该行关闭。旧 keepIap2AliveOnly 已移除，不恢复旧行为。
 

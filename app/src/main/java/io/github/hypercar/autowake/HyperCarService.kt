@@ -307,7 +307,19 @@ class HyperCarService : Service() {
     }
 
     /** 渠道已在 HyperCarApp 创建（CHANNEL_LINK + R.string.notification_channel_link）。 */
+    private var notificationLocales: android.os.LocaleList? = null
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (notificationLocales == newConfig.locales) return
+        if (foregroundTypes == 0) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        getSystemService(android.app.NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification())
+    }
+
     private fun buildNotification(starting: Boolean = false): Notification {
+        notificationLocales = resources.configuration.locales
         // **点通知回 App 首页**（2026-10-31）：之前这条例行通知点了没反应。
         // 用 MainActivity 的 launcher intent，FLAG_ACTIVITY_SINGLE_TOP+RESET_TASK_IF_NEEDED
         // 保证不叠任务栈、回到已存在的实例（不会重建界面丢状态）。
@@ -328,12 +340,13 @@ class HyperCarService : Service() {
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle(getString(R.string.notification_link_title))
             .setContentText(when {
-                starting -> "正在启动车机连接"
-                identityOnly -> "iPhone 身份已保留，自动连接暂停中"
-                listeningOnly -> "正在监听车机，等待自动连接"
-                else -> "正在保持与车机的连接"
+                starting -> getString(R.string.notification_start)
+                identityOnly -> getString(R.string.notification_identity)
+                listeningOnly -> getString(R.string.notification_listen)
+                else -> getString(R.string.notification_connected)
             })
             .setContentIntent(pending)
+            .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setAutoCancel(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)

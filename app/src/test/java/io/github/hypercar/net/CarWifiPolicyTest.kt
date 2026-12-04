@@ -5,6 +5,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWifiPolicyTest {
+    @Test fun handoffDistinguishesActualNetworkNamesFromTheAndroidUnknownSsid() {
+        assertEquals("UnknownHome", CarWifiPolicy.handoffSourceSsid("\"UnknownHome\"", "Car"))
+        assertEquals("<unknown ssid>", CarWifiPolicy.handoffSourceSsid("\"<unknown ssid>\"", "Car"))
+        assertNull(CarWifiPolicy.handoffSourceSsid("<unknown ssid>", "Car"))
+        assertNull(CarWifiPolicy.handoffSourceSsid("\"UnknownHome\"", "UnknownHome"))
+        assertNull(CarWifiPolicy.handoffSourceSsid("\"\"", "Car"))
+    }
+
     @Test fun aVisibleStationSsidDuringAuthenticationIsJoiningEvidence() {
         val state = android.net.wifi.SupplicantState.FOUR_WAY_HANDSHAKE
         assertEquals("Car AP", CarWifiPolicy.joiningStationSsid("\"Car AP\"", state))

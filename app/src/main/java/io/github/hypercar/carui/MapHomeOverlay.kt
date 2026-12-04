@@ -1,6 +1,8 @@
 package io.github.hypercar.carui
 
+import android.content.ComponentCallbacks
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -9,6 +11,7 @@ import android.graphics.Path
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
+import io.github.hypercar.R
 import io.github.hypercar.core.CodecSurfaceBridge
 import io.github.hypercar.spike.SpikeCaster
 import kotlinx.coroutines.CoroutineScope
@@ -39,6 +42,20 @@ internal class MapHomeOverlay(
     @Volatile var shownCall: MapCallPopup? = null
         private set
 
+    private var drawnLocales = context.resources.configuration.locales
+    private var observingLocale = false
+    private val localeChanges = object : ComponentCallbacks {
+        override fun onLowMemory() = Unit
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            synchronized(this@MapHomeOverlay) {
+                if (!closed && drawnLocales != newConfig.locales) {
+                    drawnLocales = newConfig.locales
+                    redrawSafely()
+                }
+            }
+        }
+    }
+
     @Synchronized fun attach(withReset: Boolean) {
         placement = MapButtonPlacement(CarDisplayLayout.contentBounds(width, height), withReset,
             CarUiSettings.mapButtonPosition())
@@ -46,6 +63,8 @@ internal class MapHomeOverlay(
         scope.launch {
             CarReceiverUi.state.collect { bridge.setMapNight(it.effectiveMapNight == true) }
         }
+        context.applicationContext.registerComponentCallbacks(localeChanges)
+        observingLocale = true
         call = CarCallPopup.current(context)
         redraw()
         scope.launch {
@@ -88,7 +107,7 @@ internal class MapHomeOverlay(
         val b = popup.bounds
         val bitmap = Bitmap.createBitmap(b.width, b.height, Bitmap.Config.ARGB_8888)
         try {
-            popup.draw(Canvas(bitmap), callFocus)
+            popup.draw(context, Canvas(bitmap), callFocus)
             synchronized(bridge) {
                 input = null
                 shownCall = null
@@ -125,9 +144,13 @@ internal class MapHomeOverlay(
                 if (control == MapControl.RESET) {
                     paint.textAlign = Paint.Align.CENTER
                     paint.textSize = size * .28f
+                    val firstLine = context.getString(R.string.car_reset_top)
+                    val secondLine = context.getString(R.string.car_reset_bottom)
+                    val textWidth = maxOf(paint.measureText(firstLine), paint.measureText(secondLine))
+                    if (textWidth > size * .88f) paint.textSize *= size * .88f / textWidth
                     val middle = size * .5f - (paint.ascent() + paint.descent()) / 2
-                    canvas.drawText("界面", size * .5f, middle - size * .16f, paint)
-                    canvas.drawText("复位", size * .5f, middle + size * .16f, paint)
+                    canvas.drawText(firstLine, size * .5f, middle - size * .16f, paint)
+                    canvas.drawText(secondLine, size * .5f, middle + size * .16f, paint)
                 } else {
                     canvas.scale(size, size)
                     val house = Path().apply {
@@ -248,6 +271,10 @@ internal class MapHomeOverlay(
 
     @Synchronized override fun close() {
         closed = true
+        if (observingLocale) {
+            context.applicationContext.unregisterComponentCallbacks(localeChanges)
+            observingLocale = false
+        }
         scope.cancel()
         main.removeCallbacks(hide)
         bridge.close()

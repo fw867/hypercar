@@ -96,7 +96,22 @@ data class HeadUnitProfile(
     val minVersionCode: Int? = null,
 
     val listing: HeadUnitListing = HeadUnitListing(),
+    val translations: Map<String, HeadUnitTranslation> = emptyMap(),
 ) {
+    /** Catalog copy can change under a waiting listener. Brand ID also controls BMW handoff. */
+    internal fun matchesCoordinatorProfile(other: HeadUnitProfile?): Boolean {
+        if (this == other) return true
+        if (other == null || listing.brandId != other.listing.brandId) return false
+        return copy(label = other.label, model = other.model, notes = other.notes, verified = other.verified,
+            pairingHint = other.pairingHint, listing = other.listing, translations = other.translations) == other
+    }
+
+    internal val badgeKey: String get() = when {
+        id == HeadUnitProfiles.MOTORCYCLE_ID -> id
+        listing.brandId.isNotBlank() -> listing.brandId
+        else -> "$id $label"
+    }
+
     /** Pin ID6 to its own audio-first bootstrap; stale caches cannot mix receiver strategies.
      * Mercedes keeps the MB_D-PP reference policy, including MB_E-P models. */
     fun connectionPolicy(): HeadUnitProfile = when (id) {
@@ -108,7 +123,9 @@ data class HeadUnitProfile(
         // Hangsheng can accept TCP on the retained AP before this CarPlay session is ready.
         HeadUnitProfiles.TOYOTA_WILDLANDER_ID -> copy(requireAirplayActivation = true,
             requireFreshCtrlInvite = false, fallbackAirplayPorts = listOf(7000), nbtAudioFirst = false,
-            pairingHint = HeadUnitProfiles.TOYOTA_WILDLANDER_PAIRING_HINT)
+            pairingHint = HeadUnitProfiles.TOYOTA_WILDLANDER_PAIRING_HINT,
+            translations = if (pairingHint == HeadUnitProfiles.TOYOTA_WILDLANDER_PAIRING_HINT) translations
+                else translations.mapValues { (_, text) -> text.copy(pairingHint = null) })
         else -> if (nbtAudioFirst) copy(nbtAudioFirst = false) else this
     }
 

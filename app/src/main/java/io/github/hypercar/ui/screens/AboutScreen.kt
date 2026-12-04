@@ -1,5 +1,8 @@
 package io.github.hypercar.ui.screens
 
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import io.github.hypercar.R
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.Image
@@ -28,14 +31,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import io.github.hypercar.R
+import io.github.hypercar.core.localizedStatus
 import io.github.hypercar.ui.components.CapsuleButton
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.InfoRow
@@ -79,7 +81,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                 // Enlarge only the artwork inside the badge, keeping its outer bounds clipped.
                 Image(
                     painter = painterResource(R.drawable.ic_launcher_glyph),
-                    contentDescription = "HyperCar 标志",
+                    contentDescription = stringResource(R.string.phone_hypercar_logo),
                     modifier = Modifier.fillMaxSize().scale(1.55f),
                 )
             }
@@ -93,7 +95,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                     color = TextPrimary,
                 )
                 Text(
-                    text = "Android 无线 CarPlay 互联\n支持自绘界面与 CarWith",
+                    text = stringResource(R.string.phone_about_summary),
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                 )
@@ -102,36 +104,36 @@ fun AboutScreen(modifier: Modifier = Modifier) {
 
         // ---- 版本 ----
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionLabel(text = "版本")
+            SectionLabel(text = stringResource(R.string.phone_version))
             GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-                InfoRow(label = "当前版本", value = UpdateCenter.currentVersion)
+                InfoRow(label = stringResource(R.string.phone_installed_version_label), value = UpdateCenter.currentVersion)
                 InfoRow(label = "versionCode", value = UpdateCenter.currentBuild.toString())
-                InfoRow(label = "核心层", value = "Rust · arm64-v8a")
+                InfoRow(label = stringResource(R.string.phone_core), value = "Rust · arm64-v8a")
             }
         }
 
         // ---- 关于 ----
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionLabel(text = "关于")
+            SectionLabel(text = stringResource(R.string.phone_about))
             GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-                InfoRow(label = "作者", value = "fw867")
+                InfoRow(label = stringResource(R.string.phone_author), value = "fw867")
                 InfoRow(
-                    label = "开源仓库",
+                    label = stringResource(R.string.phone_source_repository),
                     value = "github.com/fw867/hypercar",
                     onClick = { openUrl(context, "https://github.com/fw867/hypercar") },
                 )
-                InfoRow(label = "更新来源", value = "GitHub Releases")
+                InfoRow(label = stringResource(R.string.phone_update_source), value = "GitHub Releases")
             }
         }
 
         // ---- 更新 ----
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionLabel(text = "更新")
+            SectionLabel(text = stringResource(R.string.phone_updates))
             GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
                 when (val s = state) {
                     is UpdateUiState.Available -> {
                         Text(
-                            text = "发现新版本 ${s.info.version}（当前 ${UpdateCenter.currentVersion}）",
+                            text = stringResource(R.string.phone_update_available_versions, s.info.version, UpdateCenter.currentVersion),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MintGreen,
                         )
@@ -147,7 +149,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                         }
                         Spacer(modifier = Modifier.height(8.dp))
                         CapsuleButton(
-                            text = if (s.info.apkUrl != null) "下载新版本" else "打开 Release 页面",
+                            text = if (s.info.apkUrl != null) stringResource(R.string.phone_download_update) else stringResource(R.string.phone_open_release_page),
                             onClick = { openUrl(context, s.info.apkUrl ?: s.info.pageUrl) },
                             modifier = Modifier.fillMaxWidth(),
                             filled = true,
@@ -156,13 +158,13 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                     }
 
                     is UpdateUiState.UpToDate -> Text(
-                        text = "已是最新版本（${s.latest}）",
+                        text = stringResource(R.string.phone_up_to_date, s.latest),
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
                     )
 
                     is UpdateUiState.Failed -> Text(
-                        text = "检查失败：${s.message}",
+                        text = stringResource(R.string.phone_update_check_failed, s.message.localizedStatus()),
                         style = MaterialTheme.typography.bodySmall,
                         color = CoralError,
                         maxLines = 3,
@@ -170,13 +172,13 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                     )
 
                     UpdateUiState.Checking -> Text(
-                        text = "正在检查…",
+                        text = stringResource(R.string.phone_checking_for_updates),
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
                     )
 
                     UpdateUiState.Idle -> Text(
-                        text = "更新来自 GitHub Releases；每次推送由 CI 自动构建正式签名包。",
+                        text = stringResource(R.string.phone_update_source_hint),
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
                         maxLines = 2,
@@ -186,7 +188,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
 
                 Spacer(modifier = Modifier.height(10.dp))
                 CapsuleButton(
-                    text = if (checking) "检查中…" else "检查更新",
+                    text = if (checking) stringResource(R.string.phone_checking) else stringResource(R.string.phone_check_for_updates),
                     onClick = { scope.launch { UpdateCenter.check(context) } },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !checking,

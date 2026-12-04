@@ -33,7 +33,7 @@ class SpikeCaster(
     private val tag: String = "S3",
     val preferredCodec: VideoCodec = VideoCodec.H264,
     val receiverRateLimited: Boolean = false,
-    private val independentOutput: ((ByteArray, Long) -> Unit)? = null,
+    private val independentOutput: ((ByteArray, Long, VideoCodec) -> Unit)? = null,
     val encoderMode: VideoEncoderMode = VideoEncoderMode.PLATFORM,
 ) {
 
@@ -231,7 +231,7 @@ class SpikeCaster(
             thread = ht
             ht.start()
             val handler = Handler(ht.looper)
-            enc.setCallback(callback, handler)
+            enc.setCallback(callback(selected), handler)
             enc.start()
 
             codec = enc
@@ -284,7 +284,12 @@ class SpikeCaster(
         return out
     }
 
-    private val callback = object : MediaCodec.Callback() {
+    internal fun deliverEncodedFrame(payload: ByteArray, ptsUs: Long, encodedCodec: VideoCodec) {
+        if (independentOutput != null) independentOutput.invoke(payload, ptsUs, encodedCodec)
+        else RustCoreBridge.nativePushVideoFrameWithCodec(payload, ptsUs, encodedCodec.wireId)
+    }
+
+    private fun callback(encodedCodec: VideoCodec) = object : MediaCodec.Callback() {
         override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
             // Surface 输入模式下不应出现；出现就还回去，别让编码器卡住输入队列
             runCatching { codec.getInputBuffer(index)?.clear() }
@@ -323,8 +328,7 @@ class SpikeCaster(
                             synchronized(lock) {
                                 if (pushing && (!awaitingKeyFrame || key)) {
                                     awaitingKeyFrame = false
-                                    if (independentOutput != null) independentOutput.invoke(payload, info.presentationTimeUs)
-                                    else RustCoreBridge.nativePushVideoFrameWithCodec(payload, info.presentationTimeUs, actualCodec.wireId)
+                                    deliverEncodedFrame(payload, info.presentationTimeUs, encodedCodec)
                                     onFrame(info.presentationTimeUs, payload.size, now)
                                 }
                             }

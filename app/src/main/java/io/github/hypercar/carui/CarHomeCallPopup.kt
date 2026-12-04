@@ -32,6 +32,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.hypercar.R
 
 @Composable
 internal fun CarHomeCallPopup(home: CarHomeWindow, modifier: Modifier = Modifier) {
@@ -56,8 +57,8 @@ internal fun CarHomeCallPopup(home: CarHomeWindow, modifier: Modifier = Modifier
                     .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(popup.title, color = Color(0xFFD6DFEF), style = MaterialTheme.typography.titleMedium)
-                Text(popup.caller, color = Color.White, style = MaterialTheme.typography.headlineSmall,
+                Text(carString(popup.titleRes), color = Color(0xFFD6DFEF), style = MaterialTheme.typography.titleMedium)
+                Text(popup.number ?: carString(R.string.car_number_hidden), color = Color.White, style = MaterialTheme.typography.headlineSmall,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     for (action in popup.actions) {
@@ -69,7 +70,7 @@ internal fun CarHomeCallPopup(home: CarHomeWindow, modifier: Modifier = Modifier
                                 ),
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(action.color),
                                     contentColor = Color.White),
-                            ) { Text(action.label) }
+                            ) { Text(carString(action.labelRes)) }
                         }
                     }
                 }

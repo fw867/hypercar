@@ -2,6 +2,7 @@ package io.github.hypercar.session
 
 import android.content.Context
 import android.os.Build
+import io.github.hypercar.R
 
 /**
  * 环境自述：**设备型号 + 系统版本（含 ROM 显示号）+ SDK + HyperCar 版本号**。
@@ -14,23 +15,19 @@ import android.os.Build
 object DeviceInfo {
 
     /** 设备 + 系统一行（不含 App 版本，便于两行分别排版）。 */
-    fun systemSummary(): String =
-        buildString {
-            append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
-            append("（device=").append(Build.DEVICE)
-            if (Build.PRODUCT.isNotBlank() && Build.PRODUCT != Build.DEVICE) {
-                append("、product=").append(Build.PRODUCT)
-            }
-            append("）")
-            append("｜Android ").append(Build.VERSION.RELEASE)
-            append("（SDK ").append(Build.VERSION.SDK_INT).append("）")
-            // Build.DISPLAY 在 Xiaomi/HyperOS 上是 "OS3.0.xxx.WOCMIXM" 这类 ROM 显示号；
-            // INCREMENTAL 是编译号（常带日期），两者合起来能唯一定位一次系统更新。
-            append("｜系统版本 ").append(Build.DISPLAY.ifBlank { "?" })
-            if (Build.VERSION.INCREMENTAL.isNotBlank() && Build.VERSION.INCREMENTAL != Build.DISPLAY) {
-                append("（编译 ").append(Build.VERSION.INCREMENTAL).append("）")
-            }
-        }
+    fun systemSummary(context: Context? = null): String {
+        val model = "${Build.MANUFACTURER} ${Build.MODEL}"
+        val product = Build.PRODUCT.takeIf { it.isNotBlank() && it != Build.DEVICE }?.let {
+            context?.getString(R.string.phone_feedback_product, it) ?: "、product=$it"
+        }.orEmpty()
+        val build = Build.VERSION.INCREMENTAL.takeIf { it.isNotBlank() && it != Build.DISPLAY }?.let {
+            context?.getString(R.string.phone_feedback_build, it) ?: "（编译 $it）"
+        }.orEmpty()
+        val display = Build.DISPLAY.ifBlank { "?" }
+        return context?.getString(R.string.phone_feedback_device_summary, model, Build.DEVICE, product,
+            Build.VERSION.RELEASE, Build.VERSION.SDK_INT, display, build)
+            ?: "$model（device=${Build.DEVICE}$product）｜Android ${Build.VERSION.RELEASE}（SDK ${Build.VERSION.SDK_INT}）｜系统版本 $display$build"
+    }
 
     /** HyperCar 版本号：`0.1.0.32（versionCode 10032）`。 */
     fun appVersion(context: Context): String =

@@ -23,6 +23,7 @@ import io.github.hypercar.navigation.ClusterNavigationRoute
 import io.github.hypercar.navigation.CarWithClusterRoute
 import io.github.hypercar.navigation.CarWithNavigation
 import io.github.hypercar.navigation.NavigationCue
+import io.github.hypercar.navigation.clusterBannerText
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.spike.SpikeCaster
 import java.time.Instant
@@ -151,7 +152,7 @@ class ClusterMapEncoder private constructor(
     private var codecClockOffset: Long? = null
     @Volatile private var overflow = false
     private val caster = SpikeCaster(width, height, fps = fps, bitrate = 1_200_000, tag = "CLUSTER",
-        independentOutput = { bytes, pts -> if (!samples.offer(Sample(bytes, pts))) overflow = true })
+        independentOutput = { bytes, pts, _ -> if (!samples.offer(Sample(bytes, pts))) overflow = true })
     private var bridge: CodecSurfaceBridge? = null
     private val paint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
@@ -220,7 +221,8 @@ class ClusterMapEncoder private constructor(
         val padding = banner * 0.16f
         val baseline = safe.bottom - banner * 0.5f - (paint.ascent() + paint.descent()) / 2
         val etaWidth = eta?.let { paint.measureText(it) + padding } ?: 0f
-        val text = listOfNotNull(cue.distanceMeters?.let { "${it}米" }, cue.instruction).joinToString("  ")
+        val resources = HyperCarRepo.applicationResources ?: return
+        val text = cue.clusterBannerText(StatusStrings(resources::getString))
         val label = TextUtils.ellipsize(text, paint, (safe.width() - padding * 2 - etaWidth).coerceAtLeast(0f), TextUtils.TruncateAt.END)
         canvas.drawText(label.toString(), safe.left + padding, baseline, paint)
         if (eta != null) canvas.drawText(eta, safe.right - etaWidth, baseline, paint)

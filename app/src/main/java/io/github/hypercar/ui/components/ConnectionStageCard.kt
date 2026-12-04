@@ -1,5 +1,8 @@
 package io.github.hypercar.ui.components
 
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import io.github.hypercar.R
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.hypercar.core.PipelineDiagnostics
 import io.github.hypercar.core.PipelineStatus
+import io.github.hypercar.core.localizedStatus
 import io.github.hypercar.ui.theme.CoralError
 import io.github.hypercar.ui.theme.MintGreen
 import io.github.hypercar.ui.theme.StrokeGlass
@@ -34,6 +38,7 @@ import io.github.hypercar.ui.theme.TextSecondary
 /** Sender-side observations. Green confirms only the labelled stage or counter. */
 @Composable
 fun ConnectionStageCard(pipeline: PipelineDiagnostics, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
     val p = pipeline
     val neutral = TextSecondary
     val success = MintGreen
@@ -44,9 +49,9 @@ fun ConnectionStageCard(pipeline: PipelineDiagnostics, modifier: Modifier = Modi
         PipelineStatus.NEUTRAL -> neutral
     }
     fun observed(yes: Boolean) = if (p.active && yes) success else neutral
-    fun age(ms: Long?) = ms?.let { "${it / 1000}s前" } ?: "暂无"
+    fun age(ms: Long?) = ms?.let { context.getString(R.string.phone_seconds_ago, it / 1000) } ?: context.getString(R.string.phone_no_data)
     fun bytes(value: Long?): String = when {
-        value == null -> "未知"
+        value == null -> context.getString(R.string.phone_unknown)
         value >= 1024 * 1024 -> "${value / (1024 * 1024)}MB"
         value >= 1024 -> "${value / 1024}KB"
         else -> "${value}B"
@@ -64,54 +69,54 @@ fun ConnectionStageCard(pipeline: PipelineDiagnostics, modifier: Modifier = Modi
             Row(verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 Box(Modifier.size(6.dp).background(if (p.active) success else neutral, CircleShape))
-                Text("连接阶段", color = TextPrimary, style = MaterialTheme.typography.titleSmall,
+                Text(stringResource(R.string.phone_connection_stages), color = TextPrimary, style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Medium)
                 Spacer(Modifier.weight(1f))
-                Text(if (p.active) "实时会话" else "等待数据", color = neutral,
+                Text(if (p.active) stringResource(R.string.phone_live_session) else stringResource(R.string.phone_waiting_for_data), color = neutral,
                     fontSize = 10.sp, lineHeight = 13.sp)
             }
             if (p.generation <= 0) {
-                Text("正在读取本轮连接状态…", color = neutral, fontSize = 11.sp, lineHeight = 15.sp)
+                Text(stringResource(R.string.phone_reading_the_current_connection_state), color = neutral, fontSize = 11.sp, lineHeight = 15.sp)
             } else {
-                Text(p.activationLabel, color = if (p.activationFailure != null) error else neutral,
+                Text(p.activationLabel.localizedStatus(), color = if (p.activationFailure != null) error else neutral,
                     fontSize = 11.sp, lineHeight = 15.sp)
                 fun activationColor(accepted: Boolean, attempted: Boolean = true) = when {
                     accepted -> success
                     p.activationFailure != null && attempted -> error
                     else -> neutral
                 }
-                Facts("激活 " to neutral, (if (p.recordAccepted) "RECORD ✓" else "RECORD 等待") to activationColor(p.recordAccepted),
-                    "   ·   " to neutral, (if (p.resourcesAccepted) "资源应答 ✓" else "资源 未完成") to activationColor(p.resourcesAccepted, p.recordAccepted),
-                    "   ·   " to neutral, (if (p.videoChannelReady) "视频TCP ✓" else "视频TCP 等待") to activationColor(p.videoChannelReady, p.screenSetupAccepted))
-                Facts("控制 " to neutral, (if (p.controlReady) "✓ 就绪" else "协商中") to color(p.controlStatus),
-                    "   ·   Wi-Fi iAP2 " to neutral, p.wifiLabel to color(p.wifiStatus))
-                Facts("视频 " to neutral, p.videoLabel to color(p.videoStatus),
-                    "   ·   音频 " to neutral, p.audioChannelLabel to color(p.audioStatus),
-                    "   ·   归属 " to neutral, when (p.screenOwned) { true -> "手机"; false -> "车机"; null -> "未知" } to neutral)
+                Facts(stringResource(R.string.phone_activation) to neutral, (if (p.recordAccepted) "RECORD ✓" else stringResource(R.string.phone_record_pending)) to activationColor(p.recordAccepted),
+                    "   ·   " to neutral, (if (p.resourcesAccepted) stringResource(R.string.phone_resources_acknowledged) else stringResource(R.string.phone_resources_pending)) to activationColor(p.resourcesAccepted, p.recordAccepted),
+                    "   ·   " to neutral, (if (p.videoChannelReady) stringResource(R.string.phone_video_tcp) else stringResource(R.string.phone_video_tcp_pending)) to activationColor(p.videoChannelReady, p.screenSetupAccepted))
+                Facts(stringResource(R.string.phone_control) to neutral, (if (p.controlReady) stringResource(R.string.phone_ready) else stringResource(R.string.phone_negotiating)) to color(p.controlStatus),
+                    "   ·   Wi-Fi iAP2 " to neutral, p.wifiLabel.localizedStatus() to color(p.wifiStatus))
+                Facts(stringResource(R.string.phone_video_heading) to neutral, p.videoLabel.localizedStatus() to color(p.videoStatus),
+                    stringResource(R.string.phone_audio_counter_heading) to neutral, p.audioChannelLabel.localizedStatus() to color(p.audioStatus),
+                    stringResource(R.string.phone_screen_owner_heading) to neutral, when (p.screenOwned) { true -> stringResource(R.string.phone_phone); false -> stringResource(R.string.phone_head_unit); null -> context.getString(R.string.phone_unknown) } to neutral)
                 HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
                 if (p.active) {
-                    Facts("车机声明 " to neutral, p.displayDeclarationLabel to neutral,
-                        "   ·   视频输出 " to neutral, (p.videoFormat ?: "待写出") to observed(p.videoFormat != null))
+                    Facts(stringResource(R.string.phone_head_unit_reports) to neutral, p.displayDeclarationLabel.localizedStatus() to neutral,
+                        stringResource(R.string.phone_video_output_heading) to neutral, (p.videoFormat ?: stringResource(R.string.phone_waiting_for_output)) to observed(p.videoFormat != null))
                 }
-                Facts("视频 " to neutral, "${p.writtenFrames}帧写出" to observed(p.writtenFrames > 0),
-                    " / 来源 ${p.sourceUnits}   ·   进入 ${p.uiRequests} / 重建 ${p.rebuilds}" to neutral)
-                Facts("音频 " to neutral, "${p.audioPackets}包写出" to observed(p.audioPackets > 0),
-                    " / " to neutral, "非零PCM ${p.signalPackets}包" to observed(p.signalPackets > 0))
-                Facts("计时 " to neutral, "请求/回包 ${p.timingRequests}/${p.timingReplies}" to color(p.timingStatus),
-                    "   ·   最近 ${age(p.timingReplyAgeMs)}" to neutral,
+                Facts(stringResource(R.string.phone_video_heading) to neutral, stringResource(R.string.phone_frames_written, p.writtenFrames) to observed(p.writtenFrames > 0),
+                    stringResource(R.string.phone_video_source_counts, p.sourceUnits, p.uiRequests, p.rebuilds) to neutral)
+                Facts(stringResource(R.string.phone_audio_heading) to neutral, stringResource(R.string.phone_packets_written, p.audioPackets) to observed(p.audioPackets > 0),
+                    " / " to neutral, stringResource(R.string.phone_non_silent_pcm_packets, p.signalPackets) to observed(p.signalPackets > 0))
+                Facts(stringResource(R.string.phone_timing_heading) to neutral, stringResource(R.string.phone_requests_replies, p.timingRequests, p.timingReplies) to color(p.timingStatus),
+                    stringResource(R.string.phone_last_reply, age(p.timingReplyAgeMs)) to neutral,
                     if (p.timingSendErrors + p.timingReceiveErrors > 0)
-                        "   收发失败 ${p.timingSendErrors + p.timingReceiveErrors}" to color(p.timingStatus)
+                        stringResource(R.string.phone_io_errors, p.timingSendErrors + p.timingReceiveErrors) to color(p.timingStatus)
                     else "" to neutral)
-                Facts("TCP " to neutral, "确认 ${bytes(p.tcpAckedBytes)}" to color(p.tcpStatus),
-                    "   ·   队列 ${bytes(p.tcpQueuedBytes)}   ·   累计重传 ${p.tcpRetransmissions ?: "未知"}" to neutral)
-                Facts("TCP采样 ${age(p.tcpSampleAgeMs)}" to neutral,
+                Facts("TCP " to neutral, stringResource(R.string.phone_tcp_acknowledged, bytes(p.tcpAckedBytes)) to color(p.tcpStatus),
+                    stringResource(R.string.phone_tcp_queue_retransmissions, bytes(p.tcpQueuedBytes), p.tcpRetransmissions ?: context.getString(R.string.phone_unknown)) to neutral)
+                Facts(stringResource(R.string.phone_tcp_sample_age, age(p.tcpSampleAgeMs)) to neutral,
                     when {
-                        p.tcpInfoError != null -> "   ·   采样失败 ${p.tcpInfoError}" to color(p.tcpStatus)
-                        p.tcpStatus == PipelineStatus.ERROR -> "   ·   连接已关闭" to color(p.tcpStatus)
+                        p.tcpInfoError != null -> stringResource(R.string.phone_sampling_failed, p.tcpInfoError) to color(p.tcpStatus)
+                        p.tcpStatus == PipelineStatus.ERROR -> stringResource(R.string.phone_tcp_closed) to color(p.tcpStatus)
                         else -> "" to neutral
                     })
             }
-            Text("本机写出与TCP确认，不代表车机已显示或出声", color = neutral,
+            Text(stringResource(R.string.phone_local_observations_hint), color = neutral,
                 fontSize = 10.sp, lineHeight = 13.sp)
         }
     }

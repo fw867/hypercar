@@ -4,6 +4,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.text.TextPaint
 import android.text.TextUtils
+import io.github.hypercar.R
 
 internal data class MapCallPopup(val call: CarCallPopup, val bounds: DisplayRect) {
     private val width = bounds.width.toFloat()
@@ -22,17 +23,17 @@ internal data class MapCallPopup(val call: CarCallPopup, val bounds: DisplayRect
         }
     }
 
-    fun draw(canvas: Canvas, focused: CarCallAction?) {
+    fun draw(context: android.content.Context, canvas: Canvas, focused: CarCallAction?) {
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG)
         val radius = height * .09f
         paint.color = 0xFF171B24.toInt()
         canvas.drawRoundRect(0f, 0f, width, height, radius, radius, paint)
         paint.textSize = height * .14f
         paint.color = 0xFFD6DFEF.toInt()
-        canvas.drawText(call.title, padding, height * .25f, paint)
+        canvas.drawText(context.getString(call.titleRes), padding, height * .25f, paint)
         paint.textSize = height * .20f
         paint.color = android.graphics.Color.WHITE
-        val caller = TextUtils.ellipsize(call.caller, paint, width - 2 * padding, TextUtils.TruncateAt.END)
+        val caller = TextUtils.ellipsize(call.number ?: context.getString(R.string.car_number_hidden), paint, width - 2 * padding, TextUtils.TruncateAt.END)
         canvas.drawText(caller.toString(), padding, height * .49f, paint)
         for (action in call.actions) {
             val left = buttonLeft(action)
@@ -48,7 +49,8 @@ internal data class MapCallPopup(val call: CarCallPopup, val bounds: DisplayRect
             }
             paint.textSize = height * .14f
             val baseline = (buttonTop + bottom - paint.ascent() - paint.descent()) / 2
-            canvas.drawText(action.label, left + (buttonWidth - paint.measureText(action.label)) / 2, baseline, paint)
+            val label = context.getString(action.labelRes)
+            canvas.drawText(label, left + (buttonWidth - paint.measureText(label)) / 2, baseline, paint)
         }
     }
 

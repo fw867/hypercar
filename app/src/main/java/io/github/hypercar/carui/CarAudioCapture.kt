@@ -10,6 +10,23 @@ import io.github.hypercar.spike.SpikeShell
 import java.io.DataInputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** Owned by the capture lock. A new native engine may reuse this capture session. */
+internal class CarAudioCaptureRecovery {
+    private var splitFailed = false
+
+    fun preferSplit(nativeOutput: Boolean): Boolean = nativeOutput && !splitFailed
+
+    fun onReaderExit(wanted: Boolean, wasSplit: Boolean): Boolean {
+        if (!wanted || !wasSplit || splitFailed) return false
+        splitFailed = true
+        return true
+    }
+
+    fun onCaptureStopped(resetRecovery: Boolean) {
+        if (resetRecovery) splitFailed = false
+    }
+}
+
 /** Mutually exclusive MEDIA / map-app playback capture; never records a microphone. */
 object CarAudioCapture {
     private class Pump(
@@ -25,6 +42,7 @@ object CarAudioCapture {
     }
     private var pump: Pump? = null
     private var wanted = false
+    private val recovery = CarAudioCaptureRecovery()
     @Volatile private var navigationCapturePath = 0
 
     /** 0 while unavailable, 1 for a system mix, 2 for an active map-UID capture. */
@@ -36,7 +54,8 @@ object CarAudioCapture {
         pump?.let {
             if (it.externalSink !== externalSink) {
                 retireLocked(it)
-                startLocked(context.applicationContext, externalSink == null, externalSink)
+                recovery.onCaptureStopped(resetRecovery = true)
+                startLocked(context.applicationContext, recovery.preferSplit(externalSink == null), externalSink)
                 return
             }
             // A new native engine has no previous TTS INIT, even if the shell
@@ -45,7 +64,7 @@ object CarAudioCapture {
             MusicBridge.onCarAudioReady()
             return
         }
-        startLocked(context.applicationContext, externalSink == null, externalSink)
+        startLocked(context.applicationContext, recovery.preferSplit(externalSink == null), externalSink)
     }
 
     private fun startLocked(context: Context, preferSplit: Boolean, externalSink: ((ShortArray, Int, Int) -> Unit)? = null) {
@@ -156,9 +175,9 @@ object CarAudioCapture {
             synchronized(this) {
                 if (pump === current) {
                     retireLocked(current)
-                    if (wanted && current.split) {
+                    if (recovery.onReaderExit(wanted, current.split)) {
                         HyperCarRepo.log("CARUI-AUDIO: split lane lost; retire both sinks and fall back to one system mix")
-                        startLocked(current.context, current.externalSink == null, current.externalSink)
+                        startLocked(current.context, preferSplit = false, externalSink = current.externalSink)
                     }
                 }
             }
@@ -179,9 +198,10 @@ object CarAudioCapture {
     }
 
     @Synchronized
-    fun stop() {
+    fun stop(resetRecovery: Boolean = true) {
         wanted = false
         pump?.let(::retireLocked)
+        recovery.onCaptureStopped(resetRecovery)
         HyperCarRepo.log("CARUI-AUDIO: stopped; playback routing restored")
     }
 }

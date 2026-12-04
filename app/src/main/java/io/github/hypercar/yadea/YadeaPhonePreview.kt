@@ -16,10 +16,23 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.min
 
+internal class YadeaPreviewPage
+
+internal class YadeaPreviewPages {
+    @Volatile var current = YadeaPreviewPage()
+        private set
+
+    fun advance() { current = YadeaPreviewPage() }
+
+    fun isCurrent(page: YadeaPreviewPage): Boolean = current === page
+}
+
+internal data class YadeaPreviewFrame(val bitmap: Bitmap, val page: YadeaPreviewPage)
+
 @Composable
 internal fun YadeaPhonePreview(modifier: Modifier = Modifier) {
     val frame by YadeaProjectionService.previewFrames.collectAsStateWithLifecycle()
-    val ratio = frame?.let { (it.width.toFloat() / it.height).coerceIn(1f, 2.5f) } ?: 16f / 9f
+    val ratio = frame?.bitmap?.let { (it.width.toFloat() / it.height).coerceIn(1f, 2.5f) } ?: 16f / 9f
     AndroidView(
         factory = ::YadeaPreview,
         modifier = modifier.fillMaxWidth().aspectRatio(ratio),
@@ -29,6 +42,8 @@ internal fun YadeaPhonePreview(modifier: Modifier = Modifier) {
 
 private class YadeaPreview(context: Context) : View(context) {
     private var bitmap: Bitmap? = null
+    private var page: YadeaPreviewPage? = null
+    private var drawnPage: YadeaPreviewPage? = null
     private val content = RectF()
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private var pointer = MotionEvent.INVALID_POINTER_ID
@@ -36,11 +51,14 @@ private class YadeaPreview(context: Context) : View(context) {
 
     init { contentDescription = "导航预览，点按或拖动以操作导航" }
 
-    fun show(frame: Bitmap?) {
-        if (frame === bitmap) return
-        if (frame == null || frame.width != bitmap?.width || frame.height != bitmap?.height) cancelGesture()
-        bitmap?.takeIf { it !== frame && !it.isRecycled }?.recycle()
-        bitmap = frame
+    fun show(frame: YadeaPreviewFrame?) {
+        val image = frame?.bitmap
+        val nextPage = frame?.page
+        if (image === bitmap && nextPage === page) return
+        if (nextPage !== page || image?.width != bitmap?.width || image?.height != bitmap?.height) cancelGesture()
+        bitmap?.takeIf { it !== image && !it.isRecycled }?.recycle()
+        bitmap = image
+        page = nextPage
         updateContent()
         invalidate()
     }
@@ -62,13 +80,14 @@ private class YadeaPreview(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(android.graphics.Color.BLACK)
         bitmap?.let { canvas.drawBitmap(it, null, content, paint) }
+        drawnPage = page
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
         if (action == MotionEvent.ACTION_DOWN) {
             cancelGesture()
-            if (!content.contains(event.x, event.y) || !send(action, event.x, event.y)) return false
+            if (drawnPage !== page || !content.contains(event.x, event.y) || !send(action, event.x, event.y)) return false
             pointer = event.getPointerId(0)
             lastMoveAt = event.eventTime
             parent?.requestDisallowInterceptTouchEvent(true)
@@ -103,13 +122,15 @@ private class YadeaPreview(context: Context) : View(context) {
         super.onDetachedFromWindow()
     }
 
-    private fun send(action: Int, x: Float, y: Float) =
-        !content.isEmpty && YadeaProjectionService.touch(action,
+    private fun send(action: Int, x: Float, y: Float): Boolean {
+        val currentPage = page ?: return false
+        return !content.isEmpty && YadeaProjectionService.touch(currentPage, action,
             (x - content.left) / content.width(), (y - content.top) / content.height())
+    }
 
     private fun cancelGesture() {
         if (pointer != MotionEvent.INVALID_POINTER_ID) {
-            YadeaProjectionService.touch(MotionEvent.ACTION_CANCEL, 0f, 0f)
+            page?.let { YadeaProjectionService.touch(it, MotionEvent.ACTION_CANCEL, 0f, 0f) }
             endGesture()
         }
     }

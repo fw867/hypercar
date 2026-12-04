@@ -4,6 +4,7 @@ import io.github.hypercar.headunit.HeadUnitProfile
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.net.CarNetworkReuse
 import io.github.hypercar.settings.CarWithDisplay
+import io.github.hypercar.settings.PairedReceiver
 import io.github.hypercar.settings.SettingsStore
 
 /** Entry lifecycle uses the attempt snapshot; wire protocol is negotiated separately in Rust. */
@@ -48,7 +49,7 @@ internal object CarLifeSourcePolicy {
         val selected=mac(target)
         val address=mac(receiver) ?: selected ?: return null
         val remembered=paired.firstOrNull { mac(it.substringBefore('|')) == address }
-            ?.substringAfter('|')?.substringBeforeLast('|')?.takeIf { it.isNotBlank() }
+            ?.let(PairedReceiver::fromRecord)?.protocolName?.takeIf { it.isNotBlank() }
         val name=targetName?.takeIf { selected == address && it.isNotBlank() } ?: remembered ?: address
         return HuIdentity(address,name.trim().take(128))
     }

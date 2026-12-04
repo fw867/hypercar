@@ -1,6 +1,7 @@
 package io.github.hypercar.yadea
 
 import android.app.Notification
+import android.os.Build
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -8,7 +9,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.Bitmap
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.ConnectivityManager
@@ -22,7 +22,6 @@ import android.view.MotionEvent
 import io.github.hypercar.R
 import io.github.hypercar.core.LinkState
 import io.github.hypercar.core.RustCoreBridge
-import io.github.hypercar.carui.CarHomeWindow
 import io.github.hypercar.carui.CarUiCaster
 import io.github.hypercar.session.CarWithEntryGate
 import io.github.hypercar.session.HyperCarRepo
@@ -56,7 +55,7 @@ internal data class YadeaSessionState(
     val display: YadeaDisplay? = null,
     val requestedSize: Pair<Int, Int>? = null,
     val sourceSize: Pair<Int, Int>? = null,
-    val route: String = "等待音频",
+    val route: YadeaRouteText = YadeaRouteText(R.string.status_wait_audio),
     val awaitingSystemCarLife: Boolean = false,
 ) {
     val active: Boolean get() = link is LinkState.Negotiating || link is LinkState.Connected || link is LinkState.Stopping
@@ -68,9 +67,9 @@ internal fun yadeaAudioOutputs(context: Context): List<YadeaAudioOutput> = runCa
     val audio = context.getSystemService(AudioManager::class.java)
     audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).mapNotNull { device ->
         val label = when (device.type) {
-            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "手机扬声器"
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> context.getString(R.string.status_speaker)
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET,
-            AudioDeviceInfo.TYPE_BLE_SPEAKER -> device.productName.toString().ifBlank { "蓝牙媒体设备" }
+            AudioDeviceInfo.TYPE_BLE_SPEAKER -> device.productName.toString().ifBlank { context.getString(R.string.status_bluetooth_audio) }
             else -> null
         }
         label?.let { YadeaAudioOutput(device.id, it) }
@@ -144,9 +143,21 @@ class YadeaProjectionService : Service() {
         super.onDestroy()
     }
 
+    private var notificationLocales: android.os.LocaleList? = null
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (notificationLocales == newConfig.locales) return
+        val currentTicket = session?.stopTicket ?: return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        getSystemService(android.app.NotificationManager::class.java).notify(NOTIFICATION_ID, notification(currentTicket))
+    }
+
     private fun notification(stopTicket: YadeaStopTicket): Notification {
+        notificationLocales = resources.configuration.locales
         getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL, "雅迪仪表投屏", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL, getString(R.string.notification_yadea), NotificationManager.IMPORTANCE_LOW)
         )
         val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val open = PendingIntent.getActivity(this, NOTIFICATION_ID, Intent(this, MainActivity::class.java)
@@ -157,11 +168,12 @@ class YadeaProjectionService : Service() {
             .setData(Uri.fromParts("hypercar-yadea-stop", stopTicket.id, null)), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
-            .setContentTitle("雅迪仪表投屏")
-            .setContentText("点此返回手机预览")
+            .setContentTitle(getString(R.string.notification_yadea))
+            .setContentText(getString(R.string.notification_yadea_preview))
             .setContentIntent(open)
+            .setOnlyAlertOnce(true)
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(null, "停止投屏", stop).build())
+            .addAction(Notification.Action.Builder(null, getString(R.string.notification_yadea_stop), stop).build())
             .build()
     }
 
@@ -186,7 +198,7 @@ class YadeaProjectionService : Service() {
         private val entry = CarWithEntryGate(RustCoreBridge::nativeStopCarWith)
         private val requestedRoute = AtomicReference(route)
         private val sourceSize = AtomicReference<Pair<Int, Int>?>()
-        private val previewReady = AtomicBoolean(false)
+        private val previewPages = YadeaPreviewPages()
         private val selfDrawAudioFormat = AtomicReference<Pair<Int, Int>?>(null)
         private val launchScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         private val selfDrawLease = YadeaSelfDrawLease()
@@ -222,13 +234,20 @@ class YadeaProjectionService : Service() {
             audio?.setPreferredDevice(deviceId)
         }
 
-        fun touch(action: Int, x: Float, y: Float): Boolean {
+        private fun clearPublishedFrames() {
+            previewPages.advance()
+            frameSink?.clear()
+            preview.value = null
+        }
+
+        fun touch(page: YadeaPreviewPage, action: Int, x: Float, y: Float): Boolean {
+            fun pageCurrent() = !stopping.get() && previewPages.isCurrent(page)
             val (width, height) = sourceSize.get() ?: return false
-            if (stopping.get() || !previewReady.get()) return false
+            if (!pageCurrent()) return false
             if (source == YadeaSource.SelfDraw) {
                 val pixelX = (x.coerceIn(0f, 1f) * width).toInt().coerceAtMost(width - 1)
                 val pixelY = (y.coerceIn(0f, 1f) * height).toInt().coerceAtMost(height - 1)
-                return CarHomeWindow.dispatchYadeaTouch(action, pixelX, pixelY)
+                return CarUiCaster.dispatchYadeaTouch(action, pixelX, pixelY, ::pageCurrent)
             }
             val accepted = RustCoreBridge.nativeYadeaTouch(owner, action,
                 (x.coerceIn(0f, 1f) * width).toInt().coerceAtMost(width - 1),
@@ -260,7 +279,7 @@ class YadeaProjectionService : Service() {
                 val network: Network?
                 val localAddress: Inet4Address?
                 if (peer != null) {
-                    update { it.copy(link = LinkState.Negotiating("正在连接 ${peer.name} 的 Wi-Fi Direct…")) }
+                    update { it.copy(link = LinkState.Negotiating("正在连接 ${peer.name.ifBlank { peer.address }} 的 Wi-Fi Direct…")) }
                     val link = p2p ?: error("扫描会话已结束，请重新扫描仪表")
                     host = coroutineScope {
                         val connection = async { link.connect(peer) }
@@ -332,8 +351,7 @@ class YadeaProjectionService : Service() {
                     onPreview = { bitmap ->
                         if (!stopping.get()) {
                             if (preview.subscriptionCount.value > 0) {
-                                previewReady.set(true)
-                                preview.value = bitmap
+                                preview.value = YadeaPreviewFrame(bitmap, previewPages.current)
                             } else bitmap.recycle()
                         } else bitmap.recycle()
                     },
@@ -367,33 +385,22 @@ class YadeaProjectionService : Service() {
                     override fun onSourceSize(width: Int, height: Int) {
                         if (stopping.get() || width < 2 || height < 2) return
                         val size = width to height
-                        val previousSize = sourceSize.getAndSet(size)
-                        if (previousSize != null && previousSize != size) {
-                            previewReady.set(false)
-                            frameSink?.clear()
-                            preview.value = null
-                        }
-                        decoder.setSourceSize(width, height)
+                        decoder.setSourceSize(width, height, ::clearPublishedFrames)
+                        sourceSize.set(size)
                         update { it.copy(sourceSize = size) }
                         HyperCarRepo.log("YADEA: actual source=${width}x${height}")
                     }
                     override fun onSourceReset() {
                         sourceSize.set(null)
-                        previewReady.set(false)
-                        decoder.reset()
+                        decoder.reset(::clearPublishedFrames)
                         player.stop(false)
                         player.stop(true)
-                        frameSink?.clear()
-                        preview.value = null
                         update { it.copy(link = LinkState.Negotiating(waiting), sourceSize = null,
                             awaitingSystemCarLife = source == YadeaSource.SystemCarLife) }
                     }
                     override fun onVideoDisconnected() {
-                        previewReady.set(false)
-                        decoder.reset()
+                        decoder.reset(::clearPublishedFrames)
                         sourceSize.get()?.let { (width, height) -> decoder.setSourceSize(width, height) }
-                        frameSink?.clear()
-                        preview.value = null
                         update { it.copy(link = LinkState.Negotiating("导航画面已断开，正在等待恢复…"),
                             awaitingSystemCarLife = source == YadeaSource.SystemCarLife) }
                         if (!stopping.get()) RustCoreBridge.nativeYadeaRequestKeyFrame(owner)
@@ -421,6 +428,7 @@ class YadeaProjectionService : Service() {
                                     player.offer(false, rate, channels, pcm.toYadeaPcmBytes())
                                 }
                             },
+                            onPageChanged = { decoder.invalidatePage(::clearPublishedFrames) },
                         )
                     }
                     if (!CarUiCaster.running) error("无法启动自绘界面：" + startedSource)
@@ -451,10 +459,13 @@ class YadeaProjectionService : Service() {
                     }
                     outgoing.take()?.let { frame ->
                             val sendStarted = System.nanoTime()
-                            transport.sendJpeg(frame)
+                            val sent = transport.sendJpeg(frame.bytes, canSend = {
+                                !stopping.get() && outgoing.isCurrent(frame)
+                            })
                             statsSendNanos += System.nanoTime() - sendStarted
+                            if (!sent) return@let
                             statsFrames++
-                            statsBytes += frame.size
+                            statsBytes += frame.bytes.size
                             if (lastFrame.getAndSet(SystemClock.elapsedRealtime()) == 0L && !stopping.get()) {
                                 rememberInstrument()
                             }
@@ -561,7 +572,7 @@ class YadeaProjectionService : Service() {
     }
 
     companion object {
-        private const val CHANNEL = "yadea-projection"
+        internal const val CHANNEL = "yadea-projection"
         private const val NOTIFICATION_ID = 8888
         private const val EXTRA_HOST = "host"
         private const val EXTRA_SOURCE = "source"
@@ -576,7 +587,7 @@ class YadeaProjectionService : Service() {
         private val current = AtomicReference<YadeaProjectionService.Session?>()
         private val pendingP2p = AtomicReference<YadeaP2p?>()
         private val state = MutableStateFlow(YadeaSessionState())
-        private val preview = MutableStateFlow<Bitmap?>(null)
+        private val preview = MutableStateFlow<YadeaPreviewFrame?>(null)
         private val selectedRoute = MutableStateFlow<Int?>(null)
         internal val sessionState = state.asStateFlow()
         internal val previewFrames = preview.asStateFlow()
@@ -665,8 +676,8 @@ class YadeaProjectionService : Service() {
             selectedRoute.value = route
             current.get()?.setRoute(route)
         }
-        internal fun touch(action: Int, x: Float, y: Float): Boolean = runCatching {
-            current.get()?.touch(action, x, y) == true
+        internal fun touch(page: YadeaPreviewPage, action: Int, x: Float, y: Float): Boolean = runCatching {
+            current.get()?.touch(page, action, x, y) == true
         }.getOrDefault(false)
     }
 }

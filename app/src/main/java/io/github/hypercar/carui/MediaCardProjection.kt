@@ -5,6 +5,7 @@ import android.graphics.SurfaceTexture
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.Surface
+import io.github.hypercar.R
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.spike.SpikeDisplay
@@ -23,7 +24,7 @@ import kotlinx.coroutines.withContext
 internal class MediaCardProjection(context: Context, private val packageName: String, private val dialer: String?) {
     private val app = context.applicationContext
     val size = PhoneProjectionSize.read(context)
-    val error = MutableStateFlow<String?>(null)
+    val error = MutableStateFlow<Int?>(null)
     val expandedWindowReady = MutableStateFlow(false)
     val stabilizeExpandedWindow = ShortVideoApps.isSupported(packageName)
 
@@ -66,7 +67,7 @@ internal class MediaCardProjection(context: Context, private val packageName: St
                 if (!isCurrent(request)) return@withLock
                 val surface = runCatching { Surface(texture) }.getOrNull()
                 if (surface == null) {
-                    if (isCurrent(request)) error.value = "无法创建应用画面"
+                    if (isCurrent(request)) error.value = R.string.car_projection_create_failed
                     return@withLock
                 }
                 var attached = false
@@ -122,19 +123,19 @@ internal class MediaCardProjection(context: Context, private val packageName: St
         val viewport = request.size
         val component = runCatching { ProjectionApps.launcherComponent(app, packageName) }.getOrNull()
         if (component == null) {
-            if (isCurrent(request)) error.value = "应用当前无法启动"
+            if (isCurrent(request)) error.value = R.string.car_projection_launch_failed
             return false
         }
         SpikeShell.connect(app)
         if (!isCurrent(request)) return false
         val previous = runCatching { MediaTaskWindow.snapshot() }.getOrNull() ?: run {
-            if (isCurrent(request)) error.value = "无法读取应用任务，请检查 Shizuku"
+            if (isCurrent(request)) error.value = R.string.car_projection_task_failed
             return false
         }
         if (!isCurrent(request)) return false
         // Leave Android's task migration enabled if the display owner dies or cleanup cannot run.
         val created = SpikeShell.createMediaCardDisplay(surface, viewport.width, viewport.height, viewport.dpi).getOrElse {
-            if (isCurrent(request)) error.value = "无法创建应用画面，请检查 Shizuku"
+            if (isCurrent(request)) error.value = R.string.car_projection_shizuku_failed
             HyperCarRepo.log("VIDEO-CARD: display failed package=$packageName result=${it.message?.take(120)}")
             return false
         }
@@ -167,7 +168,7 @@ internal class MediaCardProjection(context: Context, private val packageName: St
                 attachment = Attachment(request, surface, id)
                 markWindowReady(request)
             } else if (isCurrent(request)) {
-                error.value = if (result.ok) "应用未能在投屏中保持打开" else "应用未能在卡片中打开"
+                error.value = if (result.ok) R.string.car_projection_app_closed else R.string.car_projection_app_failed
             }
             HyperCarRepo.log("VIDEO-CARD: package=$packageName display=$id size=${viewport.width}x${viewport.height} dpi=${viewport.dpi} ready=$launched result=${result.detail.take(300)}")
             return launched

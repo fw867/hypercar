@@ -7,6 +7,23 @@ import io.github.hypercar.yadea.YadeaSettings
 
 internal data class CarWithDisplay(val width: Int, val height: Int, val maxFps: Int? = null, val hevcAllowed: Boolean? = null)
 
+/** Keep the canonical CarLife name separate from the translated profile label shown for an unnamed receiver. */
+internal data class PairedReceiver(val mac: String, val protocolName: String, val fallbackProfileId: String? = null) {
+    val deviceName: String? get() = protocolName.takeIf { fallbackProfileId == null && it.isNotBlank() }
+
+    fun displayName(profileLabel: (String) -> String?): String = fallbackProfileId?.let(profileLabel) ?: protocolName
+
+    companion object {
+        fun fromRecord(row: String): PairedReceiver? {
+            val mac = row.substringBefore('|')
+            if (io.github.hypercar.session.PairingEvidence.receiverKey(mac) == null) return null
+            val fields = row.substringAfter('|', "").substringBeforeLast('|', "")
+            // Legacy records have no provenance, even when their name matches a built-in profile.
+            return PairedReceiver(mac, fields.substringBefore('|'), fields.substringAfter('|', "").ifEmpty { null })
+        }
+    }
+}
+
 /**
  * 设置仓库（SharedPreferences 落盘；UI 只依赖这里的默认值与键名）。
  * 与 UI 的契约：全部属性为 suspend-free 同步读，写入立即生效并广播 Flow。
@@ -197,7 +214,7 @@ object SettingsStore {
         set(v) = p().edit().putString(KEY_PAIRING_IDENTITY, v).apply()
 
     /**
-     * 成功配对过（AirPlay 会话曾经激活）的车机记录，元素格式 `MAC|名称|时间戳`。
+     * 成功配对过的车机记录：`MAC|名称|时间戳`，无真实名称时使用 `MAC|协议兜底名|档案ID|时间戳`。
      *
      * 用途：设置页「目标车机」的已配对设备列表里给这些车机打「已配对」标记——
      * 蓝牙已配对 ≠ CarPlay 配对成功过（后者才需要本机保存的 AirPlay 身份）。
@@ -208,13 +225,18 @@ object SettingsStore {
         private set(v) = p().edit().putStringSet(KEY_PAIRED_CARS, v).apply()
 
     /** 记录一台"配对成功过"的车机（同 MAC 覆盖，保留最近 12 台）。 */
-    @Synchronized fun markCarPaired(mac: String, name: String) {
+    @Synchronized fun markCarPaired(mac: String, name: String, fallbackProfileId: String? = null) {
         val m = mac.trim().uppercase()
         if (m.isEmpty() || !m.contains(':')) return
-        val safeName = name.replace('|', '/').ifBlank { "车机" }.take(48)
+        val history = pairedCars
+        val priorDeviceName = if (fallbackProfileId == null) null else history
+            .firstOrNull { it.substringBefore('|').equals(m, ignoreCase = true) }
+            ?.let(PairedReceiver::fromRecord)?.deviceName
+        val safeName = (priorDeviceName ?: name).replace('|', '/').ifBlank { "车机" }.take(48)
+        val profileField = fallbackProfileId?.takeIf { priorDeviceName == null }?.let { "|$it" }.orEmpty()
         val now = System.currentTimeMillis()
-        val kept = pairedCars.filterNot { it.substringBefore('|').equals(m, ignoreCase = true) }
-        pairedCars = (kept + "$m|$safeName|$now")
+        val kept = history.filterNot { it.substringBefore('|').equals(m, ignoreCase = true) }
+        pairedCars = (kept + "$m|$safeName$profileField|$now")
             .sortedByDescending { it.substringAfterLast('|').toLongOrNull() ?: 0L }
             .take(12)
             .toSet()

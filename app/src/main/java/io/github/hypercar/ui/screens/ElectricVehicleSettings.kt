@@ -1,5 +1,13 @@
 package io.github.hypercar.ui.screens
 
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import io.github.hypercar.R
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -20,15 +28,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import io.github.hypercar.core.localizedStatus
+import io.github.hypercar.ui.components.AdaptiveChoiceGroup
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.settings.ProjectionTarget
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
-import io.github.hypercar.ui.components.AdaptiveChoiceGroup
 import io.github.hypercar.ui.components.CapsuleButton
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.SectionLabel
@@ -48,14 +56,14 @@ internal fun ElectricVehicleSettings(selected: Boolean, connected: Boolean) {
 @Composable
 private fun ProjectionTargetControl(target: ProjectionTarget, selected: Boolean, connected: Boolean) {
     val context = LocalContext.current
-    SectionLabel(target.label)
+    SectionLabel(target.label.localizedStatus())
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
         when {
-            selected -> Text("当前投屏目标", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            connected -> Text("结束当前会话后可切换投屏目标。", color = TextSecondary,
+            selected -> Text(stringResource(R.string.phone_current_projection_target), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+            connected -> Text(stringResource(R.string.phone_disconnect_to_change_target), color = TextSecondary,
                 style = MaterialTheme.typography.bodySmall)
             else -> CapsuleButton(
-                "使用 ${target.label}",
+                stringResource(R.string.phone_use, target.label.localizedStatus()),
                 onClick = { HyperCarRepo.setProjectionTarget(context, target) },
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -72,10 +80,10 @@ private fun InstrumentNetworkSection(connected: Boolean) {
     val currentAddress = address.trim()
     var pinging by remember { mutableStateOf(false) }
     var pingResult by remember { mutableStateOf<Pair<String, String>?>(null) }
-    SectionLabel(text = "雅迪仪表网络")
+    SectionLabel(text = stringResource(R.string.phone_yadea_dashboard_network))
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
         AdaptiveChoiceGroup(
-            options = YadeaConnectionMode.entries.map { it to it.label },
+            options = YadeaConnectionMode.entries.map { it to it.label.localizedStatus() },
             selected = mode,
             enabled = { !connected },
             onSelect = {
@@ -93,9 +101,9 @@ private fun InstrumentNetworkSection(connected: Boolean) {
                 },
                 enabled = !connected,
                 singleLine = true,
-                label = { Text("仪表 IP 地址") },
+                label = { Text(stringResource(R.string.phone_dashboard_ip_address)) },
                 isError = address.isNotBlank() && !YadeaProjectionService.isValidInstrumentIp(address),
-                supportingText = { Text("手机接入仪表 Wi-Fi 后，从主页启动连接。") },
+                supportingText = { Text(stringResource(R.string.phone_dashboard_wifi_hint)) },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -112,15 +120,15 @@ private fun InstrumentNetworkSection(connected: Boolean) {
                         }
                     }
                 },
-            ) { Text(if (pinging) "正在 Ping…" else "Ping 仪表") }
+            ) { Text(if (pinging) stringResource(R.string.phone_pinging) else stringResource(R.string.phone_ping_dashboard)) }
             pingResult?.takeIf { it.first == currentAddress }?.second?.let { result ->
-                Text(result, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                Text(result.localizedStatus(), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
             }
         } else if (mode == YadeaConnectionMode.P2p) {
-            Text("仪表开启投屏 Wi-Fi Direct 后，从主页启动扫描并选择仪表。", color = TextSecondary,
+            Text(stringResource(R.string.phone_dashboard_p2p_hint), color = TextSecondary,
                 style = MaterialTheme.typography.bodySmall)
         } else {
-            Text("从主页启动后，可扫描仪表 AP，或选择已配对的蓝牙设备由 MAC 派生热点。", color = TextSecondary,
+            Text(stringResource(R.string.phone_yadea_scan_ap_hint), color = TextSecondary,
                 style = MaterialTheme.typography.bodySmall)
         }
         if (mode != YadeaConnectionMode.Manual) {
@@ -130,9 +138,9 @@ private fun InstrumentNetworkSection(connected: Boolean) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("仅显示雅迪仪表设备")
+                    Text(stringResource(R.string.phone_yadea_filter_names))
                     Text(
-                        "P2P 和 AP 都按 YD 开头、ICM 结尾过滤。关闭后显示全部扫描结果。",
+                        stringResource(R.string.phone_yadea_filter_names_hint),
                         color = TextSecondary,
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -153,12 +161,13 @@ private fun InstrumentNetworkSection(connected: Boolean) {
 @Composable
 private fun YadeaDisplayAndAudioSection() {
     val state by YadeaProjectionService.sessionState.collectAsStateWithLifecycle()
-    YadeaAudioOutputPanel(sectionTitle = "媒体音频")
-    SectionLabel(text = "显示参数")
+    YadeaAudioOutputPanel(sectionTitle = stringResource(R.string.phone_yadea_media_audio))
+    SectionLabel(text = stringResource(R.string.phone_yadea_display_parameters))
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
         val display = state.display
-        Text(if (display == null) "连接仪表后自动协商分辨率和帧率。"
-            else "${display.width} × ${display.height} · ${display.fps} fps（${if (display.negotiated) "仪表确认" else "本地回退"}）",
+        Text(if (display == null) stringResource(R.string.phone_dashboard_display_negotiation)
+            else stringResource(R.string.phone_display_details, display.width, display.height, display.fps,
+                stringResource(if (display.negotiated) R.string.phone_confirmed_by_dashboard else R.string.phone_local_fallback)),
             color = TextSecondary, style = MaterialTheme.typography.bodySmall)
     }
 }

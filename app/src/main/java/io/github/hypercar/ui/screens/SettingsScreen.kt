@@ -1,6 +1,11 @@
 @file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
 package io.github.hypercar.ui.screens
 
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import io.github.hypercar.R
+import io.github.hypercar.core.localizedStatus
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -62,7 +67,6 @@ import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
@@ -70,6 +74,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.dp
+import io.github.hypercar.headunit.displayText
 import kotlinx.coroutines.launch
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -80,6 +85,8 @@ import io.github.hypercar.headunit.ElectricVehicleProfile
 import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.headunit.profileLanguage
+import io.github.hypercar.settings.PairedReceiver
 import io.github.hypercar.settings.PhoneMacSource
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
@@ -107,15 +114,15 @@ import io.github.hypercar.ui.theme.TextSecondary
  */
 private val FpsOptions = listOf(30, 60)
 
-private enum class SettingsPage(val title: String) {
-    Main("设置"),
-    Car("我的车机"),
-    ElectricVehicle("电动车"),
-    HeadUnitPicker("选择车机档案"),
-    Display("画面与声音"),
-    Permissions("权限与后台"),
-    Advanced("高级设置"),
-    Appearance("主题与外观");
+private enum class SettingsPage(@androidx.annotation.StringRes val title: Int) {
+    Main(R.string.phone_settings),
+    Car(R.string.phone_my_head_unit),
+    ElectricVehicle(R.string.phone_electric_vehicles),
+    HeadUnitPicker(R.string.phone_choose_a_head_unit_profile),
+    Display(R.string.phone_display_and_sound),
+    Permissions(R.string.phone_permissions_and_background),
+    Advanced(R.string.phone_advanced_settings),
+    Appearance(R.string.phone_appearance);
 
     val parent: SettingsPage get() = when (this) {
         ElectricVehicle -> HeadUnitPicker
@@ -158,10 +165,10 @@ fun SettingsScreen(
     Column(modifier = modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             if (page != SettingsPage.Main) {
-                TextButton(onClick = { open(page.parent) }) { Text("‹ 返回", color = ElectricCyan) }
+                TextButton(onClick = { open(page.parent) }) { Text(stringResource(R.string.phone_back), color = ElectricCyan) }
                 Spacer(Modifier.width(8.dp))
             }
-            Text(page.title, color = TextPrimary, style = MaterialTheme.typography.titleLarge,
+            Text(stringResource(page.title), color = TextPrimary, style = MaterialTheme.typography.titleLarge,
                 modifier = Modifier.padding(vertical = 12.dp))
         }
         key(page) {
@@ -171,22 +178,22 @@ fun SettingsScreen(
             ) {
                 when (page) {
                     SettingsPage.Main -> {
-                        Text("选择要调整的功能", color = TextSecondary,
+                        Text(stringResource(R.string.phone_choose_a_setting), color = TextSecondary,
                             style = MaterialTheme.typography.bodySmall)
                         GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
-                            SettingsMenuItem("我的车机", "车机型号、目标设备与上车自动连接") { open(SettingsPage.Car) }
+                            SettingsMenuItem(stringResource(R.string.phone_my_head_unit), stringResource(R.string.phone_car_settings_summary)) { open(SettingsPage.Car) }
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
-                            SettingsMenuItem("画面与声音", "画面来源、音频格式与显示参数") { open(SettingsPage.Display) }
+                            SettingsMenuItem(stringResource(R.string.phone_display_and_sound), stringResource(R.string.phone_display_settings_summary)) { open(SettingsPage.Display) }
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
-                            SettingsMenuItem("自定义投屏应用", "仅对自绘车机 UI 生效 · 已选 ${CarUiSettings.projectionPackages.size} 个") {
+                            SettingsMenuItem(stringResource(R.string.phone_projection_apps), stringResource(R.string.phone_selected_apps_count, CarUiSettings.projectionPackages.size)) {
                                 showProjectionApps = true
                             }
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
-                            SettingsMenuItem("主题与外观", "跟随系统、HyperOS 风格浅色与深色") { open(SettingsPage.Appearance) }
+                            SettingsMenuItem(stringResource(R.string.phone_appearance), stringResource(R.string.phone_appearance_settings_summary)) { open(SettingsPage.Appearance) }
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
-                            SettingsMenuItem("权限与后台", "系统权限、后台运行与 Shizuku 授权") { open(SettingsPage.Permissions) }
+                            SettingsMenuItem(stringResource(R.string.phone_permissions_and_background), stringResource(R.string.phone_permission_settings_summary)) { open(SettingsPage.Permissions) }
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
-                            SettingsMenuItem("高级设置", "手动蓝牙地址与清除全部配对身份") { open(SettingsPage.Advanced) }
+                            SettingsMenuItem(stringResource(R.string.phone_advanced_settings), stringResource(R.string.phone_advanced_settings_summary)) { open(SettingsPage.Advanced) }
                         }
                     }
                     SettingsPage.Car -> {
@@ -201,7 +208,7 @@ fun SettingsScreen(
                     }
                     SettingsPage.Display -> {
                         CarSourceSection(startup, onRefreshSetup, connected = linkConnected,
-                            title = "画面来源", compact = true)
+                            title = stringResource(R.string.phone_projection_source), compact = true)
                         AudioSection()
                         ResolutionSection()
                         ScreenResourceSection()
@@ -229,28 +236,29 @@ fun SettingsScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AppearanceSection() {
+    AppLanguageSetting()
     val mode = remember(io.github.hypercar.settings.SettingsRevision.value) { SettingsStore.appThemeMode }
-    SectionLabel("主题模式")
+    SectionLabel(stringResource(R.string.phone_theme_mode))
     GlassPanel(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
         AdaptiveChoiceGroup(
-            options = io.github.hypercar.settings.AppThemeMode.entries.map { it to it.label },
+            options = io.github.hypercar.settings.AppThemeMode.entries.map { it to it.label.localizedStatus() },
             selected = mode,
             onSelect = { SettingsStore.appThemeMode = it },
             labelStyle = MaterialTheme.typography.labelMedium,
         )
         Spacer(Modifier.height(12.dp))
-        Text("跟随手机系统自动切换；手动选择即时生效。", color = TextSecondary,
+        Text(stringResource(R.string.phone_theme_takes_effect), color = TextSecondary,
             style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(6.dp))
-        Text("仅改变 App 的主题风格，车机主题请在车机中设置。", color = TextSecondary,
+        Text(stringResource(R.string.phone_phone_theme_hint), color = TextSecondary,
             style = MaterialTheme.typography.bodySmall)
     }
     GlassPanel(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
-        Text(if (io.github.hypercar.ui.theme.LocalAppPalette.current.dark) "当前：深色主题" else "当前：HyperOS 风格浅色主题",
+        Text(if (io.github.hypercar.ui.theme.LocalAppPalette.current.dark) stringResource(R.string.phone_current_theme_dark) else stringResource(R.string.phone_current_theme_hyperos_light),
             color = TextPrimary, style = MaterialTheme.typography.titleSmall)
         Spacer(Modifier.height(6.dp))
-        Text(if (io.github.hypercar.ui.theme.LocalAppPalette.current.dark) "深空背景 · 青色强调 · 玻璃卡片"
-            else "浅灰背景 · 蓝色强调 · 白色圆角卡片", color = TextSecondary,
+        Text(if (io.github.hypercar.ui.theme.LocalAppPalette.current.dark) stringResource(R.string.phone_dark_theme_palette)
+            else stringResource(R.string.phone_light_theme_palette), color = TextSecondary,
             style = MaterialTheme.typography.bodySmall)
     }
 }
@@ -297,14 +305,14 @@ private fun ShizukuSection(startup: io.github.hypercar.session.StartupReadiness)
     }
 
     val (statusText, statusColor) = when (state) {
-        ShizukuState.Ready -> "已就绪" to MintGreen
-        ShizukuState.NotGranted -> "已运行 · 待授权" to AmberWarning
-        ShizukuState.NotRunning -> "已安装 · 未启动" to AmberWarning
-        ShizukuState.NotInstalled -> "未安装" to TextSecondary
+        ShizukuState.Ready -> stringResource(R.string.phone_shizuku_ready) to MintGreen
+        ShizukuState.NotGranted -> stringResource(R.string.phone_running_authorization_required) to AmberWarning
+        ShizukuState.NotRunning -> stringResource(R.string.phone_installed_stopped) to AmberWarning
+        ShizukuState.NotInstalled -> stringResource(R.string.phone_not_installed) to TextSecondary
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionLabel(text = "Shizuku 授权")
+        SectionLabel(text = stringResource(R.string.phone_shizuku_authorization))
         GlassPanel(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         ) {
@@ -340,14 +348,14 @@ private fun ShizukuSection(startup: io.github.hypercar.session.StartupReadiness)
 
             when (state) {
                 ShizukuState.NotInstalled -> CapsuleButton(
-                    text = "安装 Shizuku",
+                    text = stringResource(R.string.phone_install_shizuku),
                     onClick = { ShizukuTools.openShizukuSite(context) },
                     modifier = Modifier.fillMaxWidth(),
                     filled = true,
                 )
 
                 ShizukuState.NotRunning -> CapsuleButton(
-                    text = "打开 Shizuku 并启动服务",
+                    text = stringResource(R.string.phone_start_shizuku_service),
                     onClick = {
                         if (!ShizukuTools.openShizukuApp(context)) {
                             ShizukuTools.openShizukuSite(context)
@@ -358,7 +366,7 @@ private fun ShizukuSection(startup: io.github.hypercar.session.StartupReadiness)
                 )
 
                 ShizukuState.NotGranted -> CapsuleButton(
-                    text = "请求授权",
+                    text = stringResource(R.string.phone_request_authorization),
                     onClick = {
                         ShizukuTools.requestPermissionIfNeeded { _ ->
                             // 无论允许/拒绝都刷新：授权框关闭后状态可能已变
@@ -371,7 +379,7 @@ private fun ShizukuSection(startup: io.github.hypercar.session.StartupReadiness)
                 )
 
                 ShizukuState.Ready -> CapsuleButton(
-                    text = "重新检查",
+                    text = stringResource(R.string.phone_refresh),
                     onClick = {
                         version++
                         HyperCarRepo.refreshSystemState()
@@ -386,21 +394,23 @@ private fun ShizukuSection(startup: io.github.hypercar.session.StartupReadiness)
     }
 }
 
+@Composable
 private fun ShizukuState.label(): String = when (this) {
-    ShizukuState.Ready -> "Shizuku 已授权"
-    ShizukuState.NotGranted -> "Shizuku 服务在运行"
-    ShizukuState.NotRunning -> "Shizuku 已安装但服务未启动"
-    ShizukuState.NotInstalled -> "未检测到 Shizuku"
+    ShizukuState.Ready -> stringResource(R.string.phone_shizuku_authorized)
+    ShizukuState.NotGranted -> stringResource(R.string.phone_shizuku_service_running)
+    ShizukuState.NotRunning -> stringResource(R.string.phone_shizuku_installed_service_stopped)
+    ShizukuState.NotInstalled -> stringResource(R.string.phone_shizuku_not_detected)
 }
 
+@Composable
 private fun ShizukuState.hint(): String = when (this) {
-    ShizukuState.Ready -> "自绘 UI 所需授权已完成；CarWith 无需此项。"
+    ShizukuState.Ready -> stringResource(R.string.phone_shizuku_authorized_hint)
     ShizukuState.NotGranted ->
-        "点下方按钮会弹出 Shizuku 的授权框；若没弹，请先在 Shizuku 里确认服务已启动。"
+        stringResource(R.string.phone_shizuku_request_hint)
     ShizukuState.NotRunning ->
-        "需要先打开 Shizuku 并启动服务（无线调试配对，或 root 启动）。"
+        stringResource(R.string.phone_shizuku_start_hint)
     ShizukuState.NotInstalled ->
-        "自绘车机 UI 必须先安装 Shizuku，再启动服务并授权 HyperCar。点击安装可前往 GitHub 最新发布页。"
+        stringResource(R.string.phone_shizuku_install_hint)
 }
 
 /* ---------- 设备身份（蓝牙 MAC） ---------- */
@@ -421,14 +431,14 @@ private fun IdentitySection() {
     val id85 = remember(version) { HeadUnitProfiles.current().id == HeadUnitProfiles.BMW_ID85.id }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionLabel(text = "设备身份（蓝牙 MAC）")
+        SectionLabel(text = stringResource(R.string.phone_device_identity_bluetooth_mac))
         GlassPanel(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = saved.address ?: "自动",
+                        text = saved.address ?: stringResource(R.string.phone_automatic),
                         style = MaterialTheme.typography.titleMedium.copy(
                             fontFamily = FontFamily.Monospace,
                         ),
@@ -438,10 +448,10 @@ private fun IdentitySection() {
                     )
                     Text(
                         text = when {
-                            saved.address == null -> "备用标识为 $pseudo"
-                            saved.source == PhoneMacSource.EXPLICIT -> "手动指定的地址"
-                            saved.source == PhoneMacSource.HISTORY -> "之前保存的地址"
-                            else -> "自动保存的默认地址"
+                            saved.address == null -> stringResource(R.string.phone_fallback_identifier, pseudo)
+                            saved.source == PhoneMacSource.EXPLICIT -> stringResource(R.string.phone_manually_specified_address)
+                            saved.source == PhoneMacSource.HISTORY -> stringResource(R.string.phone_previously_saved_address)
+                            else -> stringResource(R.string.phone_automatically_saved_default_address)
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
@@ -451,7 +461,7 @@ private fun IdentitySection() {
                 }
                 Spacer(modifier = Modifier.width(12.dp))
                 CapsuleButton(
-                    text = "填写",
+                    text = stringResource(R.string.phone_enter_address),
                     onClick = { dialogVisible = true },
                     modifier = Modifier.height(44.dp),
                     filled = false,
@@ -461,8 +471,8 @@ private fun IdentitySection() {
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = if (id85) "手动填写优先，下次连接生效。自动模式下，读到本机地址会填入空白设置，重连时优先复用这台车成功使用的地址。"
-                    else "手动填写优先，下次连接生效。自动模式下，读到本机地址或用备用标识成功输出首帧后，会填入空白设置。",
+                text = if (id85) stringResource(R.string.phone_automatic_address_reconnect_hint)
+                    else stringResource(R.string.phone_automatic_address_hint),
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary.copy(alpha = 0.75f),
                 maxLines = 3,
@@ -524,14 +534,13 @@ private fun ManualBtMacDialog(
                 contentPadding = PaddingValues(20.dp),
             ) {
                 Text(
-                    text = "本机蓝牙 MAC",
+                    text = stringResource(R.string.phone_phone_bluetooth_mac),
                     style = MaterialTheme.typography.titleLarge,
                     color = TextPrimary,
                 )
                 Text(
-                    text = "填写手机本机的蓝牙地址。可在手机状态信息中查看，或用电脑执行：\n" +
-                        "adb shell settings get secure bluetooth_address\n" +
-                        "清除后恢复自动获取，改动在下次连接生效。",
+                    text = stringResource(R.string.phone_phone_mac_instructions,
+                        "adb shell settings get secure bluetooth_address\n"),
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                     modifier = Modifier.padding(top = 6.dp, bottom = 16.dp),
@@ -539,12 +548,12 @@ private fun ManualBtMacDialog(
                 DialogTextField(
                     value = text,
                     onValueChange = { text = it },
-                    label = "蓝牙 MAC（AA:BB:CC:DD:EE:FF）",
+                    label = stringResource(R.string.phone_phone_mac_example),
                     keyboardType = KeyboardType.Ascii,
                 )
                 if (trimmed.isNotEmpty() && !valid) {
                     Text(
-                        text = "格式不对：需要 6 组两位十六进制，用冒号分隔",
+                        text = stringResource(R.string.phone_invalid_mac_hint),
                         style = MaterialTheme.typography.labelSmall,
                         color = CoralError,
                         modifier = Modifier.padding(top = 6.dp),
@@ -556,7 +565,7 @@ private fun ManualBtMacDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CapsuleButton(
-                        text = "清除",
+                        text = stringResource(R.string.phone_clear),
                         onClick = onCleared,
                         modifier = Modifier.height(44.dp),
                         filled = false,
@@ -565,7 +574,7 @@ private fun ManualBtMacDialog(
                     )
                     Spacer(modifier = Modifier.weight(1f))
                     CapsuleButton(
-                        text = "取消",
+                        text = stringResource(R.string.phone_cancel),
                         onClick = onDismiss,
                         modifier = Modifier.height(44.dp),
                         filled = false,
@@ -574,7 +583,7 @@ private fun ManualBtMacDialog(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     CapsuleButton(
-                        text = "保存",
+                        text = stringResource(R.string.phone_save),
                         onClick = { onSaved(trimmed) },
                         modifier = Modifier.height(44.dp),
                         enabled = valid,
@@ -619,28 +628,28 @@ private fun PermissionSettingsSection() {
 
     val essentialsOk = missing.isEmpty()
     val missingNames = buildList {
-        if (!summary.nearby) add("附近设备")
-        if (summary.locationRequired && !summary.location) add("定位")
-        if (summary.notificationRequired && !summary.notification) add("通知")
+        if (!summary.nearby) add(stringResource(R.string.phone_nearby_devices))
+        if (summary.locationRequired && !summary.location) add(stringResource(R.string.phone_location))
+        if (summary.notificationRequired && !summary.notification) add(stringResource(R.string.phone_notifications))
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionLabel(text = "权限与系统设置")
+        SectionLabel(text = stringResource(R.string.phone_permissions_and_system_settings))
         GlassPanel(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (essentialsOk) "必需权限已就绪" else "缺 ${missingNames.size} 项必需权限",
+                        text = if (essentialsOk) stringResource(R.string.phone_required_permissions_granted) else stringResource(R.string.phone_missing_required_permissions, missingNames.size),
                         style = MaterialTheme.typography.bodyMedium,
                         color = if (essentialsOk) MintGreen else AmberWarning,
                     )
                     Text(
                         text = if (essentialsOk) {
-                            "附近设备与通知已授予"
+                            stringResource(R.string.phone_nearby_notification_granted)
                         } else {
-                            missingNames.joinToString("、") + " 未授予——对应功能会静默失效"
+                            stringResource(R.string.phone_missing_permissions_message, missingNames.joinToString(stringResource(R.string.phone_list_separator)))
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary,
@@ -649,7 +658,7 @@ private fun PermissionSettingsSection() {
                     )
                 }
                 Text(
-                    text = "重新检查",
+                    text = stringResource(R.string.phone_refresh),
                     style = MaterialTheme.typography.labelMedium,
                     color = ElectricCyan,
                     modifier = Modifier
@@ -662,7 +671,7 @@ private fun PermissionSettingsSection() {
             if (!essentialsOk) {
                 Spacer(modifier = Modifier.height(10.dp))
                 CapsuleButton(
-                    text = "补授缺失权限",
+                    text = stringResource(R.string.phone_grant_missing_permissions),
                     onClick = {
                         val all = missing.flatMap { AppPermissions.perms(it).toList() }.distinct()
                         if (all.isNotEmpty()) launcher.launch(all.toTypedArray())
@@ -676,11 +685,11 @@ private fun PermissionSettingsSection() {
             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
 
             InfoRow(
-                label = "自启动",
+                label = stringResource(R.string.phone_autostart),
                 value = when (summary.autostart) {
-                    true -> "已允许"
-                    false -> "已禁止"
-                    null -> "去设置"
+                    true -> stringResource(R.string.phone_allowed)
+                    false -> stringResource(R.string.phone_blocked)
+                    null -> stringResource(R.string.phone_open_settings)
                 },
                 onClick = {
                     if (!AppPermissions.openAutostartSettings(context)) {
@@ -689,27 +698,27 @@ private fun PermissionSettingsSection() {
                 },
             )
             InfoRow(
-                label = "电池优化白名单",
-                value = if (summary.batteryWhitelisted) "已加入" else "去设置",
+                label = stringResource(R.string.phone_battery_optimization_exemption),
+                value = if (summary.batteryWhitelisted) stringResource(R.string.phone_exempt) else stringResource(R.string.phone_open_settings),
                 onClick = { AppPermissions.requestIgnoreBatteryOptimizations(context) },
             )
             InfoRow(
-                label = "悬浮窗（后台启动豁免）",
-                value = if (summary.overlay) "已允许" else "去设置",
+                label = stringResource(R.string.phone_overlay_system_setting),
+                value = if (summary.overlay) stringResource(R.string.phone_allowed) else stringResource(R.string.phone_open_settings),
                 onClick = { AppPermissions.openOverlaySettings(context) },
             )
             InfoRow(
-                label = "音乐卡片通知使用权",
-                value = if (io.github.hypercar.carui.MusicBridge.hasAccess(context)) "已授予" else "去设置",
+                label = stringResource(R.string.phone_music_card_notification_access),
+                value = if (io.github.hypercar.carui.MusicBridge.hasAccess(context)) stringResource(R.string.phone_granted) else stringResource(R.string.phone_open_settings),
                 onClick = { io.github.hypercar.carui.MusicBridge.openAccessSettings(context) },
             )
             InfoRow(
-                label = "电话状态",
+                label = stringResource(R.string.phone_phone_state),
                 value = when {
-                    !carCallAccess.phoneState -> "申请权限"
-                    !carCallAccess.callPhone -> "补授拨号权限"
-                    carCallAccess.canManage -> "已授予 · 支持系统通话控制"
-                    else -> "已授予 · 系统通话控制未授权"
+                    !carCallAccess.phoneState -> stringResource(R.string.phone_request_permission)
+                    !carCallAccess.callPhone -> stringResource(R.string.phone_grant_dialing_permission)
+                    carCallAccess.canManage -> stringResource(R.string.phone_granted_system_call_controls_available)
+                    else -> stringResource(R.string.phone_granted_system_call_controls_unavailable)
                 },
                 onClick = {
                     if (missingPhonePermissions.isEmpty()) AppPermissions.openAppDetails(context)
@@ -717,15 +726,14 @@ private fun PermissionSettingsSection() {
                 },
             )
             InfoRow(
-                label = "系统权限页",
-                value = "打开",
+                label = stringResource(R.string.phone_system_permission_settings),
+                value = stringResource(R.string.phone_open),
                 onClick = { AppPermissions.openAppDetails(context) },
             )
 
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "自启动、电池白名单属系统专有设置，部分系统不提供查询接口，" +
-                    "显示「去设置」不代表未开启。",
+                text = stringResource(R.string.phone_system_settings_state_hint),
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary.copy(alpha = 0.75f),
                 maxLines = 2,
@@ -741,7 +749,6 @@ private fun PermissionSettingsSection() {
 private fun TargetCarSection() {
     val revision = io.github.hypercar.settings.SettingsRevision.value
     val targetMac = SettingsStore.targetCarMac
-    val targetName = SettingsStore.targetCarName ?: targetMac ?: "未指定车机"
     var expanded by rememberSaveable { mutableStateOf(false) }
     var dialogVisible by remember { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -761,29 +768,36 @@ private fun TargetCarSection() {
                 Manifest.permission.BLUETOOTH_CONNECT,
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
-                emptyList<Pair<String, String>>()
+                emptyList<PairedReceiver>()
             } else {
                 BluetoothAdapter.getDefaultAdapter()
                     ?.bondedDevices
-                    ?.map { (it.name ?: "未命名设备") to it.address }
-                    ?.sortedBy { it.first }
+                    ?.map { PairedReceiver(it.address, it.name.orEmpty()) }
                     .orEmpty()
             }
         }.getOrDefault(emptyList())
     }
 
     // Keep saved CarPlay receivers visible even if their system Bluetooth bond was removed.
-    val candidates = remember(bonded, revision) {
-        val history = SettingsStore.pairedCars.mapNotNull { row ->
-            val mac = row.substringBefore('|')
-            if (io.github.hypercar.session.PairingEvidence.receiverKey(mac) == null) null
-            else row.substringBeforeLast('|').substringAfter('|').ifBlank { mac } to mac
-        }
-        (bonded + history).distinctBy { it.second.uppercase(java.util.Locale.ROOT) }.sortedBy { it.first }
+    val language = remember(context, LocalConfiguration.current) { context.profileLanguage() }
+    val candidates = remember(bonded, revision, language) {
+        val catalog = HeadUnitProfiles.catalog()
+        val history = SettingsStore.pairedCars.mapNotNull(PairedReceiver::fromRecord)
+        (bonded.filter { it.deviceName != null } + history + bonded)
+            .distinctBy { it.mac.uppercase(java.util.Locale.ROOT) }.map { receiver ->
+                val label = receiver.displayName { id ->
+                    val selection = catalog.select(id)
+                    (selection.profile ?: selection.lockedProfile)?.displayText(language)?.label
+                }
+                receiver to label
+            }.sortedBy { it.second }
     }
+    val targetName = SettingsStore.targetCarName ?: candidates.firstOrNull { (receiver, _) ->
+        receiver.mac.equals(targetMac, true) && receiver.fallbackProfileId != null
+    }?.second ?: targetMac ?: stringResource(R.string.phone_no_head_unit_selected)
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionLabel(text = "目标车机")
+        SectionLabel(text = stringResource(R.string.phone_target_head_unit))
         GlassPanel(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         ) {
@@ -805,7 +819,7 @@ private fun TargetCarSection() {
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = "点击列表中的车机，选择并授权增强发现",
+                            text = stringResource(R.string.phone_choose_target_for_discovery),
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary,
                         )
@@ -828,12 +842,12 @@ private fun TargetCarSection() {
                         text = {
                             Column {
                                 Text(
-                                    text = "不指定车机",
+                                    text = stringResource(R.string.phone_any_head_unit),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = if (targetMac == null) ElectricCyan else TextPrimary,
                                 )
                                 Text(
-                                    text = "不限定目标，由车机发起连接",
+                                    text = stringResource(R.string.phone_any_head_unit_hint),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = TextSecondary,
                                 )
@@ -846,14 +860,15 @@ private fun TargetCarSection() {
                     )
                     if (candidates.isNotEmpty()) {
                         HorizontalDivider(color = StrokeGlass)
-                        candidates.forEach { (name, mac) ->
+                        candidates.forEach { (receiver, name) ->
+                            val mac = receiver.mac
                             val pairedAt = SettingsStore.pairedCarAt(mac)
                             val paired = SettingsStore.isCarPaired(mac)
                             DropdownMenuItem(
                                 text = {
                                     Column {
                                         Text(
-                                            text = name,
+                                            text = name.ifBlank { stringResource(R.string.phone_unnamed_device) },
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = if (mac.equals(targetMac, ignoreCase = true)) ElectricCyan else TextPrimary,
                                             maxLines = 1,
@@ -861,11 +876,11 @@ private fun TargetCarSection() {
                                         )
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             if (paired) {
-                                                TargetCarBadge(if (pairedAt != null) "已配对 · " + agoText(pairedAt) else "已配对")
+                                                TargetCarBadge(if (pairedAt != null) stringResource(R.string.phone_paired_age_prefix, agoText(pairedAt)) else stringResource(R.string.phone_paired))
                                             }
                                             if (enhanced.any { it.equals(mac, ignoreCase = true) }) {
                                                 if (paired) Spacer(modifier = Modifier.width(6.dp))
-                                                TargetCarBadge("增强发现")
+                                                TargetCarBadge(stringResource(R.string.phone_enhanced_discovery))
                                             }
                                         }
                                         Text(
@@ -877,7 +892,7 @@ private fun TargetCarSection() {
                                 },
                                 onClick = {
                                     expanded = false
-                                    selectCar(mac, name)
+                                    selectCar(mac, receiver.deviceName)
                                 },
                                 trailingIcon = if (paired) ({
                                     TextButton(
@@ -887,7 +902,7 @@ private fun TargetCarSection() {
                                             pendingClear = mac to name
                                         },
                                     ) {
-                                        Text("清除配对", color = AmberWarning, style = MaterialTheme.typography.labelMedium)
+                                        Text(stringResource(R.string.phone_clear_pairing), color = AmberWarning, style = MaterialTheme.typography.labelMedium)
                                     }
                                 }) else null,
                             )
@@ -897,7 +912,7 @@ private fun TargetCarSection() {
                     DropdownMenuItem(
                         text = {
                             Text(
-                                text = "手动输入 MAC…",
+                                text = stringResource(R.string.phone_enter_mac_manually),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = TextPrimary,
                             )
@@ -930,7 +945,7 @@ private fun TargetCarSection() {
     val pending = pendingClear
     if (pending != null) {
         ResetPairingDialog(
-            targetName = pending.second,
+            targetName = pending.second.ifBlank { stringResource(R.string.phone_unnamed_device) },
             onDismiss = { pendingClear = null },
             onConfirm = {
                 pendingClear = null
@@ -938,7 +953,7 @@ private fun TargetCarSection() {
                 scope.launch {
                     try {
                         val result = HyperCarRepo.resetPairingIdentity(pending.first)
-                        android.widget.Toast.makeText(context, result, android.widget.Toast.LENGTH_LONG).show()
+                        android.widget.Toast.makeText(context, result.localizedStatus(context), android.widget.Toast.LENGTH_LONG).show()
                     } finally { clearing = false }
                 }
             },
@@ -960,9 +975,9 @@ private fun ResetPairingSection() {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("清除全部配对身份", style = MaterialTheme.typography.titleSmall, color = AmberWarning)
+                Text(stringResource(R.string.phone_clear_all_pairing_identities), style = MaterialTheme.typography.titleSmall, color = AmberWarning)
                 Text(
-                    "清除所有车机的本地身份、配对记录与关联。仅清除某台车机，请使用目标车机列表右侧的按钮。",
+                    stringResource(R.string.phone_reset_pairing_hint),
                     style = MaterialTheme.typography.bodySmall, color = TextSecondary,
                 )
             }
@@ -978,7 +993,7 @@ private fun ResetPairingSection() {
                 scope.launch {
                     try {
                         val result = HyperCarRepo.resetAllPairingIdentities()
-                        android.widget.Toast.makeText(context, result, android.widget.Toast.LENGTH_LONG).show()
+                        android.widget.Toast.makeText(context, result.localizedStatus(context), android.widget.Toast.LENGTH_LONG).show()
                     } finally { resetting = false }
                 }
             },
@@ -1025,21 +1040,14 @@ private fun ResetPairingDialog(
                 contentPadding = PaddingValues(20.dp),
             ) {
                 Text(
-                    text = if (targetName == null) "清除全部配对身份" else "清除该车机配对",
+                    text = if (targetName == null) stringResource(R.string.phone_clear_all_pairing_identities) else stringResource(R.string.phone_reset_head_unit_pairing),
                     style = MaterialTheme.typography.titleLarge,
                     color = TextPrimary,
                 )
                 Text(
                     text = if (targetName == null) {
-                        "将清除所有车机的本地配对身份、身份备份、已配对标记、Wi-Fi 关联、增强发现授权与 MFi 记忆。\n\n" +
-                            "目标车机设为未指定。分辨率、车机型号等设置与系统蓝牙配对保留。\n\n" +
-                            "下次连接将重新生成身份；请在车机端删除旧手机记录后重新配对。"
-                    } else "仅清除车机：$targetName\n\n" +
-                        "· 清除该车机的本地配对身份与已配对标记\n" +
-                        "· 清除该车机的 Wi-Fi 关联和增强发现授权\n" +
-                        "· 若当前指定的是该车机，则改为未指定\n\n" +
-                        "其它车机的配对与设置保留，本机系统蓝牙配对不删除。\n\n" +
-                        "下次连接会为该车机生成独立身份。请在该车机端删除旧手机记录后重新配对。",
+                        stringResource(R.string.phone_reset_all_warning)
+                    } else stringResource(R.string.phone_reset_single_warning, targetName),
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                     modifier = Modifier.padding(top = 6.dp),
@@ -1051,7 +1059,7 @@ private fun ResetPairingDialog(
                 ) {
                     Spacer(modifier = Modifier.weight(1f))
                     CapsuleButton(
-                        text = "取消",
+                        text = stringResource(R.string.phone_cancel),
                         onClick = onDismiss,
                         modifier = Modifier.height(44.dp),
                         filled = false,
@@ -1060,7 +1068,7 @@ private fun ResetPairingDialog(
                     )
                     Spacer(modifier = Modifier.width(12.dp))
                     CapsuleButton(
-                        text = if (targetName == null) "清除全部" else "清除该车机",
+                        text = if (targetName == null) stringResource(R.string.phone_clear_all) else stringResource(R.string.phone_clear_this_head_unit),
                         onClick = onConfirm,
                         modifier = Modifier.height(44.dp),
                         filled = true,
@@ -1109,12 +1117,12 @@ private fun TargetCarDialog(
                 contentPadding = PaddingValues(20.dp),
             ) {
                 Text(
-                    text = "目标车机",
+                    text = stringResource(R.string.phone_target_head_unit),
                     style = MaterialTheme.typography.titleLarge,
                     color = TextPrimary,
                 )
                 Text(
-                    text = "简化实现：手动输入蓝牙 MAC 与名称（与系统蓝牙设置一致）",
+                    text = stringResource(R.string.phone_manual_target_hint),
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                     modifier = Modifier.padding(top = 4.dp, bottom = 16.dp),
@@ -1122,14 +1130,14 @@ private fun TargetCarDialog(
                 DialogTextField(
                     value = mac,
                     onValueChange = { mac = it },
-                    label = "蓝牙 MAC（AA:BB:CC:DD:EE:FF）",
+                    label = stringResource(R.string.phone_phone_mac_example),
                     keyboardType = KeyboardType.Ascii,
                 )
                 Spacer(modifier = Modifier.height(12.dp))
                 DialogTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = "车机名称（如 BMW X6 ID8.5）",
+                    label = stringResource(R.string.phone_manual_target_name),
                     keyboardType = KeyboardType.Text,
                 )
                 Spacer(modifier = Modifier.height(20.dp))
@@ -1138,7 +1146,7 @@ private fun TargetCarDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CapsuleButton(
-                        text = "清除",
+                        text = stringResource(R.string.phone_clear),
                         onClick = onCleared,
                         modifier = Modifier.height(44.dp),
                         filled = false,
@@ -1147,7 +1155,7 @@ private fun TargetCarDialog(
                     )
                     Spacer(modifier = Modifier.weight(1f))
                     CapsuleButton(
-                        text = "取消",
+                        text = stringResource(R.string.phone_cancel),
                         onClick = onDismiss,
                         modifier = Modifier.height(44.dp),
                         filled = false,
@@ -1156,7 +1164,7 @@ private fun TargetCarDialog(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     CapsuleButton(
-                        text = "保存",
+                        text = stringResource(R.string.phone_save),
                         onClick = { onSaved(mac.trim(), name.trim()) },
                         modifier = Modifier.height(44.dp),
                         filled = true,
@@ -1207,12 +1215,12 @@ private fun ResolutionSection() {
     var fps by rememberSaveable { mutableStateOf(SettingsStore.videoFps) }
     var videoCodec by rememberSaveable { mutableStateOf(SettingsStore.videoCodec) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionLabel(text = "分辨率与帧率")
+        SectionLabel(text = stringResource(R.string.phone_resolution_and_frame_rate))
         GlassPanel(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
         ) {
             Text(
-                text = "优先使用车机上报的分辨率，无上报时使用以下兜底值。默认 1920×1080，下次连接生效。",
+                text = stringResource(R.string.phone_fallback_resolution_hint),
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary,
             )
@@ -1228,7 +1236,7 @@ private fun ResolutionSection() {
                         widthText = s.filter { it.isDigit() }.take(5)
                         widthText.toIntOrNull()?.let { if (it >= 320) SettingsStore.videoWidth = it }
                     },
-                    label = { Text("宽", style = MaterialTheme.typography.labelMedium) },
+                    label = { Text(stringResource(R.string.phone_width), style = MaterialTheme.typography.labelMedium) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
@@ -1239,7 +1247,7 @@ private fun ResolutionSection() {
                         heightText = s.filter { it.isDigit() }.take(5)
                         heightText.toIntOrNull()?.let { if (it >= 240) SettingsStore.videoHeight = it }
                     },
-                    label = { Text("高", style = MaterialTheme.typography.labelMedium) },
+                    label = { Text(stringResource(R.string.phone_height), style = MaterialTheme.typography.labelMedium) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
@@ -1253,7 +1261,7 @@ private fun ResolutionSection() {
                     },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                 ) {
-                    Text("恢复默认", style = MaterialTheme.typography.labelMedium)
+                    Text(stringResource(R.string.phone_restore_defaults), style = MaterialTheme.typography.labelMedium)
                 }
             }
             Spacer(modifier = Modifier.height(12.dp))
@@ -1262,14 +1270,14 @@ private fun ResolutionSection() {
                 SettingsStore.videoFps = selected
             }
             Spacer(modifier = Modifier.height(12.dp))
-            Text("视频编码（下次连接生效）", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            Text(stringResource(R.string.phone_video_codec_next_connection), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             AdaptiveChoiceGroup(
-                options = listOf("h264" to "H.264", "hevc" to "HEVC 优先"),
+                options = listOf("h264" to "H.264", "hevc" to stringResource(R.string.phone_prefer_hevc)),
                 selected = videoCodec,
                 onSelect = { videoCodec = it; SettingsStore.videoCodec = it },
                 labelStyle = MaterialTheme.typography.labelMedium,
             )
-            Text("HEVC 需要车机和手机支持；CarWith 可硬件转码并铺满车机主屏，不可用时回退 H.264。",
+            Text(stringResource(R.string.phone_hevc_fallback_hint),
                 style = MaterialTheme.typography.bodySmall, color = TextSecondary)
 
         }
@@ -1280,7 +1288,7 @@ private fun ResolutionSection() {
 @Composable
 private fun FpsSegment(fps: Int, onFpsChanged: (Int) -> Unit) {
     Text(
-        text = "帧率",
+        text = stringResource(R.string.phone_frame_rate),
         style = MaterialTheme.typography.bodySmall,
         color = TextSecondary,
     )
@@ -1292,7 +1300,7 @@ private fun FpsSegment(fps: Int, onFpsChanged: (Int) -> Unit) {
         labelStyle = MaterialTheme.typography.labelMedium,
     )
     Text(
-        text = "所选帧率为目标值。车机声明的帧率上限更低时，以车机上限为准。",
+        text = stringResource(R.string.phone_frame_rate_hint),
         style = MaterialTheme.typography.bodySmall,
         color = TextSecondary,
     )
@@ -1306,9 +1314,10 @@ private fun AutoConnectSection(startup: io.github.hypercar.session.StartupReadin
     var autoConnect by remember(io.github.hypercar.settings.SettingsRevision.value) { mutableStateOf(SettingsStore.autoConnect) }
     GlassPanel(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
             SwitchRow(
-                title = "上车自动连接",
-                subtitle = if (startup.automaticReady) "启动条件已满足，可开启待机监听与自动重连"
-                    else "请先完成：" + startup.automaticIssues.joinToString("；"),
+                title = stringResource(R.string.phone_auto_connect_setting),
+                subtitle = if (startup.automaticReady) stringResource(R.string.phone_auto_connect_ready)
+                    else stringResource(R.string.phone_complete_first,
+                        startup.automaticIssues.joinToString(stringResource(R.string.phone_issue_separator)) { it.localizedStatus(context) }),
                 checked = autoConnect,
                 enabled = startup.automaticReady || autoConnect,
                 onCheckedChange = {
@@ -1328,8 +1337,8 @@ private fun ScreenResourceSection() {
     if (!profileLifecycle) {
         GlassPanel(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
             SwitchRow(
-                title = "画面资源联动（实验）",
-                subtitle = "取得主屏后建立视频通道，车机收回主屏时释放视频并保留音频，下次连接生效",
+                title = stringResource(R.string.phone_screen_ownership_setting),
+                subtitle = stringResource(R.string.phone_screen_ownership_hint),
                 checked = resourceLifecycle,
                 onCheckedChange = {
                     SettingsStore.screenResourceLifecycle = it
@@ -1347,20 +1356,20 @@ private fun AudioSection() {
     var codec by rememberSaveable { mutableStateOf(SettingsStore.audioCodec) }
     var independentNavigationAudio by rememberSaveable { mutableStateOf(SettingsStore.independentNavigationAudio) }
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
-        Text("音频格式", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+        Text(stringResource(R.string.phone_audio_format), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
         Spacer(Modifier.height(8.dp))
         AdaptiveChoiceGroup(
-            options = listOf("auto" to "自动", "pcm" to "PCM", "aac" to "AAC优先"),
+            options = listOf("auto" to stringResource(R.string.phone_automatic), "pcm" to "PCM", "aac" to stringResource(R.string.phone_prefer_aac)),
             selected = codec,
             onSelect = { codec = it; SettingsStore.audioCodec = it },
             labelStyle = MaterialTheme.typography.labelMedium,
         )
-        Text("自动保留已验证的 PCM；ID9 按能力选择。AAC 优先需车机声明支持，下次连接生效。",
+        Text(stringResource(R.string.phone_audio_format_hint),
             style = MaterialTheme.typography.bodySmall, color = TextSecondary,
             modifier = Modifier.padding(vertical = 10.dp))
         SwitchRow(
-            title = "导航独立声道",
-            subtitle = "如果导航后音乐无声，请关闭此开关。关闭后导航与音乐混音，播报时压低音乐。下次连接生效。",
+            title = stringResource(R.string.phone_separate_navigation_audio_channel),
+            subtitle = stringResource(R.string.phone_navigation_audio_hint),
             checked = independentNavigationAudio,
             onCheckedChange = {
                 SettingsStore.independentNavigationAudio = it
@@ -1418,34 +1427,34 @@ private fun SwitchRow(
 }
 
 /** 「3 分钟前」这类相对时间；用于远程车型列表的更新时间提示。 */
+@Composable
 private fun agoText(atMillis: Long): String {
     val minutes = (System.currentTimeMillis() - atMillis) / 60_000
     return when {
-        minutes < 1 -> "刚刚"
-        minutes < 60 -> "$minutes 分钟前"
-        minutes < 60 * 24 -> "${minutes / 60} 小时前"
-        else -> "${minutes / (60 * 24)} 天前"
+        minutes < 1 -> stringResource(R.string.phone_just_now)
+        minutes < 60 -> stringResource(R.string.phone_minutes_ago, minutes)
+        minutes < 60 * 24 -> stringResource(R.string.phone_hours_ago, minutes / 60)
+        else -> stringResource(R.string.phone_days_ago, minutes / (60 * 24))
     }
 }
 
 /* ---------- 车机档案（品牌/型号） ---------- */
 
 @Composable
-private fun HeadUnitSection(
-    target: ProjectionTarget,
-    connected: Boolean,
-    onOpenPicker: () -> Unit,
-) {
+private fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpenPicker: () -> Unit) {
+    val context = LocalContext.current
     val selection = remember(SettingsRevision.value) { io.github.hypercar.headunit.HeadUnitProfiles.selection() }
     val current = selection.profile ?: selection.lockedProfile
+    LocalConfiguration.current
     val yadeaSelected = target == ProjectionTarget.Yadea
-    val displayId = if (yadeaSelected) ElectricVehicleProfile.Yadea.id else current?.id.orEmpty()
-    val displayLabel = if (yadeaSelected) ElectricVehicleProfile.Yadea.label else selection.label
-    val displayModel = if (yadeaSelected) ElectricVehicleProfile.Yadea.model else current?.model
-    val displayDescription = if (yadeaSelected) "雅迪仪表连接与自动匹配"
-        else selection.blockReason ?: current?.notes.orEmpty()
+    val badge = if (yadeaSelected) ElectricVehicleProfile.Yadea.id else current?.badgeKey.orEmpty()
+    val label = if (yadeaSelected) stringResource(R.string.phone_yadea_profile_title) else selection.displayLabel(context)
+    val profileText = current?.displayText(context)
+    val model = if (yadeaSelected) stringResource(R.string.phone_electric_vehicle_dashboard) else profileText?.model
+    val description = if (yadeaSelected) stringResource(R.string.phone_yadea_profile_description)
+        else selection.blockReason(context) ?: profileText?.notes.orEmpty()
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionLabel(text = "车机档案")
+        SectionLabel(text = stringResource(R.string.phone_head_unit_profile))
         GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth()
@@ -1455,14 +1464,14 @@ private fun HeadUnitSection(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                CarBrandBadge(displayId, displayLabel, size = 48.dp)
+                CarBrandBadge(badge, label, size = 48.dp)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(displayLabel, color = TextPrimary, style = MaterialTheme.typography.titleMedium)
-                    displayModel?.takeIf { it.isNotBlank() }?.let {
+                    Text(label, color = TextPrimary, style = MaterialTheme.typography.titleMedium)
+                    model?.takeIf { it.isNotBlank() }?.let {
                         Text(it, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                     }
-                    if (displayDescription.isNotBlank()) {
-                        Text(displayDescription, style = MaterialTheme.typography.bodySmall,
+                    if (description.isNotBlank()) {
+                        Text(description, style = MaterialTheme.typography.bodySmall,
                             color = if (yadeaSelected || selection.blockReason == null) TextSecondary else AmberWarning)
                     }
                 }
@@ -1471,7 +1480,7 @@ private fun HeadUnitSection(
             }
         }
         if (connected) {
-            Text("断开连接后可切换车机档案", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+            Text(stringResource(R.string.phone_disconnect_to_change_profile), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -1481,7 +1490,7 @@ fun CarSourceSection(
     startup: io.github.hypercar.session.StartupReadiness,
     onRefreshSetup: () -> Unit,
     connected: Boolean = false,
-    title: String = "2. 选择车机画面来源",
+    title: String = stringResource(R.string.phone_2_choose_the_projection_source),
     compact: Boolean = false,
 ) {
     val ctx = LocalContext.current
@@ -1502,7 +1511,7 @@ fun CarSourceSection(
             SectionLabel(text = title)
             GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
                 AdaptiveChoiceGroup(
-                    options = listOf("car_ui" to "自绘界面", "carwith" to "CarWith", "system_carlife" to "CarLife+"),
+                    options = listOf("car_ui" to stringResource(R.string.phone_hypercar_interface), "carwith" to "CarWith", "system_carlife" to "CarLife+"),
                     selected = current,
                     onSelect = ::selectSource,
                     enabled = { source -> !connected && when (source) {
@@ -1514,11 +1523,11 @@ fun CarSourceSection(
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(when {
-                    connected -> "断开连接后可切换画面来源。"
-                    current == "system_carlife" -> "在手机车联中打开 CarLife+ 的无线连接并开始连接，保持页面等待，HyperCar 会自动接入。"
-                    current == "carwith" -> "CarWith 画面按车机屏幕自动换算并按需拉伸，源画面最高 2560×2560，无需手动设置。"
-                    !startup.shizukuReady -> "自绘 UI 需先在「权限与后台」完成 Shizuku 授权。"
-                    else -> "自绘 UI 使用下方显示设置。"
+                    connected -> stringResource(R.string.phone_disconnect_to_switch_projection_sources)
+                    current == "system_carlife" -> stringResource(R.string.phone_carlife_wireless_instructions)
+                    current == "carwith" -> stringResource(R.string.phone_carwith_scaling_hint)
+                    !startup.shizukuReady -> stringResource(R.string.phone_hypercar_authorization_needed)
+                    else -> stringResource(R.string.phone_hypercar_display_hint)
                 }, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                 if (current == "carwith" && startup.carWithInstalled) {
                     CarWithSettingsShortcut()
@@ -1531,7 +1540,7 @@ fun CarSourceSection(
                     SelfCallAudioSwitch(!connected)
                 }
                 if (!startup.carWithInstalled && current != "system_carlife") {
-                    Text("未安装系统 CarWith，此选项不可用。", color = AmberWarning,
+                    Text(stringResource(R.string.phone_carwith_unavailable), color = AmberWarning,
                         style = MaterialTheme.typography.bodySmall)
                 }
             }
@@ -1542,34 +1551,34 @@ fun CarSourceSection(
         SectionLabel(text = title)
         GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
             if (connected) {
-                Text("请先断开当前会话，再切换画面来源", color = AmberWarning,
+                Text(stringResource(R.string.phone_disconnect_to_change_source), color = AmberWarning,
                     style = MaterialTheme.typography.bodySmall)
             }
-            Text("自绘车机 UI", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
-            Text(if (compact) "地图与音乐界面，需要 Shizuku 已启动并授权。"
-                else "地图、音乐卡片与 Dock。必须先完成 Shizuku 安装、启动和授权。",
+            Text(stringResource(R.string.phone_hypercar_head_unit_interface), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+            Text(if (compact) stringResource(R.string.phone_hypercar_source_summary)
+                else stringResource(R.string.phone_hypercar_source_details),
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
             if (current == "car_ui") {
                 SelfCallAudioSwitch(!connected)
             }
             Spacer(Modifier.height(8.dp))
             if (startup.shizukuReady) {
-                CapsuleButton(if (current == "car_ui") "已选择自绘车机 UI" else "选择自绘车机 UI",
+                CapsuleButton(if (current == "car_ui") stringResource(R.string.phone_hypercar_interface_selected) else stringResource(R.string.phone_select_hypercar_interface),
                     onClick = { selectSource("car_ui") }, enabled = !connected,
                     modifier = Modifier.fillMaxWidth(), filled = current == "car_ui")
             } else {
                 Text(when (shizukuState) {
-                    ShizukuState.NotInstalled -> "第 1 步：下载并安装 Shizuku；第 2 步：启动服务；第 3 步：授权 HyperCar。"
-                    ShizukuState.NotRunning -> "已安装：请在 Shizuku 内通过无线调试或 root 启动服务，再返回申请授权。"
-                    ShizukuState.NotGranted -> "服务已启动：请申请授权，在 Shizuku 弹窗中允许 HyperCar。"
-                    ShizukuState.Ready -> "授权已完成，正在更新状态。"
+                    ShizukuState.NotInstalled -> stringResource(R.string.phone_shizuku_setup_steps)
+                    ShizukuState.NotRunning -> stringResource(R.string.phone_shizuku_start_instructions)
+                    ShizukuState.NotGranted -> stringResource(R.string.phone_shizuku_grant_instructions)
+                    ShizukuState.Ready -> stringResource(R.string.phone_authorized_refreshing_status)
                 }, color = AmberWarning, style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(8.dp))
                 CapsuleButton(when (shizukuState) {
-                    ShizukuState.NotInstalled -> "前往 GitHub 下载 Shizuku 最新版"
-                    ShizukuState.NotRunning -> "打开 Shizuku，启动服务"
-                    ShizukuState.NotGranted -> "申请 Shizuku 授权"
-                    ShizukuState.Ready -> "重新检查授权"
+                    ShizukuState.NotInstalled -> stringResource(R.string.phone_download_shizuku)
+                    ShizukuState.NotRunning -> stringResource(R.string.phone_open_shizuku)
+                    ShizukuState.NotGranted -> stringResource(R.string.phone_request_shizuku_authorization)
+                    ShizukuState.Ready -> stringResource(R.string.phone_check_authorization_again)
                 }, onClick = {
                     when (ShizukuTools.state(ctx)) {
                         ShizukuState.NotInstalled -> ShizukuTools.openShizukuSite(ctx)
@@ -1585,13 +1594,13 @@ fun CarSourceSection(
             Spacer(Modifier.height(16.dp))
             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
             Spacer(Modifier.height(16.dp))
-            Text("CarWith 模式", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
-            Text(if (startup.carWithInstalled) "已检测到系统 CarWith，无需 Shizuku。未授权 Shizuku 时，入网或蓝牙可发现可能需要按系统提示确认。"
-                else "未检测到可用的系统 CarWith（com.miui.carlink），当前设备无法选择此模式。",
+            Text(stringResource(R.string.phone_carwith_mode), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+            Text(if (startup.carWithInstalled) stringResource(R.string.phone_carwith_available_hint)
+                else stringResource(R.string.phone_carwith_unavailable_hint),
                 color = if (startup.carWithInstalled) TextSecondary else AmberWarning,
                 style = MaterialTheme.typography.bodySmall)
             Spacer(Modifier.height(8.dp))
-            CapsuleButton(if (current == "carwith") "已选择 CarWith" else "选择 CarWith",
+            CapsuleButton(if (current == "carwith") stringResource(R.string.phone_carwith_selected) else stringResource(R.string.phone_select_carwith),
                 onClick = { selectSource("carwith") }, enabled = !connected && startup.carWithInstalled,
                 modifier = Modifier.fillMaxWidth(), filled = current == "carwith")
             if (startup.carWithInstalled) {
@@ -1600,17 +1609,17 @@ fun CarSourceSection(
             Spacer(Modifier.height(16.dp))
             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
             Spacer(Modifier.height(16.dp))
-            Text("手机 CarLife+", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
-            Text("通过三星车联、荣耀车联等手机自带的 CarLife+ 投屏，投屏无需 Shizuku。请在手机车联中打开无线连接并开始连接，保持页面等待。",
+            Text(stringResource(R.string.phone_phone_carlife), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+            Text(stringResource(R.string.phone_carlife_source_instructions),
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            CapsuleButton(if (current == "system_carlife") "已选择 CarLife+" else "选择 CarLife+",
+            CapsuleButton(if (current == "system_carlife") stringResource(R.string.phone_carlife_selected) else stringResource(R.string.phone_select_carlife),
                 onClick = { selectSource("system_carlife") }, enabled = !connected,
                 modifier = Modifier.fillMaxWidth(), filled = current == "system_carlife")
             SystemCarLifeSettingsShortcut(!connected)
             if (current == "system_carlife") SystemCarLifeCallAudioSwitch(!connected)
             if (!compact) {
                 Spacer(Modifier.height(8.dp))
-                Text("从安装或授权页面返回后会自动重新检查。", color = TextSecondary,
+                Text(stringResource(R.string.phone_authorization_refresh_hint), color = TextSecondary,
                     style = MaterialTheme.typography.labelSmall)
             }
         }
@@ -1621,8 +1630,8 @@ fun CarSourceSection(
 private fun SelfCallAudioSwitch(enabled: Boolean) {
     var checked by remember { mutableStateOf(SettingsStore.selfCallAudio) }
     SwitchRow(
-        title = "自绘车机通话（实验）",
-        subtitle = "使用车机扬声器和麦克风。需手机与车机支持，并授权 Shizuku。下次连接生效。",
+        title = stringResource(R.string.phone_hypercar_calls),
+        subtitle = stringResource(R.string.phone_hypercar_calls_hint),
         checked = checked,
         onCheckedChange = {
             SettingsStore.selfCallAudio = it
@@ -1636,8 +1645,8 @@ private fun SelfCallAudioSwitch(enabled: Boolean) {
 private fun SystemCarLifeCallAudioSwitch(enabled: Boolean) {
     var checked by remember { mutableStateOf(SettingsStore.systemCarLifeCallAudio) }
     SwitchRow(
-        title = "CarLife+ 车机通话（实验）",
-        subtitle = "使用车机扬声器和麦克风进行蜂窝通话。需启动并授权 Shizuku，下次连接生效。",
+        title = stringResource(R.string.phone_carlife_calls_experimental),
+        subtitle = stringResource(R.string.phone_carlife_calls_hint),
         checked = checked,
         onCheckedChange = {
             SettingsStore.systemCarLifeCallAudio = it
@@ -1651,9 +1660,9 @@ private fun SystemCarLifeCallAudioSwitch(enabled: Boolean) {
 internal fun SystemCarLifeSettingsShortcut(enabled: Boolean) {
     val context=LocalContext.current
     if (io.github.hypercar.session.StartupRequirements.systemCarLifePackage(context) == null) return
-    CapsuleButton("打开手机车联", onClick = {
+    CapsuleButton(stringResource(R.string.phone_open_vehicle_connectivity), onClick = {
         if (!io.github.hypercar.session.StartupRequirements.openSystemCarLife(context))
-            android.widget.Toast.makeText(context,"请手动打开手机车联中的 CarLife+ 无线连接页",android.widget.Toast.LENGTH_LONG).show()
+            android.widget.Toast.makeText(context,context.getString(R.string.phone_open_wireless_carlife_manually),android.widget.Toast.LENGTH_LONG).show()
     }, enabled = enabled, modifier = Modifier.fillMaxWidth())
 }
 
@@ -1668,13 +1677,13 @@ internal fun CarWithSettingsShortcut() {
         try {
             ctx.startActivity(intent)
         } catch (_: android.content.ActivityNotFoundException) {
-            android.widget.Toast.makeText(ctx, "无法打开 CarWith 设置，请从系统设置中进入。",
+            android.widget.Toast.makeText(ctx, ctx.getString(R.string.phone_carwith_shortcut_unavailable),
                 android.widget.Toast.LENGTH_LONG).show()
         } catch (_: SecurityException) {
-            android.widget.Toast.makeText(ctx, "系统限制打开 CarWith 设置，请从系统设置中进入。",
+            android.widget.Toast.makeText(ctx, ctx.getString(R.string.phone_carwith_shortcut_blocked),
                 android.widget.Toast.LENGTH_LONG).show()
         }
     }) {
-        Text("打开 CarWith 设置", color = ElectricCyan)
+        Text(stringResource(R.string.phone_open_carwith_settings), color = ElectricCyan)
     }
 }

@@ -15,6 +15,20 @@ import java.io.Closeable
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
 
+/** Advanced under the decoder lock whenever a compressed frame chain is discarded. */
+internal class YadeaVideoEpoch {
+    var current = 0L
+        private set
+
+    fun advance() { current++ }
+
+    inline fun publish(ticket: Long, block: () -> Unit): Boolean {
+        if (current != ticket) return false
+        block()
+        return true
+    }
+}
+
 /**
  * Converts one ordered Annex B video stream to instrument JPEGs and phone previews.
  * Decoded frames stay in YUV until JPEG compression; the phone preview is sampled separately.
@@ -42,7 +56,7 @@ class YadeaVideo(
     private val lock = Object()
     private val input = ArrayDeque<AccessUnit>()
     private var queuedBytes = 0
-    private var generation = 0L
+    private val epoch = YadeaVideoEpoch()
     private var closed = false
     private var streamCodec: Codec? = null
     private var parameterSets = emptyList<ByteArray?>()
@@ -63,7 +77,7 @@ class YadeaVideo(
     }
 
     /** The dimensions come from the native EncoderResolution event. */
-    fun setSourceSize(width: Int, height: Int) {
+    internal fun setSourceSize(width: Int, height: Int, onSizeChanged: () -> Unit = {}) {
         require(width > 0 && height > 0)
         val size = Size(width, height)
         synchronized(lock) {
@@ -71,6 +85,7 @@ class YadeaVideo(
             if (sourceSize != null) {
                 discardChain(clearParameters = true)
                 scheduleKeyFrame()
+                onSizeChanged()
             }
             sourceSize = size
             lock.notifyAll()
@@ -142,14 +157,24 @@ class YadeaVideo(
         }
     }
 
-    fun reset() {
+    internal fun reset(clearPublishedFrames: () -> Unit = {}) {
         synchronized(lock) {
             if (closed) return
             sourceSize = null
             streamCodec = null
             lastKeyFrameRequestNs = null
             discardChain(clearParameters = true)
+            clearPublishedFrames()
         }
+    }
+
+    /** Keep the canvas size and discard frames belonging to the previous self-draw page. */
+    internal fun invalidatePage(clearPublishedFrames: () -> Unit) = synchronized(lock) {
+        if (closed) return@synchronized
+        streamCodec = null
+        lastKeyFrameRequestNs = null
+        discardChain(clearParameters = true)
+        clearPublishedFrames()
     }
 
     /** Select the next decoded output without changing the instrument-side send limit. */
@@ -172,7 +197,7 @@ class YadeaVideo(
 
     // Called under lock. The decoder worker recreates MediaCodec after a discontinuity.
     private fun discardChain(clearParameters: Boolean = false) {
-        generation++
+        epoch.advance()
         input.clear()
         queuedBytes = 0
         awaitingSync = true
@@ -206,7 +231,7 @@ class YadeaVideo(
         try {
             while (true) {
                 val work = synchronized(lock) {
-                    while (!closed && generation == activeGeneration &&
+                    while (!closed && epoch.current == activeGeneration &&
                         (sourceSize == null || input.isEmpty())
                     ) {
                         val delay = if (keyFramePending) keyFrameDelayNs() else null
@@ -226,7 +251,7 @@ class YadeaVideo(
                         lastKeyFrameRequestNs = System.nanoTime()
                     }
                     val size = sourceSize
-                    DecodeWork(generation, size, if (size == null) null else input.peekFirst(), requestSync)
+                    DecodeWork(epoch.current, size, if (size == null) null else input.peekFirst(), requestSync)
                 }
 
                 if (activeGeneration != work.generation) {
@@ -275,7 +300,7 @@ class YadeaVideo(
                     val flags = if (unit.sync) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                     codec.queueInputBuffer(inputIndex, 0, unit.size, unit.ptsUs, flags)
                     synchronized(lock) {
-                        if (generation == work.generation) {
+                        if (epoch.current == work.generation) {
                             queuedBytes -= input.removeFirst().bytes.size
                         }
                     }
@@ -283,10 +308,10 @@ class YadeaVideo(
                     releaseDecoder(decoder)
                     decoder = null
                     val recovery = synchronized(lock) {
-                        if (closed || generation != work.generation) null else {
+                        if (closed || epoch.current != work.generation) null else {
                             discardChain()
                             scheduleKeyFrame()
-                            generation
+                            epoch.current
                         }
                     }
                     if (recovery != null) reportError(recovery, error)
@@ -299,7 +324,7 @@ class YadeaVideo(
 
     private fun enqueueDecoded(frame: YuvFrame, frameGeneration: Long) {
         synchronized(lock) {
-            if (closed || generation != frameGeneration) {
+            if (closed || epoch.current != frameGeneration) {
                 return
             }
             pendingFrame = frame.copy(generation = frameGeneration)
@@ -319,24 +344,20 @@ class YadeaVideo(
             try {
                 if (!isCurrent(frame.generation)) continue
                 val bytes = encodeJpeg(frame, jpeg) ?: continue
-                if (!isCurrent(frame.generation)) continue
-
                 // Keep the instrument stream ahead of the optional local preview work.
-                onJpeg(bytes)
+                if (!publishFrame(frame.generation) { onJpeg(bytes) }) continue
                 val now = System.nanoTime()
                 if (previewWanted() &&
                     (lastPreviewNs == 0L || now - lastPreviewNs >= PREVIEW_INTERVAL_NS)
                 ) {
                     lastPreviewNs = now
                     previewBitmap(bytes, frame)?.let { bitmap ->
-                        if (isCurrent(frame.generation)) {
+                        if (!publishFrame(frame.generation) {
                             runCatching { onPreview(bitmap) }.onFailure {
                                 bitmap.recycle()
                                 reportError(frame.generation, it)
                             }
-                        } else {
-                            bitmap.recycle()
-                        }
+                        }) bitmap.recycle()
                     }
                 }
             } catch (error: Exception) {
@@ -365,7 +386,11 @@ class YadeaVideo(
     }
 
     private fun isCurrent(frameGeneration: Long): Boolean = synchronized(lock) {
-        !closed && generation == frameGeneration
+        !closed && epoch.current == frameGeneration
+    }
+
+    private inline fun publishFrame(frameGeneration: Long, block: () -> Unit): Boolean = synchronized(lock) {
+        !closed && epoch.publish(frameGeneration, block)
     }
 
     private fun reportError(frameGeneration: Long, error: Throwable) {

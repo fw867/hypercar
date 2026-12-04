@@ -3,12 +3,24 @@
 import android.content.Context
 
 import io.github.hypercar.BuildConfig
+import io.github.hypercar.R
 import io.github.hypercar.settings.SettingsStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+
+/** The build requirement at the time a connection was refused. */
+data class ProfileBlockReason(val minimumVersionCode: Int?) {
+    val diagnostic: String get() = minimumVersionCode?.let {
+        "所选车机档案需要 App 安装编号 $it 或更高，请升级或重新选择"
+    } ?: "所选车机档案已不可用，请在「我的车机」重新选择"
+
+    fun display(context: Context): String = minimumVersionCode?.let {
+        context.getString(R.string.profile_requires_version, it)
+    } ?: context.getString(R.string.profile_reselect)
+}
 
 /**
  * 远程车机档案：从 GitHub 拉一份 JSON，**新增车型不用发版**。
@@ -93,11 +105,12 @@ object RemoteProfiles {
         val remote: Boolean = false,
     ) {
         val label: String get() = profile?.label ?: lockedProfile?.label ?: "档案不可用"
-        val blockReason: String? get() = when {
-            profile != null -> null
-            lockedProfile != null -> "所选车机档案需要 App 安装编号 ${lockedProfile.minVersionCode} 或更高，请升级或重新选择"
-            else -> "所选车机档案已不可用，请在「我的车机」重新选择"
-        }
+        fun displayLabel(context: Context): String = (profile ?: lockedProfile)?.displayText(context)?.label
+            ?: context.getString(R.string.profile_unavailable)
+
+        val block: ProfileBlockReason? get() = if (profile == null) ProfileBlockReason(lockedProfile?.minVersionCode) else null
+        fun blockReason(context: Context): String? = block?.display(context)
+        val blockReason: String? get() = block?.diagnostic
     }
 
     internal data class Catalog(
@@ -125,8 +138,13 @@ object RemoteProfiles {
             val current = when {
                 remote.schema >= PROFILE_DESCRIPTIONS_SCHEMA -> update
                 base.verified && !update.verified ->
-                    update.copy(model = base.model, notes = base.notes, verified = true, pairingHint = base.pairingHint)
-                else -> update.copy(notes = base.notes)
+                    update.copy(model = base.model, notes = base.notes, verified = true, pairingHint = base.pairingHint,
+                        translations = update.translations.mapValues { (_, text) ->
+                            text.copy(model = null, notes = null, pairingHint = null)
+                        })
+                else -> update.copy(notes = base.notes, translations = update.translations.mapValues { (_, text) ->
+                    text.copy(notes = null)
+                })
             }
             current.connectionPolicy()
         } + applicable.values.filter { it.id !in builtinIds }
@@ -140,7 +158,7 @@ object RemoteProfiles {
         val body = httpGet(context, url())
         // 先解析再落盘：解析不了就保持旧缓存，避免把设置页搞成空列表
         val parsed = parseSnapshot(body)
-        require(parsed.profiles.isNotEmpty()) { "配置里没有任何档案" }
+        require(parsed.profiles.isNotEmpty()) { context.getString(R.string.profile_empty_catalog) }
         SettingsStore.remoteHeadUnitProfilesJson = body
         SettingsStore.remoteProfilesFetchedAt = System.currentTimeMillis()
         memo = body to parsed
@@ -244,7 +262,31 @@ object RemoteProfiles {
             } else defaults.pairingHint,
             minVersionCode = minVersionCode,
             listing = readListing(o, builtin?.listing ?: HeadUnitListing()),
+            translations = readTranslations(o.optJSONObject("translations")),
         ).connectionPolicy()
+    }
+
+    private fun readTranslations(json: JSONObject?): Map<String, HeadUnitTranslation> = buildMap {
+        if (json == null) return@buildMap
+        for (tag in json.keys()) {
+            val entry = json.optJSONObject(tag) ?: continue
+            val locale = Locale.forLanguageTag(tag)
+            if (locale.language.isNotEmpty()) put(locale.toLanguageTag(), readTranslation(entry))
+        }
+    }
+
+    private fun readTranslation(json: JSONObject): HeadUnitTranslation {
+        fun text(key: String) = (json.opt(key) as? String)?.trim()
+        val models = json.optJSONArray("vehicleModels")
+        return HeadUnitTranslation(
+            label = text("label")?.takeIf { it.isNotBlank() }, model = text("model"),
+            notes = text("notes"), pairingHint = text("pairingHint"), brandName = text("brandName"),
+            platformName = text("platformName"), vehicleModels = models?.let { array ->
+                (0 until array.length()).mapNotNull { index ->
+                    (array.opt(index) as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                }.distinct()
+            },
+        )
     }
 
     private fun readListing(json: JSONObject, fallback: HeadUnitListing): HeadUnitListing {
@@ -310,6 +352,22 @@ object RemoteProfiles {
                     put("vehicleModels", JSONArray(p.listing.vehicleModels))
                     put("platformName", p.listing.platformName)
                     put("aliases", JSONArray(p.listing.aliases))
+                    if (p.translations.isNotEmpty()) {
+                        val translations = JSONObject()
+                        p.translations.forEach { (tag, fields) ->
+                            val text = JSONObject().apply {
+                                put("label", fields.label)
+                                put("model", fields.model)
+                                put("notes", fields.notes)
+                                put("pairingHint", fields.pairingHint)
+                                put("brandName", fields.brandName)
+                                put("platformName", fields.platformName)
+                                fields.vehicleModels?.let { put("vehicleModels", JSONArray(it)) }
+                            }
+                            translations.put(tag, text)
+                        }
+                        put("translations", translations)
+                    }
                 },
             )
         }

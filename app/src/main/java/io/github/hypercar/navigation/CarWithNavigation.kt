@@ -2,6 +2,7 @@ package io.github.hypercar.navigation
 
 import android.os.SystemClock
 import io.github.hypercar.core.CarWithInstrumentMap
+import io.github.hypercar.core.StatusStrings
 import io.github.hypercar.session.HyperCarRepo
 import org.json.JSONObject
 
@@ -68,12 +69,12 @@ internal object CarWithNavigation {
 internal object CarWithCueMapper {
     // CarLife TurnKind and CP maneuver types are DIFFERENT enums. Unknowns have no arrow.
     private val turns = mapOf(
-        1 to (3 to "直行"), 2 to (50 to "向右前方行驶"), 3 to (2 to "右转"),
-        4 to (48 to "向右后方转弯"), 5 to (4 to "掉头"), 6 to (47 to "向左后方转弯"),
-        7 to (1 to "左转"), 8 to (49 to "向左前方行驶"),
-        9 to (6 to "进入环岛"), 10 to (7 to "驶出环岛"),
-        11 to (13 to "靠左行驶"), 12 to (14 to "靠右行驶"),
-        23 to (11 to "开始导航"), 24 to (12 to "前往目的地"),
+        1 to NavigationTurn.STRAIGHT, 2 to NavigationTurn.SLIGHT_RIGHT, 3 to NavigationTurn.RIGHT,
+        4 to NavigationTurn.SHARP_RIGHT, 5 to NavigationTurn.UTURN, 6 to NavigationTurn.SHARP_LEFT,
+        7 to NavigationTurn.LEFT, 8 to NavigationTurn.SLIGHT_LEFT,
+        9 to NavigationTurn.ROUNDABOUT_ENTER, 10 to NavigationTurn.ROUNDABOUT_EXIT,
+        11 to NavigationTurn.KEEP_LEFT, 12 to NavigationTurn.KEEP_RIGHT,
+        23 to NavigationTurn.START, 24 to NavigationTurn.DESTINATION,
     )
 
     fun map(action: Int, turn: Int?, distance: Long?, road: String): NavigationCue? {
@@ -84,9 +85,9 @@ internal object CarWithCueMapper {
         if (turn == null) return null
         val mapped = turns[turn]
         val nextRoad = road.replace('\u0000', ' ').trim().take(100)
-        val instruction = listOfNotNull(mapped?.second, nextRoad.takeIf(String::isNotEmpty)).joinToString(" ")
-        return NavigationCue(instruction, mapped?.first, distance,
-            nextRoad = nextRoad, sourceName = "CarWith")
+        val instruction = listOfNotNull(mapped?.canonical, nextRoad.takeIf(String::isNotEmpty)).joinToString(" ")
+        return NavigationCue(instruction, mapped?.wireType, distance,
+            nextRoad = nextRoad, sourceName = "CarWith", generatedTurnLabel = mapped?.label)
     }
 }
 
@@ -94,9 +95,12 @@ internal object NavigationSources {
     fun snapshot(): NavigationCue? {
         // Local map guidance must survive when a receiver has no HUD subscription/support.
         if (!HyperCarRepo.hudNavigationAllowed) return null
-        if (HyperCarRepo.carWithHudNavigationAllowed) return CarWithNavigation.snapshot()
-        val now = SystemClock.elapsedRealtime()
-        return AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now))
+        val cue = if (HyperCarRepo.carWithHudNavigationAllowed) CarWithNavigation.snapshot() else {
+            val now = SystemClock.elapsedRealtime()
+            AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now))
+        } ?: return null
+        val resources = HyperCarRepo.applicationResources ?: return cue
+        return cue.withDisplayInstruction(StatusStrings(resources::getString))
     }
 
     fun ownedRouteGeneration(): Long? {

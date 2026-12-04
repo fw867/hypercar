@@ -3,29 +3,30 @@ package io.github.hypercar.carui
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import io.github.hypercar.R
 
 /** CarLife 内置的三套壁纸；每套都有白天/暗夜两张。 */
 enum class CarWallpaper(
     val id: String,
-    val label: String,
+    @androidx.annotation.StringRes val labelRes: Int,
     val dayAsset: String,
     val nightAsset: String,
 ) {
     GUANGYING(
         "guangying",
-        "光影空间",
+        R.string.car_wallpaper_light_space,
         "wallpapers/guangying_day.webp",
         "wallpapers/guangying_night.webp",
     ),
     LIUSHA(
         "liusha",
-        "流沙星影",
+        R.string.car_wallpaper_starry_sands,
         "wallpapers/liusha_day.webp",
         "wallpapers/liusha_night.webp",
     ),
     DEFAULT(
         "default",
-        "默认",
+        R.string.car_wallpaper_default,
         "wallpapers/default_day.webp",
         "wallpapers/default_night.webp",
     ),

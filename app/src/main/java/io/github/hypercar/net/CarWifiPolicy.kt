@@ -9,6 +9,9 @@ import java.net.InetAddress
 
 /** A Wi-Fi capability alone is not proof that an unvalidated AP belongs to this car. */
 internal object CarWifiPolicy {
+    fun handoffSourceSsid(rawSsid: String?, target: String): String? =
+        visibleSsid(rawSsid)?.takeUnless { it == target }
+
     fun visibleSsid(value: String?): String? =
         value?.takeUnless { it == WifiManager.UNKNOWN_SSID }?.removeSurrounding("\"")?.takeUnless { it.isBlank() }
 

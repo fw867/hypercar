@@ -1,15 +1,16 @@
 package io.github.hypercar.carui
 
-import android.graphics.SurfaceTexture
 import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.Surface
-import android.view.ViewConfiguration
 import android.view.TextureView
+import android.view.ViewConfiguration
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import io.github.hypercar.R
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.spike.IMapCardTouchAdmission
@@ -30,8 +31,8 @@ object MapPreview {
     private var compatProvider: MapProvider? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Mutex()
-    private val _status = MutableStateFlow("正在打开地图…")
-    val status: StateFlow<String> = _status
+    private val _status = MutableStateFlow<CarUiText?>(CarUiText(R.string.car_map_loading))
+    internal val status: StateFlow<CarUiText?> = _status
     // Publish the projection ticket and map display as one snapshot for synchronous retirement.
     // Recreating a display gets a new identity even if Android reuses the numeric ID.
     internal class ProjectionDisplay(val ticket: Long, val id: Int) {
@@ -304,8 +305,8 @@ object MapPreview {
     }
 
     internal suspend fun showFullscreen(surface: Surface, w: Int, h: Int, canStart: (() -> Boolean)? = null): Int = lock.withLock {
-        check(!stopped) { "地图会话已停止" }
-        check(canStart?.invoke() != false) { "地图恢复已取消" }
+        checkMap(!stopped) { CarUiText(R.string.car_map_session_stopped) }
+        checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
         fullscreen = true
         route(surface, w, h, MapPresentation.FULLSCREEN, canStart = canStart)
     }
@@ -520,16 +521,16 @@ object MapPreview {
     private suspend fun route(output: Surface, w: Int, h: Int, nextPresentation: MapPresentation,
                               mapDpi: Int = CarUiCaster.DPI, canStart: (() -> Boolean)? = null,
                               recoveringProvider: MapProvider? = null): Int {
-        check(canStart?.invoke() != false) { "地图恢复已取消" }
+        checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
         clearMapOutputs()
         val beganAt = SystemClock.uptimeMillis()
-        val context = appContext ?: error("地图未初始化")
-        val provider = MapApps.selected(context) ?: error(MapApps.INSTALL_HINT)
-        check(recoveringProvider == null || recoveringProvider == provider && activeProvider == provider) { "地图来源已切换" }
+        val context = appContext ?: throw CarUiTextError(CarUiText(R.string.car_map_uninitialized), null)
+        val provider = MapApps.selected(context) ?: throw CarUiTextError(CarUiText(R.string.car_map_install), context)
+        checkMap(recoveringProvider == null || recoveringProvider == provider && activeProvider == provider) { CarUiText(R.string.car_map_source_changed) }
         if (activeProvider != null && activeProvider != provider) releaseMapTask()
         activeProvider = provider
         HyperCarRepo.log("MAP-SCENE: request provider=${provider.id} display=$displayId from=$presentation to=$nextPresentation size=${w}x$h carMode=$carMode fullscreen=$fullscreen")
-        check(canStart?.invoke() != false) { "地图恢复已取消" }
+        checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
         if (displayId > 0) {
             val update = SpikeShell.updateDisplaySurface(displayId, output, w, h, mapDpi)
             if (update.contains("missing")) {
@@ -542,15 +543,15 @@ object MapPreview {
                     // An interrupted command may already have reached the existing task.
                     presentation = null
                     val id = displayId
-                    check(applyAmapLayout(id, nextPresentation) {
+                    checkMap(applyAmapLayout(id, nextPresentation) {
                         displayId == id && activeProvider == provider && canStart?.invoke() != false
-                    }) { "地图布局切换失败" }
+                    }) { CarUiText(R.string.car_map_layout_error) }
                 }
                 presentation = nextPresentation
-                check(canStart?.invoke() != false) { "地图恢复已取消" }
+                checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
                 bindMapOutputs(nextPresentation, w, h)
                 attachedOutput = ProjectionOutput(mapDisplay, nextPresentation, beganAt, displayAlwaysUnlocked)
-                _status.value = ""
+                _status.value = null
                 MapDiagnostics.start(context, provider, displayId, nextPresentation, carMode)
                 if (provider.usesCarInterface) runCatching {
                     io.github.hypercar.navigation.AmapLinkProbe.start(context, mapStarted = true)
@@ -559,16 +560,16 @@ object MapPreview {
                 return displayId
             }
         }
-        _status.value = "正在打开${provider.label}…"
+        _status.value = CarUiText(R.string.car_map_opening, CarUiText(provider.labelRes))
         if (!SpikeShell.isConnected()) {
             val binding = SpikeShell.connect(context)
-            check(SpikeShell.isConnected()) { binding }
+            checkMap(SpikeShell.isConnected(), binding) { CarUiText(R.string.car_map_shizuku_failed) }
         }
-        check(canStart?.invoke() != false) { "地图恢复已取消" }
+        checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
         // Auto-cruise belongs to the map app's own projection settings.
         val result = SpikeShell.createDisplay(output, w, h, mapDpi, 0, displayName(provider))
         displayId = Regex("id=(\\d+)").find(result)?.groupValues?.get(1)?.toIntOrNull() ?: -1
-        check(displayId > 0) { "无法创建地图窗口: $result" }
+        checkMap(displayId > 0, result) { CarUiText(R.string.car_map_create_failed) }
         displayAlwaysUnlocked = SpikeShell.usedAlwaysUnlockedDisplayFlag(result)
         val id = displayId
         fun current() = displayId == id && activeProvider == provider && canStart?.invoke() != false
@@ -596,10 +597,10 @@ object MapPreview {
             displayId = -1
             presentation = null
         }
-        check(current()) { "地图恢复已取消" }
+        checkMap(current()) { CarUiText(R.string.car_map_recovery_cancelled) }
         if (!started) {
-            check(recoveringProvider == null) { "恢复原地图任务失败" }
-            check(provider == MapProvider.AMAP) { "${provider.label}启动失败，请检查地图版本或首次授权：$launch" }
+            checkMap(recoveringProvider == null) { CarUiText(R.string.car_map_restore_task_failed) }
+            checkMap(provider == MapProvider.AMAP, launch) { CarUiText(R.string.car_map_launch_check, CarUiText(provider.labelRes)) }
             HyperCarRepo.log("CARUI-PREVIEW: 车联入口不可用，回退手机地图 $launch")
             // Native Ucar activities already support landscape. Compat changes kill the app,
             // so only the portrait-locked phone fallback needs them, once before its launch.
@@ -608,10 +609,10 @@ object MapPreview {
                 HyperCarRepo.log("CARUI-PREVIEW: ${MapCompat.enable(provider.packageName)}")
             }
             val fallback = SpikeShell.startAmapActivity(id, nextPresentation, AmapEntry.PHONE_SPLASH, ::current)
-            check(fallback.startsWith("OK")) { "${provider.label}启动失败: $fallback" }
+            checkMap(fallback.startsWith("OK"), fallback) { CarUiText(R.string.car_map_launch_failed, CarUiText(provider.labelRes)) }
             carMode = false
             presentation = nextPresentation
-            check(current()) { "地图恢复已取消" }
+            checkMap(current()) { CarUiText(R.string.car_map_recovery_cancelled) }
         }
         MapDiagnostics.start(context, provider, displayId, nextPresentation, carMode)
         if (provider.usesCarInterface) runCatching {
@@ -619,9 +620,9 @@ object MapPreview {
         }
         bindMapOutputs(nextPresentation, w, h)
         attachedOutput = ProjectionOutput(mapDisplay, nextPresentation, beganAt, displayAlwaysUnlocked)
-        HyperCarRepo.log("CARUI-PREVIEW: ${provider.label}初次启动 display=$displayId carMode=$carMode ${w}x$h dpi=$mapDpi presentation=$presentation")
-        if (provider.usesCarInterface) HyperCarRepo.log("CARUI-PREVIEW: 自动巡航跟随${provider.label}原生设置")
-        _status.value = ""
+        HyperCarRepo.log("CARUI-PREVIEW: ${context.getString(provider.labelRes)}初次启动 display=$displayId carMode=$carMode ${w}x$h dpi=$mapDpi presentation=$presentation")
+        if (provider.usesCarInterface) HyperCarRepo.log("CARUI-PREVIEW: 自动巡航跟随${context.getString(provider.labelRes)}原生设置")
+        _status.value = null
         return displayId
     }
 
@@ -643,18 +644,22 @@ object MapPreview {
         activeProvider = null
     }
 
+    private inline fun checkMap(condition: Boolean, diagnostic: String? = null, message: () -> CarUiText) {
+        if (!condition) throw CarUiTextError(message(), appContext, diagnostic)
+    }
+
     private suspend fun failed(error: Throwable) {
         if (error is CancellationException) throw error
         // A projection failure does not authorize ending the user's navigation.
         runCatching { releaseMapTask(terminateProvider = false) }
-        val msg = error.message.orEmpty()
-        _status.value = "地图暂不可用：${msg.take(100)}"
+        _status.value = error.asCarUiText(R.string.car_map_retry_needed)
         HyperCarRepo.log("CARUI-PREVIEW: ${error.message}")
     }
 }
 
 @Composable
 fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean = true) {
+    val description = carString(R.string.car_map_fullscreen)
     AndroidView(modifier = modifier, factory = { context ->
         MapPreview.init(context)
         TextureView(context).apply {
@@ -682,7 +687,6 @@ fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean = true) {
                     else if (MapPreview.acceptsCardGesture(click)) MapController.requestEnter(click.page)
                 }
             }
-            contentDescription = "全屏地图"
             val confirmTap = Runnable {
                 val pending = pendingGesture
                 clearPending()
@@ -768,5 +772,8 @@ fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean = true) {
                 override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = MapPreview.onCardFrame(texture)
             }
         }
-    }, update = { it.isEnabled = interactive })
+    }, update = {
+        it.isEnabled = interactive
+        it.contentDescription = description
+    })
 }

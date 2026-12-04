@@ -48,10 +48,10 @@ fun CarAboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) {
-                Icon(Icons.Rounded.ArrowBack, "返回", tint = CarInk, modifier = Modifier.size(26.dp))
+                Icon(Icons.Rounded.ArrowBack, carString(R.string.car_back), tint = CarInk, modifier = Modifier.size(26.dp))
             }
             Spacer(Modifier.width(8.dp))
-            Text("关于应用", color = CarInk, fontSize = 27.sp, fontWeight = FontWeight.SemiBold)
+            Text(carString(R.string.car_about), color = CarInk, fontSize = 27.sp, fontWeight = FontWeight.SemiBold)
         }
 
         Spacer(Modifier.height(18.dp))
@@ -60,23 +60,23 @@ fun CarAboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             icon?.let {
-                Image(it.asImageBitmap(), "应用图标",
+                Image(it.asImageBitmap(), carString(R.string.car_app_icon),
                     Modifier.size(96.dp).clip(RoundedCornerShape(22.dp)))
                 Spacer(Modifier.height(14.dp))
             }
             Text(label, color = CarInk, fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(4.dp))
-            Text("车机自绘界面 · CarPlay / AirPlay", color = CarMuted, fontSize = 13.sp)
+            Text(carString(R.string.car_home_description), color = CarMuted, fontSize = 13.sp)
             Spacer(Modifier.height(18.dp))
-            AboutRow("版本", BuildConfig.VERSION_NAME)
-            AboutRow("版本号", BuildConfig.VERSION_CODE.toString())
-            AboutRow("作者", context.getString(R.string.app_author))
-            AboutRow("项目", context.getString(R.string.app_repo))
-            AboutRow("包名", context.packageName)
+            AboutRow(carString(R.string.car_version), BuildConfig.VERSION_NAME)
+            AboutRow(carString(R.string.car_version_code), BuildConfig.VERSION_CODE.toString())
+            AboutRow(carString(R.string.car_author), carString(R.string.app_author))
+            AboutRow(carString(R.string.car_project), carString(R.string.app_repo))
+            AboutRow(carString(R.string.car_package_name), context.packageName)
         }
         Spacer(Modifier.height(10.dp))
         Text(
-            "本应用仅用于个人研究，与 BMW / Apple / 高德无隶属关系。",
+            carString(R.string.car_about_notice),
             color = CarMuted, fontSize = 12.sp,
         )
     }

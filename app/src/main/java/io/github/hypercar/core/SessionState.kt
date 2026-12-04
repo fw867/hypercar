@@ -1,5 +1,6 @@
 package io.github.hypercar.core
 
+import io.github.hypercar.headunit.ProfileBlockReason
 import io.github.hypercar.settings.VideoReceiverTarget
 import io.github.hypercar.settings.VideoSourceStatus
 
@@ -17,10 +18,10 @@ sealed interface LinkState {
     data class Negotiating(val step: String) : LinkState
 
     /** 控制会话已激活；媒体通道需独立检查，不表示车机已显示或喇叭已出声。 */
-    data class Connected(val carName: String, val sinceMillis: Long) : LinkState
+    data class Connected(val carName: String, val sinceMillis: Long, val fallbackProfileId: String? = null) : LinkState
 
     /** 失败：[reason] 人话原因，[recoverable] 是否可自动重试。 */
-    data class Failed(val reason: String, val recoverable: Boolean = true) : LinkState
+    data class Failed(val reason: String, val recoverable: Boolean = true, val profileBlock: ProfileBlockReason? = null) : LinkState
 
     data object Stopping : LinkState
 }

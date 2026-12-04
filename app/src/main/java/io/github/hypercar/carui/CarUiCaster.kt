@@ -67,6 +67,8 @@ object CarUiCaster {
     @Volatile private var displayService: IBinder? = null
     private var cpuLock: PowerManager.WakeLock? = null
     @Volatile private var independentFrameSink: ((ByteArray, Long, Int) -> Unit)? = null
+    @Volatile private var independentPageChanged: (() -> Unit)? = null
+    private val yadeaTouchGesture = CarTouchGesture()
     @Volatile private var independentAudioSink: ((ShortArray, Int, Int) -> Unit)? = null
 
     @Volatile
@@ -100,13 +102,16 @@ object CarUiCaster {
         context: Context,
         onVideo: (ByteArray, Long, Int) -> Unit,
         onAudio: (ShortArray, Int, Int) -> Unit,
+        onPageChanged: () -> Unit,
     ): String {
+        independentPageChanged = onPageChanged
         independentFrameSink = onVideo
         independentAudioSink = onAudio
         val result = start(context) { io.github.hypercar.session.HyperCarRepo.yadeaSourceOwned }
         if (!running) {
             independentFrameSink = null
             independentAudioSink = null
+            independentPageChanged = null
         }
         return result
     }
@@ -119,6 +124,12 @@ object CarUiCaster {
         }
         independentFrameSink = null
         independentAudioSink = null
+        independentPageChanged = null
+        main.post { yadeaTouchGesture.cancelIfRetired() }
+    }
+
+    internal fun yadeaVideoPageChanged() {
+        independentPageChanged?.invoke()
     }
 
     internal fun offerYadeaVideo(data: ByteArray, ptsUs: Long, codec: io.github.hypercar.settings.VideoCodec) {
@@ -135,7 +146,7 @@ object CarUiCaster {
         fun active() = lifecycle.isCurrent(ticket) && current()
         suspend fun stopForRecovery(keepAudio: Boolean = false) {
             if (active()) onVideoStatus(null, false)
-            stopLocked(keepAudio)
+            stopLocked(keepAudio, preserveAudioRecovery = true)
         }
         val power = app.getSystemService(PowerManager::class.java)
         val keyguard = app.getSystemService(KeyguardManager::class.java)
@@ -451,7 +462,7 @@ object CarUiCaster {
                                 log("recovery rebuilding source oldDisplayId=$id")
                                 lifecycle.restart(ticket, ::active, { stopForRecovery() }) {
                                     if (privateHomeUnavailable) privateFallbackTicket = ticket
-                                    startLocked(app, ticket, current = ::active)
+                                    startLocked(app, ticket, preserveAudioRecovery = true, current = ::active)
                                 }
                             }
                             val rebuilt = result != null && running
@@ -481,7 +492,13 @@ object CarUiCaster {
         }
     }
 
-    private suspend fun startLocked(context: Context, ticket: Long, keepAudio: Boolean = false, current: () -> Boolean): String {
+    private suspend fun startLocked(
+        context: Context,
+        ticket: Long,
+        keepAudio: Boolean = false,
+        preserveAudioRecovery: Boolean = keepAudio,
+        current: () -> Boolean,
+    ): String {
         val desiredCodec = SettingsStore.preferredVideoCodec
         val configuredFps = SettingsStore.videoFps
         val requested = SettingsStore.encodingPlan
@@ -489,7 +506,8 @@ object CarUiCaster {
         if (running && (caster?.preferredCodec != desiredCodec || encoderTargetFps != requested.fps ||
                 caster?.receiverRateLimited != limited)) {
             HyperCarRepo.log("CARUI: rebuilding home/map encoders codec=$desiredCodec target_fps=${requested.fps}")
-            stopLocked(keepAudio)
+            // The encoder changes, but playback capture and its mix fallback still belong to this session.
+            stopLocked(keepAudio = true)
         }
         if (running) {
             // A new native engine needs the touch callback and source dimensions again.
@@ -518,9 +536,7 @@ object CarUiCaster {
             if (!current()) return "会话已停止，取消编码启动"
             val next = SpikeCaster(width = candidate.width, height = candidate.height, fps = candidate.fps,
                 bitrate = candidate.bitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
-                independentOutput = if (independentFrameSink == null) null else { frame, ptsUs ->
-                    independentFrameSink?.invoke(frame, ptsUs, caster?.actualCodec?.wireId ?: desiredCodec.wireId)
-                },
+                independentOutput = if (isYadeaSource) ::offerYadeaVideo else null,
                 encoderMode = mode)
             try {
                 encoder = if (support == null) next.startEncoder() else next.startHardwareEncoder(codec, support)
@@ -561,11 +577,11 @@ object CarUiCaster {
         displayService = boundService
         val launch = startHomeDisplay(context, c, surface, created, ticket, current)
         if (launch == null) {
-            stopLocked(keepAudio)
+            stopLocked(keepAudio, preserveAudioRecovery = preserveAudioRecovery)
             return "shell 建屏失败: $created（bind=$bind）"
         }
         if (!current()) {
-            stopLocked(keepAudio)
+            stopLocked(keepAudio, preserveAudioRecovery = preserveAudioRecovery)
             return "首页启动已取消"
         }
         if (independentFrameSink == null) installTouchListener()
@@ -724,7 +740,7 @@ object CarUiCaster {
             main.post {
                 if (retired) return@post
                 gesture.dispatch(frame, grant, grantCurrent() && MapController.touchPageStamp() == page) {
-                    targetForDown(page, ::grantCurrent)
+                    targetForDown(page, ::grantCurrent) { CarReceiverUi.state.value.screenOwned != false }
                 }
             }
         }
@@ -739,32 +755,52 @@ object CarUiCaster {
             else main.post { gesture.cancelIfRetired() }
         }
 
-        private fun targetForDown(page: CarTouchPage.Stamp, grantCurrent: () -> Boolean): CarTouchGesture.Target? {
-            if (CarReceiverUi.state.value.screenOwned == false) return null
-            fun samePage() = MapController.touchPageStamp() == page
-            if (page.map) {
-                if (!MapController.fullscreenInputActive) return null
-                val mapDisplay = MapController.fullscreenDisplayId.takeIf { it > 0 } ?: return null
-                fun sameMap() = samePage() && MapController.fullscreenInputActive &&
-                    mapDisplay == MapController.fullscreenDisplayId
-                return CarTouchGesture.Target(
-                    isCurrent = { sameMap() && CarReceiverUi.state.value.screenOwned != false },
-                    send = { MapController.onTouch(it, page, grantCurrent) },
-                    cancel = { frame ->
-                        if (sameMap()) MapController.onTouch(frame, page, grantCurrent)
-                        else MapController.cancelRetiredFullscreenTouch()
-                    },
-                )
+    }
+
+    internal fun dispatchYadeaTouch(action: Int, x: Int, y: Int, sessionCurrent: () -> Boolean): Boolean {
+        val sink = independentFrameSink ?: return false
+        val frame = CarTouchFrame.fromNative(action, intArrayOf(0, x, y)) ?: return false
+        val ticket = lifecycle.ticket()
+        val page = MapController.touchPageStamp()
+        val grant = CarTouchGesture.Grant(ticket, 0, page)
+        fun current() = independentFrameSink === sink && lifecycle.isCurrent(ticket) &&
+            !MapController.switchingVideoSource && sessionCurrent()
+        fun dispatch() {
+            yadeaTouchGesture.dispatch(frame, grant, current() && MapController.touchPageStamp() == page) {
+                targetForDown(page, ::current, ::current)
             }
-            val home = CarHomeWindow.current?.takeIf { it.displayId == displayId && it.root.isAttachedToWindow } ?: return null
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) dispatch() else main.post(::dispatch)
+        return true
+    }
+
+    private fun targetForDown(
+        page: CarTouchPage.Stamp, grantCurrent: () -> Boolean, screenAllowed: () -> Boolean,
+    ): CarTouchGesture.Target? {
+        if (!screenAllowed()) return null
+        fun samePage() = MapController.touchPageStamp() == page
+        if (page.map) {
+            if (!MapController.fullscreenInputActive) return null
+            val mapDisplay = MapController.fullscreenDisplayId.takeIf { it > 0 } ?: return null
+            fun sameMap() = samePage() && MapController.fullscreenInputActive &&
+                mapDisplay == MapController.fullscreenDisplayId
             return CarTouchGesture.Target(
-                isCurrent = {
-                    home === CarHomeWindow.current && samePage() && home.root.isAttachedToWindow &&
-                        home.displayId == displayId && CarReceiverUi.state.value.screenOwned != false
+                isCurrent = { sameMap() && screenAllowed() },
+                send = { MapController.onTouch(it, page, grantCurrent) },
+                cancel = { frame ->
+                    if (sameMap()) MapController.onTouch(frame, page, grantCurrent)
+                    else MapController.cancelRetiredFullscreenTouch()
                 },
-                send = home::dispatchCarTouch,
             )
         }
+        val home = CarHomeWindow.current?.takeIf { it.displayId == displayId && it.root.isAttachedToWindow } ?: return null
+        return CarTouchGesture.Target(
+            isCurrent = {
+                home === CarHomeWindow.current && samePage() && home.root.isAttachedToWindow &&
+                    home.displayId == displayId && screenAllowed()
+            },
+            send = home::dispatchCarTouch,
+        )
     }
 
     /** Retire the page stamp immediately, then cancel a retired gesture on the UI thread. */
@@ -775,6 +811,10 @@ object CarUiCaster {
 
     internal fun cancelRetiredHomeTouches() {
         touchListener?.cancelRetiredGesture()
+        if (isYadeaSource) {
+            if (Looper.myLooper() == Looper.getMainLooper()) yadeaTouchGesture.cancelIfRetired()
+            else main.post { yadeaTouchGesture.cancelIfRetired() }
+        }
         MapPreview.cancelRetiredCardGesture()
     }
 
@@ -790,8 +830,12 @@ object CarUiCaster {
         runCatching(block).onFailure { HyperCarRepo.log("CARUI: 释放 $resource 失败 ${it.message}") }
     }
 
-    private suspend fun stopLocked(keepAudio: Boolean = false, idleDisplay: MapPreview.ProjectionDisplay? = null) {
-        if (!keepAudio) release("audio") { CarAudioCapture.stop() }
+    private suspend fun stopLocked(
+        keepAudio: Boolean = false,
+        idleDisplay: MapPreview.ProjectionDisplay? = null,
+        preserveAudioRecovery: Boolean = false,
+    ) {
+        if (!keepAudio) release("audio") { CarAudioCapture.stop(resetRecovery = !preserveAudioRecovery) }
         if (!running && displayId < 0 && caster == null) return
         // Await surface detachment before destroying encoders; keep the map/navigation alive.
         release("map") { MapController.stop() }

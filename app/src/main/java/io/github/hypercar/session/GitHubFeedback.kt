@@ -3,7 +3,10 @@ package io.github.hypercar.session
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import io.github.hypercar.R
 import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.headunit.displayText
 import io.github.hypercar.settings.SettingsStore
 import java.net.URLEncoder
 
@@ -69,23 +72,15 @@ object GitHubFeedback {
         logs: List<String>,
     ): Prepared {
         val profile = HeadUnitProfiles.current()
-        val car = SettingsStore.targetCarName?.takeIf { it.isNotBlank() } ?: profile.label
+        val car = SettingsStore.targetCarName?.takeIf { it.isNotBlank() } ?: profile.displayText(context).label
         val version = DeviceInfo.appVersion(context)
-        val title = "[反馈] ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} · $car · $version"
+        val model = "${Build.MANUFACTURER} ${Build.MODEL}"
+        val device = DeviceInfo.systemSummary(context)
+        val title = context.getString(R.string.phone_feedback_title, model, car, version)
             .replace('\n', ' ')
             .take(100)
 
-        // 正文刻意做"短"：环境三行 + 现象占位 + 日志说明，约 300 字符。
-        val body =
-            buildString {
-                append("**环境**\n")
-                append("- HyperCar：$version\n")
-                append("- 设备：${DeviceInfo.systemSummary()}\n")
-                append("- 车机：$car（档案 ${profile.id}）\n\n")
-                append("**现象**：<!-- 一句话：连不上 / 图标不出现 / 黑屏 / 触摸 / 声音 -->\n\n")
-                append("**日志**：完整日志已在剪贴板（点正文末尾粘贴），也可把「导出」生成的 .txt 拖进来。\n\n")
-                append("> 日志可能含车机名/SSID/蓝牙 MAC，介意可自行打码。")
-            }
+        val body = context.getString(R.string.phone_feedback_body, version, device, car, profile.id)
         val fullUrl = "$NEW_ISSUE_URL?title=${encode(title)}&body=${encode(body)}"
         // 防御：自定义 ROM 的 Build.DISPLAY/INCREMENTAL 可能特别长，超过预算就退化成最短正文
         // （GitHub 在 ~7.1k 会 500，这里宁可少写环境，也不能让按钮点了报错）。
@@ -93,19 +88,17 @@ object GitHubFeedback {
             if (fullUrl.length <= MAX_URL_CHARS) {
                 fullUrl
             } else {
-                val compact =
-                    "**环境**\n- HyperCar：$version\n" +
-                        "- 设备：${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}" +
-                        "｜Android ${android.os.Build.VERSION.RELEASE}（SDK ${android.os.Build.VERSION.SDK_INT}）\n" +
-                        "- 车机：$car（档案 ${profile.id}）\n\n" +
-                        "**日志**：完整日志已在剪贴板，粘贴在正文末尾（也可拖入导出的 .txt）。"
+                val compactDevice = context.getString(R.string.phone_feedback_compact_device,
+                    model, Build.VERSION.RELEASE, Build.VERSION.SDK_INT)
+                val compact = context.getString(R.string.phone_feedback_compact_body,
+                    version, compactDevice, car, profile.id)
                 "$NEW_ISSUE_URL?title=${encode(title)}&body=${encode(compact)}"
             }
 
         val clipboard =
             buildString {
-                appendLine(DeviceInfo.fullSummary(context))
-                appendLine("目标车机：$car（档案 ${profile.id}）")
+                appendLine(context.getString(R.string.phone_feedback_environment_summary, version, device))
+                appendLine(context.getString(R.string.phone_feedback_target, car, profile.id))
                 appendLine("—".repeat(24))
                 logs.forEach { appendLine(it) }
             }

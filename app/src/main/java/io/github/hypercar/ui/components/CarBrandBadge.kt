@@ -1,5 +1,7 @@
 package io.github.hypercar.ui.components
 
+import androidx.compose.ui.res.stringResource
+import io.github.hypercar.R
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -28,7 +30,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.res.painterResource
-import io.github.hypercar.R
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
@@ -44,10 +45,10 @@ import java.util.Locale
 
 /** Local vector badges: shared by settings and home, with a fallback for future remote profiles. */
 @Composable
-fun CarBrandBadge(profileId: String, label: String, modifier: Modifier = Modifier, size: Dp = 44.dp, framed: Boolean = true) {
-    val identity = "$profileId $label".lowercase(Locale.ROOT)
+fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier, size: Dp = 44.dp, framed: Boolean = true) {
+    val identity = badgeKey.lowercase(Locale.ROOT)
     val brand = when {
-        profileId == ElectricVehicleProfile.Yadea.id -> "雅迪"
+        badgeKey == ElectricVehicleProfile.Yadea.id -> "Yadea"
         "bmw" in identity || "宝马" in identity -> "BMW"
         "mercedes" in identity || "奔驰" in identity -> "Mercedes-Benz"
         "audi" in identity || "奥迪" in identity -> "Audi"
@@ -58,8 +59,8 @@ fun CarBrandBadge(profileId: String, label: String, modifier: Modifier = Modifie
         else -> "generic"
     }
     val icon = when {
-        profileId == HeadUnitPicker.ELECTRIC_VEHICLE_GROUP -> Icons.Rounded.ElectricScooter
-        profileId == HeadUnitProfiles.MOTORCYCLE_ID -> Icons.Rounded.TwoWheeler
+        badgeKey == HeadUnitPicker.ELECTRIC_VEHICLE_GROUP -> Icons.Rounded.ElectricScooter
+        badgeKey == HeadUnitProfiles.MOTORCYCLE_ID -> Icons.Rounded.TwoWheeler
         brand == "desktop" -> Icons.Rounded.DesktopWindows
         brand == "generic" -> Icons.Rounded.DirectionsCar
         else -> null
@@ -68,9 +69,12 @@ fun CarBrandBadge(profileId: String, label: String, modifier: Modifier = Modifie
     val frame = if (framed) Modifier.background(
         if (icon != null) SurfaceInset else Color(0xFF17202C), RoundedCornerShape(12.dp))
         .border(1.dp, StrokeGlass.copy(alpha = 0.65f), RoundedCornerShape(12.dp)).padding(6.dp) else Modifier
+    val description = if (icon != null) label else stringResource(
+        R.string.phone_brand_logo, if (brand == "Yadea") stringResource(R.string.phone_brand_yadea) else brand,
+    )
     Box(
         modifier.size(size).then(frame).semantics {
-            contentDescription = if (icon != null) label else "$brand 品牌标识"
+            contentDescription = description
         },
         contentAlignment = Alignment.Center,
     ) {
@@ -80,7 +84,7 @@ fun CarBrandBadge(profileId: String, label: String, modifier: Modifier = Modifie
         } else if (brand == "BMW") {
             Image(painterResource(if (framed || dark) R.drawable.ic_brand_bmw_light else R.drawable.ic_brand_bmw),
                 contentDescription = null, modifier = Modifier.size(size))
-        } else if (brand == "雅迪") {
+        } else if (brand == "Yadea") {
             Image(painterResource(R.drawable.ic_brand_yadea), contentDescription = null,
                 modifier = Modifier.size(size * 0.68f))
         } else {

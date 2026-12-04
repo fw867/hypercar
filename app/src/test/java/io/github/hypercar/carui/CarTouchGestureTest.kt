@@ -14,6 +14,35 @@ import kotlin.concurrent.thread
 class CarTouchGestureTest {
     private fun frame(action: Int) = requireNotNull(CarTouchFrame.fromNative(action, intArrayOf(0, 30, 90)))
 
+    @Test fun pageChangesCancelTheOriginalTargetAndRouteFreshGesturesToTheVisiblePage() {
+        val page = CarTouchPage()
+        val gesture = CarTouchGesture()
+        val events = mutableListOf<Pair<Boolean, Int>>()
+        fun dispatch(stamp: CarTouchPage.Stamp, action: Int) {
+            val grant = CarTouchGesture.Grant(1, 0, stamp)
+            gesture.dispatch(frame(action), grant, stamp == page.snapshot()) {
+                CarTouchGesture.Target({ stamp == page.snapshot() }, { events += stamp.map to it.masked })
+            }
+        }
+        val home = page.snapshot()
+        dispatch(home, MotionEvent.ACTION_DOWN)
+        page.showMap(true)
+        gesture.cancelIfRetired()
+        val map = page.snapshot()
+        dispatch(home, MotionEvent.ACTION_UP)
+        dispatch(map, MotionEvent.ACTION_DOWN)
+        page.showMap(false)
+        gesture.cancelIfRetired()
+        dispatch(map, MotionEvent.ACTION_UP)
+        dispatch(page.snapshot(), MotionEvent.ACTION_DOWN)
+        dispatch(page.snapshot(), MotionEvent.ACTION_UP)
+        assertEquals(listOf(
+            false to MotionEvent.ACTION_DOWN, false to MotionEvent.ACTION_CANCEL,
+            true to MotionEvent.ACTION_DOWN, true to MotionEvent.ACTION_CANCEL,
+            false to MotionEvent.ACTION_DOWN, false to MotionEvent.ACTION_UP,
+        ), events)
+    }
+
     @Test fun staleUpAfterRoundTripAndUnlockDoesNotCancelNewDownWithTheSameGrant() {
         val page = CarTouchPage()
         val gesture = CarTouchGesture()

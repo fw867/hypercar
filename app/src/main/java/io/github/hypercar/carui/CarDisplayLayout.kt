@@ -1,8 +1,9 @@
 package io.github.hypercar.carui
 
-import kotlinx.coroutines.flow.MutableStateFlow
+import io.github.hypercar.R
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /** Coordinates are in receiver display pixels, independently of UI density/encoder alignment. */
 data class DisplayRect(val x: Int, val y: Int, val width: Int, val height: Int) {
@@ -30,8 +31,8 @@ enum class CarDockEdge {
 
 internal data class CarHomeArrangement(val dockEdge: CarDockEdge, val mapOnRight: Boolean)
 
-internal enum class CarDrivingMode(val label: String) {
-    AUTO("自动"), LEFT("左舵"), RIGHT("右舵");
+internal enum class CarDrivingMode(@androidx.annotation.StringRes val labelRes: Int) {
+    AUTO(R.string.car_auto), LEFT(R.string.car_left_hand_drive), RIGHT(R.string.car_right_hand_drive);
 
     fun arrangement(receiver: DisplayLayout?): CarHomeArrangement {
         val right = when (this) {

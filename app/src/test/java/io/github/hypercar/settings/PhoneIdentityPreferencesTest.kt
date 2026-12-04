@@ -13,6 +13,28 @@ class PhoneIdentityPreferencesTest {
     private val generated = "F6:6F:1B:BF:FC:CE"
     private val hardware = "84:AE:DE:56:D3:76"
 
+    @Test fun profileFallbackIsLocalizedOnlyForDisplayAndNeverBecomesATargetAlias() = withPreferences {
+        SettingsStore.markCarPaired(receiverA, "丰田 Toyota", "toyota_wildlander")
+        val history = PairedReceiver.fromRecord(SettingsStore.pairedCars.single())!!
+        assertEquals("Toyota", history.displayName { id -> "Toyota".takeIf { id == "toyota_wildlander" } })
+        assertNull(history.deviceName)
+        assertTrue(SettingsStore.isCarPaired(receiverA))
+        assertNotNull(SettingsStore.pairedCarAt(receiverA))
+
+        SettingsStore.markCarPaired(receiverA, "丰田 Toyota")
+        val named = PairedReceiver.fromRecord(SettingsStore.pairedCars.single())!!
+        assertEquals("丰田 Toyota", named.displayName { "Toyota" })
+        assertEquals("丰田 Toyota", named.deviceName)
+    }
+
+    @Test fun unnamedReconnectPreservesAnAmbiguousHistoricalAlias() =
+        withPreferences(mapOf("paired_cars" to setOf("$receiverA|丰田 Toyota|1"))) {
+            SettingsStore.markCarPaired(receiverA, "丰田 Toyota", "toyota_wildlander")
+            val historical = PairedReceiver.fromRecord(SettingsStore.pairedCars.single())!!
+            assertEquals("丰田 Toyota", historical.deviceName)
+            assertEquals("丰田 Toyota", historical.displayName { "Toyota" })
+        }
+
     @Test fun clearingManualAddressAlsoRevokesThePreviousControllerObservation() =
         withPreferences(mapOf("bmw_id85_observed_hardware_mac" to hardware)) { values ->
             SettingsStore.manualBtMac = null

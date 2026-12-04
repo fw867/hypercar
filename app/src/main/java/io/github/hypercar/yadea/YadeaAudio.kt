@@ -1,6 +1,9 @@
 package io.github.hypercar.yadea
 
 import android.content.Context
+import androidx.annotation.StringRes
+import io.github.hypercar.R
+import io.github.hypercar.core.StatusStrings
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -30,13 +33,25 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal class YadeaAudio(context: Context, onRoute: (String) -> Unit) : Closeable {
+/** Keep app-owned route labels separate from the exact device name reported by Android. */
+internal data class YadeaRouteText(@StringRes val resource: Int, val arguments: List<Any>) {
+    constructor(@StringRes resource: Int, vararg arguments: Any) : this(resource, arguments.toList())
+
+    fun resolve(context: Context): String = resolve(StatusStrings(context::getString))
+
+    fun resolve(strings: StatusStrings): String {
+        val resolved = arguments.map { if (it is YadeaRouteText) it.resolve(strings) else it }
+        return strings.getString(resource, *resolved.toTypedArray())
+    }
+}
+
+internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) : Closeable {
     private val manager = checkNotNull(context.getSystemService(AudioManager::class.java))
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val closed = AtomicBoolean()
     private val wake = Channel<Unit>(Channel.CONFLATED)
-    private val routeStatus = MutableStateFlow<String?>(null)
+    private val routeStatus = MutableStateFlow<YadeaRouteText?>(null)
     private val routeRequest = AtomicReference(RouteRequest(null, 0))
 
     private val media = Lane(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -111,11 +126,11 @@ internal class YadeaAudio(context: Context, onRoute: (String) -> Unit) : Closeab
                 val speechRoute = speech.describeRoute(requested, target)
                 routeStatus.value = when {
                     mediaRoute != null && speechRoute != null && mediaRoute != speechRoute ->
-                        "媒体：$mediaRoute · 提示音：$speechRoute"
+                        YadeaRouteText(R.string.status_audio_lanes, mediaRoute, speechRoute)
                     else -> mediaRoute ?: speechRoute ?: when {
-                        requested == null -> "系统默认（等待播放）"
-                        target == null -> "首选设备不可用（#$requested）"
-                        else -> "${target.label()}（等待播放）"
+                        requested == null -> YadeaRouteText(R.string.status_audio_wait, YadeaRouteText(R.string.status_audio_default))
+                        target == null -> YadeaRouteText(R.string.status_audio_pref, requested)
+                        else -> YadeaRouteText(R.string.status_audio_wait, target.label())
                     }
                 }
 
@@ -279,17 +294,17 @@ internal class YadeaAudio(context: Context, onRoute: (String) -> Unit) : Closeab
             }
         }
 
-        fun describeRoute(requested: Int?, target: AudioDeviceInfo?): String? {
+        fun describeRoute(requested: Int?, target: AudioDeviceInfo?): YadeaRouteText? {
             val output = track ?: return null
             val actual = runCatching { output.routedDevice }.getOrNull()
             val failure = when {
-                requested != null && target == null -> "首选设备不可用（#$requested）"
-                !routeAccepted -> "${target?.label() ?: "系统默认"}路由请求失败"
-                actual == null -> return "${target?.label() ?: "系统默认"}（等待路由确认）"
-                target != null && actual.id != target.id -> "未路由到${target.label()}"
+                requested != null && target == null -> YadeaRouteText(R.string.status_audio_pref, requested)
+                !routeAccepted -> YadeaRouteText(R.string.status_audio_request, target?.label() ?: YadeaRouteText(R.string.status_audio_default))
+                actual == null -> return YadeaRouteText(R.string.status_audio_confirm, target?.label() ?: YadeaRouteText(R.string.status_audio_default))
+                target != null && actual.id != target.id -> YadeaRouteText(R.string.status_audio_other, target.label())
                 else -> return actual.label()
             }
-            return if (actual == null) failure else "$failure，实际输出：${actual.label()}"
+            return if (actual == null) failure else YadeaRouteText(R.string.status_audio_actual, failure, actual.label())
         }
 
         fun releaseTrack() {
@@ -335,10 +350,11 @@ internal class YadeaAudio(context: Context, onRoute: (String) -> Unit) : Closeab
         }
     }
 
-    private fun AudioDeviceInfo.label(): String = when (type) {
-        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "手机扬声器"
-        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "手机听筒"
-        else -> productName.toString().trim().ifEmpty { "音频输出 #$id" }
+    private fun AudioDeviceInfo.label(): YadeaRouteText = when (type) {
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> YadeaRouteText(R.string.status_speaker)
+        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> YadeaRouteText(R.string.status_earpiece)
+        else -> productName.toString().trim().takeIf { it.isNotEmpty() }
+            ?.let { YadeaRouteText(R.string.status_audio_device_name, it) } ?: YadeaRouteText(R.string.status_audio_out, id)
     }
 
     private companion object {

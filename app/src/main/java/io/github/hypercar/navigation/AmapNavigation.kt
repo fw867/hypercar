@@ -25,28 +25,33 @@ internal object AmapNavigation {
         if (notification.packageName != "com.autonavi.minimap") return
         if (!HyperCarRepo.hudNavigationAllowed || HyperCarRepo.carWithHudNavigationAllowed) { clear(); return }
         val n = notification.notification
+        if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
+        val scope = n.group?.takeIf { it.isNotBlank() && n.category == Notification.CATEGORY_NAVIGATION }
+            ?.let { n.channelId?.takeIf(String::isNotBlank) }
+            ?.let { AmapNotificationScope(notification.groupKey, it) }
         val extras = n.extras
         val texts = listOf(Notification.EXTRA_TITLE, Notification.EXTRA_TEXT, Notification.EXTRA_BIG_TEXT)
             .mapNotNull { extras.getCharSequence(it)?.toString() } +
             extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES).orEmpty().map { it.toString() }
-        val cue = AmapNotificationParser.parse(texts, notification.isOngoing)
+        val canGuide = notification.isOngoing && n.category != Notification.CATEGORY_PROMO &&
+            n.category != Notification.CATEGORY_RECOMMENDATION
+        val notice = AmapNotificationParser.parseNotice(texts, canGuide)
+        val cue = notice.cue
+        // Replaying an old notification after a reconnect must not make it fresh again.
+        val age = (System.currentTimeMillis() - notification.postTime).coerceAtLeast(0)
+        val now = SystemClock.elapsedRealtime()
+        val accepted = HudSourceWrites.publish {
+            store.applyAmapNotice(generation, notification.key, notification.postTime, now - age, now,
+                notice, fromActiveSnapshot, scope).also {
+                if (it) AmapLinkNavigation.observeNotification(now, store.clusterRoute(now))
+            }
+        }
         if (cue == null) {
-            HudSourceWrites.publish { store.hide(generation, notification.key, notification.postTime) }
-            if (!reportedUnsupported) {
+            if (!notice.warningOnly && !reportedUnsupported) {
                 reportedUnsupported = true
                 HyperCarRepo.log("HUD: 高德通知没有可识别的导航提示；不推断转向/距离（需通知使用权与导航通知）")
             }
             return
-        }
-        // Replaying an old notification after a reconnect must not make it fresh again.
-        val age = (System.currentTimeMillis() - notification.postTime).coerceAtLeast(0)
-        val now = SystemClock.elapsedRealtime()
-        val updated = now - age
-        val accepted = HudSourceWrites.publish {
-            (fromActiveSnapshot && store.restoreActiveNotification(generation, notification.key, cue, notification.postTime, now) ||
-                store.put(generation, notification.key, cue, updated, notification.postTime)).also {
-                if (it) AmapLinkNavigation.observeNotification(now, store.clusterRoute(now))
-            }
         }
         if (!accepted) return
         reportedUnsupported = false

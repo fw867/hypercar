@@ -1,5 +1,7 @@
 package io.github.hypercar.ui.screens
 
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -34,11 +36,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.hypercar.R
 import io.github.hypercar.session.GitHubFeedback
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.ui.components.CapsuleButton
@@ -67,6 +69,7 @@ fun DiagnosticsScreen(
     onExport: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     // 轻提示（复制/导出反馈）：2s 自动消失
     var toast by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(toast) {
@@ -87,7 +90,7 @@ fun DiagnosticsScreen(
             recording = recording,
             onToggleRecording = onToggleRecording,
             onClearLogs = onClearLogs,
-            onCopy = { toast = "已复制 ${logs.size} 行日志" },
+            onCopy = { toast = context.getString(R.string.phone_copied_log_lines, logs.size) },
             onExport = onExport,
             onFeedback = { toast = it },
             logs = logs,
@@ -103,7 +106,7 @@ fun DiagnosticsScreen(
                 color = MintGreen,
             )
         }
-        ExportPathHint(path = lastExportPath, onCopyPath = { toast = "路径已复制" })
+        ExportPathHint(path = lastExportPath, onCopyPath = { toast = context.getString(R.string.phone_path_copied) })
         LogList(
             logs = logs,
             modifier = Modifier
@@ -134,14 +137,15 @@ private fun Header(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                SectionLabel(text = "诊断日志")
+                SectionLabel(text = stringResource(R.string.phone_diagnostic_log))
                 Text(
-                    text = "共 $count 条 · " + if (recording) "记录中" else "已暂停",
+                    text = stringResource(R.string.phone_entries, count,
+                        stringResource(if (recording) R.string.phone_recording else R.string.phone_paused)),
                     style = MaterialTheme.typography.bodySmall,
                     color = if (recording) TextSecondary else AmberWarning,
                 )
                 Text(
-                    text = "连接前开启，可向车机请求视频接收帧率。",
+                    text = stringResource(R.string.phone_recording_frame_rate_hint),
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                 )
@@ -150,7 +154,7 @@ private fun Header(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 androidx.compose.material3.Icon(
                     imageVector = if (recording) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = if (recording) "暂停记录" else "恢复记录",
+                    contentDescription = if (recording) stringResource(R.string.phone_pause_recording) else stringResource(R.string.phone_resume_recording),
                     tint = if (recording) TextSecondary else ElectricCyan,
                     modifier = Modifier.width(18.dp),
                 )
@@ -175,7 +179,7 @@ private fun Header(
             // 四个按钮平分一行：**不放图标**——图标 + 两个汉字在 4 等分宽度里放不下，
             // 系统会把最后一个字吞掉（2026-10-25 截图："复制"只显示"复"）。
             CapsuleButton(
-                text = "复制",
+                text = stringResource(R.string.phone_copy),
                 onClick = {
                     if (logs.isNotEmpty()) {
                         clipboard.setText(AnnotatedString(logs.joinToString("\n")))
@@ -190,7 +194,7 @@ private fun Header(
                 horizontalPadding = 8.dp,
             )
             CapsuleButton(
-                text = "导出",
+                text = stringResource(R.string.phone_export),
                 onClick = onExport,
                 modifier = Modifier
                     .weight(1f)
@@ -201,7 +205,7 @@ private fun Header(
                 horizontalPadding = 8.dp,
             )
             CapsuleButton(
-                text = "清空",
+                text = stringResource(R.string.phone_clear_log),
                 onClick = onClearLogs,
                 modifier = Modifier
                     .weight(1f)
@@ -217,7 +221,7 @@ private fun Header(
             // 注意 URL 预算只有 1.6k（实测 ~7.1k 就 500，见 GitHubFeedback.MAX_URL_CHARS）。
             val context = LocalContext.current
             CapsuleButton(
-                text = "反馈",
+                text = stringResource(R.string.phone_feedback),
                 onClick = {
                     // 先把文件也导出一份：Issue 里可以直接拖附件，比纯文本更好读
                     HyperCarRepo.exportLogs()
@@ -226,11 +230,9 @@ private fun Header(
                     val opened = GitHubFeedback.open(context, prepared.url)
                     onFeedback(
                         if (opened) {
-                            "已复制完整日志并打开 GitHub（需已登录）：在正文末尾粘贴、点 Submit 即可" +
-                                "（可再把导出的 .txt 拖进去）"
+                            context.getString(R.string.phone_feedback_opened)
                         } else {
-                            "完整日志已复制，但没有可打开链接的应用——" +
-                                "请到 github.com/${GitHubFeedback.REPO}/issues 新建后粘贴"
+                            context.getString(R.string.phone_feedback_no_browser, GitHubFeedback.REPO)
                         },
                     )
                 },
@@ -263,7 +265,7 @@ private fun ExportPathHint(path: String?, onCopyPath: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "已导出 ",
+                    text = stringResource(R.string.phone_exported_to),
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                 )
@@ -301,13 +303,13 @@ private fun LogList(logs: List<String>, modifier: Modifier = Modifier) {
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    text = "暂无日志",
+                    text = stringResource(R.string.phone_no_logs_yet),
                     style = MaterialTheme.typography.titleSmall,
                     color = TextPrimary,
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "连接一次车机后，这里会显示完整链路轨迹",
+                    text = stringResource(R.string.phone_empty_log_hint),
                     style = MonoLogLine,
                     color = TextSecondary,
                 )

@@ -73,7 +73,13 @@ internal object YadeaWire {
         )
     }
 
-    fun forEachImageDatagram(jpeg: ByteArray, sequence: Int, capturedAtMs: Long, send: (ByteArray) -> Unit) {
+    fun forEachImageDatagram(
+        jpeg: ByteArray,
+        sequence: Int,
+        capturedAtMs: Long,
+        canSend: () -> Boolean = { true },
+        send: (ByteArray) -> Unit,
+    ): Boolean {
         val crc = imageCrc(jpeg)
         var offset = 0
         while (offset < jpeg.size) {
@@ -88,9 +94,11 @@ internal object YadeaWire {
                 putInt(capturedAtMs.toInt())
                 put(jpeg, offset, count)
             }
+            if (!canSend()) return false
             send(datagram)
             offset += count
         }
+        return true
     }
 
     private val crcTable = IntArray(256) { index ->

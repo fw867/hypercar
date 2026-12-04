@@ -6,39 +6,38 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.pointerInteropFilter
-import androidx.compose.foundation.Image
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.AbsoluteAlignment
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
-import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusDirection
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -49,10 +48,17 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlinx.coroutines.delay
+import io.github.hypercar.R
+import io.github.hypercar.navigation.AmapLinkNavigation
+import io.github.hypercar.navigation.AmapNavigation
+import io.github.hypercar.navigation.NavigationCue
+import io.github.hypercar.navigation.withDisplayInstruction
+import io.github.hypercar.core.StatusStrings
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.delay
 
 private val White = Color(0xFFF5F5FA)
 private val Muted = Color(0xFFB4B5C5)
@@ -145,12 +151,13 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
             }
         }
     }
-    var musicApps by remember(context, apps) { mutableStateOf(MusicApps.installed(context)) }
-    var videoApps by remember(context, apps) { mutableStateOf(ShortVideoApps.installed(context)) }
+    val locales = carStringResources().configuration.locales
+    var musicApps by remember(context, apps, locales) { mutableStateOf(MusicApps.installed(context)) }
+    var videoApps by remember(context, apps, locales) { mutableStateOf(ShortVideoApps.installed(context)) }
     val idlePlayer = MusicApps.idlePlayer(musicApps.map { it.packageName }, selectedPlayer, CarUiSettings.defaultMusicPackage)
     val displayedPackage = music.packageName.ifBlank { idlePlayer.orEmpty() }
     val displayedApp = musicApps.firstOrNull { it.packageName == displayedPackage }
-    val musicLabel = music.appLabel.ifBlank { displayedApp?.label ?: "音乐" }
+    val musicLabel = music.appLabel.ifBlank { displayedApp?.label ?: carString(R.string.car_music) }
     val musicIcon = displayedApp?.icon ?: remember(context, displayedPackage) {
         MusicApps.iconFor(context, displayedPackage)
     }
@@ -311,7 +318,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
     Box(Modifier.fillMaxSize().then(edgeFocus).background(Color.Black)) {
       Box(bounds(background).background(CarBg)) {
         wallpaper?.let {
-            Image(it.asImageBitmap(), "壁纸", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            Image(it.asImageBitmap(), carString(R.string.car_wallpaper), Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         }
         Box(Modifier.fillMaxSize().background(
             if (dark) Color.Black.copy(alpha = .22f) else Color.White.copy(alpha = .10f),
@@ -375,7 +382,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
                     val mapIcon = remember(mapProvider?.packageName) {
                         mapProvider?.let { MusicApps.iconFor(context, it.packageName) }
                     }
-                    DockButton(Icons.Rounded.Navigation, mapProvider?.label ?: "地图",
+                    DockButton(Icons.Rounded.Navigation, carString(mapProvider?.labelRes ?: R.string.car_map),
                         if (CarThemeState.dark) Color(0xFF12B5D2) else CarAccent,
                         buttonSize = 68, bitmap = mapIcon) { enterMap() }
                     DockButton(Icons.Rounded.MusicNote, musicLabel, Color(0xFF7B51EB),
@@ -403,7 +410,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
                             }
                         }
                     }
-                    if (!limits.nonMusicLists) DockButton(Icons.Rounded.Settings, "设置", Color(0xFF5B5675), buttonSize = 68) {
+                    if (!limits.nonMusicLists) DockButton(Icons.Rounded.Settings, carString(R.string.car_settings), Color(0xFF5B5675), buttonSize = 68) {
                         MapController.cancelPendingFullscreen()
                         CarReceiverUi.showDestination(null)
                         settings = true
@@ -434,7 +441,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(if (onHome) Icons.Rounded.Apps else Icons.Rounded.Home,
-                        if (onHome) "更多应用" else "返回首页", tint = CarInk,
+                        if (onHome) carString(R.string.car_more_apps) else carString(R.string.car_return_home), tint = CarInk,
                         modifier = Modifier.size(38.dp))
                 }
             }
@@ -460,7 +467,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
                     CarAboutPage(Modifier.weight(1f)) { about = false }
                 } else if (apps && !limits.nonMusicLists) {
                     val selected = CarUiSettings.projectionPackages
-                    val customApps = remember(context, selected, CarUiSettings.defaultMap) { ProjectionApps.installed(context, selected) }
+                    val customApps = remember(context, selected, CarUiSettings.defaultMap, locales) { ProjectionApps.installed(context, selected) }
                     val media = (musicApps + videoApps + customApps).filter { limits.allowsProjection(it.packageName, dialer) }
                     AppsPage(Modifier.weight(1f), media,
                         onSettings = { settings = true }, onAbout = { about = true },
@@ -599,11 +606,10 @@ private fun MapCard(modifier: Modifier, limited: Boolean) {
     val status by MapPreview.status.collectAsStateWithLifecycle()
     val lockState by MapController.mapLockState.collectAsStateWithLifecycle()
     val pausedForLock = lockState != MapController.LockState.NORMAL
-    val guidance by produceState<io.github.hypercar.navigation.NavigationCue?>(null) {
+    val guidance by produceState<NavigationCue?>(null) {
         while (true) {
             value = if (io.github.hypercar.session.HyperCarRepo.mapNavigationAllowed)
-                io.github.hypercar.navigation.AmapLinkNavigation.snapshot()
-                    ?: io.github.hypercar.navigation.AmapNavigation.snapshot() else null
+                AmapLinkNavigation.snapshot() ?: AmapNavigation.snapshot() else null
             delay(500)
         }
     }
@@ -615,14 +621,14 @@ private fun MapCard(modifier: Modifier, limited: Boolean) {
         } else if (receiver.effectiveMapNight == true) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .25f)))
         }
-        guidance?.takeIf { (status.isEmpty() || pausedForLock) && it.state == 1 }?.let { cue ->
-            MapGuidanceOverlay(cue, Modifier.fillMaxSize())
+        guidance?.takeIf { (status == null || pausedForLock) && it.state == 1 }?.let { guidance ->
+            MapGuidanceOverlay(guidance, Modifier.fillMaxSize())
         }
         val message = when (lockState) {
-            MapController.LockState.NORMAL -> status
-            MapController.LockState.LOCKED -> "地图暂不可用，解锁手机后恢复"
-            MapController.LockState.RECOVERING -> "正在恢复地图…"
-            MapController.LockState.RETRY -> "地图暂未恢复"
+            MapController.LockState.NORMAL -> status?.localized().orEmpty()
+            MapController.LockState.LOCKED -> carString(R.string.car_map_locked)
+            MapController.LockState.RECOVERING -> carString(R.string.car_map_recovering)
+            MapController.LockState.RETRY -> carString(R.string.car_map_retry_needed)
         }
         if (message.isNotEmpty()) {
             Column(Modifier.align(Alignment.Center).clip(RoundedCornerShape(18.dp))
@@ -631,7 +637,7 @@ private fun MapCard(modifier: Modifier, limited: Boolean) {
                 Spacer(Modifier.height(12.dp))
                 Text(message, color = CarInk, fontSize = 15.sp)
                 if (lockState == MapController.LockState.RETRY && !limited) {
-                    TextButton(onClick = MapController::requestMapUnlockRetry) { Text("重试地图") }
+                    TextButton(onClick = MapController::requestMapUnlockRetry) { Text(carString(R.string.car_map_retry)) }
                 }
             }
         }
@@ -640,7 +646,7 @@ private fun MapCard(modifier: Modifier, limited: Boolean) {
 
 /** Read-only overlay: map taps and drags continue to reach the native map below. */
 @Composable
-private fun MapGuidanceOverlay(cue: io.github.hypercar.navigation.NavigationCue, modifier: Modifier) {
+private fun MapGuidanceOverlay(cue: NavigationCue, modifier: Modifier) {
     val panel = Color(0xEB152131)
     BoxWithConstraints(modifier) {
         val layout = MapGuidanceLayout.forCard(maxWidth.value, maxHeight.value)
@@ -663,7 +669,8 @@ private fun MapGuidanceOverlay(cue: io.github.hypercar.navigation.NavigationCue,
                 Column(Modifier.weight(1f, fill = false)) {
                     cue.distanceMeters?.let { Text(formatMapDistance(it), color = White,
                         fontSize = 25.sp, fontWeight = FontWeight.Bold, maxLines = 1) }
-                    Text(cue.instruction.ifBlank { cue.nextRoad }, color = White, fontSize = 15.sp,
+                    val resources = carStringResources()
+                    Text(cue.withDisplayInstruction(StatusStrings(resources::getString)).instruction.ifBlank { cue.nextRoad }, color = White, fontSize = 15.sp,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
@@ -687,10 +694,10 @@ private fun MapGuidanceOverlay(cue: io.github.hypercar.navigation.NavigationCue,
         }
         val trip = listOfNotNull(
             cue.currentRoad.takeIf { it.isNotBlank() },
-            cue.remainingDistanceMeters?.let { "剩余 ${formatMapDistance(it)}" },
+            cue.remainingDistanceMeters?.let { carString(R.string.car_distance_remaining, formatMapDistance(it)) },
             cue.remainingTimeSeconds?.let { seconds ->
                 val minutes = (seconds + 59) / 60
-                if (minutes >= 60) "${minutes / 60}小时${minutes % 60}分" else "${minutes.coerceAtLeast(1)}分钟"
+                if (minutes >= 60) carString(R.string.car_duration_hours_minutes, minutes / 60, minutes % 60) else carString(R.string.car_duration_minutes, minutes.coerceAtLeast(1))
             })
         if (trip.isNotEmpty()) Text(trip.joinToString(" · "), Modifier.align(Alignment.BottomCenter)
             .padding(start = 14.dp, end = 14.dp, bottom = 14.dp)
@@ -699,8 +706,9 @@ private fun MapGuidanceOverlay(cue: io.github.hypercar.navigation.NavigationCue,
     }
 }
 
-private fun formatMapDistance(meters: Long): String = if (meters < 1000) "$meters 米"
-    else String.format(java.util.Locale.CHINA, "%.1f 公里", meters / 1000.0)
+@Composable
+private fun formatMapDistance(meters: Long): String = if (meters < 1000) carString(R.string.car_distance_meters, meters)
+    else carString(R.string.car_distance_km, meters / 1000.0)
 
 // AMap LaneAction values; unknown directions have no invented turn arrow.
 private fun mapLaneSymbol(action: Int): String = when (action) {
@@ -758,7 +766,7 @@ private fun MusicCard(
                 Modifier.align(Alignment.TopStart).padding(10.dp)
                     .clip(RoundedCornerShape(12.dp)).background(Color(0xCC1B1930))
                     .widthIn(max = 145.dp).focusRequester(pickerButton)
-                    .clickable(onClickLabel = "切换卡片应用", onClick = onOpenPicker)
+                    .clickable(onClickLabel = carString(R.string.car_switch_card_app), onClick = onOpenPicker)
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -792,10 +800,10 @@ private fun MusicCard(
             Box(
                 Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 10.dp).size(34.dp)
                     .clip(CircleShape).background(ink.copy(alpha = .10f))
-                    .clickable(onClickLabel = "在卡片里操作音乐 App") { MusicUiState.appView = true },
+                    .clickable(onClickLabel = carString(R.string.car_control_music_app)) { MusicUiState.appView = true },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Rounded.OpenInFull, "在卡片里打开音乐 App",
+                Icon(Icons.Rounded.OpenInFull, carString(R.string.car_open_music_app),
                     tint = ink.copy(alpha = .85f), modifier = Modifier.size(18.dp))
             }
         }
@@ -806,7 +814,7 @@ private fun MusicCard(
                     // 只让"图标 + 应用名"这一小段可点（原来整行/整条顶部都能点，容易误触）
                     .widthIn(max = 150.dp)
                     .focusRequester(pickerButton)
-                    .clickable(enabled = !limits.musicLists, onClickLabel = "切换卡片应用", onClick = onOpenPicker)
+                    .clickable(enabled = !limits.musicLists, onClickLabel = carString(R.string.car_switch_card_app), onClick = onOpenPicker)
                     .padding(horizontal = 4.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -823,19 +831,19 @@ private fun MusicCard(
                 Text(appLabel, color = ink.copy(alpha = .85f), fontSize = 12.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 if (!limits.musicLists) Icon(Icons.Rounded.ExpandMore, null, tint = ink.copy(alpha = .85f), modifier = Modifier.size(18.dp))
-                if (music.playing) Icon(Icons.Rounded.GraphicEq, "正在播放", tint = ink, modifier = Modifier.size(22.dp))
+                if (music.playing) Icon(Icons.Rounded.GraphicEq, carString(R.string.car_playing), tint = ink, modifier = Modifier.size(22.dp))
             }
             Spacer(Modifier.weight(1f))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text(music.title.ifBlank { "听点喜欢的" }, color = ink, fontSize = 21.sp,
+                    Text(music.title.ifBlank { carString(R.string.car_music_idle) }, color = ink, fontSize = 21.sp,
                         fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.height(4.dp))
-                    Text(music.artist.ifBlank { if (music.available) "选择一首音乐" else "连接你的音乐" },
+                    Text(music.artist.ifBlank { if (music.available) carString(R.string.car_select_track) else carString(R.string.car_connect_music) },
                         color = sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 PlayerButton(if (music.liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                    if (music.liked) "取消喜欢" else "喜欢", 26,
+                    if (music.liked) carString(R.string.car_unlike) else carString(R.string.car_like), 26,
                     if (music.liked) Color(0xFFE65E79) else ink,
                     enabled = music.canLike, touchSize = 44) { MusicBridge.toggleFavorite() }
             }
@@ -855,18 +863,18 @@ private fun MusicCard(
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically) {
-                    PlayerButton(Icons.Rounded.SkipPrevious, "上一首", 31, ink, touchSize = 44) { MusicBridge.previous() }
+                    PlayerButton(Icons.Rounded.SkipPrevious, carString(R.string.car_previous_track), 31, ink, touchSize = 44) { MusicBridge.previous() }
                     PlayerButton(if (music.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        if (music.playing) "暂停" else "播放", 40, ink, touchSize = 52) { MusicBridge.playPause() }
-                    PlayerButton(Icons.Rounded.SkipNext, "下一首", 31, ink, touchSize = 44) { MusicBridge.next() }
+                        if (music.playing) carString(R.string.car_pause) else carString(R.string.car_play), 40, ink, touchSize = 52) { MusicBridge.playPause() }
+                    PlayerButton(Icons.Rounded.SkipNext, carString(R.string.car_next_track), 31, ink, touchSize = 44) { MusicBridge.next() }
                 }
             } else {
-                val hint = if (MusicBridge.hasAccess(context)) "在手机上播放音乐，即可在这里控制"
-                    else "请在手机的 HyperCar 设置中开启通知使用权"
+                val hint = if (MusicBridge.hasAccess(context)) carString(R.string.car_play_on_phone)
+                    else carString(R.string.car_grant_notification_access)
                 Text(hint, color = sub, fontSize = 12.sp)
                 Spacer(Modifier.height(12.dp))
                 if (!limits.musicLists) TextButton(onClick = onOpenPicker) {
-                    Text("选择应用", color = ink, fontSize = 15.sp)
+                    Text(carString(R.string.car_choose_app), color = ink, fontSize = 15.sp)
                 }
             }
         }
@@ -898,10 +906,10 @@ private fun MusicCard(
                     .verticalScroll(rememberScrollState())
                     .padding(vertical = 8.dp),
             ) {
-                Text("切换卡片应用", color = sub, fontSize = 12.sp,
+                Text(carString(R.string.car_switch_card_app), color = sub, fontSize = 12.sp,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                 if (installed.isEmpty()) {
-                    Text("未发现可切换的应用", color = sub, fontSize = 13.sp,
+                    Text(carString(R.string.car_no_card_apps), color = sub, fontSize = 13.sp,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp))
                 }
                 installed.forEachIndexed { index, app ->
@@ -934,7 +942,7 @@ private fun MusicCard(
                         Spacer(Modifier.width(12.dp))
                         Text(app.label, color = ink, fontSize = 15.sp, modifier = Modifier.weight(1f))
                         if (app.packageName == selectedPackage) {
-                            Icon(Icons.Rounded.Check, "当前", tint = Color(0xFF6EE7B7), modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.Check, carString(R.string.car_current), tint = Color(0xFF6EE7B7), modifier = Modifier.size(18.dp))
                         }
                     }
                 }
@@ -969,10 +977,9 @@ private fun AppsPage(
     onMediaSelected: (MusicApps.Entry) -> Unit,
 ) {
     val context = LocalContext.current
-    val mapLabel = MapApps.selected(context)?.label ?: "地图"
     Box(modifier.fillMaxWidth().clip(CardShape).background(CarPanel)) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(28.dp)) {
-            Text("应用", color = CarInk, fontSize = 27.sp, fontWeight = FontWeight.SemiBold)
+            Text(carString(R.string.car_apps), color = CarInk, fontSize = 27.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(28.dp))
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(28.dp),
@@ -988,9 +995,9 @@ private fun AppsPage(
                         }
                         AppTile(bitmap = icon, fallback = Icons.Rounded.Navigation,
                             color = if (CarThemeState.dark) Color(0xFF12B5D2) else CarAccent,
-                            label = provider.label,
-                            onClickLabel = "使用${provider.label}",
-                            label2 = if (provider == selectedMap) "当前" else null) {
+                            label = carString(provider.labelRes),
+                            onClickLabel = carString(R.string.car_use_app, carString(provider.labelRes)),
+                            label2 = if (provider == selectedMap) carString(R.string.car_current) else null) {
                             // Select the map and return to its interactive home card. Dock opens fullscreen.
                             CarUiSettings.updateDefaultMap(provider)
                             onMapSelected()
@@ -1002,29 +1009,29 @@ private fun AppsPage(
                         AppTile(bitmap = app.icon, fallback = if (MusicApps.isKnownPlayer(app.packageName))
                             Icons.Rounded.MusicNote else Icons.Rounded.PlayArrow,
                             color = CarCard, label = app.label,
-                            onClickLabel = "打开${app.label}") {
+                            onClickLabel = carString(R.string.car_open_app, app.label)) {
                             onMediaSelected(app)
                         }
                     }
                 }
                 AppTile(icon = Icons.Rounded.Settings, color = Color(0xFF5B5675),
-                    label = "设置") { onSettings() }
+                    label = carString(R.string.car_settings)) { onSettings() }
                 val viewAreas by CarDisplayLayout.viewAreaChoices.collectAsStateWithLifecycle()
                 viewAreas?.let { choices ->
                     choices.targets.forEach { index ->
                         AppTile(icon = Icons.Rounded.AspectRatio, color = Color(0xFF426B84),
-                            label = "切换至视区 ${index + 1}") {
+                            label = carString(R.string.car_switch_view, index + 1)) {
                             io.github.hypercar.core.RustCoreBridge.nativeRequestViewArea(choices.revision, choices.uuid, index)
                         }
                     }
                 }
                 AppTile(icon = Icons.Rounded.Info, color = Color(0xFF2F80ED),
-                    label = "关于应用") { onAbout() }
+                    label = carString(R.string.car_about)) { onAbout() }
                 AppTile(icon = Icons.Rounded.ExitToApp, color = Color(0xFF64748B),
-                    label = "返回车机") {
+                    label = carString(R.string.car_return_to_car)) {
                     val queued = io.github.hypercar.core.RustCoreBridge.nativeRequestHostUi()
                     io.github.hypercar.session.HyperCarRepo.log("CARUI: 返回车机请求 queued=$queued")
-                    if (!queued) android.widget.Toast.makeText(context, "尚未连接车机", android.widget.Toast.LENGTH_SHORT).show()
+                    if (!queued) android.widget.Toast.makeText(context, context.applicationContext.getString(R.string.car_not_connected), android.widget.Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -1164,13 +1171,13 @@ private fun ProjectedMediaPanel(
             onRelease = { view -> view.surfaceTexture?.let(projection::hide) },
         )
         if (settlingWindow) Box(Modifier.matchParentSize().background(Color.Black))
-        error?.let { Text(it, color = White, textAlign = TextAlign.Center, modifier = Modifier.padding(18.dp)) }
+        error?.let { Text(carString(it), color = White, textAlign = TextAlign.Center, modifier = Modifier.padding(18.dp)) }
         Box(
             Modifier.align(Alignment.TopEnd).padding(10.dp).size(38.dp).clip(CircleShape)
-                .background(Color(0xCC1B1930)).clickable(onClickLabel = "关闭应用页面", onClick = onClose),
+                .background(Color(0xCC1B1930)).clickable(onClickLabel = carString(R.string.car_close_app_page), onClick = onClose),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Rounded.Close, "关闭", tint = White, modifier = Modifier.size(20.dp))
+            Icon(Icons.Rounded.Close, carString(R.string.car_close), tint = White, modifier = Modifier.size(20.dp))
         }
     }
 }
@@ -1180,7 +1187,7 @@ private fun ReceiverPhonePage(modifier: Modifier, dialer: String?, limited: Bool
     val context = LocalContext.current
     if (dialer.isNullOrBlank() || limited) {
         Box(modifier.background(CarPanel), contentAlignment = Alignment.Center) {
-            Text(if (limited) "车机已限制电话输入" else "未设置默认电话应用", color = CarInk)
+            Text(if (limited) carString(R.string.car_phone_input_limited) else carString(R.string.car_no_dialer), color = CarInk)
         }
         return
     }
@@ -1242,10 +1249,10 @@ private fun MusicAppPanel(modifier: Modifier, onClose: () -> Unit) {
         Box(
             Modifier.align(Alignment.TopEnd).padding(10.dp).size(38.dp).clip(CircleShape)
                 .background(Color(0xCC1B1930))
-                .clickable(onClickLabel = "关闭音乐 App 视图") { MusicBridge.hideFromView(); onClose() },
+                .clickable(onClickLabel = carString(R.string.car_close_music_view)) { MusicBridge.hideFromView(); onClose() },
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Rounded.Close, "关闭", tint = White, modifier = Modifier.size(20.dp))
+            Icon(Icons.Rounded.Close, carString(R.string.car_close), tint = White, modifier = Modifier.size(20.dp))
         }
     }
 }

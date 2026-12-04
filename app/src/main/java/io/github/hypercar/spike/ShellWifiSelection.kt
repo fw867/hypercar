@@ -6,6 +6,7 @@ import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiManager
 import android.os.IBinder
 import android.util.Log
+import io.github.hypercar.net.CarWifiPolicy
 import io.github.hypercar.net.WifiRequestOwner
 import io.github.hypercar.net.WifiRequestRegistration
 import io.github.hypercar.net.WifiHandoffLease
@@ -98,14 +99,14 @@ internal class ShellWifiSelection {
                                 owned = { lease?.token == token && !selected && selection != null && activeRequestOwned(uid, ssid) },
                                 current = {
                                     val info = wifi.connectionInfo
-                                    val name = info.ssid.trim('"')
+                                    val name = CarWifiPolicy.handoffSourceSsid(info.ssid, ssid)
                                     // The current AP's internet validation says nothing about
                                     // whether a requested car hotspot needs a handoff. Never
                                     // disconnect an already matching car AP, even if setup stalls.
-                                    if (name == ssid || name.contains("unknown", true)) null else
+                                    if (name == null) null else
                                         WifiHandoffLease.currentSavedNetwork(info.networkId, name,
                                             savedNetworks().filter {
-                                                it.networkId == info.networkId && it.SSID?.trim('"') == name
+                                                it.networkId == info.networkId && CarWifiPolicy.visibleSsid(it.SSID) == name
                                             }.map { config ->
                                                 WifiHandoffLease.SavedNetwork(config.networkId, name,
                                                     config.javaClass.getField("allowAutojoin").getBoolean(config))
@@ -113,7 +114,7 @@ internal class ShellWifiSelection {
                                 },
                                 isCurrent = { previous ->
                                     val info = wifi.connectionInfo
-                                    info.networkId == previous.id && info.ssid.trim('"') == previous.ssid
+                                    info.networkId == previous.id && CarWifiPolicy.visibleSsid(info.ssid) == previous.ssid
                                 },
                                 disconnect = { wifi.disconnect() },
                                 scan = { Log.i("HyperCar", "WIFI-SELECT: bounded other-WiFi handoff; scan_requested=${wifi.startScan()}") },

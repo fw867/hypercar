@@ -3,13 +3,16 @@ package io.github.hypercar.carui
 import android.content.Context
 import android.os.SystemClock
 import android.view.MotionEvent
+import io.github.hypercar.R
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.spike.IMapCardTouchAdmission
 import io.github.hypercar.spike.SpikeCaster
 import io.github.hypercar.spike.SpikeShell
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,8 +20,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 
 /** Fullscreen encoding and touch routing for Amap's persistent display, shared with the home card. */
 object MapController {
@@ -238,10 +239,10 @@ object MapController {
         if (mapActive) return "already active"
         val ctx = appContext ?: return "未初始化"
         val home = homeCaster ?: return "home caster 不在"
-        val provider = MapApps.selected(ctx) ?: return MapApps.INSTALL_HINT
+        val provider = MapApps.selected(ctx) ?: return ctx.getString(R.string.car_map_install)
 
         val c = SpikeCaster(width = W, height = H, fps = CarUiCaster.plan.fps, bitrate = CarUiCaster.plan.bitrate, tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
-            independentOutput = if (CarUiCaster.isYadeaSource) ({ frame, ptsUs -> CarUiCaster.offerYadeaVideo(frame, ptsUs, home.actualCodec) }) else null,
+            independentOutput = if (CarUiCaster.isYadeaSource) CarUiCaster::offerYadeaVideo else null,
             encoderMode = home.encoderMode)
         mapCaster = c
         c.setPushing(false)
@@ -271,14 +272,15 @@ object MapController {
                 cleanupFailed("未等到全屏地图的编码首帧")
                 return "继续显示地图卡片"
             }
+            if (provider == MapProvider.AMAP) imeDiagnostics = MapImeDiagnostics(id)
             home.setPushing(false)
             home.setSuspended(true)
+            CarUiCaster.yadeaVideoPageChanged()
             c.setPushing(true)
             c.requestSyncFrame()
-            if (provider == MapProvider.AMAP) imeDiagnostics = MapImeDiagnostics(id)
             touchPage.showMap(true)
             CarUiCaster.cancelRetiredHomeTouches()
-            return "ok display=$id（保留${provider.label}任务）"
+            return "ok display=$id（保留${ctx.getString(provider.labelRes)}任务）"
         } catch (cancelled: CancellationException) {
             // The owning lifecycle releases the surfaces if the session was cancelled mid-restore.
             throw cancelled
@@ -317,6 +319,7 @@ object MapController {
     private fun resumeHomeVideo() {
         mapDisplayId = -1
         mapCaster?.setPushing(false)
+        if (mapActive) CarUiCaster.yadeaVideoPageChanged()
         homeCaster?.setSuspended(false)
         homeCaster?.setPushing(true)
         homeCaster?.requestSyncFrame()
@@ -438,7 +441,7 @@ object MapController {
             val request = pageRequest.get()
             touchAdmission = object : IMapCardTouchAdmission.Stub() {
                 override fun isCurrent(): Boolean = fullscreenInputActive && touchPage.snapshot() == page &&
-                    pageRequest.get() === request && !CarReceiverUi.state.value.limits.blockMapApp && grantCurrent()
+                pageRequest.get() === request && !receiverBlocksMap() && grantCurrent()
             }
         }
         val admission = touchAdmission ?: return true
@@ -598,10 +601,13 @@ object MapController {
         return true
     }
 
+    private fun receiverBlocksMap(): Boolean =
+        !CarUiCaster.isYadeaSource && CarReceiverUi.state.value.limits.blockMapApp
+
     private fun inject(displayId: Int, action: Int, x: Int, y: Int, downTimeMs: Long,
                        frame: CarTouchFrame? = null, admission: IMapCardTouchAdmission) {
         val masked = action and MotionEvent.ACTION_MASK
-        if ((CarReceiverUi.state.value.limits.blockMapApp || mapPausedForLock) && masked != MotionEvent.ACTION_CANCEL) return
+        if ((receiverBlocksMap() || mapPausedForLock) && masked != MotionEvent.ACTION_CANCEL) return
         if (masked == MotionEvent.ACTION_DOWN) {
             if (!admission.isCurrent()) return
             cancelInjectedTouch()

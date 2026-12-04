@@ -5,11 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
-enum class CarThemeMode(val label: String) {
-    AUTO("自动"),
-    LIGHT("白天"),
-    DARK("暗夜"),
-}
+enum class CarThemeMode { AUTO, LIGHT, DARK }
 
 /**
  * 车机 UI 自己的偏好（与手机 App 的 SettingsStore 分开，避免车机设置污染手机侧）。

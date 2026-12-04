@@ -36,14 +36,20 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import io.github.hypercar.R
 import io.github.hypercar.headunit.HeadUnitPicker
 import io.github.hypercar.headunit.ElectricVehicleProfile
 import io.github.hypercar.headunit.HeadUnitProfile
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.headunit.RemoteProfiles
+import io.github.hypercar.headunit.displayText
+import io.github.hypercar.headunit.profileLanguage
+import io.github.hypercar.headunit.englishProfileLanguage
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.settings.ProjectionTarget
 import io.github.hypercar.settings.SettingsRevision
@@ -63,6 +69,9 @@ internal fun HeadUnitPickerScreen(
     onOpenElectricVehicle: (ElectricVehicleProfile) -> Unit, onClose: () -> Unit,
 ) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val language = remember(context, configuration) { context.profileLanguage() }
+    val searchLanguages = remember(language) { listOf(language, context.englishProfileLanguage()) }
     val scope = rememberCoroutineScope()
     val catalog = remember(SettingsRevision.value) { HeadUnitProfiles.catalog() }
     val selectedId = SettingsStore.headUnitProfileId
@@ -77,14 +86,14 @@ internal fun HeadUnitPickerScreen(
     var keepTarget by rememberSaveable { mutableStateOf(true) }
     var saving by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
-    var message by rememberSaveable { mutableStateOf<String?>(null) }
-    var selectionError by rememberSaveable { mutableStateOf<String?>(null) }
+    var message by remember(language) { mutableStateOf<String?>(null) }
+    var selectionError by remember(language) { mutableStateOf<String?>(null) }
     val group = groups.firstOrNull { it.id == groupId }
     val searching = query.isNotBlank()
-    val electricVehicles = if (searching) remember(query) { HeadUnitPicker.electricVehicles(query) }
+    val electricVehicles = if (searching) remember(query, searchLanguages) { HeadUnitPicker.electricVehicles(query, searchLanguages) }
         else group?.electricVehicles.orEmpty()
     val candidates = when {
-        searching -> remember(catalog, query) { HeadUnitPicker.search(catalog.profiles, query) }
+        searching -> remember(catalog, query, searchLanguages) { HeadUnitPicker.search(catalog.profiles, query, searchLanguages) }
         group != null -> group.profiles
         else -> emptyList()
     }
@@ -116,8 +125,8 @@ internal fun HeadUnitPickerScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = ::back) { Text("‹ 返回", color = ElectricCyan) }
-            Text("选择车机档案", color = TextPrimary, style = MaterialTheme.typography.titleLarge,
+            TextButton(onClick = ::back) { Text(stringResource(R.string.profile_back), color = ElectricCyan) }
+            Text(stringResource(R.string.profile_choose), color = TextPrimary, style = MaterialTheme.typography.titleLarge,
                 modifier = Modifier.weight(1f))
             TextButton(enabled = !refreshing, onClick = {
                 refreshing = true
@@ -126,26 +135,29 @@ internal fun HeadUnitPickerScreen(
                     try {
                         val count = RemoteProfiles.refresh(context)
                         SettingsRevision.bump()
-                        message = "已更新，当前可用 $count 个远程档案"
+                        message = context.getString(R.string.profile_refresh_done, count)
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
-                        message = "更新失败：${failure.message ?: "网络不可用"}"
+                        message = context.getString(R.string.profile_refresh_failed,
+                            failure.message ?: context.getString(R.string.profile_network_unavailable))
                     } finally {
                         refreshing = false
                     }
                 }
-            }) { Text(if (refreshing) "更新中" else "更新档案") }
+            }) { Text(stringResource(if (refreshing) R.string.profile_refreshing else R.string.profile_refresh)) }
         }
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("搜索品牌、车型或车机系统") },
+            label = { Text(stringResource(R.string.profile_search)) },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
             trailingIcon = {
                 if (query.isNotEmpty()) {
-                    IconButton(onClick = { query = "" }) { Icon(Icons.Rounded.Close, "清空搜索") }
+                    IconButton(onClick = { query = "" }) {
+                        Icon(Icons.Rounded.Close, stringResource(R.string.profile_clear_search))
+                    }
                 }
             },
             singleLine = true,
@@ -153,7 +165,7 @@ internal fun HeadUnitPickerScreen(
         if (message != null) {
             Text(message.orEmpty(), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
         }
-        val blockedMessage = if (connected) "断开连接后可切换档案" else current.blockReason
+        val blockedMessage = if (connected) stringResource(R.string.profile_disconnect) else current.blockReason(context)
         key(searching, groupId) {
             LazyColumn(
                 Modifier.fillMaxWidth().weight(1f),
@@ -163,52 +175,56 @@ internal fun HeadUnitPickerScreen(
                 if (blockedMessage != null || (!searching && groupId == null)) {
                     item("current") {
                         GlassPanel(Modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp)) {
-                            val currentLabel = if (target == ProjectionTarget.CarPlay) "当前档案" else "已保存的 CarPlay 档案"
-                            Text("$currentLabel：${current.label}", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+                            val currentLabel = if (target == ProjectionTarget.CarPlay) R.string.profile_current else R.string.profile_saved
+                            Text(stringResource(currentLabel, current.displayLabel(context)), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
                             if (blockedMessage != null) {
                                 Text(blockedMessage, color = AmberWarning, style = MaterialTheme.typography.bodySmall)
                             }
                             if (target != ProjectionTarget.CarPlay) {
                                 TextButton(enabled = !connected, onClick = {
                                     HyperCarRepo.setProjectionTarget(context, ProjectionTarget.CarPlay)
-                                }) { Text("使用 CarPlay 车机") }
+                                }) { Text(stringResource(R.string.profile_use_carplay)) }
                             }
                         }
                     }
                 }
                 if (searching || group != null) {
-                    item("heading") { SectionLabel(if (searching) "搜索结果" else group?.label.orEmpty()) }
+                    item("heading") { SectionLabel(if (searching) stringResource(R.string.profile_results) else group?.displayLabel(language).orEmpty()) }
                     if (candidates.isEmpty() && electricVehicles.isEmpty()) {
                         item("empty") {
-                            Text("没有找到匹配的档案", color = TextSecondary, modifier = Modifier.padding(8.dp))
+                            Text(stringResource(R.string.profile_no_matches), color = TextSecondary, modifier = Modifier.padding(8.dp))
                         }
                     }
                     items(candidates, key = { it.id }) { profile ->
-                        val extra = (listOf(profile.listing.platformName) + profile.listing.vehicleModels)
-                            .filterNot { it.isBlank() || profile.model.contains(it, ignoreCase = true) }.distinct()
-                        val detail = (listOf(profile.model).filter { it.isNotBlank() } + extra).joinToString(" · ")
-                        PickerRow(profile.label, detail, profile.id, profile.label,
+                        val text = profile.displayText(language)
+                        val extra = (listOf(text.platformName) + text.vehicleModels)
+                            .filterNot { it.isBlank() || text.model.contains(it, ignoreCase = true) }.distinct()
+                        val detail = (listOf(text.model).filter { it.isNotBlank() } + extra).joinToString(" · ")
+                        PickerRow(text.label, detail, profile.badgeKey, text.label,
                             selected = target == ProjectionTarget.CarPlay && profile.id == selectedId,
-                            enabled = !connected, notes = profile.notes) { choose(profile) }
+                            enabled = !connected, notes = text.notes) { choose(profile) }
                     }
                     items(electricVehicles, key = { "electric:${it.id}" }) { profile ->
-                        PickerRow(profile.label, profile.model, profile.id, profile.label,
+                        val label = language.text(profile.label)
+                        PickerRow(label, language.text(profile.model), profile.id, label,
                             selected = target == profile.target) { onOpenElectricVehicle(profile) }
                     }
                 } else {
-                    item("heading") { SectionLabel("按品牌浏览") }
+                    item("heading") { SectionLabel(stringResource(R.string.profile_browse)) }
                     items(groups, key = { it.id }) { entry ->
                         val badge = entry.profiles.firstOrNull()
                         if (badge == null) {
-                            PickerRow(entry.label, entry.electricVehicles.joinToString(" · ") { it.label },
-                                entry.id, entry.label, selected = entry.electricVehicles.any { it.target == target }) {
+                            val label = entry.displayLabel(language)
+                            PickerRow(label, entry.electricVehicles.joinToString(" · ") { language.text(it.label) },
+                                entry.id, label, selected = entry.electricVehicles.any { it.target == target }) {
                                 groupId = entry.id
                             }
                         } else {
                             val detail = entry.profiles.take(3).joinToString(" · ") {
-                                it.listing.platformName.ifBlank { it.model }
+                                val text = it.displayText(language)
+                                text.platformName.ifBlank { text.model }
                             }
-                            PickerRow(entry.label, detail, badge.id, badge.label,
+                            PickerRow(entry.displayLabel(language), detail, badge.badgeKey, badge.displayText(language).label,
                                 selected = target == ProjectionTarget.CarPlay &&
                                     entry.profiles.any { it.id == selectedId }) { groupId = entry.id }
                         }
@@ -220,35 +236,33 @@ internal fun HeadUnitPickerScreen(
 
     pendingId?.let { id ->
         val pending = catalog.select(id)
-        val problem = when {
-            connected -> "连接中，请断开后再切换档案"
-            pending.blockReason != null -> pending.blockReason
-            else -> selectionError
-        }
+        val pendingLabel = pending.displayLabel(context)
+        val problem = if (connected) stringResource(R.string.profile_disconnect_first)
+            else pending.blockReason(context) ?: selectionError
         AlertDialog(
             onDismissRequest = { if (!saving) pendingId = null },
-            title = { Text(pending.label) },
+            title = { Text(pendingLabel) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    pending.profile?.let { Text(it.notes, color = TextSecondary) }
+                    pending.profile?.let { Text(it.displayText(language).notes, color = TextSecondary) }
                     if (targetMac != null) {
                         Column(Modifier.selectableGroup()) {
-                            TargetChoice("沿用目标车机：${targetName?.ifBlank { null } ?: targetMac}", keepTarget) {
+                            TargetChoice(stringResource(R.string.profile_keep_target, targetName?.ifBlank { null } ?: targetMac.orEmpty()), keepTarget) {
                                 keepTarget = true
                             }
-                            TargetChoice("清空目标，稍后重新选择", !keepTarget) { keepTarget = false }
+                            TargetChoice(stringResource(R.string.profile_clear_target), !keepTarget) { keepTarget = false }
                         }
                     }
                     if (problem != null) Text(problem, color = AmberWarning)
                 }
             },
-            dismissButton = { TextButton(enabled = !saving, onClick = { pendingId = null }) { Text("取消") } },
+            dismissButton = { TextButton(enabled = !saving, onClick = { pendingId = null }) { Text(stringResource(R.string.profile_cancel)) } },
             confirmButton = {
                 TextButton(enabled = !connected && !saving && pending.profile != null, onClick = {
                     saving = true
                     scope.launch {
                         try {
-                            val result = HyperCarRepo.selectHeadUnitProfile(id, targetMac, keepTarget)
+                            val result = HyperCarRepo.selectHeadUnitProfile(context, id, targetMac, keepTarget)
                             if (result == null) {
                                 if (target != ProjectionTarget.CarPlay)
                                     HyperCarRepo.setProjectionTarget(context, ProjectionTarget.CarPlay)
@@ -266,7 +280,7 @@ internal fun HeadUnitPickerScreen(
                             saving = false
                         }
                     }
-                }) { Text("使用此档案") }
+                }) { Text(stringResource(R.string.profile_select)) }
             },
         )
     }
@@ -288,7 +302,7 @@ private fun PickerRow(title: String, detail: String, badgeId: String, badgeLabel
                 if (detail.isNotBlank()) Text(detail, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                 if (notes.isNotBlank()) Text(notes, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
             }
-            if (selected) Icon(Icons.Rounded.Check, "已选择", tint = ElectricCyan)
+            if (selected) Icon(Icons.Rounded.Check, stringResource(R.string.profile_selected), tint = ElectricCyan)
             else Text("›", color = TextSecondary)
         }
     }

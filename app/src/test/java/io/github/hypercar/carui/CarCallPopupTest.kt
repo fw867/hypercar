@@ -5,6 +5,8 @@ import io.github.hypercar.iap2.Iap2CallReport
 import io.github.hypercar.iap2.Iap2CallState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import io.github.hypercar.R
+import java.util.Locale
 import org.junit.Test
 
 class CarCallPopupTest {
@@ -13,7 +15,7 @@ class CarCallPopupTest {
         val incoming = Iap2CallReport(Iap2CallState.RINGING, id = "incoming", number = "+8610010")
         val popup = checkNotNull(CarCallPopup.select(listOf(active, incoming)))
 
-        assertEquals("+8610010", popup.caller)
+        assertEquals("+8610010", popup.number)
         assertEquals(Iap2CallCommand.Accept("incoming", false), popup.command(CarCallAction.ANSWER))
         assertEquals(Iap2CallCommand.End("incoming"), popup.command(CarCallAction.END))
     }
@@ -21,7 +23,7 @@ class CarCallPopupTest {
     @Test fun anonymousCallHidesNumberAndConnectedCallOnlyOffersEnd() {
         val popup = checkNotNull(CarCallPopup.select(listOf(Iap2CallReport(Iap2CallState.ACTIVE, id = "active"))))
 
-        assertEquals("号码未显示", popup.caller)
+        assertNull(popup.number)
         assertEquals(listOf(CarCallAction.END), popup.actions)
         assertNull(popup.command(CarCallAction.ANSWER))
     }
@@ -47,7 +49,7 @@ class CarCallPopupTest {
         val report = Iap2CallReport(Iap2CallState.RINGING, id = "telecom")
         val popup = checkNotNull(CarCallPopup.select(listOf(report), null, canManage = false))
 
-        assertEquals("来电", popup.title)
+        assertEquals(R.string.car_call_incoming, popup.titleRes)
         assertEquals(emptyList<CarCallAction>(), popup.actions)
         assertNull(popup.command(CarCallAction.ANSWER))
         assertNull(popup.command(CarCallAction.END))
@@ -59,13 +61,13 @@ class CarCallPopupTest {
 
     @Test fun cellularStatesShowWithoutAnIdentifiedCallOrNotification() {
         for ((state, title) in listOf(
-            Iap2CallState.RINGING to "来电",
-            Iap2CallState.CONNECTING to "通话",
-            Iap2CallState.SENDING to "呼叫中",
-            Iap2CallState.ACTIVE to "通话中",
+            Iap2CallState.RINGING to R.string.car_call_incoming,
+            Iap2CallState.CONNECTING to R.string.car_call_generic,
+            Iap2CallState.SENDING to R.string.car_call_outgoing,
+            Iap2CallState.ACTIVE to R.string.car_call_active,
         )) {
             val popup = checkNotNull(CarCallPopup.select(null, cellular = state))
-            assertEquals(title, popup.title)
+            assertEquals(title, popup.titleRes)
             assertNull(popup.number)
             assertEquals(emptyList<CarCallAction>(), popup.actions)
         }
@@ -78,20 +80,47 @@ class CarCallPopupTest {
 
         val popup = checkNotNull(CarCallPopup.select(null, dialer, cellular = Iap2CallState.RINGING))
         assertEquals(dialer, popup)
-        assertEquals("+8610010", popup.caller)
+        assertEquals("+8610010", popup.number)
         assertEquals(listOf(CarCallAction.ANSWER), popup.actions)
         assertNull(popup.command(CarCallAction.END))
     }
 
-    @Test fun xiaomiLegacyCallActionsMatchExactLocalizedLabels() {
-        val labels = XiaomiCallActionLabels("接听", "拒接", "挂断")
+    // Read from the installed Xiaomi InCallUI's base and zh-CN resources.
+    private val chinese = XiaomiCallActionLabels("接听", "忽略", "挂断")
+    private val english = XiaomiCallActionLabels("Answer", "Dismiss", "Hang up")
+
+    @Test fun xiaomiIncomingAndOngoingActionsFollowTheDialerLanguage() {
+        fun labelsForPhone(locale: Locale) = xiaomiCallLabels(listOf(locale)) {
+            when (it) {
+                Locale.SIMPLIFIED_CHINESE -> chinese
+                Locale.ENGLISH -> english
+                else -> error("Unexpected test locale: $it")
+            }
+        }
+        val englishPhone = labelsForPhone(Locale.ENGLISH)
+        val chinesePhone = labelsForPhone(Locale.SIMPLIFIED_CHINESE)
         assertEquals(XiaomiCallActions(Iap2CallState.RINGING, answer = 2, end = 0),
-            labels.match(listOf("拒接", "免提", "接听")))
+            englishPhone.matchCallActions(listOf("忽略", "免提", "接听")))
         assertEquals(XiaomiCallActions(Iap2CallState.ACTIVE, answer = null, end = 1),
-            labels.match(listOf("免提", "挂断")))
-        assertNull(labels.match(listOf("拒接", "接受升级")))
-        assertNull(labels.match(listOf("接听", "拒接", "挂断")))
-        assertNull(labels.match(listOf("挂断", "挂断")))
+            englishPhone.matchCallActions(listOf("免提", "挂断")))
+        assertEquals(XiaomiCallActions(Iap2CallState.RINGING, answer = 0, end = 1),
+            chinesePhone.matchCallActions(listOf("Answer", "Dismiss")))
+        assertEquals(XiaomiCallActions(Iap2CallState.ACTIVE, answer = null, end = 0),
+            chinesePhone.matchCallActions(listOf("Hang up")))
+    }
+
+    @Test fun xiaomiRejectsMixedLanguagesAndConflictingOrDuplicateActions() {
+        val labels = listOf(chinese, english)
+        assertNull(labels.matchCallActions(listOf("忽略", "接受升级")))
+        assertNull(labels.matchCallActions(listOf("接听", "忽略", "挂断")))
+        assertNull(labels.matchCallActions(listOf("挂断", "挂断")))
+        assertNull(labels.matchCallActions(listOf("Answer", "忽略")))
+        assertNull(labels.matchCallActions(listOf("Answer", "Dismiss", "挂断")))
+        assertNull(labels.matchCallActions(listOf("接听", "忽略", "Answer")))
+        val reversed = XiaomiCallActionLabels("Dismiss", "Answer", "Hang up")
+        assertNull(listOf(english, reversed).matchCallActions(listOf("Dismiss", "Answer")))
+        assertEquals(XiaomiCallActions(Iap2CallState.ACTIVE, answer = null, end = 0),
+            listOf(english, reversed).matchCallActions(listOf("Hang up")))
     }
 
     @Test fun fullscreenAnswerAndRejectHitDifferentTargetsInsideSafeArea() {

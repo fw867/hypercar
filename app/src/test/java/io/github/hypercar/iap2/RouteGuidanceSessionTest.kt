@@ -6,6 +6,44 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RouteGuidanceSessionTest {
+    @Test fun changingTheGeneratedInstructionLanguageKeepsTheGrantedLaneTableEvenBeforeItsFirstWrite() {
+        val session = RouteGuidanceSession {}
+        session.declareReceiveSupport(true, laneGuidanceSupported = true)
+        session.handle(start(42))
+        var live = cue.copy(generatedTurnLabel = io.github.hypercar.R.string.car_turn_right,
+            lanes = listOf(NavigationLane(3, true, 3)), routeGeneration = 10)
+        fun packets(now: Long) = session.queuedUpdates(now, true, live, liveCue = { true to live }, laneGrant = { 3L })
+        val table = packets(0).single()
+        live = live.copy(instruction = "Turn right")
+        assertTrue(table.liveSourceAllowsFirstWrite!!.invoke())
+        assertTrue(packets(10).isEmpty())
+        assertTrue(table.canStart())
+        table.commitStart?.invoke()
+        table.onWritten!!.invoke()
+        val english = packets(20)
+        assertEquals(listOf(0x5202, 0x5201), english.map { it.frame.messageId })
+        assertArrayEquals("Turn right\u0000".encodeToByteArray(), fields(english.first().frame)[2])
+        live = live.copy(instruction = "右转")
+        assertFalse(english.first().liveSourceAllowsFirstWrite!!.invoke())
+        english.forEach { it.onDiscarded?.invoke() }
+        assertEquals(listOf(0x5202, 0x5201), packets(30).map { it.frame.messageId })
+    }
+
+    @Test fun standaloneLaneTableDoesNotRepeatWhenOnlyTheGeneratedInstructionLanguageChanges() {
+        val session = RouteGuidanceSession {}
+        session.declareReceiveSupport(true, laneGuidanceSupported = true)
+        session.handle(start(42))
+        val turn = cue.copy(generatedTurnLabel = io.github.hypercar.R.string.car_turn_right,
+            lanes = listOf(NavigationLane(3, true, 3)), routeGeneration = 10)
+        assertEquals(listOf(0x5204, 0x5202, 0x5201), session.updates(0, true, turn).map { it.messageId })
+        val english = turn.copy(instruction = "Turn right")
+        val update = session.updates(1000, true, english)
+        assertEquals(listOf(0x5202, 0x5201), update.map { it.messageId })
+        assertArrayEquals("Turn right\u0000".encodeToByteArray(), fields(update.first())[2])
+        assertEquals(listOf(0x5204, 0x5202, 0x5201),
+            session.updates(2000, true, english.copy(routeGeneration = 11)).map { it.messageId })
+    }
+
     @Test fun bmwTripRequirementReturnsWhenDiPlayIdentificationIsMissingOrContradictory() {
         val receive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2))
         val model = Iap2Csm.string(Iap2Messages.IDENT_MODEL, "DiPlay")

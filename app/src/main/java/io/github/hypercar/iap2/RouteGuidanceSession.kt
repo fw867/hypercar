@@ -62,6 +62,7 @@ internal class RouteGuidanceSession(
     private var declarationVersion = 0L
     private var laneSource: LaneSource? = null
     private var guidance: Guidance? = null
+    private var sampledInstruction: String? = null
     private var guidanceVersion = 0L
     private var sampledTrip = TripFields()
 
@@ -141,17 +142,21 @@ internal class RouteGuidanceSession(
 
     private data class LaneSource(val lanes: List<NavigationLane>, val maneuver: Int, val road: String, val nextRoad: String)
     private data class LanePublication(
-        val authority: HudLaneAuthority, val source: LaneSource, val turn: Guidance, val declaration: Long,
+        val authority: HudLaneAuthority?, val source: LaneSource, val turn: Guidance, val declaration: Long,
     )
 
     private data class Guidance(val state: Int, val source: String, val routeGeneration: Long?,
-                                val maneuver: Int?, val road: String, val nextRoad: String, val instruction: String) {
+                                val maneuver: Int?, val road: String, val nextRoad: String,
+                                val generatedTurnLabel: Int?, val sourceInstruction: String?) {
         val active: Boolean get() = state == 1 || state == 5
     }
 
     private fun routeGuidance(cue: NavigationCue?) =
-        cue?.let {
-            Guidance(it.state, it.sourceName, it.routeGeneration, it.maneuver, it.currentRoad, it.nextRoad, it.instruction)
+        cue?.let { turn ->
+            // A generated instruction has a stable turn label. Free-form map instructions can
+            // carry a real change of maneuver even when the other fields stay the same.
+            Guidance(turn.state, turn.sourceName, turn.routeGeneration, turn.maneuver, turn.currentRoad, turn.nextRoad,
+                turn.generatedTurnLabel, if (turn.generatedTurnLabel == null) turn.instruction else null)
         }
 
     private fun waitingForTrip(cue: NavigationCue?): Boolean = peerRequiresTripMetadata &&
@@ -219,6 +224,7 @@ internal class RouteGuidanceSession(
 
     fun refreshLaneSource(enabled: Boolean, cue: NavigationCue?) {
         val current = hudCue(cue).takeIf { enabled }
+        sampledInstruction = current?.instruction
         sampledTrip = tripFields(current)
         val currentGuidance = routeGuidance(current)
         if (currentGuidance != guidance) {
@@ -295,15 +301,15 @@ internal class RouteGuidanceSession(
             laneGroups(current.lanes, current.maneuver)
         } else null
         val currentRoute = current?.routeGeneration?.takeIf { hasManeuver }
-        val lanePublication = if (laneGrant != null && proposedLanes != null && currentRoute != null) {
+        val lanePublication = if (proposedLanes != null) {
             val source = laneSource
             val turn = guidance
-            val grant = laneGrant(currentRoute)
-            if (source != null && turn != null && grant != null)
-                LanePublication(HudLaneAuthority(currentRoute, grant), source, turn, declarationVersion)
+            val authority = currentRoute?.let { route -> laneGrant?.invoke(route)?.let { HudLaneAuthority(route, it) } }
+            if (source != null && turn != null && (laneGrant == null || authority != null))
+                LanePublication(authority, source, turn, declarationVersion)
             else null
         } else null
-        val laneGroups = proposedLanes.takeIf { laneGrant == null || lanePublication != null }
+        val laneGroups = proposedLanes.takeIf { lanePublication != null }
         val pendingReplay = if (currentRoute != null && guidance != null && receiverConfirmed != null &&
             publishedActiveGuidance.containsValue(guidance) && receiverConfirmed(currentRoute)) {
             buildMap {
@@ -321,13 +327,11 @@ internal class RouteGuidanceSession(
         val needsInactive = tripResets.any { publishedTrip.components.getValue(it).active }
         val replayOnly = !needsInactive && (now < nextUpdate ||
             (unchanged && (!heartbeat || pendingReplay.isNotEmpty())))
-        val needsLaneWrite = lanePublication != null && subscribers.any { (component, subscription) ->
+        val needsLaneWrite = lanePublication?.authority != null && subscribers.any { (component, subscription) ->
             component !in tripResets && subscription.lanePending != lanePublication &&
                 (subscription.laneWritten != lanePublication || subscription.lanePending != null)
         }
         if (replayOnly && pendingReplay.isEmpty() && !needsLaneWrite) return emptyList()
-        val replaceLaneGuidance = dirty || current?.lanes != previous?.lanes || current?.maneuver != previous?.maneuver ||
-            current?.currentRoad != previous?.currentRoad || current?.nextRoad != previous?.nextRoad
         val frames = mutableListOf<Iap2QueuedControl>()
         val version = declarationVersion
         val routeVersion = guidanceVersion
@@ -338,7 +342,7 @@ internal class RouteGuidanceSession(
             val cache = publishedTrip.components.getValue(component)
             if (current == null && component !in publishedComponents && (receiverTripCache == null || !cache.active)) continue
             val replay = pendingReplay[component].orEmpty()
-            val needsLane = lanePublication != null &&
+            val needsLane = lanePublication?.authority != null &&
                 (subscription.laneWritten != lanePublication || subscription.lanePending != null)
             if (replayOnly && replay.isEmpty() && !needsLane) continue
             var batchCurrent = true
@@ -357,6 +361,7 @@ internal class RouteGuidanceSession(
                         val live = hudCue(liveCue).takeIf { liveEnabled }
                         val liveTrip = tripFields(live)
                         liveEnabled == enabled && route == routeGuidance(live) &&
+                            (id != 0x5202 || current?.instruction == live?.instruction) &&
                             canReplay() &&
                             (!referencesLanes || source == laneGuidance(live)) &&
                             (reset == null || reset.hasFieldsMissingFrom(liveTrip)) &&
@@ -365,6 +370,7 @@ internal class RouteGuidanceSession(
                 }
                 frames += Iap2QueuedControl(Iap2Csm.Frame(id, body), canStart = {
                     batchCurrent && subscription.active && version == declarationVersion && routeVersion == guidanceVersion &&
+                        (id != 0x5202 || current?.instruction == sampledInstruction) &&
                         (sourceCurrent != null || canReplay()) &&
                         (reset == null || cache.active && reset.hasFieldsMissingFrom(sampledTrip)) &&
                         (requiredTrip == null || requiredTrip.matchesCurrent(sampledTrip)) &&
@@ -404,6 +410,7 @@ internal class RouteGuidanceSession(
                         publishedComponents.remove(component)
                         if (receiverTripCache == null) publishedCurrentRoad.remove(component)
                         publishedLaneGuidance.remove(component)
+                        subscription.laneWritten = null
                         publishedActiveGuidance.remove(component)
                         dirty = true
                         nextUpdate = 0
@@ -432,12 +439,15 @@ internal class RouteGuidanceSession(
                 continue
             }
             if (laneGrant == null && laneGroups != null && (0x5204 in replay ||
-                    !replayOnly && (replaceLaneGuidance || component !in publishedLaneGuidance))) {
+                    !replayOnly && subscription.laneWritten != lanePublication)) {
                 add(0x5204, concat(Iap2Csm.u16(0, component), Iap2Csm.u16(1, 0), *laneGroups),
-                    referencesLanes = true, supplemental = 0x5204 in replay)
+                    referencesLanes = true, supplemental = 0x5204 in replay) {
+                    subscription.laneWritten = lanePublication
+                    true
+                }
             }
             val laneReferencesCurrent = {
-                lanePublication == null || subscription.lanePending == null && subscription.laneWritten == lanePublication
+                lanePublication?.authority == null || subscription.lanePending == null && subscription.laneWritten == lanePublication
             }
             if (hasManeuver && ((!replayOnly && !heartbeat) || 0x5202 in replay)) {
                 add(0x5202, concat(
@@ -509,6 +519,7 @@ internal class RouteGuidanceSession(
                 if (carriesRoad) publishedCurrentRoad.add(component)
                 else if (current?.state == 1 || receiverTripCache == null && current?.state != 5) publishedCurrentRoad.remove(component)
                 if (subscribers[component] !== subscription) return@add true
+                if (laneGroups == null) subscription.laneWritten = null
                 if (current?.state == 1 && current.routeGeneration != null && route != null) {
                     publishedActiveGuidance[component] = route
                     if (0x5201 in replay) {

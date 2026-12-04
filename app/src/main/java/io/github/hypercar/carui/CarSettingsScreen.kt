@@ -27,12 +27,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.hypercar.R
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = true, onBack: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val installed = remember(context) { MusicApps.installed(context) }
+    val installed = remember(context, carStringResources().configuration.locales) { MusicApps.installed(context) }
     val maps = MapApps.installed(context)
     val selectedMap = MapApps.resolve(CarUiSettings.defaultMap, maps)
     var musicPicker by remember { mutableStateOf(false) }
@@ -47,63 +48,63 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack, modifier = Modifier.size(46.dp)) {
-                Icon(Icons.Rounded.ArrowBack, "返回", tint = CarInk, modifier = Modifier.size(31.dp))
+                Icon(Icons.Rounded.ArrowBack, carString(R.string.car_back), tint = CarInk, modifier = Modifier.size(31.dp))
             }
             Spacer(Modifier.width(8.dp))
-            Text("设置", color = CarInk, fontSize = 27.sp, fontWeight = FontWeight.SemiBold)
+            Text(carString(R.string.car_settings), color = CarInk, fontSize = 27.sp, fontWeight = FontWeight.SemiBold)
         }
         Spacer(Modifier.height(18.dp))
 
-        SettingsGroup("驾驶位") {
+        SettingsGroup(carString(R.string.car_driver_side)) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 CarDrivingMode.entries.forEach { mode ->
                     FilterChip(
                         selected = mode == CarUiSettings.drivingMode,
                         onClick = { CarUiSettings.updateDrivingMode(mode) },
-                        label = { Text(mode.label, fontSize = 16.sp) },
+                        label = { Text(carString(mode.labelRes), fontSize = 16.sp) },
                         modifier = Modifier.heightIn(min = 48.dp),
                     )
                 }
             }
-            Text("自动跟随车机，未识别时使用左舵布局。", color = CarMuted, fontSize = 12.sp)
+            Text(carString(R.string.car_driver_side_hint), color = CarMuted, fontSize = 12.sp)
         }
 
         Spacer(Modifier.height(14.dp))
-        SettingsGroup("导航") {
-            Text("默认地图", color = CarInk, fontSize = 16.sp)
+        SettingsGroup(carString(R.string.car_navigation)) {
+            Text(carString(R.string.car_default_map), color = CarInk, fontSize = 16.sp)
             Spacer(Modifier.height(8.dp))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 maps.forEach { provider ->
                     FilterChip(
                         selected = provider == selectedMap,
                         onClick = { CarUiSettings.updateDefaultMap(provider) },
-                        label = { Text(provider.label, fontSize = 16.sp) },
+                        label = { Text(carString(provider.labelRes), fontSize = 16.sp) },
                         modifier = Modifier.heightIn(min = 48.dp),
                     )
                 }
             }
             Text(
                 when (maps.size) {
-                    0 -> MapApps.INSTALL_HINT
-                    1 -> "当前使用${maps.first().label}"
-                    else -> "切换后返回首页生效，请先结束当前导航"
+                    0 -> carString(R.string.car_map_install)
+                    1 -> carString(R.string.car_current_map, carString(maps.first().labelRes))
+                    else -> carString(R.string.car_switch_map_hint)
                 }, color = CarMuted, fontSize = 12.sp,
             )
             if (selectedMap?.usesCarInterface == true) {
                 Spacer(Modifier.height(8.dp))
                 HorizontalDivider(color = CarMuted.copy(alpha = .18f))
                 Spacer(Modifier.height(12.dp))
-                Text("自动巡航跟随地图", color = CarInk, fontSize = 16.sp)
+                Text(carString(R.string.car_cruise_mode), color = CarInk, fontSize = 16.sp)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "请在高德或百度地图的车机设置中，调整“投屏后自动巡航”。",
+                    carString(R.string.car_cruise_mode_hint),
                     color = CarMuted, fontSize = 14.sp,
                 )
             }
         }
 
         Spacer(Modifier.height(14.dp))
-        SettingsGroup("音乐") {
+        SettingsGroup(carString(R.string.car_music)) {
             if (musicListsAllowed) MusicDefaultRow(
                 installed = installed,
                 current = CarUiSettings.defaultMusicPackage,
@@ -134,42 +135,42 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
                         Spacer(Modifier.width(12.dp))
                         Text(app.label, color = CarInk, fontSize = 15.sp, modifier = Modifier.weight(1f))
                         if (app.packageName == CarUiSettings.defaultMusicPackage) {
-                            Icon(Icons.Rounded.Check, "当前默认", tint = Color(0xFF22D3EE), modifier = Modifier.size(22.dp))
+                            Icon(Icons.Rounded.Check, carString(R.string.car_current_default), tint = Color(0xFF22D3EE), modifier = Modifier.size(22.dp))
                         }
                     }
                 }
                 if (installed.isEmpty()) {
-                    Text("未检测到已安装的音乐 App", color = CarMuted, fontSize = 13.sp,
+                    Text(carString(R.string.car_no_music_apps), color = CarMuted, fontSize = 13.sp,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                 }
             }
             HorizontalDivider(color = CarMuted.copy(alpha = .18f))
             SettingSwitch(
-                title = "连接自动播放",
-                subtitle = "车机音频就绪后自动播放默认音乐 App",
+                title = carString(R.string.car_autoplay),
+                subtitle = carString(R.string.car_autoplay_hint),
                 checked = CarUiSettings.autoPlayOnConnect,
                 onCheckedChange = { CarUiSettings.updateAutoPlayOnConnect(it) },
             )
         }
 
         Spacer(Modifier.height(14.dp))
-        SettingsGroup("主题") {
+        SettingsGroup(carString(R.string.car_theme)) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                ThemeButton("白天", Icons.Rounded.LightMode, CarUiSettings.themeMode == CarThemeMode.LIGHT,
+                ThemeButton(carString(R.string.car_light), Icons.Rounded.LightMode, CarUiSettings.themeMode == CarThemeMode.LIGHT,
                     Modifier.weight(1f)) { CarUiSettings.updateThemeMode(CarThemeMode.LIGHT) }
-                ThemeButton("暗夜", Icons.Rounded.DarkMode, CarUiSettings.themeMode == CarThemeMode.DARK,
+                ThemeButton(carString(R.string.car_dark), Icons.Rounded.DarkMode, CarUiSettings.themeMode == CarThemeMode.DARK,
                     Modifier.weight(1f)) { CarUiSettings.updateThemeMode(CarThemeMode.DARK) }
-                ThemeButton("自动", Icons.Rounded.DarkMode, CarUiSettings.themeMode == CarThemeMode.AUTO,
+                ThemeButton(carString(R.string.car_auto), Icons.Rounded.DarkMode, CarUiSettings.themeMode == CarThemeMode.AUTO,
                     Modifier.weight(1f)) { CarUiSettings.updateThemeMode(CarThemeMode.AUTO) }
             }
             Spacer(Modifier.height(8.dp))
             Text(
-                "自动：优先跟随车机日夜信号；未收到时跟随手机系统深色模式。",
+                carString(R.string.car_theme_hint),
                 color = CarMuted, fontSize = 12.sp,
             )
         }
         Spacer(Modifier.height(14.dp))
-        SettingsGroup("壁纸") {
+        SettingsGroup(carString(R.string.car_wallpaper)) {
             WallpaperPicker()
         }
         Spacer(Modifier.height(6.dp))
@@ -207,18 +208,18 @@ private fun WallpaperPicker() {
                         // 自动模式：一张卡里同时展示白天/暗夜两半，和 CarLife 壁纸页一致。
                         Row(Modifier.fillMaxSize()) {
                             day?.let {
-                                Image(it.asImageBitmap(), "${wallpaper.label}白天",
+                                Image(it.asImageBitmap(), carString(R.string.car_wallpaper_day, carString(wallpaper.labelRes)),
                                     Modifier.weight(1f).fillMaxHeight(), contentScale = ContentScale.Crop)
                             }
                             night?.let {
-                                Image(it.asImageBitmap(), "${wallpaper.label}暗夜",
+                                Image(it.asImageBitmap(), carString(R.string.car_wallpaper_night, carString(wallpaper.labelRes)),
                                     Modifier.weight(1f).fillMaxHeight(), contentScale = ContentScale.Crop)
                             }
                         }
                     } else {
                         val preview = if (mode == CarThemeMode.LIGHT) day else night
                         preview?.let {
-                            Image(it.asImageBitmap(), wallpaper.label, Modifier.fillMaxSize(),
+                            Image(it.asImageBitmap(), carString(wallpaper.labelRes), Modifier.fillMaxSize(),
                                 contentScale = ContentScale.Crop)
                         }
                     }
@@ -228,13 +229,13 @@ private fun WallpaperPicker() {
                                 .clip(CircleShape).background(Color(0xFF2F80ED)),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(Icons.Rounded.Check, "已选", tint = Color.White, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.Check, carString(R.string.car_selected), tint = Color.White, modifier = Modifier.size(18.dp))
                         }
                     }
                 }
                 Spacer(Modifier.height(5.dp))
                 Text(
-                    wallpaper.label,
+                    carString(wallpaper.labelRes),
                     color = if (selected) Color(0xFF2F80ED) else CarMuted,
                     fontSize = 12.sp,
                     maxLines = 1,
@@ -288,7 +289,7 @@ private fun MusicDefaultRow(
     expanded: Boolean,
     onToggle: () -> Unit,
 ) {
-    val label = installed.firstOrNull { it.packageName == current }?.label ?: "未设置"
+    val label = installed.firstOrNull { it.packageName == current }?.label ?: carString(R.string.car_unset)
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onToggle)
             .padding(vertical = 8.dp),
@@ -297,10 +298,10 @@ private fun MusicDefaultRow(
         Icon(Icons.Rounded.MusicNote, null, tint = Color(0xFF8B6CFF), modifier = Modifier.size(28.dp))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text("默认音乐 App", color = CarInk, fontSize = 16.sp)
+            Text(carString(R.string.car_default_music), color = CarInk, fontSize = 16.sp)
             Text(label, color = CarMuted, fontSize = 12.sp)
         }
-        Text(if (expanded) "收起" else "选择", color = Color(0xFF22D3EE), fontSize = 13.sp)
+        Text(if (expanded) carString(R.string.car_collapse) else carString(R.string.car_choose), color = Color(0xFF22D3EE), fontSize = 13.sp)
     }
 }
 

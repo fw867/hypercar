@@ -1,6 +1,8 @@
 package io.github.hypercar.ui.screens
 
 import android.Manifest
+import androidx.compose.ui.res.stringResource
+import io.github.hypercar.R
 import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -37,6 +39,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import io.github.hypercar.core.localizedStatus
 import io.github.hypercar.headunit.ElectricVehicleProfile
 import io.github.hypercar.core.LinkState
 import io.github.hypercar.net.SpecifierPermissions
@@ -112,13 +115,13 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
         null -> false
     }
     val startBlocked = when {
-        source == null -> "在「画面与声音 → 画面来源」选择自绘界面、CarWith 或 CarLife+。"
-        !sourceAvailable && source == YadeaSource.SelfDraw -> "请先在「权限与后台」完成 Shizuku 授权。"
-        !sourceAvailable -> "本机未安装或未启用 ${source.title}。"
+        source == null -> stringResource(R.string.phone_choose_dashboard_source)
+        !sourceAvailable && source == YadeaSource.SelfDraw -> stringResource(R.string.phone_yadea_require_shizuku)
+        !sourceAvailable -> stringResource(R.string.phone_dashboard_source_unavailable, source.title.localizedStatus())
         mode == YadeaConnectionMode.Manual && !YadeaProjectionService.isValidInstrumentIp(host) ->
-            "在「车机档案 → 电动车 → 雅迪仪表」填写仪表 IP。"
-        mode == YadeaConnectionMode.P2p && !YadeaP2p.supported(context) -> "本机不支持 Wi-Fi Direct。"
-        !startup.wifiEnabled -> "请先开启手机 Wi-Fi。"
+            stringResource(R.string.phone_set_dashboard_address)
+        mode == YadeaConnectionMode.P2p && !YadeaP2p.supported(context) -> stringResource(R.string.phone_wifi_direct_unsupported)
+        !startup.wifiEnabled -> stringResource(R.string.phone_enable_wifi)
         else -> null
     }
     @Composable
@@ -128,14 +131,12 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
             autoConnectEnabled = false,
             startEnabled = startBlocked == null,
             startBlockReason = startBlocked,
-            profileLabel = "雅迪仪表 · ${mode.label}",
-            profileId = ElectricVehicleProfile.Yadea.id,
-            idleHint = when (mode) {
-                YadeaConnectionMode.P2p, YadeaConnectionMode.Ap -> "启动后匹配已连接的雅迪车辆。"
-                else -> "手机接入仪表 Wi-Fi 后启动连接。"
-            },
-            connectedLabel = "投屏中",
-            manualRetryHint = "检查仪表网络和导航来源后重试。",
+            profileLabel = stringResource(R.string.phone_yadea_dashboard, mode.label.localizedStatus()),
+            badgeKey = ElectricVehicleProfile.Yadea.id,
+            idleHint = if (mode == YadeaConnectionMode.Manual) stringResource(R.string.phone_dashboard_connect_on_wifi)
+                else stringResource(R.string.phone_yadea_start_vehicle_match),
+            connectedLabel = stringResource(R.string.phone_projecting),
+            manualRetryHint = stringResource(R.string.phone_dashboard_retry_hint),
             onStartClick = {
                 if (source != null && startBlocked == null && !YadeaProjectionService.sessionState.value.active) {
                     allowAutomaticMatch = true
@@ -149,9 +150,9 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
             onStopClick = YadeaProjectionService::stop,
         )
         if (state.awaitingSystemCarLife) {
-            CapsuleButton("打开手机车联", modifier = Modifier.fillMaxWidth(), filled = false, onClick = {
+            CapsuleButton(stringResource(R.string.phone_open_vehicle_connectivity), modifier = Modifier.fillMaxWidth(), filled = false, onClick = {
                 if (!StartupRequirements.openSystemCarLife(context)) {
-                    Toast.makeText(context, "请手动打开手机车联中的 CarLife+ 无线连接页", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, context.getString(R.string.phone_open_wireless_carlife_manually), Toast.LENGTH_LONG).show()
                 }
             })
         }
@@ -169,7 +170,7 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     PreviewPanel(state)
-                    YadeaAudioOutputPanel(sectionTitle = "输出设备")
+                    YadeaAudioOutputPanel(sectionTitle = stringResource(R.string.phone_yadea_output_device))
                 }
             }
         } else {
@@ -178,7 +179,7 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
                 ConnectionCard()
                 if (showPreview) {
                     PreviewPanel(state)
-                    YadeaAudioOutputPanel(sectionTitle = "输出设备")
+                    YadeaAudioOutputPanel(sectionTitle = stringResource(R.string.phone_yadea_output_device))
                 }
             }
         }
@@ -204,19 +205,24 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
 @Composable
 private fun PreviewPanel(state: YadeaSessionState) {
     GlassPanel(modifier = Modifier.fillMaxWidth()) {
-        Text("手机导航预览", color = TextPrimary, style = MaterialTheme.typography.titleMedium)
+        Text(stringResource(R.string.phone_phone_navigation_preview), color = TextPrimary, style = MaterialTheme.typography.titleMedium)
         YadeaPhonePreview(modifier = Modifier.padding(vertical = 8.dp))
-        Text("在预览上点按或拖动来操作导航。", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.phone_navigation_preview_controls), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
         state.display?.let {
-            Text("仪表 ${it.width} × ${it.height} · ${it.fps} fps（${if (it.negotiated) "仪表确认" else "本地回退"}）",
+            Text(stringResource(R.string.phone_dashboard_display_details, it.width, it.height, it.fps, if (it.negotiated) stringResource(R.string.phone_confirmed_by_dashboard) else stringResource(R.string.phone_local_fallback)),
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
         }
         state.requestedSize?.let { (width, height) ->
-            val actual = state.sourceSize?.let { "${it.first} × ${it.second}" } ?: "等待来源确认"
-            Text("来源请求 $width × $height · 实际 $actual",
+            val actual = state.sourceSize?.let { "${it.first} × ${it.second}" } ?: stringResource(R.string.phone_awaiting_source_confirmation)
+            Text(stringResource(R.string.phone_requested_actual, width, height, actual),
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
         }
     }
+}
+
+private sealed interface ScanError {
+    data object Permission : ScanError
+    data class Failure(val detail: String?) : ScanError
 }
 
 @Composable
@@ -233,7 +239,7 @@ private fun P2pScanDialog(
     val visiblePeers = if (filterNames) peers.filter { matchesYadeaName(it.name) } else peers
     var scanning by remember { mutableStateOf(false) }
     var selecting by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<ScanError?>(null) }
     var scanJob by remember { mutableStateOf<Job?>(null) }
     val scanner = remember(context) { YadeaP2p(context) }
     var handedOff by remember(scanner) { mutableStateOf(false) }
@@ -275,7 +281,7 @@ private fun P2pScanDialog(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                error = failure.localizedMessage ?: "扫描失败，请重试。"
+                error = ScanError.Failure(failure.localizedMessage)
             } finally {
                 scanning = false
             }
@@ -286,7 +292,7 @@ private fun P2pScanDialog(
     }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         if (permissionGranted()) startScan()
-        else error = "扫描需要附近设备或精确位置权限，请授权后重试。"
+        else error = ScanError.Permission
     }
     fun requestScan() {
         if (permissionGranted()) startScan()
@@ -302,34 +308,38 @@ private fun P2pScanDialog(
 
     AlertDialog(
         onDismissRequest = { if (!selecting) onDismiss() },
-        title = { Text("扫描雅迪仪表") },
+        title = { Text(stringResource(R.string.phone_scan_for_yadea_dashboards)) },
         text = {
             Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
                 InstrumentNameFilter(filterNames, enabled = !selecting)
-                if (!allowAutomaticMatch) Text("自动连接失败，请选择仪表。")
+                if (!allowAutomaticMatch) Text(stringResource(R.string.phone_yadea_match_failed))
                 VehicleForMatching(vehicle, bluetoothGranted, enabled = !selecting) {
                     bluetoothLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
                 }
-                Text(error ?: when {
-                    selecting -> "正在连接所选仪表…"
-                    scanning -> "正在扫描。请先让仪表开启投屏 Wi-Fi Direct。"
-                    visiblePeers.isEmpty() -> if (filterNames) "未发现 YD…ICM 仪表。" else "未发现 Wi-Fi Direct 设备。"
-                    else -> "选择要连接的仪表。"
+                val errorText = when (val issue = error) {
+                    ScanError.Permission -> stringResource(R.string.phone_dashboard_scan_permission)
+                    is ScanError.Failure -> issue.detail?.localizedStatus() ?: stringResource(R.string.phone_scan_failed_try_again)
+                    null -> null
+                }
+                Text(errorText ?: when {
+                    selecting -> stringResource(R.string.phone_connecting_to_the_selected_dashboard)
+                    scanning -> stringResource(R.string.phone_dashboard_scanning)
+                    visiblePeers.isEmpty() -> if (filterNames) stringResource(R.string.phone_yadea_no_named_devices)
+                        else stringResource(R.string.phone_dashboard_scan_empty)
+                    else -> stringResource(R.string.phone_select_a_dashboard_to_connect)
                 })
                 visiblePeers.sortedByDescending { it == recommendedPeer }.forEach { peer ->
-                    TextButton(
-                        enabled = !selecting,
-                        onClick = { connect(peer, automatic = false) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        val label = if (peer == recommendedPeer) "确认连接 ${peer.name}" else peer.name
+                    TextButton(enabled = !selecting, onClick = { connect(peer, automatic = false) },
+                        modifier = Modifier.fillMaxWidth()) {
+                        val name = peer.name.ifBlank { stringResource(R.string.phone_unnamed_device) }
+                        val label = if (peer == recommendedPeer) stringResource(R.string.phone_yadea_confirm_connect, name) else name
                         Text("$label · ${peer.address}")
                     }
                 }
             }
         },
-        dismissButton = { TextButton(enabled = !selecting, onClick = onDismiss) { Text("取消") } },
-        confirmButton = { TextButton(enabled = !scanning && !selecting, onClick = ::requestScan) { Text("重新扫描") } },
+        dismissButton = { TextButton(enabled = !selecting, onClick = onDismiss) { Text(stringResource(R.string.phone_cancel)) } },
+        confirmButton = { TextButton(enabled = !scanning && !selecting, onClick = ::requestScan) { Text(stringResource(R.string.phone_scan_again)) } },
     )
 }
 
@@ -383,7 +393,7 @@ private fun ApConnectionDialog(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                scanError = failure.localizedMessage ?: "扫描失败，请重试。"
+                scanError = failure.localizedMessage ?: context.getString(R.string.phone_scan_failed_try_again)
                 showLocationSettings = YadeaAp.hasScanPermission(context) && !YadeaAp.isLocationEnabled(context)
             } finally {
                 scanning = false
@@ -450,30 +460,30 @@ private fun ApConnectionDialog(
 
     AlertDialog(
         onDismissRequest = { if (pending == null) onDismiss() },
-        title = { Text("连接雅迪仪表 AP") },
+        title = { Text(stringResource(R.string.phone_yadea_connect_ap)) },
         text = {
             Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
                 InstrumentNameFilter(filterNames, enabled = pending == null)
-                if (!allowAutomaticMatch) Text("自动连接失败，请选择仪表。")
+                if (!allowAutomaticMatch) Text(stringResource(R.string.phone_yadea_match_failed))
                 VehicleForMatching(vehicle, bluetoothGranted, enabled = pending == null) {
                     bluetoothLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
                 }
                 connectionError?.let {
-                    Text(it, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                    Text(it.localizedStatus(), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                     if (!showLocationSettings && !SpecifierPermissions.isLocationEnabled(context)) {
-                        TextButton(onClick = { AppPermissions.openLocationSettings(context) }) { Text("打开系统定位设置") }
+                        TextButton(onClick = { AppPermissions.openLocationSettings(context) }) { Text(stringResource(R.string.phone_yadea_open_location_settings)) }
                     }
                 }
-                Text("扫描结果", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(R.string.phone_yadea_scan_results), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
                 val scanStatus = scanError ?: when {
-                    scanning -> "正在扫描。请先让仪表开启 AP。"
-                    !scanStarted -> "点击「扫描热点」查找附近的仪表 AP。"
-                    visibleCandidates.isEmpty() -> if (filterNames) "未发现 YD…ICM 仪表 AP。" else "未发现 Wi-Fi 热点。"
+                    scanning -> stringResource(R.string.phone_yadea_scanning_ap)
+                    !scanStarted -> stringResource(R.string.phone_yadea_scan_ap_help)
+                    visibleCandidates.isEmpty() -> if (filterNames) stringResource(R.string.phone_yadea_no_named_ap) else stringResource(R.string.phone_yadea_no_ap)
                     else -> null
                 }
-                scanStatus?.let { Text(it, color = TextSecondary, style = MaterialTheme.typography.bodySmall) }
+                scanStatus?.let { Text(it.localizedStatus(), color = TextSecondary, style = MaterialTheme.typography.bodySmall) }
                 if (showLocationSettings) {
-                    TextButton(onClick = { AppPermissions.openLocationSettings(context) }) { Text("打开系统定位设置") }
+                    TextButton(onClick = { AppPermissions.openLocationSettings(context) }) { Text(stringResource(R.string.phone_yadea_open_location_settings)) }
                 }
                 visibleCandidates.sortedByDescending { it == recommended }.forEach { candidate ->
                     TextButton(
@@ -483,34 +493,34 @@ private fun ApConnectionDialog(
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        val label = if (candidate == recommended) "确认连接 ${candidate.ssid}" else candidate.ssid
+                        val label = if (candidate == recommended) stringResource(R.string.phone_yadea_confirm_connect, candidate.ssid) else candidate.ssid
                         Text("$label · ${candidate.rssi} dBm")
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                Text("已配对蓝牙设备", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(R.string.phone_yadea_paired_devices), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
                 if (bluetoothGranted && bonded.isEmpty()) {
-                    Text("未找到已配对设备。", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                    Text(stringResource(R.string.phone_yadea_no_paired_devices), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                 }
                 bonded.sortedByDescending { it.address == vehicle?.address }.forEach { device ->
                     TextButton(enabled = pending == null, onClick = {
                         val profile = YadeaAp.profileFromBleMac(device.address)
                         if (profile == null) {
-                            connectionError = "无法从该设备 MAC 派生热点信息。"
+                            connectionError = context.getString(R.string.phone_yadea_bad_vehicle_address)
                         } else {
                             select(ApSelection(profile.ssid, profile.password, null, device.address))
                         }
                     }, modifier = Modifier.fillMaxWidth()) {
-                        val label = if (device.address == vehicle?.address) "确认连接 ${device.label}" else device.label
+                        val label = if (device.address == vehicle?.address) stringResource(R.string.phone_yadea_confirm_connect, device.label) else device.label
                         Text("$label · ${device.address}")
                     }
                 }
             }
         },
-        dismissButton = { TextButton(enabled = pending == null, onClick = onDismiss) { Text("取消") } },
+        dismissButton = { TextButton(enabled = pending == null, onClick = onDismiss) { Text(stringResource(R.string.phone_cancel)) } },
         confirmButton = {
             TextButton(enabled = !scanning && pending == null, onClick = ::requestScan) {
-                Text(if (scanStarted) "重新扫描" else "扫描热点")
+                Text(if (scanStarted) stringResource(R.string.phone_scan_again) else stringResource(R.string.phone_yadea_scan_hotspots))
             }
         },
     )
@@ -549,10 +559,10 @@ private fun VehicleForMatching(
     onRequestBluetooth: () -> Unit,
 ) {
     if (!bluetoothGranted) {
-        TextButton(enabled = enabled, onClick = onRequestBluetooth) { Text("授权蓝牙以匹配车辆") }
+        TextButton(enabled = enabled, onClick = onRequestBluetooth) { Text(stringResource(R.string.phone_yadea_grant_bluetooth)) }
     } else if (vehicle != null) {
         Text(
-            "当前车辆 ${vehicle.label}。选择的仪表将在投屏成功后与这台车关联。",
+            stringResource(R.string.phone_yadea_current_vehicle, vehicle.label),
             color = TextSecondary,
             style = MaterialTheme.typography.bodySmall,
         )
@@ -574,7 +584,7 @@ private fun InstrumentNameFilter(checked: Boolean, enabled: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text("仅显示雅迪仪表设备", modifier = Modifier.weight(1f))
+        Text(stringResource(R.string.phone_yadea_filter_names), modifier = Modifier.weight(1f))
         Switch(checked = checked, enabled = enabled, onCheckedChange = null)
     }
 }

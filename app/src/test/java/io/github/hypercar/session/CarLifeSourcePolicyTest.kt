@@ -6,6 +6,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
+    @Test fun profileFallbackKeepsItsOriginalCarLifeIdentityWhenTheDisplayLanguageChanges() {
+        val mac = "AA:BB:CC:DD:EE:FF"
+        val row = "$mac|丰田 Toyota|toyota_wildlander|7"
+        assertEquals("丰田 Toyota", CarLifeSourcePolicy.huIdentity(mac, null, null, setOf(row))?.name)
+    }
+
     @Test fun systemCarLifeCanEnrichHudTripsForBmwMguId9AndWinPlay() {
         val systemCarLifeProfiles = setOf(HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.BMW_ID9, HeadUnitProfiles.WINPLAY)
         for (profile in listOf(HeadUnitProfiles.BMW_ID9, HeadUnitProfiles.WINPLAY, HeadUnitProfiles.BMW_ID85,

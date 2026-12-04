@@ -18,6 +18,17 @@ class Iap2DeviceUuidTest {
         assertEquals(30, fields("Australia/Lord_Howe").single { it.id == 2 }.value.single().toInt())
         assertEquals(0, fields("Asia/Shanghai").single { it.id == 2 }.value.single().toInt())
     }
+    @Test fun wireLanguageUsesSystemLanguageWithAnAppLocaleOverride() {
+        val original = Iap2Messages.systemLanguage
+        try {
+            Iap2Messages.systemLanguage = java.util.Locale.JAPAN
+            val field = Iap2Csm.parseParams(Iap2Messages.deviceLanguage()).single()
+            assertEquals("ja", field.asStringOrNull())
+        } finally {
+            Iap2Messages.systemLanguage = original
+        }
+    }
+
     private var now = 100L
     private var next = 0
     private var saved: String? = null

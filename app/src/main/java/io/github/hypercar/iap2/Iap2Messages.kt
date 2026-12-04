@@ -663,7 +663,10 @@ object Iap2Messages {
             .joinToString("") { "%02X".format(java.util.Locale.ROOT, it.toInt() and 0xff) }
     }
 
-    fun deviceLanguage(locale: Locale = Locale.getDefault()): ByteArray {
+    // The wire reports the device language even when HyperCar has an app-specific locale.
+    @Volatile internal var systemLanguage: Locale? = null
+
+    fun deviceLanguage(locale: Locale = systemLanguage ?: Locale.getDefault()): ByteArray {
         val language = locale.language
         return if (language.length in 2..3 && language.all { it in 'a'..'z' }) Iap2Csm.string(0, language)
         else byteArrayOf()

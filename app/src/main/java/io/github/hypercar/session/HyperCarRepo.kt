@@ -7,6 +7,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.Context
+import io.github.hypercar.R
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
@@ -1222,7 +1223,7 @@ object HyperCarRepo {
         sessionLive.set(true)
         val inboundPeer = sessionTargetCar() ?: wakePeer ?:
             if (sessionCarLifeMode) connectionDiagnostics.currentAclWakePeer(connectionAttemptId) else null
-        if (coordinatorProfile == profile &&
+        if (profile.matchesCoordinatorProfile(coordinatorProfile) &&
             CarLifeSourcePolicy.canPrepareBmwInbound(sessionCarSource, profile, inboundPeer)) {
             iap2?.prepareInbound(connectionAttemptId, inboundPeer)
         }
@@ -1300,17 +1301,17 @@ object HyperCarRepo {
 
     private val targetCarChanges = Any()
 
-    internal suspend fun selectHeadUnitProfile(profileId: String, expectedTargetMac: String?, keepTarget: Boolean): String? =
+    internal suspend fun selectHeadUnitProfile(context: Context, profileId: String, expectedTargetMac: String?, keepTarget: Boolean): String? =
         autoConnectChanges.withLock {
             synchronized(targetCarChanges) {
                 if (hasCurrentSession || yadeaOwner.get() != 0L || YadeaProjectionService.sessionState.value.active)
-                    return@synchronized "连接中，请断开后再切换档案"
+                    return@synchronized context.getString(R.string.profile_disconnect_first)
                 val selection = HeadUnitProfiles.catalog().select(profileId)
-                selection.blockReason?.let { return@synchronized it }
+                selection.blockReason(context)?.let { return@synchronized it }
                 if (SettingsStore.headUnitProfileId == profileId) return@synchronized null
                 val target = SettingsStore.targetCarMac
                 if (!target.orEmpty().equals(expectedTargetMac.orEmpty(), ignoreCase = true)) {
-                    return@synchronized "目标车机已变化，请重新确认"
+                    return@synchronized context.getString(R.string.profile_target_changed)
                 }
                 val targetName = SettingsStore.targetCarName
                 projectionTargetEpoch.advanceCarSelection()
@@ -1652,16 +1653,16 @@ object HyperCarRepo {
 
     private fun connectionProfile(): RemoteProfiles.Selection? {
         val selection = HeadUnitProfiles.selection()
-        val reason = selection.blockReason ?: return selection
+        val block = selection.block ?: return selection
         stopStandbyListening(standbyReady = false)
-        log("PROFILE: 阻止新连接：$reason")
-        push(link = LinkState.Failed(reason))
+        log("PROFILE: 阻止新连接：${block.diagnostic}")
+        push(link = LinkState.Failed(block.diagnostic, profileBlock = block))
         return null
     }
 
     private fun coordinatorFor(context: Context, profile: HeadUnitProfile): Iap2Coordinator {
         val existing = iap2
-        if (existing != null && coordinatorProfile == profile) return existing
+        if (existing != null && profile.matchesCoordinatorProfile(coordinatorProfile)) return existing
         existing?.stop()
         if (!sessionLive.get()) iap2WifiHistory = Iap2WifiCredentialHistory()
         clearEndpointHandoff()
@@ -1674,7 +1675,7 @@ object HyperCarRepo {
             profile = profile,
             canStartSession = {
                 val activeProfile = sessionProfile?.takeIf { sessionLive.get() }
-                (activeProfile ?: HeadUnitProfiles.selection().profile) == profile
+                profile.matchesCoordinatorProfile(activeProfile ?: HeadUnitProfiles.selection().profile)
             },
             onInboundSession = connectionDiagnostics::rfcommAdmitted,
             captureRfcommStamp = { uptime ->
@@ -1688,9 +1689,9 @@ object HyperCarRepo {
 
     private fun startStandbyListening() {
         if (!automaticConnectionAllowed || hasCurrentSession) return
-        val profile = connectionProfile()?.profile ?: return
-        appContext()?.let { io.github.hypercar.carui.MusicNotificationListener.sync(it) }
         val context = appContext() ?: return
+        val profile = connectionProfile()?.profile ?: return
+        io.github.hypercar.carui.MusicNotificationListener.sync(context)
         if (StartupRequirements.read(context).automaticStandbyIssues.isNotEmpty()) {
             startAutomaticListening(context)
             return
@@ -1725,8 +1726,8 @@ object HyperCarRepo {
     /** Keep the same SDP/SCN, but never run a handshake or outbound probe during cooldown. */
     private fun startIdentityOnly() {
         if (!keepIdleIdentity || hasCurrentSession) return
-        val profile = connectionProfile()?.profile ?: return
         val context = appContext() ?: return
+        val profile = connectionProfile()?.profile ?: return
         stopWifiReconnectMonitor()
         reconnectJob?.cancel()
         reconnectJob = null
@@ -5435,24 +5436,24 @@ object HyperCarRepo {
                     connectionDiagnostics.report().lastOrNull()?.let { log(it) }
                     MusicBridge.onCarConnected(callbackOwner)
                     streaming = true
+                    val mac = sessionReceiverMac ?: iap2?.activePeerAddress ?: aclCarMac ?: SettingsStore.targetCarMac
+                    val receiverName = knownReceiverName(
+                        mac, SettingsStore.targetCarMac, SettingsStore.targetCarName,
+                        io.github.hypercar.iap2.Iap2Peer.address, io.github.hypercar.iap2.Iap2Peer.name, mac?.let(::bondedNameOf),
+                    )
+                    val carName = receiverName ?: headUnitProfile.label
+                    val fallbackProfileId = headUnitProfile.id.takeIf { receiverName == null }
                     // 配对成功过 → 记一笔（设置页「目标车机」列表给它打「已配对」标记）。
                     // 蓝牙已配对 ≠ CarPlay 配对过：只有会话真正激活（RECORD 完成）才算。
                     runCatching {
                         // Prefer the identity used by this engine; SSID history can refer to another receiver.
-                        val mac = sessionReceiverMac ?: iap2?.activePeerAddress ?: aclCarMac ?: SettingsStore.targetCarMac
                         if (mac.isNullOrBlank()) {
                             log(
                                 "PAIR: ⚠ 会话成功但拿不到车机 MAC（ACL / iAP2 对端 / 目标车机都为空）" +
                                     "——本次不写「已配对」标记",
                             )
                         } else {
-                            val carName = connectedReceiverName(
-                                headUnitProfile.label, mac,
-                                SettingsStore.targetCarMac, SettingsStore.targetCarName,
-                                io.github.hypercar.iap2.Iap2Peer.address, io.github.hypercar.iap2.Iap2Peer.name,
-                                bondedNameOf(mac),
-                            )
-                            SettingsStore.markCarPaired(mac, carName)
+                            SettingsStore.markCarPaired(mac, carName, fallbackProfileId)
                             sessionPhoneIdentity?.takeIf { it.first == diagnosticId && it.second.equals(mac, true) &&
                                 it.second.equals(sessionReceiverMac, true) }?.let { (_, receiver, identity) ->
                                 if (iap2?.rememberConfirmedPhoneIdentity(receiver, identity) == true) {
@@ -5501,17 +5502,9 @@ object HyperCarRepo {
                     }
                     push(
                         link = LinkState.Connected(
-                            carName = (sessionReceiverMac ?: iap2?.activePeerAddress ?: aclCarMac ?: SettingsStore.targetCarMac).let { mac ->
-                                connectedReceiverName(
-                                    profileLabel = headUnitProfile.label,
-                                    receiverMac = mac,
-                                    targetMac = SettingsStore.targetCarMac, targetName = SettingsStore.targetCarName,
-                                    peerMac = io.github.hypercar.iap2.Iap2Peer.address,
-                                    peerName = io.github.hypercar.iap2.Iap2Peer.name,
-                                    bondedName = mac?.let(::bondedNameOf),
-                                )
-                            },
+                            carName = carName,
                             sinceMillis = System.currentTimeMillis(),
+                            fallbackProfileId = fallbackProfileId,
                         ),
                     )
                     // The source service already receives and caches independently.
@@ -5706,6 +5699,7 @@ object HyperCarRepo {
     }
 
     private fun appContext(): android.content.Context? = appCtx
+    internal val applicationResources get() = appCtx?.resources
 
     private fun bluetoothName(device: BluetoothDevice): String? =
         try { device.name } catch (_: SecurityException) { null }

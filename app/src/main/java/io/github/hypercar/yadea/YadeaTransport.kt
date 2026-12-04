@@ -84,11 +84,16 @@ internal class YadeaTransport(
     }
 
     /** The caller supplies an encoded frame and paces delivery at the returned display FPS. */
-    fun sendJpeg(jpeg: ByteArray, capturedAtMs: Long = System.currentTimeMillis()) {
+    fun sendJpeg(
+        jpeg: ByteArray,
+        capturedAtMs: Long = System.currentTimeMillis(),
+        canSend: () -> Boolean = { true },
+    ): Boolean {
         require(jpeg.isNotEmpty()) { "Yadea JPEG is empty" }
+        if (!canSend()) return false
         val active = activeSession()
-        try {
-            YadeaWire.forEachImageDatagram(jpeg, active.nextSequence++, capturedAtMs) { datagram ->
+        return try {
+            YadeaWire.forEachImageDatagram(jpeg, active.nextSequence++, capturedAtMs, canSend) { datagram ->
                 active.sockets.udp.send(DatagramPacket(datagram, datagram.size))
             }
         } catch (error: IOException) {

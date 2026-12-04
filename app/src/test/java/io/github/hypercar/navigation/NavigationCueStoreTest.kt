@@ -5,6 +5,122 @@ import org.junit.Test
 
 class NavigationCueStoreTest {
     private val cue = NavigationCue("右转", 2, 100)
+
+    @Test fun namedClosureInSameNotificationGroupCannotClearATurnOntoAnotherRoad() {
+        val store = NavigationCueStore()
+        val generation = store.generation()
+        fun post(key: String, text: String, at: Long) = store.applyAmapNotice(generation, key, at, at, at,
+            AmapNotificationParser.parseNotice(listOf(text), true), fromActiveSnapshot = false, scope = navigationScope)
+        assertTrue(post("route", "300米后右转进入人民路", 1000))
+        assertFalse(post("warning", "300米后右转进入解放路（道路封闭）", 1200))
+        assertEquals("人民路", store.snapshot(1200)?.nextRoad)
+        assertFalse(post("warning", "300米后右转进入人民路（道路封闭）", 1300))
+        assertNull(store.snapshot(1300))
+    }
+
+    @Test fun onlyADifferentDistanceWarningMayRetainTheTurnDuringSnapshotReplay() {
+        fun replay(warning: String, now: Long): NavigationCue? {
+            val store = NavigationCueStore()
+            fun post(text: String, at: Long, fromSnapshot: Boolean = false) =
+                store.applyAmapNotice(store.generation(), "route", at, at, if (fromSnapshot) now else at,
+                    AmapNotificationParser.parseNotice(listOf(text), true), fromActiveSnapshot = fromSnapshot)
+            assertTrue(post("300米后右转", 1000))
+            store.disconnectListener()
+            post(warning, 2000, fromSnapshot = true)
+            store.finishActiveSnapshot(store.generation())
+            return store.snapshot(now)
+        }
+        assertEquals(300L, replay("900米后道路封闭", 3000)?.distanceMeters)
+        assertNull(replay("300米后道路封闭", 3000))
+        assertNull(replay("900米后道路封闭", 91_001))
+        assertNull(replay("高德地图推荐", 3000))
+    }
+
+    @Test fun warningInAnUpdatedRouteNotificationDoesNotRemoveTheTurnAtAnotherDistance() {
+        val store = NavigationCueStore()
+        val generation = store.generation()
+        fun post(fields: List<String>, at: Long) = store.applyAmapNotice(generation, "route", at, at, at,
+            AmapNotificationParser.parseNotice(fields, true), fromActiveSnapshot = false)
+        assertTrue(post(listOf("300米后右转"), 1000))
+        assertTrue(post(listOf("300米后右转", "900米后道路封闭"), 1100))
+        assertEquals(2, store.snapshot(1100)?.maneuver)
+        assertFalse(post(listOf("900米后道路暂未开放"), 1150))
+        assertEquals(2, store.snapshot(1150)?.maneuver)
+        assertFalse(post(listOf("300米后右转", "300米后道路封闭"), 1200))
+        assertNull(store.snapshot(1200))
+    }
+
+    @Test fun newerUnrelatedWarningsCannotWithdrawTheArrow() {
+        val store = NavigationCueStore()
+        val generation = store.generation()
+        fun post(key: String, text: String, time: Long, scope: AmapNotificationScope?) =
+            store.applyAmapNotice(generation, key, time, time, time,
+                AmapNotificationParser.parseNotice(listOf(text), true), fromActiveSnapshot = false, scope = scope)
+        assertTrue(post("route", "300米后右转", 1000, navigationScope))
+        val warnings = listOf(
+            Triple("traffic", "前方道路封闭", null),
+            Triple("another-route", "请勿右转", navigationScope.copy(groupKey = "another-group")),
+            Triple("another-channel", "请勿右转", navigationScope.copy(channelId = "traffic")),
+            Triple("far-junction", "900米后禁止右转", navigationScope),
+        )
+        warnings.forEachIndexed { index, (key, text, scope) ->
+            val time = 1100L + index * 100
+            assertFalse(post(key, text, time, scope))
+            assertEquals(key, 2, store.snapshot(time)?.maneuver)
+        }
+    }
+
+    @Test fun listenerReconnectDoesNotReplayGuidanceBlockedByAWarningThatHasDisappeared() {
+        val store = NavigationCueStore()
+        fun post(key: String, text: String, at: Long, now: Long = at, snapshot: Boolean = false) =
+            store.applyAmapNotice(store.generation(), key, at, at, now,
+                AmapNotificationParser.parseNotice(listOf(text), true), fromActiveSnapshot = snapshot, scope = navigationScope)
+        assertTrue(post("route", "100米后右转", 1000))
+        assertFalse(post("warning", "请勿右转", 1200))
+        store.remove("warning", postTime = 1200)
+        store.disconnectListener()
+        assertFalse(post("route", "80米后右转", 1100, now = 1400, snapshot = true))
+        store.clear()
+        assertFalse(post("route", "80米后右转", 1100, now = 1500, snapshot = true))
+        assertNull(store.snapshot(1500))
+        assertTrue(post("route", "40米后右转", 1600))
+    }
+
+    private val navigationScope = AmapNotificationScope(groupKey = "amap-route", channelId = "guidance")
+
+    @Test fun newerChineseWarningOnAnotherKeyWithdrawsTheOldHudArrow() {
+        val store = NavigationCueStore()
+        val generation = store.generation()
+        val link = AmapLinkNavigationState()
+        fun post(key: String, text: String, time: Long) = store.applyAmapNotice(generation, key, time, time, time,
+            AmapNotificationParser.parseNotice(listOf(text), true), fromActiveSnapshot = false, scope = navigationScope)
+
+        assertTrue(post("route", "300米后右转", 1000))
+        assertFalse(post("older-warning", "前方道路封闭", 900))
+        assertFalse(post("unrelated", "高德地图推荐", 1100))
+        assertFalse(post("left-warning", "请勿左转", 1200))
+        assertEquals(2, link.hudSnapshot(1200, store.clusterRoute(1200))?.maneuver)
+        assertFalse(post("right-warning", "请勿右转", 1300))
+        assertNull(link.hudSnapshot(1300, store.clusterRoute(1300)))
+        assertFalse(post("route", "200米后右转", 1250))
+        assertTrue(post("route", "50米后直行", 1400))
+        assertEquals(3, link.hudSnapshot(1400, store.clusterRoute(1400))?.maneuver)
+    }
+
+    @Test fun activeSnapshotCannotRestoreAnOlderTurnAfterReadingTheClosureFirst() {
+        val store = NavigationCueStore()
+        assertTrue(store.applyAmapNotice(store.generation(), "route", 1000, 1000, 1000,
+            AmapNavigationNotice(cue), fromActiveSnapshot = false, scope = navigationScope))
+        store.disconnectListener()
+        val generation = store.generation()
+        val closure = AmapNotificationParser.parseNotice(listOf("前方道路封闭"), true)
+        assertFalse(store.applyAmapNotice(generation, "warning", 1200, 1200, 1300, closure,
+            fromActiveSnapshot = true, scope = navigationScope))
+        val old = AmapNotificationParser.parseNotice(listOf("100米后右转"), true)
+        assertFalse(store.applyAmapNotice(generation, "route", 1000, 1000, 1300, old,
+            fromActiveSnapshot = true, scope = navigationScope))
+        assertNull(store.snapshot(1300))
+    }
     @Test fun doesNotReplayExpiredOrFutureData() {
         val s = NavigationCueStore(); s.put(s.generation(), "route", cue, 1000)
         assertNull(s.snapshot(999)); assertEquals(cue, s.snapshot(91_000)); assertNull(s.snapshot(91_001))

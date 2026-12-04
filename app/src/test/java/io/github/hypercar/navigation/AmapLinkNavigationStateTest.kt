@@ -7,6 +7,24 @@ import io.github.hypercar.iap2.Iap2Csm
 import io.github.hypercar.iap2.RouteGuidanceSession
 
 class AmapLinkNavigationStateTest {
+    @Test fun aSeparateClosureWarningWithdrawsNotificationFallbackButKeepsFreshLinkGuidance() {
+        val store = NavigationCueStore()
+        val generation = store.generation()
+        val scope = AmapNotificationScope("amap-route", "guidance")
+        val link = AmapLinkNavigationState()
+        val token = link.begin()
+        assertTrue(link.accept(token, 4, info(), 1000))
+        val notice = AmapNotificationParser.parseNotice(listOf("300米后右转"), true)
+        assertTrue(store.applyAmapNotice(generation, "route", 1100, 1100, 1100, notice,
+            fromActiveSnapshot = false, scope = scope))
+        val before = link.hudSnapshot(1100, store.clusterRoute(1100))
+        assertNotNull(before)
+        val closure = AmapNotificationParser.parseNotice(listOf("前方道路封闭"), true)
+        assertFalse(store.applyAmapNotice(generation, "warning", 1200, 1200, 1200, closure,
+            fromActiveSnapshot = false, scope = scope))
+        assertNull(store.snapshot(1200))
+        assertEquals(before, link.hudSnapshot(1200, store.clusterRoute(1200)))
+    }
     @Test fun activeLinkClearsAnUnavailableSegmentAndKeepsTheReportedTripDistance() {
         val state = AmapLinkNavigationState()
         val token = state.begin()

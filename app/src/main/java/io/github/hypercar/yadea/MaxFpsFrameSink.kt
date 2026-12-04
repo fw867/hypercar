@@ -9,9 +9,12 @@ internal class MaxFpsFrameSink(
     maxFps: Int,
     private val clock: () -> Long = System::nanoTime,
 ) {
+    data class Frame(val bytes: ByteArray, val generation: Long)
+
     private val intervalNs = 1_000_000_000L / maxFps.coerceIn(1, 30)
     private var nextAllowedNs = Long.MIN_VALUE
     private var pending: ByteArray? = null
+    @Volatile private var generation = 0L
 
     @Synchronized
     fun offer(frame: ByteArray) {
@@ -19,17 +22,20 @@ internal class MaxFpsFrameSink(
     }
 
     @Synchronized
-    fun take(): ByteArray? {
+    fun take(): Frame? {
         val now = clock()
         if (now < nextAllowedNs) return null
         val frame = pending ?: return null
         pending = null
         nextAllowedNs = now + intervalNs
-        return frame
+        return Frame(frame, generation)
     }
+
+    fun isCurrent(frame: Frame): Boolean = generation == frame.generation
 
     @Synchronized
     fun clear() {
+        generation++
         pending = null
     }
 }

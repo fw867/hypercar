@@ -13,27 +13,28 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import io.github.hypercar.R
 
 /** Real partial/final results only; no placeholder transcription or command execution. */
 @Composable
 fun CarSpeechPanel(modifier: Modifier = Modifier) {
     val state by CarSpeechValidation.state.collectAsState()
-    if (state.message.isEmpty()) return
+    val message = state.message ?: return
     Surface(modifier = modifier, shape = MaterialTheme.shapes.large, shadowElevation = 8.dp,
         color = MaterialTheme.colorScheme.surface) {
         Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
             Row(Modifier.fillMaxWidth()) {
-                Text("语音字幕验证", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                TextButton(onClick = { CarSpeechValidation.cancel() }) { Text(if (state.active) "取消" else "关闭") }
+                Text(carString(R.string.car_speech_verification), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                TextButton(onClick = { CarSpeechValidation.cancel() }) { Text(if (state.active) carString(R.string.car_cancel) else carString(R.string.car_close)) }
             }
             val context = androidx.compose.ui.platform.LocalContext.current
             if (state.final && !state.active) TextButton(onClick = { CarSpeechValidation.sendFinalText(context) }) {
-                Text("交给手机小爱")
+                Text(carString(R.string.car_send_to_xiaoai))
             }
-            Text(state.message, style = MaterialTheme.typography.bodyMedium)
+            Text(message.localized(), style = MaterialTheme.typography.bodyMedium)
             if (state.text.isNotEmpty()) Text(state.text, style = MaterialTheme.typography.headlineSmall,
                 modifier = Modifier.padding(top = 8.dp))
-            if (state.bytesWritten > 0) Text("已提交车机音频 ${state.bytesWritten / 32} 毫秒；不代表识别器已采用",
+            if (state.bytesWritten > 0) Text(carString(R.string.car_audio_submitted, state.bytesWritten / 32),
                 style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
         }
     }

@@ -2,6 +2,7 @@ package io.github.hypercar.carui
 
 import android.content.Context
 import android.os.SystemClock
+import io.github.hypercar.R
 
 enum class MapPresentation(val mode: Int) { CARD(2), FULLSCREEN(1) }
 
@@ -27,10 +28,10 @@ internal fun amapStartArguments(displayId: Int, presentation: MapPresentation, e
     }
 }
 
-enum class MapProvider(val id: String, val label: String, val packageName: String) {
-    AMAP("amap", "高德地图", "com.autonavi.minimap"),
-    BAIDU("baidu", "百度地图", "com.baidu.BaiduMap"),
-    GOOGLE("google", "Google 地图", "com.google.android.apps.maps");
+enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelRes: Int, val packageName: String) {
+    AMAP("amap", R.string.car_amap, "com.autonavi.minimap"),
+    BAIDU("baidu", R.string.car_baidu_maps, "com.baidu.BaiduMap"),
+    GOOGLE("google", R.string.car_google_maps, "com.google.android.apps.maps");
 
     internal val usesCarInterface: Boolean get() = this != GOOGLE
 
@@ -65,7 +66,6 @@ internal fun hasResumedUcarActivity(summary: String, displayId: Int): Boolean {
 }
 
 object MapApps {
-    internal const val INSTALL_HINT = "请在手机安装高德地图、百度地图或 Google 地图"
     private const val NAVIGATION_PACKAGE_CHECK_MS = 1_000L
     private data class InstalledMaps(val providers: List<MapProvider>, val checkedAt: Long)
     @Volatile private var installedMaps: InstalledMaps? = null

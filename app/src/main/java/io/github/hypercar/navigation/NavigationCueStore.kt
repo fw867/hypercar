@@ -2,10 +2,17 @@ package io.github.hypercar.navigation
 
 internal data class TimedNavigationCue(val cue: NavigationCue, val updatedAt: Long)
 
+internal data class AmapNotificationScope(val groupKey: String, val channelId: String)
+
 /** A removed notification or a late callback from a previous session cannot revive an old arrow. */
 internal class NavigationCueStore(private val maxAgeMillis: Long = 90_000L) {
     private data class Entry(
         val key: String, val sample: TimedNavigationCue, val routeGeneration: Long?, val notificationPostTime: Long?,
+        val scope: AmapNotificationScope?,
+    )
+    private data class PostedRestriction(
+        val key: String, val scope: AmapNotificationScope?, val postTime: Long, val updatedAt: Long,
+        val rule: AmapTurnRestriction,
     )
     private data class NotificationGuidance(val cue: NavigationCue, val furthestDistance: Long?) {
         fun sameTurn(other: NavigationCue): Boolean =
@@ -41,8 +48,57 @@ internal class NavigationCueStore(private val maxAgeMillis: Long = 90_000L) {
     private var notificationGuidance: NotificationGuidance? = null
     private var previousNotificationGuidance: NotificationGuidance? = null
     private val retiredNotificationKeys = LinkedHashMap<String, RetiredNotification>()
+    private val postedRestrictions = mutableSetOf<PostedRestriction>()
+
     @Synchronized fun generation(): Long = generation
-    @Synchronized fun put(generation: Long, key: String, cue: NavigationCue, updated: Long, postTime: Long? = null): Boolean {
+
+    @Synchronized fun applyAmapNotice(
+        generation: Long, key: String, postTime: Long, updatedAt: Long, now: Long,
+        notice: AmapNavigationNotice, fromActiveSnapshot: Boolean, scope: AmapNotificationScope? = null,
+    ): Boolean {
+        if (generation != this.generation || now - updatedAt !in 0..maxAgeMillis) return false
+        postedRestrictions.removeAll { now - it.updatedAt > maxAgeMillis }
+        if (key !in retiredNotificationKeys) {
+            for (rule in notice.restrictions) postedRestrictions += PostedRestriction(key, scope, postTime, updatedAt, rule)
+        }
+        // An active-notification snapshot is read newest first. Retain the warning's
+        // post time across reconnects even when Android has already removed it.
+        if (entry?.let(::isProhibited) == true) entry = null
+        if (disconnectedEntry?.let(::isProhibited) == true) disconnectedEntry = null
+        val cue = notice.cue
+        if (cue == null) {
+            // Warning-only posts invalidate matching arrows above. They do not replace
+            // an earlier turn on the same key when the warning refers to another junction.
+            if (!notice.warningOnly) {
+                hideSample(key, postTime)
+                return false
+            }
+            val retained = disconnectedEntry?.takeIf { fromActiveSnapshot && it.key == key && it.scope == scope }
+            val retainedPostTime = retained?.notificationPostTime ?: return false
+            return postTime >= retainedPostTime &&
+                restoreActiveNotification(generation, key, retained.sample.cue, retainedPostTime, now, scope)
+        }
+        if (isProhibited(cue, key, scope, postTime)) return false
+        return fromActiveSnapshot && restoreActiveNotification(generation, key, cue, postTime, now, scope) ||
+            put(generation, key, cue, updatedAt, postTime, scope)
+    }
+
+    private fun isProhibited(entry: Entry): Boolean =
+        entry.notificationPostTime?.let { isProhibited(entry.sample.cue, entry.key, entry.scope, it) } == true
+
+    private fun isProhibited(cue: NavigationCue, key: String, scope: AmapNotificationScope?, postTime: Long): Boolean {
+        return cue.state == 1 && postedRestrictions.any { warning ->
+            val sameNotification = key == warning.key
+            warning.rule.matches(cue, sameNotification) &&
+                (sameNotification && postTime <= warning.postTime ||
+                    scope != null && scope == warning.scope && postTime < warning.postTime)
+        }
+    }
+
+    @Synchronized fun put(
+        generation: Long, key: String, cue: NavigationCue, updated: Long,
+        postTime: Long? = null, scope: AmapNotificationScope? = null,
+    ): Boolean {
         // Notifications can replay an earlier post. A stamped cue comes from the ordered
         // CarWith worker and can legitimately follow stop/restart in the same clock tick.
         if (generation != this.generation || updated < routeUpdatedAt ||
@@ -116,7 +172,7 @@ internal class NavigationCueStore(private val maxAgeMillis: Long = 90_000L) {
         routeUpdatedAt = updated
         if (postTime != null) notificationPostTime = postTime
         disconnectedEntry = null
-        entry = Entry(key, TimedNavigationCue(cue, updated), cue.routeGeneration ?: guidanceGeneration ?: priorGeneration, postTime)
+        entry = Entry(key, TimedNavigationCue(cue, updated), cue.routeGeneration ?: guidanceGeneration ?: priorGeneration, postTime, scope)
         return true
     }
 
@@ -129,10 +185,6 @@ internal class NavigationCueStore(private val maxAgeMillis: Long = 90_000L) {
             retiredNotificationKeys[key] = retired.copy(postTime = postTime, removed = true)
         }
         hideSample(key, postTime)
-    }
-
-    @Synchronized fun hide(generation: Long, key: String, postTime: Long) {
-        if (generation == this.generation) hideSample(key, postTime)
     }
 
     private fun hideSample(key: String, postTime: Long?) {
@@ -169,11 +221,13 @@ internal class NavigationCueStore(private val maxAgeMillis: Long = 90_000L) {
         disconnectedEntry = active
     }
 
-    @Synchronized fun restoreActiveNotification(generation: Long, key: String, cue: NavigationCue, postTime: Long, now: Long): Boolean {
+    @Synchronized fun restoreActiveNotification(
+        generation: Long, key: String, cue: NavigationCue, postTime: Long, now: Long, scope: AmapNotificationScope? = null,
+    ): Boolean {
         val active = disconnectedEntry ?: return false
         if (generation != this.generation || active.key != key || active.notificationPostTime != postTime ||
             postTime != notificationPostTime || cue != active.sample.cue || now - active.sample.updatedAt !in 0..maxAgeMillis) return false
-        entry = active
+        entry = active.copy(scope = scope)
         disconnectedEntry = null
         currentRouteObserved = true
         return true

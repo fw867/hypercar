@@ -2,7 +2,6 @@ package io.github.hypercar.carui
 
 import android.content.Context
 import android.graphics.Rect
-import android.os.Looper
 import android.os.SystemClock
 import android.view.FocusFinder
 import android.view.KeyEvent
@@ -34,11 +33,13 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
     }
     private val content = ComposeView(context).apply {
         setContent {
-            HyperCarTheme {
-                Box(Modifier.fillMaxSize()) {
-                    CarHomeScreen()
-                    CarSpeechPanel(Modifier.align(Alignment.TopCenter).fillMaxWidth(0.8f).padding(top = 16.dp))
-                    CarHomeCallPopup(this@CarHomeWindow, Modifier.fillMaxSize())
+            ProvideCarStringResources {
+                HyperCarTheme {
+                    Box(Modifier.fillMaxSize()) {
+                        CarHomeScreen()
+                        CarSpeechPanel(Modifier.align(Alignment.TopCenter).fillMaxWidth(0.8f).padding(top = 16.dp))
+                        CarHomeCallPopup(this@CarHomeWindow, Modifier.fillMaxSize())
+                    }
                 }
             }
         }
@@ -126,16 +127,5 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
         @Volatile var current: CarHomeWindow? = null
             private set
 
-        fun dispatchYadeaTouch(action: Int, x: Int, y: Int): Boolean {
-            val home = current?.takeIf { it.displayId == CarUiCaster.currentDisplayId } ?: return false
-            val frame = CarTouchFrame.fromNative(action, intArrayOf(0, x, y)) ?: return false
-            fun dispatch() {
-                if (current === home && home.displayId == CarUiCaster.currentDisplayId && home.root.isAttachedToWindow) {
-                    home.dispatchCarTouch(frame)
-                }
-            }
-            if (Looper.myLooper() == Looper.getMainLooper()) dispatch() else home.root.post(::dispatch)
-            return true
-        }
     }
 }
