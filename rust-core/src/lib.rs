@@ -213,6 +213,11 @@ pub(crate) fn emit_hid_log(line: &str) {
     notify_log_listener(line);
 }
 
+/// Authentication diagnostics are written to logcat and disk by the Android log worker.
+pub(crate) fn emit_auth_log(line: &str) {
+    notify_log_listener(line);
+}
+
 fn notify_log_listener(line: &str) {
     call_listener("onLog", |env, obj| {
         env.with_local_frame(16, |env| {
@@ -676,14 +681,14 @@ fn call_listener(method: &str, f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::err
     let _ = with_env(|env| f(env, global.as_obj()));
 }
 
-fn verify_mfi_sap(certificate: &[u8], transcript: &[u8; 64], signature: &[u8]) -> bool {
-    let mut verified = false;
+fn verify_mfi_sap(certificate: &[u8], transcript: &[u8; 64], signature: &[u8]) -> Option<bool> {
+    let mut verified = None;
     call_listener("verifyMfiSap", |env, obj| env.with_local_frame(3, |env| {
         let certificate = env.byte_array_from_slice(certificate)?;
         let transcript = env.byte_array_from_slice(transcript)?;
         let signature = env.byte_array_from_slice(signature)?;
-        verified = env.call_method(obj, "verifyMfiSap", "([B[B[B)Z",
-            &[(&certificate).into(), (&transcript).into(), (&signature).into()])?.z()?;
+        verified = Some(env.call_method(obj, "verifyMfiSap", "([B[B[B)Z",
+            &[(&certificate).into(), (&transcript).into(), (&signature).into()])?.z()?);
         Ok(())
     }));
     verified

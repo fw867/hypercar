@@ -126,8 +126,9 @@ object HyperCarRepo {
     val snapshots: StateFlow<SessionSnapshot> = _snapshots.asStateFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val mediaLog = MediaDiagnosticLog { writeLog(it) }
-    private val hfpLog = MediaDiagnosticLog(overflowLabel = "HFP-TIMELINE coverage=unknown") { writeLog(it) }
+    private val mediaLog = MediaDiagnosticLog(write = ::writeLog)
+    private val hfpLog = MediaDiagnosticLog(overflowLabel = "HFP-TIMELINE coverage=unknown", write = ::writeLog)
+    private val authenticationLog = MediaDiagnosticLog(overflowLabel = "AUTH-LOG", eventClock = System::currentTimeMillis, write = ::writeLog)
     private val hfpTimeline = io.github.hypercar.bluetooth.CarHfpTimeline(scope, hfpLog::offer, mediaLog::tryOffer)
     internal fun noteHfpIap2CallState(id: Long, state: String) = hfpTimeline.iap2CallState(id, state)
     private val mediaSummaryWrites = Channel<Unit>(Channel.CONFLATED)
@@ -653,6 +654,7 @@ object HyperCarRepo {
             mediaSummaryStore = summaries
             scope.launch { mediaLog.run() }
             scope.launch { hfpLog.run() }
+            scope.launch { authenticationLog.run() }
             scope.launch {
                 for (signal in mediaSummaryWrites) {
                     runCatching { summaries.save(connectionDiagnostics.mediaSummaries()) }
@@ -6512,14 +6514,14 @@ object HyperCarRepo {
      * 故障就是 0.6s 灌了 300 行；有了限流，环形缓冲能把真正的上下文留下来。
      */
     fun log(line: String) {
-        if (MediaDiagnosticLog.queuesInputLine(line)) {
-            mediaLog.offer(line)
-        } else {
-            writeLog(line)
+        when {
+            MediaDiagnosticLog.queuesAuthenticationLine(line) -> authenticationLog.offer(line)
+            MediaDiagnosticLog.queuesInputLine(line) -> mediaLog.offer(line)
+            else -> writeLog(line)
         }
     }
 
-    private fun writeLog(line: String) {
+    private fun writeLog(line: String, eventWallMs: Long? = null) {
         val now = SystemClock.elapsedRealtime()
         var folded = 0
         var overBudget = false
@@ -6542,7 +6544,7 @@ object HyperCarRepo {
         if (overBudget) return
         android.util.Log.i("HyperCar", line)
         if (!logRecording) return // 记录开关关闭：丢弃（logcat 仍写，adb 可查）
-        val stamp = logTimeFormat.get()?.format(java.util.Date()) ?: ""
+        val stamp = logTimeFormat.get()?.format(java.util.Date(eventWallMs ?: System.currentTimeMillis())) ?: ""
         appendDiskLog("$stamp  $line")
         _snapshots.update { s ->
             val extra =
@@ -6707,6 +6709,7 @@ object HyperCarRepo {
     fun exportLogs() {
         scope.launch {
             io.github.hypercar.spike.SpikeShell.flushCallAudioDiagnosticsForExport(::log)
+            authenticationLog.flush()
             mediaLog.flush()
             hfpLog.flush()
             val logs = withContext(Dispatchers.IO) {

@@ -39,7 +39,7 @@ object RustCoreBridge {
         fun onState(state: String, detail: String)
 
         fun verifyMfiSap(certificate: ByteArray, transcript: ByteArray, signature: ByteArray): Boolean =
-            io.github.hypercar.iap2.Mfi3AccessoryVerifier.verifySap(certificate, transcript, signature)
+            io.github.hypercar.iap2.Mfi3AccessoryVerifier.verifySap(certificate, transcript, signature, ::onLog)
 
         fun onLog(line: String)
         fun onCarWithReopen(attempt: Long, startup: Boolean) {}

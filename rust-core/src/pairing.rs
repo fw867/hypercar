@@ -263,9 +263,9 @@ impl PairSetupClient {
         verified.extend_from_slice(receiver_key);
         let valid = crypto::ed25519_verify(&receiver_public, &verified, &signature_array);
         log(&format!(
-            "pair-setup: 接收端身份 id={} pub={}… 签名校验={}",
+            "pair-setup: 接收端身份 id={} key_fp={} 签名校验={}",
             String::from_utf8_lossy(receiver_id),
-            hex_prefix(receiver_key, 8),
+            receiver_key_fingerprint(&receiver_public),
             valid
         ));
         if !valid { return Err(RECEIVER_PROOF_REJECTED.into()); }
@@ -357,8 +357,16 @@ impl PairVerifyClient {
             .get(&tlv8::TYPE_ENCRYPTED_DATA)
             .ok_or_else(|| "pair-verify M2 缺少 encryptedData".to_string())?;
 
+        // Keep the same terminal error for every rejected proof. The diagnostic only
+        // describes the failed check and never contains peer data or key material.
+        let reject_proof = |category, reason| {
+            log(&format!("pair-verify M2: receiver proof rejected category={category} reason={reason}"));
+            RECEIVER_PROOF_REJECTED.to_owned()
+        };
         let shared = ephemeral.shared(&receiver_ephemeral);
-        if shared == [0; 32] { return Err(RECEIVER_PROOF_REJECTED.into()); }
+        if shared == [0; 32] {
+            return Err(reject_proof("decrypt_failed", "x25519_zero_shared_secret"));
+        }
         let encryption_key = crypto::hkdf_sha512(
             &shared,
             b"Pair-Verify-Encrypt-Salt",
@@ -370,24 +378,28 @@ impl PairVerifyClient {
             &crypto::nonce_label("PV-Msg02"),
             encrypted,
             &[],
-        ).map_err(|_| RECEIVER_PROOF_REJECTED)?;
+        ).map_err(|_| reject_proof("decrypt_failed", "aead_open"))?;
         let inner = tlv8::decode(&inner_bytes);
         let receiver_id = inner
             .get(&tlv8::TYPE_IDENTIFIER)
             .filter(|id| !id.is_empty() && id.len() <= 256)
-            .ok_or(RECEIVER_PROOF_REJECTED)?;
+            .ok_or_else(|| reject_proof("identity_fields_invalid", "receiver_identifier"))?;
         let receiver_signature = inner
             .get(&tlv8::TYPE_SIGNATURE)
-            .ok_or(RECEIVER_PROOF_REJECTED)?;
+            .ok_or_else(|| reject_proof("identity_fields_invalid", "receiver_signature_missing"))?;
 
         let mut signed = Vec::with_capacity(receiver_ephemeral.len() + receiver_id.len() + ephemeral.public.len());
         signed.extend_from_slice(&receiver_ephemeral);
         signed.extend_from_slice(receiver_id);
         signed.extend_from_slice(&ephemeral.public);
         let receiver = ReceiverProof::new(receiver_id.clone(), signed, receiver_signature.clone());
-        if receiver_signature.len() != 64 { return Err(RECEIVER_PROOF_REJECTED.into()); }
+        if receiver_signature.len() != 64 {
+            return Err(reject_proof("identity_fields_invalid", "receiver_signature_length"));
+        }
         if let Some(static_public) = receiver_static_public {
-            if !receiver.verifies(static_public) { return Err(RECEIVER_PROOF_REJECTED.into()); }
+            if !receiver.verifies(static_public) {
+                return Err(reject_proof("signature_invalid", "receiver_signature_mismatch"));
+            }
             log("pair-verify: receiver signature verified");
         }
 
@@ -464,9 +476,9 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// 日志用前缀 hex（如取公钥前 8 字节 → 16 个 hex 字符，同 Kotlin toHexString().take(16)）。
-fn hex_prefix(bytes: &[u8], max_bytes: usize) -> String {
-    bytes_to_hex(&bytes[..bytes.len().min(max_bytes)])
+/// Stable diagnostic fingerprint, separate from the credential filename and verification key.
+pub(crate) fn receiver_key_fingerprint(key: &[u8; 32]) -> String {
+    bytes_to_hex(&crypto::sha512(&[key])[..8])
 }
 
 fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
@@ -499,12 +511,31 @@ fn validate_pair_reply(operation: &str, reply: &std::collections::HashMap<u8, Ve
 #[cfg(test)]
 mod verify_tests {
     use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy)]
+    enum M2Fault {
+        ZeroSharedSecret,
+        InvalidCiphertext,
+        MissingIdentifier,
+        MissingSignature,
+        ShortSignature,
+    }
 
     struct Receiver {
         signing: Ed25519KeyPair,
         reject: bool,
         ephemeral: X25519KeyPair,
         shared: Option<[u8; 32]>,
+        m2_fault: Option<M2Fault>,
+        saw_m3: bool,
+    }
+
+    impl Receiver {
+        fn new() -> Self {
+            Self { signing: Ed25519KeyPair::generate(), reject: false, ephemeral: X25519KeyPair::generate(),
+                shared: None, m2_fault: None, saw_m3: false }
+        }
     }
 
     impl TlvTransport for Receiver {
@@ -516,19 +547,29 @@ mod verify_tests {
                 let shared = self.ephemeral.shared(&peer);
                 self.shared = Some(shared);
                 let key = crypto::hkdf_sha512(&shared, b"Pair-Verify-Encrypt-Salt", b"Pair-Verify-Encrypt-Info", 32);
-                let inner = tlv8::encode(&[
+                let mut fields = vec![
                     Item { t: tlv8::TYPE_IDENTIFIER, v: b"test-receiver".to_vec() },
                     Item { t: tlv8::TYPE_SIGNATURE, v: self.signing.sign(&[
                         self.ephemeral.public.as_slice(), b"test-receiver", &peer,
                     ].concat()).to_vec() },
-                ]);
+                ];
+                match self.m2_fault {
+                    Some(M2Fault::MissingIdentifier) => { fields.remove(0); }
+                    Some(M2Fault::MissingSignature) => { fields.pop(); }
+                    Some(M2Fault::ShortSignature) => fields[1].v.truncate(63),
+                    _ => {}
+                }
+                let mut encrypted = crypto::chacha_seal(&key, &crypto::nonce_label("PV-Msg02"), &tlv8::encode(&fields), &[]);
+                if matches!(self.m2_fault, Some(M2Fault::InvalidCiphertext)) { encrypted[0] ^= 1; }
+                let public = if matches!(self.m2_fault, Some(M2Fault::ZeroSharedSecret)) { [0; 32] } else { self.ephemeral.public };
                 Ok(tlv8::encode(&[
                     Item { t: tlv8::TYPE_STATE, v: vec![2] },
-                    Item { t: tlv8::TYPE_PUBLIC_KEY, v: self.ephemeral.public.to_vec() },
-                    Item { t: tlv8::TYPE_ENCRYPTED_DATA, v: crypto::chacha_seal(&key, &crypto::nonce_label("PV-Msg02"), &inner, &[]) },
+                    Item { t: tlv8::TYPE_PUBLIC_KEY, v: public.to_vec() },
+                    Item { t: tlv8::TYPE_ENCRYPTED_DATA, v: encrypted },
                 ]))
             } else {
                 assert_eq!(request[&tlv8::TYPE_STATE], [3]);
+                self.saw_m3 = true;
                 let mut reply = vec![Item { t: tlv8::TYPE_STATE, v: vec![4] }];
                 if self.reject {
                     reply.push(Item { t: tlv8::TYPE_ERROR, v: vec![2] });
@@ -542,7 +583,7 @@ mod verify_tests {
     fn normal_pair_verification_requires_a_receiver_key() {
         let pair = Ed25519KeyPair::generate();
         let identity = ControllerIdentity { pairing_id: "controller".into(), private_key: pair.private, public_key: pair.public };
-        let mut receiver = Receiver { signing: Ed25519KeyPair::generate(), reject: false, ephemeral: X25519KeyPair::generate(), shared: None };
+        let mut receiver = Receiver::new();
         assert!(PairVerifyClient::run(&identity, &mut receiver, None, &|_| {}).is_err());
         assert!(receiver.shared.is_none());
     }
@@ -551,9 +592,34 @@ mod verify_tests {
     fn a_bad_signature_against_a_known_receiver_key_cannot_reach_m3() {
         let pair = Ed25519KeyPair::generate();
         let identity = ControllerIdentity { pairing_id: "controller".into(), private_key: pair.private, public_key: pair.public };
-        let mut receiver = Receiver { signing: Ed25519KeyPair::generate(), reject: false, ephemeral: X25519KeyPair::generate(), shared: None };
-        let err = PairVerifyClient::run(&identity, &mut receiver, Some(&pair.public), &|_| {}).err();
-        assert_eq!(err.as_deref(), Some(RECEIVER_PROOF_REJECTED));
+        let mut receiver = Receiver::new();
+        assert_m2_diagnosis(&identity, &mut receiver, pair.public, "signature_invalid", "receiver_signature_mismatch");
+    }
+
+    #[test]
+    fn pair_verify_m2_diagnoses_ciphertext_and_identity_field_failures() {
+        let pair = Ed25519KeyPair::generate();
+        let identity = ControllerIdentity { pairing_id: "controller".into(), private_key: pair.private, public_key: pair.public };
+        for (fault, category, reason) in [
+            (M2Fault::ZeroSharedSecret, "decrypt_failed", "x25519_zero_shared_secret"),
+            (M2Fault::InvalidCiphertext, "decrypt_failed", "aead_open"),
+            (M2Fault::MissingIdentifier, "identity_fields_invalid", "receiver_identifier"),
+            (M2Fault::MissingSignature, "identity_fields_invalid", "receiver_signature_missing"),
+            (M2Fault::ShortSignature, "identity_fields_invalid", "receiver_signature_length"),
+        ] {
+            let mut receiver = Receiver { m2_fault: Some(fault), ..Receiver::new() };
+            let receiver_key = receiver.signing.public;
+            assert_m2_diagnosis(&identity, &mut receiver, receiver_key, category, reason);
+        }
+    }
+
+    fn assert_m2_diagnosis(identity: &ControllerIdentity, receiver: &mut Receiver,
+                           key: [u8; 32], category: &str, reason: &str) {
+        let logs = RefCell::new(Vec::new());
+        let error = PairVerifyClient::run(identity, receiver, Some(&key), &|line| logs.borrow_mut().push(line.to_owned())).unwrap_err();
+        assert_eq!(error, RECEIVER_PROOF_REJECTED);
+        assert!(!receiver.saw_m3);
+        assert_eq!(logs.into_inner(), [format!("pair-verify M2: receiver proof rejected category={category} reason={reason}")]);
     }
 
     #[test]
@@ -561,7 +627,7 @@ mod verify_tests {
         let pair = Ed25519KeyPair::generate();
         let identity = ControllerIdentity { pairing_id: "test-controller".into(), private_key: pair.private, public_key: pair.public };
         for reject in [true, false] {
-            let mut receiver = Receiver { signing: Ed25519KeyPair::generate(), reject, ephemeral: X25519KeyPair::generate(), shared: None };
+            let mut receiver = Receiver { reject, ..Receiver::new() };
             let receiver_key = receiver.signing.public;
             let result = PairVerifyClient::run(&identity, &mut receiver, Some(&receiver_key), &|_| {});
             if reject {

@@ -833,6 +833,9 @@ class WifiIap2ProtocolTest {
         assertEquals(20, Iap2Csm.parseParams(request.body).single().value.size)
         car.protocol.takeSocketWrites().forEach { car.protocol.socketWriteFinished(it.ticket, car.time) }
         assertEquals(listOf(0xaa04), car.message(0xaa03, Iap2Csm.param(0, ByteArray(128))).map { it.messageId })
+        assertTrue(car.logs.any { "algorithm=RSA-PKCS1-SHA1" in it && "certificateFp=" in it })
+        assertTrue(car.logs.any { "signatureBytes=128 expectedSignatureBytes=128" in it })
+        assertTrue(car.logs.any { it.startsWith("AUTH AA03 stage=challenge_signature") && "result=rejected" in it })
         assertFalse(car.protocol.ready)
         assertFalse(car.transportReadiness.contains(true))
     }
@@ -947,8 +950,12 @@ class WifiIap2ProtocolTest {
 
         assertTrue(car.message(0xaa03, signed).none { it.messageId == 0xaa05 })
         assertFalse(car.protocol.ready)
+        assertTrue(car.logs.any { it.startsWith("AUTH AA03 deferred reason=await_aa02_write") })
+        assertFalse(car.logs.any { it.startsWith("AUTH AA03 signature=verified") })
         car.protocol.socketWriteFinished(writes.single().ticket, car.time)
         assertEquals(0xaa05, messages(split(car.protocol.advance(car.time))).first().messageId)
+        assertTrue(car.logs.any { it.startsWith("AUTH AA02 write confirmed") })
+        assertTrue(car.logs.any { it.startsWith("AUTH AA03 signature=verified") })
     }
 
     @Test fun motorcycleUsingBmwProtocolRetainsItsChallengeResponseCompatibility() {

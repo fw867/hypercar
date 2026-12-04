@@ -175,7 +175,7 @@ internal class WifiIap2Protocol(
     private var challengeAckWatermark: Int? = null
     private var challengeWritten = false
     private var challengeResponsePendingWrite: ByteArray? = null
-    private data class PendingProof(val verifier: MfiAccessoryProof, val challenge: ByteArray)
+    private data class PendingProof(val verifier: MfiAccessoryProof, val challenge: ByteArray, val submittedAt: Long)
     private var pendingProof: PendingProof? = null
     private data class AuthenticationFailure(val reason: String, val deadline: Long, var written: Boolean = false)
     private var authenticationFailure: AuthenticationFailure? = null
@@ -710,13 +710,16 @@ internal class WifiIap2Protocol(
             0xaa01 -> if (phase == "CERTIFICATE") {
                 val certificate = Iap2Csm.nonEmptyParameter(frame.body, 0)
                 if (certificate == null) {
+                    log("AUTH AA01 stage=certificate_parameter result=rejected bodyBytes=${frame.body.size}")
                     fail("empty certificate")
                     return
                 }
                 val certificateParamBytes = certificate.value.size + Iap2Csm.PARAM_HEADER_BYTES
+                val certificateFields = Mfi3AccessoryVerifier.certificateFields(certificate.value)
                 val verifier = try {
                     verifyAccessory(frame.body)
                 } catch (error: IOException) {
+                    log("AUTH AA01 ${Mfi3AccessoryVerifier.failureFields(error, "certificate_parameter")} result=rejected $certificateFields")
                     return rejectAuthentication("MFi certificate rejected: ${error.message}")
                 }
                 val challengeSize = verifier.challengeSize
@@ -725,13 +728,16 @@ internal class WifiIap2Protocol(
                 nextWaitLog = now + 2_000
                 val challenge = nonce(challengeSize)
                 require(challenge.size == challengeSize)
-                pendingProof = PendingProof(verifier, challenge)
-                log("AUTH AA02 selected certificateParamBytes=$certificateParamBytes challengeBytes=$challengeSize")
+                pendingProof = PendingProof(verifier, challenge, now)
+                log("AUTH AA02 selected certificateParamBytes=$certificateParamBytes challengeBytes=$challengeSize " +
+                    "certificate-chain=verified algorithm=${verifier.algorithm ?: "unknown"} $certificateFields")
                 send(0xaa02, Iap2Csm.param(0, challenge))
             }
             0xaa03 -> if (phase == "CHALLENGE") {
                 challengeResponseReceived = true
-                log("AUTH AA03 received $challengeDiagnostic")
+                val signatureFields = Mfi3AccessoryVerifier.responseFields(frame.body, pendingProof?.verifier?.signatureSize)
+                val elapsed = pendingProof?.let { now - it.submittedAt } ?: "unknown"
+                log("AUTH AA03 received $challengeDiagnostic $signatureFields elapsedSinceSubmitMs=$elapsed")
                 if (requireBmwChallengeProof && !responseAcknowledgesChallenge(acknowledgement)) {
                     log("AUTH AA03 ignored without AA02 acknowledgement on its first fragment")
                     return
@@ -740,8 +746,10 @@ internal class WifiIap2Protocol(
                     fail("invalid challenge response parameter")
                     return
                 }
-                if (requireBmwChallengeProof && !challengeWritten) challengeResponsePendingWrite = frame.body
-                else acceptChallengeResponse(frame.body)
+                if (requireBmwChallengeProof && !challengeWritten) {
+                    challengeResponsePendingWrite = frame.body
+                    log("AUTH AA03 deferred reason=await_aa02_write $challengeDiagnostic")
+                } else acceptChallengeResponse(frame.body)
             }
             0xaa04, 0x1d03 -> fail("peer rejected id=0x${id.toString(16)}")
             // Unknown payloads still receive the link ACK.
@@ -762,8 +770,10 @@ internal class WifiIap2Protocol(
         try {
             proof.verifier.verify(proof.challenge, body)
         } catch (error: IOException) {
+            log("AUTH AA03 ${Mfi3AccessoryVerifier.failureFields(error, "challenge_signature")} result=rejected elapsedSinceSubmitMs=${now - proof.submittedAt}")
             return rejectAuthentication("MFi signature rejected: ${error.message}")
         }
+        log("AUTH AA03 signature=verified elapsedSinceSubmitMs=${now - proof.submittedAt}")
         send(0xaa05)
         if (failed) return
         authenticated = true
@@ -949,7 +959,10 @@ internal class WifiIap2Protocol(
                 else -> null
             }
             val onWritten: (() -> Unit)? = if (requireBmwChallengeProof && id == 0xaa02 && end == frame.size) {
-                { challengeWritten = true }
+                {
+                    challengeWritten = true
+                    log("AUTH AA02 write confirmed $challengeDiagnostic")
+                }
             } else null
             if (!engine.sendControl(frame.copyOfRange(offset, end), now, hudMessageId = hudMessageId,
                     onSequenceAssigned = onSequenceAssigned, onWritten = onWritten)) {

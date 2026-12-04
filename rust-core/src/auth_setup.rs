@@ -1,6 +1,6 @@
 //! BMW box MFi-SAP client exchange. SAP keys never replace HomeKit control/video keys.
 //! Wire format cross-checked against CatPlay auth_setup.rs and xiap2 firmware.
-use crate::{crypto::{X25519KeyPair, Aes128CtrStream}, rtsp::RtspChannel};
+use crate::{crypto::{X25519KeyPair, Aes128CtrStream}, emit_auth_log, rtsp::RtspChannel};
 use sha1::{Digest, Sha1};
 use std::{sync::Arc, time::{Duration, Instant}};
 
@@ -43,17 +43,28 @@ pub async fn run_with_policy(channel: &Arc<RtspChannel>, pairing_authenticated: 
     let key = X25519KeyPair::generate();
     let mut request = vec![1]; request.extend_from_slice(&key.public);
     let started = Instant::now();
-    crate::emit_log("AUTH-SETUP: start version=1 request=33B (fresh ephemeral key)");
+    emit_auth_log("AUTH-SETUP: start version=1 request=33B (fresh ephemeral key)");
     let reply = channel.request("POST", "/auth-setup", &request, "application/octet-stream", &[], Duration::from_secs(10))
         .await.map_err(|e| format!("auth-setup transport: {e}"))?;
     if pairing_authenticated && matches!(reply.status(), 404 | 501) {
-        crate::emit_log(&format!("AUTH-SETUP: endpoint absent status={}; authenticated pairing retained", reply.status()));
+        emit_auth_log(&format!("AUTH-SETUP: endpoint absent status={}; authenticated pairing retained", reply.status()));
         return Ok(());
     }
     if reply.status() != 200 { return Err(format!("auth-setup rejected status={}", reply.status())); }
-    let proof = decode(&key, &reply.body).map_err(|e| format!("auth-setup: {e}"))?;
-    if !crate::verify_mfi_sap(proof.certificate, &proof.transcript, &proof.signature) { return Err("auth-setup: MFi certificate or session signature rejected".into()); }
-    crate::emit_log(&format!("AUTH-SETUP: verified certificate and current exchange elapsed={}ms", started.elapsed().as_millis()));
+    let proof = decode(&key, &reply.body).map_err(|e| {
+        emit_auth_log(&format!("AUTH-SETUP: RTSP#{} stage=response_envelope result=rejected responseBytes={} elapsedMs={} reason={e}",
+            channel.trace_id(), reply.body.len(), started.elapsed().as_millis()));
+        format!("auth-setup: {e}")
+    })?;
+    emit_auth_log(&format!("AUTH-SETUP: RTSP#{} stage=response_envelope result=decoded certificateBytes={} signatureBytes={} transcriptBytes={} elapsedMs={}",
+        channel.trace_id(), proof.certificate.len(), proof.signature.len(), proof.transcript.len(), started.elapsed().as_millis()));
+    let verified = crate::verify_mfi_sap(proof.certificate, &proof.transcript, &proof.signature);
+    if verified.is_none() {
+        emit_auth_log(&format!("AUTH-SETUP: RTSP#{} stage=jni_callback result=unavailable elapsedMs={}",
+            channel.trace_id(), started.elapsed().as_millis()));
+    }
+    if verified != Some(true) { return Err("auth-setup: MFi certificate or session signature rejected".into()); }
+    emit_auth_log(&format!("AUTH-SETUP: verified certificate and current exchange elapsed={}ms", started.elapsed().as_millis()));
     Ok(())
 }
 

@@ -9,10 +9,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal class MediaDiagnosticLog(
     capacity: Int = 128,
     private val overflowLabel: String = "VIDEO-LOG",
-    private val write: suspend (String) -> Unit,
+    private val eventClock: (() -> Long)? = null,
+    private val write: suspend (String, Long?) -> Unit,
 ) {
     private sealed interface Entry {
-        data class Line(val text: String) : Entry
+        data class Line(val text: String, val eventWallMs: Long?) : Entry
         data class Barrier(val done: CompletableDeferred<Unit>) : Entry
     }
 
@@ -24,7 +25,7 @@ internal class MediaDiagnosticLog(
     }
 
     fun tryOffer(line: String): Boolean {
-        if (entries.trySend(Entry.Line(line)).isSuccess) return true
+        if (entries.trySend(Entry.Line(line, eventClock?.invoke())).isSuccess) return true
         dropped.incrementAndGet()
         return false
     }
@@ -32,9 +33,9 @@ internal class MediaDiagnosticLog(
     suspend fun run() {
         for (entry in entries) {
             val overflow = dropped.getAndSet(0)
-            if (overflow > 0) write("$overflowLabel: 队列已满，丢弃 $overflow 条诊断")
+            if (overflow > 0) write("$overflowLabel: 队列已满，丢弃 $overflow 条诊断", null)
             when (entry) {
-                is Entry.Line -> write(entry.text)
+                is Entry.Line -> write(entry.text, entry.eventWallMs)
                 is Entry.Barrier -> entry.done.complete(Unit)
             }
         }
@@ -49,6 +50,30 @@ internal class MediaDiagnosticLog(
     }
 
     companion object {
+        fun queuesAuthenticationLine(line: String): Boolean {
+            if (line.startsWith("PAIR: ") || line.startsWith("PAIR-EVIDENCE: ") || line.startsWith("AUTH-SETUP: ") ||
+                line.startsWith("AIRPLAY: saved receiver signature verified") ||
+                line.startsWith("AIRPLAY: ✓ pair-verify 完成")) return true
+            if (line.startsWith("HS#")) {
+                val message = line.substringAfter(" attempt=", "").substringAfter(' ', "")
+                return message.startsWith("MGU-AUTH: ") || message.startsWith("MFi RFCOMM ") ||
+                    message.startsWith("iap2 rx=0xaa") || message.startsWith("iap2 tx=0xaa") ||
+                    message.startsWith("iap2 MFi 挑战") ||
+                    message.substringBefore(' ') in bluetoothAuthEvents && " phase=MFI_EXCHANGE " in message
+            }
+            if (line.startsWith("WIFI-IAP#")) {
+                val message = line.substringAfter(": ", "")
+                return message.startsWith("AUTH ") || message.startsWith("FAILED MFi ") ||
+                    message.startsWith("READY MFi challenge") || " csm=0xaa0" in message ||
+                    message.substringBefore(' ') in wifiAuthEvents &&
+                    (" phase=CERTIFICATE " in message || " phase=CHALLENGE " in message)
+            }
+            return false
+        }
+
+        private val bluetoothAuthEvents = setOf("TX", "RX", "WAIT", "MATCH")
+        private val wifiAuthEvents = setOf("RX", "QUEUED", "WAIT")
+
         fun queuesInputLine(line: String): Boolean =
             line.startsWith("PHONE-HID: ") || line.startsWith("HID-INPUT: ") ||
                 line.startsWith("HID-KEY: ") || line.startsWith("HID-LAYOUT: ") ||

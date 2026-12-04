@@ -1263,40 +1263,55 @@ class Iap2SenderSession(
 
     private fun authenticateVerifiedBmwAccessory(ident: Iap2Messages.Identification?, deadline: Long) {
         val certificate = requestCertificate(ident, deadline)
+        val certificateFields = certificateDiagnostic(certificate)
         val key = try {
             verifyHardwareCertificate(certificate.frame.body)
         } catch (error: IOException) {
+            log("MGU-AUTH: AA01 ${Mfi3AccessoryVerifier.failureFields(error, "certificate_parameter")} result=rejected $certificateFields")
             rejectMfi(error)
         }
         val challenge = ByteArray(Mfi3AccessoryVerifier.challengeSize(key)).also(random::nextBytes)
-        log("MGU-AUTH: certificate-chain=verified key=${key.algorithm} challengeBytes=${challenge.size}")
+        val algorithm = Mfi3AccessoryVerifier.signatureAlgorithm(key)
+        log("MGU-AUTH: certificate-chain=verified key=${key.algorithm} algorithm=$algorithm challengeBytes=${challenge.size} $certificateFields")
+        val started = System.nanoTime()
         send(Iap2MessageIds.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge))
         val response = expectAnyOrNull(setOf(Iap2MessageIds.MFI_RESPONSE, Iap2MessageIds.MFI_AUTHENTICATION_FAILED),
             rescueDeadline(deadline, if (key is RSAPublicKey) 6_000L else 3_000L))
-            ?: rejectMfi(IOException("MFi 挑战应答超时"))
-        if (response.messageId == Iap2MessageIds.MFI_AUTHENTICATION_FAILED)
+        val elapsed = (System.nanoTime() - started) / 1_000_000L
+        if (response == null) {
+            log("MGU-AUTH: AA03 result=timeout elapsedSinceSubmitMs=$elapsed")
+            rejectMfi(IOException("MFi 挑战应答超时"))
+        }
+        if (response.messageId == Iap2MessageIds.MFI_AUTHENTICATION_FAILED) {
+            log("MGU-AUTH: AA04 peer_rejected elapsedSinceSubmitMs=$elapsed")
             throw IOException("MGU-AUTH: 对端报告认证失败")
+        }
+        val signatureFields = Mfi3AccessoryVerifier.responseFields(response.body, Mfi3AccessoryVerifier.signatureSize(key))
         try {
             Mfi3AccessoryVerifier.verifyResponse(key, challenge, response.body)
         } catch (error: IOException) {
+            log("MGU-AUTH: AA03 ${Mfi3AccessoryVerifier.failureFields(error, "challenge_signature")} result=rejected $signatureFields elapsedSinceSubmitMs=$elapsed")
             rejectMfi(error)
         }
+        log("MGU-AUTH: AA03 signature=verified $signatureFields elapsedSinceSubmitMs=$elapsed")
         send(Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED)
-        log("MGU-AUTH: signature=verified")
     }
 
     private fun authenticateCompatibility(ident: Iap2Messages.Identification?, identityText: String, deadline: Long) {
         val certificate = requestCertificate(ident, deadline)
+        val certificateFields = certificateDiagnostic(certificate)
         val receiverKey = MfiLengthMemory.receiverKey(identityText, receiverAddress)
         try {
             val verifier = try {
                 verifyAccessory(certificate.frame.body)
             } catch (error: IOException) {
+                log("iap2 rx=0xaa01 ${Mfi3AccessoryVerifier.failureFields(error, "certificate_parameter")} result=rejected $certificateFields")
                 rejectMfi(error)
             }
             val challenge = ByteArray(verifier.challengeSize).also(random::nextBytes)
+            val started = System.nanoTime()
             send(Iap2MessageIds.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge))
-            log("iap2 tx=0xaa02 challenge=${challenge.size}B certificate-chain=verified")
+            log("iap2 tx=0xaa02 challenge=${challenge.size}B certificate-chain=verified algorithm=${verifier.algorithm ?: "unknown"} $certificateFields")
             val history = MfiLengthMemory.load(context, receiverKey)
             val windowMillis = when {
                 challenge.size in history.silent && challenge.size != history.succeeded -> 1_500L
@@ -1305,14 +1320,18 @@ class Iap2SenderSession(
             }
             val response = expectAnyOrNull(setOf(Iap2MessageIds.MFI_RESPONSE, Iap2MessageIds.MFI_AUTHENTICATION_FAILED),
                 rescueDeadline(deadline, windowMillis))
+            val elapsed = (System.nanoTime() - started) / 1_000_000L
             if (response == null) {
-                log("iap2 MFi 挑战全部无应答")
+                log("iap2 MFi 挑战全部无应答 result=timeout elapsedSinceSubmitMs=$elapsed")
                 ensureActive("MFi 挑战超时")
                 channel.commitMfi { MfiLengthMemory.recordSilent(context, receiverKey, challenge.size) }
                 rejectMfi(IOException("MFi 挑战应答超时"))
             }
-            if (response.messageId == Iap2MessageIds.MFI_AUTHENTICATION_FAILED)
+            if (response.messageId == Iap2MessageIds.MFI_AUTHENTICATION_FAILED) {
+                log("iap2 rx=0xaa04 peer_rejected elapsedSinceSubmitMs=$elapsed")
                 throw IOException("对端报告 MFi 认证失败")
+            }
+            val signatureFields = Mfi3AccessoryVerifier.responseFields(response.body, verifier.signatureSize)
             try {
                 // BMW Apps can identify itself during the exchange. Retain its strict parameter parsing.
                 if (profile.id == HeadUnitProfiles.BMW_ID85.id && channel.peerControlVersion == 1 && verifiedAppsV1Required)
@@ -1320,9 +1339,10 @@ class Iap2SenderSession(
                         challenge, response.body)
                 else verifier.verify(challenge, response.body)
             } catch (error: IOException) {
+                log("iap2 rx=0xaa03 ${Mfi3AccessoryVerifier.failureFields(error, "challenge_signature")} result=rejected $signatureFields elapsedSinceSubmitMs=$elapsed")
                 rejectMfi(error)
             }
-            log("iap2 rx=0xaa03 signature=verified")
+            log("iap2 rx=0xaa03 signature=verified $signatureFields elapsedSinceSubmitMs=$elapsed")
             ensureActive("MFi 响应接收后")
             channel.commitMfi { MfiLengthMemory.recordSuccess(context, receiverKey, challenge.size) }
             if (usesId9MinimalBootstrap() && !certificate.cached) certificate.serial?.let { serial ->
@@ -1346,6 +1366,12 @@ class Iap2SenderSession(
         val serial: ByteArray?,
         val cached: Boolean = false,
     )
+
+    private fun certificateDiagnostic(certificate: CertificateExchange): String {
+        val source = if (certificate.cached) "cache" else "aa01"
+        val bytes = Iap2Csm.nonEmptyParameter(certificate.frame.body, 0)?.value
+        return "certificateSource=$source ${Mfi3AccessoryVerifier.certificateFields(bytes)}"
+    }
 
     /** A serial cache hit reuses a real certificate; a miss still fetches AA01 within the original deadline. */
     private fun requestCertificate(ident: Iap2Messages.Identification?, deadline: Long): CertificateExchange {

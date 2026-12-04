@@ -2,6 +2,7 @@ package io.github.hypercar.iap2
 
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 import java.security.KeyPairGenerator
@@ -47,10 +48,33 @@ class Mfi3AccessoryVerifierTest {
             }
             Mfi3AccessoryVerifier.verifySapSignature(pair.public, transcript, signature)
             val swapped = transcript.copyOfRange(32, 64) + transcript.copyOfRange(0, 32)
-            assertThrows(IOException::class.java) { Mfi3AccessoryVerifier.verifySapSignature(pair.public, swapped, signature) }
+            val mismatch = assertThrows(IOException::class.java) {
+                Mfi3AccessoryVerifier.verifySapSignature(pair.public, swapped, signature)
+            }
+            org.junit.Assert.assertEquals("stage=session_signature reason=mismatch",
+                Mfi3AccessoryVerifier.failureFields(mismatch, "session_signature"))
             assertFalse(Mfi3AccessoryVerifier.verifySap(leaf, transcript, signature))
             assertFalse(Mfi3AccessoryVerifier.verifySap(pair.public.encoded, transcript, signature))
         }
+    }
+
+    @Test fun sapDiagnosticsSeparateMalformedCertificateChainFailureAndSignatureLength() {
+        val leaf = javaClass.getResourceAsStream("/io/github/hypercar/iap2/mfi2-leaf.der")!!.use { it.readBytes() }
+        val changed = leaf.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
+        val transcript = ByteArray(64) { 0x42 }
+        val signature = ByteArray(3) { 0x17 }
+        val logs = mutableListOf<String>()
+        assertFalse(Mfi3AccessoryVerifier.verifySap(byteArrayOf(1, 2, 3), transcript, signature) { logs += it })
+        assertTrue(logs.single().contains("stage=certificate_parse"))
+        logs.clear()
+        assertFalse(Mfi3AccessoryVerifier.verifySap(changed, transcript, signature) { logs += it })
+        assertTrue(logs.single().contains("stage=certificate_chain"))
+        logs.clear()
+        assertFalse(Mfi3AccessoryVerifier.verifySap(leaf, transcript, signature) { logs += it })
+        assertTrue(logs[0].contains("stage=certificate_chain result=verified"))
+        assertTrue(logs[1].contains("stage=session_signature reason=length"))
+        assertTrue(logs[1].contains("transcriptBytes=64 signatureBytes=3 expectedSignatureBytes=128"))
+        assertFalse(logs.any { "42424242" in it || "171717" in it })
     }
 
     @Test fun signatureMustMatchBothCurrentChallengeAndLeafKey() {

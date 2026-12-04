@@ -48,7 +48,7 @@ BMW ID8.5 的 MGU 接收端没有返回通话控制端口时，继续桥接通�
 
 主音频泵使用专用线程 `hypercar-audio`，AAC 编码交给 `hypercar-aac`。编码输入和完成队列各有八项上限，实时 AAC 每个混音节拍最多发一个已完成的 AU。实时 AAC 普通 PCM 输入和 AU 按最早源节拍设 100 ms 的队列时效，到期分别在编码前和发送前淘汰。若 MediaCodec 内仍有过期输入，等新 PCM 凑够一个 AU 后重建编码器，保留新 AU 及剩余半帧的原时间戳。连续三个有效 AU 结束恢复状态。如果编码器已继续输出但连续三个 AU 依然过了实时队列时限，且旧输入仍积压，可以在距上次重建至少一秒后用新 AU 再次恢复。恢复期间按实际采样率限制待编码 AU 数量。编码前淘汰和编码后过期都会触发下一轮可混音媒体的 5 ms 淡入。带淡入起点的 AU 被丢弃时，下一次混音重新应用淡入。编码输入队列满时累计 `aac_queue_dropped_frames` 并推进采样时钟，音频资源转交后淘汰上一次授权的输入和结果。测试时可用 `AUDIO-THREAD` 和 `AUDIO-PACING` 的线程 ID 核对混音、发包与编码是否已分开。
 
-实时 PCM/type100 和 AAC/type102 在只漏一个 352 帧节拍、且媒体队列同时有补拍和当前拍时，最多追回一个块并保留原 RTP 采样位置。补拍以原节拍起算，最长允许 60 ms。这是发送端的保守期限，车机可有自己的播放截止时间。AAC 结果用提交时的采样位置，含过期补拍的整个 1024 帧 AU 会丢弃，后续 AU 仍使用各自原有时间戳。日志 `recovered_source_frames` 统计从 PCM 队列纳入恢复的帧，`expired_media_frames` 和 `expired_aac_frames` 分别统计淘汰的 PCM 和已编码 AAC 帧。
+实时 PCM/type100 和 AAC/type102 每次最多追回八个完整的 352 帧块，并为当前拍保留样本。每个补拍块按原定时刻计算 60 ms 截止时间，写入 UDP 前再检查一次。队列不足时优先保留当前块，长停顿后只把短队列中新收到的样本用于恢复。AAC 组帧时裁掉过期的前缀，对夹在有效样本之间的过期区间补静音。已编码的 1024 帧 AU 若包含过期块则整体丢弃，后续 AU 保留各自的 RTP 时间戳。车机可有自己的播放截止时间。`recovered_source_frames` 统计纳入恢复的源帧，`expired_media_frames` 和 `expired_aac_frames` 分别统计淘汰的 PCM 和丢弃的已编码 AAC 帧。
 
 `AUDIO-PACING` 的 `firstMediaMonoNs` 标记当前流首次有媒体 PCM 在混音队列中的时间。此前的漏拍记入 `startup_silence_recoveries`、`startup_silence_skipped_frames` 和 `startup_max_late_us`。此后的漏拍继续用 `recoveries`、`skipped_source_frames` 和 `max_late_us`，即使播放中途队列变空。`wake` 仍保留整个统计窗口的原始唤醒峰值。
 

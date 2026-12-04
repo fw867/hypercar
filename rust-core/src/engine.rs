@@ -846,8 +846,9 @@ async fn audio_pump(
     let mut audio_errors: u64 = 0;
     let mut mixed_generation = None;
     let mut rate_mark = std::time::Instant::now();
-    let mut mixed = [0i16; SPF * 4];
-    let mut pcm_recovery_aux = [0i32; SPF * 4];
+    const MAX_TICK_SAMPLES: usize = SPF * 2 * (1 + crate::audio_pacing::MAX_RECOVERY_BLOCKS);
+    let mut mixed = [0i16; MAX_TICK_SAMPLES];
+    let mut pcm_recovery_aux = [0i32; MAX_TICK_SAMPLES];
     let mut pacing = crate::audio_pacing::PacingTrace::new();
     let mut media_queue_trace = crate::audio_pacing::MediaQueueTrace::default();
     let mut realtime_flush_ack = auxiliary.realtime_flush_ack.subscribe();
@@ -1157,25 +1158,27 @@ async fn audio_pump(
                 let late = now.saturating_duration_since(scheduled);
                 let realtime = out.as_ref().is_some_and(|a| matches!(a.stream_type(), 100 | 102));
                 let mut ready_media = media_mix.len() / 2;
-                let recovered = if realtime && out.as_ref().is_some_and(AudioOut::owns_audio) {
-                    crate::audio_pacing::recoverable_source_frames(late, mix_rate, ready_media)
-                } else { 0 };
-                let skipped = missed - recovered;
                 let current_due = crate::audio_pacing::current_pcm_due(scheduled.into_std(), missed, mix_rate);
-                let recovery_deadline = (recovered != 0).then(||
-                    scheduled.into_std() + crate::audio_pacing::RECOVERY_DEADLINE);
+                let (recovered, skipped, discard, first_due) = if missed > 0 &&
+                    out.as_ref().is_some_and(|audio| audio.supports_main_recovery() && audio.owns_audio()) {
+                    let recent = if late >= crate::audio_pacing::RECOVERY_DEADLINE {
+                        media_queue_trace.recent_frames(ready_media, now.into_std())
+                    } else { 0 };
+                    let plan = crate::audio_pacing::plan_recovery(scheduled.into_std(), now.into_std(), mix_rate, ready_media, recent);
+                    (plan.recovered, plan.skipped, plan.discard, plan.first_due)
+                } else { (0, missed, missed.min(ready_media as u64) as usize, current_due) };
+                let recovery_deadline = (recovered != 0).then(|| first_due + crate::audio_pacing::RECOVERY_DEADLINE);
                 pacing.observe_tick(missed, skipped, late);
                 pacing.costs.wake.observe(crate::audio_pacing::StageSpan::from_end(
                     wake_ns, late.as_nanos(), crate::audio_pacing::thread_id()));
-                pacing.recovered += recovered;
+                pacing.recovered += recovered as u64;
                 let mut dropped_media = false;
                 if skipped>0 {
                     if realtime {
-                        let expired = skipped.min(ready_media as u64) as usize;
-                        media_mix.drain(..expired * 2);
-                        ready_media -= expired;
-                        pacing.expired_media += expired as u64;
-                        dropped_media = expired != 0;
+                        media_mix.drain(..discard * 2);
+                        ready_media -= discard;
+                        pacing.expired_media += discard as u64;
+                        dropped_media = discard != 0;
                     }
                     let tts_drop=((skipped as u128*2).min(tts_mix.len() as u128)) as usize;
                     tts_mix.drain(..tts_drop);
@@ -1189,7 +1192,7 @@ async fn audio_pump(
                     if let Some(a)=out.as_mut() {
                         if a.skip_source_frames(skipped) {
                             let started = std::time::Instant::now();
-                            let _ = a.send_main_gap_sync(current_due).await;
+                            let _ = a.send_main_gap_sync(first_due).await;
                             pacing.costs.sync_us = pacing.costs.sync_us.max(started.elapsed().as_micros());
                         }
                     }
@@ -1205,7 +1208,7 @@ async fn audio_pump(
 
                 let media_clock = out.as_ref().filter(|sender| sender.scheduled_main_clock && ready_media > 0)
                     .and_then(|_| media_queue_trace.head_clock(media_mix.len() / 2, mix_rate));
-                let mixed = &mut mixed[..(SPF + recovered as usize) * 2];
+                let mixed = &mut mixed[..(SPF + recovered) * 2];
                 let defer_pcm_mix = recovered != 0 && out.as_ref().is_some_and(AudioOut::uses_realtime_pcm);
                 let mut media_fade = out.as_mut().and_then(|sender| {
                     sender.observe_media_tick(rtp_generation, missed != 0, dropped_media);
@@ -2685,12 +2688,15 @@ mod main_audio_command_tests {
         assert!(ready.send(sender).is_ok());
         let mut packet = [0; 4096];
         peer.recv(&mut packet).await.unwrap();
+        let refill = || {
+            for (tts, sample) in [(false, 8000i16), (true, 1000)] {
+                events.send(SourceEvent::AudioData { capture_nanos: None, received_at: std::time::Instant::now(), tts,
+                    rate: 48_000, channels: 2, data: sample.to_le_bytes().repeat(24_000) }).unwrap();
+            }
+            events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+        };
         events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
-        for (tts, sample) in [(false, 8000i16), (true, 1000)] {
-            events.send(SourceEvent::AudioData { capture_nanos: None, received_at: std::time::Instant::now(), tts,
-                rate: 48_000, channels: 2, data: sample.to_le_bytes().repeat(24_000) }).unwrap();
-        }
-        events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+        refill();
         claimed.recv().await.unwrap();
         let recv_pcm = || async {
             let mut packet = [0; 4096];
@@ -2700,6 +2706,10 @@ mod main_audio_command_tests {
             let sample = |frame: usize| i16::from_be_bytes([pcm[frame * 4], pcm[frame * 4 + 1]]);
             (packet[1] & 0x80 != 0, [sample(0), sample(120), sample(240), sample(SPF - 1)])
         };
+        let drain_catch_up = || {
+            let mut wire = [0; 4096];
+            while peer.try_recv(&mut wire).is_ok() {}
+        };
         let slot = crate::audio_pacing::period(48_000);
         tokio::time::advance(slot * 2).await;
         for _ in 0..2 {
@@ -2707,26 +2717,35 @@ mod main_audio_command_tests {
             assert!(!marker, "successful catch-up keeps the RTP timeline continuous");
             assert!(samples[0] > 1000 && samples.iter().all(|&value| value == samples[0]));
         }
+        drain_catch_up();
 
-        tokio::time::advance(slot * 4).await;
+        // Missed slots within 60 ms now recover continuously. Force a real gap.
+        let stall = crate::audio_pacing::RECOVERY_DEADLINE + slot * 3;
+        tokio::time::advance(stall).await;
         let (marker, [first, middle, end, last]) = recv_pcm().await;
         assert!(marker, "the recovered packet must follow an RTP discontinuity");
         assert_eq!(first, 1000, "navigation must retain its full level at the join");
         assert!(first < middle && middle < end);
         assert_eq!(end, last);
+        drain_catch_up();
 
         for _ in 0..2 {
-            tokio::time::advance(slot * 4).await;
+            refill();
+            claimed.recv().await.unwrap();
+            tokio::time::advance(stall).await;
             let (marker, samples) = recv_pcm().await;
             assert!(marker);
             assert!(samples[0] > 1000 && samples.iter().all(|&value| value == samples[0]),
                 "repeated skips must not restart the fade");
+            drain_catch_up();
         }
         for _ in 0..9 {
             tokio::time::advance(slot).await;
             assert!(!recv_pcm().await.0);
         }
-        tokio::time::advance(slot * 4).await;
+        refill();
+        claimed.recv().await.unwrap();
+        tokio::time::advance(stall).await;
         let (marker, samples) = recv_pcm().await;
         assert!(marker);
         assert_eq!(samples[0], 1000, "a separate stall must fade after stable playback");
