@@ -14,6 +14,7 @@ internal class Iap2QueuedControl(
     val hudReplay: HudReplayFrame? = null,
     val hudLaneAuthority: HudLaneAuthority? = null,
     val retainHudFieldsOnRetirement: (() -> Unit)? = null,
+    val onWrittenAt: ((Long) -> Unit)? = null,
 )
 
 internal data class HudReplayFrame(val route: Long, val component: Int)

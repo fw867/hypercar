@@ -5,11 +5,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** Hotspot advertised by the current Bluetooth peer in 0x5703 or the wireless group of 0x4301. */
 @ConsistentCopyVisibility
-data class BluetoothHotspot private constructor(val peer: String, val ssid: String) {
+data class BluetoothHotspot private constructor(val peer: String, val ssid: String, val bssid: String?) {
     companion object {
-        fun fromPeer(peer: String?, ssid: String?): BluetoothHotspot? {
+        fun fromPeer(peer: String?, ssid: String?, bssid: String? = null): BluetoothHotspot? {
             if (peer.isNullOrBlank() || ssid.isNullOrBlank()) return null
-            return BluetoothHotspot(peer, ssid)
+            return BluetoothHotspot(peer, ssid, CarWifiApMemory.normalize(bssid))
         }
 
         internal suspend fun <N> awaitReadyAssociation(

@@ -18,6 +18,9 @@ import android.view.InputEvent
 import android.view.MotionEvent
 import android.view.Surface
 import io.github.hypercar.BuildConfig
+import io.github.hypercar.carui.AmapEntry
+import io.github.hypercar.carui.MapPresentation
+import io.github.hypercar.carui.amapStartArguments
 import java.lang.reflect.Method
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -344,7 +347,6 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         name: String,
     ): String {
         val ctx = appContext ?: return "ERR 没有 Context"
-        if (surface == null) return "ERR surface=null"
         // 关键：Android 17 的 DisplayManagerService 会校验 packageName 与调用 uid 的包列表。
         // UserService 的 uid 是 shell(2000)，Context 却是宿主 App 的（io.github.hypercar）→
         //   SecurityException: packageName must match the owner uid
@@ -369,8 +371,8 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             // cardeck 2026-10-23 实测：虚拟屏必须进自己的 DisplayGroup，否则物理主屏
             // 断电/锁屏时整组跟着 OFF（车机侧表现为黑屏/冻结）。OWN_DISPLAY_GROUP 要求
             // TRUSTED（shell 已具备）；ALWAYS_UNLOCKED 另有权限，部分 ROM 不给，故三级降级。
-            val ownGroup = 1 shl 11
-            val alwaysUnlocked = 1 shl 12
+            val ownGroup = SpikeShell.OWN_DISPLAY_GROUP_FLAG
+            val alwaysUnlocked = SpikeShell.ALWAYS_UNLOCKED_DISPLAY_FLAG
             val candidates = intArrayOf(
                 base or flags or touch or ownFocus or trusted or ownGroup or alwaysUnlocked,
                 base or flags or touch or ownFocus or trusted or ownGroup,
@@ -401,7 +403,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                             display = vd
                             displays[vd.display.displayId] = vd
                             displaySizes[vd.display.displayId] = Triple(width, height, dpi)
-                            flagsUsed = candidate
+                            displayCreationFlags[vd.display.displayId] = candidate
                             // Trusted secondary displays still default to FALLBACK_DISPLAY on some ROMs.
                             // Set this before launching any activity so search keyboards join the encoded display.
                             val ime = ShellDisplayIme.configure(vd.display.displayId, candidate and trusted != 0)
@@ -460,8 +462,9 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         }
         displays.remove(displayId)
         displaySizes.remove(displayId)
+        displayCreationFlags.remove(displayId)
+        mapTouches.remove(displayId)
         if (display === vd) display = displays.values.lastOrNull()
-        if (displays.isEmpty()) flagsUsed = 0
         "OK released=${vd != null} remaining=${displays.size}"
     }
 
@@ -599,7 +602,12 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         val vd = display ?: return "OK no display"
         val displayId = vd.display.displayId
         val state = runCatching { vd.display.state }.getOrDefault(-1)
-        "OK id=$displayId state=$state flags=0x${flagsUsed.toString(16)} count=${displays.size}"
+        val details = displays.entries.joinToString(" | ") { (id, virtualDisplay) ->
+            val displayFlags = runCatching { "0x${virtualDisplay.display.flags.toString(16)}" }.getOrDefault("unknown")
+            "$id:creationFlags=0x${displayCreationFlags.getValue(id).toString(16)},displayFlags=$displayFlags"
+        }
+        "OK id=$displayId state=$state flags=0x${displayCreationFlags.getValue(displayId).toString(16)} " +
+            "count=${displays.size} displays=[$details]"
     }
 
     // ------------------------------------------------------------ 触摸注入（shell 身份）
@@ -713,7 +721,31 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         return if (ok) "OK" else "ERR $inputError"
     }
 
-    override fun touchEvent(displayId: Int, event: MotionEvent): String = synchronized(lock) {
+    override fun touchEvent(displayId: Int, event: MotionEvent): String = injectTouchEvent(displayId, event)
+
+    override fun startAmapActivity(displayId: Int, layout: Int, entry: Int, admission: IMapCardTouchAdmission?): String {
+        val scene = MapPresentation.entries.firstOrNull { it.mode == layout } ?: return "ERR invalid map layout"
+        val target = AmapEntry.entries.getOrNull(entry) ?: return "ERR invalid AMap entry"
+        if (admission == null) return "ERR map activity admission missing"
+        fun mapDisplay() = displays[displayId]?.display?.takeIf { it.isValid && it.name == "hypercar-map-amap" }
+        val expected = synchronized(lock) { mapDisplay() } ?: return "ERR map display missing"
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            ShellAmapActivity.start(amapStartArguments(displayId, scene, target)) {
+                synchronized(lock) { mapDisplay() === expected && admission.isCurrent() }
+            }
+        } catch (error: Exception) {
+            "ERR map activity ${error.cause?.message ?: error.message}"
+        } finally { android.os.Binder.restoreCallingIdentity(identity) }
+    }
+
+    override fun touchMapCard(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission?): String {
+        if (admission != null) return injectTouchEvent(displayId, event, admission)
+        event.recycle()
+        return "ERR map input admission missing"
+    }
+
+    private fun injectTouchEvent(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission? = null): String = synchronized(lock) {
         if (!displays.containsKey(displayId)) {
             event.recycle()
             return@synchronized "ERR display=$displayId missing"
@@ -723,8 +755,25 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             return@synchronized "ERR $inputError"
         }
         event.source = InputDevice.SOURCE_TOUCHSCREEN
-        // This is the service's unmarshalled copy; sendAsync recycles it after injection.
-        if (sendAsync(displayId, event)) "OK" else "ERR $inputError"
+        if (admission == null) {
+            // The legacy caller passes an unguarded event. sendAsync owns its unmarshalled copy.
+            return@synchronized if (sendAsync(displayId, event)) "OK" else "ERR $inputError"
+        }
+        try {
+            setDisplayIdMethod!!.invoke(event, displayId)
+            val state = mapTouches.getOrPut(displayId) { ShellMapTouchState() }
+            val sent = state.dispatch(admission.asBinder(), event.downTime, event.actionMasked, admission::isCurrent) {
+                // Resolve gesture edges before releasing the display lock. Moves stay asynchronous
+                // on the resolved stream, and are drained by the terminal edge before handoff.
+                val mode = if (event.actionMasked == MotionEvent.ACTION_MOVE) 0 else 1
+                injectMethod!!.invoke(inputManager, event, mode) != false
+            }
+            if (sent) "OK" else "ERR map input retired or rejected"
+        } catch (error: Exception) {
+            "ERR map input ${error.javaClass.simpleName}: ${error.message}"
+        } finally {
+            event.recycle()
+        }
     }
 
     override fun consoleKey(displayId: Int, keyCode: Int, metaState: Int): String = synchronized(lock) {
@@ -748,8 +797,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         return try {
             setDisplayIdMethod!!.invoke(event, displayId)
             // 0 = INJECT_INPUT_EVENT_MODE_ASYNC：立即返回，不阻塞触摸线程
-            val result = injectMethod!!.invoke(inputManager, event, 0)
-            result !is Boolean || result
+            injectMethod!!.invoke(inputManager, event, 0) != false
         } catch (t: Throwable) {
             inputError = "${t.javaClass.simpleName}: ${t.message}"
             Log.w(TAG, "inject(async) 失败: $t")
@@ -957,19 +1005,20 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         private var display: VirtualDisplay? = null
         private val displays = LinkedHashMap<Int, VirtualDisplay>()
         private val displaySizes = LinkedHashMap<Int, Triple<Int, Int, Int>>()
+        private val displayCreationFlags = LinkedHashMap<Int, Int>()
+        private val mapTouches = mutableMapOf<Int, ShellMapTouchState<IBinder>>()
         private val displayLease = DisplayOwnerLease<IBinder>(lock) {
             val count = displays.size
             releaseDisplaysLocked()
             Log.i(TAG, "display owner retired released=$count")
         }
-        private var flagsUsed: Int = 0
-
         private fun releaseDisplaysLocked() {
             displays.values.forEach { runCatching { it.release() } }
             displays.clear()
             displaySizes.clear()
+            displayCreationFlags.clear()
+            mapTouches.clear()
             display = null
-            flagsUsed = 0
         }
 
         /** SurfaceControl 显示电源模式：OFF=硬件断电，NORMAL=正常点亮。 */
@@ -979,3 +1028,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         private var physicalScreenOff = false
     }
 }
+
+/** Called with the shell display lock held, immediately before the input-manager transaction. */
+internal inline fun sendIfMapCardLayoutCurrent(noinline isCurrent: (() -> Boolean)?, inject: () -> Boolean): Boolean =
+    isCurrent?.invoke() != false && inject()

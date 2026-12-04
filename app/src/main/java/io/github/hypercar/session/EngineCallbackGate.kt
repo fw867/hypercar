@@ -20,6 +20,7 @@ internal class EngineCallbackGate {
         (++serial).also { owner = it }
     }
     @Synchronized fun current(): Long = owner
+    fun diagnosticOwner(): Long = owner
     @Synchronized fun retire() = synchronized(audioLock) {
         take = null
         projectionPermitted = false

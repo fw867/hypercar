@@ -155,6 +155,20 @@ class ClusterMapEncoder private constructor(
     private var bridge: CodecSurfaceBridge? = null
     private val paint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
+    private var uiNight: Boolean? = null
+    private var mapNight = false
+
+    // Rust serializes presentation and capture on the stream's sampling path.
+    fun setPresentation(x: Int, y: Int, w: Int, h: Int, uiMode: Int, mapMode: Int) {
+        require(w in 64..width && h in 48..height && x in 0..width - w && y in 0..height - h)
+        safe.set(x.toFloat(), y.toFloat(), (x + w).toFloat(), (y + h).toFloat())
+        uiNight = when (uiMode) { 0 -> false; 1 -> true; else -> null }
+        mapNight = mapMode == 1
+    }
+
+    private val panelColor get() = if (uiNight == false) 0xEAF4F7F9.toInt() else 0xEA10232B.toInt()
+    private val labelColor get() = if (uiNight == false) 0xFF13242C.toInt() else Color.WHITE
+
     // Every access unit belongs to the map binding that supplied the first snapshot.
     fun isCardCurrent(): Boolean = card.isCurrent()
 
@@ -191,12 +205,14 @@ class ClusterMapEncoder private constructor(
         val map = frame.map
         val left = safe.centerX() - map.width / 2f
         val top = safe.centerY() - map.height / 2f
+        paint.color = Color.WHITE
         canvas.drawBitmap(map, null, RectF(left, top, left + map.width, top + map.height), paint)
+        if (mapNight) canvas.drawARGB(64, 0, 0, 0)
         val cue = frame.cue ?: return
-        paint.color = 0xEA10232B.toInt()
+        paint.color = panelColor
         val banner = minOf(safe.height() * 0.36f, safe.width() * 0.22f)
         canvas.drawRect(safe.left, safe.bottom - banner, safe.right, safe.bottom, paint)
-        paint.color = Color.WHITE
+        paint.color = labelColor
         paint.textSize = banner * 0.47f
         val eta = cue.estimatedArrivalEpochSeconds?.takeIf { it > 0 && options and SHOW_ETA != 0 }?.let {
             runCatching { Instant.ofEpochSecond(it).atZone(ZoneId.systemDefault()).format(etaFormat) }.getOrNull()
@@ -223,9 +239,9 @@ class ClusterMapEncoder private constructor(
         val radius = banner * 0.42f
         val x = safe.right - radius * 1.25f
         val y = safe.top + radius * 1.25f
-        paint.color = 0xEA10232B.toInt()
+        paint.color = panelColor
         canvas.drawCircle(x, y, radius, paint)
-        paint.color = Color.WHITE
+        paint.color = labelColor
         canvas.save()
         canvas.rotate(course, x, y)
         val arrow = Path().apply {

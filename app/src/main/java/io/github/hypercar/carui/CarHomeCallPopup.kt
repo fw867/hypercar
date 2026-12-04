@@ -34,9 +34,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun CarHomeCallPopup(activity: CarHomeActivity, modifier: Modifier = Modifier) {
-    val updates = remember(activity) { CarCallPopup.updates(activity) }
-    val initial = remember(activity) { CarCallPopup.current(activity) }
+internal fun CarHomeCallPopup(home: CarHomeWindow, modifier: Modifier = Modifier) {
+    val updates = remember(home) { CarCallPopup.updates(home.context) }
+    val initial = remember(home) { CarCallPopup.current(home.context) }
     val current by updates.collectAsState(initial = initial)
     val popup = current ?: return
     val layout by CarDisplayLayout.state.collectAsState()
@@ -63,7 +63,7 @@ internal fun CarHomeCallPopup(activity: CarHomeActivity, modifier: Modifier = Mo
                     for (action in popup.actions) {
                         key(popup, action) {
                             Button(
-                                onClick = { popup.dispatch(activity, action, activity::ownsCallPopup) },
+                                onClick = { popup.dispatch(home.context, action, home::ownsCallPopup) },
                                 modifier = Modifier.weight(1f).heightIn(min = 48.dp).then(
                                     if (popup.actions.first() == action) Modifier.focusRequester(firstAction) else Modifier,
                                 ),

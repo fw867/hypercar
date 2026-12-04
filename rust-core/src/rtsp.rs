@@ -228,6 +228,7 @@ fn find_head_separator(buf: &[u8]) -> Option<usize> {
 /// - 入向请求（车机发来的 POST /command 等）：及时应答，非法 `/command` 回 400、未知命令回 501，
 ///   `/command` 的 body 经 [RtspChannel::inbound] 交给上层分发。
 pub struct RtspChannel {
+    pub(crate) focus_transfer: std::sync::OnceLock<crate::receiver_ui::FocusSession>,
     pub(crate) cluster_display: std::sync::OnceLock<Vec<crate::cluster_screen::Display>>,
     pub(crate) navigation_confirmation: Mutex<Option<(u64, crate::modes::NavigationLease)>>,
     unclaimed_hud: Mutex<UnclaimedHudNavigation>,
@@ -291,6 +292,7 @@ struct SessionEndStatus {
 #[derive(Default)]
 struct SessionEnd {
     iap_ingress: Arc<crate::wifi_iap2::Ingress>,
+    iap_post_replies: Mutex<VecDeque<IapPostReply>>,
     trace_library: AtomicBool,
     library_posts: Mutex<VecDeque<LibraryPost>>,
     map_suggestion_replies: Mutex<VecDeque<(u64, i32)>>,
@@ -301,6 +303,13 @@ struct SessionEnd {
     uri: Arc<std::sync::OnceLock<crate::rtsp_uri::SessionUri>>,
     session_header: Arc<SessionHeader>,
     status: watch::Sender<SessionEndStatus>,
+}
+
+struct IapPostReply {
+    channel: u64,
+    cseq: i32,
+    link: u64,
+    generation: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -660,13 +669,19 @@ impl std::fmt::Display for RequestError {
 
 // Removal is also required when a request future is cancelled by its caller. A partially
 // written encrypted transaction cannot be resumed: its cipher counter has already advanced.
-struct TransactionGuard<'a> { channel: &'a RtspChannel, cseq: i32, writing: bool, retain_reply: bool, map_suggestion: bool }
+struct TransactionGuard<'a> {
+    channel: &'a RtspChannel, cseq: i32, writing: bool, retain_reply: bool, map_suggestion: bool, iap_post: bool,
+}
 impl Drop for TransactionGuard<'_> {
     fn drop(&mut self) {
         if !self.retain_reply { self.channel.pending.lock().remove(&self.cseq); }
         if self.map_suggestion && !self.retain_reply {
             let key = (self.channel.trace_id, self.cseq);
             self.channel.session_end.map_suggestion_replies.lock().retain(|entry| *entry != key);
+        }
+        if self.iap_post && !self.retain_reply {
+            self.channel.session_end.iap_post_replies.lock()
+                .retain(|post| post.channel != self.channel.trace_id || post.cseq != self.cseq);
         }
         if self.writing {
             self.channel.record_close("local_write_cancelled");
@@ -960,6 +975,7 @@ impl RtspChannel {
             session_uri,
             session_header,
             view_areas,
+            focus_transfer: Default::default(),
             cluster_display: Default::default(),
             navigation_confirmation: Default::default(),
             unclaimed_hud: Default::default(),
@@ -1105,30 +1121,43 @@ impl RtspChannel {
 
     pub(crate) async fn command_while(&self, body: &[u8], timeout: Duration, check: CheckedWrite<'_>,
         cancel: impl std::future::Future<Output = ()>) -> Result<RtspMessage, RequestError> {
+        self.command_while_with_write_signal(body, timeout, check, cancel, None).await
+    }
+
+    pub(crate) async fn command_while_with_write_signal(&self, body: &[u8], timeout: Duration, check: CheckedWrite<'_>,
+        cancel: impl std::future::Future<Output = ()>, written_signal: Option<oneshot::Sender<()>>) -> Result<RtspMessage, RequestError> {
         let started = AtomicBool::new(false);
         let track_first_write = |write: &mut dyn FnMut() -> io::Result<usize>| check(&mut || {
             let result = write();
             if result.as_ref().is_ok_and(|&count| count > 0) { started.store(true, Ordering::Relaxed); }
             result
         });
-        let (written, write_finished) = oneshot::channel();
+        let (written, mut write_finished) = oneshot::channel();
         let request = self.request_resolved("POST", "/command", body, "application/x-apple-binary-plist", &[],
             timeout, Some(written), RequestPurpose::Ordinary, Some(&track_first_write));
-        tokio::pin!(request);
+        tokio::pin!(request, cancel);
         tokio::select! {
             biased;
-            _ = cancel => {
+            _ = &mut cancel => {
                 if started.load(Ordering::Relaxed) {
                     // Preserve a frame whose first byte was written, then cancel its ACK wait.
                     tokio::select! {
                         biased;
-                        _ = write_finished => (),
+                        _ = &mut write_finished => (),
                         _ = &mut request => (),
                     }
                 }
                 Err(RequestError::Withdrawn)
             }
             result = &mut request => result,
+            Ok(()) = &mut write_finished, if written_signal.is_some() => {
+                if let Some(written) = written_signal { let _ = written.send(()); }
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel => Err(RequestError::Withdrawn),
+                    result = &mut request => result,
+                }
+            }
         }
     }
 
@@ -1221,7 +1250,9 @@ impl RtspChannel {
             log(format!("RTSP#{} TXQ CSeq={cseq} {method} {path} body={}B encrypted={} timeout={}ms", self.trace_id, body.len(), encrypted, timeout.as_millis()));
         }
         let (tx, rx) = oneshot::channel();
-        let mut transaction = TransactionGuard { channel: self, cseq, writing: false, retain_reply: false, map_suggestion: false };
+        let mut transaction = TransactionGuard {
+            channel: self, cseq, writing: false, retain_reply: false, map_suggestion: false, iap_post: false,
+        };
 
         // Snapshot after taking the writer so queued requests can use the latest SETUP reply.
         let optional_write = matches!(purpose, RequestPurpose::Metrics | RequestPurpose::RealtimeFlush);
@@ -1466,6 +1497,7 @@ impl RtspChannel {
         let cseq = self.next_cseq();
         let mut transaction = TransactionGuard {
             channel: self, cseq, writing: false, retain_reply: false, map_suggestion: suggestion_check.is_some(),
+            iap_post: start.is_some(),
         };
         let lock = tokio::time::timeout_at(deadline, self.write.lock());
         let mut w = if let Some(start) = start {
@@ -1489,6 +1521,12 @@ impl RtspChannel {
             LibraryPostWrite { posts, channel: self.trace_id, cseq, written: false }
         });
         // Register before writing so a reply racing flush still has its CSeq metadata.
+        if let Some(start) = start {
+            let (link, generation) = start.identity();
+            let mut replies = self.session_end.iap_post_replies.lock();
+            if replies.len() >= 256 { replies.pop_front(); }
+            replies.push_back(IapPostReply { channel: self.trace_id, cseq, link, generation });
+        }
         if let Some(hud) = hud {
             let mut replies = self.hud_replies.lock();
             if replies.len() >= 256 { replies.pop_front(); }
@@ -1527,7 +1565,7 @@ impl RtspChannel {
         };
         let written = tokio::time::timeout_at(deadline, async {
             let offset = if let Some(start) = start {
-                match start.prefix(wire.len(), || w.writable(), || w.try_write(&wire)).await? {
+                match start.prefix(wire.len(), || w.writable(), || w.try_write(&wire), Some(self)).await? {
                     Some(count) => count,
                     None => return Ok(false),
                 }
@@ -1568,7 +1606,7 @@ impl RtspChannel {
             let trace = library.expect("registered library trace");
             LibraryPost { channel: self.trace_id, cseq, trace, written: true }.log("written");
         }
-        transaction.retain_reply = transaction.map_suggestion;
+        transaction.retain_reply = transaction.map_suggestion || transaction.iap_post;
         Ok(Some(cseq))
     }
 
@@ -1582,6 +1620,7 @@ impl RtspChannel {
         self.reader.abort();
         self.pending.lock().clear();
         self.session_end.map_suggestion_replies.lock().retain(|(channel, _)| *channel != self.trace_id);
+        self.session_end.iap_post_replies.lock().retain(|post| post.channel != self.trace_id);
         self.finish_library_posts("local_close");
     }
 
@@ -1615,6 +1654,7 @@ impl Drop for RtspChannel {
         self.record_close("local_drop");
         self.reader.abort();
         self.session_end.map_suggestion_replies.lock().retain(|(channel, _)| *channel != self.trace_id);
+        self.session_end.iap_post_replies.lock().retain(|post| post.channel != self.trace_id);
         self.finish_library_posts("local_drop");
     }
 }
@@ -1852,6 +1892,20 @@ async fn read_messages<'a>(
                         unsolicited_responses += 1;
                         let body = crate::bplist::parse(&msg.body).ok();
                         let business_status = body.as_ref().and_then(|v| v.get("status").and_then(crate::bplist::Value::as_int));
+                        if msg.status() >= 200 {
+                            let post = {
+                                let mut posts = session_end.iap_post_replies.lock();
+                                posts.iter().position(|post| post.channel == trace_id && post.cseq == c)
+                                    .and_then(|index| posts.remove(index))
+                            };
+                            if let Some(post) = post {
+                                if (msg.status() >= 300 || business_status.is_some_and(|value| value != 0))
+                                    && crate::wifi_iap2::reject_command(post.link, post.generation) {
+                                    crate::emit_log(&format!("WIFI-IAP#{}: current command rejected generation={} RTSP#{trace_id} CSeq={c} status={} business_status={business_status:?}",
+                                        post.link, post.generation, msg.status()));
+                                }
+                            }
+                        }
                         let hud = {
                             let mut replies = hud_replies.lock();
                             replies.iter().position(|(seq, _)| *seq == c)
@@ -1900,7 +1954,12 @@ async fn read_messages<'a>(
                     msg.cseq().is_none_or(|cseq| instrument_selections.record(cseq))
                 });
                 if let Some(bytes) = crate::wifi_iap2::command_bytes(body) {
-                    session_end.iap_ingress.queue(event_trace.is_some(), bytes);
+                    // Both sockets share the end state. Hold the gate through admission
+                    // while the TEARDOWN ACK is allowed to finish on either socket.
+                    let status = session_end.status.borrow();
+                    if status.state == SessionEndState::Live {
+                        session_end.iap_ingress.queue(event_trace.is_some(), bytes);
+                    }
                 }
             }
             let ui_type = match kind {
@@ -1980,7 +2039,7 @@ async fn dispatch_requests(
         if *retired.borrow() { continue; }
         let cseq = msg.cseq();
         let protocol = msg.response_protocol();
-        let validation = validate_inbound_command(&msg, view_areas.get());
+        let validation = validate_inbound_command(&msg, view_areas.get(), Some(&session_end.cluster_ingress));
         inbound_requests += 1;
         if validation.is_err() { rejected_requests += 1; }
         let trace_count=if validation.is_err() { &mut rejected_trace } else { &mut accepted_trace };
@@ -2076,7 +2135,7 @@ mod ingress_metadata_tests {
                     ("data",Value::Data(b"PRIVATE_PAYLOAD".to_vec())),("url",Value::str("scheme:PRIVATE_URL")),
                 ]))])),
             };
-            let validation=validate_inbound_command(&message, None);
+            let validation=validate_inbound_command(&message, None, None);
             assert_eq!(validation.err().map(|v|v.0).unwrap_or(200),expected);
             let note=inbound_command_metadata(&message);
             assert!(note.contains(&format!("type={kind}")));
@@ -2100,7 +2159,8 @@ pub(crate) fn is_box_observation_command(kind: &str) -> bool {
 // Validate only the command endpoint; other RTSP methods retain their existing behavior.
 // Known no-op notifications remain accepted. Parameter rules follow our actual consumers,
 // including both HID layouts and optional device UUID, rather than a stricter peer schema.
-fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::display_layout::ViewAreas>)
+fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::display_layout::ViewAreas>,
+    instrument: Option<&crate::cluster_screen::Ingress>)
     -> Result<Option<&'a crate::display_layout::Layout>, (u16, &'static str)> {
     use crate::bplist::Value;
     let mut line = message.first_line.split_whitespace();
@@ -2111,6 +2171,10 @@ fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::
     let field = |name: &str| command.get(name).or_else(|| command.get("params").and_then(|p| p.get(name)));
     let valid = match kind {
         "updateViewArea" => {
+            if crate::receiver_ui::display_target(&command).is_err() { return Err(bad); }
+            if let Some(valid) = command.get("params").and_then(|p| instrument?.update_area(p)) {
+                return if valid { Ok(None) } else { Err(bad) };
+            }
             return crate::display_layout::match_update(areas, command.get("params"), crate::emit_log)
                 .map(Some).map_err(|_| if areas.is_none() { (501, "Not Implemented") } else { bad });
         }
@@ -2122,6 +2186,8 @@ fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::
             report.is_some_and(|r| !r.is_empty()) && field("uuid").is_none_or(|id| id.as_str().is_some() || id.as_int().is_some_and(|n| n >= 0))
         }
         "requestSiri" => matches!(command.get("params").and_then(|p| p.get("siriAction")).or_else(|| command.get("siriAction")).and_then(Value::as_int), Some(1..=3)),
+        "uiAppearanceUpdate" | "mapAppearanceUpdate" => crate::receiver_ui::appearance(&command).is_some(),
+        "accessoryAcquireFocus" => command.get("params").is_none_or(|v| matches!(v, Value::Dict(_))),
         "setNightMode" => {
             // The consumer tries the decoded top-level value, then params; an invalid
             // top-level type must not mask a valid nested night mode.
@@ -2209,15 +2275,27 @@ mod tests {
         let event = |uuid, index| RtspMessage { received_at: std::time::Instant::now(), hid_screen_grant: None, first_line: "POST /command RTSP/1.0".into(),
             headers: HashMap::new(), body: encode(&Value::dict(vec![("type", Value::str("updateViewArea")),
                 ("params", Value::dict(vec![("uuid", Value::str(uuid)), ("viewAreaIndex", Value::int(index))]))])) };
-        let layout = validate_inbound_command(&event("main", 1), Some(&areas)).unwrap().unwrap();
+        let layout = validate_inbound_command(&event("main", 1), Some(&areas), None).unwrap().unwrap();
         assert_eq!(layout.safe, Rect { x: 20, y: 0, w: 650, h: 400 });
         for invalid in [event("aux", 1), event("Main", 2), event("Main", -1)] {
-            assert_eq!(validate_inbound_command(&invalid, Some(&areas)), Err((400, "Bad Request")));
+            assert_eq!(validate_inbound_command(&invalid, Some(&areas), None), Err((400, "Bad Request")));
         }
-        assert_eq!(validate_inbound_command(&event("Main", 0), None), Err((501, "Not Implemented")));
+        assert_eq!(validate_inbound_command(&event("Main", 0), None, None), Err((501, "Not Implemented")));
         let missing_params = RtspMessage { body: encode(&Value::dict(vec![("type", Value::str("updateViewArea"))])),
             ..event("Main", 0) };
-        assert_eq!(validate_inbound_command(&missing_params, Some(&areas)), Err((400, "Bad Request")));
+        assert_eq!(validate_inbound_command(&missing_params, Some(&areas), None), Err((400, "Bad Request")));
+        let aux = "acabed80-3883-435c-9260-19128a4c1a79";
+        let instrument = Value::dict(vec![("displays", Value::array(vec![
+            Value::dict(vec![("type", Value::int(110)), ("uuid", Value::str("Main"))]),
+            Value::dict(vec![("type", Value::int(111)), ("uuid", Value::str(aux)), ("widthPixels", Value::int(800)),
+                ("heightPixels", Value::int(480)), ("viewAreas", Value::array(vec![rect(0,800), rect(10,600)]))]),
+        ]))]);
+        let ingress = crate::cluster_screen::Ingress::default();
+        ingress.configure_views(&[crate::cluster_screen::Display::declared(&instrument).unwrap()]);
+        assert!(matches!(validate_inbound_command(&event(aux, 0), Some(&areas), Some(&ingress)), Ok(None)));
+        assert_eq!(validate_inbound_command(&event(aux, 2), Some(&areas), Some(&ingress)), Err((400, "Bad Request")));
+        assert!(matches!(validate_inbound_command(&event("main", 1), Some(&areas), Some(&ingress)), Ok(Some(_))));
+
     }
 
     async fn box_startup_sequence(kinds: &[&str]) {
@@ -2541,11 +2619,14 @@ mod tests {
             ("POST /command-extra RTSP/1.0", b"opaque".to_vec(), 200),
         ];
         for kind in ["iAPSendMessage", "hidSendReport", "requestUI", "changeUIContext", "changeModes",
-            "requestSiri", "setNightMode", "forceKeyFrame", "hidSetInputMode", "ping", "fps"] {
+            "requestSiri", "setNightMode", "uiAppearanceUpdate", "mapAppearanceUpdate", "forceKeyFrame", "hidSetInputMode", "ping", "fps"] {
             let params = match kind {
                 "iAPSendMessage" => Value::dict(vec![("data",Value::Data(vec![1]))]),
                 "hidSendReport" => Value::dict(vec![("report",Value::Data(vec![1]))]),
                 "requestSiri" => Value::dict(vec![("siriAction",Value::int(2))]),
+                "uiAppearanceUpdate" | "mapAppearanceUpdate" => Value::dict(vec![
+                    ("uuid", Value::str("panel")), ("appearanceMode", Value::int(1)), ("appearanceSetting", Value::int(0)),
+                ]),
                 "setNightMode" => Value::dict(vec![("nightMode",Value::bool(true))]),
                 _ => Value::dict(vec![]),
             };
@@ -2558,6 +2639,8 @@ mod tests {
             ("hidSendReport", Value::dict(vec![])),
             ("hidSendReport", Value::dict(vec![("report",Value::str("invalid"))])),
             ("requestSiri", Value::dict(vec![("siriAction",Value::int(99))])),
+            ("mapAppearanceUpdate", Value::dict(vec![("appearanceMode", Value::int(1))])),
+            ("uiAppearanceUpdate", Value::dict(vec![("uuid", Value::str("panel")), ("appearanceMode", Value::int(2))])),
             ("setNightMode", Value::dict(vec![])),
         ] {
             cases.push(("POST /command RTSP/1.0",encode(&Value::dict(vec![("type",Value::str(kind)),("params",params)])),400));

@@ -13,6 +13,8 @@ HyperCar 对照基线为 `5000b62` 加 605（10701）的型号 TXT、手动 mDNS
 
 主要资料位于 `D:/devtools/Carplay`。文末列出版本和定位方法。宝马 MGU 的行为以 [iPhone HCI 采集说明](IPHONE-HCI-CAPTURE.md) 和 [盒子实车证据](BMW-BOX-CARPLAY-FLOW.md) 对应的原始样本为准；参考接收端的分支不能替代 BMW 的实际抓包。
 
+盒子 `libxiap2` 的 `iAP2LinkSendWindowAvailable`（`0xa415c`）对普通链路比较已发未确认数量和对端窗口，全零可靠传输参数有独立分支。App 的 RFCOMM 按车机窗口分批发送。接收序号有缺口时按累计 ACK 和 EAK 区分连续收到及暂存的帧。
+
 ## 从设备发现到会话启动
 
 ```mermaid

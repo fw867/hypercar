@@ -6,8 +6,10 @@ import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.io.OutputStream
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -20,6 +22,7 @@ internal class RfcommTransport<S : Closeable>(
 ) : Closeable {
     companion object {
         private const val HUD_FIRST_BYTE_TIMEOUT_MILLIS = 1_000L
+        private const val RETRY_READ_GRACE_MILLIS = 20L
         private val hudWriteWatchdog = ScheduledThreadPoolExecutor(1) { task ->
             Thread(task, "iap2-rfcomm-hud-watchdog").apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }
@@ -41,6 +44,8 @@ internal class RfcommTransport<S : Closeable>(
     private val io = AtomicReference(IoState())
     private val closingSocket = AtomicBoolean()
     private val afterClose = AtomicReference<(() -> Unit)?>(null)
+    @Volatile private var submittedSynchronization = 0L
+    private var completedSynchronization = 0L
     val isCancelled: Boolean get() = io.get().end == End.LOCAL
     val endedByIo: Boolean get() = io.get().end == End.IO
     val localStopRequested: Boolean get() = when (io.get().end) {
@@ -48,10 +53,36 @@ internal class RfcommTransport<S : Closeable>(
         else -> false
     }
     @Volatile var channel: Closeable? = null
+    private class MfiFailure(val bytes: ByteArray, val belongsToLink: () -> Boolean) {
+        val result = CompletableFuture<Boolean>()
+        var submitted = false // accessed only by the channel pacer
+    }
+    private val pendingMfiFailure = AtomicReference<MfiFailure?>()
+    private var deferredRetryDeadline: Long? = null
+    private var retryReadGraceUntil = 0L
 
     fun setSocketReadPending(pending: Boolean) {
         io.updateAndGet { it.copy(readPending = pending) }
     }
+
+    /** Called by the pacer under the channel lock. Every overdue timer yields at most once. */
+    fun deferRetryForPendingRead(deadline: Long?, nowMillis: Long): Boolean {
+        if (deadline == null || deadline > nowMillis || !io.get().readPending) {
+            deferredRetryDeadline = null
+            return false
+        }
+        if (deferredRetryDeadline != deadline) {
+            deferredRetryDeadline = deadline
+            retryReadGraceUntil = nowMillis + RETRY_READ_GRACE_MILLIS
+        }
+        return nowMillis < retryReadGraceUntil
+    }
+
+    /** Capture at ingress. Resolve under the writer lock once any concurrent write has returned. */
+    fun synchronizationAtRead(): Long = submittedSynchronization
+
+    fun confirmedSynchronizationAtRead(ticket: Long): Long =
+        if (ticket == completedSynchronization) ticket else 0L
 
     fun noteLocalStop() {
         if (markLocalStop()) endIo()
@@ -80,6 +111,44 @@ internal class RfcommTransport<S : Closeable>(
         return accepted
     }
 
+    /** The caller waits without taking the channel lock, even if a previous socket write is blocked. */
+    fun sendMfiFailure(bytes: ByteArray, timeoutMillis: Long, belongsToLink: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+        if (io.get().end != null || !belongsToLink()) return false
+        val request = MfiFailure(bytes, belongsToLink)
+        if (!pendingMfiFailure.compareAndSet(null, request)) return false
+        try {
+            return request.result.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
+        } catch (_: TimeoutException) {
+            if (request.result.complete(false) && belongsToLink()) endIo()
+            return request.result.getNow(false)
+        } catch (interrupted: InterruptedException) {
+            request.result.complete(false)
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException("MFi 失败通知已取消").apply { initCause(interrupted) }
+        } finally {
+            pendingMfiFailure.compareAndSet(request, null)
+        }
+    }
+
+    /** Called under the channel lock before draining the engine's output. */
+    fun queuePendingMfiFailure(engine: Iap2LinkEngine, nowMillis: Long, canSend: Boolean) {
+        val request = pendingMfiFailure.get() ?: return
+        if (request.result.isDone || request.submitted) return
+        if (!canSend || io.get().end != null || !request.belongsToLink()) {
+            request.result.complete(false)
+            return
+        }
+        request.submitted = true
+        if (!engine.sendMfiFailure(request.bytes, nowMillis) { request.result.complete(true) }) {
+            request.result.complete(false)
+        }
+    }
+
+    fun discardPendingMfiFailure() {
+        pendingMfiFailure.get()?.result?.complete(false)
+    }
+
     /** One writer under the channel lock. A stop may close the socket while write is blocked. */
     fun writeOutputFrom(engine: Iap2LinkEngine, stream: () -> OutputStream): Int =
         writeOutput(engine, prepare = { stream()::write })
@@ -90,25 +159,37 @@ internal class RfcommTransport<S : Closeable>(
     private fun writeOutput(engine: Iap2LinkEngine, prepare: () -> (ByteArray) -> Unit): Int {
         val containsMfi = engine.outputContainsMfi
         val frames = engine.pendingMfiResults()
-        val hudStart = engine.takeSocketWrites().singleOrNull { it.hudFirst }
+        val synchronization = engine.pendingSynchronizationWrite()
+        val writes = engine.takeSocketWrites()
+        val hudStart = writes.singleOrNull { it.hudFirst }
         val bytes = engine.takeOutput()
         if (bytes.isEmpty()) return 0
         val write = prepare()
         val prefixSize = hudStart?.offset ?: bytes.size
         if (prefixSize != 0) {
             val prefix = if (prefixSize == bytes.size) bytes else bytes.copyOfRange(0, prefixSize)
+            val writePrefix: () -> Unit = {
+                if (synchronization != 0L) submittedSynchronization = synchronization
+                write(prefix)
+                if (synchronization != 0L) completedSynchronization = synchronization
+            }
             if (!containsMfi) {
-                writeInterruptibly { write(prefix) }
+                writeInterruptibly(writePrefix)
             } else {
                 try {
-                    writeMfi { write(prefix) }
+                    writeMfi(writePrefix)
                 } catch (error: IOException) {
                     val status = if (localStopRequested || Thread.currentThread().isInterrupted) "cancelled" else "write_failed"
                     frames.forEach { engine.mfiLog?.invoke("MFi RFCOMM $status ${it.label}") }
                     throw error
                 }
-                frames.forEach { engine.mfiLog?.invoke("MFi RFCOMM written ${it.label}") }
+                frames.forEach {
+                    it.onWritten?.invoke()
+                    engine.mfiLog?.invoke("MFi RFCOMM written ${it.label}")
+                }
             }
+            val writtenAt = System.nanoTime() / 1_000_000
+            writes.filter { it.offset < prefixSize }.forEach { engine.socketWriteFinished(it.ticket, writtenAt) }
         }
         if (hudStart != null) {
             var admission = HudAdmission.REVOKED
@@ -202,6 +283,7 @@ internal class RfcommTransport<S : Closeable>(
                 else -> state
             }
         }
+        discardPendingMfiFailure()
         if (socketClosed || !closingSocket.compareAndSet(false, true)) return
         try {
             if (!socketClosed && runCatching { socket.close() }.isSuccess) {

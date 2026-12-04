@@ -104,7 +104,7 @@ class EngineEventListenerTest {
                 session = Iap2NowPlayingSession({ state }).also { it.authenticated() }
             }
             // Model the bridge's ID gates. The protocol tests separately exercise actual link framing.
-            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long): Boolean {
+            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long, receivedAtMillis: Long, eventChannel: Boolean): Boolean {
                 if (id != linkId) return false
                 Iap2Csm.Parser().offer(bytes).forEach { session?.handle(it) }
                 return true
@@ -155,9 +155,9 @@ class EngineEventListenerTest {
                 }
             }
             // Model the bridge's ID gate; transport framing is tested in WifiIap2ProtocolTest.
-            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long): Boolean {
+            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long, receivedAtMillis: Long, eventChannel: Boolean): Boolean {
                 if (id != linkId) return false
-                session?.fileResponse(bytes, 10)
+                session?.fileResponse(bytes, receivedAtMillis)
                 return true
             }
             override fun onIap2Stop(id: Long) { if(id==linkId) session=null }
@@ -179,9 +179,9 @@ class EngineEventListenerTest {
         old.onIap2Stop(11)
         assertTrue(session!!.hasFileWork)
         assertTrue(files(11).isEmpty())
-        current.onIap2Ingress(12, 1, byteArrayOf(0x80.toByte(),1))
+        current.onIap2Ingress(12, 1, byteArrayOf(0x80.toByte(),1), receivedAtMillis = 10)
         assertArrayEquals(byteArrayOf(0x80.toByte(),0xc0.toByte()),files(12).single())
-        current.onIap2Ingress(12, 1, byteArrayOf(0x80.toByte(),5))
+        current.onIap2Ingress(12, 1, byteArrayOf(0x80.toByte(),5), receivedAtMillis = 10)
         assertFalse(session!!.hasFileWork)
     }
 
@@ -216,7 +216,7 @@ class EngineEventListenerTest {
             override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
             override fun onNightMode(night: Boolean) {}
             override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) { wifiId = id; starts++ }
-            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long): Boolean {
+            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long, receivedAtMillis: Long, eventChannel: Boolean): Boolean {
                 if (wifiId != id) return false
                 received += id
                 return true

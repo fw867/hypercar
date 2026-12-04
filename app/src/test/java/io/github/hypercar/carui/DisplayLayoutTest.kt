@@ -11,6 +11,28 @@ class DisplayLayoutTest {
         for (wire in listOf(-1, 0, 3)) assertEquals(CarDockEdge.AUTO, CarDockEdge.fromReceiver(wire, true))
     }
     private val bmw = DisplayLayout(2736,800,DisplayRect(0,0,2736,798),DisplayRect(4,4,2732,794),false)
+
+    @Test fun automaticUsesTheVehicleSideEvenWithoutASideDockDeclaration() {
+        assertEquals(CarHomeArrangement(CarDockEdge.LEFT, false), CarDrivingMode.AUTO.arrangement(null))
+        val rightHandDrive = bmw.copy(rightHandDrive = true)
+        assertEquals(CarHomeArrangement(CarDockEdge.RIGHT, true), CarDrivingMode.AUTO.arrangement(rightHandDrive))
+    }
+
+    @Test fun manualModeOverridesTheVehicleSideAndKeepsADeclaredBottomDock() {
+        val rightHandDrive = bmw.copy(dockEdge = CarDockEdge.RIGHT, rightHandDrive = true)
+        assertEquals(CarHomeArrangement(CarDockEdge.LEFT, false), CarDrivingMode.LEFT.arrangement(rightHandDrive))
+        assertEquals(CarHomeArrangement(CarDockEdge.RIGHT, true),
+            CarDrivingMode.RIGHT.arrangement(bmw.copy(dockEdge = CarDockEdge.LEFT)))
+        val bottomDock = rightHandDrive.copy(dockEdge = CarDockEdge.BOTTOM)
+        assertEquals(CarHomeArrangement(CarDockEdge.BOTTOM, true), CarDrivingMode.AUTO.arrangement(bottomDock))
+        assertEquals(CarHomeArrangement(CarDockEdge.BOTTOM, false), CarDrivingMode.LEFT.arrangement(bottomDock))
+    }
+
+    @Test fun storedDrivingModeDefaultsToAutomaticForOlderOrUnknownSettings() {
+        assertEquals(CarDrivingMode.AUTO, CarDrivingMode.fromPreference(null))
+        assertEquals(CarDrivingMode.AUTO, CarDrivingMode.fromPreference("unknown"))
+        assertEquals(CarDrivingMode.RIGHT, CarDrivingMode.fromPreference(CarDrivingMode.RIGHT.name))
+    }
     @Test fun bmwRetainsReportedAsymmetricEdgesWithoutChangingCanvas() {
         assertEquals(DisplayRect(4,4,2732,794), bmw.contentBounds(2736,800))
         assertEquals(DisplayRect(4,4,2732,794), bmw.backgroundBounds(2736,800))

@@ -2,6 +2,7 @@ package io.github.hypercar.carui
 
 import android.view.InputDevice
 import android.view.MotionEvent
+import java.util.concurrent.atomic.AtomicReference
 
 /** The ordered touch snapshot for a single Android action and its changed pointer. */
 internal class CarTouchFrame private constructor(val action: Int, private val points: IntArray) {
@@ -87,7 +88,7 @@ internal class CarTouchFrame private constructor(val action: Int, private val po
 
 /** Keeps a gesture with the page that received its initial DOWN. Called on the UI thread. */
 internal class CarTouchGesture {
-    data class Grant(val engine: Long, val screen: Long)
+    data class Grant(val engine: Long, val screen: Long, val page: CarTouchPage.Stamp)
 
     class Target(
         val isCurrent: () -> Boolean,
@@ -124,6 +125,10 @@ internal class CarTouchGesture {
         origin.send(frame)
     }
 
+    fun cancelIfRetired() {
+        if (target?.isCurrent?.invoke() == false) cancel()
+    }
+
     fun cancel() {
         val origin = target
         val frame = cancelFrame
@@ -136,17 +141,36 @@ internal class CarTouchGesture {
 
 /** Page changes and the final map injection share one ordering boundary. */
 internal class CarTouchPage {
-    data class Stamp(val map: Boolean, val revision: Long)
+    data class Stamp(val map: Boolean, val revision: Long, val screenCycle: Long)
 
-    @Volatile private var current = Stamp(false, 0)
+    private val current = AtomicReference(Stamp(false, 0, 0))
 
-    fun snapshot() = current
+    fun snapshot(): Stamp = current.get()
+
+    // A screen event invalidates Binder admission even while the shell holds the page monitor.
+    fun advanceScreenCycle(): Long = current.updateAndGet { it.copy(screenCycle = it.screenCycle + 1) }.screenCycle
 
     @Synchronized fun showMap(map: Boolean) {
-        if (map != current.map) current = Stamp(map, current.revision + 1)
+        current.updateAndGet { if (map == it.map) it else it.copy(map = map, revision = it.revision + 1) }
+    }
+
+    fun invalidateHomeLayout(): Boolean {
+        // A fullscreen injection can hold the page lock during a shell call.
+        if (snapshot().map) return false
+        return synchronized(this) {
+            if (snapshot().map) return@synchronized false
+            current.updateAndGet { it.copy(revision = it.revision + 1) }
+            true
+        }
+    }
+
+    @Synchronized fun invalidateFullscreenLayout(expected: Stamp): Stamp? {
+        if (!expected.map) return null
+        val replacement = expected.copy(revision = expected.revision + 1)
+        return replacement.takeIf { current.compareAndSet(expected, it) }
     }
 
     @Synchronized fun dispatch(stamp: Stamp, action: () -> Unit) {
-        if (current == stamp) action()
+        if (snapshot() == stamp) action()
     }
 }

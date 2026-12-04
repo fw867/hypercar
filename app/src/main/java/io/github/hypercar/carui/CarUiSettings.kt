@@ -29,12 +29,10 @@ object CarUiSettings {
         private set
     var themeMode: CarThemeMode by mutableStateOf(CarThemeMode.AUTO)
         private set
+    internal var drivingMode: CarDrivingMode by mutableStateOf(CarDrivingMode.AUTO)
+        private set
     var wallpaper: CarWallpaper by mutableStateOf(CarWallpaper.GUANGYING)
         private set
-    /** 车机最近的日夜信号；null = 还没收到，自动主题回退到手机系统深色模式。 */
-    var carNight: Boolean? by mutableStateOf(null)
-        private set
-
     fun init(context: Context) {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -48,6 +46,7 @@ object CarUiSettings {
         themeMode = runCatching {
             CarThemeMode.valueOf(p.getString("theme_mode", CarThemeMode.AUTO.name)!!)
         }.getOrDefault(CarThemeMode.AUTO)
+        drivingMode = CarDrivingMode.fromPreference(p.getString("driving_mode", null))
         wallpaper = CarWallpapers.fromId(p.getString("wallpaper", CarWallpaper.GUANGYING.id))
     }
 
@@ -83,10 +82,6 @@ object CarUiSettings {
         prefs?.edit()?.putStringSet("projection_packages", selected)?.apply()
     }
 
-    fun onCarNight(night: Boolean) {
-        carNight = night
-    }
-
     fun updateWallpaper(wallpaper: CarWallpaper) {
         this.wallpaper = wallpaper
         prefs?.edit()?.putString("wallpaper", wallpaper.id)?.apply()
@@ -95,5 +90,11 @@ object CarUiSettings {
     fun updateThemeMode(mode: CarThemeMode) {
         themeMode = mode
         prefs?.edit()?.putString("theme_mode", mode.name)?.apply()
+    }
+
+    internal fun updateDrivingMode(mode: CarDrivingMode) {
+        if (drivingMode == mode) return
+        drivingMode = mode
+        prefs?.edit()?.putString("driving_mode", mode.name)?.apply()
     }
 }

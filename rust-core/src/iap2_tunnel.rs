@@ -3,15 +3,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 
 use crate::airplay::{random_positive_i64, SocketProvider};
 use crate::bplist::{self, Value};
-use crate::rtsp::{ControlCipher, RtspChannel};
+use crate::rtsp::{ControlCipher, RequestError, RtspChannel, RtspMessage};
+use crate::shutdown::EngineShutdown;
 
 const STREAM_TYPE: i64 = 130;
 const CLIENT_UUID: &str = "E9459FD0-BCAD-4C45-820F-1E72447EF2F2";
 const HEADER_BYTES: usize = 32;
 
+#[derive(Clone)]
 pub(crate) struct Target {
     pub host: String,
     pub factory: Arc<dyn SocketProvider>,
@@ -21,40 +24,196 @@ pub(crate) struct Target {
 pub(crate) struct Tunnel {
     socket: TcpStream,
     cipher: ControlCipher,
+    allocation: Allocation,
+}
+
+#[derive(Debug)]
+pub(crate) struct OpenError {
+    pub message: String,
+    pub allows_fallback: bool,
+}
+
+struct Allocation {
+    control: Arc<RtspChannel>,
+    id: i64,
+    armed: bool,
 }
 
 impl Target {
-    pub async fn open(self, control: &RtspChannel) -> Result<Tunnel, String> {
+    pub async fn open(self, control: Arc<RtspChannel>, shutdown: Arc<EngineShutdown>) -> Result<Tunnel, OpenError> {
+        let (ready, result) = oneshot::channel();
+        // The writer can be aborted with SETUP in flight. Finish the bounded
+        // transaction on its original channel and retire any unused allocation.
+        crate::callback_context::spawn(async move {
+            let result = self.allocate(control, &shutdown, &ready).await;
+            let _ = ready.send(result);
+        });
+        result.await.map_err(|_| OpenError {
+            message: "type 130 setup task closed".into(), allows_fallback: false,
+        })?
+    }
+
+    async fn allocate(self, control: Arc<RtspChannel>, shutdown: &EngineShutdown,
+        ready: &oneshot::Sender<Result<Tunnel, OpenError>>,
+    ) -> Result<Tunnel, OpenError> {
         let seed = random_positive_i64();
         let id = random_positive_i64();
         let body = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
             ("type", Value::int(STREAM_TYPE)), ("clientTypeUUID", Value::str(CLIENT_UUID)),
             ("seed", Value::int(seed)), ("streamConnectionID", Value::int(id)),
         ])]))]));
-        let reply = control.request("SETUP", "/", &body, "application/x-apple-binary-plist", &[], Duration::from_secs(2)).await?;
-        if reply.status() != 200 { return Err(format!("SETUP status={}", reply.status())); }
-        crate::resource_trace::validate_ack("IAP_TUNNEL_SETUP", &reply)?;
-        let response = bplist::parse(&reply.body).map_err(|error| format!("SETUP plist: {error}"))?;
-        let streams = response.get("streams").and_then(Value::as_array).ok_or("SETUP missing streams")?;
-        let [stream] = streams.as_slice() else { return Err("SETUP expected one data stream".into()); };
-        if stream.get("type").and_then(Value::as_int) != Some(STREAM_TYPE)
-            || stream.get("streamID").and_then(Value::as_int) != Some(1)
-            || stream.get("streamConnectionID").is_some_and(|value| value.as_int() != Some(id)) {
-            return Err("SETUP returned an unrelated data stream".into());
+        let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+            shutdown.while_running(|| control.while_session_live(|| (!ready.is_closed()).then(write)))
+                .flatten().flatten()
+        };
+        let reply = control.request_plist_while("SETUP", control.absolute_session_uri().unwrap_or("/"),
+            &body, Duration::from_secs(2), Some(&check)).await;
+        match &reply {
+            Err(RequestError::Withdrawn) => return Err(OpenError {
+                message: "type 130 setup cancelled before write".into(), allows_fallback: false,
+            }),
+            // The receiver explicitly rejected this single-stream transport offer.
+            Ok(reply) if matches!(reply.status(), 400 | 451 | 461) => return Err(OpenError {
+                message: format!("SETUP status={}", reply.status()), allows_fallback: true,
+            }),
+            _ => {}
         }
-        let port = crate::airplay::port_of(stream.get("dataPort"));
-        if port == 0 { return Err("SETUP missing valid dataPort".into()); }
 
+        let mut allocation = Allocation { control: control.clone(), id, armed: true };
+        let mut conflicting_id = false;
+        let setup_replied = reply.is_ok();
+        let startup_live = || !shutdown.requested() && !ready.is_closed() && control.session_is_live();
+        let connected: Result<(TcpStream, ControlCipher), String> = async {
+            let reply = reply.map_err(|err| err.to_string())?;
+            let port = setup_port(&reply, id, &mut conflicting_id)?;
+            if !startup_live() { return Err("type 130 startup cancelled".into()); }
+            // A started blocking dial cannot be aborted. Drop its socket before
+            // releasing the receiver's port so the dial cannot race its reuse.
+            let data = self.connect(&control, seed, port).await?;
+            if !startup_live() { return Err("type 130 startup cancelled during TCP connect".into()); }
+            Ok(data)
+        }.await;
+        match connected {
+            Ok((socket, cipher)) => Ok(Tunnel { socket, cipher, allocation }),
+            Err(error) => {
+                allocation.armed = false;
+                let cleanup = retire(&control, id, false).await;
+                // A lost SETUP reply does not rule out an allocation that finishes after cleanup.
+                let allows_fallback = setup_replied && cleanup.is_ok() && !conflicting_id;
+                Err(OpenError { message: format!("{error}; type 130 cleanup={cleanup:?}"), allows_fallback })
+            }
+        }
+    }
+
+    async fn connect(self, control: &RtspChannel, seed: i64, port: u16) -> Result<(TcpStream, ControlCipher), String> {
         let key: [u8; 32] = crate::crypto::hkdf_sha512(&self.shared, format!("DataStream-Salt{seed}").as_bytes(),
             b"DataStream-Output-Encryption-Key", 32).try_into().unwrap();
         let socket = tokio::task::spawn_blocking(move || self.factory.open_tcp(&self.host, port, 2500)).await
             .map_err(|error| format!("type 130 connect task: {error}"))?.ok_or("type 130 TCP connect failed")?;
         crate::emit_log(&format!("IAP-TUNNEL: type 130 connected RTSP#{} dataPort={port}", control.trace_id()));
-        Ok(Tunnel { socket, cipher: ControlCipher::new(key, key) })
+        Ok((socket, ControlCipher::new(key, key)))
+    }
+}
+
+fn setup_port(reply: &RtspMessage, id: i64, conflicting_id: &mut bool) -> Result<u16, String> {
+    if reply.status() != 200 { return Err(format!("SETUP status={}", reply.status())); }
+    let response = bplist::parse(&reply.body).map_err(|error| format!("SETUP plist: {error}"))?;
+    let streams = response.get("streams").and_then(Value::as_array).ok_or("SETUP missing streams")?;
+    *conflicting_id = streams.iter().any(|stream| {
+        stream.get("type").and_then(Value::as_int) == Some(STREAM_TYPE) &&
+            stream.get("streamConnectionID").and_then(Value::as_int).is_some_and(|other| other != id)
+    });
+    crate::resource_trace::validate_ack("IAP_TUNNEL_SETUP", reply)?;
+    let [stream] = streams.as_slice() else { return Err("SETUP expected one data stream".into()); };
+    if stream.get("type").and_then(Value::as_int) != Some(STREAM_TYPE)
+        || stream.get("streamID").and_then(Value::as_int) != Some(1)
+        || stream.get("streamConnectionID").is_some_and(|value| value.as_int() != Some(id)) {
+        return Err("SETUP returned an unrelated data stream".into());
+    }
+    if stream.get("status").is_some_and(|status| status.as_int() != Some(0)) {
+        return Err("SETUP rejected type 130 stream".into());
+    }
+    stream.get("dataPort").and_then(Value::as_int).and_then(|port| u16::try_from(port).ok())
+        .filter(|&port| port != 0).ok_or_else(|| "SETUP missing valid dataPort".into())
+}
+
+async fn retire(control: &RtspChannel, id: i64, established: bool) -> Result<(), String> {
+    let body = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+        ("type", Value::int(STREAM_TYPE)), ("streamConnectionID", Value::int(id)),
+    ])]))]));
+    let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| control.while_session_live(write);
+    let reply = control.request_plist_while("TEARDOWN", control.absolute_session_uri().unwrap_or("/"),
+        &body, Duration::from_secs(2), Some(&check)).await.map_err(|error| error.to_string())?;
+    crate::resource_trace::validate_ack("IAP_TUNNEL_TEARDOWN", &reply)?;
+    // DiPlay tears down the single active stream by type and returns an empty
+    // 200. Accept that response only for a data socket we actually established.
+    // Startup rollback still needs explicit confirmation before POST fallback.
+    if established && reply.body.is_empty() {
+        crate::emit_log(&format!("IAP-TUNNEL: RTSP#{} DiPlay type 130 TEARDOWN accepted streamConnectionID={id}", control.trace_id()));
+        return Ok(());
+    }
+    let root = bplist::parse(&reply.body).map_err(|_| "type 130 retirement lacks a scoped reply")?;
+    let matches_stream = |row: &Value| row.get("type").and_then(Value::as_int) == Some(STREAM_TYPE) &&
+        row.get("streamConnectionID").and_then(Value::as_int) == Some(id);
+    let confirmed = match root.get("streams") {
+        Some(streams) => match streams.as_array().map(Vec::as_slice) {
+            Some([row]) => matches_stream(row) && row.get("status").is_none_or(|status| status.as_int() == Some(0)),
+            _ => false,
+        },
+        None => matches_stream(&root),
+    };
+    if !confirmed { return Err("type 130 retirement did not acknowledge the requested stream".into()); }
+    crate::emit_log(&format!("IAP-TUNNEL: RTSP#{} scoped TEARDOWN confirmed streamConnectionID={id}", control.trace_id()));
+    Ok(())
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        if self.armed && self.control.session_is_live() && tokio::runtime::Handle::try_current().is_ok() {
+            let control = self.control.clone();
+            let id = self.id;
+            crate::callback_context::spawn(async move {
+                if let Err(error) = retire(&control, id, false).await {
+                    crate::emit_log(&format!("IAP-TUNNEL: RTSP#{} scoped cleanup unconfirmed: {error}", control.trace_id()));
+                }
+            });
+        }
     }
 }
 
 impl Tunnel {
+    pub(crate) async fn retire(self) -> Result<(), String> {
+        let Self { socket, mut allocation, .. } = self;
+        allocation.armed = false;
+        let control = allocation.control.clone();
+        let id = allocation.id;
+        // Complete a started scoped request even if the writer waiting on it is cancelled.
+        crate::callback_context::spawn(async move {
+            let result = retire(&control, id, true).await;
+            // A still-open data socket lets the receiver close it as part of
+            // the scoped teardown without first seeing an unexpected reset.
+            drop(socket);
+            result
+        }).await
+            .map_err(|error| format!("type 130 retirement task: {error}"))?
+    }
+
+    pub(crate) async fn wait_for_failure(&self) -> String {
+        let mut unused = [0; 256];
+        loop {
+            if let Err(error) = self.socket.readable().await {
+                return format!("type 130 TCP: {error}");
+            }
+            // iAP2 replies arrive over RTSP. Read here only to observe FIN/reset.
+            match self.socket.try_read(&mut unused) {
+                Ok(0) => return "type 130 peer closed TCP".into(),
+                Ok(_) => tokio::task::yield_now().await,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+                Err(error) => return format!("type 130 TCP: {error}"),
+            }
+        }
+    }
+
     #[cfg(test)]
     pub async fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
         self.write_guarded(bytes, None).await.map(|_| ())
@@ -71,7 +230,7 @@ impl Tunnel {
         let (wire, counter) = self.cipher.preview_encrypt(&package);
         tokio::time::timeout(Duration::from_secs(3), async {
             let offset = if let Some(start) = start {
-                match start.prefix(wire.len(), || self.socket.writable(), || self.socket.try_write(&wire)).await? {
+                match start.prefix(wire.len(), || self.socket.writable(), || self.socket.try_write(&wire), Some(&self.allocation.control)).await? {
                     Some(count) => count,
                     None => return Ok(false),
                 }
@@ -105,6 +264,249 @@ mod tests {
             TcpStream::from_std(socket).ok()
         }
         fn open_udp(&self, _: &str, _: u16) -> Option<tokio::net::UdpSocket> { None }
+    }
+
+    struct NoDataSocket;
+    impl SocketProvider for NoDataSocket {
+        fn open_tcp(&self, _: &str, _: u16, _: u32) -> Option<TcpStream> { None }
+        fn open_udp(&self, _: &str, _: u16) -> Option<tokio::net::UdpSocket> { None }
+    }
+
+    async fn control_pair() -> (Arc<RtspChannel>, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let phone = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (car, _) = listener.accept().await.unwrap();
+        let (read, write) = phone.into_split();
+        (RtspChannel::spawn(read, write, None).0, car)
+    }
+
+    async fn read_request(car: &mut TcpStream) -> RtspMessage {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut buf = Vec::new();
+            loop {
+                let mut chunk = [0; 1024];
+                let len = car.read(&mut chunk).await.unwrap();
+                assert!(len > 0, "control socket closed before request");
+                buf.extend_from_slice(&chunk[..len]);
+                if let Some(msg) = crate::rtsp::parse_rtsp_messages(&mut buf).unwrap().pop() {
+                    return msg;
+                }
+            }
+        }).await.expect("missing control request")
+    }
+
+    async fn reply(car: &mut TcpStream, request: &RtspMessage, status: u16, body: &[u8]) {
+        let mut packet = format!("RTSP/1.0 {status} Test\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",
+            request.cseq().unwrap(), body.len()).into_bytes();
+        packet.extend_from_slice(body);
+        car.write_all(&packet).await.unwrap();
+    }
+
+    fn requested_connection(setup: &RtspMessage) -> i64 {
+        let root = bplist::parse(&setup.body).unwrap();
+        root.get("streams").unwrap().as_array().unwrap()[0]
+            .get("streamConnectionID").unwrap().as_int().unwrap()
+    }
+
+    fn stream_list(properties: Vec<(&str, Value)>) -> Value {
+        Value::dict(vec![("streams", Value::array(vec![Value::dict(properties)]))])
+    }
+
+    fn assert_scoped_teardown(request: &RtspMessage, address: &str, id: i64) {
+        assert_eq!(request.first_line, format!("TEARDOWN {address} RTSP/1.0"));
+        assert_eq!(bplist::parse(&request.body).unwrap(), stream_list(vec![
+            ("type", Value::int(130)), ("streamConnectionID", Value::int(id)),
+        ]));
+    }
+
+    async fn accept_setup(car: &mut TcpStream, setup: &RtspMessage, listener: &TcpListener) -> TcpStream {
+        let body = bplist::encode(&stream_list(vec![
+            ("type", Value::int(130)), ("streamID", Value::int(1)),
+            ("dataPort", Value::int(listener.local_addr().unwrap().port().into())),
+        ]));
+        reply(car, setup, 200, &body).await;
+        tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap().0
+    }
+
+    #[tokio::test]
+    async fn local_stop_withdraws_type_130_setup_waiting_for_the_control_writer() {
+        let (channel, mut car) = control_pair().await;
+        let shutdown = Arc::new(EngineShutdown::new());
+        let target = Target { host: "127.0.0.1".into(), factory: Arc::new(NoDataSocket), shared: [7; 32] };
+        let write = channel.hold_writer_for_test().await;
+        let before = channel.last_cseq_for_test();
+        let original = channel.clone();
+        let stop = shutdown.clone();
+        let opened = tokio::spawn(async move { target.open(original, stop).await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while channel.last_cseq_for_test() == before { tokio::task::yield_now().await; }
+        }).await.expect("type 130 SETUP did not queue behind the writer lock");
+        shutdown.request(true);
+        drop(write);
+
+        let result = tokio::time::timeout(Duration::from_secs(1), opened).await.unwrap().unwrap();
+        assert_eq!(result.err().unwrap().message, "type 130 setup cancelled before write");
+        assert!(channel.session_is_live());
+        assert!(tokio::time::timeout(Duration::from_millis(30), car.read(&mut [0])).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dropping_established_type_130_retires_only_its_stream() {
+        let (channel, mut car) = control_pair().await;
+        let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target { host: "127.0.0.1".into(), factory: Arc::new(Loopback), shared: [7; 32] };
+        let original = channel.clone();
+        let opened = tokio::spawn(async move { target.open(original, Arc::new(EngineShutdown::new())).await });
+        let setup = read_request(&mut car).await;
+        let id = requested_connection(&setup);
+        let mut data = accept_setup(&mut car, &setup, &data_listener).await;
+        drop(opened.await.unwrap().unwrap());
+        let teardown = read_request(&mut car).await;
+        assert_scoped_teardown(&teardown, "/", id);
+        assert_eq!(data.read(&mut [0]).await.unwrap(), 0);
+        let ack = bplist::encode(&stream_list(vec![
+            ("type", Value::int(130)), ("streamConnectionID", Value::int(id)),
+        ]));
+        reply(&mut car, &teardown, 200, &ack).await;
+        assert!(channel.session_is_live());
+    }
+
+    #[tokio::test]
+    async fn established_type_130_fin_retires_before_one_fresh_setup() {
+        use crate::wifi_iap2::{mark_ready_generation, send_capacity, transport_rejection, WifiIap2};
+        let _guard = crate::wifi_iap2::tests::OUTPUT_TEST_LOCK.lock();
+        let (channel, mut car) = control_pair().await;
+        let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target { host: "127.0.0.1".into(), factory: Arc::new(Loopback), shared: [7; 32] };
+        let link = WifiIap2::start(channel.clone(), "synthetic", "synthetic", "diplay",
+            Arc::new(EngineShutdown::new()), Some(target));
+        let setup = read_request(&mut car).await;
+        let id = requested_connection(&setup);
+        let mut data = accept_setup(&mut car, &setup, &data_listener).await;
+        data.shutdown().await.unwrap();
+
+        let teardown = read_request(&mut car).await;
+        assert_scoped_teardown(&teardown, "/", id);
+        let cutoff = transport_rejection(link.id, 0, -1);
+        assert!(cutoff >= 0);
+        assert!(mark_ready_generation(link.id, Some(0), false));
+        assert_eq!(transport_rejection(link.id, 1, cutoff), -2);
+        assert_eq!(send_capacity(link.id, 1), Some(0), "paused worker must stay alive");
+        assert!(tokio::time::timeout(Duration::from_millis(30), car.read(&mut [0])).await.is_err());
+        reply(&mut car, &teardown, 200, &[]).await; // DiPlay returns a bodyless scoped response.
+
+        let replacement = read_request(&mut car).await;
+        assert_eq!(replacement.first_line, "SETUP / RTSP/1.0");
+        let replacement_id = requested_connection(&replacement);
+        assert_ne!(replacement_id, id);
+        let mut data = accept_setup(&mut car, &replacement, &data_listener).await;
+        data.shutdown().await.unwrap();
+        let teardown = read_request(&mut car).await;
+        assert_scoped_teardown(&teardown, "/", replacement_id);
+        reply(&mut car, &teardown, 200, &[]).await;
+        assert!(channel.session_is_live());
+        assert!(tokio::time::timeout(Duration::from_millis(30), car.read(&mut [0])).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn confirmed_setup_with_missing_port_rolls_back_only_its_type_130_stream() {
+        let (channel, mut car) = control_pair().await;
+        channel.set_session_uri(crate::rtsp_uri::SessionUri::new("127.0.0.1", 42).unwrap()).unwrap();
+        let target = Target { host: "127.0.0.1".into(), factory: Arc::new(Loopback), shared: [7; 32] };
+        let opened = tokio::spawn(async move { target.open(channel, Arc::new(EngineShutdown::new())).await });
+
+        let setup = read_request(&mut car).await;
+        assert_eq!(setup.first_line, "SETUP rtsp://127.0.0.1/42 RTSP/1.0");
+        let id = requested_connection(&setup);
+        let body = bplist::encode(&stream_list(vec![("type", Value::int(130)), ("streamID", Value::int(1))]));
+        reply(&mut car, &setup, 200, &body).await;
+
+        let teardown = read_request(&mut car).await;
+        assert_scoped_teardown(&teardown, "rtsp://127.0.0.1/42", id);
+        assert!(!opened.is_finished(), "fallback may start before the receiver confirms cleanup");
+        let ack = bplist::encode(&stream_list(vec![
+            ("type", Value::int(130)), ("streamConnectionID", Value::int(id)), ("status", Value::int(0)),
+        ]));
+        reply(&mut car, &teardown, 200, &ack).await;
+        assert!(opened.await.unwrap().err().unwrap().allows_fallback);
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_in_flight_type_130_setup_retires_its_own_allocation() {
+        let (channel, mut car) = control_pair().await;
+        let target = Target { host: "127.0.0.1".into(), factory: Arc::new(Loopback), shared: [7; 32] };
+        let old_control = channel.clone();
+        let opened = tokio::spawn(async move { target.open(old_control, Arc::new(EngineShutdown::new())).await });
+
+        let setup = read_request(&mut car).await;
+        let id = requested_connection(&setup);
+        opened.abort();
+        assert!(opened.await.err().unwrap().is_cancelled());
+        let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let body = bplist::encode(&stream_list(vec![
+            ("type", Value::int(130)), ("streamID", Value::int(1)),
+            ("dataPort", Value::int(data_listener.local_addr().unwrap().port().into())),
+        ]));
+        reply(&mut car, &setup, 200, &body).await;
+
+        let teardown = read_request(&mut car).await;
+        assert_scoped_teardown(&teardown, "/", id);
+        let ack = bplist::encode(&stream_list(vec![("type", Value::int(130)), ("streamConnectionID", Value::int(id))]));
+        reply(&mut car, &teardown, 200, &ack).await;
+        assert!(channel.session_is_live());
+        assert!(tokio::time::timeout(Duration::from_millis(30), data_listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_data_connection_does_not_allow_fallback_after_unscoped_ack() {
+        let (channel, mut car) = control_pair().await;
+        let target = Target { host: "127.0.0.1".into(), factory: Arc::new(NoDataSocket), shared: [7; 32] };
+        let opened = tokio::spawn(async move { target.open(channel, Arc::new(EngineShutdown::new())).await });
+        let setup = read_request(&mut car).await;
+        let id = requested_connection(&setup);
+        let body = bplist::encode(&stream_list(vec![
+            ("type", Value::int(130)), ("streamID", Value::int(1)),
+            ("streamConnectionID", Value::int(id)), ("dataPort", Value::int(1234)),
+        ]));
+        reply(&mut car, &setup, 200, &body).await;
+
+        let teardown = read_request(&mut car).await;
+        assert_scoped_teardown(&teardown, "/", id);
+        reply(&mut car, &teardown, 200, &[]).await;
+        assert!(!opened.await.unwrap().err().unwrap().allows_fallback);
+    }
+
+    #[tokio::test]
+    async fn type_130_setup_with_different_connection_id_never_retires_that_id_or_allows_fallback() {
+        let (channel, mut car) = control_pair().await;
+        let target = Target { host: "127.0.0.1".into(), factory: Arc::new(NoDataSocket), shared: [7; 32] };
+        let opened = tokio::spawn(async move { target.open(channel, Arc::new(EngineShutdown::new())).await });
+        let setup = read_request(&mut car).await;
+        let id = requested_connection(&setup);
+        let body = bplist::encode(&stream_list(vec![
+            ("type", Value::int(130)), ("streamID", Value::int(1)),
+            ("streamConnectionID", Value::int(id ^ 1)), ("dataPort", Value::int(1234)),
+        ]));
+        reply(&mut car, &setup, 200, &body).await;
+
+        let teardown = read_request(&mut car).await;
+        assert_scoped_teardown(&teardown, "/", id);
+        let ack = bplist::encode(&stream_list(vec![("type", Value::int(130)), ("streamConnectionID", Value::int(id))]));
+        reply(&mut car, &teardown, 200, &ack).await;
+        assert!(!opened.await.unwrap().err().unwrap().allows_fallback);
+    }
+
+    #[tokio::test]
+    async fn explicit_type_130_transport_rejection_permits_fallback_without_teardown() {
+        let (channel, mut car) = control_pair().await;
+        let target = Target { host: "127.0.0.1".into(), factory: Arc::new(NoDataSocket), shared: [7; 32] };
+        let original = channel.clone();
+        let opened = tokio::spawn(async move { target.open(original, Arc::new(EngineShutdown::new())).await });
+        let setup = read_request(&mut car).await;
+        reply(&mut car, &setup, 461, &[]).await;
+        assert!(opened.await.unwrap().err().unwrap().allows_fallback);
+        assert!(channel.session_is_live());
+        assert!(tokio::time::timeout(Duration::from_millis(30), car.read(&mut [0])).await.is_err());
     }
 
     #[tokio::test]
@@ -156,7 +558,7 @@ mod tests {
                 assert_eq!(&plain[32..], &marker);
             }
         });
-        let mut tunnel = target.open(&channel).await.unwrap();
+        let mut tunnel = target.open(channel, Arc::new(EngineShutdown::new())).await.unwrap();
         tunnel.write(&marker).await.unwrap();
         tunnel.write(&marker).await.unwrap();
         car.await.unwrap();

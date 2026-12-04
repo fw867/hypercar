@@ -33,6 +33,14 @@ struct MediaBatch {
 }
 
 impl MediaQueueTrace {
+    pub fn recent_frames(&mut self, queued: usize, now: Instant) -> usize {
+        self.remove_front(self.frames.saturating_sub(queued), None);
+        // A short FIFO after a long stall can contain both stale backlog and freshly queued PCM.
+        self.batches.iter().rev()
+            .take_while(|batch| now.saturating_duration_since(batch.arrival) < RECOVERY_DEADLINE)
+            .map(|batch| batch.remaining).sum()
+    }
+
     fn remove_front(&mut self, mut count: usize, setup: Option<Instant>) -> usize {
         let mut pre_setup = 0;
         while count > 0 {
@@ -282,11 +290,35 @@ pub(crate) fn current_pcm_due(scheduled: Instant, missed_frames: u64, rate: u32)
 }
 
 pub(crate) const RECOVERY_DEADLINE: Duration = Duration::from_millis(60);
+pub(crate) const MAX_RECOVERY_BLOCKS: usize = 8;
 
-/// Preserve one missed block and the current block when both already exist.
-pub(crate) fn recoverable_source_frames(late: Duration, rate: u32, queued: usize) -> u64 {
+pub(crate) struct RecoveryPlan {
+    pub recovered: usize,
+    pub skipped: u64,
+    pub discard: usize,
+    pub first_due: Instant,
+}
+
+/// Right-align a short ready queue to the current slot instead of draining frames for slots
+/// that have no PCM. If part of a long stall has expired and the FIFO is short, only reuse
+/// its recently received suffix; do not relabel an old, incomplete backlog as live media.
+pub(crate) fn plan_recovery(scheduled: Instant, now: Instant, rate: u32, queued: usize,
+                            recent: usize) -> RecoveryPlan {
+    let spf = crate::audio_out::SAMPLES_PER_PACKET;
     let slot = period(rate);
-    if late >= slot && late < slot * 2 && queued >= 704 { 352 } else { 0 }
+    let late = now.saturating_duration_since(scheduled);
+    let missed = (late.as_nanos() / slot.as_nanos()).min(u64::MAX as u128 / spf as u128) as u64;
+    let current_due = current_pcm_due(scheduled, missed * spf as u64, rate);
+    let current_age = now.saturating_duration_since(current_due);
+    let eligible = (RECOVERY_DEADLINE.saturating_sub(current_age).as_nanos().saturating_sub(1)
+        / slot.as_nanos()).min(missed as u128).min(MAX_RECOVERY_BLOCKS as u128) as usize;
+
+    let complete = (queued / spf) as u64 > missed;
+    let available = if complete || missed == eligible as u64 { queued } else { recent.min(queued) };
+    let recovered = (available / spf).saturating_sub(1).min(eligible) * spf;
+    let skipped = missed * spf as u64 - recovered as u64;
+    let discard = if complete { skipped as usize } else { queued - available };
+    RecoveryPlan { recovered, skipped, discard, first_due: current_due - slot * (recovered / spf) as u32 }
 }
 
 pub(crate) fn interval(rate: u32) -> tokio::time::Interval {
@@ -343,14 +375,30 @@ mod tests {
     }
 
     #[test]
-    fn short_recovery_requires_one_missed_slot_and_two_ready_blocks() {
+    fn catch_up_keeps_the_original_slots_and_the_current_block() {
         let rate = 48_000;
         let slot = period(rate);
-        assert_eq!(recoverable_source_frames(slot, rate, 704), 352);
-        assert_eq!(recoverable_source_frames(slot * 2 - Duration::from_nanos(1), rate, 704), 352);
-        for (late, queued) in [(slot - Duration::from_nanos(1), 704), (slot, 703), (slot * 2, 704), (slot * 5, 4096)] {
-            assert_eq!(recoverable_source_frames(late, rate, queued), 0);
-        }
+        let spf = crate::audio_out::SAMPLES_PER_PACKET;
+        let now = Instant::now();
+        let stalled = |late, queued, fresh| plan_recovery(now - late, now, rate, queued, fresh);
+        let plan = stalled(slot * 5, 6 * spf, 0);
+        assert_eq!((plan.recovered, plan.skipped, plan.discard), (5 * spf, 0, 0));
+        assert_eq!(plan.first_due, now - slot * 5);
+        let plan = stalled(slot * 3, 2 * spf, 0);
+        assert_eq!((plan.recovered, plan.skipped, plan.discard), (spf, 2 * spf as u64, 0));
+        assert_eq!(plan.first_due, now - slot);
+        let plan = stalled(slot * 3, spf / 2, 0);
+        assert_eq!((plan.recovered, plan.skipped, plan.discard), (0, 3 * spf as u64, 0));
+
+        let plan = stalled(RECOVERY_DEADLINE, 9 * spf, 0);
+        assert_eq!((plan.recovered, plan.skipped, plan.discard), (7 * spf, spf as u64, spf));
+        assert!(plan.first_due + RECOVERY_DEADLINE > now);
+        let plan = stalled(slot * 16, 6 * spf, 0);
+        assert_eq!((plan.recovered, plan.skipped, plan.discard), (0, 16 * spf as u64, 6 * spf));
+        let plan = stalled(slot * 16, 6 * spf, 2 * spf);
+        assert_eq!((plan.recovered, plan.skipped, plan.discard), (spf, 15 * spf as u64, 4 * spf));
+        let plan = stalled(slot * 16, 16 * spf + 100, 1);
+        assert_eq!((plan.recovered, plan.skipped, plan.discard), (0, 16 * spf as u64, 16 * spf + 99));
     }
 
     #[test]

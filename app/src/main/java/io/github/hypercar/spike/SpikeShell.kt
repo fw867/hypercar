@@ -11,6 +11,8 @@ import android.provider.Settings
 import android.view.Surface
 import android.view.MotionEvent
 import io.github.hypercar.BuildConfig
+import io.github.hypercar.carui.AmapEntry
+import io.github.hypercar.carui.MapPresentation
 import io.github.hypercar.core.RustCoreBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -40,6 +42,18 @@ import java.io.File
  */
 object SpikeShell {
     internal const val MEDIA_CARD_DISPLAY_NAME = "hypercar-media-card"
+    internal const val OWN_DISPLAY_GROUP_FLAG = 1 shl 11
+    internal const val ALWAYS_UNLOCKED_DISPLAY_FLAG = 1 shl 12
+    private val acceptedDisplayFlags = Regex("^OK id=\\d+ flags=0x([0-9a-fA-F]+)\\b")
+
+    private fun grantedCreationFlags(result: String): Int =
+        acceptedDisplayFlags.find(result)?.groupValues?.get(1)?.toIntOrNull(16) ?: 0
+
+    internal fun usedAlwaysUnlockedDisplayFlag(result: String): Boolean =
+        grantedCreationFlags(result) and ALWAYS_UNLOCKED_DISPLAY_FLAG != 0
+
+    internal fun hasHomeDisplayIsolation(result: String): Boolean =
+        grantedCreationFlags(result) and (OWN_DISPLAY_GROUP_FLAG or ALWAYS_UNLOCKED_DISPLAY_FLAG) != 0
 
     @Volatile
     private var service: ISpikeShell? = null
@@ -179,10 +193,20 @@ object SpikeShell {
     }
 
     fun updateDisplaySurface(id: Int, surface: Surface?, width: Int, height: Int, dpi: Int): String =
-        service?.updateDisplaySurface(id, surface, width, height, dpi) ?: "ERR shell disconnected"
+        call("updateDisplaySurface") { it.updateDisplaySurface(id, surface, width, height, dpi) }
 
     fun touchEvent(displayId: Int, event: MotionEvent): String =
         call("touchEvent") { it.touchEvent(displayId, event) }
+
+    internal fun touchMapCard(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission): String =
+        call("touchMapCard") { it.touchMapCard(displayId, event, admission) }
+
+    internal fun startAmapActivity(id: Int, layout: MapPresentation, entry: AmapEntry, current: () -> Boolean): String =
+        call("startAmapActivity") { service ->
+            service.startAmapActivity(id, layout.mode, entry.ordinal, object : IMapCardTouchAdmission.Stub() {
+                override fun isCurrent() = current()
+            })
+        }
 
     fun prepareProjection(retainedMapName: String): String =
         call("prepareProjection") { it.prepareProjection(retainedMapName) }
@@ -340,7 +364,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 29)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 31)
         }
         synchronized(bindingState) { binding = attempt }
         SpikeReport.add("SHELL", "调用 bindUserService → ${context.packageName}:spike")
@@ -402,7 +426,7 @@ object SpikeShell {
     }
 
     fun createDisplay(
-        surface: Surface,
+        surface: Surface?,
         width: Int,
         height: Int,
         dpi: Int,

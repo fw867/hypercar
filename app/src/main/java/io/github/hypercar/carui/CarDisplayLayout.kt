@@ -28,8 +28,32 @@ enum class CarDockEdge {
     }
 }
 
+internal data class CarHomeArrangement(val dockEdge: CarDockEdge, val mapOnRight: Boolean)
+
+internal enum class CarDrivingMode(val label: String) {
+    AUTO("自动"), LEFT("左舵"), RIGHT("右舵");
+
+    fun arrangement(receiver: DisplayLayout?): CarHomeArrangement {
+        val right = when (this) {
+            AUTO -> receiver?.rightHandDrive == true
+            LEFT -> false
+            RIGHT -> true
+        }
+        val edge = when {
+            receiver?.dockEdge == CarDockEdge.BOTTOM -> CarDockEdge.BOTTOM
+            right -> CarDockEdge.RIGHT
+            else -> CarDockEdge.LEFT
+        }
+        return CarHomeArrangement(edge, mapOnRight = right)
+    }
+
+    companion object {
+        fun fromPreference(value: String?): CarDrivingMode = entries.firstOrNull { it.name == value } ?: AUTO
+    }
+}
+
 data class DisplayLayout(val width: Int, val height: Int, val view: DisplayRect, val safe: DisplayRect,
-    val drawOutside: Boolean, val dockEdge: CarDockEdge = CarDockEdge.AUTO) {
+    val drawOutside: Boolean, val dockEdge: CarDockEdge = CarDockEdge.AUTO, val rightHandDrive: Boolean = false) {
     fun contentBounds(canvasWidth: Int, canvasHeight: Int): DisplayRect = scale(safe, canvasWidth, canvasHeight)
     fun backgroundBounds(canvasWidth: Int, canvasHeight: Int): DisplayRect = scale(if (drawOutside) view else safe, canvasWidth, canvasHeight)
     private fun scale(area: DisplayRect, canvasWidth: Int, canvasHeight: Int): DisplayRect {

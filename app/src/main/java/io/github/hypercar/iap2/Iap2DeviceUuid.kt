@@ -17,7 +17,6 @@ private const val GRACE_MS = 60_000L
 private fun randomDeviceUuid() = UUID.randomUUID().toString().uppercase(Locale.ROOT)
 
 internal object Iap2DeviceUuid {
-    val value = randomDeviceUuid() // Existing identity policy for non-BMW profiles.
     private var store = Iap2DeviceUuidStore()
 
     fun init(context: Context) {
@@ -58,20 +57,18 @@ internal object Iap2DeviceUuid {
         )
     }
 
-    fun link(profileId: String) = if (profileId.startsWith("bmw_")) store.link() else null
+    fun link() = store.link()
 
-    fun greetingParameters(link: Iap2DeviceUuidStore.Link?, transport: String, log: (String) -> Unit): ByteArray {
-        val uuid = link?.connect() ?: value
-        if (link != null) {
-            val fingerprint = MessageDigest.getInstance("SHA-256").digest(uuid.encodeToByteArray())
-                .take(8).joinToString("") { "%02x".format(it.toInt() and 0xff) }
-            log("IAP2-ID: prepare=0x4e0c transport=$transport uuid_scope=connection uuid_fingerprint=$fingerprint")
-        }
+    fun greetingParameters(link: Iap2DeviceUuidStore.Link, transport: String, log: (String) -> Unit): ByteArray {
+        val uuid = link.connect()
+        val fingerprint = MessageDigest.getInstance("SHA-256").digest(uuid.encodeToByteArray())
+            .take(8).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        log("IAP2-ID: prepare=0x4e0c transport=$transport uuid_scope=connection uuid_fingerprint=$fingerprint")
         return Iap2Csm.string(0, uuid)
     }
 }
 
-/** One UUID across overlapping BMW iAP2 transports and the first minute after the last one closes. */
+/** One UUID across overlapping iAP2 transports and the first minute after the last one closes. */
 internal class Iap2DeviceUuidStore(
     private val now: () -> Long = { System.nanoTime() / 1_000_000L },
     private val randomUuid: () -> String = ::randomDeviceUuid,

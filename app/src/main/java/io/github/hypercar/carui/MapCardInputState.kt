@@ -22,6 +22,9 @@ internal class MapCardInputState {
 
     fun acquire(source: Any): Binding? = current?.takeIf { it.source === source }
     fun accepts(binding: Binding): Boolean = current === binding
+    fun accepts(binding: Binding, down: CarTouchPage.Stamp, currentPage: CarTouchPage.Stamp): Boolean =
+        !down.map && down == currentPage && accepts(binding)
+
     fun clear() { current = null }
 
 }
@@ -34,13 +37,16 @@ internal class InstrumentMapSource {
 
     private val lock = StampedLock()
     private var fullscreenOutput: Binding? = null
+    private var available: Binding? = null
+    private var pausedForLock = false
     @Volatile var current: Binding? = null
         private set
 
     private fun update(change: (Binding?) -> Binding?) {
         val stamp = lock.writeLock()
         try {
-            current = change(current)
+            available = change(available)
+            current = available.takeUnless { pausedForLock }
         } finally { lock.unlockWrite(stamp) }
     }
 
@@ -66,6 +72,12 @@ internal class InstrumentMapSource {
     fun clear() = update {
         fullscreenOutput = null
         null
+    }
+
+    fun setPausedForLock(paused: Boolean) = update { binding ->
+        if (pausedForLock == paused) return@update binding
+        pausedForLock = paused
+        if (paused) binding else binding?.let { Binding(it.displayId, it.width, it.height, it.presentation) }
     }
 
     fun tryAcquire(expected: Binding): Long {

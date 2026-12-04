@@ -38,12 +38,11 @@ class CarLifeSourcePolicyTest {
         assertFalse(CarLifeSourcePolicy.allowsCallAudio("car_ui", true))
     }
 
-    @Test fun bmwCallAudioOptInOnlyEnablesId85SelfRenderedProjection() {
-        assertTrue(CarLifeSourcePolicy.allowsBmwSelfCallAudio("car_ui", HeadUnitProfiles.BMW_ID85, true))
-        assertFalse(CarLifeSourcePolicy.allowsBmwSelfCallAudio("car_ui", HeadUnitProfiles.BMW_ID85, false))
-        assertFalse(CarLifeSourcePolicy.allowsBmwSelfCallAudio("car_ui", HeadUnitProfiles.BMW_ID9, true))
-        assertFalse(CarLifeSourcePolicy.allowsBmwSelfCallAudio("car_ui", HeadUnitProfiles.MOTORCYCLE, true))
-        assertFalse(CarLifeSourcePolicy.allowsBmwSelfCallAudio("system_carlife", HeadUnitProfiles.BMW_ID85, true))
+    @Test fun selfRenderedCallAudioOptInWorksForEveryProfile() {
+        assertTrue(CarLifeSourcePolicy.allowsSelfCallAudio("car_ui", true))
+        assertFalse(CarLifeSourcePolicy.allowsSelfCallAudio("car_ui", false))
+        assertFalse(CarLifeSourcePolicy.allowsSelfCallAudio("carwith", true))
+        assertFalse(CarLifeSourcePolicy.allowsSelfCallAudio("system_carlife", true))
     }
 
     private val first="10:11:12:13:14:15"

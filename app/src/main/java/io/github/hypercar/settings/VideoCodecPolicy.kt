@@ -11,6 +11,9 @@ object VideoCodecPolicy {
     fun preferred(preference: String, receiverHevcAllowed: Boolean): VideoCodec =
         if (preference == "hevc" && receiverHevcAllowed) VideoCodec.HEVC else VideoCodec.H264
 
+    internal fun candidates(preferred: VideoCodec): List<VideoCodec> =
+        if (preferred == VideoCodec.HEVC) listOf(VideoCodec.HEVC, VideoCodec.H264) else listOf(VideoCodec.H264)
+
     fun start(preferred: VideoCodec, startEncoder: (VideoCodec) -> Unit): VideoCodec {
         try { startEncoder(preferred); return preferred }
         catch (error: Exception) {
@@ -18,6 +21,19 @@ object VideoCodecPolicy {
             startEncoder(VideoCodec.H264)
             return VideoCodec.H264
         }
+    }
+
+    internal fun startFirstAvailable(names: List<String>, startEncoder: (String) -> Unit) {
+        var lastError: Exception? = null
+        for (name in names) {
+            try {
+                startEncoder(name)
+                return
+            } catch (error: Exception) {
+                lastError = error
+            }
+        }
+        throw lastError ?: IllegalStateException("no matching encoder")
     }
 }
 

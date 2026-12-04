@@ -98,7 +98,7 @@ internal object MapDiagnostics {
             val location = ShizukuTools.exec("dumpsys location | head -n 240", 4000)
             emit(token, "MAP-LOC: ${MapDiagnosticText.location(location.out, provider.packageName, SystemClock.elapsedRealtime())} shellExit=${location.code}; system cache, not map-consumption confirmation")
         } else if (probe) emit(token, "MAP-LOC: shell unavailable; systemDefault/GPS cache unknown")
-        if (probe) for (network in selected) {
+        if (probe && provider.usesCarInterface) for (network in selected) {
             currentCoroutineContext().ensureActive()
             if (!current(token)) return
             emit(token, "MAP-PROBE: network=$network ${probe(network)}; one public host only, not all-app connectivity proof")

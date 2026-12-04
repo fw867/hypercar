@@ -1,4 +1,4 @@
-//! Android AAC-ELD for CarPlay telephony. Each packet carries one raw 480-sample AU.
+//! Android AAC-ELD for CarPlay audio. Each packet carries one raw 480-sample AU.
 
 pub(crate) const SAMPLES_PER_AU: usize = 480;
 pub(crate) const PCM_BYTES_PER_AU: usize = SAMPLES_PER_AU * size_of::<i16>();
@@ -15,12 +15,12 @@ fn decoder_asc(sample_rate: u32) -> Result<[u8; 4], String> {
     match sample_rate {
         16_000 => Ok([0xf8, 0xf0, 0x30, 0x00]),
         24_000 => Ok([0xf8, 0xec, 0x30, 0x00]),
-        _ => Err(format!("AAC-ELD unsupported call rate {sample_rate} Hz")),
+        48_000 => Ok([0xf8, 0xe6, 0x30, 0x00]),
+        _ => Err(format!("AAC-ELD unsupported rate {sample_rate} Hz")),
     }
 }
 
-#[cfg(any(target_os = "android", test))]
-fn validate_asc(asc: &[u8], sample_rate: u32) -> Result<(), String> {
+pub(crate) fn validate_asc(asc: &[u8], sample_rate: u32) -> Result<(), String> {
     let mut bits = asc
         .iter()
         .flat_map(|byte| (0..8).rev().map(move |bit| (byte >> bit) & 1));
@@ -35,6 +35,7 @@ fn validate_asc(asc: &[u8], sample_rate: u32) -> Result<(), String> {
         return Err("AAC-ELD encoder did not select audio object type 39".into());
     }
     let rate = match read(4)? {
+        3 => 48_000,
         6 => 24_000,
         8 => 16_000,
         15 => read(24)?,
@@ -65,6 +66,8 @@ fn validate_pcm_frame(size: usize) -> Result<(), String> {
 
 #[cfg(target_os = "android")]
 pub(crate) use platform::{CallAacEld, Decoder, Encoder};
+#[cfg(all(target_os = "android", test))]
+pub(crate) use platform::decode_navigation_test_packets;
 
 #[cfg(not(target_os = "android"))]
 pub(crate) use unsupported::{CallAacEld, Decoder, Encoder};
@@ -618,19 +621,33 @@ mod platform {
     }
 
     #[cfg(test)]
+    pub(crate) fn decode_navigation_test_packets(aus: &[Vec<u8>]) -> Vec<i16> {
+        crate::call_aac_eld::start_test_binder_pool();
+        let mut decoder = Decoder::open(48_000, None).unwrap();
+        let mut pcm = Vec::new();
+        let mut submitted = 0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pcm.len() < aus.len() * SAMPLES_PER_AU {
+            assert!(Instant::now() < deadline, "Android decoder returned {} samples", pcm.len());
+            if let Some(au) = aus.get(submitted) {
+                if decoder.try_queue_au(au, PROBE_PTS + submitted as u64 * 10_000).unwrap() { submitted += 1; }
+            }
+            if let Some((pts, bytes)) = decoder.poll_decoded().unwrap() {
+                assert_eq!(pts, PROBE_PTS + (pcm.len() / SAMPLES_PER_AU) as u64 * 10_000);
+                assert_eq!(bytes.len(), PCM_BYTES_PER_AU);
+                pcm.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+            } else { thread::sleep(PROBE_TICK); }
+        }
+        pcm
+    }
+
+    #[cfg(test)]
     mod tests {
         use super::*;
 
         #[test]
         fn device_roundtrips_480_sample_eld_or_rejects_incompatible_encoder() {
-            // Standalone test binaries need a Binder pool for Codec2 callbacks.
-            unsafe {
-                let binder = libc::dlopen(c"libbinder_ndk.so".as_ptr(), libc::RTLD_NOW);
-                assert!(!binder.is_null(), "Binder NDK library unavailable");
-                let start = libc::dlsym(binder, c"ABinderProcess_startThreadPool".as_ptr());
-                assert!(!start.is_null(), "Binder pool entry point unavailable");
-                std::mem::transmute::<*mut c_void, unsafe extern "C" fn()>(start)();
-            }
+            crate::call_aac_eld::start_test_binder_pool();
             for sample_rate in [16_000, 24_000] {
                 match CallAacEld::probe(sample_rate) {
                     Ok(codec) => {
@@ -652,6 +669,18 @@ mod platform {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "android"))]
+pub(crate) fn start_test_binder_pool() {
+    // Standalone test binaries need a Binder pool for Codec2 callbacks.
+    unsafe {
+        let binder = libc::dlopen(c"libbinder_ndk.so".as_ptr(), libc::RTLD_NOW);
+        assert!(!binder.is_null(), "Binder NDK library unavailable");
+        let start = libc::dlsym(binder, c"ABinderProcess_startThreadPool".as_ptr());
+        assert!(!start.is_null(), "Binder pool entry point unavailable");
+        std::mem::transmute::<*mut std::ffi::c_void, unsafe extern "C" fn()>(start)();
     }
 }
 
@@ -709,7 +738,13 @@ mod tests {
     fn builds_the_call_format_decoder_configuration() {
         assert_eq!(decoder_asc(16_000).unwrap(), [0xf8, 0xf0, 0x30, 0x00]);
         assert_eq!(decoder_asc(24_000).unwrap(), [0xf8, 0xec, 0x30, 0x00]);
-        assert!(decoder_asc(48_000).is_err());
+        assert_eq!(decoder_asc(48_000).unwrap(), [0xf8, 0xe6, 0x30, 0]);
+        assert!(decoder_asc(44_100).is_err());
+    }
+    #[test]
+    fn validates_480_sample_navigation_encoder_at_48khz() {
+        assert!(validate_asc(&[0xf8, 0xe6, 0x30, 0], 48_000).is_ok());
+        assert!(validate_asc(&[0xf8, 0xe6, 0x20, 0], 48_000).is_err());
     }
 
     #[cfg(not(target_os = "android"))]

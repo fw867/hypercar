@@ -22,7 +22,7 @@ import android.view.MotionEvent
 import io.github.hypercar.R
 import io.github.hypercar.core.LinkState
 import io.github.hypercar.core.RustCoreBridge
-import io.github.hypercar.carui.CarHomeActivity
+import io.github.hypercar.carui.CarHomeWindow
 import io.github.hypercar.carui.CarUiCaster
 import io.github.hypercar.session.CarWithEntryGate
 import io.github.hypercar.session.HyperCarRepo
@@ -225,11 +225,9 @@ class YadeaProjectionService : Service() {
             val (width, height) = sourceSize.get() ?: return false
             if (stopping.get() || !previewReady.get()) return false
             if (source == YadeaSource.SelfDraw) {
-                val activity = CarHomeActivity.instance ?: return false
                 val pixelX = (x.coerceIn(0f, 1f) * width).toInt().coerceAtMost(width - 1)
                 val pixelY = (y.coerceIn(0f, 1f) * height).toInt().coerceAtMost(height - 1)
-                activity.dispatchYadeaTouch(action, pixelX, pixelY)
-                return true
+                return CarHomeWindow.dispatchYadeaTouch(action, pixelX, pixelY)
             }
             val accepted = RustCoreBridge.nativeYadeaTouch(owner, action,
                 (x.coerceIn(0f, 1f) * width).toInt().coerceAtMost(width - 1),

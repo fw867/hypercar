@@ -31,29 +31,46 @@ internal class Iap2VehicleLocationSession(
     private val onLocation: (Iap2VehicleLocation?) -> Unit,
     private val onWheelSpeed: (Iap2WheelSpeed?) -> Unit,
 ) {
+    data class SubscriptionChange(val stopPrevious: Boolean, val start: Iap2QueuedControl?)
+
     private var requested = emptySet<Int>()
+    private var subscriptionGeneration = 0L
+    private var startWrittenAt: Long? = null
+    private var pendingStartSequence: Int? = null
     private var fix: Iap2VehicleLocation? = null
     private var fixTime: String? = null
     val hasFix: Boolean get() = fix != null
     var wheelSpeed: Iap2WheelSpeed? = null
         private set
 
-    fun subscribe(peer: Iap2Messages.Identification): List<Iap2Csm.Frame> {
+    val awaitingStartWrite get() = requested.isNotEmpty() && startWrittenAt == null
+
+    fun subscribe(peer: Iap2Messages.Identification): SubscriptionChange? {
         val next = peer.locationNmeaTypes
-        if (next == requested) return emptyList()
-        return buildList {
-            if (requested.isNotEmpty()) add(Iap2Csm.Frame(Iap2MessageIds.STOP_LOCATION_INFORMATION, byteArrayOf()))
-            reset()
-            requested = next
-            if (next.isNotEmpty()) {
-                val request = next.sorted().fold(byteArrayOf()) { body, id -> body + Iap2Csm.param(id, byteArrayOf()) }
-                add(Iap2Csm.Frame(Iap2MessageIds.START_LOCATION_INFORMATION, request))
-            }
+        if (next == requested) return null
+        val stopPrevious = requested.isNotEmpty()
+        reset()
+        requested = next
+        val generation = subscriptionGeneration
+        val start = next.takeIf { it.isNotEmpty() }?.let {
+            val body = it.sorted().fold(byteArrayOf()) { body, id -> body + Iap2Csm.param(id, byteArrayOf()) }
+            Iap2QueuedControl(Iap2Csm.Frame(Iap2MessageIds.START_LOCATION_INFORMATION, body),
+                canStart = { generation == subscriptionGeneration },
+                onFinalSequenceAssigned = { if (generation == subscriptionGeneration) pendingStartSequence = it },
+                onWrittenAt = { if (generation == subscriptionGeneration) startWrittenAt = it })
         }
+        return SubscriptionChange(stopPrevious, start)
     }
 
-    fun receive(body: ByteArray, now: Long) {
-        if (requested.isEmpty() || body.size !in 1..MAX_BODY_BYTES) return
+    fun onPeerAcknowledgement(ack: Int, lastSent: Int) {
+        val start = pendingStartSequence ?: return
+        val sentDistance = (lastSent - start) and 255
+        if (sentDistance < 128 && ((ack - start) and 255) <= sentDistance) pendingStartSequence = null
+    }
+
+    fun receive(body: ByteArray, startedAt: Long, arrivedAt: Long, now: Long) {
+        val writtenAt = startWrittenAt ?: return
+        if (pendingStartSequence != null || startedAt < writtenAt || body.size !in 1..MAX_BODY_BYTES) return
         val params = Iap2Csm.parseParams(body)
         if (params.sumOf { it.value.size + Iap2Csm.PARAM_HEADER_BYTES } != body.size) return
         // xiap2 0x60e0c..0x60e98 iterates over repeated parameter-0 C strings.
@@ -61,7 +78,7 @@ internal class Iap2VehicleLocationSession(
             if (id != 0 || value.size !in 2..MAX_PARAM_BYTES || value.last() != 0.toByte()) continue
             if (value.dropLast(1).any { it.toInt() !in 32..126 && it.toInt() != 13 && it.toInt() != 10 }) continue
             val nmea = value.decodeToString(endIndex = value.size - 1)
-            for (sentence in nmea.lineSequence()) receiveSentence(sentence, now)
+            for (sentence in nmea.lineSequence()) receiveSentence(sentence, arrivedAt, now - arrivedAt)
         }
     }
 
@@ -71,14 +88,19 @@ internal class Iap2VehicleLocationSession(
     }
 
     fun reset() {
+        subscriptionGeneration++
         requested = emptySet()
+        startWrittenAt = null
+        pendingStartSequence = null
         clearFix()
         clearWheelSpeed()
     }
 
-    private fun receiveSentence(sentence: String, now: Long) {
+    private fun receiveSentence(sentence: String, arrivedAt: Long, age: Long) {
         val wheelSentence = sentence.startsWith("\$PASCD,")
-        if (wheelSentence && LOCATION_WHEEL_SPEED_SELECTOR !in requested) return
+        if (wheelSentence) {
+            if (LOCATION_WHEEL_SPEED_SELECTOR !in requested || age >= SPEED_LIFETIME_MILLIS) return
+        } else if (age >= FIX_LIFETIME_MILLIS) return
         val limit = if (wheelSentence) MAX_PARAM_BYTES - 1 else MAX_SENTENCE_LENGTH
         if (sentence.length !in 9..limit || sentence[0] != '$') return
         val star = sentence.lastIndexOf('*')
@@ -90,7 +112,7 @@ internal class Iap2VehicleLocationSession(
         if (payload.fold(0) { total, char -> total xor char.code } != checksum) return
         val fields = payload.split(',')
         if (wheelSentence) {
-            receiveWheelSpeed(fields, now)
+            receiveWheelSpeed(fields, arrivedAt)
             return
         }
         val header = fields[0]
@@ -109,17 +131,19 @@ internal class Iap2VehicleLocationSession(
         val start = if (gga) 2 else 3
         val lat = coordinate(fields[start], fields[start + 1], 2, "N", "S", 90) ?: return
         val lon = coordinate(fields[start + 2], fields[start + 3], 3, "E", "W", 180) ?: return
-        val previous = fix.takeIf { fixTime == utc }
+        // Omitted fractional seconds and trailing fractional zeros denote the same instant.
+        val timeKey = if ('.' in utc) utc.trimEnd('0').trimEnd('.') else utc
+        val previous = fix.takeIf { fixTime == timeKey }
         val altitude = if (gga && fields.getOrNull(10) == "M") finiteNumber(fields[9]) else previous?.altitudeMeters
         val speed = if (gga) previous?.speedMetersPerSecond else finiteNumber(fields[7])
             ?.takeIf { it >= 0 }?.times(1852.0 / 3600.0)
         val course = if (gga) previous?.bearingDegrees else finiteNumber(fields[8])?.takeIf { it >= 0 && it < 360 }
-        fixTime = utc
+        fixTime = timeKey
         val dateTime = if (gga) previous?.utc else nmeaUtc(fields[9], utc)
         val satellitesUsed = if (gga) fields[7].toIntOrNull()?.takeIf { it in 0..128 } ?: 0
             else previous?.satellitesUsed ?: 0
         val hdop = if (gga) finiteNumber(fields[8])?.takeIf { it in 0.0..100.0 } else previous?.hdop
-        val next = Iap2VehicleLocation(lat, lon, now, altitude, speed, course,
+        val next = Iap2VehicleLocation(lat, lon, arrivedAt, altitude, speed, course,
             dateTime, quality ?: previous?.fixQuality ?: 1, satellitesUsed, hdop)
         fix = next
         onLocation(next)

@@ -1,0 +1,71 @@
+package io.github.hypercar.core
+
+import io.github.hypercar.settings.HardwareVideoSupport
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.junit.Test
+
+class TranscodeComponentTest {
+    @Test fun prefersRealtimeOverThePlatformOrderForBothSidesOfTranscode() {
+        val components = linkedMapOf(
+            "earlier unguaranteed" to HardwareVideoSupport.UNGUARANTEED,
+            "earlier unknown" to HardwareVideoSupport.UNKNOWN,
+            "first realtime" to HardwareVideoSupport.GUARANTEED,
+            "second realtime" to HardwareVideoSupport.GUARANTEED,
+        )
+        assertEquals(listOf("first realtime", "second realtime", "earlier unknown", "earlier unguaranteed"),
+            rankTranscodeComponents(components.keys.asSequence(), components::getValue))
+    }
+
+    @Test fun preservesStructurallyCompatibleFallbackButNeverSelectsAnInvalidFormat() {
+        val components = linkedMapOf(
+            "invalid format" to HardwareVideoSupport.UNSUPPORTED,
+            "compatible without a guarantee" to HardwareVideoSupport.UNGUARANTEED,
+        )
+        assertEquals(listOf("compatible without a guarantee"), rankTranscodeComponents(components.keys.asSequence(), components::getValue))
+        assertEquals(emptyList<String>(), rankTranscodeComponents(sequenceOf("invalid format"), components::getValue))
+    }
+
+    @Test fun fallsBackToTheNextEncoderAndDecoderWithoutReopeningAWorkingEncoder() {
+        val attempts = mutableListOf<String>()
+        val selected = startTranscodeComponents(
+            listOf("hardware 1", "hardware 2"), listOf("decoder 1", "decoder 2"),
+            isOpen = { true },
+            startEncoder = { name ->
+                attempts += name
+                if (name == "hardware 1") throw TranscodeHardwareUnavailable("unsupported configuration")
+            },
+            startDecoder = { name ->
+                attempts += name
+                if (name == "decoder 1") throw TranscodeHardwareUnavailable("unsupported configuration")
+            },
+            resetEncoder = { attempts += "close encoder" }, resetDecoder = { attempts += "close decoder" },
+        )
+        assertEquals("hardware 2" to "decoder 2", selected)
+        assertEquals(listOf("hardware 1", "close encoder", "hardware 2", "decoder 1", "close decoder", "decoder 2"), attempts)
+    }
+
+    @Test fun reportsUnavailableOnlyWhenAllPermittedPairsAreExhaustedWithoutATemporaryFailure() {
+        fun start(firstFailure: Exception, secondFailure: Exception) = startTranscodeComponents(listOf(1), listOf(2, 3),
+            isOpen = { true }, startEncoder = { },
+            startDecoder = { throw if (it == 2) firstFailure else secondFailure }, resetEncoder = { }, resetDecoder = { })
+        val rejected = TranscodeHardwareUnavailable("unsupported configuration")
+        assertSame(rejected, assertThrows(TranscodeHardwareUnavailable::class.java) { start(rejected, rejected) })
+        val temporary = IllegalStateException("hardware currently in use")
+        assertSame(temporary, assertThrows(IllegalStateException::class.java) { start(temporary, rejected) })
+    }
+
+    @Test fun closeDuringInitializationPreventsOpeningAnotherCandidate() {
+        var open = true
+        val attempts = mutableListOf<Int>()
+        assertNull(startTranscodeComponents(listOf(1, 2), listOf(3), isOpen = { open },
+            startEncoder = { name ->
+                attempts += name
+                open = false
+                throw TranscodeHardwareUnavailable("interrupted startup")
+            }, startDecoder = { attempts += it }, resetEncoder = { }, resetDecoder = { }))
+        assertEquals(listOf(1), attempts)
+    }
+}

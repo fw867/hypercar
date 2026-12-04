@@ -159,7 +159,7 @@ object HeadUnitProfiles {
         useScreenResourceLifecycle = true,
         fallbackAirplayPorts = listOf(7000, 7001, 7100, 17000),
         touchDisplay = null,
-        pairingHint = "首次要在 iDrive 里把这个设备选成 CarPlay 手机（车机会弹确认）",
+        pairingHint = "在 iDrive 打开「移动设备 → 连接新设备」，选择手机名称并按提示确认。",
     )
 
     val MOTORCYCLE = BMW_ID85.copy(
@@ -245,7 +245,7 @@ object HeadUnitProfiles {
         abortWhenCarPlayWindowClosed = false,
         preferMdnsAirplay = true,
         fallbackAirplayPorts = listOf(7000),
-        pairingHint = "首次要在车机里把本机选成 CarPlay 手机（部分车机会弹确认）",
+        pairingHint = "如果找不到「连接新设备」，请在车机的「移动设备」或「手机互联」菜单里查找。",
     )
 
     /** WinPlay（Windows 上的 AirPlay 接收端，联调/盒子用）。 */

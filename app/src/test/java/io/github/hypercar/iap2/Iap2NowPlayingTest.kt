@@ -10,14 +10,16 @@ class Iap2NowPlayingTest {
         val setupMetadata = mutableListOf<ByteArray>()
         val cancellations = mutableListOf<Pair<ByteArray, ((Long) -> Unit)?>>()
         val data = mutableListOf<ByteArray>()
+        val dataGuards = mutableListOf<() -> Boolean>()
+        val dataDiscarded = mutableListOf<() -> Unit>()
         val dataWritten = mutableListOf<((Long) -> Unit)?>()
         var rejectFiles = false
         var rejectMetadata = false
-        data class Metadata(val body: ByteArray, val canStart: () -> Boolean, val discard: () -> Unit, val written: () -> Unit)
+        data class Metadata(val body: ByteArray, val canStart: () -> Boolean, val discard: () -> Unit, val written: (Long) -> Unit)
         val metadata = mutableListOf<Metadata>()
 
-        override fun queueMetadata(metadata: ByteArray, canStart: () -> Boolean,
-            onDiscarded: () -> Unit, onWritten: () -> Unit): Boolean {
+        override fun queueMetadata(metadata: ByteArray, progressOnly: Boolean, canStart: () -> Boolean,
+            onDiscarded: () -> Unit, onWritten: (Long) -> Unit): Boolean {
             if (rejectMetadata) return false
             this.metadata += Metadata(metadata, canStart, onDiscarded, onWritten)
             return true
@@ -41,6 +43,8 @@ class Iap2NowPlayingTest {
             onWritten: ((Long) -> Unit)?): Boolean {
             if (rejectFiles) return false
             data += bytes
+            dataGuards += canStart
+            dataDiscarded += onDiscarded
             dataWritten += onWritten
             return true
         }
@@ -92,7 +96,7 @@ class Iap2NowPlayingTest {
         state = state.copy(title = "uncovered", artwork = null, artworkPending = true)
         session.poll(100, 2048, true, wifi)
         assertEquals(1, wifi.setups.size)
-        wifi.metadata.single().written()
+        wifi.metadata.single().written(100)
         state = state.copy(artworkPending = false)
         session.poll(200, 2048, true, wifi)
         val (empty, wroteSetup) = wifi.setups.last()
@@ -124,6 +128,156 @@ class Iap2NowPlayingTest {
         wifi.dataWritten.single()!!.invoke(6_001)
         session.fileResponse(byteArrayOf(setup[0], 5), 10_999)
         assertFalse(session.hasFileWork)
+    }
+
+    @Test fun wifiArtworkPauseRevokesUnwrittenDataAndResumesAtTheWrittenOffset() {
+        val cover = ByteArray(95) { it.toByte() }
+        val wifi = WifiFiles()
+        val session = subscribed { Iap2NowPlaying(title = "cover", artwork = cover) }
+        session.poll(0, 32, true, wifi)
+        val (setup, wroteSetup) = wifi.setups.single()
+        val id = setup[0]
+        wroteSetup(1)
+        session.fileResponse(byteArrayOf(id, 1), 2)
+        session.poll(3, 32, true, wifi)
+        wifi.dataWritten[0]!!.invoke(3)
+        session.fileResponse(byteArrayOf(id, 3), 4)
+        assertFalse(wifi.dataGuards[1]())
+        wifi.dataDiscarded[1]()
+        session.poll(4, 32, true, wifi)
+        assertArrayEquals(byteArrayOf(id, 3), wifi.data[2])
+        session.fileResponse(byteArrayOf(id, 1), 5)
+        session.poll(5, 32, true, wifi)
+        assertEquals(3, wifi.data.size)
+        wifi.dataWritten[2]!!.invoke(5)
+        session.poll(6, 32, true, wifi)
+        assertArrayEquals(byteArrayOf(id, 0) + cover.copyOfRange(30, 60), wifi.data[3])
+        assertEquals(1, wifi.setups.size)
+    }
+
+    @Test fun wifiControlGapResumesAfterTheLastChunkThatActuallyFinished() {
+        val cover = ByteArray(95) { it.toByte() }
+        val wifi = WifiFiles()
+        val session = subscribed { Iap2NowPlaying(title = "cover", artwork = cover) }
+        session.poll(0, 32, true, wifi)
+        val (setup, written) = wifi.setups.single()
+        written(1)
+        session.fileResponse(byteArrayOf(setup[0], 1), 2)
+        session.poll(3, 32, true, wifi)
+        assertTrue(wifi.dataGuards[0]())
+        session.holdQueuedFileData()
+        assertFalse(wifi.dataGuards[1]())
+        wifi.dataDiscarded[1]()
+        wifi.dataWritten[0]!!.invoke(4)
+        session.poll(5, 32, true, wifi, allowFileData = false)
+        assertEquals(2, wifi.data.size)
+        session.poll(6, 32, true, wifi)
+        assertArrayEquals(byteArrayOf(setup[0], 0) + cover.copyOfRange(30, 60), wifi.data[2])
+        assertTrue(wifi.cancellations.isEmpty())
+    }
+
+    @Test fun bluetoothArtworkPauseRetainsTheTransferUntilItResumes() {
+        val cover = ByteArray(25) { it.toByte() }
+        val session = subscribed { Iap2NowPlaying(title = "cover", artwork = cover) }
+        val id = files(session.poll(0, 12, true)).single()[0]
+        session.fileResponse(byteArrayOf(id, 1), 1)
+        assertEquals(2, files(session.poll(2, 12, true)).size)
+        session.fileResponse(byteArrayOf(id, 3), 3)
+        assertArrayEquals(byteArrayOf(id, 3), files(session.poll(3, 12, true)).single())
+        assertTrue(files(session.poll(4, 12, true)).isEmpty())
+        session.fileResponse(byteArrayOf(id, 1), 5)
+        assertArrayEquals(byteArrayOf(id, 0x40) + cover.copyOfRange(20, 25), files(session.poll(5, 12, true)).single())
+    }
+
+    @Test fun duplicateArtworkPauseDoesNotExtendItsResumeDeadline() {
+        val cover = ByteArray(25)
+        val session = subscribed { Iap2NowPlaying(title = "cover", artwork = cover) }
+        val id = files(session.poll(0, 12, true)).single()[0]
+        session.fileResponse(byteArrayOf(id, 1), 1)
+        session.poll(2, 12, true)
+        session.fileResponse(byteArrayOf(id, 3), 3)
+        session.poll(3, 12, true)
+        session.fileResponse(byteArrayOf(id, 3), 5_002)
+        assertTrue(files(session.poll(5_002, 12, true)).isEmpty())
+        assertArrayEquals(byteArrayOf(id, 2), files(session.poll(5_003, 12, true)).single())
+        assertFalse(session.hasFileWork)
+    }
+
+    @Test fun wifiArtworkResumeDeadlineStartsWhenPauseAcknowledgementIsWritten() {
+        val cover = ByteArray(95)
+        val wifi = WifiFiles()
+        val session = subscribed { Iap2NowPlaying(title = "cover", artwork = cover) }
+        session.poll(0, 32, true, wifi)
+        val (setup, wroteSetup) = wifi.setups.single()
+        val id = setup[0]
+        wroteSetup(1)
+        session.fileResponse(byteArrayOf(id, 1), 2)
+        session.poll(3, 32, true, wifi)
+        wifi.dataWritten[0]!!.invoke(3)
+        session.fileResponse(byteArrayOf(id, 3), 4)
+        wifi.dataDiscarded[1]()
+        session.poll(4, 32, true, wifi)
+        assertArrayEquals(byteArrayOf(id, 3), wifi.data[2])
+        session.poll(6_000, 32, true, wifi)
+        assertTrue(wifi.cancellations.isEmpty())
+        wifi.dataWritten[2]!!.invoke(6_001)
+        session.fileResponse(byteArrayOf(id, 1), 11_000)
+        session.poll(11_000, 32, true, wifi)
+        assertEquals(5, wifi.data.size)
+    }
+
+    @Test fun withdrawingNowPlayingCancelsUnstartedPauseAndRejectsACompletedOldPauseCallback() {
+        for (started in listOf(false, true)) {
+            val cover = ByteArray(95)
+            val wifi = WifiFiles()
+            val session = Iap2NowPlayingSession({ Iap2NowPlaying(title = "cover", artwork = cover) })
+            session.declareReceiveSupport(setOf(0x5001))
+            session.authenticated()
+            session.handle(frame(0x5000))
+            session.poll(0, 32, true, wifi)
+            val (setup, wroteSetup) = wifi.setups.single()
+            val id = setup[0]
+            wroteSetup(1)
+            session.fileResponse(byteArrayOf(id, 1), 2)
+            session.poll(3, 32, true, wifi)
+            wifi.dataWritten[0]!!.invoke(3)
+            session.fileResponse(byteArrayOf(id, 3), 4)
+            wifi.dataDiscarded[1]()
+            session.poll(4, 32, true, wifi)
+            assertArrayEquals(byteArrayOf(id, 3), wifi.data.getOrNull(2))
+            assertTrue(wifi.dataGuards[2]())
+
+            session.declareReceiveSupport(setOf(0x4e09))
+            assertFalse(wifi.dataGuards[2]())
+            if (started) wifi.dataWritten[2]!!.invoke(5) else wifi.dataDiscarded[2]()
+            session.poll(5, 32, true, wifi)
+            val (cancel, wroteCancel) = wifi.cancellations.single()
+            assertArrayEquals(byteArrayOf(id, 2), cancel)
+            wroteCancel!!.invoke(6)
+            session.fileResponse(byteArrayOf(id, 1), 7)
+            session.poll(7, 32, true, wifi)
+            assertEquals(3, wifi.data.size)
+            assertFalse(session.hasFileWork)
+        }
+    }
+
+    @Test fun cancelArrivingDuringTheFinalWriteIsHonoredEvenIfProcessedAfterCompletion() {
+        val wifi = WifiFiles()
+        val cover = byteArrayOf(1)
+        val session = subscribed { Iap2NowPlaying(title = "cover", artwork = cover) }
+        session.poll(0, 32, true, wifi)
+        val (setup, wroteSetup) = wifi.setups.single()
+        val id = setup[0]
+        wroteSetup(1)
+        session.fileResponse(byteArrayOf(id, 1), 2)
+        session.poll(3, 32, true, wifi)
+        wifi.dataWritten.single()!!.invoke(10)
+        session.fileResponse(byteArrayOf(id, 5), now = 11, arrivedAt = 9)
+        assertTrue(session.hasFileWork)
+        session.fileResponse(byteArrayOf(id, 2), now = 12, arrivedAt = 9)
+        assertFalse(session.hasFileWork)
+        session.poll(5_011, 32, true, wifi)
+        assertTrue(wifi.cancellations.isEmpty())
     }
 
     @Test fun wifiArtworkTimeoutStartsAtSetupWriteAndRetriesSameImageOnceAfterCancelWrites() {
@@ -502,7 +656,7 @@ class Iap2NowPlayingTest {
         state = Iap2NowPlaying(title="new",status=1)
         assertEquals(1,controls(session.poll(3000,2048,false)).size)
         state = state.copy(elapsedMs=1500)
-        assertTrue(session.poll(4500,2048,false).isEmpty())
+        assertEquals(1,controls(session.poll(4500,2048,false)).size)
         assertEquals(1,controls(session.poll(9000,2048,false)).size)
         session.handle(frame(0x5002));state=state.copy(title="later")
         assertTrue(session.poll(12000,2048,false).isEmpty())

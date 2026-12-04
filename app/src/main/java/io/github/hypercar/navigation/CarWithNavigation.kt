@@ -58,7 +58,8 @@ internal object CarWithNavigation {
         val now = SystemClock.elapsedRealtime()
         val useLinkTrip = HyperCarRepo.carLifeLinkTripAllowed
         val link = if (useLinkTrip) AmapLinkNavigation.clusterRoute(now) else null
-        state.snapshot(now, link)?.copy(requiresCompleteTrip = useLinkTrip)
+        state.snapshot(now, link, allowRouteContinuity = HyperCarRepo.carWithBmwHudTripContinuityAllowed)
+            ?.copy(requiresCompleteTrip = useLinkTrip)
     } else null
 
     fun ownedRouteGeneration(): Long? = state.ownedRouteGeneration(SystemClock.elapsedRealtime())

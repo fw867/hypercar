@@ -61,9 +61,10 @@ internal class EngineEventListener(
     }
     override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) =
         deliver { target.onIap2Start(id, deviceId, deviceName, profileId) }
-    override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long): Boolean {
+    override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
+        receivedAtMillis: Long, eventChannel: Boolean): Boolean {
         var accepted = false
-        deliver { accepted = target.onIap2Ingress(id, ticket, bytes, writtenSynAck) }
+        deliver { accepted = target.onIap2Ingress(id, ticket, bytes, writtenSynAck, receivedAtMillis, eventChannel) }
         return accepted
     }
     override fun acquireHudIap2Write(id: Long, generation: Long, ticket: Long): Long =

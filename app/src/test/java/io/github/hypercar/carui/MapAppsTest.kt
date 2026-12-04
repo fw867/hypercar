@@ -15,10 +15,27 @@ class MapAppsTest {
         assertNull(MapApps.resolve(MapProvider.BAIDU, emptyList()))
     }
 
+    @Test fun amapOutputsFollowTheEffectiveProviderAfterGoogleBecomesUnavailable() {
+        assertFalse(MapApps.supportsAmapOutputs(MapProvider.GOOGLE, MapProvider.entries))
+        assertTrue(MapApps.supportsAmapOutputs(MapProvider.GOOGLE, listOf(MapProvider.AMAP, MapProvider.BAIDU)))
+        assertFalse(MapApps.supportsAmapOutputs(MapProvider.GOOGLE, listOf(MapProvider.BAIDU)))
+        assertFalse(MapApps.supportsAmapOutputs(MapProvider.AMAP, emptyList()))
+    }
+
     @Test fun persistedSelectionSurvivesKnownIdsAndHandlesUnknownValues() {
         assertEquals(MapProvider.BAIDU, MapApps.fromId("baidu"))
+        assertEquals(MapProvider.GOOGLE, MapApps.fromId("google"))
         assertEquals(MapProvider.AMAP, MapApps.fromId(null))
         assertEquals(MapProvider.AMAP, MapApps.fromId("removed-provider"))
+    }
+
+    @Test fun googleMapsUsesItsAndroidLauncherOnTheMapDisplay() {
+        assertEquals(MapProvider.GOOGLE, MapApps.resolve(MapProvider.AMAP, listOf(MapProvider.GOOGLE)))
+        assertFalse(MapProvider.GOOGLE.usesCarInterface)
+        val card = MapProvider.GOOGLE.carLaunchCommand(42, MapPresentation.CARD, true)
+        assertEquals("am start --activity-single-top -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " +
+            "-p com.google.android.apps.maps --display 42", card)
+        assertEquals(card, MapProvider.GOOGLE.carLaunchCommand(42, MapPresentation.FULLSCREEN, false))
     }
 
     @Test fun baiduUsesInstalledCarInterfaceOnTheSameDisplay() {

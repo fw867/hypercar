@@ -5,6 +5,19 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Test
 
 class Iap2DeviceUuidTest {
+    @Test fun nonBmwHandoffCanAcquireTheSameScopedIdentity() {
+        val first = Iap2DeviceUuid.link()
+        val second = Iap2DeviceUuid.link()
+        try { assertEquals(first.connect(), second.connect()) } finally { first.close(); second.close() }
+    }
+
+    @Test fun greetingsUseDeviceLanguageAndTheActualDaylightOffsetInMinutes() {
+        assertEquals("de", Iap2Csm.parseParams(Iap2Messages.deviceLanguage(java.util.Locale.GERMANY)).single().asStringOrNull())
+        val time = java.time.Instant.parse("2026-12-01T12:00:00Z")
+        fun fields(zone: String) = Iap2Csm.parseParams(Iap2Messages.deviceTime(time, java.time.ZoneId.of(zone)))
+        assertEquals(30, fields("Australia/Lord_Howe").single { it.id == 2 }.value.single().toInt())
+        assertEquals(0, fields("Asia/Shanghai").single { it.id == 2 }.value.single().toInt())
+    }
     private var now = 100L
     private var next = 0
     private var saved: String? = null

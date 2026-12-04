@@ -115,8 +115,7 @@ private enum class SettingsPage(val title: String) {
     Display("画面与声音"),
     Permissions("权限与后台"),
     Advanced("高级设置"),
-    Appearance("主题与外观"),
-    Developer("开发者菜单");
+    Appearance("主题与外观");
 
     val parent: SettingsPage get() = when (this) {
         ElectricVehicle -> HeadUnitPicker
@@ -137,11 +136,8 @@ fun SettingsScreen(
     var electricProfile by rememberSaveable { mutableStateOf(ElectricVehicleProfile.Yadea.name) }
     val pickerState = rememberSaveableStateHolder()
     var showProjectionApps by rememberSaveable { mutableStateOf(false) }
-    val developerMode = remember(SettingsRevision.value) { SettingsStore.developerModeEnabled }
-    val showDeveloperMenu = remember(SettingsRevision.value) { SettingsStore.developerMenuVisible }
     val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
-    val page = SettingsPage.entries.firstOrNull { it.name == pageName }
-        ?.takeUnless { it == SettingsPage.Developer && !showDeveloperMenu } ?: SettingsPage.Main
+    val page = SettingsPage.entries.firstOrNull { it.name == pageName } ?: SettingsPage.Main
     fun open(destination: SettingsPage) { pageName = destination.name }
     BackHandler(enabled = page != SettingsPage.Main && page != SettingsPage.HeadUnitPicker) { open(page.parent) }
 
@@ -191,10 +187,6 @@ fun SettingsScreen(
                             SettingsMenuItem("权限与后台", "系统权限、后台运行与 Shizuku 授权") { open(SettingsPage.Permissions) }
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
                             SettingsMenuItem("高级设置", "手动蓝牙地址与清除全部配对身份") { open(SettingsPage.Advanced) }
-                            if (showDeveloperMenu) {
-                                HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
-                                SettingsMenuItem("开发者菜单", "连接诊断工具") { open(SettingsPage.Developer) }
-                            }
                         }
                     }
                     SettingsPage.Car -> {
@@ -222,9 +214,7 @@ fun SettingsScreen(
                     SettingsPage.Advanced -> {
                         IdentitySection()
                         ResetPairingSection()
-                        if (developerMode) DeveloperModeSection(showDeveloperMenu)
                     }
-                    SettingsPage.Developer -> DeveloperMenuSection()
                     SettingsPage.HeadUnitPicker -> Unit
                 }
                 Spacer(Modifier.height(8.dp))
@@ -234,25 +224,6 @@ fun SettingsScreen(
     if (page == SettingsPage.Main && showProjectionApps) {
         ProjectionAppsDialog { showProjectionApps = false }
     }
-}
-
-@Composable
-private fun DeveloperModeSection(menuVisible: Boolean) {
-    SectionLabel("开发者模式")
-    GlassPanel(contentPadding = PaddingValues(16.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("显示开发者菜单", color = TextPrimary, style = MaterialTheme.typography.bodyLarge)
-                Text("在设置首页显示开发者菜单", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            }
-            Switch(checked = menuVisible, onCheckedChange = { SettingsStore.developerMenuVisible = it })
-        }
-    }
-}
-
-@Composable
-private fun DeveloperMenuSection() {
-    DltViewerSection()
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1520,6 +1491,7 @@ fun CarSourceSection(
         if (connected) return
         if (source == "car_ui" && !ShizukuTools.isReady) return
         if (source == "carwith" && !io.github.hypercar.session.StartupRequirements.carWithInstalled(ctx)) return
+        if (source != current) HyperCarRepo.clearVideoAssessment()
         SettingsStore.carSource = source
         io.github.hypercar.settings.SettingsRevision.bump()
         HyperCarRepo.log("STARTUP: 画面来源=$source，重新检查启动条件")
@@ -1555,8 +1527,8 @@ fun CarSourceSection(
                     SystemCarLifeSettingsShortcut(!connected)
                     SystemCarLifeCallAudioSwitch(!connected)
                 }
-                if (current == "car_ui" && SettingsStore.headUnitProfileId == "bmw_id85") {
-                    BmwSelfCallAudioSwitch(!connected)
+                if (current == "car_ui") {
+                    SelfCallAudioSwitch(!connected)
                 }
                 if (!startup.carWithInstalled && current != "system_carlife") {
                     Text("未安装系统 CarWith，此选项不可用。", color = AmberWarning,
@@ -1577,8 +1549,8 @@ fun CarSourceSection(
             Text(if (compact) "地图与音乐界面，需要 Shizuku 已启动并授权。"
                 else "地图、音乐卡片与 Dock。必须先完成 Shizuku 安装、启动和授权。",
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            if (current == "car_ui" && SettingsStore.headUnitProfileId == "bmw_id85") {
-                BmwSelfCallAudioSwitch(!connected)
+            if (current == "car_ui") {
+                SelfCallAudioSwitch(!connected)
             }
             Spacer(Modifier.height(8.dp))
             if (startup.shizukuReady) {
@@ -1646,14 +1618,14 @@ fun CarSourceSection(
 }
 
 @Composable
-private fun BmwSelfCallAudioSwitch(enabled: Boolean) {
-    var checked by remember { mutableStateOf(SettingsStore.bmwId85SelfCallAudio) }
+private fun SelfCallAudioSwitch(enabled: Boolean) {
+    var checked by remember { mutableStateOf(SettingsStore.selfCallAudio) }
     SwitchRow(
-        title = "宝马 ID8.5 自绘通话（实验）",
-        subtitle = "使用车机扬声器和麦克风。需要 Shizuku 授权，下次连接生效。",
+        title = "自绘车机通话（实验）",
+        subtitle = "使用车机扬声器和麦克风。需手机与车机支持，并授权 Shizuku。下次连接生效。",
         checked = checked,
         onCheckedChange = {
-            SettingsStore.bmwId85SelfCallAudio = it
+            SettingsStore.selfCallAudio = it
             checked = it
         },
         enabled = enabled,

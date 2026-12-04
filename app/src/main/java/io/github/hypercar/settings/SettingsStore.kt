@@ -5,7 +5,7 @@ import android.content.SharedPreferences
 import io.github.hypercar.net.PhoneIdentitySnapshot
 import io.github.hypercar.yadea.YadeaSettings
 
-internal data class CarWithDisplay(val width: Int, val height: Int, val maxFps: Int? = null)
+internal data class CarWithDisplay(val width: Int, val height: Int, val maxFps: Int? = null, val hevcAllowed: Boolean? = null)
 
 /**
  * 设置仓库（SharedPreferences 落盘；UI 只依赖这里的默认值与键名）。
@@ -93,23 +93,6 @@ object SettingsStore {
         }
         p().edit().remove("listening_disabled").apply()
     }
-
-    val developerModeEnabled: Boolean
-        get() = p().getBoolean("developer_mode_enabled", false)
-
-    fun enableDeveloperMode() {
-        if (developerModeEnabled) return
-        p().edit().putBoolean("developer_mode_enabled", true).apply()
-        SettingsRevision.bump()
-    }
-
-    var developerMenuVisible: Boolean
-        get() = developerModeEnabled && p().getBoolean("developer_menu_visible", true)
-        set(value) {
-            if (!developerModeEnabled) return
-            p().edit().putBoolean("developer_menu_visible", value).apply()
-            SettingsRevision.bump()
-        }
 
     var appThemeMode: AppThemeMode
         get() = AppThemeMode.fromValue(p().getString("app_theme_mode", "dark"))
@@ -333,12 +316,28 @@ object SettingsStore {
     /** CarWith prewarm uses the last display declaration of this receiver. */
     internal fun carWithDisplay(receiver: String?): CarWithDisplay? {
         if (receiver.isNullOrBlank()) return null
+        return readCarWithDisplay(p().all, receiver)
+    }
+
+    /** Display history for an identified receiver when the current profile has no declaration. */
+    internal fun unambiguousReceiverDisplay(receiverKey: String): CarWithDisplay? {
         val values = p().all
+        return values.keys.asSequence()
+            .filter { it.startsWith("carwith_canvas_width_") && it.endsWith(":$receiverKey") }
+            .mapNotNull { readCarWithDisplay(values, it.removePrefix("carwith_canvas_width_")) }
+            .distinct().singleOrNull()
+    }
+
+    private fun readCarWithDisplay(values: Map<String, *>, receiver: String): CarWithDisplay? {
         val width = values["carwith_canvas_width_$receiver"] as? Int ?: return null
         val height = values["carwith_canvas_height_$receiver"] as? Int ?: return null
         if (width !in 2..8192 || height !in 2..8192) return null
         val maxFps = (values["carwith_canvas_max_fps_$receiver"] as? Int)?.takeIf { it > 0 }
-        return CarWithDisplay(width, height, maxFps)
+        return CarWithDisplay(width, height, maxFps, values["carwith_canvas_hevc_$receiver"] as? Boolean)
+    }
+
+    internal fun rememberReceiverHevc(receiver: String) {
+        p().edit().putBoolean("carwith_canvas_hevc_$receiver", true).apply()
     }
 
     internal fun rememberCarWithDisplay(receiver: String, width: Int, height: Int, maxFps: Int?) {
@@ -386,7 +385,8 @@ object SettingsStore {
         get() = p().getBoolean("system_carlife_call_audio", false)
         set(value) = p().edit().putBoolean("system_carlife_call_audio", value).apply()
 
-    var bmwId85SelfCallAudio: Boolean
+    // Retain the stored opt-in from versions that offered this only on BMW ID8.5.
+    var selfCallAudio: Boolean
         get() = p().getBoolean("bmw_id85_self_call_audio", false)
         set(value) = p().edit().putBoolean("bmw_id85_self_call_audio", value).apply()
 
@@ -504,7 +504,7 @@ object SettingsStore {
         headUnitProfile: io.github.hypercar.headunit.HeadUnitProfile,
         systemCarLifeSource: Boolean = systemCarLifeMode,
         systemCarLifeCallAudio: Boolean = false,
-        bmwSelfCallAudio: Boolean = false,
+        selfCallAudio: Boolean = false,
         bondedReceiverName: String? = null,
         m2proCanLearn: Boolean = false,
     ): String {
@@ -539,14 +539,19 @@ object SettingsStore {
             append("\"head_unit_profile\":").append(org.json.JSONObject.quote(profile.protocolProfileId)).append(",")
             if (headUnitProfile.id == io.github.hypercar.headunit.HeadUnitProfiles.BMW_ID85.id) {
                 append("\"bmw_id85_siri_prewarm\":true,")
-                if (!carWithSource && bmwSelfCallAudio) append("\"bmw_id85_self_call_audio\":true,")
             }
+            if (!carWithSource && selfCallAudio) append("\"self_call_audio\":true,")
             if (profile.mbuxMediaCompat && !receiverModel.isNullOrBlank()) {
                 append("\"receiver_model\":").append(org.json.JSONObject.quote(receiverModel)).append(",")
             }
             // CarWith 模式：视频/音频源改由本机 CarLife（CarWith）提供（2026-11-03）
             append("\"carlife_source\":").append(if (carWithSource) "true" else "false").append(",")
             append("\"system_carlife_source\":").append(carWithSource && systemCarLifeSource).append(",")
+            if (carWithSource && !systemCarLifeSource) {
+                VideoHardwareCapabilities.carWithProvisionalSourceMaxEdge?.let {
+                    append("\"carwith_source_max_edge\":").append(it).append(",")
+                }
+            }
             if (carWithSource && systemCarLifeSource) {
                 append("\"system_carlife_call_audio\":").append(systemCarLifeCallAudio).append(",")
                 io.github.hypercar.session.CarLifeSourcePolicy.huIdentity(receiverBluetoothMac,targetCarMac,targetCarName,pairedCars)?.let { hu ->

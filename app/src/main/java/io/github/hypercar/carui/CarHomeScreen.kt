@@ -23,6 +23,9 @@ import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -66,20 +69,29 @@ fun CarHomeScreen() {
         val full = DisplayRect(0, 0, canvasWidth, canvasHeight)
         val safe = layout?.contentBounds(canvasWidth, canvasHeight) ?: full
         val background = layout?.backgroundBounds(canvasWidth, canvasHeight) ?: full
+        val drivingArrangement = CarUiSettings.drivingMode.arrangement(layout)
         val base = LocalDensity.current
         val scale = minOf(maxWidth.value / 1280f, maxHeight.value / 480f).coerceIn(0.75f, 2.0f)
+        LaunchedEffect(drivingArrangement) { CarUiCaster.cancelHomeLayoutTouches() }
         CompositionLocalProvider(
             LocalDensity provides Density(base.density * scale, base.fontScale),
         ) {
-            CarHomeContent(safe = safe, background = background, dockEdge = layout?.dockEdge ?: CarDockEdge.AUTO)
+            CarHomeContent(safe = safe, background = background, drivingArrangement = drivingArrangement)
         }
     }
 }
 
 @Composable
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
-private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge: CarDockEdge) {
+private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingArrangement: CarHomeArrangement) {
     val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
+    val focusManager = LocalFocusManager.current
+    LaunchedEffect(receiver.phoneFocus) {
+        if (receiver.phoneFocus == false) {
+            focusManager.clearFocus(force = true)
+            MapController.clearReceiverFocus()
+        }
+    }
     val limits = receiver.limits
     val destination = receiver.destination
     val density = LocalDensity.current
@@ -174,6 +186,11 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
     }
     val host = LocalView.current
     val inputMode = LocalInputModeManager.current
+    LaunchedEffect(apps, settings, about, expandedMedia, musicPicker) {
+        if (apps || settings || about || expandedMedia || musicPicker) {
+            MapController.cancelPendingFullscreen()
+        }
+    }
     LaunchedEffect(limits) {
         if (limits.blockMapApp) MapController.cancelMapGesture()
         io.github.hypercar.session.HyperCarRepo.log("CARUI: limitedUI applied enabled=${limits.enabled} elements=${limits.elements}")
@@ -195,8 +212,8 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
         val request = receiver.focus ?: return@LaunchedEffect
         if (receiver.route != null) return@LaunchedEffect
         withFrameNanos { }
-        val owner = CarHomeActivity.instance ?: return@LaunchedEffect
-        if (host.display?.displayId != CarUiCaster.currentDisplayId || owner.display?.displayId != host.display?.displayId ||
+        val owner = CarHomeWindow.current ?: return@LaunchedEffect
+        if (host.display?.displayId != CarUiCaster.currentDisplayId || owner.displayId != host.display?.displayId ||
             !CarReceiverUi.consumeFocus(request)) return@LaunchedEffect
         val applied = if (MapController.fullscreenInputActive) MapController.transferFocus(request.value) else {
             inputMode.requestInputMode(InputMode.Keyboard)
@@ -262,7 +279,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
     val dark = when (CarUiSettings.themeMode) {
         CarThemeMode.LIGHT -> false
         CarThemeMode.DARK -> true
-        CarThemeMode.AUTO -> CarUiSettings.carNight ?: systemDark
+        CarThemeMode.AUTO -> receiver.effectiveUiNight ?: systemDark
     }
     CarThemeState.dark = dark
     val wallpaper = remember(CarUiSettings.wallpaper, dark) {
@@ -272,7 +289,26 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
     val pulse by rememberInfiniteTransition(label = "homeFrames").animateFloat(
         0.3f, 1f, infiniteRepeatable(tween(1200), RepeatMode.Reverse), label = "frame",
     )
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    val edgeFocus = if (receiver.phoneFocus == true && receiver.allowsFocusTransfer) Modifier.focusProperties {
+        exit = { direction ->
+            val heading = when (direction) {
+                FocusDirection.Up -> 1
+                FocusDirection.Down -> 2
+                FocusDirection.Left -> 4
+                FocusDirection.Right -> 8
+                FocusDirection.Next -> 16
+                FocusDirection.Previous -> 32
+                else -> 0
+            }
+            val rect = android.graphics.Rect()
+            host.getFocusedRect(rect)
+            if (heading != 0 && CarHomeWindow.current?.dispatchHeading == heading &&
+                !MapController.fullscreenInputActive && !rect.isEmpty &&
+                CarReceiverUi.offerFocus(DisplayRect(rect.left, rect.top, rect.width(), rect.height()),
+                    host.width, host.height, heading)) FocusRequester.Cancel else FocusRequester.Default
+        }
+    }.focusGroup() else Modifier
+    Box(Modifier.fillMaxSize().then(edgeFocus).background(Color.Black)) {
       Box(bounds(background).background(CarBg)) {
         wallpaper?.let {
             Image(it.asImageBitmap(), "壁纸", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -285,9 +321,8 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
         }
       }
       Box(bounds(safe)) {
-        val bottomDock = dockEdge == CarDockEdge.BOTTOM
-        val dockOnRight = dockEdge == CarDockEdge.RIGHT ||
-            (dockEdge == CarDockEdge.AUTO && LocalLayoutDirection.current == LayoutDirection.Rtl)
+        val bottomDock = drivingArrangement.dockEdge == CarDockEdge.BOTTOM
+        val dockOnRight = drivingArrangement.dockEdge == CarDockEdge.RIGHT
         val dockShape = when {
             bottomDock -> RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
             dockOnRight -> androidx.compose.foundation.shape.AbsoluteRoundedCornerShape(topLeft = 30.dp, bottomLeft = 30.dp)
@@ -345,6 +380,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
                         buttonSize = 68, bitmap = mapIcon) { enterMap() }
                     DockButton(Icons.Rounded.MusicNote, musicLabel, Color(0xFF7B51EB),
                         buttonSize = 68, bitmap = musicIcon) {
+                        MapController.cancelPendingFullscreen()
                         CarReceiverUi.showDestination(null)
                         apps = false
                         settings = false
@@ -368,6 +404,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
                         }
                     }
                     if (!limits.nonMusicLists) DockButton(Icons.Rounded.Settings, "设置", Color(0xFF5B5675), buttonSize = 68) {
+                        MapController.cancelPendingFullscreen()
                         CarReceiverUi.showDestination(null)
                         settings = true
                         apps = false
@@ -383,6 +420,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
                         .size(68.dp)
                         .clip(RoundedCornerShape(22.dp))
                         .clickable {
+                            MapController.cancelPendingFullscreen()
                             if (onHome) {
                                 apps = true
                             } else {
@@ -422,7 +460,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
                     CarAboutPage(Modifier.weight(1f)) { about = false }
                 } else if (apps && !limits.nonMusicLists) {
                     val selected = CarUiSettings.projectionPackages
-                    val customApps = remember(context, selected) { ProjectionApps.installed(context, selected) }
+                    val customApps = remember(context, selected, CarUiSettings.defaultMap) { ProjectionApps.installed(context, selected) }
                     val media = (musicApps + videoApps + customApps).filter { limits.allowsProjection(it.packageName, dialer) }
                     AppsPage(Modifier.weight(1f), media,
                         onSettings = { settings = true }, onAbout = { about = true },
@@ -439,14 +477,21 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, dockEdge:
                         }
                     }
                 } else {
-                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                        MapCard(Modifier.weight(1f).fillMaxHeight(), limits.blockMapApp)
-                        MusicCard(music, musicApps + videoApps.filter { limits.allowsProjection(it.packageName, dialer) }, displayedPackage, musicLabel, musicIcon,
-                            Modifier.width(musicCardWidth).fillMaxHeight(), musicPicker, ::openMusicPicker,
-                            onClosePicker = { musicPicker = false }, projectedApp = projectedApp, limits = limits,
-                            projectionInteractive = projectionInteractive,
-                            projection = projection, onCloseProjection = { selectProjection(null) },
-                            onSelectApp = { selectMediaApp(it, fromAppsPage = false) })
+                    val contentDirection = LocalLayoutDirection.current
+                    val cardOrder = if (drivingArrangement.mapOnRight) LayoutDirection.Rtl else LayoutDirection.Ltr
+                    // Keep both card compositions and their surfaces at the same slots when changing sides.
+                    CompositionLocalProvider(LocalLayoutDirection provides cardOrder) {
+                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                            CompositionLocalProvider(LocalLayoutDirection provides contentDirection) {
+                                MapCard(Modifier.weight(1f).fillMaxHeight(), limits.blockMapApp)
+                                MusicCard(music, musicApps + videoApps.filter { limits.allowsProjection(it.packageName, dialer) }, displayedPackage, musicLabel, musicIcon,
+                                    Modifier.width(musicCardWidth).fillMaxHeight(), musicPicker, ::openMusicPicker,
+                                    onClosePicker = { musicPicker = false }, projectedApp = projectedApp, limits = limits,
+                                    projectionInteractive = projectionInteractive,
+                                    projection = projection, onCloseProjection = { selectProjection(null) },
+                                    onSelectApp = { selectMediaApp(it, fromAppsPage = false) })
+                            }
+                        }
                     }
                 }
                 if (!expandedPane) {
@@ -550,7 +595,10 @@ private fun DockButton(
 
 @Composable
 private fun MapCard(modifier: Modifier, limited: Boolean) {
+    val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
     val status by MapPreview.status.collectAsStateWithLifecycle()
+    val lockState by MapController.mapLockState.collectAsStateWithLifecycle()
+    val pausedForLock = lockState != MapController.LockState.NORMAL
     val guidance by produceState<io.github.hypercar.navigation.NavigationCue?>(null) {
         while (true) {
             value = if (io.github.hypercar.session.HyperCarRepo.mapNavigationAllowed)
@@ -560,16 +608,31 @@ private fun MapCard(modifier: Modifier, limited: Boolean) {
         }
     }
     Box(modifier.clip(CardShape).background(Color(0xFF1B2637))) {
-        MapPreviewView(Modifier.fillMaxSize(), interactive = !limited)
-        guidance?.takeIf { status.isEmpty() && it.state == 1 }?.let { cue ->
+        // Keep the SurfaceTexture attached so a new map frame can be observed after unlock.
+        MapPreviewView(Modifier.fillMaxSize(), interactive = !limited && !pausedForLock)
+        if (pausedForLock) {
+            Box(Modifier.fillMaxSize().background(Color(0xFF1B2637)))
+        } else if (receiver.effectiveMapNight == true) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .25f)))
+        }
+        guidance?.takeIf { (status.isEmpty() || pausedForLock) && it.state == 1 }?.let { cue ->
             MapGuidanceOverlay(cue, Modifier.fillMaxSize())
         }
-        if (status != "") {
+        val message = when (lockState) {
+            MapController.LockState.NORMAL -> status
+            MapController.LockState.LOCKED -> "地图暂不可用，解锁手机后恢复"
+            MapController.LockState.RECOVERING -> "正在恢复地图…"
+            MapController.LockState.RETRY -> "地图暂未恢复"
+        }
+        if (message.isNotEmpty()) {
             Column(Modifier.align(Alignment.Center).clip(RoundedCornerShape(18.dp))
                 .background(if (CarThemeState.dark) Color(0xDD10141F) else Color(0xEAF6FAFF)).padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(Icons.Rounded.Navigation, null, tint = CarAccent, modifier = Modifier.size(40.dp))
                 Spacer(Modifier.height(12.dp))
-                Text(status, color = CarInk, fontSize = 15.sp)
+                Text(message, color = CarInk, fontSize = 15.sp)
+                if (lockState == MapController.LockState.RETRY && !limited) {
+                    TextButton(onClick = MapController::requestMapUnlockRetry) { Text("重试地图") }
+                }
             }
         }
     }

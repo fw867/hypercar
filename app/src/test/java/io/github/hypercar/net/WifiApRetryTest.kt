@@ -96,6 +96,25 @@ class WifiApRetryTest {
 
     private val history = WifiApHint("3a:f9:f5:c6:8c:3c", 5745, 1.0, fromMemory = true)
 
+    @Test fun currentBluetoothBssidWinsOverAllHintsAndDoesNotRetryAnotherAp() = runTest {
+        val requests = mutableListOf<WifiApRetry.Target>()
+        val announced = "02:03:04:05:06:07"
+        val result = WifiApRetry.join<String>(history, 12_000, { true }, { false }, protocolFrequency = 5785,
+            preferSuccessfulAp = true, successfulAp = CarWifiApMemory.AccessPoint(history.bssid, 5785),
+            advertisedBssid = announced, now = { testScheduler.currentTime }) { target, budget ->
+            requests += target
+            assertEquals(12_000L, budget.associationWaitMs)
+            null
+        }
+        assertNull(result)
+        assertEquals(listOf(announced), requests.map { it.bssid })
+        assertNull(requests.single().frequency)
+        assertTrue(CarWifiApMemory.matchesAdvertised(announced, announced))
+        assertFalse(CarWifiApMemory.matchesAdvertised(announced, history.bssid, announced))
+        assertFalse(CarWifiApMemory.matchesAdvertised(announced, null))
+        assertTrue(CarWifiApMemory.matchesAdvertised(announced, "02:00:00:00:00:00", announced))
+    }
+
     @Test fun verifiedApUsesOneShortDirectedAttemptAndOneUnrestrictedFallback() = runTest {
         val requests = mutableListOf<WifiApRetry.Target>()
         val now = { testScheduler.currentTime }

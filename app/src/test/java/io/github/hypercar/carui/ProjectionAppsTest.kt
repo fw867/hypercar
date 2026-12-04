@@ -20,4 +20,15 @@ class ProjectionAppsTest {
         assertEquals(listOf("com.example.reader"),
             ProjectionApps.eligiblePackages(installed.filter { it in saved }, "io.github.hypercar"))
     }
+
+    @Test fun googleShortcutIsKeptInPreferencesAndOnlyHiddenWhenItAlreadyHasAMapCard() {
+        val google = MapProvider.GOOGLE.packageName
+        val saved = listOf(google, "com.example.reader")
+        val ownPackage = "io.github.hypercar"
+
+        assertEquals(saved, ProjectionApps.eligiblePackages(saved, ownPackage))
+        assertEquals(saved, ProjectionApps.eligiblePackages(saved, ownPackage, activeMap = MapProvider.AMAP))
+        assertEquals(listOf("com.example.reader"),
+            ProjectionApps.eligiblePackages(saved, ownPackage, activeMap = MapProvider.GOOGLE))
+    }
 }

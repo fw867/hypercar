@@ -62,7 +62,7 @@ class CarBluetoothReceiver : BroadcastReceiver() {
         val observedAt = SystemClock.elapsedRealtime()
         HyperCarRepo.recordLiveCarAcl(address, connected, observedAt)
         if (!shouldForward) return
-        val forwardAcl = connected || HyperCarRepo.onCarAclDisconnected(address, BtProfiles.isSelfDrop(address))
+        val forwardAcl = connected || HyperCarRepo.onCarAclDisconnected(address, BtProfiles.isSelfDrop(address), observedAt)
         val name = runCatching { device.name }.getOrNull()
         if (!isTargetCar(device, address, name)) {
             Log.i(TAG, "忽略非车机蓝牙 $name（$address）")

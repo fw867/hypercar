@@ -52,17 +52,19 @@ internal data class ReceiverFocus(val rect: DisplayRect, val direction: Int, val
     }
 
     companion object {
+        fun directionForHeading(heading: Int): Int? = when (heading) {
+            1 -> View.FOCUS_UP
+            2 -> View.FOCUS_DOWN
+            4 -> View.FOCUS_LEFT
+            8 -> View.FOCUS_RIGHT
+            16 -> View.FOCUS_FORWARD
+            32 -> View.FOCUS_BACKWARD
+            else -> null
+        }
+
         fun from(p: JSONObject): ReceiverFocus? {
             fun number(key: String) = (p.opt(key) as? Number)?.toLong()?.takeIf { it in -65535L..65535L }?.toInt()
-            val direction = when (number("focusHeading")) {
-                1 -> View.FOCUS_UP
-                2 -> View.FOCUS_DOWN
-                4 -> View.FOCUS_LEFT
-                8 -> View.FOCUS_RIGHT
-                16 -> View.FOCUS_FORWARD
-                32 -> View.FOCUS_BACKWARD
-                else -> return null
-            }
+            val direction = number("focusHeading")?.let(::directionForHeading) ?: return null
             val rect = DisplayRect(number("originXPixels") ?: return null, number("originYPixels") ?: return null,
                 number("widthPixels")?.takeIf { it >= 0 } ?: return null,
                 number("heightPixels")?.takeIf { it >= 0 } ?: return null)
@@ -77,11 +79,19 @@ internal data class ReceiverUiState(
     val session: Long = 0,
     val screenOwned: Boolean? = null,
     val allowsFocusTransfer: Boolean = true,
+    val phoneFocus: Boolean? = null,
+    val focusToken: Long = 0,
+    val legacyNight: Boolean? = null,
+    val uiNight: Boolean? = null,
+    val mapNight: Boolean? = null,
     val limits: UiLimits = UiLimits(),
     val destination: CarUiDestination? = null,
     val route: UiRequest<CarUiDestination>? = null,
     val focus: UiRequest<ReceiverFocus>? = null,
-)
+) {
+    val effectiveUiNight get() = uiNight ?: legacyNight
+    val effectiveMapNight get() = mapNight ?: legacyNight
+}
 
 internal open class ReceiverUiStore {
     private val current = MutableStateFlow(ReceiverUiState())
@@ -92,6 +102,8 @@ internal open class ReceiverUiStore {
         val p = runCatching { JSONObject(payload) }.getOrNull() ?: return
         val old = current.value
         current.value = when (kind) {
+            "uiAppearanceUpdate" -> old.copy(uiNight = p.opt("night") as? Boolean ?: return)
+            "mapAppearanceUpdate" -> old.copy(mapNight = p.opt("night") as? Boolean ?: return)
             "setLimitedUI" -> {
                 val enabled = p.opt("limitedUI") as? Boolean ?: return
                 val array = p.optJSONArray("limitedUIElements")
@@ -114,17 +126,36 @@ internal open class ReceiverUiStore {
                 }
                 old.copy(route = UiRequest(++sequence, destination), focus = null)
             }
+            "focusOwner" -> {
+                val phone = p.opt("phone") as? Boolean ?: return
+                val token = (p.opt("token") as? Number)?.toLong()?.takeIf { it > old.focusToken } ?: return
+                old.copy(phoneFocus = phone, focusToken = token, focus = null)
+            }
             "accessoryGiveFocus" -> {
-                if (old.screenOwned == false || !old.allowsFocusTransfer) return
+                if (old.screenOwned == false || old.phoneFocus == false || !old.allowsFocusTransfer) return
                 old.copy(focus = UiRequest(++sequence, ReceiverFocus.from(p) ?: return))
             }
             "screenOwned" -> when (p.opt("owned") as? Boolean) {
                 true -> old.copy(screenOwned = true)
-                false -> old.copy(screenOwned = false, route = null, focus = null)
+                false -> old.copy(screenOwned = false, route = null, focus = null, phoneFocus = null)
                 null -> return
             }
             else -> return
         }
+    }
+
+    fun offerFocus(rect: DisplayRect, canvasWidth: Int, canvasHeight: Int, heading: Int): Boolean {
+        val receiver = state.value
+        val layout = CarDisplayLayout.state.value ?: return false
+        if (receiver.phoneFocus != true || receiver.screenOwned == false || !receiver.allowsFocusTransfer ||
+            canvasWidth <= 0 || canvasHeight <= 0) return false
+        val bounds = rect.intersect(DisplayRect(0, 0, canvasWidth, canvasHeight)) ?: return false
+        fun x(pixel: Int) = (pixel.toDouble() * layout.width / canvasWidth).roundToInt()
+        fun y(pixel: Int) = (pixel.toDouble() * layout.height / canvasHeight).roundToInt()
+        val w = x(bounds.right) - x(bounds.x)
+        val h = y(bounds.bottom) - y(bounds.y)
+        return w > 0 && h > 0 && io.github.hypercar.core.RustCoreBridge.nativeOfferFocus(
+            receiver.focusToken, x(bounds.x), y(bounds.y), w, h, heading)
     }
 
     @Synchronized fun consumeRoute(request: UiRequest<CarUiDestination>): Boolean {
@@ -146,6 +177,10 @@ internal open class ReceiverUiStore {
     @Synchronized fun setFocusTransferAllowed(allowed: Boolean) {
         val old = current.value
         current.value = old.copy(allowsFocusTransfer = allowed, focus = old.focus.takeIf { allowed })
+    }
+
+    @Synchronized fun setLegacyNight(night: Boolean) {
+        current.value = current.value.copy(legacyNight = night)
     }
 
     @Synchronized fun reset() { current.value = ReceiverUiState(session = current.value.session + 1) }

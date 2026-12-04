@@ -41,12 +41,9 @@ mod auto_protocol_tests;
 #[cfg(test)]
 pub(super) use video_packet_probe::VideoPacketProbe;
 
-/// Only CarWith uses this canvas policy; the self-rendered encoder policy is untouched.
+#[cfg(test)]
 pub(super) fn canvas_for_receiver(width:u32,height:u32)->(u32,u32) {
-    if width<2 || height<2 {return (1280,720);}
-    let divisor=width.max(height).max(2560) as u64;
-    let even=|v:u32| ((v as u64*2560/divisor) as u32 & !1).max(2);
-    (even(width),even(height))
+    super::fit_video_canvas(width, height, 2560)
 }
 
 #[derive(Clone, Default)]
@@ -58,7 +55,7 @@ pub(super) struct TouchGesture {
     compound: bool,
 }
 
-const TOUCH_CANCEL: u32 = 3;
+pub(super) const TOUCH_CANCEL: u32 = 3;
 const TOUCH_POINTER_DOWN: u32 = 5;
 const TOUCH_POINTER_UP: u32 = 6;
 const TOUCH_SECOND_INDEX: u32 = 1 << 8;
@@ -616,13 +613,14 @@ impl Session {
         };
         if !self.init_sent && init_ready {
             self.init_sent = true;
-            self.init_fps = Some(cfg.fps);
+            let fps = cfg.source_fps(cfg.fps);
+            self.init_fps = Some(fps);
             let (width,height) = self.declared_display.unwrap_or((cfg.width,cfg.height));
-            let (w,h) = canvas_for_receiver(width, height);
+            let (w,h) = cfg.source_canvas(width, height);
             self.init_canvas = Some((w,h));
             #[cfg(test)]
             { self.init_used_fallback = self.declared_display.is_none(); }
-            out.push((CMD_VIDEO_ENCODER_INIT, proto_encoder_info_payload(w,h,cfg.fps)));
+            out.push((CMD_VIDEO_ENCODER_INIT, proto_encoder_info_payload(w,h,fps)));
         }
         Ok(out)
     }
@@ -745,28 +743,30 @@ pub(super) async fn handshake_deadline(progress: &Progress) {
     }
 }
 
-async fn write_guarded_init(
+async fn write_display_init(
     wr: &mut tokio::net::tcp::OwnedWriteHalf,
     id: u32,
     requested: &DisplayRequest,
     cfg: &CarLifeConfig,
     state: &Shared,
 ) -> Result<bool, String> {
-    let Some(hint) = cfg.cached_system_canvas.as_ref().filter(|_| id == CMD_VIDEO_ENCODER_INIT) else {
+    let hint = cfg.cached_system_canvas.as_ref();
+    if id != CMD_VIDEO_ENCODER_INIT || (hint.is_none() && cfg.source_budget.is_none()) {
         return Ok(false);
-    };
+    }
     loop {
         wr.writable().await.map_err(|e| e.to_string())?;
         let display = *requested.borrow();
-        let ((width, height), source) = if display.size.0 >= 2 && display.size.1 >= 2 {
+        let declared = display.size.0 >= 2 && display.size.1 >= 2;
+        let ((width, height), source) = if declared {
             (display.size, "receiver")
-        } else if (hint.is_current)() {
+        } else if let Some(hint) = hint.filter(|hint| (hint.is_current)()) {
             (hint.size, "receiver_cache")
         } else {
             ((cfg.width, cfg.height), "manual")
         };
-        let (w, h) = canvas_for_receiver(width, height);
-        let fps = display.effective_fps(cfg.fps);
+        let (((w, h), fps), budget) = cfg.select_source((width, height), display.effective_fps(cfg.fps),
+            declared, display.preserve_source_canvas);
         let body = proto_encoder_info_payload(w, h, fps);
         let wire = state.lock().encrypt(&body)?;
         let frame = build_cmd_frame(id, &wire);
@@ -777,6 +777,7 @@ async fn write_guarded_init(
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(e) => return Err(format!("CarLife INIT write failed: {e}")),
         };
+        cfg.publish_source_budget(budget);
         wr.write_all(&frame[written..]).await.map_err(|e| e.to_string())?;
         let _ = wr.flush().await;
         {
@@ -785,7 +786,7 @@ async fn write_guarded_init(
             session.init_fps = Some(fps);
         }
         emit_log(&format!("CARWITH-HS: TX 0x{id:x} payload={}B wire={}B", body.len(), wire.len()));
-        emit_log(&format!("CARWITH-SIZE: receiver={width}x{height} request={w}x{h} cap=2560x2560 requested_fps={} effective_fps={fps} canvas_source={source}", cfg.fps));
+        emit_log(&format!("CARWITH-SIZE: receiver={width}x{height} request={w}x{h} requested_fps={} effective_fps={fps} canvas_source={source} budget={budget:?}", cfg.fps));
         return Ok(true);
     }
 }
@@ -821,19 +822,26 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
     let mut failed_rate = None;
     let mut late_sync_deadline = None;
     loop {
-        let started=state.lock().started;
+        let (started, init_canvas, init_fps, actual, encoder_fps) = {
+            let session = state.lock();
+            (session.started, session.init_canvas, session.init_fps, session.encoder_actual, session.encoder_fps)
+        };
         let display = *display_updates.borrow_and_update();
         let reported_failure = failed_rate.take();
         let mut waiting_for_source_sync = false;
-        if started && display.confirmed && (system_plain || can_reopen_display && !display.preserve_source_canvas) {
+        let can_adjust = system_plain || can_reopen_display;
+        let live_mode = if started && display.confirmed && (can_adjust || cfg.source_budget.is_some()) {
+            let size = if display.preserve_source_canvas { actual.or(init_canvas).unwrap_or(display.size) }
+                else { display.size };
+            let (mode, budget) = cfg.select_source(size, display.effective_fps(cfg.fps),
+                size.0 >= 2 && size.1 >= 2, display.preserve_source_canvas);
+            cfg.publish_source_budget(budget);
+            Some(mode)
+        } else { None };
+        if let Some((target, fps)) = live_mode.filter(|_| can_adjust) {
             let (w, h) = display.size;
-            let target = canvas_for_receiver(w, h);
-            let fps = display.effective_fps(cfg.fps);
-            let (init_canvas, init_fps, actual, encoder_fps) = {
-                let session = state.lock();
-                (session.init_canvas, session.init_fps, session.encoder_actual, session.encoder_fps)
-            };
-            let target_changed = w >= 2 && h >= 2 && init_canvas.is_some_and(|initial| initial != target);
+            let target_changed = !display.preserve_source_canvas && w >= 2 && h >= 2 &&
+                init_canvas.is_some_and(|initial| initial != target);
             if system_plain {
                 if target_changed || init_fps.is_some_and(|initial| initial != fps) {
                     reconfigure_request.notify_one();
@@ -842,8 +850,9 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                 // The aspect-ratio threshold belongs to AirPlay stretching. Reopen the
                 // source when its acknowledged pixel canvas still differs from the new INIT.
                 let resize = target_changed && actual.is_some_and(|source| source != target);
-                let raise_fps = init_fps.is_some_and(|initial| initial < fps) && encoder_fps.is_none_or(|rate| rate < fps);
-                let late_lower_fps = init_fps.is_some_and(|initial| initial > fps);
+                let raise_fps = (!display.preserve_source_canvas || cfg.source_budget.is_some()) &&
+                    init_fps.is_some_and(|initial| initial < fps) && encoder_fps.is_none_or(|rate| rate < fps);
+                let late_lower_fps = !display.preserve_source_canvas && init_fps.is_some_and(|initial| initial > fps);
                 waiting_for_source_sync = late_lower_fps && source_sync.as_ref().is_some_and(|sync| !*sync.borrow());
                 if waiting_for_source_sync && late_sync_deadline.is_none() {
                     reset_request.notify_one();
@@ -854,6 +863,13 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                 // AirPlay can pace a healthy source to a lower ceiling. It cannot
                 // recover pictures that a stale prewarm cap prevented the phone from encoding.
                 if resize || raise_fps || no_sync || pacing_failed {
+                    if display.preserve_source_canvas && !requested.send_if_modified(|current| {
+                        if *current != display { return false; }
+                        // Runtime Outback detection can lift the provisional fps
+                        // cap, keeping the acknowledged source canvas on reopen.
+                        current.size = target;
+                        true
+                    }) { continue; }
                     *size.lock() = (0, 0);
                     emit_log(&format!("CARWITH-SIZE: late receiver={w}x{h} restart local source once for {}x{}@{fps} resize={resize} raise_fps={raise_fps} no_sync={no_sync} pacing_failed={pacing_failed}",target.0,target.1));
                     return Ok(());
@@ -870,7 +886,7 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                 let mut epoch_cfg=cfg.clone();epoch_cfg.fps=display.effective_fps(cfg.fps);
                 let actions=state.lock().reconfigure(display,&epoch_cfg)?;
                 for (id,body) in actions {
-                    if write_guarded_init(&mut wr, id, &requested, &cfg, &state).await? { continue; }
+                    if write_display_init(&mut wr, id, &requested, &cfg, &state).await? { continue; }
                     if !send_cmd(&mut wr,id,&body).await { return Err("System CarLife reconfiguration write failed".into()); }
                 }
                 continue;
@@ -901,7 +917,7 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                     session.receive_prepared(u32::MAX, &[], &timer_cfg, None)?
                 };
                 for (id, body) in actions {
-                    if write_guarded_init(&mut wr, id, &requested, &cfg, &state).await? { continue; }
+                    if write_display_init(&mut wr, id, &requested, &cfg, &state).await? { continue; }
                     let wire = state.lock().encrypt(&body)?;
                     if !send_cmd(&mut wr, id, &wire).await { return Err("System CarLife INIT timer write failed".into()); }
                 }
@@ -1004,7 +1020,7 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                 let _ = events.send(CarLifeEvent::GoToDesktop);
             }
             for (id,body) in actions {
-                if write_guarded_init(&mut wr, id, &requested, &cfg, &state).await? { continue; }
+                if write_display_init(&mut wr, id, &requested, &cfg, &state).await? { continue; }
                 let encrypted=state.lock().encrypt(&body)?;
                 if !send_cmd(&mut wr,id,&encrypted).await { return Err(format!("CarWith write 0x{id:x} failed")); }
                 emit_log(&format!("CARWITH-HS: TX 0x{id:x} payload={}B wire={}B",body.len(),encrypted.len()));
@@ -1013,7 +1029,7 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                 }
                 if id==CMD_VIDEO_ENCODER_INIT {
                     let (width,height) = declared.unwrap_or((cfg.width,cfg.height));
-                    emit_log(&format!("CARWITH-SIZE: receiver={width}x{height} request={}x{} cap=2560x2560 requested_fps={} effective_fps={}",first_int(&body,1).unwrap_or(0),first_int(&body,2).unwrap_or(0),cfg.fps,first_int(&body,3).unwrap_or(0)));
+                    emit_log(&format!("CARWITH-SIZE: receiver={width}x{height} request={}x{} max_edge={} requested_fps={} effective_fps={}",first_int(&body,1).unwrap_or(0),first_int(&body,2).unwrap_or(0),cfg.source_max_edge.unwrap_or(2560),cfg.fps,first_int(&body,3).unwrap_or(0)));
                 }
                 if id==CMD_VIDEO_ENCODER_START {
                     protocol_progress.started.store(true, Ordering::Relaxed);
@@ -1101,10 +1117,6 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
                         gesture_grant = None;
                     }
                     QueuedTouch::Report(report, size) => {
-                        {
-                            let session=state.lock();
-                            if session.is_system_plain() && (!session.started || session.encoder_actual!=Some(size)) {continue;}
-                        }
                         let same_grant = match (gesture_grant.as_ref(), report.grant.as_ref()) {
                             (Some(old), Some(new)) => old.same_as(new),
                             (None, None) => true,
@@ -1116,6 +1128,11 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
                                 gesture_grant = None;
                             }
                             continue;
+                        }
+                        {
+                            let session=state.lock();
+                            if (session.is_system_plain() || report.mapped_size.is_some()) &&
+                                (!session.started || session.encoder_actual != Some(size)) { continue; }
                         }
                         if report.grant.as_ref().is_some_and(|grant| grant.with_current(|| ()).is_none()) { continue; }
                         if gesture.active && !same_grant {
@@ -1375,7 +1392,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1),writer).await.unwrap().unwrap();
     }
     use tokio::net::TcpListener;
-    fn cfg()->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:60,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,bt_address:"00:11:22:33:44:55".into(),bt_name:"HyperCar".into()}}
+    fn cfg()->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:60,source_max_edge:None,source_budget:None,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,bt_address:"00:11:22:33:44:55".into(),bt_name:"HyperCar".into()}}
 
     #[test]
     fn vehicle_gps_requires_this_command_sessions_gps_subscription_and_encryption() {
@@ -1494,6 +1511,163 @@ mod tests {
         assert_eq!(canvas_for_receiver(5120,2560),(2560,1280));
         assert_eq!(canvas_for_receiver(2000,4000),(1280,2560));
         assert_eq!(canvas_for_receiver(1920,720),(1920,720));
+    }
+
+    #[test]
+    fn constrained_carwith_requests_a_smaller_source_before_video_start() {
+        let mut c = cfg();
+        c.source_max_edge = Some(1920);
+        let mut s = prepared();
+        s.proof_ok = true;
+        s.declared_display = Some((2736, 800));
+        s.receive(CMD_MD_FEATURE_CONFIG_REQUEST, &[], &c).unwrap();
+        s.admitted = true;
+        s.ready = true;
+        let actions = s.receive(CMD_SCREEN_ON, &[], &c).unwrap();
+        let init = &actions.iter().find(|a| a.0 == CMD_VIDEO_ENCODER_INIT).unwrap().1;
+        assert_eq!((first_int(init, 1), first_int(init, 2), first_int(init, 3)),
+            (Some(1920), Some(560), Some(30)));
+        assert_eq!(s.init_canvas, Some((1920, 560)));
+        assert_eq!(s.init_fps, Some(30));
+        assert_eq!(c.source_fps(24), 24);
+    }
+
+    #[tokio::test]
+    async fn carwith_init_uses_cached_and_fresh_viewport_budgets() {
+        for (display_size, expected, cached) in [
+            ((2736, 800), ((1920, 560), 60), true),
+            ((1440, 420), ((1440, 420), 60), false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut phone, _) = listener.accept().await.unwrap();
+            let state = microphone_test_session();
+            state.lock().started = false;
+            let mut c = cfg();
+            c.source_max_edge = Some(1280);
+            c.source_budget = Some(CarWithSourcePolicy::new(|size, fps| match (size, fps) {
+                ((2736, 800), 60) => Some(((1920, 560), 60)),
+                ((1440, 420), 60) => Some(((1440, 420), 60)),
+                _ => None,
+            }));
+            let mut budget = c.source_budget.as_ref().unwrap().subscribe();
+            let initial = ReceiverDisplay { size: display_size, confirmed: !cached, ..Default::default() };
+            let display = DisplayRequest::new(if cached { initial } else { ReceiverDisplay::default() });
+            let (events, _rx) = mpsc::unbounded_channel();
+            let task = tokio::spawn(run(stream, events, Arc::new(Mutex::new((0, 0))), display.clone(), c,
+                state.clone(), Arc::new(Notify::new()), true));
+            assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
+            if !cached { display.send_replace(initial); }
+            phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
+            let (kind, body) = late_display_frame(&mut phone).await.unwrap();
+            assert_eq!(kind, CMD_VIDEO_ENCODER_INIT);
+            let fields = state.lock().decrypt(&body).unwrap();
+            let ((w, h), fps) = expected;
+            assert_eq!((first_int(&fields, 1), first_int(&fields, 2), first_int(&fields, 3)),
+                (Some(u64::from(w)), Some(u64::from(h)), Some(u64::from(fps))));
+            let selected = Some(CarWithSourceBudget { size: (w, h), fps, limited: cached });
+            assert_eq!(*budget.borrow_and_update(), selected);
+            if cached {
+                let ack = state.lock().encrypt(&proto_encoder_info_payload(w, h, fps)).unwrap();
+                phone.write_all(&build_cmd_frame(CMD_VIDEO_ENCODER_INIT_DONE, &ack)).await.unwrap();
+                assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_VIDEO_ENCODER_START);
+                display.send_modify(|d| d.update_carwith((0, 0), None, false, true));
+                assert!(tokio::time::timeout(Duration::from_millis(50), budget.changed()).await.is_err());
+                assert_eq!(*budget.borrow(), selected);
+            }
+            drop(phone);
+            assert!(task.await.unwrap().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn carwith_late_first_pairing_viewport_replaces_provisional_budget_and_reopens() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut phone, _) = listener.accept().await.unwrap();
+        let state = microphone_test_session();
+        state.lock().started = false;
+        let mut c = cfg();
+        c.source_max_edge = Some(1280);
+        c.source_budget = Some(CarWithSourcePolicy::new(|size, _| {
+            assert_eq!(size, (2736, 800));
+            Some(((1920, 560), 30))
+        }));
+        let budget = c.source_budget.as_ref().unwrap().subscribe();
+        let display = DisplayRequest::new(ReceiverDisplay::default());
+        let size = Arc::new(Mutex::new((0, 0)));
+        let (events, _rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(stream, events, size.clone(), display.clone(), c, state.clone(), Arc::new(Notify::new()), true));
+        assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
+        phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
+        let (kind, body) = late_display_frame(&mut phone).await.unwrap();
+        assert_eq!(kind, CMD_VIDEO_ENCODER_INIT);
+        let fields = state.lock().decrypt(&body).unwrap();
+        assert_eq!((first_int(&fields, 1), first_int(&fields, 2), first_int(&fields, 3)), (Some(1280), Some(720), Some(30)));
+        assert_eq!(*budget.borrow(), None);
+        let ack = state.lock().encrypt(&proto_encoder_info_payload(1280, 720, 30)).unwrap();
+        phone.write_all(&build_cmd_frame(CMD_VIDEO_ENCODER_INIT_DONE, &ack)).await.unwrap();
+        assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_VIDEO_ENCODER_START);
+
+        display.send_replace(ReceiverDisplay { size: (2736, 800), confirmed: true, ..Default::default() });
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
+        assert_eq!(*budget.borrow(), Some(CarWithSourceBudget { size: (1920, 560), fps: 30, limited: true }));
+        assert_eq!(*size.lock(), (0, 0));
+    }
+
+    #[test]
+    fn carwith_missing_live_dimensions_keeps_cached_canvas_and_unreplaced_fps() {
+        let mut display = ReceiverDisplay {
+            size: (2736, 800), max_fps: Some(48), ..Default::default()
+        };
+        display.update_carwith((0, 0), None, false, true);
+        assert_eq!((display.size, display.max_fps, display.confirmed), ((2736, 800), Some(48), true));
+        display.update_carwith((0, 0), Some(24), false, true);
+        assert_eq!((display.size, display.max_fps), ((2736, 800), Some(24)));
+        display.update_carwith((1920, 1080), None, false, true);
+        assert_eq!((display.size, display.max_fps), ((1920, 1080), None));
+    }
+
+    #[tokio::test]
+    async fn runtime_outback_lifts_the_provisional_budget_without_replacing_the_source_canvas() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut phone, _) = listener.accept().await.unwrap();
+        let state = microphone_test_session();
+        state.lock().started = false;
+        let mut config = cfg();
+        config.width = 1920;
+        config.height = 1080;
+        config.source_max_edge = Some(1280);
+        config.source_budget = Some(CarWithSourcePolicy::new(|_, _| panic!("Outback must bypass the phone budget")));
+        let budget = config.source_budget.as_ref().unwrap().subscribe();
+        let display = DisplayRequest::new(ReceiverDisplay::default());
+        let size = Arc::new(Mutex::new((0, 0)));
+        let (events, _rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(stream, events, size, display.clone(), config.clone(), state.clone(),
+            Arc::new(Notify::new()), true));
+        assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
+        phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
+        let (kind, body) = late_display_frame(&mut phone).await.unwrap();
+        assert_eq!(kind, CMD_VIDEO_ENCODER_INIT);
+        let fields = state.lock().decrypt(&body).unwrap();
+        assert_eq!((first_int(&fields, 1), first_int(&fields, 2), first_int(&fields, 3)),
+            (Some(1280), Some(720), Some(30)));
+        assert_eq!(*budget.borrow(), None);
+        let ack = state.lock().encrypt(&proto_encoder_info_payload(1280, 720, 30)).unwrap();
+        phone.write_all(&build_cmd_frame(CMD_VIDEO_ENCODER_INIT_DONE, &ack)).await.unwrap();
+        assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_VIDEO_ENCODER_START);
+
+        display.send_replace(ReceiverDisplay {
+            size: (1080, 1172), confirmed: true, preserve_source_canvas: true, ..Default::default()
+        });
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
+        let replacement = *display.borrow();
+        assert_eq!(replacement.size, (1280, 720));
+        let (mode, expected) = config.select_source(replacement.size, 60, true, true);
+        assert_eq!(mode, ((1280, 720), 60));
+        assert_eq!(*budget.borrow(), expected);
+        assert_eq!(expected, Some(CarWithSourceBudget { size: (1280, 720), fps: 60, limited: false }));
     }
 
     #[tokio::test]
@@ -1764,7 +1938,7 @@ mod tests {
     fn carwith_touch_sends_both_pointer_positions_and_rebases_the_remaining_finger() {
         fn event(action: u32, points: &[(u32, u32, u32)]) -> crate::airplay::TouchInput {
             let pointers = points.iter().map(|&(id, x, y)| crate::airplay::TouchPoint { id, x, y }).collect();
-            crate::airplay::TouchInput { action, x: 0, y: 0, pointers, grant: None }
+            crate::airplay::TouchInput { action, x: 0, y: 0, pointers, mapped_size: None, grant: None }
         }
         fn composite(frame: &[u8]) -> (u64, u64, u64, Option<u64>, Option<u64>) {
             let (kind, body, _) = read_cmd_frame(frame).unwrap();
@@ -1796,7 +1970,7 @@ mod tests {
     fn carwith_touch_single_finger_cancel_cannot_send_a_legacy_up() {
         use crate::airplay::{TouchInput, TouchPoint};
         let point = TouchPoint { id: 8, x: 40, y: 60 };
-        let report = |action| TouchInput { action, x: point.x, y: point.y, pointers: vec![point], grant: None };
+        let report = |action| TouchInput { action, x: point.x, y: point.y, pointers: vec![point], mapped_size: None, grant: None };
         let mut gesture = TouchGesture::default();
         let size = (300, 200);
 
@@ -1822,8 +1996,8 @@ mod tests {
         let second = TouchPoint { id: 7, x: 200, y: 110 };
         let mut gesture = TouchGesture::default();
         let size = (300, 200);
-        gesture.accept_report(&TouchInput { action: 0, x: 15, y: 20, pointers: vec![primary], grant: None }, size);
-        gesture.accept_report(&TouchInput { action: 261, x: 200, y: 110, pointers: vec![primary, second], grant: None }, size);
+        gesture.accept_report(&TouchInput { action: 0, x: 15, y: 20, pointers: vec![primary], mapped_size: None, grant: None }, size);
+        gesture.accept_report(&TouchInput { action: 261, x: 200, y: 110, pointers: vec![primary, second], mapped_size: None, grant: None }, size);
         let ended = gesture.release();
         assert_eq!(ended.len(), 2);
         let (kind, pointer_up, _) = read_cmd_frame(&ended[0]).unwrap();
@@ -1844,14 +2018,14 @@ mod tests {
         let size = (300, 200);
         let mut gesture = TouchGesture::default();
         gesture.accept_report(&TouchInput {
-            action: TOUCH_DOWN, x: first.x, y: first.y, pointers: vec![first], grant: None,
+            action: TOUCH_DOWN, x: first.x, y: first.y, pointers: vec![first], mapped_size: None, grant: None,
         }, size);
         gesture.accept_report(&TouchInput {
             action: TOUCH_POINTER_DOWN | TOUCH_SECOND_INDEX, x: second.x, y: second.y,
-            pointers: vec![first, second], grant: None,
+            pointers: vec![first, second], mapped_size: None, grant: None,
         }, size);
         let next = gesture.accept_report(&TouchInput {
-            action: TOUCH_DOWN, x: 190, y: 45, pointers: vec![], grant: None,
+            action: TOUCH_DOWN, x: 190, y: 45, pointers: vec![], mapped_size: None, grant: None,
         }, size);
         let frames: Vec<_> = next.iter().map(|f| read_cmd_frame(f).unwrap()).collect();
         assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), [0x68001, 0x68001, 0x68002]);
@@ -2202,7 +2376,7 @@ mod navigation_tests {
 #[cfg(test)]
 mod navigation_subscription_tests {
     use super::*;
-    fn config(enabled:bool)->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:30,cached_system_canvas:None,navigation_updates:enabled,microphone:None,vehicle_gps:None,bt_address:String::new(),bt_name:String::new()}}
+    fn config(enabled:bool)->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,cached_system_canvas:None,navigation_updates:enabled,microphone:None,vehicle_gps:None,bt_address:String::new(),bt_name:String::new()}}
     fn ready()->Session {let mut s=Session::default();s.proof_ok=true;s.admitted=true;s.ready=true;s.init_sent=true;s}
     #[test] fn capability_query_ack_then_start_only_once() {
         let mut s=ready();let c=config(true);
@@ -2230,7 +2404,7 @@ mod system_plain_tests {
     use super::*;
     fn cfg() -> CarLifeConfig {
         CarLifeConfig { dialect: CarLifeDialect::SystemPlain30, manufacturer: "BMW".into(), model: "ID8.5".into(),
-            width:1280,height:720,fps:30,cached_system_canvas:None,navigation_updates:true,microphone:None,vehicle_gps:None,
+            width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,cached_system_canvas:None,navigation_updates:true,microphone:None,vehicle_gps:None,
             bt_address:"00:11:22:33:44:55".into(),bt_name:"Actual receiver".into() }
     }
     #[tokio::test]
@@ -2259,7 +2433,7 @@ mod system_plain_tests {
         ] {
             valid.store(still_current, Ordering::Release);
             requested.send_replace(ReceiverDisplay { size: live, ..Default::default() });
-            assert!(write_guarded_init(&mut writer, CMD_VIDEO_ENCODER_INIT, &requested, &config, &state).await.unwrap());
+            assert!(write_display_init(&mut writer, CMD_VIDEO_ENCODER_INIT, &requested, &config, &state).await.unwrap());
             let canvas = canvas_for_receiver(expected.0, expected.1);
             let expected_frame = build_cmd_frame(CMD_VIDEO_ENCODER_INIT, &proto_encoder_info_payload(canvas.0, canvas.1, 30));
             let mut actual = vec![0; expected_frame.len()];
@@ -2305,7 +2479,7 @@ mod system_plain_tests {
         let queue=Arc::new(Mutex::new(Vec::new()));let cancel=Arc::new(Notify::new());
         let writer=tokio::spawn(control(stream,queue.clone(),state.clone(),cancel.clone()));
         let touch=|action,size,x| QueuedControl{bytes:Vec::new(),expires:None,touch:Some(QueuedTouch::Report(
-            crate::airplay::TouchInput{action,x,y:20,pointers:Vec::new(),grant:None},size))};
+            crate::airplay::TouchInput{action,x,y:20,pointers:Vec::new(),mapped_size:None,grant:None},size))};
         queue.lock().push(touch(TOUCH_DOWN,(1280,720),10));assert_eq!(next_frame(&mut peer).await.0,0x68002);
         state.lock().reconfigure(ReceiverDisplay{size:(1600,600),confirmed:true,max_fps:None,preserve_source_canvas:false},&cfg).unwrap();
         queue.lock().push(touch(TOUCH_UP,(1280,720),10));

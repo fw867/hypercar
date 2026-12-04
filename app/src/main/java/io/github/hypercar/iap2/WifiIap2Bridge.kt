@@ -17,7 +17,11 @@ import java.util.concurrent.TimeUnit
 
 /** JNI callbacks never block the RTSP reader; a bounded worker owns each protocol engine. */
 object WifiIap2Bridge {
+    private data class VoiceHold(val workerId: Long, val engineToken: Long)
+
     private var active: Worker? = null
+    private val voiceLock = Any()
+    private var heldVoice: VoiceHold? = null
     @Volatile private var callContext: Context? = null
     internal fun init(context: Context) { callContext = context.applicationContext }
     private val liveVehicleStatus = MutableStateFlow(Iap2VehicleStatus())
@@ -38,10 +42,11 @@ object WifiIap2Bridge {
             sendTransportIdentifier, bluetoothReceiver, bluetoothReceiverCurrent).also { it.thread.start() }
     }
 
-    @Synchronized fun receive(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long): Boolean {
+    @Synchronized fun receive(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
+        receivedAtMillis: Long, eventChannel: Boolean): Boolean {
         val worker = active?.takeIf { it.id == id && !it.closed } ?: return false
         if (bytes.size > 65535 || worker.input.remainingCapacity() <= 1 ||
-            !worker.input.offer(Input.Bytes(ticket, bytes, writtenSynAck))) {
+            !worker.input.offer(Input.Bytes(ticket, bytes, writtenSynAck, receivedAtMillis, eventChannel))) {
             HyperCarRepo.log("WIFI-IAP#$id: inbound queue overflow; stopping this link")
             worker.close()
             return false
@@ -73,6 +78,24 @@ object WifiIap2Bridge {
 
     @Synchronized private fun isCurrent(id: Long): Boolean = active?.let { it.id == id && !it.closed } == true
 
+    private fun forwardVoiceKey(worker: Worker, usage: Int, current: () -> Boolean): Unit = synchronized(voiceLock) {
+        val previous = heldVoice
+        if (usage == ConsumerReport.VOICE_UP) {
+            if (previous?.workerId == worker.id) releaseVoice(previous)
+        } else if (!worker.closed && current()) {
+            // A new worker can become ready before the previous worker's finally block runs.
+            if (previous != null && previous.workerId != worker.id) releaseVoice(previous)
+            HyperCarRepo.onIap2MediaKey(usage, wifiIap2 = true) { !worker.closed && current() }?.let { token ->
+                heldVoice = VoiceHold(worker.id, token)
+            }
+        }
+    }
+
+    private fun releaseVoice(hold: VoiceHold) {
+        heldVoice = null
+        RustCoreBridge.nativeSendVoiceKey(hold.engineToken, 3, true)
+    }
+
     @Synchronized private fun publishVehicle(worker: Worker, status: Iap2VehicleStatus) {
         if (active === worker && !worker.closed) {
             liveVehicleStatus.value = status
@@ -82,7 +105,9 @@ object WifiIap2Bridge {
     @Synchronized private fun publishVehicleLocation(worker: Worker, location: Iap2VehicleLocation?) {
         if (active !== worker || worker.closed) return
         liveVehicleLocation.value = location
-        RustCoreBridge.nativePublishCarWithGps(worker.id, location?.carLifeGpsFields(System.currentTimeMillis()))
+        if (location == null || System.nanoTime() / 1_000_000 - location.receivedAtMillis < 2_000) {
+            RustCoreBridge.nativePublishCarWithGps(worker.id, location?.carLifeGpsFields(System.currentTimeMillis()))
+        }
     }
 
     @Synchronized private fun publishWheelSpeed(worker: Worker, speed: Iap2WheelSpeed?) {
@@ -98,7 +123,8 @@ object WifiIap2Bridge {
     }
 
     private sealed interface Input {
-        class Bytes(val ticket: Long, val data: ByteArray, val writtenSynAck: Long) : Input
+        class Bytes(val ticket: Long, val data: ByteArray, val writtenSynAck: Long, val receivedAtMillis: Long,
+            val eventChannel: Boolean) : Input
         data object ScreenSetupAccepted : Input
     }
 
@@ -121,8 +147,13 @@ object WifiIap2Bridge {
             deviceName = deviceName,
             nowPlayingProvider = Iap2NowPlayingSource::snapshot,
             nowPlayingTrack = Iap2NowPlayingSource::liveTrack,
+            nowPlayingStatus = Iap2NowPlayingSource::liveStatus,
             onVehicleStatus = { publishVehicle(this, it) },
-            onMediaKey = { usage -> HyperCarRepo.onIap2MediaKey(usage, wifiIap2 = true) { isCurrent(id) } },
+            onMediaKey = { usage, current ->
+                if (usage == ConsumerReport.VOICE_DOWN || usage == ConsumerReport.VOICE_UP) {
+                    forwardVoiceKey(this, usage, current)
+                } else HyperCarRepo.onIap2MediaKey(usage, wifiIap2 = true) { isCurrent(id) && current() }
+            },
             profileId = profileId, onPeerSynAccepted = { RustCoreBridge.nativeWifiIap2PeerSyn(id) },
             deviceUuidProfileId = deviceUuidProfileId,
             sendTransportIdentifier = sendTransportIdentifier,
@@ -194,19 +225,33 @@ object WifiIap2Bridge {
             var queuedFrames = 0L
             var queuedBytes = 0L
             var retryFence = 0L
+            var handshakeFence = 0L
             var destinationFence = 0L
+            var artworkFence = 0L
+            var tunnelCutoff = -1L
+            val noRejection = -2L
+            fun refreshTransport() {
+                val rejection = RustCoreBridge.nativeWifiIap2TransportRejection(id, protocol.outputGeneration, tunnelCutoff)
+                if (rejection == noRejection) return
+                if (rejection >= 0) tunnelCutoff = rejection
+                protocol.transportRejected(System.nanoTime() / 1_000_000, tunnelReplaced = rejection >= 0)
+            }
             val batch = ArrayList<Input>(65)
             try {
                 while (!closed && !protocol.failed) {
                     input.poll(20, TimeUnit.MILLISECONDS)?.let(batch::add)
                     input.drainTo(batch, 64)
-                    val now = System.nanoTime() / 1_000_000
                     val previousGeneration = protocol.outputGeneration
+                    refreshTransport()
                     for (event in batch) {
                         when (event) {
                             is Input.Bytes -> {
-                                if (protocol.awaitingTrackedWrite) collectSocketWrites(protocol.outputGeneration)
-                                protocol.ingest(event.data, now, event.writtenSynAck)
+                                refreshTransport()
+                                if (event.ticket > tunnelCutoff) {
+                                    if (protocol.awaitingTrackedWrite) collectSocketWrites(protocol.outputGeneration)
+                                    protocol.ingest(event.data, System.nanoTime() / 1_000_000,
+                                        event.writtenSynAck, event.receivedAtMillis, event.eventChannel)
+                                }
                                 RustCoreBridge.nativeFinishWifiIap2Ingress(id, event.ticket)
                             }
                             Input.ScreenSetupAccepted -> protocol.screenSetupAccepted()
@@ -215,20 +260,28 @@ object WifiIap2Bridge {
                     }
                     batch.clear()
                     if (closed || protocol.failed) break
+                    val now = System.nanoTime() / 1_000_000
                     val activeGeneration = protocol.outputGeneration
                     if (previousGeneration != activeGeneration) {
                         pending.clear()
                         retryFence = 0
+                        handshakeFence = 0
                         destinationFence = 0
+                        artworkFence = 0
                     }
                     collectSocketWrites(activeGeneration)
                     // Drain a fixed set of earlier ingress before expiry or destination confirmation.
                     retryFence = if (protocol.retryDeadlineReached(now))
                         RustCoreBridge.nativeWifiIap2IngressFence(id, retryFence) else 0L
+                    handshakeFence = if (protocol.handshakeDeadlineReached(now))
+                        RustCoreBridge.nativeWifiIap2IngressFence(id, handshakeFence) else 0L
                     destinationFence = if (protocol.hasWrittenDestinationOffer)
                         RustCoreBridge.nativeWifiIap2IngressFence(id, destinationFence) else 0L
+                    artworkFence = if (protocol.artworkResponseDeadlineReached(now))
+                        RustCoreBridge.nativeWifiIap2IngressFence(id, artworkFence) else 0L
                     val output = protocol.advance(now, allowRetryExpiry = retryFence == 0L,
-                        allowDestinationConfirmation = destinationFence == 0L)
+                        allowDestinationConfirmation = destinationFence == 0L, allowHandshakeExpiry = handshakeFence == 0L,
+                        allowArtworkResponseExpiry = artworkFence == 0L)
                     if (protocol.failed || closed) break
                     if (protocol.diagnosticPhase != lastPhase) {
                         lastPhase = protocol.diagnosticPhase
@@ -257,7 +310,10 @@ object WifiIap2Bridge {
                             write?.let { protocol.hudLaneAuthority(activeGeneration, it.ticket) }))
                     }
                     val capacity = RustCoreBridge.nativeWifiIap2SendCapacity(id, activeGeneration)
-                    if (capacity < 0) break
+                    if (capacity < 0) {
+                        if (RustCoreBridge.nativeWifiIap2TransportRejection(id, activeGeneration, tunnelCutoff) != noRejection) continue
+                        break
+                    }
                     var accepted = true
                     for (index in 0 until minOf(capacity, pending.size)) {
                         val frame = pending.first()
@@ -274,14 +330,14 @@ object WifiIap2Bridge {
                         queuedBytes += frame.bytes.size
                     }
                     if (!accepted) {
+                        if (RustCoreBridge.nativeWifiIap2TransportRejection(id, activeGeneration, tunnelCutoff) != noRejection) continue
                         HyperCarRepo.log("WIFI-IAP#$id: transport closed during enqueue")
                         break
                     }
                     if (pending.isNotEmpty()) continue
                     protocol.outputEnqueued()
-                    if (input.isEmpty() && protocol.takeStartupDetect() &&
-                        !RustCoreBridge.nativeSendWifiIap2Detect(id, activeGeneration)) {
-                        HyperCarRepo.log("WIFI-IAP#$id: startup DETECT could not be queued")
+                    if (input.isEmpty() && capacity > 0) {
+                        protocol.tryQueueStartupDetect { RustCoreBridge.nativeSendWifiIap2Detect(id, activeGeneration) }
                     }
                 }
             } catch (_: InterruptedException) {

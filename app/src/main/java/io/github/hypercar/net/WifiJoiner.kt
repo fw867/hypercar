@@ -29,6 +29,7 @@ class WifiJoiner(
     private val initialAttempt: Long,
     private val diagnostic: (String) -> Unit = {},
     private val maySubmitRequest: () -> Boolean,
+    private val onLossObserved: (attempt: Long, network: Network, atUptime: Long) -> Unit = { _, _, _ -> },
     private val onRequestLost: (Long, Network, unbind: () -> Unit) -> Unit,
 ) {
     private class CredentialsSuperseded : kotlinx.coroutines.CancellationException()
@@ -116,6 +117,7 @@ class WifiJoiner(
         joinWaitMs: Long = SPECIFIER_WAIT_MS,
         channelCurrent: () -> Boolean = { true },
         associationInProgress: suspend () -> Boolean = { false },
+        advertisedBssid: String? = null,
         deviceIdentifierHint: () -> String? = { null }): JoinResult {
         lastFailureReason = null
         hintRetryAllowed = false
@@ -124,15 +126,21 @@ class WifiJoiner(
             lastFailureReason = "热点密码不足 8 位，无法按 WPA2 入网"
             return JoinResult.Unsupported
         }
-        val security = CarWifiJoinPolicy.security(securityType, psk)
-        if (security == null || security == CarWifiJoinPolicy.Security.WPA3 &&
-            context.applicationContext.getSystemService(WifiManager::class.java)?.isWpa3SaeSupported != true) {
+        val security = supportedSecurity(context, securityType, psk)
+        if (security == null) {
             lastFailureReason = "车机热点安全类型不支持（声明=${securityType ?: "legacy"}）"
             diagnose("security_unsupported declared=${securityType ?: "legacy"}")
             return JoinResult.Unsupported
         }
+        val announcedAp = CarWifiApMemory.normalize(advertisedBssid)
         val existing = currentNetwork
         if (existing != null && ownsLiveRequest(existing) && !requiresDifferentHotspot(ssid)) {
+            val observed = connectivityManager.getNetworkCapabilities(existing)?.transportInfo as? WifiInfo
+            if (!matchesAdvertisedAp(existing, announcedAp, observed?.bssid) ||
+                hotspotIdentityFor(existing)?.matchesRequest(ssid, psk, securityType) != true) {
+                lastFailureReason = "当前请求的热点凭据或接入点已变化，需由会话替换旧请求"
+                return JoinResult.Failed
+            }
             if (ready(existing)) return JoinResult.Joined(existing)
             lastFailureReason = "已连接同一车机热点，等待网络属性或地址就绪；不重复入网"
             return JoinResult.Failed
@@ -154,7 +162,7 @@ class WifiJoiner(
         // not proof that every SSID-only failure has the same cause.
         val declaredFrequency = CarWifiJoinPolicy.frequency(channel)
         val directed = if (preferSuccessfulAp) WifiApRetry.matchingSuccessfulAp(successfulAp, declaredFrequency) else null
-        val hint = if (directed == null && ShizukuTools.isReady) withContext(Dispatchers.IO) {
+        val hint = if (announcedAp == null && directed == null && ShizukuTools.isReady) withContext(Dispatchers.IO) {
             WifiApHint.resolve(ssid, deviceIdentifierHint,
                 scan = { ShizukuTools.exec("cmd wifi list-scan-results", 3_000).out },
                 startScan = { ShizukuTools.exec("cmd wifi start-scan", 3_000); Unit },
@@ -183,7 +191,7 @@ class WifiJoiner(
         diagnose("scan_hint=${hint != null} freq=${hint?.frequency ?: 0} age_s=${hint?.ageSeconds ?: -1.0} " +
             "remembered_ap=${CarWifiApMemory.normalize(rememberedBssid) != null} " +
             "remembered_ap_matched=${hint != null && hint.bssid == CarWifiApMemory.normalize(rememberedBssid)}; no AP address logged")
-        requestIdentity = CarWifiRequestIdentity(ssid, psk, securityType)
+        requestIdentity = CarWifiRequestIdentity(ssid, psk, securityType, announcedAp)
         val admission = WifiApRetry.Admission({ maySubmitRequest() && credentialsCurrent() }, submitRequest)
         val protocolFrequency = declaredFrequency.takeIf { android.os.Build.VERSION.SDK_INT >= 34 }
         var firstAttempt = true
@@ -200,7 +208,8 @@ class WifiJoiner(
                 protocolFrequency = protocolFrequency, retryAllowed = { hintRetryAllowed && isWifiEnabled() },
                 now = SystemClock::uptimeMillis, mayStartRequest = mayStartRequest, preferSuccessfulAp = preferSuccessfulAp,
                 successfulAp = directed, declaredFrequency = if (preferSuccessfulAp) declaredFrequency else protocolFrequency,
-                fullScanFailure = fullScanFailure, associationInProgress = associationInProgress) { target, budget ->
+                fullScanFailure = fullScanFailure, associationInProgress = associationInProgress,
+                advertisedBssid = announcedAp) { target, budget ->
                 val allowShellSelection = !budget.repeatedFullScan && (firstAttempt || !preferSuccessfulAp)
                 val submit: (() -> Unit) -> Boolean = when {
                     budget.repeatedFullScan -> { request ->
@@ -334,6 +343,7 @@ class WifiJoiner(
             }
 
             override fun onLost(network: Network) {
+                val atUptime = SystemClock.uptimeMillis()
                 val at = SystemClock.elapsedRealtimeNanos()
                 val bound = boundNetwork.get() == network
                 val attempt = association.lost(this, network, boundFallback = bound)
@@ -342,6 +352,7 @@ class WifiJoiner(
                     return
                 }
                 result.compareAndSet(network, null)
+                runCatching { onLossObserved(attempt, network, atUptime) }
                 trace.lost(connectivityManager, network, bound, "specifier", at)
                 onRequestLost(attempt, network) {
                     synchronized(bindLock) {
@@ -600,6 +611,11 @@ class WifiJoiner(
         requestIdentity.takeIf { association.owns(network) }
     }
 
+    internal fun matchesAdvertisedAp(network: Network, expected: String?, observed: String?): Boolean {
+        val actual = CarWifiApMemory.normalize(observed) ?: observedApFor(network)?.bssid
+        return CarWifiApMemory.matchesAdvertised(expected, actual, hotspotIdentityFor(network)?.bssid)
+    }
+
     internal fun observedApFor(network: Network): CarWifiApMemory.AccessPoint? = synchronized(bindLock) {
         if (association.owns(network)) association.owner()?.observedAp?.takeIf { it.first == network }?.second
         else null
@@ -666,6 +682,12 @@ class WifiJoiner(
     }
 
     internal companion object {
+        fun supportedSecurity(context: Context, declared: Int?, password: String): CarWifiJoinPolicy.Security? =
+            CarWifiJoinPolicy.security(declared, password)?.takeUnless {
+                it == CarWifiJoinPolicy.Security.WPA3 &&
+                    context.applicationContext.getSystemService(WifiManager::class.java)?.isWpa3SaeSupported != true
+            }
+
         fun canRequestHotspot(ssid: String?, passphrase: String?): Boolean {
             if (ssid.isNullOrBlank() || passphrase == null) return false
             return try {

@@ -59,7 +59,7 @@ internal object MfiCertificateCache {
         if (certificate==null) remove(context,key)
         return certificate
     }
-    /** Caller records only after this connection produced a challenge response. Trust is still unverified. */
+    /** Caller records after a verified response. Each reuse must validate the chain and a new challenge. */
     @Synchronized fun remember(context: Context?, peer: String?, serial: ByteArray, certificate: ByteArray, now: Long = System.currentTimeMillis()): Boolean {
         val key=key(peer) ?: return false
         val normalized=normalize(serial) ?: return false

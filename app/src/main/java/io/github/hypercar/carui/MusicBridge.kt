@@ -76,7 +76,18 @@ data class NowPlaying(
     val playbackStatus: Int = 0,
     val mediaDetails: MediaPlaybackDetails = MediaPlaybackDetails(),
     val artworkPending: Boolean = false,
+    // PlaybackState timestamps use elapsedRealtime.
+    val positionAnchor: MediaPlaybackPositionAnchor? = null,
 )
+
+/** Position and rate at a timestamp from the consumer's monotonic clock. */
+data class MediaPlaybackPositionAnchor(val positionMs: Long, val updatedAtMs: Long, val speed: Float) {
+    internal fun positionAt(nowMs: Long, durationMs: Long): Long {
+        val elapsedMs = (nowMs.toDouble() - updatedAtMs).coerceAtLeast(0.0)
+        val projectedMs = (positionMs + elapsedMs * speed).toLong()
+        return projectedMs.coerceIn(0L, if (durationMs > 0) durationMs else Long.MAX_VALUE)
+    }
+}
 
 data class MediaPlaybackDetails(
     val itemId: Long? = null,
@@ -1003,6 +1014,12 @@ object MusicBridge {
             else -> likeAction?.name?.toString()?.let(FavoriteActionLabels::liked)
         }
         val activeQueueId = ps?.activeQueueItemId?.takeUnless { it == android.media.session.MediaSession.QueueItem.UNKNOWN_ID.toLong() }
+        val durationMs = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+        val nowMs = SystemClock.elapsedRealtime()
+        val positionAnchor = ps?.takeIf { it.state == PlaybackState.STATE_PLAYING && it.position >= 0 &&
+            it.lastPositionUpdateTime > 0 && it.playbackSpeed.isFinite() }?.let {
+            MediaPlaybackPositionAnchor(it.position, it.lastPositionUpdateTime, it.playbackSpeed)
+        }
         _state.value = NowPlaying(
             available = true,
             packageName = pkg,
@@ -1019,8 +1036,10 @@ object MusicBridge {
             albumArt = art,
             artworkPending = art == null && MusicArtwork.isResolving,
             playing = ps?.state == PlaybackState.STATE_PLAYING,
-            positionMs = positionOf(ps),
-            durationMs = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L,
+            positionMs = positionAnchor?.positionAt(nowMs, durationMs)
+                ?: (ps?.position ?: 0L).coerceIn(0L, if (durationMs > 0) durationMs else Long.MAX_VALUE),
+            durationMs = durationMs,
+            positionAnchor = positionAnchor,
             liked = liked ?: false,
             mediaDetails = MediaPlaybackDetails(itemId = itemId,
                 trackNumber = trackValue(MediaMetadata.METADATA_KEY_TRACK_NUMBER),
@@ -1033,17 +1052,6 @@ object MusicBridge {
             canLike = likeAction != null || (actions and PlaybackState.ACTION_SET_RATING != 0L &&
                 ratingType in listOf(Rating.RATING_HEART, Rating.RATING_THUMB_UP_DOWN)),
         )
-    }
-
-    private fun positionOf(ps: PlaybackState?): Long {
-        if (ps == null) return 0L
-        var pos = ps.position
-        if (ps.state == PlaybackState.STATE_PLAYING) {
-            val elapsed = SystemClock.elapsedRealtime() - ps.lastPositionUpdateTime
-            if (elapsed >= 0) pos += (elapsed * ps.playbackSpeed).toLong()
-        }
-        val duration = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
-        return pos.coerceAtLeast(0L).let { if (duration > 0) it.coerceAtMost(duration) else it }
     }
 
     private fun cancelAutoPlay() {

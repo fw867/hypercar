@@ -51,6 +51,8 @@ internal class ProjectionTargetEpoch {
         if (currentAcl?.address.equals(address, ignoreCase = true)) currentAcl = null
     }
 
+    @Synchronized fun hasLiveAcl(source: Wake.Acl): Boolean = currentAcl == source
+
     @Synchronized fun observeCompanion(associationId: Int, address: String): Wake.Companion =
         currentCompanion?.takeIf { it.matches(associationId, address) }
             ?: Wake.Companion(address, associationId, ++companionSequence).also { currentCompanion = it }
@@ -81,11 +83,13 @@ internal class ProjectionTargetEpoch {
 
     @Synchronized fun allowsServiceStart(
         start: ServiceStart?, target: ProjectionTarget, automaticRequest: Long? = null, currentPeer: String? = null,
+        retainedAcl: (Wake.Acl) -> Boolean = { false },
     ): Boolean {
         if (start == null || start.origin != serviceOrigin || !allowsCarPlay(start.projection, target) ||
             start.carSelection != carSelection || automaticRequest != null && start.automaticRequest != automaticRequest) return false
         return when (val source = start.source) {
-            is Wake.Acl -> currentAcl == source && (currentPeer == null || currentPeer.equals(source.address, ignoreCase = true))
+            is Wake.Acl -> (currentPeer == null || currentPeer.equals(source.address, ignoreCase = true)) &&
+                (currentAcl == source || currentAcl == null && retainedAcl(source))
             is Wake.Companion -> source == currentCompanion && currentPeer != null && currentPeer.equals(source.address, ignoreCase = true)
             null -> true
         }

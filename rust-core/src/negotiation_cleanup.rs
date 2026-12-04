@@ -5,12 +5,15 @@ use crate::rtsp::RtspChannel;
 pub(crate) struct NegotiationCleanup {
     channel: Arc<RtspChannel>,
     pub event: Option<Arc<RtspChannel>>,
+    pub wifi_iap2: Option<crate::wifi_iap2::WifiIap2>,
     enabled: bool,
     accepted: bool,
     transferred: bool,
 }
 impl NegotiationCleanup {
-    pub fn new(channel:Arc<RtspChannel>,enabled:bool)->Self {Self{channel,event:None,enabled,accepted:false,transferred:false}}
+    pub fn new(channel:Arc<RtspChannel>,enabled:bool)->Self {
+        Self { channel, event: None, wifi_iap2: None, enabled, accepted: false, transferred: false }
+    }
     pub fn accepted(&mut self) { self.accepted=true; }
     pub fn transfer(&mut self) { self.transferred=true; }
     fn dispatch(&mut self)->Option<tokio::task::JoinHandle<()>> {
@@ -18,6 +21,7 @@ impl NegotiationCleanup {
         self.transferred=true;
         let channel=self.channel.clone();let accepted=self.accepted;
         let event = self.event.take();
+        drop(self.wifi_iap2.take());
         match tokio::runtime::Handle::try_current() {
             Ok(runtime)=>Some(runtime.spawn(crate::callback_context::inherit(async move {
                 crate::emit_log(&format!("NEGOTIATION-CLOSE: accepted={accepted}; bounded session cleanup; no fabricated media streams"));

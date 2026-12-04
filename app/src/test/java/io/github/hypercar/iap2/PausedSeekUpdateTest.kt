@@ -44,26 +44,24 @@ class PausedSeekUpdateTest {
         assertTrue(updates(session,6000).isEmpty())
     }
 
-    @Test fun playingProgressRetainsFiveSecondCadenceAfterPauseSeekAndResume() {
+    @Test fun bluetoothPlayingProgressResumesAtOneSecondCadenceAfterPauseAndSeek() {
         var state = Iap2NowPlaying(status=1,elapsedMs=1000)
         val session = subscribed({ state })
         assertProgress(updates(session,0),1,1000)
         state = state.copy(elapsedMs=2000)
         assertTrue(updates(session,100).isEmpty())
-        assertTrue(updates(session,4999).isEmpty())
-        state = state.copy(elapsedMs=6000)
-        assertProgress(updates(session,5100),1,6000)
+        assertTrue(updates(session,900).isEmpty())
+        assertArrayEquals(Iap2Csm.group(1,Iap2Csm.u32(1,2000)),updates(session,1000).single().body)
         state = state.copy(status=2)
-        assertProgress(updates(session,5200),2,6000)
+        assertProgress(updates(session,1100),2,2000)
         state = state.copy(elapsedMs=30000)
-        assertProgress(updates(session,5300),2,30000)
+        assertProgress(updates(session,1200),2,30000)
         state = state.copy(status=1)
-        assertProgress(updates(session,5400),1,30000)
+        assertProgress(updates(session,1300),1,30000)
         state = state.copy(elapsedMs=31000)
-        assertTrue(updates(session,5500).isEmpty())
-        assertTrue(updates(session,10300).isEmpty())
-        state = state.copy(elapsedMs=35000)
-        assertProgress(updates(session,10400),1,35000)
+        assertTrue(updates(session,1400).isEmpty())
+        assertTrue(updates(session,2200).isEmpty())
+        assertArrayEquals(Iap2Csm.group(1,Iap2Csm.u32(1,31000)),updates(session,2300).single().body)
     }
 
     @Test fun unrequestedProgressAndStoppedSubscriptionNeverSendSeekUpdates() {
@@ -109,9 +107,9 @@ class PausedSeekUpdateTest {
             assertProgress(updates(session,30102),1,3000)
             state = state.copy(elapsedMs=4000)
             assertTrue(updates(session,30202).isEmpty())
-            assertTrue(updates(session,35002).isEmpty())
+            assertTrue(updates(session,31002).isEmpty())
             state = state.copy(elapsedMs=8000)
-            assertProgress(updates(session,35102),1,8000)
+            assertArrayEquals(Iap2Csm.group(1,Iap2Csm.u32(1,8000)),updates(session,31102).single().body)
         }
     }
 
@@ -162,9 +160,13 @@ class PausedSeekUpdateTest {
         assertEquals(1,fields(session.poll(300,2048,true)).getValue(1 to 0).value.single().toInt())
         state = state.copy(elapsedMs=10000)
         assertTrue(session.poll(400,2048,true).isEmpty())
-        assertTrue(session.poll(5200,2048,true).isEmpty())
+        assertTrue(session.poll(1200,2048,true).isEmpty())
         state = state.copy(elapsedMs=14000)
-        assertArrayEquals(byteArrayOf(0,0,0x36,0xb0.toByte()),fields(session.poll(5300,2048,true)).getValue(1 to 1).value)
+        val progress = session.poll(1300,2048,true)
+        assertTrue(files(progress).isEmpty())
+        val progressFields = fields(progress)
+        assertEquals(setOf(1 to 1),progressFields.keys)
+        assertArrayEquals(byteArrayOf(0,0,0x36,0xb0.toByte()),progressFields.getValue(1 to 1).value)
         assertFalse(session.hasFileWork)
     }
 }
