@@ -127,7 +127,7 @@ object HyperCarRepo {
     val snapshots: StateFlow<SessionSnapshot> = _snapshots.asStateFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val mediaLog = MediaDiagnosticLog(write = ::writeLog)
+    private val mediaLog = MediaDiagnosticLog(eventClock = System::currentTimeMillis, write = ::writeLog)
     private val hfpLog = MediaDiagnosticLog(overflowLabel = "HFP-TIMELINE coverage=unknown", write = ::writeLog)
     private val authenticationLog = MediaDiagnosticLog(overflowLabel = "AUTH-LOG", eventClock = System::currentTimeMillis, write = ::writeLog)
     private val hfpTimeline = io.github.hypercar.bluetooth.CarHfpTimeline(scope, hfpLog::offer, mediaLog::tryOffer)

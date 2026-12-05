@@ -807,12 +807,17 @@ fn merge_auxiliary_teardown(streams: &mut Vec<crate::bplist::Value>, pending: &[
 pub use crate::aux_audio::MainCommand;
 use crate::aux_audio::RealtimeReplacement;
 
+fn main_pcm_ownership(output: Option<&AudioOut>, auxiliary: &crate::aux_audio::Input)
+    -> Option<crate::buffered_ownership::Ownership> {
+    output.and_then(AudioOut::rtp_ownership)
+        .or_else(|| auxiliary.buffered_owner.get().map(|owner| *owner.borrow()))
+}
+
 fn refresh_main_pcm_ownership(
     output: Option<&AudioOut>, auxiliary: &crate::aux_audio::Input, mixed_generation: &mut Option<u64>,
     media_mix: &mut VecDeque<i16>, media_remain: &mut PcmToStereo,
 ) -> Option<crate::buffered_ownership::Ownership> {
-    let state = output.and_then(AudioOut::rtp_ownership)
-        .or_else(|| auxiliary.buffered_owner.get().map(|owner| *owner.borrow()))?;
+    let state = main_pcm_ownership(output, auxiliary)?;
     // First SETUP can adopt media prepared at the same mixer rate. A prior
     // take, including one before SETUP, invalidates both queued PCM and its resampler.
     if !state.owned || mixed_generation.map_or(state.losses != 0, |old| old != state.losses) {
@@ -823,6 +828,17 @@ fn refresh_main_pcm_ownership(
     Some(state)
 }
 
+fn select_audio_clock(window:&mut crate::audio_clock::ClockWindow, output:Option<&AudioOut>,paused:bool,
+    source_epoch:u64,source_frames:u64,queue:crate::audio_clock::MediaQueue) {
+    let scope=output.and_then(|sender|sender.clock_scope(paused,source_epoch));
+    if window.scope()!=scope {
+        match output.and_then(|sender|sender.clock_observation(paused,source_epoch,source_frames,queue)) {
+            Some((scope,snapshot))=>window.select(Some(scope),Some(snapshot)),
+            None=>window.select(None,None),
+        }
+    }
+}
+
 async fn audio_pump(
     stop_a:Arc<Notify>, stats:Arc<Mutex<AudioPumpStat>>, claims:mpsc::Sender<(PlaybackIntent,std::time::Instant)>,
     audio_out_rx:tokio::sync::oneshot::Receiver<AudioOut>, audio_rx:mpsc::UnboundedReceiver<SourceEvent>,
@@ -830,6 +846,7 @@ async fn audio_pump(
     pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
 ) {
     let mut out: Option<AudioOut> = None;
+    let mut levels = crate::audio_levels::MainAudioLevels::default();
     let mut paused = false;
     let mut hold_mixed_voice = false;
     let mut commands_open = true;
@@ -862,10 +879,18 @@ async fn audio_pump(
     let mut mixed = [0i16; MAX_TICK_SAMPLES];
     let mut pacing = crate::audio_pacing::PacingTrace::new();
     let mut media_queue_trace = crate::audio_pacing::MediaQueueTrace::default();
+    let mut clock_window=crate::audio_clock::ClockWindow::default();
+    let mut clock_source_frames=0u64;
+    let mut clock_source_epoch=0u64;
     let mut realtime_flush_ack = auxiliary.realtime_flush_ack.subscribe();
     loop {
         let sender_id = out.as_ref().and_then(|a| a.pacing_id);
         let rtsp = sender_id.map(|id| id.rtsp).or_else(|| pipeline.lock().control_trace_id);
+        // Pacing's optional retirement log does not indicate whether its stream changed.
+        levels.select_stream(rtsp, sender_id.map(|id| id.stream_id));
+        levels.select_ownership(main_pcm_ownership(out.as_ref(), &auxiliary).map(|state| (state.losses, state.owned)), paused);
+        select_audio_clock(&mut clock_window,out.as_ref(),paused,clock_source_epoch,clock_source_frames,
+            crate::audio_clock::MediaQueue { generation: mixed_generation, rate: mix_rate, frames: media_mix.len()/2 });
         if let Some(line) = pacing.select_stream(rtsp, sender_id.map(|id| id.stream_id)) {
             emit_log(&line);
         }
@@ -886,6 +911,7 @@ async fn audio_pump(
             command = commands.recv(), if commands_open => match command {
                 Some(MainCommand::Pause { reply, hold_mixed_voice: hold_voice }) => {
                     if reply.is_closed() {continue;}
+                    if let Some(sender)=out.as_mut() {sender.invalidate_media_diagnostics();}
                     // The transition drops the old sender before remote TEARDOWN.
                     // Publish invalidation with the ACK so recovery cannot see the old
                     // failure after the caller releases the transition lock.
@@ -1068,6 +1094,7 @@ async fn audio_pump(
                     // A new source session may reclaim only an ANYTIME grant. TTS and
                     // continuous PCM never masquerade as a user-initiated media request.
                     if !tts {
+                        clock_source_epoch=clock_source_epoch.wrapping_add(1);
                         auxiliary.media_restart();
                         if let Err(error) = claims.try_send((PlaybackIntent::MediaInit, std::time::Instant::now())) {
                             emit_log(&format!("AUDIO-RESOURCE: claim user=false queue rejected: {error}"));
@@ -1091,6 +1118,8 @@ async fn audio_pump(
                     if matches!(end, SourceEvent::ResetNavigationAudio) { tts_mix.clear(); }
                 }
                 Some(SourceEvent::AudioStop { tts: false }) => {
+                    clock_source_epoch=clock_source_epoch.wrapping_add(1);
+                    if let Some(sender)=out.as_mut() {sender.invalidate_media_diagnostics();}
                     auxiliary.media_stopped();
                     media_mix.clear(); media_remain.clear();
                     if let Some(sender) = out.as_mut() { sender.clear_media_recovery_fade(); }
@@ -1110,7 +1139,10 @@ async fn audio_pump(
                         // while select is suspended, with old audio still in transit.
                         let ownership = refresh_main_pcm_ownership(out.as_ref(), &auxiliary,
                             &mut mixed_generation, &mut media_mix, &mut media_remain);
-                        if paused || ownership.is_some_and(|state| !state.accepts_pcm(received_at)) { continue; }
+                        levels.select_ownership(ownership.map(|state| (state.losses, state.owned)), paused);
+                        let accepted = !paused && ownership.is_none_or(|state| state.accepts_pcm(received_at));
+                        levels.observe_media(&data, accepted);
+                        if !accepted { continue; }
                     }
                     let (fmt, remain, mix) = if tts {
                         (&mut tts_fmt, &mut tts_remain, &mut tts_mix)
@@ -1134,6 +1166,7 @@ async fn audio_pump(
                     if tts {
                         pacing.dropped.tts_overflow += overflow as u64;
                     } else {
+                        clock_source_frames=clock_source_frames.saturating_add((appended/2) as u64);
                         media_queue_trace.observe_timed_push(queued_before / 2, appended / 2, overflow,
                             received_at, capture_nanos, sender_id.map(|id| id.setup_accepted_at), &mut pacing.dropped);
                         let span = crate::audio_pacing::StageSpan::since(intake_ns);
@@ -1162,6 +1195,7 @@ async fn audio_pump(
             scheduled = tick.tick() => {
                 let ownership = refresh_main_pcm_ownership(out.as_ref(), &auxiliary,
                     &mut mixed_generation, &mut media_mix, &mut media_remain);
+                levels.select_ownership(ownership.map(|state| (state.losses, state.owned)), paused);
                 let generation = ownership.map(|state| state.losses);
                 // Keep this snapshot through mixing and encoding, including any awaits.
                 let rtp_generation = ownership.filter(|state| state.owned).map(|state| state.losses);
@@ -1208,7 +1242,7 @@ async fn audio_pump(
                     if let Some(a)=out.as_mut() {
                         if a.skip_source_frames(skipped) {
                             let started = std::time::Instant::now();
-                            let _ = a.send_main_gap_sync(first_due).await;
+                            let _ = a.send_main_gap_sync(first_due, rtp_generation).await;
                             pacing.costs.sync_us = pacing.costs.sync_us.max(started.elapsed().as_micros());
                         }
                     }
@@ -1272,6 +1306,7 @@ async fn audio_pump(
                 }
                 hold_mixed_voice = defer_voice;
                 stats.lock().ducking = duck_hold > 0;
+                levels.observe_prepared(mixed, gain, defer_pcm_mix, defer_aux);
                 let mix = crate::audio_pacing::StageSpan::since(mix_started);
                 pacing.costs.mix_us = pacing.costs.mix_us.max(u128::from(mix.duration_ns() / 1_000));
                 pacing.costs.mix.observe(mix);
@@ -1334,6 +1369,23 @@ async fn audio_pump(
                 }
                 if let Some(line) = pacing.periodic() {
                     emit_log(&line);
+                    // Ownership may change during a send await. Do not label an old window
+                    // with the current grant or carry it over a quick take/return.
+                    let report_ownership = main_pcm_ownership(out.as_ref(), &auxiliary);
+                    levels.select_ownership(report_ownership.map(|state| (state.losses, state.owned)), paused);
+                    let report_owned = report_ownership.map_or_else(|| out.as_ref().is_some_and(AudioOut::owns_audio), |state| state.owned);
+                    // This is the prepared block, not receiver playback or a successful RTP write.
+                    emit_log(&format!("AUDIO-LEVEL: RTSP#{} stream={:?} type={:?} {} owner_phone={report_owned} stage=prepared_not_receiver mono_ns={}",
+                        rtsp.unwrap_or(0), sender_id.map(|id| id.stream_id), out.as_ref().map(AudioOut::stream_type),
+                        levels.take_report(),
+                        crate::timing::monotonic_nanos()));
+                    if let Some(line) = out.as_mut().and_then(AudioOut::take_aac_level_report) { emit_log(&line); }
+                    let queue = crate::audio_clock::MediaQueue { generation: mixed_generation, rate: mix_rate, frames: media_mix.len()/2 };
+                    if let Some((scope,snapshot))=out.as_ref().and_then(|sender|sender.clock_observation(paused,clock_source_epoch,clock_source_frames,queue)) {
+                        if clock_window.scope()!=Some(scope) {clock_window.select(Some(scope),Some(snapshot));}
+                        else if let Some(line)=clock_window.report(snapshot) {emit_log(&line);}
+                    }
+                    if let Some(line)=out.as_mut().and_then(AudioOut::take_aac_selfcheck_report) {emit_log(&line);}
                     if let (Some(id), Some(anchor)) = (sender_id, out.as_ref().and_then(AudioOut::main_audio_anchor)) {
                         let video_clock = pipeline.lock().main_video_clock;
                         if let Some((conn, video_pts_us, video_write_ns)) = video_clock {

@@ -9,6 +9,64 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MediaDiagnosticLogTest {
+    @Test fun clockAndAacSelfcheckDiagnosticsKeepScopeAndEventTimeWithoutWaitingForDisk() = runTest {
+        val lines = listOf("AUDIO-CLOCK: RTSP#7 stream=42 generation=1",
+            "AAC-SELFCHECK: RTSP#7 stream=42 generation=1 probe=3",
+            "AUDIO-CLOCK: RTSP#8 stream=50 generation=0")
+        lines.forEach { assertTrue(it, MediaDiagnosticLog.queuesNativeLine(it)) }
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var now = 1000L
+        val written = mutableListOf<Pair<String, Long?>>()
+        val log = MediaDiagnosticLog(capacity = 1, eventClock = { now }) { text, at ->
+            entered.complete(Unit)
+            release.await()
+            written += text to at
+        }
+        assertTrue(log.tryOffer(lines[0]))
+        backgroundScope.launch { log.run() }
+        entered.await()
+        now = 2000L
+        assertTrue(log.tryOffer(lines[1]))
+        assertFalse(log.tryOffer(lines[2]))
+        assertTrue(written.isEmpty())
+        now = 9000L
+        release.complete(Unit)
+        log.flush()
+        assertEquals(listOf(lines[0] to 1000L, lines[1] to 2000L), written.filter { it.first in lines })
+    }
+
+    @Test fun audioLevelsUseABoundedQueueAndPreserveEventTimeWhileDiskWritingIsBlocked() = runTest {
+        val messages = listOf("AUDIO-LEVEL: RTSP#1 stream=Some(2)", "AAC-LEVEL: RTSP#1 generation=3",
+            "CARWITH-CHANNEL: MEDIA windowRmsDbfs=-20.0")
+        messages.forEach {
+            assertTrue(it, MediaDiagnosticLog.queuesNativeLine(it))
+            assertTrue(it, MediaDiagnosticLog.queuesInputLine(it))
+        }
+        var clock = 1_000L
+        val writerStarted = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val written = mutableListOf<Pair<String, Long?>>()
+        val queue = MediaDiagnosticLog(capacity = 2, eventClock = { clock }) { line, at ->
+            writerStarted.complete(Unit)
+            release.await()
+            written += line to at
+        }
+        assertTrue(queue.tryOffer(messages[0]))
+        backgroundScope.launch { queue.run() }
+        writerStarted.await()
+        clock = 1_010L
+        assertTrue(queue.tryOffer(messages[1]))
+        assertTrue(queue.tryOffer(messages[2]))
+        assertFalse(queue.tryOffer(messages[0]))
+        assertTrue(written.isEmpty())
+        clock = 2_000L
+        release.complete(Unit)
+        queue.flush()
+        assertEquals(listOf(messages[0] to 1_000L, messages[1] to 1_010L, messages[2] to 1_010L),
+            written.filter { it.first in messages })
+    }
+
     @Test fun aStalledWriterDoesNotBlockProducersAndExportWaitsForAcceptedLines() = runTest {
         val enteredWriter = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()

@@ -7,6 +7,7 @@ pub(super) struct Stats {
     pub parse_fail: u64, pub observed_only: u64, pub not_ready: u64,
     services: Vec<(u32,u64)>, other_services: u64,
     pub awaiting_signal_after: Option<&'static str>,
+    level: crate::audio_levels::PcmLevel,
 }
 impl Stats {
     pub fn frame(&mut self, service:u32) {
@@ -17,14 +18,15 @@ impl Stats {
     }
     pub fn pcm(&mut self, data:&[u8]) -> Option<&'static str> {
         self.pcm_bytes+=data.len() as u64;
-        let nonzero = data.chunks_exact(2).filter(|p|p[0]!=0 || p[1]!=0).count() as u64;
+        let nonzero = self.level.observe_le(data);
         self.nonzero_samples+=nonzero;
         self.odd_bytes+=(data.len()%2) as u64;
         if nonzero > 0 { self.awaiting_signal_after.take() } else { None }
     }
-    pub fn report(&self,label:&str,reason:&str,pending:usize)->String {
+    pub fn report(&mut self,label:&str,reason:&str,pending:usize)->String {
         let services=self.services.iter().map(|(s,n)|format!("0x{s:x}:{n}")).collect::<Vec<_>>().join(",");
-        format!("CARWITH-CHANNEL: {label} reason={reason} rxBytes={} frames={} services=[{services}] otherServices={} decryptOk={} decryptFail={} plain={} pcmBytes={} nonzeroSamples={} oddBytes={} forwarded={} eventClosed={} empty={} unknown={} parseFail={} observedOnly={} notReady={} pending={pending}; cumulative, no content",self.rx_bytes,self.frames,self.other_services,self.decrypt_ok,self.decrypt_fail,self.plain,self.pcm_bytes,self.nonzero_samples,self.odd_bytes,self.forwarded,self.event_closed,self.empty,self.unknown,self.parse_fail,self.observed_only,self.not_ready)
+        let level = self.level.take_report("window");
+        format!("CARWITH-CHANNEL: {label} reason={reason} rxBytes={} frames={} services=[{services}] otherServices={} decryptOk={} decryptFail={} plain={} pcmBytes={} nonzeroSamples={} oddBytes={} forwarded={} eventClosed={} empty={} unknown={} parseFail={} observedOnly={} notReady={} pending={pending} {level}; counters=cumulative level=since_previous_report no_content",self.rx_bytes,self.frames,self.other_services,self.decrypt_ok,self.decrypt_fail,self.plain,self.pcm_bytes,self.nonzero_samples,self.odd_bytes,self.forwarded,self.event_closed,self.empty,self.unknown,self.parse_fail,self.observed_only,self.not_ready)
     }
 }
 const MAX_PAYLOAD:usize=256*1024;
@@ -56,6 +58,29 @@ impl Observer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn level_windows_distinguish_weak_pcm_from_silence_and_do_not_reuse_old_audio() {
+        let mut s = Stats::default();
+        s.pcm(&[1, 0, 255, 255]);
+        let weak = s.report("MEDIA", "periodic", 0);
+        assert!(weak.contains("windowSamples=2 windowNonzero=2 windowPeak=1 windowRmsDbfs=-90.3"), "{weak}");
+        s.pcm(&[0, 0, 0, 0]);
+        let silent = s.report("MEDIA", "periodic", 0);
+        assert!(silent.contains("windowSamples=2 windowNonzero=0 windowPeak=0 windowRmsDbfs=-inf"), "{silent}");
+        let idle = s.report("MEDIA", "periodic", 0);
+        assert!(idle.contains("windowSamples=0 windowNonzero=0 windowPeak=0 windowRmsDbfs=none"), "{idle}");
+        assert_eq!(s.nonzero_samples, 2); // Existing lifetime counters must retain their meaning.
+    }
+
+    #[test]
+    fn level_window_handles_negative_full_scale_and_ignores_partial_samples() {
+        let mut s = Stats::default();
+        s.pcm(&[0, 128, 0, 0, 9]);
+        let report = s.report("TTS", "eof", 0);
+        assert!(report.contains("windowSamples=2 windowNonzero=1 windowPeak=32768 windowRmsDbfs=-3.0"), "{report}");
+        assert_eq!(s.odd_bytes, 1);
+    }
+
     #[test]
     fn pcm_counts_samples_without_exposing_content() {
         let mut s=Stats::default();s.pcm(&[0,0,1,0,0,128,9]);

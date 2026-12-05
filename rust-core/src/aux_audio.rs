@@ -79,6 +79,8 @@ pub struct Input {
     shared_voice_wait:AtomicBool,
     navigation_epoch: watch::Sender<u64>,
     navigation_pcm_epoch: watch::Sender<u64>,
+    navigation_pending_pcm: watch::Sender<Option<u64>>,
+    navigation_gain_epoch: watch::Sender<u64>,
     realtime_playback: watch::Sender<RealtimePlayback>,
     realtime_grant_wake: Notify,
     pub(crate) buffered_owner: std::sync::OnceLock<tokio::sync::watch::Receiver<crate::buffered_ownership::Ownership>>,
@@ -111,7 +113,10 @@ impl Input {
     pub fn init(&self,kind:Kind,rate:u32,channels:u8) {
         let mut pending=self.lanes[index(kind)].lock();
         let epoch=pending.epoch.wrapping_add(1);
-        if kind == Kind::Navigation { self.navigation_epoch.send_replace(epoch); }
+        if kind == Kind::Navigation {
+            self.navigation_epoch.send_replace(epoch);
+            self.navigation_pending_pcm.send_replace(None);
+        }
         *pending=Pending{epoch,format:if (4000..=96000).contains(&rate) && (1..=2).contains(&channels) {Some((rate,channels))}else{None},..Default::default()};
         self.wake.notify_waiters();
     }
@@ -129,6 +134,11 @@ impl Input {
             if overflow>0 {samples.drain(..overflow);}
             if kind == Kind::Navigation && route == Route::Independent && !samples.is_empty() {
                 let epoch = pending.epoch;
+                self.navigation_pending_pcm.send_if_modified(|pending| {
+                    if *pending == Some(epoch) { return false; }
+                    *pending = Some(epoch);
+                    true
+                });
                 self.navigation_pcm_epoch.send_if_modified(|current| {
                     if *current == epoch { return false; }
                     *current = epoch;
@@ -169,6 +179,7 @@ impl Input {
         let mut p=self.lanes[index(kind)].lock();
         if p.epoch!=epoch {return Vec::new();}
         p.failed=Some(route);p.remain.clear();
+        if kind == Kind::Navigation { self.navigation_pending_pcm.send_replace(None); }
         let samples=p.samples.drain(..).collect();samples
     }
     fn retire_late(&self,kind:Kind,epoch:u64,frames:u64)->bool {
@@ -616,6 +627,8 @@ pub(crate) struct NavigationAudioGrant {
     prompt_epoch: u64,
     current_prompt: watch::Receiver<u64>,
     queued_prompt: watch::Receiver<u64>,
+    pending_prompt: watch::Receiver<Option<u64>>,
+    gain_prompt: watch::Sender<u64>,
     stop: Arc<Stop>,
 }
 impl NavigationAudioGrant {
@@ -678,35 +691,70 @@ impl NavigationAudioGrant {
         }
     }
 
+    // Restoration follows the written overlay, not an INIT or discarded PCM.
+    // A queued successor cancels this write, but only its first control write
+    // permanently takes over the old restoration responsibility.
+    fn while_restore_prompt<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        let gain = self.gain_prompt.borrow();
+        let pending = self.pending_prompt.borrow();
+        (*gain == self.prompt_epoch && pending.is_none_or(|epoch| epoch == self.prompt_epoch)
+            && !self.stop.requested.load(Ordering::Acquire)).then(write)
+    }
+
+    async fn wait_for_restore_end(&self) {
+        let mut gain = self.gain_prompt.subscribe();
+        tokio::select! {
+            _ = gain.wait_for(|epoch| *epoch != self.prompt_epoch) => (),
+            _ = self.stop.wait() => (),
+            _ = self.resource.control.wait_for_session_end() => (),
+        }
+    }
+
+    async fn wait_for_restore_interruption(&self) {
+        let mut pending = self.pending_prompt.clone();
+        tokio::select! {
+            _ = pending.wait_for(|epoch| epoch.is_some_and(|epoch| epoch != self.prompt_epoch)) => (),
+            _ = self.wait_for_restore_end() => (),
+        }
+    }
+
     async fn restore_realtime_gain(&self, restore: crate::aux_setup::VolumeRestore<'_>, epochs: (u64, u64),
         pipeline: &Mutex<crate::pipeline::Pipeline>, media_type: Option<i64>)
         -> Result<(), crate::rtsp::RequestError> {
         let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
             self.with_media_sender(pipeline, media_type, || {
                 self.while_valid_if(|modes| Self::media_gain_epochs(modes) == Some(epochs),
-                    || self.while_current_prompt(write)).flatten()
+                    || self.while_restore_prompt(write)).flatten()
             }).flatten()
         };
-        restore.restore_realtime_gain(&self.resource.control, &check, self.wait_for_prompt_end()).await
+        restore.restore_realtime_gain(&self.resource.control, &check, self.wait_for_restore_interruption()).await
     }
 
-    fn resume_gain_after_interruption(&self, params: AirplayParams, media_type: Option<i64>) {
+    fn resume_gain_after_interruption(&self, params: AirplayParams, media_type: Option<i64>, mut failures: u8) {
         let grant = self.clone();
         crate::callback_context::spawn(async move {
             let restore = crate::aux_setup::VolumeRestore::for_session(&params, Kind::Navigation, media_type)
                 .with_phone_gain(true);
             loop {
+                if failures >= 3 {
+                    crate::emit_log(&format!("NAV-VOLUME: RTSP#{} realtime restore retries exhausted; retain pending restore",
+                        grant.resource.control.trace_id()));
+                    return;
+                }
+                let delay = Duration::from_millis(if failures > 1 { 1000 } else { 200 });
                 tokio::select! {
                     biased;
-                    _ = grant.wait_for_prompt_end() => return,
-                    _ = tokio::time::sleep(Duration::from_millis(200)) => (),
+                    _ = grant.wait_for_restore_end() => return,
+                    _ = tokio::time::sleep(delay) => (),
                 }
-                if grant.while_valid(|| ()).is_none() || !restore.can_restore_realtime_gain(&grant.resource.control) { return; }
+                if grant.while_valid_if(|_| true, || *grant.gain_prompt.borrow() == grant.prompt_epoch) != Some(true)
+                    || !restore.can_restore_realtime_gain(&grant.resource.control) { return; }
                 let epochs = grant.current_media_gain_epochs(&params.pipeline, media_type);
                 if let Some(epochs) = epochs {
-                    let result = grant.restore_realtime_gain(restore, epochs, &params.pipeline, media_type).await;
-                    if !matches!(result, Err(crate::rtsp::RequestError::Withdrawn)) {
-                        return;
+                    match grant.restore_realtime_gain(restore, epochs, &params.pipeline, media_type).await {
+                        Ok(()) => return,
+                        Err(crate::rtsp::RequestError::Withdrawn) => (),
+                        Err(_) => failures += 1,
                     }
                 }
             }
@@ -1470,13 +1518,13 @@ impl Cleanup {
             if let Err(error)=crate::aux_setup::close_before_next_prompt(&session.control,kind,&mut self.close_state,restore,next_prompt).await {crate::emit_log(&format!("AUX-AUDIO: {:?} pending stream cleanup: {error}",kind));return false;}
             self.close=false;allocated[index(kind)].store(false,Ordering::Release);
             if let Some((grant, epochs)) = realtime_gain {
-                let interrupted = match epochs {
-                    Some(epochs) => matches!(grant.restore_realtime_gain(restore, epochs, &session.params.pipeline, media_type).await,
-                        Err(crate::rtsp::RequestError::Withdrawn)),
-                    None => true,
+                let result = match epochs {
+                    Some(epochs) => grant.restore_realtime_gain(restore, epochs, &session.params.pipeline, media_type).await,
+                    None => Err(crate::rtsp::RequestError::Withdrawn),
                 };
-                if interrupted && grant.while_valid(|| ()).is_some() {
-                    grant.resume_gain_after_interruption(session.params.clone(), media_type);
+                if let Err(error) = result {
+                    let failures = u8::from(!matches!(error, crate::rtsp::RequestError::Withdrawn));
+                    grant.resume_gain_after_interruption(session.params.clone(), media_type, failures);
                 }
             }
         }
@@ -1511,7 +1559,8 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
                 .ok_or_else(||StartError::Refused("receiver owns navigation".into()))?;
             Lease::Navigation(NavigationAudioGrant { resource: session.resource.clone(), lease,
                 prompt_epoch: epoch, current_prompt: input.navigation_epoch.subscribe(),
-                queued_prompt: input.navigation_pcm_epoch.subscribe(), stop: stop.clone() })
+                queued_prompt: input.navigation_pcm_epoch.subscribe(),
+                pending_prompt: input.navigation_pending_pcm.subscribe(), gain_prompt: input.navigation_gain_epoch.clone(), stop: stop.clone() })
         }
     };
     cleanup.lease=Some(lease.clone());
@@ -1536,7 +1585,17 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
     cleanup.phone_handles_gain = receiver_duck == Some(false);
     let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| navigation.and_then(|grant| grant.while_valid_if(
         |modes| receiver_duck.is_none_or(|duck| duck == needs_receiver_duck(modes)),
-        || grant.while_current_prompt(write)).flatten());
+        || grant.while_current_prompt(|| {
+            let result = write();
+            if matches!(result, Ok(bytes) if bytes > 0) {
+                grant.gain_prompt.send_if_modified(|current| {
+                    if *current == epoch { return false; }
+                    *current = epoch;
+                    true
+                });
+            }
+            result
+        })).flatten());
     let check = navigation.map(|_| &check as crate::rtsp::CheckedWrite<'_>);
     let cancel = async {
         match navigation {

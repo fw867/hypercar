@@ -240,6 +240,7 @@ pub(super) struct Output {
     pub payload: io::Result<Option<Vec<u8>>>,
     pub encode_span: StageSpan,
     pub timing: Option<AacTiming>,
+    pub observation: Option<crate::audio_levels::CodecObservation>,
 }
 
 pub(super) struct AacWorker {
@@ -354,6 +355,9 @@ impl AacWorker {
                 let state = *worker_owner.borrow();
                 if !state.owned || state.losses != job.generation { continue; }
                 let generation = job.generation;
+                // Carry one observation per completed codec call on the existing bounded queue.
+                // No logging or cross-thread diagnostic lock enters the encoder path.
+                let mut observation = Some(crate::audio_levels::CodecObservation::new(&ready, restart, &frames));
                 match frames {
                     Ok(frames) if !frames.is_empty() => {
                         for payload in frames {
@@ -361,7 +365,8 @@ impl AacWorker {
                                 None => (Err(io::Error::other("AAC output has no input timestamp")), None),
                                 Some(timing) => (Ok(Some(payload)), Some(timing)),
                             };
-                            if results.send(Output { generation, payload, encode_span, timing }).is_err() { return; }
+                            if results.send(Output { generation, payload, encode_span, timing,
+                                observation: observation.take() }).is_err() { return; }
                             if let Some(state) = &mut recovery {
                                 let now = Instant::now();
                                 let expired = timing.is_some_and(|timing| timing.live_expired(now));
@@ -373,7 +378,8 @@ impl AacWorker {
                             }
                         }
                     }
-                    other => if results.send(Output { generation, payload: other.map(|_| None), encode_span, timing: None }).is_err() { break; }
+                    other => if results.send(Output { generation, payload: other.map(|_| None), encode_span,
+                        timing: None, observation }).is_err() { break; }
                 }
             }
         })?;
@@ -411,6 +417,30 @@ impl AacWorker {
 mod tests {
     use super::*;
     use crate::buffered_ownership::BufferedOwnership;
+
+    #[test]
+    fn codec_observation_follows_the_real_input_once_when_encoding_returns_a_batch() {
+        let owner = BufferedOwnership::default();
+        owner.publish(true);
+        let worker = AacWorker::spawn(owner.subscribe(), |_, pcm| {
+            Ok(pcm.chunks_exact(AU_SAMPLES).map(|_| vec![0, 0, 0]).collect())
+        }).unwrap();
+        let timing = AacTiming { ts: 0, recover_until: None, live_until: None, schedule: None,
+            rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None };
+        let input = vec![1; 2 * AU_SAMPLES];
+        assert!(worker.submit(0, &input, timing).unwrap());
+        let mut first = worker.output.recv_timeout(Duration::from_secs(1)).unwrap();
+        let second = worker.output.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(first.payload.unwrap().unwrap().len(), 3);
+        assert_eq!(second.payload.unwrap().unwrap().len(), 3);
+        assert!(second.observation.is_none());
+        let mut levels = crate::audio_levels::AacLevelWindow::default();
+        levels.observe(0, first.observation.take().unwrap());
+        let report = levels.take_report(0);
+        assert!(report.contains(&format!("codecInputSamples={} codecInputNonzero={}", input.len(), input.len())), "{report}");
+        assert!(report.contains("completedCodecCalls=1 producedAu=2 producedBytes=6 codecErrors=0"), "{report}");
+        assert!(input.iter().all(|&sample| sample == 1));
+    }
 
     #[test]
     fn aac_unit_spanning_playback_generations_cannot_trigger_a_flush() {

@@ -333,6 +333,8 @@ impl D4Trace {
             last_report_ns: mono_ns, last_queued_attempts: 0, saw_error: false }, receiver)
     }
 
+    pub(crate) fn totals(&self)->(u64,u64) { (self.counts.attempted,self.counts.sent) }
+
     pub(crate) fn written(&mut self, result: &io::Result<usize>, bytes: usize) {
         self.written_at(result, bytes, monotonic_nanos());
     }
@@ -365,22 +367,30 @@ impl Drop for D4Trace {
 /// One atomic read pairs the last original media write with its ownership
 /// generation. The reserved value also prevents stale comparisons after overflow.
 #[derive(Debug)]
-pub(crate) struct RtpPosition(AtomicU64);
+pub(crate) struct RtpPosition {
+    written:AtomicU64,
+    receiver:Mutex<Option<(u64,u64,crate::audio_clock::ReceiverReading)>>,
+}
 
 impl Default for RtpPosition {
-    fn default() -> Self { Self(AtomicU64::new(u64::MAX)) }
+    fn default() -> Self { Self {written:AtomicU64::new(u64::MAX),receiver:Mutex::new(None)} }
 }
 
 impl RtpPosition {
     pub(crate) fn record(&self, losses: u64, timestamp: u32) {
         if losses < u64::from(u32::MAX) {
-            self.0.store((losses << 32) | u64::from(timestamp), Ordering::Release);
+            self.written.store((losses << 32) | u64::from(timestamp), Ordering::Release);
         }
     }
 
     pub(crate) fn read(&self, losses: u64) -> Option<u32> {
-        let packed = self.0.load(Ordering::Acquire);
+        let packed = self.written.load(Ordering::Acquire);
         (packed != u64::MAX && packed >> 32 == losses).then_some(packed as u32)
+    }
+
+    pub(crate) fn receiver_reading(&self, losses:u64)->Option<crate::audio_clock::ReceiverReading> {
+        // This is diagnostic only. A busy feedback writer must not delay the audio pump.
+        self.receiver.try_lock()?.as_ref().filter(|(generation,_,_)| *generation==losses).map(|(_,_,reading)| *reading)
     }
 }
 
@@ -419,6 +429,7 @@ pub(crate) struct FeedbackTrace {
     clock_target: Option<(ClockTarget, u64)>,
     clock: SampleClock,
     comparison: Option<(ClockTarget, RtpObservation, RtpObservation)>,
+    feedback_sink:Option<(ClockTarget,u64,Weak<RtpPosition>,u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -484,6 +495,7 @@ impl FeedbackTrace {
             before.losses == after.losses && before.source.target == after.source.target &&
                 before.source.position.ptr_eq(&after.source.position)
         });
+        self.feedback_sink=matching.as_ref().map(|(before,_)| (before.source.target,before.losses,before.source.position.clone(),before.mono_ns));
         self.set_clock_target(matching.as_ref().and_then(|(before, _)| {
             before.source.high_accuracy.then_some((before.source.target, before.losses))
         }));
@@ -501,6 +513,22 @@ impl FeedbackTrace {
         else if body.len() > 65536 { layout.push_str("body_over_64KiB"); }
         else if let Ok(plist) = bplist::parse(body) {
             if let Some(streams) = plist.get("streams").and_then(Value::as_array) {
+                if let Some((target,generation,position,request_ns))=&self.feedback_sink {
+                    if target.rtsp==rtsp && matches!(target.stream_type,100|102) {
+                        if let Some(stream)=unique_stream(streams,*target) {
+                            let rate=feedback_rate(stream);
+                            if rate.is_none_or(|rate| (0.95*f64::from(target.rate)..=1.05*f64::from(target.rate)).contains(&rate)) {
+                                if let (Some(position),Some(sample))=(position.upgrade(),stream.get("sampleTime").and_then(Value::as_int).and_then(|v|u32::try_from(v).ok())) {
+                                    // Feedback processing runs on the control worker, never the media pump.
+                                    let mut latest=position.receiver.lock();
+                                    if latest.as_ref().is_none_or(|(old_generation,old_request,_)| *old_generation<*generation || *old_generation==*generation && *old_request<*request_ns) {
+                                        *latest=Some((*generation,*request_ns,crate::audio_clock::ReceiverReading {sample,mono_ns:monotonic_nanos(),request_ns:*request_ns}));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let estimate = self.clock_target.and_then(|(target, _)| {
                     if target.rtsp != rtsp || target.rate == 0 { return None; }
                     let stream = unique_stream(streams, target)?;
@@ -601,6 +629,47 @@ fn feedback_rate(stream: &Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receiver_clock_only_accepts_unique_scoped_feedback_in_request_order() {
+        let position=Arc::new(RtpPosition::default());
+        let source=FeedbackSource {target:ClockTarget {rtsp:7,stream_id:42,stream_type:100,rate:48_000},
+            high_accuracy:false,position:Arc::downgrade(&position),port_refusal:None};
+        let mut trace=FeedbackTrace::default();
+        let body=|id,sample,copies,rate| bplist::encode(&Value::dict(vec![("streams",Value::array((0..copies).map(|_|Value::dict(vec![
+            ("type",Value::int(100)),("streamConnectionID",Value::int(id)),("sampleTime",Value::int(sample)),("sr",Value::int(rate))])).collect()))]));
+        let set=|trace:&mut FeedbackTrace,before:u64,gen0:u64,gen1:u64| {
+            let mut a=source.snapshot(gen0);a.mono_ns=before;
+            let mut b=source.snapshot(gen1);b.mono_ns=before+1;
+            trace.set_observation_snapshots(Some(a),Some(b));
+        };
+        set(&mut trace,2,0,0);
+        trace.observe(7,Some(1),&body(42,200,1,48_000));
+        assert_eq!(position.receiver_reading(0).unwrap().sample,200);
+        trace.observe(8,Some(1),&body(42,999,1,48_000));
+        trace.observe(7,Some(1),&body(43,999,1,48_000));
+        trace.observe(7,Some(1),&body(42,999,2,48_000));
+        trace.observe(7,Some(1),&body(42,999,1,96_000));
+        assert_eq!(position.receiver_reading(0).unwrap().sample,200);
+        set(&mut trace,1,0,0);trace.observe(7,Some(2),&body(42,100,1,48_000));
+        assert_eq!(position.receiver_reading(0).unwrap().sample,200,"a reordered older request cannot overwrite a newer reading");
+        set(&mut trace,3,0,1);trace.observe(7,Some(3),&body(42,999,1,48_000));
+        assert!(position.receiver_reading(1).is_none());
+        set(&mut trace,4,1,1);trace.observe(7,Some(4),&body(42,1000,1,48_000));
+        assert_eq!(position.receiver_reading(1).unwrap().sample,1000);
+        assert!(position.receiver_reading(0).is_none());
+    }
+
+    #[test]
+    fn media_clock_sampling_never_waits_for_the_feedback_writer() {
+        let position=Arc::new(RtpPosition::default());
+        let held=position.receiver.lock();
+        let reader=position.clone();let (tx,rx)=std::sync::mpsc::channel();
+        let task=std::thread::spawn(move||tx.send(reader.receiver_reading(0)).unwrap());
+        let result=rx.recv_timeout(Duration::from_millis(250));
+        drop(held);task.join().unwrap();
+        assert!(matches!(result,Ok(None)),"diagnostic read must skip a busy writer");
+    }
 
     #[test]
     fn resend_evidence_requires_the_full_request_and_nonzero_count() {

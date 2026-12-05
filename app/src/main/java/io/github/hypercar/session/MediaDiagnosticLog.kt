@@ -75,7 +75,10 @@ internal class MediaDiagnosticLog(
         private val wifiAuthEvents = setOf("RX", "QUEUED", "WAIT")
 
         fun queuesInputLine(line: String): Boolean =
-            line.startsWith("PHONE-HID: ") || line.startsWith("HID-INPUT: ") ||
+            line.startsWith("AUDIO-LEVEL: ") || line.startsWith("AAC-LEVEL: ") ||
+                line.startsWith("AUDIO-CLOCK: ") || line.startsWith("AAC-SELFCHECK: ") ||
+                line.startsWith("CARWITH-CHANNEL: ") ||
+                line.startsWith("PHONE-HID: ") || line.startsWith("HID-INPUT: ") ||
                 line.startsWith("HID-KEY: ") || line.startsWith("HID-LAYOUT: ") ||
                 line.startsWith("PHONE-KEY: ") || line.startsWith("VOICE-KEY: ") ||
                 line.startsWith("CARWITH-KEY: ") || line.startsWith("CARWITH-TOUCH: ") ||
