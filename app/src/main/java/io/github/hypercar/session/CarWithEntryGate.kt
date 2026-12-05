@@ -3,11 +3,13 @@ package io.github.hypercar.session
 /** Local CarWith launches belong to the full connection attempt, across AirPlay engine restarts. */
 internal class CarWithEntryGate(private val stopDialer: (Long) -> Unit) {
     private var owner = 0L
+    private var provider: CarWithSourceProvider? = null
     private var reopenClaimed = false
     private var startupRetryClaimed = false
 
-    @Synchronized fun begin(attempt: Long) {
+    @Synchronized fun begin(attempt: Long, provider: CarWithSourceProvider? = null) {
         owner = attempt
+        this.provider = provider
         reopenClaimed = false
         startupRetryClaimed = false
     }
@@ -16,11 +18,15 @@ internal class CarWithEntryGate(private val stopDialer: (Long) -> Unit) {
         synchronized(this) {
             if (owner == 0L || owner != attempt) return
             owner = 0L
+            provider = null
         }
         stopDialer(attempt)
     }
 
     @Synchronized fun current(attempt: Long) = attempt > 0 && owner == attempt
+
+    @Synchronized fun provider(attempt: Long): CarWithSourceProvider? =
+        if (current(attempt)) provider else null
 
     @Synchronized fun claimReopen(attempt: Long, startup: Boolean = false): Boolean {
         if (!current(attempt)) return false

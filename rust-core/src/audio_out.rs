@@ -319,6 +319,7 @@ pub struct AudioOut {
     resume_trace: Option<AudioResumeTrace>,
     media_recovery_fade: Option<MediaRecoveryFade>,
     pub(crate) scheduled_main_clock: bool,
+    nbt_synced_generation: Option<u64>,
     pub(crate) realtime_flush_enabled: bool,
     pub(crate) main_playback_generation: Option<u64>,
     realtime_flush_cut: Option<crate::realtime_flush::Cut>,
@@ -395,6 +396,7 @@ impl AudioOut {
             resume_trace: None,
             media_recovery_fade: None,
             scheduled_main_clock: false,
+            nbt_synced_generation: None,
             realtime_flush_enabled: false,
             main_playback_generation: None,
             realtime_flush_cut: None,
@@ -572,6 +574,17 @@ impl AudioOut {
 
     pub(crate) fn track_rtp_ownership(&mut self, ownership: &crate::buffered_ownership::BufferedOwnership) {
         self.rtp_position = Some((Arc::default(), ownership.subscribe()));
+    }
+
+    pub(crate) fn enable_nbt_media_resume(&mut self) {
+        self.nbt_synced_generation = self.rtp_ownership().map(|state| {
+            if !state.owned && state.lost_at.is_some() { state.losses.wrapping_sub(1) } else { state.losses }
+        });
+    }
+
+    pub(crate) fn nbt_regained_at(&self, state: crate::buffered_ownership::Ownership) -> Option<Instant> {
+        self.nbt_synced_generation.filter(|&synced| state.owned && synced != state.losses)?;
+        state.regained_at
     }
 
     fn rtp_ownership_generation(&self) -> Option<u64> {
@@ -779,7 +792,7 @@ impl AudioOut {
     pub(crate) async fn send_call_audio(&mut self, payload: &[u8], frames: u32, loss_generation: u64,
         phone_endpoint: std::os::fd::RawFd) -> std::io::Result<Option<u16>> {
         let (before, sequence) = (self.packets, self.seq);
-        self.send_payload_checked(payload, frames, Some(loss_generation), Some(phone_endpoint), None).await?;
+        self.send_payload_checked(payload, frames, Some(loss_generation), Some(phone_endpoint), None, None).await?;
         Ok((self.packets != before).then_some(sequence))
     }
 
@@ -804,6 +817,22 @@ impl AudioOut {
     }
 
     pub(crate) async fn send_main_tick_with_recovery(&mut self, frames: &[i16], generation: Option<u64>,
+        recover_until: Option<Instant>, due: Instant, rtp_generation: Option<u64>,
+        mix: Option<MainAudioMix<'_>>) -> std::io::Result<()> {
+        // The mixer has already advanced missed slots. Each frame presented here
+        // consumes source time even if the grant is lost before the UDP syscall or
+        // AAC admission. For AAC the wire clock follows the actual encoded AU.
+        if self.nbt_synced_generation.is_some() {
+            let source_ts = if self.uses_realtime_aac_worker() { self.aac_input_ts } else { self.ts };
+            let next_ts = source_ts.wrapping_add((frames.len() / CHANNELS) as u32);
+            let result = self.send_main_tick_inner(frames, generation, recover_until, due, rtp_generation, mix).await;
+            if self.uses_realtime_aac_worker() { self.aac_input_ts = next_ts; } else { self.ts = next_ts; }
+            return result;
+        }
+        self.send_main_tick_inner(frames, generation, recover_until, due, rtp_generation, mix).await
+    }
+
+    async fn send_main_tick_inner(&mut self, frames: &[i16], generation: Option<u64>,
         recover_until: Option<Instant>, due: Instant, rtp_generation: Option<u64>,
         mix: Option<MainAudioMix<'_>>) -> std::io::Result<()> {
         if !self.uses_realtime_pcm() {
@@ -993,7 +1022,7 @@ impl AudioOut {
                     for sample in chunk { payload.extend_from_slice(&sample.to_be_bytes()); }
                 }
                 let (packets, sequence) = (self.packets, self.seq);
-                if !self.send_payload_checked(&payload, SAMPLES_PER_PACKET as u32, rtp_generation, None, deadline).await? {
+                if !self.send_payload_checked(&payload, SAMPLES_PER_PACKET as u32, rtp_generation, None, deadline, None).await? {
                     if let Some((fade, position)) = self.media_recovery_fade.as_mut().zip(fade_position) {
                         fade.position = position;
                     }
@@ -1077,7 +1106,7 @@ impl AudioOut {
                 if self.aac_worker.as_ref().unwrap().generation() != Some(generation) { return Ok(false); }
                 let written = if let Some(timing) = output.timing.filter(|_| self.pt == 102) {
                     let result = self.send_payload_checked(&payload, crate::aac::FRAMES as u32,
-                        prepared_generation, None, timing.deadline()).await;
+                        prepared_generation, None, timing.deadline(), timing.schedule.map(|schedule| schedule.nanos)).await;
                     if matches!(result, Ok(false)) {
                         self.retire_aac_output(timing, generation);
                         continue;
@@ -1112,7 +1141,8 @@ impl AudioOut {
             recover_until: if self.pt == 102 { recover_until } else { None },
             // Queue age is separate from the existing catch-up block deadline.
             live_until: (self.pt == 102).then(|| current_due.unwrap_or_else(Instant::now) + Duration::from_millis(100)),
-            schedule: current_due.filter(|_| self.pt == 102 && self.scheduled_main_clock).map(|due| {
+            schedule: current_due.filter(|_| self.pt == 102 &&
+                (self.scheduled_main_clock || self.nbt_synced_generation.is_some())).map(|due| {
                 let blocks = if recover_until.is_some() {
                     aac_worker::recovered_blocks(frames.len())
                 } else { 0 };
@@ -1164,12 +1194,12 @@ impl AudioOut {
     }
 
     async fn send_payload(&mut self, payload: &[u8], sample_frames: u32, rtp_generation: Option<u64>) -> std::io::Result<()> {
-        self.send_payload_checked(payload, sample_frames, rtp_generation, None, None).await.map(|_| ())
+        self.send_payload_checked(payload, sample_frames, rtp_generation, None, None, None).await.map(|_| ())
     }
 
     // `Ok(false)` means the deadline expired before the UDP write attempt.
     async fn send_payload_checked(&mut self, payload: &[u8], sample_frames: u32, rtp_generation: Option<u64>,
-        phone_endpoint: Option<std::os::fd::RawFd>, deadline: Option<Instant>) -> std::io::Result<bool> {
+        phone_endpoint: Option<std::os::fd::RawFd>, deadline: Option<Instant>, sample_nanos: Option<u64>) -> std::io::Result<bool> {
         let ownership_generation = self.pcm_tick_due.and_then(|_| self.pcm_ownership.as_ref().map(|rx| rx.borrow().losses));
         // Recheck ownership after encoding; a resource handover may occur concurrently.
         if !self.owns_audio() {
@@ -1178,9 +1208,10 @@ impl AudioOut {
             if let Some(encoder)=self.opus.as_mut() { encoder.reset()?; }
             return Ok(true);
         }
+        let nbt_resume = self.nbt_synced_generation.zip(rtp_generation).is_some_and(|(synced, current)| synced != current);
         let mut header = [0u8; RTP_HEADER_LEN];
         header[0] = 0x80;
-        header[1] = (self.pt & 0x7f) | if self.marker_pending { 0x80 } else { 0 };
+        header[1] = (self.pt & 0x7f) | if self.marker_pending || nbt_resume { 0x80 } else { 0 };
         header[2..4].copy_from_slice(&self.seq.to_be_bytes());
         header[4..8].copy_from_slice(&self.ts.to_be_bytes());
         let rtp = RtpHeader { marker: header[1] & 0x80 != 0, seq: self.seq, rtp_ts: self.ts };
@@ -1199,6 +1230,7 @@ impl AudioOut {
         #[cfg(test)]
         if let Some(before) = self.before_rtp_write.take() { before(); }
         let started = self.io_costs.as_ref().map(|_| crate::timing::monotonic_nanos());
+        let mut resume_sync = None;
         let sent = {
             // Publish take/return and authorize this actual syscall under the same watch lock.
             let ownership = self.rtp_position.as_ref().map(|(_, rx)| rx.borrow());
@@ -1214,6 +1246,17 @@ impl AudioOut {
             // The mixer or encoder may have met the deadline before waiting on ownership
             // or sealing RTP. Expiration here must not consume a sequence or AEAD nonce.
             if deadline.is_some_and(|at| Instant::now() >= at) { return Ok(false); }
+            if nbt_resume {
+                // Use the first current PCM packet or encoded AU as the new anchor.
+                // The grant stays locked through both datagrams, so a stale packet
+                // cannot announce a new anchor after another take or return.
+                if let Some(sync) = &self.sync {
+                    let nanos = sample_nanos.or_else(|| self.pcm_tick_due.map(crate::timing::monotonic_at))
+                        .unwrap_or_else(crate::timing::monotonic_nanos);
+                    let packet = build_sync_packet_for_frames(self.sync_count == 0, rtp.rtp_ts, nanos, sample_frames);
+                    resume_sync = Some(socket2::SockRef::from(sync).send_with_flags(&packet, libc::MSG_DONTWAIT));
+                }
+            }
             let write = || socket2::SockRef::from(udp).send_with_flags(&wire, libc::MSG_DONTWAIT);
             if let Some(grant) = &self.navigation_grant {
                 let Some(result) = grant.while_valid(write) else {
@@ -1228,9 +1271,22 @@ impl AudioOut {
         self.nonce = self.nonce.wrapping_add(1);
         self.seq = self.seq.wrapping_add(1);
         self.ts = self.ts.wrapping_add(sample_frames);
+        if let Some(result) = &resume_sync {
+            if let Some(d4) = &mut self.d4 { d4.written(result, SYNC_PACKET_LEN); }
+            match result {
+                Ok(_) => self.sync_count = self.sync_count.saturating_add(1),
+                Err(error) => crate::audio_diagnostics::observe_port_refusal(self.port_refusal.as_ref(), error),
+            }
+        }
         if sent.as_ref().is_ok_and(|bytes| *bytes == wire.len()) {
             self.record_media_rtp(rtp_generation, rtp.rtp_ts);
-            if let Some(due) = self.pcm_tick_due.filter(|_| self.scheduled_main_clock) {
+            if nbt_resume && resume_sync.as_ref().is_none_or(|result| result.is_ok()) {
+                self.nbt_synced_generation = rtp_generation;
+                crate::emit_log(&format!("AUDIO-RESUME: NBT retained={:?} type={} generation={rtp_generation:?} rate={} rtp={} sync={}",
+                    self.pacing_id.map(|stream| stream.stream_id), self.pt, self.sample_rate, rtp.rtp_ts,
+                    resume_sync.is_some()));
+            }
+            if let Some(due) = self.pcm_tick_due.filter(|_| self.scheduled_main_clock || self.nbt_synced_generation.is_some()) {
                 self.main_audio_anchor = Some(MainAudioAnchor { rtp: rtp.rtp_ts,
                     nanos: crate::timing::monotonic_at(due), capture_nanos: self.pcm_packet_capture_nanos, generation: rtp_generation });
             }
@@ -1248,7 +1304,8 @@ impl AudioOut {
                 self.congestion_drops = self.congestion_drops.saturating_add(1);
                 let mono_ns = crate::timing::monotonic_nanos();
                 self.udp_drop_window.record(&error, mono_ns);
-                if let Some(due) = self.pcm_tick_due {
+                // A failed first packet lacks a matching delivered resume anchor.
+                if let Some(due) = self.pcm_tick_due.filter(|_| !nbt_resume) {
                     let expires = due + crate::audio_pacing::period(self.sample_rate) * 2;
                     let fresh = Instant::now() < expires;
                     let diagnostic = self.pcm_retry.sample(rtp, mono_ns, error.raw_os_error());
@@ -1305,6 +1362,10 @@ impl AudioOut {
     }
 
     async fn send_sync_with_frames(&mut self, rtp_ts: u32, ntp_nanos: u64, frames: u32) -> std::io::Result<()> {
+        let nbt_owner = self.nbt_synced_generation.and_then(|_| self.rtp_position.as_ref().map(|(_, owner)| owner.borrow()));
+        if nbt_owner.as_ref().is_some_and(|state| !state.owned || Some(state.losses) != self.nbt_synced_generation) {
+            return Ok(());
+        }
         // Classify an in-flight write by the generation sampled before the send.
         let generation = self.resume_trace.as_ref().map(AudioResumeTrace::generation);
         let Some(sync) = self.sync.as_ref() else {
@@ -1320,6 +1381,7 @@ impl AudioOut {
             let Some(result) = grant.while_valid(write) else { return Ok(()); };
             result
         } else { write() };
+        drop(nbt_owner);
         if let Err(error) = &result {
             crate::audio_diagnostics::observe_port_refusal(self.port_refusal.as_ref(), error);
         }
@@ -1455,6 +1517,140 @@ impl Drop for AudioOut {
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
+
+    async fn nbt_media(rate: u32, kind: u8) -> (AudioOut, UdpSocket, UdpSocket,
+        crate::buffered_ownership::BufferedOwnership, Arc<AtomicBool>) {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        data.connect(peer.local_addr().unwrap()).await.unwrap();
+        let control = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sync = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sync.connect(control.local_addr().unwrap()).await.unwrap();
+        let owner = crate::buffered_ownership::BufferedOwnership::default();
+        let gate = Arc::new(AtomicBool::new(false));
+        owner.publish_with_gate(&gate, true);
+        let mut sender = AudioOut::new(data, Some(sync), [7; 32], kind);
+        sender.sample_rate = rate;
+        sender.set_ownership(gate.clone());
+        sender.observe_main_stream(9, 23, 0, Instant::now(), &owner, None);
+        if kind == 102 { sender.echo_pcm_through_aac_worker(&owner); }
+        sender.enable_nbt_media_resume();
+        (sender, peer, control, owner, gate)
+    }
+
+    async fn receive(socket: &UdpSocket) -> Vec<u8> {
+        let mut packet = vec![0; 8192];
+        let n = tokio::time::timeout(Duration::from_secs(1), socket.recv(&mut packet)).await.unwrap().unwrap();
+        packet.truncate(n);
+        packet
+    }
+
+    fn assert_nbt_resume(packet: &[u8], sync: &[u8], sample: u32, frames: u32, seq: u16, due: Instant) {
+        assert_eq!(packet[1] & 0x80, 0x80);
+        assert_eq!(&packet[2..4], &seq.to_be_bytes());
+        assert_eq!(&packet[4..8], &sample.to_be_bytes());
+        assert_eq!(&packet[packet.len()-8..], &u64::from(seq).to_le_bytes());
+        assert_eq!(sync[1], 0xd4);
+        assert_eq!(&sync[4..8], &sample.to_be_bytes());
+        let actual_ntp = u64::from_be_bytes(sync[8..16].try_into().unwrap());
+        let expected_ntp = u64::from_be_bytes(ntp_be(crate::timing::monotonic_at(due)));
+        // Converting an Instant samples both local clocks, with a small syscall skew.
+        assert!(actual_ntp.abs_diff(expected_ntp) < (1u64 << 32) / 1_000);
+        assert_eq!(&sync[16..20], &sample.wrapping_add(frames).to_be_bytes());
+    }
+
+    #[tokio::test]
+    async fn nbt_quick_take_and_return_resyncs_only_the_current_generation() {
+        let (mut sender, peer, control, owner, gate) = nbt_media(48_000, 100).await;
+        let pcm = [1; SAMPLES_PER_PACKET * CHANNELS];
+        let frames = SAMPLES_PER_PACKET as u32;
+        sender.send_main_tick(&pcm, Some(0), None, Instant::now(), Some(0)).await.unwrap();
+        assert_eq!(&receive(&peer).await[2..4], &0u16.to_be_bytes());
+        // The actual write loses its grant without any mixer tick observing borrowed state.
+        let handover = owner.clone();
+        let handover_gate = gate.clone();
+        sender.before_rtp_write = Some(Box::new(move || {
+            handover.publish_with_gate(&handover_gate, false);
+            handover.publish_with_gate(&handover_gate, true);
+        }));
+        sender.send_main_tick(&pcm, Some(0), None, Instant::now(), Some(0)).await.unwrap();
+        assert_eq!(sender.packets_sent(), 1);
+        assert_eq!(sender.sync_count, 0);
+        assert_eq!(sender.ts, frames * 2);
+        let due = Instant::now() - Duration::from_millis(20);
+        sender.send_main_periodic_sync().await.unwrap();
+        sender.send_main_tick(&pcm, Some(1), None, due, Some(1)).await.unwrap();
+        assert_nbt_resume(&receive(&peer).await, &receive(&control).await, frames * 2, frames, 1, due);
+        sender.send_main_tick(&pcm, Some(1), None, Instant::now(), Some(1)).await.unwrap();
+        assert_eq!(receive(&peer).await[1] & 0x80, 0);
+        assert_eq!(sender.sync_count, 1);
+        assert_eq!(sender.pacing_id.unwrap().stream_id, 23);
+    }
+
+    #[tokio::test]
+    async fn nbt_long_borrow_advances_negotiated_clock_without_writing_packets() {
+        for rate in [44_100, 48_000] {
+            let (mut sender, peer, control, owner, gate) = nbt_media(rate, 100).await;
+            let pcm = [1; SAMPLES_PER_PACKET * CHANNELS];
+            let frames = SAMPLES_PER_PACKET as u32;
+            let started = Instant::now();
+            sender.send_main_tick(&pcm, Some(0), None, started, Some(0)).await.unwrap();
+            receive(&peer).await;
+            owner.publish_with_gate(&gate, false);
+            sender.ts = u32::MAX - frames;
+            let original_sample = sender.ts;
+            let elapsed = Duration::from_secs(31);
+            let skipped = crate::audio_pacing::missed_source_frames(started.into(), (started + elapsed).into(), rate);
+            sender.skip_source_frames(skipped);
+            sender.send_main_tick(&pcm, Some(1), None, started + elapsed, None).await.unwrap();
+            sender.send_main_periodic_sync().await.unwrap();
+            assert_eq!((sender.seq, sender.nonce, sender.packets_sent(), sender.sync_count), (1, 1, 1, 0));
+            assert!((skipped + u64::from(frames)).abs_diff(u64::from(rate) * 31) <= u64::from(frames));
+            let expected = original_sample.wrapping_add(skipped as u32).wrapping_add(frames);
+            assert_eq!(sender.ts, expected);
+            owner.publish_with_gate(&gate, true);
+            let due = started + elapsed + crate::audio_pacing::period(rate);
+            sender.send_main_tick(&pcm, Some(1), None, due, Some(1)).await.unwrap();
+            assert_nbt_resume(&receive(&peer).await, &receive(&control).await, expected, frames, 1, due);
+        }
+    }
+
+    #[tokio::test]
+    async fn nbt_aac_partial_frame_does_not_cross_ownership_and_syncs_to_first_new_au() {
+        let (mut sender, peer, control, owner, gate) = nbt_media(44_100, 102).await;
+        let frames = SAMPLES_PER_PACKET as u32;
+        let before_borrow = [11; SAMPLES_PER_PACKET * CHANNELS];
+        sender.send_main_tick(&before_borrow, Some(0), None, Instant::now(), Some(0)).await.unwrap();
+        // Wait for the worker to accept the partial old frame before changing its grant.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while sender.aac_worker.as_ref().unwrap().try_output().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        owner.publish_with_gate(&gate, false);
+        sender.send_main_tick(&before_borrow, Some(1), None, Instant::now(), None).await.unwrap();
+        assert_eq!(sender.aac_input_ts, frames * 2);
+        assert_eq!((sender.seq, sender.nonce, sender.packets_sent(), sender.sync_count), (0, 0, 0, 0));
+        owner.publish_with_gate(&gate, true);
+        let due = Instant::now() - Duration::from_millis(20);
+        let block = crate::audio_pacing::period(44_100);
+        let pcm = [22; SAMPLES_PER_PACKET * CHANNELS];
+        for slot in 0..3 {
+            sender.send_main_tick(&pcm, Some(1), None, due + block * slot, Some(1)).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while sender.packets_sent() == 0 {
+                sender.send_main_tick(&[], Some(1), None, Instant::now(), Some(1)).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let packet = receive(&peer).await;
+        let sync = receive(&control).await;
+        assert_nbt_resume(&packet, &sync, frames * 2, crate::aac::FRAMES as u32, 0, due);
+        let raw = crate::crypto::chacha_open(&[7; 32], &nonce64(0), &packet[12..packet.len()-8], &packet[4..12]).unwrap();
+        assert_eq!(raw, 22i16.to_be_bytes().repeat(crate::aac::FRAMES * CHANNELS));
+        assert_eq!(sender.sync_count, 1);
+    }
 
     #[tokio::test]
     async fn periodic_main_sync_keeps_the_successful_pcm_sample_schedule() {

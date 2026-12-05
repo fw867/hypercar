@@ -420,7 +420,7 @@ object SettingsStore {
         set(v) { p().edit().putString("audio_codec", v.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto").apply() }
 
     var independentNavigationAudio: Boolean
-        get() = p().getBoolean("independent_navigation_audio", true)
+        get() = p().getBoolean("independent_navigation_audio", false)
         set(value) = p().edit().putBoolean("independent_navigation_audio", value).apply()
 
     /** 车机 /info 声明 keepAliveSendStatsAsBody 时置 true（屏幕 keepAlive 带统计体）。 */

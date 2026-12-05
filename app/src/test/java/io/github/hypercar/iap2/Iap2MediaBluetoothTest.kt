@@ -640,6 +640,159 @@ class Iap2MediaBluetoothTest {
         assertEquals(listOf(0x4c01, 0x4c04, 0x4c04, 0x4c04), channel.sent.filter { it in 0x4c00..0x4c05 })
     }
 
+    @Test fun bluetoothCallStopCancelsUnwrittenStatusInAFullLinkWindow() {
+        for (stopCarriesAck in listOf(false, true)) callStopCancelsUnwrittenStatus(stopCarriesAck)
+    }
+
+    @Test fun bluetoothCallStopSpanningControlPacketsCancelsUnwrittenStatus() {
+        for (split in 1 until Iap2Csm.HEADER_BYTES) {
+            callStopCancelsUnwrittenStatus(stopCarriesAck = true, csmSplit = split)
+        }
+    }
+
+    @Test fun bluetoothCallStopInAPartialLinkPacketCancelsUnwrittenStatus() {
+        callStopCancelsUnwrittenStatus(stopCarriesAck = true, linkSplit = 8)
+    }
+
+    @Test fun bluetoothCallStopFinishesAStartedStatusBeforeSendingTheNextMessage() {
+        val link = Iap2LinkEngine(rfcommWriteFeedback = true, declaredWindow = 1)
+        val transport = RfcommTransport(java.io.Closeable {})
+        fun takeWire(): List<ByteArray> = buildList {
+            transport.writeOutput(link) { addAll(WifiIap2Framing.split(it)) }
+        }
+        fun sequence(packet: ByteArray) = packet[5].toInt() and 255
+        fun payload(packet: ByteArray) = packet.copyOfRange(Iap2LinkEngine.HEADER_BYTES, packet.size - 1)
+
+        link.start(0, passive = true)
+        val offer = Iap2LinkEngine.SynchronizationPayload(1, 24, 4000, 1000, 4, 1,
+            listOf(Iap2LinkEngine.SessionDescriptor(10, 0, 2))).encode()
+        link.feed(rfcommPacket(0x80, 40, 0, body = offer), 1)
+        val initialSequence = sequence(takeWire().single())
+        link.feed(rfcommPacket(0x40, 40, initialSequence), 2,
+            writtenSynAck = transport.confirmedSynchronizationAtRead(transport.synchronizationAtRead()))
+        assertEquals(Iap2LinkEngine.State.NORMAL, link.state)
+        takeWire()
+
+        val calls = Iap2StatusSubscriptions()
+        calls.authenticated()
+        assertTrue(calls.handle(Iap2Csm.Frame(0x4154, byteArrayOf())))
+        val report = Iap2Csm.encode(0x4155, Iap2Csm.string(0, "5550100") + Iap2Csm.u8(2, 2))
+        assertTrue(link.queueBulkControl(report, false, 0, calls.rfcommCallWriteGuard(), ordered = true,
+            rfcommStopMessageId = 0x4156))
+        link.flushBulkControl(3, 8)
+        val first = takeWire().single()
+        assertEquals(14, payload(first).size)
+        assertEquals(1, link.queuedControlPackets)
+
+        link.feed(rfcommPacket(0x40, 41, sequence(first), 10, Iap2Csm.encode(0x4156)), 4)
+        val stop = (link.pollEvent() as Iap2LinkEngine.Event.Control).bytes
+        assertTrue(calls.handle(Iap2Csm.Parser().offer(stop).single()))
+        link.discardUnstartedBulkControl()
+        val next = Iap2Csm.encode(0x4e09)
+        assertTrue(link.sendControl(next, 4, awaitAck = false))
+        link.flushBulkControl(4, 8)
+        val last = takeWire().single { it.size > Iap2LinkEngine.HEADER_BYTES }
+        assertArrayEquals(report, payload(first) + payload(last))
+        assertEquals((sequence(first) + 1) and 255, sequence(last))
+
+        link.feed(rfcommPacket(0x40, 41, sequence(last)), 5)
+        val nextPacket = takeWire().single()
+        assertArrayEquals(next, payload(nextPacket))
+        assertEquals((sequence(last) + 1) and 255, sequence(nextPacket))
+    }
+
+    private fun callStopCancelsUnwrittenStatus(stopCarriesAck: Boolean, csmSplit: Int = 0, linkSplit: Int = 0) {
+        val handshake = Channel()
+        val link = Iap2LinkEngine(rfcommHudWriteFeedback = true)
+        val wire = mutableListOf<ByteArray>()
+        val stop = Iap2Csm.encode(0x4156)
+        var negotiated = false
+        var read = 0
+        var initialSequence = 0
+        var lastSequence = 0
+        val channel = object : Iap2LinkChannel by handshake {
+            override fun sendControl(bytes: ByteArray, awaitAck: Boolean): Boolean =
+                if (negotiated) link.sendControl(bytes, handshake.time / 1_000_000, awaitAck)
+                else handshake.sendControl(bytes, awaitAck)
+
+            override fun queueGuardedControl(
+                bytes: ByteArray, canStart: () -> Boolean, hudMessageId: Int, ordered: Boolean,
+                commitStart: (() -> Boolean)?, onDiscarded: (() -> Unit)?, stopMessageId: Int,
+            ): Boolean = link.queueBulkControl(bytes, awaitAck = false, hudMessageId, canStart, commitStart,
+                onDiscarded = onDiscarded, ordered = ordered, rfcommStopMessageId = stopMessageId)
+
+            override fun flushGuardedControl(
+                allowHudStart: Boolean, discardUnstartedHud: Boolean, isStatusStopPending: (Int) -> Boolean,
+            ) {
+                if (!negotiated) return
+                link.discardUnstartedBulkControl(discardHud = discardUnstartedHud)
+                link.flushBulkControl(handshake.time / 1_000_000, 8, allowHudStart = allowHudStart,
+                    isRfcommStopPending = isStatusStopPending)
+                wire += WifiIap2Framing.split(link.takeOutput())
+            }
+
+            override fun recvControl(timeoutMillis: Long): ByteArray? {
+                if (!negotiated) return handshake.recvControl(timeoutMillis)
+                val stopPacket = rfcommPacket(0x40, 42, lastSequence, 10, stop)
+                val inbound = when (read++) {
+                    0 -> rfcommPacket(0x40, 41, initialSequence, 10,
+                        Iap2Csm.encode(0x4154) + Iap2Csm.encode(0x4c00))
+                    1 -> {
+                        assertEquals(2, link.queuedControlPackets)
+                        when {
+                            csmSplit != 0 -> rfcommPacket(0x40, 42, lastSequence, 10, stop.copyOf(csmSplit))
+                            linkSplit != 0 -> rfcommPacket(0x40, 41, lastSequence) + stopPacket.copyOf(linkSplit)
+                            stopCarriesAck -> stopPacket
+                            else -> rfcommPacket(0x40, 42, initialSequence, 10, stop)
+                        }
+                    }
+                    2 -> when {
+                        csmSplit != 0 -> rfcommPacket(0x40, 43, lastSequence, 10, stop.copyOfRange(csmSplit, stop.size))
+                        linkSplit != 0 -> stopPacket.copyOfRange(linkSplit, stopPacket.size)
+                        else -> rfcommPacket(0x40, 42, lastSequence)
+                    }
+                    else -> {
+                        handshake.open = false
+                        return null
+                    }
+                }
+                link.feed(inbound, handshake.time / 1_000_000)
+                wire += WifiIap2Framing.split(link.takeOutput())
+                handshake.time += 1_000_000
+                return (link.pollEvent() as? Iap2LinkEngine.Event.Control)?.bytes
+            }
+        }
+        val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.WINPLAY,
+            nanoTime = { handshake.time }, verifyAccessory = ::fixtureProof)
+        sender.run(10_000)
+        link.start(0, passive = true)
+        val offer = Iap2LinkEngine.SynchronizationPayload(4, 65535, 4000, 1000, 4, 1,
+            listOf(Iap2LinkEngine.SessionDescriptor(10, 0, 2))).encode()
+        link.feed(rfcommPacket(0x80, 40, 0, body = offer), 1)
+        initialSequence = link.takeOutput()[5].toInt() and 255
+        link.feed(rfcommPacket(0x40, 40, initialSequence), 2)
+        link.takeOutput()
+        repeat(4) { assertTrue(link.sendControl(Iap2Csm.encode(0x4e09), 3, awaitAck = false)) }
+        lastSequence = WifiIap2Framing.split(link.takeOutput()).last()[5].toInt() and 255
+
+        negotiated = true
+        sender.pumpIncomingForever()
+
+        val data = wire.filter { it.size > Iap2LinkEngine.HEADER_BYTES && it[7].toInt() == 10 }
+        val parser = Iap2Csm.Parser()
+        val replies = data.flatMap { parser.offer(it.copyOfRange(Iap2LinkEngine.HEADER_BYTES, it.size - 1)) }
+        assertEquals(listOf(0x4c01), replies.map { it.messageId })
+        assertEquals((lastSequence + 1) and 255, data.first()[5].toInt() and 255)
+    }
+
+    private fun rfcommPacket(control: Int, sequence: Int, ack: Int, session: Int = 0, body: ByteArray = byteArrayOf()): ByteArray {
+        val size = Iap2LinkEngine.HEADER_BYTES + if (body.isEmpty()) 0 else body.size + 1
+        val header = byteArrayOf(0xff.toByte(), 0x5a, (size shr 8).toByte(), size.toByte(), control.toByte(),
+            sequence.toByte(), ack.toByte(), session.toByte(), 0)
+        header[8] = (-header.sumOf { it.toInt() and 255 }).toByte()
+        return if (body.isEmpty()) header else header + body + (-body.sumOf { it.toInt() and 255 }).toByte()
+    }
+
     @Test fun bluetoothEarlyCommunicationsSubscriptionUsesTheSharedFilteredReply() {
         val channel = Channel(statusEarly=true, communicationsBody=byteArrayOf(0,4,0,17,0,4,0,6))
         Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.WINPLAY,

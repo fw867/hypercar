@@ -15,7 +15,7 @@ internal enum class YadeaSource(val key: String, val title: String) {
 
     fun installed(context: Context): Boolean = when (this) {
         SelfDraw -> ShizukuTools.isReady
-        CarWith -> StartupRequirements.carWithInstalled(context)
+        CarWith -> StartupRequirements.carWithSourceProvider(context) != null
         SystemCarLife -> StartupRequirements.systemCarLifePackage(context) != null
     }
 }

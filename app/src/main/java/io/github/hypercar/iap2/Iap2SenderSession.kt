@@ -37,9 +37,10 @@ interface Iap2LinkChannel {
         sendControl(bytes, awaitAck)
 
     val hasQueuedHudMessages: Boolean get() = false
-    fun queueHudMessage(
-        bytes: ByteArray, messageId: Int, canStart: () -> Boolean, commitStart: (() -> Boolean)?,
-        onDiscarded: (() -> Unit)?,
+    val hasQueuedGuardedControl: Boolean get() = hasQueuedHudMessages
+    fun queueGuardedControl(
+        bytes: ByteArray, canStart: () -> Boolean, hudMessageId: Int = 0, ordered: Boolean = false,
+        commitStart: (() -> Boolean)? = null, onDiscarded: (() -> Unit)? = null, stopMessageId: Int = 0,
     ): Boolean {
         if (!canStart() || commitStart?.invoke() == false) {
             onDiscarded?.invoke()
@@ -50,12 +51,14 @@ interface Iap2LinkChannel {
         var offset = 0
         while (offset < bytes.size) {
             val end = minOf(offset + limit, bytes.size)
-            if (!sendHudControl(bytes.copyOfRange(offset, end), false, messageId)) return false
+            if (!sendHudControl(bytes.copyOfRange(offset, end), false, hudMessageId)) return false
             offset = end
         }
         return true
     }
-    fun flushHudMessages(allowHudStart: Boolean = true, discardUnstartedHud: Boolean = false) {}
+    fun flushGuardedControl(
+        allowHudStart: Boolean = true, discardUnstartedHud: Boolean = false, isStatusStopPending: (Int) -> Boolean = { false },
+    ) {}
 
     /** 取下一个控制载荷；空数组表示同一传输上的链路重建边界，null 表示超时或结束。 */
     fun recvControl(timeoutMillis: Long): ByteArray?
@@ -156,6 +159,8 @@ class Iap2SenderSession(
     private var parser = Iap2Csm.Parser()
     private var pendingHudStopOffset: Long? = null
     private var pendingHudStopDeadline = 0L
+    private var pendingStatusStopOffset: Long? = null
+    private var pendingStatusStopDeadline = 0L
     private val media = Iap2MediaSession(log, onMediaKey)
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log)
     private fun newNavigationSession() = RouteGuidanceSession(log = log,
@@ -166,8 +171,10 @@ class Iap2SenderSession(
     private val callStateSource = context?.let { Iap2CallStateSource() }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = { callStateSource?.snapshot() ?: Iap2CallSample.Unavailable },
-        observeCalls = { callStateSource?.setSubscribed(it) })
-    private var phaseName = "IDLE"
+        observeCalls = { callStateSource?.setSubscribed(it) },
+        phoneLists = Iap2AndroidPhoneLists.session(
+            context.takeIf { profile.id == HeadUnitProfiles.BMW_ID85.id }, ::canSendPhoneLists))
+    @Volatile private var phaseName = "IDLE"
     private val confirmsCredentialIdentification: Boolean
         get() = profile.id == HeadUnitProfiles.BMW_ID6.id || profile.id == HeadUnitProfiles.BMW_ID9.id
     private var phaseStarted = nanoTime()
@@ -235,8 +242,7 @@ class Iap2SenderSession(
     private val bodyDumped = HashSet<Int>()
 
     /** 车机最近一次识别结果（保活期重探按能力清单决定发哪条，不能硬塞）。 */
-    @Volatile
-    private var peerIdentification: Iap2Messages.Identification? = null
+    @Volatile private var peerIdentification: Iap2Messages.Identification? = null
     private var authenticatedAppsV1Early = false
     // Keep the MFi policy across DETECT on this physical socket.
     private var verifiedAppsV1Required = false
@@ -1739,7 +1745,7 @@ class Iap2SenderSession(
             if (remaining <= 0) return null
             serviceControlUpdates()
             val pollMillis = when {
-                channel.hasQueuedHudMessages -> 50L
+                channel.hasQueuedGuardedControl -> 50L
                 nowPlaying.hasFileWork || nowPlaying.metadataUpdatesActive -> Iap2NowPlayingSession.POLL_INTERVAL_MS
                 else -> IDLE_POLL_MILLIS
             }
@@ -1766,6 +1772,8 @@ class Iap2SenderSession(
         parser = Iap2Csm.Parser()
         pendingHudStopOffset = null
         pendingHudStopDeadline = 0L
+        pendingStatusStopOffset = null
+        pendingStatusStopDeadline = 0L
         receivedFrames.clear()
         pendingFrames.clear()
         deferredBmwIdentifications.clear()
@@ -1795,7 +1803,33 @@ class Iap2SenderSession(
 
     private fun serviceControlUpdates() {
         val now = nanoTime() / 1_000_000
-        subscriptions.drain(now).forEach { sendFireAndForget(it.messageId, it.body) }
+        subscriptions.drain(now).forEach { frame ->
+            val phoneList = subscriptions.guardPhoneListReply(frame)
+            if (frame.messageId == Iap2MessageIds.CALL_STATE_UPDATE) {
+                ensureActive("发送 0x4155 前")
+                // Only the control worker may start 0x4155, after dispatching pending STOP messages.
+                if (!channel.queueGuardedControl(Iap2Csm.encode(frame.messageId, frame.body),
+                        canStart = subscriptions.rfcommCallWriteGuard(), ordered = true,
+                        stopMessageId = Iap2MessageIds.STOP_CALL_STATE_UPDATES)) {
+                    ensureCurrentLink()
+                    throw IOException("iAP2 链路在排队 0x4155 时关闭")
+                }
+            } else if (phoneList != null) {
+                ensureActive("发送 0x4171 前")
+                if (!channel.queueGuardedControl(Iap2Csm.encode(frame.messageId, frame.body),
+                        canStart = { nanoTime() / 1_000_000 < phoneList.firstWriteDeadline && phoneList.canStart() },
+                        ordered = true, stopMessageId = 0x4172,
+                        commitStart = {
+                            phoneList.onWritten?.invoke()
+                            true
+                        }, onDiscarded = phoneList.onDiscarded)) {
+                    ensureCurrentLink()
+                    throw IOException("iAP2 链路在排队 0x4171 时关闭")
+                }
+            } else {
+                sendFireAndForget(frame.messageId, frame.body)
+            }
+        }
         if (subscriptions.isAuthenticated) {
             val enabled = navigationEnabled()
             val cue = navigationCue()
@@ -1803,7 +1837,7 @@ class Iap2SenderSession(
             val stopPrefix = parser.pendingFrameOffset?.takeIf { parser.pendingMayBe(STOP_ROUTE_GUIDANCE) }
             if (pendingHudStopOffset != stopPrefix) {
                 pendingHudStopOffset = stopPrefix
-                pendingHudStopDeadline = now + Iap2LinkEngine.RFCOMM_HUD_FRAGMENT_GRACE_MILLIS
+                pendingHudStopDeadline = now + Iap2LinkEngine.RFCOMM_CONTROL_FRAGMENT_GRACE_MILLIS
             }
             val stopIdentified = parser.pendingMessageId == STOP_ROUTE_GUIDANCE
             val fragmentExpired = now >= pendingHudStopDeadline
@@ -1815,13 +1849,20 @@ class Iap2SenderSession(
                 current to if (current) navigationCue() else null
             }).forEach {
                 val frame = it.frame
-                if (!channel.queueHudMessage(Iap2Csm.encode(frame.messageId, frame.body), frame.messageId,
-                        it.canStart, it.commitStart, it.onDiscarded)) {
+                if (!channel.queueGuardedControl(Iap2Csm.encode(frame.messageId, frame.body), it.canStart,
+                        hudMessageId = frame.messageId, commitStart = it.commitStart, onDiscarded = it.onDiscarded)) {
                     ensureCurrentLink()
                     throw IOException("iAP2 链路在排队 0x${frame.messageId.toString(16)} 时关闭")
                 }
             }
-            channel.flushHudMessages(allowHudStart, discardUnstartedHud = stopIdentified && fragmentExpired)
+            val statusPrefixOffset = parser.pendingFrameOffset
+            if (pendingStatusStopOffset != statusPrefixOffset) {
+                pendingStatusStopOffset = statusPrefixOffset
+                pendingStatusStopDeadline = now + Iap2LinkEngine.RFCOMM_CONTROL_FRAGMENT_GRACE_MILLIS
+            }
+            channel.flushGuardedControl(allowHudStart, discardUnstartedHud = stopIdentified && fragmentExpired) { stopId ->
+                statusPrefixOffset != null && now < pendingStatusStopDeadline && parser.pendingMayBeEmpty(stopId)
+            }
         }
         for (index in 0 until 64) {
             val bytes = channel.recvFileTransfer() ?: break
@@ -1836,6 +1877,10 @@ class Iap2SenderSession(
             }
         }
     }
+
+    private fun canSendPhoneLists(): Boolean =
+        phaseName == "MAINTAIN_LINK" && peerIdentification?.let(::isCarPlayProfileB) == true &&
+            receiverAddress?.let(io.github.hypercar.settings.SettingsStore::isCarPaired) == true && channel.isAlive
 
     // ---- 日志 ----
 

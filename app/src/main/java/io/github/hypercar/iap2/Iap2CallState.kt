@@ -69,8 +69,8 @@ internal sealed interface Iap2CallSample {
 
 /** Asynchronous call-state sampling while the transport is subscribed. */
 internal class Iap2CallStateSource(private val fastInitialSample: Boolean = false,
-    private val companionContext: Context? = null) {
-    private class Observation {
+    private val companionContext: Context? = null, private val contactReceiverCurrent: (() -> Boolean)? = null) {
+    private class Observation(val contacts: Iap2CallContacts?) {
         @Volatile var sample: Iap2CallSample = Iap2CallSample.Pending
         @Volatile var mayReadTelecomCalls = false
         var job: Job? = null
@@ -89,7 +89,9 @@ internal class Iap2CallStateSource(private val fastInitialSample: Boolean = fals
     }
 
     private fun startObservation() {
-        val active = Observation()
+        val active = Observation(companionContext?.let { context ->
+            contactReceiverCurrent?.let { current -> Iap2CallContacts(context, current) }
+        })
         observation = active
         active.job = worker.launch {
             val fallback = companionContext?.let(::CellularCallCallbacks)
@@ -118,6 +120,7 @@ internal class Iap2CallStateSource(private val fastInitialSample: Boolean = fals
                     if (!isActive || observation !== active) break
                     active.sample = state?.let { Iap2CallSample.Known(it, startedAt, calls) }
                         ?: fallback?.snapshot(startedAt) ?: Iap2CallSample.Unavailable
+                    active.contacts?.refresh(this, calls, startedAt)
                     val retryNow = retryInitialFailure && state == null
                     retryInitialFailure = false
                     delay(if (retryNow || calls != null) 150 else (startedAt + 1_000 - nowMillis()).coerceAtLeast(0))
@@ -135,6 +138,8 @@ internal class Iap2CallStateSource(private val fastInitialSample: Boolean = fals
         return if (sample is Iap2CallSample.Known && (nowMillis() >= sample.writeDeadline ||
             sample.sourceCurrent?.invoke() == false || telecomCalls != sample.calls)) {
             Iap2CallSample.Unavailable
+        } else if (sample is Iap2CallSample.Known && telecomCalls != null && active.contacts != null) {
+            sample.copy(calls = active.contacts.enrich(telecomCalls, nowMillis()))
         } else sample
     }
 

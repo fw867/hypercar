@@ -877,8 +877,9 @@ object HyperCarRepo {
     internal val carWithHudNavigationAllowed: Boolean get() = hudNavigationAllowed && sessionCarLifeMode
     internal val mapNavigationAllowed: Boolean get() = hasCurrentSession && !sessionCarLifeMode &&
         !SettingsStore.carLifeMode && selfAmapOutputsAvailable
-    internal val carWithInstrumentMapAllowed: Boolean get() = carWithHudNavigationAllowed && sessionCarSource == "carwith"
-    internal val carWithBmwHudTripContinuityAllowed: Boolean get() = carWithInstrumentMapAllowed &&
+    internal val carWithInstrumentMapAllowed: Boolean get() = carWithHudNavigationAllowed &&
+        CarLifeSourcePolicy.allowsInstrumentMap(sessionCarSource, carWithEntries.provider(connectionAttemptId))
+    internal val carWithBmwHudTripContinuityAllowed: Boolean get() = carWithHudNavigationAllowed && sessionCarSource == "carwith" &&
         headUnitProfile.protocolProfileId == HeadUnitProfiles.BMW_ID85.id
     internal val carLifeLinkTripAllowed: Boolean get() = carWithHudNavigationAllowed &&
         CarLifeSourcePolicy.allowsLinkTrip(sessionCarSource, headUnitProfile.protocolProfileId)
@@ -1191,6 +1192,7 @@ object HyperCarRepo {
         sessionHadLink = false
         roundSessionBaseline = iap2?.sessionStartCount ?: 0
         sessionCarSource = SettingsStore.carSource
+        val carWithProvider = if (sessionCarSource == "carwith") StartupRequirements.carWithSourceProvider(context) else null
         clearVideoAssessment()
         sessionSelfCallAudio = CarLifeSourcePolicy.allowsSelfCallAudio(sessionCarSource, SettingsStore.selfCallAudio)
         sessionCallAudioEnabled = sessionSelfCallAudio ||
@@ -1219,7 +1221,7 @@ object HyperCarRepo {
         pendingExtraWifiWake = latestExtraWifiWake
         val moving = discoveryHandoff?.takeIf { source == "manual-retry" && it.successor == null }
         aclEdge?.ticket?.assign(connectionAttemptId)
-        if (sessionCarLifeMode) carWithEntries.begin(connectionAttemptId)
+        if (sessionCarLifeMode) carWithEntries.begin(connectionAttemptId, carWithProvider)
         sessionLive.set(true)
         val inboundPeer = sessionTargetCar() ?: wakePeer ?:
             if (sessionCarLifeMode) connectionDiagnostics.currentAclWakePeer(connectionAttemptId) else null
@@ -2653,6 +2655,13 @@ object HyperCarRepo {
         if (startupIssues.isNotEmpty()) {
             fail("启动条件已变化：${startupIssues.joinToString("；")}")
             return
+        }
+        if (sessionCarSource == "carwith") {
+            val provider = carWithEntries.provider(diagnosticId)
+            if (provider == null || !StartupRequirements.canLaunchCarWith(context, provider)) {
+                fail("本轮车联启动入口已不可用")
+                return
+            }
         }
         val bluetoothPermission = context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -5698,7 +5707,9 @@ object HyperCarRepo {
                 if (!sessionLive.get() || connectionAttemptId != attempt || !sessionCarLifeMode) return@launch
                 val reason = if (startup) "源端 CMD 持续拒绝连接" else "收到车机显示尺寸或帧率声明"
                 log("CARWITH-START: $reason，处理本机车联入口 attempt=$attempt")
-                log("CARWITH-START: attempt=$attempt " + if (sessionSystemCarLife) waitForSystemCarLife(ctx,attempt) else launchCarWith(ctx, attempt))
+                val result = if (sessionSystemCarLife) waitForSystemCarLife(ctx, attempt)
+                    else launchCarWith(ctx, attempt)
+                log("CARWITH-START: attempt=$attempt $result")
             }
         }
 
@@ -7049,7 +7060,8 @@ object HyperCarRepo {
         // Known-Wi-Fi wakes run before resumeKnownCarNetwork populates wifiReceiverMac.
         val profile = headUnitProfile.protocolProfileId
         val systemCarLife = sessionSystemCarLife
-        if (!systemCarLife && ShizukuTools.isReady) scope.launch {
+        val provider = carWithEntries.provider(diagnosticId)
+        if (provider == CarWithSourceProvider.Xiaomi && ShizukuTools.isReady) scope.launch {
             val result = io.github.hypercar.spike.SpikeShell.connect(context)
             if (current()) {
                 io.github.hypercar.core.CarWithInstrumentMap.refresh()
@@ -7132,11 +7144,12 @@ object HyperCarRepo {
                 if (!current()) return@launch
                 log("CARWITH: 车联守候与接收服务就绪；启动源端 attempt=$diagnosticId；独立保持至本轮连接结束")
                 val launchTime = System.currentTimeMillis()
-                val result = if (sessionSystemCarLife) waitForSystemCarLife(context,diagnosticId) else launchCarWith(context, diagnosticId)
+                val result = if (systemCarLife) waitForSystemCarLife(context, diagnosticId)
+                    else launchCarWith(context, diagnosticId)
                 if (!current()) return@launch
                 val version = runCatching {
-                    val pkg=if (sessionSystemCarLife) StartupRequirements.systemCarLifePackage(context) else StartupRequirements.CARWITH_PACKAGE
-                    if (sessionSystemCarLife) {
+                    val pkg = if (systemCarLife) StartupRequirements.systemCarLifePackage(context) else provider?.packageName
+                    if (systemCarLife) {
                         val installed=StartupRequirements.SYSTEM_CARLIFE_PACKAGES.mapNotNull { candidate ->
                             runCatching { context.packageManager.getPackageInfo(candidate,0).let { info ->
                                 "$candidate=${info.versionName}/${info.longVersionCode}"
@@ -7148,7 +7161,7 @@ object HyperCarRepo {
                 }.getOrDefault("unknown")
                 log("CARWITH-START: attempt=$diagnosticId version=$version $result")
                 kotlinx.coroutines.delay(6_000)
-                if (current()) CarWithStartupDiagnostics.collect(launchTime) { evidence ->
+                if (current()) CarWithStartupDiagnostics.collect(launchTime, provider) { evidence ->
                     if (current()) log("CARWITH-START: attempt=$diagnosticId $evidence")
                 }
             } catch (cancelled: CancellationException) {
@@ -7172,8 +7185,7 @@ object HyperCarRepo {
      * 就能启动，不需要 adb 客户端，也不需要系统签名/root）。CarWith 会自己建显示与编码器，
      * 并在本机开 CarLife 端口（7240/8240/9240/9340）；Rust 引擎随即主动拨号接管。
      *
-     * 前提：装了 CarWith（com.miui.carlink）；MIUI「后台弹出界面」需允许，
-     * 否则入口会被静默丢弃（7240 一直 ECONNREFUSED）。不再检查/冻结任何包。
+     * 每轮固定使用启动时选定的小米或 OPPO 入口。
      */
 
     /** A system engine owns its WLAN waiting page; relaunching it can close live ports. */
@@ -7185,9 +7197,15 @@ object HyperCarRepo {
         return message
     }
 
-    internal suspend fun launchCarWith(ctx: Context, attempt: Long, entries: CarWithEntryGate = carWithEntries): String {
+    internal suspend fun launchCarWith(
+        ctx: Context,
+        attempt: Long,
+        entries: CarWithEntryGate = carWithEntries,
+    ): String {
+        val provider = entries.provider(attempt) ?: return "本轮没有可启动的 CarWith 或 Car+ 入口"
+        if (!StartupRequirements.canLaunchCarWith(ctx, provider)) return "${provider.label} 启动入口已不可用"
         // Do not probe 7240 with a disposable client: it consumes a real CarLife connection.
-        val comp = "com.miui.carlink/com.miui.carlink.castfwk.usb.CarlifeAdbActivity"
+        val comp = provider.component
         var shellStatus = "Shizuku 未就绪"
         val launched = entries.launch(attempt, shell = {
             if (!ShizukuTools.isReady) return@launch false
@@ -7199,7 +7217,7 @@ object HyperCarRepo {
         }, fallback = {
             shellStatus += runCatching {
                 ctx.startActivity(android.content.Intent().setComponent(
-                    android.content.ComponentName("com.miui.carlink", "com.miui.carlink.castfwk.usb.CarlifeAdbActivity"))
+                    android.content.ComponentName(provider.packageName, provider.activityName))
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 "；startActivity($comp) 已调用"
             }.getOrElse { "；startActivity($comp) 失败 ${it.javaClass.simpleName}" }

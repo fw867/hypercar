@@ -1,0 +1,201 @@
+package io.github.hypercar.iap2
+
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+
+internal const val IAP2_RECENTS = 1
+internal const val IAP2_FAVORITES = 6
+internal const val IAP2_PHONE_LIST_LIMIT = 20
+
+internal data class Iap2PhoneListEntry(
+    val number: String, val name: String, val type: Int = 0, val timestamp: Long = 0, val duration: Long = 0,
+    val contact: Iap2ContactFields? = null,
+)
+
+/** Null means unavailable. An empty list is a successful read with no records. */
+internal data class Iap2PhoneLists(
+    val recents: List<Iap2PhoneListEntry>? = null, val favorites: List<Iap2PhoneListEntry>? = null,
+)
+
+internal class Iap2PhoneListSubscription(
+    private val read: ((Set<Int>) -> Iap2PhoneLists)? = null,
+    private val access: () -> Set<Int> = { if (read == null) emptySet() else setOf(IAP2_RECENTS, IAP2_FAVORITES) },
+    private val submit: (Runnable) -> Unit = worker::execute,
+) {
+    private data class Request(
+        val flags: Set<Int>, val groups: Map<Int, Set<Int>>, val counts: Map<Int, Int>, val combine: Boolean,
+    )
+
+    private data class Sample(val access: Set<Int>, val lists: Iap2PhoneLists)
+    private data class Reply(val frame: Iap2Csm.Frame, val available: Set<Int>, val deadline: Long)
+    private data class Encoded(val body: ByteArray, val hasContactFields: Boolean)
+
+    private var request: Request? = null
+    private var generation = 0L
+    private var reading = false
+    private var sample: Sample? = null
+    private var nextReadAt = 0L
+    private var nextCheckAt = 0L
+    private var firstPollAt: Long? = null
+    private var sent: ByteArray? = null
+    @Volatile private var queued: Reply? = null
+
+    @Synchronized fun start(body: ByteArray): Boolean {
+        val fields = Iap2Csm.parseParams(body)
+        if (fields.sumOf { it.value.size + Iap2Csm.PARAM_HEADER_BYTES } != body.size) return false
+        val byId = fields.groupBy { it.id }
+        val flags = LISTS.filterTo(linkedSetOf()) { it in byId }
+        val groups = flags.mapNotNull { id ->
+            val group = byId[id]?.singleOrNull()?.value ?: return@mapNotNull null
+            val selectors = Iap2Csm.parseParams(group)
+            if (selectors.any { it.value.isNotEmpty() } || selectors.size * Iap2Csm.PARAM_HEADER_BYTES != group.size)
+                null else id to selectors.mapTo(mutableSetOf()) { it.id }
+        }.toMap()
+        fun count(id: Int): Int {
+            val limit = byId[id]?.singleOrNull()?.value?.takeIf { it.size == 2 }?.let {
+                ((it[0].toInt() and 255) shl 8) or (it[1].toInt() and 255)
+            }
+            return limit?.takeIf { it > 0 }?.coerceAtMost(IAP2_PHONE_LIST_LIMIT) ?: IAP2_PHONE_LIST_LIMIT
+        }
+        stop()
+        request = Request(flags, groups, mapOf(IAP2_RECENTS to count(3), IAP2_FAVORITES to count(8)),
+            combine = byId[4]?.singleOrNull()?.value?.singleOrNull() != 0.toByte())
+        return true
+    }
+
+    @Synchronized fun stop() {
+        generation++
+        request = null
+        sample = null
+        sent = null
+        queued = null
+        firstPollAt = null
+        nextReadAt = 0L
+        nextCheckAt = 0L
+    }
+
+    @Synchronized fun drain(now: Long): Iap2Csm.Frame? {
+        val requested = request ?: return null
+        if (queued != null || now < nextCheckAt) return null
+        nextCheckAt = now + if (sent == null) 0 else CHECK_MILLIS
+        val granted = access()
+        val allowed = granted.intersect(requested.groups.keys)
+        if (sample?.let { it.access != granted } == true) {
+            sample = null
+            nextReadAt = 0L
+        }
+        val reader = read
+        val began = firstPollAt ?: now.also { firstPollAt = it }
+        if (reader != null && allowed.isNotEmpty()) {
+            if (!reading && now >= nextReadAt) {
+                val expected = generation
+                reading = true
+                nextReadAt = now + REFRESH_MILLIS
+                try {
+                    submit(Runnable {
+                        val lists = runCatching { reader(allowed) }.getOrElse { Iap2PhoneLists() }
+                        synchronized(this) {
+                            reading = false
+                            if (generation == expected) sample = Sample(granted, lists)
+                        }
+                    })
+                } catch (_: RejectedExecutionException) {
+                    reading = false
+                    nextReadAt = now + CHECK_MILLIS
+                }
+            }
+            if (sample == null && now - began < FIRST_READ_MILLIS) return null
+        }
+        val current = sample?.takeIf { it.access == granted }?.lists
+        val recent = current?.recents?.takeIf { IAP2_RECENTS in allowed }
+        val favorites = current?.favorites?.takeIf { IAP2_FAVORITES in allowed }
+        val encoded = encode(requested, recent, favorites, IAP2_FAVORITES in granted)
+        val body = encoded.body
+        if (sent?.contentEquals(body) == true) return null
+        val frame = Iap2Csm.Frame(0x4171, body)
+        if (read != null) {
+            val available = buildSet {
+                if (recent != null) add(IAP2_RECENTS)
+                if (favorites != null || encoded.hasContactFields) add(IAP2_FAVORITES)
+            }
+            queued = Reply(frame, available, now + REFRESH_MILLIS)
+        } else sent = body
+        return frame
+    }
+
+    fun guard(frame: Iap2Csm.Frame): Iap2QueuedControl? {
+        val reply = queued?.takeIf { it.frame === frame } ?: return null
+        val current = {
+            queued === reply && (reply.available.isEmpty() || access().containsAll(reply.available)) && queued === reply
+        }
+        return Iap2QueuedControl(frame, canStart = current, liveSourceAllowsFirstWrite = current,
+            firstWriteDeadline = reply.deadline,
+            onWritten = { finish(reply, written = true) }, onDiscarded = { finish(reply, written = false) })
+    }
+
+    @Synchronized private fun finish(reply: Reply, written: Boolean) {
+        if (queued !== reply) return
+        if (written) sent = reply.frame.body
+        else nextCheckAt = 0
+        queued = null
+    }
+
+    private fun encode(request: Request, recent: List<Iap2PhoneListEntry>?, favorites: List<Iap2PhoneListEntry>?,
+        mayShareContacts: Boolean): Encoded {
+        var hasContactFields = false
+        val body = buildList {
+            for (id in LISTS) {
+                if (id !in request.flags) continue
+                val recents = id == IAP2_RECENTS
+                val rows = if (recents) recent else favorites
+                add(Iap2Csm.u8(if (recents) 0 else 5, if (rows == null) 0 else 1))
+                if (rows == null) continue
+                val selected = request.groups.getValue(id)
+                val groups = if (recents && request.combine)
+                    rows.groupBy { row -> (iap2ContactNumberKey(row.number) ?: row.number) to row.type }.values
+                else rows.map(::listOf)
+                var bytes = 0
+                var count = 0
+                for (entries in groups.take(request.counts.getValue(id))) {
+                    val row = entries.first()
+                    val contact = if (mayShareContacts) entries.map { it.contact }.distinct().singleOrNull() else null
+                    val label = contact?.label?.takeIf { 3 in selected }
+                    val addressBookId = contact?.addressBookId?.takeIf { 4 in selected }
+                    val fields = Iap2Csm.u16(0, count) +
+                        Iap2Csm.string(1, safeText(row.number, 48)) +
+                        Iap2Csm.string(2, safeText(row.name.ifBlank { row.number }, 64)) +
+                        (label?.let { Iap2Csm.string(3, it) } ?: byteArrayOf()) +
+                        (addressBookId?.let { Iap2Csm.string(4, it) } ?: byteArrayOf()) + Iap2Csm.u8(5, 1) +
+                        (if (!recents) byteArrayOf() else Iap2Csm.u8(6, row.type) +
+                            (if (7 in selected) Iap2Csm.u64(7, row.timestamp) else byteArrayOf()) +
+                            (if (8 in selected && entries.size == 1) Iap2Csm.u32(8, row.duration) else byteArrayOf()) +
+                            Iap2Csm.u8(9, entries.size.coerceAtMost(255)))
+                    val encoded = Iap2Csm.group(id, fields)
+                    if (bytes + encoded.size > LIST_BYTE_BUDGET) break
+                    add(encoded)
+                    hasContactFields = hasContactFields || label != null || addressBookId != null
+                    bytes += encoded.size
+                    count++
+                }
+                add(Iap2Csm.u16(if (recents) 2 else 7, count))
+            }
+        }.fold(byteArrayOf(), ByteArray::plus)
+        return Encoded(body, hasContactFields)
+    }
+
+    private fun safeText(value: String, limit: Int): String =
+        value.filterNot(Char::isISOControl).take(limit).trimEnd { it.isHighSurrogate() }
+
+    private companion object {
+        val LISTS = listOf(IAP2_RECENTS, IAP2_FAVORITES)
+        const val FIRST_READ_MILLIS = 1_500L
+        const val CHECK_MILLIS = 250L
+        const val REFRESH_MILLIS = 5_000L
+        const val LIST_BYTE_BUDGET = 1_800
+        val worker = ThreadPoolExecutor(0, 2, 30, TimeUnit.SECONDS, SynchronousQueue()) { task ->
+            Thread(task, "iap2-phone-lists").apply { isDaemon = true }
+        }
+    }
+}

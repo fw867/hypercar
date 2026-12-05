@@ -13,6 +13,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WifiIap2ProtocolTest {
+    @Test fun dtmfPreservesFirstIngressAcrossRawLinkAndControlMessageFragments() {
+        for (splitControlMessage in listOf(false, true)) {
+            val car = Car(profileId = "bmw_id85")
+            car.ready()
+            val body = Iap2Csm.encode(0x4161, Iap2Csm.u8(0, 11))
+            fun controlLinkPacket(payload: ByteArray) = packet(0x40, ++car.sequence, car.ack, car.controlSession, payload)
+            val (first, remaining) = if (splitControlMessage) {
+                controlLinkPacket(body.copyOfRange(0, 6)) to controlLinkPacket(body.copyOfRange(6, body.size))
+            } else {
+                val wire = controlLinkPacket(body)
+                wire.copyOfRange(0, 10) to wire.copyOfRange(10, wire.size)
+            }
+
+            car.time = 100
+            car.feed(first, eventChannel = true)
+            assertTrue(car.callCommands.isEmpty())
+            car.time = 300
+            car.feed(remaining, eventChannel = true)
+
+            val command = car.callCommands.single()
+            assertEquals(Iap2CallCommand.Dtmf(null, '#'), command.command)
+            assertEquals(100L, command.firstIngressAtMillis)
+            assertFalse(Iap2DtmfCallScope(changedAtMillis = 200).accepts(command.firstIngressAtMillis, car.time))
+            assertTrue(command.current())
+            car.protocol.end()
+            assertFalse(command.current())
+        }
+    }
+
     @Test fun partialHudStopHoldsNewRoutePacketsUntilTheComponentIsKnown() {
         val car = Car(profileId = "bmw_id85")
         car.ready(Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2)))
@@ -515,6 +544,9 @@ class WifiIap2ProtocolTest {
         assertEquals(0x80, split(output.copyOfRange(6, output.size)).single().control)
     }
     private data class Wire(val control: Int, val seq: Int, val ack: Int, val session: Int, val body: ByteArray)
+    private data class ReceivedCallCommand(val command: Iap2CallCommand, val firstIngressAtMillis: Long,
+        val current: () -> Boolean)
+
     private fun packet(control: Int, seq: Int, ack: Int, session: Int = 0, body: ByteArray = byteArrayOf()): ByteArray {
         val len = 9 + if (body.isEmpty()) 0 else body.size + 1
         val header = byteArrayOf(0xff.toByte(), 0x5a, (len shr 8).toByte(), len.toByte(), control.toByte(), seq.toByte(), ack.toByte(), session.toByte(), 0)
@@ -546,6 +578,7 @@ class WifiIap2ProtocolTest {
         val logs = mutableListOf<String>()
         val mediaKeys = mutableListOf<Int>()
         val mediaKeyAuthorizations = mutableListOf<() -> Boolean>()
+        val callCommands = mutableListOf<ReceivedCallCommand>()
         var authenticationOutput = emptyList<Iap2Csm.Frame>()
         var nowPlaying = Iap2NowPlaying()
         var callSample: Iap2CallSample = Iap2CallSample.Known(Iap2CallState.DISCONNECTED)
@@ -574,7 +607,9 @@ class WifiIap2ProtocolTest {
                 (callSample as? Iap2CallSample.Known)?.let {
                     if (it.startedAt == null) it.copy(startedAt = time) else it
                 } ?: callSample
-            }, callClock = { time },
+            }, callClock = { time }, onCallCommand = { command, firstIngressAtMillis, current ->
+                callCommands += ReceivedCallCommand(command, firstIngressAtMillis, current)
+            },
             onTransportReady = { ready, _ ->
                 transportReadiness.add(ready)
                 !ready || acceptReadiness
@@ -2048,6 +2083,40 @@ class WifiIap2ProtocolTest {
         val resumed = split(output.toByteArray()).single()
         assertArrayEquals(hud, resumed.body)
         assertEquals((earlier.single().seq + 1) and 0xff, resumed.seq)
+    }
+
+    @Test fun rfcommDefersAnUnsentCallReportUntilThePendingStopCanBeHandled() {
+        val engine = Iap2LinkEngine(rfcommHudWriteFeedback = true, rfcommWriteFeedback = true)
+        openHudTestLink(engine, managed = true)
+        val transport = RfcommTransport(Closeable { fail("a pending read should not close RFCOMM") })
+        val calls = Iap2StatusSubscriptions()
+        calls.authenticated()
+        assertTrue(calls.handle(Iap2Csm.Frame(0x4154, byteArrayOf())))
+        val report = Iap2Csm.encode(0x4155, Iap2Csm.u8(2, 0))
+        val preceding = Iap2Csm.encode(0x4c01, byteArrayOf())
+        assertTrue(engine.sendControl(preceding, 4, awaitAck = false))
+        assertTrue(engine.queueBulkControl(report, false, 0, calls.rfcommCallWriteGuard(), ordered = true))
+        engine.flushBulkControl(4, 8)
+
+        val output = ByteArrayOutputStream()
+        transport.writeOutput(engine) { bytes ->
+            output.write(bytes)
+            transport.setSocketReadPending(true)
+        }
+        val sentBeforeStop = split(output.toByteArray()).single()
+        assertArrayEquals(preceding, sentBeforeStop.body)
+        assertTrue(engine.hasBulkControl)
+
+        assertTrue(calls.handle(Iap2Csm.Frame(0x4156, byteArrayOf())))
+        transport.setSocketReadPending(false)
+        engine.discardUnstartedBulkControl()
+        assertFalse(engine.hasBulkControl)
+        output.reset()
+        assertTrue(engine.sendControl(preceding, 5, awaitAck = false))
+        transport.writeOutput(engine, output::write)
+        val afterStop = split(output.toByteArray()).single()
+        assertArrayEquals(preceding, afterStop.body)
+        assertEquals((sentBeforeStop.seq + 1) and 0xff, afterStop.seq)
     }
 
     @Test fun rfcommLocalStopImmediatelyAbortsAnAdmittedFirstHudByte() {

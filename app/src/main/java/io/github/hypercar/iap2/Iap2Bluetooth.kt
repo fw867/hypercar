@@ -1514,20 +1514,24 @@ private class RfcommLinkChannel(
         }
     }
 
-    override val hasQueuedHudMessages: Boolean get() = synchronized(lock) { engine.hasBulkControl }
+    override val hasQueuedHudMessages: Boolean get() = synchronized(lock) { engine.hasHudControl }
+    override val hasQueuedGuardedControl: Boolean get() = synchronized(lock) { engine.hasBulkControl }
 
-    override fun queueHudMessage(
-        bytes: ByteArray, messageId: Int, canStart: () -> Boolean, commitStart: (() -> Boolean)?,
-        onDiscarded: (() -> Unit)?,
+    override fun queueGuardedControl(
+        bytes: ByteArray, canStart: () -> Boolean, hudMessageId: Int, ordered: Boolean,
+        commitStart: (() -> Boolean)?, onDiscarded: (() -> Unit)?, stopMessageId: Int,
     ): Boolean = synchronized(lock) {
-        workerCanSendLocked() && engine.queueBulkControl(bytes, awaitAck = false, messageId, canStart, commitStart,
-            onDiscarded = onDiscarded)
+        workerCanSendLocked() && engine.queueBulkControl(bytes, awaitAck = false, hudMessageId, canStart, commitStart,
+            onDiscarded = onDiscarded, ordered = ordered, rfcommStopMessageId = stopMessageId)
     }
 
-    override fun flushHudMessages(allowHudStart: Boolean, discardUnstartedHud: Boolean) = synchronized(lock) {
+    override fun flushGuardedControl(
+        allowHudStart: Boolean, discardUnstartedHud: Boolean, isStatusStopPending: (Int) -> Boolean,
+    ) = synchronized(lock) {
         if (!workerCanSendLocked()) return@synchronized
         engine.discardUnstartedBulkControl(discardHud = discardUnstartedHud)
-        engine.flushBulkControl(nowMillis(), 8, allowBulkStart = controls.isEmpty(), allowHudStart = allowHudStart)
+        engine.flushBulkControl(nowMillis(), 8, allowBulkStart = controls.isEmpty(), allowHudStart = allowHudStart,
+            isRfcommStopPending = isStatusStopPending)
         drainOutputLocked()
     }
 

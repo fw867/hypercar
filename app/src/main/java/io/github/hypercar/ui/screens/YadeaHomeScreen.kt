@@ -4,7 +4,6 @@ import android.Manifest
 import androidx.compose.ui.res.stringResource
 import io.github.hypercar.R
 import android.content.pm.PackageManager
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -46,7 +45,6 @@ import io.github.hypercar.net.SpecifierPermissions
 import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.StartupReadiness
-import io.github.hypercar.session.StartupRequirements
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.yadea.YadeaAp
@@ -109,7 +107,7 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
         }
     }
     val sourceAvailable = when (source) {
-        YadeaSource.CarWith -> startup.carWithInstalled
+        YadeaSource.CarWith -> startup.carWithSourceProvider != null
         YadeaSource.SystemCarLife -> source.installed(context)
         YadeaSource.SelfDraw -> source.installed(context)
         null -> false
@@ -117,6 +115,7 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
     val startBlocked = when {
         source == null -> stringResource(R.string.phone_choose_dashboard_source)
         !sourceAvailable && source == YadeaSource.SelfDraw -> stringResource(R.string.phone_yadea_require_shizuku)
+        !sourceAvailable && source == YadeaSource.CarWith -> stringResource(R.string.phone_carwith_unavailable)
         !sourceAvailable -> stringResource(R.string.phone_dashboard_source_unavailable, source.title.localizedStatus())
         mode == YadeaConnectionMode.Manual && !YadeaProjectionService.isValidInstrumentIp(host) ->
             stringResource(R.string.phone_set_dashboard_address)
@@ -150,11 +149,7 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
             onStopClick = YadeaProjectionService::stop,
         )
         if (state.awaitingSystemCarLife) {
-            CapsuleButton(stringResource(R.string.phone_open_vehicle_connectivity), modifier = Modifier.fillMaxWidth(), filled = false, onClick = {
-                if (!StartupRequirements.openSystemCarLife(context)) {
-                    Toast.makeText(context, context.getString(R.string.phone_open_wireless_carlife_manually), Toast.LENGTH_LONG).show()
-                }
-            })
+            SystemCarLifeSettingsShortcut(enabled = true, showFallback = true, filled = false)
         }
     }
 

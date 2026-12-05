@@ -52,6 +52,9 @@
     <uses-permission android:name="android.permission.MANAGE_ONGOING_CALLS" tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.CALL_PHONE" />
+    <!-- Optional access for the paired BMW's iAP2 favorites and recents subscriptions. -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
     <!-- 语音助手/音频采集（预留）：本机自采音频供后续推流链路使用，
          当前仅声明权限，不采集任何音频。 -->
@@ -72,11 +75,16 @@
         </intent>
         <intent><action android:name="android.speech.RecognitionService" /></intent>
         <package android:name="com.miui.carlink" />
+        <package android:name="com.oplus.ocar" />
+        <package android:name="com.vivo.carlauncher" />
+        <package android:name="com.vivo.car.networking" />
+        <package android:name="com.baidu.carlife.vivo" />
         <package android:name="com.android.incallui" />
         <package android:name="com.samsung.android.carlink" />
         <package android:name="com.samsung.android.smartcarlink" />
         <package android:name="com.baidu.carlife.samsung" />
         <package android:name="com.baidu.carlife.honor" />
+        <package android:name="com.hihonor.auto" />
         <package android:name="com.baidu.carlife" />
         <package android:name="com.miui.voiceassist" />
         <package android:name="moe.shizuku.privileged.api" />

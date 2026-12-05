@@ -64,7 +64,8 @@ private fun String.exactStatus(strings: StatusStrings): String? {
         "开启手机 Wi-Fi" -> R.string.status_enable_wifi
         "开启系统定位服务" -> R.string.status_enable_location
         "安装、启动 Shizuku 并授权 HyperCar" -> R.string.status_enable_shizuku
-        "安装并启用系统 CarWith（com.miui.carlink）" -> R.string.status_enable_carwith
+        "安装并启用系统 CarWith 或 Car+" -> R.string.status_enable_carwith
+        "本轮车联启动入口已不可用" -> R.string.status_vehicle_projection_entry_unavailable
         "选择车机画面来源" -> R.string.status_source
         "允许悬浮窗权限，以便上车自动唤醒" -> R.string.status_enable_overlay
         "授予附近设备权限（蓝牙与 Wi-Fi）" -> R.string.status_perm_near
@@ -134,6 +135,7 @@ private fun String.exactStatus(strings: StatusStrings): String? {
         "正在连接投屏端口 TCP 8888…" -> R.string.status_tcp_connect
         "请在手机车联中打开 CarLife+ 无线连接，然后返回此页。" -> R.string.status_open_carlife
         "正在启动 CarWith…" -> R.string.status_start_carwith
+        "正在启动 Car+…" -> R.string.status_start_car_plus
         "导航画面已断开，正在等待恢复…" -> R.string.status_wait_nav
         "导航来源已关闭" -> R.string.status_nav_closed
         "仪表网络已断开" -> R.string.status_network_lost

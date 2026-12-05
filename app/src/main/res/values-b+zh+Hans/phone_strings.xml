@@ -192,7 +192,7 @@
     <string name="phone_performance_source_pending">"自绘画面未就绪"</string>
     <string name="phone_performance_hardware_estimate">"按手机编解码能力与车机要求预估"</string>
     <string name="phone_carlife_projection_works_without_shizuku">"CarLife+ 投屏无需 Shizuku"</string>
-    <string name="phone_carwith_works_without_shizuku">"CarWith 无需 Shizuku"</string>
+    <string name="phone_carwith_works_without_shizuku">"%1$s 无需 Shizuku"</string>
     <string name="phone_hypercar_requires_shizuku">"自绘 UI 必须安装、启动并授权"</string>
     <string name="phone_streaming_assessment_and_connection_guide">"评估与连接说明"</string>
     <string name="phone_head_unit_summary">"车机：%1$s"</string>
@@ -200,6 +200,7 @@
     <string name="phone_show_first_time_connection_steps">"查看首次连接步骤"</string>
     <string name="phone_guide_hypercar_source">"自绘界面需要在手机上启动 Shizuku，再回 HyperCar 授权。"</string>
     <string name="phone_guide_carwith_source">"CarWith 需要支持并已启用系统 CarWith 的小米手机。请在手机「设置 → 更多连接 → CarWith → CarLife 连接」中下载并安装 CarLife+ 插件，再开始配对。"</string>
+    <string name="phone_guide_car_plus_source">"在支持 Car+ 的 OPPO 手机中启用系统 Car+。连接时 HyperCar 会打开 Car+。"</string>
     <string name="phone_guide_carlife_source">"CarLife+ 需要手机自带支持无线连接的 CarLife+ 车联功能。"</string>
     <string name="phone_guide_choose_source">"根据手机支持情况选择自绘界面、CarWith（需小米手机）或 CarLife+，并完成首页提示的设置。"</string>
     <string name="phone_carlife_wireless_tip">"另外，在手机自带车联中打开 CarLife+ 无线连接，点开始连接并保持等待。"</string>
@@ -295,6 +296,8 @@
     <string name="phone_granted_system_call_controls_available">"已授予 · 支持系统通话控制"</string>
     <string name="phone_granted_system_call_controls_unavailable">"已授予 · 系统通话控制未授权"</string>
     <string name="phone_system_permission_settings">"系统权限页"</string>
+    <string name="phone_car_lists">"宝马最近通话和收藏"</string>
+    <string name="phone_car_lists_partial">"部分已授权"</string>
     <string name="phone_open">"打开"</string>
     <string name="phone_system_settings_state_hint">"自启动、电池白名单属系统专有设置，部分系统不提供查询接口，显示「去设置」不代表未开启。"</string>
     <string name="phone_no_head_unit_selected">"未指定车机"</string>
@@ -336,7 +339,7 @@
     <string name="phone_prefer_aac">"AAC优先"</string>
     <string name="phone_audio_format_hint">"自动保留已验证的 PCM；ID9 按能力选择。AAC 优先需车机声明支持，下次连接生效。"</string>
     <string name="phone_separate_navigation_audio_channel">"导航独立声道"</string>
-    <string name="phone_navigation_audio_hint">"如果导航后音乐无声，请关闭此开关。关闭后导航与音乐混音，播报时压低音乐。下次连接生效。"</string>
+    <string name="phone_navigation_audio_hint">"默认关闭，导航与音乐混音，播报时压低音乐。如开启后出现音乐无声，请关闭此开关。下次连接生效。"</string>
     <string name="phone_just_now">"刚刚"</string>
     <string name="phone_minutes_ago">"%1$s 分钟前"</string>
     <string name="phone_hours_ago">"%1$s 小时前"</string>
@@ -347,10 +350,10 @@
     <string name="phone_hypercar_interface">"自绘界面"</string>
     <string name="phone_disconnect_to_switch_projection_sources">"断开连接后可切换画面来源。"</string>
     <string name="phone_carlife_wireless_instructions">"在手机车联中打开 CarLife+ 的无线连接并开始连接，保持页面等待，HyperCar 会自动接入。"</string>
-    <string name="phone_carwith_scaling_hint">"CarWith 画面按车机屏幕自动换算并按需拉伸，源画面最高 2560×2560，无需手动设置。"</string>
+    <string name="phone_carwith_scaling_hint">"%1$s 画面按车机屏幕自动换算并按需拉伸，源画面最高 2560×2560，无需手动设置。"</string>
     <string name="phone_hypercar_authorization_needed">"自绘 UI 需先在「权限与后台」完成 Shizuku 授权。"</string>
     <string name="phone_hypercar_display_hint">"自绘 UI 使用下方显示设置。"</string>
-    <string name="phone_carwith_unavailable">"未安装系统 CarWith，此选项不可用。"</string>
+    <string name="phone_carwith_unavailable">"启用系统 CarWith 或 Car+ 后可使用此画面来源。"</string>
     <string name="phone_disconnect_to_change_source">"请先断开当前会话，再切换画面来源"</string>
     <string name="phone_hypercar_head_unit_interface">"自绘车机 UI"</string>
     <string name="phone_hypercar_source_summary">"地图与音乐界面，需要 Shizuku 已启动并授权。"</string>
@@ -365,11 +368,10 @@
     <string name="phone_open_shizuku">"打开 Shizuku，启动服务"</string>
     <string name="phone_request_shizuku_authorization">"申请 Shizuku 授权"</string>
     <string name="phone_check_authorization_again">"重新检查授权"</string>
-    <string name="phone_carwith_mode">"CarWith 模式"</string>
-    <string name="phone_carwith_available_hint">"已检测到系统 CarWith，无需 Shizuku。未授权 Shizuku 时，入网或蓝牙可发现可能需要按系统提示确认。"</string>
-    <string name="phone_carwith_unavailable_hint">"未检测到可用的系统 CarWith（com.miui.carlink），当前设备无法选择此模式。"</string>
-    <string name="phone_carwith_selected">"已选择 CarWith"</string>
-    <string name="phone_select_carwith">"选择 CarWith"</string>
+    <string name="phone_carwith_mode">"%1$s 模式"</string>
+    <string name="phone_carwith_available_hint">"已检测到 %1$s，无需 Shizuku。未授权 Shizuku 时，入网或蓝牙可发现可能需要按系统提示确认。"</string>
+    <string name="phone_carwith_selected">"已选择 %1$s"</string>
+    <string name="phone_select_carwith">"选择 %1$s"</string>
     <string name="phone_phone_carlife">"手机 CarLife+"</string>
     <string name="phone_carlife_source_instructions">"通过三星车联、荣耀车联等手机自带的 CarLife+ 投屏，投屏无需 Shizuku。请在手机车联中打开无线连接并开始连接，保持页面等待。"</string>
     <string name="phone_carlife_selected">"已选择 CarLife+"</string>
@@ -380,6 +382,13 @@
     <string name="phone_carlife_calls_experimental">"CarLife+ 车机通话（实验）"</string>
     <string name="phone_carlife_calls_hint">"使用车机扬声器和麦克风进行蜂窝通话。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_open_vehicle_connectivity">"打开手机车联"</string>
+    <string name="phone_open_jovi_wireless">"打开 Jovi 无线连接页"</string>
+    <string name="phone_jovi_wireless_instructions">"在 Jovi 智能车载中选择「百度 CarLife+ Wi-Fi Direct」，再点「开始连接」。"</string>
+    <string name="phone_open_honor_wireless">"打开荣耀车联无线连接页"</string>
+    <string name="phone_honor_wireless_instructions">"在荣耀车联中打开「无线 WLAN 连接」，再点「开始连接」。"</string>
+    <string name="phone_wireless_carlife_manual_title">"手动连接 CarLife+"</string>
+    <string name="phone_jovi_wireless_manually">"打开手机「设置 → 更多连接（或其他网络与连接）→ 智能车载」，在「连接车辆」或「通用连接方式」中选择「百度 CarLife+ Wi-Fi Direct」，再点「开始连接」。"</string>
+    <string name="phone_honor_wireless_manually">"打开手机「设置 → 更多连接 → 荣耀车联 → 连接车辆」，在「通用连接方式」中选择「我的车支持 CarLife」，打开「无线 WLAN 连接」，再点「开始连接」。"</string>
     <string name="phone_open_wireless_carlife_manually">"请手动打开手机车联中的 CarLife+ 无线连接页"</string>
     <string name="phone_carwith_shortcut_unavailable">"无法打开 CarWith 设置，请从系统设置中进入。"</string>
     <string name="phone_carwith_shortcut_blocked">"系统限制打开 CarWith 设置，请从系统设置中进入。"</string>

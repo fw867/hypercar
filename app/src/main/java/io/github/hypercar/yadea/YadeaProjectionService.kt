@@ -25,6 +25,7 @@ import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.carui.CarUiCaster
 import io.github.hypercar.session.CarWithEntryGate
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.session.StartupRequirements
 import io.github.hypercar.settings.ProjectionTarget
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.ui.MainActivity
@@ -266,7 +267,14 @@ class YadeaProjectionService : Service() {
             var manualPing: YadeaInstrumentNetwork.Ping? = null
             try {
                 if (stopping.get()) return null
-                if (!source.installed(this@YadeaProjectionService)) error("本机未安装或未启用 ${source.title}")
+                val provider = if (source == YadeaSource.CarWith) {
+                    StartupRequirements.carWithSourceProvider(this@YadeaProjectionService)
+                        ?: error(getString(R.string.phone_carwith_unavailable))
+                } else {
+                    if (!source.installed(this@YadeaProjectionService)) error("本机未安装或未启用 ${source.title}")
+                    null
+                }
+                val sourceTitle = provider?.label ?: source.title
                 owner = HyperCarRepo.claimYadeaSource()
                 if (owner == 0L) error("请先结束当前 CarPlay 会话")
                 if (stopping.get()) return outcome
@@ -335,13 +343,13 @@ class YadeaProjectionService : Service() {
                 val waiting = when (source) {
                     YadeaSource.SelfDraw -> "正在启动自绘界面…"
                     YadeaSource.SystemCarLife -> "请在手机车联中打开 CarLife+ 无线连接，然后返回此页。"
-                    YadeaSource.CarWith -> "正在启动 CarWith…"
+                    YadeaSource.CarWith -> "正在启动 $sourceTitle…"
                 }
                 update { it.copy(link = LinkState.Negotiating(waiting), display = display,
                     requestedSize = sourceWidth to sourceHeight) }
                 HyperCarRepo.log("YADEA: instrument=${display.width}x${display.height}@${display.fps} " +
                     "confirmed=${display.negotiated} format=${display.imageFormat} capabilities=${display.capabilities} " +
-                    "request=${sourceWidth}x${sourceHeight} source=${source.title}")
+                    "request=${sourceWidth}x${sourceHeight} source=$sourceTitle")
                 val outgoing = MaxFpsFrameSink(display.fps)
                 frameSink = outgoing
                 val player = YadeaAudio(this@YadeaProjectionService) { route -> update { it.copy(route = route) } }
@@ -366,7 +374,7 @@ class YadeaProjectionService : Service() {
                     previewWanted = { preview.subscriptionCount.value > 0 },
                 )
                 video = decoder
-                if (source != YadeaSource.SelfDraw) entry.begin(owner)
+                if (source != YadeaSource.SelfDraw) entry.begin(owner, provider)
                 val deviceId = SettingsStore.manualBtMac ?: SettingsStore.stableDeviceId
                 val config = JSONObject()
                     .put("device_id", deviceId)
@@ -437,7 +445,7 @@ class YadeaProjectionService : Service() {
                     decoder.setSourceSize(canvas.first, canvas.second)
                     update { it.copy(sourceSize = canvas) }
                 } else if (!RustCoreBridge.nativeStartYadeaSource(config.toString(), owner, sourceWidth, sourceHeight,
-                        display.fps, display.negotiated, listener)) error("无法启动 ${source.title} 导航来源")
+                        display.fps, display.negotiated, listener)) error("无法启动 $sourceTitle 导航来源")
                 if (source == YadeaSource.CarWith) launchCarWith()
                 else if (source == YadeaSource.SystemCarLife) update { it.copy(awaitingSystemCarLife = true) }
                 val started = SystemClock.elapsedRealtime()
@@ -492,7 +500,7 @@ class YadeaProjectionService : Service() {
                         statsSendNanos = 0
                     }
                     val since = SystemClock.elapsedRealtime() - lastFrame.get().takeIf { it > 0 }.let { it ?: started }
-                    if (since > timeoutMs) error("等待 ${source.title} 画面超时，请检查手机车联后重试")
+                    if (since > timeoutMs) error("等待 $sourceTitle 画面超时，请检查手机车联后重试")
                     delay(10L)
                 }
             } catch (error: Exception) {

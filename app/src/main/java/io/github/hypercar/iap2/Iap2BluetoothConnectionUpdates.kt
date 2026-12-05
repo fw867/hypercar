@@ -1,10 +1,14 @@
 package io.github.hypercar.iap2
 
-internal data class Iap2BluetoothProfiles(val hfp: Boolean, val a2dp: Boolean)
+internal data class Iap2BluetoothProfiles(val hfp: Boolean, val a2dp: Boolean, val pbap: Boolean = false)
 
 internal data class Iap2BluetoothProfileSample(val generation: Long, val profiles: Iap2BluetoothProfiles, val expiresAt: Long) {
     fun forGeneration(expected: Long, nowNanos: Long): Iap2BluetoothProfiles? =
         profiles.takeIf { generation == expected && nowNanos < expiresAt }
+}
+
+internal data class Iap2PbapProfileSample(val generation: Long, val expiresAt: Long) {
+    fun isConnected(expected: Long, nowNanos: Long): Boolean = generation == expected && nowNanos < expiresAt
 }
 
 /** Accessory Interface Specification R32 §31.2 and Tables 95-43/44. */
@@ -93,7 +97,7 @@ internal class Iap2BluetoothConnectionUpdates(
         // MGU writes a zero mask even when the group is omitted, so wait for a confirmed sample.
         val sample = profiles(sampleGeneration) ?: return emptyList()
         if (sample == lastWritten && snapshotRequest == writtenSnapshotRequest) return emptyList()
-        val frame = reply(component, flag(0, sample.hfp) + flag(4, sample.a2dp))
+        val frame = reply(component, flag(0, sample.hfp) + flag(1, sample.pbap) + flag(4, sample.a2dp))
         inFlight = Reply(frame, component, sample, snapshotRequest)
         return listOf(frame)
     }

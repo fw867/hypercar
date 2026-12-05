@@ -39,7 +39,7 @@ internal class WifiIap2Protocol(
     private val navigationGrant: ((Long, Long) -> Long?)? = null,
     private val hudWriteStarted: (Long, Long) -> Boolean = { _, _ -> false },
     private val callControlEnabled: Boolean = profileId == "bmw_id85",
-    private val onCallCommand: (Iap2CallCommand, () -> Boolean) -> Unit = { _, _ -> },
+    private val onCallCommand: (Iap2CallCommand, Long, () -> Boolean) -> Unit = { _, _, _ -> },
     onCallStateWritten: (Iap2CallState) -> Unit = {},
     confirmedToyotaRoute: Boolean = false,
     deviceUuidProfileId: String = "",
@@ -47,6 +47,7 @@ internal class WifiIap2Protocol(
     private val transportBarrierReached: (Long) -> Boolean = { false },
     bluetoothReceiver: String? = null,
     bluetoothProfiles: (Long) -> Iap2BluetoothProfiles? = { null },
+    phoneLists: Iap2PhoneListSubscription = Iap2PhoneListSubscription(),
     private val verifyAccessory: (ByteArray) -> MfiAccessoryProof = Mfi3AccessoryVerifier::proof,
 ) {
     private class ControlPrefixDeadlines {
@@ -138,6 +139,7 @@ internal class WifiIap2Protocol(
     private var pendingControlAcknowledgement: Int? = null
     private var pendingControlStart = 0L
     private var pendingControlArrival = 0L
+    private var pendingCallCommandIngressStart = 0L
     private var destinationReceiveEnabled = true // Preserve peers that never declare a receive list.
     private val destinationFragments = ControlPrefixDeadlines()
     private var authenticated = false
@@ -153,6 +155,7 @@ internal class WifiIap2Protocol(
         confirmedToyotaRoute = confirmedToyotaRoute,
         bluetoothReceiver = bluetoothReceiver.takeIf { requireBmwChallengeProof },
         bluetoothProfiles = bluetoothProfiles,
+        phoneLists = phoneLists,
         requireConfirmedBluetoothProfiles = requireBmwChallengeProof)
     val bluetoothProfileSamplingGeneration get() = subscriptions.bluetoothProfileSamplingGeneration
     private var started = false
@@ -278,6 +281,7 @@ internal class WifiIap2Protocol(
             pendingControlAcknowledgement = null
             pendingControlStart = 0L
             pendingControlArrival = 0L
+            pendingCallCommandIngressStart = 0L
             destinationReceiveEnabled = true
             destinationFragments.clear()
             hudStopFragments.clear()
@@ -477,7 +481,8 @@ internal class WifiIap2Protocol(
             (engine.zeroRetryAndAckMode || engine.outstandingPackets < 8)) {
             subscriptions.drain(now, bluetoothReady = readyReported).forEach {
                 val guarded = subscriptions.guardWifiReply(it)
-                if (guarded != null) queueBulkControl(guarded, ordered = it.messageId != Iap2MessageIds.BLUETOOTH_CONNECTION_UPDATE)
+                if (guarded != null) queueBulkControl(guarded,
+                    ordered = it.messageId != Iap2MessageIds.BLUETOOTH_CONNECTION_UPDATE && it.messageId != 0x4171)
                 else send(it.messageId, it.body)
             }
             val limit = (engine.peerSynchronization?.maxLength ?: 0xffff) - Iap2LinkEngine.HEADER_BYTES - 1
@@ -547,19 +552,24 @@ internal class WifiIap2Protocol(
         val previousAcknowledgement = pendingControlAcknowledgement
         val previousStart = pendingControlStart
         val previousArrival = pendingControlArrival
+        val previousIngressStart = pendingCallCommandIngressStart
         fun start(offset: Long): Long = if (offset == previousOffset) previousStart else event.receivedAtMillis
+        fun ingressStart(offset: Long): Long = if (offset == previousOffset) {
+            minOf(previousIngressStart, event.firstIngressAtMillis)
+        } else event.firstIngressAtMillis
         fun completion(offset: Long): Long =
             if (offset == previousOffset) maxOf(previousArrival, event.receivedAtMillis) else event.receivedAtMillis
         parser.offerWithOffsets(event.bytes) { frame, offset ->
             // Correlate a split frame with the ACK that accompanied its first fragment.
             val acknowledgement = if (offset == previousOffset) previousAcknowledgement else event.precedingPeerAcknowledgement
-            handle(frame, acknowledgement, completion(offset), start(offset))
+            handle(frame, acknowledgement, completion(offset), start(offset), ingressStart(offset))
         }
         pendingControlAcknowledgement = parser.pendingFrameOffset?.let { offset ->
             if (offset == previousOffset) previousAcknowledgement else event.precedingPeerAcknowledgement
         }
         pendingControlStart = parser.pendingFrameOffset?.let(::start) ?: 0L
         pendingControlArrival = parser.pendingFrameOffset?.let(::completion) ?: 0L
+        pendingCallCommandIngressStart = parser.pendingFrameOffset?.let(::ingressStart) ?: 0L
     }
 
     private fun updateDestinationFragments(linkOffsets: List<Long>) {
@@ -636,7 +646,8 @@ internal class WifiIap2Protocol(
         engine.discardUnstartedBulkControl()
     }
 
-    private fun handle(frame: Iap2Csm.Frame, acknowledgement: Int?, completedAtMillis: Long, startedAtMillis: Long) {
+    private fun handle(frame: Iap2Csm.Frame, acknowledgement: Int?, completedAtMillis: Long, startedAtMillis: Long,
+        firstIngressAtMillis: Long) {
         if (failed || authenticationFailure != null) return
         val id = frame.messageId
         val handshakeResponse = when (phase) {
@@ -654,7 +665,7 @@ internal class WifiIap2Protocol(
             val generation = callCommandGeneration
             val command = if (generation != null) Iap2CallCommand.parse(id, frame.body) else null
             if (command != null && generation != null) {
-                onCallCommand(command) {
+                onCallCommand(command, firstIngressAtMillis) {
                     callCommandGeneration == generation && destinationTransportCurrent(generation)
                 }
             }

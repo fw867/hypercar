@@ -19,13 +19,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Telecom binds this non-UI service when Android permits the companion to access its calls. */
 class Iap2InCallService : InCallService() {
-    private data class Entry(val id: String, val callback: Call.Callback)
+    private data class Entry(val id: String, val callback: Call.Callback, var observedDetails: Call.Details?)
     private val entries = linkedMapOf<Call, Entry>()
+    @Volatile private var dtmfCallScope = Iap2DtmfCallScope(millis())
+    private val dtmf by lazy {
+        Iap2DtmfPlayer(handler::postDelayed, handler::removeCallbacks, Call::playDtmfTone, Call::stopDtmfTone)
+    }
 
     override fun onBind(intent: Intent): IBinder? = super.onBind(intent)?.also {
+        active?.takeIf { it !== this }?.dtmf?.clear()
         active = this
         reports.value = null
         confirmedIdleAt = null
@@ -44,23 +50,29 @@ class Iap2InCallService : InCallService() {
     override fun onCallAdded(call: Call) {
         if (call in entries) return
         val callback = object : Call.Callback() {
-            override fun onStateChanged(call: Call, state: Int) = publish()
-            override fun onDetailsChanged(call: Call, details: Call.Details) = publish()
+            override fun onStateChanged(call: Call, state: Int) = publish(callChanged = true)
+            override fun onDetailsChanged(call: Call, details: Call.Details) {
+                entries[call]?.takeIf { it.callback === this }?.observedDetails = details
+                publish()
+            }
             override fun onParentChanged(call: Call, parent: Call?) = publish()
             override fun onChildrenChanged(call: Call, children: MutableList<Call>) = publish()
         }
-        entries[call] = Entry(UUID.randomUUID().toString(), callback)
+        entries[call] = Entry(UUID.randomUUID().toString(), callback, call.details)
         call.registerCallback(callback, handler)
-        publish()
+        publish(callChanged = true)
     }
 
     override fun onCallRemoved(call: Call) {
-        entries.remove(call)?.let { call.unregisterCallback(it.callback) }
+        val removed = entries.remove(call)
+        removed?.let { call.unregisterCallback(it.callback) }
         if (entries.isEmpty() && active === this) confirmedIdleAt = millis()
-        publish()
+        publish(callChanged = removed != null)
     }
 
     private fun clear() {
+        dtmfCallScope = Iap2DtmfCallScope(millis())
+        dtmf.clear()
         if (active === this) {
             active = null
             reports.value = null
@@ -69,7 +81,9 @@ class Iap2InCallService : InCallService() {
         entries.clear()
     }
 
-    private fun publish() {
+    private fun publish(callChanged: Boolean = false) {
+        if (callChanged) dtmfCallScope = Iap2DtmfCallScope(millis())
+        dtmf.discardInvalid()
         if (active === this) {
             if (entries.isNotEmpty()) confirmedIdleAt = null
             reports.value = entries.mapNotNull { (call, entry) -> call.report(entry.id) }
@@ -113,6 +127,25 @@ class Iap2InCallService : InCallService() {
         Call.STATE_DISCONNECTING -> Iap2CallState.DISCONNECTING
         Call.STATE_DISCONNECTED -> Iap2CallState.DISCONNECTED
         else -> null
+    }
+
+    private fun playDtmf(command: Iap2CallCommand.Dtmf, expectedId: String, current: () -> Boolean) {
+        fun target(): Call? {
+            val calls = entries.keys.filter { it.stateOf() != Iap2CallState.DISCONNECTED }
+            // Telecom updates the Call before posting its state and details callbacks.
+            if (calls.any { call ->
+                    val details = call.details
+                    details !== entries[call]?.observedDetails || details?.isEmergencyOrUnknown() != false
+                }) return null
+            return calls.singleOrNull { call ->
+                call.stateOf() == Iap2CallState.ACTIVE && (command.id == null || entries[call]?.id == command.id)
+            }
+        }
+        val call = target() ?: return
+        if (entries[call]?.id != expectedId) return
+        dtmf.submit(call, command.digit) {
+            runCatching { target() === call && current() }.getOrDefault(false)
+        }
     }
 
     private fun perform(command: Iap2CallCommand, current: () -> Boolean): Boolean {
@@ -159,7 +192,7 @@ class Iap2InCallService : InCallService() {
                 held.unhold()
                 true
             }
-            is Iap2CallCommand.Dial -> false
+            is Iap2CallCommand.Dial, is Iap2CallCommand.Dtmf -> false
         }
     }
 
@@ -174,6 +207,7 @@ class Iap2InCallService : InCallService() {
     companion object {
         private val handler by lazy { Handler(Looper.getMainLooper()) }
         private val pending = AtomicBoolean()
+        private val dtmfPending = AtomicInteger()
         @Volatile private var active: Iap2InCallService? = null
         private val reports = MutableStateFlow<List<Iap2CallReport>?>(null)
         internal val callReports = reports.asStateFlow()
@@ -216,6 +250,31 @@ class Iap2InCallService : InCallService() {
                 }
             }) {
                 pending.set(false)
+            }
+        }
+
+        internal fun dispatchDtmf(context: Context, command: Iap2CallCommand.Dtmf, startedAtMillis: Long,
+            current: () -> Boolean) {
+            val service = active ?: return
+            val callScope = service.dtmfCallScope
+            if (!callScope.accepts(startedAtMillis, millis())) return
+            val targetId = reports.value?.singleOrNull {
+                it.state == Iap2CallState.ACTIVE && (command.id == null || it.id == command.id)
+            }?.id ?: return
+            if (dtmfPending.incrementAndGet() > 4) {
+                dtmfPending.decrementAndGet()
+                return
+            }
+            if (!handler.post {
+                fun mayPlay() = active === service && service.dtmfCallScope === callScope &&
+                    access(context).canManage && current() && callScope.accepts(startedAtMillis, millis())
+                try {
+                    runCatching { if (mayPlay()) service.playDtmf(command, targetId, ::mayPlay) }
+                } finally {
+                    dtmfPending.decrementAndGet()
+                }
+            }) {
+                dtmfPending.decrementAndGet()
             }
         }
 

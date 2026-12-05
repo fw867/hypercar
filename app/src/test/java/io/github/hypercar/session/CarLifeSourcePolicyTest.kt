@@ -6,6 +6,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
+    @Test fun onlyXiaomiCarWithCanOfferItsPrivateInstrumentMap() {
+        assertTrue(CarLifeSourcePolicy.allowsInstrumentMap("carwith", CarWithSourceProvider.Xiaomi))
+        assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("carwith", CarWithSourceProvider.Oppo))
+        assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("carwith", null))
+        assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("system_carlife", CarWithSourceProvider.Xiaomi))
+        assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("car_ui", CarWithSourceProvider.Xiaomi))
+        assertTrue(CarLifeSourcePolicy.allowsLinkTrip("carwith", HeadUnitProfiles.BMW_ID85.id))
+    }
+
     @Test fun profileFallbackKeepsItsOriginalCarLifeIdentityWhenTheDisplayLanguageChanges() {
         val mac = "AA:BB:CC:DD:EE:FF"
         val row = "$mac|丰田 Toyota|toyota_wildlander|7"

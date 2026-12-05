@@ -39,7 +39,7 @@ internal class RfcommTransport<S : Closeable>(
         private set
 
     private enum class End { STOPPING, LOCAL, IO }
-    private enum class HudAdmission { ADMITTED, READ_PENDING, REVOKED }
+    private enum class GuardedAdmission { ADMITTED, READ_PENDING, REVOKED }
     private data class IoState(val end: End? = null, val writeCommitted: Boolean = false, val readPending: Boolean = false)
     private val io = AtomicReference(IoState())
     private val closingSocket = AtomicBoolean()
@@ -161,11 +161,11 @@ internal class RfcommTransport<S : Closeable>(
         val frames = engine.pendingMfiResults()
         val synchronization = engine.pendingSynchronizationWrite()
         val writes = engine.takeSocketWrites()
-        val hudStart = writes.singleOrNull { it.hudFirst }
+        val guardedStart = writes.singleOrNull { it.hudFirst || it.rfcommControlFirst }
         val bytes = engine.takeOutput()
         if (bytes.isEmpty()) return 0
         val write = prepare()
-        val prefixSize = hudStart?.offset ?: bytes.size
+        val prefixSize = guardedStart?.offset ?: bytes.size
         if (prefixSize != 0) {
             val prefix = if (prefixSize == bytes.size) bytes else bytes.copyOfRange(0, prefixSize)
             val writePrefix: () -> Unit = {
@@ -191,15 +191,30 @@ internal class RfcommTransport<S : Closeable>(
             val writtenAt = System.nanoTime() / 1_000_000
             writes.filter { it.offset < prefixSize }.forEach { engine.socketWriteFinished(it.ticket, writtenAt) }
         }
-        if (hudStart != null) {
-            var admission = HudAdmission.REVOKED
+        if (guardedStart?.rfcommControlFirst == true) {
+            val packet = bytes.copyOfRange(prefixSize, bytes.size)
+            val admission = if (engine.canStartRfcommGuardedWrite(guardedStart.ticket))
+                admitGuardedWrite() else GuardedAdmission.REVOKED
+            if (admission != GuardedAdmission.ADMITTED) {
+                engine.socketWriteFinished(guardedStart.ticket, null, sourceRevoked = admission != GuardedAdmission.READ_PENDING)
+                return prefixSize
+            }
+            try {
+                if (io.get().end != null) throw InterruptedIOException("RFCOMM 已结束")
+                write(packet)
+                engine.socketWriteFinished(guardedStart.ticket, System.nanoTime() / 1_000_000)
+            } finally {
+                finishWrite()
+            }
+        } else if (guardedStart != null) {
+            var admission = GuardedAdmission.REVOKED
             val stamp = HudSourceWrites.acquireIfCurrent {
-                if (!engine.canStartRfcommHudWrite(hudStart.ticket)) return@acquireIfCurrent false
-                admission = admitHudWrite()
-                admission == HudAdmission.ADMITTED
+                if (!engine.canStartRfcommGuardedWrite(guardedStart.ticket)) return@acquireIfCurrent false
+                admission = admitGuardedWrite()
+                admission == GuardedAdmission.ADMITTED
             }
             if (stamp == 0L) {
-                engine.socketWriteFinished(hudStart.ticket, null, sourceRevoked = admission != HudAdmission.READ_PENDING)
+                engine.socketWriteFinished(guardedStart.ticket, null, sourceRevoked = admission != GuardedAdmission.READ_PENDING)
                 return prefixSize
             }
             try {
@@ -212,7 +227,7 @@ internal class RfcommTransport<S : Closeable>(
                 }
                 if (localStopRequested) throw InterruptedIOException("RFCOMM HUD 已取消")
                 write(bytes.copyOfRange(prefixSize + 1, bytes.size))
-                engine.socketWriteFinished(hudStart.ticket, System.nanoTime() / 1_000_000)
+                engine.socketWriteFinished(guardedStart.ticket, System.nanoTime() / 1_000_000)
             } finally {
                 finishWrite()
             }
@@ -220,12 +235,12 @@ internal class RfcommTransport<S : Closeable>(
         return bytes.size
     }
 
-    private fun admitHudWrite(): HudAdmission {
-        if (io.get().end != null || Thread.currentThread().isInterrupted) return HudAdmission.REVOKED
+    private fun admitGuardedWrite(): GuardedAdmission {
+        if (io.get().end != null || Thread.currentThread().isInterrupted) return GuardedAdmission.REVOKED
         // The reader has bytes but is waiting for the channel lock held by this writer.
-        if (commitWrite(yieldToReader = true)) return HudAdmission.ADMITTED
+        if (commitWrite(yieldToReader = true)) return GuardedAdmission.ADMITTED
         val state = io.get()
-        return if (state.end == null && state.readPending) HudAdmission.READ_PENDING else HudAdmission.REVOKED
+        return if (state.end == null && state.readPending) GuardedAdmission.READ_PENDING else GuardedAdmission.REVOKED
     }
 
     private fun writeFirstHudByte(write: () -> Unit) {

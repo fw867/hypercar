@@ -57,6 +57,10 @@ object Iap2Csm {
             (buffer.size < 5 || buffer[4] == (messageId ushr 8).toByte()) &&
             (buffer.size < HEADER_BYTES || buffer[5] == messageId.toByte())
 
+        internal fun pendingMayBeEmpty(messageId: Int): Boolean = buffer.size < HEADER_BYTES &&
+            (buffer.size < 3 || buffer[2] == 0.toByte()) &&
+            (buffer.size < 4 || buffer[3] == HEADER_BYTES.toByte()) && pendingMayBe(messageId)
+
         fun offer(chunk: ByteArray): List<Frame> = buildList {
             offerWithOffsets(chunk) { frame, _ -> add(frame) }
         }

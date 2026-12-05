@@ -10,7 +10,7 @@ import org.junit.Test
 import java.lang.reflect.Proxy
 
 class SettingsEngineConfigTest {
-    @Test fun independentNavigationDefaultsOnAndCanBeDisabledForBothSources() {
+    @Test fun independentNavigationDefaultsOffAndRespectsSavedChoicesForEverySource() {
         val prefs = SettingsStore::class.java.getDeclaredField("prefs").apply { isAccessible = true }
         val original = prefs.get(SettingsStore)
         var enabled: Boolean? = null
@@ -22,16 +22,18 @@ class SettingsEngineConfigTest {
                     else -> error("Unexpected preference call: ${method.name}")
                 }
             })
-            fun config(gateway: Boolean) = JSONObject(SettingsStore.engineConfigJson(
+            fun config(gateway: Boolean, system: Boolean) = JSONObject(SettingsStore.engineConfigJson(
                 "127.0.0.1", 7000, "11:22:33:44:55:66", "/identity",
-                headUnitProfile = HeadUnitProfiles.BMW_ID85, carWithSource = gateway,
+                headUnitProfile = HeadUnitProfiles.BMW_ID85, carWithSource = gateway, systemCarLifeSource = system,
             )).getBoolean("independent_navigation_audio")
 
-            for (gateway in listOf(false, true)) {
+            for ((gateway, system) in listOf(false to false, true to false, true to true)) {
                 enabled = null
-                assertTrue(config(gateway))
+                assertFalse(config(gateway, system))
+                enabled = true
+                assertTrue(config(gateway, system))
                 enabled = false
-                assertFalse(config(gateway))
+                assertFalse(config(gateway, system))
             }
         } finally {
             prefs.set(SettingsStore, original)

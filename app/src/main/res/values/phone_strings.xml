@@ -192,7 +192,7 @@
     <string name="phone_performance_source_pending">"The HyperCar interface is not ready"</string>
     <string name="phone_performance_hardware_estimate">"Estimated from phone codec capabilities and head unit requirements"</string>
     <string name="phone_carlife_projection_works_without_shizuku">"CarLife+ projection works without Shizuku"</string>
-    <string name="phone_carwith_works_without_shizuku">"CarWith works without Shizuku"</string>
+    <string name="phone_carwith_works_without_shizuku">"%1$s works without Shizuku"</string>
     <string name="phone_hypercar_requires_shizuku">"Install, start, and authorize Shizuku for the HyperCar interface"</string>
     <string name="phone_streaming_assessment_and_connection_guide">"Streaming assessment and connection guide"</string>
     <string name="phone_head_unit_summary">"Head unit: %1$s"</string>
@@ -200,6 +200,7 @@
     <string name="phone_show_first_time_connection_steps">"Show first-time connection steps"</string>
     <string name="phone_guide_hypercar_source">"Start Shizuku on your phone, then return to HyperCar to authorize the HyperCar interface."</string>
     <string name="phone_guide_carwith_source">"CarWith requires a compatible Xiaomi phone with system CarWith enabled. Before pairing, download and install the CarLife+ plug-in under Settings → More connectivity options → CarWith → CarLife connection."</string>
+    <string name="phone_guide_car_plus_source">"Enable system Car+ on a compatible OPPO phone. HyperCar opens Car+ when connecting."</string>
     <string name="phone_guide_carlife_source">"CarLife+ requires a phone with built-in wireless CarLife+ support."</string>
     <string name="phone_guide_choose_source">"Choose the HyperCar interface, CarWith (compatible Xiaomi phones), or CarLife+ according to phone support, then finish setup on Home."</string>
     <string name="phone_carlife_wireless_tip">" Also open wireless CarLife+ in the phone’s vehicle connectivity app, start the connection, and leave the page open."</string>
@@ -295,6 +296,8 @@
     <string name="phone_granted_system_call_controls_available">"Granted · system call controls available"</string>
     <string name="phone_granted_system_call_controls_unavailable">"Granted · system call controls unavailable"</string>
     <string name="phone_system_permission_settings">"System permission settings"</string>
+    <string name="phone_car_lists">"BMW recents and favorites"</string>
+    <string name="phone_car_lists_partial">"Partially allowed"</string>
     <string name="phone_open">"Open"</string>
     <string name="phone_system_settings_state_hint">"Some phones do not expose the state of autostart or battery optimization. Open settings to check whether they are enabled."</string>
     <string name="phone_no_head_unit_selected">"No head unit selected"</string>
@@ -336,7 +339,7 @@
     <string name="phone_prefer_aac">"Prefer AAC"</string>
     <string name="phone_audio_format_hint">"Automatic uses the tested PCM format. ID9 selects a format based on capabilities. AAC requires advertised head unit support. Changes apply at the next connection."</string>
     <string name="phone_separate_navigation_audio_channel">"Separate navigation audio channel"</string>
-    <string name="phone_navigation_audio_hint">"Turn this off if music goes silent after navigation prompts. Prompts will mix with music and lower its volume while speaking. Changes apply at the next connection."</string>
+    <string name="phone_navigation_audio_hint">"Off by default. Navigation prompts mix with music and temporarily lower its volume. If music goes silent after enabling this option, turn it off and reconnect."</string>
     <string name="phone_just_now">"Just now"</string>
     <string name="phone_minutes_ago">"%1$s min ago"</string>
     <string name="phone_hours_ago">"%1$s h ago"</string>
@@ -347,10 +350,10 @@
     <string name="phone_hypercar_interface">"HyperCar interface"</string>
     <string name="phone_disconnect_to_switch_projection_sources">"Disconnect to switch projection sources."</string>
     <string name="phone_carlife_wireless_instructions">"Open wireless CarLife+ in the phone’s vehicle connectivity app, start connecting, and leave the page open. HyperCar will connect automatically."</string>
-    <string name="phone_carwith_scaling_hint">"CarWith scales to fit the head unit screen, stretching as needed. The source supports up to 2560×2560 without manual configuration."</string>
+    <string name="phone_carwith_scaling_hint">"%1$s scales to fit the head unit screen, stretching as needed. The source supports up to 2560×2560 without manual configuration."</string>
     <string name="phone_hypercar_authorization_needed">"Authorize Shizuku under Permissions and background to use the HyperCar interface."</string>
     <string name="phone_hypercar_display_hint">"The HyperCar interface uses the display settings below."</string>
-    <string name="phone_carwith_unavailable">"System CarWith is not installed on this phone."</string>
+    <string name="phone_carwith_unavailable">"Enable CarWith or Car+ on this phone to use this projection source."</string>
     <string name="phone_disconnect_to_change_source">"Disconnect the current session before switching projection sources"</string>
     <string name="phone_hypercar_head_unit_interface">"HyperCar head unit interface"</string>
     <string name="phone_hypercar_source_summary">"Maps and music. Start and authorize Shizuku first."</string>
@@ -365,11 +368,10 @@
     <string name="phone_open_shizuku">"Open Shizuku and start its service"</string>
     <string name="phone_request_shizuku_authorization">"Request Shizuku authorization"</string>
     <string name="phone_check_authorization_again">"Check authorization again"</string>
-    <string name="phone_carwith_mode">"CarWith mode"</string>
-    <string name="phone_carwith_available_hint">"System CarWith detected. Shizuku is optional. Without authorization, Android may ask you to confirm joining Wi-Fi or making Bluetooth discoverable."</string>
-    <string name="phone_carwith_unavailable_hint">"System CarWith (com.miui.carlink) is unavailable on this phone."</string>
-    <string name="phone_carwith_selected">"CarWith selected"</string>
-    <string name="phone_select_carwith">"Select CarWith"</string>
+    <string name="phone_carwith_mode">"%1$s mode"</string>
+    <string name="phone_carwith_available_hint">"%1$s detected. Shizuku is optional. Without authorization, Android may ask you to confirm joining Wi-Fi or making Bluetooth discoverable."</string>
+    <string name="phone_carwith_selected">"%1$s selected"</string>
+    <string name="phone_select_carwith">"Select %1$s"</string>
     <string name="phone_phone_carlife">"Phone CarLife+"</string>
     <string name="phone_carlife_source_instructions">"Project using built-in CarLife+ on compatible phones such as Samsung or Honor. Open wireless connection in the phone’s vehicle connectivity app, start connecting, and leave the page open. Shizuku is optional for projection."</string>
     <string name="phone_carlife_selected">"CarLife+ selected"</string>
@@ -380,6 +382,13 @@
     <string name="phone_carlife_calls_experimental">"CarLife+ calls (experimental)"</string>
     <string name="phone_carlife_calls_hint">"Use the head unit speakers and microphone for cellular calls. Start and authorize Shizuku first. Applies at the next connection."</string>
     <string name="phone_open_vehicle_connectivity">"Open vehicle connectivity"</string>
+    <string name="phone_open_jovi_wireless">"Open Jovi wireless connection"</string>
+    <string name="phone_jovi_wireless_instructions">"In Jovi InCar, select Baidu CarLife+ via Wi-Fi Direct and tap Start connection."</string>
+    <string name="phone_open_honor_wireless">"Open Honor wireless connection"</string>
+    <string name="phone_honor_wireless_instructions">"In Honor CarConnect, open Wireless WLAN connection and tap Start connection."</string>
+    <string name="phone_wireless_carlife_manual_title">"Connect CarLife+ manually"</string>
+    <string name="phone_jovi_wireless_manually">"Open Settings → More connections (or Other networks and connections) → Jovi InCar. Under Connect vehicle or General connection options, choose Baidu CarLife+ Wi-Fi Direct and tap Start connection."</string>
+    <string name="phone_honor_wireless_manually">"Open Settings → More connections → HONOR CarConnect → Connect vehicle. Under General connection options, choose My car supports CarLife, open Wireless WLAN connection and tap Start connection."</string>
     <string name="phone_open_wireless_carlife_manually">"Open the wireless CarLife+ page in the phone’s vehicle connectivity app."</string>
     <string name="phone_carwith_shortcut_unavailable">"Open CarWith from Android system settings."</string>
     <string name="phone_carwith_shortcut_blocked">"Android blocked the shortcut. Open CarWith from system settings."</string>

@@ -46,7 +46,9 @@ import io.github.hypercar.settings.VideoPerformance
 import io.github.hypercar.settings.VideoCodecPolicy
 import io.github.hypercar.settings.VideoEncodingPlan
 import io.github.hypercar.settings.VideoReceiverTarget
+import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.session.PairingEvidence
+import io.github.hypercar.session.StartupReadiness
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.PermissionChecklistCard
 import io.github.hypercar.ui.components.StatGrid
@@ -162,7 +164,7 @@ fun HomeScreen(
                     StatGrid(
                         snapshot = snapshot,
                         onOpenShizuku = onOpenShizukuSettings,
-                        degradedHint = degradedChipHint(snapshot),
+                        degradedHint = degradedChipHint(snapshot, startup),
                     )
                 }
                 Column(
@@ -177,7 +179,7 @@ fun HomeScreen(
                         ConnectionStageCard(snapshot.pipeline.takeIf { it.active }
                             ?: io.github.hypercar.core.PipelineDiagnostics())
                     }
-                    FirstConnectGuideCard(startup.source, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
+                    FirstConnectGuideCard(startup, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
 
                 }
             }
@@ -209,14 +211,14 @@ fun HomeScreen(
                 StatGrid(
                     snapshot = snapshot,
                     onOpenShizuku = onOpenShizukuSettings,
-                    degradedHint = degradedChipHint(snapshot),
+                    degradedHint = degradedChipHint(snapshot, startup),
                 )
                 if (startup.manualReady) Checklist()
                 if (snapshot.link is io.github.hypercar.core.LinkState.Connected) {
                     ConnectionStageCard(snapshot.pipeline.takeIf { it.active }
                         ?: io.github.hypercar.core.PipelineDiagnostics())
                 }
-                FirstConnectGuideCard(startup.source, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
+                FirstConnectGuideCard(startup, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
 
                 Spacer(modifier = Modifier.height(8.dp))
             }
@@ -288,16 +290,18 @@ private fun PhoneVideoPerformance(source: String?, snapshot: SessionSnapshot, pr
  * 只留一句最要紧的：还差什么动作。null = 不需要提示（Shizuku 已启用）。
  */
 @Composable
-private fun degradedChipHint(snapshot: SessionSnapshot): String? = when {
+private fun degradedChipHint(snapshot: SessionSnapshot, startup: StartupReadiness): String? = when {
     snapshot.shizukuReady -> null
     io.github.hypercar.settings.SettingsStore.systemCarLifeMode -> stringResource(R.string.phone_carlife_projection_works_without_shizuku)
-    io.github.hypercar.settings.SettingsStore.carWithMode -> stringResource(R.string.phone_carwith_works_without_shizuku)
+    io.github.hypercar.settings.SettingsStore.carWithMode -> startup.carWithSourceProvider?.let {
+        stringResource(R.string.phone_carwith_works_without_shizuku, it.label)
+    }
     else -> stringResource(R.string.phone_hypercar_requires_shizuku)
 }
 
 
 @Composable
-private fun FirstConnectGuideCard(source: String?, snapshot: SessionSnapshot, expanded: Boolean, onToggleGuide: () -> Unit) {
+private fun FirstConnectGuideCard(startup: StartupReadiness, snapshot: SessionSnapshot, expanded: Boolean, onToggleGuide: () -> Unit) {
     val context = LocalContext.current
     val revision = SettingsRevision.value
     val headUnit = remember(revision) { io.github.hypercar.headunit.HeadUnitProfiles.selection().profile }
@@ -328,22 +332,27 @@ private fun FirstConnectGuideCard(source: String?, snapshot: SessionSnapshot, ex
             }
         }
         Spacer(modifier = Modifier.height(8.dp))
-        key(revision) { PhoneVideoPerformance(source, snapshot, headUnit?.protocolProfileId) }
+        key(revision) { PhoneVideoPerformance(startup.source, snapshot, headUnit?.protocolProfileId) }
         if (connected) return@GlassPanel
         Spacer(modifier = Modifier.height(4.dp))
         TextButton(onClick = onToggleGuide, contentPadding = PaddingValues(end = 12.dp)) {
             Text(if (expanded) stringResource(R.string.phone_hide_connection_steps) else stringResource(R.string.phone_show_first_time_connection_steps))
         }
-        if (expanded) FirstConnectSteps(source, headUnitText?.pairingHint)
+        if (expanded) FirstConnectSteps(startup, headUnitText?.pairingHint)
     }
 }
 
 @Composable
-private fun FirstConnectSteps(source: String?, pairingHint: String?) {
+private fun FirstConnectSteps(startup: StartupReadiness, pairingHint: String?) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val source = startup.source
     val sourceTip = when (source) {
         "car_ui" -> stringResource(R.string.phone_guide_hypercar_source)
-        "carwith" -> stringResource(R.string.phone_guide_carwith_source)
+        "carwith" -> when (startup.carWithSourceProvider) {
+            CarWithSourceProvider.Xiaomi -> stringResource(R.string.phone_guide_carwith_source)
+            CarWithSourceProvider.Oppo -> stringResource(R.string.phone_guide_car_plus_source)
+            null -> stringResource(R.string.phone_carwith_unavailable)
+        }
         "system_carlife" -> stringResource(R.string.phone_guide_carlife_source)
         else -> stringResource(R.string.phone_guide_choose_source)
     }

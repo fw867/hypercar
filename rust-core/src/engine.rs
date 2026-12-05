@@ -77,7 +77,7 @@ pub struct EngineConfig {
     pub fps: u32,
     #[serde(default = "default_true")]
     pub enable_audio: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub independent_navigation_audio: bool,
     #[serde(default)]
     pub audio_codec: String,
@@ -1165,7 +1165,13 @@ async fn audio_pump(
                 let realtime = out.as_ref().is_some_and(|a| matches!(a.stream_type(), 100 | 102));
                 let mut ready_media = media_mix.len() / 2;
                 let current_due = crate::audio_pacing::current_pcm_due(scheduled.into_std(), missed, mix_rate);
-                let (recovered, skipped, discard, first_due) = if missed > 0 &&
+                let nbt_handover_gap = ownership.and_then(|state| out.as_ref()?.nbt_regained_at(state))
+                    .is_some_and(|regained| scheduled.into_std() < regained);
+                let (recovered, skipped, discard, first_due) = if missed > 0 && nbt_handover_gap {
+                    // The fresh queue belongs to the new grant. Skip the old slots
+                    // without consuming the current block as catch-up for the borrow.
+                    (0, missed, ready_media.saturating_sub(SPF), current_due)
+                } else if missed > 0 &&
                     out.as_ref().is_some_and(|audio| audio.supports_main_recovery() && audio.owns_audio()) {
                     let recent = if late >= crate::audio_pacing::RECOVERY_DEADLINE {
                         media_queue_trace.recent_frames(ready_media, now.into_std())
@@ -1720,6 +1726,21 @@ mod video_pump_tests {
     }
 
     use super::*;
+    #[test]
+    fn native_configs_without_navigation_audio_preference_use_mixing() {
+        let mut json = serde_json::json!({
+            "device_id":"test","car_ip":"127.0.0.1","airplay_port":7000,
+            "width":1920,"height":720,"fps":60,"identity_path":"unused",
+        });
+        let config: EngineConfig = serde_json::from_value(json.clone()).unwrap();
+        assert!(!config.independent_navigation_audio);
+        assert!(config.enable_audio);
+
+        json["independent_navigation_audio"] = serde_json::json!(true);
+        let config: EngineConfig = serde_json::from_value(json).unwrap();
+        assert!(config.independent_navigation_audio);
+    }
+
     #[test]
     fn obsolete_recovery_flags_do_not_enable_the_new_experiment() {
         let mut json=serde_json::json!({

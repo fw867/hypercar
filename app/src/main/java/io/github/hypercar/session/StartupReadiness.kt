@@ -10,7 +10,11 @@ data class StartupReadiness(
     val shizukuReady: Boolean = false,
     val carWithInstalled: Boolean = false,
     val overlayAllowed: Boolean = false,
+    val carPlusInstalled: Boolean = false,
 ) {
+    val carWithSourceProvider: CarWithSourceProvider?
+        get() = CarWithSourceProvider.detect(carWithInstalled, carPlusInstalled)
+
     val manualIssues: List<String> get() = buildList {
         addAll(missingPermissions)
         if (!bluetoothEnabled) add("开启手机蓝牙")
@@ -18,7 +22,7 @@ data class StartupReadiness(
         if (!locationEnabled) add("开启系统定位服务")
         when (source) {
             "car_ui" -> if (!shizukuReady) add("安装、启动 Shizuku 并授权 HyperCar")
-            "carwith" -> if (!carWithInstalled) add("安装并启用系统 CarWith（com.miui.carlink）")
+            "carwith" -> if (carWithSourceProvider == null) add("安装并启用系统 CarWith 或 Car+")
             // User starts the phone's own WLAN connection screen; no Xiaomi dependency.
             "system_carlife" -> Unit
             else -> add("选择车机画面来源")

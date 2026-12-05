@@ -263,6 +263,66 @@ object BtProfiles {
         }
 }
 
+/** Observes the Android phonebook server for the current receiver. Does not start a PBAP session. */
+internal class CarPbapStatus(context: Context, private val address: String) :
+    BluetoothProfile.ServiceListener, AutoCloseable {
+    private val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+    private val lock = Any()
+    private var profileProxy: BluetoothProfile? = null
+    private var available = false
+    private var closed = false
+
+    init {
+        runCatching { adapter?.getProfileProxy(context.applicationContext, this, PBAP_SERVER_PROFILE) }
+    }
+
+    // The PBAP server states query uses BLUETOOTH_CONNECT on AOSP. Its per-device
+    // getConnectionState requires BLUETOOTH_PRIVILEGED, and connectedDevices can include transitions.
+    fun confirmsConnected(): Boolean {
+        val proxy = synchronized(lock) { profileProxy?.takeIf { available } } ?: return false
+        return runCatching {
+            adapter?.isEnabled == true && proxy.getDevicesMatchingConnectionStates(intArrayOf(BluetoothProfile.STATE_CONNECTED))
+                .any { address.equals(it.address, ignoreCase = true) } &&
+                synchronized(lock) { available && profileProxy === proxy }
+        }.getOrDefault(false)
+    }
+
+    override fun onServiceConnected(profile: Int, service: BluetoothProfile) {
+        if (profile != PBAP_SERVER_PROFILE) return
+        val release = synchronized(lock) {
+            if (closed) service else {
+                val previous = profileProxy
+                profileProxy = service
+                available = true
+                previous?.takeUnless { it === service }
+            }
+        }
+        release?.let(::releaseProxy)
+    }
+
+    override fun onServiceDisconnected(profile: Int) {
+        if (profile == PBAP_SERVER_PROFILE) synchronized(lock) { available = false }
+    }
+
+    override fun close() {
+        val release = synchronized(lock) {
+            closed = true
+            available = false
+            profileProxy.also { profileProxy = null }
+        }
+        release?.let(::releaseProxy)
+    }
+
+    private fun releaseProxy(proxy: BluetoothProfile) {
+        runCatching { adapter?.closeProfileProxy(PBAP_SERVER_PROFILE, proxy) }
+    }
+
+    private companion object {
+        // Android's BluetoothProfile.PBAP (PSE) constant is a system API.
+        const val PBAP_SERVER_PROFILE = 6
+    }
+}
+
 internal class CarScoRoute(private val address: String, private val onConnected: (Long) -> Unit = {}) {
     data class Snapshot(val generation: Long = 0, val reportedConnected: Boolean = false)
 

@@ -13,10 +13,11 @@ internal sealed interface Iap2CallCommand {
     data class End(val id: String?) : Iap2CallCommand
     data class Hold(val id: String?, val held: Boolean) : Iap2CallCommand
     data class Mute(val muted: Boolean) : Iap2CallCommand
+    data class Dtmf(val id: String?, val digit: Char) : Iap2CallCommand
     data object Swap : Iap2CallCommand
 
     companion object {
-        fun handles(id: Int) = id in 0x415a..0x415d || id == 0x415f || id == 0x4160
+        fun handles(id: Int) = id in 0x415a..0x415d || id in 0x415f..0x4161
 
         fun parse(id: Int, body: ByteArray): Iap2CallCommand? {
             if (!handles(id) || body.size > 512) return null
@@ -28,12 +29,14 @@ internal sealed interface Iap2CallCommand {
                     0x4160 -> 0..0
                     else -> 0..1
                 } }) return null
-            val action = fields[0]?.singleOrNull()?.toInt()?.takeIf { it in 0..1 } ?: return null
+            val action = fields[0]?.singleOrNull()?.toInt() ?: return null
             val target = fields[1]?.let { value ->
                 value.iap2String()?.takeIf { it.isNotEmpty() } ?: return null
             }
+            if (id == 0x4161) return DTMF_DIGITS.getOrNull(action)?.let { Dtmf(target, it) }
+            if (action !in 0..1) return null
             return when (id) {
-                0x415a -> if (action == 0 && fields[2]?.singleOrNull() == 1.toByte() &&
+                0x415a -> if (action == 0 && (fields[2] == null || fields[2]?.singleOrNull() == 1.toByte()) &&
                     target != null && phoneNumber.matches(target) &&
                     (fields[3] == null || fields[3]?.iap2String() != null)) Dial(target) else null
                 0x415b -> Accept(target, endAndAccept = action == 1)
@@ -44,6 +47,7 @@ internal sealed interface Iap2CallCommand {
             }
         }
 
+        private const val DTMF_DIGITS = "0123456789*#"
         private val phoneNumber = Regex("""\+?[0-9]{1,32}""")
 
         private fun ByteArray.iap2String(): String? {
@@ -63,6 +67,7 @@ internal data class Iap2CallReport(
     val conference: Boolean? = null,
     val startedSeconds: Long? = null,
     val canHold: Boolean = false,
+    val contact: Iap2ContactFields? = null,
 ) {
     fun wireBody(requested: Set<Int>): ByteArray {
         val fields = listOfNotNull(
@@ -71,6 +76,8 @@ internal data class Iap2CallReport(
             Iap2Csm.u8(2, state.wireValue),
             direction?.takeIf { 3 in requested }?.let { Iap2Csm.u8(3, it) },
             id?.takeIf { 4 in requested }?.let { Iap2Csm.string(4, it) },
+            contact?.addressBookId?.takeIf { 6 in requested }?.let { Iap2Csm.string(6, it) },
+            contact?.label?.takeIf { 7 in requested }?.let { Iap2Csm.string(7, it) },
             service?.takeIf { 8 in requested }?.let { Iap2Csm.u8(8, it) },
             conference?.takeIf { 9 in requested }?.let { Iap2Csm.u8(9, if (it) 1 else 0) },
             startedSeconds?.takeIf { 12 in requested }?.let { Iap2Csm.u64(12, it) },

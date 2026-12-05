@@ -7,6 +7,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWithEntryGateTest {
+    @Test fun sameAttemptReopensThePinnedProviderAndRetiredAttemptCannotSeeTheNewProvider() {
+        val gate = CarWithEntryGate {}
+        gate.begin(41, CarWithSourceProvider.Oppo)
+        assertEquals(CarWithSourceProvider.Oppo, gate.provider(41))
+        assertTrue(gate.claimReopen(41, startup = true))
+        assertEquals(CarWithSourceProvider.Oppo, gate.provider(41))
+        gate.retire(41)
+        assertNull(gate.provider(41))
+        gate.begin(42, CarWithSourceProvider.Xiaomi)
+        assertNull(gate.provider(41))
+        assertEquals(CarWithSourceProvider.Xiaomi, gate.provider(42))
+        gate.begin(43)
+        assertNull(gate.provider(42))
+        assertNull(gate.provider(43))
+    }
+
     @Test fun startupRetryIsBoundedAndIndependentOfCanvasReopen() {
         val gate = CarWithEntryGate {}
         gate.begin(1)

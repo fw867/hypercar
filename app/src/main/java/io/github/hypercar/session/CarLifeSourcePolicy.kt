@@ -14,6 +14,9 @@ internal object CarLifeSourcePolicy {
     )
 
     fun isGateway(source: String) = source == "carwith" || source == "system_carlife"
+    fun allowsInstrumentMap(source: String, provider: CarWithSourceProvider?) =
+        source == "carwith" && provider == CarWithSourceProvider.Xiaomi
+
     fun allowsLinkTrip(source: String, protocolProfileId: String) =
         source == "carwith" || source == "system_carlife" && protocolProfileId in systemCarLifeTripProfiles
     fun canPrepareBmwInbound(source: String, profile: HeadUnitProfile, peer: String?): Boolean =

@@ -34,7 +34,8 @@
     <string name="status_enable_wifi">Turn on Wi-Fi</string>
     <string name="status_enable_location">Turn on location services</string>
     <string name="status_enable_shizuku">Install and start Shizuku, then grant access to HyperCar</string>
-    <string name="status_enable_carwith">Install and enable CarWith (com.miui.carlink)</string>
+    <string name="status_enable_carwith">Install and enable CarWith or Car+</string>
+    <string name="status_vehicle_projection_entry_unavailable">The projection entry for this connection is unavailable</string>
     <string name="status_source">Choose a display source</string>
     <string name="status_enable_overlay">Allow display over other apps for automatic connection</string>
     <string name="status_perm_near">Allow nearby devices (Bluetooth and Wi-Fi)</string>
@@ -89,6 +90,7 @@
     <string name="status_tcp_connect">Connecting to projection port TCP 8888…</string>
     <string name="status_open_carlife">Open CarLife+ wireless connection on the phone, then return here.</string>
     <string name="status_start_carwith">Starting CarWith…</string>
+    <string name="status_start_car_plus">Starting Car+…</string>
     <string name="status_wait_nav">Navigation display disconnected. Waiting for recovery…</string>
     <string name="status_nav_closed">Navigation source closed</string>
     <string name="status_network_lost">Cluster network disconnected</string>

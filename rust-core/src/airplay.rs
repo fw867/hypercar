@@ -5128,6 +5128,9 @@ pub(crate) async fn negotiate_realtime_audio(
         out.scheduled_main_clock = p.head_unit_profile == "bmw_id85";
         out.realtime_flush_enabled = out.scheduled_main_clock && !p.desktop_receiver &&
             p.request_receiver_stats && codec.stream_type() == 102;
+        if p.head_unit_profile == "bmw_id6" && !desktop && crate::nbt::matches(info) {
+            out.enable_nbt_media_resume();
+        }
         if p.head_unit_profile == "bmw_id9" {
             out.observe_id9_resume(channel.audio_unborrow_generation.clone());
         }
