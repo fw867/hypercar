@@ -254,6 +254,32 @@ class Iap2LinkEngine(
     internal var hudLog: ((String) -> Unit)? = null
     internal var onPeerAcknowledgement: ((ack: Int, lastSent: Int) -> Unit)? = null
 
+    internal data class BootstrapFrame(val messageId: Int, val sequence: Int, val bytes: Int) {
+        val label get() = "id=0x${messageId.toString(16)} seq=$sequence csm_bytes=$bytes"
+    }
+
+    internal var rfcommBootstrapLog: ((String) -> Unit)? = null
+    private val bootstrapOutput = mutableListOf<BootstrapFrame>()
+    private val bootstrapAwaitingAck = linkedMapOf<Int, BootstrapFrame>()
+
+    internal fun takeBootstrapOutput(): List<BootstrapFrame> =
+        bootstrapOutput.toList().also { bootstrapOutput.clear() }
+
+    internal fun reportBootstrapWrite(frames: List<BootstrapFrame>, status: String) {
+        for (frame in frames) {
+            if (status == "written") bootstrapAwaitingAck[frame.sequence] = frame
+            rfcommBootstrapLog?.invoke("LINCOLN-IAP2 RFCOMM $status ${frame.label}")
+        }
+    }
+
+    internal fun endBootstrapTrace(reason: String) {
+        for (frame in bootstrapAwaitingAck.values) {
+            rfcommBootstrapLog?.invoke("LINCOLN-IAP2 LINK ack_unconfirmed ${frame.label} reason=$reason")
+        }
+        bootstrapAwaitingAck.clear()
+        bootstrapOutput.clear()
+    }
+
     internal fun takeHudOutput(): List<HudFrame> = hudOutput.toList().also { hudOutput.clear() }
 
     internal fun endHudTrace(reason: String) {
@@ -515,6 +541,7 @@ class Iap2LinkEngine(
 
     private fun resetOutput() {
         output.reset()
+        bootstrapOutput.clear()
         outputPacketCount = 0
         outputContainsMfi = false
         mfiResults.clear()
@@ -849,6 +876,7 @@ class Iap2LinkEngine(
             sentSequence = nextSequence(sentSequence)
         }
         endHudTrace("link_reset")
+        endBootstrapTrace("link_reset")
         lastSentAcknowledged = null
         lastFireAndForgetSequence = null
         lastReceivedInOrder = 0
@@ -1111,6 +1139,13 @@ class Iap2LinkEngine(
         // A cumulative ACK can repeat the watermark or advance through packets
         // already sent. Half the sequence space separates old from new.
         if (confirmedCount != null && confirmedCount > minOf(127, outstandingPackets)) return
+        if (previousAck != null && confirmedCount != null && confirmedCount > 0 && bootstrapAwaitingAck.isNotEmpty()) {
+            bootstrapAwaitingAck.values.removeAll { frame ->
+                val covered = sequenceDistance(frame.sequence, previousAck) in 1..confirmedCount
+                if (covered) rfcommBootstrapLog?.invoke("LINCOLN-IAP2 LINK ack ${frame.label} peer_ack=$acknowledgement")
+                covered
+            }
+        }
         onPeerAcknowledgement?.invoke(acknowledgement, sentSequence)
         completeNegotiationIfPending(nowMillis)
         if (hudAwaitingAck.isNotEmpty()) {
@@ -1452,6 +1487,15 @@ class Iap2LinkEngine(
         if (state != State.DEAD && packet.hudMessageId != 0) {
             hudOutput += HudFrame(output.size(), packet.hudMessageId, packet.sequence, packet.hudSerial)
         }
+        if (rfcommBootstrapLog != null && state != State.DEAD && packet.bulk == null &&
+            packet.sessionId == null && packet.payload.size >= Iap2Csm.HEADER_BYTES &&
+            packet.payload[0] == 0x40.toByte() && packet.payload[1] == 0x40.toByte()) {
+            val messageId = (u8(packet.payload[4]) shl 8) or u8(packet.payload[5])
+            if (messageId == Iap2MessageIds.IDENTIFICATION_ACCEPTED ||
+                messageId == Iap2MessageIds.MFI_REQUEST_CERTIFICATE || messageId == Iap2MessageIds.MFI_REQUEST_CHALLENGE) {
+                bootstrapOutput += BootstrapFrame(messageId, packet.sequence, packet.payload.size)
+            }
+        }
         writePacket(packet.payload, packet.sequence, CONTROL_ACKNOWLEDGEMENT, packet.sessionId ?: controlSessionId(),
             recordOutput = !(rfcommHudWriteFeedback && hudFirst || rfcommControlFirst))
         if (firstAttempt && !socketWriteFeedback && !needsCompletion && packet.mfi != MfiControl.FAILURE)
@@ -1477,6 +1521,7 @@ class Iap2LinkEngine(
         writeCallbacks.clear()
         resetOutput()
         endHudTrace("link_ended")
+        endBootstrapTrace("link_ended")
         pendingEvents.clear()
         sendBacklog.clear()
         pendingReliableAck = false

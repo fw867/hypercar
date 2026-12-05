@@ -142,12 +142,17 @@ object WifiIap2Bridge {
         val input = ArrayBlockingQueue<Input>(65)
         @Volatile var closed = false
         private val callControlEnabled = profileId == "bmw_id85" && HyperCarRepo.isBmwId85CallSession()
+        private val sampleClassicProfiles = profileId == "bmw_id85" && deviceUuidProfileId == "bmw_id85"
         private val bmwNavigationReplay = callControlEnabled || profileId == "bmw_id6" || profileId == "bmw_id9"
         private val protocol = WifiIap2Protocol(deviceId, { HyperCarRepo.log("WIFI-IAP#$id: $it") },
             navigationEnabled = { HyperCarRepo.hudNavigationAllowed },
             navigationCue = { io.github.hypercar.navigation.NavigationSources.snapshot() },
             deviceName = deviceName,
-            nowPlayingProvider = Iap2NowPlayingSource::snapshot,
+            nowPlayingProvider = Iap2NowPlayingSource::metadataSnapshot,
+            nowPlayingArtworkProvider = Iap2NowPlayingSource::snapshot,
+            onSeek = { position, track, current ->
+                HyperCarRepo.onCarMediaSeek(position, track) { isCurrent(id) && current() }
+            },
             nowPlayingTrack = Iap2NowPlayingSource::liveTrack,
             nowPlayingStatus = Iap2NowPlayingSource::liveStatus,
             onVehicleStatus = { publishVehicle(this, it) },
@@ -163,9 +168,12 @@ object WifiIap2Bridge {
             bluetoothReceiver = bluetoothReceiver,
             bluetoothProfiles = { generation ->
                 val now = System.nanoTime()
-                bluetoothSample?.takeIf { !closed && bluetoothReceiverCurrent() }
-                    ?.forGeneration(generation, now)
-                    ?.copy(pbap = pbapSample?.isConnected(generation, now) == true)
+                if (closed || !bluetoothReceiverCurrent()) null
+                else {
+                    val classic = if (sampleClassicProfiles) bluetoothSample?.forGeneration(generation, now)
+                        else Iap2BluetoothProfiles(hfp = false, a2dp = false)
+                    classic?.withConfirmedPbap(pbapSample?.forGeneration(generation, now))
+                }
             },
             onVehicleLocation = { publishVehicleLocation(this, it) }, onWheelSpeed = { publishWheelSpeed(this, it) },
             callStateSource = Iap2CallStateSource(fastInitialSample = true,
@@ -235,27 +243,35 @@ object WifiIap2Bridge {
         private fun samplePbap() = bluetoothReceiver?.let { receiver ->
             val context = callContext ?: return null
             CoroutineScope(Dispatchers.IO).launch {
-                var status: CarPbapStatus? = null
+                if (closed || !bluetoothReceiverCurrent()) return@launch
+                val status = CarPbapStatus(context, receiver)
+                var transport = protocol.outputGeneration
                 try {
                     while (isActive && !closed && bluetoothReceiverCurrent()) {
+                        val currentTransport = protocol.outputGeneration
+                        if (transport != currentTransport) {
+                            if (transport != 0L) status.invalidate()
+                            transport = currentTransport
+                        }
                         pbapSample = protocol.bluetoothProfileSamplingGeneration?.let { generation ->
-                            val observer = status ?: CarPbapStatus(context, receiver).also { status = it }
                             val now = System.nanoTime()
-                            if (runInterruptible { observer.confirmsConnected() }) {
-                                Iap2PbapProfileSample(generation, now + TimeUnit.SECONDS.toNanos(2))
-                            } else null
+                            runInterruptible { status.connectionState() }?.let { sample ->
+                                Iap2PbapProfileSample(generation, now + TimeUnit.SECONDS.toNanos(2), sample.connected) {
+                                    protocol.outputGeneration == currentTransport && sample.current()
+                                }
+                            }
                         }
                         delay(500)
                     }
                 } finally {
                     pbapSample = null
-                    status?.close()
+                    status.close()
                 }
             }
         }
 
         val thread = Thread({
-            val bluetoothSampling = sampleBluetoothProfiles()
+            val bluetoothSampling = if (sampleClassicProfiles) sampleBluetoothProfiles() else null
             val pbapSampling = samplePbap()
             var lastPhase = ""
             var queuedFrames = 0L

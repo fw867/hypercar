@@ -6,6 +6,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarMediaKeysTest {
+    @Test fun scanFallbackClampsAtTrackBoundariesWithoutOverflow() {
+        assertEquals(15_000L, CarMediaKeys.scanPosition(10_000, 30_000, 0xb3))
+        assertEquals(0L, CarMediaKeys.scanPosition(4_000, 30_000, 0xb4))
+        assertEquals(30_000L, CarMediaKeys.scanPosition(29_000, 30_000, 0xb3))
+        assertEquals(Long.MAX_VALUE, CarMediaKeys.scanPosition(Long.MAX_VALUE - 1, Long.MAX_VALUE, 0xb3))
+    }
     @Test fun boxB9RequestsPlaybackAndNeverStopsThePlayer() {
         assertEquals(KeyEvent.KEYCODE_MEDIA_PLAY, CarMediaKeys.keyCode(0xB9))
         assertTrue(CarMediaKeys.requestsPlayback(0xB9, PlaybackState.STATE_PAUSED))

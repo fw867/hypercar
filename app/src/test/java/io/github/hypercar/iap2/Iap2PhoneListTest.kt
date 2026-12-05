@@ -11,6 +11,89 @@ class Iap2PhoneListTest {
         Iap2Csm.group(1, Iap2Csm.param(7, byteArrayOf()) + Iap2Csm.param(8, byteArrayOf())) +
             Iap2Csm.u16(3, 1) + Iap2Csm.group(6, Iap2Csm.param(2, byteArrayOf())))
 
+    @Test fun aRevokedReplyCannotBecomeValidAgainWhenPermissionsReturn() {
+        var granted = true
+        val lists = Iap2PhoneListSubscription(
+            read = { Iap2PhoneLists(listOf(incoming), listOf(favorite)) },
+            access = { if (granted) setOf(1, 6) else emptySet() }, submit = Runnable::run)
+        val status = Iap2StatusSubscriptions(phoneLists = lists)
+        status.authenticated(); status.handle(request)
+        val reply = status.drain(0).single()
+        val guard = checkNotNull(status.guardPhoneListReply(reply))
+        assertTrue(guard.canStart())
+        granted = false
+        assertFalse(guard.canStart())
+        granted = true
+        assertFalse(guard.canStart())
+        assertFalse(checkNotNull(guard.liveSourceAllowsFirstWrite).invoke())
+        val fresh = status.drain(1).single()
+        assertNotSame(reply, fresh)
+        assertTrue(checkNotNull(status.guardPhoneListReply(fresh)).canStart())
+    }
+
+    @Test fun anOldReadCannotReturnAfterAnObservedPermissionRevocationAndGrant() {
+        var granted = true
+        val tasks = mutableListOf<Runnable>()
+        var reads = 0
+        val lists = Iap2PhoneListSubscription(
+            read = { Iap2PhoneLists(listOf(if (++reads == 1) incoming else outgoing), null) },
+            access = { if (granted) setOf(1) else emptySet() }, submit = tasks::add)
+        val status = Iap2StatusSubscriptions(phoneLists = lists)
+        status.authenticated(); status.handle(request)
+        assertTrue(status.drain(0).isEmpty())
+        granted = false
+        val unavailable = status.drain(1).single()
+        checkNotNull(status.guardPhoneListReply(unavailable)).onWritten?.invoke()
+        granted = true
+        tasks.removeAt(0).run()
+        assertTrue(status.drain(2).isEmpty())
+        assertEquals(1, tasks.size)
+        tasks.removeAt(0).run()
+        val reply = status.drain(3).single()
+        val recent = Iap2Csm.parseParams(reply.body).first { it.id == 1 }
+        assertEquals(outgoing.number, Iap2Csm.parseParams(recent.value).first { it.id == 1 }.asStringOrNull())
+    }
+
+    @Test fun replacingTheReceiverPermanentlyRevokesItsPreparedRecords() {
+        var publishing = true
+        val peer = Iap2EndpointGeneration(publisher = { publishing })
+        val lists = Iap2PhoneListSubscription(
+            read = { Iap2PhoneLists(listOf(incoming), listOf(favorite)) },
+            access = { if (peer.canPublish) setOf(1, 6) else emptySet() }, submit = Runnable::run)
+        val status = Iap2StatusSubscriptions(phoneLists = lists)
+        status.authenticated(); status.handle(request)
+        val guard = checkNotNull(status.guardPhoneListReply(status.drain(0).single()))
+        publishing = false // The old socket can still be alive while its publication lease is revoked.
+        assertFalse(guard.canStart())
+        publishing = true
+        assertFalse(guard.canStart())
+    }
+
+    @Test fun revokingContactsDropsPreparedLabelsAndFavoritesButKeepsAuthorizedRecents() {
+        var granted = setOf(1, 6)
+        val row = incoming.copy(contact = Iap2ContactFields("contact-id", "mobile"))
+        val lists = Iap2PhoneListSubscription(read = { Iap2PhoneLists(listOf(row), listOf(favorite)) },
+            access = { granted }, submit = Runnable::run)
+        val status = Iap2StatusSubscriptions(phoneLists = lists)
+        status.authenticated()
+        status.handle(Iap2Csm.Frame(0x4170, Iap2Csm.group(1, Iap2Csm.param(3, byteArrayOf()) +
+            Iap2Csm.param(4, byteArrayOf())) + Iap2Csm.group(6, Iap2Csm.param(2, byteArrayOf()))))
+        val old = status.drain(0).single()
+        assertTrue(Iap2Csm.parseParams(Iap2Csm.parseParams(old.body).first { it.id == 1 }.value).any { it.id == 4 })
+        val guard = checkNotNull(status.guardPhoneListReply(old))
+        granted = setOf(1)
+        assertFalse(guard.canStart())
+        val fresh = status.drain(1).single()
+        val fields = Iap2Csm.parseParams(fresh.body)
+        assertArrayEquals(byteArrayOf(1), fields.first { it.id == 0 }.value)
+        assertArrayEquals(byteArrayOf(0), fields.first { it.id == 5 }.value)
+        val recent = Iap2Csm.parseParams(fields.first { it.id == 1 }.value)
+        assertEquals(incoming.number, recent.first { it.id == 1 }.asStringOrNull())
+        assertTrue(recent.none { it.id == 3 || it.id == 4 })
+        guard.onDiscarded?.invoke() // Late cleanup of old bytes must not revoke the fresh reply.
+        assertTrue(checkNotNull(status.guardPhoneListReply(fresh)).canStart())
+    }
+
     @Test fun listRepliesContainRequestedRecordsAndCountOverEitherTransport() {
         for (wifi in listOf(false, true)) {
             val list = Iap2PhoneListSubscription(
@@ -50,6 +133,32 @@ class Iap2PhoneListTest {
         val fields = Iap2Csm.parseParams(status.drain(0).single().body)
         assertEquals(listOf(0, 5, 6, 7), fields.map { it.id })
         assertArrayEquals(byteArrayOf(0), fields.first().value)
+    }
+
+    @Test fun losingTheReceiverWhileReadingCannotExposeListsOrReplayThemToANewReceiver() {
+        var trusted = true
+        val tasks = mutableListOf<Runnable>()
+        val list = Iap2PhoneListSubscription(
+            read = { Iap2PhoneLists(listOf(incoming), listOf(favorite)) },
+            access = { if (trusted) setOf(IAP2_RECENTS, IAP2_FAVORITES) else emptySet() },
+            submit = tasks::add)
+        val status = Iap2StatusSubscriptions(phoneLists = list)
+        status.authenticated()
+        status.handle(request)
+        assertTrue(status.drain(0).isEmpty())
+        trusted = false
+        tasks.removeAt(0).run()
+        val unavailable = status.drain(1).single()
+        assertEquals(listOf(0, 5), Iap2Csm.parseParams(unavailable.body).map { it.id })
+        assertTrue(Iap2Csm.parseParams(unavailable.body).all { it.value.contentEquals(byteArrayOf(0)) })
+        checkNotNull(status.guardPhoneListReply(unavailable)).onWritten?.invoke()
+        status.restartLink()
+        trusted = true
+        assertTrue(status.drain(2).isEmpty()) // A new receiver still needs its own 0x4170.
+        status.handle(request)
+        assertTrue(status.drain(3).isEmpty())
+        tasks.removeAt(0).run()
+        assertEquals(0x4171, status.drain(4).single().messageId)
     }
 
     @Test fun stopAndPermissionRevocationFencePreparedListReplies() {

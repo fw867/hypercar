@@ -49,7 +49,7 @@ internal object CarWithCallAudio {
             coroutineScope {
                 val shellOffer = AtomicReference<Offer?>()
                 val hfp = receiver?.takeIf { it.isNotBlank() }?.let { address ->
-                    CarHfpAudio(context, address) { generation ->
+                    CarHfpAudio(context, address, current) { generation ->
                         val offer = shellOffer.get()
                         if (offer != null && offer.routeGeneration?.let { it < generation } == true) {
                             // Telecom reads on the monitor thread can still be in flight.
@@ -117,6 +117,7 @@ internal object CarWithCallAudio {
                     observedSco = bluetooth?.readCallAudioState()
                     observedSco == true
                 }
+                if (!armed()) break
                 val checkedRoute = bluetooth?.routeGeneration
                 if (!hfp && checkedRoute != routeBeforeCheck) continue
                 if (!inCall) {

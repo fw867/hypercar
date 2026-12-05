@@ -4,6 +4,15 @@ import android.media.session.PlaybackState
 import android.view.KeyEvent
 
 internal object CarMediaKeys {
+    fun scanPosition(positionMs: Long, durationMs: Long, usage: Int): Long {
+        val limit = durationMs.coerceAtLeast(0)
+        val position = positionMs.coerceIn(0L, limit)
+        return when (usage) {
+            0xb3 -> position + minOf(5_000L, limit - position)
+            0xb4 -> (position - 5_000L).coerceAtLeast(0L)
+            else -> position
+        }
+    }
     fun requestsPlayback(usage: Int, state: Int?): Boolean =
         usage == 0xB0 || usage == 0xB9 || (usage == 0xCD && (state == PlaybackState.STATE_PAUSED || state == PlaybackState.STATE_STOPPED))
 

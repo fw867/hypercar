@@ -161,10 +161,16 @@ internal class RfcommTransport<S : Closeable>(
         val frames = engine.pendingMfiResults()
         val synchronization = engine.pendingSynchronizationWrite()
         val writes = engine.takeSocketWrites()
+        val bootstrapFrames = engine.takeBootstrapOutput()
         val guardedStart = writes.singleOrNull { it.hudFirst || it.rfcommControlFirst }
         val bytes = engine.takeOutput()
         if (bytes.isEmpty()) return 0
-        val write = prepare()
+        val write = try {
+            prepare()
+        } catch (error: IOException) {
+            engine.reportBootstrapWrite(bootstrapFrames, "write_failed")
+            throw error
+        }
         val prefixSize = guardedStart?.offset ?: bytes.size
         if (prefixSize != 0) {
             val prefix = if (prefixSize == bytes.size) bytes else bytes.copyOfRange(0, prefixSize)
@@ -173,16 +179,16 @@ internal class RfcommTransport<S : Closeable>(
                 write(prefix)
                 if (synchronization != 0L) completedSynchronization = synchronization
             }
-            if (!containsMfi) {
-                writeInterruptibly(writePrefix)
-            } else {
-                try {
-                    writeMfi(writePrefix)
-                } catch (error: IOException) {
-                    val status = if (localStopRequested || Thread.currentThread().isInterrupted) "cancelled" else "write_failed"
-                    frames.forEach { engine.mfiLog?.invoke("MFi RFCOMM $status ${it.label}") }
-                    throw error
-                }
+            // The bootstrap CSMs are ordinary control packets, all in the unguarded prefix.
+            try {
+                if (containsMfi) writeMfi(writePrefix) else writeInterruptibly(writePrefix)
+            } catch (error: IOException) {
+                val status = if (localStopRequested || Thread.currentThread().isInterrupted) "cancelled" else "write_failed"
+                frames.forEach { engine.mfiLog?.invoke("MFi RFCOMM $status ${it.label}") }
+                engine.reportBootstrapWrite(bootstrapFrames, status)
+                throw error
+            }
+            if (containsMfi) {
                 frames.forEach {
                     it.onWritten?.invoke()
                     engine.mfiLog?.invoke("MFi RFCOMM written ${it.label}")
@@ -190,6 +196,7 @@ internal class RfcommTransport<S : Closeable>(
             }
             val writtenAt = System.nanoTime() / 1_000_000
             writes.filter { it.offset < prefixSize }.forEach { engine.socketWriteFinished(it.ticket, writtenAt) }
+            engine.reportBootstrapWrite(bootstrapFrames, "written")
         }
         if (guardedStart?.rfcommControlFirst == true) {
             val packet = bytes.copyOfRange(prefixSize, bytes.size)

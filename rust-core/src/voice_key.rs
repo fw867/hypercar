@@ -160,17 +160,17 @@ mod tests {
 /// Generation-scoped iAP2 input into the existing AirPlay voice queue.
 pub struct Input {
     pub token: u64,
-    sender: tokio::sync::mpsc::UnboundedSender<u32>,
+    sender: tokio::sync::mpsc::UnboundedSender<crate::media_key::QueuedKey>,
 }
 impl Input {
-    pub fn new(sender: tokio::sync::mpsc::UnboundedSender<u32>) -> Self {
+    pub fn new(sender: tokio::sync::mpsc::UnboundedSender<crate::media_key::QueuedKey>) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self { token: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), sender }
     }
     pub fn send(&self, token: u64, action: i32, wifi: bool) -> bool {
         let base = if wifi { 0x20020 } else { 0x20010 };
         token == self.token && matches!(action, 2 | 3) &&
-            self.sender.send(base + action as u32).is_ok()
+            self.sender.send((base + action as u32).into()).is_ok()
     }
 }
 
@@ -195,12 +195,12 @@ mod input_tests {
         for action in [-1,0,1,4] {assert!(!input.send(input.token,action,false));}
         assert!(rx.try_recv().is_err());
         assert!(input.send(input.token,2,false));
-        tx.send(message(2).unwrap()).unwrap(); // same press via requestSiri
+        tx.send(message(2).unwrap().into()).unwrap(); // same press via requestSiri
         assert!(input.send(input.token,3,false));
-        tx.send(message(3).unwrap()).unwrap();
+        tx.send(message(3).unwrap().into()).unwrap();
         assert!(input.send(input.token,2,false));
         let mut voice=VoiceKey::default();let mut starts=0;
-        while let Ok(key)=rx.try_recv(){if voice.receive(event(key).unwrap(),100){starts+=1;}}
+        while let Ok(key)=rx.try_recv(){if voice.receive(event(key.usage).unwrap(),100){starts+=1;}}
         assert_eq!(starts,2);
         drop(rx);assert!(!input.send(input.token,3,false));
     }
@@ -215,7 +215,7 @@ mod input_tests {
         assert!(input.send(input.token, 2, true));
         assert!(input.send(input.token, 3, true));
         assert!(input.send(input.token, 2, true));
-        let accepted: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().and_then(event))
+        let accepted: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().and_then(|key| event(key.usage)))
             .enumerate().map(|(i, edge)| voice.receive(edge, i as u64)).collect();
         assert_eq!(accepted, [true, false, false, false, true]);
     }

@@ -9,16 +9,11 @@ import io.github.hypercar.settings.SettingsStore
 
 /** Entry lifecycle uses the attempt snapshot; wire protocol is negotiated separately in Rust. */
 internal object CarLifeSourcePolicy {
-    private val systemCarLifeTripProfiles = setOf(
-        HeadUnitProfiles.BMW_ID85.id, HeadUnitProfiles.BMW_ID9.id, HeadUnitProfiles.WINPLAY.id,
-    )
-
     fun isGateway(source: String) = source == "carwith" || source == "system_carlife"
     fun allowsInstrumentMap(source: String, provider: CarWithSourceProvider?) =
         source == "carwith" && provider == CarWithSourceProvider.Xiaomi
 
-    fun allowsLinkTrip(source: String, protocolProfileId: String) =
-        source == "carwith" || source == "system_carlife" && protocolProfileId in systemCarLifeTripProfiles
+    fun allowsLinkTrip(source: String) = isGateway(source)
     fun canPrepareBmwInbound(source: String, profile: HeadUnitProfile, peer: String?): Boolean =
         if (isGateway(source)) profile.id == HeadUnitProfiles.BMW_ID85.id && mac(peer) != null
         else profile.protocolProfileId.startsWith("bmw_")

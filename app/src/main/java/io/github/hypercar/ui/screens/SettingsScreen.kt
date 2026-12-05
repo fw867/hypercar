@@ -631,7 +631,6 @@ private fun PermissionSettingsSection() {
         if (!carCallAccess.phoneState) add(Manifest.permission.READ_PHONE_STATE)
         if (!carCallAccess.callPhone) add(Manifest.permission.CALL_PHONE)
     }
-    val phoneListsSupported = HeadUnitProfiles.current().id == HeadUnitProfiles.BMW_ID85.id
     val missingPhoneListPermissions = remember(context, version) {
         listOf(Manifest.permission.READ_CONTACTS, Manifest.permission.READ_CALL_LOG).filter {
             context.checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -737,7 +736,7 @@ private fun PermissionSettingsSection() {
                     else launcher.launch(missingPhonePermissions.toTypedArray())
                 },
             )
-            if (phoneListsSupported) InfoRow(
+            InfoRow(
                 label = stringResource(R.string.phone_car_lists),
                 value = stringResource(when (missingPhoneListPermissions.size) {
                     0 -> R.string.phone_granted

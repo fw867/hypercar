@@ -18,6 +18,8 @@ internal class WifiIap2Protocol(
     private val deviceName: String = "HyperCar",
     private val onMediaKey: (Int, () -> Boolean) -> Unit = { _, _ -> },
     private val nowPlayingProvider: () -> Iap2NowPlaying = { Iap2NowPlaying() },
+    private val nowPlayingArtworkProvider: () -> Iap2NowPlaying = nowPlayingProvider,
+    private val onSeek: (Long, Iap2NowPlayingTrack, () -> Boolean) -> Unit = { _, _, _ -> },
     private val nowPlayingTrack: () -> Iap2NowPlayingTrack = { nowPlayingProvider().track() },
     private val nowPlayingStatus: () -> Int = { nowPlayingProvider().status },
     onVehicleStatus: (Iap2VehicleStatus) -> Unit = {},
@@ -87,7 +89,12 @@ internal class WifiIap2Protocol(
     private val engine = Iap2LinkEngine(reliableTransport = true, declaredWindow = 32, socketWriteFeedback = socketWriteFeedback)
     private var parser = Iap2Csm.Parser()
     private val media = Iap2MediaSession(log, keyWithRegistration = ::forwardMediaKey)
-    private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, initializeArtworkWithEmptyFile = true)
+    private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, initializeArtworkWithEmptyFile = true,
+        requestSeek = { position, track, current ->
+            val generation = outputGeneration
+            onSeek(position, track) { phase == "READY" && outputGeneration == generation &&
+                destinationTransportCurrent(generation) && current() }
+        }, artworkSnapshot = nowPlayingArtworkProvider)
     @Volatile private var mediaControlPending = false
     private val artworkOutput = object : Iap2NowPlayingSession.WifiFiles {
         override fun queueMetadata(metadata: ByteArray, progressOnly: Boolean, canStart: () -> Boolean,
@@ -153,10 +160,14 @@ internal class WifiIap2Protocol(
         detailedCalls = callControlEnabled, onWifiCallWritten = onCallStateWritten,
         toyotaWildlander = profileId == io.github.hypercar.headunit.HeadUnitProfiles.TOYOTA_WILDLANDER_ID,
         confirmedToyotaRoute = confirmedToyotaRoute,
-        bluetoothReceiver = bluetoothReceiver.takeIf { requireBmwChallengeProof },
-        bluetoothProfiles = bluetoothProfiles,
+        bluetoothReceiver = bluetoothReceiver,
+        bluetoothProfiles = { generation ->
+            bluetoothProfiles(generation)?.let { sample ->
+                if (requireBmwChallengeProof) sample else sample.copy(hfp = false, a2dp = false)
+            }
+        },
         phoneLists = phoneLists,
-        requireConfirmedBluetoothProfiles = requireBmwChallengeProof)
+        requireConfirmedBluetoothProfiles = requireBmwChallengeProof || bluetoothReceiver != null)
     val bluetoothProfileSamplingGeneration get() = subscriptions.bluetoothProfileSamplingGeneration
     private var started = false
     private var awaitingFreshSyn = false

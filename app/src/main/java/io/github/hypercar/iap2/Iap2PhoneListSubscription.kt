@@ -40,6 +40,7 @@ internal class Iap2PhoneListSubscription(
     private var nextCheckAt = 0L
     private var firstPollAt: Long? = null
     private var sent: ByteArray? = null
+    private var observedAccess: Set<Int>? = null
     @Volatile private var queued: Reply? = null
 
     @Synchronized fun start(body: ByteArray): Boolean {
@@ -71,6 +72,7 @@ internal class Iap2PhoneListSubscription(
         sample = null
         sent = null
         queued = null
+        observedAccess = null
         firstPollAt = null
         nextReadAt = 0L
         nextCheckAt = 0L
@@ -78,9 +80,9 @@ internal class Iap2PhoneListSubscription(
 
     @Synchronized fun drain(now: Long): Iap2Csm.Frame? {
         val requested = request ?: return null
+        val granted = refreshAccess()
         if (queued != null || now < nextCheckAt) return null
         nextCheckAt = now + if (sent == null) 0 else CHECK_MILLIS
-        val granted = access()
         val allowed = granted.intersect(requested.groups.keys)
         if (sample?.let { it.access != granted } == true) {
             sample = null
@@ -97,6 +99,7 @@ internal class Iap2PhoneListSubscription(
                     submit(Runnable {
                         val lists = runCatching { reader(allowed) }.getOrElse { Iap2PhoneLists() }
                         synchronized(this) {
+                            refreshAccess()
                             reading = false
                             if (generation == expected) sample = Sample(granted, lists)
                         }
@@ -125,14 +128,43 @@ internal class Iap2PhoneListSubscription(
         return frame
     }
 
-    fun guard(frame: Iap2Csm.Frame): Iap2QueuedControl? {
-        val reply = queued?.takeIf { it.frame === frame } ?: return null
+    @Synchronized fun guard(frame: Iap2Csm.Frame): Iap2QueuedControl {
+        val reply = queued?.takeIf { it.frame === frame }
+        if (reply == null) {
+            // A revoked read must never fall through to an unguarded transport send.
+            // The no-reader status-only reply is safe while that exact subscription still owns it.
+            val expected = generation
+            val current = { synchronized(this) {
+                read == null && generation == expected && request != null && sent === frame.body
+            } }
+            return Iap2QueuedControl(frame, canStart = current, liveSourceAllowsFirstWrite = current,
+                firstWriteDeadline = Long.MAX_VALUE)
+        }
         val current = {
-            queued === reply && (reply.available.isEmpty() || access().containsAll(reply.available)) && queued === reply
+            synchronized(this) {
+                val granted = refreshAccess()
+                queued === reply && granted.containsAll(reply.available)
+            }
         }
         return Iap2QueuedControl(frame, canStart = current, liveSourceAllowsFirstWrite = current,
             firstWriteDeadline = reply.deadline,
             onWritten = { finish(reply, written = true) }, onDiscarded = { finish(reply, written = false) })
+    }
+
+    /** Permission/receiver loss revokes prepared bytes and in-flight reads permanently. */
+    private fun refreshAccess(): Set<Int> {
+        val granted = access().toSet()
+        if (observedAccess?.let { it != granted } == true) {
+            generation++
+            sample = null
+            sent = null
+            queued = null
+            firstPollAt = null
+            nextReadAt = 0L
+            nextCheckAt = 0L
+        }
+        observedAccess = granted
+        return granted
     }
 
     @Synchronized private fun finish(reply: Reply, written: Boolean) {

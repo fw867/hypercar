@@ -296,7 +296,7 @@
     <string name="phone_granted_system_call_controls_available">"已授予 · 支持系统通话控制"</string>
     <string name="phone_granted_system_call_controls_unavailable">"已授予 · 系统通话控制未授权"</string>
     <string name="phone_system_permission_settings">"系统权限页"</string>
-    <string name="phone_car_lists">"宝马最近通话和收藏"</string>
+    <string name="phone_car_lists">"车机最近通话和收藏"</string>
     <string name="phone_car_lists_partial">"部分已授权"</string>
     <string name="phone_open">"打开"</string>
     <string name="phone_system_settings_state_hint">"自启动、电池白名单属系统专有设置，部分系统不提供查询接口，显示「去设置」不代表未开启。"</string>

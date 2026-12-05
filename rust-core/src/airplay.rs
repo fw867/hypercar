@@ -160,7 +160,7 @@ pub async fn negotiate(
     p: &AirplayParams,
     factory: Arc<dyn SocketProvider>,
     touch_tx: mpsc::UnboundedSender<TouchInput>,
-    key_tx: mpsc::UnboundedSender<u32>,
+    key_tx: mpsc::UnboundedSender<crate::media_key::QueuedKey>,
     shutdown: Arc<crate::shutdown::EngineShutdown>,
     screen_ready: tokio::sync::mpsc::Sender<crate::screen_session::ScreenCommand>,
     pending_cleanup: &mut Option<crate::negotiation_cleanup::NegotiationCleanup>,
@@ -204,7 +204,7 @@ async fn negotiate_connection(
     p: &AirplayParams,
     factory: Arc<dyn SocketProvider>,
     touch_tx: mpsc::UnboundedSender<TouchInput>,
-    key_tx: mpsc::UnboundedSender<u32>,
+    key_tx: mpsc::UnboundedSender<crate::media_key::QueuedKey>,
     shutdown: Arc<crate::shutdown::EngineShutdown>,
     screen_ready: tokio::sync::mpsc::Sender<crate::screen_session::ScreenCommand>,
     pending_cleanup: &mut Option<crate::negotiation_cleanup::NegotiationCleanup>,
@@ -801,7 +801,9 @@ async fn negotiate_connection(
         p.screen_resource_lifecycle.then(|| screen_session.clone()),
         touch_tx,
         key_tx,
+        p.carwith_display.is_none() || p.system_carlife_source,
         crate::consumer_hid::ConsumerHid::for_session_with_outback(wifi_iap_id, &info, &main_screen_id, denso_outback)
+            .with_local_phone_dedup(p.carwith_display.is_none() || p.system_carlife_source)
             .with_call_control_trace(p.system_carlife_source),
         limited_ui,
         Some(main_screen_id),
@@ -3149,7 +3151,7 @@ mod display_size_tests {
         let info = Value::dict(vec![]);
         let dispatcher = spawn_event_dispatcher(inbound, ui_rx, reply, control,
             Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
-            crate::cluster_screen::Commands::default(), 0, modes, None, touch, keys,
+            crate::cluster_screen::Commands::default(), 0, modes, None, touch, keys, true,
             crate::consumer_hid::ConsumerHid::for_session(0, &info, "main"),
             crate::receiver_ui::LimitedUi::from_info(&info), Some("main".into()),
             (1920, 720), TouchSurface::Display, Arc::new(Mutex::new((1920, 720))), Arc::default());
@@ -5304,7 +5306,8 @@ fn spawn_event_dispatcher(
     modes: Arc<Mutex<crate::modes::Modes>>,
     screen_lifecycle: Option<Arc<crate::screen_session::ScreenSession>>,
     touch_tx: mpsc::UnboundedSender<TouchInput>,
-    key_tx: mpsc::UnboundedSender<u32>,
+    key_tx: mpsc::UnboundedSender<crate::media_key::QueuedKey>,
+    local_phone: bool,
     mut consumer_hid: crate::consumer_hid::ConsumerHid,
     mut limited_ui: crate::receiver_ui::LimitedUi,
     main_uuid: Option<String>,
@@ -5407,7 +5410,7 @@ fn spawn_event_dispatcher(
                 "requestSiri" => {
                     let action=command.get("params").and_then(|v|v.get("siriAction")).or_else(||command.get("siriAction")).and_then(Value::as_int);
                     crate::emit_hid_log(&format!("VOICE-KEY: requestSiri action={action:?}"));
-                    if let Some(key)=action.and_then(crate::voice_key::message) {let _=key_tx.send(key);}
+                    if let Some(key)=action.and_then(crate::voice_key::message) {let _=key_tx.send(key.into());}
                 }
                 "iAPSendMessage" => {}, // Routed at RTSP enqueue on both sockets.
                 "setLimitedUI" => {
@@ -5488,7 +5491,8 @@ fn spawn_event_dispatcher(
                         if let Some(keys) = consumer_hid.report(uuid, report) {
                             for usage in keys {
                                 crate::emit_hid_log(&format!("HID-KEY: device={uuid:?} input=0x{usage:x} pressed={}",usage!=crate::voice_key::HID_UP));
-                                let _ = key_tx.send(usage);
+                                let key = crate::media_key::QueuedKey::receive(usage, local_phone, crate::prepare_media_key);
+                                let _ = key_tx.send(key);
                             }
                             continue;
                         }

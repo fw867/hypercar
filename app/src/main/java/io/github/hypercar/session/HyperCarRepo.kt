@@ -241,11 +241,28 @@ object HyperCarRepo {
                 val videoGeneration = videoCapabilityGeneration.incrementAndGet()
                 SettingsStore.videoCapabilities.begin(videoGeneration)
                 val receiver = sessionReceiverMac
+                val bmwId85 = iap2Profile?.id == HeadUnitProfiles.BMW_ID85.id
+                val bluetoothProfileReceiver = if (bmwId85) {
+                    receiver?.takeIf { PairingEvidence.receiverKey(it) != null }
+                } else {
+                    io.github.hypercar.net.CarNetworkReuse.mac(receiver)?.takeUnless { it == "ff:ff:ff:ff:ff:ff" }
+                        ?.takeUnless { address ->
+                            io.github.hypercar.headunit.ReceiverCompatibility.isDesktopReceiver(
+                                iap2Profile?.id.orEmpty(), io.github.hypercar.iap2.Iap2Peer.softwareIdentityFor(address))
+                        }
+                }
+                val bluetoothReceiverCurrent = {
+                    sessionLive.get() && connectionAttemptId == attempt && sessionSockets === sockets &&
+                        engineCallbacks.isCurrent(callbackOwner) && receiver.equals(sessionReceiverMac, ignoreCase = true)
+                }
                 val assessmentSource = sessionCarSource
                 var assessmentHevc: Boolean? = null
                 _snapshots.update { it.clearVideoAssessment() }
-                val hfpTrace = appContext()?.takeIf { sessionProfile?.id == HeadUnitProfiles.BMW_ID85.id }
-                    ?.let { hfpTimeline.start(it, attempt, callbackOwner, receiver, sessionCallAudioEnabled) }
+                val hfpTrace = appContext()?.takeIf { bmwId85 || bluetoothProfileReceiver != null }
+                    ?.let { context ->
+                        hfpTimeline.start(context, attempt, callbackOwner,
+                            if (bmwId85) receiver else bluetoothProfileReceiver, sessionCallAudioEnabled, bluetoothReceiverCurrent)
+                    }
                 val displayPeer = receiver?.takeIf { !sessionSystemCarLife || it.equals(iap2?.activePeerAddress, true) }
                 val displayKey = PairingEvidence.canvasKey(headUnitProfile.protocolProfileId, displayPeer)
                  val diagnosticNetwork = sockets.network.takeIf { iap2Profile?.id == HeadUnitProfiles.BMW_ID85.id }
@@ -289,15 +306,8 @@ object HyperCarRepo {
                             deviceUuidProfileId = iap2Profile?.takeIf { it.protocolProfileId == profileId }?.id.orEmpty(),
                             sendTransportIdentifier = iap2Profile?.id == HeadUnitProfiles.BMW_ID85.id &&
                                 profileId == iap2Profile.id && iap2Profile.sendTransportIdentifier,
-                            bluetoothReceiver = receiver?.takeIf {
-                                iap2Profile?.id == HeadUnitProfiles.BMW_ID85.id && profileId == iap2Profile.id &&
-                                    PairingEvidence.receiverKey(it) != null
-                            },
-                            bluetoothReceiverCurrent = {
-                                sessionLive.get() && connectionAttemptId == attempt &&
-                                    sessionSockets === sockets && engineCallbacks.isCurrent(callbackOwner) &&
-                                    receiver.equals(sessionReceiverMac, ignoreCase = true)
-                            })
+                            bluetoothReceiver = bluetoothProfileReceiver.takeIf { iap2Profile?.protocolProfileId == profileId },
+                            bluetoothReceiverCurrent = bluetoothReceiverCurrent)
                     }
 
                     override fun onDisplaySize(width: Int, height: Int, maxFps: Int) {
@@ -882,7 +892,7 @@ object HyperCarRepo {
     internal val carWithBmwHudTripContinuityAllowed: Boolean get() = carWithHudNavigationAllowed && sessionCarSource == "carwith" &&
         headUnitProfile.protocolProfileId == HeadUnitProfiles.BMW_ID85.id
     internal val carLifeLinkTripAllowed: Boolean get() = carWithHudNavigationAllowed &&
-        CarLifeSourcePolicy.allowsLinkTrip(sessionCarSource, headUnitProfile.protocolProfileId)
+        CarLifeSourcePolicy.allowsLinkTrip(sessionCarSource)
     internal val instrumentMapAllowed: Boolean get() = mapNavigationAllowed || carWithInstrumentMapAllowed
 
     internal fun connect(context: Context, systemPrompt: SystemDiscoverabilityPrompt? = null) =
@@ -5531,11 +5541,13 @@ object HyperCarRepo {
                     val token = detail.substringBefore(' ').toLongOrNull() ?: return
                     val rate = detail.substringAfter(' ').toIntOrNull() ?: return
                     val receiver = sessionReceiverMac
+                    val attempt = connectionAttemptId
                     log("CALL-AUDIO: armed source=$sessionCarSource rate=$rate")
                     val hfpTrace = hfpTimeline.forEngine(callbackOwner)
                     scope.launch {
                         CarWithCallAudio.monitor(context, token, rate,
-                            { sessionLive.get() && engineCallbacks.isCurrent(callbackOwner) }, receiver,
+                            { sessionLive.get() && engineCallbacks.isCurrent(callbackOwner) && connectionAttemptId == attempt &&
+                                sessionSockets === sockets && receiver.equals(sessionReceiverMac, ignoreCase = true) }, receiver,
                             onOfferLink = { offer, call, knownHfpReturn -> hfpTrace?.linkOffer(token, offer, call, knownHfpReturn) }) { line ->
                             hfpTrace?.bridgeLine(line, token)
                             log(line)
@@ -5746,14 +5758,37 @@ object HyperCarRepo {
             if (!sessionCarLifeMode) io.github.hypercar.carui.CarReceiverUi.handle(kind, payload)
         }
 
-        override fun onMediaKey(usage: Int) {
-            if (!sessionLive.get()) return
-            val consoleKey = io.github.hypercar.carui.CarConsoleKey.fromInput(usage)
-            if (consoleKey != null) {
-                if (!sessionCarLifeMode) io.github.hypercar.carui.CarUiCaster.onConsoleKey(consoleKey)
-                return
+        override fun onMediaKey(usage: Int) = prepareMediaKey(usage).invoke()
+
+        override fun prepareMediaKey(usage: Int): () -> Unit {
+            val attempt = connectionAttemptId
+            val engine = RustCoreBridge.nativeVoiceKeyToken()
+            val context = appContext()
+            val track = io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack()
+            val callEpoch = io.github.hypercar.carui.CarCallPopup.epoch()
+            val phone = usage == 0xb0020 || usage == 0xb0026
+            val scan = usage == 0xb3 || usage == 0xb4
+            val call = if (phone && context != null) io.github.hypercar.carui.CarCallPopup.current(context) else null
+            val callAction = call?.hidAction(usage)
+            val deadline = android.os.SystemClock.elapsedRealtime() + 1_000L
+            val current = {
+                engine != 0L && sessionLive.get() && connectionAttemptId == attempt &&
+                    RustCoreBridge.nativeVoiceKeyToken() == engine &&
+                    (!phone || android.os.SystemClock.elapsedRealtime() <= deadline) &&
+                    (!(phone || scan) || io.github.hypercar.carui.CarCallPopup.epoch() == callEpoch) &&
+                    (!scan || io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack() == track)
             }
-            appContext()?.let { MusicBridge.onCarMediaKey(it, usage) }
+            return action@{
+                if (!current() || scan && android.os.SystemClock.elapsedRealtime() > deadline) return@action
+                val consoleKey = io.github.hypercar.carui.CarConsoleKey.fromInput(usage)
+                if (consoleKey != null) {
+                    if (!sessionCarLifeMode) io.github.hypercar.carui.CarUiCaster.onConsoleKey(consoleKey)
+                } else if (phone) {
+                    if (call != null && callAction != null && context != null) call.dispatch(context, callAction, current)
+                } else if (context != null) {
+                    MusicBridge.onCarMediaKey(context, usage, current = current)
+                }
+            }
         }
 
         override fun onMicrophonePcm(owner: Long, token: Long, pcm: ByteArray, rate: Int, end: Boolean) {
@@ -5808,6 +5843,16 @@ object HyperCarRepo {
     }
 
     /** CSM workers may outlive a UI stop; validate again on MusicBridge's dispatch thread. */
+    internal fun onCarMediaSeek(position: Long, track: io.github.hypercar.iap2.Iap2NowPlayingTrack, current: () -> Boolean) {
+        val attempt = connectionAttemptId
+        val deadline = android.os.SystemClock.elapsedRealtime() + 1_000L
+        if (!sessionLive.get() || !current()) return
+        MusicBridge.seekFromCar(position, track) {
+            sessionLive.get() && connectionAttemptId == attempt &&
+                android.os.SystemClock.elapsedRealtime() <= deadline && current()
+        }
+    }
+
     fun onIap2MediaKey(usage: Int, wifiIap2: Boolean, current: () -> Boolean): Long? {
         val attempt = connectionAttemptId
         if (!sessionLive.get()) { mediaKeyGateDiagnostic("session-not-live"); return null }
@@ -5823,7 +5868,7 @@ object HyperCarRepo {
         val context = appContext()
         if (context == null) { mediaKeyGateDiagnostic("no-context"); return null }
         mediaKeyGateDiagnostic("music-queued")
-        MusicBridge.onCarMediaKey(context, usage) {
+        MusicBridge.onCarMediaKey(context, usage, source = if (wifiIap2) "wifi-iap2" else "bluetooth-iap2") {
             val allowed = sessionLive.get() && connectionAttemptId == attempt && current()
             mediaKeyGateDiagnostic(if (allowed) "music-thread-accepted" else "music-thread-session-changed")
             allowed

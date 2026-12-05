@@ -10,6 +10,116 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EngineEventListenerTest {
+    @Test fun nativeReceiptCanPrepareWithoutWaitingForAnEarlierCallback() {
+        val gate = EngineCallbackGate()
+        val owner = gate.begin()
+        var revision = 1
+        var executions = 0
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(2)
+        val target = object : RustCoreBridge.EventListener {
+            override fun onState(state: String, detail: String) {}
+            override fun onLog(line: String) {}
+            override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
+            override fun onNightMode(night: Boolean) {}
+            override fun prepareMediaKey(usage: Int): () -> Unit {
+                val expected = revision
+                return { if (revision == expected) executions++ }
+            }
+        }
+        try {
+            val blocker = workers.submit { gate.deliver(owner) { entered.countDown(); release.await() } }
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            val listener = EngineEventListener(gate, owner, target)
+            val receipt = workers.submit<Runnable> { listener.prepareMediaKeyInput(0xb0026) }
+                .get(2, java.util.concurrent.TimeUnit.SECONDS)
+            revision++
+            release.countDown()
+            blocker.get(2, java.util.concurrent.TimeUnit.SECONDS)
+            receipt.run()
+            assertEquals(0, executions)
+        } finally {
+            release.countDown()
+            workers.shutdownNow()
+        }
+    }
+
+    @Test fun queuedNativePhoneAndScanInputCannotCaptureANewerCallOrTrack() {
+        val gate = EngineCallbackGate()
+        val owner = gate.begin()
+        var revision = 1
+        var now = 0L
+        val received = mutableListOf<Int>()
+        val target = object : RustCoreBridge.EventListener {
+            override fun onState(state: String, detail: String) {}
+            override fun onLog(line: String) {}
+            override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
+            override fun onNightMode(night: Boolean) {}
+            override fun prepareMediaKey(usage: Int): () -> Unit {
+                val expected = revision
+                val deadline = now + 1_000
+                return { if (expected == revision && now < deadline) received += usage }
+            }
+        }
+        val listener = EngineEventListener(gate, owner, target)
+        val oldCall = listener.prepareMediaKeyInput(0xb0026)
+        val oldTrack = listener.prepareMediaKeyInput(0xb3)
+        revision++ // Same number or track may return, but its revision has changed.
+        oldCall.run(); oldTrack.run()
+        assertTrue(received.isEmpty())
+        val expired = listener.prepareMediaKeyInput(0xb0020)
+        now = 1_000
+        expired.run()
+        assertTrue(received.isEmpty())
+        listener.prepareMediaKeyInput(0xb0020).run()
+        assertEquals(listOf(0xb0020), received)
+        val retired = listener.prepareMediaKeyInput(0xb0026)
+        gate.begin()
+        retired.run()
+        assertEquals(listOf(0xb0020), received)
+    }
+
+    @Test fun mediaInputCapturesItsTargetBeforeWaitingForTheCallbackGate() {
+        val gate = EngineCallbackGate()
+        val owner = gate.begin()
+        var call = "first"
+        val delivered = mutableListOf<String>()
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val prepared = java.util.concurrent.CountDownLatch(1)
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(2)
+        val target = object : RustCoreBridge.EventListener {
+            override fun onState(state: String, detail: String) {}
+            override fun onLog(line: String) {}
+            override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
+            override fun onNightMode(night: Boolean) {}
+            override fun prepareMediaKey(usage: Int): () -> Unit {
+                val expected = call
+                prepared.countDown()
+                return { if (expected == call) delivered += expected }
+            }
+        }
+        try {
+            val blocker = workers.submit {
+                gate.deliver(owner) { entered.countDown(); release.await() }
+            }
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            val listener = EngineEventListener(gate, owner, target)
+            val key = workers.submit { listener.onMediaKey(0xb0026) }
+            assertTrue(prepared.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            call = "second"
+            release.countDown()
+            blocker.get(2, java.util.concurrent.TimeUnit.SECONDS)
+            key.get(2, java.util.concurrent.TimeUnit.SECONDS)
+            assertTrue(delivered.isEmpty())
+            listener.onMediaKey(0xb0020)
+            assertEquals(listOf("second"), delivered)
+        } finally {
+            release.countDown()
+            workers.shutdownNow()
+        }
+    }
     @Test fun screenSetupAndReacquisitionPreserveConnectedProjectionUntilSessionExit() {
         val gate = EngineCallbackGate()
         for (exit in listOf("negotiating", "failed", "ended", "error", "stopping")) {

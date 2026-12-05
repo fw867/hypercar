@@ -5,7 +5,7 @@ import io.github.hypercar.carui.MediaPlaybackPositionAnchor
 import java.io.ByteArrayOutputStream
 import kotlin.math.roundToInt
 
-internal data class Iap2NowPlayingTrack(val app: String, val item: Long?, val title: String, val artist: String, val album: String)
+internal data class Iap2NowPlayingTrack(val app: String, val item: Long?, val title: String, val artist: String, val album: String, val sessionRevision: Long = 0, val trackRevision: Long = 0)
 
 /** Immutable snapshot; providers must return cached data without Binder or bitmap work. */
 data class Iap2NowPlaying(
@@ -16,8 +16,9 @@ data class Iap2NowPlaying(
     val details: MediaPlaybackDetails = MediaPlaybackDetails(),
     val artworkPending: Boolean = false,
     val positionAnchor: MediaPlaybackPositionAnchor? = null,
+    val canSeek: Boolean = false,
 ) {
-    internal fun track() = Iap2NowPlayingTrack(appBundleId, details.itemId, title, artist, album)
+    internal fun track() = Iap2NowPlayingTrack(appBundleId, details.itemId, title, artist, album, details.sessionRevision, details.trackRevision)
     internal fun elapsedParameter() = Iap2Csm.u32(1, elapsedMs.coerceIn(0, 0xffff_ffffL))
     internal fun atPollTime(nowMs: Long): Iap2NowPlaying =
         if (status == 1 && positionAnchor != null) copy(elapsedMs = positionAnchor.positionAt(nowMs, durationMs)) else this
@@ -58,7 +59,7 @@ data class Iap2NowPlaying(
             if (explicitPlayback) {
                 val speed = details.speed?.takeIf { it.isFinite() && it in 0f..655.35f }
                 write(Iap2Csm.u16(12, speed?.let { (it * 100).roundToInt() } ?: 0))
-                write(Iap2Csm.u8(13, 0))
+                write(Iap2Csm.u8(13, if (canSeek) 1 else 0))
                 write(Iap2Csm.u8(14, 0))
                 write(text(16, appBundleId))
             }
@@ -72,6 +73,8 @@ internal class Iap2NowPlayingSession(
     private val snapshot: () -> Iap2NowPlaying = { Iap2NowPlaying() },
     private val log: (String) -> Unit = {},
     private val initializeArtworkWithEmptyFile: Boolean = false,
+    private val requestSeek: (Long, Iap2NowPlayingTrack, () -> Boolean) -> Unit = { _, _, _ -> },
+    private val artworkSnapshot: () -> Iap2NowPlaying = snapshot,
 ) {
     interface WifiFiles {
         fun queueMetadata(metadata: ByteArray, progressOnly: Boolean, canStart: () -> Boolean,
@@ -88,8 +91,8 @@ internal class Iap2NowPlayingSession(
         class Control(val body: ByteArray) : Output()
         class File(val bytes: ByteArray) : Output()
     }
-    private var authenticated = false
-    private var subscribed = false
+    @Volatile private var authenticated = false
+    @Volatile private var subscribed = false
     private enum class ReceivePolicy { UNDECLARED, ADVERTISED, FIRST_SNAPSHOT_ONLY, WITHDRAWN }
     private var receivePolicy = ReceivePolicy.UNDECLARED
     @Volatile private var subscriptionGeneration = 0L
@@ -170,6 +173,23 @@ internal class Iap2NowPlayingSession(
         // Preserve the allocation cursor across link resynchronization on the same transport.
     }
     fun handle(frame: Iap2Csm.Frame): Boolean = when (frame.messageId) {
+        0x5003 -> {
+            val fields = Iap2Csm.parseParams(frame.body)
+            val position = fields.singleOrNull()?.takeIf {
+                it.id == 0 && it.value.size == 4 && frame.body.size == 8
+            }?.value?.fold(0L) { value, byte -> (value shl 8) or (byte.toLong() and 255) }
+            val sample = if (authenticated && subscribed && position != null) runCatching(snapshot).getOrNull() else null
+            if (position != null && sample?.canSeek == true) {
+                val generation = subscriptionGeneration
+                val track = sample.track()
+                val target = position.coerceAtMost(sample.durationMs.takeIf { it > 0 } ?: 0xffff_ffffL)
+                requestSeek(target, track) {
+                    authenticated && subscribed && generation == subscriptionGeneration &&
+                        runCatching(snapshot).getOrNull()?.let { it.canSeek && it.track() == track } == true
+                }
+            }
+            true
+        }
         Iap2MessageIds.START_NOW_PLAYING_UPDATES -> {
             val groups = Iap2Csm.parseParams(frame.body)
             val fields = groups.associate { it.id to Iap2Csm.parseParams(it.value) }
@@ -278,7 +298,8 @@ internal class Iap2NowPlayingSession(
             // Observe track changes, paused seeks and completed JPEG work promptly.
             // Playing progress has a separate one-second send interval.
             nextPoll = now + POLL_INTERVAL_MS
-            val np = try { snapshot() } catch (error: Exception) {
+            val canTransfer = receivePolicy != ReceivePolicy.FIRST_SNAPSHOT_ONLY && wants(0,26) && filesSupported && maxPayload >= 12
+            val np = try { if (canTransfer) artworkSnapshot() else snapshot() } catch (error: Exception) {
                 note("snapshot unavailable: ${error.javaClass.simpleName}"); return out
             }
             val track = np.track()
@@ -293,7 +314,6 @@ internal class Iap2NowPlayingSession(
                 force = true
                 if (queueWifiCancellation(wifi)) return out
             }
-            val canTransfer = receivePolicy != ReceivePolicy.FIRST_SNAPSHOT_ONLY && wants(0,26) && filesSupported && maxPayload >= 12
             val realArt = np.artwork?.takeIf { canTransfer && it.isNotEmpty() && it.size <= MAX_ARTWORK }
             val initialize = initializeArtworkWithEmptyFile && !artworkInitializationAttempted && canTransfer
             val clear = wifi != null && canTransfer && realArt == null && !np.artworkPending &&

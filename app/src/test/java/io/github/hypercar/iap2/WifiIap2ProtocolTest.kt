@@ -13,6 +13,54 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WifiIap2ProtocolTest {
+    @Test fun wifiSeekCannotReturnWithTheOriginalSongOrAfterReconnection() {
+        val epoch = io.github.hypercar.carui.MediaTrackEpoch()
+        val car = Car()
+        fun select(title: String) {
+            car.nowPlaying = Iap2NowPlaying(title = title, canSeek = true,
+                details = io.github.hypercar.carui.MediaPlaybackDetails(trackRevision = epoch.update(listOf(title))))
+        }
+        select("original")
+        car.ready()
+        car.message(0x5000)
+        car.message(0x5003, Iap2Csm.u32(0, 1000))
+        val old = car.seekCommands.single().third
+        assertTrue(old())
+        select("next")
+        assertFalse(old())
+        select("original")
+        assertFalse(old())
+        car.message(0x5003, Iap2Csm.u32(0, 2000))
+        val beforeReconnect = car.seekCommands.last().third
+        assertTrue(beforeReconnect())
+        car.ready()
+        car.message(0x5000)
+        assertFalse(old())
+        assertFalse(beforeReconnect())
+        car.message(0x5003, Iap2Csm.u32(0, 3000))
+        assertTrue(car.seekCommands.last().third())
+    }
+
+    @Test fun wifiSeekTargetsCurrentTrackAndIsRevokedByStopAndReauthentication() {
+        val car = Car()
+        car.nowPlaying = Iap2NowPlaying(title = "seekable", status = 2, durationMs = 60000, canSeek = true)
+        car.ready()
+        car.message(0x5000, Iap2Csm.group(1, Iap2Csm.param(13, byteArrayOf())))
+        car.message(0x5003, Iap2Csm.u32(0, 25000))
+        val first = car.seekCommands.single()
+        assertEquals(25000L, first.first)
+        assertTrue(first.third())
+        car.message(0x5002)
+        assertFalse(first.third())
+        car.message(0x5003, Iap2Csm.u32(0, 30000))
+        assertEquals(1, car.seekCommands.size)
+        car.message(0x5000)
+        car.message(0x5003, Iap2Csm.u32(0, 30000))
+        val second = car.seekCommands.last()
+        assertTrue(second.third())
+        car.ready()
+        assertFalse(second.third())
+    }
     @Test fun dtmfPreservesFirstIngressAcrossRawLinkAndControlMessageFragments() {
         for (splitControlMessage in listOf(false, true)) {
             val car = Car(profileId = "bmw_id85")
@@ -579,6 +627,7 @@ class WifiIap2ProtocolTest {
         val mediaKeys = mutableListOf<Int>()
         val mediaKeyAuthorizations = mutableListOf<() -> Boolean>()
         val callCommands = mutableListOf<ReceivedCallCommand>()
+        val seekCommands = mutableListOf<Triple<Long, Iap2NowPlayingTrack, () -> Boolean>>()
         var authenticationOutput = emptyList<Iap2Csm.Frame>()
         var nowPlaying = Iap2NowPlaying()
         var callSample: Iap2CallSample = Iap2CallSample.Known(Iap2CallState.DISCONNECTED)
@@ -601,6 +650,7 @@ class WifiIap2ProtocolTest {
         val protocol = WifiIap2Protocol(deviceId, { logs += it }, { size -> ByteArray(size) { 7 } },
             verifyAccessory = verifyAccessory, navigationEnabled = { navigationAllowed }, navigationCue = { navigationCue }, deviceName = deviceName,
             onMediaKey = { usage, current -> mediaKeys += usage; mediaKeyAuthorizations += current },
+            onSeek = { position, track, current -> seekCommands += Triple(position, track, current) },
             nowPlayingProvider = { nowPlaying }, onVehicleStatus = vehicleUpdates::add, profileId = profileId,
             onVehicleLocation = { locationUpdates.add(it) }, onWheelSpeed = { wheelSpeedUpdates.add(it) },
             callSample = {
@@ -3880,6 +3930,32 @@ class WifiIap2ProtocolTest {
         motorcycle.bluetoothProfiles = Iap2BluetoothProfiles(hfp = true, a2dp = true)
         motorcycle.ready(support + bluetoothComponent(9, 0x01))
         assertArrayEquals(component + Iap2Csm.param(1, byteArrayOf()), motorcycle.message(0x4e03, component).single().body)
+    }
+
+    @Test fun wifiPbapReportsActualStateForTheMatchingComponentWithoutClassicProfileFlags() {
+        for ((profile, deviceProfile) in listOf("mercedes_mbux" to "", "bmw_id85" to "motorcycle_generic", "generic" to "")) {
+            val car = Car(profileId = profile, deviceUuidProfileId = deviceProfile,
+                bluetoothReceiver = "02:12:34:56:78:01")
+            val support = Iap2Csm.u16(Iap2Messages.IDENT_RECEIVE_IDS, 0x4e04)
+            val target = Iap2Csm.u16(0, 9)
+            val other = Iap2Csm.u16(0, 10)
+            val pbap = target + Iap2Csm.param(1, Iap2Csm.param(1, byteArrayOf()))
+            fun tick() = messages(car.feed(packet(0x40, car.sequence, car.ack)))
+            car.ready(support + bluetoothComponent(9, 0x01) + bluetoothComponent(10, 0x02))
+            assertTrue(profile, car.message(0x4e03, other).isEmpty())
+            assertNull(car.protocol.bluetoothProfileSamplingGeneration)
+            assertTrue(profile, car.message(0x4e03, target).isEmpty())
+            assertNotNull(car.protocol.bluetoothProfileSamplingGeneration)
+            car.bluetoothProfiles = Iap2BluetoothProfiles(hfp = true, a2dp = true, pbap = true)
+            assertArrayEquals(profile, pbap, tick().single().body)
+            car.bluetoothProfiles = null
+            assertTrue(tick().isEmpty())
+            car.bluetoothProfiles = Iap2BluetoothProfiles(hfp = true, a2dp = true, pbap = false)
+            assertArrayEquals(target + Iap2Csm.param(1, byteArrayOf()), tick().single().body)
+            car.message(0x4e05)
+            car.bluetoothProfiles = Iap2BluetoothProfiles(hfp = true, a2dp = true, pbap = true)
+            assertTrue(tick().isEmpty())
+        }
     }
 
     @Test fun wifiBluetoothWaitsForAConfirmedBmwSampleAndRecoversAfterReidentification() {

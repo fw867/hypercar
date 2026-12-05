@@ -282,6 +282,92 @@ class Iap2SynchronizationTest {
         assertArrayEquals(firstControl, (engine.pollEvent() as Iap2LinkEngine.Event.Control).bytes)
     }
 
+    @Test fun lincolnBootstrapLogsCompletedWritesAndOnlyTheFramesCoveredByPeerAck() {
+        val log = mutableListOf<String>()
+        val engine = Iap2LinkEngine(rfcommWriteFeedback = true).apply { rfcommBootstrapLog = log::add }
+        val transport = RfcommTransport(java.io.Closeable {})
+        engine.start(0, passive = true)
+        engine.feed(frame(0x80, 40, 0, offer(Iap2LinkEngine.SessionDescriptor(1, 0, 2)).encode()), 1)
+        var echoSequence = 0
+        transport.writeOutput(engine) { echoSequence = sequence(it) }
+        engine.feed(frame(0x40, 40, echoSequence), 2, transport.synchronizationAtRead())
+        assertEquals(Iap2LinkEngine.State.NORMAL, engine.state)
+
+        assertTrue(engine.sendControl(Iap2Csm.encode(0x1d02), 3))
+        assertTrue(engine.sendMfiControl(Iap2Csm.encode(0xaa00), 3, awaitAck = true))
+        assertTrue(engine.sendMfiControl(Iap2Csm.encode(0xaa02, Iap2Csm.param(0, ByteArray(32))), 3, awaitAck = true))
+        assertTrue(log.isEmpty())
+        transport.writeOutput(engine) { assertTrue(log.isEmpty()) }
+        val ids = listOf("1d02", "aa00", "aa02")
+        assertEquals(3, log.size)
+        for ((index, id) in ids.withIndex()) {
+            val seq = (echoSequence + index + 1) and 255
+            assertTrue(log[index], "written id=0x$id seq=$seq" in log[index])
+        }
+
+        val certificateAck = (echoSequence + 2) and 255
+        engine.feed(frame(0x40, 40, certificateAck), 4)
+        engine.feed(frame(0x40, 40, certificateAck), 5)
+        assertEquals(5, log.size)
+        assertTrue("ack id=0x1d02" in log[3])
+        assertTrue("ack id=0xaa00" in log[4])
+        engine.feed(frame(0x40, 40, (echoSequence + 3) and 255), 6)
+        assertEquals(6, log.size)
+        assertTrue("ack id=0xaa02" in log[5])
+
+        assertTrue(engine.sendMfiControl(Iap2Csm.encode(0xaa00), 7, awaitAck = true))
+        assertThrows(java.io.IOException::class.java) {
+            transport.writeOutput(engine) { throw java.io.IOException("test socket closed") }
+        }
+        assertTrue("write_failed id=0xaa00" in log[6])
+        engine.endBootstrapTrace("transport_ended")
+        assertEquals(7, log.size)
+
+        assertTrue(engine.sendMfiControl(Iap2Csm.encode(0xaa02, Iap2Csm.param(0, ByteArray(32))), 8, awaitAck = true))
+        assertThrows(java.io.IOException::class.java) {
+            transport.writeOutputFrom(engine) { throw java.io.IOException("test output unavailable") }
+        }
+        assertTrue(log.any { "write_failed id=0xaa02" in it })
+        engine.endBootstrapTrace("transport_ended")
+        assertEquals(8, log.size)
+    }
+
+    @Test fun lincolnBootstrapClearsUnconfirmedFramesWhenRfcommLinkRenegotiates() {
+        val log = mutableListOf<String>()
+        val engine = Iap2LinkEngine(rfcommWriteFeedback = true).apply { rfcommBootstrapLog = log::add }
+        val transport = RfcommTransport(java.io.Closeable {})
+        val offer = offer(Iap2LinkEngine.SessionDescriptor(1, 0, 2)).encode()
+        val challenge = Iap2Csm.encode(0xaa02, Iap2Csm.param(0, ByteArray(32)))
+        engine.start(0, passive = true)
+
+        fun negotiate(peerSeq: Int, now: Long) {
+            engine.feed(frame(0x80, peerSeq, 0, offer), now)
+            var echoSeq = 0
+            transport.writeOutput(engine) { echoSeq = sequence(it) }
+            engine.feed(frame(0x40, peerSeq, echoSeq), now + 1, transport.synchronizationAtRead())
+            assertEquals(Iap2LinkEngine.State.NORMAL, engine.state)
+        }
+        fun writeChallenge(now: Long): Int {
+            assertTrue(engine.sendMfiControl(challenge, now, awaitAck = true))
+            var sentSeq = 0
+            transport.writeOutput(engine) { sentSeq = sequence(it) }
+            return sentSeq
+        }
+
+        negotiate(40, 1)
+        val retiredSeq = writeChallenge(3)
+        negotiate(50, 4)
+        assertTrue("ack_unconfirmed id=0xaa02 seq=$retiredSeq csm_bytes=42 reason=link_reset" in log.last())
+        val activeSeq = writeChallenge(6)
+        assertNotEquals(retiredSeq, activeSeq)
+        engine.feed(frame(0x40, 50, retiredSeq), 7)
+        assertEquals(3, log.size)
+        engine.feed(frame(0x40, 50, activeSeq), 8)
+        assertTrue("ack id=0xaa02 seq=$activeSeq csm_bytes=42 peer_ack=$activeSeq" in log.last())
+        engine.endBootstrapTrace("transport_ended")
+        assertEquals(4, log.size)
+    }
+
     @Test fun rfcommCanNeverConfirmAFailedSynchronizationWrite() {
         val engine = Iap2LinkEngine(rfcommWriteFeedback = true)
         val transport = RfcommTransport(java.io.Closeable {})

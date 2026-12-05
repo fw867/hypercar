@@ -296,7 +296,7 @@
     <string name="phone_granted_system_call_controls_available">"Granted · system call controls available"</string>
     <string name="phone_granted_system_call_controls_unavailable">"Granted · system call controls unavailable"</string>
     <string name="phone_system_permission_settings">"System permission settings"</string>
-    <string name="phone_car_lists">"BMW recents and favorites"</string>
+    <string name="phone_car_lists">"Car recents and favorites"</string>
     <string name="phone_car_lists_partial">"Partially allowed"</string>
     <string name="phone_open">"Open"</string>
     <string name="phone_system_settings_state_hint">"Some phones do not expose the state of autostart or battery optimization. Open settings to check whether they are enabled."</string>

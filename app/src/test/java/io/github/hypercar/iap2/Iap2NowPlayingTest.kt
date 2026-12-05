@@ -4,6 +4,91 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Iap2NowPlayingTest {
+    @Test fun artworkIsOnlySampledAfterARequestedFieldAndNegotiatedFileSession() {
+        var artworkReads = 0
+        val metadata = Iap2NowPlaying(title = "track", status = 1)
+        val session = Iap2NowPlayingSession({ metadata }, artworkSnapshot = {
+            artworkReads++
+            metadata.copy(artwork = byteArrayOf(1, 2, 3))
+        })
+        session.authenticated()
+        session.declareReceiveSupport(setOf(0x5001))
+        session.handle(Iap2Csm.Frame(0x5000, Iap2Csm.group(0, Iap2Csm.param(1, byteArrayOf()))))
+        session.poll(0, 1024, true)
+        assertEquals(0, artworkReads)
+        session.handle(Iap2Csm.Frame(0x5000, Iap2Csm.group(0, Iap2Csm.param(26, byteArrayOf()))))
+        session.poll(100, 1024, false)
+        assertEquals(0, artworkReads)
+        val output = session.poll(500, 1024, true)
+        assertEquals(1, artworkReads)
+        assertTrue(output.any { it is Iap2NowPlayingSession.Output.File })
+        session.handle(Iap2Csm.Frame(0x5002, byteArrayOf()))
+        session.poll(1000, 1024, true)
+        assertEquals(1, artworkReads)
+        session.reset()
+        session.poll(2000, 1024, true)
+        assertEquals(1, artworkReads)
+    }
+    @Test fun seekCannotReviveWhenTheSameTrackReturnsOrTheSubscriptionRestarts() {
+        var sample = Iap2NowPlaying(title = "one", canSeek = true,
+            details = io.github.hypercar.carui.MediaPlaybackDetails(trackRevision = 1))
+        val requests = mutableListOf<() -> Boolean>()
+        val session = Iap2NowPlayingSession({ sample }, requestSeek = { _, _, current -> requests += current })
+        session.authenticated()
+        session.handle(Iap2Csm.Frame(0x5000, byteArrayOf()))
+        session.handle(Iap2Csm.Frame(0x5003, Iap2Csm.u32(0, 1000)))
+        assertTrue(requests.single()())
+        sample = sample.copy(title = "two", details = sample.details.copy(trackRevision = 2))
+        assertFalse(requests.single()())
+        sample = sample.copy(title = "one", details = sample.details.copy(trackRevision = 3))
+        assertFalse(requests.single()())
+        session.handle(Iap2Csm.Frame(0x5003, Iap2Csm.u32(0, 2000)))
+        assertTrue(requests.last()())
+        session.reset()
+        session.authenticated()
+        session.handle(Iap2Csm.Frame(0x5000, byteArrayOf()))
+        assertFalse(requests.last()())
+    }
+    @Test fun remoteSeekRequiresAuthenticationSubscriptionCapabilityAndTheSameTrack() {
+        var sample = Iap2NowPlaying(title = "one", durationMs = 90000, canSeek = true)
+        val requests = mutableListOf<Triple<Long, Iap2NowPlayingTrack, () -> Boolean>>()
+        val session = Iap2NowPlayingSession({ sample }, requestSeek = { ms, track, current ->
+            requests += Triple(ms, track, current)
+        })
+        val seek = Iap2Csm.Frame(0x5003, Iap2Csm.u32(0, 120000))
+        session.handle(seek)
+        assertEquals(0, requests.size)
+        session.authenticated()
+        session.handle(Iap2Csm.Frame(0x5000, byteArrayOf()))
+        session.handle(seek)
+        assertEquals(90000L, requests.single().first)
+        assertTrue(requests.single().third())
+        sample = sample.copy(title = "two")
+        assertFalse(requests.single().third())
+        for (body in listOf(Iap2Csm.u8(0, 1), Iap2Csm.u32(0, 1) + Iap2Csm.u32(0, 2),
+            Iap2Csm.u32(1, 1), Iap2Csm.u32(0, 1) + Iap2Csm.u32(1, 1))) {
+            session.handle(Iap2Csm.Frame(0x5003, body))
+        }
+        assertEquals(1, requests.size)
+        sample = sample.copy(canSeek = false)
+        session.handle(seek)
+        assertEquals(1, requests.size)
+    }
+
+    @Test fun seekCannotReadAnUnavailablePlayerBeforeAuthenticationOrBreakTheSession() {
+        var reads = 0
+        val session = Iap2NowPlayingSession({
+            reads++
+            error("player disconnected")
+        }, requestSeek = { _, _, _ -> fail("unavailable player") })
+        val seek = Iap2Csm.Frame(0x5003, Iap2Csm.u32(0, 1000))
+        assertTrue(session.handle(seek))
+        assertEquals(0, reads)
+        session.authenticated()
+        session.handle(Iap2Csm.Frame(0x5000, byteArrayOf()))
+        assertTrue(session.handle(seek))
+        assertEquals(1, reads)
+    }
     private class WifiFiles : Iap2NowPlayingSession.WifiFiles {
         val setups = mutableListOf<Pair<ByteArray, (Long) -> Unit>>()
         val setupGuards = mutableListOf<() -> Boolean>()

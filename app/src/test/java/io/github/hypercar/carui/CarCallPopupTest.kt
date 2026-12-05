@@ -10,6 +10,26 @@ import java.util.Locale
 import org.junit.Test
 
 class CarCallPopupTest {
+    @Test fun oldCallActionExpiresAndCannotFollowTheSameNumberIntoANewCall() {
+        val popup = CarCallPopup("old", Iap2CallState.RINGING, "10086")
+        val epoch = Any()
+        val ticket = CarCallActionTicket(popup, epoch, 1000)
+        assertEquals(true, ticket.accepts(popup, epoch, 1100))
+        assertEquals(false, ticket.accepts(popup.copy(id = "new"), epoch, 1100))
+        assertEquals(false, ticket.accepts(popup, Any(), 1100))
+        assertEquals(false, ticket.accepts(popup, epoch, 2000))
+        assertEquals(false, ticket.accepts(popup, epoch, 999))
+    }
+    @Test fun phoneHidSelectsAnActionFromTheCurrentCallWithoutDialingAtIdle() {
+        val ringing = CarCallPopup("a", Iap2CallState.RINGING, null)
+        assertEquals(CarCallAction.ANSWER, ringing.hidAction(0xb0020))
+        assertEquals(CarCallAction.END, ringing.hidAction(0xb0026))
+        val active = ringing.copy(state = Iap2CallState.ACTIVE)
+        assertEquals(CarCallAction.END, active.hidAction(0xb0020))
+        assertNull(active.hidAction(0x20))
+        assertNull(active.copy(controlsAvailable = false).hidAction(0xb0026))
+        assertNull(active.copy(state = Iap2CallState.HELD).hidAction(0xb0020))
+    }
     @Test fun ringingCallTakesPriorityOverActiveCallAndUsesItsOwnId() {
         val active = Iap2CallReport(Iap2CallState.ACTIVE, id = "active")
         val incoming = Iap2CallReport(Iap2CallState.RINGING, id = "incoming", number = "+8610010")

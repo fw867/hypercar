@@ -30,8 +30,9 @@ internal class CarHfpTimeline(private val scope: CoroutineScope, private val log
     private val logSample: (String) -> Boolean) {
     private val active = AtomicReference<Round?>()
 
-    fun start(context: Context, attempt: Long, engine: Long, receiver: String?, bridgeEnabled: Boolean): Round {
-        val round = Round(context.applicationContext, attempt, engine, receiver)
+    fun start(context: Context, attempt: Long, engine: Long, receiver: String?, bridgeEnabled: Boolean,
+        receiverCurrent: () -> Boolean): Round {
+        val round = Round(context.applicationContext, attempt, engine, receiver, receiverCurrent)
         active.getAndSet(round)?.close()
         round.start(bridgeEnabled)
         return round
@@ -51,6 +52,7 @@ internal class CarHfpTimeline(private val scope: CoroutineScope, private val log
 
     inner class Round(
         private val context: Context, private val attempt: Long, val engine: Long, private val receiver: String?,
+        private val receiverCurrent: () -> Boolean,
     ) : BluetoothProfile.ServiceListener {
         private val checkpoints = Channel<Checkpoint>(12)
         private val lock = Any()
@@ -66,7 +68,7 @@ internal class CarHfpTimeline(private val scope: CoroutineScope, private val log
         private var registered = false
         private val broadcasts = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                if (!isInitialStickyBroadcast && active.get() === this@Round) broadcast(intent, now())
+                if (!isInitialStickyBroadcast && isCurrent()) broadcast(intent, now())
             }
         }
         @Volatile var iap2Id: Long? = null
@@ -75,7 +77,7 @@ internal class CarHfpTimeline(private val scope: CoroutineScope, private val log
         fun start(bridgeEnabled: Boolean) {
             emit("begin", now(), "peer_known=${receiver != null} broadcast_coverage=unknown airplay_call_bridge=$bridgeEnabled")
             scope.launch {
-                if (active.get() !== this@Round) return@launch
+                if (!isCurrent()) return@launch
                 val watching = registerBroadcasts()
                 val phonePermission = context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) ==
                     PackageManager.PERMISSION_GRANTED
@@ -85,13 +87,13 @@ internal class CarHfpTimeline(private val scope: CoroutineScope, private val log
                 if (receiver != null) {
                     val requested = runCatching {
                         adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
-                        if (active.get() !== this@Round) return@launch
+                        if (!isCurrent()) return@launch
                         adapter?.getProfileProxy(context, this@Round, BluetoothProfile.HEADSET) == true
                     }.getOrDefault(false)
                     if (!requested) emit("headset_proxy", now(), "state=unavailable")
                 }
                 for (request in checkpoints) {
-                    if (active.get() !== this@Round) break
+                    if (!isCurrent()) break
                     snapshot(request)
                 }
             }
@@ -122,7 +124,7 @@ internal class CarHfpTimeline(private val scope: CoroutineScope, private val log
             var lastEvidence: Pair<String, String>? = null
             try {
                 source.setSubscribed(true)
-                while (active.get() === this@Round) {
+                while (isCurrent()) {
                     val sampled = source.snapshot() as? Iap2CallSample.Known
                     val mode = if (sampled == null) runCatching { audio?.mode }.getOrNull() else null
                     val evidence = when {
@@ -263,7 +265,7 @@ internal class CarHfpTimeline(private val scope: CoroutineScope, private val log
         }
 
         private fun checkpoint(reason: String, at: Long) {
-            if (active.get() === this && checkpoints.trySend(Checkpoint(reason, at)).isFailure) {
+            if (isCurrent() && checkpoints.trySend(Checkpoint(reason, at)).isFailure) {
                 if (droppedSamples.getAndIncrement() == 0) {
                     emit("profile_snapshot", now(), "reason=queue_full coverage=unknown")
                 }
@@ -293,7 +295,7 @@ internal class CarHfpTimeline(private val scope: CoroutineScope, private val log
             val detail = "reason=${request.reason} trigger_mono_ms=${request.eventAt} " +
                 (if (reading != null && dropped == 0) reading else "profile_reported=unknown sco=unknown") +
                 " dropped_samples=$dropped"
-            if (active.get() !== this) return
+            if (!isCurrent()) return
             if (reading == null || dropped != 0) emit("profile_snapshot", at, detail)
             else if (!logSample(line("profile_snapshot", at, detail))) {
                 emit("profile_snapshot", at, "reason=${request.reason} profile_reported=unknown sco=unknown dropped_sample=true")
@@ -301,9 +303,11 @@ internal class CarHfpTimeline(private val scope: CoroutineScope, private val log
         }
 
         private fun emit(event: String, at: Long, detail: String = "") {
-            if (active.get() !== this) return
+            if (!isCurrent()) return
             log(line(event, at, detail))
         }
+
+        private fun isCurrent(): Boolean = active.get() === this && receiverCurrent()
 
         private fun line(event: String, at: Long, detail: String) =
             "HFP-TIMELINE: attempt=$attempt engine=$engine iap=${iap2Id ?: "-"} mono_ms=$at event=$event $detail".trimEnd()

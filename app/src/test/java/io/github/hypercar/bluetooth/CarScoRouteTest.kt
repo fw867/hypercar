@@ -7,6 +7,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarScoRouteTest {
+    @Test
+    fun retiredReceiverCannotReuseCachedScoOrAcceptLateCallbacks() {
+        val address = "AA:BB:CC:DD:EE:FF"
+        var current = true
+        val connected = mutableListOf<Long>()
+        val route = CarScoRoute(address, connected::add) { current }
+        assertTrue(route.connected(address))
+        val prior = route.snapshot()
+        assertTrue(route.reportedConnected)
+
+        current = false
+        assertFalse(route.reportedConnected)
+        assertFalse(route.connected(address))
+        assertNull(route.reconcileObservation(prior, profileSco = true, selectedSco = null))
+        assertFalse(route.mayStart(prior.generation) { false })
+        assertEquals(listOf(1L), connected)
+        assertFalse(CarScoRoute(address).reportedConnected)
+    }
+
     @Test fun connectedBroadcastBlocksNewOffersEvenWithoutAProfileReading() {
         val route = CarScoRoute("AA:BB:CC:DD:EE:FF")
         val queued = route.generation
@@ -21,6 +40,24 @@ class CarScoRouteTest {
         route.disconnected("aa:bb:cc:dd:ee:ff")
         assertFalse(route.mayStart(queued) { false })
         assertTrue(route.mayStart(route.generation) { false })
+    }
+
+    @Test fun classicLinkLossRejectsScoUntilTheSameCarReconnects() {
+        val car = "AA:BB:CC:DD:EE:FF"
+        val route = CarScoRoute(car)
+        assertTrue(route.connected(car))
+        val old = route.snapshot()
+
+        route.classicLinkChanged(car, false)
+        assertFalse(route.reportedConnected)
+        assertNull(route.reconcileObservation(old, profileSco = true, selectedSco = null))
+        assertFalse(route.connected(car))
+        route.classicLinkChanged("11:22:33:44:55:66", true)
+        assertEquals(false, route.reconcileObservation(route.snapshot(), profileSco = true, selectedSco = null))
+
+        route.classicLinkChanged(car, true)
+        assertTrue(route.connected(car))
+        assertEquals(old.generation + 1, route.generation)
     }
 
     @Test fun connectedBroadcastNotifiesRevocationBeforeTheMonitorQueriesSco() {

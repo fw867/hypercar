@@ -114,7 +114,7 @@ class NoCarPlayWindowException(message: String) : IOException(message)
  *   进入保活泵：0x4301 是生命周期事件，重复到达都回调 onEndpoint；
  *   没下发凭据时继续保活。MGU-55 的早期蓝牙会话还可能通过 0x4C00/0x4C03 查询媒体库。
  */
-class Iap2SenderSession(
+class Iap2SenderSession internal constructor(
     private val channel: Iap2LinkChannel,
     private val log: (String) -> Unit,
     /** 本机真实蓝牙 MAC（0x4300/0x4E0E 的传输标识；真车会校验）。 */
@@ -136,7 +136,10 @@ class Iap2SenderSession(
     private val navigationEnabled: () -> Boolean = { false },
     private val navigationCue: () -> io.github.hypercar.navigation.NavigationCue? = { null },
     private val onMediaKey: (Int) -> Unit = {},
+    private val onGuardedMediaKey: ((Int, () -> Boolean) -> Unit)? = null,
     private val nowPlayingProvider: () -> Iap2NowPlaying = { Iap2NowPlaying() },
+    private val nowPlayingArtworkProvider: () -> Iap2NowPlaying = nowPlayingProvider,
+    private val onSeek: (Long, Iap2NowPlayingTrack, () -> Boolean) -> Unit = { _, _, _ -> },
     private val pairedReceiver: Boolean = false,
     private val bondedBmwInbound: Boolean = false,
     private val verifyHardwareCertificate: (ByteArray) -> PublicKey = Mfi3AccessoryVerifier::verifyHardwareCertificate,
@@ -161,8 +164,16 @@ class Iap2SenderSession(
     private var pendingHudStopDeadline = 0L
     private var pendingStatusStopOffset: Long? = null
     private var pendingStatusStopDeadline = 0L
-    private val media = Iap2MediaSession(log, onMediaKey)
-    private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log)
+    private val media = Iap2MediaSession(log, { usage, current ->
+        val generation = linkGeneration
+        val valid = { usage == ConsumerReport.VOICE_UP ||
+            (channel.isAlive && channel.linkGeneration == generation && current()) }
+        onGuardedMediaKey?.invoke(usage, valid) ?: if (valid()) onMediaKey(usage) else Unit
+    })
+    private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, requestSeek = { position, track, current ->
+        val generation = linkGeneration
+        onSeek(position, track) { channel.isAlive && channel.linkGeneration == generation && current() }
+    }, artworkSnapshot = nowPlayingArtworkProvider)
     private fun newNavigationSession() = RouteGuidanceSession(log = log,
         requiresTripMetadata = profile.protocolProfileId == "bmw_id85",
         receiverTripCache = if (profile.protocolProfileId.startsWith("bmw_"))
@@ -172,8 +183,7 @@ class Iap2SenderSession(
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = { callStateSource?.snapshot() ?: Iap2CallSample.Unavailable },
         observeCalls = { callStateSource?.setSubscribed(it) },
-        phoneLists = Iap2AndroidPhoneLists.session(
-            context.takeIf { profile.id == HeadUnitProfiles.BMW_ID85.id }, ::canSendPhoneLists))
+        phoneLists = Iap2AndroidPhoneLists.session(context, ::canSendPhoneLists))
     @Volatile private var phaseName = "IDLE"
     private val confirmsCredentialIdentification: Boolean
         get() = profile.id == HeadUnitProfiles.BMW_ID6.id || profile.id == HeadUnitProfiles.BMW_ID9.id
@@ -246,8 +256,8 @@ class Iap2SenderSession(
     private var authenticatedAppsV1Early = false
     // Keep the MFi policy across DETECT on this physical socket.
     private var verifiedAppsV1Required = false
-    private var linkGeneration = 0L
-    private var endpointGeneration = channel.endpointGeneration(linkGeneration)
+    @Volatile private var linkGeneration = 0L
+    @Volatile private var endpointGeneration = channel.endpointGeneration(linkGeneration)
     private var bringUpTimeoutMillis = 60_000L
 
     private class LinkRestart : IOException()
@@ -406,6 +416,7 @@ class Iap2SenderSession(
         val initialWifiGen = ReceiverProfile.classifyWifiGen(ident.sendIds, ident.receiveIds)
         val initialLegacyExchange = initialWifiGen != ReceiverProfile.WifiGen.NEW
         val boxOrderedGreetings = profile.protocolProfileId == "bmw_id85"
+        val lincolnLegacyBootstrap = profile.id == HeadUnitProfiles.LINCOLN_ID && initialLegacyExchange
         val id85 = profile.id == HeadUnitProfiles.BMW_ID85.id
 
         // ---- MGU／旧路径设备问候；IDC23新式路径已直接发送4300并跳过问候 ----
@@ -413,7 +424,10 @@ class Iap2SenderSession(
         // 早期MGU样本在 0xAA05 之后发设备问候，然后才轮到
         // 订阅/请求。旧实现排在 0x5703 等待之后：BMW 等问候、我们等 0x5703，
         // 两轮实测稳定 5.37~5.45s 后车机拆 RFCOMM（另一台 MGU-86 五轮全败同签名）。
-        sendDeviceStateGreetings(includeWirelessUpdate = boxOrderedGreetings || !initialLegacyExchange)
+        sendDeviceStateGreetings(
+            includeWirelessUpdate = boxOrderedGreetings || !initialLegacyExchange,
+            lincolnLegacyBootstrap = lincolnLegacyBootstrap,
+        )
         enterPhase("EA_AND_HID")
         val declaresReceiveWifi = ident.declaresReceive(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
         val declaresSendWifi = ident.declaresSend(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION)
@@ -480,7 +494,9 @@ class Iap2SenderSession(
         }
 
         // ---- Optional HID registration; CSM receive continuously consumes declared media components. ----
-        awaitOptionalHid(optionalDeadline)
+        // SYNC4 sends the Wi-Fi request immediately after the UUID. Optional HID is still
+        // dispatched while reading credentials and during the keepalive loop.
+        if (!lincolnLegacyBootstrap) awaitOptionalHid(optionalDeadline)
         if (confirmsCredentialIdentification) drainReadBmwFrames(::handleReidentification)
 
         val wifiIdentity = checkNotNull(peerIdentification)
@@ -551,7 +567,7 @@ class Iap2SenderSession(
                 }
                 var parsed = awaitCredentials(rescueDeadline(wifiDeadline, WIFI_RESCUE_GREETING_MILLIS))
                 if (parsed == null && stillExpectsLegacyWifi()) {
-                    sendDeviceStateGreetings(force = true)
+                    sendDeviceStateGreetings(force = true, lincolnLegacyBootstrap = lincolnLegacyBootstrap)
                     log("iap2 0x5703 1.5s 未到——强制重发设备状态问候，继续等待")
                     parsed = awaitCredentials(rescueDeadline(wifiDeadline, WIFI_RESCUE_RETRY_MILLIS))
                 }
@@ -1465,14 +1481,20 @@ class Iap2SenderSession(
     private fun sendBmwTransportIdentifier() =
         sendFireAndForget(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER, Iap2Messages.deviceTransportIdentifier(bluetoothMac))
 
-    private fun sendDeviceStateGreetings(force: Boolean = false, includeWirelessUpdate: Boolean = true) {
+    private fun sendDeviceStateGreetings(
+        force: Boolean = false,
+        includeWirelessUpdate: Boolean = true,
+        lincolnLegacyBootstrap: Boolean = false,
+    ) {
         if (usesId9MinimalBootstrap()) return
         if (greetingsSent && !force) return
         greetingsSent = true
         // 盒子 MGU-55 抓包：AA05 -> 4E0C/4E0D/4E0A/4E09/4E0B -> 5702。
         // ID9 最小引导仍在上面直接返回；其它档案的问候及正文保持原样。
-        val ids = if (profile.protocolProfileId == "bmw_id85") {
-            buildList {
+        val ids = when {
+            // SYNC4 iPhone pairing and reconnect both send AA05, 4E0C and 5702 in that order.
+            lincolnLegacyBootstrap -> listOf(Iap2MessageIds.DEVICE_UUID_UPDATE)
+            profile.protocolProfileId == "bmw_id85" -> buildList {
                 add(Iap2MessageIds.DEVICE_UUID_UPDATE)
                 add(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE)
                 add(Iap2MessageIds.DEVICE_LANGUAGE_UPDATE)
@@ -1480,8 +1502,7 @@ class Iap2SenderSession(
                 if (!force && bmwTransportIdentifierRequested()) add(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER)
                 add(Iap2MessageIds.DEVICE_TIME_UPDATE)
             }
-        } else {
-            buildList {
+            else -> buildList {
                 if (includeWirelessUpdate) add(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE)
                 add(Iap2MessageIds.DEVICE_UUID_UPDATE)
                 add(Iap2MessageIds.DEVICE_LANGUAGE_UPDATE)
@@ -1880,7 +1901,9 @@ class Iap2SenderSession(
 
     private fun canSendPhoneLists(): Boolean =
         phaseName == "MAINTAIN_LINK" && peerIdentification?.let(::isCarPlayProfileB) == true &&
-            receiverAddress?.let(io.github.hypercar.settings.SettingsStore::isCarPaired) == true && channel.isAlive
+            receiverAddress?.let(io.github.hypercar.settings.SettingsStore::isCarPaired) == true &&
+            channel.isAlive && !channel.localStopRequested && channel.linkGeneration == linkGeneration &&
+            endpointGeneration.canPublish
 
     // ---- 日志 ----
 

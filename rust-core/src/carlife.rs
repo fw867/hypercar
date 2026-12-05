@@ -657,6 +657,8 @@ impl CarLifeHub {
         crate::emit_hid_log(&format!("PHONE-KEY: usage=0x{key:x} CarWith key={code} queued={queued} (execution unconfirmed)"));
     }
 
+    pub(crate) fn is_system_source(&self) -> bool { self.system_voice.is_some() }
+
     pub fn handle_console_key(&self, key: u32) -> bool {
         use crate::consumer_hid::*;
         // CarLife CommonParams.KEYCODE_* on the phone's CTRL channel.

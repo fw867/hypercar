@@ -36,7 +36,13 @@ internal class EngineEventListener(
         deliver { target.onStats(fps, frames, kbps, audioPlaying, ducking) }
     override fun onNightMode(night: Boolean) = deliver { target.onNightMode(night) }
     override fun onReceiverUi(kind: String, payload: String) = deliver { target.onReceiverUi(kind, payload) }
-    override fun onMediaKey(usage: Int) = deliver { target.onMediaKey(usage) }
+    override fun onMediaKey(usage: Int) {
+        prepareMediaKeyInput(usage).run()
+    }
+    override fun prepareMediaKeyInput(usage: Int): Runnable {
+        val action = target.prepareMediaKey(usage)
+        return Runnable { deliver(action) }
+    }
     // Native holds its modes lock. The target orders this event with pause/retirement on the
     // separate audio lock and rechecks owner there; never wait for general callback delivery here.
     override fun onReceiverAudioTake(taken: Boolean) {

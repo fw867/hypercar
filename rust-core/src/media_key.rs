@@ -1,0 +1,48 @@
+//! Capture local call/scan targets before waiting behind other engine input.
+pub(crate) struct QueuedKey<T = jni::objects::GlobalRef> {
+    pub usage: u32,
+    prepared: Option<Option<T>>,
+}
+
+impl<T> From<u32> for QueuedKey<T> {
+    fn from(usage: u32) -> Self { Self { usage, prepared: None } }
+}
+
+impl<T> QueuedKey<T> {
+    pub fn receive(usage: u32, local_phone: bool, prepare: impl FnOnce(u32) -> Option<T>) -> Self {
+        let needs_target = matches!(usage, 0xb3 | 0xb4) ||
+            (local_phone && crate::consumer_hid::is_phone_key(usage));
+        Self { usage, prepared: needs_target.then(|| prepare(usage)) }
+    }
+
+    pub fn dispatch(self, raw: impl FnOnce(u32), prepared: impl FnOnce(T)) {
+        match self.prepared {
+            Some(Some(action)) => prepared(action),
+            Some(None) => {}, // Failed receipt capture must not bind to a newer call later.
+            None => raw(self.usage),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn phone_and_scan_capture_before_queue_and_never_rebind_on_delivery() {
+        for usage in [0xb0020, 0xb0026, 0xb3, 0xb4] {
+            let queued = QueuedKey::receive(usage, true, |_| Some("original-target"));
+            queued.dispatch(|_| panic!("late target capture"), |target| assert_eq!(target, "original-target"));
+            QueuedKey::<()>::receive(usage, true, |_| None)
+                .dispatch(|_| panic!("unguarded fallback"), |_| panic!("missing action"));
+        }
+    }
+
+    #[test]
+    fn native_carwith_phone_voice_console_and_release_keep_existing_routing() {
+        for (usage, local) in [(0xb0020, false), (0xb0026, false), (0xcf, true),
+            (0x20002, true), (0x100b3, true), (0x100b4, true), (0xb5, true)] {
+            QueuedKey::<()>::receive(usage, local, |_| panic!("must keep native route"))
+                .dispatch(|actual| assert_eq!(actual, usage), |_| panic!("unexpected preparation"));
+        }
+    }
+}

@@ -112,6 +112,7 @@ class Id9BluetoothBootstrapTest {
         val manufacturer: String = "BMW Group",
         val cancelOnChallenge: Boolean = false,
         val extraReceiveIds: ByteArray = byteArrayOf(),
+        val extraSendIds: ByteArray = byteArrayOf(),
     ) : Iap2LinkChannel {
         override var isCancelled = false
             private set
@@ -146,7 +147,7 @@ class Id9BluetoothBootstrapTest {
                         Iap2Csm.string(0,"BMW-fixture") + Iap2Csm.string(1,model) + Iap2Csm.string(2,manufacturer) +
                         Iap2Csm.param(6,byteArrayOf(0xaa.toByte(),1,0xaa.toByte(),3,0x43,1) +
                             (if(serial!=null) byteArrayOf(0xaa.toByte(),6) else byteArrayOf()) +
-                            (if(legacy) byteArrayOf(0x57,3) else byteArrayOf())) +
+                            (if(legacy) byteArrayOf(0x57,3) else byteArrayOf()) + extraSendIds) +
                         Iap2Csm.param(7,byteArrayOf(0xaa.toByte(),0,0xaa.toByte(),2,0x43,0) + extraReceiveIds +
                             (if(legacy) byteArrayOf(0x57,2) else byteArrayOf())))
                     0xaa00 -> queue += if(serial!=null && frame.body.isNotEmpty())
@@ -744,6 +745,9 @@ class Id9BluetoothBootstrapTest {
             Iap2SenderSession(channel, {}, bluetoothMac = mac, profile = profile,
                 onEndpoint = { if (sequence.lastOrNull() != 0x4301) sequence += if (0x4300 in sequence) 0x4301 else 0x5703 },
                 nanoTime = { channel.time }, verifyAccessory = ::fixtureProof).run(10_000)
+            assertEquals(listOf(0xaa05, 0x4e0c, 0x5702), sequence.drop(sequence.indexOf(0xaa05)).take(3))
+            val challenge = channel.sent.single { it.messageId == 0xaa02 }
+            assertEquals(32, Iap2Csm.parseParams(challenge.body).single().value.size)
             val availability = channel.sent.single { it.messageId == 0x4300 }
             assertArrayEquals(
                 Iap2Csm.group(0, Iap2Csm.u8(0, 1) + Iap2Csm.string(1, wired)) +
@@ -764,6 +768,20 @@ class Id9BluetoothBootstrapTest {
             assertTrue(sequence.indexOf(0x5703) in 0 until sequence.indexOf(0x4300))
             assertTrue(sequence.none { it == 0xea00 })
         }
+    }
+
+    @Test fun lincolnRequestsWifiBeforeWaitingForAdvertisedOptionalHid() {
+        val channel = Channel(legacy = true, model = "Lincoln", manufacturer = "Yanfeng Visteon (Chongqing)",
+            extraSendIds = byteArrayOf(0x68, 0))
+        val bootstrap = mutableListOf<Pair<Int, Long>>()
+        channel.onSend = {
+            if (it.messageId in setOf(0xaa05, 0x4e0c, 0x5702)) bootstrap += it.messageId to channel.time
+        }
+        Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.LINCOLN, onEndpoint = {},
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof).run(10_000)
+
+        assertEquals(listOf(0xaa05, 0x4e0c, 0x5702), bootstrap.map { it.first })
+        assertEquals(bootstrap.first().second, bootstrap.last().second)
     }
 
     @Test fun id85ReportsOnceWhenReidentificationAddsTransportIdentifier() {
@@ -804,8 +822,8 @@ class Id9BluetoothBootstrapTest {
         }
     }
     @Test fun otherProtocolsKeepWirelessUpdateAfterLegacyGreetings() {
-        val boxProfiles = setOf(HeadUnitProfiles.BMW_ID85.id, HeadUnitProfiles.MOTORCYCLE.id)
-        for (profile in HeadUnitProfiles.builtin.filter { it.id !in boxProfiles }) {
+        val dedicatedProfiles = setOf(HeadUnitProfiles.BMW_ID85.id, HeadUnitProfiles.MOTORCYCLE.id, HeadUnitProfiles.LINCOLN_ID)
+        for (profile in HeadUnitProfiles.builtin.filter { it.id !in dedicatedProfiles }) {
             val channel = Channel(legacy = true)
             Iap2SenderSession(channel,{},onEndpoint={},profile=profile,nanoTime={channel.time}, verifyAccessory = ::fixtureProof).run(10_000)
             val ids = channel.sent.map { it.messageId }

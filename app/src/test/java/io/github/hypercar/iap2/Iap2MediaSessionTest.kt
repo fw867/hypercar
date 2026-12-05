@@ -4,6 +4,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Iap2MediaSessionTest {
+    @Test fun scanHoldSurvivesAnotherComponentReleaseAndEndsOnReset() {
+        val events = mutableListOf<Pair<Int, () -> Boolean>>()
+        val session = Iap2MediaSession({}, { usage, current -> events += usage to current })
+        session.identify(listOf(Iap2Messages.HidComponent(1, 1), Iap2Messages.HidComponent(2, 1)))
+        session.authenticated()
+        val descriptor = byteArrayOf(5, 12, 9, 1, 0xa1.toByte(), 1, 9, 0xb3.toByte(), 9, 0xb4.toByte(),
+            0x15, 0, 0x25, 1, 0x75, 1, 0x95.toByte(), 2, 0x81.toByte(), 2, 0x75, 6, 0x95.toByte(), 1,
+            0x81.toByte(), 1, 0xc0.toByte())
+        fun start(id: Int) = session.handle(Iap2Csm.Frame(0x6800, Iap2Csm.u16(0, id) + Iap2Csm.param(4, descriptor)))
+        fun report(id: Int, value: Int) = session.handle(Iap2Csm.Frame(0x6802,
+            Iap2Csm.u16(0, id) + Iap2Csm.param(1, byteArrayOf(value.toByte()))))
+        start(1); start(2)
+        report(1, 1); report(1, 1); report(2, 1)
+        assertEquals(listOf(0xb3), events.map { it.first })
+        session.handle(Iap2Csm.Frame(0x6803, Iap2Csm.u16(0, 1)))
+        assertTrue(events.single().second())
+        report(2, 0)
+        assertEquals(listOf(0xb3, 0x100b3), events.map { it.first })
+        assertFalse(events.first().second())
+        report(2, 2)
+        session.restartLink()
+        assertEquals(listOf(0xb3, 0x100b3, 0xb4, 0x100b4), events.map { it.first })
+        assertFalse(events[2].second())
+    }
     private fun bytes(vararg values: Int) = values.map(Int::toByte).toByteArray()
     private val array = bytes(0x05,0x0c,0x09,1,0xa1,1,0x15,0,0x25,3,0x09,0,0x09,0xb5,0x09,0xb6,0x09,0xcd,0x75,8,0x95,1,0x81,0,0xc0)
     private val bitmap = bytes(0x05,0x0c,0x09,1,0xa1,1,0x15,0,0x25,1,0x75,1,0x95,4,0x09,0xb0,0x09,0xb1,0x09,0xb5,0x09,0xb6,0x81,2,0x75,4,0x95,1,0x81,3,0xc0)

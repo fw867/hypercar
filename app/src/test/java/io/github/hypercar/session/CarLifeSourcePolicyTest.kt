@@ -12,7 +12,7 @@ class CarLifeSourcePolicyTest {
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("carwith", null))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("system_carlife", CarWithSourceProvider.Xiaomi))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("car_ui", CarWithSourceProvider.Xiaomi))
-        assertTrue(CarLifeSourcePolicy.allowsLinkTrip("carwith", HeadUnitProfiles.BMW_ID85.id))
+        assertTrue(CarLifeSourcePolicy.allowsLinkTrip("carwith"))
     }
 
     @Test fun profileFallbackKeepsItsOriginalCarLifeIdentityWhenTheDisplayLanguageChanges() {
@@ -21,15 +21,11 @@ class CarLifeSourcePolicyTest {
         assertEquals("丰田 Toyota", CarLifeSourcePolicy.huIdentity(mac, null, null, setOf(row))?.name)
     }
 
-    @Test fun systemCarLifeCanEnrichHudTripsForBmwMguId9AndWinPlay() {
-        val systemCarLifeProfiles = setOf(HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.BMW_ID9, HeadUnitProfiles.WINPLAY)
-        for (profile in listOf(HeadUnitProfiles.BMW_ID9, HeadUnitProfiles.WINPLAY, HeadUnitProfiles.BMW_ID85,
-            HeadUnitProfiles.BMW_ID6, HeadUnitProfiles.GENERIC)) {
-            assertTrue(CarLifeSourcePolicy.allowsLinkTrip("carwith", profile.protocolProfileId))
-            assertEquals(profile.id, profile in systemCarLifeProfiles,
-                CarLifeSourcePolicy.allowsLinkTrip("system_carlife", profile.protocolProfileId))
-            assertFalse(CarLifeSourcePolicy.allowsLinkTrip("car_ui", profile.protocolProfileId))
-        }
+    @Test fun systemCarLifeCanSupplyTripsForAnyReceiverThatNegotiatesHud() {
+        assertTrue(CarLifeSourcePolicy.allowsLinkTrip("carwith"))
+        assertTrue(CarLifeSourcePolicy.allowsLinkTrip("system_carlife"))
+        assertFalse(CarLifeSourcePolicy.allowsLinkTrip("car_ui"))
+        assertFalse(CarLifeSourcePolicy.allowsLinkTrip("unknown"))
     }
     @Test fun id85CanHoldItsReceiversSocketWhileThePhoneSourceStarts() {
         val peer = "20:30:40:50:60:70"

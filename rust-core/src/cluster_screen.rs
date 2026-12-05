@@ -202,26 +202,38 @@ pub(crate) fn alt_screen_enabled(reply: &Value) -> bool {
 
 impl Offer {
     pub(crate) fn prepare(info: &Value, encrypted: bool, minimal_profile: bool, bmw_mgu: bool) -> Option<Self> {
-        if !encrypted || minimal_profile { return None; }
+        Self::prepare_with_sources(info, encrypted, minimal_profile, bmw_mgu, Display::source_available, Self::source_capable)
+    }
+
+    fn prepare_with_sources(info: &Value, encrypted: bool, minimal_profile: bool, bmw_mgu: bool,
+        display_available: impl Fn(&Display) -> bool, source_capable: impl Fn() -> bool) -> Option<Self> {
+        if !encrypted { return None; }
         let mut candidates = Display::candidates(info);
-        if bmw_mgu {
-            if let Some(display) = candidates.iter().find(|display| same_uuid(&display.uuid, BMW_IC_UUID)) {
-                return display.source_available().then_some(Self::BmwInstrument);
-            }
-            return Self::source_capable().then_some(Self::BmwInstrument);
+        if let Some(display) = candidates.iter().find(|display| same_uuid(&display.uuid, BMW_IC_UUID)) {
+            return display_available(display).then_some(Self::BmwInstrument);
         }
         if candidates.len() == 1 {
             let display = candidates.remove(0);
-            return display.source_available().then_some(Self::Declared(display));
+            return display_available(&display).then_some(Self::Declared(display));
         } else if !candidates.is_empty() {
-            return candidates.iter().any(Display::source_available).then_some(Self::AwaitingDisplays);
+            return candidates.iter().any(display_available).then_some(Self::AwaitingDisplays);
         }
+        // Minimal bootstrap profiles can negotiate an explicitly advertised display,
+        // but keep their proven startup when the receiver has not advertised one.
+        if minimal_profile {
+            let announced_map = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
+                .is_some_and(|urls| urls.iter().filter_map(Value::as_str).any(|url| instrument_url_options(url, true).is_some()));
+            let invalid_auxiliary = info.get("displays").is_some_and(|value|
+                value.as_array().is_none_or(|displays| displays.iter().any(|display| kind(display) == Some(111))));
+            return (announced_map && !invalid_auxiliary && source_capable()).then_some(Self::AwaitingDisplays);
+        }
+        if bmw_mgu { return source_capable().then_some(Self::BmwInstrument); }
         // Some receivers return 455 or omit the complete display list at this stage.
         // A malformed or ambiguous explicit auxiliary declaration is never an invitation.
         if let Some(value) = info.get("displays") {
             if value.as_array()?.iter().any(|d| kind(d) == Some(111)) { return None; }
         }
-        Self::source_capable().then_some(Self::AwaitingDisplays)
+        source_capable().then_some(Self::AwaitingDisplays)
     }
 
     fn source_capable() -> bool {
@@ -240,7 +252,8 @@ impl Offer {
         let mut displays = Display::candidates(info);
         // An authenticated IC declaration selects MGU firmware behavior. Other
         // receivers under the same profile use their own declared map and UUID.
-        if matches!(self, Self::BmwInstrument) && declares_display(info, 111, BMW_IC_UUID) {
+        let keeps_early_target = !matches!(self, Self::Declared(early) if !same_uuid(&early.uuid, BMW_IC_UUID));
+        if keeps_early_target && declares_display(info, 111, BMW_IC_UUID) {
             displays.retain(|display| same_uuid(&display.uuid, BMW_IC_UUID));
             let use_firmware_url = info.get("altScreenSuggestUIURLs").is_none();
             for display in &mut displays {
@@ -1815,6 +1828,43 @@ mod tests {
             ("widthPixels",Value::int(1280)),("heightPixels",Value::int(720))])
     }
     fn aux() -> Display { declared(vec![display(111,AUX),display(110,MAIN)]).unwrap() }
+    #[test]
+    fn explicitly_declared_cluster_can_negotiate_under_minimal_or_other_profiles() {
+        let info = Value::dict(vec![("displays",Value::array(vec![display(110,MAIN),display(111,AUX)]))]);
+        for minimal in [false, true] { for bmw in [false, true] {
+            let offer = Offer::prepare_with_sources(&info, true, minimal, bmw, |_| true, || true).unwrap();
+            assert!(matches!(offer, Offer::Declared(_)));
+            assert!(offer.resolve(&info, &Value::dict(vec![])).is_none());
+            let accepted = Value::dict(vec![("enabledFeatures",Value::array(vec![Value::str("altScreen")]))]);
+            assert_eq!(offer.resolve(&info, &accepted).unwrap()[0].uuid, AUX);
+        } }
+        assert!(Offer::prepare_with_sources(&info, false, false, false, |_| true, || true).is_none());
+        assert!(Offer::prepare_with_sources(&info, true, false, false, |_| false, || true).is_none());
+        assert!(Offer::prepare_with_sources(&Value::dict(vec![]), true, true, false, |_| true, || true).is_none());
+    }
+
+    #[test]
+    fn bmw_instrument_behavior_follows_the_declared_uuid_after_a_generic_offer() {
+        let info = Value::dict(vec![("displays",Value::array(vec![display(110,MAIN),display(111,BMW_IC_UUID)]))]);
+        let accepted = Value::dict(vec![("enabledFeatures",Value::array(vec![Value::str("altScreen")]))]);
+        let resolved = Offer::AwaitingDisplays.resolve(&info, &accepted).unwrap();
+        assert!(resolved[0].bmw_instrument);
+        assert_eq!(resolved[0].suggest_urls, vec![BMW_IC_URL, MAP_URL]);
+    }
+
+    #[test]
+    fn minimal_bootstrap_only_offers_an_undeclared_display_after_a_receiver_map_hint() {
+        let info = Value::dict(vec![("altScreenSuggestUIURLs",Value::array(vec![Value::str(MAP_URL)]))]);
+        let offer = Offer::prepare_with_sources(&info, true, true, false, |_| true, || true).unwrap();
+        assert!(matches!(offer, Offer::AwaitingDisplays));
+        let accepted = Value::dict(vec![("enabledFeatures",Value::array(vec![Value::str("altScreen")]))]);
+        assert!(offer.resolve(&info, &accepted).is_none()); // A URL never invents a stream UUID or its dimensions.
+        let mut malformed = info.clone();
+        if let Value::Dict(fields) = &mut malformed {
+            fields.push((Value::str("displays"),Value::array(vec![display(111,MAIN)])));
+        }
+        assert!(Offer::prepare_with_sources(&malformed, true, true, false, |_| true, || true).is_none());
+    }
     #[test]
     fn final_auxiliary_rate_and_uuid_letter_case_do_not_invalidate_an_early_offer() {
         let reply = Value::dict(vec![("enabledFeatures", Value::array(vec![Value::str("altScreen")]))]);

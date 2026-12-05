@@ -1328,14 +1328,14 @@ mod tests {
     }
 
     #[test]
-    fn phone_keys_only_reach_carwith_and_never_fall_back_to_media() {
+    fn phone_keys_preserve_carwith_commands_and_route_other_sources_to_local_call_control() {
         let queue=Arc::new(Mutex::new(Vec::new()));
         let mut hub=CarLifeHub{system_voice:None,stop:Arc::new(DialStop::default()),input_queue:queue.clone(),
             encoder_size:Arc::new(Mutex::new((1920,720))),keyframe_request:Arc::new(Notify::new())};
         let mut local=Vec::new();
         for (key,code) in [(0xb0020,2),(0xb0026,3)] {
             crate::engine::route_display_key(None,key,|key|local.push(key));
-            assert!(local.is_empty(),"self source must not dispatch telephone input to media");
+            assert_eq!(local.pop(), Some(key));
             crate::engine::route_display_key(Some(&hub),key,|key|local.push(key));
             assert!(local.is_empty());
             let packet=queue.lock().remove(0);
@@ -1344,9 +1344,11 @@ mod tests {
             assert_eq!(packet.bytes,[0,2,0,0,0,6,128,8,8,code]);
         }
         hub.system_voice=Some(Arc::new(SystemVoiceTarget::default()));
-        crate::engine::route_display_key(Some(&hub),0xb0020,|key|local.push(key));
-        assert!(queue.lock().is_empty(),"system CarLife must not receive CarWith phone operations");
-        assert!(local.is_empty());
+        for key in [0xb0020, 0xb0026] {
+            crate::engine::route_display_key(Some(&hub),key,|key|local.push(key));
+            assert!(queue.lock().is_empty(),"system CarLife must not receive CarWith phone operations");
+            assert_eq!(local.pop(), Some(key));
+        }
         hub.system_voice=None;
         hub.stop.cancel();
         crate::engine::route_display_key(Some(&hub),0xb0026,|key|local.push(key));

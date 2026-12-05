@@ -33,6 +33,8 @@ import kotlinx.coroutines.isActive
 internal object CarCellularCall {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var states: StateFlow<Iap2CallState?>? = null
+    private val phoneEpoch = CarCallEpoch(TelephonyManager.CALL_STATE_IDLE)
+    val epoch: Any get() = phoneEpoch.current
 
     @Synchronized fun states(context: Context): StateFlow<Iap2CallState?> =
         states ?: observe(context.applicationContext).also { states = it }
@@ -58,6 +60,7 @@ internal object CarCellularCall {
                     TelephonyManager.EXTRA_STATE_IDLE -> readPhoneState(context) ?: TelephonyManager.CALL_STATE_IDLE
                     else -> return
                 }
+                phoneEpoch.update(state)
                 trySend(state)
             }
         }
@@ -65,7 +68,9 @@ internal object CarCellularCall {
             ContextCompat.registerReceiver(context, receiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED),
                 ContextCompat.RECEIVER_EXPORTED)
         }.isSuccess
-        trySend(readPhoneState(context))
+        val initial = readPhoneState(context)
+        initial?.let(phoneEpoch::update)
+        trySend(initial)
         awaitClose { if (registered) runCatching { context.unregisterReceiver(receiver) } }
     }
 

@@ -31,6 +31,7 @@ mod audio_resource;
 mod bplist;
 mod consumer_hid;
 mod voice_key;
+mod media_key;
 mod crypto;
 mod carlife;
 mod carwith_source;
@@ -311,6 +312,21 @@ pub(crate) fn emit_media_key(usage: u32) {
     call_listener("onMediaKey", |env, obj| {
         env.call_method(obj, "onMediaKey", "(I)V", &[(usage as jint).into()]).map(|_| ())
     });
+}
+
+fn prepare_media_key(usage: u32) -> Option<GlobalRef> {
+    let mut prepared = None;
+    call_listener("prepareMediaKeyInput", |env, obj| env.with_local_frame(2, |env| {
+        let action = env.call_method(obj, "prepareMediaKeyInput", "(I)Ljava/lang/Runnable;",
+            &[(usage as jint).into()])?.l()?;
+        if !action.is_null() { prepared = Some(env.new_global_ref(action)?); }
+        Ok(())
+    }));
+    prepared
+}
+
+fn run_media_key(action: GlobalRef) {
+    let _ = with_env(|env| env.call_method(action.as_obj(), "run", "()V", &[]).map(|_| ()));
 }
 
 pub(crate) fn emit_voice_assistant() {
@@ -1015,7 +1031,7 @@ fn native_start_impl(
     let carwith_source_owner = carwith_source.then_some(cfg.carwith_source_owner);
     let carwith_touch_source = cfg.carlife_source.then(|| source_tx.clone());
     let (touch_tx, mut touch_rx) = mpsc::unbounded_channel::<TouchInput>();
-    let (key_tx, key_rx) = mpsc::unbounded_channel::<u32>();
+    let (key_tx, key_rx) = mpsc::unbounded_channel::<media_key::QueuedKey>();
     let voice_input=voice_key::Input::new(key_tx.clone());
     cfg.input_generation=voice_input.token;
     let touch_generation = voice_input.token;

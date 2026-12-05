@@ -29,6 +29,8 @@ internal class Iap2MediaSession(
     private var replaying = false
     val registeredCount: Int get() = devices.size
 
+    private class ScanHold { @Volatile var active = true }
+    private val heldScan = mutableMapOf<Int, ScanHold>()
     private var voiceDown = false
     private fun releaseVoice() {
         if (voiceDown) {
@@ -38,8 +40,18 @@ internal class Iap2MediaSession(
     }
     private fun dispatch(edges: List<Int>, registration: Registration? = null) {
         val current = { registration?.active == true }
-        edges.filter { it != ConsumerReport.VOICE_DOWN && it != ConsumerReport.VOICE_UP }
+        edges.filter { it != ConsumerReport.VOICE_DOWN && it != ConsumerReport.VOICE_UP && it !in setOf(0xb3, 0xb4) }
             .forEach { keyWithRegistration(it, current) }
+        val scan = devices.values.flatMap { it.decoder.heldScan }.toSet()
+        for (usage in heldScan.keys - scan) {
+            heldScan.remove(usage)?.active = false
+            keyWithRegistration(usage or 0x10000) { true }
+        }
+        for (usage in scan - heldScan.keys) {
+            val hold = ScanHold()
+            heldScan[usage] = hold
+            keyWithRegistration(usage) { hold.active }
+        }
         val down = devices.values.any { it.decoder.voicePressed }
         if (down != voiceDown) {
             if (down) {
@@ -69,6 +81,11 @@ internal class Iap2MediaSession(
         devices.clear()
         deferred.clear()
         releaseVoice()
+        for ((usage, hold) in heldScan) {
+            hold.active = false
+            keyWithRegistration(usage or 0x10000) { true }
+        }
+        heldScan.clear()
     }
     fun reset() { restartLink(); components.clear(); identified = false; ready = false }
 
@@ -143,6 +160,7 @@ internal class ConsumerReport private constructor(val descriptor: ByteArray) {
     private val pressed = mutableMapOf<Int, Set<Int>>()
     private val lengths = mutableMapOf<Int, Int>()
     private var numbered = false
+    val heldScan: Set<Int> get() = pressed.values.flatten().filterTo(mutableSetOf()) { it == 0xb3 || it == 0xb4 }
     val voicePressed: Boolean get() = pressed.values.any { VOICE_DOWN in it }
     fun reportRejection(bytes: ByteArray): String? {
         if (bytes.size > 4097) return "oversize-report"

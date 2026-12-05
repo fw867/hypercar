@@ -14,6 +14,50 @@ import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 
 class Iap2MediaBluetoothTest {
+    @Test fun bluetoothSeekIsRevokedAsSoonAsTheLinkGenerationChangesBeforeTheWorkerResets() {
+        val channel = Channel(subscribeEarly = true)
+        val requests = mutableListOf<() -> Boolean>()
+        val keys = mutableListOf<() -> Boolean>()
+        val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.WINPLAY,
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof,
+            nowPlayingProvider = { Iap2NowPlaying(title = "same", canSeek = true) },
+            onGuardedMediaKey = { _, current -> keys += current },
+            onSeek = { _, _, current -> requests += current })
+        session.run(10_000)
+        channel.queue += Iap2Csm.encode(0x5003, Iap2Csm.u32(0, 1000))
+        var restarts = 0
+        channel.onIdleRead = {
+            if (restarts++ == 0) {
+                assertTrue(requests.single()())
+                assertTrue(keys.single()())
+                channel.linkGeneration++ // The main-thread request can run before pumpIncomingForever resets.
+                assertFalse(requests.single()())
+                assertFalse(keys.single()())
+            } else {
+                assertFalse(requests.single()())
+                assertFalse(keys.first()())
+                assertTrue(keys.last()())
+                channel.open = false
+            }
+        }
+        session.pumpIncomingForever()
+    }
+
+    @Test fun bluetoothSeekAfterAuthenticationIsRevokedByStop() {
+        val channel = Channel(subscribeEarly = true)
+        val state = Iap2NowPlaying(title = "seekable", status = 2, canSeek = true, durationMs = 60000)
+        val seeks = mutableListOf<Triple<Long, Iap2NowPlayingTrack, () -> Boolean>>()
+        val session = Iap2SenderSession(channel, {}, onEndpoint = {}, profile = HeadUnitProfiles.WINPLAY,
+            nanoTime = { channel.time }, nowPlayingProvider = { state }, verifyAccessory = ::fixtureProof,
+            onSeek = { position, track, current -> seeks += Triple(position, track, current) })
+        session.run(10_000)
+        channel.queue += Iap2Csm.encode(0x5003, Iap2Csm.u32(0, 25000)) + Iap2Csm.encode(0x5002) +
+            Iap2Csm.encode(0x5003, Iap2Csm.u32(0, 30000))
+        channel.endWhenEmpty = true
+        session.pumpIncomingForever()
+        assertEquals(25000L, seeks.single().first)
+        assertFalse(seeks.single().third())
+    }
     @Test fun id85SkipsInvalidInitialAndLateIdentificationWithoutReplacingCapabilities() {
         val invalid = Iap2Csm.encode(0x1d01, Iap2Csm.string(1, "bad-model") +
             Iap2Csm.u16(7, 0x5702) + Iap2Csm.u16(7, 0x4300))

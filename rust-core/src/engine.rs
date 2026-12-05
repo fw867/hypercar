@@ -247,12 +247,22 @@ pub(crate) fn route_display_key(
     local_key: impl FnOnce(u32),
 ) {
     if crate::consumer_hid::is_phone_key(key) {
-        if let Some(hub) = hub { hub.handle_phone_key(key); }
-        else { crate::emit_hid_log(&format!("PHONE-KEY: usage=0x{key:x} dropped source=self")); }
+        if let Some(hub) = hub.filter(|hub| !hub.is_system_source()) { hub.handle_phone_key(key); }
+        else { local_key(key); }
         return;
     }
     if !hub.is_some_and(|hub| hub.handle_console_key(key)) {
         local_key(key);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phone_hid_reaches_local_call_control_and_retains_its_usage_page() {
+    for key in [crate::consumer_hid::PHONE_HOOK, crate::consumer_hid::PHONE_DROP] {
+        let mut received = None;
+        route_display_key(None, key, |key| received = Some(key));
+        assert_eq!(received, Some(key));
     }
 }
 
@@ -269,8 +279,8 @@ pub async fn run_engine(
     control_stream: tokio::net::TcpStream,
     factory: Arc<dyn SocketProvider>,
     touch_tx: mpsc::UnboundedSender<TouchInput>,
-    key_tx: mpsc::UnboundedSender<u32>,
-    mut key_rx: mpsc::UnboundedReceiver<u32>,
+    key_tx: mpsc::UnboundedSender<crate::media_key::QueuedKey>,
+    mut key_rx: mpsc::UnboundedReceiver<crate::media_key::QueuedKey>,
     mut source_rx: mpsc::UnboundedReceiver<SourceEvent>,
     shutdown: Arc<crate::shutdown::EngineShutdown>,
     touch_size: Arc<Mutex<(u32, u32)>>,
@@ -331,7 +341,7 @@ pub async fn run_engine(
                             CarLifeEvent::SourceReset { .. } => {
                                 *carwith_touch_size.lock() = (0, 0);
                                 crate::emit_carwith_navigation(navigation_token, None, true, None);
-                                let _ = voice_keys.send(crate::voice_key::RESET); let _ = vtx.send(SourceEvent::ResetVideoSource);
+                                let _ = voice_keys.send(crate::voice_key::RESET.into()); let _ = vtx.send(SourceEvent::ResetVideoSource);
                                 let _=atx.send(SourceEvent::AudioStop{tts:false});
                                 let _=atx.send(SourceEvent::ResetNavigationAudio);
                                 let _=atx.send(SourceEvent::VoiceAudioStop);
@@ -406,9 +416,9 @@ pub async fn run_engine(
                 biased;
                 _=key_stop.notified()=>return,
                 key=key_rx.recv()=>match key {
-                    Some(crate::voice_key::RESET)=>{voice.reset();system_voice.reset();voice_epoch=None;},
+                    Some(key) if key.usage == crate::voice_key::RESET=>{voice.reset();system_voice.reset();voice_epoch=None;},
                     Some(key)=>{
-                        if let Some(event)=crate::voice_key::event(key) {
+                        if let Some(event)=crate::voice_key::event(key.usage) {
                             if system_voice_enabled {
                                 let epoch=input_hub.as_ref().and_then(|hub|hub.system_voice_epoch());
                                 if epoch!=voice_epoch {system_voice.reset();voice_epoch=epoch;}
@@ -424,7 +434,9 @@ pub async fn run_engine(
                                 } else {crate::emit_voice_assistant();}
                             }
                         } else {
-                            route_display_key(input_hub.as_deref(), key, crate::emit_media_key);
+                            route_display_key(input_hub.as_deref(), key.usage, |_| {
+                                key.dispatch(crate::emit_media_key, crate::run_media_key);
+                            });
                         }
                     },
                     None=>return,

@@ -211,6 +211,7 @@ class Iap2InCallService : InCallService() {
         @Volatile private var active: Iap2InCallService? = null
         private val reports = MutableStateFlow<List<Iap2CallReport>?>(null)
         internal val callReports = reports.asStateFlow()
+        internal fun callEpoch(): Any? = active?.dtmfCallScope
         @Volatile private var confirmedIdleAt: Long? = null
         private var lastDialAt: Long? = null
 

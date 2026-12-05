@@ -126,6 +126,21 @@ const MULTI_AXIS_CONTROLLER: u32 = 0x0001_0008;
 const MAX_ROTATION_STEPS: usize = 16;
 
 fn supported(u: u32) -> bool { matches!(u, 0xb0|0xb1|0xb3|0xb4|0xb5|0xb6|0xb7|0xb9|0xcd|0xcf) }
+
+#[cfg(test)]
+#[test]
+fn scan_hold_aggregates_devices_and_emits_release_only_after_last_source() {
+    let mut hid = ConsumerHid::default();
+    let first = Value::int(1);
+    let second = Value::int(2);
+    assert_eq!(hid.report(Some(&first), &[0xb3]), Some(vec![0xb3]));
+    assert_eq!(hid.report(Some(&first), &[0xb3]), Some(vec![]));
+    assert_eq!(hid.report(Some(&second), &[0xb3]), Some(vec![]));
+    assert_eq!(hid.report(Some(&first), &[0]), Some(vec![]));
+    assert_eq!(hid.report(Some(&second), &[0]), Some(vec![0x100b3]));
+    assert_eq!(hid.report(Some(&first), &[0xb4]), Some(vec![0xb4]));
+    assert_eq!(hid.report(Some(&first), &[0xb5]), Some(vec![0xb5, 0x100b4]));
+}
 fn identity(v: &Value) -> Option<String> {
     v.as_str().map(|s| s.trim().to_ascii_lowercase().trim_start_matches("0x").to_string())
         .or_else(|| v.as_int().filter(|n| *n>=0).map(|n| format!("{n:x}")))
@@ -147,6 +162,30 @@ mod tests {
         0x09,0xb5,0x09,0xb6,0x09,0xb7,0x09,0xb8,0x09,0xb9,
         0x09,0xba,0x09,0xbb,0x05,7,0x09,0x2a,0x75,8,0x95,1,0x81,0,0xc0,
     ];
+
+    #[test]
+    fn local_phone_keys_merge_duplicate_devices_and_report_ids_until_every_release() {
+        let mut descriptor = vec![0x85, 1];
+        descriptor.extend(TELEPHONY);
+        descriptor.extend([0x85, 2]);
+        descriptor.extend(TELEPHONY);
+        let a = Value::int(1); let b = Value::int(2);
+        let info = Value::dict(vec![("hidDevices", Value::array([a.clone(), b.clone()].into_iter().map(|id|
+            Value::dict(vec![("uuid", id), ("hidDescriptor", Value::Data(descriptor.clone()))])).collect()))]);
+        let mut local = ConsumerHid::from_info(&info).with_local_phone_dedup(true);
+        assert_eq!(local.report(Some(&a), &[1, 1]), Some(vec![PHONE_HOOK]));
+        assert_eq!(local.report(Some(&a), &[2, 1]), Some(vec![]));
+        assert_eq!(local.report(Some(&b), &[1, 1]), Some(vec![]));
+        assert_eq!(local.report(Some(&a), &[1, 0]), Some(vec![]));
+        assert_eq!(local.report(Some(&a), &[1, 1]), Some(vec![]));
+        assert_eq!(local.report(Some(&b), &[2, 3]), Some(vec![PHONE_DROP]));
+        assert_eq!(local.report(Some(&a), &[2, 3]), Some(vec![]));
+        for id in [&a, &b] { for report in [1, 2] { assert_eq!(local.report(Some(id), &[report, 0]), Some(vec![])); } }
+        assert_eq!(local.report(Some(&b), &[1, 1]), Some(vec![PHONE_HOOK]));
+        let mut carwith = ConsumerHid::from_info(&info).with_local_phone_dedup(false);
+        assert_eq!(carwith.report(Some(&a), &[1, 1]), Some(vec![PHONE_HOOK]));
+        assert_eq!(carwith.report(Some(&b), &[1, 1]), Some(vec![PHONE_HOOK]));
+    }
 
     #[test]
     fn phone_array_uses_qualified_usages_and_only_new_press_edges() {
@@ -779,6 +818,7 @@ pub struct ConsumerHid {
     unmatched: ReportCounts,
     main_display: Option<String>,
     call_control_trace: Option<CallControlTrace>,
+    local_phone_dedup: bool,
     outback: bool,
     outback_missing_range_logs: u8,
 }
@@ -791,6 +831,10 @@ struct CallControlTrace {
 }
 
 impl ConsumerHid {
+    pub fn with_local_phone_dedup(mut self, enabled: bool) -> Self {
+        self.local_phone_dedup = enabled;
+        self
+    }
     pub fn for_session(session_id: u64, info: &Value, main_display: &str) -> Self {
         Self::for_session_with_outback(session_id, info, main_display, false)
     }
@@ -983,7 +1027,18 @@ impl ConsumerHid {
                 }
             }
         }
-        let keys = self.decode_report(id.as_ref(), bytes);
+        let previous_scan = self.held_scan();
+        let previous_phone = self.local_phone_dedup.then(|| self.held_phone());
+        let mut keys = self.decode_report(id.as_ref(), bytes);
+        if let Some(edges) = &mut keys {
+            if let Some(previous) = previous_phone {
+                edges.retain(|key| !is_phone_key(*key) || !previous.contains(key));
+            }
+            let current_scan = self.held_scan();
+            edges.retain(|key| !matches!(key, 0xb3 | 0xb4));
+            edges.extend(current_scan.difference(&previous_scan).copied());
+            edges.extend(previous_scan.difference(&current_scan).map(|key| key | 0x10000));
+        }
         let counts = id.as_ref().and_then(|id| self.counts.get_mut(id)).unwrap_or(&mut self.unmatched);
         counts.reports += 1;
         for key in keys.iter().flatten() {
@@ -994,6 +1049,17 @@ impl ConsumerHid {
             }
         }
         keys
+    }
+
+    fn held_scan(&self) -> BTreeSet<u32> {
+        self.devices.values().flat_map(|device| device.pressed.values())
+            .chain(self.raw.values()).flat_map(|keys| keys.iter().copied())
+            .filter(|key| matches!(key, 0xb3 | 0xb4)).collect()
+    }
+
+    fn held_phone(&self) -> BTreeSet<u32> {
+        self.devices.values().flat_map(|device| device.pressed.values())
+            .flat_map(|keys| keys.iter().copied()).filter(|key| is_phone_key(*key)).collect()
     }
 
     fn decode_report(&mut self, id: Option<&String>, bytes: &[u8]) -> Option<Vec<u32>> {
