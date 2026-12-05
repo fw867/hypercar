@@ -131,6 +131,12 @@ private val catalogStrings: Map<String, Int> by lazy {
             "威兰达" to R.string.profile_wildlander,
             TOYOTA_WILDLANDER.notes to R.string.profile_toyota_wildlander_notes,
             TOYOTA_WILDLANDER_PAIRING_HINT to R.string.profile_toyota_wildlander_hint,
+            LINCOLN.label to R.string.profile_lincoln_label,
+            LINCOLN.listing.brandName to R.string.profile_lincoln_brand_name,
+            LINCOLN.listing.platformName to R.string.profile_lincoln_platform_name,
+            "航海家" to R.string.profile_lincoln_nautilus,
+            LINCOLN.notes to R.string.profile_lincoln_notes,
+            LINCOLN.pairingHint!! to R.string.profile_lincoln_hint,
             // Published wording still eligible under the legacy catalog merge rules.
             "首次要在 iDrive 里把这个设备选成 CarPlay 手机（车机会弹确认）" to R.string.profile_legacy_idrive_hint,
             "首次要在车机里把本机选成 CarPlay 手机（部分车机会弹确认）" to R.string.profile_legacy_carplay_hint,

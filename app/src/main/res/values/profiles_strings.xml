@@ -81,6 +81,12 @@
     <string name="profile_wildlander">Wildlander</string>
     <string name="profile_toyota_wildlander_notes">For the Wildlander with the Hangsheng T1-5500. Connects when the head unit supplies a CarPlay endpoint or invitation for this session.</string>
     <string name="profile_toyota_wildlander_hint">When the connectivity prompt first appears, select Apple CarPlay within 8 seconds. If it times out, reopen it from More Apps → Phone Connectivity on the head unit.</string>
+    <string name="profile_lincoln_label">Lincoln (generic)</string>
+    <string name="profile_lincoln_brand_name">Lincoln</string>
+    <string name="profile_lincoln_platform_name">Yanfeng Visteon SYNC4</string>
+    <string name="profile_lincoln_nautilus">Nautilus</string>
+    <string name="profile_lincoln_notes">Based on Yanfeng Visteon SYNC4. Keeps Bluetooth connected and waits for the head unit to initiate CarPlay.</string>
+    <string name="profile_lincoln_hint">Start the connection in HyperCar, select Apple CarPlay on the head unit, then confirm the hotspot connection prompt on your phone.</string>
     <string name="profile_legacy_idrive_hint">For the first connection, select this device as your CarPlay phone in iDrive and confirm on the head unit.</string>
     <string name="profile_legacy_carplay_hint">For the first connection, select this phone as the CarPlay device on the head unit and confirm if prompted.</string>
     <string name="profile_legacy_wildlander_notes">For the 2023 Wildlander with a Hangsheng head unit. Uses the generic connection sequence and pauses empty media library updates to investigate disconnections.</string>

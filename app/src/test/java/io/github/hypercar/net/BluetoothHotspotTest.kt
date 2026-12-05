@@ -8,6 +8,36 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class BluetoothHotspotTest {
+    @Test fun lincolnBindingRejectsReplacedHiddenAndConflictingWifiNetworks() {
+        val hotspot = BluetoothHotspot.fromPeer(car, ssid, "02:34:56:78:9A:BC")!!
+        assertTrue(hotspot.canBindVerifiedNetwork(7, listOf(7), null, 7, ownsRequest = false))
+        assertTrue(hotspot.canBindVerifiedNetwork(7, listOf(7, 8), ssid, 7, ownsRequest = false))
+        assertTrue(hotspot.canBindVerifiedNetwork(7, listOf(7, 8), null, null, ownsRequest = true))
+        assertFalse(hotspot.canBindVerifiedNetwork(7, listOf(8), null, 7, ownsRequest = true))
+        assertFalse(hotspot.canBindVerifiedNetwork(8, listOf(8), null, 7, ownsRequest = false))
+        assertFalse(hotspot.canBindVerifiedNetwork(7, listOf(7, 8), null, 7, ownsRequest = false))
+        assertFalse(hotspot.canBindVerifiedNetwork(7, listOf(7), "Home", 7, ownsRequest = true))
+        assertFalse(hotspot.canBindVerifiedNetwork(7, listOf(7), ssid, null, ownsRequest = false))
+    }
+
+    @Test fun lincolnRequiresTheCurrentWifiRequestWhenTheCarOnlyReportsASsid() {
+        val hotspot = BluetoothHotspot.fromPeer(car, ssid)!!
+        assertFalse(hotspot.canBindVerifiedNetwork(7, listOf(7), ssid, 7, ownsRequest = false))
+        assertFalse(hotspot.canBindVerifiedNetwork(7, listOf(7), null, 7, ownsRequest = false))
+        assertTrue(hotspot.canBindVerifiedNetwork(7, listOf(7), ssid, null, ownsRequest = true))
+    }
+
+    @Test fun locationAwareCallbackOnlyVerifiesItsMatchingLiveWifiHandle() {
+        val hotspot = BluetoothHotspot.fromPeer("02:11:22:33:44:55", "AndroidAP_car")!!
+        assertEquals(BluetoothHotspot.Association(true, 7),
+            hotspot.associationFromCallback(mapOf(7 to null), 7, "AndroidAP_car"))
+        for (unverified in listOf(
+            hotspot.associationFromCallback(mapOf(7 to null), 7, null),
+            hotspot.associationFromCallback(mapOf(7 to "Home"), 7, "AndroidAP_car"),
+            hotspot.associationFromCallback(mapOf(8 to null), 7, "AndroidAP_car"),
+            hotspot.associationFromCallback(mapOf(7 to null, 8 to null), 7, "AndroidAP_car"),
+        )) assertEquals(BluetoothHotspot.Association<Int>(false, null), unverified)
+    }
     @Test fun onlyFreshBluetoothParametersCanStartANewJoin() {
         val hotspot = BluetoothHotspot.fromPeer(car, ssid)!!
         val endpoint = io.github.hypercar.iap2.CarPlayEndpoint(ssid, "fixture-pass", 7000, null, null,

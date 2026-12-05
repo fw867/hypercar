@@ -62,9 +62,10 @@ class Id9BluetoothBootstrapTest {
             Iap2Csm.group(groups[1].id, groups[1].value))
     }
 
-    @Test fun otherProfilesKeepTheOriginalWirelessOnlyAvailabilityBytes() {
+    @Test fun wirelessOnlyProfilesKeepTheOriginalAvailabilityBytes() {
         val mac = "02:13:24:35:46:57"
-        for (profile in HeadUnitProfiles.builtin.filter { it.id != "bmw_id9" }) {
+        val dualTransport = setOf(HeadUnitProfiles.BMW_ID9.id, HeadUnitProfiles.LINCOLN_ID)
+        for (profile in HeadUnitProfiles.builtin.filterNot { it.id in dualTransport }) {
             val channel = Channel()
             Iap2SenderSession(channel, {}, bluetoothMac = mac, onEndpoint = {},
                 profile = profile, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof).run(10_000)
@@ -120,6 +121,7 @@ class Id9BluetoothBootstrapTest {
         val availabilityAckPolicy = mutableListOf<Boolean>()
         val queue = ArrayDeque<ByteArray>()
         var onSend: (Iap2Csm.Frame) -> Unit = {}
+        var onRead: (Iap2Csm.Frame) -> Unit = {}
         var time = 1_000_000L
         var closeAtNanos = Long.MAX_VALUE
         override var linkGeneration = 0L
@@ -129,7 +131,9 @@ class Id9BluetoothBootstrapTest {
         override fun peerMaxControlPayload() = 65525
         override fun close() {}
         override fun recvControl(timeoutMillis: Long): ByteArray? {
-            if (queue.isNotEmpty()) return queue.removeFirst()
+            if (queue.isNotEmpty()) return queue.removeFirst().also { bytes ->
+                Iap2Csm.Parser().offer(bytes).forEach(onRead)
+            }
             time += timeoutMillis * 1_000_000
             return null
         }
@@ -721,6 +725,44 @@ class Id9BluetoothBootstrapTest {
                 val ids = channel.sent.map { it.messageId }
                 assertTrue(ids.indexOf(0x4e0e) in (ids.indexOf(0xaa05) + 1) until ids.indexOf(0x4300))
             } else assertTrue(reports.isEmpty())
+        }
+    }
+
+    @Test fun lincolnPublishesLegacyWifiThenSendsBothTransportGroupsBeforeReadingTheEndpoint() {
+        val mac = "02:13:24:35:46:57"
+        val wired = "84B958C48A71A5C6DDB03B11"
+        val profile = HeadUnitProfiles.builtin.single { it.id == "lincoln_generic" }
+        for (declared in listOf(true, false)) {
+            val channel = Channel(legacy = true, model = "Lincoln", manufacturer = "Yanfeng Visteon (Chongqing)",
+                extraReceiveIds = if (declared) byteArrayOf(0x4e, 0x0e) else byteArrayOf())
+            val sequence = mutableListOf<Int>()
+            val receives = mutableListOf<List<Int>>()
+            channel.onSend = { sequence += it.messageId }
+            channel.onRead = {
+                if (it.messageId == 0x4301) receives += channel.sent.map { frame -> frame.messageId }
+            }
+            Iap2SenderSession(channel, {}, bluetoothMac = mac, profile = profile,
+                onEndpoint = { if (sequence.lastOrNull() != 0x4301) sequence += if (0x4300 in sequence) 0x4301 else 0x5703 },
+                nanoTime = { channel.time }, verifyAccessory = ::fixtureProof).run(10_000)
+            val availability = channel.sent.single { it.messageId == 0x4300 }
+            assertArrayEquals(
+                Iap2Csm.group(0, Iap2Csm.u8(0, 1) + Iap2Csm.string(1, wired)) +
+                    Iap2Csm.group(1, Iap2Csm.u8(0, 1) + Iap2Csm.string(1, mac)),
+                availability.body,
+            )
+            val reports = channel.sent.filter { it.messageId == 0x4e0e }
+            assertEquals(1, receives.size)
+            if (declared) {
+                assertArrayEquals(Iap2Csm.string(0, mac) + Iap2Csm.string(1, wired), reports.single().body)
+                assertEquals(listOf(0x4300, 0x4e0e, 0x4301), sequence.drop(sequence.indexOf(0x4300)).take(3))
+                assertEquals(listOf(0x4300, 0x4e0e), receives.single().takeLast(2))
+            } else {
+                assertTrue(reports.isEmpty())
+                assertEquals(0x4300, receives.single().last())
+            }
+            assertTrue(sequence.indexOf(0x5702) < sequence.indexOf(0x5703))
+            assertTrue(sequence.indexOf(0x5703) in 0 until sequence.indexOf(0x4300))
+            assertTrue(sequence.none { it == 0xea00 })
         }
     }
 

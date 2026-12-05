@@ -1,4 +1,5 @@
 //! Audio scheduling shared by the production pump and its stalled-worker regression.
+use crate::aux_setup::Kind;
 use std::{collections::VecDeque, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,8 +14,8 @@ pub(crate) struct DroppedFrames {
     pub media: u64,
     media_pre_setup: u64,
     media_post_setup: u64,
-    pub tts: u64,
-    pub voice: u64,
+    pub tts_overflow: u64,
+    pub voice_overflow: u64,
 }
 
 /// Arrival time of each batch of stereo frames produced by the resampler. Between
@@ -95,9 +96,12 @@ pub(crate) struct PacingTrace {
     first_media_mono_ns: Option<u64>,
     startup: MissedTicks,
     playback: MissedTicks,
+    navigation_only: MissedTicks,
+    speech_without_media: MissedTicks,
     pub recovered: u64,
     pub expired_media: u64,
     pub expired_aac: u64,
+    pub aac_input_overflow: u64,
     pub costs: WindowCosts,
     pub dropped: DroppedFrames,
     previous: DroppedFrames,
@@ -198,7 +202,8 @@ impl PacingTrace {
     pub fn new() -> Self {
         Self { stream_id: None, rtsp: None, first_media_mono_ns: None,
             startup: MissedTicks::default(), playback: MissedTicks::default(),
-            recovered: 0, expired_media: 0, expired_aac: 0,
+            navigation_only: MissedTicks::default(), speech_without_media: MissedTicks::default(),
+            recovered: 0, expired_media: 0, expired_aac: 0, aac_input_overflow: 0,
             costs: WindowCosts::default(), dropped: Default::default(), previous: Default::default(),
             last_report: Instant::now(), window_start_ns: crate::timing::monotonic_nanos() }
     }
@@ -212,9 +217,12 @@ impl PacingTrace {
         self.first_media_mono_ns = None;
         self.startup = MissedTicks::default();
         self.playback = MissedTicks::default();
+        self.navigation_only = MissedTicks::default();
+        self.speech_without_media = MissedTicks::default();
         self.recovered = 0;
         self.expired_media = 0;
         self.expired_aac = 0;
+        self.aac_input_overflow = 0;
         self.costs = WindowCosts::default();
         self.dropped = DroppedFrames::default();
         self.previous = DroppedFrames::default();
@@ -227,8 +235,13 @@ impl PacingTrace {
         self.first_media_mono_ns.get_or_insert_with(crate::timing::monotonic_nanos);
     }
 
-    pub fn observe_tick(&mut self, missed: u64, skipped: u64, late: Duration) {
-        let counters = if self.first_media_mono_ns.is_some() { &mut self.playback } else { &mut self.startup };
+    pub fn observe_tick(&mut self, missed: u64, skipped: u64, late: Duration, aux_without_media: Option<Kind>) {
+        let counters = match aux_without_media {
+            Some(Kind::Navigation) => &mut self.navigation_only,
+            Some(Kind::Speech) => &mut self.speech_without_media,
+            None if self.first_media_mono_ns.is_some() => &mut self.playback,
+            None => &mut self.startup,
+        };
         counters.max_late_us = counters.max_late_us.max(late.as_micros());
         counters.recoveries += u64::from(missed > 0);
         counters.skipped = counters.skipped.saturating_add(skipped);
@@ -241,7 +254,8 @@ impl PacingTrace {
 
     fn final_sample(&mut self, now: u64) -> Option<String> {
         (self.stream_id.is_some() || self.startup.recoveries > 0 || self.playback.recoveries > 0
-            || self.dropped != DroppedFrames::default())
+            || self.navigation_only.recoveries > 0 || self.speech_without_media.recoveries > 0
+            || self.dropped != DroppedFrames::default() || self.expired_aac > 0 || self.aac_input_overflow > 0)
             .then(|| self.sample("retired", now))
     }
 
@@ -259,19 +273,25 @@ impl PacingTrace {
         let first_media = self.first_media_mono_ns.map_or_else(|| "NA".into(), |ns| ns.to_string());
         self.last_report = Instant::now();
         format!(concat!("AUDIO-PACING: {} monoNs={} windowStartMonoNs={} reason={} recoveries={} ",
-            "skipped_source_frames={} dropped_media_frames={} dropped_tts_frames={} dropped_voice_frames={} ",
-            "recovered_source_frames={} expired_media_frames={} expired_aac_frames={} ",
-            "max_late_us={} dropped_media_frames_delta={} dropped_tts_frames_delta={} dropped_voice_frames_delta={} ",
+            "skipped_source_frames={} dropped_media_frames={} tts_overflow_frames={} voice_overflow_frames={} ",
+            "recovered_source_frames={} expired_media_frames={} expired_aac_frames={} aac_queue_dropped_frames={} ",
+            "max_late_us={} dropped_media_frames_delta={} tts_overflow_frames_delta={} voice_overflow_frames_delta={} ",
             "media_pre_setup_delta={} media_post_setup_delta={} media_setup_unknown_delta={} ",
             "window_max_sync_us={} window_max_mix_us={} window_max_send_us={} ",
             "startup_silence_recoveries={} startup_silence_skipped_frames={} startup_max_late_us={} firstMediaMonoNs={} ",
+            "nav_only_recoveries={} nav_only_skipped_frames={} nav_only_max_late_us={} ",
+            "speech_without_media_recoveries={} speech_without_media_skipped_frames={} speech_without_media_max_late_us={} ",
             "clockAnchorMonoBootNs={} wake={} pcmDispatch={} pcmEnqueue={} mix={} aac={} udp={}"),
-            label, now, start, reason, self.playback.recoveries, self.playback.skipped, self.dropped.media, self.dropped.tts,
-            self.dropped.voice, self.recovered, self.expired_media, self.expired_aac, self.playback.max_late_us, media_delta,
-            self.dropped.tts - previous.tts, self.dropped.voice - previous.voice, pre, post, media_delta - pre - post,
+            label, now, start, reason, self.playback.recoveries, self.playback.skipped, self.dropped.media, self.dropped.tts_overflow,
+            self.dropped.voice_overflow, self.recovered, self.expired_media, self.expired_aac,
+            self.aac_input_overflow, self.playback.max_late_us, media_delta,
+            self.dropped.tts_overflow - previous.tts_overflow, self.dropped.voice_overflow - previous.voice_overflow,
+            pre, post, media_delta - pre - post,
             costs.sync_us, costs.mix_us, costs.send_us, self.startup.recoveries, self.startup.skipped,
-            self.startup.max_late_us, first_media, anchor,
-            costs.wake, costs.pcm_dispatch, costs.pcm_enqueue, costs.mix, costs.aac, costs.udp)
+            self.startup.max_late_us, first_media,
+            self.navigation_only.recoveries, self.navigation_only.skipped, self.navigation_only.max_late_us,
+            self.speech_without_media.recoveries, self.speech_without_media.skipped, self.speech_without_media.max_late_us,
+            anchor, costs.wake, costs.pcm_dispatch, costs.pcm_enqueue, costs.mix, costs.aac, costs.udp)
     }
 }
 
@@ -354,24 +374,53 @@ mod tests {
     fn startup_silence_is_counted_separately_and_resets_on_stream_replacement() {
         let mut trace = PacingTrace::new();
         trace.select_stream(Some(7), Some(8));
-        trace.observe_tick(352, 352, Duration::from_millis(11));
+        trace.observe_tick(352, 352, Duration::from_millis(11), None);
         let startup = trace.sample("periodic", 20_000);
         assert!(startup.contains("reason=periodic recoveries=0 skipped_source_frames=0 "));
         assert!(startup.contains("startup_silence_recoveries=1 startup_silence_skipped_frames=352 startup_max_late_us=11000"));
         assert!(startup.contains(" max_late_us=0 "));
 
         trace.note_media_queued();
-        trace.observe_tick(352, 0, Duration::from_millis(8));
-        trace.observe_tick(704, 704, Duration::from_millis(18));
+        trace.observe_tick(352, 0, Duration::from_millis(8), None);
+        trace.observe_tick(704, 704, Duration::from_millis(18), None);
         let retired = trace.select_stream(Some(7), Some(9)).unwrap();
         assert!(retired.contains("reason=retired recoveries=2 skipped_source_frames=704 "));
         assert!(retired.contains("startup_silence_recoveries=1 startup_silence_skipped_frames=352"));
         assert!(retired.contains(" max_late_us=18000 "));
 
-        trace.observe_tick(352, 352, Duration::from_millis(9));
+        trace.observe_tick(352, 352, Duration::from_millis(9), None);
         let replacement = trace.sample("periodic", 40_000);
         assert!(replacement.contains("reason=periodic recoveries=0 skipped_source_frames=0 "));
         assert!(replacement.contains("startup_silence_recoveries=1 startup_silence_skipped_frames=352 startup_max_late_us=9000"));
+    }
+
+    #[test]
+    fn mixed_auxiliary_slots_have_separate_diagnostics_even_after_media_started() {
+        let mut trace = PacingTrace::new();
+        trace.select_stream(Some(7), Some(8));
+        trace.observe_tick(352, 352, Duration::from_millis(10), Some(Kind::Navigation));
+        trace.observe_tick(352, 352, Duration::from_millis(12), Some(Kind::Speech));
+        trace.note_media_queued();
+        trace.observe_tick(704, 704, Duration::from_millis(19), Some(Kind::Navigation));
+        trace.dropped.tts_overflow = 8;
+        trace.dropped.voice_overflow = 6;
+        trace.expired_aac = 1024;
+        trace.aac_input_overflow = 352;
+        let line = trace.sample("periodic", 20_000);
+        assert!(line.contains("reason=periodic recoveries=0 skipped_source_frames=0 "));
+        assert!(line.contains("startup_silence_recoveries=0 startup_silence_skipped_frames=0 "));
+        assert!(line.contains("nav_only_recoveries=2 nav_only_skipped_frames=1056 nav_only_max_late_us=19000 "));
+        assert!(line.contains("speech_without_media_recoveries=1 speech_without_media_skipped_frames=352 "));
+        assert!(line.contains("tts_overflow_frames=8 voice_overflow_frames=6 "));
+        assert!(line.contains("tts_overflow_frames_delta=8 voice_overflow_frames_delta=6 "));
+        assert!(line.contains("expired_aac_frames=1024 aac_queue_dropped_frames=352 "));
+        let retired = trace.select_stream(Some(7), Some(9)).unwrap();
+        assert!(retired.contains("tts_overflow_frames_delta=0 voice_overflow_frames_delta=0 "));
+        let replacement = trace.sample("periodic", 40_000);
+        assert!(replacement.contains("nav_only_recoveries=0 nav_only_skipped_frames=0 "));
+        assert!(replacement.contains("speech_without_media_recoveries=0 speech_without_media_skipped_frames=0 "));
+        assert!(replacement.contains("tts_overflow_frames=0 voice_overflow_frames=0 "));
+        assert!(replacement.contains("expired_aac_frames=0 aac_queue_dropped_frames=0 "));
     }
 
     #[test]
@@ -522,7 +571,7 @@ mod tests {
         let rebuilt = Some(42);
         trace.dropped.media = 700;
         assert!(trace.select_stream(rtsp, first).unwrap().contains("RTSP#unknown streamConnectionID=unknown"));
-        trace.dropped = DroppedFrames { media: 100, tts: 20, voice: 3, ..DroppedFrames::default() };
+        trace.dropped = DroppedFrames { media: 100, tts_overflow: 20, voice_overflow: 3, ..DroppedFrames::default() };
         trace.last_report -= Duration::from_secs(5);
         let first_window = trace.periodic().unwrap();
         assert!(first_window.contains("dropped_media_frames_delta=100 "));
@@ -531,12 +580,12 @@ mod tests {
         let tail = trace.select_stream(rtsp, rebuilt).unwrap();
         assert!(tail.contains("RTSP#12 streamConnectionID=41 monoNs=") && tail.contains("reason=retired"));
         assert!(tail.contains("dropped_media_frames=107 ") && tail.contains("dropped_media_frames_delta=7 "));
-        assert!(tail.contains("dropped_tts_frames_delta=0 dropped_voice_frames_delta=0"));
+        assert!(tail.contains("tts_overflow_frames_delta=0 voice_overflow_frames_delta=0"));
         trace.dropped.media += 11;
         let next = trace.select_stream(rtsp, None).unwrap();
         assert!(next.contains("RTSP#12 streamConnectionID=42 monoNs="));
         assert!(next.contains("dropped_media_frames=11 ") && next.contains("dropped_media_frames_delta=11 "));
-        assert!(next.contains("dropped_tts_frames=0 dropped_voice_frames=0"));
+        assert!(next.contains("tts_overflow_frames=0 voice_overflow_frames=0"));
         trace.dropped.media = 1;
         let gap = trace.select_stream(rtsp, first).unwrap();
         assert!(gap.contains("RTSP#12 streamConnectionID=unknown ") && gap.contains("dropped_media_frames_delta=1 "));

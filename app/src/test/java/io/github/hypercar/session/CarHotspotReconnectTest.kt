@@ -356,6 +356,10 @@ class CarHotspotReconnectTest {
         val revision = proof.revision()
         assertTrue(proof.confirm("network", revision))
         val oldTicket = proof.ticket("network")
+        val invitation = io.github.hypercar.net.CtrlInvitation("192.168.1.1", 0,
+            io.github.hypercar.net.CtrlInvitationInbox.Epoch("network"), null,
+            proofIsCurrent = { proof.isCurrent(oldTicket) })
+        assertTrue(invitation.isOn("network"))
         val inbox = CarHotspotReconnect.EndpointInbox(
             onFreshCredentialsEnqueued = { proof.revoke() },
             hasFreshCredentials = { it.canRequestHotspot(hotspot) },
@@ -368,6 +372,8 @@ class CarHotspotReconnectTest {
         assertEquals(next, inbox.poll())
         assertNull(inbox.ctrlRevisionFor(old, proof::revision))
         assertEquals(proof.revision(), inbox.ctrlRevisionFor(next, proof::revision))
+        assertTrue(proof.confirm("network", proof.revision()))
+        assertFalse(invitation.isOn("network"))
     }
 
     @Test fun nativeAdoptionAndCredentialPublicationShareOneCommitLock() = runBlocking {

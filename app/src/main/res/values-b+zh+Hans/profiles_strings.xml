@@ -81,6 +81,12 @@
     <string name="profile_wildlander">威兰达</string>
     <string name="profile_toyota_wildlander_notes">适用于威兰达航盛 T1-5500。等待车机发送本轮 CarPlay 端点或邀请后连接。</string>
     <string name="profile_toyota_wildlander_hint">车机首次弹出互联选择时，请在 8 秒内点「Apple CarPlay」。超时后可从车机「更多应用 → 手机互联」重新开启。</string>
+    <string name="profile_lincoln_label">林肯 Lincoln 通用</string>
+    <string name="profile_lincoln_brand_name">林肯 Lincoln</string>
+    <string name="profile_lincoln_platform_name">延锋伟世通 SYNC4</string>
+    <string name="profile_lincoln_nautilus">航海家</string>
+    <string name="profile_lincoln_notes">以延锋伟世通 SYNC4 为蓝本。保留蓝牙，等待车机发起 CarPlay。</string>
+    <string name="profile_lincoln_hint">在 HyperCar 启动连接，再在车机选择 Apple CarPlay 并确认手机的热点连接提示。</string>
     <string name="profile_legacy_idrive_hint">首次要在 iDrive 里把这个设备选成 CarPlay 手机（车机会弹确认）</string>
     <string name="profile_legacy_carplay_hint">首次要在车机里把本机选成 CarPlay 手机（部分车机会弹确认）</string>
     <string name="profile_legacy_wildlander_notes">适用于 2023 款威兰达航盛车机。保留通用连接流程，暂停空媒体库更新以验证掉线问题。</string>

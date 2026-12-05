@@ -848,7 +848,6 @@ async fn audio_pump(
     let mut rate_mark = std::time::Instant::now();
     const MAX_TICK_SAMPLES: usize = SPF * 2 * (1 + crate::audio_pacing::MAX_RECOVERY_BLOCKS);
     let mut mixed = [0i16; MAX_TICK_SAMPLES];
-    let mut pcm_recovery_aux = [0i32; MAX_TICK_SAMPLES];
     let mut pacing = crate::audio_pacing::PacingTrace::new();
     let mut media_queue_trace = crate::audio_pacing::MediaQueueTrace::default();
     let mut realtime_flush_ack = auxiliary.realtime_flush_ack.subscribe();
@@ -1022,8 +1021,11 @@ async fn audio_pump(
                         let pcm: Vec<_> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
                         PcmToStereo::default().push(&pcm,48000,2,mix_rate,queue);
                     }
-                    let overflow=queue.len().saturating_sub(limit);
-                    if overflow>0 {queue.drain(..overflow);}
+                    let overflow = trim_mixed_pcm(queue, limit);
+                    match kind {
+                        crate::aux_setup::Kind::Navigation => pacing.dropped.tts_overflow += overflow as u64,
+                        crate::aux_setup::Kind::Speech => pacing.dropped.voice_overflow += overflow as u64,
+                    }
                 }
                 Some(SourceEvent::VoiceAudioInit {rate,channels}) => {
                     auxiliary.init(crate::aux_setup::Kind::Speech,rate,channels);
@@ -1032,7 +1034,11 @@ async fn audio_pump(
                 }
                 Some(SourceEvent::VoiceAudioData {rate,channels,data}) => {
                     let accepted=match auxiliary.push(crate::aux_setup::Kind::Speech,rate,channels,&data) {
-                        crate::aux_audio::Route::Mix=>voice.push(rate,channels,&data,mix_rate,hold_mixed_voice),
+                        crate::aux_audio::Route::Mix => {
+                            let overflow = voice.push(rate, channels, &data, mix_rate, hold_mixed_voice);
+                            pacing.dropped.voice_overflow += overflow.unwrap_or_default() as u64;
+                            overflow.is_some()
+                        }
                         crate::aux_audio::Route::Independent=>true,
                         crate::aux_audio::Route::Drop=>false,
                     };
@@ -1112,12 +1118,11 @@ async fn audio_pump(
                     let appended = mix.len() - queued_before;
                     // Half a second of interleaved stereo at the negotiated rate.
                     let cap = mix_rate as usize;
-                    let overflow = mix.len().saturating_sub(cap);
-                    if overflow > 0 {
-                        mix.drain(..overflow);
-                    }
-                    if !tts {
-                        media_queue_trace.observe_timed_push(queued_before / 2, appended / 2, overflow / 2,
+                    let overflow = trim_mixed_pcm(mix, cap);
+                    if tts {
+                        pacing.dropped.tts_overflow += overflow as u64;
+                    } else {
+                        media_queue_trace.observe_timed_push(queued_before / 2, appended / 2, overflow,
                             received_at, capture_nanos, sender_id.map(|id| id.setup_accepted_at), &mut pacing.dropped);
                         let span = crate::audio_pacing::StageSpan::since(intake_ns);
                         pacing.costs.pcm_enqueue.observe(span);
@@ -1151,7 +1156,8 @@ async fn audio_pump(
                 let playback_generation = out.as_ref().filter(|audio| audio.realtime_flush_enabled)
                     .and_then(|_| auxiliary.flush_playback_generation());
                 let now=tokio::time::Instant::now();
-                let defer_voice = hold_mixed_voice && !out.as_ref().is_some_and(AudioOut::owns_audio);
+                let main_owned = out.as_ref().is_some_and(AudioOut::owns_audio);
+                let defer_voice = hold_mixed_voice && !main_owned;
                 voice.update_hold(now, defer_voice);
                 let wake_ns = crate::timing::monotonic_nanos();
                 let missed=crate::audio_pacing::missed_source_frames(scheduled,now,mix_rate);
@@ -1168,7 +1174,6 @@ async fn audio_pump(
                     (plan.recovered, plan.skipped, plan.discard, plan.first_due)
                 } else { (0, missed, missed.min(ready_media as u64) as usize, current_due) };
                 let recovery_deadline = (recovered != 0).then(|| first_due + crate::audio_pacing::RECOVERY_DEADLINE);
-                pacing.observe_tick(missed, skipped, late);
                 pacing.costs.wake.observe(crate::audio_pacing::StageSpan::from_end(
                     wake_ns, late.as_nanos(), crate::audio_pacing::thread_id()));
                 pacing.recovered += recovered as u64;
@@ -1180,15 +1185,8 @@ async fn audio_pump(
                         pacing.expired_media += discard as u64;
                         dropped_media = discard != 0;
                     }
-                    let tts_drop=((skipped as u128*2).min(tts_mix.len() as u128)) as usize;
-                    tts_mix.drain(..tts_drop);
-                    pacing.dropped.tts+=(tts_drop/2) as u64;
-                    if !hold_mixed_voice {
-                        let voice_drop=((skipped as u128*2).min(voice.mix.len() as u128)) as usize;
-                        voice.mix.drain(..voice_drop); pacing.dropped.voice+=(voice_drop/2) as u64;
-                        voice.remain.clear();
-                    }
-                    tts_remain.clear();
+                    // A missed media slot advances the RTP clock. Mixed navigation and
+                    // speech still play from their queue heads on the next available slot.
                     if let Some(a)=out.as_mut() {
                         if a.skip_source_frames(skipped) {
                             let started = std::time::Instant::now();
@@ -1201,6 +1199,16 @@ async fn audio_pump(
                 if duck_hold > 0 { duck_hold -= 1; }
                 if auxiliary.independent(crate::aux_setup::Kind::Navigation) {tts_mix.clear();tts_remain.clear();}
                 if auxiliary.independent(crate::aux_setup::Kind::Speech) {voice.mix.clear();voice.remain.clear();}
+                let aux_without_media = if ready_media != 0 {
+                    None
+                } else if !defer_voice && !voice.mix.is_empty() {
+                    Some(crate::aux_setup::Kind::Speech)
+                } else if !tts_mix.is_empty() {
+                    Some(crate::aux_setup::Kind::Navigation)
+                } else {
+                    None
+                };
+                pacing.observe_tick(missed, skipped, late, aux_without_media);
                 let tts_active = !tts_mix.is_empty() || !voice.mix.is_empty();
                 if tts_active { duck_hold = 40; } // ~410ms 尾音保持
                 let target = if duck_hold > 0 { 0.25f32 } else { 1.0f32 };
@@ -1210,6 +1218,9 @@ async fn audio_pump(
                     .and_then(|_| media_queue_trace.head_clock(media_mix.len() / 2, mix_rate));
                 let mixed = &mut mixed[..(SPF + recovered) * 2];
                 let defer_pcm_mix = recovered != 0 && out.as_ref().is_some_and(AudioOut::uses_realtime_pcm);
+                let defer_aux = defer_pcm_mix ||
+                    ((!tts_mix.is_empty() || !defer_voice && !voice.mix.is_empty()) &&
+                        out.as_ref().is_some_and(AudioOut::uses_realtime_aac_worker));
                 let mut media_fade = out.as_mut().and_then(|sender| {
                     sender.observe_media_tick(rtp_generation, missed != 0, dropped_media);
                     if defer_pcm_mix { None } else { sender.media_recovery_fade() }
@@ -1224,18 +1235,19 @@ async fn audio_pump(
                     } else {
                         (0, 0, gain)
                     };
-                    let tl = take_or_zero(&mut tts_mix);
-                    let tr = take_or_zero(&mut tts_mix);
-                    let (vl, vr) = if defer_voice { (0, 0) } else {
-                        (take_or_zero(&mut voice.mix), take_or_zero(&mut voice.mix))
-                    };
                     if defer_pcm_mix {
                         // The PCM sender checks the catch-up deadline before applying the media gain.
                         mixed[i * 2] = ml;
                         mixed[i * 2 + 1] = mr;
-                        pcm_recovery_aux[i * 2] = i32::from(tl) + i32::from(vl);
-                        pcm_recovery_aux[i * 2 + 1] = i32::from(tr) + i32::from(vr);
+                    } else if defer_aux || !main_owned {
+                        mixed[i * 2] = mix_audio_sample(ml, 0, 0, media_gain);
+                        mixed[i * 2 + 1] = mix_audio_sample(mr, 0, 0, media_gain);
                     } else {
+                        let tl = take_or_zero(&mut tts_mix);
+                        let tr = take_or_zero(&mut tts_mix);
+                        let (vl, vr) = if defer_voice { (0, 0) } else {
+                            (take_or_zero(&mut voice.mix), take_or_zero(&mut voice.mix))
+                        };
                         mixed[i * 2] = mix_audio_sample(ml,tl,vl,media_gain);
                         mixed[i * 2 + 1] = mix_audio_sample(mr,tr,vr,media_gain);
                     }
@@ -1260,10 +1272,11 @@ async fn audio_pump(
                     let result = if a.buffered_failed() {
                         Err(std::io::Error::other("buffered playback control failed"))
                     } else {
-                        let pcm_mix = defer_pcm_mix.then(|| crate::audio_out::PcmRecoveryMix {
-                            auxiliary: &pcm_recovery_aux[..mixed.len()], media_gain: gain,
+                        let aux_mix = defer_aux.then(|| crate::audio_out::MainAudioMix {
+                            navigation: &mut tts_mix, speech: (!defer_voice).then_some(&mut voice.mix),
+                            media_gain: gain,
                         });
-                        a.send_main_tick_with_recovery(mixed, generation, recovery_deadline, current_due, rtp_generation, pcm_mix).await
+                        a.send_main_tick_with_recovery(mixed, generation, recovery_deadline, current_due, rtp_generation, aux_mix).await
                     };
                     if a.realtime_flush_enabled {
                         let current_playback = if result.is_ok() && duck_hold == 0 { auxiliary.flush_playback_generation() } else { None };
@@ -1277,6 +1290,7 @@ async fn audio_pump(
                         pacing.costs.udp.merge(costs.udp);
                     }
                     pacing.expired_aac += std::mem::take(&mut a.expired_aac_frames);
+                    pacing.aac_input_overflow += std::mem::take(&mut a.aac_queue_dropped_frames);
                     pacing.expired_media += std::mem::take(&mut a.expired_pcm_frames);
                     if let Err(error)=result {
                         if a.stream_type() == 103 {
@@ -2024,14 +2038,19 @@ impl VoicePcm {
         // the larger bound while the backlog drains after media is restored.
         if holding || self.mix.len() > regular { 10 * regular } else { regular }
     }
-    fn push(&mut self,rate:u32,channels:u8,data:&[u8],mix_rate:u32,holding:bool)->bool {
-        if self.format!=Some((rate,channels)) {return false;}
+    fn push(&mut self,rate:u32,channels:u8,data:&[u8],mix_rate:u32,holding:bool)->Option<usize> {
+        if self.format!=Some((rate,channels)) {return None;}
         let limit = self.queue_limit(mix_rate, holding);
         self.remain.push(data,rate,channels,mix_rate,&mut self.mix);
-        let overflow=self.mix.len().saturating_sub(limit);
-        if overflow>0 {self.mix.drain(..overflow);}
-        true
+        Some(trim_mixed_pcm(&mut self.mix, limit))
     }
+}
+
+// Queues are interleaved stereo. Retire whole frames and report frames, not samples.
+fn trim_mixed_pcm(queue: &mut VecDeque<i16>, sample_limit: usize) -> usize {
+    let overflow = (queue.len() / 2).saturating_sub(sample_limit / 2);
+    if overflow != 0 { queue.drain(..overflow * 2); }
+    overflow
 }
 
 fn mix_audio_sample(media:i16,tts:i16,voice:i16,gain:f32)->i16 {
@@ -2041,6 +2060,14 @@ fn mix_audio_sample(media:i16,tts:i16,voice:i16,gain:f32)->i16 {
 #[cfg(test)]
 mod voice_mix_tests {
     use super::*;
+    #[test]
+    fn mixed_queue_overflow_retires_only_the_oldest_whole_frames() {
+        let mut queue = VecDeque::from([-1, 1, -2, 2, -3, 3]);
+        assert_eq!(trim_mixed_pcm(&mut queue, 6), 0);
+        queue.extend([-4, 4, -5, 5]);
+        assert_eq!(trim_mixed_pcm(&mut queue, 6), 2);
+        assert_eq!(queue, [-3, 3, -4, 4, -5, 5]);
+    }
     #[test]
     fn carlife_44100_media_clock_and_waveform_are_independent_of_packet_size() {
         let raw: Vec<_> = (0..44_100).flat_map(|i| {
@@ -2066,21 +2093,21 @@ mod voice_mix_tests {
     fn voice_end_preserves_tail_and_new_init_cannot_replay_old_reply() {
         let mut voice=VoicePcm::default();
         let pcm=1500i16.to_le_bytes().repeat(160);
-        assert!(!voice.push(16000,1,&pcm,48000,false));
+        assert_eq!(voice.push(16000,1,&pcm,48000,false), None);
         voice.init(16000,1);
-        assert!(voice.push(16000,1,&pcm,48000,false));
+        assert_eq!(voice.push(16000,1,&pcm,48000,false), Some(0));
         let queued=voice.mix.len(); assert!(queued>0);
         voice.stop();
         assert_eq!(voice.mix.len(),queued);
-        assert!(!voice.push(16000,1,&pcm,48000,false));
+        assert_eq!(voice.push(16000,1,&pcm,48000,false), None);
         assert_eq!(mix_audio_sample(0,0,take_or_zero(&mut voice.mix),0.25),1500);
         voice.init(4000,1);
-        assert!(voice.push(4000,1,&pcm,48000,false));
+        assert_eq!(voice.push(4000,1,&pcm,48000,false), Some(0));
         assert!(voice.mix.len()>queued);
         voice.init(48000,2);
         assert!(voice.mix.is_empty());
-        assert!(!voice.push(16000,1,&pcm,48000,false));
-        assert!(voice.push(48000,2,&[1;500000],48000,false));
+        assert_eq!(voice.push(16000,1,&pcm,48000,false), None);
+        assert_eq!(voice.push(48000,2,&[1;500000],48000,false), Some(101_000));
         assert_eq!(voice.mix.len(),TARGET_RATE as usize);
     }
     #[test]
@@ -2089,15 +2116,15 @@ mod voice_mix_tests {
         let pcm = 1500i16.to_le_bytes().repeat(160);
         let start = tokio::time::Instant::now();
         voice.init(16000, 1);
-        assert!(voice.push(16000, 1, &pcm, 48000, true));
+        assert_eq!(voice.push(16000, 1, &pcm, 48000, true), Some(0));
         voice.update_hold(start, true);
         voice.update_hold(start + Duration::from_secs(4), true);
         assert!(!voice.mix.is_empty());
         voice.update_hold(start + Duration::from_secs(5), false);
         assert!(voice.mix.is_empty());
-        assert!(!voice.push(16000, 1, &pcm, 48000, false));
+        assert_eq!(voice.push(16000, 1, &pcm, 48000, false), None);
         voice.init(16000, 1);
-        assert!(voice.push(16000, 1, &pcm, 48000, false));
+        assert_eq!(voice.push(16000, 1, &pcm, 48000, false), Some(0));
     }
     #[test]
     fn independent_voice_is_audible_with_silent_media_and_saturates_with_tts() {
@@ -2673,6 +2700,65 @@ mod main_audio_command_tests {
                 }
             }).await.expect("both navigation and speech must reach stereo media RTP");
             task.abort(); let _=task.await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn realtime_pcm_skip_preserves_mixed_navigation_and_speech_samples() {
+        for navigation in [true, false] {
+            let (sender, peer, _) = output().await;
+            let (ready, rx) = tokio::sync::oneshot::channel();
+            let (events, audio) = mpsc::unbounded_channel();
+            let (_commands, cmd) = mpsc::unbounded_channel();
+            let (claims, mut claimed) = mpsc::channel(4);
+            let task = tokio::spawn(audio_pump(Arc::default(), Arc::default(), claims, rx, audio, cmd,
+                Arc::default(), test_pipeline()));
+            assert!(ready.send(sender).is_ok());
+            let mut packet = [0; 4096];
+            peer.recv(&mut packet).await.unwrap();
+            let initial_ts = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+
+            let input: Vec<_> = (1000i16..1240).flat_map(i16::to_le_bytes).collect();
+            let mut expected = VecDeque::new();
+            let mut reference = PcmToStereo::default();
+            reference.push(&input, 16_000, 1, 48_000, &mut expected);
+            let init = if navigation { SourceEvent::AudioInit { tts: true, rate: 16_000, channels: 1 } }
+                else { SourceEvent::VoiceAudioInit { rate: 16_000, channels: 1 } };
+            let pcm = |data: &[u8]| if navigation {
+                SourceEvent::AudioData { tts: true, rate: 16_000, channels: 1, data: data.to_vec(),
+                    capture_nanos: None, received_at: std::time::Instant::now() }
+            } else {
+                SourceEvent::VoiceAudioData { rate: 16_000, channels: 1, data: data.to_vec() }
+            };
+            events.send(init).unwrap();
+            // 118 mono samples yield one RTP block and leave an interpolation
+            // endpoint in the resampler for the next source packet.
+            let split = 118 * size_of::<i16>();
+            events.send(pcm(&input[..split])).unwrap();
+            let slot = crate::audio_pacing::period(48_000);
+            for (index, delay) in [Duration::from_millis(50), slot].into_iter().enumerate() {
+                if index == 1 { events.send(pcm(&input[split..])).unwrap(); }
+                // Synchronize with intake without adding anything to the media queue.
+                events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+                claimed.recv().await.unwrap();
+                tokio::time::advance(delay).await;
+                let n = peer.recv(&mut packet).await.unwrap();
+                let ts = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+                if index == 0 {
+                    assert_ne!(packet[1] & 0x80, 0, "missed slots must still produce an RTP gap");
+                    assert!(ts.wrapping_sub(initial_ts) > SPF as u32);
+                }
+                let nonce = u64::from_le_bytes(packet[n-8..n].try_into().unwrap());
+                let pcm = crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce),
+                    &packet[12..n-8], &packet[4..12]).unwrap();
+                let samples: Vec<_> = pcm.chunks_exact(2).map(|bytes| i16::from_be_bytes([bytes[0], bytes[1]])).collect();
+                assert_eq!(samples.len(), SPF * 2);
+                for (offset, (actual, wanted)) in samples.into_iter().zip(expected.drain(..SPF * 2)).enumerate() {
+                    assert_eq!(actual, wanted, "navigation={navigation}, block={index}, sample={offset}");
+                }
+            }
+            task.abort();
+            let _ = task.await;
         }
     }
 

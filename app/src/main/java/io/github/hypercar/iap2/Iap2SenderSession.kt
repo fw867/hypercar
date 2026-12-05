@@ -605,6 +605,12 @@ class Iap2SenderSession(
             }
             sendCarPlayAvailability()
             log("iap2 tx=0x4300 CarPlayAvailability（档案 ${profile.id}；mac=$bluetoothMac）")
+            if (profile.id == HeadUnitProfiles.LINCOLN_ID && profile.sendTransportIdentifier &&
+                peerIdentification?.requestsTransportIdentifier == true) {
+                sendFireAndForget(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER,
+                    Iap2Messages.deviceTransportIdentifier(bluetoothMac))
+                log("iap2 tx=0x4e0e 林肯双参数传输标识，在等待 0x4301 前发送")
+            }
         } else if (!earlyAvailability) {
             log("iap2 跳过 0x4300（CarPlayAvailability）——档案 ${profile.id} 不要求")
         }
@@ -665,7 +671,7 @@ class Iap2SenderSession(
                 endpointOf(null, wifiOnly)
             }
         // ID8.5 reports both transport identifiers during the declared greetings.
-        if (!id85 && profile.sendTransportIdentifier) {
+        if (!id85 && profile.id != HeadUnitProfiles.LINCOLN_ID && profile.sendTransportIdentifier) {
             sendFireAndForget(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER, Iap2Csm.string(0, bluetoothMac))
             log("iap2 tx=0x4e0e 设备传输标识（mac=$bluetoothMac）")
         }
@@ -1423,11 +1429,13 @@ class Iap2SenderSession(
      * 「这台设备是不是 CarPlay 设备」，没有就只给 iPod/BMW Apps 档案（不放 0x5703）。
      */
     private fun carPlayAvailabilityBody(): ByteArray {
-        val withGroupZero = profile.id == "bmw_id9"
+        val id9 = profile.id == HeadUnitProfiles.BMW_ID9.id
+        val withGroupZero = id9 || profile.id == HeadUnitProfiles.LINCOLN_ID
         val body = Iap2Messages.carPlayAvailability(bluetoothMac, includeWiredGroup = withGroupZero)
-        if (withGroupZero) log("ID9-4300: groups=0,1 csmBytes=${body.size + Iap2Csm.HEADER_BYTES} " +
+        if (id9) log("ID9-4300: groups=0,1 csmBytes=${body.size + Iap2Csm.HEADER_BYTES} " +
             "group0Available=true identifierChars=24 identifierSource=local-bt-sha256; " +
             "single-variable experiment, not confirmed SETUP-400 fix")
+        if (profile.id == HeadUnitProfiles.LINCOLN_ID) log("LINCOLN-4300: groups=0,1")
         return body
     }
 

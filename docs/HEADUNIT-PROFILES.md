@@ -20,6 +20,7 @@
 | volkswagen_mib | false | true | true | 在当前目标 Wi-Fi 广播，等待本轮 ctrl 邀请 |
 | citroen_generic | false | true | true | 等待车机邀请或当前 iAP2 端点，未声明端口时用 7000 |
 | mercedes_mbux | false | true | true | 使用本轮 iAP2 端点，单次 RECORD 后协商屏幕与音频 |
+| lincoln_generic | false | false | true | 车机主动拨入，接收本轮热点和 AirPlay 端点 |
 
 MGU BMW/generic/Audi 启用0x4300、EA及0x4E0E；大众/奔驰启用0x4300、0x4E0E但不主动打开EA；WinPlay关闭三项。ID6 仅启用0x4300，不套用MGU的EA、传输标识及SAP引导；nbtAudioFirst只允许ID6启用，禁止与ID9/MBUX前置策略混用。全部回复电源更新，不因CarPlay窗口关闭就主动中止。音频配置保护只涉及HFP/A2DP，不能因此提前断掉RFCOMM控制链。
 
@@ -27,7 +28,7 @@ MGU BMW/generic/Audi 启用0x4300、EA及0x4E0E；大众/奔驰启用0x4300、0x
 
 ## 配置字段与覆盖
 
-当前发布 schema 为 13。连接策略的覆盖门槛沿用原值：`bmw_id85` 需 12，`bmw_id6` 需 11，`mercedes_mbux` 需 10，`bmw_id9` 需 9，其余内置档案需 8。schema 13 以前的同 ID 远程档案使用当前内置说明，并保留有效的连接参数。新 ID 的连接参数默认继承 BMW 模板。`touchDisplay` 或 `pairingHint` 传空字符串可清除对应说明或兜底值。
+当前发布 schema 为 13。覆盖 `lincoln_generic` 需 schema 13，`bmw_id85` 需 12，`bmw_id6` 需 11，`mercedes_mbux` 需 10，`bmw_id9` 需 9，其余内置档案需 8。schema 13 以前的同 ID 远程档案使用当前内置说明，并保留有效的连接参数。新 ID 的连接参数默认继承 BMW 模板。`touchDisplay` 或 `pairingHint` 传空字符串可清除对应说明或兜底值。
 
 | 字段组 | 内容 |
 |---|---|
@@ -65,6 +66,12 @@ CarLetter 接收端的音频处理见[音频](AUDIO.md)。
 对照 CarDeck `503ed3730d5a9365272294b79306cea5fcce115b`。0x4300/0x4E0E只发送、不等ACK，EA仅对车机声明的协议尝试，缺EA回应不阻断。MMI6318可能只给热点凭据、端点靠mDNS；MMI9310的0x4301可能晚到2分35秒。保留两条发现路径，不套用大众新鲜邀请门槛。
 
 不按品牌固定网关、控制Session ID、触摸尺寸或MFi挑战长度。3315首次403后等待新邀请成功的第三方记录，不能推广为明文降级安全或本项目已完成验证。
+
+## 林肯
+
+林肯通用以航海家延锋伟世通 SYNC4 为蓝本。根据两份 iPhone 抓包，手机收到 `0x5703` 后会发含有线和无线两组的 `0x4300`。车机声明支持 `0x4E0E` 时，紧随其后报告同一组蓝牙和有线标识，再等 `0x4301`。端口和 IP 采用本轮声明，端口缺失时尝试 7000。新档案仍待实车验证。 [林肯航海家抓包与反馈](https://github.com/fw867/hypercar/issues/221)
+
+入网可复用系统已连的同名热点，或使用系统局域网请求取得的句柄。Shizuku 可补查系统隐藏的 SSID。没有 Shizuku 时，如果已授予精确位置且系统位置已开启，HyperCar 还会通过系统网络回调核对当前唯一 Wi-Fi 句柄与本轮蓝牙公布的 SSID。收到地址并确认本轮凭据仍有效后才绑定。 [Android 网络回调说明](https://developer.android.com/reference/android/net/ConnectivityManager.NetworkCallback#FLAG_INCLUDE_LOCATION_INFO)
 
 ## 奔驰 MBUX
 

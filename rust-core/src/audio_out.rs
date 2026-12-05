@@ -31,6 +31,7 @@ mod aac_worker;
 #[cfg(all(test, target_os = "android"))]
 pub(crate) use buffered::tests::{accept_start, control_pair};
 use crate::timing::ntp_be;
+use std::collections::VecDeque;
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UdpSocket};
@@ -231,9 +232,24 @@ pub(crate) struct MediaRecoveryFade {
     aac_delivery: AacFadeDelivery,
 }
 
-pub(crate) struct PcmRecoveryMix<'a> {
-    pub auxiliary: &'a [i32],
+pub(crate) struct MainAudioMix<'a> {
+    pub navigation: &'a mut VecDeque<i16>,
+    pub speech: Option<&'a mut VecDeque<i16>>,
     pub media_gain: f32,
+}
+
+impl MainAudioMix<'_> {
+    fn sample(&self, index: usize) -> i32 {
+        i32::from(self.navigation.get(index).copied().unwrap_or(0)) +
+            i32::from(self.speech.as_ref().and_then(|queue| queue.get(index)).copied().unwrap_or(0))
+    }
+
+    fn consume(&mut self, samples: usize) {
+        self.navigation.drain(..samples.min(self.navigation.len()));
+        if let Some(speech) = &mut self.speech {
+            speech.drain(..samples.min(speech.len()));
+        }
+    }
 }
 
 pub(crate) fn mix_media_sample(media: i16, auxiliary: i32, gain: f32) -> i16 {
@@ -781,22 +797,24 @@ impl AudioOut {
 
     pub(crate) fn uses_realtime_pcm(&self) -> bool { self.pt == 100 && self.opus.is_none() }
 
+    pub(crate) fn uses_realtime_aac_worker(&self) -> bool { self.pt == 102 && self.aac_worker.is_some() }
+
     pub(crate) fn supports_main_recovery(&self) -> bool {
-        self.uses_realtime_pcm() || (self.pt == 102 && self.aac_worker.is_some())
+        self.uses_realtime_pcm() || self.uses_realtime_aac_worker()
     }
 
     pub(crate) async fn send_main_tick_with_recovery(&mut self, frames: &[i16], generation: Option<u64>,
         recover_until: Option<Instant>, due: Instant, rtp_generation: Option<u64>,
-        pcm_mix: Option<PcmRecoveryMix<'_>>) -> std::io::Result<()> {
+        mix: Option<MainAudioMix<'_>>) -> std::io::Result<()> {
         if !self.uses_realtime_pcm() {
-            return self.send_pcm_recovering(frames, generation, recover_until, Some(due), rtp_generation, None).await;
+            return self.send_pcm_recovering(frames, generation, recover_until, Some(due), rtp_generation, mix).await;
         }
         let previous = self.pending_pcm.take();
         self.pcm_tick_signal_packets = 0;
         self.pcm_tick_due = Some(due);
         let before = self.packets;
         let initial_drops = self.congestion_drops;
-        let result = self.send_pcm_recovering(frames, generation, recover_until, None, rtp_generation, pcm_mix).await;
+        let result = self.send_pcm_recovering(frames, generation, recover_until, None, rtp_generation, mix).await;
         self.pcm_tick_due = None;
         if let Some(old) = previous {
             let period = crate::audio_pacing::period(self.sample_rate);
@@ -873,7 +891,7 @@ impl AudioOut {
 
     pub(crate) async fn send_pcm_recovering(&mut self, frames: &[i16], expected_generation: Option<u64>,
         recover_until: Option<Instant>, current_due: Option<Instant>, rtp_generation: Option<u64>,
-        pcm_mix: Option<PcmRecoveryMix<'_>>) -> std::io::Result<()> {
+        mut mix: Option<MainAudioMix<'_>>) -> std::io::Result<()> {
         let mut fresh = true;
         if let AudioTransport::Buffered(link) = &mut self.transport {
             let generation = link.generation().ok_or_else(buffered::closed)?;
@@ -893,7 +911,31 @@ impl AudioOut {
         if self.aac_worker.is_some() {
             #[cfg(test)]
             if let Some(handover) = self.before_aac_worker_admission.take() { handover(); }
-            return self.pump_encoded_aac(frames, expected_generation, recover_until, current_due, rtp_generation).await;
+            let mut live_mix = Vec::new();
+            let mut auxiliary = aac_worker::AuxiliaryPcm::None;
+            let frames = if let Some(mix) = &mix {
+                live_mix.extend_from_slice(frames);
+                // Recovery slots can expire in the worker. Put auxiliary PCM only
+                // in the current slot, whose media samples have already been faded.
+                let start = live_mix.len().saturating_sub(SAMPLES_PER_PACKET * CHANNELS);
+                let current = &mut live_mix[start..];
+                // Some capture sources keep submitting zero PCM while music is paused.
+                auxiliary = if current.iter().any(|&sample| sample != 0) {
+                    aac_worker::AuxiliaryPcm::Mixed
+                } else {
+                    aac_worker::AuxiliaryPcm::Only
+                };
+                for (index, sample) in current.iter_mut().enumerate() {
+                    *sample = mix_media_sample(*sample, mix.sample(index), 1.0);
+                }
+                live_mix.as_slice()
+            } else { frames };
+            let admitted = self.pump_encoded_aac(frames, expected_generation, recover_until, current_due,
+                rtp_generation, auxiliary).await?;
+            if admitted {
+                if let Some(mix) = &mut mix { mix.consume(frames.len().min(SAMPLES_PER_PACKET * CHANNELS)); }
+            }
+            return Ok(());
         }
         if let Some(encoder)=self.opus.as_mut() {
             let sample_frames=encoder.samples_per_packet() as u32;
@@ -930,7 +972,7 @@ impl AudioOut {
                     gap = false;
                 }
                 if deadline.is_some_and(|at| Instant::now() >= at) {
-                    self.retire_pcm_recovery(rtp_generation, pcm_mix.is_some());
+                    self.retire_pcm_recovery(rtp_generation, mix.is_some());
                     gap = true;
                     continue;
                 }
@@ -939,25 +981,26 @@ impl AudioOut {
                 self.pcm_packet_capture_nanos = self.main_pcm_capture_nanos.map(|ns| ns + offset * 1_000_000_000 / u64::from(self.sample_rate));
                 let mut payload = Vec::with_capacity(chunk.len() * 2);
                 let fade_position = self.media_recovery_fade.as_ref().map(|fade| fade.position);
-                if let Some(mix) = &pcm_mix {
-                    let start = offset as usize * CHANNELS;
-                    let auxiliary = &mix.auxiliary[start..start + chunk.len()];
+                if let Some(mix) = &mix {
                     let mut fade = self.media_recovery_fade();
-                    for (media, aux) in chunk.chunks_exact(CHANNELS).zip(auxiliary.chunks_exact(CHANNELS)) {
+                    for (frame, media) in chunk.chunks_exact(CHANNELS).enumerate() {
                         let gain = mix.media_gain * fade.as_deref_mut().map_or(1.0, MediaRecoveryFade::gain);
-                        for (&media, &aux) in media.iter().zip(aux) {
-                            payload.extend_from_slice(&mix_media_sample(media, aux, gain).to_be_bytes());
+                        for (lane, &media) in media.iter().enumerate() {
+                            payload.extend_from_slice(&mix_media_sample(media, mix.sample(frame * CHANNELS + lane), gain).to_be_bytes());
                         }
                     }
                 } else {
                     for sample in chunk { payload.extend_from_slice(&sample.to_be_bytes()); }
                 }
+                let (packets, sequence) = (self.packets, self.seq);
                 if !self.send_payload_checked(&payload, SAMPLES_PER_PACKET as u32, rtp_generation, None, deadline).await? {
                     if let Some((fade, position)) = self.media_recovery_fade.as_mut().zip(fade_position) {
                         fade.position = position;
                     }
-                    self.retire_pcm_recovery(rtp_generation, pcm_mix.is_some());
+                    self.retire_pcm_recovery(rtp_generation, mix.is_some());
                     gap = true;
+                } else if self.packets != packets || self.pending_pcm.as_ref().is_some_and(|packet| packet.seq == sequence) {
+                    if let Some(mix) = &mut mix { mix.consume(chunk.len()); }
                 }
             }
         }
@@ -979,20 +1022,21 @@ impl AudioOut {
     }
 
     async fn pump_encoded_aac(&mut self, frames: &[i16], expected_generation: Option<u64>,
-        recover_until: Option<Instant>, current_due: Option<Instant>, rtp_generation: Option<u64>) -> std::io::Result<()> {
-        let Some(generation) = self.aac_worker.as_ref().unwrap().generation() else { return Ok(()); };
+        recover_until: Option<Instant>, current_due: Option<Instant>, rtp_generation: Option<u64>,
+        auxiliary: aac_worker::AuxiliaryPcm) -> std::io::Result<bool> {
+        let Some(generation) = self.aac_worker.as_ref().unwrap().generation() else { return Ok(false); };
         // A take/return between mixing and worker admission must not relabel old PCM.
         // Once submitted, the worker also checks the original generation on both sides of encoding.
         let track_ownership = self.rtp_position.is_some();
         if track_ownership && rtp_generation != Some(generation) {
             self.blocked_samples = self.blocked_samples.saturating_add(frames.len() as u64);
             self.aac_input_ts = self.aac_input_ts.wrapping_add((frames.len() / CHANNELS) as u32);
-            return Ok(());
+            return Ok(false);
         }
         for _ in 0..aac_worker::QUEUED_BLOCKS {
             let Some(output) = self.aac_worker.as_ref().unwrap().try_output()? else { break; };
             if output.generation != generation { continue; }
-            if self.aac_worker.as_ref().unwrap().generation() != Some(generation) { return Ok(()); }
+            if self.aac_worker.as_ref().unwrap().generation() != Some(generation) { return Ok(false); }
             if let Some(costs) = self.io_costs.as_mut() { costs.aac.observe(output.encode_span); }
             if let Some(payload) = output.payload? {
                 let prepared_generation = output.timing.and_then(|timing| timing.rtp_generation);
@@ -1030,7 +1074,7 @@ impl AudioOut {
                     }
                 }
                 let packets = self.packets;
-                if self.aac_worker.as_ref().unwrap().generation() != Some(generation) { return Ok(()); }
+                if self.aac_worker.as_ref().unwrap().generation() != Some(generation) { return Ok(false); }
                 let written = if let Some(timing) = output.timing.filter(|_| self.pt == 102) {
                     let result = self.send_payload_checked(&payload, crate::aac::FRAMES as u32,
                         prepared_generation, None, timing.deadline()).await;
@@ -1045,7 +1089,7 @@ impl AudioOut {
                 if let Some(timing) = output.timing.filter(|_| self.pt == 102) {
                     self.observe_aac_fade_output(timing.ts, packets != self.packets);
                 }
-                if !written? { return Ok(()); }
+                if !written? { return Ok(false); }
                 if packets != self.packets {
                     if flush_resync { self.realtime_flush_resync = None; }
                     self.realtime_flush_cut = flush;
@@ -1061,7 +1105,7 @@ impl AudioOut {
                 if self.pt == 102 { break; }
             }
         }
-        if frames.is_empty() { return Ok(()); }
+        if frames.is_empty() { return Ok(false); }
         let frames_count = (frames.len() / CHANNELS) as u32;
         let timing = aac_worker::AacTiming {
             ts: self.aac_input_ts,
@@ -1077,6 +1121,7 @@ impl AudioOut {
             }),
             rtp_generation,
             playback_generation: self.main_playback_generation,
+            auxiliary,
         };
         let accepted = self.aac_worker.as_ref().unwrap().submit(generation, frames, timing)?;
         if self.pt == 102 {
@@ -1095,7 +1140,7 @@ impl AudioOut {
             self.aac_queue_dropped_frames = self.aac_queue_dropped_frames.saturating_add(u64::from(frames_count));
             if self.pt == 102 { self.expired_aac_fade_generation = Some(generation); }
         }
-        Ok(())
+        Ok(accepted)
     }
 
     async fn write_aac_frame(&mut self, payload: &[u8], expected_generation: Option<u64>,
@@ -1493,6 +1538,73 @@ mod ownership_tests {
     }
 
     #[tokio::test]
+    async fn realtime_aac_silent_media_keeps_the_navigation_tail_when_music_resumes() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.connect(peer.local_addr().unwrap()).await.unwrap();
+        let ownership = crate::buffered_ownership::BufferedOwnership::default();
+        ownership.publish(true);
+        let (submit, submitted) = std::sync::mpsc::channel();
+        let mut sender = AudioOut::new(udp, None, [7; 32], 102);
+        sender.aac_worker = Some(aac_worker::AacWorker::spawn(ownership.subscribe(), move |_, pcm| {
+            if !pcm.is_empty() { submit.send(pcm.to_vec()).unwrap(); }
+            Ok(pcm.chunks_exact(crate::aac::FRAMES * CHANNELS).map(|_| vec![42]).collect())
+        }).unwrap());
+        let samples = SAMPLES_PER_PACKET * CHANNELS;
+        let now = Instant::now();
+        let mut navigation = VecDeque::from(vec![1000; samples]);
+        sender.send_main_tick_with_recovery(&vec![0; samples], None, None, now, None,
+            Some(MainAudioMix { navigation: &mut navigation, speech: None, media_gain: 1.0 })).await.unwrap();
+        assert!(navigation.is_empty());
+        sender.main_playback_generation = Some(2);
+        sender.skip_source_frames(5 * SAMPLES_PER_PACKET as u64);
+        sender.send_main_tick(&vec![500; samples], None, None, now, None).await.unwrap();
+        let unit = submitted.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(unit.len(), crate::aac::FRAMES * CHANNELS);
+        assert!(unit[..samples].iter().all(|&sample| sample == 1000));
+        assert!(unit[samples..].iter().all(|&sample| sample == 0));
+        assert_eq!(sender.aac_input_ts, 7 * SAMPLES_PER_PACKET as u32);
+    }
+
+    #[tokio::test]
+    async fn realtime_aac_full_encoder_queue_preserves_unadmitted_auxiliary() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.connect(peer.local_addr().unwrap()).await.unwrap();
+        let ownership = crate::buffered_ownership::BufferedOwnership::default();
+        ownership.publish(true);
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, waiting) = std::sync::mpsc::channel();
+        let mut first = true;
+        let mut sender = AudioOut::new(udp, None, [7; 32], 102);
+        sender.aac_worker = Some(aac_worker::AacWorker::spawn(ownership.subscribe(), move |_, _| {
+            if std::mem::take(&mut first) {
+                entered.send(()).unwrap();
+                waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Ok(Vec::new())
+        }).unwrap());
+        let media = [5; SAMPLES_PER_PACKET * CHANNELS];
+        sender.send_main_tick(&media, None, None, Instant::now(), None).await.unwrap();
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        for _ in 0..aac_worker::QUEUED_BLOCKS {
+            sender.send_main_tick(&media, None, None, Instant::now(), None).await.unwrap();
+        }
+        let mut navigation = VecDeque::from(vec![1000; media.len()]);
+        let mut speech = VecDeque::from(vec![2000; media.len()]);
+        let previous_ts = sender.aac_input_ts;
+        sender.send_main_tick_with_recovery(&media, None, None, Instant::now(), None,
+            Some(MainAudioMix { navigation: &mut navigation, speech: Some(&mut speech),
+                media_gain: 1.0 })).await.unwrap();
+        assert_eq!(navigation.len(), media.len());
+        assert_eq!(speech.len(), media.len());
+        assert_eq!(sender.aac_queue_dropped_frames, SAMPLES_PER_PACKET as u64);
+        assert_eq!(sender.expired_aac_frames, 0);
+        assert_eq!(sender.aac_input_ts, previous_ts.wrapping_add(SAMPLES_PER_PACKET as u32));
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
     async fn realtime_aac_catch_up_writes_multiple_aus_at_their_original_rtp_positions() {
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1753,20 +1865,38 @@ mod ownership_tests {
             let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             data.connect(peer.local_addr().unwrap()).await.unwrap();
             let mut audio = AudioOut::new(data, None, [7; 32], 100);
-            let mut auxiliary = [777; SAMPLES_PER_PACKET * CHANNELS * 2];
-            auxiliary[SAMPLES_PER_PACKET * CHANNELS..].fill(123);
+            let samples = SAMPLES_PER_PACKET * CHANNELS;
+            let mut navigation = VecDeque::from(vec![700; samples]);
+            navigation.extend(std::iter::repeat_n(100, samples));
+            let mut speech = VecDeque::from(vec![77; samples]);
+            speech.extend(std::iter::repeat_n(23, samples));
             let deadline = if expired { now } else { now + Duration::from_secs(1) };
             audio.send_main_tick_with_recovery(&[1000; SAMPLES_PER_PACKET * CHANNELS * 2], None,
-                Some(deadline), now, None, Some(PcmRecoveryMix { auxiliary: &auxiliary, media_gain: 0.5 })).await.unwrap();
+                Some(deadline), now, None, Some(MainAudioMix { navigation: &mut navigation, speech: Some(&mut speech),
+                    media_gain: 0.5 })).await.unwrap();
             let mut wire = [0; 2048];
             let n = peer.recv(&mut wire).await.unwrap();
             let payload = crate::crypto::chacha_open(&[7; 32], &nonce64(0), &wire[12..n-8], &wire[4..12]).unwrap();
             let sample = |i: usize| i16::from_be_bytes(payload[i * 2..i * 2 + 2].try_into().unwrap());
-            assert_eq!(sample(0), if expired { 123 } else { 1277 });
-            assert_eq!(sample((SAMPLES_PER_PACKET - 1) * CHANNELS), if expired { 623 } else { 1277 });
+            assert_eq!(sample(0), if expired { 777 } else { 1277 });
+            assert_eq!(sample((SAMPLES_PER_PACKET - 1) * CHANNELS), 1277);
             assert_eq!(audio.packets_sent(), if expired { 1 } else { 2 });
             let expected_ts = if expired { SAMPLES_PER_PACKET as u32 } else { 0 };
             assert_eq!(u32::from_be_bytes(wire[4..8].try_into().unwrap()), expected_ts);
+            assert_eq!(navigation.len(), if expired { samples } else { 0 });
+            assert_eq!(speech.len(), navigation.len());
+            if expired {
+                // A second late tick must send the remaining samples in order.
+                audio.send_main_tick_with_recovery(&[0; 2 * SAMPLES_PER_PACKET * CHANNELS], None,
+                    Some(now), now, None, Some(MainAudioMix { navigation: &mut navigation, speech: Some(&mut speech),
+                        media_gain: 0.5 })).await.unwrap();
+                let n = peer.recv(&mut wire).await.unwrap();
+                let payload = crate::crypto::chacha_open(&[7; 32], &nonce64(1), &wire[12..n-8], &wire[4..12]).unwrap();
+                assert!(payload.chunks_exact(2).all(|sample| sample == 123i16.to_be_bytes()));
+                assert_eq!(u32::from_be_bytes(wire[4..8].try_into().unwrap()), 3 * SAMPLES_PER_PACKET as u32);
+                assert!(navigation.is_empty() && speech.is_empty());
+                assert_eq!(audio.expired_pcm_frames, 2 * SAMPLES_PER_PACKET as u64);
+            }
         }
     }
 

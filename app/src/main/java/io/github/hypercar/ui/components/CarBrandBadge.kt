@@ -55,6 +55,7 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
         "volkswagen" in identity || "大众" in identity -> "Volkswagen"
         "citroen" in identity || "citroën" in identity || "雪铁龙" in identity -> "Citroën"
         "toyota" in identity || "丰田" in identity -> "Toyota"
+        "lincoln" in identity || "林肯" in identity -> "Lincoln"
         "winplay" in identity || "diplay" in identity -> "desktop"
         else -> "generic"
     }
@@ -142,6 +143,29 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
                             drawOval(silver, Offset(4f, 14f), Size(56f, 36f), style = stroke)
                             drawOval(silver, Offset(23f, 14f), Size(18f, 36f), style = stroke)
                             drawOval(silver, Offset(10f, 14f), Size(44f, 19f), style = stroke)
+                        }
+                        "Lincoln" -> {
+                            val outline = Path().apply {
+                                moveTo(23f, 13f)
+                                quadraticTo(32f, 10f, 41f, 13f)
+                                quadraticTo(45f, 32f, 41f, 51f)
+                                quadraticTo(32f, 54f, 23f, 51f)
+                                quadraticTo(19f, 32f, 23f, 13f)
+                                close()
+                            }
+                            drawPath(outline, silver, style = Stroke(2.5f))
+                            val compass = Path().apply {
+                                moveTo(32f, 3f)
+                                lineTo(34.6f, 29.1f)
+                                lineTo(50f, 32f)
+                                lineTo(34.6f, 34.9f)
+                                lineTo(32f, 61f)
+                                lineTo(29.4f, 34.9f)
+                                lineTo(14f, 32f)
+                                lineTo(29.4f, 29.1f)
+                                close()
+                            }
+                            drawPath(compass, silver)
                         }
                     }
                 }

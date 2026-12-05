@@ -41,6 +41,20 @@ data class BluetoothHotspot private constructor(val peer: String, val ssid: Stri
 
     data class Association<N>(val associated: Boolean, val network: N?)
 
+    internal fun <N : Any> canBindVerifiedNetwork(
+        network: N, wifi: Collection<N>, visibleSsid: String?, observedNetwork: N?, ownsRequest: Boolean,
+    ): Boolean = network in wifi && (visibleSsid == null || visibleSsid == ssid) &&
+        (ownsRequest || bssid != null && observedNetwork == network &&
+            (visibleSsid == ssid || wifi.singleOrNull() == network))
+
+    internal fun <N> associationFromCallback(wifi: Map<N, String?>, network: N, observedSsid: String?): Association<N> {
+        val current = wifi.entries.singleOrNull()
+        return if (observedSsid == ssid && current != null && current.key == network &&
+            (current.value == null || current.value == ssid))
+            Association(true, network)
+        else Association(false, null)
+    }
+
     fun <N> association(wifi: Map<N, String?>, connectedStationSsid: String?, joiningStationSsid: String? = null): Association<N> {
         val exact = wifi.filterValues { it == ssid }
         if (exact.isNotEmpty()) return Association(true, exact.keys.singleOrNull())

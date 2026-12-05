@@ -30,6 +30,7 @@ class WifiJoiner(
     private val diagnostic: (String) -> Unit = {},
     private val maySubmitRequest: () -> Boolean,
     private val onLossObserved: (attempt: Long, network: Network, atUptime: Long) -> Unit = { _, _, _ -> },
+    private val requestReceiver: String? = null,
     private val onRequestLost: (Long, Network, unbind: () -> Unit) -> Unit,
 ) {
     private class CredentialsSuperseded : kotlinx.coroutines.CancellationException()
@@ -610,6 +611,9 @@ class WifiJoiner(
     internal fun hotspotIdentityFor(network: Network): CarWifiRequestIdentity? = synchronized(bindLock) {
         requestIdentity.takeIf { association.owns(network) }
     }
+
+    internal fun wasStartedFor(attempt: Long, receiver: String): Boolean =
+        initialAttempt == attempt && receiver.equals(requestReceiver, ignoreCase = true)
 
     internal fun matchesAdvertisedAp(network: Network, expected: String?, observed: String?): Boolean {
         val actual = CarWifiApMemory.normalize(observed) ?: observedApFor(network)?.bssid

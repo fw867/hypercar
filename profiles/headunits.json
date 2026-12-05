@@ -1,7 +1,7 @@
 {
-  "version": 14,
+  "version": 15,
   "_schema": 13,
-  "updated": "2026-11-26",
+  "updated": "2026-12-05",
   "_comment": "HyperCar 车机档案下发文件。新增车型改这里 + push 即可，App 端「从 GitHub 更新车型列表」后立即出现。字段含义见 docs/HEADUNIT-PROFILES.md；除 id/label 外都可省略（省略 = 用同 id 内置档案的值）。覆盖内置档案须达到各自要求的 schema：MGU 为12，ID6 为11，奔驰为10，ID9 为9，其余内置档案为8（旧缓存不能把内置修复顶回去）。",
   "profiles": [
     {
@@ -282,6 +282,29 @@
       "fallbackAirplayPorts": [7000],
       "pairingHint": "车机首次弹出互联选择时，请在 8 秒内点「Apple CarPlay」。超时后可从车机「更多应用 → 手机互联」重新开启。",
       "minVersionCode": 10741
+    },
+    {
+      "id": "lincoln_generic",
+      "category": "car",
+      "brandId": "lincoln",
+      "brandName": "林肯 Lincoln",
+      "platformName": "延锋伟世通 SYNC4",
+      "vehicleModels": ["航海家"],
+      "aliases": ["Nautilus", "Yanfeng Visteon", "SYNC 4"],
+      "label": "林肯 Lincoln 通用",
+      "model": "无线 CarPlay",
+      "notes": "以延锋伟世通 SYNC4 为蓝本。保留蓝牙，等待车机发起 CarPlay。",
+      "pairingHint": "在 HyperCar 启动连接，再在车机选择 Apple CarPlay 并确认手机的热点连接提示。",
+      "verified": false,
+      "sendCarPlayAvailability": true,
+      "sendTransportIdentifier": true,
+      "openEaSessions": false,
+      "dropProfilesBeforeIap2": false,
+      "allowOutboundIap2": false,
+      "requireAirplayActivation": true,
+      "requireFreshCtrlInvite": false,
+      "fallbackAirplayPorts": [7000],
+      "minVersionCode": 10759
     }
   ]
 }

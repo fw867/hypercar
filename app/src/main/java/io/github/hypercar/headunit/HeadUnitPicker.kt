@@ -37,7 +37,7 @@ internal object HeadUnitPicker {
         "receiver" to "桌面接收端",
         "uncategorized" to "未分类",
     )
-    private val groupOrder = listOf("brand:toyota") + specialGroups.keys
+    private val groupOrder = listOf("brand:toyota", "brand:lincoln") + specialGroups.keys
     // Volkswagen ID.7 and BMW ID7 are different models.
     private val punctuation = Regex("[^\\p{L}\\p{N}.]+")
     private val wordSeparator = Regex("\\s+")

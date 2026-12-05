@@ -263,6 +263,7 @@ class RemoteProfilesTest {
         val remote = RemoteProfiles.parse(config).associateBy { it.id }
         assertEquals(HeadUnitProfiles.builtin.map { it.id }.toSet(), remote.keys)
         assertEquals(10716, remote.getValue(HeadUnitProfiles.MOTORCYCLE_ID).minVersionCode)
+        assertEquals(10759, remote.getValue(HeadUnitProfiles.LINCOLN_ID).minVersionCode)
         for (builtin in HeadUnitProfiles.builtin) {
             // Display copy may differ, transport and lifecycle policies must not drift.
             val actual = remote.getValue(builtin.id)
@@ -271,6 +272,20 @@ class RemoteProfilesTest {
                 pairingHint = actual.pairingHint, minVersionCode = actual.minVersionCode,
             ), actual)
         }
+    }
+
+    @Test fun lincolnRemainsInboundWhenAProfileOverrideEnablesDialing() {
+        val id = HeadUnitProfiles.LINCOLN_ID
+        assertFalse(RemoteProfiles.canOverrideBuiltin(id, 12))
+        val override = RemoteProfiles.parse("""{"_schema":13,"profiles":[
+            {"id":"$id","allowOutboundIap2":true,"dropProfilesBeforeIap2":true,"openEaSessions":true,
+             "advertiseOnCurrentWifi":true}
+        ]}""")
+        val profile = RemoteProfiles.merge(HeadUnitProfiles.builtin, override, 13).single { it.id == id }
+        assertFalse(profile.allowOutboundIap2)
+        assertFalse(profile.dropProfilesBeforeIap2)
+        assertFalse(profile.openEaSessions)
+        assertFalse(profile.advertiseOnCurrentWifi)
     }
     @Test fun cachedSchemaFourCannotReenableBmwAudioProfileDrops() {
         val stale = RemoteProfiles.parse("""{"_schema":4,"profiles":[

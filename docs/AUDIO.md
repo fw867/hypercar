@@ -50,7 +50,9 @@ BMW ID8.5 的 MGU 接收端没有返回通话控制端口时，继续桥接通�
 
 实时 PCM/type100 和 AAC/type102 每次最多追回八个完整的 352 帧块，并为当前拍保留样本。每个补拍块按原定时刻计算 60 ms 截止时间，写入 UDP 前再检查一次。队列不足时优先保留当前块，长停顿后只把短队列中新收到的样本用于恢复。AAC 组帧时裁掉过期的前缀，对夹在有效样本之间的过期区间补静音。已编码的 1024 帧 AU 若包含过期块则整体丢弃，后续 AU 保留各自的 RTP 时间戳。车机可有自己的播放截止时间。`recovered_source_frames` 统计纳入恢复的源帧，`expired_media_frames` 和 `expired_aac_frames` 分别统计淘汰的 PCM 和丢弃的已编码 AAC 帧。
 
-`AUDIO-PACING` 的 `firstMediaMonoNs` 标记当前流首次有媒体 PCM 在混音队列中的时间。此前的漏拍记入 `startup_silence_recoveries`、`startup_silence_skipped_frames` 和 `startup_max_late_us`。此后的漏拍继续用 `recoveries`、`skipped_source_frames` 和 `max_late_us`，即使播放中途队列变空。`wake` 仍保留整个统计窗口的原始唤醒峰值。
+`AUDIO-PACING` 的 `firstMediaMonoNs` 标记当前流首次有媒体 PCM 在混音队列中的时间。导航独奏的漏拍记入 `nav_only_*`，有语音助手混音、无媒体的漏拍记入 `speech_without_media_*`。其余漏拍按是否已有媒体入队，分别记入 `startup_silence_*` 或 `recoveries`、`skipped_source_frames` 和 `max_late_us`。`wake` 保留整个统计窗口的原始唤醒峰值。
+
+媒体节拍跳过后，混音导航和语音助手从各自的队列头继续播放。PCM 补拍只在发送或交给 UDP 重试后消费语音。实时 AAC 将语音放进当前拍，编码队列已满时保留语音；组帧时仍有效的语音尾部可用时间戳缺口补静音，按原时刻发出。达到混音队列上限时只淘汰最旧的完整采样帧，累计值与窗口增量记录在 `tts_overflow_frames`、`voice_overflow_frames` 和对应的 `_delta` 字段。`aac_queue_dropped_frames` 统计编码输入队列满时未接收的帧，`expired_aac_frames` 统计过期的 AAC 输出帧。
 
 设置「画面与声音 → 音频格式」提供自动、PCM、AAC 优先，下次连接生效。通用实时音频自动模式按 PCM 48 kHz、AAC 48 kHz、PCM 44.1 kHz、AAC 44.1 kHz 的顺序尝试本轮 `/info` 已声明的媒体输出格式，适用于 ID9/MBUX 等严格声明路径。PCM 选项只尝试已声明的 PCM48/PCM44.1；AAC 优先先尝试已声明的 AAC48/AAC44.1，再尝试 PCM48/PCM44.1。非严格路径保留最后的未声明 PCM48 历史兼容探测，严格路径不增加该探测。CarWith 继续优先匹配 `MEDIA_INIT` 源采样率；NBT 保留 AAC44.1、AAC48、PCM48 的原顺序并追加已声明的 PCM44.1。缓冲媒体回退顺序和各平台的 RECORD 顺序保留。DiPlay 已实测 AAC 协商成功并确认出声，约 47 包/秒。
 

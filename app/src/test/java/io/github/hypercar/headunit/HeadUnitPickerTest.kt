@@ -6,12 +6,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HeadUnitPickerTest {
-    @Test fun toyotaIsImmediatelyAboveMotorcycleAndKeepsTheGenericBluetoothHandshake() {
+    @Test fun lincolnFollowsToyotaAndUsesReceiverInitiatedCarPlay() {
         val profiles = HeadUnitProfiles.builtin
         val groups = HeadUnitPicker.groups(profiles)
         val motorcycle = groups.indexOfFirst { it.id == HeadUnitCategory.MOTORCYCLE.key }
-        assertEquals("brand:toyota", groups[motorcycle - 1].id)
-        val toyota = groups[motorcycle - 1].profiles.single()
+        assertEquals(listOf("brand:toyota", "brand:lincoln"), groups.subList(motorcycle - 2, motorcycle).map { it.id })
+        val lincoln = groups[motorcycle - 1].profiles.single()
+        assertEquals("lincoln_generic", lincoln.id)
+        assertEquals(listOf(lincoln), HeadUnitPicker.search(profiles, "Lincoln Nautilus SYNC4"))
+        assertEquals(listOf(lincoln), HeadUnitPicker.search(profiles, "林肯 航海家"))
+        assertFalse(lincoln.allowOutboundIap2)
+        assertFalse(lincoln.dropProfilesBeforeIap2)
+        assertFalse(lincoln.openEaSessions)
+        assertTrue(lincoln.requireAirplayActivation)
+        assertFalse(lincoln.requireFreshCtrlInvite)
+        assertTrue(lincoln.sendCarPlayAvailability)
+        assertTrue(lincoln.sendTransportIdentifier)
+        val toyota = groups[motorcycle - 2].profiles.single()
         assertEquals(listOf(toyota), HeadUnitPicker.search(profiles, "丰田 威兰达 航盛"))
         assertTrue(toyota.connectionPolicy().requireAirplayActivation)
         val generic = HeadUnitProfiles.GENERIC

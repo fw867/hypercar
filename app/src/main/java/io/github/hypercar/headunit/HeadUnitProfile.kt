@@ -126,6 +126,10 @@ data class HeadUnitProfile(
             pairingHint = HeadUnitProfiles.TOYOTA_WILDLANDER_PAIRING_HINT,
             translations = if (pairingHint == HeadUnitProfiles.TOYOTA_WILDLANDER_PAIRING_HINT) translations
                 else translations.mapValues { (_, text) -> text.copy(pairingHint = null) })
+        HeadUnitProfiles.LINCOLN_ID -> copy(allowOutboundIap2 = false, dropProfilesBeforeIap2 = false,
+            openEaSessions = false, sendCarPlayAvailability = true, sendTransportIdentifier = true,
+            advertiseOnCurrentWifi = false, requireAirplayActivation = true, requireFreshCtrlInvite = false, nbtAudioFirst = false,
+            mbuxScreenBootstrap = false, id9ScreenBootstrap = false)
         else -> if (nbtAudioFirst) copy(nbtAudioFirst = false) else this
     }
 
@@ -148,6 +152,7 @@ data class HeadUnitProfile(
 object HeadUnitProfiles {
     internal const val MOTORCYCLE_ID = "motorcycle_generic"
     internal const val TOYOTA_WILDLANDER_ID = "toyota_wildlander"
+    internal const val LINCOLN_ID = "lincoln_generic"
     internal const val TOYOTA_WILDLANDER_PAIRING_HINT =
         "车机首次弹出互联选择时，请在 8 秒内点「Apple CarPlay」。超时后可从车机「更多应用 → 手机互联」重新开启。"
 
@@ -391,10 +396,29 @@ object HeadUnitProfiles {
             vehicleModels = listOf("威兰达"), aliases = listOf("WILDLANDER", "Hangsheng")),
     )
 
+    val LINCOLN = HeadUnitProfile(
+        id = LINCOLN_ID,
+        label = "林肯 Lincoln 通用",
+        model = "无线 CarPlay",
+        notes = "以延锋伟世通 SYNC4 为蓝本。保留蓝牙，等待车机发起 CarPlay。",
+        verified = false,
+        sendCarPlayAvailability = true,
+        sendTransportIdentifier = true,
+        dropProfilesBeforeIap2 = false,
+        allowOutboundIap2 = false,
+        requireAirplayActivation = true,
+        fallbackAirplayPorts = listOf(7000),
+        pairingHint = "在 HyperCar 启动连接，再在车机选择 Apple CarPlay 并确认手机的热点连接提示。",
+        listing = HeadUnitListing(
+            brandId = "lincoln", brandName = "林肯 Lincoln", platformName = "延锋伟世通 SYNC4",
+            vehicleModels = listOf("航海家"), aliases = listOf("Nautilus", "Yanfeng Visteon", "SYNC 4"),
+        ),
+    )
+
     /** 内置档案（出厂就有的，断网也一定在）。宝马排第一：它是默认档案。 */
     val builtin: List<HeadUnitProfile> =
         listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, MOTORCYCLE, WINPLAY, AUDI_MIB3, VOLKSWAGEN,
-            CITROEN, MERCEDES_MBUX, TOYOTA_WILDLANDER)
+            CITROEN, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN)
 
     /**
      * 全部可用档案 = 内置 + 远程（GitHub 下发的 `profiles/headunits.json`）。
