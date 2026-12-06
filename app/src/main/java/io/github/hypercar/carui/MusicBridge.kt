@@ -78,6 +78,7 @@ data class NowPlaying(
     val artworkPending: Boolean = false,
     // PlaybackState timestamps use elapsedRealtime.
     val positionAnchor: MediaPlaybackPositionAnchor? = null,
+    internal val playbackRun: Long = 0,
 )
 
 /** Position and rate at a timestamp from the consumer's monotonic clock. */
@@ -915,7 +916,7 @@ object MusicBridge {
         sessionsListener = null
         service = null
         recordAudioListener("detached")
-        _state.value = NowPlaying(reason = reason)
+        publishNowPlaying(NowPlaying(reason = reason))
         HyperCarRepo.log("MUSIC: listener disconnected")
     }
 
@@ -994,16 +995,22 @@ object MusicBridge {
         "metadata=${metadata != null} playback=${playback?.state} art=${_state.value.albumArt?.let { "${it.width}x${it.height}" }} " +
         "playing=${_state.value.playing} sessionGeneration=$sessionGeneration"
 
+    private fun publishNowPlaying(value: NowPlaying) {
+        val previous = _state.value
+        val run = previous.playbackRun + if (previous.playing == value.playing) 0 else 1
+        _state.value = value.copy(playbackRun = run)
+    }
+
     private fun publish() {
         val c = controller
         if (c == null) {
             MusicArtwork.clear()
-            _state.value = NowPlaying(
+            publishNowPlaying(NowPlaying(
                 reason = when {
                     permissionDenied -> "请在系统设置里授予「通知使用权」"
                     else -> "未在播放（打开 QQ音乐 / 汽水音乐 任意播放一首）"
                 },
-            )
+            ))
             return
         }
         val md = metadata
@@ -1038,7 +1045,7 @@ object MusicBridge {
             it.lastPositionUpdateTime > 0 && it.playbackSpeed.isFinite() }?.let {
             MediaPlaybackPositionAnchor(it.position, it.lastPositionUpdateTime, it.playbackSpeed)
         }
-        _state.value = NowPlaying(
+        publishNowPlaying(NowPlaying(
             available = true,
             packageName = pkg,
             appLabel = label,
@@ -1071,7 +1078,7 @@ object MusicBridge {
                 queueIndex = activeQueueId?.let { queueIds?.indexOf(it) }?.takeIf { it >= 0 }),
             canLike = likeAction != null || (actions and PlaybackState.ACTION_SET_RATING != 0L &&
                 ratingType in listOf(Rating.RATING_HEART, Rating.RATING_THUMB_UP_DOWN)),
-        )
+        ))
     }
 
     private fun cancelAutoPlay() {

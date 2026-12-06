@@ -33,14 +33,18 @@ import kotlinx.coroutines.isActive
 internal object CarCellularCall {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var states: StateFlow<Iap2CallState?>? = null
+    private var rawStates: StateFlow<Int?>? = null
     private val phoneEpoch = CarCallEpoch(TelephonyManager.CALL_STATE_IDLE)
     val epoch: Any get() = phoneEpoch.current
 
     @Synchronized fun states(context: Context): StateFlow<Iap2CallState?> =
         states ?: observe(context.applicationContext).also { states = it }
 
+    @Synchronized fun rawStates(context: Context): StateFlow<Int?> = rawStates ?: phoneStates(context.applicationContext)
+        .stateIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), null).also { rawStates = it }
+
     @OptIn(ExperimentalCoroutinesApi::class)
-    private fun observe(context: Context) = phoneStates(context).distinctUntilChanged().flatMapLatest { state ->
+    private fun observe(context: Context) = rawStates(context).flatMapLatest { state ->
         when (state) {
             TelephonyManager.CALL_STATE_RINGING -> flowOf(Iap2CallState.RINGING)
             TelephonyManager.CALL_STATE_OFFHOOK -> offhookStates()

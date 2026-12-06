@@ -268,11 +268,12 @@ pub(super) struct SampleSchedule {
     nanos: u64,
     rate: u32,
     capture_nanos: Option<u64>,
+    navigation_probe: Option<u64>,
 }
 
 impl SampleSchedule {
     fn new(due: Instant, rate: u32, capture_nanos: Option<u64>) -> Self {
-        Self { nanos: crate::timing::monotonic_at(due), rate, capture_nanos }
+        Self { nanos: crate::timing::monotonic_at(due), rate, capture_nanos, navigation_probe: None }
     }
 
     pub(super) fn advance(&mut self, frames: u32) {
@@ -328,6 +329,7 @@ pub struct AudioOut {
     realtime_flush_resync: Option<crate::realtime_flush::Cut>,
     expired_aac_fade_generation: Option<u64>,
     pub(crate) main_pcm_capture_nanos: Option<u64>,
+    pub(crate) main_aac_probe: Option<u64>,
     pcm_packet_capture_nanos: Option<u64>,
     main_audio_anchor: Option<MainAudioAnchor>,
     /** 流密钥（pair-verify 派生，32 字节）。 */
@@ -410,6 +412,7 @@ impl AudioOut {
             realtime_flush_resync: None,
             expired_aac_fade_generation: None,
             main_pcm_capture_nanos: None,
+            main_aac_probe: None,
             pcm_packet_capture_nanos: None,
             main_audio_anchor: None,
             key: stream_key,
@@ -599,6 +602,18 @@ impl AudioOut {
 
     pub(crate) fn take_aac_selfcheck_report(&mut self)->Option<String> {
         self.aac_selfcheck.as_mut()?.take_report()
+    }
+
+    pub(crate) fn arm_navigation_diagnostics(&mut self, ack_ns: u64, deadline_ns: u64) {
+        if let Some(probe) = &mut self.aac_selfcheck { probe.arm_navigation(ack_ns, deadline_ns); }
+    }
+
+    pub(crate) fn finish_navigation_diagnostics(&mut self, ack_ns: u64) -> Option<&'static str> {
+        self.aac_selfcheck.as_mut()?.finish_navigation(ack_ns)
+    }
+
+    pub(crate) fn navigation_feedback(&self, generation: u64) -> Option<crate::audio_clock::ReceiverReading> {
+        self.rtp_position.as_ref()?.0.receiver_reading(generation)
     }
 
     pub(crate) fn observe_d4(&mut self, rtsp: u64, stream_id: i64, peer_port: u16) {
@@ -1175,7 +1190,11 @@ impl AudioOut {
                     self.write_aac_frame(&payload, expected_generation, prepared_generation).await
                 };
                 if self.pt==102 && self.packets!=packets {
-                    if let Some(probe)=&mut self.aac_selfcheck {probe.offer(generation,&payload);}
+                    if let Some(probe) = &mut self.aac_selfcheck {
+                        let schedule = output.timing.and_then(|timing| timing.schedule);
+                        probe.offer_scheduled(generation, &payload, schedule.map(|s| s.nanos),
+                            schedule.and_then(|s| s.navigation_probe));
+                    }
                 }
                 if let Some(timing) = output.timing.filter(|_| self.pt == 102) {
                     self.observe_aac_fade_output(timing.ts, packets != self.packets);
@@ -1209,7 +1228,9 @@ impl AudioOut {
                     aac_worker::recovered_blocks(frames.len())
                 } else { 0 };
                 let first = due - crate::audio_pacing::period(self.sample_rate) * blocks as u32;
-                SampleSchedule::new(first, self.sample_rate, self.main_pcm_capture_nanos)
+                let mut schedule = SampleSchedule::new(first, self.sample_rate, self.main_pcm_capture_nanos);
+                schedule.navigation_probe = self.main_aac_probe;
+                schedule
             }),
             rtp_generation,
             playback_generation: self.main_playback_generation,

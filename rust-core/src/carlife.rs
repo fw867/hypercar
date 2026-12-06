@@ -553,6 +553,10 @@ impl CarLifeHub {
                     // Every owned lane has stopped. Invalidate formats and replay
                     // state before waiting for a new CMD, even in the same mode.
                     let _=events_task.send(CarLifeEvent::SourceReset {cache_cleared:None});
+                } else if outcome.is_err() {
+                    // An encrypted CarWith round can lose its sockets without sending TTS_STOP.
+                    // Release navigation audio while the source waits for a new connection.
+                    let _ = events_task.send(CarLifeEvent::NavigationAudioReset);
                 }
                 if selection.round_ended(evidence, cause) {
                     emit_log(&format!("CARLIFE-PROTOCOL: previous mode={:?}; next fresh round={:?}; old children and queued input retired",config.dialect,selection.current()));

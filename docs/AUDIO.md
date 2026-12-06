@@ -42,7 +42,7 @@ BMW ID8.5 的 MGU 接收端没有返回通话控制端口时，继续桥接通�
 
 自动或 AAC 优先的加密会话在 SETUP 时提议 `mainBuffered`（NBT 专用音频路径除外）。不使用配对前可能不完整的格式表否决提议；只有会话内 `/info` 的同一条记录声明 type103、media 和 AAC-LC 48 kHz（bit23），且使用支持的非 APAP 封包时，才尝试 TCP 缓冲音频。103 建流或起播失败时，如车机可能已分配 103，须先确认该流已释放，再尝试实时音频；运行时回退可按本轮声明尝试 AAC/type102 或 PCM/type100。日志记录 SETUP、TCP 首包和播放锚点，不代表接收端已经实际出声。
 
-`audioLatencyMs` 下限仅对 type103 设为 1000 ms，给支持该参数的接收端留出抗短时无线抖动的余量。实时主媒体 type100/102 下限为 300 ms；接收端声明更大的对应输出延迟时，仍采用声明值。增大缓冲不是抗干扰或断线重连机制，也可能增加听感延迟；道闸、地库等场景需实测。
+实时主媒体（type100/102）和缓冲主媒体（type103）的 `audioLatencyMs` 采用当前 RTSP 连接的 `/info` 中与该流匹配的 `outputLatencyMicros`，按微秒换算成整数毫秒。车机明确声明的 0 ms 也会采用。缺少有效声明时，两种主媒体流均使用 300 ms。
 
 `AUDIO-PACING` 每个统计窗口记录各阶段最长的一次，格式为 `起始单调纳秒,结束单调纳秒,Android线程ID`。`wake` 对应节拍期限到音频任务实际执行，`pcmDispatch` 对应 PCM 到达至音频任务取出，`pcmEnqueue` 含重采样、入队和淘汰旧帧，`mix` 是混音，`aac` 是编码调用，`udp` 是主音频 RTP 的非阻塞 socket 写入。`NA` 表示窗口内未执行该阶段。各阶段最大值可以来自不同时刻。若调度轨迹用 BOOTTIME，按 `clockAnchorMonoBootNs` 中的 `bootNs - monoNs` 将日志时间换算到轨迹时钟，再按线程 ID 核对。
 
@@ -56,7 +56,7 @@ BMW ID8.5 的 MGU 接收端没有返回通话控制端口时，继续桥接通�
 
 设置「画面与声音 → 音频格式」提供自动、PCM、AAC 优先，下次连接生效。通用实时音频自动模式按 PCM 48 kHz、AAC 48 kHz、PCM 44.1 kHz、AAC 44.1 kHz 的顺序尝试本轮 `/info` 已声明的媒体输出格式，适用于 ID9/MBUX 等严格声明路径。PCM 选项只尝试已声明的 PCM48/PCM44.1；AAC 优先先尝试已声明的 AAC48/AAC44.1，再尝试 PCM48/PCM44.1。非严格路径保留最后的未声明 PCM48 历史兼容探测，严格路径不增加该探测。CarWith 继续优先匹配 `MEDIA_INIT` 源采样率；NBT 保留 AAC44.1、AAC48、PCM48 的原顺序并追加已声明的 PCM44.1。缓冲媒体回退顺序和各平台的 RECORD 顺序保留。DiPlay 已实测 AAC 协商成功并确认出声，约 47 包/秒。
 
-音频延迟按流类型、角色、采样率、位深、声道数和编码匹配 `audioLatencies`。省略的字段匹配任意值，采用首条有效的匹配记录。实时媒体和缓冲媒体的延迟下限分别为 300 ms 和 1000 ms。独立语音和导航分别按实际协商的 24 kHz 与 48 kHz 单声道 Opus 匹配，缺少有效记录时仍发送 0 ms。
+主媒体延迟按流类型、角色、采样率、位深、声道数和编码匹配 `audioLatencies`。省略的选择字段匹配任意值，采用首条有效的匹配记录。独立语音和导航分别按实际协商的 24 kHz 与 48 kHz 单声道 Opus 匹配，缺少有效记录时仍发送 0 ms。
 
 实时媒体绑定本地控制端口后，在 SETUP 声明 `supportsHighAccuracyTimestamps`。接收端拒绝该提议时可保留控制端口并重试原字段。`AUDIO-FEEDBACK` 根据当前会话、流类型、`streamConnectionID` 和当前音频归属关联 `/feedback` 中的 `sampleTime`、`timestampRawNs`。`rateHz` 是接收端采样率估计，`sampleClockOffsetNs` 是相对于本次观测初始样本的偏差，采用接收端原始时钟。两项只用于诊断。
 

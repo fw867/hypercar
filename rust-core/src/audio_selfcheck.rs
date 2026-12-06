@@ -23,13 +23,24 @@ fn service()->Option<SyncSender<Job>> {
 }
 
 #[derive(Clone,Copy)]
-struct Stamp { rtsp:u64,stream:i64,rate:u32,generation:u64,epoch:u64,probe:u64 }
+struct Stamp { rtsp:u64,stream:i64,rate:u32,generation:u64,epoch:u64,probe:u64, navigation:Option<u64> }
 struct Job {
     stamp:Stamp,aus:Vec<Vec<u8>>,
     ownership:watch::Receiver<Ownership>,epoch:Arc<AtomicU64>,mailbox:ReportMailbox,
 }
-struct Report { stamp:Stamp,text:String }
+struct Report { stamp:Stamp,text:String, status:&'static str }
 type ReportMailbox=Arc<Mutex<Option<Report>>>;
+
+struct NavigationSampler {
+    window: std::ops::Range<u64>,
+    epoch: Arc<AtomicU64>,
+    mailbox: ReportMailbox,
+    samples: Sampler,
+}
+
+impl Drop for NavigationSampler {
+    fn drop(&mut self) { self.epoch.fetch_add(1, Ordering::AcqRel); }
+}
 
 /// Construct only when debug logging is enabled, on the RTSP setup worker.
 /// One process-wide worker slot bounds stalled vendor codecs across reconnects.
@@ -40,6 +51,7 @@ pub(crate) struct AacSelfCheck {
     tx:SyncSender<Job>,
     mailbox:ReportMailbox,
     sampler:Sampler,
+    navigation: Option<NavigationSampler>,
 }
 impl AacSelfCheck {
     pub(crate) fn new(rtsp:u64,stream:i64,rate:u32,ownership:watch::Receiver<Ownership>)->Option<Self> {
@@ -47,32 +59,66 @@ impl AacSelfCheck {
         let tx=service()?;
         let mailbox=Arc::new(Mutex::new(None));
         let epoch=Arc::new(AtomicU64::new(0));
-        Some(Self { rtsp,stream,rate,ownership,epoch,tx,mailbox,sampler:Sampler::default() })
+        Some(Self { rtsp,stream,rate,ownership,epoch,tx,mailbox,sampler:Sampler::default(),navigation:None })
     }
 
     /// Bounded copies and try_send only; never operates a codec, logs or joins.
-    pub(crate) fn offer(&mut self,generation:u64,payload:&[u8]) {
+    pub(crate) fn offer_scheduled(&mut self, generation:u64, payload:&[u8], scheduled_ns:Option<u64>, provenance:Option<u64>) {
+        let (sampler, epoch, mailbox, navigation) = if let Some(nav) = &mut self.navigation {
+            let window = &nav.window;
+            let written_ns = crate::timing::monotonic_nanos();
+            if provenance != Some(window.start) || !window.contains(&written_ns)
+                || !scheduled_ns.is_some_and(|scheduled| window.contains(&scheduled)) {
+                return;
+            }
+            (&mut nav.samples, &nav.epoch, &nav.mailbox, Some(window.start))
+        } else {
+            (&mut self.sampler, &self.epoch, &self.mailbox, None)
+        };
         let stamp=Stamp { rtsp:self.rtsp,stream:self.stream,rate:self.rate,generation,
-            epoch:self.epoch.load(Ordering::Acquire),probe:0 };
+            epoch:epoch.load(Ordering::Acquire),probe:0,navigation };
         // The supplied generation tags the copy without taking a watch lock here.
         // Ownership is checked by the worker before/after decode and at consumption.
-        let Some(aus)=self.sampler.offer(generation,payload) else { return; };
+        let Some(aus)=sampler.offer(generation,payload) else { return; };
         let stamp=Stamp { probe:NEXT_PROBE.fetch_add(1,Ordering::Relaxed),..stamp };
         // A full/disconnected queue skips this diagnostic, leaving normal media untouched.
-        let _=self.tx.try_send(Job { stamp,aus,ownership:self.ownership.clone(),epoch:self.epoch.clone(),mailbox:self.mailbox.clone() });
+        let _=self.tx.try_send(Job { stamp,aus,ownership:self.ownership.clone(),epoch:epoch.clone(),mailbox:mailbox.clone() });
+    }
+
+    #[cfg(all(test, not(target_os="android")))]
+    fn offer(&mut self, generation:u64, payload:&[u8]) {
+        self.offer_scheduled(generation, payload, None, None);
+    }
+
+    pub(crate) fn arm_navigation(&mut self, ack_ns: u64, deadline_ns: u64) {
+        // Pause regular sampling and retain its partial batch or in-flight result.
+        self.navigation = Some(NavigationSampler { window: ack_ns..deadline_ns,
+            epoch: Arc::new(AtomicU64::new(0)), mailbox: Arc::new(Mutex::new(None)), samples: Sampler::default() });
+    }
+
+    pub(crate) fn finish_navigation(&mut self, ack_ns: u64) -> Option<&'static str> {
+        if self.navigation.as_ref()?.window.start != ack_ns { return None; }
+        let nav = self.navigation.take()?;
+        take_report(&self.ownership, &nav.epoch, &nav.mailbox)
+            .filter(|report| report.stamp.navigation == Some(ack_ns)).map(|report| report.status)
     }
 
     /// Pause/ownership loss revokes old work and permits a fresh batch after resume.
     pub(crate) fn invalidate(&mut self) {
         self.epoch.fetch_add(1,Ordering::AcqRel);
         self.sampler.invalidate();
+        self.navigation = None;
     }
 
     pub(crate) fn take_report(&mut self)->Option<String> {
-        // The audio side never waits for the worker's latest-result mailbox.
-        let report=self.mailbox.try_lock().ok()?.take()?;
-        if current(&self.ownership,&self.epoch,report.stamp) { Some(report.text) } else { None }
+        take_report(&self.ownership, &self.epoch, &self.mailbox).map(|report| report.text)
     }
+}
+
+fn take_report(ownership: &watch::Receiver<Ownership>, epoch: &AtomicU64, mailbox: &ReportMailbox) -> Option<Report> {
+    // The audio side never waits for the worker's latest-result mailbox.
+    let report = mailbox.try_lock().ok()?.take()?;
+    current(ownership, epoch, report.stamp).then_some(report)
 }
 impl Drop for AacSelfCheck {
     fn drop(&mut self) { self.epoch.fetch_add(1,Ordering::AcqRel); }
@@ -106,7 +152,7 @@ fn report_for_job(job:&Job,
     let text=format!("AAC-SELFCHECK: RTSP#{} stream={} generation={} rate={} probe={} result={} reason={} aus_in={} pcm_frames={} pcm_nonzero={} eos={} scope=local_decoder_only",
         job.stamp.rtsp,job.stamp.stream,job.stamp.generation,job.stamp.rate,job.stamp.probe,
         status,reason,observation.aus_in,observation.stats.frames,observation.stats.nonzero,observation.eos);
-    Some(Report { stamp:job.stamp,text })
+    Some(Report { stamp:job.stamp,text,status })
 }
 fn current(ownership:&watch::Receiver<Ownership>,epoch:&AtomicU64,stamp:Stamp)->bool {
     if ownership.has_changed().is_err() { return false; }
@@ -406,7 +452,7 @@ mod tests {
                 if done_tx.send(()).is_err() { break; }
             }
         });
-        (owner,AacSelfCheck {rtsp:123,stream:456,rate:48000,ownership,epoch,tx,mailbox,sampler:Sampler::default()},entered,release,done)
+        (owner,AacSelfCheck {rtsp:123,stream:456,rate:48000,ownership,epoch,tx,mailbox,sampler:Sampler::default(),navigation:None},entered,release,done)
     }
 
     #[cfg(not(target_os="android"))]
@@ -478,6 +524,62 @@ mod tests {
             assert!(report.contains(&format!("generation={generation} rate=48000")));
             assert!(report.contains("result=decoded_nonzero"));
         }
+    }
+
+    #[test]
+    fn nav_media_aac_probe_keeps_regular_job_and_resumes_a_partial_regular_batch() {
+        let (_owner, ownership) = watch::channel(Ownership { owned: true, losses: 3, ..Ownership::default() });
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut probe = AacSelfCheck { rtsp: 123, stream: 456, rate: 48_000, ownership,
+            epoch: Arc::new(AtomicU64::new(0)), tx, mailbox: Arc::new(Mutex::new(None)), sampler: Sampler::default(), navigation: None };
+        for _ in 0..8 { probe.offer_scheduled(3, &[1], None, None); }
+        let regular = rx.try_recv().unwrap();
+        let ack = crate::timing::monotonic_nanos();
+        probe.arm_navigation(ack, ack + 5_000_000_000);
+        for _ in 0..8 { probe.offer_scheduled(3, &[2], Some(ack), Some(ack)); }
+        let navigation = rx.try_recv().unwrap();
+        publish_report(&regular, Report { stamp: regular.stamp, text: "regular".into(), status: "decoded_nonzero" });
+        publish_report(&navigation, Report { stamp: navigation.stamp, text: "navigation".into(), status: "decoded_silent" });
+        assert_eq!(probe.take_report().as_deref(), Some("regular"));
+        assert_eq!(probe.finish_navigation(ack), Some("decoded_silent"));
+
+        probe.invalidate();
+        for _ in 0..4 { probe.offer_scheduled(3, &[3], None, None); }
+        let ack = crate::timing::monotonic_nanos();
+        probe.arm_navigation(ack, ack + 5_000_000_000);
+        probe.offer_scheduled(3, &[4], Some(ack), Some(ack));
+        assert!(probe.finish_navigation(ack).is_none());
+        for _ in 0..4 { probe.offer_scheduled(3, &[5], None, None); }
+        let next = rx.try_recv().unwrap();
+        assert!(next.stamp.navigation.is_none());
+        assert_eq!(next.aus, [vec![vec![3]; 4], vec![vec![5]; 4]].concat());
+    }
+
+    #[test]
+    fn nav_media_aac_probe_excludes_old_scheduled_aus_and_reports_only_its_teardown() {
+        let (owner, ownership) = watch::channel(Ownership { owned: true, losses: 3, lost_at: None, regained_at: None });
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut probe = AacSelfCheck { rtsp: 123, stream: 456, rate: 48_000, ownership,
+            epoch: Arc::new(AtomicU64::new(0)), tx, mailbox: Arc::new(Mutex::new(None)), sampler: Sampler::default(), navigation: None };
+        let now = crate::timing::monotonic_nanos();
+        let ack = now.saturating_sub(10);
+        probe.arm_navigation(ack, now + 5_000_000_000);
+        for _ in 0..8 {
+            probe.offer_scheduled(3, &[1], Some(ack.saturating_sub(1)), Some(ack));
+            probe.offer_scheduled(3, &[1], Some(ack), None);
+            probe.offer_scheduled(3, &[1], Some(ack), Some(ack.saturating_sub(1)));
+        }
+        assert!(rx.try_recv().is_err());
+        for _ in 0..8 { probe.offer_scheduled(3, &[2], Some(ack), Some(ack)); }
+        let job = rx.try_recv().unwrap();
+        assert_eq!(job.stamp.navigation, Some(ack));
+        assert_eq!(job.aus, vec![vec![2]; 8]);
+        publish_report(&job, Report { stamp: job.stamp, text: "nav probe".into(), status: "decoded_nonzero" });
+        assert!(probe.take_report().is_none());
+        assert!(probe.finish_navigation(ack.wrapping_add(1)).is_none());
+        assert_eq!(probe.finish_navigation(ack), Some("decoded_nonzero"));
+        assert!(!current(&probe.ownership, &job.epoch, job.stamp));
+        drop(owner);
     }
 
     #[cfg(not(target_os="android"))]
@@ -567,7 +669,7 @@ mod tests {
         let mailbox=Arc::new(Mutex::new(None));
         let epoch=Arc::new(AtomicU64::new(0));
         std::thread::spawn(move|| worker_loop(jobs));
-        let mut probe=AacSelfCheck {rtsp:123,stream:456,rate:48000,ownership,epoch,tx,mailbox,sampler:Sampler::default()};
+        let mut probe=AacSelfCheck {rtsp:123,stream:456,rate:48000,ownership,epoch,tx,mailbox,sampler:Sampler::default(),navigation:None};
         for _ in 0..8 { probe.offer(3,&[1,2,3]); }
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(1);
         let report=loop {
@@ -577,13 +679,13 @@ mod tests {
         };
         assert!(report.starts_with("AAC-SELFCHECK: RTSP#123 stream=456 generation=3 rate=48000 probe="));
         assert!(report.contains("result=inconclusive reason=android_decoder_unavailable"));
-        let stamp=Stamp {rtsp:123,stream:456,rate:48000,generation:3,epoch:0,probe:99};
+        let stamp=Stamp {rtsp:123,stream:456,rate:48000,generation:3,epoch:0,probe:99,navigation:None};
         probe.invalidate();
-        *probe.mailbox.lock().unwrap()=Some(Report { stamp,text:"stale_pause".into() });
+        *probe.mailbox.lock().unwrap()=Some(Report { stamp,text:"stale_pause".into(),status:"inconclusive" });
         assert!(probe.take_report().is_none());
         let stamp=Stamp {epoch:1,..stamp};
         owner.send_replace(Ownership {owned:true,losses:4,..Ownership::default()});
-        *probe.mailbox.lock().unwrap()=Some(Report {stamp,text:"stale_ownership".into()});
+        *probe.mailbox.lock().unwrap()=Some(Report {stamp,text:"stale_ownership".into(),status:"inconclusive"});
         assert!(probe.take_report().is_none());
         let epoch=probe.epoch.clone();
         drop(probe);

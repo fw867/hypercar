@@ -14,6 +14,7 @@ mod negotiation_cleanup;
 mod audio_out;
 mod audio_diagnostics;
 mod audio_levels;
+mod nav_media_diagnostics;
 mod audio_clock;
 mod audio_selfcheck;
 mod audio_metrics;

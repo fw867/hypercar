@@ -1461,6 +1461,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn carwith_abnormal_transport_end_stops_navigation_before_any_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ports = [listener.local_addr().unwrap().port(); 7];
+        let stop = Arc::new(DialStop::default());
+        let (_hub, mut events) = CarLifeHub::connect_to_ports(cfg(), "127.0.0.1".into(), ports,
+            stop.clone(), None, |_| {}).unwrap();
+        let test = async {
+            let mut peers = Vec::new();
+            for _ in ports { peers.push(listener.accept().await.unwrap().0); }
+            assert!(matches!(events.recv().await, Some(CarLifeEvent::SourceReset { .. })));
+            drop(listener);
+            drop(peers.remove(3)); // TTS TCP EOF, with no source STOP on the wire.
+            while let Some(event) = events.recv().await {
+                if matches!(event, CarLifeEvent::NavigationAudioReset) { return true; }
+            }
+            false
+        };
+        let result = tokio::time::timeout(Duration::from_secs(2), test).await;
+        stop.cancel();
+        assert!(matches!(result, Ok(true)), "the dead CarWith round did not close navigation audio");
+    }
+
+    #[tokio::test]
     async fn same_address_dialer_waits_for_all_seven_previous_sockets() {
         // The entry command already reached Android. Both owners see the same listeners.
         let mut listeners = Vec::new();

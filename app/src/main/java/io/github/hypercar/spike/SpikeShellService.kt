@@ -314,6 +314,10 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
 
     override fun audioCaptureStatus(): String = if (splitCaptureRequested) splitPlaybackAudio.status else playbackAudio.status
 
+    @Synchronized override fun requestPlaybackMediaRefresh(owner: IBinder, admission: IPlaybackMediaRefreshAdmission): Boolean =
+        if (splitCaptureRequested) splitPlaybackAudio.requestMediaRefresh(owner, admission)
+        else playbackAudio.requestMediaRefresh(owner, admission)
+
     // Both Shizuku constructor paths run after ActivityThread.systemMain().
     private fun packageContextForCaller(packageName: String, callerUid: Int): Context? {
         val identity = android.os.Binder.clearCallingIdentity()

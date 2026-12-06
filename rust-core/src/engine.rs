@@ -303,7 +303,10 @@ pub async fn run_engine(
     let video_queue_observer = video_rx.observer();
     let (audio_tx, audio_rx) = mpsc::unbounded_channel::<SourceEvent>();
     let fallback_audio_tx=audio_tx.clone();
-    let auxiliary_input=Arc::new(crate::aux_audio::Input::default());
+    let auxiliary_input = Arc::new(crate::aux_audio::Input::new(
+        cfg.carlife_source && !cfg.system_carlife_source,
+        cfg.head_unit_profile == "bmw_id85" && cfg.independent_navigation_audio,
+    ));
 
     // ---- CarWith 模式：把本机 CarLife（CarWith）的 H.264 / PCM 灌进同一条事件流 ----
     // 与自绘 UI 的区别只在"源"：视频帧来源换成 CarLife 的 8240 通道，音频换成 9240/9241/9242。
@@ -348,6 +351,7 @@ pub async fn run_engine(
                             }
                             CarLifeEvent::VideoReplay => {let _=vtx.send(SourceEvent::ReplayVideoSource);}
                             CarLifeEvent::NavigationReset => crate::emit_carwith_navigation(navigation_token, None, true, None),
+                            CarLifeEvent::NavigationAudioReset => { let _ = atx.send(SourceEvent::ResetNavigationAudio); }
                             CarLifeEvent::NavigationReplay(replay) => {
                                 replay.with_current(|update, sampled_at| crate::emit_carwith_navigation(navigation_token, Some(update), false, Some(sampled_at)));
                             }
@@ -882,10 +886,27 @@ async fn audio_pump(
     let mut clock_window=crate::audio_clock::ClockWindow::default();
     let mut clock_source_frames=0u64;
     let mut clock_source_epoch=0u64;
+    let mut clock_source_changed_ns = 0;
+    let mut navigation_probe: Option<crate::nav_media_diagnostics::MediaProbe> = None;
     let mut realtime_flush_ack = auxiliary.realtime_flush_ack.subscribe();
     loop {
         let sender_id = out.as_ref().and_then(|a| a.pacing_id);
         let rtsp = sender_id.map(|id| id.rtsp).or_else(|| pipeline.lock().control_trace_id);
+        if let Some(probe) = navigation_probe.as_ref() {
+            let scope = out.as_ref().and_then(|sender| sender.clock_scope(paused, clock_source_epoch));
+            let current = probe.is_current(scope, auxiliary.navigation_source_epoch());
+            if !current || crate::timing::monotonic_nanos() >= probe.deadline_ns() {
+                let mut probe = navigation_probe.take().unwrap();
+                let aac = out.as_mut().and_then(|sender| {
+                    probe.observe_feedback(sender.navigation_feedback(probe.generation()));
+                    sender.finish_navigation_diagnostics(probe.ack_ns())
+                });
+                let scope = out.as_ref().and_then(|sender| sender.clock_scope(paused, clock_source_epoch));
+                if current && probe.is_current(scope, auxiliary.navigation_source_epoch()) && probe.call_current() {
+                    emit_log(&probe.report(aac));
+                }
+            }
+        }
         // Pacing's optional retirement log does not indicate whether its stream changed.
         levels.select_stream(rtsp, sender_id.map(|id| id.stream_id));
         levels.select_ownership(main_pcm_ownership(out.as_ref(), &auxiliary).map(|state| (state.losses, state.owned)), paused);
@@ -909,6 +930,15 @@ async fn audio_pump(
         tokio::select! {
             _ = stop_a.notified() => return,
             command = commands.recv(), if commands_open => match command {
+                Some(MainCommand::ObserveNavigationTeardown(marker)) => {
+                    let Some(sender) = out.as_mut() else { continue; };
+                    let scope = sender.clock_scope(paused, clock_source_epoch);
+                    if let Some(probe) = crate::nav_media_diagnostics::MediaProbe::open(marker, scope,
+                        clock_source_changed_ns, auxiliary.navigation_source_epoch(), crate::timing::monotonic_nanos()) {
+                        sender.arm_navigation_diagnostics(probe.ack_ns(), probe.deadline_ns());
+                        navigation_probe = Some(probe);
+                    }
+                }
                 Some(MainCommand::Pause { reply, hold_mixed_voice: hold_voice }) => {
                     if reply.is_closed() {continue;}
                     if let Some(sender)=out.as_mut() {sender.invalidate_media_diagnostics();}
@@ -1095,6 +1125,7 @@ async fn audio_pump(
                     // continuous PCM never masquerade as a user-initiated media request.
                     if !tts {
                         clock_source_epoch=clock_source_epoch.wrapping_add(1);
+                        clock_source_changed_ns = crate::timing::monotonic_nanos();
                         auxiliary.media_restart();
                         if let Err(error) = claims.try_send((PlaybackIntent::MediaInit, std::time::Instant::now())) {
                             emit_log(&format!("AUDIO-RESOURCE: claim user=false queue rejected: {error}"));
@@ -1112,13 +1143,18 @@ async fn audio_pump(
                     stats.lock().playing = true;
                 }
                 Some(end @ (SourceEvent::AudioStop { tts: true } | SourceEvent::ResetNavigationAudio)) => {
-                    auxiliary.stop(crate::aux_setup::Kind::Navigation);
                     tts_remain.clear();
                     // Normal STOP closes input. Completed stereo frames still belong to this source.
-                    if matches!(end, SourceEvent::ResetNavigationAudio) { tts_mix.clear(); }
+                    if matches!(end, SourceEvent::ResetNavigationAudio) {
+                        auxiliary.reset_navigation_source();
+                        tts_mix.clear();
+                    } else {
+                        auxiliary.stop(crate::aux_setup::Kind::Navigation);
+                    }
                 }
                 Some(SourceEvent::AudioStop { tts: false }) => {
                     clock_source_epoch=clock_source_epoch.wrapping_add(1);
+                    clock_source_changed_ns = crate::timing::monotonic_nanos();
                     if let Some(sender)=out.as_mut() {sender.invalidate_media_diagnostics();}
                     auxiliary.media_stopped();
                     media_mix.clear(); media_remain.clear();
@@ -1143,6 +1179,9 @@ async fn audio_pump(
                         let accepted = !paused && ownership.is_none_or(|state| state.accepts_pcm(received_at));
                         levels.observe_media(&data, accepted);
                         if !accepted { continue; }
+                        if let Some(probe) = &mut navigation_probe {
+                            probe.observe_input(crate::timing::monotonic_at(received_at), capture_nanos, &data);
+                        }
                     }
                     let (fmt, remain, mix) = if tts {
                         (&mut tts_fmt, &mut tts_remain, &mut tts_mix)
@@ -1180,6 +1219,9 @@ async fn audio_pump(
                 None => return,
             },
             _ = sync_tick.tick() => {
+                if let (Some(probe), Some(sender)) = (&mut navigation_probe, &out) {
+                    probe.observe_feedback(sender.navigation_feedback(probe.generation()));
+                }
                 // 2s 没有新 PCM 就回待机，避免停止播放后芯片一直显示播放中
                 if last_audio_at.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true) {
                     stats.lock().playing = false;
@@ -1268,6 +1310,13 @@ async fn audio_pump(
 
                 let media_clock = out.as_ref().filter(|sender| sender.scheduled_main_clock && ready_media > 0)
                     .and_then(|_| media_queue_trace.head_clock(media_mix.len() / 2, mix_rate));
+                let aac_probe = navigation_probe.as_ref().filter(|_| !tts_active &&
+                    out.as_ref().is_some_and(AudioOut::uses_realtime_aac_worker))
+                    .and_then(|probe| {
+                        let frames = SPF + recovered;
+                        media_queue_trace.diagnostic_pcm_since(media_mix.len() / 2, frames, probe.ack_ns())
+                            .then(|| probe.ack_ns())
+                    });
                 let mixed = &mut mixed[..(SPF + recovered) * 2];
                 let defer_pcm_mix = recovered != 0 && out.as_ref().is_some_and(AudioOut::uses_realtime_pcm);
                 let defer_aux = defer_pcm_mix ||
@@ -1318,6 +1367,7 @@ async fn audio_pump(
                         }
                     }
                     a.main_pcm_capture_nanos = media_clock.and_then(|clock| clock.1);
+                    a.main_aac_probe = aac_probe;
                     // 静音时也发包：保持 RTP 时钟连续（车机按包排播）
                     let before = a.packets_sent();
                     let send_started = std::time::Instant::now();
@@ -2256,6 +2306,7 @@ pub enum CarLifeEvent {
     Navigation(Option<crate::carlife::navigation::NavigationUpdate>),
     NavigationReplay(crate::carwith_source::NavigationReplay),
     NavigationReset,
+    NavigationAudioReset,
     SourceReset { cache_cleared: Option<Arc<Notify>> },
     /// Replay for a new screen transport without resetting active audio/navigation.
     VideoReplay,

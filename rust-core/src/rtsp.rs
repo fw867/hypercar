@@ -251,6 +251,8 @@ pub struct RtspChannel {
     pub(crate) audio_unborrow_wake: tokio::sync::Notify,
     pub(crate) buffered_cleanup_pending: AtomicBool,
     pub(crate) realtime_aac_cleanup_pending: AtomicBool,
+    pub(crate) realtime_pcm_cleanup_pending: AtomicBool,
+    pub(crate) main_media_latency_source: std::sync::OnceLock<u64>,
     pub(crate) buffered_commands: tokio::sync::Mutex<()>,
     session_uri: Arc<std::sync::OnceLock<crate::rtsp_uri::SessionUri>>,
     session_header: Arc<SessionHeader>,
@@ -971,6 +973,8 @@ impl RtspChannel {
             audio_unborrow_wake: Default::default(),
             buffered_cleanup_pending: AtomicBool::new(false),
             realtime_aac_cleanup_pending: AtomicBool::new(false),
+            realtime_pcm_cleanup_pending: AtomicBool::new(false),
+            main_media_latency_source: std::sync::OnceLock::new(),
             buffered_commands: Default::default(),
             session_uri,
             session_header,
@@ -1126,6 +1130,13 @@ impl RtspChannel {
 
     pub(crate) async fn command_while_with_write_signal(&self, body: &[u8], timeout: Duration, check: CheckedWrite<'_>,
         cancel: impl std::future::Future<Output = ()>, written_signal: Option<oneshot::Sender<()>>) -> Result<RtspMessage, RequestError> {
+        self.request_plist_until("POST", "/command", body, timeout, check, cancel, written_signal).await.0
+    }
+
+    /// Cancel a pending reply without truncating a request that has already started writing.
+    pub(crate) async fn request_plist_until(&self, method: &str, path: &str, body: &[u8], timeout: Duration,
+        check: CheckedWrite<'_>, cancel: impl std::future::Future<Output = ()>,
+        written_signal: Option<oneshot::Sender<()>>) -> (Result<RtspMessage, RequestError>, bool) {
         let started = AtomicBool::new(false);
         let track_first_write = |write: &mut dyn FnMut() -> io::Result<usize>| check(&mut || {
             let result = write();
@@ -1133,10 +1144,10 @@ impl RtspChannel {
             result
         });
         let (written, mut write_finished) = oneshot::channel();
-        let request = self.request_resolved("POST", "/command", body, "application/x-apple-binary-plist", &[],
+        let request = self.request_resolved(method, path, body, "application/x-apple-binary-plist", &[],
             timeout, Some(written), RequestPurpose::Ordinary, Some(&track_first_write));
         tokio::pin!(request, cancel);
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = &mut cancel => {
                 if started.load(Ordering::Relaxed) {
@@ -1158,7 +1169,8 @@ impl RtspChannel {
                     result = &mut request => result,
                 }
             }
-        }
+        };
+        (result, started.load(Ordering::Relaxed))
     }
 
     pub(crate) fn enable_idc23_trace(&self) {

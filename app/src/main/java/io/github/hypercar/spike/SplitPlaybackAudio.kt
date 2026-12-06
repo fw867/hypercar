@@ -12,10 +12,11 @@ import java.util.concurrent.atomic.AtomicLongArray
 
 /** Two complementary, address-tagged policy sinks. Never opens the global submix at address 0. */
 internal class SplitPlaybackAudio {
-    private class Session(val cleanup: PlaybackCaptureCleanup, val uid: Int) {
+    private class Session(val cleanup: PlaybackCaptureCleanup, val uid: Int, val owner: IBinder) {
         val live = AtomicBoolean(true)
         val bytes = AtomicLongArray(2)
         val nonzero = AtomicLongArray(2)
+        var media: PlaybackMediaRecorder? = null
     }
     private var session: Session? = null
     @Volatile var status = "split stopped"
@@ -25,56 +26,23 @@ internal class SplitPlaybackAudio {
     fun start(context: Context, owner: IBinder, navigationUid: Int, timedMedia: Boolean = false): Array<ParcelFileDescriptor>? {
         stop()
         val cleanup = PlaybackCaptureCleanup()
-        val current = Session(cleanup, navigationUid)
+        val current = Session(cleanup, navigationUid, owner)
         return try {
-            val rules = playbackUidRules(navigationUid)
-            val shell = PlaybackAudioContext(context)
-            val policyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
-            val policyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
-            val ruleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
-            val ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
-            val mixClass = Class.forName("android.media.audiopolicy.AudioMix")
-            val mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
-            val matchUid = ruleClass.getField("RULE_MATCH_UID").getInt(null)
-            val loopBack = mixClass.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
-            val format = AudioFormat.Builder().setSampleRate(48000)
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build()
-            val builder = policyBuilderClass.getConstructor(Context::class.java).newInstance(shell)
-            val mixes = rules.map { rule ->
-                val rb = ruleBuilderClass.getConstructor().newInstance()
-                ruleBuilderClass.getMethod(if (rule.exclude) "excludeMixRule" else "addMixRule",
-                    Int::class.javaPrimitiveType, Any::class.java).invoke(rb, matchUid, rule.uid)
-                val mb = mixBuilderClass.getConstructor(ruleClass).newInstance(ruleBuilderClass.getMethod("build").invoke(rb))
-                mixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, loopBack)
-                mixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mb, format)
-                mixBuilderClass.getMethod("build").invoke(mb).also { policyBuilderClass.getMethod("addMix", mixClass).invoke(builder, it) }
+            val (mediaRule, navigationRule) = playbackUidRules(navigationUid)
+            val policy = PolicyInputFactory(context)
+            val mediaInput = policy.open(mediaRule)
+            val media = PlaybackMediaRecorder(mediaInput, policy.audio, replacesPolicy = true) {
+                // Re-opening the old sink leaves the same remote output and its lost patch.
+                policy.open(mediaRule)
             }
-            val policy = policyBuilderClass.getMethod("build").invoke(builder)
-            val audio = AudioManager::class.java.getDeclaredConstructor(Context::class.java)
-                .apply { isAccessible = true }.newInstance(shell)
-            // Own rollback before invoking registration: Binder failure may follow remote allocation.
-            cleanup.own { AudioManager::class.java.getMethod("unregisterAudioPolicy", policyClass).invoke(audio, policy) }
-            val registered = AudioManager::class.java.getMethod("registerAudioPolicy", policyClass).invoke(audio, policy) as Int
-            check(registered == 0) { "registerAudioPolicy=$registered" }
-            val contextualSink = try {
-                policyClass.getMethod("createAudioRecordSink", mixClass, AudioRecord.Builder::class.java)
-            } catch (_: NoSuchMethodException) { null }
-            val records = mixes.map { mix ->
-                val sink = if (contextualSink != null) {
-                    val recordBuilder = AudioRecord.Builder()
-                    AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java).invoke(recordBuilder, shell)
-                    contextualSink.invoke(policy, mix, recordBuilder)
-                } else policyClass.getMethod("createAudioRecordSink", mixClass).invoke(policy, mix)
-                val record = sink as? AudioRecord
-                    ?: error("policy sink unavailable")
-                cleanup.own { record.release() }
-                check(record.state == AudioRecord.STATE_INITIALIZED) { "policy sink not initialized" }
-                check(record.sampleRate == 48000 && record.channelCount == 2) { "policy sink format mismatch" }
+            current.media = media
+            cleanup.own { media.close() }
+            val nav = policy.open(navigationRule)
+            cleanup.own { nav.close() }
+            val records = listOf(mediaInput.record, nav.record)
+            records.forEach { record ->
                 record.startRecording()
-                cleanup.own { record.stop() }
                 check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "policy sink not recording" }
-                record
             }
             val pipes = records.map {
                 ParcelFileDescriptor.createPipe().also { pipe -> pipe.forEach { fd -> cleanup.own { fd.close() } } }
@@ -101,14 +69,80 @@ internal class SplitPlaybackAudio {
         }
     }
 
+    private class PolicyInputFactory(context: Context) {
+        private val shell = PlaybackAudioContext(context)
+        val audio: AudioManager = AudioManager::class.java.getDeclaredConstructor(Context::class.java)
+            .apply { isAccessible = true }.newInstance(shell)
+        private val policyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
+        private val policyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+        private val ruleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
+        private val ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+        private val mixClass = Class.forName("android.media.audiopolicy.AudioMix")
+        private val mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+        private val matchUid = ruleClass.getField("RULE_MATCH_UID").getInt(null)
+        private val loopBack = mixClass.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
+        private val format = AudioFormat.Builder().setSampleRate(48000)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build()
+        private val contextualSink = try {
+            policyClass.getMethod("createAudioRecordSink", mixClass, AudioRecord.Builder::class.java)
+        } catch (_: NoSuchMethodException) { null }
+
+        fun open(rule: PlaybackUidRule): PlaybackCaptureInput<AudioRecord> {
+            val cleanup = PlaybackCaptureCleanup()
+            try {
+                val rb = ruleBuilderClass.getConstructor().newInstance()
+                val ruleMethod = if (rule.exclude) "excludeMixRule" else "addMixRule"
+                ruleBuilderClass.getMethod(ruleMethod, Int::class.javaPrimitiveType, Any::class.java)
+                    .invoke(rb, matchUid, rule.uid)
+                val mb = mixBuilderClass.getConstructor(ruleClass).newInstance(ruleBuilderClass.getMethod("build").invoke(rb))
+                mixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, loopBack)
+                mixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mb, format)
+                val mix = checkNotNull(mixBuilderClass.getMethod("build").invoke(mb))
+                val builder = policyBuilderClass.getConstructor(Context::class.java).newInstance(shell)
+                policyBuilderClass.getMethod("addMix", mixClass).invoke(builder, mix)
+                val policy = policyBuilderClass.getMethod("build").invoke(builder)
+                // Register each lane separately so replacing MEDIA leaves the NAV output and sink intact.
+                cleanup.own { AudioManager::class.java.getMethod("unregisterAudioPolicy", policyClass).invoke(audio, policy) }
+                val registered = AudioManager::class.java.getMethod("registerAudioPolicy", policyClass).invoke(audio, policy) as Int
+                check(registered == 0) { "registerAudioPolicy=$registered" }
+                val sink = if (contextualSink != null) {
+                    val recordBuilder = AudioRecord.Builder()
+                    AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java).invoke(recordBuilder, shell)
+                    contextualSink.invoke(policy, mix, recordBuilder)
+                } else policyClass.getMethod("createAudioRecordSink", mixClass).invoke(policy, mix)
+                val record = sink as? AudioRecord ?: error("policy sink unavailable")
+                cleanup.own { record.release() }
+                cleanup.own { record.stop() }
+                check(record.state == AudioRecord.STATE_INITIALIZED) { "policy sink not initialized" }
+                check(record.sampleRate == 48000 && record.channelCount == 2) { "policy sink format mismatch" }
+                return PlaybackCaptureInput(record, cleanup::close)
+            } catch (error: Exception) {
+                cleanup.close()
+                throw error
+            }
+        }
+    }
+
     private fun read(current: Session, lane: Int, record: AudioRecord, output: ParcelFileDescriptor, timed: Boolean) {
         try {
             ParcelFileDescriptor.AutoCloseOutputStream(output).use { stream ->
-                val clock = if (timed) PlaybackPcmClock(record, stream) else null
+                var activeRecord = record
+                val mediaReader = current.media.takeIf { lane == 0 }
+                var clock = if (timed) PlaybackPcmClock(activeRecord, stream) else null
                 val buffer = ByteArray(3840)
                 var lastLog = SystemClock.elapsedRealtime()
                 while (current.live.get()) {
-                    val count = record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                    val count = mediaReader?.read(buffer)
+                        ?: activeRecord.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                    if (!current.live.get()) break
+                    if (mediaReader != null) {
+                        val media = mediaReader.current() ?: break
+                        if (media !== activeRecord) {
+                            activeRecord = media
+                            clock = if (timed) PlaybackPcmClock(media, stream) else null
+                        }
+                    }
                     check(count > 0) { "policy read=$count" }
                     var nonzero = 0L
                     for (i in 0 until count - 1 step 2) if (buffer[i] != 0.toByte() || buffer[i + 1] != 0.toByte()) nonzero++
@@ -129,19 +163,20 @@ internal class SplitPlaybackAudio {
         }
     }
 
-    private fun end(current: Session, reason: String) {
+    @Synchronized private fun end(current: Session, reason: String) {
         if (!current.live.getAndSet(false)) return
         current.cleanup.close()
-        synchronized(this) {
-            if (session === current) {
-                session = null
-                status = "split stopped: $reason; both lanes and policy released"
-                android.util.Log.i("HyperCar", "CARUI-AUDIO: $status")
-            }
+        if (session === current) {
+            session = null
+            status = "split stopped: $reason; both lanes and policy released"
+            android.util.Log.i("HyperCar", "CARUI-AUDIO: $status")
         }
     }
 
     @Synchronized fun hasActiveCapture(): Boolean = session != null
+
+    @Synchronized fun requestMediaRefresh(owner: IBinder, admission: IPlaybackMediaRefreshAdmission): Boolean =
+        session?.takeIf { it.owner == owner && it.live.get() }?.media?.requestRefresh(admission) == true
 
     @Synchronized fun stop() {
         session?.let { end(it, "requested") }

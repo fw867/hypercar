@@ -90,6 +90,7 @@ impl Feed {
             }
             CarLifeEvent::VoiceAudioInit{..} => self.formats[2]=Some(event.clone()),
             CarLifeEvent::AudioStop{tts} => self.formats[*tts as usize]=None,
+            CarLifeEvent::NavigationAudioReset => self.formats[1]=None,
             CarLifeEvent::VoiceAudioStop => self.formats[2]=None,
             CarLifeEvent::ClientLeft{video:true} => {self.clear_video(); self.handshake=false;}
             _=>{}

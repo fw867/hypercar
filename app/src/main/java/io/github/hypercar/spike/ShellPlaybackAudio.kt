@@ -33,7 +33,7 @@ internal class PlaybackPcmClock(private val record: AudioRecord, private val out
 
 /** Shell playback-output capture. REMOTE_SUBMIX routes sound away from the phone speaker. */
 class ShellPlaybackAudio {
-    private class Session(val record: AudioRecord, val output: ParcelFileDescriptor,
+    private class Session(val media: PlaybackMediaRecorder, val output: ParcelFileDescriptor,
         val owner: IBinder, val death: IBinder.DeathRecipient, val volume: CaptureVolume) {
         val live = AtomicBoolean(true)
     }
@@ -105,17 +105,21 @@ class ShellPlaybackAudio {
     fun start(context: Context, owner: IBinder, timedMedia: Boolean = false): ParcelFileDescriptor? {
         stop()
         var recorder: AudioRecord? = null
+        var media: PlaybackMediaRecorder? = null
         var pipe: Array<ParcelFileDescriptor>? = null
         var volume: CaptureVolume? = null
         return try {
             val format = AudioFormat.Builder().setSampleRate(48000)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build()
-            val builder = AudioRecord.Builder().setAudioSource(8).setAudioFormat(format)
-                .setBufferSizeInBytes(38400)
-            AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java)
-                .invoke(builder, PlaybackAudioContext(context))
-            val record = builder.build()
+            fun createRecord(): AudioRecord {
+                val builder = AudioRecord.Builder().setAudioSource(8).setAudioFormat(format)
+                    .setBufferSizeInBytes(38400)
+                AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java)
+                    .invoke(builder, PlaybackAudioContext(context))
+                return builder.build()
+            }
+            val record = createRecord()
             recorder = record
             check(record.state == AudioRecord.STATE_INITIALIZED) { "AudioRecord not initialized" }
             record.startRecording()
@@ -127,19 +131,29 @@ class ShellPlaybackAudio {
             val descriptors = ParcelFileDescriptor.createPipe()
             pipe = descriptors
             val death = IBinder.DeathRecipient { stop() }
-            val current = Session(record, descriptors[1], owner, death, captureVolume)
+            val manager = context.getSystemService(AudioManager::class.java) ?: error("audio manager unavailable")
+            val mediaRecorder = PlaybackMediaRecorder(record, manager, ::createRecord)
+            media = mediaRecorder
+            val current = Session(mediaRecorder, descriptors[1], owner, death, captureVolume)
             owner.linkToDeath(death, 0)
             session = current
             status = "capturing 48000Hz stereo PCM16; $volumeStatus"
             Thread({
                 try {
                     ParcelFileDescriptor.AutoCloseOutputStream(current.output).use { out ->
-                        val clock = if (timedMedia) PlaybackPcmClock(record, out) else null
+                        var activeRecord = record
+                        var clock = if (timedMedia) PlaybackPcmClock(activeRecord, out) else null
                         val bytes = ByteArray(3840) // 20ms, bounded pipe provides backpressure.
                         var lastInspect = android.os.SystemClock.elapsedRealtime()
                         var nonzero = false
                         while (current.live.get()) {
-                            val count = record.read(bytes, 0, bytes.size, AudioRecord.READ_BLOCKING)
+                            val count = current.media.read(bytes)
+                            if (!current.live.get()) break
+                            val next = current.media.current() ?: break
+                            if (next !== activeRecord) {
+                                activeRecord = next
+                                clock = if (timedMedia) PlaybackPcmClock(next, out) else null
+                            }
                             check(count > 0) { "AudioRecord.read=$count" }
                             if (!nonzero) nonzero = (0 until count).any { bytes[it].toInt() != 0 }
                             val now = android.os.SystemClock.elapsedRealtime()
@@ -163,7 +177,7 @@ class ShellPlaybackAudio {
             descriptors[0]
         } catch (e: Exception) {
             runCatching { volume?.release() }
-            recorder?.release()
+            if (media != null) media.close() else recorder?.release()
             pipe?.forEach { runCatching { it.close() } }
             status = "capture failed: ${e.cause?.message ?: e.message}"
             null
@@ -173,15 +187,17 @@ class ShellPlaybackAudio {
     @Synchronized
     fun hasActiveCapture(): Boolean = session != null
 
+    @Synchronized fun requestMediaRefresh(owner: IBinder, admission: IPlaybackMediaRefreshAdmission): Boolean =
+        session?.takeIf { it.owner == owner && it.live.get() }?.media?.requestRefresh(admission) == true
+
     @Synchronized
     fun stop() {
         val current = session ?: return
         session = null
         current.live.set(false)
         runCatching { current.volume.release() }
-        runCatching { current.record.stop() }
+        current.media.close()
         runCatching { current.output.close() }
-        runCatching { current.record.release() }
         runCatching { current.owner.unlinkToDeath(current.death, 0) }
         status = "stopped"
     }

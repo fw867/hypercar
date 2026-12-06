@@ -6,6 +6,10 @@ internal fun playbackUidRules(navigationUid: Int): List<PlaybackUidRule> {
     return listOf(PlaybackUidRule(navigationUid, true), PlaybackUidRule(navigationUid, false))
 }
 
+internal class PlaybackCaptureInput<R : Any>(val record: R, private val release: () -> Unit) {
+    fun close() = release()
+}
+
 /** Own resources as soon as they are acquired; all startup failures share this rollback. */
 internal class PlaybackCaptureCleanup {
     private var released = false

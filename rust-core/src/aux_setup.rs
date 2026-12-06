@@ -24,6 +24,7 @@ pub(crate) struct VolumeRestore<'a> {
     media_type: Option<i64>,
     receiver: Option<&'a str>,
     phone_handles_gain: bool,
+    box_navigation: bool,
 }
 
 #[derive(Default)]
@@ -57,6 +58,11 @@ impl<'a> VolumeRestore<'a> {
 
     pub(crate) fn with_phone_gain(self, phone_handles_gain: bool) -> Self {
         Self { phone_handles_gain, ..self }
+    }
+
+    pub(crate) fn with_box_navigation(self, enabled: bool) -> Self {
+        if !enabled { return self; }
+        Self { box_navigation: true, after_teardown: false, wait_for_pcm_overlay: false, ..self }
     }
 
     pub(crate) fn restores_realtime_gain(self) -> bool {
@@ -312,6 +318,7 @@ pub struct CloseState {
     torn_down:bool,
     restored_after_teardown:bool,
     post_teardown_ready_at: Option<tokio::time::Instant>,
+    pub(crate) confirmed_teardown: Option<(u64, Option<i32>)>,
 }
 #[derive(Debug)]
 pub struct OpenError {
@@ -361,10 +368,28 @@ fn latency_ms(info:&Value,kind:Kind, codec: Codec)->i64 {
     crate::airplay::output_audio_latency_ms(info, kind.stream_type(), kind.label(),
         [i64::from(kind.rate()), 16, 1, compression], true).unwrap_or_default()
 }
-fn setup(info:&Value,kind:Kind,codec:Codec,id:i64)->Vec<u8> {
+fn box_navigation_latency_ms(info: &Value) -> i64 {
+    // xiap2 parseAudioFormats: the last matching output latency wins.
+    // AltAudio rounds up to milliseconds and uses 80–350 ms for Opus/ELD.
+    let micros = info.get("audioLatencies").and_then(Value::as_array).and_then(|rows| {
+        rows.iter().rev().find_map(|row| {
+            if !matches!(row.get("type").and_then(Value::as_int), Some(0 | 101))
+                || !row.get("audioType").is_none_or(|v| matches!(v.as_str(), Some("" | "default")))
+                || [("sr", 48_000), ("ss", 16), ("ch", 1)].into_iter().any(|(key, expected)|
+                    row.get(key).is_some_and(|v| !v.as_int().is_some_and(|n| n == 0 || n == expected)))
+            {
+                return None;
+            }
+            row.get("outputLatencyMicros").and_then(Value::as_int).filter(|&n| n >= 0)
+        })
+    }).unwrap_or(32_000);
+    (micros.saturating_add(999) / 1000).clamp(80, 350)
+}
+
+fn setup(kind:Kind,codec:Codec,id:i64,latency_ms:i64)->Vec<u8> {
     bplist::encode(&Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![
         ("type",Value::int(kind.stream_type())),("streamConnectionID",Value::int(id)),
-        ("audioFormat",Value::int(codec.mask(kind))),("audioLatencyMs",Value::int(latency_ms(info,kind,codec))),
+        ("audioFormat",Value::int(codec.mask(kind))),("audioLatencyMs",Value::int(latency_ms)),
         ("audioType",Value::str(kind.label())),
     ])]))]))
 }
@@ -407,13 +432,28 @@ async fn duck(control:&RtspChannel,enabled:bool,check:Option<CheckedWrite<'_>>,p
 
 enum NavigationSetup {
     DuckFailed { error: RequestError, started: bool },
-    Setup { reply: Result<RtspMessage, RequestError>, duck_error: Option<RequestError> },
+    Setup { reply: Result<RtspMessage, RequestError>, duck_error: Option<RequestError>, written_on_withdrawal: bool },
 }
 
 async fn setup_with_duck(control: &RtspChannel, uri: &str, body: &[u8], check: Option<CheckedWrite<'_>>,
     restore: VolumeRestore<'_>, cancel: impl Future<Output = ()> + Send) -> NavigationSetup {
-    let (written, write_finished) = oneshot::channel();
+    let setup = |check| control.request_plist_while("SETUP", uri, body, Duration::from_secs(8), check);
     tokio::pin!(cancel);
+    if restore.box_navigation {
+        // The box enqueues both requests on HTTPClient. The wire waits for
+        // the head request's reply before writing the next one.
+        let (result, started) = restore.change_gain(control, true, "start", check, GainWait::Until(cancel.as_mut())).await;
+        return match result {
+            Ok(()) => {
+                let session_live = |write: &mut dyn FnMut() -> std::io::Result<usize>| control.while_session_live(write);
+                let (reply, started) = control.request_plist_until("SETUP", uri, body, Duration::from_secs(8),
+                    check.unwrap_or(&session_live), cancel, None).await;
+                NavigationSetup::Setup { reply, duck_error: None, written_on_withdrawal: started }
+            }
+            Err(error) => NavigationSetup::DuckFailed { error, started },
+        };
+    }
+    let (written, write_finished) = oneshot::channel();
     let gain = restore.change_gain(control, true, "start", check, GainWait::Start(cancel, written));
     tokio::pin!(gain);
     let early = tokio::select! {
@@ -425,10 +465,9 @@ async fn setup_with_duck(control: &RtspChannel, uri: &str, body: &[u8], check: O
             _ = tokio::time::sleep(DUCK_ACK_GRACE) => None,
         },
     };
-    let setup = |check| control.request_plist_while("SETUP", uri, body, Duration::from_secs(8), check);
     match early {
         Some((Err(error), started)) => NavigationSetup::DuckFailed { error, started },
-        Some((Ok(()), _)) => NavigationSetup::Setup { reply: setup(check).await, duck_error: None },
+        Some((Ok(()), _)) => NavigationSetup::Setup { reply: setup(check).await, duck_error: None, written_on_withdrawal: false },
         None => {
             crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=start duck ACK pending; proceeding to SETUP", control.trace_id()));
             let refused = AtomicBool::new(false);
@@ -443,9 +482,9 @@ async fn setup_with_duck(control: &RtspChannel, uri: &str, body: &[u8], check: O
                 (result, _) = &mut gain => {
                     let duck_error = result.err();
                     refused.store(duck_error.is_some(), Ordering::Relaxed);
-                    NavigationSetup::Setup { reply: setup.await, duck_error }
+                    NavigationSetup::Setup { reply: setup.await, duck_error, written_on_withdrawal: false }
                 }
-                reply = &mut setup => NavigationSetup::Setup { reply, duck_error: None },
+                reply = &mut setup => NavigationSetup::Setup { reply, duck_error: None, written_on_withdrawal: false },
             }
         }
     }
@@ -464,10 +503,16 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
             .map_err(|e| before_write(format!("Opus preflight: {e}"), false))?),
     };
     let id=crate::airplay::random_positive_i64();
-    let body=setup(info,kind,codec,id);
-    let uri = crate::rtsp_uri::audio_uri(host, port);
+    let latency_ms = if restore.box_navigation { box_navigation_latency_ms(info) } else { latency_ms(info, kind, codec) };
+    let body = setup(kind, codec, id, latency_ms);
+    let audio_uri = crate::rtsp_uri::audio_uri(host, port);
+    let uri = if restore.box_navigation { control.absolute_session_uri().unwrap_or(&audio_uri) } else { &audio_uri };
+    if restore.box_navigation {
+        crate::emit_log(&format!("AUX-AUDIO: RTSP#{} BMW AltAudio request type=101 audioType=default audioFormat={:#x} audioLatencyMs={latency_ms}",
+            control.trace_id(), codec.mask(kind)));
+    }
     let mut phone_setup_written = false;
-    let (reply, duck_error) = if restore.phone_handles_gain {
+    let (reply, duck_error, written_on_withdrawal) = if restore.phone_handles_gain {
         crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=start gain_owner=phone",control.trace_id()));
         let _command = restore.command().await;
         let started = AtomicBool::new(false);
@@ -483,12 +528,12 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
             };
             match check { Some(check) => check(&mut track), None => control.while_session_live(track) }
         };
-        let reply = control.request_plist_while("SETUP", &uri, &body, Duration::from_secs(8), Some(&checked)).await;
+        let reply = control.request_plist_while("SETUP", uri, &body, Duration::from_secs(8), Some(&checked)).await;
         phone_setup_written = started.into_inner();
-        (reply, None)
+        (reply, None, false)
     } else if kind == Kind::Navigation {
-        match setup_with_duck(control, &uri, &body, check, restore, cancel).await {
-            NavigationSetup::Setup { reply, duck_error } => (reply, duck_error),
+        match setup_with_duck(control, uri, &body, check, restore, cancel).await {
+            NavigationSetup::Setup { reply, duck_error, written_on_withdrawal } => (reply, duck_error, written_on_withdrawal),
             NavigationSetup::DuckFailed { error, started } => {
                 let withdrawn = matches!(error, RequestError::Withdrawn);
                 if withdrawn && !started { return Err(before_write(error.to_string(), true)); }
@@ -501,10 +546,11 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
             }
         }
     } else {
-        (control.request_plist_while("SETUP", &uri, &body, Duration::from_secs(8), check).await, None)
+        (control.request_plist_while("SETUP", uri, &body, Duration::from_secs(8), check).await, None, false)
     };
-    let setup_unwritten = matches!(reply, Err(RequestError::Withdrawn));
-    let withdrawn = duck_error.as_ref().map_or(setup_unwritten, |error| matches!(error, RequestError::Withdrawn));
+    let setup_withdrawn = matches!(reply, Err(RequestError::Withdrawn));
+    let setup_unwritten = setup_withdrawn && !written_on_withdrawal;
+    let withdrawn = duck_error.as_ref().map_or(setup_withdrawn, |error| matches!(error, RequestError::Withdrawn));
     let result: Result<AudioOut, String> = (|| {
         if let Some(error) = duck_error { return Err(format!("duck failed during SETUP: {error}")); }
         let reply=reply.map_err(|e|e.to_string())?;
@@ -601,6 +647,7 @@ impl CleanupUnduck {
             },
         }
     }
+
 }
 
 pub(crate) async fn close_before_next_prompt(control: &Arc<RtspChannel>, kind: Kind, state: &mut CloseState,
@@ -621,33 +668,42 @@ pub(crate) async fn close_before_next_prompt(control: &Arc<RtspChannel>, kind: K
         ])]))]));
         let reply = control.request("TEARDOWN", "/", &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3))
             .await.map_err(|error| error.to_string())?;
-        ack(&reply)?;
+        if kind == Kind::Navigation && restore.box_navigation {
+            crate::airplay::validate_realtime_teardown(&reply, kind.stream_type())?;
+        } else {
+            ack(&reply)?;
+        }
         restore.release_overlay(control.trace_id());
-        Ok::<_, String>(Some(tokio::time::Instant::now()))
+        Ok::<_, String>(Some((tokio::time::Instant::now(), crate::timing::monotonic_at(reply.received_at), reply.cseq())))
     };
     let mut advanced = false;
-    // Keep command order on the wire without waiting for an ACK before TEARDOWN.
     let (unduck, teardown) = if kind == Kind::Navigation && !restore.phone_handles_gain && !state.unducked {
-        let mut gain = CleanupUnduck::start(control, restore, "before_teardown", !restore.after_teardown);
-        if state.torn_down {
-            let (unduck, superseded) = gain.wait(next.as_mut()).await;
-            advanced = superseded;
-            (unduck, Ok(None))
+        if restore.box_navigation {
+            let unduck = restore.unduck(control, "before_teardown").await;
+            (unduck, teardown.await)
         } else {
-            tokio::pin!(teardown);
-            tokio::select! {
-                biased;
-                result = &mut gain.reply => (result, teardown.await),
-                Ok(()) = &mut gain.written => tokio::select! {
+            let mut gain = CleanupUnduck::start(control, restore, "before_teardown", !restore.after_teardown);
+            if state.torn_down {
+                let (unduck, superseded) = gain.wait(next.as_mut()).await;
+                advanced = superseded;
+                (unduck, Ok(None))
+            } else {
+                // Keep command order on the wire without waiting for the gain reply.
+                tokio::pin!(teardown);
+                tokio::select! {
                     biased;
                     result = &mut gain.reply => (result, teardown.await),
-                    retired = &mut teardown => {
-                        let unduck = if retired.is_ok() {
-                            let (unduck, superseded) = gain.wait_after_write(next.as_mut()).await;
-                            advanced = superseded;
-                            unduck
-                        } else { gain.reply.await };
-                        (unduck, retired)
+                    Ok(()) = &mut gain.written => tokio::select! {
+                        biased;
+                        result = &mut gain.reply => (result, teardown.await),
+                        retired = &mut teardown => {
+                            let unduck = if retired.is_ok() {
+                                let (unduck, superseded) = gain.wait_after_write(next.as_mut()).await;
+                                advanced = superseded;
+                                unduck
+                            } else { gain.reply.await };
+                            (unduck, retired)
+                        }
                     }
                 }
             }
@@ -655,8 +711,9 @@ pub(crate) async fn close_before_next_prompt(control: &Arc<RtspChannel>, kind: K
     } else {
         (Ok(()), teardown.await)
     };
-    if let Ok(Some(torn_down_at)) = teardown {
+    if let Ok(Some((torn_down_at, ack_ns, cseq))) = teardown {
         state.torn_down = true;
+        state.confirmed_teardown = Some((ack_ns, cseq));
         let ready_at = torn_down_at + Duration::from_millis(DUCK_RAMP_MS);
         if restore.wait_for_pcm_overlay || restore.restores_realtime_gain() {
             restore.defer(control.trace_id(), ready_at);
@@ -914,6 +971,22 @@ mod tests {
         let _ = opening.await;
     }
     #[test]
+    fn bmw_box_alt_audio_latency_uses_matching_output_rows_and_box_limits() {
+        let row = |stream, channels, micros| Value::dict(vec![
+            ("type", Value::int(stream)), ("audioType", Value::str("default")),
+            ("sr", Value::int(48_000)), ("ch", Value::int(channels)),
+            ("outputLatencyMicros", Value::int(micros)),
+        ]);
+        let info = |rows| Value::dict(vec![("audioLatencies", Value::array(rows))]);
+        assert_eq!(box_navigation_latency_ms(&info(vec![])), 80);
+        assert_eq!(box_navigation_latency_ms(&info(vec![row(101, 1, 34_999)])), 80);
+        assert_eq!(box_navigation_latency_ms(&info(vec![row(101, 1, 888_888)])), 350);
+        assert_eq!(box_navigation_latency_ms(&info(vec![
+            row(101, 1, 95_000), row(0, 0, 123_001), row(101, 2, 180_000), row(102, 1, 240_000),
+        ])), 124);
+    }
+
+    #[test]
     fn navigation_accepts_only_declared_eld_mono_output_and_prefers_opus() {
         let row = |stream, label, field, mask| Value::dict(vec![
             ("type", Value::int(stream)), ("audioType", Value::str(label)), (field, Value::int(mask))]);
@@ -923,7 +996,8 @@ mod tests {
         for (rows, expected) in [(vec![nav(mask)], mask), (vec![nav(mask), nav(1<<30)], 1<<30)] {
             let receiver = info(rows);
             assert!(supports(&receiver, Kind::Navigation));
-            let body = bplist::parse(&setup(&receiver, Kind::Navigation, Codec::select(&receiver, Kind::Navigation).unwrap(), 42)).unwrap();
+            let codec = Codec::select(&receiver, Kind::Navigation).unwrap();
+            let body = bplist::parse(&setup(Kind::Navigation, codec, 42, latency_ms(&receiver, Kind::Navigation, codec))).unwrap();
             let stream = &body.get("streams").unwrap().as_array().unwrap()[0];
             assert_eq!(stream.get("audioFormat").and_then(Value::as_int), Some(expected));
         }
@@ -981,7 +1055,7 @@ mod tests {
         ]))]);
         for (kind, codec, expected) in [(Kind::Speech, Codec::Opus, 72),
             (Kind::Navigation, Codec::Opus, 98), (Kind::Navigation, Codec::Eld, 42)] {
-            let body = bplist::parse(&setup(&info, kind, codec, 42)).unwrap();
+            let body = bplist::parse(&setup(kind, codec, 42, latency_ms(&info, kind, codec))).unwrap();
             let stream = &body.get("streams").unwrap().as_array().unwrap()[0];
             assert_eq!(stream.get("audioLatencyMs").and_then(Value::as_int), Some(expected));
         }

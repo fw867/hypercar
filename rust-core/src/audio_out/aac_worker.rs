@@ -62,6 +62,11 @@ impl AacTiming {
     }
 
     fn merge(&mut self, next: Self) {
+        if let Some(schedule) = &mut self.schedule {
+            if schedule.navigation_probe != next.schedule.and_then(|other| other.navigation_probe) {
+                schedule.navigation_probe = None;
+            }
+        }
         if self.rtp_generation != next.rtp_generation { self.rtp_generation = None; }
         if self.playback_generation != next.playback_generation { self.playback_generation = None; }
         if self.auxiliary != next.auxiliary { self.auxiliary = AuxiliaryPcm::Mixed; }
@@ -229,7 +234,13 @@ impl AacInput {
     fn finish_unit(&mut self, ready: &mut Vec<i16>) {
         if self.partial.len() == AU_SAMPLES {
             ready.extend_from_slice(&self.partial);
-            self.submitted.push_back(self.timing.unwrap());
+            let mut timing = self.timing.unwrap();
+            if let Some(schedule) = &mut timing.schedule {
+                if schedule.navigation_probe.is_some() && self.partial_pieces.iter().any(|piece| piece.retired) {
+                    schedule.navigation_probe = None;
+                }
+            }
+            self.submitted.push_back(timing);
             self.clear_partial();
         }
     }
@@ -553,7 +564,7 @@ mod tests {
         let mut input = AacInput::default();
         let mut ready = Vec::new();
         let timing = AacTiming { ts: 352, recover_until: None, live_until: None,
-            schedule: Some(crate::audio_out::SampleSchedule { nanos: 1_000_000_000, rate: 48_000, capture_nanos: Some(900_000_000) }), rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None };
+            schedule: Some(crate::audio_out::SampleSchedule { nanos: 1_000_000_000, rate: 48_000, capture_nanos: Some(900_000_000), navigation_probe: None }), rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None };
         let first = crate::audio_out::SAMPLES_PER_PACKET;
         input.prepare(&[1; crate::audio_out::SAMPLES_PER_PACKET * CHANNELS], timing, &mut ready);
         assert!(ready.is_empty());
@@ -565,6 +576,30 @@ mod tests {
         assert_eq!(input.timing.unwrap().ts, 1376);
         assert_eq!(input.timing.unwrap().schedule.unwrap().nanos, 1_021_333_333);
         assert_eq!(input.timing.unwrap().schedule.unwrap().capture_nanos, Some(921_333_333));
+    }
+
+    #[test]
+    fn nav_media_aac_unit_requires_one_probe_for_all_samples() {
+        let mut input = AacInput::default();
+        let mut ready = Vec::new();
+        let start = Instant::now();
+        let block = |ts, probe| {
+            let mut schedule = crate::audio_out::SampleSchedule::new(start, 48_000, None);
+            schedule.advance(ts);
+            schedule.navigation_probe = probe;
+            AacTiming { ts, recover_until: None, live_until: None, schedule: Some(schedule),
+                rtp_generation: Some(1), playback_generation: None, auxiliary: AuxiliaryPcm::None }
+        };
+        input.prepare(&[1; AU_SAMPLES / 2], block(0, Some(10)), &mut ready);
+        input.prepare(&[2; AU_SAMPLES / 2], block(512, Some(20)), &mut ready);
+        let mixed = input.submitted.pop_front().unwrap();
+        assert_eq!(mixed.ts, 0);
+        assert_eq!(mixed.schedule.unwrap().navigation_probe, None);
+        input.prepare(&[3; AU_SAMPLES / 2], block(1024, Some(20)), &mut ready);
+        input.prepare(&[4; AU_SAMPLES / 2], block(1536, Some(20)), &mut ready);
+        let fresh = input.submitted.pop_front().unwrap();
+        assert_eq!(fresh.ts, 1024);
+        assert_eq!(fresh.schedule.unwrap().navigation_probe, Some(20));
     }
 
     #[test]

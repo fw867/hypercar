@@ -8,6 +8,7 @@ import android.view.Surface;
 import android.view.MotionEvent;
 import io.github.hypercar.spike.ICallAudioRoute;
 import io.github.hypercar.spike.IMapCardTouchAdmission;
+import io.github.hypercar.spike.IPlaybackMediaRefreshAdmission;
 
 interface ISpikeShell {
     /** 返回 "OK id=<n> flags=0x<hex>" 或 "ERR ..."。 */
@@ -98,4 +99,7 @@ interface ISpikeShell {
 
     /** Deliver a guarded AMap activity intent directly to ActivityManager. */
     String startAmapActivity(int displayId, int layout, int entry, IMapCardTouchAdmission admission);
+
+    /** Queue one recorder refresh on the media reader of this capture owner. */
+    boolean requestPlaybackMediaRefresh(IBinder owner, IPlaybackMediaRefreshAdmission admission);
 }

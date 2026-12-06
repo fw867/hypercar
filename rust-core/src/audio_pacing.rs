@@ -24,6 +24,17 @@ pub(crate) struct DroppedFrames {
 pub(crate) struct MediaQueueTrace {
     batches: VecDeque<MediaBatch>,
     frames: usize,
+    previous_input: Option<InputTime>,
+}
+
+#[derive(Clone, Copy)]
+struct InputTime { arrival: Instant, capture_nanos: Option<u64> }
+
+impl InputTime {
+    fn since(self, since_ns: u64) -> bool {
+        crate::timing::monotonic_at(self.arrival) >= since_ns
+            && self.capture_nanos.is_none_or(|capture| capture >= since_ns)
+    }
 }
 
 struct MediaBatch {
@@ -31,6 +42,7 @@ struct MediaBatch {
     capture_nanos: Option<u64>,
     remaining: usize,
     consumed: usize,
+    previous_input: Option<InputTime>,
 }
 
 impl MediaQueueTrace {
@@ -69,8 +81,14 @@ impl MediaQueueTrace {
         debug_assert!(self.frames >= queued_before);
         self.remove_front(self.frames - queued_before, None);
         if appended > 0 {
-            self.batches.push_back(MediaBatch { arrival, capture_nanos, remaining: appended, consumed: 0 });
+            self.batches.push_back(MediaBatch { arrival, capture_nanos, remaining: appended, consumed: 0,
+                previous_input: self.previous_input });
             self.frames += appended;
+        }
+        // Resampling can carry an endpoint from the preceding source batch.
+        // A push with no new output can still leave that endpoint buffered.
+        if appended > 0 || self.previous_input.is_none() {
+            self.previous_input = Some(InputTime { arrival, capture_nanos });
         }
         let old = self.remove_front(overflow, setup);
         dropped.media += overflow as u64;
@@ -86,6 +104,27 @@ impl MediaQueueTrace {
             let capture = batch.capture_nanos.map(|ns| ns + batch.consumed as u64 * 1_000_000_000 / u64::from(rate));
             (crate::timing::monotonic_at(batch.arrival), capture)
         })
+    }
+
+    /// Read the provenance of the next mixer batch without consuming scheduling data.
+    pub fn diagnostic_pcm_since(&self, queued: usize, mut frames: usize, since_ns: u64) -> bool {
+        if frames == 0 || frames > queued || queued > self.frames { return false; }
+        let mut skip = self.frames - queued;
+        for batch in &self.batches {
+            if skip >= batch.remaining {
+                skip -= batch.remaining;
+                continue;
+            }
+            if crate::timing::monotonic_at(batch.arrival) < since_ns
+                || batch.capture_nanos.is_some_and(|capture| capture < since_ns)
+                || batch.previous_input.is_some_and(|input| !input.since(since_ns)) {
+                return false;
+            }
+            frames = frames.saturating_sub(batch.remaining - skip);
+            if frames == 0 { return true; }
+            skip = 0;
+        }
+        false
     }
 }
 
@@ -357,6 +396,22 @@ pub(crate) fn missed_source_frames(scheduled: tokio::time::Instant, now: tokio::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nav_media_pcm_ignores_old_queue_head_capture_and_resampler_boundary() {
+        let mut fifo = MediaQueueTrace::default();
+        let mut drops = DroppedFrames::default();
+        let now = Instant::now();
+        let cutoff = crate::timing::monotonic_nanos().saturating_add(1_000_000_000);
+        let fresh = now + Duration::from_secs(2);
+        fifo.observe_timed_push(0, 32, 0, fresh, Some(cutoff - 1), None, &mut drops);
+        fifo.observe_timed_push(32, 32, 0, fresh, Some(cutoff + 10), None, &mut drops);
+        fifo.observe_timed_push(64, 32, 0, fresh, Some(cutoff + 20), None, &mut drops);
+        assert!(!fifo.diagnostic_pcm_since(96, 32, cutoff));
+        assert!(!fifo.diagnostic_pcm_since(64, 32, cutoff));
+        assert!(fifo.diagnostic_pcm_since(32, 32, cutoff));
+        assert_eq!(fifo.frames, 96);
+    }
 
     #[test]
     fn queue_head_capture_advances_when_playback_or_recovery_removes_samples() {
