@@ -1414,9 +1414,10 @@ class WifiIap2ProtocolTest {
         val request = Iap2Csm.param(0, byteArrayOf()) + Iap2Csm.param(1, byteArrayOf())
         val source = Iap2Csm.u16(0, 1800) + Iap2Csm.u8(1, 1)
         assertTrue(car.message(0xae03, source).isEmpty())
-        val reply = car.message(0xae00, request).single()
-        assertEquals(0xae01, reply.messageId)
-        assertArrayEquals(Iap2Csm.u16(0, 1500) + Iap2Csm.u8(1, 1), reply.body)
+        val replies = car.message(0xae00, request)
+        assertEquals(listOf(0xae01, 0xae01), replies.map { it.messageId })
+        assertArrayEquals(Iap2Csm.u16(0, 1500), replies[0].body)
+        assertArrayEquals(Iap2Csm.u8(1, 1), replies[1].body)
         assertTrue(car.message(0xae00, request).isEmpty())
         assertTrue(car.message(0xae03, source).isEmpty())
         assertTrue(car.message(0xae03, Iap2Csm.u8(1, 2)).isEmpty())
@@ -4180,7 +4181,7 @@ class WifiIap2ProtocolTest {
         assertTrue(car.message(0x4e03, Iap2Csm.u16(0, 9)).isEmpty())
     }
 
-    @Test fun wifiPowerCoalescesPartialSourceUpdatesWithoutLosingFields() {
+    @Test fun wifiPowerReportsEachPartialSourceUpdateWithoutLosingFields() {
         val car = Car()
         car.ready()
         car.message(0xae00, Iap2Csm.param(0, byteArrayOf()) + Iap2Csm.param(1, byteArrayOf()))
@@ -4189,10 +4190,11 @@ class WifiIap2ProtocolTest {
         fun update(field: ByteArray) =
             packet(0x40, ++car.sequence, car.ack, car.controlSession, Iap2Csm.encode(0xae03, field))
 
-        val reply = messages(car.feed(update(current) + update(charging))).single()
+        val replies = messages(car.feed(update(current) + update(charging)))
 
-        assertEquals(0xae01, reply.messageId)
-        assertArrayEquals(current + charging, reply.body)
+        assertEquals(listOf(0xae01, 0xae01), replies.map { it.messageId })
+        assertArrayEquals(current, replies[0].body)
+        assertArrayEquals(charging, replies[1].body)
     }
 
     @Test fun wifiCallReplyRechecksPublishedStateAtNativeFirstWrite() {

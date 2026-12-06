@@ -64,14 +64,12 @@ internal class Iap2StatusSubscriptions(
         clearCommunicationsSubscription()
         phoneLists.stop()
     }
-    private var separatePowerUpdates = false
     private var mgu = false
     @Volatile private var suppressLibraryUpdates = wifi && toyotaWildlander && confirmedToyotaRoute
     private var libraryDiagnostics = 0
 
     fun identify(model: String?, manufacturer: String?) {
         val bmw = manufacturer.equals("BMW Group", ignoreCase = true)
-        separatePowerUpdates = bmw && model.equals("MGU-55-BMW", ignoreCase = true)
         mgu = bmw && (model.equals("MGU", ignoreCase = true) || model?.startsWith("MGU-", ignoreCase = true) == true)
     }
 
@@ -414,10 +412,8 @@ internal class Iap2StatusSubscriptions(
     }
 
     private fun powerReplies(values: List<ByteArray>, emptyReply: Boolean = false): List<Iap2Csm.Frame> {
-        // MGU-55 on both transports expects one message per available field.
-        if (separatePowerUpdates) return values.map { Iap2Csm.Frame(0xae01, it) }
-        if (values.isEmpty() && !emptyReply) return emptyList()
-        return listOf(Iap2Csm.Frame(0xae01, values.fold(byteArrayOf()) { body, value -> body + value }))
+        if (values.isEmpty() && emptyReply) return listOf(Iap2Csm.Frame(0xae01, byteArrayOf()))
+        return values.map { Iap2Csm.Frame(0xae01, it) }
     }
 
     private fun clearPowerSubscription() {

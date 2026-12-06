@@ -1,10 +1,11 @@
 //! Loopback receiver tests exercising Controller, resource ACKs and real Opus UDP.
 use super::{Controller,Input,MainCommand,Session};
+use crate::audio_diagnostics::PortRefusal;
 use crate::call_audio::OfferResult;
 use crate::{airplay::{AirplayParams,AudioCodec,SocketProvider},aux_setup::Kind,bplist::{self,Value},modes::Modes,rtsp::{RtspChannel,RtspMessage},speech_resource::SpeechResource};
-use std::{collections::VecDeque,sync::{Arc,atomic::{AtomicBool, Ordering}},time::Duration};
+use std::{collections::VecDeque,sync::{Arc,atomic::{AtomicBool, Ordering}},time::{Duration,Instant}};
 use parking_lot::Mutex;
-use tokio::{net::{TcpListener,TcpStream,UdpSocket},sync::mpsc,io::{AsyncReadExt,AsyncWriteExt}};
+use tokio::{net::{TcpListener,TcpStream,UdpSocket},sync::{mpsc,watch},io::{AsyncReadExt,AsyncWriteExt}};
 
 struct Factory { receive: bool }
 impl SocketProvider for Factory {
@@ -983,6 +984,144 @@ async fn id9_unborrow_only_switches_after_usable_setup_and_then_records() {
 }
 
 #[tokio::test]
+async fn committed_phone_take_recovers_by_actual_stream_and_receiver_policy() {
+    for (profile, codec, desktop, rebuild) in [
+        ("auto", AudioCodec::Aac, false, true),
+        ("bmw_id85", AudioCodec::Aac441, false, true),
+        ("bmw_id85", AudioCodec::Aac, false, true),
+        ("bmw_id6", AudioCodec::Aac, false, false),
+        ("mercedes_mbux", AudioCodec::Aac, false, false),
+        ("auto", AudioCodec::Aac, true, false),
+        ("auto", AudioCodec::Pcm, false, false),
+        ("auto", AudioCodec::BufferedAac, false, false),
+    ] {
+        let (mut f, _refusal) = if profile == "bmw_id85" && codec == AudioCodec::Aac {
+            let (fixture, refusal) = mgu103_recovery_fixture().await;
+            (fixture, Some(refusal))
+        } else {
+            (Fixture::with_codec(codec, |params, _| {
+                params.head_unit_profile = profile.into();
+                params.desktop_receiver = desktop;
+            }).await, None)
+        };
+        let session = f.controller.session.clone();
+        session.control.buffered_ownership.publish(true);
+        let take = Value::dict(vec![("type", Value::str("changeModes")), ("params", Value::dict(vec![("resources",
+            Value::array(vec![Value::dict(vec![
+                ("resourceID", Value::int(2)), ("transferType", Value::int(1)),
+                ("transferPriority", Value::int(500)), ("takeConstraint", Value::int(500)),
+                ("borrowConstraint", Value::int(100)),
+            ])]))]))]);
+        assert!(session.resource.modes.lock().response(&take, &session.receiver_audio_generation).unwrap().receiver_audio_take == Some(true));
+        session.control.buffered_ownership.publish_with_gate(&session.resource.owned, false);
+        let resource = crate::audio_resource::AudioResource {
+            receiver_audio_generation: session.receiver_audio_generation.clone(), control: session.control.clone(),
+            modes: session.resource.modes.clone(), owned: session.resource.owned.clone(), serial: session.resource.serial(),
+        };
+        let intent = crate::audio_resource::PlaybackIntent::play(&resource.receiver_audio_generation);
+        let input = f.input.clone();
+        let claim = tokio::spawn(async move {
+            assert!(resource.request(intent).await);
+            input.media_granted();
+            resource
+        });
+        let (request, _) = f.request("modesChanged").await;
+        assert!(!session.resource.owned.load(Ordering::Acquire));
+        assert!(tokio::time::timeout(Duration::from_millis(40), f.peer.read_u8()).await.is_err());
+        f.ack(&request, None).await;
+        let resource = claim.await.unwrap();
+        if rebuild {
+            let (setup, offer) = f.request("setup:102:media").await;
+            let stream = &offer.get("streams").unwrap().as_array().unwrap()[0];
+            assert_ne!(stream.get("streamConnectionID").unwrap().as_int(), Some(42));
+            assert_eq!(stream.get("audioFormat").unwrap().as_int(), Some(if codec == AudioCodec::Aac441 {1 << 22} else {1 << 23}));
+            f.setup_reply(&setup, &offer).await;
+            let (record, _) = f.request("record").await;
+            assert!(f.commands.try_recv().is_err());
+            f.ack(&record, None).await;
+            assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("replace"));
+        }
+        assert!(!resource.request(intent).await, "ordinary playback cannot claim again");
+        f.input.media_granted();
+        assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read_u8()).await.is_err(), "unexpected recovery for {profile} {codec:?}");
+        assert!(f.commands.try_recv().is_err());
+        f.stopped().await;
+    }
+}
+
+#[tokio::test]
+async fn declared_aac_restarts_inside_the_recorded_session() {
+    for (profile, model) in [
+        ("bmw_id85", "MGU-55"), ("bmw_id85", "MGU-103-F"),
+        ("bmw_id9", "IDC23-G68-BMW-25-07"),
+    ] {
+        for retake_during_setup in [false, true] {
+            check_local_aac_restart(profile, model, retake_during_setup).await;
+        }
+    }
+}
+
+async fn check_local_aac_restart(profile: &str, model: &str, retake_during_setup: bool) {
+    let mut f = Fixture::with_codec(AudioCodec::Aac, |p, info| {
+        p.head_unit_profile = profile.into();
+        let Value::Dict(fields) = info else { unreachable!() };
+        fields.push((Value::str("model"), Value::str(model)));
+        if profile.starts_with("bmw_") { fields.push((Value::str("manufacturer"), Value::str("BMW Group"))); }
+        let formats = fields.iter_mut().find(|(k, _)| k.as_str() == Some("audioFormats")).unwrap();
+        formats.1 = Value::array(vec![Value::dict(vec![
+            ("type", Value::int(102)), ("audioType", Value::str("media")),
+            ("audioOutputFormats", Value::int(1 << 23)),
+        ])]);
+    }).await;
+    let session = f.controller.session.clone();
+    session.control.set_session_uri(crate::rtsp_uri::SessionUri::new("127.0.0.1", 42).unwrap()).unwrap();
+    {
+        let mut pipeline = session.params.pipeline.lock();
+        pipeline.record_accepted = true;
+        pipeline.control_trace_id = Some(session.control.trace_id());
+        if model == "MGU-103-F" {
+            pipeline.main_audio_feedback.as_mut().unwrap().port_refusal = Some(tokio::sync::watch::channel(None).1);
+        }
+    }
+    {
+        let modes = session.resource.modes.lock();
+        session.control.note_main_audio_return(modes.media_rebuild_epoch().unwrap());
+    }
+    f.input.media_granted();
+    let (teardown, body) = f.request("teardown:102").await;
+    assert_eq!(teardown.first_line, "TEARDOWN rtsp://127.0.0.1/42 RTSP/1.0");
+    assert_type102_teardown(&body);
+    assert_eq!(f.commands.try_recv().unwrap(), "retire rejected");
+    assert!(tokio::time::timeout(Duration::from_millis(40), f.peer.read_u8()).await.is_err());
+    f.ack(&teardown, None).await;
+    let (setup, offer) = f.request("setup:102:media").await;
+    assert_eq!(setup.first_line, "SETUP rtsp://127.0.0.1/42 RTSP/1.0");
+    let id = offer.get("streams").unwrap().as_array().unwrap()[0].get("streamConnectionID").unwrap().as_int();
+    assert_ne!(id, Some(42));
+    assert!(f.commands.try_recv().is_err());
+    if retake_during_setup {
+        let take = Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
+            ("resourceID", Value::int(2)), ("transferType", Value::int(1)), ("transferPriority", Value::int(500)),
+            ("takeConstraint", Value::int(500)), ("borrowConstraint", Value::int(100)),
+        ])]))]);
+        assert!(session.resource.modes.lock().change(&take));
+    }
+    f.setup_reply(&setup, &offer).await;
+    if retake_during_setup {
+        let (cleanup, body) = f.request("teardown:102").await;
+        assert_type102_teardown(&body);
+        f.ack(&cleanup, None).await;
+    } else {
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("replace"));
+    }
+    assert!(session.params.pipeline.lock().record_accepted);
+    f.input.media_granted();
+    assert!(tokio::time::timeout(Duration::from_millis(100), f.peer.read_u8()).await.is_err());
+    assert!(f.commands.try_recv().is_err());
+    f.stopped().await;
+}
+
+#[tokio::test]
 async fn call_media_restore_consumes_the_same_unborrow_as_realtime_rebuild() {
     use std::sync::atomic::Ordering;
     let mut f = id9_aac_fixture().await;
@@ -1055,10 +1194,39 @@ async fn pending_id9_record(f: &mut Fixture, generation: u64) -> RtspMessage {
 }
 
 #[tokio::test]
-async fn mgu103_retires_only_failed_aac_after_rejected_unborrow_setup() {
-    let (mut f, refusal) = mgu103_recovery_fixture().await;
+async fn realtime_aac_port_refusal_tracking_follows_receiver_policy_without_model_matching() {
+    for (profile, codec, desktop, track) in [
+        ("auto", AudioCodec::Aac, false, true),
+        ("bmw_id85", AudioCodec::Aac, false, true),
+        ("bmw_id9", AudioCodec::Aac441, false, true),
+        ("bmw_id6", AudioCodec::Aac, false, false),
+        ("mercedes_mbux", AudioCodec::Aac, false, false),
+        ("auto", AudioCodec::Aac, true, false),
+        ("auto", AudioCodec::Pcm, false, false),
+    ] {
+        let mut f = Fixture::with_codec(codec, |p, info| {
+            p.head_unit_profile = profile.into();
+            p.desktop_receiver = desktop;
+            let Value::Dict(fields) = info else { unreachable!() };
+            fields.push((Value::str("model"), Value::str("Generic head unit")));
+        }).await;
+        let session = f.controller.session.clone();
+        let setup = tokio::spawn(async move {
+            crate::airplay::negotiate_realtime_audio(&session.control, &session.factory, Some(&session.shared),
+                &session.params, desktop, &session.info, codec, None).await.unwrap().feedback_source().unwrap().port_refusal.is_some()
+        });
+        let (request, offer) = f.request(if codec == AudioCodec::Pcm { "setup:100:media" } else { "setup:102:media" }).await;
+        f.setup_reply(&request, &offer).await;
+        assert_eq!(setup.await.unwrap(), track, "{profile} {codec:?} desktop={desktop}");
+        f.stopped().await;
+    }
+}
+
+#[tokio::test]
+async fn generic_receiver_retires_only_failed_aac_after_rejected_unborrow_setup() {
+    let (mut f, refusal) = aac_recovery_fixture("Generic head unit", true).await;
     reject_mgu103_aac_replacement(&mut f, 1).await;
-    refusal.send_replace(Some(std::time::Instant::now()));
+    report_current_port_refusal(&refusal);
     let (cleanup, body) = f.request("teardown:102").await;
     assert_type102_teardown(&body);
     assert_eq!(f.commands.try_recv().unwrap(), "retire rejected");
@@ -1074,20 +1242,32 @@ async fn mgu103_retires_only_failed_aac_after_rejected_unborrow_setup() {
 }
 
 #[tokio::test]
-async fn mgu103_keeps_old_aac_without_a_port_refusal_from_this_return() {
-    let (mut f, refusal) = mgu103_recovery_fixture().await;
-    refusal.send_replace(Some(std::time::Instant::now() - Duration::from_secs(2)));
-    reject_mgu103_aac_replacement(&mut f, 1).await;
-    assert!(tokio::time::timeout(Duration::from_millis(1600), f.peer.read_u8()).await.is_err());
-    assert!(f.commands.try_recv().is_err());
-    f.stopped().await;
+async fn aac_replacement_keeps_old_stream_unless_both_failure_signals_match() {
+    for (status, delay, generation) in [
+        (400, Duration::from_secs(2), 0),
+        (400, Duration::ZERO, 1),
+        (451, Duration::ZERO, 0),
+    ] {
+        let (mut f, refusal) = aac_recovery_fixture("Generic head unit", true).await;
+        let control = &f.controller.session.control;
+        control.audio_unborrow_generation.store(1, Ordering::Release);
+        control.audio_unborrow_wake.notify_one();
+        for _ in 0..2 {
+            let (setup, _) = f.request("setup:102:media").await;
+            f.reject(&setup, status).await;
+        }
+        refusal.send_replace(Some(PortRefusal { at: Instant::now() - delay, generation }));
+        assert!(tokio::time::timeout(Duration::from_millis(1600), f.peer.read_u8()).await.is_err());
+        assert!(f.commands.try_recv().is_err());
+        f.stopped().await;
+    }
 }
 
 #[tokio::test]
 async fn mgu103_waits_for_cleanup_ack_before_reopening_even_on_a_new_return() {
     let (mut f, refusal) = mgu103_recovery_fixture().await;
     reject_mgu103_aac_replacement(&mut f, 1).await;
-    refusal.send_replace(Some(std::time::Instant::now()));
+    report_current_port_refusal(&refusal);
     let stream_not_found = |kind| Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
         ("type", Value::int(kind)), ("status", Value::int(-6727)),
     ])]))]);
@@ -1118,7 +1298,7 @@ async fn mgu103_waits_for_cleanup_ack_before_reopening_even_on_a_new_return() {
 async fn mgu103_cleans_failed_replacements_before_retry_and_after_exhaustion() {
     let (mut f, refusal) = mgu103_recovery_fixture().await;
     reject_mgu103_aac_replacement(&mut f, 1).await;
-    refusal.send_replace(Some(std::time::Instant::now()));
+    report_current_port_refusal(&refusal);
     let (cleanup, _) = f.request("teardown:102").await;
     f.ack(&cleanup, None).await;
     for _ in 0..2 {
@@ -1147,7 +1327,7 @@ async fn mgu103_cleans_failed_replacements_before_retry_and_after_exhaustion() {
 async fn mgu103_releases_main_transition_between_network_steps() {
     let (mut f, refusal) = mgu103_recovery_fixture().await;
     reject_mgu103_aac_replacement(&mut f, 1).await;
-    refusal.send_replace(Some(std::time::Instant::now()));
+    report_current_port_refusal(&refusal);
     let (cleanup, _) = f.request("teardown:102").await;
     f.ack(&cleanup, None).await;
     let (setup, offer) = f.request("setup:102:media").await;
@@ -1418,20 +1598,42 @@ async fn mgu103_takeover_retries_failed_type_cleanup_while_paused() {
     f.stopped().await;
 }
 
-async fn mgu103_recovery_fixture() -> (Fixture, tokio::sync::watch::Sender<Option<std::time::Instant>>) {
+async fn mgu103_recovery_fixture() -> (Fixture, watch::Sender<Option<PortRefusal>>) {
+    aac_recovery_fixture("MGU-103-F", false).await
+}
+
+async fn aac_recovery_fixture(model: &str, declares_aac: bool) -> (Fixture, watch::Sender<Option<PortRefusal>>) {
     let f = Fixture::with_codec(AudioCodec::Aac, |p, info| {
         let Value::Dict(fields) = info else { panic!("fixture /info must be a dictionary"); };
-        fields.push((Value::str("model"), Value::str("MGU-103-F")));
-        p.pipeline.lock().main_audio_stream_type = Some(102);
+        fields.push((Value::str("model"), Value::str(model)));
+        if declares_aac {
+            p.head_unit_profile = "auto".into();
+            let formats = fields.iter_mut().find(|(key, _)| key.as_str() == Some("audioFormats")).unwrap();
+            formats.1 = Value::array(vec![Value::dict(vec![
+                ("type", Value::int(102)), ("audioType", Value::str("media")),
+                ("audioOutputFormats", Value::int(1 << 23)),
+            ])]);
+        }
+        let mut pipeline = p.pipeline.lock();
+        pipeline.main_audio_stream_type = Some(102);
+        pipeline.record_accepted = declares_aac;
     }).await;
+    f.controller.session.control.buffered_ownership.publish(true);
     let (refusal, observations) = tokio::sync::watch::channel(None);
-    f.controller.session.params.pipeline.lock().main_audio_feedback = Some(crate::audio_diagnostics::FeedbackSource {
+    let mut pipeline = f.controller.session.params.pipeline.lock();
+    pipeline.control_trace_id = Some(f.controller.session.control.trace_id());
+    pipeline.main_audio_feedback = Some(crate::audio_diagnostics::FeedbackSource {
         target: crate::audio_diagnostics::ClockTarget {
             rtsp: f.controller.session.control.trace_id(), stream_id: 42, stream_type: 102, rate: 48_000,
         },
         high_accuracy: false, position: std::sync::Weak::new(), port_refusal: Some(observations),
     });
+    drop(pipeline);
     (f, refusal)
+}
+
+fn report_current_port_refusal(refusal: &watch::Sender<Option<PortRefusal>>) {
+    refusal.send_replace(Some(PortRefusal { at: Instant::now(), generation: 0 }));
 }
 
 async fn reject_mgu103_aac_replacement(f: &mut Fixture, generation: u64) {

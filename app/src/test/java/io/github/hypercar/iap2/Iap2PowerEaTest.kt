@@ -29,24 +29,28 @@ class Iap2PowerEaTest {
   session.restartLink()
   assertTrue(session.drain(5000).isEmpty())
  }
- @Test fun mgu55ReportsEachRequestedPowerFieldSeparatelyAfterAuthentication() {
-  var reads = 0
-  val s = Iap2StatusSubscriptions(power = { reads++; Iap2Power(true, 2, 73) })
-  s.identify("MGU-55-BMW", "BMW Group")
-  val request = Iap2Csm.Frame(0xae00, listOf(0,1,4,5,6).fold(byteArrayOf()) { acc, id ->
-   acc + Iap2Csm.param(id, byteArrayOf())
-  })
-  s.handle(request)
-  assertTrue(s.drain().isEmpty())
-  s.authenticated()
-  val replies = s.drain()
-  assertEquals(1, reads)
-  assertEquals(listOf(0xae01,0xae01,0xae01), replies.map { it.messageId })
-  assertArrayEquals(Iap2Csm.u8(4,1), replies[0].body)
-  assertArrayEquals(Iap2Csm.u8(5,2), replies[1].body)
-  assertArrayEquals(Iap2Csm.u16(6,73), replies[2].body)
-  s.reset(); s.authenticated(); s.handle(request)
-  assertEquals(1,s.drain().size)
+ @Test fun allReceiversReportRequestedPowerFieldsSeparatelyAfterAuthentication() {
+  for (wifi in listOf(false, true)) {
+   var reads = 0
+   val s = Iap2StatusSubscriptions(wifi = wifi, power = { reads++; Iap2Power(true, 2, 73) })
+   s.identify("Generic receiver", null)
+   val request = Iap2Csm.Frame(0xae00, listOf(0, 1, 4, 5, 6).fold(byteArrayOf()) { body, id ->
+    body + Iap2Csm.param(id, byteArrayOf())
+   })
+   s.handle(request)
+   assertTrue(s.drain().isEmpty())
+   s.authenticated()
+   val replies = s.drain()
+   assertEquals(1, reads)
+   assertEquals(listOf(0xae01, 0xae01, 0xae01), replies.map { it.messageId })
+   assertArrayEquals(Iap2Csm.u8(4, 1), replies[0].body)
+   assertArrayEquals(Iap2Csm.u8(5, 2), replies[1].body)
+   assertArrayEquals(Iap2Csm.u16(6, 73), replies[2].body)
+   s.reset()
+   s.authenticated()
+   s.handle(request)
+   assertEquals(3, s.drain().size)
+  }
  }
  @Test fun eaRequestUsesNumericSessionId() {
   val p=Iap2Csm.parseParams(Iap2Messages.eaOpenSession(10,258))
@@ -72,7 +76,8 @@ class Iap2PowerEaTest {
  @Test fun powerReturnsRequestedMeasuredFieldsWithU16LevelOnly() {
   val s=Iap2StatusSubscriptions(power={Iap2Power(true,2,73)});s.authenticated()
   s.handle(Iap2Csm.Frame(0xae00,(0..12).fold(byteArrayOf()){b,id->b+Iap2Csm.param(id,byteArrayOf())}))
-  assertArrayEquals(Iap2Csm.u8(4,1)+Iap2Csm.u8(5,2)+Iap2Csm.u16(6,73),s.drain().single().body)
+  val fields = s.drain().map { Iap2Csm.parseParams(it.body).single().id }
+  assertEquals(listOf(4, 5, 6), fields)
   s.handle(Iap2Csm.Frame(0xae00,Iap2Csm.param(6,byteArrayOf())))
   assertArrayEquals(Iap2Csm.u16(6,73),s.drain().single().body)
   s.handle(Iap2Csm.Frame(0xae00,byteArrayOf(0)))

@@ -62,11 +62,17 @@ impl AudioResource {
             };
             if !accepted { return false; }
             let mut current = self.modes.lock();
+            let previous = *self.control.buffered_ownership.subscribe().borrow();
             let committed = current.commit_audio_claim(epoch, &claim);
             // A successful local reclaim (including a fresh MEDIA_INIT) cancels a pending car Take.
             if committed { crate::emit_receiver_audio_take(false); }
             // Event dispatch may have received another take while the RTSP request was in flight.
             // Never restore a grant from an older arbitration epoch.
+            if committed && user_initiated && !previous.owned && previous.lost_at.is_some() && current.audio_can_send() {
+                let generation = self.control.note_main_audio_return(current.call_audio_epochs().1);
+                crate::emit_log(&format!("AUDIO-RESUME: RTSP#{} return={generation} event=phone_reclaimed_main_audio monoNs={}",
+                    self.control.trace_id(), crate::timing::monotonic_nanos()));
+            }
             self.control.buffered_ownership.publish_with_gate(&self.owned, current.audio_can_send());
             crate::emit_log(&format!("AUDIO-RESOURCE: committed={committed} {}; receiver audibility unconfirmed", current.diagnostics()));
             if committed || current.audio_change_epoch() != audio_epoch || attempt == 1 { return committed; }
@@ -77,7 +83,7 @@ impl AudioResource {
     }
 }
 
-fn response_accepted(status: u16, body: &[u8]) -> bool {
+pub(crate) fn response_accepted(status: u16, body: &[u8]) -> bool {
     if status != 200 { return false; }
     if body.is_empty() { return true; }
     let Ok(value) = bplist::parse(body) else { return false; };
@@ -152,16 +158,21 @@ mod tests {
     #[tokio::test]
     async fn audio_gate_waits_for_acceptance_and_never_commits_over_a_new_receiver_take() {
         use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}};
-        for (status, retake, screen_only) in [(200, false, false), (403, false, false), (200, true, false), (200, false, true), (0, false, false)] {
+        for (status, retake, screen_only, previously_owned) in [
+            (200, false, false, true), (403, false, false, true), (200, true, false, true),
+            (200, false, true, true), (0, false, false, true), (200, false, false, false),
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
             let (mut peer, _) = listener.accept().await.unwrap();
             let (r,w) = socket.into_split();
             let (control, _) = RtspChannel::spawn(r,w,None);
             let modes = Arc::new(Mutex::new(Modes::initial()));
+            control.buffered_ownership.publish(previously_owned);
             assert!(modes.lock().change(&receiver_take()));
+            control.buffered_ownership.publish(false);
             let owned = Arc::new(AtomicBool::new(false));
-            let resource = AudioResource { receiver_audio_generation: Arc::default(), control, modes: modes.clone(), owned: owned.clone(), serial:Arc::new(tokio::sync::Mutex::new(())) };
+            let resource = AudioResource { receiver_audio_generation: Arc::default(), control: control.clone(), modes: modes.clone(), owned: owned.clone(), serial:Arc::new(tokio::sync::Mutex::new(())) };
             let task = tokio::spawn(async move { resource.request(PlaybackIntent::Play(0)).await });
             let mut buffer = Vec::new();
             let request = tokio::time::timeout(std::time::Duration::from_secs(1), async {
@@ -174,10 +185,12 @@ mod tests {
             }).await.unwrap();
             assert!(!owned.load(Ordering::Acquire));
             assert!(!modes.lock().audio_owned());
+            assert_eq!(control.audio_unborrow_generation.load(Ordering::Acquire), 0);
             if status == 0 {
                 task.await.unwrap();
                 assert!(!owned.load(Ordering::Acquire));
                 assert!(!modes.lock().audio_owned());
+                assert_eq!(control.audio_unborrow_generation.load(Ordering::Acquire), 0);
                 continue;
             }
             if retake { assert!(modes.lock().change(&receiver_take())); }
@@ -208,6 +221,13 @@ mod tests {
             task.await.unwrap();
             assert_eq!(owned.load(Ordering::Acquire), status == 200 && !retake);
             assert_eq!(modes.lock().audio_owned(), status == 200 && !retake);
+            let expected = u64::from(status == 200 && !retake && previously_owned);
+            assert_eq!(control.audio_unborrow_generation.load(Ordering::Acquire), expected);
+            if expected != 0 {
+                let media_epoch = modes.lock().media_rebuild_epoch().unwrap();
+                assert!(control.main_audio_return_is_current(expected, media_epoch));
+                assert!(!control.main_audio_return_is_current(expected, media_epoch.wrapping_add(1)));
+            }
             if screen_only { assert!(!modes.lock().screen_owned()); }
         }
     }

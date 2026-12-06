@@ -69,7 +69,7 @@ CarLetter 接收端的音频处理见[音频](AUDIO.md)。
 
 ## 林肯
 
-林肯通用以航海家延锋伟世通 SYNC4 为蓝本。根据两份 iPhone 抓包，手机收到 `0x5703` 后会发含有线和无线两组的 `0x4300`。车机声明支持 `0x4E0E` 时，紧随其后报告同一组蓝牙和有线标识，再等 `0x4301`。端口和 IP 采用本轮声明，端口缺失时尝试 7000。新档案仍待实车验证。 [林肯航海家抓包与反馈](https://github.com/fw867/hypercar/issues/221)
+林肯通用以航海家延锋伟世通 SYNC4 为蓝本。参考 iPhone 抓包，蓝牙握手中收到顺序完整的 `0x1D01`、`0xAA06`、`0xAA01` 或 `0xAA03` 时，最多等待 100 ms 让下一条业务帧携带 ACK。对端协商的确认期限更短时按该期限补发裸 ACK。重复包和序号缺口仍立即确认，发出 `0xAA05` 后恢复普通 ACK。收到 `0x5703` 后发送含有线和无线两组的 `0x4300`。车机声明支持 `0x4E0E` 时，紧随其后报告蓝牙和有线标识，再等 `0x4301`。端口和 IP 采用本轮声明，端口缺失时尝试 7000。ACK 时序仍待实车对照。 [林肯航海家抓包与反馈](https://github.com/fw867/hypercar/issues/221)
 
 入网可复用系统已连的同名热点，或使用系统局域网请求取得的句柄。Shizuku 可补查系统隐藏的 SSID。没有 Shizuku 时，如果已授予精确位置且系统位置已开启，HyperCar 还会通过系统网络回调核对当前唯一 Wi-Fi 句柄与本轮蓝牙公布的 SSID。收到地址并确认本轮凭据仍有效后才绑定。 [Android 网络回调说明](https://developer.android.com/reference/android/net/ConnectivityManager.NetworkCallback#FLAG_INCLUDE_LOCATION_INFO)
 

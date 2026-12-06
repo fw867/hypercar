@@ -1,6 +1,7 @@
 //! Receiver feedback and retransmission of already sealed realtime main audio RTP.
 use crate::{bplist::{self, Value}, buffered_ownership::Ownership, emit_log, timing::monotonic_nanos};
 use parking_lot::Mutex;
+use std::os::fd::AsRawFd;
 use std::{collections::VecDeque, io, net::{IpAddr, SocketAddr}, sync::{Arc, Weak, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
 use tokio::{net::UdpSocket, sync::{mpsc, watch}};
 
@@ -160,7 +161,7 @@ impl ControlObserver {
     pub(crate) fn set_resend_active(&self, active: bool) { self.cache.set_active(active); }
 
     pub(crate) fn start(socket: Arc<UdpSocket>, label: String, ownership: watch::Receiver<Ownership>,
-        pcm: bool, peer_ip: Option<IpAddr>, port_refusal: Option<watch::Sender<Option<Instant>>>, resend_active: bool) -> Self {
+        pcm: bool, peer_ip: Option<IpAddr>, port_refusal: Option<Arc<UdpRefusals>>, resend_active: bool) -> Self {
         let local = socket.local_addr().map(|a| a.port()).ok();
         let peer = socket.peer_addr().map(|a| a.port()).ok();
         let source = if peer_ip.is_some() { "session_address" } else { "negotiated_endpoint" };
@@ -181,7 +182,7 @@ impl ControlObserver {
 }
 
 async fn observe_control(socket: Arc<UdpSocket>, peer_ip: Option<IpAddr>, label: String, requests: Arc<AtomicU64>,
-    cache: Arc<ResendCache>, totals: Arc<Mutex<ResendTotals>>, port_refusal: Option<watch::Sender<Option<Instant>>>,
+    cache: Arc<ResendCache>, totals: Arc<Mutex<ResendTotals>>, port_refusal: Option<Arc<UdpRefusals>>,
     log: impl Fn(&str)) {
     let period = Duration::from_secs(10);
     let mut summary = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -221,7 +222,9 @@ async fn observe_control(socket: Arc<UdpSocket>, peer_ip: Option<IpAddr>, label:
                     } else { other += 1; }
                 }
                 Err(error) => {
-                    observe_port_refusal(port_refusal.as_ref(), &error);
+                    if let Some(refusals) = &port_refusal {
+                        refusals.drain(&socket, &refusals.sent.lock());
+                    }
                     errors += 1;
                     if errors == 1 { log(&format!("AUDIO-RTCP: {label} receive error={error}")); }
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -235,11 +238,101 @@ async fn observe_control(socket: Arc<UdpSocket>, peer_ip: Option<IpAddr>, label:
     }
 }
 
-pub(crate) fn observe_port_refusal(port_refusal: Option<&watch::Sender<Option<Instant>>>, error: &io::Error) {
-    if error.kind() == io::ErrorKind::ConnectionRefused {
-        if let Some(port_refusal) = port_refusal {
-            port_refusal.send_replace(Some(Instant::now()));
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PortRefusal {
+    pub(crate) at: Instant,
+    pub(crate) generation: u64,
+}
+
+// Match an ICMP quote to a datagram actually sent by this socket. An errno
+// read during the next grant may still refer to a packet from the previous one.
+pub(crate) struct UdpRefusals {
+    sent: Mutex<VecDeque<SentDatagram>>,
+    signal: watch::Sender<Option<PortRefusal>>,
+    prefix_len: usize,
+}
+
+struct SentDatagram {
+    prefix: [u8; 20],
+    at: Instant,
+    generation: Option<u64>,
+}
+
+impl UdpRefusals {
+    pub(crate) fn enable(socket: &UdpSocket, prefix_len: usize,
+        signal: watch::Sender<Option<PortRefusal>>) -> Option<Self> {
+        let peer = socket.peer_addr().ok()?;
+        let (level, option) = if peer.ip().to_canonical().is_ipv4() {
+            (libc::IPPROTO_IP, libc::IP_RECVERR)
+        } else {
+            (libc::IPPROTO_IPV6, libc::IPV6_RECVERR)
+        };
+        let enabled = 1 as libc::c_int;
+        let status = unsafe {
+            libc::setsockopt(socket.as_raw_fd(), level, option, (&enabled as *const libc::c_int).cast(),
+                std::mem::size_of_val(&enabled) as libc::socklen_t)
+        };
+        (status == 0).then(|| Self { sent: Mutex::new(VecDeque::with_capacity(128)), signal, prefix_len })
+    }
+
+    pub(crate) fn send(&self, socket: &UdpSocket, packet: &[u8], generation: Option<u64>) -> io::Result<usize> {
+        let mut sent = self.sent.lock();
+        let result = socket2::SockRef::from(socket).send_with_flags(packet, libc::MSG_DONTWAIT);
+        if result.as_ref().is_ok_and(|size| *size == packet.len()) && packet.len() >= self.prefix_len {
+            let mut prefix = [0; 20];
+            prefix[..self.prefix_len].copy_from_slice(&packet[..self.prefix_len]);
+            if sent.len() == sent.capacity() { sent.pop_front(); }
+            sent.push_back(SentDatagram { prefix, at: Instant::now(), generation });
+        } else if result.is_err() {
+            self.drain(socket, &sent);
         }
+        result
+    }
+
+    fn drain(&self, socket: &UdpSocket, sent: &VecDeque<SentDatagram>) {
+        for _ in 0..8 {
+            let Some((quote, len, refused)) = read_udp_error(socket) else { break; };
+            if !refused || len < self.prefix_len { continue; }
+            let mut matches = sent.iter().filter(|packet| packet.prefix[..self.prefix_len] == quote[..self.prefix_len]);
+            let Some(packet) = matches.next().filter(|_| matches.next().is_none()) else { continue; };
+            let Some(generation) = packet.generation else { continue; };
+            let evidence = PortRefusal { at: packet.at, generation };
+            self.signal.send_if_modified(|latest| {
+                if latest.is_some_and(|previous| previous.at >= evidence.at) { return false; }
+                *latest = Some(evidence);
+                true
+            });
+        }
+    }
+}
+
+fn read_udp_error(socket: &UdpSocket) -> Option<([u8; 20], usize, bool)> {
+    // usize alignment satisfies cmsghdr on the supported Android and Linux ABIs.
+    let mut control = [0usize; 16];
+    let mut quote = [0; 20];
+    let mut iov = libc::iovec { iov_base: quote.as_mut_ptr().cast(), iov_len: quote.len() };
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut iov;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = std::mem::size_of_val(&control) as _;
+    unsafe {
+        let len = libc::recvmsg(socket.as_raw_fd(), &mut message, libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT);
+        if len < 0 { return None; }
+        let mut cmsg = libc::CMSG_FIRSTHDR(&message);
+        while !cmsg.is_null() && message.msg_flags & libc::MSG_CTRUNC == 0 {
+            let header = &*cmsg;
+            if matches!((header.cmsg_level, header.cmsg_type),
+                (libc::IPPROTO_IP, libc::IP_RECVERR) | (libc::IPPROTO_IPV6, libc::IPV6_RECVERR))
+                && header.cmsg_len >= libc::CMSG_LEN(std::mem::size_of::<libc::sock_extended_err>() as _) as _ {
+                let error = libc::CMSG_DATA(cmsg).cast::<libc::sock_extended_err>().read_unaligned();
+                let refused = error.ee_errno == libc::ECONNREFUSED as u32 &&
+                    matches!(error.ee_origin, libc::SO_EE_ORIGIN_ICMP | libc::SO_EE_ORIGIN_ICMP6);
+                return Some((quote, len as usize, refused));
+            }
+            cmsg = libc::CMSG_NXTHDR(&message, cmsg);
+        }
+        Some((quote, len as usize, false))
     }
 }
 
@@ -399,7 +492,7 @@ pub(crate) struct FeedbackSource {
     pub(crate) target: ClockTarget,
     pub(crate) high_accuracy: bool,
     pub(crate) position: Weak<RtpPosition>,
-    pub(crate) port_refusal: Option<watch::Receiver<Option<Instant>>>,
+    pub(crate) port_refusal: Option<watch::Receiver<Option<PortRefusal>>>,
 }
 
 pub(crate) struct FeedbackSnapshot {
@@ -784,24 +877,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connected_control_port_refusal_updates_only_its_stream() {
+    async fn quoted_control_refusal_keeps_the_original_send_time_and_grant() {
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let local = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         local.connect(peer.local_addr().unwrap()).await.unwrap();
         let ownership = crate::buffered_ownership::BufferedOwnership::default();
+        ownership.publish(true);
         let (refusal, mut observed) = watch::channel(None);
-        let _observer = ControlObserver::start(local.clone(), "AAC control test".into(),
-            ownership.subscribe(), false, None, Some(refusal), true);
-        let (unrelated, unrelated_observations) = watch::channel(None::<Instant>);
-        observe_port_refusal(Some(&unrelated), &io::Error::from(io::ErrorKind::WouldBlock));
-        assert_eq!(*unrelated_observations.borrow(), None);
-
+        let refusals = Arc::new(UdpRefusals::enable(&local, 20, refusal).unwrap());
         drop(peer);
-        let sent = Instant::now();
-        local.send(&[0x80, 84, 0, 0]).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1),
-            observed.wait_for(|at| at.is_some_and(|at| at >= sent))).await.unwrap().unwrap();
-        assert_eq!(*unrelated_observations.borrow(), None);
+        assert_eq!(refusals.send(&local, &[1; 20], Some(0)).unwrap(), 20);
+        let next_attempt = Instant::now();
+        ownership.publish(false);
+        ownership.publish(true);
+        let _observer = ControlObserver::start(local.clone(), "AAC control test".into(),
+            ownership.subscribe(), false, None, Some(refusals.clone()), true);
+        let first = *tokio::time::timeout(Duration::from_secs(1), observed.wait_for(Option::is_some))
+            .await.unwrap().unwrap();
+        let first = first.unwrap();
+        assert!(first.at <= next_attempt);
+        assert_eq!(first.generation, 0);
+
+        assert_eq!(refusals.send(&local, &[2; 20], None).unwrap(), 20);
+        assert!(tokio::time::timeout(Duration::from_millis(350), observed.changed()).await.is_err());
+        assert_eq!(refusals.send(&local, &[3; 20], Some(1)).unwrap(), 20);
+        let fresh = *tokio::time::timeout(Duration::from_secs(1),
+            observed.wait_for(|value| value.is_some_and(|refusal| refusal.generation == 1))).await.unwrap().unwrap();
+        assert!(fresh.unwrap().at >= next_attempt);
     }
 
     #[tokio::test]

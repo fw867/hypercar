@@ -4,6 +4,7 @@ use parking_lot::Mutex;
 use tokio::sync::{mpsc,oneshot,watch,Notify};
 use crate::{airplay::{AirplayParams,AudioCodec,RealtimeReplacementSetup,RealtimeSetupError,SocketProvider},audio_diagnostics::ClockTarget,audio_out::AudioOut,aux_setup::Kind,bplist::Value,rtsp::RtspChannel,speech_resource::SpeechResource};
 use crate::audio_pacing::StreamId;
+use crate::audio_diagnostics::PortRefusal;
 use crate::call_audio::OfferResult;
 use crate::nav_media_diagnostics::{CallFence, NavigationTeardown};
 use crate::mic_probe::{self, InputFormat, InputStream, ProbeControl};
@@ -963,18 +964,26 @@ impl Session {
             }
             let codec = *self.media_codec.lock();
             let Some(codec @ (AudioCodec::Aac | AudioCodec::Aac441)) = codec else { continue; };
-            let (stream_type, old_sender, pending, candidate) = {
+            let (stream_type, old_sender, pending, candidate, active_session) = {
                 let pipeline = self.params.pipeline.lock();
                 (pipeline.main_audio_stream_type, pipeline.main_audio_feedback.clone(), pipeline.rejected_audio_recovery,
-                    pipeline.pending_aac_replacement)
+                    pipeline.pending_aac_replacement,
+                    pipeline.record_accepted && pipeline.control_trace_id == Some(self.control.trace_id()))
             };
+            let local_restart = active_session && crate::airplay::declares_media(&self.info, codec)
+                && crate::airplay::uses_bmw_box_aac_restart(&self.params,
+                    crate::airplay::effective_desktop(&self.params, &self.info));
             if returned && input.playing_generation().is_none() && pending.is_none() && candidate.is_none() {
-                deferred_return = old_sender.as_ref().filter(|sender| sender.port_refusal.is_some())
+                deferred_return = old_sender.as_ref().filter(|sender| local_restart || sender.port_refusal.is_some())
                     .map(|sender| (generation, sender.target));
             }
             let grant = {
                 let modes = self.resource.modes.lock();
                 let Some(media_epoch) = modes.media_rebuild_epoch() else { continue; };
+                if (returned || deferred_return.is_some()) && !self.control.main_audio_return_is_current(generation, media_epoch) {
+                    deferred_return = None;
+                    continue;
+                }
                 MainAudioGrant {
                     modes: self.resource.modes.clone(),
                     generation: self.receiver_audio_generation.clone(),
@@ -987,16 +996,19 @@ impl Session {
             if let Some(pending) = pending {
                 deferred_return = None;
                 drop(transition);
-                self.recover_rejected_realtime(commands, codec, &grant, pending.retired, stop, input).await;
+                self.recover_rejected_realtime(commands, codec, &grant, pending.retired, stop, input, !local_restart).await;
                 continue;
             }
             if let Some(candidate) = candidate {
                 deferred_return = None;
+                // A delayed playback/grant wake can follow a successful switch.
+                // Keep the installed sender until playback pauses or a new return occurs.
+                if !returned && candidate.after_switch && input.playing_generation().is_some() { continue; }
                 if old_sender.as_ref().is_some_and(|sender| sender.target == candidate.active) {
                     let acknowledged = pause_realtime_for_recovery(commands, candidate.active, &grant).await;
                     drop(transition);
                     if acknowledged {
-                        self.recover_rejected_realtime(commands, codec, &grant, candidate.active, stop, input).await;
+                        self.recover_rejected_realtime(commands, codec, &grant, candidate.active, stop, input, true).await;
                     }
                 }
                 continue;
@@ -1010,10 +1022,25 @@ impl Session {
                 deferred_return = None;
                 continue;
             }
+            if local_restart {
+                if input.playing_generation().is_none() {
+                    deferred_return = Some((generation, old));
+                    continue;
+                }
+                deferred_return = None;
+                // Stop the old sender before a type-only TEARDOWN. Some receivers
+                // apply it to every stream of that type, regardless of the ID.
+                let paused = pause_realtime_for_recovery(commands, old, &grant).await;
+                drop(transition);
+                if paused {
+                    self.recover_rejected_realtime(commands, codec, &grant, old, stop, input, false).await;
+                }
+                continue;
+            }
             if let Some(refusals) = old_sender.port_refusal {
                 if let Some(playback_generation) = input.playing_generation().filter(|_| grant.is_current(&grant.modes.lock())) {
                     deferred_return = None;
-                    self.replace_mgu_aac(commands, codec, &grant, old, refusals, stop, input,
+                    self.replace_live_aac(commands, codec, &grant, old, refusals, stop, input,
                         playback_generation, transition).await;
                 } else {
                     deferred_return = Some((generation, old));
@@ -1067,13 +1094,20 @@ impl Session {
         Some(transition)
     }
 
-    async fn replace_mgu_aac(&self, commands: &mpsc::UnboundedSender<MainCommand>, codec: AudioCodec,
-        grant: &MainAudioGrant, old: ClockTarget, mut refusals: watch::Receiver<Option<Instant>>, stop: &Stop, input: &Input,
+    async fn replace_live_aac(&self, commands: &mpsc::UnboundedSender<MainCommand>, codec: AudioCodec,
+        grant: &MainAudioGrant, old: ClockTarget, mut refusals: watch::Receiver<Option<PortRefusal>>, stop: &Stop, input: &Input,
         generation: u64, transition: tokio::sync::MutexGuard<'_, MainAudioTransition>) {
-        let current = || grant.is_current(&grant.modes.lock()) && input.playing_generation() == Some(generation);
+        let ownership = self.control.buffered_ownership.subscribe();
+        let returned = *ownership.borrow();
+        if !returned.owned { return; }
+        let current = || {
+            let owner = *ownership.borrow();
+            owner.owned && owner.losses == returned.losses
+                && grant.is_current(&grant.modes.lock()) && input.playing_generation() == Some(generation)
+        };
         let rtsp = self.control.trace_id();
         let setup_started = Instant::now();
-        crate::emit_log(&format!("AUDIO-REBUILD: RTSP#{rtsp} MGU-103-F setup type=102 codec={codec:?}"));
+        crate::emit_log(&format!("AUDIO-REBUILD: RTSP#{rtsp} replacing live type=102 codec={codec:?}"));
         let mut output = match crate::airplay::negotiate_realtime_audio(
             &self.control, &self.factory, Some(&self.shared), &self.params, false, &self.info, codec,
             Some(RealtimeReplacementSetup { exclude_id: old.stream_id,
@@ -1082,8 +1116,9 @@ impl Session {
             Ok(output) => output,
             Err(RealtimeSetupError::Rejected(400)) => {
                 drop(transition);
-                let refused = matches!(tokio::time::timeout(Duration::from_millis(1500),
-                    refusals.wait_for(|at| at.is_some_and(|at| at >= setup_started))).await, Ok(Ok(_)));
+                let refused = matches!(tokio::time::timeout(Duration::from_millis(1500), refusals.wait_for(|refusal|
+                    refusal.is_some_and(|refusal| refusal.at >= setup_started && refusal.generation == returned.losses)
+                )).await, Ok(Ok(_)));
                 if !refused {
                     crate::emit_log(&format!("AUDIO-REBUILD: RTSP#{rtsp} no new port refusal; retaining old sender"));
                     return;
@@ -1092,7 +1127,7 @@ impl Session {
                 let acknowledged = pause_realtime_for_recovery(commands, old, grant).await;
                 drop(transition);
                 if acknowledged {
-                    self.recover_rejected_realtime(commands, codec, grant, old, stop, input).await;
+                    self.recover_rejected_realtime(commands, codec, grant, old, stop, input, true).await;
                 }
                 return;
             }
@@ -1118,7 +1153,7 @@ impl Session {
                 if commands.send(MainCommand::ReplaceRealtime {
                     output, grant: grant.clone(), replacement: RealtimeReplacement::Pending { pending, generation }, reply,
                 }).is_ok() && wait_for_main_command(installed).await.is_some() {
-                    crate::emit_log(&format!("AUDIO-REBUILD: RTSP#{rtsp} MGU-103-F RECORD confirmed; sender switched stream={} old_stream={} cleanup=deferred_until_pause",
+                    crate::emit_log(&format!("AUDIO-REBUILD: RTSP#{rtsp} RECORD confirmed; sender switched stream={} old_stream={} cleanup=deferred_until_pause",
                         pending.stream, old.stream_id));
                     return;
                 }
@@ -1135,7 +1170,8 @@ impl Session {
         match crate::airplay::record_session_with_timeout(&self.control, Duration::from_secs(2)).await {
             Ok(()) => true,
             Err(error) => {
-                crate::emit_log(&format!("AUDIO-REBUILD: MGU-103-F replacement RECORD failed stream={}: {error}", pending.stream));
+                crate::emit_log(&format!("AUDIO-REBUILD: RTSP#{} replacement RECORD failed stream={}: {error}",
+                    self.control.trace_id(), pending.stream));
                 false
             }
         }
@@ -1152,7 +1188,7 @@ impl Session {
     }
 
     async fn recover_rejected_realtime(&self, commands: &mpsc::UnboundedSender<MainCommand>, codec: AudioCodec,
-        grant: &MainAudioGrant, retired: ClockTarget, stop: &Stop, input: &Input) {
+        grant: &MainAudioGrant, retired: ClockTarget, stop: &Stop, input: &Input, record_required: bool) {
         let rtsp = self.control.trace_id();
         let current = || !self.control.is_closed() && grant.is_current(&grant.modes.lock());
         let generation = input.playing_generation();
@@ -1193,7 +1229,11 @@ impl Session {
             let Some(stream) = output.pacing_id else { return; };
             update_cleanup(Some(stream.stream_id));
             drop(transition);
-            let recorded = if let Some(_transition) = self.lock_rejected_realtime(stop, retired).await.filter(|_| may_restore()) {
+            let activation_ready = if !record_required {
+                // The existing control session has already completed RECORD.
+                // Installing this one stream still requires the current grant below.
+                true
+            } else if let Some(_transition) = self.lock_rejected_realtime(stop, retired).await.filter(|_| may_restore()) {
                 match crate::airplay::record_session_with_timeout(&self.control, Duration::from_secs(2)).await {
                     Ok(()) => true,
                     Err(error) => {
@@ -1202,7 +1242,7 @@ impl Session {
                     }
                 }
             } else { false };
-            if recorded {
+            if activation_ready {
                 if let Some(transition) = self.lock_rejected_realtime(stop, retired).await.filter(|_| may_restore()) {
                     output.set_ownership(self.resource.owned.clone());
                     let (reply, installed) = oneshot::channel();
@@ -1213,7 +1253,7 @@ impl Session {
                     }).is_ok()
                         && wait_for_main_command(installed).await.is_some() {
                         self.control.udp_media.set(102, true);
-                        crate::emit_log(&format!("AUDIO-REBUILD: RTSP#{rtsp} restored type102 after old endpoint failed stream={}", stream.stream_id));
+                        crate::emit_log(&format!("AUDIO-REBUILD: RTSP#{rtsp} restored type102 stream={} repeated_record={record_required}", stream.stream_id));
                     } else {
                         drop(transition);
                         self.clean_rejected_realtime(retired, stream.stream_id, stop).await;

@@ -307,7 +307,9 @@ pub struct AudioOut {
     /** 同步包套接字（调用方 connect 好到车机 controlPort；车机没下发时为 None）。 */
     sync: Option<std::sync::Arc<UdpSocket>>,
     control_observer: Option<crate::audio_diagnostics::ControlObserver>,
-    port_refusal: Option<tokio::sync::watch::Sender<Option<Instant>>>,
+    port_refusal: Option<tokio::sync::watch::Sender<Option<crate::audio_diagnostics::PortRefusal>>>,
+    data_refusals: Option<crate::audio_diagnostics::UdpRefusals>,
+    sync_refusals: Option<Arc<crate::audio_diagnostics::UdpRefusals>>,
     d4: Option<crate::audio_diagnostics::D4Trace>,
     rtp_position: Option<(Arc<crate::audio_diagnostics::RtpPosition>, tokio::sync::watch::Receiver<crate::buffered_ownership::Ownership>)>,
     #[cfg(test)]
@@ -391,6 +393,8 @@ impl AudioOut {
             sync: sync.map(std::sync::Arc::new),
             control_observer: None,
             port_refusal: None,
+            data_refusals: None,
+            sync_refusals: None,
             d4: None,
             rtp_position: None,
             #[cfg(test)]
@@ -530,7 +534,15 @@ impl AudioOut {
     }
 
     pub(crate) fn track_port_refusals(&mut self) {
-        self.port_refusal = Some(tokio::sync::watch::Sender::new(None));
+        use crate::audio_diagnostics::UdpRefusals;
+        let AudioTransport::Realtime(socket) = &self.transport else { return; };
+        let signal = tokio::sync::watch::Sender::new(None);
+        self.data_refusals = UdpRefusals::enable(socket, RTP_HEADER_LEN, signal.clone());
+        self.sync_refusals = self.sync.as_ref().and_then(|socket|
+            UdpRefusals::enable(socket, SYNC_PACKET_LEN, signal.clone())).map(Arc::new);
+        if self.data_refusals.is_some() || self.sync_refusals.is_some() {
+            self.port_refusal = Some(signal);
+        }
     }
 
     pub(crate) fn observe_main_stream(&mut self, rtsp: u64, stream_id: i64, peer_port: u16,
@@ -551,7 +563,7 @@ impl AudioOut {
         match (&self.sync, listening) {
             (Some(socket), _) => {
                 self.control_observer = Some(crate::audio_diagnostics::ControlObserver::start(
-                    socket.clone(), label, ownership.subscribe(), self.pt == 100, None, self.port_refusal.clone(), false));
+                    socket.clone(), label, ownership.subscribe(), self.pt == 100, None, self.sync_refusals.clone(), false));
             }
             (None, Some((socket, peer))) => {
                 self.control_observer = Some(crate::audio_diagnostics::ControlObserver::start(
@@ -1340,7 +1352,10 @@ impl AudioOut {
                     resume_sync = Some(socket2::SockRef::from(sync).send_with_flags(&packet, libc::MSG_DONTWAIT));
                 }
             }
-            let write = || socket2::SockRef::from(udp).send_with_flags(&wire, libc::MSG_DONTWAIT);
+            let write = || match &self.data_refusals {
+                Some(refusals) => refusals.send(udp, &wire, rtp_generation),
+                None => socket2::SockRef::from(udp).send_with_flags(&wire, libc::MSG_DONTWAIT),
+            };
             if let Some(grant) = &self.navigation_grant {
                 let Some(result) = grant.while_valid(write) else {
                     self.marker_pending = true;
@@ -1356,10 +1371,7 @@ impl AudioOut {
         self.ts = self.ts.wrapping_add(sample_frames);
         if let Some(result) = &resume_sync {
             if let Some(d4) = &mut self.d4 { d4.written(result, SYNC_PACKET_LEN); }
-            match result {
-                Ok(_) => self.sync_count = self.sync_count.saturating_add(1),
-                Err(error) => crate::audio_diagnostics::observe_port_refusal(self.port_refusal.as_ref(), error),
-            }
+            if result.is_ok() { self.sync_count = self.sync_count.saturating_add(1); }
         }
         if sent.as_ref().is_ok_and(|bytes| *bytes == wire.len()) {
             self.record_media_rtp(rtp_generation, rtp.rtp_ts);
@@ -1382,7 +1394,6 @@ impl AudioOut {
             costs.udp.observe(crate::audio_pacing::StageSpan::since(started));
         }
         if let Err(error) = sent {
-            crate::audio_diagnostics::observe_port_refusal(self.port_refusal.as_ref(), &error);
             if error.kind() == std::io::ErrorKind::WouldBlock || error.raw_os_error() == Some(libc::ENOBUFS) {
                 self.congestion_drops = self.congestion_drops.saturating_add(1);
                 let mono_ns = crate::timing::monotonic_nanos();
@@ -1467,15 +1478,18 @@ impl AudioOut {
         };
         let packet = build_sync_packet_for_frames(self.sync_count == 0, rtp_ts, ntp_nanos, frames);
         // Sync shares the audio pump with media. A full socket must not stall the next tick.
-        let write = || socket2::SockRef::from(sync).send_with_flags(&packet, libc::MSG_DONTWAIT);
+        let write = || match &self.sync_refusals {
+            Some(refusals) => {
+                let owned_generation = owner.as_ref().filter(|state| state.owned).map(|state| state.losses);
+                refusals.send(sync, &packet, owned_generation)
+            }
+            None => socket2::SockRef::from(sync).send_with_flags(&packet, libc::MSG_DONTWAIT),
+        };
         let result = if let Some(grant) = &self.navigation_grant {
             let Some(result) = grant.while_valid(write) else { return Ok(()); };
             result
         } else { write() };
         drop(owner);
-        if let Err(error) = &result {
-            crate::audio_diagnostics::observe_port_refusal(self.port_refusal.as_ref(), error);
-        }
         if let Some(d4) = &mut self.d4 { d4.written(&result, packet.len()); }
         if let (Some(trace), Some(generation)) = (&mut self.resume_trace, generation) {
             trace.observe_unborrow(generation, true);

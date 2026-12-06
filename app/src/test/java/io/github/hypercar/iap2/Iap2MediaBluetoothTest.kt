@@ -304,6 +304,7 @@ class Iap2MediaBluetoothTest {
             Triple(1, appsIdentification(), null),
             Triple(1, legacyBmwIdentification("MGU-48-P"), "fixture-ap"),
             Triple(2, legacyBmwIdentification("MGU-55-BMW"), "fixture-ap"),
+            Triple(2, legacyBmwIdentification("MGU-86-BMW"), "fixture-ap"),
         )
         for ((version, identity, ssid) in cases) {
             for (valid in listOf(true, false)) {
@@ -482,7 +483,7 @@ class Iap2MediaBluetoothTest {
             nanoTime = { channel.time }, pairedReceiver = true, verifyAccessory = ::fixtureProof)
 
         assertEquals("fixture-ap", session.run(10_000).ssid)
-        assertEquals(listOf(0x1d02, 0x5702, 0x1d02, 0x4300),
+        assertEquals(listOf(0x1d02, 0x5702, 0x1d02),
             channel.sent.filter { it in setOf(0x1d02, 0x5702, 0x4300) })
     }
 
@@ -612,23 +613,27 @@ class Iap2MediaBluetoothTest {
         }
     }
 
-    @Test fun mgu55WifiRequestIsIndependentOfOptionalEaAndHidReplies() {
-        for ((model, expectedDelayMs) in listOf("MGU-55-BMW" to 100L, "MGU-86-BMW" to 2300L)) {
+    @Test fun declaredBmwLegacyWifiUsesTheBoxSequenceRegardlessOfModel() {
+        for ((model, paired) in listOf("MGU-55-BMW" to false, "MGU-55-BMW" to true, "MGU-86-BMW" to false)) {
             val lateStatus = Iap2Csm.encode(0xea03, Iap2Csm.u16(0, 1) + Iap2Csm.u8(1, 0))
+            val hid = start() + report(1)
+            val earlyHid = model == "MGU-55-BMW"
             val channel = Channel(identificationExchange = legacyBmwIdentification(model),
-                wifiReply = lateStatus + start() + report(1) + wifiCredentials("fixture-ap"))
+                afterGreetings = hid.takeIf { earlyHid },
+                wifiReply = lateStatus + (if (earlyHid) byteArrayOf() else hid) + wifiCredentials("fixture-ap"))
             val logs = mutableListOf<String>()
             val keys = mutableListOf<Int>()
             val startTime = channel.time
             val session = Iap2SenderSession(channel, logs::add, onEndpoint = {},
-                profile = HeadUnitProfiles.BMW_ID85, nanoTime = { channel.time }, onMediaKey = keys::add, verifyAccessory = ::fixtureProof)
+                profile = HeadUnitProfiles.BMW_ID85, pairedReceiver = paired, nanoTime = { channel.time },
+                onMediaKey = keys::add, verifyAccessory = ::fixtureProof)
             assertEquals("fixture-ap", session.run(10_000).ssid)
-            assertEquals(model, expectedDelayMs, (channel.time - startTime) / 1_000_000)
-            assertEquals(1, channel.sent.count { it == 0x5702 })
-            assertEquals(1, channel.sent.count { it == 0xea00 })
+            assertEquals(model, 100L, (channel.time - startTime) / 1_000_000)
+            val boxSequence = listOf(0xaa05, 0x4e0c, 0x4e0d, 0x4e0a, 0x4e09, 0x4e0b, 0x5702)
+            assertEquals(boxSequence, channel.sent.filter { it in boxSequence || it == 0xea00 || it == 0x4300 })
             channel.endWhenEmpty = true
             session.pumpIncomingForever()
-            assertTrue(logs.any { "0xea03 accepted=true allConfirmed=true" in it })
+            assertTrue(logs.any { "0xea03 accepted=false" in it })
             assertEquals(listOf(0xb5), keys)
         }
     }
@@ -641,6 +646,7 @@ class Iap2MediaBluetoothTest {
             val session = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add,
                 profile = HeadUnitProfiles.BMW_ID85, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
             assertEquals(if (early) "early" else null, session.run(10_000).ssid)
+            assertFalse(0x4300 in channel.sent)
             if (!early) channel.queue += wifiCredentials("late")
             channel.endWhenEmpty = true
             session.pumpIncomingForever()

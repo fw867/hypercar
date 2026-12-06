@@ -107,6 +107,12 @@ impl ControlCipher {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReceiverAudioReturn {
+    pub epoch: u64,
+    pub requires_claim: bool,
+}
+
 /// 一条已解析的 RTSP 消息（请求或应答）。
 #[derive(Debug, Clone)]
 pub struct RtspMessage {
@@ -114,6 +120,8 @@ pub struct RtspMessage {
     pub received_at: std::time::Instant,
     /// Local screen grant observed when the event reader accepted a HID report.
     pub(crate) hid_screen_grant: Option<u64>,
+    /// Local recovery token, delivered only after the release response is written.
+    pub(crate) main_audio_return: Option<ReceiverAudioReturn>,
     /// 应答："RTSP/1.0 200 OK"；请求："POST /command RTSP/1.0"。
     pub first_line: String,
     pub headers: HashMap<String, String>,
@@ -204,6 +212,7 @@ fn parse_rtsp_messages_with<T>(buf: &mut Vec<u8>, mut collect: impl FnMut(RtspMe
         let message = RtspMessage {
             received_at: std::time::Instant::now(),
             hid_screen_grant: None,
+            main_audio_return: None,
             first_line,
             headers,
             body,
@@ -249,6 +258,7 @@ pub struct RtspChannel {
     pub(crate) buffered_ownership: crate::buffered_ownership::BufferedOwnership,
     pub(crate) audio_unborrow_generation: Arc<AtomicU64>,
     pub(crate) audio_unborrow_wake: tokio::sync::Notify,
+    main_audio_return_epoch: Mutex<Option<u64>>,
     pub(crate) buffered_cleanup_pending: AtomicBool,
     pub(crate) realtime_aac_cleanup_pending: AtomicBool,
     pub(crate) realtime_pcm_cleanup_pending: AtomicBool,
@@ -971,6 +981,7 @@ impl RtspChannel {
             buffered_ownership: Default::default(),
             audio_unborrow_generation: Default::default(),
             audio_unborrow_wake: Default::default(),
+            main_audio_return_epoch: Default::default(),
             buffered_cleanup_pending: AtomicBool::new(false),
             realtime_aac_cleanup_pending: AtomicBool::new(false),
             realtime_pcm_cleanup_pending: AtomicBool::new(false),
@@ -997,6 +1008,30 @@ impl RtspChannel {
     }
 
     pub fn trace_id(&self) -> u64 { self.trace_id }
+
+    // The producer holds the modes lock through the matching ownership publish.
+    // Readers validate the epoch under that same lock before creating a rebuild grant.
+    pub(crate) fn note_main_audio_return(&self, media_epoch: u64) -> u64 {
+        *self.main_audio_return_epoch.lock() = Some(media_epoch);
+        self.audio_unborrow_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    pub(crate) fn confirm_receiver_audio_return(&self, modes: &Mutex<crate::modes::Modes>, epoch: u64) {
+        let modes = modes.lock();
+        if !self.session_is_live() || !modes.audio_can_send() || modes.call_audio_epochs().1 != epoch
+            || *self.main_audio_return_epoch.lock() == Some(epoch) {
+            return;
+        }
+        let generation = self.note_main_audio_return(epoch);
+        crate::emit_log(&format!("AUDIO-RESUME: RTSP#{} return={generation} event=main_audio_returned monoNs={}",
+            self.trace_id, crate::timing::monotonic_nanos()));
+        self.audio_unborrow_wake.notify_one();
+    }
+
+    pub(crate) fn main_audio_return_is_current(&self, generation: u64, media_epoch: u64) -> bool {
+        self.audio_unborrow_generation.load(Ordering::Acquire) == generation
+            && self.main_audio_return_epoch.lock().is_none_or(|expected| expected == media_epoch)
+    }
     pub(crate) fn enable_mbux_session_header(&self) {
         self.session_header.mbux.store(true, Ordering::Relaxed);
     }
@@ -2104,7 +2139,8 @@ async fn dispatch_requests(
             // update may still fence other traffic, including the next application claim.
             let snapshot = if native_navigation.is_none() { session_end.mode_snapshot(&body, true) } else { None };
             let result = respond_ordinary(write, cipher, &mut retired, protocol, cseq, 200, "OK", &body, snapshot).await;
-            if native_navigation.is_some() && !matches!(&result, Ok(true)) {
+            let written = matches!(&result, Ok(true));
+            if native_navigation.is_some() && !written {
                 session_end.record_end(RtspEndCause::EventClosed);
             }
             drop(native_navigation);
@@ -2114,7 +2150,9 @@ async fn dispatch_requests(
                 Ok(false) => (),
                 Err(error) => crate::emit_log(&format!("RTSP#{trace_id}: business response failed CSeq={cseq:?}: {error}")),
             }
-            if !*retired.borrow() { let _ = inbound_tx.send(msg); }
+            if !*retired.borrow() && (written || msg.main_audio_return.is_none()) {
+                let _ = inbound_tx.send(msg);
+            }
         }
     }
     crate::emit_log(&format!("RTSP#{trace_id} IN summary requests={inbound_requests} rejected={rejected_requests} accepted_samples={accepted_trace}/32 rejected_samples={rejected_trace}/32; iAP delivery counted separately"));
@@ -2142,6 +2180,7 @@ mod ingress_metadata_tests {
             let message=RtspMessage {
                 received_at: std::time::Instant::now(),
                 hid_screen_grant: None,
+                main_audio_return: None,
                 first_line:"POST /command RTSP/1.0".into(),headers:HashMap::new(),
                 body:encode(&Value::dict(vec![("type",Value::str(kind)),("params",Value::dict(vec![
                     ("data",Value::Data(b"PRIVATE_PAYLOAD".to_vec())),("url",Value::str("scheme:PRIVATE_URL")),
@@ -2155,7 +2194,7 @@ mod ingress_metadata_tests {
             assert!(!note.contains("PRIVATE"));
             assert!(!note.contains("scheme:"));
         }
-        let message=RtspMessage {received_at: std::time::Instant::now(),hid_screen_grant:None,first_line:"POST /PRIVATE_URL?secret=PRIVATE RTSP/1.0".into(),headers:HashMap::new(),body:b"PRIVATE_BODY".to_vec()};
+        let message=RtspMessage {received_at: std::time::Instant::now(),hid_screen_grant:None,main_audio_return:None,first_line:"POST /PRIVATE_URL?secret=PRIVATE RTSP/1.0".into(),headers:HashMap::new(),body:b"PRIVATE_BODY".to_vec()};
         let note=inbound_command_metadata(&message);
         assert!(note.contains("target=other"));
         assert!(!note.contains("PRIVATE"));
@@ -2284,7 +2323,7 @@ mod tests {
             ("safeArea", rect(20, 650))]);
         let info = Value::dict(vec![("viewAreas", Value::array(vec![rect(0, 800), cropped]))]);
         let areas = ViewAreas::new(&info, 800, 480, Some("Main"), true, false);
-        let event = |uuid, index| RtspMessage { received_at: std::time::Instant::now(), hid_screen_grant: None, first_line: "POST /command RTSP/1.0".into(),
+        let event = |uuid, index| RtspMessage { received_at: std::time::Instant::now(), hid_screen_grant: None, main_audio_return: None, first_line: "POST /command RTSP/1.0".into(),
             headers: HashMap::new(), body: encode(&Value::dict(vec![("type", Value::str("updateViewArea")),
                 ("params", Value::dict(vec![("uuid", Value::str(uuid)), ("viewAreaIndex", Value::int(index))]))])) };
         let layout = validate_inbound_command(&event("main", 1), Some(&areas), None).unwrap().unwrap();

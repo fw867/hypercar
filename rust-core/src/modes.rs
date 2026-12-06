@@ -102,7 +102,7 @@ pub struct ModeReply {
     pub body: Vec<u8>,
     /// A committed permanent Take (true) or its release (false). Borrows are transient.
     pub receiver_audio_take: Option<bool>,
-    pub audio_unborrowed: bool,
+    pub audio_returned: bool,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -508,8 +508,8 @@ impl Modes {
                 let Some(id) = resource_id(v) else { return false; };
                 let before = next.resources[id];
                 if !next.resources[id].request(v, 2) { return false; }
-                if id == 1 && integer(v, "transferType") == Some(4) && next.resources[id] == before {
-                    continue; // Acknowledge an idle Unborrow without invalidating playback.
+                if id == 1 && matches!(integer(v, "transferType"), Some(2 | 4)) && next.resources[id] == before {
+                    continue; // An idle Untake or Unborrow must not invalidate a pending recovery.
                 }
                 resource_request = true;
                 audio_request |= id == 1;
@@ -576,13 +576,9 @@ impl Modes {
                     integer(r,"takeConstraint"), integer(r,"borrowConstraint"), integer(r,"unborrowConstraint")));
             }
         }
-        let previous_audio_owner = self.resources[1].permanent;
-        let receiver_borrowed_audio = previous_audio_owner == 1 && self.resources[1].current == 2;
+        let previous_audio = self.resources[1];
         let previous_audio_request = self.audio_borrow_epoch;
         let accepted = command.get("params").map(|p| self.change(p)).unwrap_or(false);
-        let audio_unborrowed = accepted && receiver_borrowed_audio && self.audio_owned()
-            && resources.is_some_and(|entries| entries.iter().any(|entry|
-                resource_id(entry) == Some(1) && integer(entry, "transferType") == Some(4)));
         // Only a committed receiver main-audio request (including an identical Take) advances this clock.
         if self.audio_borrow_epoch != previous_audio_request {
             receiver_audio_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -605,13 +601,18 @@ impl Modes {
             self.track_screen_change(before);
         }
         let receiver_audio_take = if accepted && self.playback_enabled {
-            match (previous_audio_owner, self.resources[1].permanent) {
+            match (previous_audio.permanent, self.resources[1].permanent) {
                 (1, 2) => Some(true),
                 (2, 0 | 1) => Some(false),
                 _ => None,
             }
         } else { None };
-        Some(ModeReply { body, receiver_audio_take, audio_unborrowed })
+        let audio_returned = accepted && self.playback_enabled && previous_audio.current == 2 && self.audio_can_send()
+            && resources.is_some_and(|entries| entries.iter().any(|entry| {
+                resource_id(entry) == Some(1) && matches!((previous_audio.permanent, integer(entry, "transferType")),
+                    (1, Some(4)) | (2, Some(2)))
+            }));
+        Some(ModeReply { body, receiver_audio_take, audio_returned })
     }
     pub fn request_ui(&mut self) {
         let before=self.resources[0];
@@ -701,12 +702,12 @@ mod tests {
     }
     fn change(id: i64, transfer: i64) -> Value { Value::dict(vec![("resources", Value::array(vec![resource(id, transfer)]))]) }
     #[test]
-    fn only_effective_main_audio_unborrow_marks_a_resume() {
+    fn only_effective_main_audio_release_marks_a_resume() {
         let mut modes = Modes::initial();
         let generation = Default::default();
         let mut apply = |id, transfer| {
             let command = Value::dict(vec![("type", Value::str("changeModes")), ("params", change(id, transfer))]);
-            modes.response(&command, &generation).unwrap().audio_unborrowed
+            modes.response(&command, &generation).unwrap().audio_returned
         };
         assert!(!apply(2, 3));
         assert!(!apply(2, 3));
@@ -715,8 +716,26 @@ mod tests {
         assert!(apply(2, 4));
         assert!(!apply(2, 4));
         assert!(!apply(2, 1));
+        assert!(!apply(1, 2));
+        assert!(apply(2, 2));
         assert!(!apply(2, 2));
     }
+
+    #[test]
+    fn untake_ack_reports_release_before_local_reclaim() {
+        for playback_enabled in [true, false] {
+            let mut modes = Modes { playback_enabled, ..Modes::initial() };
+            assert!(modes.change(&change(2, 1)));
+            let command = Value::dict(vec![("type", Value::str("changeModes")), ("params", change(2, 2))]);
+            let reply = modes.response(&command, &Default::default()).unwrap();
+            let body = bplist::parse(&reply.body).unwrap();
+            let resources = body.get("params").unwrap().get("resources").unwrap().as_array().unwrap();
+            assert_eq!(integer(&resources[1], "entity"), Some(0));
+            assert_eq!(modes.audio_owned(), playback_enabled);
+            assert_eq!(reply.audio_returned, playback_enabled);
+        }
+    }
+
     #[test]
     fn redundant_unborrow_preserves_queued_and_inflight_card_play() {
         use crate::audio_resource::PlaybackIntent;

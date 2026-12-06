@@ -20,6 +20,79 @@ class Iap2SynchronizationTest {
 
     private fun sequence(frame: ByteArray): Int = frame[5].toInt() and 255
 
+    @Test fun lincolnBootstrapRepliesCarryTheAckAndKeepTheSameSyn() {
+        val engine = Iap2LinkEngine(lincolnBootstrapAckDelay = true)
+        val proposal = offer(Iap2LinkEngine.SessionDescriptor(1, 0, 2))
+        val echo = establishPassiveLink(engine, proposal)
+        assertArrayEquals(establishPassiveLink(Iap2LinkEngine(), proposal), echo)
+        var sent = sequence(echo)
+        val exchanges = listOf(0x1d01 to 0x1d02, 0xaa06 to 0xaa00, 0xaa01 to 0xaa02, 0xaa03 to 0xaa05)
+        for ((index, exchange) in exchanges.withIndex()) {
+            val (incoming, outgoing) = exchange
+            val receive = 41 + index
+            val at = 10L + 150 * index
+            val payload = Iap2Csm.encode(incoming)
+            engine.feed(frame(0x40, receive, sent, payload, 1), at)
+            assertArrayEquals(payload, (engine.pollEvent() as Iap2LinkEngine.Event.Control).bytes)
+            assertTrue("0x${incoming.toString(16)} should be confirmed in the reply", engine.takeOutput().isEmpty())
+            val response = Iap2Csm.encode(outgoing)
+            assertTrue(engine.sendMfiControl(response, at + 37, awaitAck = true, result = outgoing == 0xaa05))
+            sent++
+            assertArrayEquals(frame(0x40, sent, receive, response, 1), engine.takeOutput())
+            engine.advanceTime(at + 100)
+            assertTrue(engine.takeOutput().isEmpty())
+        }
+        engine.feed(frame(0x40, 45, sent, Iap2Csm.encode(0x1d01), 1), 700)
+        assertArrayEquals(frame(0x40, sent, 45), engine.takeOutput())
+    }
+
+    @Test fun lincolnBootstrapAckUsesTheEarlierDeadlineAndRearmsOnlyForANewLink() {
+        val engine = Iap2LinkEngine(lincolnBootstrapAckDelay = true)
+        val proposal = offer(Iap2LinkEngine.SessionDescriptor(1, 0, 2)).copy(acknowledgementTimeoutMillis = 50)
+        val sent = sequence(establishPassiveLink(engine, proposal))
+        val certificate = Iap2Csm.encode(0xaa01)
+        engine.feed(frame(0x40, 41, sent, certificate, 1), 10)
+        assertTrue(engine.takeOutput().isEmpty())
+        assertEquals(60L, engine.nextDeadlineMillis())
+        engine.advanceTime(59)
+        assertTrue(engine.takeOutput().isEmpty())
+        engine.advanceTime(60)
+        assertArrayEquals(frame(0x40, sent, 41), engine.takeOutput())
+
+        engine.feed(frame(0x40, 42, sent, certificate, 1), 65)
+        assertTrue(engine.takeOutput().isEmpty())
+        engine.feed(frame(0x80, 70, 0, proposal.encode()), 80)
+        val next = sequence(engine.takeOutput())
+        engine.feed(frame(0x40, 70, next), 81)
+        engine.advanceTime(115)
+        assertTrue(engine.takeOutput().isEmpty())
+        engine.feed(frame(0x40, 71, next, certificate, 1), 120)
+        assertTrue(engine.takeOutput().isEmpty())
+        assertEquals(170L, engine.nextDeadlineMillis())
+        engine.advanceTime(170)
+        assertArrayEquals(frame(0x40, next, 71), engine.takeOutput())
+    }
+
+    @Test fun lincolnBootstrapKeepsImmediateDuplicateGapAndOtherProfileAcks() {
+        val proposal = offer(Iap2LinkEngine.SessionDescriptor(1, 0, 2))
+        val certificate = Iap2Csm.encode(0xaa01)
+        val normal = Iap2LinkEngine()
+        val normalSeq = sequence(establishPassiveLink(normal, proposal))
+        normal.feed(frame(0x40, 41, normalSeq, certificate, 1), 10)
+        assertArrayEquals(frame(0x40, normalSeq, 41), normal.takeOutput())
+
+        val engine = Iap2LinkEngine(lincolnBootstrapAckDelay = true)
+        val seq = sequence(establishPassiveLink(engine, proposal))
+        engine.feed(frame(0x40, 41, seq, certificate, 1), 10)
+        assertTrue(engine.takeOutput().isEmpty())
+        engine.feed(frame(0x40, 41, seq, certificate, 1), 11)
+        assertArrayEquals(frame(0x40, seq, 41), engine.takeOutput())
+        engine.feed(frame(0x40, 43, seq, certificate, 1), 12)
+        assertArrayEquals(frame(0x60, seq, 41, byteArrayOf(43)), engine.takeOutput())
+        engine.feed(frame(0x40, 42, seq, certificate, 1), 13)
+        assertArrayEquals(frame(0x40, seq, 43), engine.takeOutput())
+    }
+
     @Test fun onlyTheSameOfferReplaysAndChangedTableNeedsItsOwnWrittenEcho() {
         val engine = Iap2LinkEngine(reliableTransport = true, socketWriteFeedback = true)
         engine.start(0, passive = true)

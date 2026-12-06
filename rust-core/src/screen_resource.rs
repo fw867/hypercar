@@ -191,7 +191,7 @@ impl ScreenSession {
         Ok(())
     }
 
-    pub async fn reconcile_resource(&self, modes: &Arc<Mutex<Modes>>) -> Result<(), String> {
+    pub async fn reconcile_resource(&self, modes: &Arc<Mutex<Modes>>, audio_return: Option<u64>) -> Result<(), String> {
         // Event dispatch is already running before the initial global RECORD. It may update
         // arbitration, but no lifecycle SETUP can precede successful session activation.
         if !self.activated.load(Ordering::Acquire) { return Ok(()); }
@@ -209,6 +209,9 @@ impl ScreenSession {
             crate::emit_log(&format!("SCREEN-LIFECYCLE: modes feedback revision={revision} RTSP_status={} business_status={business:?}; receiver display unconfirmed", response.status()));
             if response.status() != 200 || business.is_some_and(|s| s != 0) {
                 return Err("画面资源声明未被接受".into());
+            }
+            if let Some(epoch) = audio_return.filter(|_| crate::audio_resource::response_accepted(response.status(), &response.body)) {
+                self.control.confirm_receiver_audio_return(modes, epoch);
             }
             if modes.lock().screen_grant_generation() != revision { continue; }
             let failed = self.params.pipeline.lock().video_stream == "FAILED";
@@ -337,7 +340,7 @@ pub(crate) mod tests {
         }
         fn reconcile(&self)->tokio::task::JoinHandle<Result<(),String>> {
             let session=self.session.clone();let modes=self.modes.clone();
-            tokio::spawn(async move {session.reconcile_resource(&modes).await})
+            tokio::spawn(async move {session.reconcile_resource(&modes, None).await})
         }
         fn update(&self,f:impl FnOnce(&mut Modes)) {
             let mut modes=self.modes.lock();f(&mut modes);

@@ -1215,7 +1215,7 @@ class Iap2Bluetooth internal constructor(
             val service = if (probeAdmission != null || tag == "BT-C") "…caff" else "…cafe"
             sessionLog("ROLE: iAP2 Device/iPhone，SDP=$service，deviceName=$deviceName，保留无线可用性/传输身份声明")
             val openedChannel = RfcommLinkChannel(
-                transport, sessionLog, traceLincolnBootstrap = profile.id == HeadUnitProfiles.LINCOLN_ID,
+                transport, sessionLog, lincolnBootstrap = profile.id == HeadUnitProfiles.LINCOLN_ID,
             )
             channel = openedChannel
             transport.channel = openedChannel
@@ -1368,10 +1368,11 @@ class Iap2Bluetooth internal constructor(
 private class RfcommLinkChannel(
     private val transport: RfcommTransport<BluetoothSocket>,
     private val log: (String) -> Unit,
-    traceLincolnBootstrap: Boolean,
+    lincolnBootstrap: Boolean,
 ) : Iap2LinkChannel, Closeable {
     private val socket = transport.socket
-    private val engine = Iap2LinkEngine(rfcommHudWriteFeedback = true, rfcommWriteFeedback = true)
+    private val engine = Iap2LinkEngine(rfcommHudWriteFeedback = true, rfcommWriteFeedback = true,
+        lincolnBootstrapAckDelay = lincolnBootstrap)
     private val lock = Any()
     private val openedAt = SystemClock.elapsedRealtime()
     private var socketReadBytes = 0L
@@ -1408,7 +1409,7 @@ private class RfcommLinkChannel(
     init {
         engine.hudLog = log
         engine.mfiLog = log
-        if (traceLincolnBootstrap) engine.rfcommBootstrapLog = { line -> log("$line link_generation=$linkGeneration") }
+        if (lincolnBootstrap) engine.rfcommBootstrapLog = { line -> log("$line link_generation=$linkGeneration") }
         engine.onLinkRestart = { trigger ->
             endpointSource.retire()
             linkGeneration++
