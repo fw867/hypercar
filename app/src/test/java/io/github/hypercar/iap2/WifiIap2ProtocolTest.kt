@@ -2612,6 +2612,70 @@ class WifiIap2ProtocolTest {
         assertEquals(listOf(0x1d00), messages(car.feed(packet(0x40, car.sequence, synAck.seq))).map { it.messageId })
     }
 
+    @Test fun hondaHft1ConfirmsOnlyTheCurrentWrittenWifiEchoWithAStandaloneAck() {
+        val car = Car(profileId = "generic", deviceUuidProfileId = "honda_hft1", managedWrites = true)
+        val control = Iap2LinkEngine.SessionDescriptor(1, 0, 2)
+        val offer = Iap2LinkEngine.SynchronizationPayload(64, 8192, 10000, 500, 30, 20,
+            listOf(control, Iap2LinkEngine.SessionDescriptor(2, 1, 1)))
+        car.protocol.feed(Iap2LinkEngine.MARKER, car.time++)
+        assertTrue(car.feed(packet(0xc0, 0, 99, body = offer.encode())).isEmpty())
+        val syn = packet(0x80, 255, 0, body = offer.encode())
+        val old = car.feed(syn).single()
+        val oldWrite = car.protocol.takeSocketWrites().single().ticket
+        car.protocol.feed(Iap2LinkEngine.MARKER, car.time++)
+        val echo = car.feed(syn).single()
+        assertEquals(13, echo.body.size)
+        val written = car.protocol.takeSocketWrites().single().ticket
+        val reply = packet(0xc0, 0, echo.seq, body = echo.body)
+        fun ingest(bytes: ByteArray, ticket: Long) = split(car.protocol.feed(bytes, car.time++, ticket, eventChannel = true))
+        assertTrue(ingest(packet(0xc0, 0, old.seq, body = old.body), oldWrite).isEmpty())
+        assertTrue(ingest(packet(0xc0, 0, old.seq, body = old.body), written).isEmpty())
+        assertTrue(ingest(reply, oldWrite).isEmpty())
+        assertTrue(ingest(reply.copyOf(Iap2LinkEngine.HEADER_BYTES), oldWrite).isEmpty())
+        assertTrue(ingest(reply.copyOfRange(Iap2LinkEngine.HEADER_BYTES, reply.size), written).isEmpty())
+        assertTrue(ingest(packet(0xc0, 255, echo.seq, body = echo.body), written).isEmpty())
+        assertTrue(ingest(packet(0xc0, 0, echo.seq, body = offer.encode()), written).isEmpty())
+        val mismatchedVersion = offer.copy(sessions = listOf(control.copy(version = 1))).encode()
+        assertTrue(ingest(packet(0xc0, 0, echo.seq, body = mismatchedVersion), written).isEmpty())
+        val reservedAlias = offer.copy(sessions = listOf(control, Iap2LinkEngine.SessionDescriptor(0, 1, 1))).encode()
+        assertTrue(ingest(packet(0xc0, 0, echo.seq, body = reservedAlias), written).isEmpty())
+        assertEquals("LINK", car.protocol.diagnosticPhase)
+
+        val out = ingest(reply, written)
+        assertEquals(listOf(0x40, 0x40), out.map { it.control })
+        assertEquals(listOf(0, 1), out.map { it.session })
+        assertEquals(listOf(0, 0), out.map { it.ack })
+        assertEquals(echo.seq, out.first().seq)
+        assertEquals(listOf(0x1d00), messages(out).map { it.messageId })
+        assertTrue(ingest(reply, written).isEmpty())
+    }
+
+    @Test fun hondaHft1RequiresSocketWriteConfirmationForTheExtraSynAck() {
+        val car = Car(profileId = "generic", deviceUuidProfileId = "honda_hft1")
+        val offer = Iap2LinkEngine.SynchronizationPayload(64, 8192, 10000, 500, 30, 20,
+            listOf(Iap2LinkEngine.SessionDescriptor(1, 0, 2), Iap2LinkEngine.SessionDescriptor(2, 1, 1)))
+        car.protocol.feed(Iap2LinkEngine.MARKER, car.time++)
+        val echo = car.feed(packet(0x80, 23, 0, body = offer.encode())).single()
+        assertTrue(car.feed(packet(0xc0, 24, echo.seq, body = echo.body)).isEmpty())
+        assertEquals("LINK", car.protocol.diagnosticPhase)
+        assertEquals(listOf(0x1d00), messages(car.feed(packet(0x40, 23, echo.seq))).map { it.messageId })
+    }
+
+    @Test fun genericAndBmwWifiStillRequireTheirExistingFinalAck() {
+        val peer = Iap2LinkEngine.SynchronizationPayload(64, 8192, 10000, 500, 30, 20,
+            listOf(Iap2LinkEngine.SessionDescriptor(1, 0, 2)))
+        for (profile in listOf("generic", "bmw_id85")) {
+            val car = Car(profileId = profile, managedWrites = true)
+            car.protocol.feed(Iap2LinkEngine.MARKER, car.time++)
+            val echo = car.feed(packet(0x80, 70, 0, body = peer.encode())).single()
+            val ticket = car.protocol.takeSocketWrites().single().ticket
+            assertTrue(car.protocol.feed(packet(0xc0, 71, echo.seq, body = echo.body), car.time++, ticket).isEmpty())
+            assertEquals("LINK", car.protocol.diagnosticPhase)
+            assertEquals(listOf(0x1d00), messages(split(car.protocol.feed(packet(0x40, 70, echo.seq), car.time++, ticket)))
+                .map { it.messageId })
+        }
+    }
+
     @Test fun passiveWifiDoesNotAcceptAnOldSynAckOrReuseAnEchoAcrossDetect() {
         val car = Car(window = 5, profileId = "bmw_id85")
         car.ready()

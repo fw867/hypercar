@@ -651,14 +651,36 @@ class WifiJoiner(
         association.owns(network) &&
             requestIdentity?.matches(ssid, passphrase) == true
 
-    fun bindProcess(network: Network, verifiedSystemHotspot: Boolean = false): Boolean = synchronized(bindLock) {
-        if (!ready(network, verifiedSystemHotspot)) {
-            Log.w(TAG, "车机 Wi-Fi 地址或网络属性尚未就绪，暂不绑定")
+    fun bindProcess(network: Network, verifiedSystemHotspot: Boolean = false, attempt: Long = initialAttempt): Boolean = synchronized(bindLock) {
+        val prefix = "attempt=$attempt initial_attempt=$initialAttempt handle=${network.networkHandle}"
+        val ownedRequest = ownsLiveRequest(network)
+        val readiness = try {
+            val caps = connectivityManager.getNetworkCapabilities(network)
+            when {
+                caps == null -> "capabilities_unavailable"
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "not_wifi"
+                !CarWifiPolicy.canReuse(caps, verifiedSystemHotspot || ownedRequest) -> "unverified_network"
+                !CarWifiPolicy.hasUsableAddress(connectivityManager.getLinkProperties(network)) -> "no_usable_address"
+                else -> "ok"
+            }
+        } catch (error: RuntimeException) {
+            diagnose("$prefix phase=bind_precheck result=android_exception exception=${error.javaClass.simpleName}")
             return false
         }
-        if (boundNetwork.get() == network && connectivityManager.boundNetworkForProcess == network) return true // 快路径：已绑同一网络
-        val ok = connectivityManager.bindProcessToNetwork(network)
+        diagnose("$prefix phase=bind_precheck result=$readiness owned_request=$ownedRequest verified_system_hotspot=$verifiedSystemHotspot")
+        if (readiness != "ok") return false
+        val ok = try {
+            if (boundNetwork.get() == network && connectivityManager.boundNetworkForProcess == network) {
+                diagnose("$prefix phase=bind result=already_bound")
+                return true
+            }
+            connectivityManager.bindProcessToNetwork(network)
+        } catch (error: RuntimeException) {
+            diagnose("$prefix phase=bind result=android_exception exception=${error.javaClass.simpleName}")
+            return false
+        }
         if (ok) boundNetwork.set(network)
+        diagnose("$prefix phase=bind result=${if (ok) "ok" else "android_refused"}")
         ok
     }
 

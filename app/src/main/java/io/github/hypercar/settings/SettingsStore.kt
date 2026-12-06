@@ -112,7 +112,7 @@ object SettingsStore {
     }
 
     var appThemeMode: AppThemeMode
-        get() = AppThemeMode.fromValue(p().getString("app_theme_mode", "dark"))
+        get() = AppThemeMode.fromValue(p().getString("app_theme_mode", null))
         set(value) {
             p().edit().putString("app_theme_mode", value.value).apply()
             SettingsRevision.bump()

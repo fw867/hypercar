@@ -79,7 +79,7 @@ val LocalGlass = staticCompositionLocalOf { glassFor(DarkAppPalette) }
 
 @Composable
 fun HyperCarTheme(
-    mode: AppThemeMode = AppThemeMode.Dark,
+    mode: AppThemeMode = AppThemeMode.System,
     content: @Composable () -> Unit,
 ) {
     val dark = mode.isDark(isSystemInDarkTheme())

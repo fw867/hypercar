@@ -220,7 +220,7 @@ pub(super) struct Session {
     declared_display: Option<(u32,u32)>,
     pub started: bool,
     pub(super) video_start_written: Arc<Notify>,
-    pub(super) video_sync_received: Option<watch::Sender<bool>>,
+    pub(super) video_sync_received: Option<watch::Sender<VideoSync>>,
     pub(super) video_rate_failure: watch::Sender<Option<u32>>,
     matched: bool,
     navigation_requested: bool,
@@ -853,7 +853,9 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                 let raise_fps = (!display.preserve_source_canvas || cfg.source_budget.is_some()) &&
                     init_fps.is_some_and(|initial| initial < fps) && encoder_fps.is_none_or(|rate| rate < fps);
                 let late_lower_fps = !display.preserve_source_canvas && init_fps.is_some_and(|initial| initial > fps);
-                waiting_for_source_sync = late_lower_fps && source_sync.as_ref().is_some_and(|sync| !*sync.borrow());
+                // The generic CarWith START watchdog already owns missing-picture recovery.
+                waiting_for_source_sync = !cfg.recover_missing_first_frame && late_lower_fps &&
+                    source_sync.as_ref().is_some_and(|sync| *sync.borrow() == VideoSync::Waiting);
                 if waiting_for_source_sync && late_sync_deadline.is_none() {
                     reset_request.notify_one();
                     late_sync_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(8));
@@ -1394,7 +1396,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1),writer).await.unwrap().unwrap();
     }
     use tokio::net::TcpListener;
-    fn cfg()->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:60,source_max_edge:None,source_budget:None,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,bt_address:"00:11:22:33:44:55".into(),bt_name:"HyperCar".into()}}
+    fn cfg()->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:60,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,bt_address:"00:11:22:33:44:55".into(),bt_name:"HyperCar".into()}}
 
     #[test]
     fn vehicle_gps_requires_this_command_sessions_gps_subscription_and_encryption() {
@@ -1744,7 +1746,7 @@ mod tests {
         let (mut phone, _) = listener.accept().await.unwrap();
         let state = microphone_test_session();
         let canvas = (1920, 720);
-        let sync = watch::Sender::new(true);
+        let sync = watch::Sender::new(VideoSync::Ready);
         let size = Arc::new(Mutex::new((0, 0)));
         {
             let mut session = state.lock();
@@ -1773,13 +1775,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn late_lower_rate_waits_for_source_sync_after_a_keyframe_request() {
-        for receives_sync in [false, true] {
+        for (receives_sync, startup_watchdog) in [(false, false), (true, false), (false, true)] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
             let (mut phone, _) = listener.accept().await.unwrap();
             let state = microphone_test_session();
             let canvas = (1920, 720);
-            let sync = watch::Sender::new(false);
+            let sync = watch::Sender::new(VideoSync::Waiting);
             let display = DisplayRequest::new(ReceiverDisplay { size: canvas, ..Default::default() });
             {
                 let mut session = state.lock();
@@ -1788,7 +1790,9 @@ mod tests {
             }
             let size = Arc::new(Mutex::new((0, 0)));
             let (events, _rx) = mpsc::unbounded_channel();
-            let mut task = tokio::spawn(run(stream, events, size.clone(), display.clone(), cfg(), state.clone(), Arc::new(Notify::new()), true));
+            let mut config = cfg();
+            config.recover_missing_first_frame = startup_watchdog;
+            let mut task = tokio::spawn(run(stream, events, size.clone(), display.clone(), config, state.clone(), Arc::new(Notify::new()), true));
             assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
             phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
             assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_VIDEO_ENCODER_INIT);
@@ -1800,15 +1804,15 @@ mod tests {
             let (release_clock, hold_clock) = std::sync::mpsc::channel();
             let clock = tokio::task::spawn_blocking(move || hold_clock.recv_timeout(Duration::from_secs(2)));
             display.send_replace(ReceiverDisplay { size: canvas, max_fps: Some(30), confirmed: true , preserve_source_canvas: false});
-            assert_eq!(late_display_frame(&mut phone).await.unwrap(), (0x1800b, vec![]));
+            if !startup_watchdog { assert_eq!(late_display_frame(&mut phone).await.unwrap(), (0x1800b, vec![])); }
             tokio::time::advance(Duration::from_secs(7)).await;
             assert!(!task.is_finished());
-            if receives_sync { sync.send_replace(true); }
+            if receives_sync { sync.send_replace(VideoSync::Ready); }
             release_clock.send(()).unwrap();
             clock.await.unwrap().unwrap();
             let result = tokio::time::timeout(Duration::from_secs(2), &mut task).await;
-            if receives_sync {
-                assert!(result.is_err(), "the configured source frame should keep the existing CMD stream");
+            if receives_sync || startup_watchdog {
+                assert!(result.is_err(), "the late rate handler must leave the CMD stream open");
                 assert_eq!(*size.lock(), canvas);
                 drop(phone);
                 assert!(task.await.unwrap().is_err());
@@ -2401,7 +2405,7 @@ mod navigation_tests {
 #[cfg(test)]
 mod navigation_subscription_tests {
     use super::*;
-    fn config(enabled:bool)->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,cached_system_canvas:None,navigation_updates:enabled,microphone:None,vehicle_gps:None,bt_address:String::new(),bt_name:String::new()}}
+    fn config(enabled:bool)->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:enabled,microphone:None,vehicle_gps:None,bt_address:String::new(),bt_name:String::new()}}
     fn ready()->Session {let mut s=Session::default();s.proof_ok=true;s.admitted=true;s.ready=true;s.init_sent=true;s}
     #[test] fn capability_query_ack_then_start_only_once() {
         let mut s=ready();let c=config(true);
@@ -2429,7 +2433,7 @@ mod system_plain_tests {
     use super::*;
     fn cfg() -> CarLifeConfig {
         CarLifeConfig { dialect: CarLifeDialect::SystemPlain30, manufacturer: "BMW".into(), model: "ID8.5".into(),
-            width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,cached_system_canvas:None,navigation_updates:true,microphone:None,vehicle_gps:None,
+            width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:true,microphone:None,vehicle_gps:None,
             bt_address:"00:11:22:33:44:55".into(),bt_name:"Actual receiver".into() }
     }
     #[tokio::test]

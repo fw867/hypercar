@@ -56,6 +56,7 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
         "citroen" in identity || "citroën" in identity || "雪铁龙" in identity -> "Citroën"
         "toyota" in identity || "丰田" in identity -> "Toyota"
         "lincoln" in identity || "林肯" in identity -> "Lincoln"
+        "honda" in identity || "本田" in identity -> "Honda"
         "winplay" in identity || "diplay" in identity -> "desktop"
         else -> "generic"
     }
@@ -166,6 +167,37 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
                                 close()
                             }
                             drawPath(compass, silver)
+                        }
+                        "Honda" -> {
+                            val outline = Path().apply {
+                                moveTo(14f, 12f)
+                                quadraticTo(32f, 9f, 50f, 12f)
+                                quadraticTo(58f, 13f, 57f, 24f)
+                                lineTo(54f, 44f)
+                                quadraticTo(53f, 51f, 46f, 52f)
+                                quadraticTo(32f, 54f, 18f, 52f)
+                                quadraticTo(11f, 51f, 10f, 44f)
+                                lineTo(7f, 24f)
+                                quadraticTo(6f, 13f, 14f, 12f)
+                                close()
+                            }
+                            val h = Path().apply {
+                                moveTo(15f, 17f)
+                                lineTo(23f, 17f)
+                                lineTo(26f, 30f)
+                                quadraticTo(32f, 31f, 38f, 30f)
+                                lineTo(41f, 17f)
+                                lineTo(49f, 17f)
+                                lineTo(44f, 47f)
+                                lineTo(37f, 47f)
+                                lineTo(36f, 38f)
+                                quadraticTo(32f, 37f, 28f, 38f)
+                                lineTo(27f, 47f)
+                                lineTo(20f, 47f)
+                                close()
+                            }
+                            drawPath(outline, silver, style = Stroke(2.5f))
+                            drawPath(h, silver)
                         }
                     }
                 }

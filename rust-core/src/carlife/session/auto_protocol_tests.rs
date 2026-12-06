@@ -4,7 +4,7 @@ use tokio::net::TcpListener;
 
 fn config() -> CarLifeConfig {
     CarLifeConfig {dialect:CarLifeDialect::SystemAuto,manufacturer:"Test HU".into(),model:"Receiver".into(),
-        width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,
+        width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,
         bt_address:"00:11:22:33:44:55".into(),bt_name:"Test HU".into()}
 }
 async fn listeners() -> (Vec<TcpListener>,[u16;7]) {
@@ -57,6 +57,11 @@ async fn accept_round(listeners: &[TcpListener]) -> Vec<TcpStream> {
 }
 
 async fn encrypted_start(cmd:&mut TcpStream,late_video:Option<u16>) -> (Vec<u8>,String,Option<(TcpListener,TcpStream)>) {
+    encrypted_start_with_canvas(cmd, late_video, (1280, 720)).await
+}
+
+async fn encrypted_start_with_canvas(cmd: &mut TcpStream, late_video: Option<u16>, canvas: (u32, u32)) ->
+    (Vec<u8>, String, Option<(TcpListener, TcpStream)>) {
     assert_eq!(frame(cmd).await,(CMD_HU_PROTOCOL_VERSION,vec![8,4,16,1]));
     let late_video=if let Some(port)=late_video {
         let listener=TcpListener::bind(("127.0.0.1",port)).await.unwrap();
@@ -93,8 +98,8 @@ async fn encrypted_start(cmd:&mut TcpStream,late_video:Option<u16>) -> (Vec<u8>,
     send(cmd,CMD_MD_AUTHEN_RESULT,&crypt(&[8,1],Some(&seed),true).unwrap()).await;
     assert_eq!(frame(cmd).await.0,CMD_HU_MD_AUTH_RESULT_ACK);
     let (id,body)=frame(cmd).await;assert_eq!(id,CMD_VIDEO_ENCODER_INIT);
-    assert_eq!(parse_encoder_info(&crypt(&body,Some(&seed),false).unwrap()),(1280,720));
-    send(cmd,CMD_VIDEO_ENCODER_INIT_DONE,&crypt(&proto_encoder_info_payload(1280,720,30),Some(&seed),true).unwrap()).await;
+    assert_eq!(parse_encoder_info(&crypt(&body,Some(&seed),false).unwrap()),canvas);
+    send(cmd,CMD_VIDEO_ENCODER_INIT_DONE,&crypt(&proto_encoder_info_payload(canvas.0,canvas.1,30),Some(&seed),true).unwrap()).await;
     assert_eq!(frame(cmd).await.0,CMD_VIDEO_ENCODER_START);
     (seed,challenge,late_video)
 }
@@ -407,6 +412,93 @@ fn buffered_authentication_requires_a_complete_frame() {
 
 fn spawn_deadline(progress: Arc<Progress>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move { handshake_deadline(&progress).await })
+}
+
+#[tokio::test]
+async fn generic_carwith_reopens_once_when_start_has_no_sync_picture() {
+    let (listeners, ports) = listeners().await;
+    let stop = Arc::new(DialStop::default());
+    let mut config = config();
+    config.dialect = CarLifeDialect::CarWithEncrypted41;
+    config.recover_missing_first_frame = true;
+    let (reopens, mut reopened) = mpsc::unbounded_channel();
+    let (video, mut pictures) = mpsc::unbounded_channel();
+    let (_hub, mut events) = CarLifeHub::connect_to_ports(config, "127.0.0.1".into(), ports,
+        stop.clone(), None, move |startup| { let _ = reopens.send(startup); }).unwrap();
+    let cache = tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            match event {
+                CarLifeEvent::SourceReset { cache_cleared: Some(cleared) } => cleared.notify_one(),
+                CarLifeEvent::VideoFrameTagged { data, codec, .. } => {
+                    let _ = video.send(super::super::video::is_configured_sync(codec, &data));
+                }
+                _ => {}
+            }
+        }
+    });
+    let mut first = accept_round(&listeners).await;
+    encrypted_start(&mut first[0], None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(7), reopened.recv()).await.unwrap(), Some(true));
+    let mut pending = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), first[1].read_to_end(&mut pending)).await.unwrap().unwrap();
+
+    let mut second = accept_round(&listeners).await;
+    let (seed, _, _) = encrypted_start(&mut second[0], None).await;
+    assert!(tokio::time::timeout(Duration::from_secs(5), reopened.recv()).await.is_err());
+    let encrypted = crypt(H264_SYNC, Some(&seed), true).unwrap();
+    second[1].write_all(&build_media_frame(VIDEO_DATA, 0, &encrypted)).await.unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), pictures.recv()).await.unwrap(), Some(true));
+    stop.cancel();
+    cache.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn configured_picture_at_the_deadline_wins_and_a_retired_round_stays_expired() {
+    let budget = Duration::from_secs(4);
+    let start = Arc::new(Notify::new());
+    let old = watch::Sender::new(VideoSync::Waiting);
+    start.notify_one();
+    video_start_deadline(start.clone(), Some(old.clone()), budget).await;
+    assert_eq!(*old.borrow(), VideoSync::Expired);
+
+    let current = watch::Sender::new(VideoSync::Waiting);
+    start.notify_one();
+    let deadline = video_start_deadline(start, Some(current.clone()), budget);
+    tokio::pin!(deadline);
+    tokio::select! { biased; _ = &mut deadline => panic!("deadline fired early"), _ = async {} => {} }
+    tokio::time::advance(budget).await;
+    assert!(!old.send_if_modified(|state| state.finish(VideoSync::Ready)));
+    assert_eq!(*current.borrow(), VideoSync::Waiting);
+    assert!(current.send_if_modified(|state| state.finish(VideoSync::Ready)));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut deadline).await.is_err());
+}
+
+#[tokio::test]
+async fn generic_carwith_canvas_reopen_consumes_first_frame_recovery() {
+    let (listeners, ports) = listeners().await;
+    let stop = Arc::new(DialStop::default());
+    let mut config = config();
+    config.dialect = CarLifeDialect::CarWithEncrypted41;
+    config.recover_missing_first_frame = true;
+    let display = DisplayRequest::new(ReceiverDisplay::default());
+    let (reopens, mut reopened) = mpsc::unbounded_channel();
+    let (_hub, mut events) = CarLifeHub::connect_to_ports(config, "127.0.0.1".into(), ports,
+        stop.clone(), Some(display.clone()), move |startup| { let _ = reopens.send(startup); }).unwrap();
+    let cache = tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let CarLifeEvent::SourceReset { cache_cleared: Some(cleared) } = event { cleared.notify_one(); }
+        }
+    });
+    let mut first = accept_round(&listeners).await;
+    encrypted_start(&mut first[0], None).await;
+    let canvas = (800, 456);
+    display.send_replace(ReceiverDisplay { size: canvas, max_fps: Some(30), confirmed: true, preserve_source_canvas: false });
+    assert_eq!(tokio::time::timeout(Duration::from_secs(7), reopened.recv()).await.unwrap(), Some(false));
+    let mut second = accept_round(&listeners).await;
+    encrypted_start_with_canvas(&mut second[0], None, canvas).await;
+    assert!(tokio::time::timeout(Duration::from_secs(5), reopened.recv()).await.is_err());
+    stop.cancel();
+    cache.abort();
 }
 
 #[tokio::test(start_paused = true)]

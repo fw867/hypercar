@@ -41,6 +41,7 @@ class Iap2LinkEngine(
     private val rfcommHudWriteFeedback: Boolean = false,
     private val rfcommWriteFeedback: Boolean = false,
     rfcommReceivePacketLimit: Int = MAX_PACKET_BYTES,
+    private val acceptWifiSynAckConfirmation: Boolean = false,
 ) {
     private val receivePacketLimit = if (reliableTransport) MAX_PACKET_BYTES else rfcommReceivePacketLimit
 
@@ -344,6 +345,7 @@ class Iap2LinkEngine(
 
     /** 诊断：每个入向链路帧的摘要，真车排查用。 */
     var onFrameReceived: ((control: Int, sequence: Int, ack: Int, sessionId: Int, size: Int) -> Unit)? = null
+    internal var onWifiSynAckConfirmation: ((String) -> Unit)? = null
 
     /** 诊断：每个出向链路帧的摘要（仅链路层帧，用于对照真车协商时序）。 */
     var onFrameSent: ((control: Int, sequence: Int, ack: Int, sessionId: Int, size: Int) -> Unit)? = null
@@ -937,6 +939,32 @@ class Iap2LinkEngine(
             // 发起方 SYN，属于「它已应答」的信号，再回一条就会形成双方互回 SYN|ACK
             // 的无限乒乓（单测暴露：两个引擎互相喂帧时协商永不收敛、CPU 空转）。
             val isPureSyn = (control and CONTROL_ACKNOWLEDGEMENT) == 0
+            if (!isPureSyn && reliableTransport && passiveNegotiation && acceptWifiSynAckConfirmation) {
+                if (state != State.NEGOTIATING) return
+                val echo = synchronizationEcho ?: return
+                val expectedSequence = nextSequence(echo.peerSequence)
+                val result = when {
+                    ack != echo.ownSequence -> "wrong_ack"
+                    echo.writeTicket == 0L || writtenSynAck != echo.writeTicket -> "unconfirmed_write"
+                    sequence != expectedSequence -> "wrong_sequence"
+                    // The decoder omits reserved session aliases. Compare the wire length too.
+                    payload.size != 10 + echo.reply.sessions.size * 3 ||
+                        sync.sessions != echo.reply.sessions -> "wrong_sessions"
+                    else -> "accepted"
+                }
+                onWifiSynAckConfirmation?.invoke(
+                    "result=$result seq=$sequence expected_seq=$expectedSequence ack=$ack expected_ack=${echo.ownSequence} " +
+                        "sessions=${sync.sessions.joinToString { "${it.id}/${it.kind}/${it.version}" }} " +
+                        "expected_sessions=${echo.reply.sessions.joinToString { "${it.id}/${it.kind}/${it.version}" }}",
+                )
+                if (result == "accepted") {
+                    // HFT1 consumes the next peer sequence for its final confirmation.
+                    lastReceivedInOrder = sequence
+                    writePacket(null, sentSequence, CONTROL_ACKNOWLEDGEMENT, 0)
+                    handleAcknowledgement(ack, nowMillis)
+                }
+                return
+            }
             if (control == CONTROL_SYNCHRONIZE && state == State.NORMAL) {
                 val previous = synchronizationEcho
                 if (previous?.peerSequence == sequence && previous.peerOffer == sync) return
@@ -972,7 +1000,8 @@ class Iap2LinkEngine(
                 if (echo == null) return
                 val echoWasWritten = !trackPacketWrites ||
                     (echo.writeTicket != 0L && writtenSynAck == echo.writeTicket)
-                if (control != CONTROL_ACKNOWLEDGEMENT || ack != echo.ownSequence || !echoWasWritten) return
+                if (ack != echo.ownSequence || !echoWasWritten) return
+                if (control != CONTROL_ACKNOWLEDGEMENT) return
                 val linkAck = payload == null && sessionId == 0 && sequence == echo.peerSequence
                 val negotiatedEa = reliableTransport && sessionId == EA_COMPATIBILITY_SESSION.id &&
                     EA_COMPATIBILITY_SESSION in echo.reply.sessions

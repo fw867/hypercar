@@ -26,6 +26,9 @@ internal object CarLifeSourcePolicy {
     fun shouldReopen(source: String, startup: Boolean) =
         source == "carwith" || source == "system_carlife" && startup
 
+    fun recoverMissingFirstFrame(source: String, profile: HeadUnitProfile, provider: CarWithSourceProvider?) =
+        source == "carwith" && profile.id == HeadUnitProfiles.GENERIC.id && provider == CarWithSourceProvider.Xiaomi
+
     fun prewarmSize(systemCarLife: Boolean, cached: CarWithDisplay?, manualSize: Pair<Int, Int>): Pair<Int, Int> =
         cached?.let { it.width to it.height } ?: if (systemCarLife) manualSize else
             SettingsStore.DEFAULT_VIDEO_WIDTH to SettingsStore.DEFAULT_VIDEO_HEIGHT

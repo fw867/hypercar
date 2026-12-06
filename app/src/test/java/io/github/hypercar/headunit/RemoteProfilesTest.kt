@@ -264,6 +264,7 @@ class RemoteProfilesTest {
         assertEquals(HeadUnitProfiles.builtin.map { it.id }.toSet(), remote.keys)
         assertEquals(10716, remote.getValue(HeadUnitProfiles.MOTORCYCLE_ID).minVersionCode)
         assertEquals(10759, remote.getValue(HeadUnitProfiles.LINCOLN_ID).minVersionCode)
+        assertEquals(10764, remote.getValue(HeadUnitProfiles.HONDA_HFT1_ID).minVersionCode)
         for (builtin in HeadUnitProfiles.builtin) {
             // Display copy may differ, transport and lifecycle policies must not drift.
             val actual = remote.getValue(builtin.id)

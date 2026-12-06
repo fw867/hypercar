@@ -4311,8 +4311,8 @@ object HyperCarRepo {
             else endpoints?.credentialsChanged { endpoint.matchesHotspotRequest(it) } == true
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
         val lincoln = headUnitProfile.id == HeadUnitProfiles.LINCOLN_ID
-        fun matchesCurrentAp(network: Network): Boolean {
-            val info = cm.getNetworkCapabilities(network)?.transportInfo as? android.net.wifi.WifiInfo
+        fun matchesCurrentAp(network: Network, caps: NetworkCapabilities? = cm.getNetworkCapabilities(network)): Boolean {
+            val info = caps?.transportInfo as? android.net.wifi.WifiInfo
             if (!matchesAdvertisedAp(network, endpoint.bluetoothHotspot?.bssid, info)) return false
             val visible = CarWifiPolicy.visibleSsid(info?.ssid)
             return !lincoln || endpoint.ssid == null ||
@@ -4416,17 +4416,47 @@ object HyperCarRepo {
                 protectedSameAssociation = false
                 log("WIFI: 现场热点凭据变化，停用旧请求并重新入网")
             }
-            if (reuse != null && matchesCurrentAp(reuse) &&
-                cm.getNetworkCapabilities(reuse)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
-                CarWifiPolicy.hasUsableAddress(cm.getLinkProperties(reuse))) {
+            val reuseFailure = reuse?.let { candidate ->
+                try {
+                    val caps = cm.getNetworkCapabilities(candidate)
+                    when {
+                        caps == null -> "capabilities_unavailable"
+                        !matchesCurrentAp(candidate, caps) -> "access_point_mismatch"
+                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "not_wifi"
+                        !CarWifiPolicy.hasUsableAddress(cm.getLinkProperties(candidate)) -> "no_usable_address"
+                        else -> null
+                    }
+                } catch (error: RuntimeException) {
+                    "android_exception exception=${error.javaClass.simpleName}"
+                }
+            }
+            if (reuse != null && reuseFailure != null) {
+                log("WIFI-BIND: attempt=$attempt handle=${reuse.networkHandle} source=reused_network phase=verify result=$reuseFailure")
+            }
+            if (reuse != null && reuseFailure == null) {
                 // Keep a specifier request owning this network alive; retire callbacks for other links.
                 if (wifiJoiner?.ownsBinding(reuse) == false && wifiJoiner?.ownsLiveRequest(reuse) == false) {
                     if (wifiJoiner?.release() != null) return null
                     wifiJoiner?.let(hotspotHandoff::clear)
                     wifiJoiner = null
                 }
-                if (lincoln && !verifiedLincolnNetwork(reuse, matchingAssociation)) return null
-                if (cm.boundNetworkForProcess != reuse && !cm.bindProcessToNetwork(reuse)) {
+                val bindTrace = "WIFI-BIND: attempt=$attempt handle=${reuse.networkHandle} source=reused_network"
+                if (lincoln && !verifiedLincolnNetwork(reuse, matchingAssociation)) {
+                    log("$bindTrace phase=verify result=receiver_proof_missing")
+                    return null
+                }
+                log("$bindTrace phase=verify result=ok")
+                val bindResult = try {
+                    when {
+                        cm.boundNetworkForProcess == reuse -> "already_bound"
+                        cm.bindProcessToNetwork(reuse) -> "ok"
+                        else -> "android_refused"
+                    }
+                } catch (error: RuntimeException) {
+                    "android_exception exception=${error.javaClass.simpleName}"
+                }
+                log("$bindTrace phase=bind result=$bindResult")
+                if (bindResult != "already_bound" && bindResult != "ok") {
                     pendingExtraWifiWake?.takeIf { it.wake.network == reuse }?.let(::releaseExtraWifiWake)
                     return null
                 }
@@ -4528,17 +4558,36 @@ object HyperCarRepo {
             ensureCurrent()
             if (wifiJoiner !== joiner) throw CancellationException("网络租约已更换")
             if (credentialsSuperseded()) {
+                log("WIFI-BIND: attempt=$attempt handle=${effective?.networkHandle} phase=verify result=credentials_superseded")
                 wifiJoiner = null
                 joiner.release(keepConnected = false)
                 return null
             }
-            val capabilities = effective?.let(cm::getNetworkCapabilities)
-            val apMatches = effective?.let { matchesCurrentAp(it) &&
-                (!lincoln || verifiedLincolnNetwork(it, matchingAfterScan)) } != false
-            if (effective == null || !apMatches || capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true ||
-                !joiner.bindProcess(effective, verifiedSystemHotspot = effective == matchingAfterScan)) {
+            val capabilityCheck = effective?.let { runCatching { cm.getNetworkCapabilities(it) } }
+            val capabilities = capabilityCheck?.getOrNull()
+            val apMatches = effective == null || matchesCurrentAp(effective, capabilities)
+            val profileMatches = !lincoln || effective == null || !apMatches ||
+                capabilities != null && verifiedLincolnNetwork(effective, matchingAfterScan)
+            val source = when {
+                effective == null -> "none"
+                effective == network -> "join_result"
+                effective == matchingAfterScan -> "observed_association"
+                else -> "verified_fallback"
+            }
+            val verificationFailure = when {
+                effective == null -> "no_candidate"
+                capabilityCheck?.isFailure == true -> "android_exception exception=${capabilityCheck.exceptionOrNull()?.javaClass?.simpleName}"
+                capabilities == null -> "capabilities_unavailable"
+                !apMatches -> "access_point_mismatch"
+                !profileMatches -> "receiver_proof_missing"
+                !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "not_wifi"
+                else -> null
+            }
+            log("WIFI-BIND: attempt=$attempt handle=${effective?.networkHandle} source=$source phase=verify result=${verificationFailure ?: "ok"}")
+            if (effective == null || capabilities == null || verificationFailure != null ||
+                !joiner.bindProcess(effective, verifiedSystemHotspot = effective == matchingAfterScan, attempt = attempt)) {
                 pendingExtraWifiWake?.takeIf { it.wake.network == effective }?.let(::releaseExtraWifiWake)
-                val association = joiner.release(keepConnected = apMatches)
+                val association = joiner.release(keepConnected = apMatches && profileMatches)
                 if (association != null) {
                     joinedNetwork = association
                     joinedSsid = ssid
@@ -5717,7 +5766,11 @@ object HyperCarRepo {
             scope.launch {
                 val ctx = appContext() ?: return@launch
                 if (!sessionLive.get() || connectionAttemptId != attempt || !sessionCarLifeMode) return@launch
-                val reason = if (startup) "源端 CMD 持续拒绝连接" else "收到车机显示尺寸或帧率声明"
+                val reason = when {
+                    startup && sessionSystemCarLife -> "源端 CMD 持续拒绝连接"
+                    startup -> "恢复源端启动"
+                    else -> "收到车机显示尺寸或帧率声明"
+                }
                 log("CARWITH-START: $reason，处理本机车联入口 attempt=$attempt")
                 val result = if (sessionSystemCarLife) waitForSystemCarLife(ctx, attempt)
                     else launchCarWith(ctx, attempt)
@@ -7162,6 +7215,7 @@ object HyperCarRepo {
         config.put("width", width).put("height", height)
             .put("carwith_cached_canvas", cached != null && !guarded)
             .put("carwith_cached_max_fps", cachedMaxFps)
+            .put("carwith_recover_missing_first_frame", CarLifeSourcePolicy.recoverMissingFirstFrame(sessionCarSource, headUnitProfile, provider))
             .put("denso_outback_hint", outbackKey != null && validator != null)
             .put("carwith_navigation_enabled", carWithHudNavigationAllowed)
         if (!current()) return false

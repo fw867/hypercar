@@ -12,6 +12,6 @@ enum class AppThemeMode(val value: String, val label: String) {
     }
 
     companion object {
-        fun fromValue(value: String?): AppThemeMode = entries.firstOrNull { it.value == value } ?: Dark
+        fun fromValue(value: String?): AppThemeMode = entries.firstOrNull { it.value == value } ?: System
     }
 }

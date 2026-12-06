@@ -144,6 +144,8 @@ pub struct EngineConfig {
     #[serde(default)]
     pub carwith_cached_max_fps: Option<u32>,
     #[serde(default)]
+    pub carwith_recover_missing_first_frame: bool,
+    #[serde(default)]
     pub carwith_source_max_edge: Option<u32>,
     #[serde(default)]
     pub carwith_navigation_token: u64,

@@ -305,6 +305,18 @@
       "requireFreshCtrlInvite": false,
       "fallbackAirplayPorts": [7000],
       "minVersionCode": 10759
+    },
+    {
+      "id": "honda_hft1",
+      "category": "car",
+      "brandId": "honda",
+      "brandName": "本田 Honda",
+      "aliases": ["HFT1", "Alpine", "8A250-30A", "阿尔派"],
+      "label": "本田通用",
+      "model": "无线 CarPlay",
+      "notes": "以阿尔派 HFT1（8A250-30A）为蓝本。",
+      "verified": false,
+      "minVersionCode": 10764
     }
   ]
 }

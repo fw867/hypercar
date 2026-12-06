@@ -168,6 +168,7 @@ pub struct CarLifeConfig {
     pub fps: u32,
     pub(crate) source_max_edge: Option<u32>,
     pub(crate) source_budget: Option<CarWithSourcePolicy>,
+    pub(crate) recover_missing_first_frame: bool,
     pub(crate) cached_system_canvas: Option<SystemCanvasHint>,
     pub navigation_updates: bool,
     pub microphone: Option<Arc<crate::mic_probe::ProbeControl>>,
@@ -427,6 +428,8 @@ impl CarLifeHub {
             let mut startup_refusals = 0;
             let mut first_round_pending = true;
             let mut can_reopen_display = true;
+            let recover_startup = config.recover_missing_first_frame && config.dialect == CarLifeDialect::CarWithEncrypted41;
+            let mut startup_recovery_pending = recover_startup;
             loop {
                 config.dialect=selection.current();
                 // Own all seven sockets together. A failed/closed CMD invalidates the whole round.
@@ -443,14 +446,18 @@ impl CarLifeHub {
                             if sockets.is_empty() && error.kind() == std::io::ErrorKind::ConnectionRefused {
                                 selection.command_listener_unavailable();
                             }
-                            if first_round_pending && sockets.is_empty() &&
+                            let may_recover = if recover_startup { startup_recovery_pending } else { first_round_pending };
+                            if may_recover && sockets.is_empty() &&
                                 error.kind() == std::io::ErrorKind::ConnectionRefused {
                                 startup_refusals += 1;
                                 if startup_refusals == 8 {
                                     startup_refusals = 0;
                                     // The Android attempt gate submits at most one startup retry.
                                     // Keep checking until the AirPlay listener is available.
-                                    if !stop.is_retired() { reopen_source(true); }
+                                    if !stop.is_retired() {
+                                        startup_recovery_pending = false;
+                                        reopen_source(true);
+                                    }
                                 }
                             } else {
                                 startup_refusals = 0;
@@ -479,10 +486,10 @@ impl CarLifeHub {
                 let _ = events_task.send(CarLifeEvent::SourceReset { cache_cleared: None });
                 let mut round = session::Session::new(config.dialect);
                 round.video_rate_failure = stop.video_rate_failure.clone();
-                let video_sync_received = if automatic || can_reopen_display {
-                    let (ready, observed) = watch::channel(false);
-                    round.video_sync_received = Some(ready);
-                    Some(observed)
+                let video_sync_received = if automatic || can_reopen_display || startup_recovery_pending {
+                    let sync = watch::Sender::new(VideoSync::Waiting);
+                    round.video_sync_received = Some(sync.clone());
+                    Some(sync)
                 } else { None };
                 let protocol_progress = round.protocol_progress.clone();
                 let video_start_written = round.video_start_written.clone();
@@ -532,7 +539,9 @@ impl CarLifeHub {
                     _=stop.cancelled()=>{children.shutdown().await; return;},
                     result=session::run(cmd,events_task.clone(),size.clone(),requested.clone(),config.clone(),state.clone(),reset_request.clone(),can_reopen_display && !automatic)=>(result, RoundEnd::Command),
                     _=children.join_next()=>(Err("CarWith media/control channel closed".into()), RoundEnd::Transport),
-                    _=video_start_deadline(video_start_written, video_sync_received.clone()), if automatic =>
+                    _=video_start_deadline(video_start_written, video_sync_received.clone(),
+                        if automatic { Duration::from_secs(8) } else { Duration::from_secs(4) }),
+                        if automatic || startup_recovery_pending =>
                         (Err("VIDEO missing a sync picture after START".into()), RoundEnd::VideoStartup),
                     _=session::handshake_deadline(&protocol_progress), if automatic =>
                         (Err("automatic CarLife handshake deadline; no complete source handshake".into()), RoundEnd::Command),
@@ -545,7 +554,8 @@ impl CarLifeHub {
                 let _ = events_task.send(CarLifeEvent::NavigationReset);
                 if stop.is_retired() {return;}
                 let mut evidence = protocol_progress.evidence();
-                evidence.video_sync = video_sync_received.as_ref().is_some_and(|ready| *ready.borrow());
+                evidence.video_sync = video_sync_received.as_ref().is_some_and(|sync| *sync.borrow() == VideoSync::Ready);
+                if evidence.video_sync { startup_recovery_pending = false; }
                 if evidence.started {
                     emit_log(&format!("CARLIFE-PROTOCOL: START sent mode={:?} authentication={} video_sync={}",config.dialect,evidence.authentication,evidence.video_sync));
                 }
@@ -561,7 +571,17 @@ impl CarLifeHub {
                 if selection.round_ended(evidence, cause) {
                     emit_log(&format!("CARLIFE-PROTOCOL: previous mode={:?}; next fresh round={:?}; old children and queued input retired",config.dialect,selection.current()));
                 }
+                if startup_recovery_pending && cause == RoundEnd::VideoStartup {
+                    startup_recovery_pending = false;
+                    // Retire the old source round before opening the entry again. The AirPlay session stays attached.
+                    if !clear_source_for_reopen(&events_task, &stop, Duration::ZERO).await || stop.is_retired() { return; }
+                    emit_log("CARWITH-START: VIDEO START timed out without a configured sync picture; reopening local source once");
+                    reopen_source(true);
+                    continue;
+                }
                 if outcome.is_ok() {
+                    // The first canvas reopen already starts a fresh encoder round with the new INIT.
+                    startup_recovery_pending = false;
                     // All producers for the old round have exited. Flush their queued events
                     // and the replay cache before letting a reattached engine see the waiting period.
                     if !wait_for_canvas_reopen(&events_task, &stop).await || stop.is_retired() { return; }
@@ -694,14 +714,26 @@ impl Drop for CarLifeHub {
 #[derive(Clone, Copy)]
 enum SystemLane { Video, Media, Tts, Vr, Ctrl, Data }
 
-async fn video_start_deadline(start_written: Arc<Notify>, sync_received: Option<watch::Receiver<bool>>) {
-    let Some(mut sync_received) = sync_received else { return std::future::pending().await; };
-    start_written.notified().await;
-    let ready = matches!(tokio::time::timeout(Duration::from_secs(8), sync_received.wait_for(|ready| *ready)).await, Ok(Ok(_)));
-    if ready {
-        // Once video starts, plaintext lane recovery remains independent.
-        std::future::pending::<()>().await;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoSync { Waiting, Ready, Expired }
+
+impl VideoSync {
+    fn finish(&mut self, result: Self) -> bool {
+        if *self != Self::Waiting { return false; }
+        *self = result;
+        true
     }
+}
+
+async fn video_start_deadline(start_written: Arc<Notify>, sync: Option<watch::Sender<VideoSync>>, budget: Duration) {
+    let Some(sync) = sync else { return std::future::pending().await; };
+    start_written.notified().await;
+    let mut observed = sync.subscribe();
+    let waiting = observed.wait_for(|state| *state != VideoSync::Waiting);
+    // Recheck under the watch write lock even if its timeout has already fired.
+    if tokio::time::timeout(budget, waiting).await.is_err() &&
+        sync.send_if_modified(|state| state.finish(VideoSync::Expired)) { return; }
+    std::future::pending::<()>().await;
 }
 
 async fn supervise_system_lane(host:String, port:u16, lane:SystemLane, cfg:CarLifeConfig,
@@ -759,6 +791,10 @@ async fn supervise_system_lane(host:String, port:u16, lane:SystemLane, cfg:CarLi
 }
 
 pub(crate) async fn wait_for_canvas_reopen(events: &mpsc::UnboundedSender<CarLifeEvent>, stop: &DialStop) -> bool {
+    clear_source_for_reopen(events, stop, Duration::from_secs(4)).await
+}
+
+async fn clear_source_for_reopen(events: &mpsc::UnboundedSender<CarLifeEvent>, stop: &DialStop, cooldown: Duration) -> bool {
     let cleared = Arc::new(Notify::new());
     if events.send(CarLifeEvent::SourceReset { cache_cleared: Some(cleared.clone()) }).is_err() { return false; }
     tokio::select! {
@@ -766,7 +802,7 @@ pub(crate) async fn wait_for_canvas_reopen(events: &mpsc::UnboundedSender<CarLif
         _ = stop.cancelled() => false,
         _ = async {
             cleared.notified().await;
-            tokio::time::sleep(Duration::from_secs(4)).await;
+            tokio::time::sleep(cooldown).await;
         } => true,
     }
 }
@@ -1000,7 +1036,7 @@ async fn handle_media_client(
     let is_video = matches!(kind, MediaKind::Video);
     let mut first_sync = if is_video {
         encryption.as_ref().and_then(|state| state.lock().video_sync_received.clone())
-            .filter(|ready| !*ready.borrow())
+            .filter(|sync| *sync.borrow() == VideoSync::Waiting)
     } else {
         None
     };
@@ -1158,6 +1194,10 @@ async fn handle_media_client(
                                     let video::AccessUnit { data, codec } = unit;
                                     #[cfg(test)]
                                     if !video_probe.accept_unit(&data, codec).await { continue; }
+                                    if let Some(sync) = first_sync.take_if(|_| video::is_configured_sync(codec, &data)) {
+                                        if !sync.send_if_modified(|state| state.finish(VideoSync::Ready)) &&
+                                            *sync.borrow() == VideoSync::Expired { continue; }
+                                    }
                                     access_units += 1;
                                     if diagnostic_phase.inspect_video_unit(access_units) {
                                         let types: Vec<_> = crate::screen::annexb_nals(&data).iter().map(|n|
@@ -1166,13 +1206,9 @@ async fn handle_media_client(
                                             emit_log(&format!("CARWITH-VIDEO: AU#{access_units} codec={} bytes={} nals={types:?} sourceUnixSeconds={ts_ms}; AirPlay PTS=monotonic",codec.as_str(),data.len()));
                                         }
                                     }
-                                    let first_picture = first_sync.is_some() && video::is_configured_sync(codec, &data);
                                     let _ = events.send(CarLifeEvent::VideoFrameTagged {
                                         pts_us: crate::timing::monotonic_nanos() / 1000, data, codec,
                                     });
-                                    if first_picture {
-                                        if let Some(ready) = first_sync.take() { ready.send_replace(true); }
-                                    }
                                 }
                             } else {
                                 let _ = events.send(CarLifeEvent::VideoFrame {

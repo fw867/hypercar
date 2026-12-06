@@ -70,6 +70,16 @@ class CarLifeSourcePolicyTest {
         assertTrue(CarLifeSourcePolicy.shouldReopen("system_carlife",true))
         assertFalse(CarLifeSourcePolicy.shouldReopen("car_ui",true))
     }
+
+    @Test fun missingFirstFrameRecoveryIsLimitedToGenericXiaomiCarWith() {
+        val generic = HeadUnitProfiles.GENERIC
+        val xiaomi = CarWithSourceProvider.Xiaomi
+        assertTrue(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", generic, xiaomi))
+        assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", HeadUnitProfiles.HONDA_HFT1, xiaomi))
+        assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", HeadUnitProfiles.BMW_ID85, xiaomi))
+        assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", generic, CarWithSourceProvider.Oppo))
+        assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("system_carlife", generic, xiaomi))
+    }
     @Test fun systemPrewarmUsesTheReceiverCacheThenTheManualCanvas() {
         val manual = 2880 to 900
         assertEquals(2736 to 800, CarLifeSourcePolicy.prewarmSize(true, CarWithDisplay(2736, 800, 60), manual))

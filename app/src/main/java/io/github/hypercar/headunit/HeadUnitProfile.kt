@@ -136,7 +136,11 @@ data class HeadUnitProfile(
     /** Current Mercedes media proposals reflect the implemented H.264/UDP sender. */
     val mbuxMediaCompat: Boolean get() = id == "mercedes_mbux"
 
-    val protocolProfileId: String get() = if (id == HeadUnitProfiles.MOTORCYCLE_ID) "bmw_id85" else id
+    val protocolProfileId: String get() = when (id) {
+        HeadUnitProfiles.MOTORCYCLE_ID -> "bmw_id85"
+        HeadUnitProfiles.HONDA_HFT1_ID -> "generic"
+        else -> id
+    }
     val skipBluetoothHandoff: Boolean get() = id == HeadUnitProfiles.MOTORCYCLE_ID
 
     /** Issue #115: isolate the M2PRO audio SETUP rejection without changing screen arbitration. */
@@ -153,6 +157,7 @@ object HeadUnitProfiles {
     internal const val MOTORCYCLE_ID = "motorcycle_generic"
     internal const val TOYOTA_WILDLANDER_ID = "toyota_wildlander"
     internal const val LINCOLN_ID = "lincoln_generic"
+    internal const val HONDA_HFT1_ID = "honda_hft1"
     internal const val TOYOTA_WILDLANDER_PAIRING_HINT =
         "车机首次弹出互联选择时，请在 8 秒内点「Apple CarPlay」。超时后可从车机「更多应用 → 手机互联」重新开启。"
 
@@ -415,10 +420,20 @@ object HeadUnitProfiles {
         ),
     )
 
+    val HONDA_HFT1 = GENERIC.copy(
+        id = HONDA_HFT1_ID,
+        label = "本田通用",
+        model = "无线 CarPlay",
+        notes = "以阿尔派 HFT1（8A250-30A）为蓝本。",
+        verified = false,
+        listing = HeadUnitListing(brandId = "honda", brandName = "本田 Honda",
+            aliases = listOf("HFT1", "Alpine", "8A250-30A", "阿尔派")),
+    )
+
     /** 内置档案（出厂就有的，断网也一定在）。宝马排第一：它是默认档案。 */
     val builtin: List<HeadUnitProfile> =
         listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, MOTORCYCLE, WINPLAY, AUDI_MIB3, VOLKSWAGEN,
-            CITROEN, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN)
+            CITROEN, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1)
 
     /**
      * 全部可用档案 = 内置 + 远程（GitHub 下发的 `profiles/headunits.json`）。
