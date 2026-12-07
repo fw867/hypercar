@@ -102,4 +102,6 @@ interface ISpikeShell {
 
     /** Queue one recorder refresh on the media reader of this capture owner. */
     boolean requestPlaybackMediaRefresh(IBinder owner, IPlaybackMediaRefreshAdmission admission);
+
+    String renewBluetoothDiscoverable(String token);
 }

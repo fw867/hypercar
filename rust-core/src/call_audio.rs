@@ -9,6 +9,22 @@ use crate::call_aac_eld::{self, CallAacEld};
 const TYPE: i64 = 100;
 const TELEPHONY: &str = "telephony";
 
+#[derive(Clone, Copy)]
+pub(crate) struct CallTrace {
+    rtsp: u64,
+    token: i64,
+    offer: i64,
+}
+
+impl CallTrace {
+    pub(crate) fn new(rtsp: u64, token: i64, offer: i64) -> Self { Self { rtsp, token, offer } }
+
+    pub(crate) fn log(self, detail: std::fmt::Arguments<'_>) {
+        crate::emit_log(&format!("CALL-STATE: RTSP#{} token={} offer={} monoNs={} {detail}",
+            self.rtsp, self.token, self.offer, crate::timing::monotonic_nanos()));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Codec { Pcm, Opus, AacEld }
 
@@ -244,9 +260,9 @@ fn accept(format: Format, id: i64, row: &Value) -> Result<(u16, Option<u16>), St
 
 pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStream, prepared: Vec<PreparedFormat>,
     loss_generation: u64, stop: impl std::future::Future<Output = ()>, allocated: &mut Option<i64>,
-    pending: &AtomicBool, announced: &mut bool, outcome: &mut OfferResult, diagnostics: (i64, i64),
+    pending: &AtomicBool, announced: &mut bool, outcome: &mut OfferResult, trace: CallTrace,
 ) -> Result<(), String> {
-    let (token, offer) = diagnostics;
+    let CallTrace { token, offer, .. } = trace;
     let mut ownership = session.control.buffered_ownership.subscribe();
     let valid = |state: &crate::buffered_ownership::Ownership| state.owned && state.losses == loss_generation;
     if !valid(&ownership.borrow()) {
@@ -281,7 +297,13 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
         *allocated = Some(id);
         pending.store(true, Ordering::Release);
         let body = setup(format, id, data_port, setup_fields, &session.info);
-        let reply = session.control.request("SETUP", &uri, &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3)).await?;
+        trace.log(format_args!("phase=telephony_setup request stream={id} codec={:?} rate={}", format.codec, format.rate));
+        let reply = session.control.request("SETUP", &uri, &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3)).await;
+        match &reply {
+            Ok(reply) => trace.log(format_args!("phase=telephony_setup stream={id} cseq={:?} rtspStatus={}", reply.cseq(), reply.status())),
+            Err(_) => trace.log(format_args!("phase=telephony_setup stream={id} ack=unconfirmed")),
+        }
+        let reply = reply?;
         if matches!(reply.status(), 400 | 451 | 461) {
             // These transport rejections leave the shared slot free. Unknown replies still require TEARDOWN.
             *allocated = None;
@@ -363,7 +385,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
         }
     }
     *announced = true; // An ACK can be lost after the receiver applied the state.
-    if !session.resource.set_phone_call(true).await {
+    if !session.resource.set_phone_call(true, trace).await {
         if !valid(&ownership.borrow()) { *outcome = OfferResult::SameRate; }
         return Err("phoneCall app state rejected".into());
     }

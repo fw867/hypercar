@@ -5,6 +5,7 @@
     <string name="notification_start">正在启动车机连接</string>
     <string name="notification_identity">iPhone 身份已保留，自动连接暂停中</string>
     <string name="notification_listen">正在监听车机，等待自动连接</string>
+    <string name="notification_allow_discoverability">打开 HyperCar 允许蓝牙可发现</string>
     <string name="notification_connected">正在保持与车机的连接</string>
     <string name="notification_yadea">雅迪仪表投屏</string>
     <string name="notification_yadea_preview">点此返回手机预览</string>

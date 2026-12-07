@@ -141,6 +141,8 @@ class ReconnectDiscoverabilityPolicyTest {
         assertEquals(DiscoverabilityRoute.SKIP, discoverabilityRoute(false, false, true, true))
         assertEquals(DiscoverabilityRoute.SKIP, discoverabilityRoute(false, true, false, true))
         assertEquals(DiscoverabilityRoute.SKIP, discoverabilityRoute(false, true, true, false))
+        assertEquals(DiscoverabilityRoute.SYSTEM_CONFIRMATION, discoverabilityRoute(false, false, false, true, fromAcl = true))
+        assertEquals(DiscoverabilityRoute.SKIP, discoverabilityRoute(false, false, false, false, fromAcl = true))
     }
 
     @Test fun manualStartOpensOnFirstReadyCheckForEveryProfileAndDoesNotRearm() {
@@ -304,6 +306,12 @@ class ReconnectDiscoverabilityPolicyTest {
         assertTrue(knownBondedCar(true, bmw, null, false, bmw))
         assertFalse(knownBondedCar(true, second, null, false, null))
         assertFalse(shouldDiscoverForCarAcl(autoConnect = false, knownBonded = true, iap2Started = false, discoverableAlreadyOn = false))
+        assertTrue(shouldDiscoverForCarAcl(autoConnect = false, knownBonded = true, iap2Started = false,
+            discoverableAlreadyOn = false, manualAttemptCurrent = true))
+        assertFalse(shouldDiscoverForCarAcl(autoConnect = false, knownBonded = false, iap2Started = false,
+            discoverableAlreadyOn = false, manualAttemptCurrent = true))
+        assertFalse(shouldDiscoverForCarAcl(autoConnect = false, knownBonded = true, iap2Started = true,
+            discoverableAlreadyOn = false, manualAttemptCurrent = true))
         assertFalse(shouldDiscoverForCarAcl(autoConnect = true, knownBonded = false, iap2Started = false, discoverableAlreadyOn = false))
         assertFalse(shouldDiscoverForCarAcl(autoConnect = true, knownBonded = true, iap2Started = true, discoverableAlreadyOn = false))
         assertFalse(shouldDiscoverForCarAcl(autoConnect = true, knownBonded = true, iap2Started = false, discoverableAlreadyOn = true))
@@ -324,8 +332,7 @@ class ReconnectDiscoverabilityPolicyTest {
         assertFalse(p.discoverableWindowOpen())
         assertFalse(p.shouldAttempt(true, "car", true, false, 2_000))
         assertFalse(p.shouldAttempt(true, "car", true, false, 32_000))
-        assertTrue(p.shouldAttempt(true, null, false, false, 33_000, aclPreparationKey = bmw))
-        p.noteWindowClosed() // A failed shell start/bind uses the same state transition.
+        assertFalse(p.shouldAttempt(true, null, false, false, 33_000, aclPreparationKey = bmw))
         assertFalse(p.shouldAttempt(true, null, false, false, 33_001))
         assertFalse(p.shouldAttempt(true, "car", true, true, 34_000, aclPreparationKey = bmw))
         assertFalse(p.shouldAttempt(true, null, false, false, 35_000, aclPreparationKey = bmw))

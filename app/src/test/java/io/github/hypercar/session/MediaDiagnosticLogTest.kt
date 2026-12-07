@@ -96,6 +96,8 @@ class MediaDiagnosticLogTest {
         assertTrue(MediaDiagnosticLog.queuesNativeLine("M2PRO: control=RTSP#1 event=RTSP#2 closed cause=peer_eof"))
         assertTrue(MediaDiagnosticLog.queuesNativeLine("M2PRO: control=RTSP#1 screen update"))
         assertTrue(MediaDiagnosticLog.queuesNativeLine("BMW-AUDIO-ROUTE: control=RTSP#1 changeModes ack=written"))
+        assertTrue(MediaDiagnosticLog.queuesNativeLine("NAV-RECOVERY: RTSP#1 type=101 feedbackPoll=1"))
+        assertTrue(MediaDiagnosticLog.queuesNativeLine("CALL-STATE: RTSP#1 phase=phone_clear ack=accepted"))
         log.offer(first)
         backgroundScope.launch { log.run() }
         enteredWriter.await()

@@ -5,6 +5,7 @@
     <string name="notification_start">Starting the vehicle connection</string>
     <string name="notification_identity">iPhone identity retained. Auto-connect is paused.</string>
     <string name="notification_listen">Listening for a vehicle to connect</string>
+    <string name="notification_allow_discoverability">Open HyperCar to allow Bluetooth discovery</string>
     <string name="notification_connected">Keeping the vehicle connected</string>
     <string name="notification_yadea">Yadea instrument display</string>
     <string name="notification_yadea_preview">Tap to return to the phone preview</string>

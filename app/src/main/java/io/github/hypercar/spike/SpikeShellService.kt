@@ -269,6 +269,12 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 
+    override fun renewBluetoothDiscoverable(token: String): String {
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try { bluetoothDiscovery.renew(token) }
+        finally { android.os.Binder.restoreCallingIdentity(identity) }
+    }
+
     @Synchronized override fun startAudioCapture(owner: IBinder): android.os.ParcelFileDescriptor? {
         val identity = android.os.Binder.clearCallingIdentity()
         return try {

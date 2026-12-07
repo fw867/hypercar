@@ -171,6 +171,10 @@ pub(crate) struct CallAudioTransition {
 
 impl CallAudioTransition {
     pub fn declaration(&self) -> Vec<u8> { self.next.declaration() }
+
+    pub(crate) fn is_current(&self, modes: &Modes) -> bool {
+        modes.call_audio_epochs() == self.base && self.speech.is_none_or(|epoch| epoch == modes.speech_epoch)
+    }
 }
 
 impl Modes {
@@ -208,7 +212,7 @@ impl Modes {
     }
 
     pub(crate) fn commit_call_audio(&mut self, proposal: &CallAudioTransition) -> bool {
-        if self.call_audio_epochs() != proposal.base || proposal.speech.is_some_and(|epoch| epoch != self.speech_epoch) {
+        if !proposal.is_current(self) {
             return false;
         }
         if proposal.transfer_audio {

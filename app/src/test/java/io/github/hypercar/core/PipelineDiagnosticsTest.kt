@@ -4,6 +4,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PipelineDiagnosticsTest {
+    @Test fun videoOutputModeAppearsOnlyWhileTheCurrentMainStreamIsReady() {
+        fun snapshot(mode: String?, stream: String = "READY") = PipelineDiagnostics.parse(
+            """{"generation":1,"screen_owned":true,"video_stream":"$stream","video_output_mode":${mode?.let { "\"$it\"" } ?: "null"}}"""
+        )!!
+
+        assertEquals(VideoOutputMode.PASSTHROUGH, snapshot("passthrough").currentVideoOutputMode)
+        val transcoded = snapshot("transcoded")
+        assertEquals(VideoOutputMode.TRANSCODED, transcoded.currentVideoOutputMode)
+        assertEquals(VideoOutputMode.SELF_DRAWN, snapshot("self_drawn").currentVideoOutputMode)
+        assertNull(transcoded.copy(active = false).currentVideoOutputMode)
+        assertNull(transcoded.copy(screenOwned = false).currentVideoOutputMode)
+        assertNull(snapshot("transcoded", "REBUILDING").currentVideoOutputMode)
+        assertNull(snapshot("transcoded", "FAILED").currentVideoOutputMode)
+        assertNull(snapshot("future").currentVideoOutputMode)
+        assertNull(snapshot(null).currentVideoOutputMode)
+    }
+
     @Test fun buffered_label_tracks_the_active_main_sender_through_fallback_and_stop() {
         fun snapshot(type: Int?, ready: Boolean = true) = PipelineDiagnostics.parse(
             """{"generation":1,"audio_ready":$ready,"audio_codec":"AAC","main_audio_stream_type":$type}"""

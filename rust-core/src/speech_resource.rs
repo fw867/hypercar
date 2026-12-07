@@ -8,6 +8,7 @@ use crate::{bplist,modes::{AuxTransition,CallAudioTransition,Modes},rtsp::RtspCh
 pub use crate::modes::{SpeechLease,NavigationLease};
 pub(crate) use crate::modes::CallAudioLease;
 use crate::aux_audio::NavigationOutput;
+use crate::call_audio::CallTrace;
 
 pub(crate) struct BmwNavigationAudio {
     pub input: Arc<crate::aux_audio::Input>,
@@ -68,7 +69,7 @@ pub(crate) fn with_projected_route_write(generation: Option<u64>, write: &mut dy
     }), write)
 }
 
-enum CallAck { Accepted, Rejected, Unconfirmed }
+enum CallAck { Accepted, Rejected, Withdrawn, Unconfirmed }
 
 pub struct SpeechResource {
     pub control:Arc<RtspChannel>,
@@ -85,7 +86,7 @@ impl SpeechResource {
     pub fn speech_valid(&self,lease:&SpeechLease)->bool {lease.valid(&self.modes.lock())}
     #[cfg(test)]
     fn navigation_valid(&self,lease:&NavigationLease)->bool {lease.valid(&self.modes.lock())}
-    pub(crate) async fn borrow_for_call(&self, attempted: &mut Option<(u64, u64, u64)>,
+    pub(crate) async fn borrow_for_call(&self, attempted: &mut Option<(u64, u64, u64)>, trace: CallTrace,
         offer_is_live: impl FnOnce() -> bool) -> Option<CallAudioLease> {
         let _serial = self.serial.lock().await;
         if !offer_is_live() { return None; }
@@ -97,27 +98,36 @@ impl SpeechResource {
             *attempted = Some(epochs);
             proposal
         };
-        let reconcile = match self.call_declaration(&proposal.declaration()).await {
+        let reconcile = match self.call_declaration(&proposal.declaration(), "borrow_for_call", 1, trace,
+            |modes| proposal.is_current(modes)).await {
             CallAck::Accepted => {
                 if self.commit_call_audio(&proposal) { return Some(lease); }
                 true
             }
-            CallAck::Rejected => false,
+            CallAck::Rejected | CallAck::Withdrawn => false,
             CallAck::Unconfirmed => true,
         };
-        if reconcile && !self.reconcile_call_modes().await {
+        if reconcile && !self.reconcile_call_modes(trace).await {
             crate::emit_log("CALL-AUDIO: pending borrow state could not be reconciled; close session");
             self.control.close();
         }
         None
     }
 
-    pub(crate) async fn return_call_borrow(&self, lease: &CallAudioLease) -> bool {
+    pub(crate) async fn return_call_borrow(&self, lease: &CallAudioLease, trace: CallTrace) -> bool {
         let _serial = self.serial.lock().await;
         let proposal = self.modes.lock().call_audio_end(lease);
-        let Some(proposal) = proposal else { return true; };
-        matches!(self.call_declaration(&proposal.declaration()).await, CallAck::Accepted)
-            && self.commit_call_audio(&proposal)
+        let Some(proposal) = proposal else {
+            trace.log(format_args!("phase=return_call_borrow outcome=lease_no_longer_current"));
+            return true;
+        };
+        if !matches!(self.call_declaration(&proposal.declaration(), "return_call_borrow", 0, trace,
+            |modes| proposal.is_current(modes)).await, CallAck::Accepted) {
+            return false;
+        }
+        let committed = self.commit_call_audio(&proposal);
+        trace.log(format_args!("phase=return_call_borrow committed={committed}"));
+        committed
     }
 
     fn commit_call_audio(&self, proposal: &CallAudioTransition) -> bool {
@@ -134,48 +144,70 @@ impl SpeechResource {
         true
     }
 
-    async fn call_declaration(&self, body: &[u8]) -> CallAck {
-        let reply = self.control.request("POST", "/command", body, "application/x-apple-binary-plist", &[],
-            std::time::Duration::from_secs(2)).await;
-        match reply {
-            Ok(reply) if response_accepted(reply.status(), &reply.body) => CallAck::Accepted,
-            Ok(reply) if response_rejected(reply.status(), &reply.body) => CallAck::Rejected,
-            _ => CallAck::Unconfirmed,
+    async fn call_declaration(&self, body: &[u8], phase: &str, entity: i64, trace: CallTrace,
+        is_current: impl Fn(&Modes) -> bool + Sync) -> CallAck {
+        trace.log(format_args!("phase={phase} request phoneEntity={entity}"));
+        let reply = self.control.request_call_modes(body, &is_current).await;
+        let ack = match &reply {
+            Ok(reply) if response_accepted(reply.status(), &reply.body) => (CallAck::Accepted, "accepted"),
+            Ok(reply) if response_rejected(reply.status(), &reply.body) => (CallAck::Rejected, "rejected"),
+            Err(crate::rtsp::RequestError::Withdrawn) => (CallAck::Withdrawn, "withdrawn_before_write"),
+            _ => (CallAck::Unconfirmed, "unconfirmed"),
+        };
+        match &reply {
+            Ok(reply) => {
+                let business = bplist::parse(&reply.body).ok().and_then(|value| value.get("status").and_then(bplist::Value::as_int));
+                trace.log(format_args!("phase={phase} phoneEntity={entity} cseq={:?} rtspStatus={} businessStatus={business:?} bodyBytes={} ack={}",
+                    reply.cseq(), reply.status(), reply.body.len(), ack.1));
+            }
+            Err(_) => trace.log(format_args!("phase={phase} phoneEntity={entity} ack={}", ack.1)),
         }
+        ack.0
     }
 
-    async fn reconcile_call_modes(&self) -> bool {
+    async fn reconcile_call_modes(&self, trace: CallTrace) -> bool {
         for _ in 0..2 {
-            let (epochs, body) = {
+            let (epochs, entity, body) = {
                 let modes = self.modes.lock();
-                (modes.call_audio_epochs(), modes.declaration())
+                (modes.call_audio_epochs(), modes.phone_entity(), modes.declaration())
             };
-            if !matches!(self.call_declaration(&body).await, CallAck::Accepted) { return false; }
-            if self.modes.lock().call_audio_epochs() == epochs { return true; }
+            match self.call_declaration(&body, "reconcile_phone", entity, trace,
+                |modes| modes.call_audio_epochs() == epochs).await {
+                CallAck::Accepted if self.modes.lock().call_audio_epochs() == epochs => return true,
+                CallAck::Accepted | CallAck::Withdrawn => continue,
+                CallAck::Rejected | CallAck::Unconfirmed => return false,
+            }
         }
         false
     }
 
-    pub(crate) async fn set_phone_call(&self, active: bool) -> bool {
+    pub(crate) async fn set_phone_call(&self, active: bool, trace: CallTrace) -> bool {
         let _serial = self.serial.lock().await;
-        let (current, body) = {
+        let phase = if active { "phone_set" } else { "phone_clear" };
+        let (epochs, entity, body) = {
             let modes = self.modes.lock();
             let current = modes.phone_entity();
-            let next = i64::from(active);
-            if current == next && active { return true; }
-            if current == 2 { return !active; }
+            if active && current == 1 { return true; }
+            if active && current == 2 { return false; }
             if active && !modes.audio_owned() { return false; }
+            // An in-flight phone-owned declaration may have reached the receiver
+            // while a receiver-owned call replaced it locally. Reassert that call's
+            // entity to clear the phone's claim without ending the receiver's call.
+            let entity = if !active && current == 2 { 2 } else { i64::from(active) };
             let mut proposed = modes.clone();
-            proposed.set_phone_entity(next);
-            (current, proposed.declaration())
+            proposed.set_phone_entity(entity);
+            (modes.call_audio_epochs(), entity, proposed.declaration())
         };
-        let accepted = self.control.request("POST", "/command", &body, "application/x-apple-binary-plist", &[],
-            std::time::Duration::from_secs(2)).await.is_ok_and(|reply| response_accepted(reply.status(), &reply.body));
-        if !accepted { return false; }
-        let mut modes = self.modes.lock();
-        if modes.phone_entity() != current { return false; }
-        modes.set_phone_entity(i64::from(active));
-        true
+        if !matches!(self.call_declaration(&body, phase, entity, trace,
+            |modes| modes.call_audio_epochs() == epochs).await, CallAck::Accepted) { return false; }
+        let committed = {
+            let mut modes = self.modes.lock();
+            let current = modes.call_audio_epochs() == epochs;
+            if current { modes.set_phone_entity(entity); }
+            current
+        };
+        trace.log(format_args!("phase={phase} phoneEntity={entity} phoneEpoch={} audioEpoch={} committed={committed}", epochs.0, epochs.1));
+        committed
     }
     pub async fn begin_speech(&self,user_initiated:bool)->Option<SpeechLease> {
         let _serial=self.serial.lock().await;
@@ -410,6 +442,36 @@ mod tests {
         let (control, _) = RtspChannel::spawn(r, w, None);
         let modes = Arc::new(Mutex::new(Modes::box_initial()));
         (Arc::new(SpeechResource::new(control, modes, Arc::new(AtomicBool::new(false)))), peer)
+    }
+
+    #[tokio::test]
+    async fn queued_call_cleanup_drops_the_old_receiver_call_at_the_writer() {
+        let (resource, mut peer) = route_fixture().await;
+        let trace = CallTrace::new(resource.control.trace_id(), 1, 1);
+        resource.modes.lock().set_phone_entity(2);
+        let writer = resource.control.hold_writer_for_test().await;
+        let old_cleanup = resource.set_phone_call(false, trace);
+        tokio::pin!(old_cleanup);
+        tokio::select! {
+            biased;
+            _ = &mut old_cleanup => panic!("cleanup should wait for the RTSP writer"),
+            _ = tokio::task::yield_now() => {}
+        }
+        resource.modes.lock().set_phone_entity(0);
+        drop(writer);
+
+        assert!(!tokio::time::timeout(Duration::from_millis(200), &mut old_cleanup).await
+            .expect("superseded cleanup should finish without waiting for a reply"));
+        assert!(tokio::time::timeout(Duration::from_millis(30), peer.read_u8()).await.is_err());
+        let cleanup = resource.set_phone_call(false, trace);
+        let acknowledge = async {
+            let message = request(&mut peer).await;
+            let body = bplist::parse(&message.body).unwrap();
+            let apps = body.get("params").unwrap().get("appStates").unwrap().as_array().unwrap();
+            assert_eq!(apps[1].get("entity").and_then(Value::as_int), Some(0));
+            ack(&mut peer, &message, 200).await;
+        };
+        assert!(tokio::join!(cleanup, acknowledge).0);
     }
 
     fn receiver_navigation(modes: &mut Modes, active: bool) {

@@ -75,7 +75,10 @@ object CarAudioCapture {
             }
             // A new native engine has no previous TTS INIT, even if the shell
             // capture survived a control reconnection. Begin a fresh audio segment.
-            it.navigation?.reset()
+            it.navigation?.let { navigation ->
+                navigation.reset()
+                RustCoreBridge.nativeResetNavigationAudio()
+            }
             startCallMonitorLocked(it)
             MusicBridge.onCarAudioReady()
             return
@@ -289,9 +292,10 @@ object CarAudioCapture {
     }
 
     private fun retireLocked(current: Pump) {
-        // Close the gate while its generation is still current, so STOP reaches
-        // exactly this native source before any replacement may start.
-        current.navigation?.close()
+        current.navigation?.let {
+            it.close()
+            RustCoreBridge.nativeResetNavigationAudio()
+        }
         current.live.set(false)
         current.callMonitor?.cancel()
         if (pump === current) {

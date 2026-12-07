@@ -13,6 +13,20 @@ import org.junit.Test
 class BmwInvitationDiscoveryTest {
     private val prompt: SystemDiscoverabilityPrompt = { _, _ -> }
 
+    @Test fun eligibleAclCanOfferConfirmationWithoutWaitingThirtySeconds() = runTest {
+        val discovery = BmwInvitationDiscovery()
+        var acl = false
+        val selection = async { discovery.awaitSelection(10, { true }, { true }, { true }, urgent = { acl }) }
+        runCurrent()
+        assertNull(discovery.offer.value)
+        acl = true
+        advanceTimeBy(501)
+        val offer = requireNotNull(discovery.offer.value)
+        assertTrue(offer.urgent)
+        assertTrue(offer.choose(prompt))
+        assertSame(prompt, selection.await())
+    }
+
     @Test fun thirtySecondsOfInvitationWaitOffersOneForegroundChoice() = runTest {
         val discovery = BmwInvitationDiscovery()
         var waiting = false

@@ -253,6 +253,7 @@ object RustCoreBridge {
     external fun nativeTakeCallAudioResult(token: Long, attempt: Long): Int
     external fun nativePushNavigationAudioPcm(pcm: ShortArray, rate: Int, channels: Int)
     external fun nativeStopNavigationAudio()
+    external fun nativeResetNavigationAudio()
 
     /** Rust 侧是否在运行（诊断）。 */
     external fun nativeIsRunning(): Boolean

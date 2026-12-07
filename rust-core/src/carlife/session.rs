@@ -212,7 +212,7 @@ pub(super) struct Session {
     init_fps: Option<u32>,
     init_canvas: Option<(u32,u32)>,
     reconfigure_request: Arc<Notify>,
-    encoder_epoch: u64,
+    pub(super) encoder_epoch: u64,
     encoder_actual: Option<(u32,u32)>,
     encoder_fps: Option<u32>,
     #[cfg(test)]
@@ -221,6 +221,8 @@ pub(super) struct Session {
     pub started: bool,
     pub(super) video_start_written: Arc<Notify>,
     pub(super) video_sync_received: Option<watch::Sender<VideoSync>>,
+    pub(super) native_canvas: Option<watch::Sender<NativeCanvas>>,
+    plain_native_feature: bool,
     pub(super) video_rate_failure: watch::Sender<Option<u32>>,
     matched: bool,
     navigation_requested: bool,
@@ -242,7 +244,7 @@ impl Default for Session {
             #[cfg(test)]
             init_used_fallback: false,
             proof_ok: false, protocol_progress: Arc::new(Progress::default()), admitted: false, features_requested: false, features_sent: false, feature_ack: false, feature_deadline: None,
-            rsa: None, seed: None, ready: false, init_sent: false, init_fps: None, init_canvas: None, reconfigure_request: Arc::new(Notify::new()), encoder_epoch: 0, encoder_actual: None, encoder_fps: None, declared_display: None, started: false, video_start_written:Arc::new(Notify::new()), video_sync_received:None, video_rate_failure: watch::Sender::new(None), matched: false, navigation_requested: false, navigation_started: false, vehicle_gps_subscribed: false, voice_epoch: 0, voice_request: Arc::new(Notify::new()), voice_lease: None, voice_pending: std::collections::VecDeque::new() }
+            rsa: None, seed: None, ready: false, init_sent: false, init_fps: None, init_canvas: None, reconfigure_request: Arc::new(Notify::new()), encoder_epoch: 0, encoder_actual: None, encoder_fps: None, declared_display: None, started: false, video_start_written:Arc::new(Notify::new()), video_sync_received:None, native_canvas:None, plain_native_feature:false, video_rate_failure: watch::Sender::new(None), matched: false, navigation_requested: false, navigation_started: false, vehicle_gps_subscribed: false, voice_epoch: 0, voice_request: Arc::new(Notify::new()), voice_lease: None, voice_pending: std::collections::VecDeque::new() }
     }
 }
 
@@ -338,16 +340,30 @@ impl Session {
         self.started || (self.is_system_plain() && self.encoder_epoch!=0)
     }
     pub(super) fn request_reconfigure(&self) {
-        if self.is_system_plain() && self.started { self.reconfigure_request.notify_one(); }
+        if self.is_system_plain() && self.started && !self.native_canvas_status().is_some_and(NativeCanvas::awaiting_video) {
+            self.reconfigure_request.notify_one();
+        }
+    }
+    fn native_canvas_status(&self) -> Option<NativeCanvas> {
+        self.native_canvas.as_ref().map(|trial| *trial.borrow())
     }
     fn reconfigure(&mut self, display:ReceiverDisplay, cfg:&CarLifeConfig) -> Result<Vec<Action>,String> {
-        if !self.is_system_plain() || !self.started { return Ok(Vec::new()); }
+        if !self.is_system_plain() || !self.started || self.native_canvas_status().is_some_and(NativeCanvas::awaiting_video) {
+            return Ok(Vec::new());
+        }
         // A new encoder epoch keeps the owning CMD socket and the HU identity.
         // Feature ACK/timeout and INIT are independently deduplicated for this epoch.
         self.declared_display = (display.size.0>=2 && display.size.1>=2).then_some(display.size);
         self.encoder_epoch=self.encoder_epoch.wrapping_add(1).max(1);
         self.started=false;self.features_sent=false;self.feature_ack=false;self.feature_deadline=None;
-        self.init_sent=false;self.init_fps=None;self.init_canvas=None;self.encoder_fps=None;
+        self.init_sent=false;self.init_fps=None;self.init_canvas=None;self.encoder_actual=None;self.encoder_fps=None;
+        if let Some(trial) = &self.native_canvas {
+            trial.send_if_modified(|status| {
+                if *status != NativeCanvas::Accepted { return false; }
+                *status = NativeCanvas::Idle;
+                true
+            });
+        }
         self.receive_prepared(u32::MAX, &[], cfg, None)
     }
     fn feature_timeout(&self) -> Option<tokio::time::Instant> {
@@ -586,7 +602,10 @@ impl Session {
                 features.push(("I_FRAME_INTERVAL", 20));
                 self.feature_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
             }
-            if !plain_32 && (plain || self.declared_display.is_some()) {
+            self.plain_native_feature = plain_32 && self.native_canvas_status() == Some(NativeCanvas::Idle) &&
+                self.declared_display.or_else(|| cfg.cached_system_canvas.as_ref()
+                    .filter(|hint| (hint.is_current)()).map(|hint| hint.size)).is_some_and(valid_native_canvas);
+            if self.plain_native_feature || !plain_32 && (plain || self.declared_display.is_some()) {
                 features.push(("DISABLE_RESOLUTION_OPTION", 1));
             }
             let mut payload = Vec::new();
@@ -743,6 +762,30 @@ pub(super) async fn handshake_deadline(progress: &Progress) {
     }
 }
 
+pub(super) fn accept_native_video(state: &Shared, epoch: u64, codec: crate::video_format::VideoCodec, data: &[u8]) -> bool {
+    let sps = super::video::source_dimensions(codec, data);
+    let (requested, ack, accepted, committed) = {
+        let session = state.lock();
+        if !session.started || session.encoder_epoch != epoch { return false; }
+        let (Some(trial), Some(requested)) = (&session.native_canvas, session.init_canvas) else { return false; };
+        let ack = session.encoder_actual;
+        let accepted = matches_native_canvas(requested, ack, sps);
+        let committed = trial.send_if_modified(|status| {
+            if !matches!(*status, NativeCanvas::AwaitingVideo { epoch: pending, .. } if pending == epoch) {
+                return false;
+            }
+            *status = if accepted { NativeCanvas::Accepted } else { NativeCanvas::Rejected };
+            true
+        });
+        (requested, ack, accepted, committed)
+    };
+    if committed {
+        let result = if !accepted { "mismatch" } else if sps == Some(requested) { "exact" } else { "source fallback" };
+        emit_log(&format!("CARWITH-SIZE: first sync codec={} requested={requested:?} init_done={ack:?} sps={sps:?} native_canvas={result}", codec.as_str()));
+    }
+    committed && accepted
+}
+
 async fn write_display_init(
     wr: &mut tokio::net::tcp::OwnedWriteHalf,
     id: u32,
@@ -751,7 +794,7 @@ async fn write_display_init(
     state: &Shared,
 ) -> Result<bool, String> {
     let hint = cfg.cached_system_canvas.as_ref();
-    if id != CMD_VIDEO_ENCODER_INIT || (hint.is_none() && cfg.source_budget.is_none()) {
+    if id != CMD_VIDEO_ENCODER_INIT || (hint.is_none() && cfg.source_budget.is_none() && state.lock().native_canvas.is_none()) {
         return Ok(false);
     }
     loop {
@@ -765,8 +808,16 @@ async fn write_display_init(
         } else {
             ((cfg.width, cfg.height), "manual")
         };
-        let (((w, h), fps), budget) = cfg.select_source((width, height), display.effective_fps(cfg.fps),
+        let (mode, budget) = cfg.select_source((width, height), display.effective_fps(cfg.fps),
             declared, display.preserve_source_canvas);
+        let trial = {
+            let session = state.lock();
+            (!session.is_system_plain() || session.plain_native_feature)
+                .then(|| session.native_canvas.clone()).flatten()
+        }.filter(|trial| *trial.borrow() == NativeCanvas::Idle);
+        let native = trial.as_ref().filter(|_| (declared || source == "receiver_cache") && !display.preserve_source_canvas)
+            .and_then(|_| cfg.select_native_canvas((width, height), mode.1, budget));
+        let ((w, h), fps) = native.map(|native| (native.size, native.fps)).unwrap_or(mode);
         let body = proto_encoder_info_payload(w, h, fps);
         let wire = state.lock().encrypt(&body)?;
         let frame = build_cmd_frame(id, &wire);
@@ -777,14 +828,21 @@ async fn write_display_init(
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(e) => return Err(format!("CarLife INIT write failed: {e}")),
         };
-        cfg.publish_source_budget(budget);
-        wr.write_all(&frame[written..]).await.map_err(|e| e.to_string())?;
-        let _ = wr.flush().await;
         {
             let mut session = state.lock();
             session.init_canvas = Some((w, h));
             session.init_fps = Some(fps);
+            if let Some(trial) = trial.filter(|_| native.is_some()) {
+                trial.send_replace(NativeCanvas::AwaitingVideo {
+                    epoch: session.encoder_epoch,
+                    deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                });
+            }
         }
+        let budget = native.or(budget);
+        cfg.publish_source_budget(budget);
+        wr.write_all(&frame[written..]).await.map_err(|e| e.to_string())?;
+        let _ = wr.flush().await;
         emit_log(&format!("CARWITH-HS: TX 0x{id:x} payload={}B wire={}B", body.len(), wire.len()));
         emit_log(&format!("CARWITH-SIZE: receiver={width}x{height} request={w}x{h} requested_fps={} effective_fps={fps} canvas_source={source} budget={budget:?}", cfg.fps));
         return Ok(true);
@@ -822,9 +880,10 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
     let mut failed_rate = None;
     let mut late_sync_deadline = None;
     loop {
-        let (started, init_canvas, init_fps, actual, encoder_fps) = {
+        let (started, init_canvas, init_fps, actual, encoder_fps, native_status, can_advertise_native) = {
             let session = state.lock();
-            (session.started, session.init_canvas, session.init_fps, session.encoder_actual, session.encoder_fps)
+            (session.started, session.init_canvas, session.init_fps, session.encoder_actual, session.encoder_fps,
+                session.native_canvas_status(), !system_plain || session.plain_native_feature)
         };
         let display = *display_updates.borrow_and_update();
         let reported_failure = failed_rate.take();
@@ -833,8 +892,15 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
         let live_mode = if started && display.confirmed && (can_adjust || cfg.source_budget.is_some()) {
             let size = if display.preserve_source_canvas { actual.or(init_canvas).unwrap_or(display.size) }
                 else { display.size };
-            let (mode, budget) = cfg.select_source(size, display.effective_fps(cfg.fps),
+            let (mut mode, mut budget) = cfg.select_source(size, display.effective_fps(cfg.fps),
                 size.0 >= 2 && size.1 >= 2, display.preserve_source_canvas);
+            if !display.preserve_source_canvas && can_advertise_native &&
+                native_status.is_some_and(|status| status != NativeCanvas::Rejected) {
+                if let Some(native) = cfg.select_native_canvas(size, mode.1, budget) {
+                    mode = (native.size, native.fps);
+                    budget = Some(native);
+                }
+            }
             cfg.publish_source_budget(budget);
             Some(mode)
         } else { None };
@@ -843,7 +909,8 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
             let target_changed = !display.preserve_source_canvas && w >= 2 && h >= 2 &&
                 init_canvas.is_some_and(|initial| initial != target);
             if system_plain {
-                if target_changed || init_fps.is_some_and(|initial| initial != fps) {
+                if !native_status.is_some_and(NativeCanvas::awaiting_video) &&
+                    (target_changed || init_fps.is_some_and(|initial| initial != fps)) {
                     reconfigure_request.notify_one();
                 }
             } else {
@@ -1557,6 +1624,110 @@ mod tests {
         assert_eq!(s.init_canvas, Some((1920, 560)));
         assert_eq!(s.init_fps, Some(30));
         assert_eq!(c.source_fps(24), 24);
+    }
+
+    #[tokio::test]
+    async fn carwith_native_canvas_uses_exact_init_and_falls_back_without_trial() {
+        for (dialect, enabled, size, expected) in [
+            (CarLifeDialect::CarWithEncrypted41, true, (2736, 800), (2736, 800)),
+            (CarLifeDialect::CarWithEncrypted41, true, (2932, 800), (2932, 800)),
+            (CarLifeDialect::CarWithEncrypted41, false, (2932, 800), (2560, 698)),
+            (CarLifeDialect::SystemPlain32, true, (2880, 960), (2880, 960)),
+            (CarLifeDialect::SystemPlain30, true, (2736, 800), (2560, 748)),
+            (CarLifeDialect::CarWithEncrypted41, true, (2931, 800), (2560, 698)),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut phone, _) = listener.accept().await.unwrap();
+            let state = microphone_test_session();
+            let mut config = cfg();
+            config.dialect = dialect;
+            config.source_budget = Some(CarWithSourcePolicy::new(|size, fps| {
+                Some((fit_video_canvas(size.0, size.1, 2560), fps))
+            }));
+            {
+                let mut session = state.lock();
+                session.started = false;
+                session.dialect = dialect;
+                session.plain_native_feature = dialect == CarLifeDialect::SystemPlain32;
+                session.native_canvas = enabled.then(|| watch::Sender::new(NativeCanvas::Idle));
+            }
+            let requested = DisplayRequest::new(ReceiverDisplay { size, confirmed: true, ..Default::default() });
+            let (_, mut sender) = stream.into_split();
+            assert!(write_display_init(&mut sender, CMD_VIDEO_ENCODER_INIT, &requested, &config, &state).await.unwrap());
+            let (kind, body) = late_display_frame(&mut phone).await.unwrap();
+            assert_eq!(kind, CMD_VIDEO_ENCODER_INIT);
+            let payload = state.lock().decrypt(&body).unwrap();
+            assert_eq!(parse_encoder_info(&payload), expected);
+        }
+    }
+
+    #[test]
+    fn carlife_32_advertises_native_resolution_only_for_an_eligible_target() {
+        for (size, retry_allowed, expected) in [((2736, 800), true, true), ((2932, 800), true, true),
+            ((1920, 720), true, true), ((2736, 800), false, false), ((2931, 800), true, false), ((5000, 800), true, false)] {
+            let mut config = cfg();
+            config.dialect = CarLifeDialect::SystemPlain32;
+            let mut session = Session::new(config.dialect);
+            session.matched = true;
+            session.info = Some(Default::default());
+            session.declared_display = Some(size);
+            session.native_canvas = retry_allowed.then(|| watch::Sender::new(NativeCanvas::Idle));
+            let actions = session.receive(CMD_MD_FEATURE_CONFIG_REQUEST, &[], &config).unwrap();
+            let features = &actions.iter().find(|(id, _)| *id == CMD_HU_FEATURE_CONFIG_RESPONSE).unwrap().1;
+            assert_eq!(features.windows(b"DISABLE_RESOLUTION_OPTION".len()).any(|key| key == b"DISABLE_RESOLUTION_OPTION"),
+                expected);
+        }
+    }
+
+    #[test]
+    fn native_canvas_compares_the_actual_video_to_the_size_requested_this_round() {
+        let requested = (2932, 800);
+        let exact = Some(requested);
+        let smaller = Some((2736, 800));
+        let legacy = Some((2560, 748));
+        assert!(matches_native_canvas(requested, exact, exact));
+        assert!(matches_native_canvas(requested, smaller, smaller));
+        assert!(matches_native_canvas(requested, legacy, legacy));
+        assert!(!matches_native_canvas(requested, exact, legacy));
+        assert!(!matches_native_canvas(requested, None, None));
+        let stale_larger = Some((3000, 800));
+        assert!(!matches_native_canvas(requested, stale_larger, stale_larger));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_native_canvas_expires_once_and_leaves_accepted_round_active() {
+        let trial = watch::Sender::new(NativeCanvas::AwaitingVideo {
+            epoch: 0, deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        });
+        native_canvas_deadline(Some(&trial)).await;
+        assert!(*trial.borrow() == NativeCanvas::Rejected);
+        let accepted = watch::Sender::new(NativeCanvas::Accepted);
+        assert!(tokio::time::timeout(Duration::from_secs(6), native_canvas_deadline(Some(&accepted))).await.is_err());
+        assert!(*accepted.borrow() == NativeCanvas::Accepted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_canvas_deadline_follows_the_reconfigured_encoder() {
+        let trial = watch::Sender::new(NativeCanvas::AwaitingVideo {
+            epoch: 1, deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        });
+        let task = tokio::spawn({
+            let trial = trial.clone();
+            async move { native_canvas_deadline(Some(&trial)).await }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(4)).await;
+        trial.send_replace(NativeCanvas::Accepted);
+        trial.send_replace(NativeCanvas::AwaitingVideo {
+            epoch: 2, deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        });
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(!task.is_finished());
+        assert!(trial.borrow().awaiting_video());
+        tokio::time::advance(Duration::from_secs(3)).await;
+        task.await.unwrap();
+        assert!(*trial.borrow() == NativeCanvas::Rejected);
     }
 
     #[tokio::test]
@@ -2435,6 +2606,52 @@ mod system_plain_tests {
         CarLifeConfig { dialect: CarLifeDialect::SystemPlain30, manufacturer: "BMW".into(), model: "ID8.5".into(),
             width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:true,microphone:None,vehicle_gps:None,
             bt_address:"00:11:22:33:44:55".into(),bt_name:"Actual receiver".into() }
+    }
+
+    #[tokio::test]
+    async fn system_plain32_reconfiguration_requests_native_size_again() {
+        use tokio::net::TcpListener;
+
+        let mut config = cfg();
+        config.dialect = CarLifeDialect::SystemPlain32;
+        let mut display = ReceiverDisplay { size: (2880, 960), confirmed: true, ..Default::default() };
+        let requested = DisplayRequest::new(display);
+        let mut session = Session::new(config.dialect);
+        session.native_canvas = Some(watch::Sender::new(NativeCanvas::Accepted));
+        session.matched = true;
+        session.admitted = true;
+        session.features_requested = true;
+        session.info = Some(Default::default());
+        session.started = true;
+        session.init_canvas = Some(display.size);
+        session.encoder_actual = Some(display.size);
+        let state = Arc::new(Mutex::new(session));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_, mut writer) = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap().into_split();
+        let (mut peer, _) = listener.accept().await.unwrap();
+
+        for size in [(2880, 960), (2960, 1000)] {
+            display.size = size;
+            requested.send_replace(display);
+            let actions = state.lock().reconfigure(display, &config).unwrap();
+            assert_eq!(actions.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                vec![CMD_HU_FEATURE_CONFIG_RESPONSE, CMD_VIDEO_ENCODER_INIT]);
+            assert!(write_display_init(&mut writer, actions[1].0, &requested, &config, &state).await.unwrap());
+            let (id, body) = next_frame(&mut peer).await;
+            assert_eq!(id, CMD_VIDEO_ENCODER_INIT);
+            assert_eq!(parse_encoder_info(&body), size);
+            let epoch = {
+                let mut session = state.lock();
+                assert!(session.encoder_actual.is_none());
+                session.receive(CMD_VIDEO_ENCODER_INIT_DONE, &body, &config).unwrap();
+                session.encoder_epoch
+            };
+            assert!(!accept_native_video(&state, epoch - 1, crate::video_format::VideoCodec::H264, &[]));
+            let session = state.lock();
+            assert!(matches!(session.native_canvas_status(),
+                Some(NativeCanvas::AwaitingVideo { epoch: pending, .. }) if pending == epoch));
+            session.native_canvas.as_ref().unwrap().send_replace(NativeCanvas::Accepted);
+        }
     }
     #[tokio::test]
     async fn system_canvas_hint_is_rechecked_on_the_init_socket() {

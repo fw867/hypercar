@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Looper
 import android.util.Log
 import io.github.hypercar.bluetooth.DiscoverabilityLease
+import io.github.hypercar.bluetooth.DISCOVERABLE_RENEW_LIMIT
 import java.io.Closeable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -34,9 +35,9 @@ object BluetoothDiscoveryWatchdog {
             val done = CountDownLatch(1)
             val lease = DiscoverabilityLease(port,
                 schedule = { delay, close ->
-                    val task = timer.schedule({ try { close() } finally { done.countDown() } }, delay, TimeUnit.MILLISECONDS)
+                    val task = timer.schedule({ close() }, delay, TimeUnit.MILLISECONDS)
                     Closeable { task.cancel(false) }
-                }, log = { endResult.set(it); Log.i("HyperCar-BT-Discovery", it) },
+                }, log = { endResult.set(it); done.countDown(); Log.i("HyperCar-BT-Discovery", it) },
             )
             controller = lease
             val result = lease.begin(token, seconds)
@@ -44,12 +45,17 @@ object BluetoothDiscoveryWatchdog {
             System.out.flush()
             if (!result.startsWith("OK")) return
             Thread({
-                try { System.`in`.read() } finally {
+                try {
+                    while (System.`in`.read() == 'R'.code) {
+                        println("RENEW ${lease.renew(token)}")
+                        System.out.flush()
+                    }
+                } finally {
                     lease.end(token)
                     done.countDown()
                 }
             }, "bt-discovery-owner").apply { isDaemon = true; start() }
-            done.await(seconds + 2L, TimeUnit.SECONDS)
+            done.await(seconds.toLong() * (DISCOVERABLE_RENEW_LIMIT + 1) + 2, TimeUnit.SECONDS)
         } catch (t: Throwable) {
             println("ERR 可发现守护进程：${t.cause?.message ?: t.message}")
         } finally {

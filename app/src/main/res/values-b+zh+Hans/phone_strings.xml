@@ -23,7 +23,10 @@
     <string name="phone_phone">"手机"</string>
     <string name="phone_head_unit">"车机"</string>
     <string name="phone_head_unit_reports">"车机声明 "</string>
-    <string name="phone_video_output_heading">"   ·   视频输出 "</string>
+    <string name="phone_video_output_heading">"视频输出 "</string>
+    <string name="phone_video_passthrough">直通</string>
+    <string name="phone_video_transcoded">转码</string>
+    <string name="phone_video_self_drawn">自绘编码</string>
     <string name="phone_waiting_for_output">"待写出"</string>
     <string name="phone_frames_written">"%1$s帧写出"</string>
     <string name="phone_video_source_counts">" / 来源 %1$s   ·   进入 %2$s / 重建 %3$s"</string>

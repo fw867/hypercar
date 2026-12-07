@@ -8,7 +8,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** Only a tap on the offer for this invitation wait can supply a foreground Activity. */
 internal class BmwInvitationDiscovery {
-    class Offer internal constructor(val attempt: Long) {
+    class Offer internal constructor(val attempt: Long, val urgent: Boolean) {
         internal val selection = CompletableDeferred<SystemDiscoverabilityPrompt>()
         fun choose(prompt: SystemDiscoverabilityPrompt): Boolean = selection.complete(prompt)
     }
@@ -21,21 +21,24 @@ internal class BmwInvitationDiscovery {
         current: () -> Boolean,
         waiting: () -> Boolean,
         ready: () -> Boolean,
+        urgent: () -> Boolean = { false },
     ): SystemDiscoverabilityPrompt? {
         while (current() && !waiting()) delay(500)
         if (!current()) return null
-        delay(30_000)
+        withTimeoutOrNull(30_000) {
+            while (current() && waiting() && !urgent()) delay(500)
+        }
         while (current() && waiting()) {
             if (!ready()) {
                 delay(500)
                 continue
             }
-            val offer = Offer(attempt)
+            val offer = Offer(attempt, urgent())
             pending.value = offer
             try {
-                while (current() && waiting() && ready()) {
+                while (current() && waiting() && ready() && offer.urgent == urgent()) {
                     val selected = withTimeoutOrNull(500) { offer.selection.await() } ?: continue
-                    return selected.takeIf { current() && waiting() && ready() }
+                    return selected.takeIf { current() && waiting() && ready() && offer.urgent == urgent() }
                 }
             } finally {
                 pending.compareAndSet(offer, null)

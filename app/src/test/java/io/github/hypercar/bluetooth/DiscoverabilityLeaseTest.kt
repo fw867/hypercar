@@ -38,6 +38,35 @@ class DiscoverabilityLeaseTest {
         assertEquals(60L, f.radio.timeout)
     }
 
+    @Test fun renewalKeepsTheSameOwnerAndIgnoresThePreviousTimer() {
+        val f = Fixture()
+        assertTrue(f.lease.begin("a", 30).startsWith("OK"))
+        val oldExpiry = f.expiry!!
+        assertTrue(f.lease.renew("a").startsWith("OK"))
+        oldExpiry()
+        assertEquals(23, f.radio.scan)
+        assertEquals(30L, f.radio.timeout)
+        assertTrue(f.lease.renew("other").startsWith("SKIP"))
+        f.expiry!!.invoke()
+        assertEquals(21, f.radio.scan)
+        assertEquals(60L, f.radio.timeout)
+    }
+
+    @Test fun renewalIsBoundedAndDoesNotOverrideTheUserWindow() {
+        val f = Fixture()
+        f.lease.begin("a", 30)
+        repeat(3) { assertTrue(f.lease.renew("a").startsWith("OK")) }
+        assertTrue(f.lease.renew("a").startsWith("SKIP"))
+
+        val user = Fixture()
+        user.lease.begin("a", 30)
+        user.radio.timeout = 120
+        val writes = user.radio.writes
+        assertTrue(user.lease.renew("a").startsWith("SKIP"))
+        user.lease.end("a")
+        assertEquals(writes, user.radio.writes)
+    }
+
     @Test fun earlyEndAndRepeatedEndAreSafe() {
         val f = Fixture()
         f.lease.begin("a", 30)

@@ -156,6 +156,10 @@ impl CarLifeDialect {
     pub(crate) fn is_system_plain(self) -> bool {
         matches!(self, Self::SystemPlain30 | Self::SystemPlain32)
     }
+
+    fn supports_native_canvas(self) -> bool {
+        matches!(self, Self::SystemPlain32 | Self::CarWithEncrypted41)
+    }
 }
 
 #[derive(Clone)]
@@ -205,6 +209,35 @@ impl CarLifeConfig {
     fn publish_source_budget(&self, budget: Option<CarWithSourceBudget>) {
         if let Some(policy) = &self.source_budget { policy.publish(budget); }
     }
+
+    fn select_native_canvas(&self, size: (u32, u32), fps: u32, budget: Option<CarWithSourceBudget>) -> Option<CarWithSourceBudget> {
+        (self.dialect.supports_native_canvas() && valid_native_canvas(size) &&
+            self.source_max_edge.is_none() &&
+            (self.source_budget.is_none() || budget.is_some_and(|budget| !budget.limited)))
+            .then_some(CarWithSourceBudget { size, fps, limited: false })
+    }
+}
+
+fn valid_native_canvas((width, height): (u32, u32)) -> bool {
+    // The CarWith host accepts dimensions up to 4096. The source encoder uses even pixels.
+    [width, height].into_iter().all(|dimension| (2..=4096).contains(&dimension) && dimension % 2 == 0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeCanvas {
+    Idle,
+    AwaitingVideo { epoch: u64, deadline: tokio::time::Instant },
+    Accepted,
+    Rejected,
+}
+
+impl NativeCanvas {
+    fn awaiting_video(self) -> bool { matches!(self, Self::AwaitingVideo { .. }) }
+}
+
+fn matches_native_canvas(requested: (u32, u32), ack: Option<(u32, u32)>, sps: Option<(u32, u32)>) -> bool {
+    ack == sps && sps.is_some_and(|size| valid_native_canvas(size) &&
+        (size.0.max(size.1) <= 2560 || size.0 <= requested.0 && size.1 <= requested.1))
 }
 
 pub(crate) type CarWithVideoMode = ((u32, u32), u32);
@@ -430,6 +463,7 @@ impl CarLifeHub {
             let mut can_reopen_display = true;
             let recover_startup = config.recover_missing_first_frame && config.dialect == CarLifeDialect::CarWithEncrypted41;
             let mut startup_recovery_pending = recover_startup;
+            let mut startup_reopen_requested = false;
             loop {
                 config.dialect=selection.current();
                 // Own all seven sockets together. A failed/closed CMD invalidates the whole round.
@@ -456,6 +490,7 @@ impl CarLifeHub {
                                     // Keep checking until the AirPlay listener is available.
                                     if !stop.is_retired() {
                                         startup_recovery_pending = false;
+                                        startup_reopen_requested = true;
                                         reopen_source(true);
                                     }
                                 }
@@ -486,6 +521,9 @@ impl CarLifeHub {
                 let _ = events_task.send(CarLifeEvent::SourceReset { cache_cleared: None });
                 let mut round = session::Session::new(config.dialect);
                 round.video_rate_failure = stop.video_rate_failure.clone();
+                let native_canvas = (!startup_reopen_requested && config.dialect.supports_native_canvas())
+                    .then(|| watch::Sender::new(NativeCanvas::Idle));
+                round.native_canvas = native_canvas.clone();
                 let video_sync_received = if automatic || can_reopen_display || startup_recovery_pending {
                     let sync = watch::Sender::new(VideoSync::Waiting);
                     round.video_sync_received = Some(sync.clone());
@@ -539,6 +577,8 @@ impl CarLifeHub {
                     _=stop.cancelled()=>{children.shutdown().await; return;},
                     result=session::run(cmd,events_task.clone(),size.clone(),requested.clone(),config.clone(),state.clone(),reset_request.clone(),can_reopen_display && !automatic)=>(result, RoundEnd::Command),
                     _=children.join_next()=>(Err("CarWith media/control channel closed".into()), RoundEnd::Transport),
+                    _=native_canvas_deadline(native_canvas.as_ref()) =>
+                        (Err("CarWith native canvas not confirmed".into()), RoundEnd::VideoStartup),
                     _=video_start_deadline(video_start_written, video_sync_received.clone(),
                         if automatic { Duration::from_secs(8) } else { Duration::from_secs(4) }),
                         if automatic || startup_recovery_pending =>
@@ -568,11 +608,23 @@ impl CarLifeHub {
                     // Release navigation audio while the source waits for a new connection.
                     let _ = events_task.send(CarLifeEvent::NavigationAudioReset);
                 }
+                if outcome.is_err() && native_canvas.as_ref().is_some_and(|trial| {
+                    let state = *trial.borrow();
+                    state.awaiting_video() || state == NativeCanvas::Rejected
+                }) {
+                    startup_reopen_requested = true;
+                    startup_recovery_pending = false;
+                    if !clear_source_for_reopen(&events_task, &stop, Duration::ZERO).await || stop.is_retired() { return; }
+                    emit_log("CARWITH-SIZE: native canvas unconfirmed; retrying local source with the existing size policy");
+                    reopen_source(true);
+                    continue;
+                }
                 if selection.round_ended(evidence, cause) {
                     emit_log(&format!("CARLIFE-PROTOCOL: previous mode={:?}; next fresh round={:?}; old children and queued input retired",config.dialect,selection.current()));
                 }
                 if startup_recovery_pending && cause == RoundEnd::VideoStartup {
                     startup_recovery_pending = false;
+                    startup_reopen_requested = true;
                     // Retire the old source round before opening the entry again. The AirPlay session stays attached.
                     if !clear_source_for_reopen(&events_task, &stop, Duration::ZERO).await || stop.is_retired() { return; }
                     emit_log("CARWITH-START: VIDEO START timed out without a configured sync picture; reopening local source once");
@@ -734,6 +786,23 @@ async fn video_start_deadline(start_written: Arc<Notify>, sync: Option<watch::Se
     if tokio::time::timeout(budget, waiting).await.is_err() &&
         sync.send_if_modified(|state| state.finish(VideoSync::Expired)) { return; }
     std::future::pending::<()>().await;
+}
+
+async fn native_canvas_deadline(trial: Option<&watch::Sender<NativeCanvas>>) {
+    let Some(trial) = trial else { return std::future::pending().await; };
+    let mut observed = trial.subscribe();
+    loop {
+        let current = *observed.wait_for(|state| state.awaiting_video() || *state == NativeCanvas::Rejected)
+            .await.expect("the trial sender is held by this task");
+        let NativeCanvas::AwaitingVideo { deadline, .. } = current else { return; };
+        if tokio::time::timeout_at(deadline, observed.wait_for(|state| *state != current)).await.is_err() {
+            trial.send_if_modified(|state| {
+                if *state != current { return false; }
+                *state = NativeCanvas::Rejected;
+                true
+            });
+        }
+    }
 }
 
 async fn supervise_system_lane(host:String, port:u16, lane:SystemLane, cfg:CarLifeConfig,
@@ -1034,6 +1103,8 @@ async fn handle_media_client(
 ) {
     let (mut rd, mut wr) = stream.into_split();
     let is_video = matches!(kind, MediaKind::Video);
+    let native_canvas = encryption.as_ref().filter(|_| is_video)
+        .and_then(|state| state.lock().native_canvas.as_ref().map(watch::Sender::subscribe));
     let mut first_sync = if is_video {
         encryption.as_ref().and_then(|state| state.lock().video_sync_received.clone())
             .filter(|sync| *sync.borrow() == VideoSync::Waiting)
@@ -1051,6 +1122,7 @@ async fn handle_media_client(
     #[cfg(test)]
     let mut video_probe = session::VideoPacketProbe::default();
     let mut parser = video::VideoParser::default();
+    let mut parser_epoch = 0;
     let mut access_units = 0u64;
     // **VIDEO 心跳**：官方 HU 实现（apollo-DuerOS `ConnectionEstablishHandler` 的
     // heartBeatTask）每秒往 VIDEO 通道发一条 `MSG_VIDEO_HEARTBEAT (0x20002)`；
@@ -1153,13 +1225,14 @@ async fn handle_media_client(
                     emit_log(&format!("CARWITH-MEDIA: 9240 rx={marker} service=0x{service_type:x} frame={}", channel_stats.frames));
                 }
             }
-            if encryption.as_ref().is_some_and(|s| {
-                let s=s.lock();
-                (service_type==VIDEO_DATA && !s.started) ||
-                    (s.is_system_plain() && matches!(service_type,MEDIA_DATA|TTS_DATA) && !s.media_ready())
-            }) {
-                continue; // A landing-page frame is not proof of a completed CarWith handshake.
-            }
+            let video_epoch = if let Some(state) = &encryption {
+                let state = state.lock();
+                if (service_type == VIDEO_DATA && !state.started) ||
+                    (state.is_system_plain() && matches!(service_type, MEDIA_DATA | TTS_DATA) && !state.media_ready()) {
+                    continue;
+                }
+                state.encoder_epoch
+            } else { 0 };
             // Xiaomi mixed MEDIA_DATA remains PCM; video, TTS and audio INIT use AES-ECB.
             let raw_pcm = matches!(kind, MediaKind::Media) && service_type == MEDIA_DATA;
             let payload = if let Some(state) = encryption.as_ref().filter(|_| !raw_pcm) {
@@ -1184,6 +1257,10 @@ async fn handle_media_client(
                         }
                         if !payload.is_empty() {
                             if encryption.is_some() {
+                                if parser_epoch != video_epoch {
+                                    parser = video::VideoParser::default();
+                                    parser_epoch = video_epoch;
+                                }
                                 let units = match parser.push_tagged(&payload) {
                                     Ok(units) => units,
                                     Err(error) => { emit_log(&format!("CARWITH-VIDEO: {error}")); return; }
@@ -1194,6 +1271,16 @@ async fn handle_media_client(
                                     let video::AccessUnit { data, codec } = unit;
                                     #[cfg(test)]
                                     if !video_probe.accept_unit(&data, codec).await { continue; }
+                                    if let Some(trial) = &native_canvas {
+                                        let status = *trial.borrow();
+                                        match status {
+                                            NativeCanvas::AwaitingVideo { .. } if video::is_configured_sync(codec, &data) => {
+                                                if !session::accept_native_video(encryption.as_ref().unwrap(), video_epoch, codec, &data) { continue; }
+                                            }
+                                            NativeCanvas::AwaitingVideo { .. } | NativeCanvas::Rejected => continue,
+                                            NativeCanvas::Idle | NativeCanvas::Accepted => {}
+                                        }
+                                    }
                                     if let Some(sync) = first_sync.take_if(|_| video::is_configured_sync(codec, &data)) {
                                         if !sync.send_if_modified(|state| state.finish(VideoSync::Ready)) &&
                                             *sync.borrow() == VideoSync::Expired { continue; }
@@ -1206,6 +1293,8 @@ async fn handle_media_client(
                                             emit_log(&format!("CARWITH-VIDEO: AU#{access_units} codec={} bytes={} nals={types:?} sourceUnixSeconds={ts_ms}; AirPlay PTS=monotonic",codec.as_str(),data.len()));
                                         }
                                     }
+                                    let state = encryption.as_ref().unwrap().lock();
+                                    if !state.started || state.encoder_epoch != video_epoch { continue; }
                                     let _ = events.send(CarLifeEvent::VideoFrameTagged {
                                         pts_us: crate::timing::monotonic_nanos() / 1000, data, codec,
                                     });

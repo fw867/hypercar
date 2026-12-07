@@ -23,7 +23,10 @@
     <string name="phone_phone">"Phone"</string>
     <string name="phone_head_unit">"Head unit"</string>
     <string name="phone_head_unit_reports">"Head unit reports "</string>
-    <string name="phone_video_output_heading">"   ·   Video output "</string>
+    <string name="phone_video_output_heading">"Video output "</string>
+    <string name="phone_video_passthrough">Passthrough</string>
+    <string name="phone_video_transcoded">Transcoded</string>
+    <string name="phone_video_self_drawn">Self-drawn encoding</string>
     <string name="phone_waiting_for_output">"Waiting for output"</string>
     <string name="phone_frames_written">"Frames written: %1$s"</string>
     <string name="phone_video_source_counts">" / source units %1$s   ·   UI requests %2$s / rebuilds %3$s"</string>

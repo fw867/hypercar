@@ -5617,6 +5617,9 @@ pub(crate) async fn run_feedback(
     let mut previous_failure = None;
     let mut audio_trace = crate::audio_diagnostics::FeedbackTrace::default();
     let mut video_trace = crate::video_feedback::FeedbackTrace::default();
+    let (nav_probe_tx, mut nav_probe_rx) = tokio::sync::mpsc::channel(crate::nav_recovery_diagnostics::FEEDBACK_QUEUE);
+    let _ = channel.nav_recovery_feedback.set(nav_probe_tx);
+    let mut nav_probes = Vec::new();
     let audio_ownership = channel.buffered_ownership.subscribe();
     let audio_snapshot = || {
         let ownership = *audio_ownership.borrow();
@@ -5631,7 +5634,18 @@ pub(crate) async fn run_feedback(
         let rtsp = channel.trace_id();
         let target = crate::video_feedback::FeedbackTarget::current(&pipeline.lock(), rtsp);
         let audio_before_queue = audio_snapshot();
-        match channel.request_feedback(previous_failure).await {
+        // Bind events before requesting feedback so a reply already in flight cannot be attributed to a later RTP write.
+        for _ in 0..crate::nav_recovery_diagnostics::FEEDBACK_QUEUE {
+            let Ok(event) = nav_probe_rx.try_recv() else { break; };
+            nav_probes.push((event, 1));
+        }
+        let reply = channel.request_feedback(previous_failure).await;
+        nav_probes.retain_mut(|(event, poll)| {
+            event.log_feedback(rtsp, *poll, &reply);
+            *poll += 1;
+            *poll <= 2
+        });
+        match reply {
             Ok(reply) if reply.status() == 200 => {
                 if let Some(id) = wifi_iap_id { crate::wifi_iap2::feedback(id, true); }
                 audio_trace.set_observation_snapshots(audio_before_queue, audio_snapshot());
@@ -5656,6 +5670,7 @@ pub(crate) async fn run_feedback(
                 let empty_server_error = reply.is_empty_server_error();
                 if !retry {
                     if empty_server_error && previous_failure == Some(FeedbackFailure::EmptyServerError) {
+                        nav_probe_rx.close();
                         // The receiver answered both requests, but cannot provide feedback in this session.
                         channel.log_idc23(format!("AIRPLAY: feedback polling disabled after two empty 500 responses RTSP#{rtsp}; monitoring control transport"));
                         channel.wait_for_control_close().await;

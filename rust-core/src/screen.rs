@@ -298,6 +298,7 @@ impl ScreenSender {
             p.main_video_connection = None;
             p.set_screen_config_size(None);
             p.video_format = None;
+            p.video_output_mode = None;
         }
         self.tcp_monitor=Some(crate::tcp_diagnostics::TcpMonitor::start(self.w.as_ref().as_raw_fd(),connection_id,pipeline.clone()));
         self.tcp_diagnostics=Some((pipeline,connection_id));
@@ -308,6 +309,7 @@ impl ScreenSender {
             let mut p = pipeline.lock();
             if p.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == *id) {
                 p.set_screen_config_size(header_size);
+                p.video_output_mode = None;
                 p.video_format = sps_size.map(|(width,height)| crate::pipeline::VideoFormat {
                     width, height, codec: self.codec.as_str()
                 });
@@ -321,6 +323,7 @@ impl ScreenSender {
                 p.main_video_connection = ready.then(|| crate::pipeline::MainVideoConnection {
                     id: *id, resource_grant: self.resource_grant.clone(),
                 });
+                if !ready { p.video_output_mode = None; }
             }
         }
     }

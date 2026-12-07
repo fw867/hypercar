@@ -8,7 +8,13 @@ use std::io;
 const LEGACY_CONSTRAINED_FPS: u32 = 30;
 const CADENCE_RECOVERY_WINDOWS: usize = 3;
 
-pub struct Unit { pub pts: u64, pub data: Vec<u8>, pub codec: VideoCodec, pub origin: FrameOrigin }
+pub struct Unit {
+    pub pts: u64,
+    pub data: Vec<u8>,
+    pub codec: VideoCodec,
+    pub origin: FrameOrigin,
+    pub transcoded: bool,
+}
 pub trait Codec: Send {
     fn queue(&mut self, data:&[u8], pts:u64)->io::Result<()>;
     fn drain(&mut self)->io::Result<Vec<Unit>>;
@@ -370,6 +376,7 @@ impl Router {
         match codec.drain() {
             Ok(mut out)=>{
                 for unit in &mut out {
+                    unit.transcoded = true;
                     let mut origins = self.origins.iter().filter(|(pts, _)| *pts == unit.pts).map(|(_, origin)| *origin);
                     unit.origin = match origins.next() {
                         Some(first) if origins.all(|other| other == first) => first,
@@ -403,7 +410,7 @@ impl Router {
         if !self.enabled || (self.outback_projection.is_none() && !hevc_allowed &&
             (codec == VideoCodec::Hevc || (self.target.is_none() && self.display_max_fps.is_none()))) {
             if self.input_codec.is_some() { self.reset(); }
-            return vec![Unit { pts, data, codec, origin }];
+            return vec![Unit { pts, data, codec, origin, transcoded: false }];
         }
         if self.input_codec != Some(codec) {
             self.reset();
@@ -530,12 +537,12 @@ impl Router {
         if self.waiting {
             if !idr {return vec![];}
             self.waiting=false;
-            if has_vps && has_sps && has_pps { return vec![Unit{pts,data,codec,origin}]; }
+            if has_vps && has_sps && has_pps { return vec![Unit{pts,data,codec,origin,transcoded:false}]; }
             if configured.is_empty() { configured = self.configuration(); }
             configured.extend(data);
-            return vec![Unit{pts,data:configured,codec,origin}];
+            return vec![Unit{pts,data:configured,codec,origin,transcoded:false}];
         }
-        vec![Unit{pts,data,codec,origin}]
+        vec![Unit{pts,data,codec,origin,transcoded:false}]
     }
 }
 
@@ -565,7 +572,7 @@ impl Codec for JavaCodec {
                 let arr=jni::objects::JByteArray::from(data);
                 let bytes=env.convert_byte_array(&arr)?;env.delete_local_ref(arr)?;
                 if bytes.len()<8 || bytes.len()>16*1024*1024 {return Err(jni::errors::Error::NullPtr("encoded AU bounds"));}
-                units.push(Unit {pts:u64::from_le_bytes(bytes[..8].try_into().unwrap()),data:bytes[8..].to_vec(),codec:self.output,origin:FrameOrigin::Unknown});
+                units.push(Unit {pts:u64::from_le_bytes(bytes[..8].try_into().unwrap()),data:bytes[8..].to_vec(),codec:self.output,origin:FrameOrigin::Unknown,transcoded:true});
             }Ok(units)
         }).ok_or_else(||io::Error::other("MediaCodec drain failed"))
     }
@@ -610,7 +617,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
     fn avc_with_sps(sps:&[u8],idr:bool)->Vec<u8> {let mut v=vec![0,0,0,1];v.extend(sps);v.extend([0,0,0,1,0x68,1,0,0,0,1,if idr{0x65}else{0x41},0x80]);v}
     struct Fake {output:VideoCodec,fail:bool,pending:Vec<Unit>}
     impl Codec for Fake {
-        fn queue(&mut self,_:&[u8],pts:u64)->io::Result<()> {if self.fail {return Err(io::Error::other("hardware failed"));}self.pending.push(Unit{pts,data:vec![],codec:self.output,origin:FrameOrigin::Unknown});Ok(())}
+        fn queue(&mut self,_:&[u8],pts:u64)->io::Result<()> {if self.fail {return Err(io::Error::other("hardware failed"));}self.pending.push(Unit{pts,data:vec![],codec:self.output,origin:FrameOrigin::Unknown,transcoded:true});Ok(())}
         fn drain(&mut self)->io::Result<Vec<Unit>> {Ok(std::mem::take(&mut self.pending))}
     }
     fn router(enabled:bool,fail:bool)->(Router,Arc<AtomicUsize>) {let n=Arc::new(AtomicUsize::new(0));let count=n.clone();(Router::new(enabled,60,Box::new(move|_,output,source,_,_,_, _|{assert_eq!(source,(1920,1080));count.fetch_add(1,Ordering::SeqCst);Ok(Box::new(Fake{output,fail,pending:vec![]}))})),n)}
@@ -628,6 +635,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
             let output = router.input(true, pts, frame.clone(), VideoCodec::H264, FrameOrigin::Live);
             assert_eq!(output[0].data, frame);
             assert_eq!(output[0].codec, VideoCodec::H264);
+            assert!(!output[0].transcoded);
         }
         assert_eq!(router.output_canvas((1280, 720)), (1920, 560));
     }
@@ -1349,8 +1357,8 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
         assert_eq!(opened.load(Ordering::SeqCst), 0);
     }
 
-    #[test] fn avc_is_converted_only_after_configuration_and_idr() {let(mut r,n)=router(true,false);assert!(r.input(true,1,vec![0,0,0,1,0x41,0x80],VideoCodec::H264,FrameOrigin::Live).is_empty());let out=r.input(true,2,avc(true),VideoCodec::H264,FrameOrigin::Live);assert_eq!(out[0].codec,VideoCodec::Hevc);assert_eq!(out[0].pts,2);assert_eq!(n.load(Ordering::SeqCst),1);}
-    #[test] fn runtime_failure_latches_avc_fallback() {let(mut r,n)=router(true,true);let out=r.input(true,1,avc(true),VideoCodec::H264,FrameOrigin::Live);assert_eq!(out[0].codec,VideoCodec::H264);assert_eq!(r.input(true,2,avc(true),VideoCodec::H264,FrameOrigin::Live)[0].codec,VideoCodec::H264);assert_eq!(n.load(Ordering::SeqCst),1);}
+    #[test] fn avc_is_converted_only_after_configuration_and_idr() {let(mut r,n)=router(true,false);assert!(r.input(true,1,vec![0,0,0,1,0x41,0x80],VideoCodec::H264,FrameOrigin::Live).is_empty());let out=r.input(true,2,avc(true),VideoCodec::H264,FrameOrigin::Live);assert_eq!(out[0].codec,VideoCodec::Hevc);assert!(out[0].transcoded);assert_eq!(out[0].pts,2);assert_eq!(n.load(Ordering::SeqCst),1);}
+    #[test] fn runtime_failure_latches_avc_fallback() {let(mut r,n)=router(true,true);let out=r.input(true,1,avc(true),VideoCodec::H264,FrameOrigin::Live);assert_eq!(out[0].codec,VideoCodec::H264);assert!(!out[0].transcoded);assert_eq!(r.input(true,2,avc(true),VideoCodec::H264,FrameOrigin::Live)[0].codec,VideoCodec::H264);assert_eq!(n.load(Ordering::SeqCst),1);}
     #[test]
     fn first_hevc_idr_uses_current_display_only_when_resize_is_needed() {
         let mut data=Vec::new();
@@ -1393,7 +1401,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
         struct DelayedCodec(Vec<Unit>);
         impl Codec for DelayedCodec {
             fn queue(&mut self, _: &[u8], pts: u64) -> io::Result<()> {
-                self.0.push(Unit { pts, data: vec![], codec: VideoCodec::Hevc, origin: FrameOrigin::Unknown });
+                self.0.push(Unit { pts, data: vec![], codec: VideoCodec::Hevc, origin: FrameOrigin::Unknown, transcoded: true });
                 Ok(())
             }
             fn drain(&mut self) -> io::Result<Vec<Unit>> {

@@ -237,6 +237,7 @@ fn find_head_separator(buf: &[u8]) -> Option<usize> {
 /// - 入向请求（车机发来的 POST /command 等）：及时应答，非法 `/command` 回 400、未知命令回 501，
 ///   `/command` 的 body 经 [RtspChannel::inbound] 交给上层分发。
 pub struct RtspChannel {
+    pub(crate) nav_recovery_feedback: std::sync::OnceLock<mpsc::Sender<crate::nav_recovery_diagnostics::Event>>,
     pub(crate) focus_transfer: std::sync::OnceLock<crate::receiver_ui::FocusSession>,
     pub(crate) cluster_display: std::sync::OnceLock<Vec<crate::cluster_screen::Display>>,
     pub(crate) navigation_confirmation: Mutex<Option<(u64, crate::modes::NavigationLease)>>,
@@ -534,18 +535,19 @@ impl ModeSnapshot<'_> {
     }
 
     async fn write_prefix<T>(&self, writer: &OwnedWriteHalf, cipher: &SharedCipher,
-        encode: impl Fn(&[u8]) -> (Vec<u8>, T),
-    ) -> io::Result<(usize, Vec<u8>, Option<u64>, Vec<u8>, T)> {
+        condition: Option<ModeWriteCondition<'_>>, encode: impl Fn(&[u8]) -> (Vec<u8>, T),
+    ) -> io::Result<Option<(usize, Vec<u8>, Option<u64>, Vec<u8>, T)>> {
         loop {
             writer.writable().await?;
             let modes = self.modes.lock();
+            if condition.is_some_and(|is_current| !is_current(&modes)) { return Ok(None); }
             let native_pending = self.native_pending.lock();
             let body = self.encoded(modes.wire_navigation(native_pending.updates != 0));
             let (plaintext, metadata) = encode(&body);
             let (wire, counter) = preview_wire(cipher, plaintext);
             match writer.try_write(&wire) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(written) => return Ok((written, wire, counter, body, metadata)),
+                Ok(written) => return Ok(Some((written, wire, counter, body, metadata))),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(error) => return Err(error),
             }
@@ -567,7 +569,12 @@ fn preview_wire(cipher: &SharedCipher, plaintext: Vec<u8>) -> (Vec<u8>, Option<u
 pub(crate) enum FeedbackFailure { Timeout, Rejected, EmptyServerError }
 
 #[derive(Clone, Copy)]
-enum RequestPurpose<'a> { Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure), BluetoothHandoff, InstrumentSetup(&'a LateInstrumentSetup), Metrics, RealtimeFlush }
+enum RequestPurpose<'a> {
+    Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure), BluetoothHandoff,
+    InstrumentSetup(&'a LateInstrumentSetup), Metrics, RealtimeFlush, CheckedModes(ModeWriteCondition<'a>),
+}
+
+type ModeWriteCondition<'a> = &'a (dyn Fn(&crate::modes::Modes) -> bool + Sync);
 
 impl RtspEndCause {
     fn detail(self) -> &'static str {
@@ -966,6 +973,7 @@ impl RtspChannel {
         });
 
         let this = Arc::new(Self {
+            nav_recovery_feedback: Default::default(),
             trace_id,
             event_trace,
             session_end,
@@ -1149,6 +1157,15 @@ impl RtspChannel {
         timeout: Duration, check: Option<CheckedWrite<'_>>) -> Result<RtspMessage, RequestError> {
         self.request_resolved(method, path, body, "application/x-apple-binary-plist", &[],
             timeout, None, RequestPurpose::Ordinary, check).await
+    }
+
+    /// Check ownership under the same mode lock that refreshes appStateID=3 on write.
+    pub(crate) async fn request_call_modes(&self, body: &[u8],
+        condition: ModeWriteCondition<'_>) -> Result<RtspMessage, RequestError> {
+        let path = self.session_uri.get().map_or_else(|| "/command".into(), |uri| uri.resolve("POST", "/command"));
+        let is_current = |modes: &crate::modes::Modes| self.session_is_live() && condition(modes);
+        self.request_resolved("POST", path, body, "application/x-apple-binary-plist", &[],
+            Duration::from_secs(2), None, RequestPurpose::CheckedModes(&is_current), None).await
     }
 
     pub(crate) async fn checked_command_with_write_signal(&self, body: &[u8], timeout: Duration,
@@ -1343,6 +1360,11 @@ impl RtspChannel {
             }
         };
         let snapshot = (kind == Some("RESOURCE") && check.is_none()).then(|| self.session_end.mode_snapshot(body, false)).flatten();
+        let mode_condition = match purpose {
+            RequestPurpose::CheckedModes(condition) if snapshot.is_some() => Some(condition),
+            RequestPurpose::CheckedModes(_) => return Err(RequestError::Withdrawn),
+            _ => None,
+        };
         let mut plaintext_bytes = 0;
         let mut written_snapshot = None;
         let mut idc23_written_ms = None;
@@ -1353,7 +1375,9 @@ impl RtspChannel {
             // 心跳与 RECORD 可并发等待应答；加密 nonce 的分配顺序必须等于上线路序。
             let written = tokio::time::timeout_at(deadline, async {
                 let (offset, wire, counter) = if let Some(snapshot) = snapshot {
-                    let (offset, wire, counter, body, head) = snapshot.write_prefix(&w, &self.cipher, encode).await?;
+                    let Some((offset, wire, counter, body, head)) =
+                        snapshot.write_prefix(&w, &self.cipher, mode_condition, encode).await?
+                    else { return Ok(false); };
                     plaintext_bytes = head.len() + body.len();
                     written_snapshot = Some((body, head));
                     (offset, wire, counter)
@@ -2292,7 +2316,8 @@ async fn respond(write: &mut OwnedWriteHalf, cipher: &SharedCipher, protocol: &s
     };
     let mut response = ResponseWrite { writer: write, partial: false };
     let (written, wire, counter) = if let Some(snapshot) = snapshot {
-        let (written, wire, counter, _, ()) = snapshot.write_prefix(response.writer, cipher, encode).await?;
+        let (written, wire, counter, _, ()) = snapshot.write_prefix(response.writer, cipher, None, encode).await?
+            .expect("unchecked mode response cannot be withdrawn");
         (written, wire, counter)
     } else {
         let (wire, counter) = preview_wire(cipher, encode(body).0);

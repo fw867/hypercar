@@ -15,6 +15,7 @@ mod audio_out;
 mod audio_diagnostics;
 mod audio_levels;
 mod nav_media_diagnostics;
+mod nav_recovery_diagnostics;
 mod audio_clock;
 mod audio_selfcheck;
 mod audio_metrics;
@@ -1286,6 +1287,10 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushNav
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStopNavigationAudio(
     _env:JNIEnv,_class:JClass,
 ) {send_navigation_audio(engine::SourceEvent::AudioStop{tts:true});}
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeResetNavigationAudio(
+    _env:JNIEnv,_class:JClass,
+) {send_navigation_audio(engine::SourceEvent::ResetNavigationAudio);}
 
 #[cfg(test)]
 mod navigation_audio_jni_tests {

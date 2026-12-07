@@ -3,6 +3,7 @@ package io.github.hypercar.core
 import org.json.JSONObject
 
 enum class PipelineStatus { NEUTRAL, SUCCESS, ERROR }
+enum class VideoOutputMode { PASSTHROUGH, TRANSCODED, SELF_DRAWN }
 
 /** Observed sender facts; receiver display and speaker output have no acknowledgement here. */
 data class PipelineDiagnostics(
@@ -43,6 +44,7 @@ data class PipelineDiagnostics(
     val snapshotSequence: Long = 0,
     val videoTcpEvidence: String? = null,
     val displayMaxFps: Int? = null,
+    private val videoOutputMode: VideoOutputMode? = null,
 ) {
     internal fun canReplace(previous: PipelineDiagnostics): Boolean =
         generation > previous.generation || (generation == previous.generation &&
@@ -71,6 +73,8 @@ data class PipelineDiagnostics(
     val controlStatus get() = status(controlReady)
     val wifiStatus get() = status(wifiIap2 == "READY_TRANSPORT", wifiIap2 in setOf("FAILED", "STOPPED"))
     val videoStatus get() = status(videoStream == "READY", videoStream == "FAILED")
+    val currentVideoOutputMode: VideoOutputMode?
+        get() = videoOutputMode.takeIf { active && videoStream == "READY" && screenOwned != false }
     val displayDeclarationLabel: String get() = displaySize?.let { size ->
         displayMaxFps?.let { "$size · $it FPS" } ?: size
     } ?: "待获取"
@@ -145,6 +149,12 @@ data class PipelineDiagnostics(
                 displaySize = display?.let { resolution(it.optInt(0), it.optInt(1)) },
                 displayMaxFps = j.number("display_max_fps")?.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt(),
                 videoFormat = format,
+                videoOutputMode = when (j.optString("video_output_mode")) {
+                    "passthrough" -> VideoOutputMode.PASSTHROUGH
+                    "transcoded" -> VideoOutputMode.TRANSCODED
+                    "self_drawn" -> VideoOutputMode.SELF_DRAWN
+                    else -> null
+                },
                 sourceUnits = j.optLong("video_source_units").coerceAtLeast(0),
                 writtenFrames = j.optLong("video_frames_written").coerceAtLeast(0),
                 audioReady = j.optBoolean("audio_ready"), audioPackets = j.optLong("audio_packets_written").coerceAtLeast(0),

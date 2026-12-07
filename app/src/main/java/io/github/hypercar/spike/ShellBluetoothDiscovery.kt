@@ -56,6 +56,21 @@ internal class ShellBluetoothDiscovery {
 
     @Synchronized fun hasActiveLease(): Boolean = owner?.process?.isAlive == true
 
+    @Synchronized fun renew(token: String): String {
+        val request = owner?.takeIf { it.token == token && it.process.isAlive }
+            ?: return "SKIP 未开启本轮可发现"
+        return try {
+            request.process.outputStream.write('R'.code)
+            request.process.outputStream.flush()
+            reader.submit<String> {
+                request.output.readLine()?.takeIf { it.startsWith("RENEW ") }?.removePrefix("RENEW ")
+                    ?: "ERR 未收到可发现续租回执"
+            }.get(2, TimeUnit.SECONDS)
+        } catch (error: Exception) {
+            "ERR shell 蓝牙可发现续租：${error.cause?.message ?: error.message}"
+        }
+    }
+
     @Synchronized fun stopActive() {
         owner?.let { stop(it.token) }
     }
@@ -114,6 +129,13 @@ internal class ShellBluetoothDiscovery {
         // Executed in the Shizuku UserService with shell UID, not the application process.
         @android.annotation.SuppressLint("MissingPermission")
         override fun mode() = adapter.scanMode
+        override fun confirmsMode(expected: Int): Boolean {
+            repeat(4) {
+                if (mode() == expected) return true
+                Thread.sleep(50)
+            }
+            return mode() == expected
+        }
         override fun timeoutSeconds(): Long {
             val result = BluetoothAdapter::class.java.getMethod("getDiscoverableTimeout").invoke(adapter)
             return when (result) { is Duration -> result.seconds; is Number -> result.toLong(); else -> error("无法读取蓝牙超时") }

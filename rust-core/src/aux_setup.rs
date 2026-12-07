@@ -11,7 +11,7 @@ const NEXT_PROMPT_UNDUCK_GRACE: Duration = Duration::from_millis(100);
 enum GainWait<'a> {
     Ack,
     SignalWrite { written: oneshot::Sender<()>, superseded: oneshot::Receiver<()>, confirms_restore: bool },
-    Until(Pin<&'a mut (dyn Future<Output = ()> + Send)>),
+    Until(Pin<&'a mut (dyn Future<Output = ()> + Send)>, Option<oneshot::Sender<()>>),
     Start(Pin<&'a mut (dyn Future<Output = ()> + Send)>, oneshot::Sender<()>),
 }
 
@@ -25,6 +25,7 @@ pub(crate) struct VolumeRestore<'a> {
     receiver: Option<&'a str>,
     phone_handles_gain: bool,
     box_navigation: bool,
+    retained_navigation: bool,
 }
 
 #[derive(Default)]
@@ -65,6 +66,10 @@ impl<'a> VolumeRestore<'a> {
         Self { box_navigation: true, after_teardown: false, wait_for_pcm_overlay: false, ..self }
     }
 
+    pub(crate) fn with_retained_navigation(self, enabled: bool) -> Self {
+        Self { retained_navigation: enabled, ..self }
+    }
+
     pub(crate) fn restores_realtime_gain(self) -> bool {
         self.phone_handles_gain && matches!(self.media_type, Some(100 | 102))
     }
@@ -84,6 +89,16 @@ impl<'a> VolumeRestore<'a> {
 
     pub(crate) fn can_restore_realtime_gain(self, control: &RtspChannel) -> bool {
         self.can_write(control.trace_id(), true)
+    }
+
+    pub(crate) async fn reassert_after_box_teardown(self, control: &RtspChannel, allowed: CheckedWrite<'_>,
+        cancel: impl Future<Output = ()>) -> Result<(), RequestError> {
+        let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+            if !self.can_write(control.trace_id(), true) { return None; }
+            allowed(write)
+        };
+        let reply = control.command_while(&gain_command(false), GAIN_TIMEOUT, &check, cancel).await?;
+        gain_ack(control, &reply, false, "box_after_teardown")
     }
 
     fn mark(self, trace_id: u64) {
@@ -160,7 +175,7 @@ impl<'a> VolumeRestore<'a> {
     async fn change_gain(self, control: &RtspChannel, enabled: bool, phase: &str,
         allowed: Option<CheckedWrite<'_>>, mut wait: GainWait<'_>) -> (Result<(), RequestError>, bool) {
         let mut command = match &mut wait {
-            GainWait::Until(cancel) | GainWait::Start(cancel, _) => tokio::select! {
+            GainWait::Until(cancel, _) | GainWait::Start(cancel, _) => tokio::select! {
                 biased;
                 _ = cancel => return (Err(RequestError::Withdrawn), false),
                 command = self.command() => command,
@@ -201,7 +216,8 @@ impl<'a> VolumeRestore<'a> {
                     reply = &mut request => reply,
                 }
             }
-            GainWait::Until(cancel) => control.command_while(&body, GAIN_TIMEOUT, &check, cancel).await,
+            GainWait::Until(cancel, written) =>
+                control.command_while_with_write_signal(&body, GAIN_TIMEOUT, &check, cancel, written).await,
             GainWait::Start(cancel, written) =>
                 control.command_while_with_write_signal(&body, GAIN_TIMEOUT, &check, cancel, Some(written)).await,
         };
@@ -222,10 +238,10 @@ impl<'a> VolumeRestore<'a> {
         (result, started.into_inner())
     }
 
-    pub(crate) async fn change_gain_until(self, control: &RtspChannel, enabled: bool, checked: CheckedWrite<'_>,
-        cancel: impl Future<Output = ()> + Send) -> (Result<(), RequestError>, bool) {
+    pub(crate) async fn change_gain_until(self, control: &RtspChannel, enabled: bool, phase: &str, checked: CheckedWrite<'_>,
+        cancel: impl Future<Output = ()> + Send, written: Option<oneshot::Sender<()>>) -> (Result<(), RequestError>, bool) {
         tokio::pin!(cancel);
-        self.change_gain(control, enabled, "main_audio_handoff", Some(checked), GainWait::Until(cancel)).await
+        self.change_gain(control, enabled, phase, Some(checked), GainWait::Until(cancel, written)).await
     }
 
     async fn unduck(self, control: &RtspChannel, phase: &str) -> Result<(), RequestError> {
@@ -320,6 +336,12 @@ pub struct CloseState {
     post_teardown_ready_at: Option<tokio::time::Instant>,
     pub(crate) confirmed_teardown: Option<(u64, Option<i32>)>,
 }
+impl CloseState {
+    pub(crate) fn confirm_gain_restored(&mut self) {
+        self.unducked = true;
+        self.restored_after_teardown = true;
+    }
+}
 #[derive(Debug)]
 pub struct OpenError {
     pub message:String,
@@ -360,7 +382,7 @@ impl Codec {
 }
 pub fn supports(info: &Value, kind: Kind) -> bool { Codec::select(info, kind).is_some() }
 pub(crate) async fn open(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,params:&AirplayParams,shared:&[u8;32],
-    info:&Value,kind:Kind,check:Option<CheckedWrite<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<AudioOut,OpenError> {
+    info:&Value,kind:Kind,check:Option<CheckedWrite<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64),OpenError> {
     open_at(control,factory,&params.car_ip,params.airplay_port,shared,info,kind,check,restore,cancel).await
 }
 fn latency_ms(info:&Value,kind:Kind, codec: Codec)->i64 {
@@ -442,7 +464,7 @@ async fn setup_with_duck(control: &RtspChannel, uri: &str, body: &[u8], check: O
     if restore.box_navigation {
         // The box enqueues both requests on HTTPClient. The wire waits for
         // the head request's reply before writing the next one.
-        let (result, started) = restore.change_gain(control, true, "start", check, GainWait::Until(cancel.as_mut())).await;
+        let (result, started) = restore.change_gain(control, true, "start", check, GainWait::Until(cancel.as_mut(), None)).await;
         return match result {
             Ok(()) => {
                 let session_live = |write: &mut dyn FnMut() -> std::io::Result<usize>| control.while_session_live(write);
@@ -491,7 +513,7 @@ async fn setup_with_duck(control: &RtspChannel, uri: &str, body: &[u8], check: O
 }
 
 async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host:&str,port:u16,shared:&[u8;32],
-    info:&Value,kind:Kind,check:Option<CheckedWrite<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<AudioOut,OpenError> {
+    info:&Value,kind:Kind,check:Option<CheckedWrite<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64),OpenError> {
     let before_write = |message, withdrawn| OpenError { message, withdrawn, cleanup_confirmed: true, cleanup_state: CloseState::default() };
     let codec = Codec::select(info,kind).ok_or_else(|| before_write(format!("{} output format unsupported",kind.label()), false))?;
     // Verify the actual local component before ducking or allocating a receiver stream.
@@ -537,6 +559,10 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
             NavigationSetup::DuckFailed { error, started } => {
                 let withdrawn = matches!(error, RequestError::Withdrawn);
                 if withdrawn && !started { return Err(before_write(error.to_string(), true)); }
+                if restore.retained_navigation && started {
+                    return Err(OpenError { message: format!("duck failed: {error}"), withdrawn, cleanup_confirmed: false,
+                        cleanup_state: CloseState { torn_down: true, ..Default::default() } });
+                }
                 let cleanup = restore.unduck(control, "failed_duck").await;
                 if cleanup.is_ok() { restore.clear(control.trace_id()); }
                 return Err(OpenError { message: format!("duck failed: {error}; unduck cleanup={cleanup:?}"),
@@ -577,14 +603,15 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
         Ok(output)
     })();
     match result {
-        Ok(out)=>Ok(out),
+        Ok(out)=>Ok((out,id)),
         // Even a malformed 200 or lost reply may have allocated a receiver stream.
         Err(error)=>{
-            if phone_setup_written && restore.restores_realtime_gain() {
+            if restore.retained_navigation || phone_setup_written && restore.restores_realtime_gain() {
                 // The lane owns both teardown and the guarded post-teardown volume
                 // restore. Doing the teardown here would hide it from that path.
                 return Err(OpenError { message: format!("{} SETUP failed: {error}", kind.label()),
-                    withdrawn, cleanup_confirmed: false, cleanup_state: CloseState::default() });
+                    withdrawn, cleanup_confirmed: false,
+                    cleanup_state: CloseState { torn_down: setup_unwritten, ..Default::default() } });
             }
             // A withdrawn SETUP wrote no bytes. Any preceding duck still needs
             // restoration, but no overlay was allocated to retire or settle.
@@ -595,7 +622,7 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
     }
 }
 pub async fn close(control:&Arc<RtspChannel>,kind:Kind,state:&mut CloseState,restore:VolumeRestore<'_>)->Result<(),String> {
-    close_before_next_prompt(control, kind, state, restore, std::future::pending()).await
+    close_before_next_prompt(control, kind, state, restore, std::future::pending(), None).await
 }
 
 struct CleanupUnduck {
@@ -651,7 +678,8 @@ impl CleanupUnduck {
 }
 
 pub(crate) async fn close_before_next_prompt(control: &Arc<RtspChannel>, kind: Kind, state: &mut CloseState,
-    restore: VolumeRestore<'_>, next_prompt: impl Future<Output = ()> + Send) -> Result<(), String> {
+    restore: VolumeRestore<'_>, next_prompt: impl Future<Output = ()> + Send,
+    retained_gain_check: Option<CheckedWrite<'_>>) -> Result<(), String> {
     tokio::pin!(next_prompt);
     let mut prompt_ready = false;
     let next = std::future::poll_fn(|cx| {
@@ -668,7 +696,7 @@ pub(crate) async fn close_before_next_prompt(control: &Arc<RtspChannel>, kind: K
         ])]))]));
         let reply = control.request("TEARDOWN", "/", &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3))
             .await.map_err(|error| error.to_string())?;
-        if kind == Kind::Navigation && restore.box_navigation {
+        if kind == Kind::Navigation && (restore.box_navigation || restore.retained_navigation) {
             crate::airplay::validate_realtime_teardown(&reply, kind.stream_type())?;
         } else {
             ack(&reply)?;
@@ -678,7 +706,11 @@ pub(crate) async fn close_before_next_prompt(control: &Arc<RtspChannel>, kind: K
     };
     let mut advanced = false;
     let (unduck, teardown) = if kind == Kind::Navigation && !restore.phone_handles_gain && !state.unducked {
-        if restore.box_navigation {
+        if let Some(check) = retained_gain_check {
+            // Retire the overlay even when a live call currently forbids gain changes.
+            let unduck = restore.change_gain(control, false, "retained_teardown", Some(check), GainWait::Ack).await.0;
+            (unduck, teardown.await)
+        } else if restore.box_navigation {
             let unduck = restore.unduck(control, "before_teardown").await;
             (unduck, teardown.await)
         } else {

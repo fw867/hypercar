@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.hypercar.core.PipelineDiagnostics
 import io.github.hypercar.core.PipelineStatus
+import io.github.hypercar.core.VideoOutputMode
 import io.github.hypercar.core.localizedStatus
 import io.github.hypercar.ui.theme.CoralError
 import io.github.hypercar.ui.theme.MintGreen
@@ -95,8 +96,17 @@ fun ConnectionStageCard(pipeline: PipelineDiagnostics, modifier: Modifier = Modi
                     stringResource(R.string.phone_screen_owner_heading) to neutral, when (p.screenOwned) { true -> stringResource(R.string.phone_phone); false -> stringResource(R.string.phone_head_unit); null -> context.getString(R.string.phone_unknown) } to neutral)
                 HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
                 if (p.active) {
-                    Facts(stringResource(R.string.phone_head_unit_reports) to neutral, p.displayDeclarationLabel.localizedStatus() to neutral,
-                        stringResource(R.string.phone_video_output_heading) to neutral, (p.videoFormat ?: stringResource(R.string.phone_waiting_for_output)) to observed(p.videoFormat != null))
+                    val mode = when (p.currentVideoOutputMode) {
+                        VideoOutputMode.PASSTHROUGH -> stringResource(R.string.phone_video_passthrough)
+                        VideoOutputMode.TRANSCODED -> stringResource(R.string.phone_video_transcoded)
+                        VideoOutputMode.SELF_DRAWN -> stringResource(R.string.phone_video_self_drawn)
+                        null -> null
+                    }
+                    val output = listOfNotNull(p.videoFormat, mode).joinToString(" · ").ifEmpty {
+                        stringResource(R.string.phone_waiting_for_output)
+                    }
+                    Facts(stringResource(R.string.phone_head_unit_reports) to neutral, p.displayDeclarationLabel.localizedStatus() to neutral)
+                    Facts(stringResource(R.string.phone_video_output_heading) to neutral, output to observed(p.videoFormat != null || mode != null))
                 }
                 Facts(stringResource(R.string.phone_video_heading) to neutral, stringResource(R.string.phone_frames_written, p.writtenFrames) to observed(p.writtenFrames > 0),
                     stringResource(R.string.phone_video_source_counts, p.sourceUnits, p.uiRequests, p.rebuilds) to neutral)

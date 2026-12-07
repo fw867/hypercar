@@ -6,6 +6,10 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct VideoFormat { pub width: u32, pub height: u32, pub codec: &'static str }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoOutputMode { Passthrough, Transcoded, SelfDrawn }
+
 #[derive(Clone, Debug)]
 pub(crate) struct MainVideoConnection {
     pub id: u64,
@@ -43,6 +47,8 @@ pub struct Pipeline {
     pub video_actual_fps: Option<f64>,
     pub display_size: Option<(u32,u32)>,
     pub video_format: Option<VideoFormat>,
+    /// Processing used by the latest frame written on the current main connection.
+    pub video_output_mode: Option<VideoOutputMode>,
     /// Dimensions in the current sender's last successfully written VideoConfig header.
     #[serde(skip)]
     pub screen_config_size: Option<(u32,u32)>,
@@ -104,6 +110,7 @@ impl Pipeline {
         self.main_video_connection = None;
         self.main_video_clock = None;
         self.main_video_writes = Default::default();
+        self.video_output_mode = None;
         self.set_screen_config_size(None);
         if let Some(sample) = self.video_tcp.take() { self.retired_video_tcp = Some(sample); }
     }
@@ -158,7 +165,7 @@ impl Pipeline {
     }
 
     pub fn new() -> Self {
-        Self { keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, screen_config_size:None, outback_projection:None, outback_presented:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
+        Self { keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, video_output_mode:None, screen_config_size:None, outback_projection:None, outback_presented:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
             screen_setup_accepted:false,video_channel_ready:false,wifi_id:0,
             wifi_iap2:"WAIT_SESSION".into(),screen_owned:None,video_stream:"WAIT_SETUP".into(),
             video_source_units:0,video_frames_written:0,main_video_connection:None,main_video_clock:None,audio_ready:false,audio_codec:String::new(),main_audio_stream_type:None,

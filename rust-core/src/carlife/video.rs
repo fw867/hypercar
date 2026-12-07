@@ -29,6 +29,17 @@ pub(super) fn is_configured_sync(codec: VideoCodec, data: &[u8]) -> bool {
     }
 }
 
+pub(super) fn source_dimensions(codec: VideoCodec, data: &[u8]) -> Option<(u32, u32)> {
+    let nals = crate::screen::annexb_nals(data);
+    match codec {
+        VideoCodec::H264 => crate::h264::sps_dimensions(nals.into_iter().find(|nal| nal[0] & 31 == 7)?),
+        VideoCodec::Hevc => {
+            let find = |kind| nals.iter().copied().find(|nal| crate::hevc::nal_type(nal) == Some(kind));
+            crate::hevc::build_config(find(32)?, find(33)?, find(34)?).map(|(_, size)| size)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct VideoParser {
     buffer: Vec<u8>,

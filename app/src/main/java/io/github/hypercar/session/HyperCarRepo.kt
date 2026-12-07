@@ -499,7 +499,13 @@ object HyperCarRepo {
      */
     @Volatile
     private var aclCarMac: String? = null
-    private class AclDiscoverabilityEdge(val device: BluetoothDevice, val ticket: AclDiscoverabilityTicket)
+    private data class ManualAclAttempt(val id: Long, val startedAt: Long)
+    @Volatile private var manualAclAttempt: ManualAclAttempt? = null
+    private class AclDiscoverabilityEdge(
+        val device: BluetoothDevice,
+        val ticket: AclDiscoverabilityTicket,
+        val manualAttempt: ManualAclAttempt?,
+    )
     private val aclDiscoverabilityEdge = AtomicReference<AclDiscoverabilityEdge?>(null)
     private val cachedHotspotAcl = CarHotspotReconnect.AclTrigger()
     @Volatile private var observingBluetoothState = false
@@ -697,16 +703,20 @@ object HyperCarRepo {
                 }
                 if (!connected) {
                     val cleanup = address?.let {
-                        aclDiscoverabilityEdge.updateAndGet { edge ->
-                            edge?.takeUnless { it.ticket.peer.equals(address, ignoreCase = true) }
-                        }
+                        // Keep the discoverability edge for its short lifetime. HFP can disconnect before RFCOMM dials.
                         iap2?.captureBluetoothLost(address)
                     }
                     if (cleanup != null) scope.launch { cleanup() }
                 }
-                if (!SettingsStore.autoConnect && (connected || !hasCurrentSession)) return@handler
                 if (connected && !automaticConnectionAllowed) {
-                    startAutomaticListening(app)
+                    if (!forwarded && address != null) synchronized(targetCarChanges) {
+                        val manual = manualAclAttempt
+                        if (manual != null && observedAt >= manual.startedAt && manualAclStillCurrent(manual, address)) {
+                            val edge = captureAclDiscoverability(device, false, observedAt, manual)
+                            if (edge?.ticket?.pendingFor(manual.id) == true) ReconnectDiscoverability.wakeFromAcl()
+                        }
+                    }
+                    if (SettingsStore.autoConnect) startAutomaticListening(app)
                     return@handler
                 }
                 if (!connected && !hasCurrentSession && !automaticConnectionAllowed) return@handler
@@ -752,10 +762,12 @@ object HyperCarRepo {
                         // A genuine ACL edge may queue discoverability; it never starts AirPlay here.
                         val attempt = connectionAttemptId
                         if (sessionLive.get() && attempt == connectionAttemptId) edge?.ticket?.assign(attempt)
+                        val ticketPending = edge?.ticket?.pendingFor(attempt) == true
+                        if (ticketPending) ReconnectDiscoverability.wakeFromAcl()
                         scope.launch {
                             if (serviceStart != null && !isCarPlayServiceStartCurrent(serviceStart, automatic = true)) return@launch
                             nudgeInvitationDiscovery(app, "ACL 连上", expectedAttempt = attempt,
-                                discoverableArmed = edge?.ticket?.pendingFor(attempt) == true)
+                                discoverableArmed = ticketPending)
                         }
                     } else if (!HyperCarService.isRunning && edgeForService != null) {
                         runCatching {
@@ -928,22 +940,40 @@ object HyperCarRepo {
         connectAutomatically(context, "companion", address, serviceStart = serviceStart)
     }
 
-    private fun captureAclDiscoverability(device: BluetoothDevice, forwarded: Boolean, observedAt: Long): AclDiscoverabilityEdge? {
+    private fun manualAclStillCurrent(manual: ManualAclAttempt, peer: String): Boolean =
+        manualAclAttempt === manual && sessionLive.get() && connectionAttemptId == manual.id &&
+            SettingsStore.projectionTarget == ProjectionTarget.CarPlay && !userDisconnectRequested &&
+            sessionTargetCar()?.equals(peer, ignoreCase = true) != false &&
+            iap2?.activePeerAddress?.equals(peer, ignoreCase = true) != false &&
+            wifiReceiverMac?.equals(peer, ignoreCase = true) != false
+
+    private fun captureAclDiscoverability(
+        device: BluetoothDevice,
+        forwarded: Boolean,
+        observedAt: Long,
+        manual: ManualAclAttempt? = null,
+    ): AclDiscoverabilityEdge? {
         val peer = runCatching { device.address }.getOrNull() ?: return null
         // A foreground-service round trip is not a new ACL; preserve the original age and ownership.
-        if (forwarded) return aclDiscoverabilityEdge.get()?.takeIf { it.ticket.peer.equals(peer, ignoreCase = true) }
+        if (forwarded) return aclDiscoverabilityEdge.get()?.takeIf {
+            it.manualAttempt == null && it.ticket.peer.equals(peer, ignoreCase = true)
+        }
         val coordinator = iap2
         val iap2Started = streaming || hasAirPlayTransport || coordinator?.isSessionActive == true ||
             (sessionLive.get() && (coordinator?.sessionStartCount ?: 0) > roundSessionBaseline)
         val target = SettingsStore.targetCarMac
         val profile = headUnitProfile.id
         val modeRevision = automaticModeRequest.get()
-        if (!shouldDiscoverForCarAcl(SettingsStore.autoConnect, knownAclCar(device, peer, target), iap2Started,
-                ReconnectDiscoverability.discoverableWindowOpen(), profile)) return null
+        if (!shouldDiscoverForCarAcl(automaticConnectionAllowed, knownAclCar(device, peer, target), iap2Started,
+                ReconnectDiscoverability.discoverableWindowOpen(), profile,
+                manualAttemptCurrent = manual != null && manualAclStillCurrent(manual, peer))) return null
         return aclDiscoverabilityEdge.updateAndGet { current ->
-            current?.takeIf { it.ticket.peer.equals(peer, true) &&
+            current?.takeIf { it.manualAttempt === manual && it.ticket.peer.equals(peer, true) &&
                 it.ticket.isFresh(observedAt, target, profile, modeRevision) }
-                ?: AclDiscoverabilityEdge(device, AclDiscoverabilityTicket(peer, observedAt, target, profile, modeRevision))
+                ?: AclDiscoverabilityEdge(device,
+                    AclDiscoverabilityTicket(peer, observedAt, target, profile, modeRevision).also {
+                        if (manual != null) it.assign(manual.id)
+                    }, manual)
         }
     }
 
@@ -959,12 +989,18 @@ object HyperCarRepo {
         peer, target, SettingsStore.isCarPaired(peer), wifiReceiverMac,
     )
 
-    private fun aclDiscoverabilityStillValid(edge: AclDiscoverabilityEdge, attempt: Long): Boolean {
+    private fun aclDiscoverabilityStillValid(edge: AclDiscoverabilityEdge, attempt: Long, requireFresh: Boolean = true): Boolean {
         val target = SettingsStore.targetCarMac
-        return aclDiscoverabilityEdge.get() === edge && edge.ticket.peer.equals(aclCarMac, ignoreCase = true) &&
+        val profile = headUnitProfile.id
+        val mode = automaticModeRequest.get()
+        val currentPeer = edge.manualAttempt?.let { manualAclStillCurrent(it, edge.ticket.peer) }
+            ?: (automaticConnectionAllowed && edge.ticket.peer.equals(aclCarMac, ignoreCase = true))
+        return currentPeer &&
             sessionLive.get() && connectionAttemptId == attempt && !userDisconnectRequested &&
-            automaticConnectionAllowed && !streaming && !hasAirPlayTransport &&
-            edge.ticket.isFresh(SystemClock.elapsedRealtime(), target, headUnitProfile.id, automaticModeRequest.get()) &&
+            !streaming && !hasAirPlayTransport &&
+            edge.ticket.matchesScope(target, profile, mode) &&
+            (!requireFresh || aclDiscoverabilityEdge.get() === edge &&
+                edge.ticket.isFresh(SystemClock.elapsedRealtime(), target, profile, mode)) &&
             knownAclCar(edge.device, edge.ticket.peer, target)
     }
 
@@ -998,7 +1034,7 @@ object HyperCarRepo {
             else -> InviteWakeNudge.armDiscoverable(handoffToWifi) &&
                 ReconnectDiscoverability.armForWake()
         }
-        log("INVITE-WAKE: $reason；ctrl监听=${if (ensured) "保持/修复" else "未变"} 可发现再开=${if (armed) "是" else "否"}；" +
+        log("INVITE-WAKE: $reason；ctrl监听=${if (ensured) "保持/修复" else "未变"} 可发现请求=${if (armed) "已排队" else "无"}；" +
             "继续等车机 Wi-Fi ctrl 邀请（宝马二次上车蓝牙短窗口后常退场，不触发主动建链）")
         val waitingForCarIap2 = KnownWifiWaitCopy.awaitingHeadUnitIap2(
             wifiReceiverMac != null && boundNetwork != null,
@@ -1232,6 +1268,7 @@ object HyperCarRepo {
         val moving = discoveryHandoff?.takeIf { source == "manual-retry" && it.successor == null }
         aclEdge?.ticket?.assign(connectionAttemptId)
         if (sessionCarLifeMode) carWithEntries.begin(connectionAttemptId, carWithProvider)
+        manualAclAttempt = if (manual) ManualAclAttempt(connectionAttemptId, SystemClock.elapsedRealtime()) else null
         sessionLive.set(true)
         val inboundPeer = sessionTargetCar() ?: wakePeer ?:
             if (sessionCarLifeMode) connectionDiagnostics.currentAclWakePeer(connectionAttemptId) else null
@@ -2911,6 +2948,10 @@ object HyperCarRepo {
             val discoveryAttempt = connectionAttemptId
             discoveryJob = CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).launch {
                 var pickedAcl: AclDiscoverabilityEdge? = null
+                val discoveryTarget = SettingsStore.targetCarMac
+                val discoveryProfile = headUnitProfile.id
+                fun discoveryScopeCurrent() = discoveryTarget.equals(SettingsStore.targetCarMac, ignoreCase = true) &&
+                    discoveryProfile == headUnitProfile.id
                 fun aclListenerReady() = iap2 === coordinator && coordinator.isListening &&
                     !coordinator.isSessionActive && coordinator.sessionStartCount <= baselineSessions &&
                     !invited.get() && advertiser.lastInvitePeerIp == null
@@ -2922,7 +2963,7 @@ object HyperCarRepo {
                     return if (network != null && mac != null && ssid != null &&
                         (target.isNullOrBlank() || target.equals(mac, ignoreCase = true))) "$network|$ssid|$mac" else null
                 }
-                fun sessionStarted() = !sessionLive.get() || connectionAttemptId != discoveryAttempt || userDisconnectRequested ||
+                fun sessionStarted() = !sessionLive.get() || connectionAttemptId != discoveryAttempt || userDisconnectRequested || !discoveryScopeCurrent() ||
                     coordinator.isSessionActive || coordinator.sessionStartCount > baselineSessions ||
                     invited.get() || advertiser.lastInvitePeerIp != null || streaming
                 fun preparationKey(): String? {
@@ -2943,19 +2984,25 @@ object HyperCarRepo {
                 // Manual starts get the first chance to request the window. Offer a tap only if
                 // no Activity actually launched their confirmation or permission dialog.
                 val mayOfferDiscovery = AtomicBoolean(!manual)
-                if (!suppressManualWindow && p.id == HeadUnitProfiles.BMW_ID85.id) launch {
+                val aclOffer = AtomicReference<AclDiscoverabilityEdge?>(null)
+                fun urgentAclOffer() = aclOffer.get()?.let { edge ->
+                    aclListenerReady() && aclDiscoverabilityStillValid(edge, discoveryAttempt, requireFresh = false)
+                } == true
+                if (p.id == HeadUnitProfiles.BMW_ID85.id) launch {
                     ReconnectDiscoverability.offerBmwInvitationWindow(
                         attempt = discoveryAttempt,
                         current = {
                             !sessionStarted() && iap2 === coordinator && coordinator.sessionStartCount <= caffBaseline &&
                                 !hasAirPlayTransport && (manual || automaticConnectionAllowed)
                         },
-                        waiting = { awaitingCarInvitation },
+                        waiting = { urgentAclOffer() || !suppressManualWindow && awaitingCarInvitation },
                         prepared = {
-                            mayOfferDiscovery.get() && coordinator.isListening && !advertiser.hasUnresolvedOrPublishedInvite &&
-                                (preparationKey() != null || networkKey() != null && advertiser.isAdvertising)
+                            !advertiser.hasUnresolvedOrPublishedInvite && (urgentAclOffer() ||
+                                mayOfferDiscovery.get() && coordinator.isListening && !suppressManualWindow &&
+                                (preparationKey() != null || networkKey() != null && advertiser.isAdvertising))
                         },
                         log = ::log,
+                        urgent = ::urgentAclOffer,
                     )
                 }
                 try { ReconnectDiscoverability.watch(context,
@@ -2967,6 +3014,7 @@ object HyperCarRepo {
                     systemPrompt = systemPrompt,
                     suppressManualWindow = suppressManualWindow,
                     onForegroundUnavailable = { mayOfferDiscovery.set(true) },
+                    onAclForegroundUnavailable = { aclOffer.set(pickedAcl) },
                     takeAclPreparationKey = take@{
                         val edge = aclDiscoverabilityEdge.get() ?: return@take null
                         if (!edge.ticket.pendingFor(discoveryAttempt) || !aclListenerReady() ||
@@ -2978,6 +3026,11 @@ object HyperCarRepo {
                         val edge = pickedAcl
                         edge != null && edge.ticket.peer == peer && edge.ticket.takenBy(discoveryAttempt) && aclListenerReady() &&
                             aclDiscoverabilityStillValid(edge, discoveryAttempt)
+                    },
+                    aclWindowStillCurrent = { peer ->
+                        val edge = pickedAcl
+                        edge != null && edge.ticket.peer == peer && edge.ticket.takenBy(discoveryAttempt) &&
+                            aclDiscoverabilityStillValid(edge, discoveryAttempt, requireFresh = false)
                     },
                     discoverableStillUseful = {
                         var handoff: DiscoverabilityHandoff?
@@ -2992,7 +3045,7 @@ object HyperCarRepo {
                         } while (handoff !== discoveryHandoff)
                         val sameRound = live && liveAttempt == discoveryAttempt
                         val manualHandoff = handoff?.keepsWindow(discoveryAttempt, liveAttempt, live) == true
-                        !streaming && !hasAirPlayTransport && !userDisconnectRequested && when {
+                        discoveryScopeCurrent() && !streaming && !hasAirPlayTransport && !userDisconnectRequested && when {
                             sameRound -> !coordinator.isSessionActive && coordinator.sessionStartCount <= baselineSessions &&
                                 !invited.get() && advertiser.lastInvitePeerIp == null
                             manualHandoff -> iap2?.isSessionActive != true &&

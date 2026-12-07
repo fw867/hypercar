@@ -174,6 +174,9 @@ object SpikeShell {
         call("startBluetoothDiscoverable") { it.startBluetoothDiscoverable(owner, token, seconds) }
     fun stopBluetoothDiscoverable(token: String): String =
         call("stopBluetoothDiscoverable") { it.stopBluetoothDiscoverable(token) }
+
+    fun renewBluetoothDiscoverable(token: String): String =
+        call("renewBluetoothDiscoverable") { it.renewBluetoothDiscoverable(token) }
     fun startWifiSelection(owner: IBinder, token: String, ssid: String, bssid: String, uid: Int, protocolFrequency: Int): String =
         call("startWifiSelection") { it.startWifiSelection(owner, token, ssid, bssid, uid, protocolFrequency) }
     fun stopWifiSelection(token: String): String =

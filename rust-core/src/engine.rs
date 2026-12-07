@@ -305,7 +305,7 @@ pub async fn run_engine(
     let video_queue_observer = video_rx.observer();
     let (audio_tx, audio_rx) = mpsc::unbounded_channel::<SourceEvent>();
     let fallback_audio_tx=audio_tx.clone();
-    let auxiliary_input = Arc::new(crate::aux_audio::Input::new(
+    let auxiliary_input = Arc::new(crate::aux_audio::Input::for_session(
         cfg.carlife_source && !cfg.system_carlife_source,
         cfg.head_unit_profile == "bmw_id85" && cfg.independent_navigation_audio,
     ));
@@ -1490,6 +1490,7 @@ pub(crate) async fn video_pump(
     carwith_profile: Option<String>, fps:u32, source_owner:Option<u64>,
     carwith_source_max_edge: Option<u32>,
 ) {
+    use crate::pipeline::VideoOutputMode;
     let diagnostic_phase = VideoLogLease(source_owner.and_then(crate::carwith_source::diagnostic_phase));
     let transcode = carwith_profile.is_some();
     let mut converter = crate::video_transcode::Router::for_carwith_profile(
@@ -1609,13 +1610,17 @@ pub(crate) async fn video_pump(
             },
             ev = async {
                 if !converted.is_empty() {
-                    if let Some(gap) = video_rx.take_discontinuity() { (false, Some(gap)) }
-                    else { (true, converted.pop_front()) }
+                    if let Some(gap) = video_rx.take_discontinuity() { (None, Some(gap)) }
+                    else if let Some(unit) = converted.pop_front() {
+                        let crate::video_transcode::Unit { pts, data, codec, origin, transcoded } = unit;
+                        let mode = if transcoded { VideoOutputMode::Transcoded } else { VideoOutputMode::Passthrough };
+                        (Some(mode), Some(SourceEvent::VideoFrameTagged { pts_us: pts, data, codec, origin }))
+                    } else { (None, None) }
                 } else {
                     let connection = sender.as_ref().and_then(ScreenSender::connection_id);
-                    (false,video_rx.recv(connection).await)
+                    (None,video_rx.recv(connection).await)
                 }
-            } => { let (processed,ev)=ev; match ev {
+            } => { let (output_mode,ev)=ev; match ev {
                 Some(SourceEvent::VideoBacklogDropped { frames, bytes, oldest_ms }) => {
                     if outback_projection.is_some() { video_pipeline.lock().outback_presented = None; }
                     converted.clear();
@@ -1664,7 +1669,7 @@ pub(crate) async fn video_pump(
                         SourceEvent::VideoFrameTagged {pts_us,data,codec,origin}=>(pts_us,data,codec,origin),
                         _=>unreachable!(),
                     };
-                    if !processed {
+                    if output_mode.is_none() {
                         stats.lock().source_units += 1;
                         if recovering_backlog && (waiting_for_live_sync || origin == FrameOrigin::Cached) {
                             match crate::screen::recovery_access_unit(codec, &data, origin) {
@@ -1699,9 +1704,7 @@ pub(crate) async fn video_pump(
                                 if let Some(owner) = source_owner { crate::carwith_source::request_fresh_video(owner); }
                                 else { crate::emit_force_keyframe(); }
                             }
-                            for unit in units {
-                                converted.push_back(SourceEvent::VideoFrameTagged {pts_us:unit.pts,data:unit.data,codec:unit.codec,origin:unit.origin});
-                            }
+                            converted.extend(units);
                             continue;
                         }
                     }
@@ -1755,6 +1758,9 @@ pub(crate) async fn video_pump(
                                 let mut pipeline = video_pipeline.lock();
                                 if let Some(conn) = s.connection_id() {
                                     pipeline.main_video_clock = Some((conn, pts, crate::timing::monotonic_nanos()));
+                                    if pipeline.main_video_connection.as_ref().is_some_and(|current| current.id == conn) {
+                                        pipeline.video_output_mode = Some(output_mode.unwrap_or(VideoOutputMode::SelfDrawn));
+                                    }
                                 }
                                 if let Some((projection, content)) = converter.outback_content() {
                                     if pipeline.outback_projection == Some(projection) { pipeline.outback_presented = Some(content); }
@@ -1788,9 +1794,7 @@ pub(crate) async fn video_pump(
             }},
             _ = tick.tick() => {
                 if transcode && sender.is_some() {
-                    for unit in converter.poll() {
-                        converted.push_back(SourceEvent::VideoFrameTagged {pts_us:unit.pts,data:unit.data,codec:unit.codec,origin:unit.origin});
-                    }
+                    converted.extend(converter.poll());
                 }
                 // 屏幕流 keepAlive 帧（明文、1s 节流；缺它 Audi MMI 3315 10.2s 拆轮）
                 if let Some(s) = sender.as_mut() {
@@ -1877,6 +1881,7 @@ mod video_pump_tests {
     use tokio::io::AsyncReadExt;
     #[tokio::test]
     async fn backlog_recovery_writes_fresh_sync_on_the_same_encrypted_connection() {
+        use crate::pipeline::VideoOutputMode;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let phone = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (mut car, _) = listener.accept().await.unwrap();
@@ -1885,10 +1890,12 @@ mod video_pump_tests {
         let stats = Arc::new(Mutex::new(PumpStat::default()));
         let stop = Arc::new(Notify::new());
         let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
-        let pump = tokio::spawn(video_pump(stop, stats, true, pipeline, rx, video_rx, None, 30, None, None));
-        commands.send(crate::screen_session::ScreenCommand::Install(ScreenSender::new(
+        let pump = tokio::spawn(video_pump(stop, stats, true, pipeline.clone(), rx, video_rx, None, 30, None, None));
+        let mut sender = ScreenSender::new(
             phone.into_split().1, crate::screen::ScreenCipher::ChaCha([7; 32]), 1920, 720, false,
-        ))).await.unwrap();
+        );
+        sender.attach_diagnostics(pipeline.clone(), 1);
+        commands.send(crate::screen_session::ScreenCommand::Install(sender)).await.unwrap();
         tokio::task::yield_now().await;
         let sync = |stamp, origin, tag| SourceEvent::VideoFrameTagged {
             pts_us: stamp, codec: crate::video_format::VideoCodec::H264, origin,
@@ -1907,8 +1914,10 @@ mod video_pump_tests {
             crate::crypto::chacha_open(&[7;32], &crate::crypto::nonce64(nonce), &body, &header).unwrap()
         }
         tokio::time::timeout(Duration::from_secs(2), async {
+            assert_eq!(pipeline.lock().video_output_mode, None);
             source.send(sync(1000, FrameOrigin::Live, 2)).unwrap();
             assert_eq!(read_frame(&mut car, 0).await, [0,0,0,2,0x65,2]);
+            assert_eq!(pipeline.lock().video_output_mode, Some(VideoOutputMode::SelfDrawn));
             // Fill the FIFO without yielding, as if the video pump were writing a large frame.
             for n in 0..33 {
                 source.send(SourceEvent::VideoFrame {pts_us:2000+n,data:vec![0,0,1,0x41,3]}).unwrap();
@@ -1916,6 +1925,10 @@ mod video_pump_tests {
             source.send(sync(3000, FrameOrigin::Cached, 4)).unwrap();
             source.send(sync(4000, FrameOrigin::Live, 5)).unwrap();
             assert_eq!(read_frame(&mut car, 1).await, [0,0,0,2,0x65,5]);
+            let (paused, result) = tokio::sync::oneshot::channel();
+            commands.send(crate::screen_session::ScreenCommand::Pause(paused)).await.unwrap();
+            result.await.unwrap();
+            assert_eq!(pipeline.lock().video_output_mode, None);
         }).await.unwrap();
         pump.abort();
     }

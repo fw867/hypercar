@@ -13,9 +13,10 @@ internal class DiscoverabilityLease(
         fun timeoutSeconds(): Long
         fun setMode(mode: Int)
         fun setTimeoutSeconds(seconds: Long)
+        fun confirmsMode(expected: Int): Boolean = mode() == expected
     }
     private data class Window(val token: String, val previousTimeout: Long, val seconds: Long,
-        var timer: Closeable? = null)
+        var timer: Closeable? = null, var timerRevision: Int = 0)
     private var window: Window? = null
 
     @Synchronized fun begin(token: String, seconds: Int): String {
@@ -26,16 +27,45 @@ internal class DiscoverabilityLease(
             if (mode != 21) return "SKIP 原扫描模式=$mode，保留系统/用户状态"
             val previous = port.timeoutSeconds()
             check(previous >= 0) { "无法读取原可发现超时" }
-            window = Window(token, previous, seconds.toLong())
+            val current = Window(token, previous, seconds.toLong())
+            window = current
             // 设置系统超时供状态核对；实测 HyperOS 不会仅靠它自动退出，独立定时清理必不可少。
             port.setTimeoutSeconds(seconds.toLong())
             port.setMode(23)
-            window!!.timer = schedule(seconds * 1_000L) { end(token) }
+            check(port.confirmsMode(23)) { "系统未确认可发现扫描模式" }
+            reschedule(current)
             "OK 开启经典蓝牙可发现 ${seconds}s（原模式=$mode 原超时=${previous}s）"
         } catch (t: Exception) {
             end(token)
             "ERR 开启可发现失败：${t.cause?.message ?: t.message}"
         }
+    }
+
+    @Synchronized fun renew(token: String): String {
+        val current = window?.takeIf { it.token == token } ?: return "SKIP 窗口已结束或不属于本轮"
+        if (current.timerRevision > DISCOVERABLE_RENEW_LIMIT) return "SKIP 已达到可发现续租上限"
+        return try {
+            if (port.mode() != 23 || port.timeoutSeconds() != current.seconds) return "SKIP 系统或用户已更改可发现状态"
+            port.setMode(23)
+            check(port.confirmsMode(23)) { "系统未确认续租后的可发现扫描模式" }
+            reschedule(current)
+            "OK 已续租经典蓝牙可发现 ${current.seconds}s（${current.timerRevision - 1}/$DISCOVERABLE_RENEW_LIMIT）"
+        } catch (error: Exception) {
+            "ERR 可发现续租失败：${error.cause?.message ?: error.message}"
+        }
+    }
+
+    private fun reschedule(current: Window) {
+        val revision = current.timerRevision + 1
+        val timer = schedule(current.seconds * 1_000L) {
+            synchronized(this) {
+                if (window === current && current.timerRevision == revision) end(current.token)
+            }
+        }
+        val old = current.timer
+        current.timer = timer
+        current.timerRevision = revision
+        old?.close()
     }
 
     @Synchronized fun end(token: String): String {

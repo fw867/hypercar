@@ -1533,6 +1533,8 @@ impl AudioOut {
             AudioTransport::Realtime(_) => self.packets,
         }
     }
+
+    pub(crate) fn next_rtp_timestamp(&self) -> u32 { self.ts }
 }
 
 #[cfg(test)]
