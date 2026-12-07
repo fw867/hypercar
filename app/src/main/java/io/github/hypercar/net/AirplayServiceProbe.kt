@@ -23,6 +23,7 @@ class AirplayServiceProbe(
 
     suspend fun browse(network: Network?, timeoutMillis: Long = 3_000, strictNetwork: Boolean = false,
         startQuery: () -> Boolean = { true },
+        continueQuery: () -> Boolean = { true },
         accept: (Endpoint) -> Boolean = { true }): Endpoint? {
         var multicastLock: WifiManager.MulticastLock? = null
         try {
@@ -46,6 +47,7 @@ class AirplayServiceProbe(
             val endpoint = MdnsDiscovery(log).browse(timeoutMillis,
                 open = { family -> openTransport(family, network, nif) },
                 startQuery = startQuery,
+                continueQuery = continueQuery,
                 accept = { accept(Endpoint(it.host, it.port, it.instance, it.model, it.targetHost, it.addresses)) })
             return endpoint?.let {
                 log("MDNS: ✓ ${it.instance} → ${it.host}:${it.port}")

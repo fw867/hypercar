@@ -29,7 +29,8 @@ class NavigationGuidanceTextTest {
     }
 
     @Test fun switchingLocaleChangesGeneratedTextForTheSameHudRouteAndClusterFrame() {
-        val cue = CarWithCueMapper.map(2, 11, 300, "人民路")!!.copy(routeGeneration = 42)
+        val cue = CarWithCueMapper.map(2, 11, 300, "人民路")!!.copy(routeGeneration = 42,
+            remainingDistanceMeters = 3500, estimatedArrivalEpochSeconds = 2_000_000)
         val session = RouteGuidanceSession {}
         session.handle(Iap2Csm.Frame(0x5200, Iap2Csm.u16(0, 1)))
         val english = strings("values")

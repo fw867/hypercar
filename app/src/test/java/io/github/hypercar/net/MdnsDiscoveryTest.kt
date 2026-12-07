@@ -54,6 +54,35 @@ class MdnsDiscoveryTest {
         assertTrue(ipv4.closed && ipv6.closed)
     }
 
+    @Test fun arrivingInvitationDiscardsAnAlreadyResolvedEndpoint() = runBlocking {
+        val instance = "carplay._airplay._tcp.local"
+        val replies = ArrayDeque(listOf(
+            packet(instance, 33, byteArrayOf(0, 0, 0, 0, 0x1b, 0x58) + name("hu-omap.local")),
+            packet("hu-omap.local", 1, byteArrayOf(10, 0, 0, 2)),
+        ))
+        var stillWaitingForInvitation = true
+        var sawEndpoint = false
+        var closed = false
+        val transport = object : MdnsDiscovery.Transport {
+            override fun send(query: ByteArray) = Unit
+            override fun receive(timeoutMillis: Int): MdnsDiscovery.Reply? =
+                replies.removeFirstOrNull()?.let { MdnsDiscovery.Reply(it) } ?: run {
+                    stillWaitingForInvitation = false
+                    null
+                }
+            override fun close() { closed = true }
+        }
+        val result = MdnsDiscovery { }.browse(3_000, open = { family ->
+            if (family == 4) transport else error("IPv6 unavailable")
+        }, continueQuery = { stillWaitingForInvitation }) {
+            sawEndpoint = true
+            true
+        }
+        assertTrue(sawEndpoint)
+        assertNull(result)
+        assertTrue(closed)
+    }
+
     @Test(timeout = 5000) fun cancellationClosesBothTransportsAndPropagatesCancellation() = runBlocking {
         val ipv4 = SilentTransport().apply { blockUntilClosed = true }; val ipv6 = SilentTransport()
         val task = async(Dispatchers.Default) {

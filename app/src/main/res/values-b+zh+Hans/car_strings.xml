@@ -160,6 +160,10 @@
     <string name="car_turn_uturn">掉头</string>
     <string name="car_turn_straight">直行</string>
     <string name="car_turn_roundabout_enter">进入环岛</string>
+    <string name="car_turn_roundabout_left">在环岛左转</string>
+    <string name="car_turn_roundabout_right">在环岛右转</string>
+    <string name="car_turn_roundabout_straight">在环岛直行</string>
+    <string name="car_turn_roundabout_uturn">在环岛掉头</string>
     <string name="car_turn_roundabout_exit">驶出环岛</string>
     <string name="car_turn_continue">顺行</string>
     <string name="car_turn_and_road">%1$s %2$s</string>

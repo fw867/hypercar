@@ -192,8 +192,8 @@ class Id9BluetoothBootstrapTest {
     }
 
     @Test fun diPlayHudSubscriptionSurvivesBluetoothBringUpOnEachSelectedProfile() {
-        val cue = io.github.hypercar.navigation.NavigationCue("右转", 2, 100,
-            sourceName = "CarWith", requiresCompleteTrip = true)
+        val cue = io.github.hypercar.navigation.NavigationCue("右转", 2, 100, remainingDistanceMeters = 3500, estimatedArrivalEpochSeconds = 2_000_000,
+            sourceName = "CarWith", usesMatchedTrip = true)
         for (profile in listOf(HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.BMW_ID9, HeadUnitProfiles.WINPLAY)) {
             val channel = Channel(model = "DiPlay", manufacturer = "DiPlay",
                 extraReceiveIds = byteArrayOf(0x52, 1, 0x52, 2))

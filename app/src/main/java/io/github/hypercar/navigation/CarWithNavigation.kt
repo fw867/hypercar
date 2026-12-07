@@ -60,7 +60,7 @@ internal object CarWithNavigation {
         val useLinkTrip = HyperCarRepo.carLifeLinkTripAllowed
         val link = if (useLinkTrip) AmapLinkNavigation.clusterRoute(now) else null
         state.snapshot(now, link, allowRouteContinuity = HyperCarRepo.carWithBmwHudTripContinuityAllowed)
-            ?.copy(requiresCompleteTrip = useLinkTrip)
+            ?.copy(usesMatchedTrip = useLinkTrip)
     } else null
 
     fun ownedRouteGeneration(): Long? = state.ownedRouteGeneration(SystemClock.elapsedRealtime())
@@ -95,9 +95,13 @@ internal object NavigationSources {
     fun snapshot(): NavigationCue? {
         // Local map guidance must survive when a receiver has no HUD subscription/support.
         if (!HyperCarRepo.hudNavigationAllowed) return null
-        val cue = if (HyperCarRepo.carWithHudNavigationAllowed) CarWithNavigation.snapshot() else {
-            val now = SystemClock.elapsedRealtime()
-            AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now))
+        val cue = when {
+            HyperCarRepo.carWithHudNavigationAllowed -> CarWithNavigation.snapshot()
+            HyperCarRepo.googleHudNavigationAllowed -> GoogleNavigation.snapshot()
+            else -> {
+                val now = SystemClock.elapsedRealtime()
+                AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now))
+            }
         } ?: return null
         val resources = HyperCarRepo.applicationResources ?: return cue
         return cue.withDisplayInstruction(StatusStrings(resources::getString))
@@ -105,10 +109,11 @@ internal object NavigationSources {
 
     fun ownedRouteGeneration(): Long? {
         if (!HyperCarRepo.hudNavigationAllowed) return null
+        if (HyperCarRepo.googleHudNavigationAllowed) return null
         val now = SystemClock.elapsedRealtime()
         if (HyperCarRepo.carWithHudNavigationAllowed) return CarWithNavigation.ownedRouteGeneration()
         return AmapLinkNavigation.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now))
     }
 
-    fun clear() { AmapNavigation.clear(); AmapLinkNavigation.clear(); CarWithNavigation.clear(); AmapLinkProbe.stop() }
+    fun clear() { AmapNavigation.clear(); GoogleNavigation.clear(); AmapLinkNavigation.clear(); CarWithNavigation.clear(); AmapLinkProbe.stop() }
 }

@@ -40,9 +40,15 @@ struct HudReplay {
 }
 
 impl HudReplay {
-    fn new(route: u64, component: u16, message: u16) -> Option<Self> {
-        let offset = match message { 0x5202 => 0, 0x5201 => 1, 0x5204 => 2, _ => return None };
-        (route != 0).then_some(Self { route, bit: Some(usize::from(component) * 3 + offset), grant: None })
+    fn new(route: u64, component: u16, message: u16, maneuver_index: u8) -> Option<Self> {
+        let offset = match (message, maneuver_index) {
+            (0x5202, 0) => 0,
+            (0x5201, 0) => 1,
+            (0x5204, 0) => 2,
+            (0x5202, 1) => 3,
+            _ => return None,
+        };
+        (route != 0).then_some(Self { route, bit: Some(usize::from(component) * 4 + offset), grant: None })
     }
 }
 
@@ -621,9 +627,9 @@ pub fn navigation_grant(id: u64, generation: u64, route: u64) -> Option<u64> {
     destination_current(id, generation).then_some(grant)
 }
 
-pub fn hud_replay_written(id: u64, route: u64, component: u16, message: u16) -> bool {
+pub fn hud_replay_written(id: u64, route: u64, component: u16, message: u16, maneuver_index: u8) -> bool {
     let state = HANDOFF.lock();
-    state.id == id && HudReplay::new(route, component, message).is_some_and(|frame| state.hud_replay.written(frame))
+    state.id == id && HudReplay::new(route, component, message, maneuver_index).is_some_and(|frame| state.hud_replay.written(frame))
 }
 
 pub fn hud_write_started(id: u64, generation: u64, ticket: u64) -> bool {
@@ -1043,7 +1049,7 @@ pub fn send(id: u64, generation: u64, data: Vec<u8>, hud_message_id: i32, hud_se
 }
 
 pub fn send_packet(id: u64, generation: u64, data: Vec<u8>, hud_message_id: i32, hud_serial: i64,
-    ticket: i64, hud_first: bool, first_write_deadline: u64, live_first: bool, replay_target: Option<(u64, u16)>,
+    ticket: i64, hud_first: bool, first_write_deadline: u64, live_first: bool, replay_target: Option<(u64, u16, u8)>,
     lane_authority: Option<(u64, u64)>) -> bool {
     if data.is_empty() || data.len() > 65535 { return false; }
     {
@@ -1062,9 +1068,10 @@ pub fn send_packet(id: u64, generation: u64, data: Vec<u8>, hud_message_id: i32,
         _ => None,
     };
     if hud_first && (hud.is_none() || ticket >= 0) { return false; }
-    let mut hud_replay = if let Some((route, component)) = replay_target {
+    let mut hud_replay = if let Some((route, component, maneuver_index)) = replay_target {
         if !hud_first || live_first { return false; }
-        let Some(replay) = hud.as_ref().and_then(|trace| HudReplay::new(route, component, trace.message_id)) else { return false; };
+        let Some(replay) = hud.as_ref().and_then(|trace| HudReplay::new(route, component, trace.message_id, maneuver_index))
+            else { return false; };
         Some(replay)
     } else { None };
     if let Some((route, grant)) = lane_authority {
@@ -1881,27 +1888,30 @@ pub(crate) mod tests {
         let _test_lock = OUTPUT_TEST_LOCK.lock();
         let id = 783;
         *HANDOFF.lock() = Handoff::new_session(id);
-        let start = |generation, message| WriteStart {
+        let start = |generation, message, maneuver_index| WriteStart {
             id, generation, startup_detect: false, ticket: -4, syn_ack: false,
             hud_start: Some(AtomicBool::default()), first_write_deadline: 0, live_first: false,
-            hud_replay: HudReplay::new(10, 42, message),
+            hud_replay: HudReplay::new(10, 42, message, maneuver_index),
         };
         assert!(!hud_write_started(id, 0, 4));
-        assert_eq!(start(0, 0x5202).write_if_current(2, || Ok(1)).unwrap().unwrap(), 1);
+        assert_eq!(start(0, 0x5202, 0).write_if_current(2, || Ok(1)).unwrap().unwrap(), 1);
         assert!(hud_write_started(id, 0, 4));
         assert!(mark_ready_generation(id, Some(0), false));
         assert!(!hud_write_started(id, 0, 4));
         assert!(!hud_write_started(id, 1, 4));
-        assert!(hud_replay_written(id, 10, 42, 0x5202));
-        assert!(!hud_replay_written(id, 10, 42, 0x5201));
-        assert!(!hud_replay_written(id, 10, 42, 0x5204));
-        assert!(!hud_replay_written(id, 10, 43, 0x5202));
-        assert!(start(1, 0x5202).write_if_current(2, || panic!("duplicate replay")).is_none());
-        assert_eq!(start(1, 0x5201).write_if_current(2, || Ok(2)).unwrap().unwrap(), 2);
-        assert_eq!(start(1, 0x5204).write_if_current(2, || Ok(2)).unwrap().unwrap(), 2);
-        assert!(hud_replay_written(id, 10, 42, 0x5201));
-        assert!(hud_replay_written(id, 10, 42, 0x5204));
-        assert!(!hud_replay_written(id, 10, 43, 0x5204));
+        assert!(hud_replay_written(id, 10, 42, 0x5202, 0));
+        assert!(!hud_replay_written(id, 10, 42, 0x5202, 1));
+        assert!(!hud_replay_written(id, 10, 42, 0x5201, 0));
+        assert!(!hud_replay_written(id, 10, 42, 0x5204, 0));
+        assert!(!hud_replay_written(id, 10, 43, 0x5202, 0));
+        assert!(start(1, 0x5202, 0).write_if_current(2, || panic!("duplicate replay")).is_none());
+        assert_eq!(start(1, 0x5202, 1).write_if_current(2, || Ok(2)).unwrap().unwrap(), 2);
+        assert!(hud_replay_written(id, 10, 42, 0x5202, 1));
+        assert_eq!(start(1, 0x5201, 0).write_if_current(2, || Ok(2)).unwrap().unwrap(), 2);
+        assert_eq!(start(1, 0x5204, 0).write_if_current(2, || Ok(2)).unwrap().unwrap(), 2);
+        assert!(hud_replay_written(id, 10, 42, 0x5201, 0));
+        assert!(hud_replay_written(id, 10, 42, 0x5204, 0));
+        assert!(!hud_replay_written(id, 10, 43, 0x5204, 0));
         clear_handoff(id);
     }
 

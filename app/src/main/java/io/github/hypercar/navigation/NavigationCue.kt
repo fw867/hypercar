@@ -20,10 +20,11 @@ data class NavigationCue(
     val estimatedArrivalEpochSeconds: Long? = null,
     /** Locally observed route lifecycle, shared by a source's successive guidance samples. */
     val routeGeneration: Long? = null,
-    /** This source uses matched Link trip data on receivers that require complete route fields. */
-    val requiresCompleteTrip: Boolean = false,
+    /** CarLife turn data whose trip totals can be filled from a matching Link route. */
+    val usesMatchedTrip: Boolean = false,
     /** Set only when HyperCar composed the instruction from a structured map maneuver. */
     @androidx.annotation.StringRes val generatedTurnLabel: Int? = null,
+    val upcomingManeuver: UpcomingNavigationManeuver? = null,
 ) {
     init {
         require(state in 0..6)
@@ -34,6 +35,14 @@ data class NavigationCue(
         require('\u0000' !in instruction && instruction.encodeToByteArray().size <= 512)
     }
 }
+
+data class UpcomingNavigationManeuver(
+    val segmentIndex: Int,
+    val maneuver: Int,
+    val distanceFromPreviousMeters: Long,
+    val instruction: String,
+    @androidx.annotation.StringRes val generatedTurnLabel: Int,
+)
 
 internal object NavigationRouteGenerations {
     private val generation = AtomicLong()
@@ -176,7 +185,7 @@ internal data class AmapTurnRestriction(val maneuver: Int?, val distanceMeters: 
 }
 
 internal object AmapNotificationParser {
-    private const val DISTANCE = """(?<amount>\d+(?:\.\d+)?)\s*(?<unit>公里|千米|米|kilomet(?:er|re)s?|met(?:er|re)s?|miles?|mi|feet|foot|ft|km|m)(?![a-z])"""
+    internal const val DISTANCE = """(?<amount>\d+(?:\.\d+)?)\s*(?<unit>公里|千米|米|kilomet(?:er|re)s?|met(?:er|re)s?|miles?|mi|feet|foot|ft|km|m)(?![a-z])"""
     private val distance = Regex("""^(?:in\s+)?${DISTANCE}\s*(?:后|後)?\s*[,，:：]?\s*(?<action>.+)$""", RegexOption.IGNORE_CASE)
     private val chineseAheadDistance = Regex("""^(?:请在前方|在前方|前方)\s*${DISTANCE}\s*(?:处|后)\s*[,，:：]?\s*(?<action>.+)$""")
     private val distanceAfter = Regex("""^(?<action>.+?)\s+in\s+${DISTANCE}[.!]?$""", RegexOption.IGNORE_CASE)
@@ -224,7 +233,7 @@ internal object AmapNotificationParser {
 
     fun parse(texts: List<String>, ongoing: Boolean): NavigationCue? = parseNotice(texts, ongoing).cue
 
-    fun parseNotice(texts: List<String>, ongoing: Boolean): AmapNavigationNotice {
+    fun parseNotice(texts: List<String>, ongoing: Boolean, postedEpochSeconds: Long? = null): AmapNavigationNotice {
         if (!ongoing) return AmapNavigationNotice()
         var chineseTurn: NavigationCue? = null
         var conflictingTurns = false
@@ -326,7 +335,10 @@ internal object AmapNotificationParser {
             }
         }
         val warningOnly = restrictions.isNotEmpty() && chineseTurn == null && chineseStatus == null && englishCue == null
-        return AmapNavigationNotice(cue, restrictions, warningOnly)
+        return AmapNavigationNotice(
+            if (cue != null && postedEpochSeconds != null) NotificationTrip.amap(cue, texts, postedEpochSeconds) else cue,
+            restrictions, warningOnly,
+        )
     }
 
     private fun namedClosureRoad(text: String): String? =
@@ -346,7 +358,7 @@ internal object AmapNotificationParser {
         return NavigationCue(action, turn, meters, nextRoad = english.groupValues[2])
     }
 
-    private fun distanceMeters(match: MatchResult): Long? {
+    internal fun distanceMeters(match: MatchResult): Long? {
         val value = match.groups["amount"]!!.value.toDoubleOrNull() ?: return null
         val scale = when (match.groups["unit"]!!.value.lowercase()) {
             "km", "公里", "千米", "kilometer", "kilometre", "kilometers", "kilometres" -> 1000.0

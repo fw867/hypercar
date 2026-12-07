@@ -13,6 +13,10 @@ internal enum class NavigationTurn(val wireType: Int, val canonical: String, @St
     UTURN(4, "掉头", R.string.car_turn_uturn),
     ROUNDABOUT_ENTER(6, "进入环岛", R.string.car_turn_roundabout_enter),
     ROUNDABOUT_EXIT(7, "驶出环岛", R.string.car_turn_roundabout_exit),
+    ROUNDABOUT_LEFT(6, "在环岛左转", R.string.car_turn_roundabout_left),
+    ROUNDABOUT_RIGHT(6, "在环岛右转", R.string.car_turn_roundabout_right),
+    ROUNDABOUT_STRAIGHT(6, "在环岛直行", R.string.car_turn_roundabout_straight),
+    ROUNDABOUT_UTURN(19, "在环岛掉头", R.string.car_turn_roundabout_uturn),
     START(11, "开始导航", R.string.nav_turn_start),
     DESTINATION(12, "前往目的地", R.string.nav_turn_destination),
     KEEP_LEFT(13, "靠左行驶", R.string.nav_turn_keep_left),
@@ -24,10 +28,16 @@ internal enum class NavigationTurn(val wireType: Int, val canonical: String, @St
 }
 
 internal fun NavigationCue.withDisplayInstruction(strings: StatusStrings): NavigationCue {
-    val label = generatedTurnLabel ?: return this
-    val turn = strings.getString(label)
-    val text = if (nextRoad.isEmpty()) turn else strings.getString(R.string.car_turn_and_road, turn, nextRoad)
-    return if (instruction == text) this else copy(instruction = text)
+    val text = generatedTurnLabel?.let { label ->
+        val turn = strings.getString(label)
+        if (nextRoad.isEmpty()) turn else strings.getString(R.string.car_turn_and_road, turn, nextRoad)
+    } ?: instruction
+    val preview = upcomingManeuver?.let {
+        val localized = strings.getString(it.generatedTurnLabel)
+        if (localized == it.instruction) it else it.copy(instruction = localized)
+    }
+    return if (instruction == text && upcomingManeuver == preview) this
+    else copy(instruction = text, upcomingManeuver = preview)
 }
 
 internal fun NavigationCue.clusterBannerText(strings: StatusStrings): String =

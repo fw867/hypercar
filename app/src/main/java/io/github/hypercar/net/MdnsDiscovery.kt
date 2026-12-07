@@ -17,6 +17,7 @@ internal class MdnsDiscovery(private val log: (String) -> Unit) {
 
     suspend fun browse(timeoutMillis: Long, open: (Int) -> Transport,
         startQuery: () -> Boolean = { true },
+        continueQuery: () -> Boolean = { true },
         accept: (AirplayDnsRecords.Endpoint) -> Boolean): AirplayDnsRecords.Endpoint? = withContext(Dispatchers.IO) {
         suspendCancellableCoroutine { continuation ->
             val guard = Any()
@@ -43,7 +44,7 @@ internal class MdnsDiscovery(private val log: (String) -> Unit) {
                 val attempts = mutableMapOf<AirplayDnsRecords.Question, Pair<Long, Int>>()
                 var collectUntil = Long.MAX_VALUE
                 var started = false
-                while (continuation.isActive && System.nanoTime() / 1_000_000 < deadline) {
+                while (continuation.isActive && System.nanoTime() / 1_000_000 < deadline && continueQuery()) {
                     val active = synchronized(guard) { transports.toList() }
                     if (active.isEmpty()) break
                     val now = System.nanoTime() / 1_000_000
@@ -97,7 +98,7 @@ internal class MdnsDiscovery(private val log: (String) -> Unit) {
                         if (collectedAt >= collectUntil) break
                     }
                 }
-                if (continuation.isActive) continuation.resume(records.first(accept))
+                if (continuation.isActive) continuation.resume(if (continueQuery()) records.first(accept) else null)
             } catch (error: Throwable) {
                 if (continuation.isActive) continuation.resumeWithException(error)
             } finally { closeAll() }

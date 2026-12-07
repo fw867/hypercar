@@ -7,6 +7,43 @@ import io.github.hypercar.iap2.Iap2Csm
 import io.github.hypercar.iap2.RouteGuidanceSession
 
 class AmapLinkNavigationStateTest {
+    @Test fun linkAcceptsOnlyTheActivePathsVerifiedNextSegment() {
+        val state = AmapLinkNavigationState()
+        val token = state.begin()
+        val plan = JSONObject("""{"highlightRoute":123,"info":{"123":{"segmentInfo":[
+            {"iconType":3,"length":100},{"iconType":25,"length":60},{"iconType":12,"length":50}
+        ]}}}""")
+        assertTrue(state.accept(token, 2, plan, 100))
+        fun update(at: Long, path: Long, segment: Int, icon: Int) {
+            assertTrue(state.accept(token, 4, info(icon, 35).put("pathID", path).put("curSegIdx", segment), at))
+        }
+        update(200, 123, 0, 3)
+        assertEquals(6, state.snapshot(200)?.upcomingManeuver?.maneuver)
+        assertEquals(60L, state.snapshot(200)?.upcomingManeuver?.distanceFromPreviousMeters)
+        update(300, 123, 1, 25)
+        assertEquals(6, state.snapshot(300)?.maneuver)
+        assertEquals(7, state.snapshot(300)?.upcomingManeuver?.maneuver)
+        update(400, 123, 2, 12)
+        assertEquals(7, state.snapshot(400)?.maneuver)
+        assertNull(state.snapshot(400)?.upcomingManeuver)
+        update(500, 123, 0, 2)
+        assertNull(state.snapshot(500)?.upcomingManeuver)
+        update(600, 123, 0, 3)
+        assertNotNull(state.snapshot(600)?.upcomingManeuver)
+        update(700, 124, 0, 3)
+        assertNull(state.snapshot(700)?.upcomingManeuver)
+        update(800, 123, 0, 3)
+        assertNull(state.snapshot(800)?.upcomingManeuver)
+        assertTrue(state.accept(token, 2, plan, 900))
+        update(1000, 123, 0, 3)
+        assertNotNull(state.snapshot(1000)?.upcomingManeuver)
+        assertTrue(state.accept(token, 100, null, 1100))
+        assertNull(state.snapshot(1100)?.upcomingManeuver)
+        val replacement = state.begin()
+        assertFalse(state.accept(token, 2, plan, 1200))
+        assertTrue(state.accept(replacement, 4, info(3, 35).put("pathID", 123).put("curSegIdx", 0), 3200))
+        assertNull(state.snapshot(3200)?.upcomingManeuver)
+    }
     @Test fun aSeparateClosureWarningWithdrawsNotificationFallbackButKeepsFreshLinkGuidance() {
         val store = NavigationCueStore()
         val generation = store.generation()
@@ -435,7 +472,7 @@ class AmapLinkNavigationStateTest {
         val state = AmapLinkNavigationState(); val token = state.begin()
         val hud = RouteGuidanceSession {}
         hud.handle(Iap2Csm.Frame(0x5200, Iap2Csm.u16(0, 77)))
-        state.accept(token, 4, info(), 0)
+        state.accept(token, 4, info().put("routeRemainTime", 500), 0)
         assertEquals(listOf(0x5202, 0x5201), hud.updates(0, true, state.snapshot(0)).map { it.messageId })
         val end = JSONObject().put("isArrived", false).put("action", 0)
         state.accept(token, 200, end, 1000)

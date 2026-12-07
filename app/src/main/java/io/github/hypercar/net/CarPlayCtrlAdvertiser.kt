@@ -524,6 +524,10 @@ class CarPlayCtrlAdvertiser internal constructor(
                     logCtrl("CTRL-TCP: accept-end network=${epoch.network} current=${epoch.isCurrent} closed=${socket.isClosed} error=${error.javaClass.simpleName}:${error.message}")
                     break
                 }
+            if (!EndpointScope.isRemoteCtrlPeer(client.inetAddress)) {
+                runCatching { client.close() }
+                continue
+            }
             if (ackGate != null && ackGate.generation() != acceptedCredentials) {
                 runCatching { client.close() }
                 break

@@ -59,6 +59,7 @@ object CarUiSettings {
     fun updateDefaultMap(provider: MapProvider) {
         defaultMap = provider
         io.github.hypercar.navigation.AmapNavigation.clear()
+        io.github.hypercar.navigation.GoogleNavigation.clear()
         prefs?.edit()?.putString("default_map", provider.id)?.apply()
     }
 

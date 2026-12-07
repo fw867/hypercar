@@ -10,6 +10,16 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VerifiedWifiWaitTest {
+    @Test fun associationStartingDuringTheGracePeriodKeepsTheOriginalRequest() = runTest {
+        val now = { testScheduler.currentTime }
+        val result = VerifiedWifiWait.awaitCallback(60_000, now, { true }, poll = {
+            delay(it)
+            now() >= 15_000
+        }, hintCheckMillis = 12_000, keepHint = { now() >= 12_300 },
+            lateDeliveryGraceMs = { 650 }, recheckHintOnExpiry = true)
+        assertEquals(VerifiedWifiWait.CallbackWait.SIGNAL, result)
+        assertEquals(15_050L, now())
+    }
     @Test fun verifiedSystemNetworkEndsCallbackWaitEarly() = runTest {
         val now = { testScheduler.currentTime }
         val result = VerifiedWifiWait.awaitCallback(60_000, now, { true }, poll = {

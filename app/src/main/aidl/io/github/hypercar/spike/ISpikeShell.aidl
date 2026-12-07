@@ -104,4 +104,5 @@ interface ISpikeShell {
     boolean requestPlaybackMediaRefresh(IBinder owner, IPlaybackMediaRefreshAdmission admission);
 
     String renewBluetoothDiscoverable(String token);
+    boolean isWifiSelectionAwaitingChoice(String token);
 }

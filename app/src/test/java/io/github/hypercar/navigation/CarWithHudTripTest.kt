@@ -9,6 +9,17 @@ class CarWithHudTripTest {
     private val link = source.copy(sourceName = "高德地图", routeGeneration = 20,
         estimatedArrivalEpochSeconds = 2_000_000, remainingDistanceMeters = 3200, remainingTimeSeconds = 500)
 
+    @Test fun previewRequiresTheSameJunctionEvenWhenTripContinuityStillApplies() {
+        val join = CarWithHudTrip()
+        val preview = UpcomingNavigationManeuver(1, 6, 75, "环岛", 0)
+        val previewLink = link.copy(upcomingManeuver = preview)
+        assertEquals(preview, join.enrich(source, 1000, 1000, previewLink, 1100, 1100, 1000, true).upcomingManeuver)
+        val advanced = previewLink.copy(maneuver = 1, remainingDistanceMeters = 3100)
+        val continuous = join.enrich(source, 1000, 1000, advanced, 2000, 2000, 1000, true)
+        assertEquals(3100L, continuous.remainingDistanceMeters)
+        assertNull(continuous.upcomingManeuver)
+    }
+
     @Test fun matchesOnlyFreshSameTurnAndCopiesActualTripWithoutChangingCarWithIdentity() {
         val join = CarWithHudTrip()
         val result = join.enrich(source, 1000, 1000, link, 1100, 1100)

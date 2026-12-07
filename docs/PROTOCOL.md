@@ -6,6 +6,8 @@
 
 车机热点通过 `WifiNetworkSpecifier` 的局域网请求接入。HyperCar 的 TCP/UDP 绑定该 Network，其它应用继续使用系统互联网网络。已确认可复用的网络优先。新请求可优先使用本轮确认的 AP 或同车同 SSID 的成功记录。历史 BSSID 仅作定向提示，遇本轮信道冲突即跳过；短窗内没有关联进展时在原总期限内回退一次 SSID-only。已关联而在等地址时保留请求。Shizuku 能按应用 UID、名称和 SSID 协助匹配，Android 系统是否需要用户确认由 ROM 决定。
 
+普通车机档案的本轮信道定向请求，在首次扫描没有提供其它信道候选时，最多等 12 秒做关联复核，再给迟到回调留出 650 ms。只有确认没有关联进展时，才用原 SSID 和凭据、不固定信道或扫描所得 BSSID 重试一次。多 STA 设备的公开状态不明确时，Shizuku 已就绪但还未选择 AP 可作为辅助证据。车机明确声明的 AP BSSID 仍按本轮声明验证。
+
 手机主 RFCOMM UUID 为 `00000000-deca-fade-deca-deafdecacafe`，附件端 UUID 为 `00000000-deca-fade-deca-deafdecacaff`。主监听使用安全 RFCOMM。蓝牙重启或监听异常后按代次恢复，旧回调不能覆盖新监听。
 
 设备显示名使用当前系统蓝牙名，无法读取或为空时回退到机型名，再回退到 `HyperCar`。蓝牙 iAP2 在握手开始时读取名称；AirPlay 建链时读取并将同一快照用于 SETUP `name` 和该会话的 Wi-Fi iAP2 `0x4E09`。这只改变显示名，不改变 MAC、设备 UUID、配对密钥或协议型号；会话期间修改蓝牙名在下次建链生效。

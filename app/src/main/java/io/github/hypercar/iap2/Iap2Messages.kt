@@ -210,7 +210,7 @@ object Iap2Messages {
         val vehicleStatusFields: Set<Int>? = emptySet(),
         val acceptsRouteGuidance: Boolean? = null,
         val locationNmeaTypes: Set<Int> = emptySet(),
-        val currentRoadLimits: Map<Int, Int> = emptyMap(),
+        val guidanceTextLimits: Map<Int, GuidanceTextLimits> = emptyMap(),
         internal val vehicleStatusStopSupported: Boolean? = null,
         internal val completeIdentification: Boolean = true,
         internal val declaredReceiveIds: Set<Int>? = receiveIds,
@@ -227,6 +227,11 @@ object Iap2Messages {
         val requestsTransportIdentifier: Boolean
             get() = validMessageLists && declaresReceive(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER) == true
     }
+
+    data class GuidanceTextLimits(
+        val currentRoad: Int?, val nextRoad: Int?, val instruction: Int?,
+        val maneuverCapacity: Int? = null, val laneGuidanceCapacity: Int? = null,
+    )
 
     data class HidComponent(val identifier: Int, val function: Int)
 
@@ -333,7 +338,7 @@ object Iap2Messages {
             acceptsRouteGuidance = routeGuidance,
             declaredReceiveIds = declaredReceiveIds,
             locationNmeaTypes = locationTypes,
-            currentRoadLimits = if (whole) currentRoadLimits(params) else emptyMap(),
+            guidanceTextLimits = if (whole) guidanceTextLimits(params) else emptyMap(),
             eaProtocols = ea,
             hasWirelessCarPlayComponent = firstById[IDENT_WIRELESS_CARPLAY_COMPONENT] != null,
             hidComponents = params.filter { it.id == 0x12 }.take(32).mapNotNull { component ->
@@ -384,17 +389,17 @@ object Iap2Messages {
         return ids
     }
 
-    private fun currentRoadLimits(params: List<Iap2Csm.Param>): Map<Int, Int> =
+    private fun guidanceTextLimits(params: List<Iap2Csm.Param>): Map<Int, GuidanceTextLimits> =
         params.asSequence().filter { it.id == 30 }.mapNotNull { component ->
             val fields = Iap2Csm.parseParams(component.value)
             if (fields.sumOf { it.value.size + Iap2Csm.PARAM_HEADER_BYTES } != component.value.size) return@mapNotNull null
             val id = fields.singleOrNull { it.id == 0 }?.takeIf { it.value.size == 2 }
                 ?.asU16List()?.singleOrNull() ?: return@mapNotNull null
-            val limit = fields.singleOrNull { it.id == 2 }?.takeIf { it.value.size == 2 }
+            fun limit(field: Int) = fields.singleOrNull { it.id == field }?.takeIf { it.value.size == 2 }
                 ?.asU16List()?.singleOrNull()
-            id to limit
+            id to GuidanceTextLimits(limit(2), limit(4), limit(5), limit(6), limit(8))
         }.groupBy({ it.first }, { it.second }).mapNotNull { (id, limits) ->
-            limits.singleOrNull()?.takeIf { it > 1 }?.let { id to it }
+            limits.singleOrNull()?.let { id to it }
         }.toMap()
 
     private fun locationNmeaTypes(body: ByteArray): Set<Int> {

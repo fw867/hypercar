@@ -671,6 +671,7 @@ pub(crate) async fn checked_prefix(w: &OwnedWriteHalf, wire: &[u8], check: Check
 pub(crate) enum RequestError {
     Withdrawn,
     ReplyTimeout(String),
+    Rejected(String),
     Other(String),
 }
 
@@ -682,7 +683,7 @@ impl std::fmt::Display for RequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Withdrawn => f.write_str("RTSP request withdrawn before write"),
-            Self::ReplyTimeout(detail) | Self::Other(detail) => f.write_str(detail),
+            Self::ReplyTimeout(detail) | Self::Rejected(detail) | Self::Other(detail) => f.write_str(detail),
         }
     }
 }
@@ -2274,7 +2275,7 @@ fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::
     let valid = match kind {
         "updateViewArea" => {
             if crate::receiver_ui::display_target(&command).is_err() { return Err(bad); }
-            if let Some(valid) = command.get("params").and_then(|p| instrument?.update_area(p)) {
+            if let Some(valid) = command.get("params").and_then(|p| instrument?.update_area(p, message.received_at)) {
                 return if valid { Ok(None) } else { Err(bad) };
             }
             return crate::display_layout::match_update(areas, command.get("params"), crate::emit_log)

@@ -10,6 +10,48 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WifiApRetryTest {
+    @Test fun volkswagenMatchingChannelLeavesTimeForAnUnrestrictedRetry() = runTest {
+        val hint = WifiApHint(history.bssid, 5765, 26.738)
+        val now = { testScheduler.currentTime }
+        val requests = mutableListOf<WifiApRetry.Target>()
+        val result = WifiApRetry.join(hint, 60_000, { true }, { false }, protocolFrequency = 5765, now = now) { target, budget ->
+            requests += target
+            assertEquals(60_000L, budget.deadlineMillis)
+            assertTrue(budget.guardedFullScan)
+            if (requests.size == 1) {
+                assertEquals(hint.bssid, target.bssid)
+                assertEquals(5765, target.frequency)
+                assertEquals(VerifiedWifiWait.CallbackWait.HINT_EXPIRED,
+                    VerifiedWifiWait.awaitCallback(budget.associationWaitMs, now, { true },
+                        poll = { delay(it); false }, hintCheckMillis = budget.hintCheckMillis, keepHint = { false }))
+                null
+            } else {
+                assertNull(target.bssid)
+                assertNull(target.frequency)
+                assertEquals(48_000L, budget.associationWaitMs)
+                "joined"
+            }
+        }
+        assertEquals("joined", result)
+        assertEquals(2, requests.size)
+    }
+
+    @Test fun guardedFullScanStopsIfTheTargetStartsAssociatingOrTheProbeTimesOut() = runTest {
+        for (timeout in listOf(false, true)) {
+            var calls = 0
+            val result = WifiApRetry.join<String>(history, 60_000, { true }, { false },
+                protocolFrequency = history.frequency, now = { testScheduler.currentTime },
+                associationInProgress = {
+                    if (timeout) delay(1_000)
+                    true
+                }) { _, _ ->
+                calls++
+                null
+            }
+            assertNull(result)
+            assertEquals(1, calls)
+        }
+    }
     @Test fun missingApRepeatsTheFullScanOnceWithinTheOriginalJoinDeadline() = runTest {
         for (channel in listOf(null, 5785)) {
             val failure = WifiApRetry.FallbackDecision()

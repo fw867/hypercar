@@ -75,10 +75,24 @@ pub enum Route {Mix,Independent,Drop}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NavigationOutput { Pending, Mixed, Independent }
 #[derive(Default)]
-struct Pending { epoch:u64,format:Option<(u32,u8)>,samples:VecDeque<i16>,remain:crate::audio_resample::PcmToStereo,ended:bool,failed:Option<Route>,installed_navigation:Option<crate::modes::NavigationAudioLease>,navigation_stop:Option<NavigationStop>,route_ended:bool }
+struct Pending {
+    epoch: u64,
+    format: Option<(u32, u8)>,
+    samples: VecDeque<i16>,
+    remain: crate::audio_resample::PcmToStereo,
+    ended: bool,
+    failed: Option<Route>,
+    installed_navigation: Option<crate::modes::NavigationAudioLease>,
+    navigation_stop: Option<NavigationStop>,
+    route_closed: bool,
+    route_ended: bool,
+    retired_navigation_format: Option<(u32, u8)>,
+    last_navigation_signal: Option<tokio::time::Instant>,
+}
 
 const CARWITH_NAVIGATION_HOLD: Duration = Duration::from_millis(150);
 const NAVIGATION_RELEASE_DELAY: Duration = Duration::from_millis(300);
+const NAVIGATION_SILENCE_RELEASE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct NavigationPlayback {
@@ -88,6 +102,17 @@ struct NavigationPlayback {
     drained: bool,
     released: bool,
     gain_failed: bool,
+    silence_released: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NavigationGainScope {
+    pub rtsp: u64,
+    pub stream: i64,
+    pub epoch: u64,
+    pub prompt: u64,
+    pub phone_owned: bool,
+    pub local_duck: bool,
 }
 
 #[derive(Default)]
@@ -111,6 +136,7 @@ pub struct Input {
     navigation_pending_pcm: watch::Sender<Option<u64>>,
     navigation_gain_epoch: watch::Sender<u64>,
     navigation_playback: watch::Sender<NavigationPlayback>,
+    navigation_gain_scope: watch::Sender<Option<NavigationGainScope>>,
     retain_navigation: bool,
     reuse_carwith_navigation: bool,
     pub(crate) box_navigation: bool,
@@ -143,10 +169,13 @@ impl Input {
         // FLUSH is optional. Yield if an auxiliary source is changing state.
         let speech = self.lanes[index(Kind::Speech)].try_lock()?;
         let navigation = self.lanes[index(Kind::Navigation)].try_lock()?;
-        let input_active = [&*speech, &*navigation].iter().any(|lane|
-            lane.format.is_some() && (!lane.ended || !lane.samples.is_empty()));
-        let idle_navigation = self.retain_navigation && navigation.ended && navigation.installed_navigation.is_some()
-            && self.navigation_playback.borrow().released;
+        let idle_navigation = self.retain_navigation && navigation.samples.is_empty() &&
+            navigation.installed_navigation.is_some() && {
+                let phase = self.navigation_playback.borrow();
+                phase.epoch == navigation.epoch && phase.released && (navigation.ended || phase.silence_released)
+            };
+        let active = |lane: &Pending| lane.format.is_some() && (!lane.ended || !lane.samples.is_empty());
+        let input_active = active(&speech) || active(&navigation) && !idle_navigation;
         if input_active || allocated[index(Kind::Speech)].load(Ordering::Acquire)
             || allocated[index(Kind::Navigation)].load(Ordering::Acquire) && !idle_navigation { return None; }
         Some(run())
@@ -164,7 +193,7 @@ impl Input {
             && pending.format == format && (retain || self.box_navigation || pending.installed_navigation.is_some())
             && pending.failed.is_none()
         {
-            if !pending.ended { return; }
+            if !pending.ended && (!pending.route_ended || pending.route_closed) { return; }
             if let Some(stopped) = (!pending.route_ended).then_some(&mut pending.navigation_stop)
                 .and_then(Option::as_mut).filter(|stop| stop.can_resume()) {
                 stopped.next_init = true;
@@ -181,12 +210,28 @@ impl Input {
             self.navigation_pending_pcm.send_replace(None);
             self.navigation_playback.send_replace(NavigationPlayback { epoch, ..Default::default() });
         }
-        *pending=Pending{epoch,format,..Default::default()};
+        let route_closed = pending.route_closed;
+        let route_ended = route_closed && format.is_some();
+        *pending = Pending { epoch, format, route_closed, route_ended, ..Default::default() };
         self.wake.notify_waiters();
     }
     pub fn push(&self,kind:Kind,rate:u32,channels:u8,data:&[u8])->Route {
         let mut pending=self.lanes[index(kind)].lock();
-        if pending.format!=Some((rate,channels)) || data.len()%(usize::from(channels.max(1))*2)!=0 {return Route::Drop;}
+        let format = Some((rate, channels));
+        if data.len() % (usize::from(channels.max(1))*2) != 0 { return Route::Drop; }
+        let retained_navigation = kind == Kind::Navigation && self.retain_navigation && self.route(kind, &pending) == Route::Independent;
+        let navigation_signal = retained_navigation && data.iter().any(|&byte| byte != 0);
+        if navigation_signal && !pending.route_closed &&
+            (pending.route_ended && pending.format == format || pending.retired_navigation_format == format) {
+            // A new route can reuse the source format without another INIT. The new
+            // epoch queues its PCM while the old type 101 is being retired.
+            self.replace_input(kind, &mut pending, format);
+        }
+        if pending.format != format { return Route::Drop; }
+        if retained_navigation && !navigation_signal && (pending.ended || pending.last_navigation_signal.is_none_or(|at|
+            at.elapsed() >= NAVIGATION_SILENCE_RELEASE)) {
+            return Route::Drop;
+        }
         if pending.ended {
             if pending.route_ended { return Route::Drop; }
             let retain = kind == Kind::Navigation && self.retain_navigation && self.route(kind, &pending) == Route::Independent;
@@ -213,7 +258,8 @@ impl Input {
             if overflow>0 {samples.drain(..overflow);}
             if kind == Kind::Navigation && route == Route::Independent && !samples.is_empty() {
                 let epoch = pending.epoch;
-                if self.retain_navigation {
+                if navigation_signal {
+                    pending.last_navigation_signal = Some(tokio::time::Instant::now());
                     self.navigation_playback.send_if_modified(|phase| {
                         if phase.release_at.is_none() { return false; }
                         *phase = NavigationPlayback { epoch, revision: phase.revision.wrapping_add(1), ..Default::default() };
@@ -245,7 +291,9 @@ impl Input {
                 pending.navigation_stop = Some(NavigationStop::default());
                 if retain {
                     self.navigation_playback.send_modify(|phase| {
-                        phase.release_at = Some(tokio::time::Instant::now() + NAVIGATION_RELEASE_DELAY);
+                        if phase.release_at.is_none() {
+                            phase.release_at = Some(tokio::time::Instant::now() + NAVIGATION_RELEASE_DELAY);
+                        }
                     });
                 }
             }
@@ -255,21 +303,34 @@ impl Input {
     }
 
     pub(crate) fn reset_navigation_source(&self) {
-        if self.reuse_carwith_navigation || self.retain_navigation && self.independent(Kind::Navigation) {
-            let mut pending = self.lanes[index(Kind::Navigation)].lock();
+        let kind = Kind::Navigation;
+        let mut pending = self.lanes[index(kind)].lock();
+        pending.route_closed = false;
+        pending.route_ended = false;
+        pending.retired_navigation_format = None;
+        if self.reuse_carwith_navigation || self.retain_navigation && self.route(kind, &pending) == Route::Independent {
             self.replace_input(Kind::Navigation, &mut pending, None);
         } else {
-            self.stop(Kind::Navigation);
+            drop(pending);
+            self.stop(kind);
         }
     }
 
     pub(crate) fn end_navigation_route(&self) {
         let kind = Kind::Navigation;
         let mut pending = self.lanes[index(kind)].lock();
-        if self.retain_navigation && pending.format.is_some() && self.route(kind, &pending) == Route::Independent {
-            pending.route_ended = true;
+        if self.retain_navigation {
+            pending.route_closed = true;
+            pending.route_ended = pending.format.is_some();
             self.wake.notify_waiters();
         }
+    }
+
+    pub(crate) fn begin_navigation_route(&self) {
+        self.lanes[index(Kind::Navigation)].lock().route_closed = false;
+    }
+    pub(crate) fn navigation_gain_scope(&self) -> Option<NavigationGainScope> {
+        *self.navigation_gain_scope.borrow()
     }
     pub fn independent(&self,kind:Kind)->bool {self.route(kind,&self.lanes[index(kind)].lock())==Route::Independent}
     pub(crate) fn navigation_source_epoch(&self) -> Option<u64> {
@@ -985,113 +1046,155 @@ fn needs_receiver_duck(modes: &crate::modes::Modes) -> bool {
 
 impl NavigationGain {
     fn follow_prompts(session: Arc<Session>, grant: NavigationAudioGrant,
-        playback: watch::Sender<NavigationPlayback>, initial_duck: Option<Arc<AtomicBool>>) -> Self {
+        playback: watch::Sender<NavigationPlayback>, initial_duck: Option<Arc<AtomicBool>>,
+        gain_scope: watch::Sender<Option<NavigationGainScope>>, stream_id: i64, receiver_ducked: bool) -> Self {
         let (mut alive, lifetime) = oneshot::channel();
-        let pcm_ready = Arc::new(AtomicBool::new(true));
+        let pcm_ready = Arc::new(AtomicBool::new(false));
         let can_send_pcm = pcm_ready.clone();
         let worker = crate::callback_context::spawn(async move {
             let mut phases = playback.subscribe();
-            let mut ducked = true;
-            let mut restore_owed = true;
+            let mut ducked = receiver_ducked;
+            let mut restore_owed = receiver_ducked;
             let mut failed_restore = None;
+            let mut ownership = session.control.buffered_ownership.subscribe();
             loop {
                 if alive.is_closed() || !session.control.session_is_live() || grant.stop.requested.load(Ordering::Acquire) { break; }
                 let phase = *phases.borrow_and_update();
                 if phase.epoch != grant.prompt_epoch { break; }
-                let duck = phase.release_at.is_none();
-                let mut next_change = phases.clone();
-                let interrupted = async {
+                ownership.borrow_and_update();
+                let (phone_owned, phone_idle, call_epochs) = {
+                    let modes = grant.resource.modes.lock();
+                    (modes.audio_owned(), modes.phone_entity() == 0, modes.call_audio_epochs())
+                };
+                let call_idle = phone_idle && grant.stop.with_call_idle(|| Some(())).is_some();
+                let deadline = phase.release_at.filter(|_| phase.drained);
+                let prompt_active = deadline.is_none_or(|at| tokio::time::Instant::now() < at);
+                let local_duck = prompt_active && phone_owned && call_idle && !phase.gain_failed;
+                let scope = (prompt_active && call_idle && !phase.gain_failed).then_some(NavigationGainScope {
+                    rtsp: session.control.trace_id(), stream: stream_id, epoch: phase.epoch,
+                    prompt: phase.revision, phone_owned, local_duck,
+                });
+                gain_scope.send_if_modified(|current| {
+                    if *current == scope { return false; }
+                    *current = scope;
+                    true
+                });
+                let duck = prompt_active && !phone_owned;
+                can_send_pcm.store(call_idle && !phase.gain_failed && (!duck || ducked), Ordering::Release);
+                if !prompt_active && !restore_owed && !phase.released {
+                    playback.send_if_modified(|current| {
+                        if *current != phase { return false; }
+                        current.released = true;
+                        true
+                    });
+                    continue;
+                }
+                let gain_is_current = if duck { ducked } else { !restore_owed };
+                if phase.gain_failed || !call_idle || gain_is_current {
+                    let mut next_owner = ownership.clone();
                     tokio::select! {
                         _ = alive.closed() => (),
                         _ = grant.wait_for_prompt_end() => (),
-                        _ = next_change.changed() => (),
+                        _ = phases.changed() => (),
+                        _ = next_owner.changed() => (),
+                        _ = async {
+                            if !call_idle {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            } else if let Some(deadline) = deadline.filter(|_| prompt_active) {
+                                tokio::time::sleep_until(deadline).await;
+                            } else { std::future::pending::<()>().await; }
+                        } => (),
                     }
-                };
-                tokio::pin!(interrupted);
-                if phase.gain_failed || duck == ducked || (!duck && !phase.drained) {
-                    interrupted.await;
                 } else {
-                    // STOP starts the delay. Draining the last encoded AU may
-                    // extend it, but INIT without PCM does not.
-                    let ready = async {
-                        if let Some(deadline) = phase.release_at { tokio::time::sleep_until(deadline).await; }
+                    let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| grant.stop.with_call_idle(|| grant.while_valid_if(
+                        |modes| modes.phone_entity() == 0 && modes.call_audio_epochs() == call_epochs
+                            && modes.audio_owned() == phone_owned,
+                        || {
+                            let current = playback.borrow();
+                            (*current == phase).then(|| grant.while_current_prompt(|| {
+                                let result = write();
+                                if matches!(result, Ok(bytes) if bytes > 0) {
+                                    if let Some(initial) = &initial_duck { initial.store(true, Ordering::Release); }
+                                    if !duck { can_send_pcm.store(false, Ordering::Release); }
+                                }
+                                result
+                            })).flatten()
+                        },
+                    ).flatten());
+                    let restore = crate::aux_setup::VolumeRestore::for_session(&session.params, Kind::Navigation, None);
+                    let control = &session.control;
+                    let mut prompt = phases.clone();
+                    let mut owner = ownership.clone();
+                    let gain_interrupted = async {
+                        tokio::select! {
+                            _ = alive.closed() => (),
+                            _ = grant.wait_for_prompt_end() => (),
+                            _ = owner.changed() => (),
+                            _ = prompt.wait_for(|next| next.epoch != phase.epoch || next.revision != phase.revision) => (),
+                        }
                     };
-                    tokio::select! {
-                        biased;
-                        _ = &mut interrupted => (),
-                        _ = ready => {
-                            let call_epochs = grant.resource.modes.lock().call_audio_epochs();
-                            let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| grant.stop.with_call_idle(|| grant.while_valid_if(
-                                |modes| modes.phone_entity() == 0 && modes.call_audio_epochs() == call_epochs,
-                                || {
-                                    let current = playback.borrow();
-                                    (*current == phase).then(|| grant.while_current_prompt(|| {
-                                        let result = write();
-                                        if matches!(result, Ok(bytes) if bytes > 0) {
-                                            if let Some(initial) = &initial_duck { initial.store(true, Ordering::Release); }
-                                            if !duck { can_send_pcm.store(false, Ordering::Release); }
-                                        }
-                                        result
-                                    })).flatten()
-                                },
-                            ).flatten());
-                            let restore = crate::aux_setup::VolumeRestore::for_session(&session.params, Kind::Navigation, None);
-                            let control = &session.control;
-                            let (written, mut wire_complete) = oneshot::channel();
-                            let change = restore.change_gain_until(control, duck, "retained_prompt", &check, &mut interrupted,
-                                duck.then_some(written));
-                            tokio::pin!(change);
-                            let (result, started) = tokio::select! {
-                                result = &mut change => result,
-                                Ok(()) = &mut wire_complete, if duck => {
-                                    can_send_pcm.store(true, Ordering::Release);
-                                    change.await
-                                }
-                            };
-                            if started {
-                                ducked = duck;
-                                restore_owed |= duck;
-                                if duck && control.session_is_live() { can_send_pcm.store(true, Ordering::Release); }
-                            }
-                            match result {
-                                Ok(()) if !duck => {
-                                    ducked = false;
-                                    restore_owed = false;
-                                    restore.clear(control.trace_id());
-                                    playback.send_if_modified(|current| {
-                                        if *current != phase { return false; }
-                                        current.released = true;
-                                        true
-                                    });
-                                }
-                                Ok(()) => ducked = true,
-                                Err(crate::rtsp::RequestError::Withdrawn) if !started && *playback.borrow() == phase => {
-                                    // An active call or a queued resource change can
-                                    // deny the write. Check again only while this prompt is current.
-                                    tokio::time::sleep(Duration::from_millis(100)).await;
-                                }
-                                Err(crate::rtsp::RequestError::Withdrawn) => (),
-                                Err(error) => {
-                                    crate::emit_log(&format!("NAV-VOLUME: RTSP#{} retained prompt duck={duck} failed: {error}", control.trace_id()));
-                                    if !duck && failed_restore != Some(phase) {
-                                        failed_restore = Some(phase);
-                                        ducked = true;
-                                        tokio::time::sleep(Duration::from_millis(100)).await;
-                                    } else if !duck || !started {
-                                        // Keep restoration owed and retire this
-                                        // allocation if its current phase still failed.
-                                        playback.send_if_modified(|current| {
-                                            if *current != phase { return false; }
-                                            current.gain_failed = true;
-                                            true
-                                        });
-                                    }
-                                }
+                    let (written, mut wire_complete) = oneshot::channel();
+                    let phase_label = format!("retained_prompt navStream={stream_id} navEpoch={} prompt={} silence={}",
+                        phase.epoch, phase.revision, phase.silence_released);
+                    let change = restore.change_gain_until(control, duck, &phase_label, &check, gain_interrupted,
+                        duck.then_some(written));
+                    tokio::pin!(change);
+                    let (result, started) = tokio::select! {
+                        result = &mut change => result,
+                        Ok(()) = &mut wire_complete, if duck => {
+                            can_send_pcm.store(true, Ordering::Release);
+                            change.await
+                        }
+                    };
+                    if started {
+                        ducked = duck;
+                        restore_owed |= duck;
+                        if duck && control.session_is_live() { can_send_pcm.store(true, Ordering::Release); }
+                    }
+                    match result {
+                        Ok(()) if !duck => {
+                            ducked = false;
+                            restore_owed = false;
+                            restore.clear(control.trace_id());
+                            playback.send_if_modified(|current| {
+                                if *current != phase { return false; }
+                                current.released = !prompt_active;
+                                true
+                            });
+                        }
+                        Ok(()) => ducked = true,
+                        Err(crate::rtsp::RequestError::Withdrawn) if !started && *playback.borrow() == phase => {
+                            // An active call or a queued resource change can
+                            // deny the write. Check again only while this prompt is current.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        Err(crate::rtsp::RequestError::Withdrawn) => (),
+                        Err(error) => {
+                            crate::emit_log(&format!("NAV-VOLUME: RTSP#{} retained prompt duck={duck} failed: {error}", control.trace_id()));
+                            if !duck && failed_restore != Some(phase) {
+                                failed_restore = Some(phase);
+                                ducked = true;
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            } else if !duck || !started || matches!(error, crate::rtsp::RequestError::Rejected(_)) {
+                                // Keep restoration owed and retire this
+                                // allocation if its current phase still failed.
+                                playback.send_if_modified(|current| {
+                                    if current.epoch != phase.epoch || current.revision != phase.revision { return false; }
+                                    current.gain_failed = true;
+                                    true
+                                });
                             }
                         }
                     }
                 }
             }
+            gain_scope.send_if_modified(|current| {
+                if !current.is_some_and(|scope| scope.stream == stream_id && scope.rtsp == session.control.trace_id()) {
+                    return false;
+                }
+                *current = None;
+                true
+            });
             restore_owed
         });
         Self { lifetime, worker, pcm_ready: Some(pcm_ready) }
@@ -2018,7 +2121,8 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
     let box_navigation = navigation.is_some() && session.box_navigation;
     let retained_navigation = navigation.is_some() && input.retain_navigation;
     cleanup.retained_navigation = retained_navigation;
-    let receiver_duck = (navigation.is_some() && !retained_navigation && session.params.head_unit_profile == "bmw_id85" && !box_navigation)
+    let receiver_duck = (navigation.is_some() && (retained_navigation ||
+        session.params.head_unit_profile == "bmw_id85" && !box_navigation))
         .then(|| needs_receiver_duck(&session.resource.modes.lock()));
     cleanup.phone_handles_gain = receiver_duck == Some(false);
     let check = |write: &mut dyn FnMut() -> std::io::Result<usize>, owns_gain: bool| navigation.and_then(|grant| {
@@ -2070,10 +2174,11 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
             cleanup.lease = None;
             let restore_media = std::mem::take(&mut cleanup.restore);
             let initial_duck = pending_duck.as_ref().map(|pending| pending.superseded.clone());
-            let navigation_gain = receiver_duck.zip(navigation).map(|(ducked, grant)|
+            let navigation_gain = receiver_duck.filter(|_| !retained_navigation).zip(navigation).map(|(ducked, grant)|
                 NavigationGain::track(session.clone(), grant.clone(), ducked, initial_duck.clone()));
             let retained_gain = navigation.filter(|_| retained_navigation)
-                .map(|grant| NavigationGain::follow_prompts(session.clone(), grant.clone(), input.navigation_playback.clone(), initial_duck));
+                .map(|grant| NavigationGain::follow_prompts(session.clone(), grant.clone(), input.navigation_playback.clone(),
+                    initial_duck, input.navigation_gain_scope.clone(), stream_id, !cleanup.phone_handles_gain));
             Ok(Active { output, lease, restore_media, stream_id, navigation_gain, retained_gain, pending_duck })
         }
         Err(error)=>{
@@ -2106,6 +2211,7 @@ async fn finish(kind:Kind,active:Active,session:&Session,commands:&mpsc::Unbound
     }
     if let Some(gain) = active.retained_gain {
         drop(gain.lifetime);
+        cleanup.phone_handles_gain = false;
         if !gain.worker.await.unwrap_or(true) {
             cleanup.close_state.confirm_gain_restored();
         }
@@ -2207,19 +2313,28 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
             let late_duck = current.pending_duck.as_ref().and_then(|pending| pending.poll(&session.control));
             if late_duck.is_some() { current.pending_duck = None; }
             let lease_valid = current.lease.valid(&session);
-            let (epoch, stale, idle, gain_failed, close) = {
+            let (epoch, stale, idle, gain_failed, close, silence_prompt) = {
                 let mut lane = input.lanes[index(kind)].lock();
                 let stale = lane.epoch != handled || !lease_valid;
                 let tail_empty = lane.samples.is_empty()
                     && !current.output.navigation_eld.as_ref().is_some_and(|eld| eld.overlap_pending());
                 let drained = lane.ended && tail_empty;
-                let idle = !(kind == Kind::Navigation && session.box_navigation)
+                let idle = !retain_navigation && !(kind == Kind::Navigation && session.box_navigation)
                     && lane.navigation_stop.is_none() && lane.samples.is_empty()
                     && last_data.elapsed() > Duration::from_secs(5);
+                let mut silence_prompt = None;
                 let waiting = if retain_navigation {
-                    if drained && !stale {
+                    let silence_expired = !lane.ended && tail_empty && lane.last_navigation_signal
+                        .is_some_and(|at| at.elapsed() >= NAVIGATION_SILENCE_RELEASE);
+                    if (drained || silence_expired) && !stale {
                         input.navigation_playback.send_if_modified(|phase| {
-                            if phase.release_at.is_none() || phase.drained { return false; }
+                            if phase.drained { return false; }
+                            if silence_expired && phase.release_at.is_none() {
+                                phase.release_at = Some(tokio::time::Instant::now());
+                                phase.silence_released = true;
+                                silence_prompt = Some(phase.revision);
+                            }
+                            if phase.release_at.is_none() { return false; }
                             phase.drained = true;
                             true
                         });
@@ -2248,12 +2363,18 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                         }
                     }
                     if retire_route {
+                        let retired_format = lane.format;
                         input.replace_input(kind, &mut lane, None);
+                        lane.retired_navigation_format = retired_format;
                         crate::emit_log("AUX-AUDIO: route ended; drained type 101");
                     }
                 }
-                (epoch, stale, idle, late_rejected || gain_failed && !lane.ended, close)
+                (epoch, stale, idle, late_rejected || gain_failed && (!lane.ended || !tail_empty), close, silence_prompt)
             };
+            if let Some(prompt) = silence_prompt {
+                crate::emit_log(&format!("NAV-VOLUME: RTSP#{} navStream={} navEpoch={handled} prompt={prompt} phase=silence_timeout monoNs={}",
+                    session.control.trace_id(), current.stream_id, crate::timing::monotonic_nanos()));
+            }
             if close {
                 let idle_navigation = match &current.lease {
                     Lease::Navigation(grant) if (idle || gain_failed) && !stale => Some(grant.clone()),
@@ -2400,6 +2521,29 @@ mod tests {
         assert!(input.without_aux_audio(&allocated, || 42).is_none());
         allocated[index(Kind::Navigation)].store(false, Ordering::Release);
         assert_eq!(input.without_aux_audio(&allocated, || 42), Some(42));
+    }
+
+    #[test]
+    fn first_prompt_can_reuse_format_before_the_ended_route_retires() {
+        let input = Input::for_session(true, false);
+        let kind = Kind::Navigation;
+        input.configure(&capabilities(), &[kind]);
+        let rate = 48_000;
+        let pcm = 4000i16.to_le_bytes().repeat(960);
+        input.init(kind, rate, 1);
+        assert_eq!(input.push(kind, rate, 1, &pcm), Route::Independent);
+        let old_epoch = input.navigation_source_epoch();
+        input.stop(kind);
+        input.end_navigation_route();
+        assert_eq!(input.push(kind, rate, 1, &pcm), Route::Drop);
+        input.begin_navigation_route();
+        assert_eq!(input.push(kind, rate, 1, &[0; 1920]), Route::Drop);
+        assert_eq!(input.navigation_source_epoch(), old_epoch);
+        assert_eq!(input.push(kind, rate, 1, &pcm), Route::Independent);
+        assert_ne!(input.navigation_source_epoch(), old_epoch);
+        let current = input.lanes[index(kind)].lock();
+        assert!(!current.route_ended);
+        assert_eq!(current.samples.len(), 1920);
     }
     fn capabilities()->Value {Value::dict(vec![("audioFormats",Value::array(vec![
         Value::dict(vec![("type",Value::int(100)),("audioType",Value::str("speechRecognition")),("audioOutputFormats",Value::int(1<<29))]),

@@ -15,7 +15,7 @@ internal object WifiApRetry {
         ap?.takeIf { it.frequency != null && (declaredFrequency == null || it.frequency == declaredFrequency) }
 
     data class Budget(val associationWaitMs: Long, val deadlineMillis: Long, val hintCheckMillis: Long? = null,
-        val repeatedFullScan: Boolean = false)
+        val repeatedFullScan: Boolean = false, val guardedFullScan: Boolean = false)
 
     data class Target(val ap: WifiApHint?, val protocolFrequency: Int? = null, val successfulAp: CarWifiApMemory.AccessPoint? = null,
         val advertisedBssid: String? = null) {
@@ -60,9 +60,11 @@ internal object WifiApRetry {
             hint?.fromMemory == true -> Target(null)
             else -> null
         }
+        val guardedFullScan = !preferSuccessfulAp && protocolFrequency != null && fallback?.ap == null
         val checkAfter = when {
             preferSuccessfulAp && first.bssid != null -> HISTORICAL_CHECK_MS
             preferSuccessfulAp && first.frequency != null -> minOf(PROTOCOL_CHECK_MS, normalWaitMs / 2)
+            guardedFullScan -> minOf(PROTOCOL_CHECK_MS, normalWaitMs / 2)
             protocolFrequency != null && fallback?.ap != null -> PROTOCOL_CHECK_MS
             protocolFrequency == null && hint?.fromMemory == true -> HISTORICAL_CHECK_MS
             else -> null
@@ -70,7 +72,7 @@ internal object WifiApRetry {
         val hintCheck = checkAfter?.let { started + it }?.takeIf { it < deadline }
         if (!mayStartRequest()) return null
         // Android applies the requestNetwork timeout before the app can inspect STA progress.
-        attempt(first, Budget(normalWaitMs, deadline, hintCheck))?.let { return it }
+        attempt(first, Budget(normalWaitMs, deadline, hintCheck, guardedFullScan = guardedFullScan))?.let { return it }
         // A delivered request, including one still waiting for DHCP/capabilities, belongs
         // to the Wi-Fi lifetime. Do not withdraw or replace it to retry an AP hint.
         suspend fun remainingForRetry(allowed: () -> Boolean): Long {
@@ -81,9 +83,11 @@ internal object WifiApRetry {
             return (deadline - now()).coerceIn(0, normalWaitMs)
         }
         if (fallback != null) {
+            if (guardedFullScan && withTimeoutOrNull(500L) { associationInProgress() } != false) return null
             val remaining = remainingForRetry(retryAllowed)
             if (remaining == 0L) return null
-            attempt(fallback, Budget(remaining, deadline))?.let { return it }
+            attempt(fallback, Budget(remaining, deadline, guardedFullScan = guardedFullScan))?.let { return it }
+            if (guardedFullScan) return null
         }
         val lastTarget = fallback ?: first
         if (fullScanFailure == null || lastTarget.bssid != null || lastTarget.frequency != null ||

@@ -92,6 +92,30 @@ class AirplayEndpointConnectorTest {
     private val old = AirplayTarget("192.168.1.1", 7000)
     private val fresh = AirplayTarget("192.168.1.2", 17000)
 
+    @Test fun singleDiscoveryDialDoesNotRetryOrReplaceTheVerifiedTarget() = runTest {
+        val opened = mutableListOf<AirplayTarget>()
+        val connector = AirplayEndpointConnector<Int>(current = { true }, now = { 0L },
+            open = { target -> opened += target; null }, close = {}, invalidate = {},
+            updates = { error("ordinary endpoint replacement must run outside the single dial") },
+            discover = { error("single dial must not rediscover") }, pause = { error("single dial must not retry") })
+
+        assertNull(connector.connectOnce(old))
+        assertEquals(listOf(old), opened)
+    }
+
+    @Test fun singleDiscoveryDialClosesSocketWhenAnInvitationWinsDuringConnect() = runTest {
+        var invitationArrived = false
+        val closed = mutableListOf<Int>()
+        val connector = AirplayEndpointConnector(current = {
+            if (invitationArrived) throw AirplayEndpointChanged()
+            true
+        }, now = { 0L }, open = { invitationArrived = true; 41 }, close = { fd: Int -> closed += fd },
+            invalidate = {}, updates = { emptyList() }, discover = { emptyList() }, pause = {})
+
+        assertTrue(runCatching { connector.connectOnce(old) }.exceptionOrNull() is AirplayEndpointChanged)
+        assertEquals(listOf(41), closed)
+    }
+
     @Test fun existingIpv6InvitationWinsBeforeAnySpeakerCandidateIsOpened() = runTest {
         val hints = AirplayEndpointHints()
         val identity = Any()

@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWifiJoinPolicyTest {
+    @Test fun secondaryStationNeedsEvidenceThatTheShellPickerHasNotSelectedAnAp() {
+        val unaided = WifiJoinDiagnostics.StationProgress.UNKNOWN
+        assertFalse(CarWifiJoinPolicy.canReleaseDirectedRequest(unaided, shellArmed = false, awaitingChoice = false))
+        assertFalse(CarWifiJoinPolicy.canReleaseDirectedRequest(unaided, shellArmed = true, awaitingChoice = false))
+        assertTrue(CarWifiJoinPolicy.canReleaseDirectedRequest(unaided, shellArmed = true, awaitingChoice = true))
+        assertFalse(CarWifiJoinPolicy.canReleaseDirectedRequest(WifiJoinDiagnostics.StationProgress.ACTIVE,
+            shellArmed = true, awaitingChoice = true))
+        assertTrue(CarWifiJoinPolicy.canReleaseDirectedRequest(WifiJoinDiagnostics.StationProgress.IDLE,
+            shellArmed = false, awaitingChoice = false))
+    }
     @Test fun earlyUnavailableMayRetryOnlyAnUndeliveredHintWithoutAnExplicitFailure() {
         assertTrue(CarWifiJoinPolicy.canRetryHint(null, timedOut = false, hintUnavailable = true))
         assertTrue(CarWifiJoinPolicy.canRetryHint("unknown", timedOut = false, hintUnavailable = true))

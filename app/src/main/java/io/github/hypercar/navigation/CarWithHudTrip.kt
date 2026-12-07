@@ -63,6 +63,9 @@ internal class CarWithHudTrip {
         }
         return source.copy(estimatedArrivalEpochSeconds = link.estimatedArrivalEpochSeconds,
             remainingDistanceMeters = remaining, remainingTimeSeconds = link.remainingTimeSeconds,
-            currentRoad = if (matchingTurn) link.currentRoad else source.currentRoad)
+            currentRoad = if (matchingTurn) link.currentRoad else source.currentRoad,
+            upcomingManeuver = link.upcomingManeuver?.takeIf { upcoming ->
+                matchingTurn && source.distanceMeters?.let { it + upcoming.distanceFromPreviousMeters <= remaining } == true
+            })
     }
 }

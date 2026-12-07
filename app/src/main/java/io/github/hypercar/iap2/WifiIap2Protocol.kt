@@ -38,7 +38,7 @@ internal class WifiIap2Protocol(
     socketWriteFeedback: Boolean = false,
     private val destinationTransportCurrent: (Long) -> Boolean = { true },
     private val navigationConfirmed: ((Long, Long) -> Boolean)? = null,
-    private val hudReplayWritten: ((Long, Int, Int) -> Boolean)? = null,
+    private val hudReplayWritten: ((Long, Int, Int, Int) -> Boolean)? = null,
     private val navigationGrant: ((Long, Long) -> Long?)? = null,
     private val hudWriteStarted: (Long, Long) -> Boolean = { _, _ -> false },
     private val callControlEnabled: Boolean = profileId == "bmw_id85",
@@ -155,7 +155,7 @@ internal class WifiIap2Protocol(
     private val hudReplayHistory = HudReplayHistory()
     private val receiverTripCache = if (profileId in setOf("bmw_id85", "bmw_id6", "bmw_id9"))
         RouteGuidanceSession.ReceiverTripCache() else null
-    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, requiresTripMetadata = bmwId85, log = log)
+    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
     private val destination = Iap2DestinationSession(log) { destinationTransportCurrent(outputGeneration) }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = callSample, observeCalls = { callStateSource?.setSubscribed(it) }, wifi = true, clock = callClock,
@@ -301,7 +301,7 @@ internal class WifiIap2Protocol(
             holdHudFirstWrite = false
             authenticated = false
             subscriptions.reset()
-            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, requiresTripMetadata = bmwId85, log = log)
+            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
             phase = "LINK"
             awaitingFreshSyn = true
             nextWaitLog = 0

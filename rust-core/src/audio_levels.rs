@@ -36,6 +36,38 @@ impl PcmLevel {
 }
 
 #[derive(Default)]
+pub(crate) struct NavigationMediaLevels {
+    scope: Option<(crate::aux_audio::NavigationGainScope, Option<i64>, Option<u64>)>,
+    input: PcmLevel,
+    after_gain: PcmLevel,
+    gain_range: Option<(f32, f32)>,
+}
+
+impl NavigationMediaLevels {
+    pub fn select(&mut self, scope: Option<(crate::aux_audio::NavigationGainScope, Option<i64>, Option<u64>)>) {
+        if self.scope == scope { return; }
+        if let Some((previous, media, ownership)) = self.scope {
+            let gain = self.gain_range.map_or_else(|| "none".into(), |(min, max)| format!("{min:.3}..{max:.3}"));
+            crate::emit_log(&format!("NAV-MEDIA-LEVEL: RTSP#{} navStream={} navEpoch={} prompt={} mediaStream={media:?} ownership={ownership:?} owner_phone={} gain_owner={} gain={gain} {} {} stage=phone_pcm receiver_audio=unknown monoNs={}",
+                previous.rtsp, previous.stream, previous.epoch, previous.prompt, previous.phone_owned,
+                if previous.local_duck { "phone" } else { "receiver" }, self.input.take_report("input"),
+                self.after_gain.take_report("afterGain"), crate::timing::monotonic_nanos()));
+        }
+        self.scope = scope;
+        self.gain_range = None;
+    }
+
+    pub fn active(&self) -> bool { self.scope.is_some() }
+
+    pub fn observe(&mut self, media: i16, gain: f32) {
+        self.input.observe([media]);
+        self.after_gain.observe([crate::audio_out::mix_media_sample(media, 0, gain)]);
+        let (min, max) = self.gain_range.unwrap_or((gain, gain));
+        self.gain_range = Some((min.min(gain), max.max(gain)));
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct MainAudioLevels {
     stream: (Option<u64>, Option<i64>),
     ownership: Option<(u64, bool)>,

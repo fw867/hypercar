@@ -244,6 +244,9 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 
+    override fun isWifiSelectionAwaitingChoice(token: String): Boolean =
+        android.os.Binder.getCallingUid() == appContext?.applicationInfo?.uid && wifiSelection.isAwaitingChoice(token)
+
     override fun hasSavedWifiWithAutojoin(ssid: String): Boolean {
         if (android.os.Binder.getCallingUid() != appContext?.applicationInfo?.uid) return false
         val identity = android.os.Binder.clearCallingIdentity()

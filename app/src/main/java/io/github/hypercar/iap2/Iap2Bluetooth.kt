@@ -1536,10 +1536,10 @@ private class RfcommLinkChannel(
 
     override fun queueGuardedControl(
         bytes: ByteArray, canStart: () -> Boolean, hudMessageId: Int, ordered: Boolean,
-        commitStart: (() -> Boolean)?, onDiscarded: (() -> Unit)?, stopMessageId: Int,
+        commitStart: (() -> Boolean)?, onDiscarded: (() -> Unit)?, stopMessageId: Int, onWritten: (() -> Unit)?,
     ): Boolean = synchronized(lock) {
         workerCanSendLocked() && engine.queueBulkControl(bytes, awaitAck = false, hudMessageId, canStart, commitStart,
-            onDiscarded = onDiscarded, ordered = ordered, rfcommStopMessageId = stopMessageId)
+            onWritten = onWritten, onDiscarded = onDiscarded, ordered = ordered, rfcommStopMessageId = stopMessageId)
     }
 
     override fun flushGuardedControl(

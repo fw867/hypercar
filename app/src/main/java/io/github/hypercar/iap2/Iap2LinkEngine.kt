@@ -1363,7 +1363,8 @@ class Iap2LinkEngine(
             trackHudAcknowledgement(packet)
             val trackForRetry = packet.awaitAck && retriesEnabled
             val needsCompletion = trackForRetry && trackPacketWrites ||
-                socketWriteFeedback && (packet.onWritten != null || packet.onWrittenAt != null)
+                (socketWriteFeedback || rfcommHudWriteFeedback && bulk?.isHud == true) &&
+                    (packet.onWritten != null || packet.onWrittenAt != null)
             writeDataPacket(packet, needsCompletion = needsCompletion, firstAttempt = true)
             if (!socketWriteFeedback) packet.onWrittenAt?.invoke(nowMillis)
             if (!packet.awaitAck) {

@@ -205,7 +205,7 @@ class Iap2MediaBluetoothTest {
             val stop = Iap2Csm.encode(0x5203, Iap2Csm.u16(0, 42))
             val prefix = stop.copyOf(splitAt)
             val resume = stop.copyOfRange(splitAt, stop.size) + Iap2Csm.encode(0x4154)
-            var cue = NavigationCue("first maneuver", 2, 100)
+            var cue = NavigationCue("first maneuver", 2, 100, remainingDistanceMeters = 3500, estimatedArrivalEpochSeconds = 2_000_000)
             var pauseReads = 0
             val incoming = object : Iap2LinkChannel by channel {
                 override fun recvControl(timeoutMillis: Long): ByteArray? {
@@ -767,9 +767,9 @@ class Iap2MediaBluetoothTest {
 
             override fun queueGuardedControl(
                 bytes: ByteArray, canStart: () -> Boolean, hudMessageId: Int, ordered: Boolean,
-                commitStart: (() -> Boolean)?, onDiscarded: (() -> Unit)?, stopMessageId: Int,
+                commitStart: (() -> Boolean)?, onDiscarded: (() -> Unit)?, stopMessageId: Int, onWritten: (() -> Unit)?,
             ): Boolean = link.queueBulkControl(bytes, awaitAck = false, hudMessageId, canStart, commitStart,
-                onDiscarded = onDiscarded, ordered = ordered, rfcommStopMessageId = stopMessageId)
+                onWritten = onWritten, onDiscarded = onDiscarded, ordered = ordered, rfcommStopMessageId = stopMessageId)
 
             override fun flushGuardedControl(
                 allowHudStart: Boolean, discardUnstartedHud: Boolean, isStatusStopPending: (Int) -> Boolean,

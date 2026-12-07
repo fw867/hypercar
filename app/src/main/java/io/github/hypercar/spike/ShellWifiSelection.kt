@@ -209,6 +209,9 @@ internal class ShellWifiSelection {
 
     @Synchronized fun hasActiveLease(): Boolean = lease != null
 
+    @Synchronized fun isAwaitingChoice(token: String): Boolean =
+        lease?.takeIf { it.token == token }?.evidence?.let { it.callbackReady && !it.selected } == true
+
     @Synchronized fun stopActive() {
         lease?.let { stop(it.token) }
     }

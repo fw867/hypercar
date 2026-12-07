@@ -236,6 +236,7 @@ pub(crate) struct MainAudioMix<'a> {
     pub navigation: &'a mut VecDeque<i16>,
     pub speech: Option<&'a mut VecDeque<i16>>,
     pub media_gain: f32,
+    pub navigation_levels: Option<(&'a mut crate::audio_levels::NavigationMediaLevels, usize)>,
 }
 
 impl MainAudioMix<'_> {
@@ -1095,11 +1096,16 @@ impl AudioOut {
                 self.pcm_packet_capture_nanos = self.main_pcm_capture_nanos.map(|ns| ns + offset * 1_000_000_000 / u64::from(self.sample_rate));
                 let mut payload = Vec::with_capacity(chunk.len() * 2);
                 let fade_position = self.media_recovery_fade.as_ref().map(|fade| fade.position);
-                if let Some(mix) = &mix {
+                if let Some(mix) = &mut mix {
                     let mut fade = self.media_recovery_fade();
                     for (frame, media) in chunk.chunks_exact(CHANNELS).enumerate() {
                         let gain = mix.media_gain * fade.as_deref_mut().map_or(1.0, MediaRecoveryFade::gain);
                         for (lane, &media) in media.iter().enumerate() {
+                            if let Some((levels, ready_media_frames)) = &mut mix.navigation_levels {
+                                if index * SAMPLES_PER_PACKET + frame < *ready_media_frames {
+                                    levels.observe(media, gain);
+                                }
+                            }
                             payload.extend_from_slice(&mix_media_sample(media, mix.sample(frame * CHANNELS + lane), gain).to_be_bytes());
                         }
                     }
@@ -1857,7 +1863,7 @@ mod ownership_tests {
         let now = Instant::now();
         let mut navigation = VecDeque::from(vec![1000; samples]);
         sender.send_main_tick_with_recovery(&vec![0; samples], None, None, now, None,
-            Some(MainAudioMix { navigation: &mut navigation, speech: None, media_gain: 1.0 })).await.unwrap();
+            Some(MainAudioMix { navigation: &mut navigation, speech: None, media_gain: 1.0, navigation_levels: None })).await.unwrap();
         assert!(navigation.is_empty());
         sender.main_playback_generation = Some(2);
         sender.skip_source_frames(5 * SAMPLES_PER_PACKET as u64);
@@ -1898,7 +1904,7 @@ mod ownership_tests {
         let previous_ts = sender.aac_input_ts;
         sender.send_main_tick_with_recovery(&media, None, None, Instant::now(), None,
             Some(MainAudioMix { navigation: &mut navigation, speech: Some(&mut speech),
-                media_gain: 1.0 })).await.unwrap();
+                media_gain: 1.0, navigation_levels: None })).await.unwrap();
         assert_eq!(navigation.len(), media.len());
         assert_eq!(speech.len(), media.len());
         assert_eq!(sender.aac_queue_dropped_frames, SAMPLES_PER_PACKET as u64);
@@ -2176,7 +2182,7 @@ mod ownership_tests {
             let deadline = if expired { now } else { now + Duration::from_secs(1) };
             audio.send_main_tick_with_recovery(&[1000; SAMPLES_PER_PACKET * CHANNELS * 2], None,
                 Some(deadline), now, None, Some(MainAudioMix { navigation: &mut navigation, speech: Some(&mut speech),
-                    media_gain: 0.5 })).await.unwrap();
+                    media_gain: 0.5, navigation_levels: None })).await.unwrap();
             let mut wire = [0; 2048];
             let n = peer.recv(&mut wire).await.unwrap();
             let payload = crate::crypto::chacha_open(&[7; 32], &nonce64(0), &wire[12..n-8], &wire[4..12]).unwrap();
@@ -2192,7 +2198,7 @@ mod ownership_tests {
                 // A second late tick must send the remaining samples in order.
                 audio.send_main_tick_with_recovery(&[0; 2 * SAMPLES_PER_PACKET * CHANNELS], None,
                     Some(now), now, None, Some(MainAudioMix { navigation: &mut navigation, speech: Some(&mut speech),
-                        media_gain: 0.5 })).await.unwrap();
+                        media_gain: 0.5, navigation_levels: None })).await.unwrap();
                 let n = peer.recv(&mut wire).await.unwrap();
                 let payload = crate::crypto::chacha_open(&[7; 32], &nonce64(1), &wire[12..n-8], &wire[4..12]).unwrap();
                 assert!(payload.chunks_exact(2).all(|sample| sample == 123i16.to_be_bytes()));

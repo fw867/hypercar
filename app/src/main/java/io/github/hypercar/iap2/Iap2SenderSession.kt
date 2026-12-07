@@ -41,6 +41,7 @@ interface Iap2LinkChannel {
     fun queueGuardedControl(
         bytes: ByteArray, canStart: () -> Boolean, hudMessageId: Int = 0, ordered: Boolean = false,
         commitStart: (() -> Boolean)? = null, onDiscarded: (() -> Unit)? = null, stopMessageId: Int = 0,
+        onWritten: (() -> Unit)? = null,
     ): Boolean {
         if (!canStart() || commitStart?.invoke() == false) {
             onDiscarded?.invoke()
@@ -54,6 +55,7 @@ interface Iap2LinkChannel {
             if (!sendHudControl(bytes.copyOfRange(offset, end), false, hudMessageId)) return false
             offset = end
         }
+        onWritten?.invoke()
         return true
     }
     fun flushGuardedControl(
@@ -175,7 +177,6 @@ class Iap2SenderSession internal constructor(
         onSeek(position, track) { channel.isAlive && channel.linkGeneration == generation && current() }
     }, artworkSnapshot = nowPlayingArtworkProvider)
     private fun newNavigationSession() = RouteGuidanceSession(log = log,
-        requiresTripMetadata = profile.protocolProfileId == "bmw_id85",
         receiverTripCache = if (profile.protocolProfileId.startsWith("bmw_"))
             RouteGuidanceSession.ReceiverTripCache() else null)
     private var navigation = newNavigationSession()
@@ -1943,7 +1944,8 @@ class Iap2SenderSession internal constructor(
             }).forEach {
                 val frame = it.frame
                 if (!channel.queueGuardedControl(Iap2Csm.encode(frame.messageId, frame.body), it.canStart,
-                        hudMessageId = frame.messageId, commitStart = it.commitStart, onDiscarded = it.onDiscarded)) {
+                        hudMessageId = frame.messageId, commitStart = it.commitStart, onDiscarded = it.onDiscarded,
+                        onWritten = it.onWritten)) {
                     ensureCurrentLink()
                     throw IOException("iAP2 链路在排队 0x${frame.messageId.toString(16)} 时关闭")
                 }

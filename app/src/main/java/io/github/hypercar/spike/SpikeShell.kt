@@ -188,6 +188,9 @@ object SpikeShell {
     suspend fun isWifiStationJoiningOrConnected(ssid: String): Boolean =
         readWifiState(200L) { it.isWifiStationJoiningOrConnected(ssid) } == true
 
+    suspend fun isWifiSelectionAwaitingChoice(token: String): Boolean =
+        readWifiState(200L) { it.isWifiSelectionAwaitingChoice(token) } == true
+
     private suspend fun readWifiState(waitMs: Long, query: (ISpikeShell) -> Boolean): Boolean? {
         val bound = service ?: return null
         if (waitMs <= 0) return null

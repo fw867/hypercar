@@ -70,7 +70,7 @@ impl<'a> VolumeRestore<'a> {
     }
 
     pub(crate) fn restores_realtime_gain(self) -> bool {
-        self.phone_handles_gain && matches!(self.media_type, Some(100 | 102))
+        self.phone_handles_gain && !self.retained_navigation && matches!(self.media_type, Some(100 | 102))
     }
 
     async fn command(self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
@@ -385,12 +385,13 @@ pub(crate) async fn open(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvid
     info:&Value,kind:Kind,checks:Option<NavigationWriteChecks<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64,Option<PendingDuck>),OpenError> {
     open_at(control,factory,&params.car_ip,params.airplay_port,shared,info,kind,checks,restore,cancel).await
 }
-fn latency_ms(info:&Value,kind:Kind, codec: Codec)->i64 {
+fn latency_ms(info:&Value,kind:Kind, codec: Codec)->Option<i64> {
     let compression = match codec { Codec::Opus => 32, Codec::Eld => 8 };
     crate::airplay::output_audio_latency_ms(info, kind.stream_type(), kind.label(),
-        [i64::from(kind.rate()), 16, 1, compression], true).unwrap_or_default()
+        [i64::from(kind.rate()), 16, 1, compression], true)
+        .or((kind == Kind::Speech).then_some(0))
 }
-fn box_navigation_latency_ms(info: &Value) -> i64 {
+fn box_navigation_latency_ms(info: &Value) -> Option<i64> {
     // xiap2 parseAudioFormats: the last matching output latency wins.
     // AltAudio rounds up to milliseconds and uses 80–350 ms for Opus/ELD.
     let micros = info.get("audioLatencies").and_then(Value::as_array).and_then(|rows| {
@@ -404,16 +405,18 @@ fn box_navigation_latency_ms(info: &Value) -> i64 {
             }
             row.get("outputLatencyMicros").and_then(Value::as_int).filter(|&n| n >= 0)
         })
-    }).unwrap_or(32_000);
-    (micros.saturating_add(999) / 1000).clamp(80, 350)
+    })?;
+    Some(if micros == 0 { 0 } else { (micros.saturating_add(999) / 1000).clamp(80, 350) })
 }
 
-fn setup(kind:Kind,codec:Codec,id:i64,latency_ms:i64)->Vec<u8> {
-    bplist::encode(&Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![
+fn setup(kind:Kind,codec:Codec,id:i64,latency_ms:Option<i64>)->Vec<u8> {
+    let mut stream = vec![
         ("type",Value::int(kind.stream_type())),("streamConnectionID",Value::int(id)),
-        ("audioFormat",Value::int(codec.mask(kind))),("audioLatencyMs",Value::int(latency_ms)),
+        ("audioFormat",Value::int(codec.mask(kind))),
         ("audioType",Value::str(kind.label())),
-    ])]))]))
+    ];
+    if let Some(latency) = latency_ms { stream.push(("audioLatencyMs", Value::int(latency))); }
+    bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(stream)]))]))
 }
 fn ack(reply:&RtspMessage)->Result<(),String> {
     crate::resource_trace::validate_ack("AUX_AUDIO",reply)
@@ -442,7 +445,7 @@ fn gain_command(enabled: bool) -> Vec<u8> {
         ("params",Value::dict(vec![("durationMs",Value::real(DUCK_RAMP_MS as f64)),("volume",Value::real(if enabled{-12.0}else{0.2}))]))]))
 }
 fn gain_ack(control: &RtspChannel, reply: &RtspMessage, enabled: bool, phase: &str) -> Result<(), RequestError> {
-    let result = ack(reply).map_err(RequestError::from);
+    let result = ack(reply).map_err(RequestError::Rejected);
     crate::emit_log(&format!("NAV-VOLUME: RTSP#{} cseq={:?} phase={phase} duck={enabled} acknowledged={} monoNs={}",
         control.trace_id(), reply.cseq(), result.is_ok(), crate::timing::monotonic_nanos()));
     result
@@ -456,6 +459,7 @@ pub(crate) struct PendingDuck {
     reply: crate::rtsp::DeferredReply,
     deadline: tokio::time::Instant,
     pub(crate) superseded: Arc<AtomicBool>,
+    stream_id: i64,
 }
 
 impl PendingDuck {
@@ -464,27 +468,28 @@ impl PendingDuck {
             Some(false)
         } else if let Some(reply) = self.reply.take_reply() {
             let rejected = reply.received_at <= self.deadline.into_std()
-                && gain_ack(control, &reply, true, "after_setup_late").is_err();
+                && gain_ack(control, &reply, true, &format!("after_setup_late navStream={}", self.stream_id)).is_err();
             Some(rejected)
         } else if tokio::time::Instant::now() >= self.deadline {
-            crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=after_setup duck ACK timed out after write", control.trace_id()));
+            crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=after_setup navStream={} duck ACK timed out after write", control.trace_id(), self.stream_id));
             Some(false)
         } else { None }
     }
 }
 
-async fn duck_after_setup(control: &RtspChannel, check: Option<CheckedWrite<'_>>,
+async fn duck_after_setup(control: &RtspChannel, stream_id: i64, check: Option<CheckedWrite<'_>>,
     restore: VolumeRestore<'_>, cancel: Pin<&mut (dyn Future<Output = ()> + Send)>) -> (Result<Option<PendingDuck>, RequestError>, bool) {
+    let phase = format!("after_setup navStream={stream_id}");
     if restore.box_navigation {
-        let (result, started) = restore.change_gain(control, true, "after_setup", check, GainWait::Until(cancel, None)).await;
+        let (result, started) = restore.change_gain(control, true, &phase, check, GainWait::Until(cancel, None)).await;
         return (result.map(|()| None), started);
     }
     let reply = control.deferred_reply();
-    let (result, started) = restore.change_gain(control, true, "after_setup", check, GainWait::FollowDuck(cancel, &reply)).await;
+    let (result, started) = restore.change_gain(control, true, &phase, check, GainWait::FollowDuck(cancel, &reply)).await;
     if matches!(result, Err(RequestError::ReplyTimeout(_))) && reply.pending() {
-        crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=after_setup duck ACK pending after write", control.trace_id()));
+        crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase={phase} duck ACK pending after write", control.trace_id()));
         (Ok(Some(PendingDuck { reply, deadline: tokio::time::Instant::now() + GAIN_TIMEOUT,
-            superseded: Arc::new(AtomicBool::new(false)) })), started)
+            superseded: Arc::new(AtomicBool::new(false)), stream_id })), started)
     } else {
         (result.map(|()| None), started)
     }
@@ -509,14 +514,14 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
     let audio_uri = crate::rtsp_uri::audio_uri(host, port);
     let uri = if restore.box_navigation { control.absolute_session_uri().unwrap_or(&audio_uri) } else { &audio_uri };
     if restore.box_navigation {
-        crate::emit_log(&format!("AUX-AUDIO: RTSP#{} BMW AltAudio request type=101 audioType=default audioFormat={:#x} audioLatencyMs={latency_ms}",
+        crate::emit_log(&format!("AUX-AUDIO: RTSP#{} BMW AltAudio request type=101 audioType=default audioFormat={:#x} audioLatencyMs={latency_ms:?}",
             control.trace_id(), codec.mask(kind)));
     }
     let mut phone_setup_written = false;
     let receiver_handles_gain = kind == Kind::Navigation && !restore.phone_handles_gain;
     tokio::pin!(cancel);
     let (reply, setup_started) = if restore.phone_handles_gain {
-        crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=start gain_owner=phone",control.trace_id()));
+        crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=start navStream={id} gain_owner=phone",control.trace_id()));
         let _command = restore.command().await;
         let started = AtomicBool::new(false);
         let checked = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
@@ -525,13 +530,20 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
                 let result = write();
                 if matches!(result, Ok(n) if n > 0) {
                     started.store(true, Ordering::Relaxed);
-                    restore.observe_overlay(control.trace_id(), restore.restores_realtime_gain());
+                    if !restore.retained_navigation {
+                        restore.observe_overlay(control.trace_id(), restore.restores_realtime_gain());
+                    }
                 }
                 result
             };
             match setup_check { Some(check) => check(&mut track), None => control.while_session_live(track) }
         };
-        let reply = control.request_plist_while("SETUP", uri, &body, Duration::from_secs(8), Some(&checked)).await;
+        let reply = if restore.retained_navigation {
+            control.request_plist_until("SETUP", uri, &body, Duration::from_secs(8),
+                &checked, cancel.as_mut(), None).await.0
+        } else {
+            control.request_plist_while("SETUP", uri, &body, Duration::from_secs(8), Some(&checked)).await
+        };
         phone_setup_written = started.into_inner();
         (reply, phone_setup_written)
     } else if receiver_handles_gain {
@@ -541,9 +553,15 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
     } else {
         (control.request_plist_while("SETUP", uri, &body, Duration::from_secs(8), setup_check).await, false)
     };
+    if kind == Kind::Navigation {
+        let latency = latency_ms.map_or_else(|| "omitted".into(), |value| value.to_string());
+        let cseq = reply.as_ref().ok().and_then(RtspMessage::cseq);
+        crate::emit_log(&format!("NAV-SETUP: RTSP#{} navStream={id} cseq={cseq:?} setup_started={setup_started} audioFormat={:#x} audioLatencyMs={latency} monoNs={}",
+            control.trace_id(), codec.mask(kind), crate::timing::monotonic_nanos()));
+    }
     let mut withdrawn = matches!(reply, Err(RequestError::Withdrawn));
     let setup_unwritten = withdrawn && !setup_started;
-    if receiver_handles_gain && setup_unwritten {
+    if (receiver_handles_gain || restore.retained_navigation) && setup_unwritten {
         return Err(before_write(RequestError::Withdrawn.to_string(), true));
     }
     let result: Result<AudioOut, String> = (|| {
@@ -575,7 +593,7 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
     let result = match result {
         Ok(out) if receiver_handles_gain => {
             let duck_check = checks.as_ref().map(|checks| checks.duck);
-            let (duck, started) = duck_after_setup(control, duck_check, restore, cancel.as_mut()).await;
+            let (duck, started) = duck_after_setup(control, id, duck_check, restore, cancel.as_mut()).await;
             duck_started = started;
             match duck {
                 Ok(late) => { pending_duck = late; Ok(out) }
@@ -592,7 +610,7 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
         // Even a malformed 200 or lost reply may have allocated a receiver stream.
         Err(error)=>{
             let mut cleanup_state = CloseState { torn_down: setup_unwritten, ..CloseState::default() };
-            if receiver_handles_gain && !duck_started {
+            if (receiver_handles_gain || restore.retained_navigation) && !duck_started {
                 cleanup_state.no_duck = true;
                 cleanup_state.confirm_gain_restored();
             }
@@ -1004,12 +1022,13 @@ mod tests {
             ("outputLatencyMicros", Value::int(micros)),
         ]);
         let info = |rows| Value::dict(vec![("audioLatencies", Value::array(rows))]);
-        assert_eq!(box_navigation_latency_ms(&info(vec![])), 80);
-        assert_eq!(box_navigation_latency_ms(&info(vec![row(101, 1, 34_999)])), 80);
-        assert_eq!(box_navigation_latency_ms(&info(vec![row(101, 1, 888_888)])), 350);
+        assert_eq!(box_navigation_latency_ms(&info(vec![])), None);
+        assert_eq!(box_navigation_latency_ms(&info(vec![row(101, 1, 0)])), Some(0));
+        assert_eq!(box_navigation_latency_ms(&info(vec![row(101, 1, 34_999)])), Some(80));
+        assert_eq!(box_navigation_latency_ms(&info(vec![row(101, 1, 888_888)])), Some(350));
         assert_eq!(box_navigation_latency_ms(&info(vec![
             row(101, 1, 95_000), row(0, 0, 123_001), row(101, 2, 180_000), row(102, 1, 240_000),
-        ])), 124);
+        ])), Some(124));
     }
 
     #[test]
@@ -1060,8 +1079,23 @@ mod tests {
         let info=Value::dict(vec![("audioLatencies",Value::array(vec![
             entry(101,"default","outputLatencyMicros",98000),entry(100,"speechRecognition","inputLatencyMicros",98000),
             entry(100,"speechRecognition","outputLatencyMicros",72555)]))]);
-        assert_eq!(latency_ms(&info,Kind::Speech,Codec::Opus),72);assert_eq!(latency_ms(&info,Kind::Navigation,Codec::Opus),98);
-        assert_eq!(latency_ms(&Value::dict(vec![]),Kind::Speech,Codec::Opus),0);
+        assert_eq!(latency_ms(&info,Kind::Speech,Codec::Opus),Some(72));assert_eq!(latency_ms(&info,Kind::Navigation,Codec::Opus),Some(98));
+        assert_eq!(latency_ms(&Value::dict(vec![]),Kind::Speech,Codec::Opus),Some(0));
+    }
+    #[test]
+    fn navigation_setup_omits_missing_latency_but_keeps_explicit_zero() {
+        for (rows, expected) in [
+            (vec![], None),
+            (vec![Value::dict(vec![("type", Value::int(102)), ("outputLatencyMicros", Value::int(123_000))])], None),
+            (vec![Value::dict(vec![("type", Value::int(101)), ("outputLatencyMicros", Value::int(0))])], Some(0)),
+        ] {
+            let receiver = Value::dict(vec![("audioLatencies", Value::array(rows))]);
+            for latency in [latency_ms(&receiver, Kind::Navigation, Codec::Opus), box_navigation_latency_ms(&receiver)] {
+                let body = bplist::parse(&setup(Kind::Navigation, Codec::Opus, 42, latency)).unwrap();
+                let stream = &body.get("streams").unwrap().as_array().unwrap()[0];
+                assert_eq!(stream.get("audioLatencyMs").and_then(Value::as_int), expected);
+            }
+        }
     }
     #[test]
     fn setup_latency_uses_the_negotiated_mono_codec_and_wildcards() {

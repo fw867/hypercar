@@ -91,6 +91,13 @@ internal fun CarPlayEndpoint.verifiedAirplayEndpoint(
     return copy(ipAddresses = addresses, gateway = null)
 }
 
+internal fun CarPlayEndpoint.preferredAirplayHost(): String? {
+    val addresses = ipAddresses.filter { it.isNotBlank() }
+    return addresses.firstOrNull { it.contains('.') && !it.contains(':') }
+        ?: addresses.firstOrNull()
+        ?: gateway?.takeIf { it.isNotBlank() }
+}
+
 /** Invitations identify a host, not a port. Preserve a recent explicit SRV/iAP2 port. */
 internal class AirplayEndpointHints(private val defaultPort: Int = 7000) {
     private val advertised = mutableMapOf<String, AirplayTarget>()
@@ -129,6 +136,22 @@ internal class AirplayEndpointConnector<T>(
     private suspend fun checkCurrent() {
         currentCoroutineContext().ensureActive()
         if (!current()) throw CancellationException("AirPlay endpoint session expired")
+    }
+
+    /** A verified discovery route gets one dial before control returns to the invitation loop. */
+    suspend fun connectOnce(target: AirplayTarget): Connected<T>? {
+        checkCurrent()
+        if (availableTargets(listOf(target)).isEmpty()) return null
+        val socket = open(target) ?: return null
+        var accepted = false
+        try {
+            checkCurrent()
+            if (!target.sourceIsCurrent) return null
+            accepted = true
+            return Connected(target, socket)
+        } finally {
+            if (!accepted) close(socket)
+        }
     }
 
     suspend fun connect(initial: List<AirplayTarget>, windowMillis: Long): Connected<T>? {

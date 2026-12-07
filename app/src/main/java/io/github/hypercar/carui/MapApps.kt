@@ -79,13 +79,15 @@ object MapApps {
 
     fun selected(context: Context): MapProvider? = resolve(CarUiSettings.defaultMap, installed(context))
 
-    internal fun supportsAmapOutputs(context: Context): Boolean {
+    internal fun selectedForNavigation(context: Context): MapProvider? {
         // The navigation and encoder callbacks poll this gate frequently.
         val now = SystemClock.elapsedRealtime()
         val providers = installedMaps?.takeIf { now - it.checkedAt < NAVIGATION_PACKAGE_CHECK_MS }?.providers
             ?: installed(context)
-        return supportsAmapOutputs(CarUiSettings.defaultMap, providers)
+        return resolve(CarUiSettings.defaultMap, providers)
     }
+
+    internal fun supportsAmapOutputs(context: Context): Boolean = selectedForNavigation(context) == MapProvider.AMAP
 
     internal fun supportsAmapOutputs(preferred: MapProvider, installed: List<MapProvider>): Boolean =
         resolve(preferred, installed) == MapProvider.AMAP

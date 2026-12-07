@@ -126,6 +126,7 @@ class MusicNotificationListener : NotificationListenerService() {
                 it.key == dialerCall.value?.popup?.id) refreshDialerCall()
             MusicBridge.onNotificationChanged(it.packageName)
             io.github.hypercar.navigation.AmapNavigation.posted(it)
+            io.github.hypercar.navigation.GoogleNavigation.posted(this, it)
         }
     }
 
@@ -136,11 +137,13 @@ class MusicNotificationListener : NotificationListenerService() {
             if (it.key == dialerCall.value?.popup?.id) refreshDialerCall()
             MusicBridge.onNotificationChanged(it.packageName)
             io.github.hypercar.navigation.AmapNavigation.removed(it)
+            io.github.hypercar.navigation.GoogleNavigation.removed(it)
         }
     }
 
     private fun replayNavigation() {
         runCatching { activeNotifications?.let(io.github.hypercar.navigation.AmapNavigation::activeSnapshot) }
+        runCatching { activeNotifications?.let { io.github.hypercar.navigation.GoogleNavigation.activeSnapshot(this, it) } }
         refreshDialerCall()
     }
 
@@ -186,6 +189,7 @@ class MusicNotificationListener : NotificationListenerService() {
         connected = null
         publishDialerCall(null)
         io.github.hypercar.navigation.AmapNavigation.listenerDisconnected()
+        io.github.hypercar.navigation.GoogleNavigation.listenerDisconnected()
     }
 
     companion object {

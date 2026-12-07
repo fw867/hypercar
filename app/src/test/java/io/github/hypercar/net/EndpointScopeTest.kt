@@ -1,10 +1,20 @@
 package io.github.hypercar.net
 
 import java.io.IOException
+import java.net.InetAddress
 import org.junit.Assert.*
 import org.junit.Test
 
 class EndpointScopeTest {
+    @Test fun localProbesCannotCountAsCarPlayCtrlPeers() {
+        for (local in listOf("127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1", "0.0.0.0", "::")) {
+            assertFalse(local, EndpointScope.isRemoteCtrlPeer(InetAddress.getByName(local)))
+        }
+        assertFalse(EndpointScope.isRemoteCtrlPeer(null))
+        assertTrue(EndpointScope.isRemoteCtrlPeer(InetAddress.getByName("172.16.224.1")))
+        assertTrue(EndpointScope.isRemoteCtrlPeer(InetAddress.getByName("fe80::1")))
+    }
+
     @Test fun invitationsKeepNumericIpv6ScopeRatherThanFallingThroughToAnotherAirplayDevice() {
         for (host in listOf("192.168.1.206", "fe80::dcf9:473e:5524:40f8%wlan0", "2001:db8::1", "::ffff:192.168.1.206"))
             assertEquals(host, EndpointScope.invitationHost(host))

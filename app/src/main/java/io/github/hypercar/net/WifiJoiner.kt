@@ -219,6 +219,12 @@ class WifiJoiner(
                                 admission.submit(request)
                         }
                     }
+                    budget.guardedFullScan && !firstAttempt -> { request ->
+                        fallbackDecision.submit {
+                            channelCurrent() && currentNetwork == null && isWifiEnabled() &&
+                                SystemClock.uptimeMillis() < budget.deadlineMillis && admission.submit(request)
+                        }
+                    }
                     allowShellSelection -> admission::submit
                     else -> { request -> fallbackDecision.submit { channelCurrent() && admission.submit(request) } }
                 }
@@ -227,7 +233,8 @@ class WifiJoiner(
                     lastFailureReason = null
                 }
                 firstAttempt = false
-                usedHint = usedHint || preferSuccessfulAp && (target.bssid != null || target.frequency != null)
+                usedHint = usedHint || (preferSuccessfulAp || budget.guardedFullScan) &&
+                    (target.bssid != null || target.frequency != null)
                 joinViaSpecifier(ssid, psk, security, target, verifiedFallback, credentialsCurrent, submit, budget,
                     preferSuccessfulAp, allowShellSelection, channelCurrent, associationInProgress,
                     fallbackDecision, fullScanFailure.takeIf { !budget.repeatedFullScan && target.bssid == null && target.frequency == null },
@@ -309,7 +316,7 @@ class WifiJoiner(
         val timeoutMs = minOf(budget.associationWaitMs, budget.deadlineMillis - now)
         if (timeoutMs <= 0) return null
         val callbackDeadline = now + timeoutMs
-        val scopedHint = preferSuccessfulAp && (target.bssid != null || frequency != null)
+        val scopedHint = (preferSuccessfulAp || budget.guardedFullScan) && (target.bssid != null || frequency != null)
         fun hintCurrent() = !scopedHint || channelCurrent()
         val latch = CountDownLatch(1)
         val result = AtomicReference<Network?>(null)
@@ -433,6 +440,7 @@ class WifiJoiner(
         try {
             val shizukuReady = ShizukuTools.isReady
             val shellConnected = io.github.hypercar.spike.SpikeShell.isConnected()
+            var shellArmed = false
             if (allowShellSelection && shizukuReady && shellConnected) {
                 val token = trace.id
                 selectionToken.set(token)
@@ -443,7 +451,7 @@ class WifiJoiner(
                 if (!selected.startsWith("OK") || association.owner() !== cb || selectionToken.get() != token) {
                     selectionToken.compareAndSet(token, null)
                     io.github.hypercar.spike.SpikeShell.stopWifiSelection(token)
-                }
+                } else shellArmed = true
             } else trace.log("selection=system shizuku_ready=$shizukuReady shell_connected=$shellConnected " +
                 "ssid_only_fallback=${!allowShellSelection} approval_ui=unobservable")
             var nextSample = SystemClock.elapsedRealtime() + 2_000
@@ -457,19 +465,28 @@ class WifiJoiner(
                 hintCheckMillis = budget.hintCheckMillis, keepHint = {
                     val station = trace.station()
                     awaitingVisibility = scopedHint && station == WifiJoinDiagnostics.StationProgress.UNKNOWN
-                    val seen = association.network() != null || sawAssociation || when (station) {
-                        WifiJoinDiagnostics.StationProgress.ACTIVE -> true
-                        WifiJoinDiagnostics.StationProgress.UNKNOWN -> !preferSuccessfulAp
-                        WifiJoinDiagnostics.StationProgress.IDLE -> false
+                    val seen = association.network() != null || sawAssociation || station == WifiJoinDiagnostics.StationProgress.ACTIVE
+                    val keep = if (budget.guardedFullScan && scopedHint) {
+                        // A public station snapshot on multi-STA may describe a different Wi-Fi.
+                        // A registered shell picker that has yet to select this AP can corroborate idleness.
+                        val awaitingChoice = !seen && shellArmed &&
+                            io.github.hypercar.spike.SpikeShell.isWifiSelectionAwaitingChoice(trace.id)
+                        val canDetach = CarWifiJoinPolicy.canReleaseDirectedRequest(station, shellArmed, awaitingChoice)
+                        seen || !canDetach ||
+                            withTimeoutOrNull((callbackDeadline - SystemClock.uptimeMillis()).coerceIn(0L, 500L)) {
+                                associationInProgress()
+                            } != false || association.network() != null
+                    } else {
+                        seen || station == WifiJoinDiagnostics.StationProgress.UNKNOWN && !preferSuccessfulAp || scopedHint &&
+                            withTimeoutOrNull((callbackDeadline - SystemClock.uptimeMillis()).coerceIn(0L, 500L)) {
+                                associationInProgress()
+                            } == true || association.network() != null
                     }
-                    val keep = seen || scopedHint &&
-                        withTimeoutOrNull((callbackDeadline - SystemClock.uptimeMillis()).coerceIn(0L, 500L)) {
-                            associationInProgress()
-                        } == true || association.network() != null
                     val check = if (target.protocolFrequency == null) "historical_ap_check" else "iap2_channel_check"
                     trace.log("$check station=$station observed_association=$sawAssociation keep_request=$keep")
                     keep
-                }, lateDeliveryGraceMs = { if (awaitingVisibility) 650L else 0L },
+                }, lateDeliveryGraceMs = { if (awaitingVisibility || budget.guardedFullScan) 650L else 0L },
+                recheckHintOnExpiry = budget.guardedFullScan,
                 useVerifiedSystemNetwork = probe@{
                     if (SystemClock.elapsedRealtime() < nextSample) return@probe false
                     nextSample = SystemClock.elapsedRealtime() + 2_000

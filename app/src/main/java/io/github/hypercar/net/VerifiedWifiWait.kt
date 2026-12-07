@@ -23,6 +23,7 @@ internal object VerifiedWifiWait {
         hintCheckMillis: Long? = null,
         keepHint: suspend () -> Boolean = { true },
         lateDeliveryGraceMs: () -> Long = { 0 },
+        recheckHintOnExpiry: Boolean = false,
         useVerifiedSystemNetwork: suspend () -> Boolean = { false },
         onWaiting: () -> Unit = {},
     ): CallbackWait {
@@ -33,7 +34,11 @@ internal object VerifiedWifiWait {
             currentCoroutineContext().ensureActive()
             if (!credentialsCurrent()) return CallbackWait.SUPERSEDED
             val time = now()
-            if (hintExpiry?.let { time >= it } == true) return CallbackWait.HINT_EXPIRED
+            if (hintExpiry?.let { time >= it } == true) {
+                if (!recheckHintOnExpiry || time >= deadline || !keepHint()) return CallbackWait.HINT_EXPIRED
+                hintExpiry = null
+                continue
+            }
             if (time >= deadline) return CallbackWait.TIMEOUT
             val check = checkpoint
             if (check != null && time >= check) {

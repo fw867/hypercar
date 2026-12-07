@@ -206,7 +206,7 @@ object RustCoreBridge {
     external fun nativeCanKeepWifiSession(): Boolean
     external fun nativeSendIap2(id: Long, generation: Long, bytes: ByteArray, hudMessageId: Int,
         hudSerial: Long, writeTicket: Long, hudFirst: Boolean, firstWriteDeadline: Long, liveFirst: Boolean,
-        hudReplayRoute: Long, hudReplayComponent: Int, hudLaneRoute: Long, hudLaneGrant: Long): Boolean
+        hudReplayRoute: Long, hudReplayComponent: Int, hudReplayManeuverIndex: Int, hudLaneRoute: Long, hudLaneGrant: Long): Boolean
     external fun nativeWifiIap2SendCapacity(id: Long, generation: Long): Int
     external fun nativeCancelWifiIap2Write(id: Long, generation: Long, ticket: Long)
     external fun nativeTakeWifiIap2Writes(id: Long, generation: Long): LongArray?
@@ -215,7 +215,7 @@ object RustCoreBridge {
     external fun nativeWifiIap2DestinationCurrent(id: Long, generation: Long): Boolean
     external fun nativeWifiIap2NavigationConfirmed(id: Long, generation: Long, route: Long): Boolean
     external fun nativeWifiIap2NavigationGrant(id: Long, generation: Long, route: Long): Long
-    external fun nativeWifiIap2HudReplayWritten(id: Long, route: Long, component: Int, messageId: Int): Boolean
+    external fun nativeWifiIap2HudReplayWritten(id: Long, route: Long, component: Int, messageId: Int, maneuverIndex: Int): Boolean
     external fun nativeWifiIap2HudWriteStarted(id: Long, generation: Long, ticket: Long): Boolean
     external fun nativePublishCarWithGps(id: Long, fields: LongArray?)
     external fun nativeWifiIap2PeerSyn(id: Long)
@@ -254,6 +254,7 @@ object RustCoreBridge {
     external fun nativePushNavigationAudioPcm(pcm: ShortArray, rate: Int, channels: Int)
     external fun nativeStopNavigationAudio()
     external fun nativeResetNavigationAudio()
+    external fun nativeBeginNavigationRoute()
     external fun nativeEndNavigationRoute()
 
     /** Rust 侧是否在运行（诊断）。 */

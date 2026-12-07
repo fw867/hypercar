@@ -55,6 +55,7 @@ pub enum SourceEvent {
     VoiceAudioData { rate:u32, channels:u8, data:Vec<u8> },
     VoiceAudioStop,
     ResetNavigationAudio,
+    NavigationRouteStarted,
     NavigationRouteEnded,
     AuxFallback { kind:crate::aux_setup::Kind, samples:Vec<i16> },
     /// 音频流停止。
@@ -359,8 +360,10 @@ pub async fn run_engine(
                                 replay.with_current(|update, sampled_at| crate::emit_carwith_navigation(navigation_token, Some(update), false, Some(sampled_at)));
                             }
                             CarLifeEvent::Navigation(update) => {
-                                if update.as_ref().is_some_and(|update| update.action == 3) {
-                                    let _ = atx.send(SourceEvent::NavigationRouteEnded);
+                                match update.as_ref().map(|update| update.action) {
+                                    Some(1) => { let _ = atx.send(SourceEvent::NavigationRouteStarted); }
+                                    Some(3) => { let _ = atx.send(SourceEvent::NavigationRouteEnded); }
+                                    _ => (),
                                 }
                                 crate::emit_carwith_navigation(navigation_token, update.as_ref(), false, None);
                             }
@@ -500,7 +503,7 @@ pub async fn run_engine(
                                     | SourceEvent::VoiceAudioData { .. }
                                     | SourceEvent::VoiceAudioStop
                                     | SourceEvent::ResetNavigationAudio
-                                    | SourceEvent::NavigationRouteEnded
+                                    | SourceEvent::NavigationRouteStarted | SourceEvent::NavigationRouteEnded
                                     | SourceEvent::AuxFallback{..}
                                     | SourceEvent::AudioStop { .. }
                                     | SourceEvent::AudioData { .. }
@@ -860,6 +863,7 @@ async fn audio_pump(
 ) {
     let mut out: Option<AudioOut> = None;
     let mut levels = crate::audio_levels::MainAudioLevels::default();
+    let mut navigation_levels = crate::audio_levels::NavigationMediaLevels::default();
     let mut paused = false;
     let mut hold_mixed_voice = false;
     let mut commands_open = true;
@@ -937,7 +941,7 @@ async fn audio_pump(
         // An installed stream can inherit PCM already queued at the same mixer rate.
         if !media_mix.is_empty() { pacing.note_media_queued(); }
         tokio::select! {
-            _ = stop_a.notified() => return,
+            _ = stop_a.notified() => { navigation_levels.select(None); return; },
             command = commands.recv(), if commands_open => match command {
                 Some(MainCommand::ObserveNavigationTeardown(marker)) => {
                     let Some(sender) = out.as_mut() else { continue; };
@@ -1161,6 +1165,7 @@ async fn audio_pump(
                         auxiliary.stop(crate::aux_setup::Kind::Navigation);
                     }
                 }
+                Some(SourceEvent::NavigationRouteStarted) => auxiliary.begin_navigation_route(),
                 Some(SourceEvent::NavigationRouteEnded) => auxiliary.end_navigation_route(),
                 Some(SourceEvent::AudioStop { tts: false }) => {
                     clock_source_epoch=clock_source_epoch.wrapping_add(1);
@@ -1226,7 +1231,7 @@ async fn audio_pump(
                     }
                 }
                 Some(_) => {}
-                None => return,
+                None => { navigation_levels.select(None); return; },
             },
             _ = sync_tick.tick() => {
                 if let (Some(probe), Some(sender)) = (&mut navigation_probe, &out) {
@@ -1315,7 +1320,11 @@ async fn audio_pump(
                 pacing.observe_tick(missed, skipped, late, aux_without_media);
                 let tts_active = !tts_mix.is_empty() || !voice.mix.is_empty();
                 if tts_active { duck_hold = 40; } // ~410ms 尾音保持
-                let target = if duck_hold > 0 { 0.25f32 } else { 1.0f32 };
+                let navigation_gain = auxiliary.navigation_gain_scope();
+                navigation_levels.select(navigation_gain.map(|scope| (scope, sender_id.map(|id| id.stream_id), generation)));
+                let navigation_duck = main_owned && navigation_gain.is_some_and(|scope| scope.local_duck);
+                let ducking = duck_hold > 0 || navigation_duck;
+                let target = if ducking { 0.25f32 } else { 1.0f32 };
                 gain += (target - gain) * 0.15;
 
                 let media_clock = out.as_ref().filter(|sender| sender.scheduled_main_clock && ready_media > 0)
@@ -1336,6 +1345,7 @@ async fn audio_pump(
                     sender.observe_media_tick(rtp_generation, missed != 0, dropped_media);
                     if defer_pcm_mix { None } else { sender.media_recovery_fade() }
                 });
+                let measure_navigation_gain = navigation_levels.active() && main_owned;
                 for i in 0..mixed.len() / 2 {
                     // 混音队列里是**交错立体声**（每帧含 L、R 两个样本）。
                     // 之前每帧只取一个样本再左右都填它——只消费了一半数据、还把立体声
@@ -1346,6 +1356,10 @@ async fn audio_pump(
                     } else {
                         (0, 0, gain)
                     };
+                    if measure_navigation_gain && !defer_pcm_mix && i < ready_media {
+                        navigation_levels.observe(ml, media_gain);
+                        navigation_levels.observe(mr, media_gain);
+                    }
                     if defer_pcm_mix {
                         // The PCM sender checks the catch-up deadline before applying the media gain.
                         mixed[i * 2] = ml;
@@ -1364,7 +1378,7 @@ async fn audio_pump(
                     }
                 }
                 hold_mixed_voice = defer_voice;
-                stats.lock().ducking = duck_hold > 0;
+                stats.lock().ducking = ducking;
                 levels.observe_prepared(mixed, gain, defer_pcm_mix, defer_aux);
                 let mix = crate::audio_pacing::StageSpan::since(mix_started);
                 pacing.costs.mix_us = pacing.costs.mix_us.max(u128::from(mix.duration_ns() / 1_000));
@@ -1388,11 +1402,12 @@ async fn audio_pump(
                         let aux_mix = defer_aux.then(|| crate::audio_out::MainAudioMix {
                             navigation: &mut tts_mix, speech: (!defer_voice).then_some(&mut voice.mix),
                             media_gain: gain,
+                            navigation_levels: measure_navigation_gain.then_some((&mut navigation_levels, ready_media)),
                         });
                         a.send_main_tick_with_recovery(mixed, generation, recovery_deadline, current_due, rtp_generation, aux_mix).await
                     };
                     if a.realtime_flush_enabled {
-                        let current_playback = if result.is_ok() && duck_hold == 0 { auxiliary.flush_playback_generation() } else { None };
+                        let current_playback = if result.is_ok() && !ducking { auxiliary.flush_playback_generation() } else { None };
                         if let Some(cut) = a.take_realtime_flush(current_playback) {
                             auxiliary.realtime_flush.send_replace(Some(cut));
                         }

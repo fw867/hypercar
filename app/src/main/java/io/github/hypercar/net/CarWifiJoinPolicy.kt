@@ -10,6 +10,11 @@ internal object CarWifiJoinPolicy {
         else -> false
     }
 
+    fun canReleaseDirectedRequest(station: WifiJoinDiagnostics.StationProgress, shellArmed: Boolean,
+        awaitingChoice: Boolean): Boolean =
+        station != WifiJoinDiagnostics.StationProgress.ACTIVE &&
+            if (shellArmed) awaitingChoice else station == WifiJoinDiagnostics.StationProgress.IDLE
+
     fun security(declared: Int?, password: String): Security? = when {
         declared == 1 || declared != null && declared !in 0..4 -> null // WEP/unknown
         password.isEmpty() -> if (declared == null || declared == 0) Security.OPEN else null

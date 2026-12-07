@@ -6,6 +6,9 @@ import java.net.UnknownHostException
 
 /** Link-local unicast is fe80::/10, not just the four commonly printed prefix values. */
 object EndpointScope {
+    internal fun isRemoteCtrlPeer(address: InetAddress?): Boolean =
+        address != null && !address.isLoopbackAddress && !address.isAnyLocalAddress
+
     /** Socket peer addresses are numeric; keep IPv6 (and its scope) as authoritative invites. */
     fun invitationHost(peer: String?): String? {
         val raw = peer?.trim()?.takeIf { it.isNotEmpty() && it != "?" } ?: return null
