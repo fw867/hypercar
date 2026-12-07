@@ -3,7 +3,7 @@ package io.github.hypercar.iap2
 import io.github.hypercar.headunit.HeadUnitProfiles
 
 /** One opportunity per connection attempt, even when the ordinary profiles reconnect. */
-internal class BmwCaffProbe(val attempt: Long) {
+internal class BmwCaffProbe(val attempt: Long, val inboundGraceMs: Long = NORMAL_GRACE_MS) {
     companion object {
         const val NORMAL_GRACE_MS = 3_000L
         const val CTRL_GRACE_MS = 15_000L
@@ -54,9 +54,9 @@ internal class BmwCaffProbe(val attempt: Long) {
         ctrlReadyLast = ctrlReady
         val windowOnline = now - connectedSince
         val ctrlGraceExpired = ctrlReadySince?.let { now - it >= CTRL_GRACE_MS } == true
-        if (windowOnline < NORMAL_GRACE_MS ||
+        if (windowOnline < inboundGraceMs ||
                 (windowOnline < CTRL_GRACE_MS && !ctrlGraceExpired &&
-                    (ctrlReady || now - ordinarySince < NORMAL_GRACE_MS))) {
+                    (ctrlReady || now - ordinarySince < inboundGraceMs))) {
             return if (enteringCtrl) Decision.ENTER_CTRL_GRACE else Decision.WAIT
         }
         attempted = true

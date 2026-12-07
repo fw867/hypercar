@@ -335,6 +335,10 @@
     <string name="phone_frame_rate_hint">"所选帧率为目标值。车机声明的帧率上限更低时，以车机上限为准。"</string>
     <string name="phone_auto_connect_setting">"上车自动连接"</string>
     <string name="phone_auto_connect_ready">"启动条件已满足，可开启待机监听与自动重连"</string>
+    <string name="phone_compatibility_caff">"主动尝试 iAP2（兼容）"</string>
+    <string name="phone_compatibility_caff_choose_car">"请先在系统蓝牙中配对，再到本页的「目标车机」选中该设备。"</string>
+    <string name="phone_compatibility_caff_hint">"仅对选定车机保存，下次连接生效。先等待车机拨入，确认车机提供 …caff 后主动尝试一次。"</string>
+    <string name="phone_compatibility_caff_scope">"通用、摩托车和自定义档案可试。奥迪等专用档案沿用内置流程，宝马 ID6、ID7–ID8.5 沿用原兜底，林肯等车机主动拨入。车机未开放 …caff 时，请从车机发起 CarPlay。"</string>
     <string name="phone_complete_first">"请先完成：%1$s"</string>
     <string name="phone_screen_ownership_setting">"画面资源联动（实验）"</string>
     <string name="phone_screen_ownership_hint">"取得主屏后建立视频通道，车机收回主屏时释放视频并保留音频，下次连接生效"</string>

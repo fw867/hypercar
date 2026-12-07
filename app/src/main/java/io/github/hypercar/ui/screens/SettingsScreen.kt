@@ -1334,7 +1334,12 @@ private fun FpsSegment(fps: Int, onFpsChanged: (Int) -> Unit) {
 @Composable
 private fun AutoConnectSection(startup: io.github.hypercar.session.StartupReadiness) {
     val context = LocalContext.current
-    var autoConnect by remember(io.github.hypercar.settings.SettingsRevision.value) { mutableStateOf(SettingsStore.autoConnect) }
+    val revision = SettingsRevision.value
+    var autoConnect by remember(revision) { mutableStateOf(SettingsStore.autoConnect) }
+    val profile = remember(revision) { HeadUnitProfiles.selection().profile }
+    val target = SettingsStore.targetCarMac
+    val supportsCompatibility = profile?.offersCompatibilityCaff == true
+    val compatibilityEnabled = supportsCompatibility && SettingsStore.compatibilityCaffEnabled(target)
     GlassPanel(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
             SwitchRow(
                 title = stringResource(R.string.phone_auto_connect_setting),
@@ -1348,6 +1353,23 @@ private fun AutoConnectSection(startup: io.github.hypercar.session.StartupReadin
                     autoConnect = SettingsStore.autoConnect
                 },
             )
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+            SwitchRow(
+                title = stringResource(R.string.phone_compatibility_caff),
+                subtitle = stringResource(if (supportsCompatibility && target == null) R.string.phone_compatibility_caff_choose_car
+                    else R.string.phone_compatibility_caff_hint),
+                checked = compatibilityEnabled,
+                enabled = supportsCompatibility && target != null,
+                onCheckedChange = { enabled ->
+                    if (target != null) {
+                        SettingsStore.setCompatibilityCaffEnabled(target, enabled)
+                        HyperCarRepo.startAutomaticListening(context)
+                    }
+                },
+            )
+            Text(stringResource(R.string.phone_compatibility_caff_scope),
+                color = TextSecondary, style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(bottom = 8.dp))
     }
 }
 

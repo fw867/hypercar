@@ -8,7 +8,7 @@ import java.util.concurrent.atomic.AtomicLong
 internal class ProjectionTargetEpoch {
     private val generation = AtomicLong()
     private val serviceOrigin = UUID.randomUUID().toString()
-    private var carSelection = 0L
+    @Volatile private var carSelection = 0L
     private var aclSequence = 0L
     private var currentAcl: Wake.Acl? = null
     private var companionSequence = 0L
@@ -30,6 +30,7 @@ internal class ProjectionTargetEpoch {
     )
 
     fun capture(): Long = generation.get()
+    fun captureCarSelection(): Long = carSelection
     @Synchronized fun advance() {
         generation.incrementAndGet()
         currentAcl = null

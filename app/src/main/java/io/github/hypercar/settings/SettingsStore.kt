@@ -57,6 +57,7 @@ object SettingsStore {
     private const val KEY_TARGET_MAC = "target_car_mac"
     private const val KEY_TARGET_NAME = "target_car_name"
     private const val KEY_AUTO_CONNECT = "auto_connect_on_bt"
+    private const val KEY_COMPATIBILITY_CAFF = "compatibility_caff."
     private const val KEY_MANUAL_BT_MAC = "manual_bt_mac"
     private const val KEY_MANUAL_BT_MAC_EXPLICIT = "manual_bt_mac_explicit"
     private const val KEY_MANUAL_BT_MAC_SOURCE = "manual_bt_mac_source"
@@ -127,6 +128,20 @@ object SettingsStore {
     var autoConnect: Boolean
         get() = p().getBoolean(KEY_AUTO_CONNECT, true)
         set(v) = p().edit().putBoolean(KEY_AUTO_CONNECT, v).apply()
+
+    internal fun compatibilityCaffEnabled(mac: String?): Boolean =
+        io.github.hypercar.session.PairingEvidence.receiverKey(mac)?.let {
+            p().getBoolean(KEY_COMPATIBILITY_CAFF + it, false)
+        } ?: false
+
+    internal fun setCompatibilityCaffEnabled(mac: String, enabled: Boolean) {
+        val peer = io.github.hypercar.session.PairingEvidence.receiverKey(mac) ?: return
+        val editor = p().edit()
+        if (enabled) editor.putBoolean(KEY_COMPATIBILITY_CAFF + peer, true)
+        else editor.remove(KEY_COMPATIBILITY_CAFF + peer)
+        editor.apply()
+        SettingsRevision.bump()
+    }
 
     /** 实验：根据主屏使用权建立或释放视频通道。 */
     var screenResourceLifecycle: Boolean
@@ -297,7 +312,7 @@ object SettingsStore {
             .remove(KEY_LAST_AIRPLAY_ENDPOINT).remove("known_car_networks")
         p().all.keys.filter {
             it.startsWith("${KEY_PAIRING_IDENTITY}_bt_") || it.startsWith(KEY_BMW_ID85_PHONE_IDENTITY) ||
-                it.startsWith("toyota_library_route.")
+                it.startsWith("toyota_library_route.") || it.startsWith(KEY_COMPATIBILITY_CAFF)
         }.forEach { editor.remove(it) }
         editor.apply()
     }
@@ -311,6 +326,7 @@ object SettingsStore {
             .putStringSet("known_car_networks", io.github.hypercar.session.PairingResetRecords.networks(knownCarNetworks, mac))
             .remove("${KEY_PAIRING_IDENTITY}_$key")
             .remove(KEY_BMW_ID85_PHONE_IDENTITY + key)
+            .remove(KEY_COMPATIBILITY_CAFF + key)
             .remove("${KEY_BMW_ID85_PHONE_IDENTITY}$key.evidence")
             .remove("toyota_library_route.$key")
             .apply()

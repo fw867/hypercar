@@ -480,7 +480,7 @@ object HyperCarRepo {
     @Volatile private var sessionProfile: HeadUnitProfile? = null
     internal fun isBmwId85CallSession(): Boolean = sessionLive.get() && sessionProfile?.id == HeadUnitProfiles.BMW_ID85.id
     private val headUnitProfile: HeadUnitProfile
-        get() = sessionProfile ?: HeadUnitProfiles.current()
+        get() = sessionProfile ?: HeadUnitProfiles.current().withSelectedCaffCompatibility()
 
     /** 相对 [sessionStageStart] 的毫秒数，用于阶段日志前缀。 */
     private fun stageMs(): Long =
@@ -1700,9 +1700,15 @@ object HyperCarRepo {
 
     private var coordinatorProfile: HeadUnitProfile? = null
 
+    private fun HeadUnitProfile.withSelectedCaffCompatibility(): HeadUnitProfile {
+        if (!offersCompatibilityCaff) return this
+        val target = SettingsStore.targetCarMac
+        return withCompatibilityCaff(target?.takeIf { SettingsStore.compatibilityCaffEnabled(it) })
+    }
+
     private fun connectionProfile(): RemoteProfiles.Selection? {
         val selection = HeadUnitProfiles.selection()
-        val block = selection.block ?: return selection
+        val block = selection.block ?: return selection.copy(profile = selection.profile?.withSelectedCaffCompatibility())
         stopStandbyListening(standbyReady = false)
         log("PROFILE: 阻止新连接：${block.diagnostic}")
         push(link = LinkState.Failed(block.diagnostic, profileBlock = block))
@@ -1724,7 +1730,8 @@ object HyperCarRepo {
             profile = profile,
             canStartSession = {
                 val activeProfile = sessionProfile?.takeIf { sessionLive.get() }
-                profile.matchesCoordinatorProfile(activeProfile ?: HeadUnitProfiles.selection().profile)
+                profile.matchesCoordinatorProfile(activeProfile ?:
+                    HeadUnitProfiles.selection().profile?.withSelectedCaffCompatibility())
             },
             onInboundSession = connectionDiagnostics::rfcommAdmitted,
             captureRfcommStamp = { uptime ->
@@ -2684,6 +2691,108 @@ object HyperCarRepo {
 
     // ---------------------------------------------------------------- 连接主流程
 
+    private class CaffAttempt(
+        private val context: Context,
+        private val attempt: Long,
+        wakePeer: String?,
+    ) {
+        private val since = SystemClock.uptimeMillis()
+        val baseline = roundSessionBaseline
+        private val profile = headUnitProfile
+        private val compatibilityTarget = profile.compatibilityCaffTarget
+        private val compatibility = compatibilityTarget != null
+        private val probe = if (compatibility) BmwCaffProbe(attempt, inboundGraceMs = 8_000L)
+            else BmwCaffProbe(attempt)
+        private val target = SettingsStore.targetCarMac
+        private val carSelection = projectionTargetEpoch.captureCarSelection()
+        private val id6 = profile.id == HeadUnitProfiles.BMW_ID6.id
+        private val id85 = profile.id == HeadUnitProfiles.BMW_ID85.id && !profile.allowOutboundIap2
+        private val device = resolveTarget(wakePeer)
+        private var coordinatorBaseline = baseline
+        private var job: Job? = null
+
+        private fun resolveTarget(wakePeer: String?): BluetoothDevice? {
+            if (profile.allowOutboundIap2 || !(compatibility || id85 || id6 && !target.isNullOrBlank())) return null
+            if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
+                return null
+            return runCatching {
+                val devices = context.getSystemService(BluetoothManager::class.java).adapter.bondedDevices
+                if (compatibilityTarget != null) {
+                    val current = sessionTargetCar()
+                    return@runCatching devices.firstOrNull { compatibilityTarget.equals(it.address, true) &&
+                        compatibilityTarget.equals(current, true) }
+                }
+                val bonded = devices.map { it.address }.toSet()
+                val knownBmw = if (id6) emptySet() else devices.filter {
+                    io.github.hypercar.bluetooth.CarTargetPolicy.acceptsAcl(
+                        null, it.address, it.name.orEmpty(), knownCar = false, hasIap2 = false)
+                }.map { it.address }.toSet()
+                val mac = BmwCaffProbe.target(profile.id, target, wakePeer ?: aclCarMac, bonded, knownBmw)
+                devices.firstOrNull { it.address == mac }
+            }.getOrNull()
+        }
+
+        fun recordCoordinatorBaseline(coordinator: Iap2Coordinator) {
+            if (id6 || compatibility) coordinatorBaseline = coordinator.sessionStartCount
+        }
+
+        fun start(scope: CoroutineScope, coordinator: Iap2Coordinator, advertiser: CarPlayCtrlAdvertiser,
+                  invited: AtomicBoolean) {
+            val peer = device
+            if (peer == null) {
+                when {
+                    id6 -> log("BT-CAFF#$attempt: ID6 主动兜底需要在目标车机中选中已蓝牙配对的设备；继续监听")
+                    id85 -> log("BT-CAFF#$attempt: stage=target_selection selected=false explicit_target=${!target.isNullOrBlank()}；继续监听")
+                    compatibility -> log("BT-CAFF#$attempt: 兼容模式目标没有当前蓝牙配对；继续监听")
+                }
+                return
+            }
+            fun compatibilityStillCurrent() = !compatibility ||
+                carSelection == projectionTargetEpoch.captureCarSelection() &&
+                SettingsStore.projectionTarget == ProjectionTarget.CarPlay && SettingsStore.headUnitProfileId == profile.id
+            fun waiting() = connectionAttemptId == attempt && sessionLive.get() && !userDisconnectRequested &&
+                headUnitProfile.id == profile.id && SettingsStore.targetCarMac == target &&
+                iap2 === coordinator && coordinator.sessionStartCount == coordinatorBaseline &&
+                !invited.get() && !hasAirPlayTransport && compatibilityStillCurrent()
+            val targetAclOnline: (() -> Boolean?)? = if (id6) {
+                { liveCarAclConnected(context, peer.address) }
+            } else null
+            job = scope.launch {
+                try {
+                    while (waiting() && !probe.finished && !probe.attempted) {
+                        if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
+                            break
+                        if (peer.bondState != BluetoothDevice.BOND_BONDED) break
+                        val network = boundNetwork
+                        val ctrlReady = network != null && ctrlAdvertiser === advertiser &&
+                            peer.address.equals(wifiReceiverMac, ignoreCase = true) && advertiser.listeningOn(network)
+                        coordinator.pollBmwProbe(probe, peer, since, ctrlReady, targetAclOnline) {
+                            waiting() && (!(id6 || compatibility) || ctrlAdvertiser === advertiser &&
+                                !advertiser.hasUnresolvedOrPublishedInvite)
+                        }
+                        delay(300)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    probe.cancel()
+                    log("BT-CAFF#$attempt: probe failed=${error.message}")
+                }
+            }
+        }
+
+        fun onInvitation() {
+            probe.cancel()
+            if (probe.attempted) log("BT-CAFF#$attempt: ctrl invitation received")
+        }
+
+        fun close(invited: Boolean) {
+            probe.cancel()
+            job?.cancel()
+            if (probe.attempted && !invited) log("BT-CAFF#$attempt: wait ended without ctrl invitation")
+        }
+    }
+
     private suspend fun runConnect(context: Context, diagnosticId: Long, wakePeer: String?, manual: Boolean,
                                    systemPrompt: SystemDiscoverabilityPrompt?,
                                     suppressManualWindow: Boolean) {
@@ -2724,26 +2833,9 @@ object HyperCarRepo {
         connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.DEPENDENCIES_CHECKED, preflight)
         log("PREFLIGHT: $preflight；${findings.joinToString("；").ifBlank { "依赖检查通过" }}")
         var discoveryJob: Job? = null
-        val caffSince = SystemClock.uptimeMillis()
-        val caffBaseline = roundSessionBaseline
-        val caffProbe = BmwCaffProbe(diagnosticId)
-        var caffJob: Job? = null
+        val caff = CaffAttempt(context, diagnosticId, wakePeer)
         var connectionEndpoints: Pair<Long, CarHotspotReconnect.EndpointInbox>? = null
         val invited = java.util.concurrent.atomic.AtomicBoolean(false)
-        val caffTarget = SettingsStore.targetCarMac
-        val caffProfile = headUnitProfile
-        val id6Probe = caffProfile.id == HeadUnitProfiles.BMW_ID6.id
-        val caffDevice = if (!caffProfile.allowOutboundIap2 &&
-            (caffProfile.id == HeadUnitProfiles.BMW_ID85.id || id6Probe && !caffTarget.isNullOrBlank())) runCatching {
-            val devices = context.getSystemService(android.bluetooth.BluetoothManager::class.java).adapter.bondedDevices
-            val bonded = devices.map { it.address }.toSet()
-            val knownBmw = if (id6Probe) emptySet() else devices.filter {
-                io.github.hypercar.bluetooth.CarTargetPolicy.acceptsAcl(
-                    null, it.address, it.name.orEmpty(), knownCar = false, hasIap2 = false)
-            }.map { it.address }.toSet()
-            val mac = BmwCaffProbe.target(caffProfile.id, caffTarget, wakePeer ?: aclCarMac, bonded, knownBmw)
-            devices.firstOrNull { it.address == mac }
-        }.getOrNull() else null
         try {
             if (!precheckDegradedMode(context)) return
             // 无 Shizuku 时由系统处理入网确认。手机身份在下面单独解析。
@@ -2763,7 +2855,7 @@ object HyperCarRepo {
             // 不一致直接对会话级 SETUP 回 403（cpStack.ts 的 deviceFilter）。
             // 所以这里明确区分「真实 MAC」和「伪 MAC」，伪 MAC 时把后果写进日志。
             val coordinator = coordinatorFor(context, headUnitProfile)
-            val probeSessionBaseline = if (id6Probe) coordinator.sessionStartCount else caffBaseline
+            caff.recordCoordinatorBaseline(coordinator)
             val phoneIdentity = coordinator.identityForSession(sessionTargetCar() ?: coordinator.activePeerAddress ?: wakePeer)
             val deviceMac = phoneIdentity.address
             val usesFallbackPhoneIdentity = phoneIdentity.source == PhoneMacSource.GENERATED
@@ -2856,8 +2948,7 @@ object HyperCarRepo {
                         "txtId=${txtId ?: "-"} check=${controllerCheck(txtId)} network=#$boundNetwork port=$port elapsedMs=${SystemClock.elapsedRealtime()}")
                 }
                 if (event == CarPlayCtrlAdvertiser.Event.INVITED && invited.compareAndSet(false, true)) {
-                    caffProbe.cancel()
-                    if (caffProbe.attempted) log("BT-CAFF#$diagnosticId: ctrl invitation received")
+                    caff.onInvitation()
                 }
                 connectionDiagnostics.mark(diagnosticId, when (event) {
                     CarPlayCtrlAdvertiser.Event.REGISTERED -> ConnectionDiagnostics.Stage.CTRL_REGISTERED
@@ -2908,40 +2999,7 @@ object HyperCarRepo {
                 advertiser.selectNetwork(boundNetwork)
                 synchronized(ctrlTargetProofLock) { ctrlAdvertiser = advertiser }
             }
-            if (id6Probe && caffDevice == null) {
-                log("BT-CAFF#$diagnosticId: ID6 主动兜底需要在目标车机中选中已蓝牙配对的设备；继续监听")
-            }
-            if (caffProfile.id == HeadUnitProfiles.BMW_ID85.id && !caffProfile.allowOutboundIap2 && caffDevice == null) {
-                log("BT-CAFF#$diagnosticId: stage=target_selection selected=false explicit_target=${!caffTarget.isNullOrBlank()}；继续监听")
-            }
-            if (caffDevice != null) {
-                fun waiting() = connectionAttemptId == diagnosticId && sessionLive.get() && !userDisconnectRequested &&
-                    headUnitProfile.id == caffProfile.id && SettingsStore.targetCarMac == caffTarget &&
-                    iap2 === coordinator && coordinator.sessionStartCount == probeSessionBaseline &&
-                    !invited.get() && !hasAirPlayTransport
-                val targetAclOnline: (() -> Boolean?)? = if (id6Probe) {
-                    { liveCarAclConnected(context, caffDevice.address) }
-                } else null
-                caffJob = CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).launch {
-                    try {
-                        while (waiting() && !caffProbe.finished && !caffProbe.attempted) {
-                            if (caffDevice.bondState != android.bluetooth.BluetoothDevice.BOND_BONDED) break
-                            val network = boundNetwork
-                            val ctrlReady = network != null && ctrlAdvertiser === advertiser &&
-                                caffDevice.address.equals(wifiReceiverMac, ignoreCase = true) && advertiser.listeningOn(network)
-                            coordinator.pollBmwProbe(caffProbe, caffDevice, caffSince, ctrlReady, targetAclOnline) {
-                                waiting() && (!id6Probe || ctrlAdvertiser === advertiser &&
-                                    !advertiser.hasUnresolvedOrPublishedInvite)
-                            }
-                            delay(300)
-                        }
-                    } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (e: Exception) {
-                        caffProbe.cancel()
-                        log("BT-CAFF#$diagnosticId: probe failed=${e.message}")
-                    }
-                }
-            }
+            caff.start(CoroutineScope(kotlinx.coroutines.currentCoroutineContext()), coordinator, advertiser, invited)
             val lastSeen = AtomicReference<CarPlayEndpoint?>(null)
             val baselineSessions = coordinator.sessionStartCount
             roundSessionBaseline = baselineSessions
@@ -2992,7 +3050,7 @@ object HyperCarRepo {
                     ReconnectDiscoverability.offerBmwInvitationWindow(
                         attempt = discoveryAttempt,
                         current = {
-                            !sessionStarted() && iap2 === coordinator && coordinator.sessionStartCount <= caffBaseline &&
+                            !sessionStarted() && iap2 === coordinator && coordinator.sessionStartCount <= caff.baseline &&
                                 !hasAirPlayTransport && (manual || automaticConnectionAllowed)
                         },
                         waiting = { urgentAclOffer() || !suppressManualWindow && awaitingCarInvitation },
@@ -3686,9 +3744,7 @@ object HyperCarRepo {
                 activeEndpointInbox.compareAndSet(it, null)
                 it.second.close()
             }
-            caffProbe.cancel()
-            caffJob?.cancel()
-            if (caffProbe.attempted && !invited.get()) log("BT-CAFF#$diagnosticId: wait ended without ctrl invitation")
+            caff.close(invited.get())
             discoveryJob?.cancel()
             if (connectionAttemptId == diagnosticId) {
                 connecting = false

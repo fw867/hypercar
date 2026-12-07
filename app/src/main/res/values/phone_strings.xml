@@ -335,6 +335,10 @@
     <string name="phone_frame_rate_hint">"The selected frame rate is a target. A lower limit reported by the head unit takes priority."</string>
     <string name="phone_auto_connect_setting">"Auto-connect when entering the car"</string>
     <string name="phone_auto_connect_ready">"Ready to listen in standby and reconnect automatically"</string>
+    <string name="phone_compatibility_caff">"Try outbound iAP2 (compatibility)"</string>
+    <string name="phone_compatibility_caff_choose_car">"Pair the head unit in Android Bluetooth settings, then select it under Target head unit on this page."</string>
+    <string name="phone_compatibility_caff_hint">"Saved for the selected head unit and applied on the next connection. Wait for an incoming connection, then try once if the head unit exposes …caff."</string>
+    <string name="phone_compatibility_caff_scope">"Available for Generic, Motorcycle, and custom profiles. Audi and other dedicated profiles use their built-in behavior. BMW ID6 and ID7–ID8.5 keep their own fallback, and Lincoln waits for an incoming connection. If …caff is unavailable, start CarPlay from the head unit."</string>
     <string name="phone_complete_first">"Complete first: %1$s"</string>
     <string name="phone_screen_ownership_setting">"Manage video with screen ownership (experimental)"</string>
     <string name="phone_screen_ownership_hint">"Start video when the phone owns the main screen. When the head unit takes it back, release video and keep audio. Applies at the next connection."</string>

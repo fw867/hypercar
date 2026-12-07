@@ -763,9 +763,13 @@ class Iap2Bluetooth internal constructor(
                               targetAclOnline: (() -> Boolean?)?, valid: () -> Boolean) {
         val ticket = sessions.ticket() ?: return
         val id6 = profileId == HeadUnitProfiles.BMW_ID6.id
+        val compatibilityTarget = profile.compatibilityCaffTarget
+        val compatibility = compatibilityTarget != null
+        fun targetCurrent() = !compatibility || (compatibilityTarget.equals(device.address, true) &&
+            compatibilityTarget.equals(targetProvider(), true))
         fun eligible() = running && isListening && sessions.allowsOutbound(ticket) && valid() &&
             !probe.finished && !isSessionActive && lastInboundAdmission < since &&
-            (!id6 || rfcommAccepting) &&
+            (!(id6 || compatibility) || rfcommAccepting) && targetCurrent() &&
             device.bondState == BluetoothDevice.BOND_BONDED
         fun mayContinue() = eligible() && targetAclOnline?.invoke() != false
         if (!eligible()) return
@@ -777,17 +781,19 @@ class Iap2Bluetooth internal constructor(
             if (bmwProbe !== probe) {
                 cancelBmwProbe("new attempt")
                 bmwProbe = probe
-                if (!id6) {
+                if (compatibility) {
+                    logAdmission("BT-CAFF#${probe.attempt}: 兼容模式等待车机拨入 ${probe.inboundGraceMs}ms，随后只查询本轮目标的 SDP")
+                } else if (!id6) {
                     logAdmission("BT-CAFF#${probe.attempt}: stage=first_profile_sample peer=${device.address} " +
                         "classic_profiles=$profiles ctrl_ready=$ctrlReady " +
                         "dial_gate=${if (profiles.isEmpty()) "waiting_for_classic_profile" else "inbound_grace"}")
                 }
             }
-            val online = targetAclOnline?.invoke() ?: profiles.isNotEmpty()
+            val online = compatibility || (targetAclOnline?.invoke() ?: profiles.isNotEmpty())
             when (probe.poll(device.address.takeIf { online }, SystemClock.uptimeMillis(), ctrlReady)) {
                 BmwCaffProbe.Decision.WAIT -> return
                 BmwCaffProbe.Decision.ENTER_CTRL_GRACE -> {
-                    logAdmission("BT-CAFF#${probe.attempt}: 本车 Wi-Fi ctrl 已注册并监听；优先等 …cafe/ctrl，ctrl 连续就绪 ${BmwCaffProbe.CTRL_GRACE_MS}ms 或经典配置文件连续在线达到此时长后才兜底，上线至少等 ${BmwCaffProbe.NORMAL_GRACE_MS}ms（尚未收到邀请）")
+                    logAdmission("BT-CAFF#${probe.attempt}: 本车 Wi-Fi ctrl 已注册并监听；优先等 …cafe/ctrl，ctrl 连续就绪 ${BmwCaffProbe.CTRL_GRACE_MS}ms 或经典配置文件连续在线达到此时长后才兜底，上线至少等 ${probe.inboundGraceMs}ms（尚未收到邀请）")
                     return
                 }
                 BmwCaffProbe.Decision.DIAL -> Unit
@@ -797,13 +803,13 @@ class Iap2Bluetooth internal constructor(
         // ID6 needs a live SDP result. The existing ID8.5 path can consult the UUID cache
         // and still uses a secure socket which resolves the service on the target.
         val sdpStarted = SystemClock.elapsedRealtime()
-        val cacheHit = !id6 && device.uuids?.any { it.uuid == ACCESSORY_IAP2_UUID } == true
+        val cacheHit = !id6 && !compatibility && device.uuids?.any { it.uuid == ACCESSORY_IAP2_UUID } == true
         val service = if (cacheHit) "present" else freshIap2Service(device, ::mayContinue, tag)
         logAdmission("$tag: SDP result=$service source=${if (cacheHit) "uuid-cache" else "uuid-fetch"} " +
             "elapsed_ms=${SystemClock.elapsedRealtime() - sdpStarted} profiles=$profiles")
         if (!probe.recordSdp(service == "present")) return
-        val stillOnline = targetAclOnline?.invoke()
-            ?: BtProfiles.connectedNames(appContext, device.address, classicOnly = true).isNotEmpty()
+        val stillOnline = compatibility || (targetAclOnline?.invoke()
+            ?: BtProfiles.connectedNames(appContext, device.address, classicOnly = true).isNotEmpty())
         if (!mayContinue() || !stillOnline) {
             logAdmission("$tag: RFCOMM skipped; attempt superseded or target Bluetooth offline")
             probe.cancel()

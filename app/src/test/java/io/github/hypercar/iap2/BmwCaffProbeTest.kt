@@ -9,6 +9,16 @@ class BmwCaffProbeTest {
     private val extended = BmwCaffProbe.Decision.ENTER_CTRL_GRACE
     private val dial = BmwCaffProbe.Decision.DIAL
 
+    @Test fun compatibilityWaitsEightSecondsAndStopsAfterMissingSdp() {
+        val probe = BmwCaffProbe(17, inboundGraceMs = 8_000L)
+        assertEquals(wait, probe.poll("CAR", 0, false))
+        assertEquals(wait, probe.poll("CAR", 7_999, false))
+        assertEquals(dial, probe.poll("CAR", 8_000, false))
+        assertFalse(probe.recordSdp(false))
+        assertTrue(probe.finished)
+        assertEquals(wait, probe.poll("CAR", 20_000, false))
+    }
+
     @Test fun capturedCloseStaysWithDialAfterPromotion() {
         val probe = BmwCaffProbe(1)
         assertEquals(wait, probe.poll("BMW", 0, false))

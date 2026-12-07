@@ -97,7 +97,16 @@ data class HeadUnitProfile(
 
     val listing: HeadUnitListing = HeadUnitListing(),
     val translations: Map<String, HeadUnitTranslation> = emptyMap(),
+    internal val compatibilityCaffTarget: String? = null,
 ) {
+    internal val offersCompatibilityCaff: Boolean get() =
+        id == HeadUnitProfiles.GENERIC.id || id == HeadUnitProfiles.MOTORCYCLE_ID ||
+            HeadUnitProfiles.builtin.none { it.id == id }
+
+    internal fun withCompatibilityCaff(target: String?): HeadUnitProfile =
+        if (target == null || !offersCompatibilityCaff) this
+        else copy(allowOutboundIap2 = false, dropProfilesBeforeIap2 = false, compatibilityCaffTarget = target)
+
     /** Catalog copy can change under a waiting listener. Brand ID also controls BMW handoff. */
     internal fun matchesCoordinatorProfile(other: HeadUnitProfile?): Boolean {
         if (this == other) return true
