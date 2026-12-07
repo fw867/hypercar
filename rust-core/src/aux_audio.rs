@@ -75,7 +75,7 @@ pub enum Route {Mix,Independent,Drop}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NavigationOutput { Pending, Mixed, Independent }
 #[derive(Default)]
-struct Pending { epoch:u64,format:Option<(u32,u8)>,samples:VecDeque<i16>,remain:crate::audio_resample::PcmToStereo,ended:bool,failed:Option<Route>,installed_navigation:Option<crate::modes::NavigationAudioLease>,navigation_stop:Option<NavigationStop> }
+struct Pending { epoch:u64,format:Option<(u32,u8)>,samples:VecDeque<i16>,remain:crate::audio_resample::PcmToStereo,ended:bool,failed:Option<Route>,installed_navigation:Option<crate::modes::NavigationAudioLease>,navigation_stop:Option<NavigationStop>,route_ended:bool }
 
 const CARWITH_NAVIGATION_HOLD: Duration = Duration::from_millis(150);
 const NAVIGATION_RELEASE_DELAY: Duration = Duration::from_millis(300);
@@ -165,7 +165,8 @@ impl Input {
             && pending.failed.is_none()
         {
             if !pending.ended { return; }
-            if let Some(stopped) = pending.navigation_stop.as_mut().filter(|stop| stop.can_resume()) {
+            if let Some(stopped) = (!pending.route_ended).then_some(&mut pending.navigation_stop)
+                .and_then(Option::as_mut).filter(|stop| stop.can_resume()) {
                 stopped.next_init = true;
                 return;
             }
@@ -187,6 +188,7 @@ impl Input {
         let mut pending=self.lanes[index(kind)].lock();
         if pending.format!=Some((rate,channels)) || data.len()%(usize::from(channels.max(1))*2)!=0 {return Route::Drop;}
         if pending.ended {
+            if pending.route_ended { return Route::Drop; }
             let retain = kind == Kind::Navigation && self.retain_navigation && self.route(kind, &pending) == Route::Independent;
             let Some(stopped) = pending.navigation_stop.as_ref().filter(|stop| (retain || stop.next_init) && !data.is_empty())
                 else { return Route::Drop; };
@@ -258,6 +260,15 @@ impl Input {
             self.replace_input(Kind::Navigation, &mut pending, None);
         } else {
             self.stop(Kind::Navigation);
+        }
+    }
+
+    pub(crate) fn end_navigation_route(&self) {
+        let kind = Kind::Navigation;
+        let mut pending = self.lanes[index(kind)].lock();
+        if self.retain_navigation && pending.format.is_some() && self.route(kind, &pending) == Route::Independent {
+            pending.route_ended = true;
+            self.wake.notify_waiters();
         }
     }
     pub fn independent(&self,kind:Kind)->bool {self.route(kind,&self.lanes[index(kind)].lock())==Route::Independent}
@@ -952,6 +963,7 @@ struct Active {
     stream_id: i64,
     navigation_gain: Option<NavigationGain>,
     retained_gain: Option<NavigationGain>,
+    pending_duck: Option<crate::aux_setup::PendingDuck>,
 }
 
 impl Active {
@@ -973,13 +985,13 @@ fn needs_receiver_duck(modes: &crate::modes::Modes) -> bool {
 
 impl NavigationGain {
     fn follow_prompts(session: Arc<Session>, grant: NavigationAudioGrant,
-        playback: watch::Sender<NavigationPlayback>) -> Self {
+        playback: watch::Sender<NavigationPlayback>, initial_duck: Option<Arc<AtomicBool>>) -> Self {
         let (mut alive, lifetime) = oneshot::channel();
         let pcm_ready = Arc::new(AtomicBool::new(true));
         let can_send_pcm = pcm_ready.clone();
         let worker = crate::callback_context::spawn(async move {
             let mut phases = playback.subscribe();
-            let mut ducked = true; // The initial duck was sent before SETUP.
+            let mut ducked = true;
             let mut restore_owed = true;
             let mut failed_restore = None;
             loop {
@@ -1015,8 +1027,9 @@ impl NavigationGain {
                                     let current = playback.borrow();
                                     (*current == phase).then(|| grant.while_current_prompt(|| {
                                         let result = write();
-                                        if !duck && matches!(result, Ok(bytes) if bytes > 0) {
-                                            can_send_pcm.store(false, Ordering::Release);
+                                        if matches!(result, Ok(bytes) if bytes > 0) {
+                                            if let Some(initial) = &initial_duck { initial.store(true, Ordering::Release); }
+                                            if !duck { can_send_pcm.store(false, Ordering::Release); }
                                         }
                                         result
                                     })).flatten()
@@ -1084,7 +1097,7 @@ impl NavigationGain {
         Self { lifetime, worker, pcm_ready: Some(pcm_ready) }
     }
 
-    fn track(session: Arc<Session>, grant: NavigationAudioGrant, mut receiver_ducked: bool) -> Self {
+    fn track(session: Arc<Session>, grant: NavigationAudioGrant, mut receiver_ducked: bool, initial_duck: Option<Arc<AtomicBool>>) -> Self {
         let (mut alive, lifetime) = oneshot::channel();
         let worker = crate::callback_context::spawn(async move {
             let control = &session.control;
@@ -1098,7 +1111,13 @@ impl NavigationGain {
                 if let Some(duck) = desired.filter(|desired| *desired != receiver_ducked) {
                     let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| grant.while_valid_if(
                         |modes| modes.phone_entity() == 0 && needs_receiver_duck(modes) == duck,
-                        || grant.while_current_prompt(write)).flatten();
+                        || grant.while_current_prompt(|| {
+                            let result = write();
+                            if matches!(result, Ok(bytes) if bytes > 0) {
+                                if let Some(initial) = &initial_duck { initial.store(true, Ordering::Release); }
+                            }
+                            result
+                        })).flatten();
                     let media_type = session.media_codec.lock().map(AudioCodec::stream_type);
                     let restore = crate::aux_setup::VolumeRestore::for_session(&session.params, Kind::Navigation, media_type);
                     let cancel = async {
@@ -1891,7 +1910,7 @@ impl Cleanup {
                 .with_box_navigation(box_navigation)
                 .with_retained_navigation(self.retained_navigation)
                 .with_phone_gain(self.phone_handles_gain);
-            let box_call_epochs = if box_navigation && !self.retained_navigation && !stopping {
+            let box_call_epochs = if box_navigation && !self.retained_navigation && !stopping && !self.close_state.no_duck {
                 let modes = session.resource.modes.lock();
                 (modes.phone_entity() == 0).then(|| modes.call_audio_epochs())
             } else { None };
@@ -2002,13 +2021,13 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
     let receiver_duck = (navigation.is_some() && !retained_navigation && session.params.head_unit_profile == "bmw_id85" && !box_navigation)
         .then(|| needs_receiver_duck(&session.resource.modes.lock()));
     cleanup.phone_handles_gain = receiver_duck == Some(false);
-    let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| navigation.and_then(|grant| {
+    let check = |write: &mut dyn FnMut() -> std::io::Result<usize>, owns_gain: bool| navigation.and_then(|grant| {
         let mut write_prompt = || grant.while_valid_if(
             |modes| (!retained_navigation || modes.phone_entity() == 0)
                 && receiver_duck.is_none_or(|duck| duck == needs_receiver_duck(modes)),
             || grant.while_current_prompt(|| {
                 let result = write();
-                if matches!(result, Ok(bytes) if bytes > 0) {
+                if owns_gain && matches!(result, Ok(bytes) if bytes > 0) {
                     grant.gain_prompt.send_if_modified(|current| {
                         if *current == epoch { return false; }
                         *current = epoch;
@@ -2019,7 +2038,9 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
             })).flatten();
         if retained_navigation { stop.with_call_idle(write_prompt) } else { write_prompt() }
     });
-    let check = navigation.map(|_| &check as crate::rtsp::CheckedWrite<'_>);
+    let setup_check = |write: &mut dyn FnMut() -> std::io::Result<usize>| check(write, cleanup.phone_handles_gain);
+    let duck_check = |write: &mut dyn FnMut() -> std::io::Result<usize>| check(write, true);
+    let checks = navigation.map(|_| crate::aux_setup::NavigationWriteChecks { setup: &setup_check, duck: &duck_check });
     let cancel = async {
         match navigation {
             Some(grant) => grant.wait_for_prompt_end().await,
@@ -2031,8 +2052,8 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
         .with_box_navigation(box_navigation)
         .with_retained_navigation(retained_navigation)
         .with_phone_gain(cleanup.phone_handles_gain);
-    match crate::aux_setup::open(&session.control,&session.factory,&session.params,&session.shared,&session.info,kind,check,restore,cancel).await {
-        Ok((mut output, stream_id))=>{
+    match crate::aux_setup::open(&session.control,&session.factory,&session.params,&session.shared,&session.info,kind,checks,restore,cancel).await {
+        Ok((mut output, stream_id, pending_duck))=>{
             if !lease.valid(session) {
                 drop(output);cleanup.close=true;
                 cleanup.run(kind,session,commands,allocated,false).await;
@@ -2048,11 +2069,12 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
             // Ownership of cleanup moves to Active only after the stream is usable.
             cleanup.lease = None;
             let restore_media = std::mem::take(&mut cleanup.restore);
+            let initial_duck = pending_duck.as_ref().map(|pending| pending.superseded.clone());
             let navigation_gain = receiver_duck.zip(navigation).map(|(ducked, grant)|
-                NavigationGain::track(session.clone(), grant.clone(), ducked));
+                NavigationGain::track(session.clone(), grant.clone(), ducked, initial_duck.clone()));
             let retained_gain = navigation.filter(|_| retained_navigation)
-                .map(|grant| NavigationGain::follow_prompts(session.clone(), grant.clone(), input.navigation_playback.clone()));
-            Ok(Active { output, lease, restore_media, stream_id, navigation_gain, retained_gain })
+                .map(|grant| NavigationGain::follow_prompts(session.clone(), grant.clone(), input.navigation_playback.clone(), initial_duck));
+            Ok(Active { output, lease, restore_media, stream_id, navigation_gain, retained_gain, pending_duck })
         }
         Err(error)=>{
             cleanup.close=!error.cleanup_confirmed;
@@ -2181,13 +2203,16 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
             continue;
         }
         if awaiting_native_take() { continue; }
-        if let Some(current)=active.as_ref() {
+        if let Some(current)=active.as_mut() {
+            let late_duck = current.pending_duck.as_ref().and_then(|pending| pending.poll(&session.control));
+            if late_duck.is_some() { current.pending_duck = None; }
             let lease_valid = current.lease.valid(&session);
             let (epoch, stale, idle, gain_failed, close) = {
                 let mut lane = input.lanes[index(kind)].lock();
                 let stale = lane.epoch != handled || !lease_valid;
-                let drained = lane.ended && lane.samples.is_empty()
+                let tail_empty = lane.samples.is_empty()
                     && !current.output.navigation_eld.as_ref().is_some_and(|eld| eld.overlap_pending());
+                let drained = lane.ended && tail_empty;
                 let idle = !(kind == Kind::Navigation && session.box_navigation)
                     && lane.navigation_stop.is_none() && lane.samples.is_empty()
                     && last_data.elapsed() > Duration::from_secs(5);
@@ -2207,8 +2232,13 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                         now < *stop.deadline.get_or_insert(now + CARWITH_NAVIGATION_HOLD)
                     })
                 } else { false };
+                let late_rejected = !stale && late_duck == Some(true);
                 let gain_failed = retain_navigation && !stale && input.navigation_playback.borrow().gain_failed;
-                let close = stale || idle || gain_failed || (drained && !waiting);
+                let end_drained = retain_navigation && lane.route_ended && tail_empty &&
+                    (lane.ended || last_data.elapsed() >= Duration::from_secs(1));
+                let retire_route = end_drained && !stale && !gain_failed && !late_rejected;
+                let close = stale || idle || gain_failed || late_rejected || retire_route || (drained && !waiting);
+                let epoch = lane.epoch;
                 if close && lane.epoch == handled {
                     // Commit the close under the same lock that admits new PCM.
                     lane.installed_navigation = None;
@@ -2217,8 +2247,12 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                             stopped.deadline = Some(tokio::time::Instant::now());
                         }
                     }
+                    if retire_route {
+                        input.replace_input(kind, &mut lane, None);
+                        crate::emit_log("AUX-AUDIO: route ended; drained type 101");
+                    }
                 }
-                (lane.epoch, stale, idle, gain_failed && !lane.ended, close)
+                (epoch, stale, idle, late_rejected || gain_failed && !lane.ended, close)
             };
             if close {
                 let idle_navigation = match &current.lease {

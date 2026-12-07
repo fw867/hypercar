@@ -571,7 +571,8 @@ pub(crate) enum FeedbackFailure { Timeout, Rejected, EmptyServerError }
 #[derive(Clone, Copy)]
 enum RequestPurpose<'a> {
     Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure), BluetoothHandoff,
-    InstrumentSetup(&'a LateInstrumentSetup), Metrics, RealtimeFlush, CheckedModes(ModeWriteCondition<'a>),
+    InstrumentSetup(&'a DeferredReply), NavigationDuck(&'a DeferredReply),
+    Metrics, RealtimeFlush, CheckedModes(ModeWriteCondition<'a>),
 }
 
 type ModeWriteCondition<'a> = &'a (dyn Fn(&crate::modes::Modes) -> bool + Sync);
@@ -711,20 +712,25 @@ impl Drop for TransactionGuard<'_> {
 
 type ReplyReceiver = oneshot::Receiver<(RtspMessage, Option<Vec<u8>>)>;
 
-/// At most one per occupied instrument allocation. Dropping its owner removes
-/// the original CSeq before the display can be assigned to another stream.
-pub(crate) struct LateInstrumentSetup {
+/// Dropping the allocation's reply handle removes its original CSeq.
+pub(crate) struct DeferredReply {
     pending: PendingMap,
     reply: Mutex<Option<(i32, ReplyReceiver)>>,
 }
 
-impl LateInstrumentSetup {
+impl DeferredReply {
     pub(crate) fn received(&self) -> bool {
         self.reply.lock().as_mut().is_some_and(|(_, reply)| reply.try_recv().is_ok())
     }
+
+    pub(crate) fn take_reply(&self) -> Option<RtspMessage> {
+        self.reply.lock().as_mut()?.1.try_recv().ok().map(|(message, _)| message)
+    }
+
+    pub(crate) fn pending(&self) -> bool { self.reply.lock().is_some() }
 }
 
-impl Drop for LateInstrumentSetup {
+impl Drop for DeferredReply {
     fn drop(&mut self) {
         if let Some((cseq, _)) = self.reply.get_mut().take() { self.pending.lock().remove(&cseq); }
     }
@@ -1129,12 +1135,12 @@ impl RtspChannel {
     pub(crate) const SCREEN_SETUP_TIMEOUT: Duration = Duration::from_secs(8);
     const INSTRUMENT_LATE_REPLY_GRACE: Duration = Duration::from_secs(1);
 
-    pub(crate) fn instrument_setup_reply(&self) -> LateInstrumentSetup {
-        LateInstrumentSetup { pending: self.pending.clone(), reply: Mutex::new(None) }
+    pub(crate) fn deferred_reply(&self) -> DeferredReply {
+        DeferredReply { pending: self.pending.clone(), reply: Mutex::new(None) }
     }
 
     pub(crate) async fn screen_setup_while(&self, body: &[u8], check: CheckedWrite<'_>,
-        late: Option<&LateInstrumentSetup>) -> Result<Option<RtspMessage>, RequestError> {
+        late: Option<&DeferredReply>) -> Result<Option<RtspMessage>, RequestError> {
         let path = self.session_uri.get().map_or("/", |uri| uri.as_str());
         let purpose = late.map_or(RequestPurpose::Ordinary, RequestPurpose::InstrumentSetup);
         match self.request_resolved("SETUP", path, body, "application/x-apple-binary-plist", &[],
@@ -1185,10 +1191,23 @@ impl RtspChannel {
         self.request_plist_until("POST", "/command", body, timeout, check, cancel, written_signal).await.0
     }
 
+    pub(crate) async fn navigation_duck(&self, body: &[u8], timeout: Duration, check: CheckedWrite<'_>,
+        cancel: impl std::future::Future<Output = ()>, late: &DeferredReply) -> Result<RtspMessage, RequestError> {
+        self.request_plist_with_purpose("POST", "/command", body, timeout, check, cancel, None,
+            RequestPurpose::NavigationDuck(late)).await.0
+    }
+
     /// Cancel a pending reply without truncating a request that has already started writing.
     pub(crate) async fn request_plist_until(&self, method: &str, path: &str, body: &[u8], timeout: Duration,
         check: CheckedWrite<'_>, cancel: impl std::future::Future<Output = ()>,
         written_signal: Option<oneshot::Sender<()>>) -> (Result<RtspMessage, RequestError>, bool) {
+        self.request_plist_with_purpose(method, path, body, timeout, check, cancel, written_signal,
+            RequestPurpose::Ordinary).await
+    }
+
+    async fn request_plist_with_purpose(&self, method: &str, path: &str, body: &[u8], timeout: Duration,
+        check: CheckedWrite<'_>, cancel: impl std::future::Future<Output = ()>,
+        written_signal: Option<oneshot::Sender<()>>, purpose: RequestPurpose<'_>) -> (Result<RtspMessage, RequestError>, bool) {
         let started = AtomicBool::new(false);
         let track_first_write = |write: &mut dyn FnMut() -> io::Result<usize>| check(&mut || {
             let result = write();
@@ -1197,7 +1216,7 @@ impl RtspChannel {
         });
         let (written, mut write_finished) = oneshot::channel();
         let request = self.request_resolved(method, path, body, "application/x-apple-binary-plist", &[],
-            timeout, Some(written), RequestPurpose::Ordinary, Some(&track_first_write));
+            timeout, Some(written), purpose, Some(&track_first_write));
         tokio::pin!(request, cancel);
         let result = tokio::select! {
             biased;
@@ -1456,7 +1475,15 @@ impl RtspChannel {
                 self.trace_id, plaintext_bytes, started.elapsed().as_millis()));
         }
         let mut rx = rx;
-        let reply = match (tokio::time::timeout_at(deadline, &mut rx).await, purpose) {
+        let reply_deadline = if matches!(purpose, RequestPurpose::NavigationDuck(_)) {
+            deadline.min(tokio::time::Instant::now() + Duration::from_millis(100))
+        } else { deadline };
+        let reply = match (tokio::time::timeout_at(reply_deadline, &mut rx).await, purpose) {
+            (Err(error), RequestPurpose::NavigationDuck(late)) => {
+                *late.reply.lock() = Some((cseq, rx));
+                transaction.retain_reply = true;
+                Err(error)
+            }
             (Err(_), RequestPurpose::InstrumentSetup(late)) => {
                 // Keep the original CSeq briefly. After the grace period the screen
                 // worker owns recovery and must retire this allocation before reuse.

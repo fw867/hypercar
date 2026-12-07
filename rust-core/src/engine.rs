@@ -55,6 +55,7 @@ pub enum SourceEvent {
     VoiceAudioData { rate:u32, channels:u8, data:Vec<u8> },
     VoiceAudioStop,
     ResetNavigationAudio,
+    NavigationRouteEnded,
     AuxFallback { kind:crate::aux_setup::Kind, samples:Vec<i16> },
     /// 音频流停止。
     AudioStop { tts: bool },
@@ -357,7 +358,12 @@ pub async fn run_engine(
                             CarLifeEvent::NavigationReplay(replay) => {
                                 replay.with_current(|update, sampled_at| crate::emit_carwith_navigation(navigation_token, Some(update), false, Some(sampled_at)));
                             }
-                            CarLifeEvent::Navigation(update) => crate::emit_carwith_navigation(navigation_token, update.as_ref(), false, None),
+                            CarLifeEvent::Navigation(update) => {
+                                if update.as_ref().is_some_and(|update| update.action == 3) {
+                                    let _ = atx.send(SourceEvent::NavigationRouteEnded);
+                                }
+                                crate::emit_carwith_navigation(navigation_token, update.as_ref(), false, None);
+                            }
                             CarLifeEvent::VideoFrame { pts_us, data } => {
                                 let _ = vtx.send(SourceEvent::VideoFrameTagged { pts_us, data, codec:crate::video_format::VideoCodec::H264, origin });
                             }
@@ -494,6 +500,7 @@ pub async fn run_engine(
                                     | SourceEvent::VoiceAudioData { .. }
                                     | SourceEvent::VoiceAudioStop
                                     | SourceEvent::ResetNavigationAudio
+                                    | SourceEvent::NavigationRouteEnded
                                     | SourceEvent::AuxFallback{..}
                                     | SourceEvent::AudioStop { .. }
                                     | SourceEvent::AudioData { .. }
@@ -1154,6 +1161,7 @@ async fn audio_pump(
                         auxiliary.stop(crate::aux_setup::Kind::Navigation);
                     }
                 }
+                Some(SourceEvent::NavigationRouteEnded) => auxiliary.end_navigation_route(),
                 Some(SourceEvent::AudioStop { tts: false }) => {
                     clock_source_epoch=clock_source_epoch.wrapping_add(1);
                     clock_source_changed_ns = crate::timing::monotonic_nanos();

@@ -116,21 +116,29 @@ impl Display {
     }
 
     fn candidates(info: &Value) -> Vec<Self> {
-        let Some(displays) = info.get("displays").and_then(Value::as_array) else { return Vec::new(); };
-        if !displays.iter().any(|d| matches!(kind(d), Some(110 | 0)) && uuid_text(d.get("uuid")).is_some()) {
-            return Vec::new();
-        }
-        displays.iter().filter(|d| kind(d) == Some(111)).filter_map(|d| Self::parse(info, displays, d)).collect()
+        Self::inspect_candidates(info, |_, _, _| {})
     }
 
-    fn parse(info: &Value, displays: &[Value], d: &Value) -> Option<Self> {
-        let uuid = uuid_text(d.get("uuid"))?;
-        if same_uuid(&uuid, BMW_STAGE_UUID) || uuid::Uuid::parse_str(&uuid).ok()?.is_nil()
-            || displays.iter().filter(|d| uuid_text(d.get("uuid")).is_some_and(|s| same_uuid(&s, &uuid))).count() != 1 {
-            return None;
+    fn inspect_candidates(info: &Value, mut inspect: impl FnMut(usize, &Value, Result<&Self, &str>)) -> Vec<Self> {
+        let Some(displays) = info.get("displays").and_then(Value::as_array) else { return Vec::new(); };
+        let has_main = displays.iter().any(|d| matches!(kind(d), Some(110 | 0)) && uuid_text(d.get("uuid")).is_some());
+        displays.iter().filter(|d| kind(d) == Some(111)).enumerate().filter_map(|(index, d)| {
+            let candidate = if has_main { Self::parse(info, displays, d) } else { Err("main_display_uuid_unavailable") };
+            inspect(index, d, candidate.as_ref().map_err(|reason| *reason));
+            candidate.ok()
+        }).collect()
+    }
+
+    fn parse(info: &Value, displays: &[Value], d: &Value) -> Result<Self, &'static str> {
+        let uuid = uuid_text(d.get("uuid")).ok_or("uuid_unavailable")?;
+        if same_uuid(&uuid, BMW_STAGE_UUID) { return Err("bmw_stage"); }
+        if uuid::Uuid::parse_str(&uuid).map_err(|_| "uuid_invalid")?.is_nil() { return Err("uuid_nil"); }
+        if displays.iter().filter(|d| uuid_text(d.get("uuid")).is_some_and(|s| same_uuid(&s, &uuid))).count() != 1 {
+            return Err("uuid_duplicate");
         }
-        let (w, h) = (d.get("widthPixels")?.as_int()?, d.get("heightPixels")?.as_int()?);
-        if !(64..=16384).contains(&w) || !(48..=16384).contains(&h) { return None; }
+        let w = d.get("widthPixels").and_then(Value::as_int).ok_or("width_pixels_unavailable")?;
+        let h = d.get("heightPixels").and_then(Value::as_int).ok_or("height_pixels_unavailable")?;
+        if !(64..=16384).contains(&w) || !(48..=16384).contains(&h) { return Err("dimensions_out_of_range"); }
         // The canvas stays constant while the receiver selects another declared viewport.
         let scale = (960.0 / w as f64).min(540.0 / h as f64).min(1.0);
         let width = ((w as f64 * scale) as i32 / 16) * 16;
@@ -143,41 +151,49 @@ impl Display {
             (x >= 0 && y >= 0 && rw > 0 && rh > 0 && rw <= w && rh <= h && x <= w-rw && y <= h-rh).then_some(box_)
         };
         let scaled_safe = |view: &Value| {
-            if view.get("displayUUID").is_some() && !uuid_text(view.get("displayUUID")).is_some_and(|s| same_uuid(&s,&uuid)) { return None; }
-            let mut effective = rect(view)?;
+            if view.get("displayUUID").is_some() && !uuid_text(view.get("displayUUID")).is_some_and(|s| same_uuid(&s,&uuid)) {
+                return Err("initial_view_uuid_mismatch");
+            }
+            let mut effective = rect(view).ok_or("initial_view_invalid_rect")?;
             if let Some(raw) = view.get("safeArea") {
-                let safe = rect(raw)?;
+                let safe = rect(raw).ok_or("initial_view_invalid_safe_area_rect")?;
                 if safe[0] < effective[0] || safe[1] < effective[1] || safe[0]+safe[2] > effective[0]+effective[2]
-                    || safe[1]+safe[3] > effective[1]+effective[3] { return None; }
+                    || safe[1]+safe[3] > effective[1]+effective[3] { return Err("initial_view_safe_area_outside_view"); }
                 effective = safe;
             }
             let [x,y,rw,rh] = effective;
             let left = ((x * width as i64 + w - 1)/w) as i32;
             let top = ((y * height as i64 + h - 1)/h) as i32;
             let safe = [left,top,((x+rw)*width as i64/w) as i32-left,((y+rh)*height as i64/h) as i32-top];
-            (safe[2] >= 64 && safe[3] >= 48).then_some(safe)
+            (safe[2] >= 64 && safe[3] >= 48).then_some(safe).ok_or("initial_view_scaled_area_too_small")
         };
-        let view_areas: Vec<_> = match d.get("viewAreas") {
-            Some(areas) => areas.as_array()?.iter().map(scaled_safe).collect(),
+        let areas: Vec<_> = match d.get("viewAreas") {
+            Some(areas) => areas.as_array().ok_or("view_areas_invalid_type")?.iter().map(scaled_safe).collect(),
             None => Vec::new(),
         };
         let safe = match d.get("initialViewArea") {
-            Some(value) if view_areas.is_empty() && value.as_int() == Some(0) => [0,0,width,height],
-            Some(value) => (*view_areas.get(usize::try_from(value.as_int()?).ok()?)?)?,
-            None if view_areas.is_empty() => [0,0,width,height],
-            None => view_areas.iter().find_map(|area| *area)?,
+            Some(value) if areas.is_empty() && value.as_int() == Some(0) => [0,0,width,height],
+            Some(value) => {
+                let index = value.as_int().and_then(|index| usize::try_from(index).ok())
+                    .ok_or("initial_view_index_invalid")?;
+                (*areas.get(index).ok_or("initial_view_index_out_of_range")?)?
+            }
+            None if areas.is_empty() => [0,0,width,height],
+            None => areas.iter().find_map(|area| area.ok()).ok_or("no_valid_view_area")?,
         };
-        let mut urls = d.as_dict()?.iter().filter(|(key, _)| key.as_str() == Some("initialURL"));
+        let mut urls = d.as_dict().ok_or("display_invalid_type")?.iter()
+            .filter(|(key, _)| key.as_str() == Some("initialURL"));
         let initial_map = urls.next().and_then(|(_, value)| value.as_str()).and_then(map_url_options)
             .filter(|_| urls.next().is_none());
         let suggest_url = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
             .and_then(|urls| urls.iter().filter_map(Value::as_str).find(|url| map_url_options(url).is_some()))
             .map(str::to_owned);
-        (safe[2]>=64 && safe[3]>=48).then_some(Self {
-            uuid, width, height, safe, view_areas, initial_appearance: crate::receiver_ui::declared_appearance(d),
+        (safe[2]>=64 && safe[3]>=48).then(|| Self {
+            uuid, width, height, safe, view_areas: areas.into_iter().map(Result::ok).collect(),
+            initial_appearance: crate::receiver_ui::declared_appearance(d),
             encoder_fps: airplay::display_max_fps(d).unwrap_or(2).min(2) as i32,
             initial_map, suggest_urls: suggest_url.into_iter().collect(), bmw_instrument: false,
-        })
+        }).ok_or("scaled_area_too_small")
     }
 
     pub(crate) fn source_available(&self) -> bool {
@@ -185,6 +201,51 @@ impl Display {
         crate::with_env(|env| env.call_method(bridge.as_obj(),"clusterMapAvailable","(II)Z",
             &[self.width.into(), self.height.into()])?.z()).unwrap_or(false)
     }
+}
+
+fn candidate_diagnostic(index: usize, display: &Value, candidate: Result<&Display, &str>) -> String {
+    fn number(value: Option<&Value>) -> String {
+        match value {
+            Some(value) => value.as_int().map_or_else(|| "invalid".into(), |number| number.to_string()),
+            None => "absent".into(),
+        }
+    }
+    fn rectangle(value: &Value) -> String {
+        if value.as_dict().is_none() { return "invalid".into(); }
+        let [x, y, w, h] = ["originXPixels", "originYPixels", "widthPixels", "heightPixels"]
+            .map(|key| number(value.get(key)));
+        format!("({x},{y},{w},{h})")
+    }
+    let uuid_field = match display.get("uuid") {
+        Some(Value::String(_)) => "string",
+        Some(Value::Data(bytes)) if bytes.len() == 16 => "bytes16",
+        Some(Value::Data(_)) => "invalid_bytes",
+        Some(Value::Int(_)) => "integer",
+        Some(_) => "invalid",
+        None => "absent",
+    };
+    let initial = display.get("initialViewArea");
+    let raw_areas = display.get("viewAreas");
+    let areas = raw_areas.and_then(Value::as_array);
+    let view_count = match areas {
+        Some(areas) => areas.len().to_string(),
+        None if raw_areas.is_some() => "invalid".into(),
+        None => "absent".into(),
+    };
+    let mut line = format!("type111[{index}] uuid_field={uuid_field} widthPixels={} heightPixels={} initialViewArea={} viewAreas={view_count}",
+        number(display.get("widthPixels")), number(display.get("heightPixels")), number(initial));
+    // Use the selected view when supplied. Bound output and never dump raw plist strings.
+    let view_index = initial.and_then(Value::as_int).and_then(|index| usize::try_from(index).ok()).unwrap_or(0);
+    if let Some(view) = areas.and_then(|areas| areas.get(view_index)) {
+        let safe = view.get("safeArea").map_or_else(|| "absent".into(), rectangle);
+        line.push_str(&format!(" view[{view_index}]={} safeArea={safe}", rectangle(view)));
+    }
+    match candidate {
+        Ok(display) => line.push_str(&format!(" candidate=valid canvas={}x{} initial_map={} suggest_urls={}",
+            display.width, display.height, display.initial_map.is_some(), display.suggest_urls.len())),
+        Err(reason) => line.push_str(&format!(" rejected={reason}")),
+    }
+    line
 }
 
 /// The initial SETUP advertises what the phone can produce. Only the receiver's
@@ -247,9 +308,31 @@ impl Offer {
         !(airplay::is_diplay_receiver(info) || declares_diplay_displays(info))
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve(&self, info: &Value, reply: &Value) -> Option<Vec<Display>> {
-        if !alt_screen_enabled(reply) { return None; }
-        let mut displays = Display::candidates(info);
+        self.resolve_with_diagnostics(info, reply, |_| {})
+    }
+
+    pub(crate) fn resolve_with_diagnostics(&self, info: &Value, reply: &Value, mut trace: impl FnMut(String)) -> Option<Vec<Display>> {
+        if !alt_screen_enabled(reply) {
+            trace("rejected=peer_did_not_enable_alt_screen".into());
+            return None;
+        }
+        let mut aux_count = 0;
+        let mut displays = Display::inspect_candidates(info, |index, raw, candidate| {
+            aux_count += 1;
+            if index < 4 { trace(candidate_diagnostic(index, raw, candidate)); }
+        });
+        if aux_count == 0 {
+            let reason = match info.get("displays") {
+                None => "displays_absent",
+                Some(value) if value.as_array().is_none() => "displays_invalid_type",
+                Some(_) => "no_type111_display",
+            };
+            trace(format!("rejected={reason}"));
+        } else if aux_count > 4 {
+            trace(format!("type111_count={aux_count} detail_limit=4 valid_candidates={}", displays.len()));
+        }
         // An authenticated IC declaration selects MGU firmware behavior. Other
         // receivers under the same profile use their own declared map and UUID.
         let keeps_early_target = !matches!(self, Self::Declared(early) if !same_uuid(&early.uuid, BMW_IC_UUID));
@@ -277,6 +360,7 @@ impl Offer {
             }
             crate::emit_log(&format!("CLUSTER: authenticated IC uuid={BMW_IC_UUID} confirmed={} firmware_map_suggestion={} stage_session=unsupported",
                 !displays.is_empty(), !displays.is_empty() && use_firmware_url));
+            if displays.is_empty() { trace("rejected=bmw_instrument_candidate_missing".into()); }
             return (!displays.is_empty()).then_some(displays);
         }
         // Multiple declared targets must wait for the receiver's UUID, even if only one
@@ -286,8 +370,20 @@ impl Offer {
         if multiple {
             for display in &mut displays { display.initial_map = None; }
         } else if let Self::Declared(early) = self {
-            displays.retain(|display| same_uuid(&early.uuid, &display.uuid) && (early.width, early.height) == (display.width, display.height)
-                && (early.safe == display.safe || early.view_areas == display.view_areas));
+            displays.retain(|display| {
+                let rejection = if !same_uuid(&early.uuid, &display.uuid) {
+                    "early_display_uuid_mismatch"
+                } else if (early.width, early.height) != (display.width, display.height) {
+                    "early_display_canvas_mismatch"
+                } else if early.safe != display.safe && early.view_areas != display.view_areas {
+                    "early_display_view_mismatch"
+                } else {
+                    return true;
+                };
+                trace(format!("rejected={rejection} early_canvas={}x{} session_canvas={}x{}",
+                    early.width, early.height, display.width, display.height));
+                false
+            });
         }
         (!displays.is_empty()).then_some(displays)
     }
@@ -820,14 +916,18 @@ impl Commands {
             .filter(|d| kind(d)==Some(111)).filter_map(|d| uuid_text(d.get("uuid")))
             .filter(|id| !same_uuid(id, &session.uuid)).collect();
         let enabled = alt_screen_enabled(reply);
-        let displays: Vec<_> = session.control.cluster_display.get().into_iter().flatten().filter(|d|
-            enabled && ids.iter().any(|id| same_uuid(id, &d.uuid)) && available(d)
-        ).cloned().collect();
+        let mut matched_displays = 0;
+        let confirmed_displays = session.control.cluster_display.get().map_or(0, Vec::len);
+        let displays: Vec<_> = session.control.cluster_display.get().into_iter().flatten().filter(|d| {
+            if !enabled || !ids.iter().any(|id| same_uuid(id, &d.uuid)) { return false; }
+            matched_displays += 1;
+            available(d)
+        }).cloned().collect();
         let initial_display = (ids.len() == 1 && displays.len() == 1).then(|| &displays[0]);
         let initial_map = initial_display.and_then(|d| d.initial_map);
         let suggestion_url = displays.iter().any(|display| !display.suggest_urls.is_empty());
-        crate::emit_log(&format!("CLUSTER: /info type111_ids={} peer_enabled={} request_listener={} initial_map={} suggestion_url={suggestion_url}",
-            ids.len(),enabled,!displays.is_empty(),initial_map.is_some()));
+        crate::emit_log(&format!("CLUSTER: /info type111_ids={} peer_enabled={} request_listener={} initial_map={} suggestion_url={suggestion_url} confirmed_displays={confirmed_displays} matched_displays={matched_displays} source_ready_displays={}",
+            ids.len(),enabled,!displays.is_empty(),initial_map.is_some(),displays.len()));
         let ingress = session.control.cluster_ingress();
         if !displays.is_empty() {
             // A BMW IC can stop before its first showUI, even when /info also lists Stage.
@@ -914,7 +1014,7 @@ struct Cleanup {
 
 struct RetiredStream {
     connection: i64,
-    late_setup: Option<crate::rtsp::LateInstrumentSetup>,
+    late_setup: Option<crate::rtsp::DeferredReply>,
     recover_after_timeout: bool,
     sender_until_teardown: Option<Box<ScreenSender>>,
 }
@@ -1552,7 +1652,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
     // An issued SETUP may allocate after the display's first-IDR window closes.
     // Keep its CSeq alive for the reply, then retire that exact allocation without dialing it.
     let bmw_instrument = same_uuid(&display.uuid, BMW_IC_UUID);
-    let late_setup = bmw_instrument.then(|| session.control.instrument_setup_reply());
+    let late_setup = bmw_instrument.then(|| session.control.deferred_reply());
     let setup_reply_deadline = Instant::now() + crate::rtsp::RtspChannel::SCREEN_SETUP_TIMEOUT;
     let response = match session.control.screen_setup_while(&stream_body(&display.uuid,Some(conn)), &check,
         late_setup.as_ref()).await {
@@ -1828,6 +1928,50 @@ mod tests {
             ("widthPixels",Value::int(1280)),("heightPixels",Value::int(720))])
     }
     fn aux() -> Display { declared(vec![display(111,AUX),display(110,MAIN)]).unwrap() }
+
+    #[test]
+    fn session_info_diagnostic_identifies_an_invalid_selected_view_and_redacts_uuid() {
+        let mut aux = display(111, AUX);
+        let Value::Dict(fields) = &mut aux else { unreachable!() };
+        fields.extend([
+            (Value::str("viewAreas"), Value::array(vec![Value::dict(vec![
+                ("originXPixels", Value::int(0)),
+                ("originYPixels", Value::int(0)),
+                ("widthPixels", Value::int(1280)),
+                ("heightPixels", Value::int(720)),
+                ("safeArea", Value::dict(vec![
+                    ("originXPixels", Value::int(100)),
+                    ("widthPixels", Value::int(1280)),
+                    ("heightPixels", Value::int(720)),
+                ])),
+            ])])),
+            (Value::str("initialViewArea"), Value::int(0)),
+        ]);
+        let info = Value::dict(vec![("displays", Value::array(vec![display(110, MAIN), aux]))]);
+        let mut logs = Vec::new();
+        let selected = Offer::AwaitingDisplays.resolve_with_diagnostics(&info, &accepted_alt_screen(), |line| logs.push(line));
+        assert!(selected.is_none());
+        let diagnostic = logs.join("\n");
+        assert!(diagnostic.contains("rejected=initial_view_invalid_safe_area_rect"));
+        assert!(diagnostic.contains("widthPixels=1280 heightPixels=720 initialViewArea=0 viewAreas=1"));
+        assert!(diagnostic.contains("safeArea=(100,absent,1280,720)"));
+        assert!(!diagnostic.contains(MAIN));
+        assert!(!diagnostic.contains(AUX));
+    }
+
+    #[test]
+    fn session_info_diagnostic_distinguishes_early_display_mismatch_from_invalid_metadata() {
+        let info = Value::dict(vec![("displays", Value::array(vec![display(110, MAIN), display(111, AUX)]))]);
+        let mut early = aux();
+        early.width /= 2;
+        let mut logs = Vec::new();
+        let selected = Offer::Declared(early).resolve_with_diagnostics(&info, &accepted_alt_screen(), |line| logs.push(line));
+        assert!(selected.is_none());
+        let diagnostic = logs.join("\n");
+        assert!(diagnostic.contains("candidate=valid"));
+        assert!(diagnostic.contains("rejected=early_display_canvas_mismatch"));
+    }
+
     #[test]
     fn explicitly_declared_cluster_can_negotiate_under_minimal_or_other_profiles() {
         let info = Value::dict(vec![("displays",Value::array(vec![display(110,MAIN),display(111,AUX)]))]);

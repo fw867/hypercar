@@ -4664,7 +4664,9 @@ async fn setup_and_read_info(
     if let Some(offer) = cluster.filter(|_| cluster_offered) {
         let deferred = matches!(offer, crate::cluster_screen::Offer::AwaitingDisplays | crate::cluster_screen::Offer::BmwInstrument);
         if info_source == "session_info" {
-            if let Some(display) = offer.resolve(&info, &setup) {
+            if let Some(display) = offer.resolve_with_diagnostics(&info, &setup, |line| {
+                emit_log(&format!("CLUSTER: RTSP#{} /info {line}", channel.trace_id()));
+            }) {
                 channel.cluster_ingress().configure_views(&display);
                 let _ = channel.cluster_display.set(display);
             }

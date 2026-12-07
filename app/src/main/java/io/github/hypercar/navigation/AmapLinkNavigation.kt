@@ -1,5 +1,6 @@
 package io.github.hypercar.navigation
 
+import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
 
 /** Actual Link type 4 fields, verified against the installed app and a real navigation callback.
@@ -390,7 +391,13 @@ internal object AmapLinkNavigation {
             if ((type == 4 || type == 100 || type == 200) && HyperCarRepo.mapNavigationAllowed && HyperCarRepo.hudNavigationAllowed) {
                 state.observeNotification(now, AmapNavigation.clusterRoute(now))
             }
-            state.accept(token, type, data, now)
+            val previousEnd = state.explicitRouteEnd()
+            val accepted = state.accept(token, type, data, now)
+            if (accepted && state.explicitRouteEnd() > previousEnd && HyperCarRepo.mapNavigationAllowed &&
+                !state.ownsRoute(now, AmapNavigation.clusterRoute(now))) {
+                RustCoreBridge.nativeEndNavigationRoute()
+            }
+            accepted
         }
     // The notification producer calls this while publishing the accepted notification.
     fun observeNotification(now: Long, notification: ClusterRouteObservation) = state.observeNotification(now, notification)

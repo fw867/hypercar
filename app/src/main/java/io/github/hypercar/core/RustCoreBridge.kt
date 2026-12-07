@@ -254,6 +254,7 @@ object RustCoreBridge {
     external fun nativePushNavigationAudioPcm(pcm: ShortArray, rate: Int, channels: Int)
     external fun nativeStopNavigationAudio()
     external fun nativeResetNavigationAudio()
+    external fun nativeEndNavigationRoute()
 
     /** Rust 侧是否在运行（诊断）。 */
     external fun nativeIsRunning(): Boolean

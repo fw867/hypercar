@@ -4,7 +4,7 @@
 
 HyperCar connects an Android phone to a wireless CarPlay head unit or a Yadea instrument cluster. It sends maps, audio, and app screens to the vehicle and relays touch input. Wireless CarPlay supports three projection sources: the **HyperCar interface**, **Xiaomi CarWith**, and **system CarLife+**. All three sources can also project navigation to a Yadea cluster, with touch controls in the phone preview.
 
-[Download APK](https://github.com/fw867/hypercar/releases/latest) · [User and developer docs (Chinese)](docs/README.md) · [Validation results](docs/VALIDATION.md) · [Report an issue](https://github.com/fw867/hypercar/issues)
+[Download APK](https://github.com/fw867/hypercar/releases/latest) · [Wiki guide (Chinese)](https://github.com/fw867/hypercar/wiki) · [User and developer docs (Chinese)](docs/README.md) · [Validation results](docs/VALIDATION.md) · [Report an issue](https://github.com/fw867/hypercar/issues)
 
 ## Before you start
 

@@ -1292,6 +1292,11 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeResetNa
     _env:JNIEnv,_class:JClass,
 ) {send_navigation_audio(engine::SourceEvent::ResetNavigationAudio);}
 
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeEndNavigationRoute(
+    _env: JNIEnv, _class: JClass,
+) { send_navigation_audio(engine::SourceEvent::NavigationRouteEnded); }
+
 #[cfg(test)]
 mod navigation_audio_jni_tests {
     use super::*;

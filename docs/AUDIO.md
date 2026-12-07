@@ -96,7 +96,9 @@ CarWith 的 `CARWITH-CHANNEL` 每 5 秒记录 MEDIA、TTS 及 VR 接收字节、
 
 独立导航按本轮 `/info` 能力启用。同一条 `audioFormats` 记录须声明 `type=101`、`audioType=default` 且 `audioOutputFormats` 含 bit30（Opus 48 kHz 单声道）或 bit32（AAC-ELD 48 kHz 单声道）。优先使用 Opus。仅声明 AAC-ELD 时，使用随 APK 分发的 OxideAV 软件编码器，在降音和 SETUP 前检查实际 AudioSpecificConfig。每 10 ms 发送一个 480 采样的原始访问单元，播报最后一个短帧补零，并发出末尾重叠帧后拆流。编码器不兼容时，将待播导航 PCM 按本轮资源授权退回媒体混音。独立助手/SIRI 要求同一条记录的 `type=100`、`audioType=speechRecognition`、`audioOutputFormats` bit29（Opus24k 单声道）。只有收到对应 PCM 才申请资源并建立独立流。语音经过主音频借用、暂停或关闭、语音流释放、结束资源确认和按原编码及采样率恢复媒体。未声明对应输出格式时沿用媒体混音。SETUP 拒绝时确认清理并恢复媒体后只回退一次。清理未完成则保留有界 PCM 等待，资源归属拒绝不绕过。
 
-R14G17 的 AirPlayReceiverSession 接口将车机降音量回调用于手机未持有主音频的场景。ID8.5 在手机持有主音频时直接建立独立 type 101，主媒体保留投屏源提交的音量。完整写出 `duckAudio` 后最多等待 100 ms 即可发送 SETUP。SETUP 等待期间仍接收降音量应答，发现明确拒绝时清理可能分配的流并回退混音。两条命令写出前均检查当前播报，旧播报已经写出的降音进入清理。播报中途切到车载音源时，对正在播放的车载音源降音量。主音频交还手机或播报结束时，按实际已发送的车机降音量命令恢复。
+需要车机降音量时，首句 PCM 到达后先发送 type 101 SETUP。确认回包和音频端口有效后才发 `duckAudio`。通用路径在命令完整写出后最多等待 100 ms 再开始发送导航 RTP，此后在当前流上短暂保留原 CSeq。迟到的拒绝仍可触发拆流和剩余音频混音，后续增益写入会使旧应答失效。BMW 盒子兼容路径等降音应答。两次写入前都复核当前播报。建流失败或首句已失效时，释放可能分配的流。只有已经写出的降音命令才进入增益恢复。由手机控制增益的路径直接建立 type 101。
+
+单句 TTS STOP 后保留 type 101 供同一路线继续播报。收到 CarWith 的路线结束事件，或自绘高德确认退出或到达时，待当前播报结束并排空 PCM 和编码尾帧后清理 type 101。缺少 STOP 时，音频队列排空且一秒未再发出 PCM 后清理。收到 STOP 后拒绝旧 PCM，新路线等旧流清理确认后再建流。
 
 MGU22 的 `OnSessionUnDuckAudio` 转交车载音频服务异步恢复音量，`onAudioStop` 另行处理 type 101 的 Overlay 释放。ID8.5 的 PCM type 100 在 type 101 拆除确认后仍等一个 100 ms 渐变周期。拆流前的 `unduckAudio` 完整写出后即可发送 `TEARDOWN`，两条命令按各自的 CSeq 和超时处理应答。拆流确认且下一句 PCM 已入队时，最多再等 100 ms 让已写出的恢复命令应答，之后继续建流，同时在后台跟踪原 CSeq。未确认的恢复按配对车机保留，重连后等手机持有主音频且通话空闲时补发。新会话改用混音或缓冲 AAC 时，上一轮待恢复记录仍有效。缓冲 AAC 会话中的 type 101 拆流确认后再恢复。`NAV-VOLUME` 记录处理方和命令应答，`AUDIO-SOURCE` 记录发包和有信号包数。
 

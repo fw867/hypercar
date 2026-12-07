@@ -5,14 +5,13 @@ use crate::{airplay::{AirplayParams,SocketProvider},audio_out::AudioOut,bplist::
 
 const DUCK_RAMP_MS: u64 = 100;
 const GAIN_TIMEOUT: Duration = Duration::from_secs(3);
-const DUCK_ACK_GRACE: Duration = Duration::from_millis(100);
 const NEXT_PROMPT_UNDUCK_GRACE: Duration = Duration::from_millis(100);
 
 enum GainWait<'a> {
     Ack,
     SignalWrite { written: oneshot::Sender<()>, superseded: oneshot::Receiver<()>, confirms_restore: bool },
     Until(Pin<&'a mut (dyn Future<Output = ()> + Send)>, Option<oneshot::Sender<()>>),
-    Start(Pin<&'a mut (dyn Future<Output = ()> + Send)>, oneshot::Sender<()>),
+    FollowDuck(Pin<&'a mut (dyn Future<Output = ()> + Send)>, &'a crate::rtsp::DeferredReply),
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -175,14 +174,13 @@ impl<'a> VolumeRestore<'a> {
     async fn change_gain(self, control: &RtspChannel, enabled: bool, phase: &str,
         allowed: Option<CheckedWrite<'_>>, mut wait: GainWait<'_>) -> (Result<(), RequestError>, bool) {
         let mut command = match &mut wait {
-            GainWait::Until(cancel, _) | GainWait::Start(cancel, _) => tokio::select! {
+            GainWait::Until(cancel, _) | GainWait::FollowDuck(cancel, _) => tokio::select! {
                 biased;
                 _ = cancel => return (Err(RequestError::Withdrawn), false),
                 command = self.command() => command,
             },
             _ => self.command().await,
         };
-        let allow_unconfirmed_duck = matches!(&wait, GainWait::Start(..));
         let started = AtomicBool::new(false);
         let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
             if !self.can_write(control.trace_id(), enabled) { return None; }
@@ -218,14 +216,10 @@ impl<'a> VolumeRestore<'a> {
             }
             GainWait::Until(cancel, written) =>
                 control.command_while_with_write_signal(&body, GAIN_TIMEOUT, &check, cancel, written).await,
-            GainWait::Start(cancel, written) =>
-                control.command_while_with_write_signal(&body, GAIN_TIMEOUT, &check, cancel, Some(written)).await,
+            GainWait::FollowDuck(cancel, late) =>
+                control.navigation_duck(&body, GAIN_TIMEOUT, &check, cancel, late).await,
         };
         let result = match reply.and_then(|reply| gain_ack(control, &reply, enabled, phase)) {
-            Err(RequestError::ReplyTimeout(_)) if allow_unconfirmed_duck && started.load(Ordering::Relaxed) => {
-                crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=start duck ACK timed out after write", control.trace_id()));
-                Ok(())
-            }
             Err(RequestError::Withdrawn) if !enabled && !self.can_write(control.trace_id(), false) => {
                 crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase={phase} superseded", control.trace_id()));
                 Ok(())
@@ -335,6 +329,7 @@ pub struct CloseState {
     restored_after_teardown:bool,
     post_teardown_ready_at: Option<tokio::time::Instant>,
     pub(crate) confirmed_teardown: Option<(u64, Option<i32>)>,
+    pub(crate) no_duck: bool,
 }
 impl CloseState {
     pub(crate) fn confirm_gain_restored(&mut self) {
@@ -381,9 +376,14 @@ impl Codec {
     }
 }
 pub fn supports(info: &Value, kind: Kind) -> bool { Codec::select(info, kind).is_some() }
+pub(crate) struct NavigationWriteChecks<'a> {
+    pub(crate) setup: CheckedWrite<'a>,
+    pub(crate) duck: CheckedWrite<'a>,
+}
+
 pub(crate) async fn open(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,params:&AirplayParams,shared:&[u8;32],
-    info:&Value,kind:Kind,check:Option<CheckedWrite<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64),OpenError> {
-    open_at(control,factory,&params.car_ip,params.airplay_port,shared,info,kind,check,restore,cancel).await
+    info:&Value,kind:Kind,checks:Option<NavigationWriteChecks<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64,Option<PendingDuck>),OpenError> {
+    open_at(control,factory,&params.car_ip,params.airplay_port,shared,info,kind,checks,restore,cancel).await
 }
 fn latency_ms(info:&Value,kind:Kind, codec: Codec)->i64 {
     let compression = match codec { Codec::Opus => 32, Codec::Eld => 8 };
@@ -452,69 +452,48 @@ async fn duck(control:&RtspChannel,enabled:bool,check:Option<CheckedWrite<'_>>,p
     gain_ack(control, &reply, enabled, phase)
 }
 
-enum NavigationSetup {
-    DuckFailed { error: RequestError, started: bool },
-    Setup { reply: Result<RtspMessage, RequestError>, duck_error: Option<RequestError>, written_on_withdrawal: bool },
+pub(crate) struct PendingDuck {
+    reply: crate::rtsp::DeferredReply,
+    deadline: tokio::time::Instant,
+    pub(crate) superseded: Arc<AtomicBool>,
 }
 
-async fn setup_with_duck(control: &RtspChannel, uri: &str, body: &[u8], check: Option<CheckedWrite<'_>>,
-    restore: VolumeRestore<'_>, cancel: impl Future<Output = ()> + Send) -> NavigationSetup {
-    let setup = |check| control.request_plist_while("SETUP", uri, body, Duration::from_secs(8), check);
-    tokio::pin!(cancel);
-    if restore.box_navigation {
-        // The box enqueues both requests on HTTPClient. The wire waits for
-        // the head request's reply before writing the next one.
-        let (result, started) = restore.change_gain(control, true, "start", check, GainWait::Until(cancel.as_mut(), None)).await;
-        return match result {
-            Ok(()) => {
-                let session_live = |write: &mut dyn FnMut() -> std::io::Result<usize>| control.while_session_live(write);
-                let (reply, started) = control.request_plist_until("SETUP", uri, body, Duration::from_secs(8),
-                    check.unwrap_or(&session_live), cancel, None).await;
-                NavigationSetup::Setup { reply, duck_error: None, written_on_withdrawal: started }
-            }
-            Err(error) => NavigationSetup::DuckFailed { error, started },
-        };
+impl PendingDuck {
+    pub(crate) fn poll(&self, control: &RtspChannel) -> Option<bool> {
+        if self.superseded.load(Ordering::Acquire) {
+            Some(false)
+        } else if let Some(reply) = self.reply.take_reply() {
+            let rejected = reply.received_at <= self.deadline.into_std()
+                && gain_ack(control, &reply, true, "after_setup_late").is_err();
+            Some(rejected)
+        } else if tokio::time::Instant::now() >= self.deadline {
+            crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=after_setup duck ACK timed out after write", control.trace_id()));
+            Some(false)
+        } else { None }
     }
-    let (written, write_finished) = oneshot::channel();
-    let gain = restore.change_gain(control, true, "start", check, GainWait::Start(cancel, written));
-    tokio::pin!(gain);
-    let early = tokio::select! {
-        biased;
-        result = &mut gain => Some(result),
-        Ok(()) = write_finished => tokio::select! {
-            biased;
-            result = &mut gain => Some(result),
-            _ = tokio::time::sleep(DUCK_ACK_GRACE) => None,
-        },
-    };
-    match early {
-        Some((Err(error), started)) => NavigationSetup::DuckFailed { error, started },
-        Some((Ok(()), _)) => NavigationSetup::Setup { reply: setup(check).await, duck_error: None, written_on_withdrawal: false },
-        None => {
-            crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=start duck ACK pending; proceeding to SETUP", control.trace_id()));
-            let refused = AtomicBool::new(false);
-            let checked = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
-                if refused.load(Ordering::Relaxed) { return None; }
-                match check { Some(check) => check(write), None => control.while_session_live(write) }
-            };
-            let setup = control.request_plist_while("SETUP", uri, body, Duration::from_secs(8), Some(&checked));
-            tokio::pin!(setup);
-            tokio::select! {
-                biased;
-                (result, _) = &mut gain => {
-                    let duck_error = result.err();
-                    refused.store(duck_error.is_some(), Ordering::Relaxed);
-                    NavigationSetup::Setup { reply: setup.await, duck_error, written_on_withdrawal: false }
-                }
-                reply = &mut setup => NavigationSetup::Setup { reply, duck_error: None, written_on_withdrawal: false },
-            }
-        }
+}
+
+async fn duck_after_setup(control: &RtspChannel, check: Option<CheckedWrite<'_>>,
+    restore: VolumeRestore<'_>, cancel: Pin<&mut (dyn Future<Output = ()> + Send)>) -> (Result<Option<PendingDuck>, RequestError>, bool) {
+    if restore.box_navigation {
+        let (result, started) = restore.change_gain(control, true, "after_setup", check, GainWait::Until(cancel, None)).await;
+        return (result.map(|()| None), started);
+    }
+    let reply = control.deferred_reply();
+    let (result, started) = restore.change_gain(control, true, "after_setup", check, GainWait::FollowDuck(cancel, &reply)).await;
+    if matches!(result, Err(RequestError::ReplyTimeout(_))) && reply.pending() {
+        crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=after_setup duck ACK pending after write", control.trace_id()));
+        (Ok(Some(PendingDuck { reply, deadline: tokio::time::Instant::now() + GAIN_TIMEOUT,
+            superseded: Arc::new(AtomicBool::new(false)) })), started)
+    } else {
+        (result.map(|()| None), started)
     }
 }
 
 async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host:&str,port:u16,shared:&[u8;32],
-    info:&Value,kind:Kind,check:Option<CheckedWrite<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64),OpenError> {
+    info:&Value,kind:Kind,checks:Option<NavigationWriteChecks<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64,Option<PendingDuck>),OpenError> {
     let before_write = |message, withdrawn| OpenError { message, withdrawn, cleanup_confirmed: true, cleanup_state: CloseState::default() };
+    let setup_check = checks.as_ref().map(|checks| checks.setup);
     let codec = Codec::select(info,kind).ok_or_else(|| before_write(format!("{} output format unsupported",kind.label()), false))?;
     // Verify the actual local component before ducking or allocating a receiver stream.
     enum Encoder { Opus(crate::opus_encode::OpusEncoder), Eld(crate::navigation_eld::NavigationEncoder) }
@@ -534,7 +513,9 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
             control.trace_id(), codec.mask(kind)));
     }
     let mut phone_setup_written = false;
-    let (reply, duck_error, written_on_withdrawal) = if restore.phone_handles_gain {
+    let receiver_handles_gain = kind == Kind::Navigation && !restore.phone_handles_gain;
+    tokio::pin!(cancel);
+    let (reply, setup_started) = if restore.phone_handles_gain {
         crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=start gain_owner=phone",control.trace_id()));
         let _command = restore.command().await;
         let started = AtomicBool::new(false);
@@ -548,37 +529,24 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
                 }
                 result
             };
-            match check { Some(check) => check(&mut track), None => control.while_session_live(track) }
+            match setup_check { Some(check) => check(&mut track), None => control.while_session_live(track) }
         };
         let reply = control.request_plist_while("SETUP", uri, &body, Duration::from_secs(8), Some(&checked)).await;
         phone_setup_written = started.into_inner();
-        (reply, None, false)
-    } else if kind == Kind::Navigation {
-        match setup_with_duck(control, uri, &body, check, restore, cancel).await {
-            NavigationSetup::Setup { reply, duck_error, written_on_withdrawal } => (reply, duck_error, written_on_withdrawal),
-            NavigationSetup::DuckFailed { error, started } => {
-                let withdrawn = matches!(error, RequestError::Withdrawn);
-                if withdrawn && !started { return Err(before_write(error.to_string(), true)); }
-                if restore.retained_navigation && started {
-                    return Err(OpenError { message: format!("duck failed: {error}"), withdrawn, cleanup_confirmed: false,
-                        cleanup_state: CloseState { torn_down: true, ..Default::default() } });
-                }
-                let cleanup = restore.unduck(control, "failed_duck").await;
-                if cleanup.is_ok() { restore.clear(control.trace_id()); }
-                return Err(OpenError { message: format!("duck failed: {error}; unduck cleanup={cleanup:?}"),
-                    withdrawn, cleanup_confirmed: cleanup.is_ok(), cleanup_state: CloseState {
-                        unducked: cleanup.is_ok(), torn_down: true, restored_after_teardown: true, ..CloseState::default()
-                    } });
-            }
-        }
+        (reply, phone_setup_written)
+    } else if receiver_handles_gain {
+        let session_live = |write: &mut dyn FnMut() -> std::io::Result<usize>| control.while_session_live(write);
+        control.request_plist_until("SETUP", uri, &body, Duration::from_secs(8),
+            setup_check.unwrap_or(&session_live), cancel.as_mut(), None).await
     } else {
-        (control.request_plist_while("SETUP", uri, &body, Duration::from_secs(8), check).await, None, false)
+        (control.request_plist_while("SETUP", uri, &body, Duration::from_secs(8), setup_check).await, false)
     };
-    let setup_withdrawn = matches!(reply, Err(RequestError::Withdrawn));
-    let setup_unwritten = setup_withdrawn && !written_on_withdrawal;
-    let withdrawn = duck_error.as_ref().map_or(setup_withdrawn, |error| matches!(error, RequestError::Withdrawn));
+    let mut withdrawn = matches!(reply, Err(RequestError::Withdrawn));
+    let setup_unwritten = withdrawn && !setup_started;
+    if receiver_handles_gain && setup_unwritten {
+        return Err(before_write(RequestError::Withdrawn.to_string(), true));
+    }
     let result: Result<AudioOut, String> = (|| {
-        if let Some(error) = duck_error { return Err(format!("duck failed during SETUP: {error}")); }
         let reply=reply.map_err(|e|e.to_string())?;
         let (data_port,control_port)=response(&reply,kind,codec,id)?;
         control.udp_media.set(kind.stream_type(), true);
@@ -602,20 +570,40 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
         output.observe_d4(control.trace_id(), id, control_port.unwrap_or(0));
         Ok(output)
     })();
+    let mut duck_started = false;
+    let mut pending_duck = None;
+    let result = match result {
+        Ok(out) if receiver_handles_gain => {
+            let duck_check = checks.as_ref().map(|checks| checks.duck);
+            let (duck, started) = duck_after_setup(control, duck_check, restore, cancel.as_mut()).await;
+            duck_started = started;
+            match duck {
+                Ok(late) => { pending_duck = late; Ok(out) }
+                Err(error) => {
+                    withdrawn = matches!(error, RequestError::Withdrawn);
+                    Err(format!("duck failed after SETUP: {error}"))
+                }
+            }
+        }
+        result => result,
+    };
     match result {
-        Ok(out)=>Ok((out,id)),
+        Ok(out)=>Ok((out,id,pending_duck)),
         // Even a malformed 200 or lost reply may have allocated a receiver stream.
         Err(error)=>{
+            let mut cleanup_state = CloseState { torn_down: setup_unwritten, ..CloseState::default() };
+            if receiver_handles_gain && !duck_started {
+                cleanup_state.no_duck = true;
+                cleanup_state.confirm_gain_restored();
+            }
             if restore.retained_navigation || phone_setup_written && restore.restores_realtime_gain() {
                 // The lane owns both teardown and the guarded post-teardown volume
                 // restore. Doing the teardown here would hide it from that path.
                 return Err(OpenError { message: format!("{} SETUP failed: {error}", kind.label()),
                     withdrawn, cleanup_confirmed: false,
-                    cleanup_state: CloseState { torn_down: setup_unwritten, ..Default::default() } });
+                    cleanup_state });
             }
-            // A withdrawn SETUP wrote no bytes. Any preceding duck still needs
-            // restoration, but no overlay was allocated to retire or settle.
-            let mut cleanup_state=CloseState { torn_down: setup_unwritten, restored_after_teardown: setup_unwritten, ..CloseState::default() };
+            if setup_unwritten { cleanup_state.restored_after_teardown = true; }
             let cleanup=close(control,kind,&mut cleanup_state,restore).await;
             Err(OpenError{message:format!("{} SETUP failed: {error}; cleanup={cleanup:?}",kind.label()),withdrawn,cleanup_confirmed:cleanup.is_ok(),cleanup_state})
         }
@@ -747,10 +735,10 @@ pub(crate) async fn close_before_next_prompt(control: &Arc<RtspChannel>, kind: K
         state.torn_down = true;
         state.confirmed_teardown = Some((ack_ns, cseq));
         let ready_at = torn_down_at + Duration::from_millis(DUCK_RAMP_MS);
-        if restore.wait_for_pcm_overlay || restore.restores_realtime_gain() {
+        if !state.no_duck && (restore.wait_for_pcm_overlay || restore.restores_realtime_gain()) {
             restore.defer(control.trace_id(), ready_at);
         }
-        if restore.wait_for_pcm_overlay {
+        if !state.no_duck && restore.wait_for_pcm_overlay {
             state.post_teardown_ready_at = Some(ready_at);
             crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=pcm_overlay_settle wait_ms={DUCK_RAMP_MS} monoNs={}",
                 control.trace_id(), crate::timing::monotonic_nanos()));
@@ -782,7 +770,7 @@ pub(crate) async fn close_before_next_prompt(control: &Arc<RtspChannel>, kind: K
         result
     } else { Ok(()) };
     if state.unducked && state.torn_down && (!restore.after_teardown || state.restored_after_teardown) {
-        if !restore.phone_handles_gain { restore.clear(control.trace_id()); }
+        if !restore.phone_handles_gain && !state.no_duck { restore.clear(control.trace_id()); }
         Ok(())
     } else { Err(format!("unduck={unduck:?}; teardown={teardown:?}; post_teardown={after:?}")) }
 }
@@ -994,6 +982,12 @@ mod tests {
             open_at(&new, &factory, "127.0.0.1", 7000, &[1;32], &info(Kind::Navigation),
                 Kind::Navigation, None, restore, std::future::pending()).await
         });
+        let mut buffer = Vec::new();
+        let setup = next(&mut new_peer, &mut buffer).await;
+        assert!(setup.first_line.starts_with("SETUP "));
+        reply(&mut new_peer, &setup, Some(Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(101)), ("dataPort", Value::int(5555)),
+        ])]))]))).await;
         assert!(tokio::time::timeout(Duration::from_millis(75), new_peer.read_u8()).await.is_err());
         reply(&mut old_peer, &old_request, None).await;
         restoring.await.unwrap().unwrap();
@@ -1092,16 +1086,25 @@ mod tests {
             assert_eq!(stream.get("audioLatencyMs").and_then(Value::as_int), Some(expected));
         }
     }
-    #[tokio::test] async fn rejected_duck_is_undone_without_setup_and_close_still_tears_down_on_unduck_error(){
+    #[tokio::test] async fn rejected_duck_retires_setup_even_when_unduck_fails(){
         let(c,mut peer)=channel().await;let cc=c.clone();let mut buf=Vec::new();
         let task=tokio::spawn(async move{let f:Arc<dyn SocketProvider>=Arc::new(Factory{fail:false});open_at(&cc,&f,"127.0.0.1",7000,&[1;32],&info(Kind::Navigation),Kind::Navigation,None,VolumeRestore::default(),std::future::pending()).await});
-        let m=next(&mut peer,&mut buf).await;reply(&mut peer,&m,Some(Value::dict(vec![("status",Value::int(1))]))).await;
-        let m=next(&mut peer,&mut buf).await;assert_eq!(bplist::parse(&m.body).unwrap().get("type").and_then(Value::as_str),Some("unduckAudio"));reply(&mut peer,&m,None).await;
-        assert!(task.await.unwrap().err().unwrap().cleanup_confirmed);
-        let task=tokio::spawn(async move{close(&c,Kind::Navigation,&mut CloseState::default(),VolumeRestore::default()).await});
-        let m=next(&mut peer,&mut buf).await;reply(&mut peer,&m,Some(Value::dict(vec![("status",Value::int(1))]))).await;
-        let m=next(&mut peer,&mut buf).await;assert!(m.first_line.starts_with("TEARDOWN / "));reply(&mut peer,&m,None).await;
-        assert!(task.await.unwrap().is_err());
+        let setup = next(&mut peer, &mut buf).await;
+        assert!(setup.first_line.starts_with("SETUP "));
+        reply(&mut peer, &setup, Some(Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(101)), ("dataPort", Value::int(5555)),
+        ])]))]))).await;
+        for command in ["duckAudio", "unduckAudio"] {
+            let request = next(&mut peer, &mut buf).await;
+            assert_eq!(bplist::parse(&request.body).unwrap().get("type").and_then(Value::as_str), Some(command));
+            reply(&mut peer, &request, Some(Value::dict(vec![("status", Value::int(1))]))).await;
+        }
+        let teardown = next(&mut peer, &mut buf).await;
+        assert!(teardown.first_line.starts_with("TEARDOWN / "));
+        reply(&mut peer, &teardown, None).await;
+        let error = task.await.unwrap().err().unwrap();
+        assert!(!error.cleanup_confirmed);
+        assert!(error.cleanup_state.torn_down);
     }
     #[tokio::test] async fn firmware_setup_duck_lifecycle_and_accepted_failure_cleanup(){
         for (kind,fail,bad_echo,cleanup_failure) in [(Kind::Speech,false,false,false),(Kind::Navigation,false,false,false),(Kind::Navigation,true,false,false),(Kind::Speech,false,true,false),(Kind::Speech,true,false,true)] {
@@ -1109,10 +1112,6 @@ mod tests {
             let factory:Arc<dyn SocketProvider>=Arc::new(Factory{fail});
             let mut task=Some(tokio::spawn(async move{open_at(&task_c,&factory,"127.0.0.1",7000,&[7;32],&info(kind),kind,None,VolumeRestore::default(),std::future::pending()).await}));
             let mut buf=Vec::new();
-            if kind==Kind::Navigation {
-                let m=next(&mut peer,&mut buf).await;assert!(m.first_line.starts_with("POST /command "));
-                let v=bplist::parse(&m.body).unwrap();assert_eq!(v.get("type").and_then(Value::as_str),Some("duckAudio"));reply(&mut peer,&m,None).await;
-            }
             let m=next(&mut peer,&mut buf).await;assert!(m.first_line.starts_with("SETUP rtsp://127.0.0.1:7000/ "));
             let v=bplist::parse(&m.body).unwrap();let s=&v.get("streams").unwrap().as_array().unwrap()[0];
             assert_eq!(s.get("type").and_then(Value::as_int),Some(kind.stream_type()));assert_eq!(s.get("audioLatencyMs").and_then(Value::as_int),Some(98));
@@ -1121,10 +1120,14 @@ mod tests {
             let mut fields=vec![("type",Value::int(kind.stream_type())),("dataPort",Value::int(5555))];
             if bad_echo{fields.push(("streamConnectionID",Value::int(-1)));}
             reply(&mut peer,&m,Some(Value::dict(vec![("streams",Value::array(vec![Value::dict(fields)]))]))).await;
+            if kind==Kind::Navigation && !fail && !bad_echo {
+                let m=next(&mut peer,&mut buf).await;assert!(m.first_line.starts_with("POST /command "));
+                let v=bplist::parse(&m.body).unwrap();assert_eq!(v.get("type").and_then(Value::as_str),Some("duckAudio"));reply(&mut peer,&m,None).await;
+            }
             let close_task=if fail||bad_echo {None}else {
                 let out=task.take().unwrap().await.unwrap().unwrap();drop(out);let cc=c.clone();Some(tokio::spawn(async move{close(&cc,kind,&mut CloseState::default(),VolumeRestore::default()).await}))
             };
-            if kind==Kind::Navigation {let m=next(&mut peer,&mut buf).await;let v=bplist::parse(&m.body).unwrap();assert_eq!(v.get("type").and_then(Value::as_str),Some("unduckAudio"));reply(&mut peer,&m,None).await;}
+            if kind==Kind::Navigation && !fail && !bad_echo {let m=next(&mut peer,&mut buf).await;let v=bplist::parse(&m.body).unwrap();assert_eq!(v.get("type").and_then(Value::as_str),Some("unduckAudio"));reply(&mut peer,&m,None).await;}
             let m=next(&mut peer,&mut buf).await;assert!(m.first_line.starts_with("TEARDOWN / "));reply(&mut peer,&m,cleanup_failure.then(||Value::dict(vec![("status",Value::int(1))]))).await;
             if let Some(t)=close_task {t.await.unwrap().unwrap();} else {assert_eq!(task.take().unwrap().await.unwrap().err().unwrap().cleanup_confirmed,!cleanup_failure);}
         }

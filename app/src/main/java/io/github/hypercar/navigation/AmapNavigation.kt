@@ -3,6 +3,7 @@ package io.github.hypercar.navigation
 import android.app.Notification
 import android.os.SystemClock
 import android.service.notification.StatusBarNotification
+import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
 
 /** Reuses the existing notification permission; never binds a private AMap partner service. */
@@ -41,9 +42,17 @@ internal object AmapNavigation {
         val age = (System.currentTimeMillis() - notification.postTime).coerceAtLeast(0)
         val now = SystemClock.elapsedRealtime()
         val accepted = HudSourceWrites.publish {
+            val previousEnd = store.explicitRouteEnd()
             store.applyAmapNotice(generation, notification.key, notification.postTime, now - age, now,
                 notice, fromActiveSnapshot, scope).also {
-                if (it) AmapLinkNavigation.observeNotification(now, store.clusterRoute(now))
+                if (it) {
+                    val observation = store.clusterRoute(now)
+                    AmapLinkNavigation.observeNotification(now, observation)
+                    if (!fromActiveSnapshot && store.explicitRouteEnd() > previousEnd && HyperCarRepo.mapNavigationAllowed &&
+                        AmapLinkNavigation.routeInProgress() != true && !AmapLinkNavigation.ownsRoute(now, observation)) {
+                        RustCoreBridge.nativeEndNavigationRoute()
+                    }
+                }
             }
         }
         if (cue == null) {
