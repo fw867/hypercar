@@ -140,6 +140,10 @@ private val catalogStrings: Map<String, Int> by lazy {
             HONDA_HFT1.label to R.string.profile_honda_hft1_label,
             HONDA_HFT1.listing.brandName to R.string.profile_honda_brand_name,
             HONDA_HFT1.notes to R.string.profile_honda_hft1_notes,
+            GM_CADILLAC.label to R.string.profile_gm_cadillac_label,
+            GM_CADILLAC.listing.brandName to R.string.profile_cadillac_brand_name,
+            GM_CADILLAC.notes to R.string.profile_gm_cadillac_notes,
+            GM_CADILLAC.pairingHint!! to R.string.profile_gm_cadillac_hint,
             // Published wording still eligible under the legacy catalog merge rules.
             "首次要在 iDrive 里把这个设备选成 CarPlay 手机（车机会弹确认）" to R.string.profile_legacy_idrive_hint,
             "首次要在车机里把本机选成 CarPlay 手机（部分车机会弹确认）" to R.string.profile_legacy_carplay_hint,

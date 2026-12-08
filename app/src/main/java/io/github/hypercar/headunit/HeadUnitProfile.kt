@@ -107,12 +107,13 @@ data class HeadUnitProfile(
         if (target == null || !offersCompatibilityCaff) this
         else copy(allowOutboundIap2 = false, dropProfilesBeforeIap2 = false, compatibilityCaffTarget = target)
 
-    /** Catalog copy can change under a waiting listener. Brand ID also controls BMW handoff. */
+    /** A waiting listener only depends on the selected profile's connection settings. */
     internal fun matchesCoordinatorProfile(other: HeadUnitProfile?): Boolean {
         if (this == other) return true
-        if (other == null || listing.brandId != other.listing.brandId) return false
+        if (other == null) return false
         return copy(label = other.label, model = other.model, notes = other.notes, verified = other.verified,
-            pairingHint = other.pairingHint, listing = other.listing, translations = other.translations) == other
+            pairingHint = other.pairingHint, minVersionCode = other.minVersionCode,
+            listing = other.listing, translations = other.translations) == other
     }
 
     internal val badgeKey: String get() = when {
@@ -152,6 +153,12 @@ data class HeadUnitProfile(
     }
     val skipBluetoothHandoff: Boolean get() = id == HeadUnitProfiles.MOTORCYCLE_ID
 
+    /** Ctrl recovery applies to the built-in BMW profiles, independently of catalog metadata. */
+    internal val usesBmwCtrlRecovery: Boolean get() = when (id) {
+        HeadUnitProfiles.BMW_ID6.id, HeadUnitProfiles.BMW_ID85.id, HeadUnitProfiles.BMW_ID9.id -> true
+        else -> false
+    }
+
     /** Issue #115: isolate the M2PRO audio SETUP rejection without changing screen arbitration. */
     val airplayAudioEnabled: Boolean get() = id != HeadUnitProfiles.MOTORCYCLE_ID
 
@@ -167,6 +174,7 @@ object HeadUnitProfiles {
     internal const val TOYOTA_WILDLANDER_ID = "toyota_wildlander"
     internal const val LINCOLN_ID = "lincoln_generic"
     internal const val HONDA_HFT1_ID = "honda_hft1"
+    internal const val GM_CADILLAC_ID = "gm_cadillac"
     internal const val TOYOTA_WILDLANDER_PAIRING_HINT =
         "车机首次弹出互联选择时，请在 8 秒内点「Apple CarPlay」。超时后可从车机「更多应用 → 手机互联」重新开启。"
 
@@ -439,10 +447,27 @@ object HeadUnitProfiles {
             aliases = listOf("HFT1", "Alpine", "8A250-30A", "阿尔派")),
     )
 
+    val GM_CADILLAC = GENERIC.copy(
+        id = GM_CADILLAC_ID,
+        label = "凯迪拉克 Cadillac 通用",
+        model = "无线 CarPlay",
+        notes = "以 2024 款凯迪拉克 CT4（GM / Cinemo）为蓝本。保留 HFP/A2DP，由手机主动建立 iAP2。",
+        verified = false,
+        dropProfilesBeforeIap2 = false,
+        allowOutboundIap2 = true,
+        requireAirplayActivation = true,
+        touchDisplay = "1280x720",
+        pairingHint = "在 HyperCar 启动连接，再在凯迪拉克车机的移动设备菜单中选择连接新设备。",
+        listing = HeadUnitListing(
+            brandId = "cadillac", brandName = "凯迪拉克 Cadillac", platformName = "GM / Cinemo",
+            vehicleModels = listOf("CT4"), aliases = listOf("myCadillac", "E2LB"),
+        ),
+    )
+
     /** 内置档案（出厂就有的，断网也一定在）。宝马排第一：它是默认档案。 */
     val builtin: List<HeadUnitProfile> =
         listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, MOTORCYCLE, WINPLAY, AUDI_MIB3, VOLKSWAGEN,
-            CITROEN, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1)
+            CITROEN, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1, GM_CADILLAC)
 
     /**
      * 全部可用档案 = 内置 + 远程（GitHub 下发的 `profiles/headunits.json`）。

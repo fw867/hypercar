@@ -22,12 +22,46 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         }
     }
 
+    internal class LiveAclConnection(val firstReportAt: Long) {
+        var discoverabilityTaken = false
+            private set
+
+        // The journal holds its live-link lock while the watcher takes the assigned ticket.
+        fun takeDiscoverability(takeTicket: () -> Boolean): Boolean {
+            if (discoverabilityTaken || !takeTicket()) return false
+            discoverabilityTaken = true
+            return true
+        }
+    }
+
+    private class LiveAclEdges {
+        private val timestamps = AclEdges()
+        var connection: LiveAclConnection? = null
+            private set
+
+        fun record(connected: Boolean, at: Long) {
+            timestamps.record(connected, at)
+            val lastUp = timestamps.up
+            val lastDown = timestamps.down
+            val active = connection
+            if (lastUp == null || timestamps.disconnected) {
+                connection = null
+            } else if (active == null || lastDown != null && lastDown >= active.firstReportAt) {
+                connection = LiveAclConnection(lastUp)
+            }
+        }
+
+        fun connectionAt(at: Long): LiveAclConnection? = connection?.takeIf {
+            at in it.firstReportAt..checkNotNull(timestamps.up)
+        }
+    }
+
     private val idleAcl = linkedMapOf<String, AclEdges>()
-    private val liveAcl = linkedMapOf<String, AclEdges>()
+    private val liveAcl = linkedMapOf<String, LiveAclEdges>()
 
     /** Physical classic ACL edges from the manifest receiver, valid across attempt boundaries. */
     @Synchronized internal fun recordLiveAcl(peer: String, connected: Boolean, observedAt: Long) {
-        val edges = liveAcl.getOrPut(peer.uppercase()) { AclEdges() }
+        val edges = liveAcl.getOrPut(peer.uppercase()) { LiveAclEdges() }
         if (liveAcl.size > 16) liveAcl.remove(liveAcl.keys.first())
         edges.record(connected, observedAt)
     }
@@ -35,7 +69,20 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
     @Synchronized internal fun clearLiveAcl() = liveAcl.clear()
 
     @Synchronized internal fun liveAclConnected(peer: String): Boolean? =
-        liveAcl[peer.uppercase()]?.let { it.up != null && !it.disconnected }
+        liveAcl[peer.uppercase()]?.let { it.connection != null }
+
+    @Synchronized internal fun liveAclConnection(peer: String, observedAt: Long): LiveAclConnection? =
+        liveAcl[peer.uppercase()]?.connectionAt(observedAt)
+
+    @Synchronized internal fun isLiveAclConnection(peer: String, connection: LiveAclConnection): Boolean =
+        liveAcl[peer.uppercase()]?.connection === connection
+
+    @Synchronized internal fun canCaptureAclDiscoverability(peer: String, connection: LiveAclConnection): Boolean =
+        isLiveAclConnection(peer, connection) && !connection.discoverabilityTaken
+
+    @Synchronized internal fun takeAclDiscoverability(
+        peer: String, connection: LiveAclConnection, takeTicket: () -> Boolean,
+    ): Boolean = isLiveAclConnection(peer, connection) && connection.takeDiscoverability(takeTicket)
 
     enum class Stage {
         REQUESTED, DEPENDENCIES_CHECKED, BLUETOOTH_LISTENING, IAP2_STARTED,

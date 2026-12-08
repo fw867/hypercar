@@ -6,6 +6,101 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ConnectionDiagnosticsTest {
+    @Test fun aDiscoverabilityFallbackRequiresTheSamePhysicalAclEdge() {
+        val journal = ConnectionDiagnostics { 100L }
+        journal.recordLiveAcl("AA", true, 90)
+        journal.recordLiveAcl("BB", true, 91)
+        val first = requireNotNull(journal.liveAclConnection("aa", 90))
+        assertTrue(journal.isLiveAclConnection("AA", first))
+
+        journal.recordLiveAcl("AA", false, 101)
+        assertFalse(journal.isLiveAclConnection("AA", first))
+        journal.recordLiveAcl("AA", true, 102)
+        val second = requireNotNull(journal.liveAclConnection("AA", 102))
+        assertNotSame(first, second)
+        assertFalse(journal.isLiveAclConnection("AA", first))
+        assertNull(journal.liveAclConnection("AA", 90))
+
+        journal.clearLiveAcl()
+        journal.recordLiveAcl("AA", true, 102)
+        assertFalse(journal.isLiveAclConnection("AA", second))
+    }
+
+    @Test fun duplicateConnectReportsAuthorizeEitherTimestampAfterEligibilityChanges() {
+        val journal = ConnectionDiagnostics { 100L }
+        journal.recordLiveAcl("AA", true, 90)
+        // The earlier report might have been received before discoverability was eligible.
+        journal.recordLiveAcl("AA", true, 94)
+        val fromDuplicate = requireNotNull(journal.liveAclConnection("AA", 94))
+        assertSame(fromDuplicate, journal.liveAclConnection("AA", 90))
+        journal.recordLiveAcl("AA", true, 99)
+        assertTrue(journal.isLiveAclConnection("AA", fromDuplicate))
+        assertSame(fromDuplicate, journal.liveAclConnection("AA", 99))
+    }
+
+    @Test fun delayedReportsForAnOlderAclCannotReplaceTheReconnectedLink() {
+        val journal = ConnectionDiagnostics { 100L }
+        journal.recordLiveAcl("AA", true, 90)
+        val first = requireNotNull(journal.liveAclConnection("AA", 90))
+        journal.recordLiveAcl("AA", false, 95)
+        journal.recordLiveAcl("AA", true, 96)
+        val reconnected = requireNotNull(journal.liveAclConnection("AA", 96))
+        journal.recordLiveAcl("AA", true, 93)
+        journal.recordLiveAcl("AA", false, 94)
+
+        assertTrue(journal.isLiveAclConnection("AA", reconnected))
+        assertFalse(journal.isLiveAclConnection("AA", first))
+        assertNull(journal.liveAclConnection("AA", 93))
+    }
+
+    @Test fun anUnclaimedPhysicalAclCanReturnAfterAnotherPeerDisplacesItsTicket() {
+        val journal = ConnectionDiagnostics { 0L }
+        journal.recordLiveAcl("AA", true, 100L)
+        val first = checkNotNull(journal.liveAclConnection("AA", 100L))
+        assertTrue(journal.canCaptureAclDiscoverability("AA", first))
+
+        journal.recordLiveAcl("BB", true, 200L)
+        val replacement = checkNotNull(journal.liveAclConnection("BB", 200L))
+        assertTrue(journal.canCaptureAclDiscoverability("BB", replacement))
+        journal.recordLiveAcl("AA", true, 500L)
+        val returned = checkNotNull(journal.liveAclConnection("AA", 500L))
+        assertSame(first, returned)
+        assertTrue(journal.canCaptureAclDiscoverability("AA", returned))
+        val ticket = AclDiscoverabilityTicket("AA", returned.firstReportAt, null, "bmw_id85", 1)
+        assertTrue(ticket.isFresh(10_099L, null, "bmw_id85", 1))
+        assertFalse(ticket.isFresh(10_100L, null, "bmw_id85", 1))
+        assertFalse(journal.takeAclDiscoverability("AA", returned) { ticket.take(42) })
+        assertTrue(journal.canCaptureAclDiscoverability("AA", returned))
+        ticket.assign(42)
+        assertTrue(journal.takeAclDiscoverability("AA", returned) { ticket.take(42) })
+    }
+
+    @Test fun duplicateConnectedAfterTheFirstWindowCannotClaimDiscoverabilityAgain() {
+        val journal = ConnectionDiagnostics { 0L }
+        journal.recordLiveAcl("AA", true, 100L)
+        val first = checkNotNull(journal.liveAclConnection("AA", 100L))
+        val ticket = AclDiscoverabilityTicket("AA", first.firstReportAt, null, "bmw_id85", 1)
+        ticket.assign(42)
+        assertTrue(journal.takeAclDiscoverability("AA", first) { ticket.take(42) })
+
+        journal.recordLiveAcl("AA", true, 35_100L)
+        val duplicate = checkNotNull(journal.liveAclConnection("AA", 35_100L))
+        assertSame(first, duplicate)
+        assertEquals(100L, duplicate.firstReportAt)
+        assertFalse(journal.canCaptureAclDiscoverability("AA", duplicate))
+        assertFalse(journal.takeAclDiscoverability("AA", duplicate) { error("Link already claimed") })
+
+        journal.recordLiveAcl("AA", false, 36_000L)
+        journal.recordLiveAcl("AA", true, 40_000L)
+        val reconnect = checkNotNull(journal.liveAclConnection("AA", 40_000L))
+        assertFalse(journal.isLiveAclConnection("AA", first))
+        assertFalse(journal.takeAclDiscoverability("AA", first) { error("Link was replaced") })
+        assertTrue(journal.canCaptureAclDiscoverability("AA", reconnect))
+        val newTicket = AclDiscoverabilityTicket("AA", reconnect.firstReportAt, null, "bmw_id85", 1)
+        newTicket.assign(42)
+        assertTrue(journal.takeAclDiscoverability("AA", reconnect) { newTicket.take(42) })
+    }
+
     @Test fun liveAclSurvivesManualAttemptsUntilThePeerDisconnectsOrBluetoothResets() {
         val journal = ConnectionDiagnostics { 100L }
         journal.recordLiveAcl("AA", true, 90L)

@@ -21,6 +21,7 @@
 | citroen_generic | false | true | true | 等待车机邀请或当前 iAP2 端点，未声明端口时用 7000 |
 | mercedes_mbux | false | true | true | 使用本轮 iAP2 端点，单次 RECORD 后协商屏幕与音频 |
 | lincoln_generic | false | false | true | 车机主动拨入，接收本轮热点和 AirPlay 端点 |
+| gm_cadillac | false | true | true | 以 2024 款 CT4（GM / Cinemo）为蓝本，手机主动连车机的 iAP2 服务。未声明控制端口时用 7000。 |
 
 MGU BMW/generic/Audi 启用0x4300、EA及0x4E0E；大众/奔驰启用0x4300、0x4E0E但不主动打开EA；WinPlay关闭三项。ID6 仅启用0x4300，不套用MGU的EA、传输标识及SAP引导；nbtAudioFirst只允许ID6启用，禁止与ID9/MBUX前置策略混用。全部回复电源更新，不因CarPlay窗口关闭就主动中止。音频配置保护只涉及HFP/A2DP，不能因此提前断掉RFCOMM控制链。
 

@@ -279,7 +279,7 @@ mod tests {
         tx.send(SourceEvent::ResetVideoSource).unwrap();
         advance(Duration::from_millis(140)).await;
         tx.clone().send(SourceEvent::VideoFrameTagged {
-            pts_us: 9000, codec: VideoCodec::H264, origin: FrameOrigin::Cached, data: vec![2; 3],
+            pts_us: 9000, codec: VideoCodec::H264, origin: FrameOrigin::Cached, data: vec![2; 3], projection_trace: 0,
         }).unwrap();
         advance(Duration::from_millis(60)).await;
 

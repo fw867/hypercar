@@ -115,15 +115,14 @@ class HeadUnitTextTest {
         assertFalse(original.matchesCoordinatorProfile(null))
     }
 
-    @Test fun catalogCopyCanChangeWithoutInvalidatingTheListenerButBrandAndPolicyStillMatter() {
+    @Test fun catalogCopyCanChangeWithoutInvalidatingTheListener() {
         val original = HeadUnitProfiles.BMW_ID85
         val edited = original.copy(label = "BMW iDrive", model = "MGU", notes = "Updated notes",
             verified = !original.verified, pairingHint = "Updated hint",
-            listing = original.listing.copy(brandName = "BMW", aliases = listOf("New alias")))
+            listing = original.listing.copy(brandId = "other", brandName = "BMW", aliases = listOf("New alias")))
         assertTrue(original.matchesCoordinatorProfile(edited))
         assertTrue(edited.matchesCoordinatorProfile(original))
         assertFalse(original.matchesCoordinatorProfile(edited.copy(id = "another-model")))
-        assertFalse(original.matchesCoordinatorProfile(edited.copy(listing = edited.listing.copy(brandId = "other"))))
         assertFalse(original.matchesCoordinatorProfile(edited.copy(allowOutboundIap2 = !original.allowOutboundIap2)))
     }
 }

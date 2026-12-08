@@ -11,6 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.hypercar.R
+import io.github.hypercar.core.MainScreenFirstFrame
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.spike.IMapCardTouchAdmission
@@ -44,7 +45,15 @@ object MapPreview {
     }
     internal class ProjectionOutput(val display: ProjectionDisplay, val mode: MapPresentation,
                                     val attachedAt: Long, val alwaysUnlocked: Boolean,
-                                    val deferredCardLayout: Boolean = false)
+                                    val deferredCardLayout: Boolean = false,
+                                    val cardFirstFrame: CardFirstFrame? = null)
+
+    internal class CardFirstFrame(val trace: MainScreenFirstFrame, val routeStartedAtMs: Long) {
+        @Volatile var atMs = 0L
+        // Only the session monitor reports these. Keep the first late callback after the timeout.
+        var timeoutReported = false
+        var frameReported = false
+    }
 
     @Volatile private var mapDisplay = ProjectionDisplay(-1, -1)
     @Volatile private var attachedOutput: ProjectionOutput? = null
@@ -58,6 +67,7 @@ object MapPreview {
     private var height = 0
     private class CardTarget(val texture: SurfaceTexture) {
         @Volatile var lastFrameAtMs = 0L
+        @Volatile var firstFrame: CardFirstFrame? = null
     }
     @Volatile private var visibleTarget: CardTarget? = null
     @Volatile private var target: CardTarget? = null
@@ -65,6 +75,7 @@ object MapPreview {
     private var stopped = true
     private var carMode = false
     private var presentation: MapPresentation? = null
+    private var nextCardTrace: MainScreenFirstFrame? = null
     private val cardInput = MapCardInputState()
     private val instrumentMap = InstrumentMapSource()
 
@@ -82,7 +93,11 @@ object MapPreview {
         ?.lastFrameAtMs?.takeIf { it > 0L }
 
     internal fun onCardFrame(texture: SurfaceTexture) {
-        visibleTarget?.takeIf { it.texture === texture }?.lastFrameAtMs = SystemClock.uptimeMillis()
+        val card = visibleTarget?.takeIf { it.texture === texture } ?: return
+        val probe = card.firstFrame
+        val now = SystemClock.uptimeMillis()
+        card.lastFrameAtMs = now
+        if (probe != null && probe.atMs == 0L) probe.atMs = now
     }
 
     internal fun acquireInstrumentMapWrite(binding: InstrumentMapSource.Binding): Long = instrumentMap.tryAcquire(binding)
@@ -220,6 +235,7 @@ object MapPreview {
 
     private fun clearMapOutputs() {
         attachedOutput = null
+        target?.firstFrame = null
         instrumentMap.clear()
         clearCardInput()
     }
@@ -237,7 +253,7 @@ object MapPreview {
     private fun displayName(provider: MapProvider) = "hypercar-map-${provider.id}"
 
     /** Called under the projection lifecycle lock, before creating the new home display. */
-    suspend fun prepareProjection(ticket: Long) = lock.withLock {
+    internal suspend fun prepareProjection(ticket: Long, trace: MainScreenFirstFrame?) = lock.withLock {
         parkedMapCheck?.cancel()
         clearMapOutputs()
         val provider = appContext?.let { MapApps.selected(it) }
@@ -252,6 +268,8 @@ object MapPreview {
         }
         mapDisplay = ProjectionDisplay(ticket, retainedId)
         activeProvider = provider.takeIf { displayId > 0 }
+        nextCardTrace = trace
+        trace?.log("prepare_map", "provider=${provider?.id ?: "none"} retainedMapDisplay=$retainedId presentation=$presentation")
         HyperCarRepo.log("CARUI-PREVIEW: 重连复用检查 $result presentation=$presentation")
     }
 
@@ -450,6 +468,7 @@ object MapPreview {
 
     suspend fun suspendProjection() = lock.withLock {
         clearMapOutputs()
+        nextCardTrace = null
         stopped = true
         fullscreen = false
         try {
@@ -529,6 +548,17 @@ object MapPreview {
         checkMap(recoveringProvider == null || recoveringProvider == provider && activeProvider == provider) { CarUiText(R.string.car_map_source_changed) }
         if (activeProvider != null && activeProvider != provider) releaseMapTask()
         activeProvider = provider
+        val card = target?.takeIf { nextPresentation == MapPresentation.CARD && it === visibleTarget }
+        val probe = card?.let { nextCardTrace?.let { trace -> CardFirstFrame(trace, beganAt) } }
+        if (probe != null) card?.firstFrame = probe
+        fun publishOutput(reused: Boolean) {
+            attachedOutput = ProjectionOutput(mapDisplay, nextPresentation, beganAt, displayAlwaysUnlocked,
+                cardFirstFrame = probe)
+            if (probe != null) {
+                nextCardTrace = null
+                probe.trace.log("map_card_attached", "mapDisplay=$displayId reused=$reused")
+            }
+        }
         HyperCarRepo.log("MAP-SCENE: request provider=${provider.id} display=$displayId from=$presentation to=$nextPresentation size=${w}x$h carMode=$carMode fullscreen=$fullscreen")
         checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
         if (displayId > 0) {
@@ -550,7 +580,7 @@ object MapPreview {
                 presentation = nextPresentation
                 checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
                 bindMapOutputs(nextPresentation, w, h)
-                attachedOutput = ProjectionOutput(mapDisplay, nextPresentation, beganAt, displayAlwaysUnlocked)
+                publishOutput(reused = true)
                 _status.value = null
                 MapDiagnostics.start(context, provider, displayId, nextPresentation, carMode)
                 if (provider.usesCarInterface) runCatching {
@@ -619,7 +649,7 @@ object MapPreview {
             io.github.hypercar.navigation.AmapLinkProbe.start(context, mapStarted = true)
         }
         bindMapOutputs(nextPresentation, w, h)
-        attachedOutput = ProjectionOutput(mapDisplay, nextPresentation, beganAt, displayAlwaysUnlocked)
+        publishOutput(reused = false)
         HyperCarRepo.log("CARUI-PREVIEW: ${context.getString(provider.labelRes)}初次启动 display=$displayId carMode=$carMode ${w}x$h dpi=$mapDpi presentation=$presentation")
         if (provider.usesCarInterface) HyperCarRepo.log("CARUI-PREVIEW: 自动巡航跟随${context.getString(provider.labelRes)}原生设置")
         _status.value = null

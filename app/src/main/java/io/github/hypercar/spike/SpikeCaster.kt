@@ -12,7 +12,9 @@ import android.media.MediaFormat
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Surface
+import io.github.hypercar.core.MainScreenFirstFrame
 import io.github.hypercar.core.RustCoreBridge
 
 /**
@@ -61,6 +63,12 @@ class SpikeCaster(
     private var awaitingKeyFrame = true
     @Volatile internal var encodedFrameCount = 0L
         private set
+    @Volatile internal var firstEncodedAtMs = 0L
+        private set
+    @Volatile internal var firstFrameTrace: MainScreenFirstFrame? = null
+        private set
+    private var loggedTraceKey = false
+    private data class FirstKeyLog(val trace: MainScreenFirstFrame, val ptsUs: Long, val bytes: Int, val uptimeMs: Long)
     private var sourceFrames = 0L
     private var sourceFramesAtStats = 0L
     private var sourceFps = 60.0
@@ -86,6 +94,11 @@ class SpikeCaster(
             if (enabled && !pushing) awaitingKeyFrame = true
             pushing = enabled
         }
+    }
+
+    internal fun traceFirstFrame(trace: MainScreenFirstFrame?) = synchronized(lock) {
+        firstFrameTrace = trace
+        loggedTraceKey = false
     }
 
     /** P2：暂停/恢复编码器（MediaCodec suspend 丢帧，不释放 InputSurface/显示）。 */
@@ -284,9 +297,13 @@ class SpikeCaster(
         return out
     }
 
-    internal fun deliverEncodedFrame(payload: ByteArray, ptsUs: Long, encodedCodec: VideoCodec) {
+    internal fun deliverEncodedFrame(payload: ByteArray, ptsUs: Long, encodedCodec: VideoCodec,
+                                     trace: MainScreenFirstFrame? = null) {
         if (independentOutput != null) independentOutput.invoke(payload, ptsUs, encodedCodec)
-        else RustCoreBridge.nativePushVideoFrameWithCodec(payload, ptsUs, encodedCodec.wireId)
+        else {
+            RustCoreBridge.nativePushVideoFrameWithCodec(payload, ptsUs, encodedCodec.wireId,
+                trace?.id ?: 0L, trace?.engineToken ?: 0L)
+        }
     }
 
     private fun callback(encodedCodec: VideoCodec) = object : MediaCodec.Callback() {
@@ -296,6 +313,7 @@ class SpikeCaster(
         }
 
         override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            var firstKey: FirstKeyLog? = null
             try {
                 if (codec !== this@SpikeCaster.codec) return
                 if (info.size > 0) {
@@ -309,6 +327,7 @@ class SpikeCaster(
                             synchronized(lock) { csdFromConfig.write(data) }
                             SpikeReport.add(tag, "codec-config ${data.size}B")
                         } else {
+                            if (encodedFrameCount == 0L) firstEncodedAtMs = SystemClock.uptimeMillis()
                             encodedFrameCount++
                             if (!pushing) return
                             val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
@@ -328,7 +347,12 @@ class SpikeCaster(
                             synchronized(lock) {
                                 if (pushing && (!awaitingKeyFrame || key)) {
                                     awaitingKeyFrame = false
-                                    deliverEncodedFrame(payload, info.presentationTimeUs, encodedCodec)
+                                    val trace = if (key && independentOutput == null) firstFrameTrace else null
+                                    if (trace != null && !loggedTraceKey) {
+                                        loggedTraceKey = true
+                                        firstKey = FirstKeyLog(trace, info.presentationTimeUs, payload.size, SystemClock.uptimeMillis())
+                                    }
+                                    deliverEncodedFrame(payload, info.presentationTimeUs, encodedCodec, trace)
                                     onFrame(info.presentationTimeUs, payload.size, now)
                                 }
                             }
@@ -339,6 +363,7 @@ class SpikeCaster(
                 SpikeReport.add(tag, "输出帧处理异常 ${t.javaClass.simpleName}: ${t.message}")
             } finally {
                 runCatching { codec.releaseOutputBuffer(index, false) }
+                firstKey?.let { it.trace.log("encoder_key", "ptsUs=${it.ptsUs} bytes=${it.bytes} codec=$encodedCodec", it.uptimeMs) }
             }
         }
 

@@ -313,7 +313,6 @@
     <string name="phone_paired">"已配对"</string>
     <string name="phone_enhanced_discovery">"增强发现"</string>
     <string name="phone_clear_pairing">"清除配对"</string>
-    <string name="phone_enter_mac_manually">"手动输入 MAC…"</string>
     <string name="phone_clear_all_pairing_identities">"清除全部配对身份"</string>
     <string name="phone_reset_pairing_hint">"清除所有车机的本地身份、配对记录与关联。仅清除某台车机，请使用目标车机列表右侧的按钮。"</string>
     <string name="phone_reset_head_unit_pairing">"清除该车机配对"</string>
@@ -326,8 +325,6 @@
     <string name="phone_reset_single_warning">"仅清除车机：%1$s\n\n· 清除该车机的本地配对身份与已配对标记\n· 清除该车机的 Wi-Fi 关联和增强发现授权\n· 若当前指定的是该车机，则改为未指定\n\n其它车机的配对与设置保留，本机系统蓝牙配对不删除。\n\n下次连接会为该车机生成独立身份。请在该车机端删除旧手机记录后重新配对。"</string>
     <string name="phone_clear_all">"清除全部"</string>
     <string name="phone_clear_this_head_unit">"清除该车机"</string>
-    <string name="phone_manual_target_hint">"简化实现：手动输入蓝牙 MAC 与名称（与系统蓝牙设置一致）"</string>
-    <string name="phone_manual_target_name">"车机名称（如 BMW X6 ID8.5）"</string>
     <string name="phone_resolution_and_frame_rate">"分辨率与帧率"</string>
     <string name="phone_fallback_resolution_hint">"优先使用车机上报的分辨率，无上报时使用以下兜底值。默认 1920×1080，下次连接生效。"</string>
     <string name="phone_width">"宽"</string>

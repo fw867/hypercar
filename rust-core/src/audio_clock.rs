@@ -1,4 +1,38 @@
 //! Read-only main-media clock accounting. Never changes a queue, cursor, or grant.
+#[derive(Default)]
+pub(crate) struct SourceFrames {
+    pub total: u64,
+    format: Option<(u32, u8, u32)>,
+    partial_bytes: usize,
+    fraction: u64,
+}
+
+impl SourceFrames {
+    pub fn reset_remainder(&mut self) {
+        self.format = None;
+        self.partial_bytes = 0;
+        self.fraction = 0;
+    }
+
+    pub fn observe_pcm(&mut self, bytes: usize, (rate, channels): (u32, u8), mix_rate: u32) {
+        if rate == 0 || mix_rate == 0 || !(1..=2).contains(&channels) { return; }
+        let format = (rate, channels, mix_rate);
+        if self.format != Some(format) {
+            self.reset_remainder();
+            self.format = Some(format);
+        }
+        // Count source duration in mix frames before resampling or expiry. Only
+        // complete source frames contribute; keep the byte and clock remainders.
+        let stride = u128::from(channels) * size_of::<i16>() as u128;
+        let bytes = bytes as u128 + self.partial_bytes as u128;
+        self.partial_bytes = (bytes % stride) as usize;
+        let scaled = (bytes / stride) * u128::from(mix_rate) + u128::from(self.fraction);
+        self.fraction = (scaled % u128::from(rate)) as u64;
+        let frames = u64::try_from(scaled / u128::from(rate)).unwrap_or(u64::MAX);
+        self.total = self.total.saturating_add(frames);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Scope {
     pub rtsp:u64, pub stream:i64, pub kind:i64, pub rate:u32,
@@ -91,6 +125,35 @@ fn feedback_report(before:Option<ReceiverReading>,next:Option<ReceiverReading>,n
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_clock_converts_fragmented_input_without_per_packet_rounding() {
+        for (source_rate, mix_rate) in [(44_100, 48_000), (48_000, 44_100)] {
+            let mut source = SourceFrames::default();
+            let mut remaining = source_rate as usize * 4;
+            while remaining != 0 {
+                let bytes = remaining.min(47);
+                source.observe_pcm(bytes, (source_rate, 2), mix_rate);
+                remaining -= bytes;
+            }
+            assert_eq!(source.total, u64::from(mix_rate));
+        }
+    }
+
+    #[test]
+    fn source_clock_rebase_isolates_partial_frame_and_clock_remainders() {
+        let mut source = SourceFrames::default();
+        source.observe_pcm(47, (44_100, 2), 48_000);
+        assert_eq!(source.total, 11);
+        source.reset_remainder();
+        source.observe_pcm(1, (44_100, 2), 48_000);
+        assert_eq!(source.total, 11);
+        source.observe_pcm(3, (44_100, 2), 48_000);
+        assert_eq!(source.total, 12);
+        source.observe_pcm(9, (16_000, 1), 48_000);
+        assert_eq!(source.total, 24);
+    }
+
     #[test]
     fn queue_baseline_excludes_old_grants_and_mixer_rates() {
         let initial = scope();

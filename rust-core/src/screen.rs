@@ -295,6 +295,7 @@ impl ScreenSender {
             self.keyframe_trace = Some(trace);
             p.video_tcp = Some(snapshot);
             p.main_video_writes = std::sync::Arc::downgrade(&writes);
+            p.main_video_projection_trace = None;
             p.main_video_connection = None;
             p.set_screen_config_size(None);
             p.video_format = None;
@@ -804,6 +805,8 @@ impl ScreenSender {
     }
 
     /// 已发送帧总数（对外统计，如英雄卡实时帧率取差值）。
+    pub(crate) fn written_sync_count(&self) -> u64 { self.written_idrs }
+
     pub fn frames_sent(&self) -> u64 {
         self.frames
     }

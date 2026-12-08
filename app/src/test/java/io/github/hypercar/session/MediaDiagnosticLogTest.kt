@@ -9,6 +9,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MediaDiagnosticLogTest {
+    @Test fun realtimeAndReconnectDiagnosticsUseTheBackgroundWriter() {
+        for (line in listOf("AUDIO-PACING: RTSP#1 reason=retired", "AV-CLOCK: RTSP#1", "WIFI-RESUME: 恢复监听",
+            "CAR-WIFI-RESUME: ctrl_submitted=true", "BMW-RESUME: stage=ctrl_publish_retry",
+            "SPIKE: [CARUI-MAP] fps=30", "SPIKE: [HyperCar-CarUI] first frame")) {
+            assertTrue(line, MediaDiagnosticLog.queuesInputLine(line))
+        }
+    }
+
     @Test fun clockAndAacSelfcheckDiagnosticsKeepScopeAndEventTimeWithoutWaitingForDisk() = runTest {
         val lines = listOf("AUDIO-CLOCK: RTSP#7 stream=42 generation=1",
             "AAC-SELFCHECK: RTSP#7 stream=42 generation=1 probe=3",
@@ -38,7 +46,8 @@ class MediaDiagnosticLogTest {
 
     @Test fun audioLevelsUseABoundedQueueAndPreserveEventTimeWhileDiskWritingIsBlocked() = runTest {
         val messages = listOf("AUDIO-LEVEL: RTSP#1 stream=Some(2)", "AAC-LEVEL: RTSP#1 generation=3",
-            "CARWITH-CHANNEL: MEDIA windowRmsDbfs=-20.0")
+            "CARWITH-CHANNEL: MEDIA windowRmsDbfs=-20.0",
+            "CARLINK-AUDIO: RTSP#3 streamConnectionID=4 gapMaxUs=90000 zeroFillFrames=52")
         messages.forEach {
             assertTrue(it, MediaDiagnosticLog.queuesNativeLine(it))
             assertTrue(it, MediaDiagnosticLog.queuesInputLine(it))
@@ -57,13 +66,13 @@ class MediaDiagnosticLogTest {
         writerStarted.await()
         clock = 1_010L
         assertTrue(queue.tryOffer(messages[1]))
-        assertTrue(queue.tryOffer(messages[2]))
+        assertTrue(queue.tryOffer(messages[3], eventWallMs = 1_004L))
         assertFalse(queue.tryOffer(messages[0]))
         assertTrue(written.isEmpty())
         clock = 2_000L
         release.complete(Unit)
         queue.flush()
-        assertEquals(listOf(messages[0] to 1_000L, messages[1] to 1_010L, messages[2] to 1_010L),
+        assertEquals(listOf(messages[0] to 1_000L, messages[1] to 1_010L, messages[3] to 1_004L),
             written.filter { it.first in messages })
     }
 
@@ -97,6 +106,8 @@ class MediaDiagnosticLogTest {
         assertTrue(MediaDiagnosticLog.queuesNativeLine("M2PRO: control=RTSP#1 screen update"))
         assertTrue(MediaDiagnosticLog.queuesNativeLine("BMW-AUDIO-ROUTE: control=RTSP#1 changeModes ack=written"))
         assertTrue(MediaDiagnosticLog.queuesNativeLine("NAV-RECOVERY: RTSP#1 type=101 feedbackPoll=1"))
+        assertTrue(MediaDiagnosticLog.queuesInputLine("MAIN-FIRST-FRAME: trace=3 stage=encoder_key"))
+        assertTrue(MediaDiagnosticLog.queuesNativeLine("MAIN-FIRST-FRAME: trace=3 stage=tcp_written"))
         assertTrue(MediaDiagnosticLog.queuesNativeLine("CALL-STATE: RTSP#1 phase=phone_clear ack=accepted"))
         log.offer(first)
         backgroundScope.launch { log.run() }

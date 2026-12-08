@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import android.view.MotionEvent
 import io.github.hypercar.R
+import io.github.hypercar.core.MainScreenFirstFrame
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.spike.IMapCardTouchAdmission
 import io.github.hypercar.spike.SpikeCaster
@@ -33,12 +34,16 @@ object MapController {
 
     private var appContext: Context? = null
     @Volatile private var homeCaster: SpikeCaster? = null
-    private var mapCaster: SpikeCaster? = null
+    @Volatile private var mapCaster: SpikeCaster? = null
     @Volatile private var mapOverlay: MapHomeOverlay? = null
     @Volatile private var imeDiagnostics: MapImeDiagnostics? = null
     private var mapDisplayId = -1
     internal val fullscreenDisplayId: Int get() = if (mapActive) mapDisplayId else -1
     internal val lastFullscreenFrameAtMs: Long? get() = mapOverlay?.lastFrameAtMs
+
+    internal fun traceReusedFullscreen(trace: MainScreenFirstFrame?) {
+        if (mapActive) mapCaster?.traceFirstFrame(trace)
+    }
     private class PageRequest(val fullscreen: Boolean) {
         var wasShown = false // Written under transitions.
     }
@@ -245,8 +250,21 @@ object MapController {
             independentOutput = if (CarUiCaster.isYadeaSource) CarUiCaster::offerYadeaVideo else null,
             encoderMode = home.encoderMode)
         mapCaster = c
+        val trace = home.firstFrameTrace?.fullscreen()
+        trace?.log("switch_requested", "provider=${provider.id} canvas=${W}x$H")
+        c.traceFirstFrame(trace)
         c.setPushing(false)
         switchingVideoSource = true
+        var observedOverlay: MapHomeOverlay? = null
+        var attachedDisplay = -1
+        var reported = false
+        fun report(result: String) {
+            if (reported || trace == null) return
+            reported = true
+            trace.log("switch_result", "result=$result mapDisplay=$attachedDisplay " +
+                "firstSurfaceUptimeMs=${observedOverlay?.firstFrameAtMs ?: "unknown"} " +
+                "firstEncodedUptimeMs=${c.firstEncodedAtMs.takeIf { it > 0 } ?: "unknown"}")
+        }
         try {
             c.startEncoder()
             val surface = c.encoderSurface ?: error("地图编码器没有 InputSurface")
@@ -255,7 +273,9 @@ object MapController {
                 scope.launch { transitions.withLock { if (mapCaster === c && mapActive) exit() } }
             }
             mapOverlay = overlay
+            observedOverlay = overlay
             val id = MapPreview.showFullscreen(overlay.inputSurface, W, H, canStart = current)
+            attachedDisplay = id
             mapDisplayId = id
             pressedControl = null
             wakingControl = false
@@ -265,10 +285,12 @@ object MapController {
                 drawn = { overlay.lastFrameAtMs != null },
                 encoded = { c.encodedFrameCount > 0 })
             if (!current()) {
+                report("superseded")
                 cleanupFailed("全屏切换已被新的页面请求或锁屏状态取代")
                 return "继续显示首页"
             }
             if (!ready) {
+                report("frame_timeout")
                 cleanupFailed("未等到全屏地图的编码首帧")
                 return "继续显示地图卡片"
             }
@@ -279,12 +301,15 @@ object MapController {
             c.setPushing(true)
             c.requestSyncFrame()
             touchPage.showMap(true)
+            report("pushing")
             CarUiCaster.cancelRetiredHomeTouches()
             return "ok display=$id（保留${ctx.getString(provider.labelRes)}任务）"
         } catch (cancelled: CancellationException) {
+            report("cancelled")
             // The owning lifecycle releases the surfaces if the session was cancelled mid-restore.
             throw cancelled
         } catch (e: Exception) {
+            report("failed")
             cleanupFailed("全屏切换失败: ${e.message}")
             return "切换失败: ${e.message}"
         } finally {
@@ -299,6 +324,10 @@ object MapController {
             stopImeDiagnostics()
             finishFullscreenTouch()
             // Resume the home stream before the map surface is moved or its layout command can block.
+            val home = homeCaster
+            val trace = home?.firstFrameTrace?.returnToHome()
+            trace?.log("switch_requested", "mapDisplay=$mapDisplayId")
+            if (trace != null) home.traceFirstFrame(trace)
             resumeHomeVideo()
             touchPage.showMap(false)
             CarUiCaster.cancelRetiredHomeTouches()

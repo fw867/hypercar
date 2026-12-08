@@ -7,6 +7,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import io.github.hypercar.iap2.CarPlayEndpoint
+import io.github.hypercar.net.BluetoothHotspot
 import io.github.hypercar.net.CarWifiJoinPolicy
 import io.github.hypercar.net.CarWifiRequestIdentity
 import io.github.hypercar.net.CtrlInvitation
@@ -46,6 +47,16 @@ internal object CarHotspotReconnect {
             invite.verifiedReceiver?.equals(hotspot.peer, true) != false && hotspot.ssid == ssid &&
             report.ssid == ssid && report.passphrase != null &&
             credentials?.matchesRequest(report.ssid, report.passphrase, report.wifiSecurityType) != false
+    }
+
+    /** A joined network may need another observation before its ctrl listener can be published. */
+    class BoundCtrlPublication<N : Any>(
+        val credentials: CarPlayEndpoint,
+        val network: N,
+        val credentialRevision: Long,
+    ) {
+        fun isCurrent(boundNetwork: N?, hotspot: BluetoothHotspot?): Boolean =
+            network == boundNetwork && credentials.canRequestHotspot(hotspot)
     }
 
     class Credentials(val ssid: String, val passphrase: String, val securityType: Int? = null) {
@@ -367,7 +378,7 @@ internal object CarHotspotReconnect {
             onFreshCredentialsEnqueued(endpoint)
         }
 
-        fun ctrlRevisionFor(endpoint: CarPlayEndpoint, revision: () -> Long): Long? = synchronized(lock) {
+        fun ctrlRevisionFor(endpoint: CarPlayEndpoint, revision: () -> Long?): Long? = synchronized(lock) {
             val latest = latestCtrlCredentials?.takeIf { it.sourceIsCurrent }
             if (closed || !endpoint.sourceIsCurrent || latest != null &&
                 (!latest.matchesHotspotRequest(endpoint) || latest.bluetoothHotspot != endpoint.bluetoothHotspot)) null
@@ -569,14 +580,21 @@ internal object CarHotspotReconnect {
 
     /** Network discovery may run outside the session lock. Its result must survive the same handoff epoch. */
     class Handoff<R : Any, N : Any> {
+        class CtrlBinding<R, N>(
+            val request: R, val network: N, val receiver: String, val ssid: String, val bssid: String?,
+            val credentialRevision: Long,
+        )
+
         private data class State<R, N>(
             val request: R? = null, val receiver: String? = null, val network: N? = null, val provisional: Boolean = false,
+            val ctrlBinding: CtrlBinding<R, N>? = null,
         )
         private val state = AtomicReference(State<R, N>())
 
         val cachedRequest: R? get() = state.get().takeIf { it.network != null }?.request
         val boundReceiver: String? get() = state.get().takeIf { it.network != null }?.receiver
         val provisionalNetwork: N? get() = state.get().takeIf { it.provisional }?.network
+        val provisionalCtrlBinding: CtrlBinding<R, N>? get() = state.get().takeIf { it.provisional }?.ctrlBinding
 
         fun discoveryToken(): Any? = state.get().takeUnless { it.request != null && (it.network == null || it.provisional) }
         fun canCommitDiscovery(token: Any?): Boolean = token != null && token === state.get()
@@ -591,10 +609,12 @@ internal object CarHotspotReconnect {
 
         fun isJoining(request: R): Boolean = state.get().let { it.request === request && it.network == null }
 
-        fun bind(request: R, network: N) {
+        fun bind(request: R, network: N, ctrlBinding: CtrlBinding<R, N>? = null) {
             val previous = state.get()
             check(previous.request === request && previous.network == null)
-            check(state.compareAndSet(previous, previous.copy(network = network, provisional = true)))
+            check(ctrlBinding == null ||
+                ctrlBinding.request === request && ctrlBinding.network == network && ctrlBinding.receiver == previous.receiver)
+            check(state.compareAndSet(previous, previous.copy(network = network, provisional = true, ctrlBinding = ctrlBinding)))
         }
 
         fun finishJoining(request: R) {
@@ -605,7 +625,7 @@ internal object CarHotspotReconnect {
         fun confirm(network: N) {
             val previous = state.get()
             if (previous.provisional && previous.network == network)
-                state.compareAndSet(previous, previous.copy(provisional = false))
+                state.compareAndSet(previous, previous.copy(provisional = false, ctrlBinding = null))
         }
 
         fun provisionalRequest(network: N): R? = state.get().takeIf { it.provisional && it.network == network }?.request

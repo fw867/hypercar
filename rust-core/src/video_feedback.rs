@@ -51,41 +51,47 @@ fn receiver_stats(body: &[u8], stream_id: u64) -> ReceiverStats {
 pub(crate) struct FeedbackTarget {
     stream_id: u64,
     writes: Weak<AtomicU64>,
+    projection_trace: Option<u64>,
 }
 
 impl FeedbackTarget {
     pub(crate) fn current(p: &Pipeline, rtsp: u64) -> Option<Self> {
         if p.control_trace_id != Some(rtsp) || p.main_video_writes.strong_count() == 0 { return None; }
-        Some(Self { stream_id: p.video_tcp.as_ref()?.connection_id, writes: p.main_video_writes.clone() })
+        Some(Self { stream_id: p.video_tcp.as_ref()?.connection_id, writes: p.main_video_writes.clone(),
+            projection_trace: p.main_video_projection_trace })
     }
 }
 
 #[derive(Default)]
 pub(crate) struct FeedbackTrace {
-    last: Option<(Weak<AtomicU64>, u64, u64)>,
+    last: Option<(Weak<AtomicU64>, u64, u64, Option<u64>)>,
 }
 
 impl FeedbackTrace {
     pub(crate) fn observe(&mut self, pipeline: &Mutex<Pipeline>, requested: &FeedbackTarget,
         rtsp: u64, cseq: i32, body: &[u8], now_ms: u64) -> Option<String> {
-        let last = self.last.as_ref().filter(|(writes, _, _)| writes.ptr_eq(&requested.writes));
-        let window_ms = last.map(|(_, then, _)| now_ms.saturating_sub(*then));
-        if window_ms.is_some_and(|elapsed| elapsed < 10_000) { return None; }
-        let (frames, tcp) = {
+        let last = self.last.as_ref().filter(|(writes, _, _, _)| writes.ptr_eq(&requested.writes));
+        let window_ms = last.map(|(_, then, _, _)| now_ms.saturating_sub(*then));
+        let last_projection = last.and_then(|(_, _, _, trace)| *trace);
+        let new_projection = requested.projection_trace.is_some() && requested.projection_trace != last_projection;
+        if !new_projection && window_ms.is_some_and(|elapsed| elapsed < 10_000) { return None; }
+        let (generation, frames, tcp) = {
             let p = pipeline.lock();
             if p.control_trace_id != Some(rtsp) || !p.main_video_writes.ptr_eq(&requested.writes) { return None; }
+            // A reply to a pre-switch request cannot be attributed to the new page.
+            if p.main_video_projection_trace != requested.projection_trace { return None; }
             let tcp = p.video_tcp.as_ref().filter(|s| s.connection_id == requested.stream_id)?;
-            (requested.writes.upgrade()?.load(Ordering::Relaxed), tcp.clone())
+            (p.generation, requested.writes.upgrade()?.load(Ordering::Relaxed), tcp.clone())
         };
-        let fps = last.zip(window_ms).and_then(|((_, _, previous), ms)|
+        let fps = last.zip(window_ms.filter(|ms| *ms > 0)).and_then(|((_, _, previous, _), ms)|
             frames.checked_sub(*previous).map(|delta| format!("{:.1}", delta as f64 * 1000.0 / ms as f64)));
-        self.last = Some((requested.writes.clone(), now_ms, frames));
+        self.last = Some((requested.writes.clone(), now_ms, frames, requested.projection_trace));
         let receiver = receiver_stats(body, requested.stream_id);
         fn field(v: Option<impl std::fmt::Display>) -> String {
             v.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into())
         }
-        Some(format!("VIDEO-FEEDBACK: RTSP#{rtsp} CSeq={cseq} streamConnectionID={} monoMs={now_ms} stats={} stty={} uuid={} rfps={} ltnc={} tcp_write_frames={frames} tcp_write_fps={} window_ms={} tcp_acked_bytes={} tcp_sample_age_ms={} receiver_display=unknown",
-            requested.stream_id, receiver.state, field(receiver.stty), field(receiver.uuid), field(receiver.rfps),
+        Some(format!("VIDEO-FEEDBACK: RTSP#{rtsp} CSeq={cseq} gen={generation} streamConnectionID={} monoMs={now_ms} trace_at_request={} stats={} stty={} uuid={} rfps={} ltnc={} tcp_write_frames={frames} tcp_write_fps={} window_ms={} tcp_acked_bytes={} tcp_sample_age_ms={} receiver_display=unknown",
+            requested.stream_id, field(requested.projection_trace), receiver.state, field(receiver.stty), field(receiver.uuid), field(receiver.rfps),
             field(receiver.latency), field(fps), field(window_ms), field(tcp.acked_bytes), now_ms.saturating_sub(tcp.sampled_ms)))
     }
 }
@@ -186,7 +192,7 @@ mod tests {
         let writer = install(&mut pipeline.lock(), 42, 10, Some(100));
         let request = FeedbackTarget::current(&pipeline.lock(), 12).unwrap();
         let first = trace.observe(&pipeline, &request, 12, 1, &body, 1000).unwrap();
-        assert!(first.contains("RTSP#12 CSeq=1 streamConnectionID=42") && first.contains("rfps=0"));
+        assert!(first.contains("RTSP#12 CSeq=1 ") && first.contains("streamConnectionID=42") && first.contains("rfps=0"));
         assert!(first.contains("tcp_write_fps=unknown") && first.contains("tcp_acked_bytes=100"));
         writer.store(310, std::sync::atomic::Ordering::Relaxed);
         assert!(trace.observe(&pipeline, &request, 12, 2, &body, 2000).is_none());
@@ -202,5 +208,25 @@ mod tests {
         assert!(trace.observe(&pipeline, &fresh, 12, 13, &body, 31010).is_none());
         drop(replacement);
         assert!(FeedbackTarget::current(&pipeline.lock(), 13).is_none());
+    }
+
+    #[test]
+    fn first_feedback_after_each_written_projection_sync_is_recorded_once() {
+        let pipeline = Mutex::new(Pipeline::new());
+        pipeline.lock().control_trace_id = Some(12);
+        let _writer = install(&mut pipeline.lock(), 42, 10, None);
+        let mut trace = FeedbackTrace::default();
+        let before_switch = FeedbackTarget::current(&pipeline.lock(), 12).unwrap();
+        assert!(trace.observe(&pipeline, &before_switch, 12, 1, &[], 1000).is_some());
+        pipeline.lock().main_video_projection_trace = Some(8);
+        assert!(trace.observe(&pipeline, &before_switch, 12, 2, &[], 1500).is_none());
+        let written = FeedbackTarget::current(&pipeline.lock(), 12).unwrap();
+        let after = trace.observe(&pipeline, &written, 12, 3, &[], 2000).unwrap();
+        assert!(after.contains("trace_at_request=8 "));
+        assert!(trace.observe(&pipeline, &written, 12, 4, &[], 2500).is_none());
+        pipeline.lock().main_video_projection_trace = Some(9);
+        assert!(trace.observe(&pipeline, &written, 12, 5, &[], 3000).is_none());
+        let next = FeedbackTarget::current(&pipeline.lock(), 12).unwrap();
+        assert!(trace.observe(&pipeline, &next, 12, 6, &[], 3500).unwrap().contains("trace_at_request=9 "));
     }
 }

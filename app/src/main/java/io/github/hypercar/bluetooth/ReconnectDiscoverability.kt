@@ -104,6 +104,27 @@ internal fun discoverabilityRoute(shizukuReady: Boolean, immediatePreparation: B
     else -> DiscoverabilityRoute.SKIP
 }
 
+internal enum class ShellDiscoverabilityStart { START, FALLBACK, SKIP }
+
+internal class DiscoverabilityWindowReadiness(
+    private val current: () -> Boolean,
+    private val preparationReady: () -> Boolean,
+    private val claimedAcl: String?,
+    private val freshAcl: (String) -> Boolean,
+    private val connectedAcl: (String) -> Boolean,
+) {
+    fun canStart(): Boolean = current() && (claimedAcl?.let(freshAcl) ?: preparationReady())
+
+    // A slow shell call may outlast the ACL's admission deadline while the same link stays up.
+    fun canConfirmAfterShellFailure(): Boolean = current() && (claimedAcl?.let(connectedAcl) ?: preparationReady())
+
+    fun shellStart(): ShellDiscoverabilityStart = when {
+        canStart() -> ShellDiscoverabilityStart.START
+        claimedAcl != null && canConfirmAfterShellFailure() -> ShellDiscoverabilityStart.FALLBACK
+        else -> ShellDiscoverabilityStart.SKIP
+    }
+}
+
 private const val AUTO_BMW_KEY_PREFIX = "bt:auto:"
 private val bluetoothAddress = Regex("(?:[0-9A-F]{2}:){5}[0-9A-F]{2}")
 private val bmwName = Regex("""(?:^|[^a-z])bmw(?![a-z])|宝马""", RegexOption.IGNORE_CASE)
@@ -123,7 +144,6 @@ internal class ReconnectDiscoverabilityPolicy(
     private var firstAclPeer: String? = null
     private var firstAclObservedAt = 0L
     private var secondAclAttempted = false
-    private var windowClosedAt = 0L
     private var wakeArmed = false
     /** Session already started — no further discoverable windows this watch. */
     private var sessionClaimed = false
@@ -144,7 +164,7 @@ internal class ReconnectDiscoverabilityPolicy(
         if (sessionClaimed) return false
         if (aclPreparationKey != null && enabled && !windowOpen && !leaseOpen &&
             (firstAclPeer == null || allowSecondAclWindow && !secondAclAttempted &&
-                firstAclPeer.equals(aclPreparationKey, ignoreCase = true) && aclObservedAt >= maxOf(windowClosedAt, leaseClosedAt) &&
+                firstAclPeer.equals(aclPreparationKey, ignoreCase = true) && aclObservedAt >= leaseClosedAt &&
                 aclObservedAt - firstAclObservedAt >= BMW_ACL_WINDOW_COOLDOWN_MS) && claimAclPreparation()) {
             if (firstAclPeer == null) {
                 firstAclPeer = aclPreparationKey
@@ -174,9 +194,8 @@ internal class ReconnectDiscoverabilityPolicy(
     }
 
     @Synchronized
-    fun noteWindowClosed(staleAclBeforeStart: Boolean = false, now: Long = 0L): Boolean {
+    fun noteWindowClosed(staleAclBeforeStart: Boolean = false): Boolean {
         windowOpen = false
-        windowClosedAt = now
         val manualRestored = staleAclBeforeStart && restoreManualAfterStaleAcl && !sessionClaimed
         if (manualRestored) attempted = false
         restoreManualAfterStaleAcl = false
@@ -214,16 +233,18 @@ internal class DiscoverabilityRenewalBudget {
     }
 }
 
-/** Reports a failed renewal only after the old token has been cleaned up. */
+internal enum class DiscoverableWindowResult { START_FAILED, CLOSED, RENEWAL_FAILED }
+
+/** Reports the result only after the old token has been cleaned up. */
 internal suspend fun runDiscoverableWindow(
     start: () -> Boolean,
     keepOpen: () -> Boolean,
     renew: (() -> Boolean)? = null,
     renewalBudget: DiscoverabilityRenewalBudget = DiscoverabilityRenewalBudget(),
     stop: suspend () -> Unit,
-): Boolean {
+): DiscoverableWindowResult {
     try {
-        if (!start()) return false
+        if (!start()) return DiscoverableWindowResult.START_FAILED
         suspend fun waitForClose(seconds: Int): Boolean = withTimeoutOrNull(seconds * 1_000L) {
             while (keepOpen()) delay(250)
             true
@@ -231,10 +252,10 @@ internal suspend fun runDiscoverableWindow(
         while (true) {
             val canRenew = renew != null && renewalBudget.hasRemaining()
             val interval = if (canRenew) DISCOVERABLE_WINDOW_SECONDS - 5 else DISCOVERABLE_WINDOW_SECONDS
-            if (waitForClose(interval) || !canRenew || !keepOpen()) return false
+            if (waitForClose(interval) || !canRenew || !keepOpen()) return DiscoverableWindowResult.CLOSED
             if (!renewalBudget.reserve() || renew?.invoke() != true) {
                 waitForClose(DISCOVERABLE_WINDOW_SECONDS - interval)
-                return true
+                return DiscoverableWindowResult.RENEWAL_FAILED
             }
         }
     } finally {
@@ -326,26 +347,30 @@ internal object ReconnectDiscoverability {
 
     fun wakeFromAcl() { aclWake.trySend(Unit) }
 
-    private val bmwInvitations = BmwInvitationDiscovery()
+    private val bmwInvitations = BmwInvitationDiscovery(reservation)
     val bmwInvitationOffer = bmwInvitations.offer
 
-    suspend fun offerBmwInvitationWindow(
+    suspend fun offerInvitationWindow(
         attempt: Long, current: () -> Boolean, waiting: () -> Boolean, prepared: () -> Boolean, log: (String) -> Unit,
-        urgent: () -> Boolean = { false },
+        urgent: () -> Any? = { null },
+        manualConfirmation: () -> Boolean = { false },
+        bmwReconnectRecovery: Boolean = true,
+        opportunity: (() -> Any?)? = null,
     ) {
         val job = currentCoroutineContext().job
-        fun ready() = (!ShizukuTools.isReady || urgent()) && prepared()
-        val prompt = bmwInvitations.awaitSelection(attempt, current, waiting,
-            ready = { reservation.phase == DiscoverabilityReservation.Phase.IDLE && ready() }, urgent = urgent) ?: return
-        if (!reservation.acquire()) return
-        log("BT-DISCOVERY: attempt=$attempt 前台请求短暂可发现，保持本轮邀请监听")
-        try {
-            confirmReservedWindow(prompt, { job.isActive && current() && waiting() && ready() }, log,
-                durationSeconds = BMW_SYSTEM_DISCOVERABLE_SECONDS)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            log("BT-DISCOVERY: 可发现确认失败：${error.message}，继续等待车机")
+        fun ready() = (!ShizukuTools.isReady || urgent() != null || manualConfirmation()) && prepared()
+        bmwInvitations.offerWindow(attempt, current, waiting, ready = ::ready, urgent = urgent,
+            immediate = manualConfirmation, opportunity = opportunity) { prompt, stillEligible ->
+            log("BT-DISCOVERY: attempt=$attempt 前台请求短暂可发现，保持本轮邀请监听")
+            try {
+                confirmReservedWindow(prompt, { job.isActive && stillEligible() }, log,
+                    durationSeconds = if (bmwReconnectRecovery) BMW_SYSTEM_DISCOVERABLE_SECONDS else DISCOVERABLE_WINDOW_SECONDS) != null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                log("BT-DISCOVERY: 可发现确认失败：${error.message}，继续等待车机")
+                true
+            }
         }
     }
 
@@ -407,9 +432,12 @@ internal object ReconnectDiscoverability {
         claimAclPreparation: (Pair<String, Long>) -> Boolean = { false },
         aclPreparationStillValid: (String) -> Boolean = { false },
         aclWindowStillCurrent: (String) -> Boolean = { false },
+        aclFallbackStillConnected: (String) -> Boolean = { false },
         suppressManualWindow: Boolean = false,
         onForegroundUnavailable: () -> Unit = {},
         onAclForegroundUnavailable: () -> Unit = {},
+        onShellAclForegroundUnavailable: () -> Unit = {},
+        onPreparedForegroundUnavailable: (stillEligible: () -> Boolean) -> Unit = {},
         bmwReconnectRecovery: Boolean = false,
         onRenewalFailed: (fromAcl: Boolean, windowStillCurrent: () -> Boolean) -> Unit = { _, _ -> },
     ) {
@@ -462,69 +490,102 @@ internal object ReconnectDiscoverability {
                 }
                 val aclPreparation = claimedAcl
                 val fromAcl = aclPreparation != null
-                fun readyForWindow(): Boolean = when {
-                    fromAcl -> aclPreparationStillValid(checkNotNull(aclPreparation))
-                    preparation != null -> preparationKey() == preparation
-                    else -> preparationKey() == null && servicesReady() && networkKey() == network
-                }
-                fun canStart(): Boolean = watchJob.isActive && activePolicy === policy &&
-                    !sessionStarted() && readyForWindow()
                 if (!shouldAttempt && ownsReservation) reservation.release()
                 logDecision("lease=${phase.name.lowercase()} policy_attempt=$shouldAttempt manual=$immediatePreparation " +
                     "manual_suppressed=$suppressManualWindow shell_ready=$shizukuReady system_prompt=${systemPrompt != null} " +
                     "wifi_bound=${network != null} services_ready=$ready target_ready=${preparation != null} acl_ready=$fromAcl")
                 if (shouldAttempt) {
+                    fun preparationReady(): Boolean = if (preparation != null) preparationKey() == preparation
+                        else preparationKey() == null && servicesReady() && networkKey() == network
+                    val readiness = DiscoverabilityWindowReadiness(
+                        current = { watchJob.isActive && activePolicy === policy && !sessionStarted() },
+                        preparationReady = ::preparationReady,
+                        claimedAcl = aclPreparation,
+                        freshAcl = aclPreparationStillValid,
+                        connectedAcl = aclFallbackStillConnected,
+                    )
                     var handedOff = false
                     val requestIssued = AtomicBoolean(false)
+                    fun canConfirm(shellFailed: Boolean) = if (shellFailed) readiness.canConfirmAfterShellFailure()
+                        else !ShizukuTools.isReady && readiness.canStart()
+                    fun foregroundUnavailable(shellFailed: Boolean) {
+                        if (!canConfirm(shellFailed)) return
+                        if (fromAcl) {
+                            if (shellFailed) onShellAclForegroundUnavailable() else onAclForegroundUnavailable()
+                        } else if (shellFailed || immediatePreparation && preparation != null) {
+                            onPreparedForegroundUnavailable { canConfirm(shellFailed) }
+                        }
+                        onForegroundUnavailable()
+                    }
+                    suspend fun confirmSystemWindow(shellFailed: Boolean) {
+                        handedOff = true
+                        val seconds = confirmReservedWindow(checkNotNull(systemPrompt),
+                            { canConfirm(shellFailed) }, log,
+                            if (bmwReconnectRecovery) BMW_SYSTEM_DISCOVERABLE_SECONDS else DISCOVERABLE_WINDOW_SECONDS) {
+                            foregroundUnavailable(shellFailed)
+                        }
+                        if (fromAcl) requestIssued.set(true)
+                        if (seconds != null && seconds > 0) {
+                            withTimeoutOrNull(seconds * 1_000L) {
+                                while (!sessionStarted() && (aclPreparation?.let(aclWindowStillCurrent) ?: preparationReady())) delay(250)
+                            }
+                        }
+                    }
+                    // Each failure branch leaves this window before the policy admits another edge.
+                    suspend fun fallbackAfterShellFailure() {
+                        if (!readiness.canConfirmAfterShellFailure()) return
+                        if (fromAcl) requestIssued.set(true)
+                        log("BT-DISCOVERY: attempt=$attempt shell 开窗失败，转系统可发现确认 acl=$fromAcl")
+                        if (systemPrompt == null) foregroundUnavailable(shellFailed = true)
+                        else confirmSystemWindow(shellFailed = true)
+                    }
                     try {
                         when (discoverabilityRoute(shizukuReady, immediatePreparation,
                                 preparation != null, systemPrompt != null, fromAcl)) {
                             DiscoverabilityRoute.SKIP -> {
                                 log("BT-DISCOVERY: attempt=$attempt 未开窗，Shizuku 未就绪且无前台确认入口 acl=$fromAcl")
-                                if (fromAcl && canStart()) onAclForegroundUnavailable()
-                                onForegroundUnavailable()
+                                foregroundUnavailable(shellFailed = false)
                                 continue
                             }
                             DiscoverabilityRoute.SYSTEM_CONFIRMATION -> {
-                                handedOff = true
-                                val seconds = confirmReservedWindow(checkNotNull(systemPrompt),
-                                    { !ShizukuTools.isReady && canStart() }, log,
-                                    if (bmwReconnectRecovery) BMW_SYSTEM_DISCOVERABLE_SECONDS else DISCOVERABLE_WINDOW_SECONDS) {
-                                        if (fromAcl && canStart()) onAclForegroundUnavailable()
-                                        onForegroundUnavailable()
-                                    }
-                                if (fromAcl) requestIssued.set(true)
-                                if (seconds != null && seconds > 0) {
-                                    withTimeoutOrNull(seconds * 1_000L) {
-                                        while (!sessionStarted() && (aclPreparation?.let(aclWindowStillCurrent) ?: readyForWindow())) delay(250)
-                                    }
-                                }
+                                confirmSystemWindow(shellFailed = false)
                                 continue
                             }
                             DiscoverabilityRoute.SHELL -> Unit
                         }
                         val bind = SpikeShell.connect(context)
                         currentCoroutineContext().ensureActive()
-                        // Binding can take seconds. A stale ACL must not retire the watch for new edges.
-                        if (!canStart()) {
-                            if (fromAcl) continue
-                            return
-                        }
                         if (!SpikeShell.isConnected()) {
                             log("BT-DISCOVERY: shell 绑定未完成：$bind")
-                            if (fromAcl && canStart()) onAclForegroundUnavailable()
-                            if (fromAcl) continue
-                            return
+                            fallbackAfterShellFailure()
+                            continue
+                        }
+                        when (readiness.shellStart()) {
+                            ShellDiscoverabilityStart.START -> Unit
+                            ShellDiscoverabilityStart.FALLBACK -> {
+                                fallbackAfterShellFailure()
+                                continue
+                            }
+                            ShellDiscoverabilityStart.SKIP -> {
+                                if (fromAcl) continue
+                                return
+                            }
                         }
                         val token = UUID.randomUUID().toString()
                         val owner = Binder()
+                        var needsSystemFallback = false
                         // 窗口跟自己的 30 秒走，不跟这次连接协程。手动重试取消 watch 时，已经开着的窗口留着，不再开第二扇。
                         val window = windowScope.async {
                             try {
                                 runDiscoverableWindow(
                                     start = start@{
                                         // The detached job may be dispatched after the old watch was cancelled.
-                                        if (!canStart() || !mayStartShell(policy, watchJob)) return@start false
+                                        if (!mayStartShell(policy, watchJob)) return@start false
+                                        val route = readiness.shellStart()
+                                        if (route != ShellDiscoverabilityStart.START) {
+                                            needsSystemFallback = route == ShellDiscoverabilityStart.FALLBACK
+                                            return@start false
+                                        }
                                         requestIssued.set(true)
                                         val result = SpikeShell.startBluetoothDiscoverable(owner, token, DISCOVERABLE_WINDOW_SECONDS)
                                         val source = when {
@@ -539,8 +600,8 @@ internal object ReconnectDiscoverability {
                                         }
                                         log("BT-DISCOVERY: $trigger：$result")
                                         val opened = result.startsWith("OK")
+                                        needsSystemFallback = result.startsWith("ERR")
                                         if (opened) reservation.start()
-                                        else if (fromAcl && canStart()) onAclForegroundUnavailable()
                                         opened
                                     },
                                     keepOpen = {
@@ -565,20 +626,28 @@ internal object ReconnectDiscoverability {
                             }
                         }
                         handedOff = true
-                        val renewalFailed = window.await()
+                        val outcome = window.await()
+                        if (outcome == DiscoverableWindowResult.START_FAILED &&
+                            needsSystemFallback && readiness.canConfirmAfterShellFailure() &&
+                            reservation.acquire()) {
+                            handedOff = false
+                            fallbackAfterShellFailure()
+                        }
                         val recoveryCurrent = {
                             watchJob.isActive && activePolicy === policy && !sessionStarted() &&
-                                (aclPreparation?.let(aclWindowStillCurrent) ?: readyForWindow())
+                                (aclPreparation?.let {
+                                    aclWindowStillCurrent(it) && aclFallbackStillConnected(it)
+                                } ?: preparationReady())
                         }
-                        if (bmwReconnectRecovery && renewalFailed && !recoveryOffered && recoveryCurrent()) {
+                        if (bmwReconnectRecovery && outcome == DiscoverableWindowResult.RENEWAL_FAILED &&
+                            !recoveryOffered && recoveryCurrent()) {
                             recoveryOffered = true
                             onRenewalFailed(fromAcl, recoveryCurrent)
                         }
                     } finally {
                         if (!handedOff) reservation.release(SystemClock.elapsedRealtime())
                         // 窗已关，或这轮没能开成。进度据此停止把空窗写成交棒完成。
-                        val manualRestored = policy.noteWindowClosed(staleAclBeforeStart = fromAcl && !requestIssued.get(),
-                            now = SystemClock.elapsedRealtime())
+                        val manualRestored = policy.noteWindowClosed(staleAclBeforeStart = fromAcl && !requestIssued.get())
                         if (!manualRestored) synchronized(this) {
                             if (activePolicy === policy) firstWindowFinished = true
                         }

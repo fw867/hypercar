@@ -1,5 +1,5 @@
 //! Audio scheduling shared by the production pump and its stalled-worker regression.
-use crate::aux_setup::Kind;
+use crate::{audio_resample::SourceSpan, aux_setup::Kind};
 use std::{collections::VecDeque, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +14,7 @@ pub(crate) struct DroppedFrames {
     pub media: u64,
     media_pre_setup: u64,
     media_post_setup: u64,
+    pub expired_media_ingress: u64,
     pub tts_overflow: u64,
     pub voice_overflow: u64,
 }
@@ -25,6 +26,8 @@ pub(crate) struct MediaQueueTrace {
     batches: VecDeque<MediaBatch>,
     frames: usize,
     previous_input: Option<InputTime>,
+    splice_pending: bool,
+    splice_remaining: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -43,9 +46,89 @@ struct MediaBatch {
     remaining: usize,
     consumed: usize,
     previous_input: Option<InputTime>,
+    oldest_input: Instant,
+    splice_before: bool,
 }
 
 impl MediaQueueTrace {
+    pub fn clear(&mut self) {
+        self.batches.clear();
+        self.frames = 0;
+        self.previous_input = None;
+        self.splice_pending = false;
+        self.splice_remaining = 0;
+    }
+
+    pub fn clear_resampler_history(&mut self) {
+        self.previous_input = None;
+    }
+
+    pub fn retire_unqueued_splice(&mut self) {
+        self.splice_pending = false;
+        if self.frames == 0 {
+            self.splice_remaining = 0;
+        }
+    }
+
+    pub fn note_splice(&mut self) {
+        self.splice_pending = true;
+    }
+
+    /// Expire only the PCM that a newly installed realtime stream would inherit.
+    /// The mixer can have accepted out-of-order source events before it knew the transport.
+    pub fn expire_startup_media(&mut self, media: &mut VecDeque<i16>, now: Instant) -> usize {
+        self.remove_front(self.frames.saturating_sub(media.len() / 2), None);
+        let mut discarded = 0;
+        let mut splice = false;
+        let mut keep_samples = self.batches.iter_mut().flat_map(|batch| {
+            let frames = batch.remaining;
+            let keep = !realtime_media_expired(now, batch.oldest_input);
+            if keep {
+                batch.splice_before |= std::mem::take(&mut splice);
+            } else {
+                discarded += frames;
+                batch.remaining = 0;
+                splice = true;
+            }
+            std::iter::repeat_n(keep, frames * 2)
+        });
+        media.retain(|_| keep_samples.next().unwrap_or(true));
+        self.batches.retain(|batch| batch.remaining != 0);
+        self.frames -= discarded;
+        self.splice_pending |= splice;
+        discarded
+    }
+
+    pub fn take_splice_gains(&mut self, mut gains: &mut [f32], rate: u32) {
+        gains.fill(1.0);
+        let fade_frames = media_fade_frames(rate) as usize;
+        while !gains.is_empty() {
+            let Some(batch) = self.batches.front_mut() else { break; };
+            let frames = gains.len().min(batch.remaining);
+            if std::mem::take(&mut batch.splice_before) { self.splice_remaining = fade_frames; }
+            for gain in gains.iter_mut().take(frames.min(self.splice_remaining)) {
+                *gain = media_fade_gain(fade_frames - self.splice_remaining, fade_frames);
+                self.splice_remaining -= 1;
+            }
+            self.remove_front(frames, None);
+            gains = &mut gains[frames..];
+        }
+    }
+
+    pub fn discard_front(&mut self, count: usize, setup: Option<Instant>) -> usize {
+        if count == 0 { return 0; }
+        let (pre_setup, removed_splice) = self.remove_front(count, setup);
+        let fading = std::mem::take(&mut self.splice_remaining) != 0;
+        if removed_splice || fading {
+            if let Some(batch) = self.batches.front_mut() {
+                batch.splice_before = true;
+            } else {
+                self.note_splice();
+            }
+        }
+        pre_setup
+    }
+
     pub fn recent_frames(&mut self, queued: usize, now: Instant) -> usize {
         self.remove_front(self.frames.saturating_sub(queued), None);
         // A short FIFO after a long stall can contain both stale backlog and freshly queued PCM.
@@ -54,43 +137,50 @@ impl MediaQueueTrace {
             .map(|batch| batch.remaining).sum()
     }
 
-    fn remove_front(&mut self, mut count: usize, setup: Option<Instant>) -> usize {
+    fn remove_front(&mut self, mut count: usize, setup: Option<Instant>) -> (usize, bool) {
         let mut pre_setup = 0;
+        let mut removed_splice = false;
         while count > 0 {
             let Some(batch) = self.batches.front_mut() else { break; };
             let n = count.min(batch.remaining);
             if setup.is_some_and(|at| batch.arrival < at) { pre_setup += n; }
+            removed_splice |= std::mem::take(&mut batch.splice_before);
             count -= n;
             self.frames -= n;
             batch.remaining -= n;
             batch.consumed += n;
             if batch.remaining == 0 { self.batches.pop_front(); }
         }
-        pre_setup
+        (pre_setup, removed_splice)
     }
 
     #[cfg(test)]
     pub fn observe_push(&mut self, queued_before: usize, appended: usize, overflow: usize,
         arrival: Instant, setup: Option<Instant>, dropped: &mut DroppedFrames) {
-        self.observe_timed_push(queued_before, appended, overflow, arrival, None, setup, dropped);
+        let span = SourceSpan { first_frame: 0, frames: appended, oldest_input: arrival };
+        self.observe_timed_push(queued_before, &[span], appended, overflow, arrival, None, setup, dropped);
     }
 
-    pub fn observe_timed_push(&mut self, queued_before: usize, appended: usize, overflow: usize,
+    pub fn observe_timed_push(&mut self, queued_before: usize, spans: &[SourceSpan], converted: usize, overflow: usize,
         arrival: Instant, capture_nanos: Option<u64>, setup: Option<Instant>, dropped: &mut DroppedFrames) {
         // Mirror prior playback/clears without counting them as overflow or touching PCM.
         debug_assert!(self.frames >= queued_before);
         self.remove_front(self.frames - queued_before, None);
-        if appended > 0 {
-            self.batches.push_back(MediaBatch { arrival, capture_nanos, remaining: appended, consumed: 0,
-                previous_input: self.previous_input });
-            self.frames += appended;
+        let mut retained_until = 0;
+        for span in spans.iter().filter(|span| span.frames != 0) {
+            let splice_before = std::mem::take(&mut self.splice_pending) || span.first_frame > retained_until;
+            self.batches.push_back(MediaBatch { arrival, capture_nanos, remaining: span.frames, consumed: span.first_frame,
+                previous_input: self.previous_input, oldest_input: span.oldest_input, splice_before });
+            self.frames += span.frames;
+            retained_until = span.first_frame + span.frames;
         }
+        self.splice_pending |= retained_until < converted;
         // Resampling can carry an endpoint from the preceding source batch.
         // A push with no new output can still leave that endpoint buffered.
-        if appended > 0 || self.previous_input.is_none() {
+        if !spans.is_empty() || self.previous_input.is_none() {
             self.previous_input = Some(InputTime { arrival, capture_nanos });
         }
-        let old = self.remove_front(overflow, setup);
+        let old = self.discard_front(overflow, setup);
         dropped.media += overflow as u64;
         if setup.is_some() {
             dropped.media_pre_setup += old as u64;
@@ -143,9 +233,153 @@ pub(crate) struct PacingTrace {
     pub aac_input_overflow: u64,
     pub costs: WindowCosts,
     pub dropped: DroppedFrames,
+    expired_ingress_fragment: Option<(ExpiredIngressScope, usize)>,
     previous: DroppedFrames,
     last_report: Instant,
     window_start_ns: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ExpiredIngressScope {
+    source_epoch: u64,
+    grant: Option<u64>,
+    rate: u32,
+    channels: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CarLinkScope {
+    pub rtsp: u64,
+    pub stream: i64,
+    pub kind: i64,
+    pub rate: u32,
+    pub grant: u64,
+    pub source: u64,
+    pub playback: u64,
+}
+
+/// Counts decoded transport packets and prepared media independently of their PCM values.
+#[derive(Default)]
+pub(crate) struct CarLinkContinuity {
+    lane: u64,
+    active: bool,
+    scope: Option<CarLinkScope>,
+    last_packet: Option<std::time::Instant>,
+    heard_signal: bool,
+    window_start_ns: u64,
+    window: CarLinkWindow,
+}
+
+#[derive(Default)]
+struct CarLinkWindow {
+    packets: u64,
+    bytes: u64,
+    gaps: u64,
+    min_us: Option<u64>,
+    max_us: u64,
+    gap_sum_us: u64,
+    gaps_over_80ms: u64,
+    zero_fill_ticks: u64,
+    zero_fill_frames: u64,
+}
+
+impl CarLinkContinuity {
+    pub fn set_lane(&mut self, lane: u64, active: bool) {
+        if lane >= self.lane && (lane, active) != (self.lane, self.active) {
+            self.lane = lane;
+            self.active = active;
+            self.select(None, 0);
+        }
+    }
+
+    pub fn active(&self) -> bool { self.active }
+
+    pub fn accepts_lane(&mut self, lane: u64) -> bool {
+        if lane > self.lane { self.set_lane(lane, true); }
+        self.active && self.lane == lane
+    }
+
+    pub fn select(&mut self, scope: Option<CarLinkScope>, now_ns: u64) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.last_packet = None;
+            self.heard_signal = false;
+            self.window = CarLinkWindow::default();
+            self.window_start_ns = now_ns;
+        }
+    }
+
+    pub fn packet(&mut self, at: std::time::Instant, bytes: usize, has_signal: bool) {
+        if self.scope.is_none() { return; }
+        let window = &mut self.window;
+        window.packets += 1;
+        window.bytes += bytes as u64;
+        if let Some(us) = self.last_packet.and_then(|last| at.checked_duration_since(last)).map(|gap| gap.as_micros() as u64) {
+            window.gaps += 1;
+            window.min_us = Some(window.min_us.map_or(us, |old| old.min(us)));
+            window.max_us = window.max_us.max(us);
+            window.gap_sum_us = window.gap_sum_us.saturating_add(us);
+            window.gaps_over_80ms += u64::from(us >= 80_000);
+        }
+        self.last_packet = Some(self.last_packet.map_or(at, |last| last.max(at)));
+        self.heard_signal |= has_signal;
+    }
+
+    pub fn mix(&mut self, ready: usize, needed: usize) {
+        if self.scope.is_none() || !self.heard_signal { return; }
+        let missing = needed.saturating_sub(ready) as u64;
+        self.window.zero_fill_ticks += u64::from(missing != 0);
+        self.window.zero_fill_frames += missing;
+    }
+
+    pub fn report(&mut self, now_ns: u64) -> Option<String> {
+        let scope = self.scope?;
+        let window = std::mem::take(&mut self.window);
+        let start = std::mem::replace(&mut self.window_start_ns, now_ns);
+        if window.packets == 0 && window.zero_fill_ticks == 0 { return None; }
+        let last_packet_ns = self.last_packet.map(crate::timing::monotonic_at);
+        Some(format!(concat!("CARLINK-AUDIO: RTSP#{} streamConnectionID={} type={} rate={} grant={} sourceEpoch={} playback={} lane={} ",
+            "windowStartMonoNs={start} monoNs={now_ns} packets={} pcmBytes={} gapCount={} gapMinUs={} gapMaxUs={} gapAvgUs={} ",
+            "gapsGe80Ms={} lastPacketMonoNs={:?} zeroFillTicks={} zeroFillFrames={} stage=media_mix no_content"),
+            scope.rtsp, scope.stream, scope.kind, scope.rate, scope.grant, scope.source, scope.playback, self.lane,
+            window.packets, window.bytes, window.gaps, window.min_us.unwrap_or(0), window.max_us,
+            window.gap_sum_us.checked_div(window.gaps).unwrap_or(0), window.gaps_over_80ms,
+            last_packet_ns, window.zero_fill_ticks, window.zero_fill_frames, start = start, now_ns = now_ns))
+    }
+}
+
+#[cfg(test)]
+mod carlink_continuity_tests {
+    use super::*;
+
+    #[test]
+    fn arrival_gaps_and_zero_fill_share_the_active_grant_without_counting_source_silence() {
+        let start = std::time::Instant::now();
+        let mut trace = CarLinkContinuity::default();
+        let scope = CarLinkScope { rtsp: 4, stream: 44, kind: 102, rate: 44_100,
+            grant: 1, source: 2, playback: 3 };
+        trace.set_lane(8, true);
+        trace.select(Some(scope), 10);
+        trace.packet(start, 7168, false);
+        trace.mix(350, 352);
+        trace.packet(start + Duration::from_millis(40), 7168, true);
+        trace.mix(352, 352);
+        trace.mix(300, 352);
+        trace.packet(start + Duration::from_millis(130), 7168, false);
+        let report = trace.report(20).unwrap();
+        assert!(report.contains("gapCount=2 gapMinUs=40000 gapMaxUs=90000"), "{report}");
+        assert!(report.contains("zeroFillTicks=1 zeroFillFrames=52"), "{report}");
+        trace.select(Some(CarLinkScope { grant: 2, ..scope }), 20);
+        trace.packet(start + Duration::from_millis(800), 7168, true);
+        let report = trace.report(30).unwrap();
+        assert!(report.contains("grant=2") && report.contains("gapCount=0"), "{report}");
+        trace.set_lane(8, false);
+        trace.select(None, 30);
+        assert!(trace.report(40).is_none());
+        trace.set_lane(9, true);
+        trace.set_lane(8, false);
+        assert!(trace.accepts_lane(9));
+    }
 }
 
 #[derive(Default)]
@@ -243,7 +477,7 @@ impl PacingTrace {
             startup: MissedTicks::default(), playback: MissedTicks::default(),
             navigation_only: MissedTicks::default(), speech_without_media: MissedTicks::default(),
             recovered: 0, expired_media: 0, expired_aac: 0, aac_input_overflow: 0,
-            costs: WindowCosts::default(), dropped: Default::default(), previous: Default::default(),
+            costs: WindowCosts::default(), dropped: Default::default(), expired_ingress_fragment: None, previous: Default::default(),
             last_report: Instant::now(), window_start_ns: crate::timing::monotonic_nanos() }
     }
 
@@ -264,10 +498,22 @@ impl PacingTrace {
         self.aac_input_overflow = 0;
         self.costs = WindowCosts::default();
         self.dropped = DroppedFrames::default();
+        self.expired_ingress_fragment = None;
         self.previous = DroppedFrames::default();
         self.last_report = Instant::now();
         self.window_start_ns = now;
         tail
+    }
+
+    pub fn note_expired_ingress(&mut self, source_epoch: u64, grant: Option<u64>, (rate, channels): (u32, u8), bytes: usize) {
+        if !(1..=2).contains(&channels) || rate == 0 || bytes == 0 { return; }
+        let scope = ExpiredIngressScope { source_epoch, grant, rate, channels };
+        let stride = usize::from(channels) * size_of::<i16>();
+        let previous = self.expired_ingress_fragment.filter(|(old, _)| *old == scope).map_or(0, |(_, bytes)| bytes);
+        let tail = previous + bytes % stride;
+        self.dropped.expired_media_ingress = self.dropped.expired_media_ingress
+            .saturating_add((bytes / stride + tail / stride) as u64);
+        self.expired_ingress_fragment = Some((scope, tail % stride));
     }
 
     pub fn note_media_queued(&mut self) {
@@ -316,6 +562,7 @@ impl PacingTrace {
             "recovered_source_frames={} expired_media_frames={} expired_aac_frames={} aac_queue_dropped_frames={} ",
             "max_late_us={} dropped_media_frames_delta={} tts_overflow_frames_delta={} voice_overflow_frames_delta={} ",
             "media_pre_setup_delta={} media_post_setup_delta={} media_setup_unknown_delta={} ",
+            "expired_media_ingress_frames={} expired_media_ingress_frames_delta={} ",
             "window_max_sync_us={} window_max_mix_us={} window_max_send_us={} ",
             "startup_silence_recoveries={} startup_silence_skipped_frames={} startup_max_late_us={} firstMediaMonoNs={} ",
             "nav_only_recoveries={} nav_only_skipped_frames={} nav_only_max_late_us={} ",
@@ -326,6 +573,7 @@ impl PacingTrace {
             self.aac_input_overflow, self.playback.max_late_us, media_delta,
             self.dropped.tts_overflow - previous.tts_overflow, self.dropped.voice_overflow - previous.voice_overflow,
             pre, post, media_delta - pre - post,
+            self.dropped.expired_media_ingress, self.dropped.expired_media_ingress - previous.expired_media_ingress,
             costs.sync_us, costs.mix_us, costs.send_us, self.startup.recoveries, self.startup.skipped,
             self.startup.max_late_us, first_media,
             self.navigation_only.recoveries, self.navigation_only.skipped, self.navigation_only.max_late_us,
@@ -336,7 +584,7 @@ impl PacingTrace {
 
 impl Drop for PacingTrace {
     fn drop(&mut self) {
-        if let Some(line) = self.final_sample(crate::timing::monotonic_nanos()) { crate::emit_log(&line); }
+        if let Some(line) = self.final_sample(crate::timing::monotonic_nanos()) { crate::media_log::offer(line); }
     }
 }
 
@@ -349,7 +597,36 @@ pub(crate) fn current_pcm_due(scheduled: Instant, missed_frames: u64, rate: u32)
 }
 
 pub(crate) const RECOVERY_DEADLINE: Duration = Duration::from_millis(60);
+// Time spent waiting for the mixer to accept a realtime media event.
+pub(crate) const REALTIME_MEDIA_INGRESS_MAX_AGE: Duration = Duration::from_millis(100);
 pub(crate) const MAX_RECOVERY_BLOCKS: usize = 8;
+
+pub(crate) fn media_fade_frames(rate: u32) -> u32 {
+    rate * 5 / 1000
+}
+
+pub(crate) fn media_fade_gain(position: usize, frames: usize) -> f32 {
+    let phase = position as f32 / frames as f32;
+    // Smoothstep keeps the slope flat at both ends of the fade.
+    phase * phase * (3.0 - 2.0 * phase)
+}
+
+pub(crate) fn realtime_media_expired(now: Instant, oldest_input: Instant) -> bool {
+    now.saturating_duration_since(oldest_input) >= REALTIME_MEDIA_INGRESS_MAX_AGE
+}
+
+pub(crate) fn expire_appended_media(media: &mut VecDeque<i16>, queued_before: usize, spans: &mut Vec<SourceSpan>,
+    setup: Instant) -> usize {
+    let mut discarded = 0;
+    spans.retain(|span| {
+        if !realtime_media_expired(setup, span.oldest_input) { return true; }
+        let offset = queued_before + span.first_frame - discarded;
+        media.drain(offset * 2..(offset + span.frames) * 2);
+        discarded += span.frames;
+        false
+    });
+    discarded
+}
 
 pub(crate) struct RecoveryPlan {
     pub recovered: usize,
@@ -397,6 +674,96 @@ pub(crate) fn missed_source_frames(scheduled: tokio::time::Instant, now: tokio::
 mod tests {
     use super::*;
 
+    fn input_span(frames: usize, arrival: Instant) -> [SourceSpan; 1] {
+        [SourceSpan { first_frame: 0, frames, oldest_input: arrival }]
+    }
+
+    #[test]
+    fn overflow_and_fifo_discard_carry_the_unheard_splice_to_surviving_pcm() {
+        let mut fifo = MediaQueueTrace::default();
+        let mut drops = DroppedFrames::default();
+        let now = Instant::now();
+        fifo.observe_push(0, 100, 0, now, None, &mut drops);
+        fifo.note_splice();
+        fifo.observe_push(100, 300, 150, now, None, &mut drops);
+        let mut gains = [1.0; 121];
+        fifo.take_splice_gains(&mut gains, 48_000);
+        assert_eq!(gains[0], 0.0);
+        assert_eq!(gains[120], 0.5);
+
+        fifo.discard_front(129, None);
+        fifo.observe_push(0, 300, 0, now, None, &mut drops);
+        fifo.take_splice_gains(&mut gains, 48_000);
+        assert_eq!(gains[0], 0.0);
+        assert_eq!(gains[120], 0.5);
+
+        fifo.retire_unqueued_splice();
+        fifo.take_splice_gains(&mut gains, 48_000);
+        assert_eq!(gains[0], media_fade_gain(121, 240));
+        assert_eq!(gains[120], 1.0);
+    }
+
+    #[test]
+    fn retiring_a_source_clears_only_the_loss_without_queued_pcm() {
+        let mut fifo = MediaQueueTrace::default();
+        let mut drops = DroppedFrames::default();
+        let now = Instant::now();
+        fifo.observe_push(0, 20, 0, now, None, &mut drops);
+        fifo.note_splice();
+        fifo.observe_push(20, 240, 0, now, None, &mut drops);
+        fifo.note_splice();
+        fifo.retire_unqueued_splice();
+        fifo.observe_push(260, 5, 0, now, None, &mut drops);
+        let mut gains = [0.0; 265];
+        fifo.take_splice_gains(&mut gains, 48_000);
+        assert_eq!(gains[..20], [1.0; 20]);
+        assert_eq!(gains[20], 0.0);
+        assert_eq!(gains[140], 0.5);
+        assert_eq!(gains[260..], [1.0; 5]);
+    }
+
+    #[test]
+    fn expired_ingress_counts_fragments_without_crossing_source_grant_format_or_stream() {
+        let mut trace = PacingTrace::new();
+        trace.note_expired_ingress(1, Some(1), (48_000, 2), 2);
+        assert_eq!(trace.dropped.expired_media_ingress, 0);
+        trace.note_expired_ingress(1, Some(1), (48_000, 2), 2);
+        assert_eq!(trace.dropped.expired_media_ingress, 1);
+        trace.note_expired_ingress(1, Some(1), (48_000, 2), 2);
+        trace.note_expired_ingress(2, Some(1), (48_000, 2), 2);
+        trace.note_expired_ingress(2, Some(2), (48_000, 2), 2);
+        trace.note_expired_ingress(2, Some(2), (44_100, 2), 2);
+        assert_eq!(trace.dropped.expired_media_ingress, 1);
+        trace.select_stream(Some(11), Some(20));
+        trace.note_expired_ingress(2, Some(2), (44_100, 2), 2);
+        assert_eq!(trace.dropped.expired_media_ingress, 0);
+    }
+
+    #[test]
+    fn setup_expiry_fades_the_surviving_audio_only_after_each_stale_span() {
+        let mut fifo = MediaQueueTrace::default();
+        let mut drops = DroppedFrames::default();
+        let mut queue = VecDeque::new();
+        let now = Instant::now();
+        let stale = now - Duration::from_millis(180);
+        for (sample, time) in [(1, now), (-1, stale), (2, now), (-1, stale)] {
+            let before = queue.len() / 2;
+            queue.extend([sample; 16]);
+            fifo.observe_push(before, 8, 0, time, None, &mut drops);
+        }
+        assert_eq!(fifo.expire_startup_media(&mut queue, now), 16);
+        let mut gains = [0.0; 16];
+        fifo.take_splice_gains(&mut gains, 48_000);
+        assert_eq!(gains[..8], [1.0; 8]);
+        assert_eq!(gains[8], 0.0);
+        assert!(gains[9] > 0.0);
+
+        fifo.observe_push(0, 16, 0, now, None, &mut drops);
+        fifo.take_splice_gains(&mut gains, 48_000);
+        assert_eq!(gains[0], 0.0);
+        assert!(gains[1] > 0.0);
+    }
+
     #[test]
     fn nav_media_pcm_ignores_old_queue_head_capture_and_resampler_boundary() {
         let mut fifo = MediaQueueTrace::default();
@@ -404,9 +771,9 @@ mod tests {
         let now = Instant::now();
         let cutoff = crate::timing::monotonic_nanos().saturating_add(1_000_000_000);
         let fresh = now + Duration::from_secs(2);
-        fifo.observe_timed_push(0, 32, 0, fresh, Some(cutoff - 1), None, &mut drops);
-        fifo.observe_timed_push(32, 32, 0, fresh, Some(cutoff + 10), None, &mut drops);
-        fifo.observe_timed_push(64, 32, 0, fresh, Some(cutoff + 20), None, &mut drops);
+        fifo.observe_timed_push(0, &input_span(32, fresh), 32, 0, fresh, Some(cutoff - 1), None, &mut drops);
+        fifo.observe_timed_push(32, &input_span(32, fresh), 32, 0, fresh, Some(cutoff + 10), None, &mut drops);
+        fifo.observe_timed_push(64, &input_span(32, fresh), 32, 0, fresh, Some(cutoff + 20), None, &mut drops);
         assert!(!fifo.diagnostic_pcm_since(96, 32, cutoff));
         assert!(!fifo.diagnostic_pcm_since(64, 32, cutoff));
         assert!(fifo.diagnostic_pcm_since(32, 32, cutoff));
@@ -418,11 +785,68 @@ mod tests {
         let mut fifo = MediaQueueTrace::default();
         let mut drops = DroppedFrames::default();
         let arrival = Instant::now();
-        fifo.observe_timed_push(0, 96, 0, arrival, Some(9_000_000), None, &mut drops);
+        fifo.observe_timed_push(0, &input_span(96, arrival), 96, 0, arrival, Some(9_000_000), None, &mut drops);
         assert_eq!(fifo.head_clock(48, 48_000).unwrap().1, Some(10_000_000));
-        fifo.observe_timed_push(48, 48, 48, arrival, None, None, &mut drops);
+        fifo.observe_timed_push(48, &input_span(48, arrival), 48, 48, arrival, None, None, &mut drops);
         assert_eq!(fifo.head_clock(48, 48_000).unwrap().1, None);
         assert_eq!(drops.media, 48);
+    }
+
+    #[test]
+    fn setup_expiry_keeps_fresh_resampling_tail_and_removes_stale_interpolation() {
+        let mut fifo = MediaQueueTrace::default();
+        let mut queue = VecDeque::new();
+        let mut converter = crate::audio_resample::PcmToStereo::default();
+        let mut drops = DroppedFrames::default();
+        let mut spans = Vec::new();
+        let now = Instant::now();
+        let stale = now - Duration::from_millis(180);
+        for (sample, arrival) in [(-100i16, stale), (300, now)] {
+            let before = queue.len() / 2;
+            converter.push_timed(&sample.to_le_bytes().repeat(2), 16_000, 1, 48_000, &mut queue, arrival, &mut spans);
+            fifo.observe_timed_push(before, &spans, queue.len() / 2 - before, 0, arrival, None, None, &mut drops);
+        }
+        // Four source frames expanded to ten outputs. Two at the fresh batch's start
+        // depend on the prior endpoint, and four came entirely from the stale batch.
+        assert_eq!(fifo.expire_startup_media(&mut queue, now), 6);
+        assert_eq!(queue, [300; 8]);
+        assert_eq!(fifo.batches.front().unwrap().arrival, now);
+        converter.push(&900i16.to_le_bytes(), 16_000, 1, 48_000, &mut queue);
+        assert_eq!(queue.drain(8..).collect::<Vec<_>>(), [500, 500, 700, 700, 900, 900]);
+    }
+
+    #[test]
+    fn setup_prunes_interpolation_from_an_input_that_produced_no_output() {
+        let mut fifo = MediaQueueTrace::default();
+        let mut queue = VecDeque::new();
+        let mut converter = crate::audio_resample::PcmToStereo::default();
+        let mut drops = DroppedFrames::default();
+        let mut spans = Vec::new();
+        let now = Instant::now();
+        let stale = now - Duration::from_millis(180);
+        for (sample, arrival) in [(100i16, now), (-1000, stale), (200, now)] {
+            let before = queue.len() / 2;
+            converter.push_timed(&sample.to_le_bytes(), 88_200, 1, 48_000, &mut queue, arrival, &mut spans);
+            fifo.observe_timed_push(before, &spans, queue.len() / 2 - before, 0, arrival, None, None, &mut drops);
+        }
+        assert_eq!(queue, [100, 100, 5, 5]);
+        assert_eq!(fifo.expire_startup_media(&mut queue, now), 1);
+        assert_eq!(queue, [100, 100]);
+    }
+
+    #[test]
+    fn setup_prunes_a_stale_partial_frame_completed_by_fresh_input() {
+        let mut queue = VecDeque::new();
+        let mut converter = crate::audio_resample::PcmToStereo::default();
+        let mut spans = Vec::new();
+        let now = Instant::now();
+        let stale = now - Duration::from_millis(180);
+        converter.push_timed(&11i16.to_le_bytes(), 48_000, 2, 48_000, &mut queue, stale, &mut spans);
+        assert!(queue.is_empty());
+        let fresh: Vec<_> = [12i16, 700, -1300].into_iter().flat_map(i16::to_le_bytes).collect();
+        converter.push_timed(&fresh, 48_000, 2, 48_000, &mut queue, now, &mut spans);
+        assert_eq!(expire_appended_media(&mut queue, 0, &mut spans, now), 1);
+        assert_eq!(queue, [700, -1300]);
     }
 
     #[test]
@@ -459,6 +883,7 @@ mod tests {
         trace.observe_tick(704, 704, Duration::from_millis(19), Some(Kind::Navigation));
         trace.dropped.tts_overflow = 8;
         trace.dropped.voice_overflow = 6;
+        trace.dropped.expired_media_ingress = 480;
         trace.expired_aac = 1024;
         trace.aac_input_overflow = 352;
         let line = trace.sample("periodic", 20_000);
@@ -469,13 +894,16 @@ mod tests {
         assert!(line.contains("tts_overflow_frames=8 voice_overflow_frames=6 "));
         assert!(line.contains("tts_overflow_frames_delta=8 voice_overflow_frames_delta=6 "));
         assert!(line.contains("expired_aac_frames=1024 aac_queue_dropped_frames=352 "));
+        assert!(line.contains("expired_media_ingress_frames=480 expired_media_ingress_frames_delta=480 "));
         let retired = trace.select_stream(Some(7), Some(9)).unwrap();
         assert!(retired.contains("tts_overflow_frames_delta=0 voice_overflow_frames_delta=0 "));
+        assert!(retired.contains("expired_media_ingress_frames=480 expired_media_ingress_frames_delta=0 "));
         let replacement = trace.sample("periodic", 40_000);
         assert!(replacement.contains("nav_only_recoveries=0 nav_only_skipped_frames=0 "));
         assert!(replacement.contains("speech_without_media_recoveries=0 speech_without_media_skipped_frames=0 "));
         assert!(replacement.contains("tts_overflow_frames=0 voice_overflow_frames=0 "));
         assert!(replacement.contains("expired_aac_frames=0 aac_queue_dropped_frames=0 "));
+        assert!(replacement.contains("expired_media_ingress_frames=0 expired_media_ingress_frames_delta=0 "));
     }
 
     #[test]

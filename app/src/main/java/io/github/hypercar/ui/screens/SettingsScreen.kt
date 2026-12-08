@@ -798,7 +798,6 @@ private fun TargetCarSection() {
     val revision = io.github.hypercar.settings.SettingsRevision.value
     val targetMac = SettingsStore.targetCarMac
     var expanded by rememberSaveable { mutableStateOf(false) }
-    var dialogVisible by remember { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val selectCar = rememberCarSelection()
     val scope = rememberCoroutineScope()
@@ -808,7 +807,7 @@ private fun TargetCarSection() {
         io.github.hypercar.autowake.CarCompanionWake.associatedAddresses(context)
     }
     // 已配对设备（下拉候选）。BLUETOOTH_CONNECT 未授予时给空表，
-    // 未指定目标和手动输入仍可用，不将目标过滤描述成主动扫描。
+    // 保留未指定目标和历史记录，不执行主动扫描。
     val bonded = remember(expanded) {
         runCatching {
             val granted = ContextCompat.checkSelfPermission(
@@ -956,40 +955,11 @@ private fun TargetCarSection() {
                             )
                         }
                     }
-                    HorizontalDivider(color = StrokeGlass)
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = stringResource(R.string.phone_enter_mac_manually),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = TextPrimary,
-                            )
-                        },
-                        onClick = {
-                            expanded = false
-                            dialogVisible = true
-                        },
-                    )
                 }
             }
         }
     }
 
-    if (dialogVisible) {
-        TargetCarDialog(
-            initialMac = SettingsStore.targetCarMac.orEmpty(),
-            initialName = SettingsStore.targetCarName.orEmpty(),
-            onDismiss = { dialogVisible = false },
-            onCleared = {
-                selectCar(null, null)
-                dialogVisible = false
-            },
-            onSaved = { mac, name ->
-                selectCar(mac, name)
-                dialogVisible = false
-            },
-        )
-    }
     val pending = pendingClear
     if (pending != null) {
         ResetPairingDialog(
@@ -1122,100 +1092,6 @@ internal fun ResetPairingDialog(
                         filled = true,
                         contentColor = io.github.hypercar.ui.theme.InkBlack,
                         borderColor = AmberWarning,
-                    )
-                }
-            }
-        }
-    }
-}
-
-/** 目标车机手动配置弹窗：玻璃面板自定义 Dialog（不用 Material 默认弹窗底色）。 */
-@Composable
-private fun TargetCarDialog(
-    initialMac: String,
-    initialName: String,
-    onDismiss: () -> Unit,
-    onCleared: () -> Unit,
-    onSaved: (String, String) -> Unit,
-) {
-    var mac by rememberSaveable { mutableStateOf(initialMac) }
-    var name by rememberSaveable { mutableStateOf(initialName) }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(io.github.hypercar.ui.theme.ScrimDeepSpace)
-                .pointerInput(Unit) { detectTapGestures { onDismiss() } }
-                .padding(20.dp)
-                .navigationBarsPadding(),
-            contentAlignment = Alignment.Center,
-        ) {
-            GlassPanel(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    // 吞掉面板内点击，避免误触关闭
-                    .pointerInput(Unit) { detectTapGestures { } },
-                contentPadding = PaddingValues(20.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.phone_target_head_unit),
-                    style = MaterialTheme.typography.titleLarge,
-                    color = TextPrimary,
-                )
-                Text(
-                    text = stringResource(R.string.phone_manual_target_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary,
-                    modifier = Modifier.padding(top = 4.dp, bottom = 16.dp),
-                )
-                DialogTextField(
-                    value = mac,
-                    onValueChange = { mac = it },
-                    label = stringResource(R.string.phone_phone_mac_example),
-                    keyboardType = KeyboardType.Ascii,
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-                DialogTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = stringResource(R.string.phone_manual_target_name),
-                    keyboardType = KeyboardType.Text,
-                )
-                Spacer(modifier = Modifier.height(20.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CapsuleButton(
-                        text = stringResource(R.string.phone_clear),
-                        onClick = onCleared,
-                        modifier = Modifier.height(44.dp),
-                        filled = false,
-                        contentColor = AmberWarning,
-                        borderColor = AmberWarning.copy(alpha = 0.5f),
-                    )
-                    Spacer(modifier = Modifier.weight(1f))
-                    CapsuleButton(
-                        text = stringResource(R.string.phone_cancel),
-                        onClick = onDismiss,
-                        modifier = Modifier.height(44.dp),
-                        filled = false,
-                        contentColor = TextSecondary,
-                        borderColor = StrokeGlass,
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    CapsuleButton(
-                        text = stringResource(R.string.phone_save),
-                        onClick = { onSaved(mac.trim(), name.trim()) },
-                        modifier = Modifier.height(44.dp),
-                        filled = true,
                     )
                 }
             }

@@ -102,6 +102,8 @@ class CarPlayCtrlAdvertiser internal constructor(
     @Volatile private var registrationProof: CtrlNetworkProof.Ticket<Network>? = null
 
     internal fun networkProofRevision(): Long = networkProof?.revision() ?: 0
+    internal fun revisionForBoundCredentials(network: Network, credentialRevision: Long): Long? =
+        networkProof?.revisionForBoundCredentials(network, credentialRevision)
     internal fun hasNetworkProof(network: Network): Boolean = networkProof == null || networkProof.ticket(network) != null
     internal fun verifiedReceiverOn(network: Network): String? = networkProof?.ticket(network)?.receiver
     internal fun selectNetworkProof(network: Network?) {
@@ -128,7 +130,7 @@ class CarPlayCtrlAdvertiser internal constructor(
         val proof = networkProof ?: return
         val gate = ackGate ?: return
         val revoked = gate.revokeIf({ invites.current?.network == network && invalidates() }) {
-            proof.revoke(network)
+            proof.revokeObservation(network)
         }
         if (revoked) withdrawRevokedRegistration(proof)
     }

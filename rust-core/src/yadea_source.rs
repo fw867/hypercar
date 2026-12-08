@@ -48,7 +48,7 @@ async fn receive(
             CarLifeEvent::AudioStop { tts } => {
                 callback(&listener, "onAudioStop", "(Z)V", &[jboolean::from(tts).into()]);
             }
-            CarLifeEvent::AudioData { tts, rate, channels, data, received_at } if received_at.elapsed().as_millis() < 500 => {
+            CarLifeEvent::AudioData { tts, rate, channels, data, received_at, .. } if received_at.elapsed().as_millis() < 500 => {
                 with_env(|env| env.with_local_frame(4, |env| {
                     let bytes = JObject::from(env.byte_array_from_slice(&data)?);
                     env.call_method(listener.as_obj(), "onAudio", "(ZII[B)V",

@@ -81,6 +81,8 @@ pub struct Pipeline {
     #[serde(skip)]
     pub(crate) main_video_clock: Option<(u64, u64, u64)>,
     #[serde(skip)]
+    pub(crate) main_video_projection_trace: Option<u64>,
+    #[serde(skip)]
     pub(crate) keyframe_trace: std::sync::Weak<crate::screen::keyframe::Trace>,
     pub audio_ready: bool,
     pub audio_codec: String,
@@ -109,6 +111,7 @@ impl Pipeline {
         self.keyframe_trace = std::sync::Weak::new();
         self.main_video_connection = None;
         self.main_video_clock = None;
+        self.main_video_projection_trace = None;
         self.main_video_writes = Default::default();
         self.video_output_mode = None;
         self.set_screen_config_size(None);
@@ -168,7 +171,7 @@ impl Pipeline {
         Self { keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, video_output_mode:None, screen_config_size:None, outback_projection:None, outback_presented:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
             screen_setup_accepted:false,video_channel_ready:false,wifi_id:0,
             wifi_iap2:"WAIT_SESSION".into(),screen_owned:None,video_stream:"WAIT_SETUP".into(),
-            video_source_units:0,video_frames_written:0,main_video_connection:None,main_video_clock:None,audio_ready:false,audio_codec:String::new(),main_audio_stream_type:None,
+            video_source_units:0,video_frames_written:0,main_video_connection:None,main_video_clock:None,main_video_projection_trace:None,audio_ready:false,audio_codec:String::new(),main_audio_stream_type:None,
             main_audio_feedback:None,rejected_audio_recovery:None,pending_aac_replacement:None,audio_kbps:0,audio_packets_written:0,
             audio_signal_packets:0,ui_requests:0,screen_rebuilds:0,timing:Default::default(),video_tcp:None,main_video_writes:Default::default(),retired_video_tcp:None }
     }

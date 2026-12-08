@@ -39,6 +39,8 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     private var hasFrame = false
     @Volatile var lastProjectionFrameAtMs = 0L
         private set
+    @Volatile var firstProjectionFrameAtMs = 0L
+        private set
     private var failed = false
     private var thread: HandlerThread? = null
     private val available = LinkedBlockingQueue<Boolean>(1)
@@ -185,7 +187,11 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             overlayBounds[0] = origin.first.toFloat()
             overlayBounds[1] = th - origin.second - overlayBounds[3]
             draw(System.nanoTime(), newFrame)
-            if (newFrame) lastProjectionFrameAtMs = android.os.SystemClock.uptimeMillis()
+            if (newFrame) {
+                val now = android.os.SystemClock.uptimeMillis()
+                if (firstProjectionFrameAtMs == 0L) firstProjectionFrameAtMs = now
+                lastProjectionFrameAtMs = now
+            }
             if (presentedOverlay != showOverlay || presentedOrigin != origin) {
                 presentedOrigin = origin
                 presentedOverlay = showOverlay

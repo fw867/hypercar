@@ -28,6 +28,26 @@ struct Input {
     generation: u64,
     pcm: Box<[i16]>,
     timing: AacTiming,
+    mix: Option<MediaMix>,
+}
+
+pub(super) struct MediaMix {
+    pub frames: Box<[MediaFrame]>,
+    pub epoch: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct MediaFrame {
+    pub gain: Option<f32>,
+    pub auxiliary: [i32; CHANNELS],
+    pub splice: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FadeTag {
+    epoch: u64,
+    ownership_generation: u64,
+    playback_generation: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,6 +67,7 @@ pub(super) struct AacTiming {
     pub rtp_generation: Option<u64>,
     pub playback_generation: Option<u64>,
     pub auxiliary: AuxiliaryPcm,
+    pub media_fade: Option<FadeTag>,
 }
 
 impl AacTiming {
@@ -101,9 +122,24 @@ impl AacTiming {
 #[derive(Default)]
 struct AacInput {
     partial: Vec<i16>,
+    partial_mix: Vec<PartialMediaFrame>,
     timing: Option<AacTiming>,
     submitted: VecDeque<AacTiming>,
     partial_pieces: Vec<PartialPiece>,
+    fade_tag: Option<FadeTag>,
+    fade_frames: usize,
+    fade_position: usize,
+    splice_at_next_input: Option<FadeTag>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PartialMediaFrame {
+    media: MediaFrame,
+    scope: Option<FadeTag>,
+}
+
+impl PartialMediaFrame {
+    fn splice(self) -> Option<FadeTag> { self.scope.filter(|_| self.media.splice) }
 }
 
 struct PartialPiece {
@@ -113,8 +149,23 @@ struct PartialPiece {
 }
 
 impl AacInput {
+    fn retire_partial_splice(&mut self) {
+        self.splice_at_next_input = self.splice_at_next_input.or_else(||
+            self.partial_mix.iter().rev().find_map(|frame| frame.splice()));
+    }
+
+    fn retry_splice(&mut self, tag: FadeTag) {
+        if let Some(frame) = self.partial_mix.iter_mut().find(|frame|
+            frame.scope == Some(tag) && frame.media.gain.is_some()) {
+            frame.media.splice = true;
+        } else {
+            self.splice_at_next_input = Some(tag);
+        }
+    }
+
     fn clear_partial(&mut self) {
         self.partial.clear();
+        self.partial_mix.clear();
         self.partial_pieces.clear();
         self.timing = None;
     }
@@ -127,6 +178,13 @@ impl AacInput {
                 // A later recovery can expire before an earlier live block. Keep the earlier
                 // PCM and its RTP position, using silence only for the expired interval.
                 self.partial[begin..piece.end].fill(0);
+                if !self.partial_mix.is_empty() {
+                    let mix = &mut self.partial_mix[begin / CHANNELS..piece.end / CHANNELS];
+                    let splice = mix.iter().rev().find_map(|frame| frame.splice());
+                    mix.fill(PartialMediaFrame::default());
+                    mix[0].media.splice = splice.is_some();
+                    mix[0].scope = splice;
+                }
                 piece.retired = true;
                 changed = true;
             }
@@ -134,12 +192,19 @@ impl AacInput {
         }
         if !changed { return false; }
         let Some(first) = self.partial_pieces.iter().position(|piece| !piece.retired) else {
+            self.retire_partial_splice();
             self.clear_partial();
             return true;
         };
         let prefix = first.checked_sub(1).map_or(0, |index| self.partial_pieces[index].end);
         if prefix > 0 {
             self.partial.drain(..prefix);
+            if !self.partial_mix.is_empty() {
+                let first_scope = self.partial_mix[prefix / CHANNELS].scope;
+                let splice = self.partial_mix.drain(..prefix / CHANNELS).any(|frame|
+                    frame.splice().is_some_and(|tag| Some(tag) == first_scope));
+                self.partial_mix[0].media.splice |= splice;
+            }
             self.partial_pieces.drain(..first);
             for piece in &mut self.partial_pieces { piece.end -= prefix; }
         }
@@ -157,7 +222,7 @@ impl AacInput {
 
     #[cfg(test)]
     fn prepare_at_rate(&mut self, pcm: &[i16], timing: AacTiming, ready: &mut Vec<i16>, step: Duration) {
-        self.prepare_after_trim(pcm, timing, ready, step, false);
+        self.prepare_after_trim(pcm, &[], None, timing, ready, step, false);
     }
 
     fn partial_len_for(&self, timing: AacTiming, trimmed_recovery: bool) -> usize {
@@ -176,11 +241,12 @@ impl AacInput {
         0
     }
 
-    fn prepare_after_trim(&mut self, mut pcm: &[i16], mut timing: AacTiming, ready: &mut Vec<i16>,
-                          step: Duration, trimmed_recovery: bool) {
+    fn prepare_after_trim(&mut self, mut pcm: &[i16], mut mix: &[MediaFrame], scope: Option<FadeTag>,
+                          mut timing: AacTiming, ready: &mut Vec<i16>, step: Duration, trimmed_recovery: bool) {
         ready.clear();
         let partial_len = self.partial_len_for(timing, trimmed_recovery);
         if partial_len == 0 {
+            self.retire_partial_splice();
             self.clear_partial();
         } else if partial_len > self.partial.len() {
             // Keep the live partial on its original clock. Pad only up to its AU
@@ -190,6 +256,9 @@ impl AacInput {
                 self.partial_pieces.push(PartialPiece { end: self.partial.len(), timing: start, retired: false });
             }
             self.partial.resize(partial_len, 0);
+            if !self.partial_mix.is_empty() {
+                self.partial_mix.resize(partial_len / CHANNELS, PartialMediaFrame::default());
+            }
             self.partial_pieces.push(PartialPiece { end: partial_len, timing: start, retired: true });
             self.finish_unit(ready);
         }
@@ -216,6 +285,19 @@ impl AacInput {
             // The AU may contain PCM prepared on both sides of a handover even
             // when the worker admitted the blocks under one current ownership generation.
             start.merge(piece_timing);
+            if !mix.is_empty() || !self.partial_mix.is_empty() {
+                let existing_frames = self.partial.len() / CHANNELS;
+                let added_frames = take / CHANNELS;
+                self.partial_mix.resize(existing_frames, PartialMediaFrame::default());
+                if mix.is_empty() {
+                    self.partial_mix.resize(existing_frames + added_frames, PartialMediaFrame::default());
+                } else {
+                    self.partial_mix.extend(mix[..added_frames].iter().copied().map(|media|
+                        PartialMediaFrame { media, scope }));
+                    self.partial_mix[existing_frames].media.splice |= self.splice_at_next_input.take().is_some_and(|tag| Some(tag) == scope);
+                    mix = &mix[added_frames..];
+                }
+            }
             self.partial.extend_from_slice(&pcm[..take]);
             pcm = &pcm[take..];
             let frames = (take / CHANNELS) as u32;
@@ -233,8 +315,24 @@ impl AacInput {
 
     fn finish_unit(&mut self, ready: &mut Vec<i16>) {
         if self.partial.len() == AU_SAMPLES {
-            ready.extend_from_slice(&self.partial);
             let mut timing = self.timing.unwrap();
+            for (samples, frame) in self.partial.chunks_exact_mut(CHANNELS).zip(&self.partial_mix) {
+                if frame.scope.is_some() && self.fade_tag != frame.scope {
+                    self.fade_tag = frame.scope;
+                    self.fade_position = self.fade_frames;
+                }
+                if frame.splice().is_some() { self.fade_position = 0; }
+                let mut gain = frame.media.gain.unwrap_or(1.0);
+                if frame.media.gain.is_some() && self.fade_position < self.fade_frames {
+                    gain *= crate::audio_pacing::media_fade_gain(self.fade_position, self.fade_frames);
+                    self.fade_position += 1;
+                    timing.media_fade = self.fade_tag;
+                }
+                for (sample, auxiliary) in samples.iter_mut().zip(frame.media.auxiliary) {
+                    *sample = super::mix_media_sample(*sample, auxiliary, gain);
+                }
+            }
+            ready.extend_from_slice(&self.partial);
             if let Some(schedule) = &mut timing.schedule {
                 if schedule.navigation_probe.is_some() && self.partial_pieces.iter().any(|piece| piece.retired) {
                     schedule.navigation_probe = None;
@@ -259,6 +357,8 @@ pub(super) struct AacWorker {
     output: Receiver<Output>,
     ownership: watch::Receiver<Ownership>,
     input_drop_generation: Arc<AtomicU64>,
+    fade_epoch: Arc<AtomicU64>,
+    fade_retry: watch::Sender<Option<FadeTag>>,
 }
 
 impl AacWorker {
@@ -298,7 +398,11 @@ impl AacWorker {
         let worker_owner = ownership.clone();
         let input_drop_generation = Arc::new(AtomicU64::new(NO_INPUT_DROP));
         let input_drops = input_drop_generation.clone();
+        let fade_epoch = Arc::new(AtomicU64::new(0));
+        let (fade_retry, mut worker_fade_retry) = watch::channel(None);
+        let worker_fade_epoch = fade_epoch.clone();
         let block_period = crate::audio_pacing::period(rate);
+        let fade_frames = crate::audio_pacing::media_fade_frames(rate) as usize;
         let retirement = crate::callback_context::current()
             .and_then(|context| context.audio_shutdown)
             .map(|shutdown| shutdown.track_audio_thread());
@@ -316,14 +420,21 @@ impl AacWorker {
                 let state = *worker_owner.borrow();
                 if !state.owned || state.losses != job.generation { continue; }
                 let now = Instant::now();
-                if job.timing.live_expired(now) {
-                    input_drops.store(job.generation, Ordering::Release);
-                    continue;
-                }
                 if generation != Some(job.generation) {
                     generation = Some(job.generation);
-                    pcm = AacInput::default();
+                    pcm = AacInput { fade_frames, fade_position: fade_frames, ..AacInput::default() };
                     recovery = None;
+                }
+                // Accepted PCM keeps its original splice across a source transition.
+                // A lost splice may only be retried within the same source and grant.
+                let scope = job.mix.as_ref().map(|mix| FadeTag { epoch: mix.epoch,
+                    ownership_generation: job.generation, playback_generation: job.timing.playback_generation });
+                if scope.is_some() && pcm.splice_at_next_input != scope { pcm.splice_at_next_input = None; }
+                let mix = job.mix.as_ref().map_or(&[][..], |mix| &mix.frames);
+                if job.timing.live_expired(now) {
+                    if mix.iter().any(|frame| frame.splice) { pcm.splice_at_next_input = scope; }
+                    input_drops.store(job.generation, Ordering::Release);
+                    continue;
                 }
                 if pcm.trim_partial_recovery(now) {
                     input_drops.store(job.generation, Ordering::Release);
@@ -336,15 +447,29 @@ impl AacWorker {
                     state.expired_units >= RECOVERY_EXPIRED_UNITS && now >= state.restart_after);
                 let (samples, timing) = job.timing.trim_expired_recovery(&job.pcm, now, block_period);
                 let trimmed_recovery = samples.len() != job.pcm.len();
-                if trimmed_recovery { input_drops.store(job.generation, Ordering::Release); }
+                let trimmed_frames = (job.pcm.len() - samples.len()) / CHANNELS;
+                if trimmed_recovery {
+                    if mix.get(..trimmed_frames).is_some_and(|retired| retired.iter().any(|frame| frame.splice)) {
+                        pcm.splice_at_next_input = scope;
+                    }
+                    input_drops.store(job.generation, Ordering::Release);
+                }
+                let mix = mix.get(trimmed_frames..).unwrap_or_default();
                 let new_units = (pcm.partial_len_for(timing, trimmed_recovery) + samples.len()) / AU_SAMPLES;
                 // Every submitted AU may still be in the encoder's 500 ms PCM input buffer.
                 // Leave overflow protection in AacEncoder for genuine codec failures.
                 if recovery.is_some() && !can_restart && submitted + new_units > rate as usize / AU_SAMPLES {
                     input_drops.store(job.generation, Ordering::Release);
+                    if mix.iter().any(|frame| frame.splice) { pcm.splice_at_next_input = scope; }
                     ready.clear();
                 } else {
-                    pcm.prepare_after_trim(samples, timing, &mut ready, block_period, trimmed_recovery);
+                    if let Some(tag) = scope {
+                        let retry = tag.epoch == worker_fade_epoch.load(Ordering::Acquire) &&
+                            worker_fade_retry.has_changed().unwrap_or(false) && *worker_fade_retry.borrow_and_update() == Some(tag);
+                        let retiring_fade = can_restart && new_units != 0 && pcm.submitted.iter().any(|timing| timing.media_fade == Some(tag));
+                        if retry || retiring_fade { pcm.retry_splice(tag); }
+                    }
+                    pcm.prepare_after_trim(samples, mix, scope, timing, &mut ready, block_period, trimmed_recovery);
                 }
                 let restart = can_restart && !ready.is_empty();
                 if restart {
@@ -356,7 +481,10 @@ impl AacWorker {
                 let started = crate::timing::monotonic_nanos();
                 let frames = encode(job.generation, restart, &ready);
                 if frames.is_err() {
-                    pcm = AacInput::default();
+                    pcm.retire_partial_splice();
+                    let splice_at_next_input = pcm.splice_at_next_input.or_else(||
+                        pcm.submitted.iter().rev().find_map(|timing| timing.media_fade));
+                    pcm = AacInput { fade_frames, fade_position: fade_frames, splice_at_next_input, ..AacInput::default() };
                     if let Some(state) = &mut recovery {
                         state.timely_units = 0;
                         state.expired_units = 0;
@@ -394,7 +522,7 @@ impl AacWorker {
                 }
             }
         })?;
-        Ok(Self { input, output, ownership, input_drop_generation })
+        Ok(Self { input, output, ownership, input_drop_generation, fade_epoch, fade_retry })
     }
 
     pub fn take_input_drop(&self, grant: Option<u64>) -> bool {
@@ -407,8 +535,29 @@ impl AacWorker {
         state.owned.then_some(state.losses)
     }
 
+    pub fn fade_epoch(&self) -> u64 { self.fade_epoch.load(Ordering::Acquire) }
+
+    pub fn clear_splice(&self) { self.fade_epoch.fetch_add(1, Ordering::AcqRel); }
+
+    pub fn retry_splice(&self, tag: FadeTag, playback_generation: Option<u64>) {
+        if self.is_current_fade(tag, playback_generation) {
+            self.fade_retry.send_replace(Some(tag));
+        }
+    }
+
+    pub fn is_current_fade(&self, tag: FadeTag, playback_generation: Option<u64>) -> bool {
+        tag.epoch == self.fade_epoch() && tag.playback_generation == playback_generation &&
+            self.generation() == Some(tag.ownership_generation)
+    }
+
+    #[cfg(test)]
     pub fn submit(&self, generation: u64, pcm: &[i16], timing: AacTiming) -> io::Result<bool> {
-        match self.input.try_send(Input { generation, pcm: pcm.into(), timing }) {
+        self.submit_mixed(generation, pcm, timing, None)
+    }
+
+    pub fn submit_mixed(&self, generation: u64, pcm: &[i16], timing: AacTiming,
+        mix: Option<MediaMix>) -> io::Result<bool> {
+        match self.input.try_send(Input { generation, pcm: pcm.into(), timing, mix }) {
             Ok(()) => Ok(true),
             Err(TrySendError::Full(_)) => Ok(false),
             Err(TrySendError::Disconnected(_)) => Err(io::Error::other("AAC worker stopped")),
@@ -430,6 +579,49 @@ mod tests {
     use crate::buffered_ownership::BufferedOwnership;
 
     #[test]
+    fn audio_init_keeps_a_splice_on_already_accepted_pcm_but_cancels_its_replay() {
+        let owner = BufferedOwnership::default();
+        owner.publish(true);
+        let (entered, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let mut first = true;
+        let worker = AacWorker::spawn(owner.subscribe(), move |_, pcm| {
+            if std::mem::take(&mut first) {
+                entered.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            Ok(pcm.chunks_exact(AU_SAMPLES).map(|au| [au[0], au[120 * CHANNELS], au[240 * CHANNELS]]
+                .into_iter().flat_map(i16::to_be_bytes).collect()).collect())
+        }).unwrap();
+        let timing = |ts| AacTiming { ts, recover_until: None, live_until: None, schedule: None,
+            rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
+        let mix = |samples, epoch, splice| {
+            let mut frames = vec![MediaFrame { gain: Some(1.0), ..MediaFrame::default() }; samples / CHANNELS];
+            frames[0].splice = splice;
+            Some(MediaMix { frames: frames.into(), epoch })
+        };
+        let au = crate::aac::FRAMES as u32;
+        let block = (BLOCK_SAMPLES / CHANNELS) as u32;
+        assert!(worker.submit(0, &[1000; AU_SAMPLES], timing(0)).unwrap());
+        started.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(worker.submit_mixed(0, &[1000; BLOCK_SAMPLES], timing(au),
+            mix(BLOCK_SAMPLES, worker.fade_epoch(), true)).unwrap());
+        worker.clear_splice();
+        let tail = AU_SAMPLES - BLOCK_SAMPLES;
+        assert!(worker.submit_mixed(0, &vec![1000; tail], timing(au + block), mix(tail, worker.fade_epoch(), false)).unwrap());
+        release.send(()).unwrap();
+        worker.output.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.output.recv_timeout(Duration::from_secs(1)).unwrap();
+        let preserved = worker.output.recv_timeout(Duration::from_secs(1)).unwrap();
+        let samples = |values: [i16; 3]| values.into_iter().flat_map(i16::to_be_bytes).collect::<Vec<u8>>();
+        assert_eq!(preserved.payload.unwrap().unwrap(), samples([0, 500, 1000]));
+        worker.retry_splice(preserved.timing.unwrap().media_fade.unwrap(), None);
+        assert!(worker.submit_mixed(0, &[1000; AU_SAMPLES], timing(2 * au), mix(AU_SAMPLES, worker.fade_epoch(), false)).unwrap());
+        let next = worker.output.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(next.payload.unwrap().unwrap(), samples([1000; 3]));
+    }
+
+    #[test]
     fn codec_observation_follows_the_real_input_once_when_encoding_returns_a_batch() {
         let owner = BufferedOwnership::default();
         owner.publish(true);
@@ -437,7 +629,7 @@ mod tests {
             Ok(pcm.chunks_exact(AU_SAMPLES).map(|_| vec![0, 0, 0]).collect())
         }).unwrap();
         let timing = AacTiming { ts: 0, recover_until: None, live_until: None, schedule: None,
-            rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None };
+            rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
         let input = vec![1; 2 * AU_SAMPLES];
         assert!(worker.submit(0, &input, timing).unwrap());
         let mut first = worker.output.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -459,7 +651,7 @@ mod tests {
         let mut ready = Vec::new();
         let timing = |ts, playback_generation| AacTiming {
             ts, recover_until: None, live_until: None, schedule: None, rtp_generation: Some(0),
-            playback_generation: Some(playback_generation), auxiliary: AuxiliaryPcm::None,
+            playback_generation: Some(playback_generation), auxiliary: AuxiliaryPcm::None, media_fade: None,
         };
         input.prepare(&[1; AU_SAMPLES / 2], timing(0, 4), &mut ready);
         input.prepare(&[2; AU_SAMPLES / 2], timing(512, 6), &mut ready);
@@ -486,7 +678,7 @@ mod tests {
         let old_deadline = Instant::now() + Duration::from_millis(50);
         let submit = |ts, live_until| {
             assert!(worker.submit(0, &[1; AU_SAMPLES], AacTiming {
-                ts, recover_until: None, live_until: Some(live_until), schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None
+                ts, recover_until: None, live_until: Some(live_until), schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None
             }).unwrap());
             let report = observed.recv_timeout(timeout).unwrap();
             assert!(worker.output.recv_timeout(timeout).unwrap().payload.unwrap().is_none());
@@ -506,7 +698,7 @@ mod tests {
         owner.publish(true);
         let worker = AacWorker::spawn(owner.subscribe(), |_, _| Ok(Vec::new())).unwrap();
         let timing = AacTiming { ts: 0, recover_until: None, live_until: Some(Instant::now()),
-            schedule: None, rtp_generation: Some(0), playback_generation: None, auxiliary: AuxiliaryPcm::None };
+            schedule: None, rtp_generation: Some(0), playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
         assert!(worker.submit(0, &[1; AU_SAMPLES], timing).unwrap());
         let fresh = AacTiming { ts: crate::aac::FRAMES as u32, live_until: None, ..timing };
         assert!(worker.submit(0, &[1; AU_SAMPLES], fresh).unwrap());
@@ -539,7 +731,7 @@ mod tests {
             assert!(worker.submit(0, &[sample; AU_SAMPLES], AacTiming {
                 ts: u32::from(sample as u16) * crate::aac::FRAMES as u32,
                 recover_until: None, live_until: Some(Instant::now() + ttl), schedule: None,
-                rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None,
+                rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None,
             }).unwrap());
             worker.output.recv_timeout(timeout).unwrap()
         };
@@ -564,7 +756,7 @@ mod tests {
         let mut input = AacInput::default();
         let mut ready = Vec::new();
         let timing = AacTiming { ts: 352, recover_until: None, live_until: None,
-            schedule: Some(crate::audio_out::SampleSchedule { nanos: 1_000_000_000, rate: 48_000, capture_nanos: Some(900_000_000), navigation_probe: None }), rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None };
+            schedule: Some(crate::audio_out::SampleSchedule { nanos: 1_000_000_000, rate: 48_000, capture_nanos: Some(900_000_000), navigation_probe: None }), rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
         let first = crate::audio_out::SAMPLES_PER_PACKET;
         input.prepare(&[1; crate::audio_out::SAMPLES_PER_PACKET * CHANNELS], timing, &mut ready);
         assert!(ready.is_empty());
@@ -588,7 +780,7 @@ mod tests {
             schedule.advance(ts);
             schedule.navigation_probe = probe;
             AacTiming { ts, recover_until: None, live_until: None, schedule: Some(schedule),
-                rtp_generation: Some(1), playback_generation: None, auxiliary: AuxiliaryPcm::None }
+                rtp_generation: Some(1), playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None }
         };
         input.prepare(&[1; AU_SAMPLES / 2], block(0, Some(10)), &mut ready);
         input.prepare(&[2; AU_SAMPLES / 2], block(512, Some(20)), &mut ready);
@@ -617,7 +809,7 @@ mod tests {
             })
         }).unwrap();
         let timeout = Duration::from_secs(1);
-        let timing = |ts, live_until| AacTiming { ts, recover_until: None, live_until: Some(live_until), schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None };
+        let timing = |ts, live_until| AacTiming { ts, recover_until: None, live_until: Some(live_until), schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
         let deadline = Instant::now() + Duration::from_millis(100);
         assert!(worker.submit(0, &[1; AU_SAMPLES], timing(0, deadline)).unwrap());
         assert_eq!(observed.recv_timeout(timeout).unwrap(), (false, Some(1), Some(1)));
@@ -671,7 +863,7 @@ mod tests {
             Ok(if restart { vec![vec![9]] } else { Vec::new() })
         }).unwrap();
         let deadline = Instant::now() + Duration::from_millis(100);
-        let timing = |ts, live_until| AacTiming { ts, recover_until: None, live_until: Some(live_until), schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None };
+        let timing = |ts, live_until| AacTiming { ts, recover_until: None, live_until: Some(live_until), schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
         let timeout = Duration::from_secs(1);
         assert!(worker.submit(0, &[1; AU_SAMPLES], timing(0, deadline)).unwrap());
         assert_eq!(observed.recv_timeout(timeout).unwrap(), (false, 1));
@@ -707,7 +899,7 @@ mod tests {
             let mut packets = 0;
             let mut ts = 0;
             for _ in 0..30 {
-                let timing = AacTiming { ts, recover_until: None, live_until: None, schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None };
+                let timing = AacTiming { ts, recover_until: None, live_until: None, schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
                 assert!(worker.submit(0, &pcm, timing).unwrap());
                 ts += crate::aac::FRAMES as u32;
                 let output = worker.output.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -724,7 +916,7 @@ mod tests {
             // Retire with music still queued, without draining the output.
             for _ in 0..QUEUED_BLOCKS {
                 let _ = worker.submit(0, &pcm, AacTiming {
-                    ts, recover_until: None, live_until: None, schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None
+                    ts, recover_until: None, live_until: None, schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None
                 }).unwrap();
                 ts += crate::aac::FRAMES as u32;
             }
@@ -829,7 +1021,7 @@ mod tests {
                 Ok(vec![vec![1]; QUEUED_BLOCKS + 3])
             }).unwrap()
         });
-        let timing = AacTiming { ts: 0, recover_until: None, live_until: None, schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None };
+        let timing = AacTiming { ts: 0, recover_until: None, live_until: None, schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
         worker.submit(0, &[1; AU_SAMPLES], timing).unwrap();
         worker.output.recv_timeout(Duration::from_secs(1)).unwrap();
         shutdown.finish();
@@ -864,7 +1056,7 @@ mod tests {
         });
         shutdown.finish();
         worker.submit(0, &[1; AU_SAMPLES], AacTiming {
-            ts: 0, recover_until: None, live_until: None, schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None
+            ts: 0, recover_until: None, live_until: None, schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None
         }).unwrap();
         assert!(shutdown.wait_done(Duration::from_secs(1)));
         retired.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -875,7 +1067,7 @@ mod tests {
     #[test]
     fn aac_timeline_preserves_source_positions_across_gaps_and_recovery() {
         let mark = Instant::now();
-        let packet = |ts, recover_until| AacTiming { ts, recover_until, live_until: None, schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None };
+        let packet = |ts, recover_until| AacTiming { ts, recover_until, live_until: None, schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
         let mut pcm = AacInput::default();
         let mut ready = Vec::new();
         pcm.prepare(&[1; 352 * CHANNELS], packet(0, None), &mut ready);
@@ -898,7 +1090,7 @@ mod tests {
         let now = Instant::now();
         let step = crate::audio_pacing::period(48_000);
         let timing = AacTiming { ts: u32::MAX - 100, recover_until: Some(now), live_until: None,
-            schedule: None, rtp_generation: Some(0), playback_generation: None, auxiliary: AuxiliaryPcm::None };
+            schedule: None, rtp_generation: Some(0), playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
         let mut samples = vec![1; BLOCK_SAMPLES * 6];
         samples[BLOCK_SAMPLES * 5..].fill(2);
         let mut input = AacInput::default();
@@ -925,7 +1117,7 @@ mod tests {
         let now = Instant::now();
         let spf = crate::audio_out::SAMPLES_PER_PACKET as u32;
         let timing = AacTiming { ts: 0, recover_until: Some(now), live_until: None,
-            schedule: None, rtp_generation: Some(0), playback_generation: None, auxiliary: AuxiliaryPcm::None };
+            schedule: None, rtp_generation: Some(0), playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
         let mut samples = vec![1; BLOCK_SAMPLES * 2];
         samples[BLOCK_SAMPLES..].fill(2);
         let mut input = AacInput::default();
@@ -947,7 +1139,7 @@ mod tests {
         let now = Instant::now();
         let spf = crate::audio_out::SAMPLES_PER_PACKET as u32;
         let timing = AacTiming { ts: u32::MAX - 100, recover_until: None, live_until: Some(now + Duration::from_millis(40)),
-            schedule: None, rtp_generation: Some(0), playback_generation: None, auxiliary: AuxiliaryPcm::None };
+            schedule: None, rtp_generation: Some(0), playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
         let mut input = AacInput::default();
         let mut ready = Vec::new();
         input.prepare(&[7; BLOCK_SAMPLES], timing, &mut ready);
@@ -971,7 +1163,7 @@ mod tests {
         let step = crate::audio_pacing::period(48_000);
         let spf = crate::audio_out::SAMPLES_PER_PACKET as u32;
         let timing = AacTiming { ts: 0, recover_until: None, live_until: Some(now + Duration::from_millis(40)),
-            schedule: None, rtp_generation: Some(1), playback_generation: None, auxiliary: AuxiliaryPcm::None };
+            schedule: None, rtp_generation: Some(1), playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
         let mut input = AacInput::default();
         let mut ready = Vec::new();
         input.prepare(&[7; BLOCK_SAMPLES], timing, &mut ready);
@@ -980,7 +1172,7 @@ mod tests {
         let job = AacTiming { ts: spf, recover_until: Some(now), ..timing };
         let (tail, shifted) = job.trim_expired_recovery(&batch, now, step);
         assert_eq!(input.partial_len_for(shifted, true), 2 * BLOCK_SAMPLES);
-        input.prepare_after_trim(tail, shifted, &mut ready, step, true);
+        input.prepare_after_trim(tail, &[], None, shifted, &mut ready, step, true);
         assert_eq!(ready.len(), AU_SAMPLES);
         assert!(ready[..BLOCK_SAMPLES].iter().all(|&sample| sample == 7));
         assert!(ready[BLOCK_SAMPLES..2 * BLOCK_SAMPLES].iter().all(|&sample| sample == 0));
@@ -995,7 +1187,7 @@ mod tests {
         let now = Instant::now();
         let spf = crate::audio_out::SAMPLES_PER_PACKET as u32;
         let start = AacTiming { ts: 0, recover_until: None, live_until: Some(now + Duration::from_millis(100)),
-            schedule: None, rtp_generation: Some(1), playback_generation: None, auxiliary: AuxiliaryPcm::Only };
+            schedule: None, rtp_generation: Some(1), playback_generation: None, auxiliary: AuxiliaryPcm::Only, media_fade: None };
         let mut input = AacInput::default();
         let mut ready = Vec::new();
         input.prepare(&[7; BLOCK_SAMPLES], start, &mut ready);
@@ -1022,7 +1214,7 @@ mod tests {
 
     #[test]
     fn aac_feedback_skips_a_frame_prepared_across_ownership_generations() {
-        let timing = |ts, rtp_generation| AacTiming { ts, recover_until: None, live_until: None, schedule: None, rtp_generation, playback_generation: None, auxiliary: AuxiliaryPcm::None };
+        let timing = |ts, rtp_generation| AacTiming { ts, recover_until: None, live_until: None, schedule: None, rtp_generation, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
         let mut pcm = AacInput::default();
         let mut ready = Vec::new();
         pcm.prepare(&[1; AU_SAMPLES / 2], timing(0, Some(0)), &mut ready);
@@ -1048,7 +1240,7 @@ mod tests {
             Ok(vec![vec![pcm[0] as u8]])
         }).unwrap();
         let timeout = std::time::Duration::from_secs(1);
-        let timing = AacTiming { ts: 0, recover_until: None, live_until: None, schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None };
+        let timing = AacTiming { ts: 0, recover_until: None, live_until: None, schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
         assert!(worker.submit(0, &[1; AU_SAMPLES], timing).unwrap());
         begun.recv_timeout(timeout).unwrap();
         assert!(worker.try_output().unwrap().is_none());

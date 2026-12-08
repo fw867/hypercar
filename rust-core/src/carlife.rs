@@ -1133,6 +1133,14 @@ async fn handle_media_client(
     let mut hb_sent: u64 = 0;
     let mut periodic = log_sampling::Repeats::default();
     let mut channel_stats = channel_diagnostics::Stats::default();
+    static NEXT_MEDIA_LANE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let media_lane = matches!(kind, MediaKind::Media)
+        .then(|| NEXT_MEDIA_LANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let media_lane_state = |active| {
+        if let Some(lane) = media_lane {
+            let _ = events.send(CarLifeEvent::MediaTransportState { lane, active });
+        }
+    };
     let mut diagnostics = tokio::time::interval(Duration::from_secs(5));
     diagnostics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1164,8 +1172,12 @@ async fn handle_media_client(
             }
             r = socket_read => r,
         };
+        // All complete frames from this read share a receive timestamp. Keep the
+        // original PCM enqueue timestamp separate for playback and expiry.
+        let media_arrival = media_lane.map(|lane| crate::engine::MediaArrival { lane, at: std::time::Instant::now() });
         match read {
             Ok(0) => {
+                media_lane_state(false);
                 if !is_video {emit_log(&channel_stats.report(label,"eof",buf.len()));}
                 let _ = events.send(CarLifeEvent::ClientLeft { video: is_video });
                 return;
@@ -1187,7 +1199,7 @@ async fn handle_media_client(
                 }
                 buf.extend_from_slice(&chunk[..n])
             }
-            Err(_) => {if !is_video {emit_log(&channel_stats.report(label,"ioError",buf.len()));}return;},
+            Err(_) => {media_lane_state(false); if !is_video {emit_log(&channel_stats.report(label,"ioError",buf.len()));}return;},
         }
         if buf.len() > 8 * 1024 * 1024 {
             if !is_video {channel_stats.parse_fail+=1;}
@@ -1242,6 +1254,7 @@ async fn handle_media_client(
                         #[cfg(test)]
                         if is_video && video_probe.drop_first(service_type, &error, access_units) { continue; }
                         if !is_video {channel_stats.decrypt_fail+=1;emit_log(&channel_stats.report(label,"decryptFailed",buf.len()));}
+                        media_lane_state(false);
                         emit_log(&format!("CARWITH-HS: {label} decrypt failed: {error}")); return;
                     }
                 }
@@ -1317,6 +1330,7 @@ async fn handle_media_client(
                     let tts = matches!(kind, MediaKind::Tts);
                     match service_type {
                         MEDIA_INIT | TTS_INIT => {
+                            media_lane_state(true);
                             let (r, c) = parse_audio_init(&payload);
                             if (8_000..=96_000).contains(&r) {
                                 rate = r;
@@ -1337,7 +1351,7 @@ async fn handle_media_client(
                         MEDIA_STOP | TTS_STOP => {
                             if events.send(CarLifeEvent::AudioStop { tts }).is_err() {channel_stats.event_closed+=1;}
                         }
-                        MEDIA_PAUSE | MEDIA_RESUME if !tts => {} // Source notifications have no response.
+                        MEDIA_PAUSE | MEDIA_RESUME if !tts => media_lane_state(service_type == MEDIA_RESUME),
                         MEDIA_DATA | TTS_DATA => {
                             if let Some(marker) = channel_stats.pcm(&payload) {
                                 emit_log(&format!("CARWITH-MEDIA: 9240 rx=firstNonSilentPCM after={marker} frame={} bytes={} rate={rate} channels={channels}", channel_stats.frames, payload.len()));
@@ -1351,6 +1365,7 @@ async fn handle_media_client(
                                 {
                                     if events.send(CarLifeEvent::AudioData {
                                         received_at: std::time::Instant::now(),
+                                        media_lane: media_arrival,
                                         tts,
                                         rate,
                                         channels,
@@ -1723,14 +1738,30 @@ mod media_tts_downlink_tests {
         peer.write_all(&first[..5]).await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(20),rx.recv()).await.is_err(),"partial header cannot yield an audio event");
         // Finish a fragmented INIT and coalesce two DATA frames plus empty STOP.
-        let rest=[first[5..].to_vec(),build_media_frame(data_service,1,&body),
-            build_media_frame(data_service,2,&body),build_media_frame(stop_service,3,&[])].concat();
+        let mut rest=[first[5..].to_vec(),build_media_frame(data_service,1,&body)].concat();
+        if !tts {
+            let empty = state.lock().encrypt(&[]).unwrap();
+            rest.extend(build_media_frame(MEDIA_PAUSE, 1, &empty));
+            rest.extend(build_media_frame(MEDIA_RESUME, 2, &empty));
+        }
+        rest.extend(build_media_frame(data_service,2,&body));
+        rest.extend(build_media_frame(stop_service,3,&[]));
         for bytes in rest.chunks(17) {peer.write_all(bytes).await.unwrap();tokio::task::yield_now().await;}
+        let lane = if tts { None } else {
+            let Some(CarLifeEvent::MediaTransportState { lane, active: true }) = rx.recv().await else { panic!("missing MEDIA lane") };
+            Some(lane)
+        };
         let event=tokio::time::timeout(Duration::from_secs(1),rx.recv()).await.unwrap();
         assert!(matches!(event,Some(CarLifeEvent::AudioInit{tts:t,rate:r,channels:c}) if (t,r,c)==(tts,rate,channels)),"INIT must preserve stream and source format: {event:?}");
-        for _ in 0..2 {
+        for packet in 0..2 {
+            if packet == 1 && !tts {
+                for expected_active in [false, true] {
+                    assert!(matches!(rx.recv().await, Some(CarLifeEvent::MediaTransportState { lane: id, active })
+                        if Some(id) == lane && active == expected_active));
+                }
+            }
             let event=tokio::time::timeout(Duration::from_secs(1),rx.recv()).await.unwrap();
-            assert!(matches!(event,Some(CarLifeEvent::AudioData{tts:t,rate:r,channels:c,data,..}) if (t,r,c)==(tts,rate,channels) && data==pcm),"PCM must stay byte-exact and on its own stream");
+            assert!(matches!(event,Some(CarLifeEvent::AudioData{tts:t,rate:r,channels:c,data,media_lane,..}) if (t,r,c)==(tts,rate,channels) && data==pcm && media_lane.map(|arrival| arrival.lane)==lane),"PCM must stay byte-exact and on its own stream");
         }
         let event=tokio::time::timeout(Duration::from_secs(1),rx.recv()).await.unwrap();
         assert!(matches!(event,Some(CarLifeEvent::AudioStop{tts:t}) if t==tts),"STOP cannot affect another stream: {event:?}");

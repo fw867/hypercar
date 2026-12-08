@@ -42,6 +42,7 @@ object RustCoreBridge {
             io.github.hypercar.iap2.Mfi3AccessoryVerifier.verifySap(certificate, transcript, signature, ::onLog)
 
         fun onLog(line: String)
+        fun onQueuedMediaDiagnostic(line: String, eventWallMs: Long) = onLog(line)
         fun onCarWithReopen(attempt: Long, startup: Boolean) {}
         fun onPipeline(json: String) {}
         fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) {}
@@ -111,6 +112,7 @@ object RustCoreBridge {
     fun setTouchListener(listener: TouchListener?) = nativeSetTouchListener(listener)
 
     external fun nativeInitLogger()
+    external fun nativeFlushMediaDiagnosticsForExport()
 
     fun clusterMapAvailable(w: Int, h: Int) = ClusterMapEncoder.available(w, h)
     fun clusterMapCapable() = ClusterMapEncoder.capable()
@@ -235,7 +237,8 @@ object RustCoreBridge {
     external fun nativePushVideoFrame(data: ByteArray, ptsUs: Long)
 
     /** Explicit actual codec: 0=H.264, 1=HEVC; Annex B access unit. */
-    external fun nativePushVideoFrameWithCodec(data: ByteArray, ptsUs: Long, codec: Int)
+    external fun nativePushVideoFrameWithCodec(data: ByteArray, ptsUs: Long, codec: Int,
+                                               traceId: Long, traceEngineToken: Long)
 
     /** 投喂画面新尺寸（对齐 AirPlay VideoConfig）。 */
     external fun nativeSetVideoSize(width: Int, height: Int)

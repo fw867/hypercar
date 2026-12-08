@@ -13,6 +13,7 @@ class CtrlNetworkProofTest {
         proof.revoke()
         assertFalse(proof.isCurrent(old))
         assertFalse(proof.confirm("bmw", revision))
+        assertNull(proof.revisionForBoundCredentials("bmw", revision))
         assertTrue(proof.confirm("bmw", proof.revision()))
         assertFalse(proof.isCurrent(old))
     }
@@ -45,6 +46,7 @@ class CtrlNetworkProofTest {
         assertTrue(proof.confirm("new", replacementVerification))
         proof.select("old")
         assertFalse(proof.confirm("old", replacementVerification))
+        assertNull(proof.revisionForBoundCredentials("old", replacementVerification))
         assertTrue(proof.confirm("old", proof.revision()))
     }
 
@@ -84,6 +86,7 @@ class CtrlNetworkProofTest {
         assertTrue(proof.confirm("wifi", revision, "car-b"))
         assertFalse(proof.commit(old))
         assertFalse(proof.confirm("wifi", revision, "car-a"))
+        assertNull(proof.revisionForBoundCredentials("wifi", revision))
         assertEquals("car-b", proof.ticket("wifi")?.receiver)
     }
 
@@ -99,9 +102,27 @@ class CtrlNetworkProofTest {
             assertFalse(proof.commit(oldTicket))
             assertFalse(proof.confirm("wifi", publishingRevision, "car-a"))
             assertFalse(proof.confirm("wifi", publishingRevision, "car-b"))
+            assertNull(proof.revisionForBoundCredentials("wifi", publishingRevision))
         }
         assertFalse(proof.confirm("wifi", oldRevision, "car-a"))
         assertFalse(proof.confirm("wifi", publishingRevision, "car-a"))
+        assertNull(proof.revisionForBoundCredentials("wifi", oldRevision))
+        assertNull(proof.revisionForBoundCredentials("wifi", publishingRevision))
         assertTrue(proof.confirm("wifi", proof.revision(), "car-b"))
+    }
+
+    @Test fun aNewRadioObservationInvalidatesAnInFlightRefresh() {
+        val proof = CtrlNetworkProof<String>()
+        proof.select("wifi")
+        val credentialRevision = proof.revision()
+        proof.revokeObservation("wifi")
+        val firstRefresh = checkNotNull(proof.revisionForBoundCredentials("wifi", credentialRevision))
+        proof.revokeObservation("wifi")
+        assertFalse(proof.confirm("wifi", firstRefresh, "car"))
+        val latestRefresh = checkNotNull(proof.revisionForBoundCredentials("wifi", credentialRevision))
+        assertTrue(proof.confirm("wifi", latestRefresh, "car"))
+
+        proof.revoke("wifi")
+        assertNull(proof.revisionForBoundCredentials("wifi", credentialRevision))
     }
 }

@@ -24,6 +24,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -57,6 +58,7 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
         "toyota" in identity || "丰田" in identity -> "Toyota"
         "lincoln" in identity || "林肯" in identity -> "Lincoln"
         "honda" in identity || "本田" in identity -> "Honda"
+        "cadillac" in identity || "凯迪拉克" in identity -> "Cadillac"
         "winplay" in identity || "diplay" in identity -> "desktop"
         else -> "generic"
     }
@@ -89,6 +91,10 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
         } else if (brand == "Yadea") {
             Image(painterResource(R.drawable.ic_brand_yadea), contentDescription = null,
                 modifier = Modifier.size(size * 0.68f))
+        } else if (brand == "Cadillac") {
+            Image(painterResource(R.drawable.ic_brand_cadillac), contentDescription = null,
+                modifier = Modifier.size(size * 0.78f),
+                colorFilter = ColorFilter.tint(if (framed || dark) Color.White else Color.Black))
         } else {
             Canvas(Modifier.size(size)) {
                 val chrome = if (framed || dark) listOf(Color(0xFFF9FAFC), Color(0xFF8E9AA9), Color(0xFFE6EBF2))

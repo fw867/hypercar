@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HeadUnitActivationPolicyTest {
+    @Test fun pairedWifiCtrlRecoveryUsesTheBuiltInBmwProfilesAndKeepsEachActivationPath() {
+        val bmwProfiles = listOf(HeadUnitProfiles.BMW_ID6, HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.BMW_ID9)
+        val enabled = HeadUnitProfiles.builtin.filter { it.usesBmwCtrlRecovery }
+        assertEquals(bmwProfiles.map { it.id }.toSet(), enabled.map { it.id }.toSet())
+        for (profile in bmwProfiles.map { it.connectionPolicy() }) {
+            assertTrue(profile.id, profile.requireAirplayActivation)
+            assertFalse(profile.id, profile.requireFreshCtrlInvite)
+            assertFalse(profile.id, profile.advertiseOnCurrentWifi)
+        }
+        assertFalse(HeadUnitProfiles.MOTORCYCLE.usesBmwCtrlRecovery)
+        assertTrue(HeadUnitProfiles.BMW_ID6.connectionPolicy().nbtAudioFirst)
+        assertTrue(HeadUnitProfiles.BMW_ID9.connectionPolicy().id9ScreenBootstrap)
+    }
+
     @Test fun motorcycleAudioExperimentUsesTheSelectedProfileNotItsBmwProtocolAlias() {
         val motorcycle = HeadUnitProfiles.MOTORCYCLE.connectionPolicy()
         assertEquals("bmw_id85", motorcycle.protocolProfileId)

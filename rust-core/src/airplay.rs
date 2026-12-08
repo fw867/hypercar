@@ -5716,7 +5716,7 @@ pub(crate) async fn run_feedback(
                 if let (Some(target), Some(cseq)) = (target, reply.cseq()) {
                     let now_ms = crate::timing::monotonic_nanos() / 1_000_000;
                     if let Some(line) = video_trace.observe(pipeline, &target, rtsp, cseq, &reply.body, now_ms) {
-                        channel.log_idc23(line);
+                        crate::media_log::offer(line);
                     }
                 }
                 if previous_failure.take().is_some() {

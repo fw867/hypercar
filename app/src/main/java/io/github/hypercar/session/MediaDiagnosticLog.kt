@@ -25,7 +25,11 @@ internal class MediaDiagnosticLog(
     }
 
     fun tryOffer(line: String): Boolean {
-        if (entries.trySend(Entry.Line(line, eventClock?.invoke())).isSuccess) return true
+        return tryOffer(line, eventClock?.invoke())
+    }
+
+    fun tryOffer(line: String, eventWallMs: Long?): Boolean {
+        if (entries.trySend(Entry.Line(line, eventWallMs)).isSuccess) return true
         dropped.incrementAndGet()
         return false
     }
@@ -77,7 +81,13 @@ internal class MediaDiagnosticLog(
         fun queuesInputLine(line: String): Boolean =
             line.startsWith("AUDIO-LEVEL: ") || line.startsWith("AAC-LEVEL: ") ||
                 line.startsWith("AUDIO-CLOCK: ") || line.startsWith("AAC-SELFCHECK: ") ||
-                line.startsWith("CARWITH-CHANNEL: ") ||
+                line.startsWith("AUDIO-PACING: ") || line.startsWith("AV-CLOCK: ") ||
+                line.startsWith("AUDIO: 发包 ") ||
+                line.startsWith("CARWITH-CHANNEL: ") || line.startsWith("CARLINK-AUDIO: ") ||
+                line.startsWith("MAIN-FIRST-FRAME: ") ||
+                line.startsWith("WIFI-RESUME: ") || line.startsWith("CAR-WIFI-RESUME: ") ||
+                line.startsWith("BMW-RESUME: ") ||
+                line.startsWith("SPIKE: [HyperCar-CarUI] ") || line.startsWith("SPIKE: [CARUI-MAP] ") ||
                 line.startsWith("PHONE-HID: ") || line.startsWith("HID-INPUT: ") ||
                 line.startsWith("HID-KEY: ") || line.startsWith("HID-LAYOUT: ") ||
                 line.startsWith("PHONE-KEY: ") || line.startsWith("VOICE-KEY: ") ||

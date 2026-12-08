@@ -313,7 +313,6 @@
     <string name="phone_paired">"Paired"</string>
     <string name="phone_enhanced_discovery">"Enhanced discovery"</string>
     <string name="phone_clear_pairing">"Clear pairing"</string>
-    <string name="phone_enter_mac_manually">"Enter MAC manually…"</string>
     <string name="phone_clear_all_pairing_identities">"Clear all pairing identities"</string>
     <string name="phone_reset_pairing_hint">"Remove local identities, pairing records, and associations for every head unit. To clear one head unit, use its button in the target device list."</string>
     <string name="phone_reset_head_unit_pairing">"Clear pairing for this head unit"</string>
@@ -326,8 +325,6 @@
     <string name="phone_reset_single_warning">"Clear pairing only for %1$s\n\n· Remove this head unit’s local identity and paired flag\n· Remove its Wi-Fi associations and enhanced discovery permission\n· Reset the target if this head unit is selected\n\nOther head units keep their pairings and settings. Android Bluetooth pairings are retained.\n\nHyperCar will generate an identity for this head unit on the next connection. Remove the old phone entry from the head unit before pairing again."</string>
     <string name="phone_clear_all">"Clear all"</string>
     <string name="phone_clear_this_head_unit">"Clear this head unit"</string>
-    <string name="phone_manual_target_hint">"Enter the Bluetooth MAC and name shown in Android Bluetooth settings."</string>
-    <string name="phone_manual_target_name">"Head unit name (e.g. BMW X6 ID8.5)"</string>
     <string name="phone_resolution_and_frame_rate">"Resolution and frame rate"</string>
     <string name="phone_fallback_resolution_hint">"HyperCar uses the resolution reported by the head unit when available. Set a fallback below (default 1920×1080). Changes apply at the next connection."</string>
     <string name="phone_width">"Width"</string>

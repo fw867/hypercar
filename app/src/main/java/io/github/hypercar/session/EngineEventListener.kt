@@ -26,6 +26,8 @@ internal class EngineEventListener(
             target.onLog("CORE-CALLBACK: 忽略旧引擎状态 owner=$owner current=${gate.current()} state=$state")
     }
     override fun onLog(line: String) = target.onLog(line) // Keep old cleanup diagnostics.
+    override fun onQueuedMediaDiagnostic(line: String, eventWallMs: Long) =
+        target.onQueuedMediaDiagnostic(line, eventWallMs)
     override fun onCarWithReopen(attempt: Long, startup: Boolean) = target.onCarWithReopen(attempt, startup) // The source belongs to the connection attempt.
     override fun onPipeline(json: String) = deliver { target.onPipeline(json) }
     // The journal checks the captured attempt and engine, including during late teardown.

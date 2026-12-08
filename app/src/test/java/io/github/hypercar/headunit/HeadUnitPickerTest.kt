@@ -10,9 +10,9 @@ class HeadUnitPickerTest {
         val profiles = HeadUnitProfiles.builtin
         val groups = HeadUnitPicker.groups(profiles)
         val motorcycle = groups.indexOfFirst { it.id == HeadUnitCategory.MOTORCYCLE.key }
-        assertEquals(listOf("brand:toyota", "brand:lincoln", "brand:honda"),
-            groups.subList(motorcycle - 3, motorcycle).map { it.id })
-        val lincoln = groups[motorcycle - 2].profiles.single()
+        assertEquals(listOf("brand:toyota", "brand:lincoln", "brand:honda", "brand:cadillac"),
+            groups.subList(motorcycle - 4, motorcycle).map { it.id })
+        val lincoln = groups[motorcycle - 3].profiles.single()
         assertEquals("lincoln_generic", lincoln.id)
         assertEquals(listOf(lincoln), HeadUnitPicker.search(profiles, "Lincoln Nautilus SYNC4"))
         assertEquals(listOf(lincoln), HeadUnitPicker.search(profiles, "林肯 航海家"))
@@ -23,13 +23,32 @@ class HeadUnitPickerTest {
         assertFalse(lincoln.requireFreshCtrlInvite)
         assertTrue(lincoln.sendCarPlayAvailability)
         assertTrue(lincoln.sendTransportIdentifier)
-        val toyota = groups[motorcycle - 3].profiles.single()
+        val toyota = groups[motorcycle - 4].profiles.single()
         assertEquals(listOf(toyota), HeadUnitPicker.search(profiles, "丰田 威兰达 航盛"))
         assertTrue(toyota.connectionPolicy().requireAirplayActivation)
         val generic = HeadUnitProfiles.GENERIC
         assertEquals(generic.connectionPolicy(), toyota.connectionPolicy().copy(id = generic.id, label = generic.label,
             model = generic.model, notes = generic.notes, verified = generic.verified, listing = generic.listing,
             requireAirplayActivation = generic.requireAirplayActivation, pairingHint = generic.pairingHint))
+    }
+
+    @Test fun cadillacUsesItsOwnBrandAndDialsWithBluetoothProfilesIntact() {
+        val profiles = HeadUnitProfiles.builtin
+        val cadillac = HeadUnitPicker.groups(profiles).single { it.id == "brand:cadillac" }.profiles.single()
+        assertEquals("gm_cadillac", cadillac.id)
+        assertEquals("cadillac", cadillac.badgeKey)
+        assertEquals(listOf(cadillac), HeadUnitPicker.search(profiles, "凯迪拉克 CT4"))
+        assertEquals(listOf(cadillac), HeadUnitPicker.search(profiles, "GM Cinemo myCadillac"))
+        val policy = cadillac.connectionPolicy()
+        assertTrue(policy.allowOutboundIap2)
+        assertFalse(policy.dropProfilesBeforeIap2)
+        assertTrue(policy.requireAirplayActivation)
+        assertFalse(policy.requireFreshCtrlInvite)
+        assertFalse(policy.advertiseOnCurrentWifi)
+        assertFalse(policy.useScreenResourceLifecycle)
+        assertEquals(listOf(7000), policy.fallbackAirplayPorts)
+        assertEquals("1280x720", policy.touchDisplay)
+        assertFalse(policy.verified)
     }
 
     @Test fun hondaGenericKeepsItsBadgeAndTransportAndIsSearchableByTheReferenceModel() {

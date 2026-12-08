@@ -605,7 +605,7 @@ mod tests {
                         if crate::screen::annexb_nals(&data).iter().any(|n| n[0] & 31 == 5) {
                             assert_eq!(origin, expected);
                         }
-                        crate::engine::SourceEvent::VideoFrameTagged { pts_us, data, origin, codec: VideoCodec::H264 }
+                        crate::engine::SourceEvent::VideoFrameTagged { pts_us, data, origin, codec: VideoCodec::H264, projection_trace: 0 }
                     }
                     other => panic!("unexpected replay event {other:?}"),
                 };
@@ -642,7 +642,7 @@ mod tests {
     #[test] fn reconnect_reuses_live_source_and_discards_historical_pcm() {
         let mut feed = Feed::default();
         feed.receive(CarLifeEvent::AudioInit{tts:false,rate:48000,channels:2});
-        feed.receive(CarLifeEvent::AudioData{received_at:std::time::Instant::now(),tts:false,rate:48000,channels:2,data:vec![1;4096]});
+        feed.receive(CarLifeEvent::AudioData{received_at:std::time::Instant::now(),tts:false,rate:48000,channels:2,data:vec![1;4096],media_lane:None});
         feed.receive(video(0x65));
         let first = feed.attach(); drop(first);
         feed.receive(video(0x41));

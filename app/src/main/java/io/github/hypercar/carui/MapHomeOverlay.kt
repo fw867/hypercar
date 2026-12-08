@@ -28,6 +28,7 @@ internal class MapHomeOverlay(
     private val bridge = CodecSurfaceBridge(output, width, height, width, height, onFailure)
     val inputSurface get() = bridge.input
     val lastFrameAtMs get() = bridge.lastProjectionFrameAtMs.takeIf { it > 0L }
+    val firstFrameAtMs get() = bridge.firstProjectionFrameAtMs.takeIf { it > 0L }
     @Volatile var input: MapOverlayInput? = null
         private set
     private val main = Handler(Looper.getMainLooper())

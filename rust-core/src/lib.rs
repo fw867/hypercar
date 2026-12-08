@@ -21,6 +21,7 @@ mod audio_selfcheck;
 mod audio_metrics;
 mod realtime_flush;
 mod audio_pacing;
+mod media_log;
 mod audio_resample;
 mod aac;
 mod opus;
@@ -846,6 +847,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeInitLog
             .with_max_level(log::LevelFilter::Info)
             .with_tag("HyperCar-Core"),
     );
+    media_log::init();
     // 崩溃取证：默认 panic hook 写 stderr，Android 应用进程的 stderr 基本看不到。
     // 换成打到 logcat（tag HyperCar-Core）后，App 侧用 Shizuku 跑 `logcat -s HyperCar-Core`
     // 就能把「哪一行 panic 的」抓进导出日志（现场 2026-10-23 20:30 崩得无声无息）。
@@ -854,6 +856,13 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeInitLog
         log::error!("PANIC: {info}");
     }));
     log::info!("HyperCar Rust 核心层已初始化（协商下沉版）");
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeFlushMediaDiagnosticsForExport(
+    _env: JNIEnv, _class: JClass,
+) {
+    media_log::flush_for_export();
 }
 
 #[no_mangle]
@@ -1194,12 +1203,15 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushVid
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushVideoFrameWithCodec(
     env:JNIEnv, _class:JClass, data:JByteArray, pts_us:jlong, codec:jint,
+    trace_id:jlong, trace_engine_token:jlong,
 ) {
     let Some(codec)=video_format::VideoCodec::from_id(codec) else {return;};
     let Ok(bytes)=env.convert_byte_array(&data) else {return;};
     if bytes.is_empty() {return;}
     if let Some(handle)=ENGINE.lock().as_ref() {
-        let _=handle.source_tx.send(engine::SourceEvent::VideoFrameTagged {pts_us:pts_us.max(0) as u64,data:bytes,codec,origin:video_format::FrameOrigin::Live});
+        let projection_trace = if trace_id > 0 && trace_engine_token as u64 == handle.voice_input.token &&
+            !handle.shutdown.requested() { trace_id as u64 } else { 0 };
+        let _=handle.source_tx.send(engine::SourceEvent::VideoFrameTagged {pts_us:pts_us.max(0) as u64,data:bytes,codec,origin:video_format::FrameOrigin::Live,projection_trace});
     }
 }
 
@@ -1248,6 +1260,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushAud
             channels: channels.clamp(1, 2) as u8,
             received_at: std::time::Instant::now(),
             capture_nanos: u64::try_from(capture_nanos).ok().filter(|value| *value != 0),
+            media_lane: None,
             data: bytes,
         });
     }
@@ -1262,7 +1275,7 @@ fn navigation_audio_event(rate:jint,channels:jint,pcm:Option<&[i16]>)->Option<en
     let (rate,channels)=navigation_audio_format(rate,channels,pcm.map(<[i16]>::len))?;
     Some(match pcm {
         None=>engine::SourceEvent::AudioInit{tts:true,rate,channels},
-        Some(pcm)=>engine::SourceEvent::AudioData{received_at:std::time::Instant::now(),capture_nanos:None,tts:true,rate,channels,data:pcm.iter().flat_map(|s|s.to_le_bytes()).collect()},
+        Some(pcm)=>engine::SourceEvent::AudioData{received_at:std::time::Instant::now(),capture_nanos:None,media_lane:None,tts:true,rate,channels,data:pcm.iter().flat_map(|s|s.to_le_bytes()).collect()},
     })
 }
 fn send_navigation_audio(event:engine::SourceEvent) {
