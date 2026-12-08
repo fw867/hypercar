@@ -138,6 +138,7 @@
     <string name="car_projection_shizuku_failed">Could not create the app display. Check Shizuku.</string>
     <string name="car_projection_app_closed">The app closed during projection</string>
     <string name="car_projection_app_failed">Could not open the app in the card</string>
+    <string name="car_projection_landscape_failed">Could not open the app in landscape on the head unit</string>
     <string name="car_map_loading">Opening map…</string>
     <string name="car_map_opening">Opening %1$s…</string>
     <string name="car_map_shizuku_failed">Could not connect to Shizuku. Check that it is running and HyperCar has access.</string>

@@ -28,9 +28,11 @@ internal class MediaCardWindowState {
 internal object MediaTaskWindow {
     private val rootRow = Regex("""RootTask id=(\d+).*\bdisplayId=(\d+)\b""")
     private val taskRow = Regex("""taskId=(\d+):\s+(\S+)\s+bounds=(\S+).*\bvisible=(true|false)\b""")
+    private val windowMode = Regex("""\bmWindowingMode=(\w+)""")
+    private val boundsPattern = Regex("""\[(-?\d+),(-?\d+)]\[(-?\d+),(-?\d+)]""")
     data class Task(
         val id: Int, val bounds: String, val packageName: String, val displayId: Int,
-        val rootId: Int, val visible: Boolean,
+        val rootId: Int, val visible: Boolean, val mode: String? = null,
     )
 
     fun tasks(stacks: String): List<Task> = parseStacks(stacks).orEmpty()
@@ -39,18 +41,22 @@ internal object MediaTaskWindow {
         val result = mutableListOf<Task>()
         var root = -1
         var display = -1
+        var mode: String? = null
         for (line in stacks.lineSequence()) {
             val row = line.trimStart()
             if (row.startsWith("RootTask")) {
                 val match = rootRow.find(row) ?: return null
                 root = match.groupValues[1].toIntOrNull() ?: return null
                 display = match.groupValues[2].toIntOrNull() ?: return null
+                mode = windowMode.find(row)?.groupValues?.get(1)
+            } else if (row.startsWith("configuration=")) {
+                mode = windowMode.find(row)?.groupValues?.get(1) ?: mode
             } else if (row.startsWith("taskId")) {
                 if (root < 0) return null
                 val match = taskRow.find(row) ?: return null
                 val id = match.groupValues[1].toIntOrNull() ?: return null
                 val packageName = match.groupValues[2].substringBefore('/', missingDelimiterValue = "")
-                result.add(Task(id, match.groupValues[3], packageName, display, root, match.groupValues[4] == "true"))
+                result.add(Task(id, match.groupValues[3], packageName, display, root, match.groupValues[4] == "true", mode))
             }
         }
         return result.takeIf { root >= 0 }
@@ -58,6 +64,24 @@ internal object MediaTaskWindow {
 
     fun visibleTask(stacks: String, displayId: Int, packageName: String): Task? =
         tasks(stacks).firstOrNull { it.displayId == displayId && it.packageName == packageName && it.visible }
+
+    suspend fun awaitLandscapeFullscreen(
+        displayId: Int, packageName: String, width: Int, height: Int, stillOpen: () -> Boolean,
+        exec: suspend (String) -> ExecResult = shellExec,
+    ): Boolean {
+        if (displayId <= 0 || height <= 0 || width <= height) return false
+        repeat(4) { attempt ->
+            if (!stillOpen()) return false
+            val task = exec("am stack list").takeIf { it.ok }?.let { visibleTask(it.out, displayId, packageName) }
+            if (!stillOpen()) return false
+            if (task != null && (task.mode == null || task.mode == "fullscreen")) {
+                val bounds = boundsPattern.matchEntire(task.bounds)?.groupValues?.drop(1)?.mapNotNull { it.toIntOrNull() }
+                if (bounds?.size == 4 && bounds[2] - bounds[0] == width && bounds[3] - bounds[1] == height) return true
+            }
+            if (attempt < 3) delay(150)
+        }
+        return false
+    }
 
     suspend fun confirmLaunch(
         displayId: Int,
@@ -104,7 +128,8 @@ internal object MediaTaskWindow {
     suspend fun restoreBeforeRelease(
         displayId: Int, packageName: String, previous: List<Task>?, restoreFullscreen: Boolean,
         originalOrientation: Boolean?, closeProjectedTasks: Boolean,
-        expectedDestinations: MutableMap<Int, Int?> = mutableMapOf(), exec: suspend (String) -> ExecResult,
+        expectedDestinations: MutableMap<Int, Int?> = mutableMapOf(),
+        reportWindow: (String) -> Unit = {}, exec: suspend (String) -> ExecResult,
     ): Boolean {
         // Unsupported wm commands are best effort. A lost broker prevents even attempting the handoff.
         var lostTransport: ExecResult? = null
@@ -114,12 +139,12 @@ internal object MediaTaskWindow {
         if (restoreFullscreen) fullscreen(displayId, shell)
         if (originalOrientation != null) setIgnoreOrientationRequest(displayId, originalOrientation, shell)
         return lostTransport == null &&
-            releaseTasks(displayId, packageName, previous, closeProjectedTasks, expectedDestinations, shell)
+            releaseTasks(displayId, packageName, previous, closeProjectedTasks, expectedDestinations, reportWindow, shell)
     }
 
     private suspend fun releaseTasks(
         displayId: Int, packageName: String, previous: List<Task>?, closeProjectedTasks: Boolean,
-        expectedDestinations: MutableMap<Int, Int?>, exec: suspend (String) -> ExecResult,
+        expectedDestinations: MutableMap<Int, Int?>, reportWindow: (String) -> Unit, exec: suspend (String) -> ExecResult,
     ): Boolean {
         if (previous == null && !closeProjectedTasks) return false
         suspend fun currentTasks() = exec("am stack list").takeIf { it.ok }?.let { parseStacks(it.out) }
@@ -146,7 +171,18 @@ internal object MediaTaskWindow {
                     it.displayId != expectedDestinations[it.id] }.associate { it.id to it.displayId }
                 // An independent move can supersede our command. Confirm the task stays off
                 // this card before retiring it, without issuing a command on another display.
-                if (external.isEmpty() || external == lastExternal) return true
+                if (external.isEmpty() || external == lastExternal) {
+                    for (task in observed) {
+                        val original = origins[task.id] ?: continue
+                        if (task.id !in expectedDestinations || task.packageName != packageName ||
+                            task.displayId != original.displayId || task.mode == null || original.mode == null) continue
+                        // Fullscreen bounds can legitimately change when the phone rotates.
+                        if (task.mode != original.mode || original.mode == "freeform" && task.bounds != original.bounds) {
+                            reportWindow("task=${task.id} destination=${task.displayId} mode=${original.mode}->${task.mode} bounds=${original.bounds}->${task.bounds}")
+                        }
+                    }
+                    return true
+                }
                 lastExternal = external
             } else {
                 lastExternal = null
@@ -157,7 +193,9 @@ internal object MediaTaskWindow {
     }
 
     suspend fun expand(displayId: Int, packageName: String, width: Int, height: Int): Boolean {
-        if (displayId <= 0 || width <= height) return false
+        if (displayId <= 0 || width <= height) {
+            return false
+        }
         if (findTask(displayId, packageName) == null) {
             delay(150)
             if (findTask(displayId, packageName) == null) return false

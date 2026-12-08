@@ -1718,16 +1718,7 @@ pub(crate) async fn video_pump(
                             let allowed=sender.as_ref().map(|s|s.hevc_allowed()).unwrap_or(false);
                             // Do not initialize a codec until the current screen transport is installed.
                             if sender.is_none() {before_ready_units+=1;continue;}
-                            let (units, resync_screen) = converter.input_for_screen(allowed, pts_us, data, codec, origin);
-                            if resync_screen {
-                                if let Some(s) = sender.as_mut() {
-                                    s.reset_source();
-                                    s.note_keyframe_request("live_fps_limit");
-                                }
-                                if let Some(owner) = source_owner { crate::carwith_source::request_fresh_video(owner); }
-                                else { crate::emit_force_keyframe(); }
-                            }
-                            converted.extend(units);
+                            converted.extend(converter.input(allowed, pts_us, data, codec, origin));
                             continue;
                         }
                     }

@@ -138,6 +138,7 @@
     <string name="car_projection_shizuku_failed">无法创建应用画面，请检查 Shizuku</string>
     <string name="car_projection_app_closed">应用未能在投屏中保持打开</string>
     <string name="car_projection_app_failed">应用未能在卡片中打开</string>
+    <string name="car_projection_landscape_failed">未能在车机上横屏打开此应用</string>
     <string name="car_map_loading">正在打开地图…</string>
     <string name="car_map_opening">正在打开%1$s…</string>
     <string name="car_map_shizuku_failed">无法连接 Shizuku，请确认服务已运行且已授权 HyperCar。</string>

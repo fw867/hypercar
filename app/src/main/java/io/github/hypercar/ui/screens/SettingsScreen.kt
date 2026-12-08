@@ -1035,7 +1035,7 @@ private fun TargetCarBadge(text: String) {
 
 /** 「重置配对身份」确认弹窗：写清会删什么、以及车机端也要删。 */
 @Composable
-private fun ResetPairingDialog(
+internal fun ResetPairingDialog(
     targetName: String? = null,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,

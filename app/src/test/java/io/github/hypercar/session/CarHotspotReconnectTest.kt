@@ -22,6 +22,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarHotspotReconnectTest {
+    @Test fun shortWaitLeavesRecoveryOpenAndFreshCredentialsTakePriorityOverRejoin() =
+        kotlinx.coroutines.test.runTest {
+            val hotspot = checkNotNull(BluetoothHotspot.fromPeer("AA:BB:CC:DD:EE:01", "CAR-WIFI"))
+            val old = CarWifiRequestIdentity(hotspot.ssid, "old-passphrase")
+            val inbox = CarHotspotReconnect.EndpointInbox(
+                nowMillis = { testScheduler.currentTime }, hasFreshCredentials = { it.canRequestHotspot(hotspot) })
+            val replay = CarPlayEndpoint(hotspot.ssid, old.passphrase, 0, null, null, null, emptyList(), null,
+                bluetoothHotspot = hotspot)
+            assertNull(inbox.awaitReplacementCredentials(old, 12_000, waitUntilMillis = 2_500))
+            assertFalse(inbox.offer(replay))
+            assertTrue(inbox.canRetryLostHotspot())
+            val replacement = replay.copy(passphrase = "new-passphrase")
+            assertTrue(inbox.offer(replacement))
+            assertFalse(inbox.canRetryLostHotspot())
+            assertSame(replacement, inbox.awaitReplacementCredentials(old, 12_000))
+        }
+
     @Test fun cachedHotspotRejectsAnSsidAlsoRememberedForADifferentCar() {
         val peer = "AA:BB:CC:DD:EE:01"
         val other = "AA:BB:CC:DD:EE:02"

@@ -317,6 +317,11 @@
     <string name="phone_clear_all_pairing_identities">"清除全部配对身份"</string>
     <string name="phone_reset_pairing_hint">"清除所有车机的本地身份、配对记录与关联。仅清除某台车机，请使用目标车机列表右侧的按钮。"</string>
     <string name="phone_reset_head_unit_pairing">"清除该车机配对"</string>
+    <string name="phone_pairing_proof_failed">"车机身份校验失败"</string>
+    <string name="phone_pairing_recovery_unknown">"本轮无法确认车机身份。请在设置中核对目标车机。"</string>
+    <string name="phone_pairing_recovery_ready">"可清除 %1$s 的配对，再按提示重新配对。"</string>
+    <string name="phone_pairing_recovery_stop_first">"先停止连接，再重新配对 %1$s。"</string>
+    <string name="phone_pairing_recovery_expired">"这轮连接已结束或车机已切换，请重新核对目标车机。"</string>
     <string name="phone_reset_all_warning">"将清除所有车机的本地配对身份、身份备份、已配对标记、Wi-Fi 关联、增强发现授权与 MFi 记忆。\n\n目标车机设为未指定。分辨率、车机型号等设置与系统蓝牙配对保留。\n\n下次连接将重新生成身份；请在车机端删除旧手机记录后重新配对。"</string>
     <string name="phone_reset_single_warning">"仅清除车机：%1$s\n\n· 清除该车机的本地配对身份与已配对标记\n· 清除该车机的 Wi-Fi 关联和增强发现授权\n· 若当前指定的是该车机，则改为未指定\n\n其它车机的配对与设置保留，本机系统蓝牙配对不删除。\n\n下次连接会为该车机生成独立身份。请在该车机端删除旧手机记录后重新配对。"</string>
     <string name="phone_clear_all">"清除全部"</string>

@@ -317,6 +317,11 @@
     <string name="phone_clear_all_pairing_identities">"Clear all pairing identities"</string>
     <string name="phone_reset_pairing_hint">"Remove local identities, pairing records, and associations for every head unit. To clear one head unit, use its button in the target device list."</string>
     <string name="phone_reset_head_unit_pairing">"Clear pairing for this head unit"</string>
+    <string name="phone_pairing_proof_failed">"Could not verify the head unit"</string>
+    <string name="phone_pairing_recovery_unknown">"The head unit could not be identified. Check the selected head unit in Settings."</string>
+    <string name="phone_pairing_recovery_ready">"You can clear the pairing for %1$s and follow the instructions to pair again."</string>
+    <string name="phone_pairing_recovery_stop_first">"Stop the connection before pairing %1$s again."</string>
+    <string name="phone_pairing_recovery_expired">"The connection attempt or head unit has changed. Check the selected head unit again."</string>
     <string name="phone_reset_all_warning">"This removes local pairing identities and backups, pairing flags, Wi-Fi associations, enhanced discovery permissions, and MFi records for all head units.\n\nThe target resets to any head unit. Display settings, head unit profiles, and Android Bluetooth pairings are retained.\n\nHyperCar will generate a new identity on the next connection. Remove the old phone entry from the head unit before pairing again."</string>
     <string name="phone_reset_single_warning">"Clear pairing only for %1$s\n\n· Remove this head unit’s local identity and paired flag\n· Remove its Wi-Fi associations and enhanced discovery permission\n· Reset the target if this head unit is selected\n\nOther head units keep their pairings and settings. Android Bluetooth pairings are retained.\n\nHyperCar will generate an identity for this head unit on the next connection. Remove the old phone entry from the head unit before pairing again."</string>
     <string name="phone_clear_all">"Clear all"</string>

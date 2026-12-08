@@ -40,6 +40,13 @@ data class AudioStats(
     val ducking: Boolean = false,
 )
 
+data class ReceiverPairingRecovery(val attempt: Long, val receiver: String?, val name: String?) {
+    companion object {
+        internal fun isIdentityFailure(reason: String) =
+            reason == "invalid receiver identity proof" || reason == "pair-setup: saved receiver public key mismatch"
+    }
+}
+
 /** UI 快照：Repo 每次变更推送给 Compose。 */
 data class SessionSnapshot(
     /** Connection attempt rendered by the UI; stop actions must target this exact attempt. */
@@ -67,7 +74,12 @@ data class SessionSnapshot(
     val lastExportPath: String? = null,
     /** 最近日志（环形缓冲，供「诊断」页展示，无需 adb）。 */
     val recentLogs: List<String> = emptyList(),
+    val receiverPairingRecovery: ReceiverPairingRecovery? = null,
 ) {
+    internal fun canResetPairing(recovery: ReceiverPairingRecovery): Boolean =
+        (link is LinkState.Idle || link is LinkState.Failed) && recovery.receiver != null &&
+            connectionAttemptId == recovery.attempt && receiverPairingRecovery == recovery
+
     internal fun receiverTargetFor(source: String): VideoReceiverTarget? =
         receiverVideoTarget?.takeIf { it.source == source && (link is LinkState.Connected || link is LinkState.Negotiating) }
 

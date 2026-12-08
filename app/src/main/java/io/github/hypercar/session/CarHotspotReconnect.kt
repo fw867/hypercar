@@ -441,10 +441,17 @@ internal object CarHotspotReconnect {
             return (if (recovery.lost == null) pending.firstOrNull(::eligible) else pending.lastOrNull(::eligible))?.endpoint
         }
 
+        fun canRetryLostHotspot(): Boolean = synchronized(lock) {
+            val recovery = wifiRecovery ?: return@synchronized false
+            !closed && nowMillis() < recovery.deadlineMillis && recovery.selected == null &&
+                timelyReplacement(recovery) == null && recovery.deferred.none { canQueue(it.endpoint) }
+        }
+
         suspend fun awaitReplacementCredentials(
             lostCredentials: CarWifiRequestIdentity?,
             deadlineMillis: Long,
             publishLatest: (CarPlayEndpoint) -> Unit = {},
+            waitUntilMillis: Long = deadlineMillis,
             onSelected: (CarPlayEndpoint) -> Unit = {},
         ): CarPlayEndpoint? {
             val recovery = synchronized(lock) {
@@ -452,7 +459,7 @@ internal object CarHotspotReconnect {
                 wifiRecovery ?: return null
             }
             while (true) {
-                val signalled = withTimeoutOrNull((deadlineMillis - nowMillis()).coerceAtLeast(0)) {
+                val signalled = withTimeoutOrNull((minOf(waitUntilMillis, deadlineMillis) - nowMillis()).coerceAtLeast(0)) {
                     while (synchronized(lock) { timelyReplacement(recovery) == null }) {
                         if (wake.receiveCatching().isClosed) return@withTimeoutOrNull false
                     }
@@ -465,7 +472,7 @@ internal object CarHotspotReconnect {
                     val selected = timelyReplacement(recovery)
                     if (selected == null) {
                         if (signalled) return@synchronized
-                        close()
+                        if (waitUntilMillis >= deadlineMillis) close()
                         return null
                     }
                     if (!selected.whileSourceCurrent {

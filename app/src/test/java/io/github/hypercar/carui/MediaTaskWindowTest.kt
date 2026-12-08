@@ -2,6 +2,7 @@ package io.github.hypercar.carui
 
 import io.github.hypercar.shizuku.ExecResult
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -9,6 +10,57 @@ class MediaTaskWindowTest {
     private val original = listOf(MediaTaskWindow.Task(31, "", "player", 2, 20, true))
     private fun stacks(display: Int) =
         "RootTask id=42 displayId=$display\n  taskId=31: player/.UI bounds=[0,0][1,1] visible=true"
+
+    @Test fun customExpansionWaitsForLandscapeFullscreenOnItsOwnDisplay() = runTest {
+        val portrait = stacks(8).replace("[1,1]", "[800,1200]")
+        val landscape = portrait.replace("[800,1200]", "[2523,800]")
+        val replies = ArrayDeque(listOf(
+            landscape.replace("displayId=8", "displayId=0"),
+            portrait,
+            landscape.replace("displayId=8", "displayId=8\n configuration={mWindowingMode=freeform}"),
+            landscape,
+        ))
+        assertTrue(MediaTaskWindow.awaitLandscapeFullscreen(8, "player", 2523, 800, { true }) {
+            assertEquals("am stack list", it)
+            ExecResult(0, replies.removeFirst(), "")
+        })
+        assertTrue(replies.isEmpty())
+    }
+
+    @Test fun customExpansionRejectsPortraitAndStopsPollingWhenSuperseded() = runTest {
+        var attempts = 0
+        assertFalse(MediaTaskWindow.awaitLandscapeFullscreen(8, "player", 2523, 800, { attempts < 2 }) {
+            attempts++
+            ExecResult(0, stacks(8).replace("[1,1]", "[800,1200]"), "")
+        })
+        assertEquals(2, attempts)
+    }
+
+    @Test fun aNarrowLandscapeTaskDoesNotCountAsTheExpandedWindow() = runTest {
+        assertFalse(MediaTaskWindow.awaitLandscapeFullscreen(8, "player", 2523, 800, { true }) {
+            ExecResult(0, stacks(8).replace("[1,1]", "[930,800]"), "")
+        })
+    }
+
+    @Test fun handoffChecksRestoredWindowWithoutIssuingCommandsOnThePhoneDisplay() = runTest {
+        val fullscreen = stacks(0).replace("displayId=0", "displayId=0\n configuration={mWindowingMode=fullscreen}")
+        val portrait = fullscreen.replace("[1,1]", "[800,1200]")
+        val previous = MediaTaskWindow.tasks(portrait)
+        var moved = false
+        val reports = mutableListOf<String>()
+        assertTrue(MediaTaskWindow.restoreBeforeRelease(
+            8, "player", previous, false, null, false, reportWindow = { reports += it },
+        ) {
+            when (it) {
+                "am stack list" -> ExecResult(0, if (moved) {
+                    fullscreen.replace("mWindowingMode=fullscreen", "mWindowingMode=freeform")
+                } else stacks(8), "")
+                "am display move-stack 42 0" -> { moved = true; ExecResult(0, "", "") }
+                else -> error(it)
+            }
+        })
+        assertTrue(reports.single().contains("fullscreen->freeform"))
+    }
 
     @Test fun requiredStackInspectionRejectsFailedOrUnrecognizedResponses() = runBlocking {
         for (reply in listOf(ExecResult(1, "", "failed"), ExecResult(0, "", ""),
