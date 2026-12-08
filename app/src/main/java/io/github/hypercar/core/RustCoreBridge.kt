@@ -226,7 +226,6 @@ object RustCoreBridge {
 
     /** Request native head-unit UI without tearing down CarPlay or its audio route. */
     external fun nativeRequestHostUi(): Boolean
-    external fun nativeBmwScreenTest(action: Int): Boolean
     /** Bounded claim for a new playback action; the core preserves receiver constraints. */
     external fun nativeRequestAudioOwnership(): Boolean
     external fun nativeNotifyMediaPlayback(playing: Boolean): Boolean

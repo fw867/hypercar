@@ -443,10 +443,5 @@
     <string name="phone_developer_mode_enabled">已在设置中显示开发者菜单</string>
     <string name="phone_show_developer_menu">显示开发者菜单</string>
     <string name="phone_show_developer_menu_hint">在设置首页显示开发者菜单</string>
-    <string name="phone_bmw_wifi_tests">BMW ID8.5 Wi-Fi 测试</string>
-    <string name="phone_bmw_wifi_tests_hint">先选中已配对的 BMW ID8.5 车机，并连上它的已知热点。主动建链只试一次历史端点。主屏测试需在 ID8.5 会话中执行，结果见诊断日志。</string>
-    <string name="phone_bmw_wifi_test_connect">直接开始 Wi-Fi iAP2 建链</string>
-    <string name="phone_bmw_wifi_test_request_ui">发送 requestUI</string>
-    <string name="phone_bmw_wifi_test_take">重试主屏 Take</string>
-    <string name="phone_bmw_wifi_test_reopen">重建主屏视频流（type 110）</string>
+    <string name="phone_developer_menu_empty">暂无测试工具。</string>
 </resources>

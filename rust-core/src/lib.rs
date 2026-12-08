@@ -1397,20 +1397,6 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeRequest
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeBmwScreenTest(
-    _env: JNIEnv, _class: JClass, action: jint,
-) -> jboolean {
-    let action = match action {
-        0 => engine::BmwScreenTest::RequestUi,
-        1 => engine::BmwScreenTest::Take,
-        2 => engine::BmwScreenTest::ReopenVideo,
-        _ => return JNI_FALSE,
-    };
-    if ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested() &&
-        h.source_tx.send(engine::SourceEvent::BmwScreenTest(action)).is_ok()) { JNI_TRUE } else { JNI_FALSE }
-}
-
-#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeVoiceKeyToken(
     _env: JNIEnv, _class: JClass,
 ) -> jlong {

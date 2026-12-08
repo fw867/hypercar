@@ -38,7 +38,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -208,8 +207,7 @@ fun SettingsScreen(
                             SettingsMenuItem(stringResource(R.string.phone_advanced_settings), stringResource(R.string.phone_advanced_settings_summary)) { open(SettingsPage.Advanced) }
                             if (developerMenuVisible) {
                                 HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
-                                SettingsMenuItem(stringResource(R.string.phone_developer_menu),
-                                    stringResource(R.string.phone_bmw_wifi_tests)) { open(SettingsPage.Developer) }
+                                SettingsMenuItem(stringResource(R.string.phone_developer_menu)) { open(SettingsPage.Developer) }
                             }
                         }
                     }
@@ -249,7 +247,10 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    SettingsPage.Developer -> BmwDeveloperMenu()
+                    SettingsPage.Developer -> GlassPanel(contentPadding = PaddingValues(16.dp)) {
+                        Text(stringResource(R.string.phone_developer_menu_empty), color = TextSecondary,
+                            style = MaterialTheme.typography.bodySmall)
+                    }
                     SettingsPage.HeadUnitPicker -> Unit
                 }
                 Spacer(Modifier.height(8.dp))
@@ -258,29 +259,6 @@ fun SettingsScreen(
     }
     if (page == SettingsPage.Main && showProjectionApps) {
         ProjectionAppsDialog { showProjectionApps = false }
-    }
-}
-
-@Composable
-private fun BmwDeveloperMenu() {
-    val context = LocalContext.current
-    val snapshot by HyperCarRepo.snapshots.collectAsStateWithLifecycle()
-    SectionLabel(stringResource(R.string.phone_bmw_wifi_tests))
-    GlassPanel(contentPadding = PaddingValues(16.dp)) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(stringResource(R.string.phone_bmw_wifi_tests_hint), color = TextSecondary,
-                style = MaterialTheme.typography.bodySmall)
-            OutlinedButton(
-                onClick = { HyperCarRepo.startBmwWifiExperiment(context) },
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text(stringResource(R.string.phone_bmw_wifi_test_connect)) }
-            OutlinedButton(onClick = { HyperCarRepo.runBmwScreenTest(snapshot.connectionAttemptId, 0) },
-                modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phone_bmw_wifi_test_request_ui)) }
-            OutlinedButton(onClick = { HyperCarRepo.runBmwScreenTest(snapshot.connectionAttemptId, 1) },
-                modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phone_bmw_wifi_test_take)) }
-            OutlinedButton(onClick = { HyperCarRepo.runBmwScreenTest(snapshot.connectionAttemptId, 2) },
-                modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phone_bmw_wifi_test_reopen)) }
-        }
     }
 }
 
@@ -315,7 +293,7 @@ private fun AppearanceSection() {
 }
 
 @Composable
-private fun SettingsMenuItem(title: String, description: String, onClick: () -> Unit) {
+private fun SettingsMenuItem(title: String, description: String? = null, onClick: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick).padding(vertical = 16.dp, horizontal = 4.dp),
@@ -323,8 +301,10 @@ private fun SettingsMenuItem(title: String, description: String, onClick: () -> 
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text(title, color = TextPrimary, style = MaterialTheme.typography.titleSmall)
-            Text(description, color = TextSecondary, style = MaterialTheme.typography.bodySmall,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (description != null) {
+                Text(description, color = TextSecondary, style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
         }
         Spacer(Modifier.width(12.dp))
         Text("›", color = ElectricCyan, style = MaterialTheme.typography.titleLarge)

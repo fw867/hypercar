@@ -287,13 +287,6 @@ object HyperCarRepo {
                                 "network=${sockets.network} state=$state detail=$detail")
                         }
                         if (state == "connected" && sessionSockets === sockets && connectionAttemptId == attempt) {
-                            if (bmwId85 && !json.contains("\"bmw_wifi_experiment\":true") && receiver != null &&
-                                (confirmedTarget.sourceGeneration != null || advertiser.verifiedReceiverOn(sockets.network).equals(receiver, true))) {
-                                val ssid = joinedSsid.takeIf { joinedNetwork == sockets.network }
-                                val remembered = RememberedAirplayEndpoint.format(
-                                    AirplayTarget(confirmedTarget.host, confirmedTarget.port), ssid)
-                                remembered?.let { SettingsStore.rememberBmwExperimentEndpoint(receiver, it) }
-                            }
                             toyotaRoute?.takeIf { it.direct }?.let { proof ->
                                 proof.cache?.let { SettingsStore.rememberToyotaLibraryRoute(proof.peer, it) }
                                 val request = wifiJoiner?.takeIf { it.ownsLiveRequest(sockets.network) }
@@ -1090,24 +1083,6 @@ object HyperCarRepo {
             }))
     }
 
-    private val bmwWifiTestRequest = java.util.concurrent.atomic.AtomicLong()
-
-    internal fun startBmwWifiExperiment(context: Context) =
-        requestConnect(context, manual = true, source = BmwWifiExperiment.SOURCE, suppressManualWindow = true)
-
-    internal fun runBmwScreenTest(expectedAttempt: Long, action: Int) {
-        scope.launch {
-            autoConnectChanges.withLock {
-                if (expectedAttempt != connectionAttemptId || !sessionLive.get() || !streaming ||
-                    headUnitProfile.id != HeadUnitProfiles.BMW_ID85.id || projectionOwner.value == null) {
-                    log("BMW-SCREEN-TEST: 当前没有可用的 ID8.5 会话")
-                } else if (!RustCoreBridge.nativeBmwScreenTest(action)) {
-                    log("BMW-SCREEN-TEST: 核心暂未接受命令")
-                }
-            }
-        }
-    }
-
     private fun requestConnect(context: Context, manual: Boolean, source: String, wakePeer: String? = null,
                                systemPrompt: SystemDiscoverabilityPrompt? = null,
                                suppressManualWindow: Boolean = false, aclEdge: AclDiscoverabilityEdge? = null,
@@ -1116,8 +1091,7 @@ object HyperCarRepo {
         init(context)
         val projectionTicket = projectionTargetEpoch.capture()
         val clickedAttempt = connectionAttemptId
-        val experiment = source == BmwWifiExperiment.SOURCE
-        val retry = if (!experiment && WaitingInvitationRetryPolicy.shouldSoftRestart(manual, awaitingCarInvitation,
+        val retry = if (WaitingInvitationRetryPolicy.shouldSoftRestart(manual, awaitingCarInvitation,
                 hasCurrentSession, streaming)) {
             WaitingInvitationRetryPolicy.Request(clickedAttempt, iap2?.captureSessionClose())
         } else null
@@ -1129,21 +1103,6 @@ object HyperCarRepo {
                 autoConnectChanges.lock()
                 try {
                     if (!projectionTargetEpoch.allowsCarPlay(projectionTicket, SettingsStore.projectionTarget)) return@launch
-                    if (experiment && (connectionProfile()?.profile?.id != HeadUnitProfiles.BMW_ID85.id ||
-                            SettingsStore.targetCarMac?.let(SettingsStore::isCarPaired) != true)) {
-                        log("BMW-WIFI-TEST: 请选择已配对的 BMW ID8.5 车机")
-                        return@launch
-                    }
-                    if (experiment && hasCurrentSession) {
-                        if (clickedAttempt == connectionAttemptId && awaitingCarInvitation && !streaming &&
-                            projectionOwner.value == null && headUnitProfile.id == HeadUnitProfiles.BMW_ID85.id) {
-                            bmwWifiTestRequest.set(clickedAttempt)
-                            log("BMW-WIFI-TEST: attempt=$clickedAttempt 使用当前等待邀请的会话")
-                        } else {
-                            log("BMW-WIFI-TEST: 已在建链或投屏，需先结束当前连接")
-                        }
-                        return@launch
-                    }
                     if (serviceStart != null && !isCarPlayServiceStartCurrent(serviceStart, automatic = true)) return@launch
                     if (wifiRetry != null && (wifiRetry.originAttempt != connectionAttemptId || hasCurrentSession ||
                             !canRetryWifi(wifiRetry.target))) return@launch
@@ -1363,8 +1322,7 @@ object HyperCarRepo {
         push(link = LinkState.Negotiating("检查 Shizuku"))
         connectJob?.cancel()
         connectJob = scope.launch {
-            runConnect(context.applicationContext, attempt, wakePeer, manual, systemPrompt, suppressManualWindow,
-                source == BmwWifiExperiment.SOURCE)
+            runConnect(context.applicationContext, attempt, wakePeer, manual, systemPrompt, suppressManualWindow)
         }
     }
 
@@ -2064,8 +2022,7 @@ object HyperCarRepo {
     private class SelectedEndpoint(val endpoint: CarPlayEndpoint, val invitation: CtrlInvitation<Network>? = null,
         val discoveryNetwork: Network? = null, val discoveryCurrent: (() -> Boolean)? = null,
         val verifiedReceiver: String? = null, val fallbackPort: Int? = null,
-        val admitDiscoveryDial: ((AirplayTarget) -> Boolean)? = null, val singleDiscoveryDial: Boolean = false,
-        val bmwWifiExperiment: Boolean = false)
+        val admitDiscoveryDial: ((AirplayTarget) -> Boolean)? = null, val singleDiscoveryDial: Boolean = false)
     private class WifiCredentialsChanged : CancellationException()
     private class CtrlInvitationExpired : CancellationException()
 
@@ -3077,7 +3034,7 @@ object HyperCarRepo {
 
     private suspend fun runConnect(context: Context, diagnosticId: Long, wakePeer: String?, manual: Boolean,
                                    systemPrompt: SystemDiscoverabilityPrompt?,
-                                    suppressManualWindow: Boolean, bmwWifiExperiment: Boolean) {
+                                    suppressManualWindow: Boolean) {
         if (!sessionLive.get() || connectionAttemptId != diagnosticId) return
         val audiDiscovery = AudiBoundDiscovery<Network>()
         val id6Discovery = NbtEvoAirplayFallback<Network>()
@@ -3542,7 +3499,6 @@ object HyperCarRepo {
                 accepted
             }
             var invitationOnly = false
-            var tryBmwWifiExperiment = bmwWifiExperiment
             val citroenReconnect = CitroenPairedReconnect<Network>().takeIf {
                 p.id == HeadUnitProfiles.CITROEN.id && !sessionCarLifeMode
             }
@@ -3586,17 +3542,13 @@ object HyperCarRepo {
                 var candidate: SelectedEndpoint? = null
                 var waitRounds = 0
                 while (candidate == null) {
-                    suspend fun awaitEndpoint(): SelectedEndpoint? {
-                        val experiment = tryBmwWifiExperiment
-                        tryBmwWifiExperiment = false
-                        return awaitUsableEndpoint(
+                    suspend fun awaitEndpoint(): SelectedEndpoint? =
+                        awaitUsableEndpoint(
                             context, coordinator, lastSeen, advertiser, invitationOnly, usesFallbackPhoneIdentity,
                             manual, endpoints, joinHints, lastRequestedCredentials, audiDiscovery, id6Discovery,
                             citroenReconnect, ::cachedHotspotTrigger,
                             { trigger, request -> cacheAttempt.submit(trigger, SystemClock.elapsedRealtime(), request) },
-                            experiment,
                         )
-                    }
                     candidate = if (retryTarget != null && !sessionHadLink) {
                         withTimeoutOrNull(retryUntil - SystemClock.elapsedRealtime()) { awaitEndpoint() }.also {
                             if (it == null) {
@@ -3627,7 +3579,6 @@ object HyperCarRepo {
                         push(link = LinkState.Negotiating("等车机 CarPlay（保持 iAP2，不拆链）"))
                     }
                 }
-                bmwWifiTestRequest.compareAndSet(diagnosticId, 0L)
                 var endpoint = candidate.endpoint
                 val selectedInvite = candidate.invitation
                 val discoveryCurrent = candidate.discoveryCurrent
@@ -3806,7 +3757,6 @@ object HyperCarRepo {
                     if (candidate.discoveryNetwork != null) {
                         sockets.invalidate()
                         val tag = when (headUnitProfile.id) {
-                            HeadUnitProfiles.BMW_ID85.id -> "BMW-WIFI-TEST"
                             HeadUnitProfiles.BMW_ID6.id -> "ID6-MDNS"
                             HeadUnitProfiles.CITROEN.id -> "CITROEN-RESUME"
                             else -> "AUDI-MDNS"
@@ -3865,9 +3815,7 @@ object HyperCarRepo {
                         if (newest != null && !current.sameRoute(newest)) throw AirplayEndpointChanged()
                         newest?.let(current::withRouteEvidence) ?: current
                     },
-                        rememberEndpoint = {
-                            if (!candidate.bmwWifiExperiment) rememberAirplayEndpoint(carNetworkSsid, connected.target)
-                        },
+                        rememberEndpoint = { rememberAirplayEndpoint(carNetworkSsid, connected.target) },
                         requireLiveWifiAtTransfer = candidate.discoveryNetwork != null,
                         canLearnM2Pro = ::canLearnM2Pro, toyotaEndpoint = endpoint, configure = { actualTarget ->
                         airplayHost = apHostFinal
@@ -3921,9 +3869,7 @@ object HyperCarRepo {
                                 } == true ||
                                 joinedNetwork == sockets.network && receiver.equals(knownWifiReceiver(joinedSsid), true) &&
                                 SettingsStore.carWithDisplay(PairingEvidence.canvasKey("denso_outback", receiver)) != null)
-                        val sessionJson = if (candidate.bmwWifiExperiment) {
-                            org.json.JSONObject(json).put("bmw_wifi_experiment", true).toString()
-                        } else if (densoPeer) org.json.JSONObject(json).put("denso_outback_hint", true).toString() else json
+                        val sessionJson = if (densoPeer) org.json.JSONObject(json).put("denso_outback_hint", true).toString() else json
                         if (p.id == HeadUnitProfiles.BMW_ID85.id) {
                             ctrlDiscoveryTrace.enqueue("BMW-IDENTITY: attempt=$diagnosticId stage=airplay_start " +
                                 "deviceID=$engineDeviceMac source=${enginePhoneIdentity.source} check=${controllerCheck(engineDeviceMac)} " +
@@ -6583,7 +6529,6 @@ object HyperCarRepo {
         citroenReconnect: CitroenPairedReconnect<Network>?,
         cachedHotspotTrigger: () -> CarHotspotReconnect.RestoreAttempt.Trigger?,
         submitCachedHotspot: (CarHotspotReconnect.RestoreAttempt.Trigger, () -> Unit) -> Boolean,
-        bmwWifiExperiment: Boolean,
     ): SelectedEndpoint? = withTimeoutOrNull(ENDPOINT_TIMEOUT_MILLIS) {
         val diagnosticId = connectionAttemptId
         val lincoln = headUnitProfile.id == HeadUnitProfiles.LINCOLN_ID
@@ -6592,32 +6537,6 @@ object HyperCarRepo {
         val observedStations = java.util.concurrent.ConcurrentHashMap<Network, android.net.wifi.WifiInfo>()
         val shellProbe = DualWifiShellProbe()
         prepareInvitationNetwork(context, advertiser, observedStations, shellProbe, endpoints::hasPendingCredentials)
-        suspend fun selectBmwWifiExperiment(): SelectedEndpoint? = autoConnectChanges.withLock {
-            val network = boundNetwork ?: return@withLock null
-            val ssid = joinedSsid ?: return@withLock null
-            val peer = SettingsStore.targetCarMac ?: return@withLock null
-            fun rememberedEndpoint() = SettingsStore.bmwExperimentEndpoint(peer) ?: SettingsStore.lastAirplayEndpoint
-            val saved = rememberedEndpoint()
-            fun current(): Boolean =
-                sessionLive.get() && connectionAttemptId == diagnosticId && ctrlAdvertiser === advertiser &&
-                    headUnitProfile.id == HeadUnitProfiles.BMW_ID85.id && boundNetwork == network &&
-                    joinedNetwork == network && joinedSsid == ssid && !wifiLosses.observedNetworkLoss(network) &&
-                    peer.equals(SettingsStore.targetCarMac, true) && peer.equals(knownWifiReceiver(ssid), true) &&
-                    rememberedEndpoint() == saved && !endpoints.hasPendingActivation() &&
-                    advertiser.verifiedReceiverOn(network).equals(peer, true) && !advertiser.hasUnresolvedOrPublishedInvite &&
-                    coordinator.activePeerAddress?.equals(peer, true) != false
-            if (!current()) return@withLock null
-            val (host, port) = BmwWifiExperiment.endpoint(saved, ssid, peer, knownWifiReceiver(ssid),
-                advertiser.verifiedReceiverOn(network)) ?: return@withLock null
-            val endpoint = CarPlayEndpoint(ssid = ssid, passphrase = null, airPlayPort = port,
-                deviceIdentifier = null, publicKeyHex = null, sourceVersion = null,
-                ipAddresses = listOf(host), gateway = host, requiresBoundAirplayRoute = true)
-            val verified = verifyBoundAirplayEndpoint(context, endpoint, network) ?: return@withLock null
-            awaitingCarInvitation = false
-            log("BMW-WIFI-TEST: attempt=$diagnosticId network=#$network endpoint=$host:$port one_shot=true")
-            SelectedEndpoint(verified, discoveryNetwork = network, discoveryCurrent = ::current,
-                verifiedReceiver = peer, singleDiscoveryDial = true, bmwWifiExperiment = true)
-        }
         val requireActivation = invitationOnly || profileRequiresActivation
         if (requireActivation) {
             awaitingCarInvitation = true
@@ -6853,8 +6772,6 @@ object HyperCarRepo {
         }
         try {
             scheduleCachedWifi()
-            var pendingBmwWifiTest = bmwWifiExperiment
-            var bmwWifiTestUntil = SystemClock.elapsedRealtime() + 2_000L
             var usable: CarPlayEndpoint? = null
             var awaitingWifi: CarPlayEndpoint? = null
             val waitingSince = SystemClock.elapsedRealtime()
@@ -6911,17 +6828,6 @@ object HyperCarRepo {
                     //    到达，TCP 对端地址就是车机在热点网段上的地址，AirPlay 控制面在 7000。
                     usable = selectCtrlEndpoint()
                     if (usable != null) continue
-                    if (bmwWifiTestRequest.compareAndSet(diagnosticId, 0L)) {
-                        pendingBmwWifiTest = true
-                        bmwWifiTestUntil = SystemClock.elapsedRealtime() + 2_000L
-                    }
-                    if (pendingBmwWifiTest) {
-                        selectBmwWifiExperiment()?.let { return@withTimeoutOrNull it }
-                        if (boundNetwork != null || SystemClock.elapsedRealtime() >= bmwWifiTestUntil) {
-                            pendingBmwWifiTest = false
-                            log("BMW-WIFI-TEST: 没有匹配本轮已验证热点的历史端点，或已有本轮车机信号；继续正常等待")
-                        }
-                    }
                     val deferred = awaitingWifi?.let { acceptIap2Endpoint(it) }
                         ?: retainedAirplayAddress()?.let { acceptIap2Endpoint(it) }
                     if (deferred != null) {

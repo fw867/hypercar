@@ -443,10 +443,5 @@
     <string name="phone_developer_mode_enabled">Developer menu is available in Settings</string>
     <string name="phone_show_developer_menu">Show developer menu</string>
     <string name="phone_show_developer_menu_hint">Show the developer menu on the main Settings page</string>
-    <string name="phone_bmw_wifi_tests">BMW ID8.5 Wi-Fi tests</string>
-    <string name="phone_bmw_wifi_tests_hint">Select a paired BMW ID8.5 and join its known hotspot first. The direct test tries the last endpoint once. Run screen tests during an active ID8.5 session and check the diagnostic log for results.</string>
-    <string name="phone_bmw_wifi_test_connect">Start Wi-Fi iAP2 directly</string>
-    <string name="phone_bmw_wifi_test_request_ui">Send requestUI</string>
-    <string name="phone_bmw_wifi_test_take">Retry main-screen Take</string>
-    <string name="phone_bmw_wifi_test_reopen">Reopen main-screen video (type 110)</string>
+    <string name="phone_developer_menu_empty">No test tools available.</string>
 </resources>

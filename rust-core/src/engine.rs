@@ -30,9 +30,6 @@ const RESOURCE_SNAPSHOT_BUDGET_MS: u64 = 250;
 pub(crate) const MEDIA_SHUTDOWN_BUDGET_MS: u64 = crate::aux_audio::Controller::SHUTDOWN_BUDGET_MS
     + AudioPumpThread::STOP_BUDGET_MS + EngineTasks::SHUTDOWN_BUDGET_MS + RESOURCE_SNAPSHOT_BUDGET_MS;
 
-#[derive(Clone, Copy, Debug)]
-pub enum BmwScreenTest { RequestUi, Take, ReopenVideo }
-
 async fn request_host_ui(control: &crate::rtsp::RtspChannel) -> Result<(), String> {
     let body = crate::bplist::encode(&crate::bplist::Value::dict(vec![
         ("type", crate::bplist::Value::str("requestUI")),
@@ -50,7 +47,6 @@ pub enum SourceEvent {
     ReplayVideoSource,
     VideoBacklogDropped { frames: usize, bytes: usize, oldest_ms: u64 },
     RequestHostUi,
-    BmwScreenTest(BmwScreenTest),
     RequestViewArea(crate::display_layout::ViewRequest),
     OfferFocus(crate::receiver_ui::FocusOffer),
     CancelSelfAsr(u64),
@@ -180,8 +176,6 @@ pub struct EngineConfig {
     pub receiver_model: Option<String>,
     #[serde(default)]
     pub receiver_previously_connected: bool,
-    #[serde(default)]
-    pub bmw_wifi_experiment: bool,
     /// 接收端 `/info` 报 0x0 时的**触摸显示空间**宽/高（0 = 用协商的屏幕尺寸）。
     ///
     /// 旧接收端未上报有效像素尺寸时，HID 坐标按其配置的窗口空间换算
@@ -316,7 +310,6 @@ pub async fn run_engine(
 
     // ---- 分发器：外部事件 → 视频泵 / 音频泵 ----
     let (host_ui_tx, mut host_ui_rx) = mpsc::channel::<()>(1);
-    let (bmw_screen_test_tx, mut bmw_screen_test_rx) = mpsc::channel::<BmwScreenTest>(1);
     let (focus_tx, mut focus_rx) = mpsc::channel(1);
     let (view_tx, view_rx) = mpsc::channel::<crate::display_layout::ViewRequest>(1);
     let (audio_claim_tx, mut audio_claim_rx) = mpsc::channel::<(PlaybackIntent, std::time::Instant)>(4);
@@ -502,11 +495,6 @@ pub async fn run_engine(
                             if let Some(mic)=&microphone_cancel {mic.cancel_asr(id);}
                         }
                         Some(SourceEvent::RequestHostUi) => { let _ = host_ui_tx.try_send(()); }
-                        Some(SourceEvent::BmwScreenTest(action)) => {
-                            if bmw_screen_test_tx.try_send(action).is_err() {
-                                emit_log("BMW-SCREEN-TEST: another request is pending");
-                            }
-                        }
                         Some(SourceEvent::OfferFocus(offer)) => { let _ = focus_tx.try_send(offer); }
                         Some(SourceEvent::RequestViewArea(request)) => { let _ = view_tx.try_send(request); }
                         Some(SourceEvent::RequestAudioOwnership(intent, at)) => {
@@ -630,7 +618,6 @@ pub async fn run_engine(
         receiver_id: cfg.receiver_id.clone(),
         receiver_model: cfg.receiver_model.clone(),
         receiver_previously_connected: cfg.receiver_previously_connected,
-        bmw_wifi_experiment: cfg.bmw_wifi_experiment,
         enable_audio: cfg.enable_audio,
         call_audio_enabled,
         independent_navigation_audio: cfg.independent_navigation_audio,
@@ -759,9 +746,6 @@ pub async fn run_engine(
     });
     let close_control = control.clone();
     let stop_ui = stop.clone();
-    let test_screen = resource_session.clone();
-    let test_modes = control.bound_modes().cloned();
-    let test_bmw = cfg.head_unit_profile == "bmw_id85" && !cfg.desktop_receiver;
     tasks.spawn(async move {
         loop {
             tokio::select! {
@@ -769,18 +753,6 @@ pub async fn run_engine(
                 offer = focus_rx.recv() => {
                     let Some(offer) = offer else { return; };
                     if let Some(session) = control.focus_transfer.get() { session.send(&control, offer).await; }
-                }
-                test = bmw_screen_test_rx.recv() => {
-                    let Some(test) = test else { return; };
-                    if !test_bmw || !control.session_is_live() { continue; }
-                    emit_log(&format!("BMW-SCREEN-TEST: {test:?}"));
-                    let result = match (test, test_screen.as_ref(), test_modes.as_ref()) {
-                        (BmwScreenTest::RequestUi, _, _) => request_host_ui(&control).await,
-                        (BmwScreenTest::Take, Some(screen), Some(modes)) => screen.test_take_screen(modes).await,
-                        (BmwScreenTest::ReopenVideo, Some(screen), Some(modes)) => screen.test_reopen_video(modes).await,
-                        _ => Err("resource-managed screen unavailable".into()),
-                    };
-                    emit_log(&format!("BMW-SCREEN-TEST: {test:?} result={result:?}; receiver presentation unconfirmed"));
                 }
                 request = host_ui_rx.recv() => {
                     if request.is_none() { return; }

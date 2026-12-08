@@ -51,14 +51,10 @@ impl ScreenSession {
         if !self.params.bmw_capabilities || !self.params.bmw_box_bootstrap || self.software_receiver ||
             self.params.id9_screen_bootstrap || self.params.nbt_audio_first || self.params.mbux_screen_bootstrap ||
             self.activated.load(Ordering::Acquire) { return Ok(()); }
-        self.publish_screen_take(modes, revision).await.map(|_| ())
-    }
-
-    async fn publish_screen_take(&self, modes: &Arc<Mutex<Modes>>, revision: u64) -> Result<bool, String> {
         let (previous, claim_revision, declaration) = {
             let mut m = modes.lock();
             let previous = m.clone();
-            if m.screen_generation() != revision || !m.claim_startup_screen() { return Ok(false); }
+            if m.screen_generation() != revision || !m.claim_startup_screen() { return Ok(()); }
             self.owned.store(false,Ordering::Release);
             (previous,m.screen_generation(),m.declaration())
         };
@@ -71,34 +67,7 @@ impl ScreenSession {
         self.owned.store(m.screen_owned(),Ordering::Release);
         self.params.pipeline.lock().screen_owned = Some(m.screen_owned());
         crate::emit_log(&format!("BMW-MGU: startup screen declaration accepted={} {}; latest receiver changes retained",result.is_ok(),m.diagnostics()));
-        result.map(|_| m.screen_owned())
-    }
-
-    pub async fn test_take_screen(&self, modes: &Arc<Mutex<Modes>>) -> Result<(), String> {
-        let revision = modes.lock().screen_generation();
-        {
-            let _state = self.resource_state.lock().await;
-            if !self.session_is_live() || !self.activated.load(Ordering::Acquire) {
-                return Err("screen session inactive".into());
-            }
-            if !self.publish_screen_take(modes, revision).await? {
-                return Err("screen already owned, constrained, or superseded".into());
-            }
-        }
-        self.reconcile_resource(modes, None).await
-    }
-
-    pub async fn test_reopen_video(&self, modes: &Arc<Mutex<Modes>>) -> Result<(), String> {
-        let revision = modes.lock().screen_grant_generation();
-        {
-            let mut state = self.resource_state.lock().await;
-            if !self.session_is_live() || !self.activated.load(Ordering::Acquire) ||
-                !modes.lock().can_restore_screen(revision) {
-                return Err("current screen grant required".into());
-            }
-            if state.negotiated { self.release_resource_stream(&mut state).await?; }
-        }
-        self.reconcile_resource(modes, None).await
+        result
     }
     /// MBUX opens the screen TCP endpoint before RECORD, but never exposes it to the pump
     /// until RECORD succeeds. Event callbacks may arbitrate while this serialized bootstrap runs.
@@ -374,7 +343,7 @@ pub(crate) mod tests {
             let params=AirplayParams {
                 wifi_mac_address:None,
                 car_ip:"127.0.0.1".into(),airplay_port:7000,device_id:"test".into(),device_name:"Test phone".into(),identity_path:"unused".into(),
-                receiver_id:None,receiver_model:None,receiver_previously_connected:true,bmw_wifi_experiment:false,enable_audio:true,audio_codec:String::new(),video_codec:String::new(),bmw_capabilities:true,microphone_probe:None,keep_alive_stats:false,request_receiver_stats:false,
+                receiver_id:None,receiver_model:None,receiver_previously_connected:true,enable_audio:true,audio_codec:String::new(),video_codec:String::new(),bmw_capabilities:true,microphone_probe:None,keep_alive_stats:false,request_receiver_stats:false,
                 call_audio_enabled: false, independent_navigation_audio: true,
                 head_unit_profile:if mbux { "mercedes_mbux" } else { "bmw_id85" }.into(),
                 bmw_box_bootstrap:!mbux,skip_bluetooth_handoff:false,m2pro_bluetooth_handoff:false,m2pro_can_learn:false,denso_outback_hint:false,mbux_screen_bootstrap:mbux,id9_screen_bootstrap:false,nbt_audio_first:false,mbux_media_compat:false,desktop_receiver:false,width:1920,height:720,touch_display:None,touch_rect:None,
@@ -729,15 +698,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn developer_screen_actions_respect_an_unavailable_screen() {
-        let mut fixture = Fixture::new(startup_screen_modes(1000)).await;
-        assert!(fixture.session.test_take_screen(&fixture.modes).await.is_err());
-        assert!(fixture.session.test_reopen_video(&fixture.modes).await.is_err());
-        assert!(!fixture.modes.lock().screen_owned());
-        assert!(tokio::time::timeout(Duration::from_millis(30), read(&mut fixture.car)).await.is_err());
-    }
-
-    #[tokio::test]
     async fn box_startup_claim_unblocks_500_only_after_its_ack_and_preserves_newer_owner() {
         for receiver_changes in [false,true] {
             let mut f=Fixture::new(startup_screen_modes(500)).await;
@@ -1017,9 +977,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn screen_business_rejection_leaves_allocation_pending_cleanup() {
         let (mut f, _peer, _, worker) = streaming_for_recovery().await;
-        let session = f.session.clone();
-        let modes = f.modes.clone();
-        let task = tokio::spawn(async move { session.test_reopen_video(&modes).await });
+        f.update(|modes| borrow(modes, 100));
+        let task = f.reconcile();
+        f.modes_reply(2).await;
         let teardown = read(&mut f.car).await;
         assert!(teardown.first_line.starts_with("TEARDOWN "));
         let rejected = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![

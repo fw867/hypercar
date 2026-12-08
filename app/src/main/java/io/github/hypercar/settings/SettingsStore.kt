@@ -219,14 +219,6 @@ object SettingsStore {
         p().edit().putString("toyota_library_route.$key", route).apply()
     }
 
-    internal fun bmwExperimentEndpoint(peer: String): String? =
-        io.github.hypercar.session.PairingEvidence.receiverKey(peer)?.let { p().getString("bmw_experiment_endpoint.$it", null) }
-
-    internal fun rememberBmwExperimentEndpoint(peer: String, endpoint: String) {
-        val key = io.github.hypercar.session.PairingEvidence.receiverKey(peer) ?: return
-        p().edit().putString("bmw_experiment_endpoint.$key", endpoint).apply()
-    }
-
     internal fun carHotspotBssid(receiver: String?, ssid: String): String? = carHotspotAp(receiver, ssid)?.bssid
 
     internal fun carHotspotAp(receiver: String?, ssid: String): io.github.hypercar.net.CarWifiApMemory.AccessPoint? {
@@ -337,7 +329,7 @@ object SettingsStore {
             .remove(KEY_LAST_AIRPLAY_ENDPOINT).remove("known_car_networks")
         p().all.keys.filter {
             it.startsWith("${KEY_PAIRING_IDENTITY}_bt_") || it.startsWith(KEY_BMW_ID85_PHONE_IDENTITY) ||
-                it.startsWith("toyota_library_route.") || it.startsWith("bmw_experiment_endpoint.") ||
+                it.startsWith("toyota_library_route.") ||
                 it.startsWith(KEY_COMPATIBILITY_CAFF)
         }.forEach { editor.remove(it) }
         editor.apply()
@@ -355,7 +347,6 @@ object SettingsStore {
             .remove(KEY_COMPATIBILITY_CAFF + key)
             .remove("${KEY_BMW_ID85_PHONE_IDENTITY}$key.evidence")
             .remove("toyota_library_route.$key")
-            .remove("bmw_experiment_endpoint.$key")
             .apply()
     }
     /** 屏幕推送分辨率**兜底值**（车机 `/info` 没回报尺寸时才用）。 */

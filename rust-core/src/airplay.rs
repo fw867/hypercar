@@ -47,7 +47,6 @@ pub struct AirplayParams {
     pub receiver_id: Option<String>,
     pub receiver_model: Option<String>,
     pub receiver_previously_connected: bool,
-    pub bmw_wifi_experiment: bool,
     pub enable_audio: bool,
     pub call_audio_enabled: bool,
     pub independent_navigation_audio: bool,
@@ -303,9 +302,6 @@ async fn negotiate_connection(
     let paired_before = std::path::Path::new(&paired_marker).exists()
         || ((receiver_pk.is_some() || p.receiver_previously_connected) && std::path::Path::new(&legacy_marker).exists());
     let saved_pin = read_pairing_pin(std::path::Path::new(&paired_marker))?;
-    if p.bmw_wifi_experiment && saved_pin.is_none() {
-        return Err("BMW-WIFI-TEST: saved receiver key required".into());
-    }
     let m2pro_pin_path = (p.m2pro_bluetooth_handoff && p.skip_bluetooth_handoff && p.receiver_id.is_some())
         .then(|| std::path::PathBuf::from(format!("{paired_marker}.m2pro")));
     let m2pro_pin = m2pro_pin_path.as_deref().map(M2ProPin::read);
@@ -360,7 +356,6 @@ async fn negotiate_connection(
             }
             Err(e) => {
                 if e == crate::pairing::RECEIVER_PROOF_REJECTED { return Err(e); }
-                if p.bmw_wifi_experiment { return Err(format!("BMW-WIFI-TEST: pair-verify failed: {e}")); }
                 emit_auth_log(&format!(
                     "PAIR: pair-verify 未通过（{e}）——按真 iPhone 逻辑先做 pair-setup 注册本机"
                 ));
@@ -381,7 +376,6 @@ async fn negotiate_connection(
 
     // 2b. 慢路径：pair-setup → pair-verify
     if shared_secret.is_none() {
-        if p.bmw_wifi_experiment { return Err("BMW-WIFI-TEST: pair-verify required".into()); }
         let mut pairing_forbidden = false;
         let mut pairing_unsupported = false;
         {
@@ -4804,7 +4798,6 @@ fn buffered_profile_params_for_test() -> AirplayParams {
     AirplayParams {
         car_ip:"127.0.0.1".into(), airplay_port:7000, device_id:String::new(), device_name:String::new(),
         wifi_mac_address:None, identity_path:String::new(), receiver_id:None, receiver_model:None, receiver_previously_connected:true,
-        bmw_wifi_experiment:false,
         enable_audio:true, call_audio_enabled:false, independent_navigation_audio:true, audio_codec:"auto".into(), video_codec:"h264".into(), bmw_capabilities:true,
         microphone_probe:None, keep_alive_stats:false, request_receiver_stats:false, bmw_box_bootstrap:true, skip_bluetooth_handoff:false, m2pro_bluetooth_handoff:false, m2pro_can_learn:false,denso_outback_hint:false, head_unit_profile:"bmw_id9".into(),
         mbux_screen_bootstrap:false, id9_screen_bootstrap:true, nbt_audio_first:false, mbux_media_compat:false,
