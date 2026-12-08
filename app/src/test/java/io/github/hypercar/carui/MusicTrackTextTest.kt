@@ -2,9 +2,19 @@ package io.github.hypercar.carui
 
 import android.media.MediaMetadata.*
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MusicTrackTextTest {
+    @Test fun positionDiscontinuityNeedsFreshTimestampAndSkipsOrdinaryProgress() {
+        val prior = MediaPlaybackPositionAnchor(10_000, 1_000, 2f)
+        assertFalse(prior.hasDiscontinuity(MediaPlaybackPositionAnchor(12_050, 2_000, 2f)))
+        assertFalse(prior.hasDiscontinuity(MediaPlaybackPositionAnchor(80_000, 1_000, 2f)))
+        assertTrue(prior.hasDiscontinuity(MediaPlaybackPositionAnchor(30_000, 2_000, 2f)))
+        assertTrue(prior.hasDiscontinuity(MediaPlaybackPositionAnchor(4_000, 2_000, 2f)))
+    }
+
     @Test fun displayOnlySessionSuppliesCardText() {
         val fields = mapOf(
             METADATA_KEY_TITLE to " ", METADATA_KEY_ARTIST to "",

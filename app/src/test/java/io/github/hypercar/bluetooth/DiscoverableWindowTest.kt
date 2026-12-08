@@ -65,14 +65,21 @@ class DiscoverableWindowTest {
     @Test fun failedRenewLeavesTheOriginalThirtySecondWindowIntact() = runTest {
         var renewals = 0
         var stoppedAt = -1L
+        var recoveryAt = -1L
         val job = launch {
-            runDiscoverableWindow(start = { true }, keepOpen = { true },
+            val renewalFailed = runDiscoverableWindow(start = { true }, keepOpen = { true },
                 renew = { renewals++; false }, stop = { stoppedAt = testScheduler.currentTime })
+            assertTrue(renewalFailed)
+            assertEquals(30_000L, stoppedAt)
+            recoveryAt = testScheduler.currentTime
         }
-        advanceTimeBy(30_001)
+        advanceTimeBy(29_999)
+        assertEquals(-1L, recoveryAt)
+        advanceTimeBy(2)
         assertTrue(job.isCompleted)
         assertEquals(1, renewals)
         assertEquals(30_000L, stoppedAt)
+        assertEquals(stoppedAt, recoveryAt)
     }
 
     @Test fun cancellingImmediatelyBeforeRenewalDoesNotExtendTheWindow() = runTest {

@@ -24,6 +24,16 @@ pub(super) struct BufferedTransport {
 }
 
 impl BufferedTransport {
+    pub(super) fn flush_media_boundary(&self, input: &std::sync::Arc<crate::aux_audio::Input>,
+        playback: u64, grant: u64, at: std::time::Instant) -> bool {
+        self.endpoint.as_ref().is_some_and(|(_, control)| control.request_media_boundary(
+            crate::buffered_control::MediaBoundary { input: input.clone(), playback, grant, at }))
+    }
+
+    pub(super) fn media_boundary_pending(&self) -> bool {
+        self.endpoint.as_ref().is_some_and(|(_, control)| control.media_boundary_pending())
+    }
+
     pub(super) fn new(data: TcpStream, control: BufferedControl, buffer_bytes: u32) -> Self {
         let encoder_generation = control.loss_generation();
         Self {

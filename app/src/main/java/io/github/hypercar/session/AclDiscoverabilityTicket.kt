@@ -5,7 +5,7 @@ import java.util.concurrent.atomic.AtomicLong
 /** A single classic ACL edge may authorize one window in one connection attempt. */
 internal class AclDiscoverabilityTicket(
     val peer: String,
-    private val receivedAt: Long,
+    val receivedAt: Long,
     private val target: String?,
     private val profile: String,
     private val autoModeRevision: Long,

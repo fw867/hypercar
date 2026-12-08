@@ -26,6 +26,7 @@ static PROCESS_START: Lazy<std::time::Instant> = Lazy::new(std::time::Instant::n
 
 #[derive(Clone,Debug,Default,serde::Serialize)]
 pub struct TimingDiagnostics {
+    pub rtsp:Option<u64>,
     pub requests:u64,
     pub replies:u64,
     pub invalid_datagrams:u64,
@@ -37,15 +38,28 @@ pub struct TimingDiagnostics {
     pub request_age_ms:Option<u64>,
     pub reply_age_ms:Option<u64>,
     pub last_local_reply_us:Option<u64>,
+    pub last_kernel_queue_us:Option<u64>,
 }
 impl TimingDiagnostics {
+    fn record_local_reply(&mut self, received: Option<u64>, dequeued: u64, done: u64) {
+        self.last_kernel_queue_us = received.and_then(|stamp| dequeued.checked_sub(stamp)).map(|ns| ns / 1000);
+        self.last_local_reply_us = Some(done.saturating_sub(dequeued) / 1000);
+    }
+
+    fn publish(&self, pipeline: &Mutex<crate::pipeline::Pipeline>) {
+        let mut pipeline = pipeline.lock();
+        if pipeline.timing.rtsp == self.rtsp {
+            pipeline.timing = self.clone();
+        }
+    }
+
     pub fn refresh_age(&mut self,now_ms:u64) {
         self.request_age_ms=self.last_request_ms.map(|t|now_ms.saturating_sub(t));
         self.reply_age_ms=self.last_reply_ms.map(|t|now_ms.saturating_sub(t));
     }
     pub fn summary(&self)->String {
-        format!("requests={} replies={} invalid={} send_errors={} receive_errors={} request_age_ms={:?} reply_age_ms={:?} local_reply_us={:?} kernel_rx_timestamps={}",
-            self.requests,self.replies,self.invalid_datagrams,self.send_errors,self.receive_errors,self.request_age_ms,self.reply_age_ms,self.last_local_reply_us,self.kernel_rx_timestamps)
+        format!("rtsp={:?} requests={} replies={} invalid={} send_errors={} receive_errors={} request_age_ms={:?} reply_age_ms={:?} local_reply_us={:?} kernel_queue_us={:?} kernel_rx_timestamps={}",
+            self.rtsp,self.requests,self.replies,self.invalid_datagrams,self.send_errors,self.receive_errors,self.request_age_ms,self.reply_age_ms,self.last_local_reply_us,self.last_kernel_queue_us,self.kernel_rx_timestamps)
     }
 }
 
@@ -264,6 +278,7 @@ pub struct TimingServer {
 
 impl TimingServer {
     pub fn start(
+        rtsp: u64,
         control_local: SocketAddr,
         bind_network: impl FnOnce(&std::net::UdpSocket) -> std::io::Result<()>,
         pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
@@ -274,13 +289,16 @@ impl TimingServer {
         #[cfg(target_os = "android")]
         let timestamping = enable_receive_timestamps(&std_socket);
         let local = std_socket.local_addr()?;
+        crate::traffic_qos::configure_timing(&std_socket, local, rtsp);
         let port = local.port();
         let socket = UdpSocket::from_std(std_socket)?;
         #[cfg(target_os = "android")]
         let mut kernel_clock = KernelReceiveClock::new();
-        crate::emit_log(&format!("TIMING: listening local={local} control_local={control_local}"));
+        crate::emit_log(&format!("TIMING: RTSP#{rtsp} listening local={local} control_local={control_local}"));
 
-        let diagnostics=Arc::new(Mutex::new(TimingDiagnostics::default()));
+        let initial = TimingDiagnostics { rtsp: Some(rtsp), ..Default::default() };
+        pipeline.lock().timing = initial.clone();
+        let diagnostics=Arc::new(Mutex::new(initial));
         let stats=diagnostics.clone();
         let task = crate::callback_context::spawn(async move {
             let mut buf = [0u8; 256];
@@ -296,9 +314,13 @@ impl TimingServer {
                 let (len, peer, stamp) = match result {
                     Ok(v) => v,
                     Err(error) => {
-                        stats.lock().receive_errors+=1;
-                        pipeline.lock().timing=stats.lock().clone();
-                        crate::emit_log(&format!("TIMING: receive failed: {error}"));
+                        let snapshot = {
+                            let mut stats = stats.lock();
+                            stats.receive_errors += 1;
+                            stats.clone()
+                        };
+                        snapshot.publish(&pipeline);
+                        crate::emit_log(&format!("TIMING: RTSP#{rtsp} receive failed: {error}"));
                         break;
                     }
                 };
@@ -317,31 +339,35 @@ impl TimingServer {
                         s.requests == 1
                     };
                     if first_request {
-                        crate::emit_log(&format!("TIMING: first request peer={peer} local={local} bytes={len}"));
+                        crate::emit_log(&format!("TIMING: RTSP#{rtsp} first request peer={peer} local={local} bytes={len}"));
                     }
                     let sent=send_timesync_response(&socket, response, peer).await;
                     let done=monotonic_nanos();
                     let snapshot={
                         let mut s=stats.lock();
                         match sent {
-                            Ok(PACKET_BYTES)=>{s.replies+=1;s.last_reply_ms=Some(done/1_000_000);s.last_local_reply_us=Some(done.saturating_sub(now_nanos)/1000);},
+                            Ok(PACKET_BYTES)=>{
+                                s.replies+=1;
+                                s.last_reply_ms=Some(done/1_000_000);
+                                s.record_local_reply(received, now_nanos, done);
+                            },
                             _=>s.send_errors+=1,
                         }
                         s.refresh_age(done/1_000_000);s.clone()
                     };
-                    pipeline.lock().timing=snapshot.clone();
+                    snapshot.publish(&pipeline);
                     match &sent {
                         Ok(PACKET_BYTES) if snapshot.replies == 1 =>
-                            crate::emit_log(&format!("TIMING: first reply local={local} peer={peer} bytes={PACKET_BYTES}")),
-                        Err(error) => crate::emit_log(&format!("TIMING: reply failed local={local} peer={peer}: {error}")),
+                            crate::emit_log(&format!("TIMING: RTSP#{rtsp} first reply local={local} peer={peer} bytes={PACKET_BYTES}")),
+                        Err(error) => crate::emit_log(&format!("TIMING: RTSP#{rtsp} reply failed local={local} peer={peer}: {error}")),
                         _ => {}
                     }
                     if snapshot.requests==1 || snapshot.requests%10==0 || !matches!(sent,Ok(PACKET_BYTES)) {
-                        crate::emit_log(&format!("TIMING: {}; local reply cost is not network RTT",snapshot.summary()));
+                        crate::emit_log(&format!("TIMING: RTSP#{rtsp} {}",snapshot.summary()));
                     }
                 } else {
                     let snapshot={let mut s=stats.lock();s.invalid_datagrams+=1;s.clone()};
-                    pipeline.lock().timing=snapshot;
+                    snapshot.publish(&pipeline);
                 }
             }
         });
@@ -359,6 +385,27 @@ impl Drop for TimingServer {
 #[cfg(test)]
 mod diagnostics_tests {
     use super::*;
+    #[test]
+    fn local_reply_diagnostics_separates_kernel_queue_and_processing() {
+        let mut stats = TimingDiagnostics::default();
+        stats.record_local_reply(Some(1_000_000), 1_500_000, 1_800_000);
+        assert_eq!(stats.last_kernel_queue_us, Some(500));
+        assert_eq!(stats.last_local_reply_us, Some(300));
+        stats.record_local_reply(None, 2_000_000, 2_100_000);
+        assert_eq!(stats.last_kernel_queue_us, None);
+        assert_eq!(stats.last_local_reply_us, Some(100));
+    }
+
+    #[test]
+    fn previous_timing_session_cannot_update_the_current_pipeline() {
+        let mut pipeline = crate::pipeline::Pipeline::new();
+        pipeline.timing.rtsp = Some(2);
+        let pipeline = Mutex::new(pipeline);
+        TimingDiagnostics { rtsp: Some(1), replies: 9, ..Default::default() }.publish(&pipeline);
+        assert_eq!(pipeline.lock().timing.replies, 0);
+        TimingDiagnostics { rtsp: Some(2), replies: 1, ..Default::default() }.publish(&pipeline);
+        assert_eq!(pipeline.lock().timing.replies, 1);
+    }
     #[test]
     fn control_address_preserves_ipv6_scope_and_normalizes_mapped_ipv4() {
         assert_eq!(timing_bind_addr("[fe80::5%19]:7000".parse().unwrap()),
@@ -403,10 +450,13 @@ mod diagnostics_tests {
 
     async fn check_round_trip(ip: std::net::IpAddr) {
         let pipeline=Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
-        let server=TimingServer::start(SocketAddr::new(ip, 7000), |socket| {
+        let mut bound_socket = None;
+        let server=TimingServer::start(1, SocketAddr::new(ip, 7000), |socket| {
             assert_eq!(socket.local_addr()?.ip(), ip);
+            bound_socket = Some(socket.try_clone()?);
             Ok(())
         }, pipeline.clone()).unwrap();
+        assert_eq!(crate::traffic_qos::timing_dscp(&bound_socket.unwrap()).unwrap(), 48);
         let peer=UdpSocket::bind((ip,0)).await.unwrap();
         peer.connect((ip,server.port)).await.unwrap();
         peer.send(&[1,2,3]).await.unwrap();

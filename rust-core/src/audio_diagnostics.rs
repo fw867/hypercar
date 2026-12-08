@@ -10,6 +10,18 @@ const PCM_CACHE_PACKETS: usize = 72;
 const CACHE_AGE: Duration = Duration::from_millis(500);
 const MAX_PER_REQUEST: u16 = 16;
 const MAX_PER_SECOND: u16 = 32;
+const MAX_FUTILE_PER_SECOND: u16 = 8;
+
+struct ResendBudget {
+    attempts: u16,
+    futile_attempts: u16,
+}
+
+impl Default for ResendBudget {
+    fn default() -> Self {
+        Self { attempts: MAX_PER_SECOND, futile_attempts: MAX_FUTILE_PER_SECOND }
+    }
+}
 
 struct CachedRtp {
     seq: u16,
@@ -50,10 +62,11 @@ impl ResendCache {
         packets.push_back(CachedRtp { seq, generation, sent_at: Instant::now(), wire });
     }
 
-    fn response(&self, seq: u16, generation: u64) -> Option<Vec<u8>> {
+    fn response(&self, seq: u16, generation: u64) -> Option<(Vec<u8>, Instant)> {
         let packets = self.packets.lock();
-        let original = &packets.iter().rev().find(|p|
-            p.seq == seq && p.generation == generation && p.sent_at.elapsed() <= CACHE_AGE)?.wire;
+        let packet = packets.iter().rev().find(|p|
+            p.seq == seq && p.generation == generation && p.sent_at.elapsed() <= CACHE_AGE)?;
+        let original = &packet.wire;
         let length = u16::try_from(original.len()).ok()?;
         let mut response = Vec::with_capacity(4 + original.len());
         response.extend_from_slice(&[0x80, 0xd6]);
@@ -62,7 +75,7 @@ impl ResendCache {
         // and dispatches everything after the four-byte header to its RTP path.
         response.extend_from_slice(&length.to_le_bytes());
         response.extend_from_slice(original);
-        Some(response)
+        Some((response, packet.sent_at))
     }
 }
 
@@ -74,6 +87,8 @@ struct ResendTotals {
     futile_sent: u64,
     send_errors: u64,
     skipped: u64,
+    futile_limited: u64,
+    max_sent_age_us: Option<u64>,
 }
 
 impl ResendTotals {
@@ -84,35 +99,46 @@ impl ResendTotals {
         self.futile_sent += result.futile_sent;
         self.send_errors += result.send_errors;
         self.skipped += result.skipped;
+        self.futile_limited += result.futile_limited;
+        self.max_sent_age_us = self.max_sent_age_us.max(result.max_sent_age_us);
     }
 
     fn fields(&self) -> String {
-        format!("cacheHits={} cacheMisses={} d6Sent={} d6SendErrors={} d6FutileSent={} resendSkipped={}",
-            self.hits, self.misses, self.sent, self.send_errors, self.futile_sent, self.skipped)
+        format!("cacheHits={} cacheMisses={} d6Sent={} d6SendErrors={} d6FutileSent={} resendSkipped={} futileLimited={} maxSentAgeUs={:?}",
+            self.hits, self.misses, self.sent, self.send_errors, self.futile_sent, self.skipped,
+            self.futile_limited, self.max_sent_age_us)
     }
 }
 
-fn resend(socket: &UdpSocket, destination: Option<SocketAddr>, cache: &ResendCache, first: u16, count: u16, budget: &mut u16) -> ResendTotals {
+fn resend(socket: &UdpSocket, destination: Option<SocketAddr>, cache: &ResendCache, first: u16, count: u16, budget: &mut ResendBudget) -> ResendTotals {
     let limit = count.min(MAX_PER_REQUEST);
     let mut result = ResendTotals { skipped: u64::from(count - limit), ..Default::default() };
     let Some(generation) = cache.generation() else {
         result.skipped = u64::from(count);
         return result;
     };
-    for offset in 0..limit {
+    let mut candidates: Vec<_> = (0..limit).map(|offset| {
         let seq = first.wrapping_add(offset);
-        let response = cache.response(seq, generation);
+        (seq, cache.response(seq, generation))
+    }).collect();
+    candidates.sort_by_key(|(_, response)| response.is_none());
+    for (seq, response) in candidates {
         let hit = response.is_some();
         result.hits += u64::from(hit);
         result.misses += u64::from(!hit);
-        if *budget == 0 {
+        if !hit && budget.futile_attempts == 0 {
+            result.skipped += 1;
+            result.futile_limited += 1;
+            continue;
+        }
+        if budget.attempts == 0 {
             result.skipped += 1;
             continue;
         }
         // xiap2 uses an eight-byte negative response with original sequence and zero pad.
         let [hi, lo] = seq.to_be_bytes();
         let futile = [0x80, 0xd6, 4, 0, hi, lo, 0, 0];
-        let bytes = response.as_deref().unwrap_or(&futile);
+        let bytes = response.as_ref().map_or(futile.as_slice(), |(wire, _)| wire.as_slice());
         let socket = socket2::SockRef::from(socket);
         let Some(written) = cache.with_send(generation, || match destination {
             Some(peer) => socket.send_to_with_flags(bytes, &peer.into(), libc::MSG_DONTWAIT),
@@ -121,10 +147,17 @@ fn resend(socket: &UdpSocket, destination: Option<SocketAddr>, cache: &ResendCac
             result.skipped += 1;
             continue;
         };
-        *budget -= 1;
+        budget.attempts -= 1;
+        if !hit { budget.futile_attempts -= 1; }
         match written {
-            Ok(n) if n == bytes.len() && hit => result.sent += 1,
-            Ok(n) if n == bytes.len() => result.futile_sent += 1,
+            Ok(n) if n == bytes.len() => {
+                if let Some((_, sent_at)) = response {
+                    result.sent += 1;
+                    result.max_sent_age_us = result.max_sent_age_us.max(Some(sent_at.elapsed().as_micros() as u64));
+                } else {
+                    result.futile_sent += 1;
+                }
+            }
             _ => result.send_errors += 1,
         }
     }
@@ -160,6 +193,10 @@ impl Drop for ControlObserver {
 impl ControlObserver {
     pub(crate) fn set_resend_active(&self, active: bool) { self.cache.set_active(active); }
 
+    pub(crate) fn discard_previous_media(&self) {
+        self.cache.packets.lock().clear();
+    }
+
     pub(crate) fn start(socket: Arc<UdpSocket>, label: String, ownership: watch::Receiver<Ownership>,
         pcm: bool, peer_ip: Option<IpAddr>, port_refusal: Option<Arc<UdpRefusals>>, resend_active: bool) -> Self {
         let local = socket.local_addr().map(|a| a.port()).ok();
@@ -189,7 +226,7 @@ async fn observe_control(socket: Arc<UdpSocket>, peer_ip: Option<IpAddr>, label:
     summary.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (mut requested_packets, mut other, mut candidates, mut errors) = (0u64, 0u64, 0u64, 0u64);
     let mut last = None;
-    let mut budget = MAX_PER_SECOND;
+    let mut budget = ResendBudget::default();
     let mut budget_window = Instant::now();
     // The sentinel byte distinguishes an oversized datagram from the extended request.
     let mut bytes = [0; 17];
@@ -206,7 +243,7 @@ async fn observe_control(socket: Arc<UdpSocket>, peer_ip: Option<IpAddr>, label:
                         let now = monotonic_nanos();
                         last = Some((first, count, now));
                         if budget_window.elapsed() >= Duration::from_secs(1) {
-                            budget = MAX_PER_SECOND;
+                            budget = ResendBudget::default();
                             budget_window = Instant::now();
                         }
                         let result = resend(&socket, peer_ip.map(|_| source), &cache, first, count, &mut budget);
@@ -781,6 +818,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_misses_leave_room_for_useful_replies_and_hits_go_first() {
+        let ownership = crate::buffered_ownership::BufferedOwnership::default();
+        ownership.publish(true);
+        let cache = ResendCache::new(ownership.subscribe(), CACHE_PACKETS, true);
+        cache.remember(102, cache.generation().unwrap(), vec![0x80, 0x66, 0, 102]);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(peer.local_addr().unwrap()).await.unwrap();
+        let mut budget = ResendBudget::default();
+        let result = resend(&socket, None, &cache, 100, 3, &mut budget);
+        let mut packet = [0; 16];
+        let size = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut packet)).await.unwrap().unwrap();
+        assert_eq!(&packet[..size], &[0x80, 0xd6, 4, 0, 0x80, 0x66, 0, 102]);
+        assert_eq!((result.sent, result.futile_sent), (1, 2));
+        assert!(result.max_sent_age_us.is_some());
+
+        let mut suppressed = 0;
+        for first in [200, 216] {
+            suppressed += resend(&socket, None, &cache, first, 16, &mut budget).futile_limited;
+        }
+        assert_eq!(suppressed, 26);
+        assert_eq!(budget.attempts, MAX_PER_SECOND - MAX_FUTILE_PER_SECOND - 1);
+        let result = resend(&socket, None, &cache, 102, 1, &mut budget);
+        assert_eq!(result.sent, 1);
+    }
+
+    #[tokio::test]
     async fn resend_cache_expires_packets_and_bounds_each_request() {
         let ownership = crate::buffered_ownership::BufferedOwnership::default();
         ownership.publish(true);
@@ -795,11 +859,11 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.connect(peer.local_addr().unwrap()).await.unwrap();
-        let mut budget = 2;
+        let mut budget = ResendBudget { attempts: 2, ..Default::default() };
         let result = resend(&socket, None, &cache, 2, u16::MAX, &mut budget);
         assert_eq!((result.hits, result.sent, result.misses, result.send_errors), (16, 2, 0, 0));
         assert_eq!(result.skipped, u64::from(u16::MAX) - 2);
-        assert_eq!(budget, 0);
+        assert_eq!(budget.attempts, 0);
     }
 
     #[test]

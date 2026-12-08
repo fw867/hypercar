@@ -33,3 +33,9 @@
 -dontwarn org.jetbrains.annotations.**
 -keep class kotlin.Metadata { *; }
 -keepattributes Signature,InnerClasses,EnclosingMethod
+
+# R8 8.5.2 can merge a resumed local of this coroutine as Object and emit an
+# invalid direct field read. Preserve optimization elsewhere in the app.
+-keepclassmembers,allowobfuscation class io.github.hypercar.session.HyperCarRepo {
+    java.lang.Object runConnect(...);
+}

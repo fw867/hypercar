@@ -72,7 +72,6 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hypercar.R
-import io.github.hypercar.bluetooth.DISCOVERABLE_WINDOW_SECONDS
 import io.github.hypercar.bluetooth.ReconnectDiscoverability
 import io.github.hypercar.bluetooth.SystemDiscoverabilityPrompt
 import io.github.hypercar.bluetooth.SystemDiscoverabilityRequest
@@ -168,7 +167,7 @@ class MainActivity : ComponentActivity() {
         request.phase = DiscoverabilityPhase.DIALOG
         runCatching {
             discoverabilityLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
-                .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, DISCOVERABLE_WINDOW_SECONDS))
+                .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, request.state.durationSeconds))
             request.state.notePromptLaunched()
         }.onFailure {
             HyperCarRepo.log("BT-DISCOVERY: 系统可发现确认无法启动：${it.javaClass.simpleName}")

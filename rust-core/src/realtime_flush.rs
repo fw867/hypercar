@@ -6,6 +6,7 @@ pub(crate) struct Cut {
     pub stream: StreamId,
     pub grant: u64,
     pub playback_generation: u64,
+    pub playback_boundary: bool,
     pub seq: u16,
     pub ts: u32,
     pub issued: Instant,

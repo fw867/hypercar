@@ -2522,6 +2522,7 @@ mod tests {
         let (read, write) = client.into_split();
         let (control, _inbound) = RtspChannel::spawn(read, write, None);
         let cut = crate::realtime_flush::Cut {
+            playback_boundary: false,
             stream: crate::audio_pacing::StreamId { rtsp: control.trace_id(), stream_id: 82,
                 setup_accepted_at: std::time::Instant::now() },
             grant: 1, playback_generation: 2, seq: 0, ts: u32::MAX, issued: std::time::Instant::now(),

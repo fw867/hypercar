@@ -21,6 +21,25 @@ class ReconnectDiscoverabilityPolicyTest {
         allowed: Boolean = true,
     ) = ReconnectDiscoverability.automaticBmwPreparationKey(profile, listening, allowed, history) { bonded[it] }
 
+    @Test fun aclClaimIsOnlyCommittedAfterTheWindowAndCooldownAllowIt() {
+        val policy = ReconnectDiscoverabilityPolicy(allowSecondAclWindow = true)
+        var claims = 0
+        fun attempt(at: Long, leaseOpen: Boolean = false, claim: Boolean = true) =
+            policy.shouldAttempt(true, null, false, false, at, leaseOpen = leaseOpen, aclPreparationKey = bmw) {
+                claims += 1
+                claim
+            }
+        assertFalse(attempt(1, leaseOpen = true))
+        assertEquals(0, claims)
+        assertFalse(attempt(1, claim = false))
+        assertTrue(attempt(1))
+        policy.noteWindowClosed(now = 2)
+        assertFalse(attempt(3))
+        assertEquals(2, claims)
+        assertTrue(attempt(30_000))
+        assertEquals(3, claims)
+    }
+
     @Test fun handoffKeepsWindowDuringTeardownAndOnlyForPublishedLiveSuccessor() {
         val moving = DiscoverabilityHandoff(origin = 42)
         assertTrue(moving.keepsWindow(42, 42, live = false))
@@ -378,5 +397,26 @@ class ReconnectDiscoverabilityPolicyTest {
         assertFalse(p.shouldAttempt(true, null, false, false, 100, leaseOpen = true, aclPreparationKey = bmw))
         assertFalse(p.shouldAttempt(true, null, false, false, 31_000))
         assertTrue(p.shouldAttempt(true, null, false, false, 32_000, aclPreparationKey = bmw))
+    }
+
+    @Test fun bmwAllowsOneFreshAclAfterAnEarlierWindowCloses() {
+        val p = ReconnectDiscoverabilityPolicy(allowSecondAclWindow = true)
+        assertTrue(p.shouldAttempt(true, null, false, false, 1_000, aclPreparationKey = bmw))
+        p.noteWindowClosed(now = 31_000)
+        assertFalse(p.shouldAttempt(true, null, false, false, 31_100, aclPreparationKey = bmw, aclObservedAt = 30_900))
+        assertFalse(p.shouldAttempt(true, null, false, false, 45_000, aclPreparationKey = bmw,
+            aclObservedAt = 43_000, leaseClosedAt = 44_000))
+        assertFalse(p.shouldAttempt(true, null, false, false, 32_000, aclPreparationKey = "00:11:22:33:44:55"))
+        assertTrue(p.shouldAttempt(true, null, false, false, 61_000, aclPreparationKey = bmw))
+        p.noteWindowClosed(now = 91_000)
+        assertFalse(p.shouldAttempt(true, null, false, false, 121_000, aclPreparationKey = bmw))
+    }
+
+    @Test fun bmwSecondAclHasACooldownEvenWhenTheFirstWindowFailsImmediately() {
+        val p = ReconnectDiscoverabilityPolicy(allowSecondAclWindow = true)
+        assertTrue(p.shouldAttempt(true, null, false, false, 1_000, aclPreparationKey = bmw))
+        p.noteWindowClosed(now = 1_100)
+        assertFalse(p.shouldAttempt(true, null, false, false, 15_999, aclPreparationKey = bmw))
+        assertTrue(p.shouldAttempt(true, null, false, false, 16_000, aclPreparationKey = bmw))
     }
 }

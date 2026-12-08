@@ -123,6 +123,16 @@ class CarPlayCtrlAdvertiser internal constructor(
         if (proof != null) withdrawRevokedRegistration(proof)
     }
 
+    /** Publishes a radio observation against the first ACK byte without waiting for mDNS. */
+    internal fun observeNetworkProof(network: Network, invalidates: () -> Boolean) {
+        val proof = networkProof ?: return
+        val gate = ackGate ?: return
+        val revoked = gate.revokeIf({ invites.current?.network == network && invalidates() }) {
+            proof.revoke(network)
+        }
+        if (revoked) withdrawRevokedRegistration(proof)
+    }
+
     internal fun changeProofReceiver(publish: () -> Unit) {
         val proof = networkProof
         if (ackGate != null) {
@@ -757,6 +767,12 @@ internal class CtrlAckGate {
     @Synchronized fun publishRevocation(revokesListener: () -> Boolean, publish: () -> Unit) {
         if (revokesListener()) generation++
         publish()
+    }
+    @Synchronized fun revokeIf(condition: () -> Boolean, updateProof: () -> Unit): Boolean {
+        if (!condition()) return false
+        generation++
+        updateProof()
+        return true
     }
     @Synchronized fun write(generation: Long, current: () -> Boolean, firstWrite: () -> Int): Int? =
         if (this.generation == generation && current()) firstWrite() else null

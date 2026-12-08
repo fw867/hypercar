@@ -86,7 +86,7 @@
     <string name="phone_control_channel_connected">"控制已连接"</string>
     <string name="phone_connection_retry_hint">"请检查蓝牙与车机状态后重试"</string>
     <string name="phone_bmw_invitation_hint">"尚未收到宝马车机邀请。可让车机重新搜索本机，或在车机上重新选择本设备。"</string>
-    <string name="phone_enable_discoverability">"允许蓝牙可发现 30 秒"</string>
+    <string name="phone_enable_discoverability">"允许蓝牙可发现"</string>
     <string name="phone_complete_the_setup_guide_first">"请先完成使用引导"</string>
     <string name="phone_on">"已开启"</string>
     <string name="phone_off">"已关闭"</string>
@@ -212,7 +212,7 @@
     <string name="phone_remove_previous_pairing_records">"② 删除以前的配对记录"</string>
     <string name="phone_guide_forget_devices">"如果这部手机以前和这台车配对过，请先在手机蓝牙设置中取消配对这台车，再在车机「移动设备」列表里删除这部手机。第一次配对可跳过这一步。"</string>
     <string name="phone_guide_pair_title">"③ 发起连接并确认配对"</string>
-    <string name="phone_guide_pair">"开始配对前，先在 HyperCar 首页点「启动连接」，或确认「上车自动连接」已开启，让 App 等待车机连接。\n\n%1$s在车机的「连接新设备」列表中选择手机名称。首次配对时，车机会自动检查手机是否支持 Apple CarPlay。按两边的提示确认配对，手机如果弹出加入车机 Wi-Fi 的请求，请允许。%2$s\n\n车机找不到手机时，如果首页显示「允许蓝牙可发现 30 秒」，点一下并确认系统提示，再从车机搜索。如果仍找不到，打开手机「设置 → 蓝牙」并停留在该页面，让手机可被发现，再从车机重新搜索。"</string>
+    <string name="phone_guide_pair">"开始配对前，先在 HyperCar 首页点「启动连接」，或确认「上车自动连接」已开启，让 App 等待车机连接。\n\n%1$s在车机的「连接新设备」列表中选择手机名称。首次配对时，车机会自动检查手机是否支持 Apple CarPlay。按两边的提示确认配对，手机如果弹出加入车机 Wi-Fi 的请求，请允许。%2$s\n\n车机找不到手机时，如果首页显示「允许蓝牙可发现」，点一下并确认系统提示，再从车机搜索。如果仍找不到，打开手机「设置 → 蓝牙」并停留在该页面，让手机可被发现，再从车机重新搜索。"</string>
     <string name="phone_guide_vehicle_tip">"当前车机：%1$s\n\n"</string>
     <string name="phone_check_the_picture_and_sound">"④ 确认画面和声音"</string>
     <string name="phone_guide_verify_connection">"看到「已连接」后，确认车机有投屏画面，试一下触摸和声音。\n\n下次上车时，请在解锁车辆前确认「上车自动连接」已开启，或先在首页手动点「启动连接」。自动连接需要在「权限与后台」允许悬浮窗。"</string>
@@ -439,4 +439,14 @@
     <string name="phone_feedback_device_summary">"%1$s（device=%2$s%3$s）｜Android %4$s（SDK %5$d）｜系统版本 %6$s%7$s"</string>
     <string name="phone_feedback_environment_summary">"HyperCar %1$s｜%2$s"</string>
     <string name="phone_feedback_target">"目标车机：%1$s（档案 %2$s）"</string>
+    <string name="phone_developer_menu">开发者菜单</string>
+    <string name="phone_developer_mode_enabled">已在设置中显示开发者菜单</string>
+    <string name="phone_show_developer_menu">显示开发者菜单</string>
+    <string name="phone_show_developer_menu_hint">在设置首页显示开发者菜单</string>
+    <string name="phone_bmw_wifi_tests">BMW ID8.5 Wi-Fi 测试</string>
+    <string name="phone_bmw_wifi_tests_hint">先选中已配对的 BMW ID8.5 车机，并连上它的已知热点。主动建链只试一次历史端点。主屏测试需在 ID8.5 会话中执行，结果见诊断日志。</string>
+    <string name="phone_bmw_wifi_test_connect">直接开始 Wi-Fi iAP2 建链</string>
+    <string name="phone_bmw_wifi_test_request_ui">发送 requestUI</string>
+    <string name="phone_bmw_wifi_test_take">重试主屏 Take</string>
+    <string name="phone_bmw_wifi_test_reopen">重建主屏视频流（type 110）</string>
 </resources>

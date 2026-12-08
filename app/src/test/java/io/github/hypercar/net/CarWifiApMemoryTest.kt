@@ -11,6 +11,14 @@ class CarWifiApMemoryTest {
             info().replace("\"car\"", "\"other\"") + "\n" + info(), addresses, "car")?.bssid)
     }
 
+    @Test fun shellRecoveryOnlyUsesCompletedStationRowsWithAddresses() {
+        val status = info() + "\n" + info("192.168.1.2").replace("COMPLETED", "ASSOCIATING") +
+            "\n" + info().replace("172.16.1.2", "127.0.0.1")
+        assertEquals(listOf("car" to "172.16.1.2"),
+            CarWifiApMemory.stationsFromStatus(status).filter { it.address != "127.0.0.1" }
+                .map { it.ssid to it.address })
+    }
+
     @Test fun storageIsScopedToReceiverAndExactSsidWithoutDelimiterCollisions() {
         val car = "9C:DF:03:5D:FB:90"
         val key = CarWifiApMemory.key(car, "车机|Wi-Fi")!!

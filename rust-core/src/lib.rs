@@ -49,7 +49,7 @@ mod rtsp;
 mod resource_trace;
 mod rtsp_uri;
 mod screen;
-mod screen_qos;
+mod traffic_qos;
 mod screen_write;
 mod video_queue;
 mod h264;
@@ -1359,6 +1359,14 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyM
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyMediaBoundary(
+    _env: JNIEnv, _class: JClass,
+) -> jboolean {
+    ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested()
+        && h.source_tx.send(engine::SourceEvent::PhoneMediaBoundary { at: std::time::Instant::now() }).is_ok()) as jboolean
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeOfferFocus(
     _env: JNIEnv, _class: JClass, token: jlong, x: jint, y: jint, w: jint, h: jint, heading: jint,
 ) -> jboolean {
@@ -1386,6 +1394,20 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeRequest
     if ENGINE.lock().as_ref().map(|h| h.source_tx.send(engine::SourceEvent::RequestHostUi).is_ok()).unwrap_or(false) {
         JNI_TRUE
     } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeBmwScreenTest(
+    _env: JNIEnv, _class: JClass, action: jint,
+) -> jboolean {
+    let action = match action {
+        0 => engine::BmwScreenTest::RequestUi,
+        1 => engine::BmwScreenTest::Take,
+        2 => engine::BmwScreenTest::ReopenVideo,
+        _ => return JNI_FALSE,
+    };
+    if ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested() &&
+        h.source_tx.send(engine::SourceEvent::BmwScreenTest(action)).is_ok()) { JNI_TRUE } else { JNI_FALSE }
 }
 
 #[no_mangle]

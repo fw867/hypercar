@@ -304,7 +304,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
             Err(_) => trace.log(format_args!("phase=telephony_setup stream={id} ack=unconfirmed")),
         }
         let reply = reply?;
-        if matches!(reply.status(), 400 | 451 | 461) {
+        if matches!(reply.status(), 400 | 451 | 461) && crate::aux_setup::format_rejected(&reply) {
             // These transport rejections leave the shared slot free. Unknown replies still require TEARDOWN.
             *allocated = None;
             pending.store(false, Ordering::Release);
@@ -362,6 +362,12 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
         } else { None };
         bound.or_else(|| session.factory.open_udp(host, port))
     } else { None };
+    let rtsp = session.control.trace_id();
+    crate::traffic_qos::configure_audio(&microphone, "call_input_rtp", true, rtsp, id);
+    crate::traffic_qos::configure_audio(&socket, "call_output_rtp", true, rtsp, id);
+    if let Some(socket) = &sync {
+        crate::traffic_qos::configure_audio(socket, "call_rtcp", true, rtsp, id);
+    }
     let output_key = crate::airplay::stream_key(&session.shared, id as u64);
     let mut speaker = AudioOut::new_call_pcm(socket, sync, output_key, format.rate);
     let mut report_socket = speaker.call_report_socket();
@@ -843,6 +849,7 @@ impl<'a, C> MicrophoneInput<'a, C> {
                     self.port = None;
                     self.stats.reset_sequence();
                     if let Some(eld) = &mut self.eld { eld.reset(); }
+                    if let Some(opus) = &mut self.opus { opus.reset(); }
                     return Ok(None);
                 }
                 _ = wait_for(poll_at) => {
@@ -869,7 +876,9 @@ impl<'a, C> MicrophoneInput<'a, C> {
                 continue;
             }
             let pcm = if let Some(opus) = &mut self.opus {
-                opus.decode(&payload).map(|samples| samples.iter().copied().flat_map(i16::to_le_bytes).collect())
+                let seq = u16::from_be_bytes([self.wire[2], self.wire[3]]);
+                let timestamp = u32::from_be_bytes(self.wire[4..8].try_into().unwrap());
+                opus.decode_rtp(&payload, seq, timestamp)
             } else {
                 mono_pcm(&payload, self.channels)
             };
@@ -935,6 +944,8 @@ impl MonoResampler {
 struct CallOpusDecoder {
     decoder: *mut audiopus_sys::OpusDecoder,
     pcm: Vec<i16>,
+    rate: u32,
+    previous: Option<(u16, u32, u32)>,
 }
 
 // Tokio can migrate the task, but only the uplink future ever accesses the decoder.
@@ -945,7 +956,38 @@ impl CallOpusDecoder {
         let mut error = 0;
         let decoder = unsafe { audiopus_sys::opus_decoder_create(rate as i32, 1, &mut error) };
         if decoder.is_null() || error != 0 { return Err(format!("call Opus decoder status={error}")); }
-        Ok(Self { decoder, pcm: vec![0; rate as usize * 120 / 1000] })
+        Ok(Self { decoder, pcm: vec![0; rate as usize * 120 / 1000], rate, previous: None })
+    }
+
+    fn reset(&mut self) {
+        self.previous = None;
+        unsafe { audiopus_sys::opus_decoder_ctl(self.decoder, audiopus_sys::OPUS_RESET_STATE); }
+    }
+
+    fn decode_rtp(&mut self, payload: &[u8], seq: u16, timestamp: u32) -> Option<Vec<u8>> {
+        if payload.is_empty() || payload.len() > 4096 { return None; }
+        let frames = unsafe { audiopus_sys::opus_packet_get_nb_samples(payload.as_ptr(),
+            payload.len() as i32, self.rate as i32) };
+        let frames = u32::try_from(frames).ok().filter(|&frames| frames > 0)?;
+        let mut pcm = Vec::new();
+        if let Some((previous_seq, previous_ts, previous_frames)) = self.previous {
+            let step = seq.wrapping_sub(previous_seq);
+            let elapsed = timestamp.wrapping_sub(previous_ts);
+            if step == 2 && elapsed == 2 * previous_frames && previous_frames == self.rate / 50 &&
+                frames == previous_frames {
+                let count = unsafe { audiopus_sys::opus_decode(self.decoder, std::ptr::null(), 0,
+                    self.pcm.as_mut_ptr(), previous_frames as i32, 0) };
+                if count == previous_frames as i32 {
+                    pcm.extend(self.pcm[..count as usize].iter().copied().flat_map(i16::to_le_bytes));
+                }
+            } else if step != 1 || elapsed != previous_frames {
+                self.reset();
+            }
+        }
+        let Some(decoded) = self.decode(payload) else { self.reset(); return None; };
+        pcm.extend(decoded.iter().copied().flat_map(i16::to_le_bytes));
+        self.previous = Some((seq, timestamp, frames));
+        Some(pcm)
     }
 
     fn decode(&mut self, payload: &[u8]) -> Option<&[i16]> {
@@ -958,6 +1000,18 @@ impl CallOpusDecoder {
 
 impl Drop for CallOpusDecoder {
     fn drop(&mut self) { unsafe { audiopus_sys::opus_decoder_destroy(self.decoder); } }
+}
+
+#[test]
+fn opus_uplink_conceals_one_consistent_gap_and_restarts_after_discontinuity() {
+    let mut encoder = crate::opus_encode::OpusEncoder::new_call(16_000, 320).unwrap();
+    let payload = encoder.encode_mono_packet(&[600; 320]).unwrap();
+    let mut decoder = CallOpusDecoder::new(16_000).unwrap();
+    assert_eq!(decoder.decode_rtp(&payload, u16::MAX, u32::MAX - 319).unwrap().len(), 640);
+    assert_eq!(decoder.decode_rtp(&payload, 1, 320).unwrap().len(), 1280);
+    assert_eq!(decoder.decode_rtp(&payload, 8, 2560).unwrap().len(), 640);
+    decoder.reset();
+    assert_eq!(decoder.decode_rtp(&payload, 10, 3200).unwrap().len(), 640);
 }
 
 fn mono_pcm(payload: &[u8], channels: usize) -> Option<Vec<u8>> {

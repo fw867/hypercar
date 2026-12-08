@@ -86,7 +86,7 @@
     <string name="phone_control_channel_connected">"Control channel connected"</string>
     <string name="phone_connection_retry_hint">"Check Bluetooth and the head unit, then try again."</string>
     <string name="phone_bmw_invitation_hint">"Waiting for an invitation from BMW. Search for this phone again on the head unit or select it from the device list."</string>
-    <string name="phone_enable_discoverability">"Make Bluetooth discoverable for 30 seconds"</string>
+    <string name="phone_enable_discoverability">"Make Bluetooth discoverable"</string>
     <string name="phone_complete_the_setup_guide_first">"Complete the setup guide first"</string>
     <string name="phone_on">"On"</string>
     <string name="phone_off">"Off"</string>
@@ -212,7 +212,7 @@
     <string name="phone_remove_previous_pairing_records">"② Remove previous pairing records"</string>
     <string name="phone_guide_forget_devices">"If these devices have paired before, forget the car in the phone’s Bluetooth settings and remove the phone from Mobile devices on the head unit. Skip this step for a first pairing."</string>
     <string name="phone_guide_pair_title">"③ Start the connection and confirm pairing"</string>
-    <string name="phone_guide_pair">"Tap Start connection on Home or enable Auto-connect when entering the car so HyperCar is listening before pairing.\n\n%1$sSelect your phone from Connect new device on the head unit. During first pairing, the head unit automatically checks for Apple CarPlay. Confirm pairing on both devices and allow the request to join the head unit’s Wi-Fi network.%2$s\n\nIf the head unit cannot find the phone, tap Make Bluetooth discoverable for 30 seconds on Home when available, confirm the system prompt, and search again. If the phone is still missing, leave Settings → Bluetooth open on the phone and search again from the head unit."</string>
+    <string name="phone_guide_pair">"Tap Start connection on Home or enable Auto-connect when entering the car so HyperCar is listening before pairing.\n\n%1$sSelect your phone from Connect new device on the head unit. During first pairing, the head unit automatically checks for Apple CarPlay. Confirm pairing on both devices and allow the request to join the head unit’s Wi-Fi network.%2$s\n\nIf the head unit cannot find the phone, tap Make Bluetooth discoverable on Home when available, confirm the system prompt, and search again. If the phone is still missing, leave Settings → Bluetooth open on the phone and search again from the head unit."</string>
     <string name="phone_guide_vehicle_tip">"For this head unit: %1$s\n\n"</string>
     <string name="phone_check_the_picture_and_sound">"④ Check the picture and sound"</string>
     <string name="phone_guide_verify_connection">"Once connected, check the picture on the head unit and test touch and sound.\n\nFor subsequent trips, enable Auto-connect when entering the car before unlocking the vehicle, or tap Start connection on Home first. Automatic connection requires Display over other apps under Permissions and background."</string>
@@ -439,4 +439,14 @@
     <string name="phone_feedback_device_summary">"%1$s (device=%2$s%3$s) | Android %4$s (SDK %5$d) | System version %6$s%7$s"</string>
     <string name="phone_feedback_environment_summary">"HyperCar %1$s | %2$s"</string>
     <string name="phone_feedback_target">"Target head unit: %1$s (profile %2$s)"</string>
+    <string name="phone_developer_menu">Developer menu</string>
+    <string name="phone_developer_mode_enabled">Developer menu is available in Settings</string>
+    <string name="phone_show_developer_menu">Show developer menu</string>
+    <string name="phone_show_developer_menu_hint">Show the developer menu on the main Settings page</string>
+    <string name="phone_bmw_wifi_tests">BMW ID8.5 Wi-Fi tests</string>
+    <string name="phone_bmw_wifi_tests_hint">Select a paired BMW ID8.5 and join its known hotspot first. The direct test tries the last endpoint once. Run screen tests during an active ID8.5 session and check the diagnostic log for results.</string>
+    <string name="phone_bmw_wifi_test_connect">Start Wi-Fi iAP2 directly</string>
+    <string name="phone_bmw_wifi_test_request_ui">Send requestUI</string>
+    <string name="phone_bmw_wifi_test_take">Retry main-screen Take</string>
+    <string name="phone_bmw_wifi_test_reopen">Reopen main-screen video (type 110)</string>
 </resources>

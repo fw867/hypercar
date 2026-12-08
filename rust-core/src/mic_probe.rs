@@ -35,19 +35,25 @@ impl ProbeControl {
         (Armed(self.clone()), rx)
     }
 }
-struct AsrLease(Option<(Arc<ProbeControl>,u64)>);
-impl Drop for AsrLease {fn drop(&mut self){if let Some((control,id))=&self.0 {
+struct AsrLease(Option<(Arc<ProbeControl>,u64,u32)>);
+impl Drop for AsrLease {fn drop(&mut self){if let Some((control,id,rate))=&self.0 {
     let _=control.asr_token.compare_exchange(*id,0,Ordering::AcqRel,Ordering::Acquire);
-    crate::emit_microphone_pcm(control.owner,*id,&[],16000,true);
+    crate::emit_microphone_pcm(control.owner,*id,&[],*rate,true);
 }}}
 pub(crate) struct Armed(Arc<ProbeControl>);
 impl Drop for Armed {fn drop(&mut self){self.0.armed.store(false,Ordering::Release);self.0.request(false);}}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InputFormat { Opus16, Pcm16 }
+pub(crate) enum InputFormat { Opus16, Pcm16, Opus24, Pcm24 }
 
 impl InputFormat {
-    fn mask(self) -> i64 { match self { Self::Opus16 => 1 << 28, Self::Pcm16 => 1 << 4 } }
+    fn mask(self) -> i64 {
+        match self { Self::Opus16 => 1 << 28, Self::Pcm16 => 1 << 4, Self::Opus24 => 1 << 29, Self::Pcm24 => 1 << 6 }
+    }
+
+    fn rate(self) -> u32 {
+        match self { Self::Opus16 | Self::Pcm16 => 16_000, Self::Opus24 | Self::Pcm24 => 24_000 }
+    }
 }
 
 fn declares_input(info: &Value, kind: i64, format: InputFormat) -> bool {
@@ -60,26 +66,33 @@ fn declares_input(info: &Value, kind: i64, format: InputFormat) -> bool {
     })
 }
 
-pub fn supported(info:&Value)->bool { declares_input(info, 107, InputFormat::Opus16) }
+pub(crate) fn independent_format(info: &Value) -> Option<InputFormat> {
+    [InputFormat::Opus16, InputFormat::Opus24].into_iter().find(|&format| declares_input(info, 107, format))
+}
+
+pub fn supported(info:&Value)->bool { independent_format(info).is_some() }
 
 pub(crate) fn shared_format(info: &Value) -> Option<InputFormat> {
-    if supported(info) { return None; }
-    [InputFormat::Opus16, InputFormat::Pcm16].into_iter().find(|&format| declares_input(info, 100, format))
+    [InputFormat::Opus16, InputFormat::Pcm16, InputFormat::Opus24, InputFormat::Pcm24]
+        .into_iter().find(|&format| declares_input(info, 100, format))
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum InputStream { Independent, Shared(InputFormat) }
+pub(crate) enum InputStream { Independent(InputFormat), Shared(InputFormat) }
+
+pub(crate) enum Allocation { Proposed(i64), Refused }
+pub(crate) enum IndependentResult { Finished, Refused, CleanupUnconfirmed, Stopped }
 
 impl InputStream {
-    pub(crate) fn kind(self) -> i64 { match self { Self::Independent => 107, Self::Shared(_) => 100 } }
-    fn format(self) -> InputFormat { match self { Self::Independent => InputFormat::Opus16, Self::Shared(format) => format } }
+    pub(crate) fn kind(self) -> i64 { match self { Self::Independent(_) => 107, Self::Shared(_) => 100 } }
+    fn format(self) -> InputFormat { match self { Self::Independent(format) | Self::Shared(format) => format } }
 }
 
 fn description(input:InputStream,id:i64,data:u16,control:Option<u16>)->Vec<u8>{
     let mut fields = vec![
         ("type",Value::int(input.kind())),("streamConnectionID",Value::int(id)),("audioFormat",Value::int(input.format().mask())),
         ("audioType",Value::str("speechRecognition")),("input",Value::bool(true)),("audioLatencyMs",Value::int(0)),
-        ("dataPort",Value::int(data.into())),("spf",Value::int(320)),("supportsRTPPacketRedundancy",Value::bool(false)),
+        ("dataPort",Value::int(data.into())),("spf",Value::int(i64::from(input.format().rate() / 50))),("supportsRTPPacketRedundancy",Value::bool(false)),
     ];
     if let Some(port) = control { fields.push(("controlPort",Value::int(port.into()))); }
     bplist::encode(&Value::dict(vec![("streams",Value::array(vec![Value::dict(fields)]))]))
@@ -164,13 +177,20 @@ impl Stats {
 pub fn spawn(control:Arc<RtspChannel>,factory:Arc<dyn SocketProvider>,shared:Option<[u8;32]>,params:&AirplayParams,info:&Value,stop:Arc<Notify>)->Option<tokio::task::JoinHandle<()>>{
     let trigger=params.microphone_probe.clone()?;
     let Some(shared)=shared else{crate::emit_log("MIC-PROBE: requires encrypted paired session");return None;};
-    if !supported(info){
+    let Some(format) = independent_format(info) else {
         if shared_format(info).is_none() { crate::emit_log("MIC-PROBE: no declared compatible car microphone stream"); }
         return None;
-    }
+    };
+    // When both paths are available, the auxiliary controller owns this trigger.
+    if shared_format(info).is_some() { return None; }
+    let input_stream = InputStream::Independent(format);
     let (guard, mut rx) = trigger.arm();
     let host=params.car_ip.clone();let port=params.airplay_port;
-    crate::emit_log(if trigger.carwith.is_some(){"CARWITH-MIC: armed declared type107; await authenticated RECOG_START, no background wake-word capture"}else{"MIC-PROBE: armed type107 Opus16k mono; long voice press toggles <=20s sample; phone assistant disabled only in this opt-in mode"});
+    if trigger.carwith.is_some() {
+        crate::emit_log(&format!("CARWITH-MIC: armed declared type107 {format:?}; await authenticated RECOG_START"));
+    } else {
+        crate::emit_log(&format!("MIC-PROBE: armed type107 {format:?}; long voice press toggles <=20s sample"));
+    }
     Some(crate::callback_context::spawn(async move{
         let _guard=guard;let mut handled=0;
         loop {
@@ -180,17 +200,8 @@ pub fn spawn(control:Arc<RtspChannel>,factory:Arc<dyn SocketProvider>,shared:Opt
             }
             handled=generation;
             let session = InputSession { control: &control, factory: factory.as_ref(), shared: &shared, host: &host, port };
-            let mut id = None;
-            let result = session.sample(InputStream::Independent, &mut rx, stop.notified(), &trigger, generation, Duration::from_secs(20), false, || true, |stream| id = stream).await;
-            if let Some(id) = id {
-                if let Err(error) = close(&control, InputStream::Independent, id).await {
-                    crate::emit_log(&format!("MIC-PROBE: type107 cleanup failed: {error}"));
-                }
-            }
-            match result {
-                Ok(stats)=>crate::emit_log(&format!("MIC-PROBE: stopped packets={} decoded_samples={}",stats.packets,stats.samples)),
-                Err(error)=>{crate::emit_log(&format!("MIC-PROBE: stopped error={error}; media/control retained"));if error.starts_with("session stopped"){return;}},
-            }
+            if matches!(session.capture_independent(input_stream, &mut rx, stop.notified(), &trigger, generation).await,
+                IndependentResult::Stopped) { return; }
             trigger.finish(generation);
             if control.is_closed(){return;}
         }
@@ -205,30 +216,54 @@ pub(crate) struct InputSession<'a> {
     pub(crate) port: u16,
 }
 
-enum Decoder { Opus(crate::opus::OpusDecoder), Pcm16 }
+enum Decoder { Opus(crate::opus::OpusDecoder), Pcm(u32) }
 
 impl Decoder {
     fn new(format: InputFormat) -> std::io::Result<Self> {
         match format {
-            InputFormat::Opus16 => crate::opus::OpusDecoder::new(16_000).map(Self::Opus),
-            InputFormat::Pcm16 => Ok(Self::Pcm16),
+            InputFormat::Opus16 | InputFormat::Opus24 => crate::opus::OpusDecoder::new(format.rate()).map(Self::Opus),
+            InputFormat::Pcm16 | InputFormat::Pcm24 => Ok(Self::Pcm(format.rate())),
         }
     }
 
-    fn rate(&self) -> u32 { match self { Self::Opus(decoder) => decoder.rate, Self::Pcm16 => 16_000 } }
+    fn rate(&self) -> u32 { match self { Self::Opus(decoder) => decoder.rate, Self::Pcm(rate) => *rate } }
 
     fn decode(&mut self, payload: &[u8]) -> std::io::Result<Vec<i16>> {
         match self {
             Self::Opus(decoder) => decoder.decode(payload),
-            Self::Pcm16 if payload.is_empty() || payload.len() % 2 != 0 => Err(std::io::Error::other("invalid PCM16 payload")),
-            Self::Pcm16 => Ok(payload.chunks_exact(2).map(|sample| i16::from_be_bytes([sample[0], sample[1]])).collect()),
+            Self::Pcm(_) if payload.is_empty() || payload.len() % 2 != 0 => Err(std::io::Error::other("invalid PCM16 payload")),
+            Self::Pcm(_) => Ok(payload.chunks_exact(2).map(|sample| i16::from_be_bytes([sample[0], sample[1]])).collect()),
         }
     }
 }
 
 impl InputSession<'_> {
+pub(crate) async fn capture_independent(&self, input: InputStream, rx: &mut watch::Receiver<u64>,
+    stop: impl std::future::Future<Output=()>, trigger: &Arc<ProbeControl>, generation: u64) -> IndependentResult {
+    let mut id = None;
+    let mut refused = false;
+    let result = self.sample(input, rx, stop, trigger, generation, Duration::from_secs(20), false, || true, |event| match event {
+        Allocation::Proposed(stream) => id = Some(stream),
+        Allocation::Refused => refused = true,
+    }).await;
+    let stopped = result.as_ref().is_err_and(|error| error.starts_with("session stopped"));
+    if let Some(id) = id {
+        if let Err(error) = close(self.control, input, id).await {
+            crate::emit_log(&format!("MIC-PROBE: type107 cleanup failed: {error}"));
+            return if stopped { IndependentResult::Stopped } else { IndependentResult::CleanupUnconfirmed };
+        }
+    }
+    match result {
+        Ok(stats) => crate::emit_log(&format!("MIC-PROBE: stopped packets={} decoded_samples={}", stats.packets, stats.samples)),
+        Err(error) => crate::emit_log(&format!("MIC-PROBE: stopped error={error}; media/control retained")),
+    }
+    if stopped { IndependentResult::Stopped }
+    else if refused { IndependentResult::Refused }
+    else { IndependentResult::Finished }
+}
+
 pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,stop:impl std::future::Future<Output=()>,trigger:&Arc<ProbeControl>,generation:u64,
-    limit:Duration,learn_sender_port:bool,valid:impl Fn()->bool,mut allocated:impl FnMut(Option<i64>))->Result<Stats,String>{
+    limit:Duration,learn_sender_port:bool,valid:impl Fn()->bool,mut allocated:impl FnMut(Allocation))->Result<Stats,String>{
     let Self { control, factory, shared, host, port } = *self;
     tokio::pin!(stop);
     let generation_valid = || trigger.generation() == generation && valid();
@@ -236,15 +271,19 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
     let peer=host.trim_matches(['[',']']).split('%').next().unwrap_or("").parse::<std::net::IpAddr>().map(normalized).map_err(|_|"probe requires numeric car IP")?;
     let mut decoder=Decoder::new(input.format()).map_err(|e|e.to_string())?;
     let data=factory.open_udp(host,0).ok_or("network-bound receive socket unavailable")?;
-    let ctrl=if matches!(input, InputStream::Independent) {
+    let ctrl=if matches!(input, InputStream::Independent(_)) {
         Some(factory.open_udp(host,0).ok_or("network-bound control socket unavailable")?)
     } else { None };
     let data_port=data.local_addr().map_err(|e|e.to_string())?.port();
     let control_port=ctrl.as_ref().map(|socket| socket.local_addr().map(|addr| addr.port())).transpose().map_err(|e| e.to_string())?;
     if data_port==0 || control_port==Some(0) {return Err("unbound receive port".into());}
     let id=crate::airplay::random_positive_i64();let key=input_key(shared,id as u64);
+    crate::traffic_qos::configure_audio(&data, "speech_input_rtp", true, control.trace_id(), id);
+    if let Some(socket) = &ctrl {
+        crate::traffic_qos::configure_audio(socket, "speech_input_rtcp", true, control.trace_id(), id);
+    }
     let _asr_lease=AsrLease(if trigger.self_asr {
-        trigger.asr_token.store(id as u64,Ordering::Release);Some((trigger.clone(),id as u64))
+        trigger.asr_token.store(id as u64,Ordering::Release);Some((trigger.clone(),id as u64,input.format().rate()))
     } else {None});
     let uri=crate::rtsp_uri::audio_uri(host,port);
     let started=std::time::Instant::now();
@@ -252,13 +291,11 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
     // Every attempted allocation is retired by type AND connection ID, including timeout/bad replies.
     let setup_body=description(input,id,data_port,control_port);
     if !generation_valid() { return Err("capture superseded before SETUP".into()); }
-    allocated(Some(id));
+    allocated(Allocation::Proposed(id));
         // Let the bounded transaction finish even if recognition stops while
         // writing. Dropping a partial encrypted write would close RTSP itself.
         let reply = control.request("SETUP", &uri, &setup_body, "application/x-apple-binary-plist", &[], Duration::from_secs(3)).await?;
-        if matches!(input, InputStream::Shared(_)) && matches!(reply.status(), 400 | 451 | 461) {
-            allocated(None); // The sole requested transport was explicitly rejected.
-        }
+        if crate::aux_setup::format_rejected(&reply) { allocated(Allocation::Refused); }
         if !generation_valid() { return Err("capture cancelled during SETUP".into()); }
         let parsed=bplist::parse(&reply.body);
         crate::emit_log(&format!("MIC-PROBE: RTSP#{} CSeq={:?} SETUP response status={} bytes={} {}; RTSP success alone is not input acceptance",
@@ -267,7 +304,7 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
         let root=parsed.map_err(|_|"SETUP empty/invalid binary plist")?;
         let stream = accepted_stream(&root,id,input)?;
         let advertised_port = match input {
-            InputStream::Independent => None,
+            InputStream::Independent(_) => None,
             InputStream::Shared(_) => {
                 if stream.get("streamConnectionID").and_then(Value::as_int) != Some(id) {
                     return Err("shared input SETUP did not confirm streamConnectionID".into());
@@ -330,11 +367,23 @@ pub(crate) async fn close(control: &RtspChannel, input: InputStream, id: i64) ->
 
 fn close_ack(reply: &RtspMessage, input: InputStream, id: i64) -> Result<(), String> {
     const AIRPLAY_NOT_FOUND: i64 = -6727; // R14G17 CommonServices kNotFoundErr.
-    if matches!(input, InputStream::Shared(_)) {
-        if let Some(root) = bplist::parse(&reply.body).ok().filter(|root| root.get("streams").is_some()) {
+    if !reply.first_line.starts_with("RTSP/") { return Err("MICROPHONE_TEARDOWN missing RTSP confirmation".into()); }
+    let validate_scope = |row: &Value| {
+        if row.get("dataPort").is_some() || row.get("controlPort").is_some()
+            || row.get("type").is_some_and(|value| value.as_int() != Some(input.kind()))
+            || row.get("streamConnectionID").is_some_and(|value| value.as_int() != Some(id))
+            || row.get("audioType").is_some_and(|value| value.as_str() != Some("speechRecognition")) {
+            return Err("MICROPHONE_TEARDOWN result does not describe the requested input");
+        }
+        Ok(())
+    };
+    if let Ok(root) = bplist::parse(&reply.body) {
+        validate_scope(&root)?;
+        if root.get("streams").is_some() {
             let [row] = root.get("streams").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) else {
                 return Err("MICROPHONE_TEARDOWN unscoped stream results".into());
             };
+            validate_scope(row)?;
             if row.get("type").and_then(Value::as_int) != Some(input.kind()) ||
                 row.get("streamConnectionID").and_then(Value::as_int) != Some(id) {
                 return Err("MICROPHONE_TEARDOWN stream result does not identify the requested input".into());
@@ -365,7 +414,7 @@ mod tests {
         let info = |rows| Value::dict(vec![("audioFormats", Value::array(rows))]);
         let pcm = row(100, "speechRecognition", 16, 16);
         assert_eq!(shared_format(&info(vec![pcm.clone()])), Some(InputFormat::Pcm16));
-        assert_eq!(shared_format(&info(vec![pcm, row(107, "speechRecognition", 1 << 28, 0)])), None);
+        assert_eq!(shared_format(&info(vec![pcm, row(107, "speechRecognition", 1 << 28, 0)])), Some(InputFormat::Pcm16));
         assert_eq!(shared_format(&info(vec![row(100, "speechRecognition", 1 << 28, 1 << 28)])), Some(InputFormat::Opus16));
         for rejected in [
             row(100, "media", 16, 16), row(100, "speechRecognition", 16, 1 << 15),
@@ -374,28 +423,45 @@ mod tests {
             assert_eq!(shared_format(&info(vec![rejected])), None);
         }
     }
+
+    #[test]
+    fn microphone_uses_declared_24khz_and_keeps_16khz_preferred() {
+        let info = |kind, bits| Value::dict(vec![("audioFormats", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(kind)), ("audioType", Value::str("speechRecognition")),
+            ("audioInputFormats", Value::int(bits)), ("audioOutputFormats", Value::int(bits)),
+        ])]))]);
+        assert_eq!(independent_format(&info(107, 1 << 29)), Some(InputFormat::Opus24));
+        assert_eq!(independent_format(&info(107, (1 << 28) | (1 << 29))), Some(InputFormat::Opus16));
+        assert_eq!(shared_format(&info(100, 1 << 29)), Some(InputFormat::Opus24));
+        assert_eq!(shared_format(&info(100, 1 << 6)), Some(InputFormat::Pcm24));
+        assert_eq!(shared_format(&info(100, (1 << 4) | (1 << 29))), Some(InputFormat::Pcm16));
+        let setup = bplist::parse(&description(InputStream::Independent(InputFormat::Opus24), 42, 1234, None)).unwrap();
+        let stream = &setup.get("streams").unwrap().as_array().unwrap()[0];
+        assert_eq!(stream.get("audioFormat").and_then(Value::as_int), Some(1 << 29));
+        assert_eq!(stream.get("spf").and_then(Value::as_int), Some(480));
+    }
     #[test] fn setup_200_without_input_stream_is_not_acceptance() {
         for root in [Value::dict(vec![]),Value::dict(vec![("streams",Value::array(vec![]))]),
             Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![("dataPort",Value::int(6000))])]))]),
             Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![("type",Value::int(110))])]))])] {
-            assert!(accepted_stream(&root,42,InputStream::Independent).is_err());
+            assert!(accepted_stream(&root,42,InputStream::Independent(InputFormat::Opus16)).is_err());
             let summary=setup_summary(&root,42);
             assert!(summary.contains("streams="));assert!(!summary.contains("id=match"));
         }
     }
     #[test] fn input_reply_checks_business_direction_format_and_id() {
         let response=|fields|Value::dict(vec![("streams",Value::array(vec![Value::dict(fields)]))]);
-        assert!(accepted_stream(&response(vec![("type",Value::int(107))]),42,InputStream::Independent).is_ok());
+        assert!(accepted_stream(&response(vec![("type",Value::int(107))]),42,InputStream::Independent(InputFormat::Opus16)).is_ok());
         for (field,value) in [("status",Value::int(-6722)),("status",Value::str("0")),
             ("streamConnectionID",Value::int(43)),("streamConnectionID",Value::str("42")),
             ("input",Value::bool(false)),("audioFormat",Value::int(1<<29)),("audioType",Value::str("media"))] {
-            assert!(accepted_stream(&response(vec![("type",Value::int(107)),(field,value)]),42,InputStream::Independent).is_err(),"{field}");
+            assert!(accepted_stream(&response(vec![("type",Value::int(107)),(field,value)]),42,InputStream::Independent(InputFormat::Opus16)).is_err(),"{field}");
         }
         let mut root=response(vec![("type",Value::int(107)),("streamConnectionID",Value::int(42))]);
-        assert!(accepted_stream(&root,42,InputStream::Independent).is_ok());
+        assert!(accepted_stream(&root,42,InputStream::Independent(InputFormat::Opus16)).is_ok());
         if let Value::Dict(fields)=&mut root {fields.push((Value::str("status"),Value::int(-1)));}
-        assert!(accepted_stream(&root,42,InputStream::Independent).unwrap_err().contains("root business"));
-        assert!(accepted_stream(&Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![("type",Value::int(107))]);2]))]),42,InputStream::Independent).is_err());
+        assert!(accepted_stream(&root,42,InputStream::Independent(InputFormat::Opus16)).unwrap_err().contains("root business"));
+        assert!(accepted_stream(&Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![("type",Value::int(107))]);2]))]),42,InputStream::Independent(InputFormat::Opus16)).is_err());
     }
     #[test] fn response_summary_is_bounded_and_does_not_expose_secrets() {
         let root=Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![
@@ -413,12 +479,12 @@ mod tests {
         header.extend(cipher);header.extend(nonce.to_le_bytes());header
     }
     #[test] fn input_only_capabilities_and_selective_cleanup(){
-        for (kind,format,expected) in [(100,1<<28,false),(107,1<<29,false),(107,1<<28,true)] {
+        for (kind,format,expected) in [(100,1<<28,false),(107,1<<29,true),(107,1<<28,true),(107,1<<30,false)] {
             let info=Value::dict(vec![("audioFormats",Value::array(vec![Value::dict(vec![
                 ("type",Value::int(kind)),("audioType",Value::str("speechRecognition")),("audioInputFormats",Value::int(format)),
             ])]))]);assert_eq!(supported(&info),expected);
         }
-        let setup=bplist::parse(&description(InputStream::Independent,42,1234,Some(5678))).unwrap();
+        let setup=bplist::parse(&description(InputStream::Independent(InputFormat::Opus16),42,1234,Some(5678))).unwrap();
         let streams=setup.get("streams").unwrap().as_array().unwrap();assert_eq!(streams.len(),1);
         assert_eq!(streams[0].get("type").unwrap().as_int(),Some(107));
         assert_eq!(streams[0].get("dataPort").unwrap().as_int(),Some(1234));
@@ -488,7 +554,7 @@ mod tests {
         }
     }
     #[cfg(target_os="android")]
-    async fn fixture(send_audio:bool,reply_kind:u8)->Result<Stats,String>{
+    async fn fixture(send_audio:bool,reply_kind:u8,format:InputFormat)->Result<Stats,String>{
         use tokio::io::{AsyncReadExt,AsyncWriteExt};
         async fn read(peer:&mut tokio::net::TcpStream)->crate::rtsp::RtspMessage {
             let mut bytes=Vec::new();let mut buf=[0;4096];loop {
@@ -509,12 +575,17 @@ mod tests {
         let capture=crate::callback_context::spawn(async move {
             let session = InputSession { control: &client, factory: &Factory, shared: &[7;32], host: "127.0.0.1", port: 7000 };
             let mut id = None;
-            let result = session.sample(InputStream::Independent, &mut rx, std::future::pending(), &input, generation, Duration::from_millis(250), false, || true, |stream| id = stream).await;
-            if let Some(id) = id { close(&client, InputStream::Independent, id).await.unwrap(); }
+            let stream = InputStream::Independent(format);
+            let result = session.sample(stream, &mut rx, std::future::pending(), &input, generation, Duration::from_millis(250), false, || true, |event| {
+                if let Allocation::Proposed(stream) = event { id = Some(stream); }
+            }).await;
+            if let Some(id) = id { close(&client, stream, id).await.unwrap(); }
             result
         });
         let request=read(&mut peer).await;assert!(request.first_line.starts_with("SETUP "));
         let root=bplist::parse(&request.body).unwrap();let stream=&root.get("streams").unwrap().as_array().unwrap()[0];
+        assert_eq!(stream.get("audioFormat").and_then(Value::as_int), Some(format.mask()));
+        assert_eq!(stream.get("spf").and_then(Value::as_int), Some(i64::from(format.rate() / 50)));
         let id=stream.get("streamConnectionID").unwrap().as_int().unwrap();let port=stream.get("dataPort").unwrap().as_int().unwrap() as u16;
         let body=bplist::encode(&match reply_kind {
             2=>Value::dict(vec![("streams",Value::array(vec![]))]),
@@ -535,14 +606,20 @@ mod tests {
     }
     #[cfg(target_os="android")]
     #[tokio::test] async fn encrypted_rtp_decodes_and_only_input_stream_is_retired(){
-        let stats=fixture(true,0).await.unwrap();assert_eq!(stats.authenticated,12);assert!(stats.samples>0);
+        let stats=fixture(true,0,InputFormat::Opus16).await.unwrap();assert_eq!(stats.authenticated,12);assert!(stats.samples>0);
     }
     #[cfg(target_os="android")]
-    #[tokio::test] async fn rejected_setup_still_retires_only_input_stream(){assert!(fixture(false,1).await.unwrap_err().contains("400"));}
+    #[tokio::test] async fn encrypted_24khz_microphone_reaches_the_carwith_resampler() {
+        let stats = fixture(true, 0, InputFormat::Opus24).await.unwrap();
+        assert_eq!(stats.authenticated, 12);
+        assert!(stats.samples > 0);
+    }
     #[cfg(target_os="android")]
-    #[tokio::test] async fn bounded_silent_probe_does_not_stop_control_session(){let stats=fixture(false,0).await.unwrap();assert_eq!(stats.samples,0);}
+    #[tokio::test] async fn rejected_setup_still_retires_only_input_stream(){assert!(fixture(false,1,InputFormat::Opus16).await.unwrap_err().contains("400"));}
     #[cfg(target_os="android")]
-    #[tokio::test] async fn missing_input_despite_200_only_retires_input_stream(){assert!(fixture(false,2).await.unwrap_err().contains("omitted type107"));}
+    #[tokio::test] async fn bounded_silent_probe_does_not_stop_control_session(){let stats=fixture(false,0,InputFormat::Opus16).await.unwrap();assert_eq!(stats.samples,0);}
     #[cfg(target_os="android")]
-    #[tokio::test] async fn business_rejection_despite_200_only_retires_input_stream(){assert!(fixture(false,3).await.unwrap_err().contains("root business"));}
+    #[tokio::test] async fn missing_input_despite_200_only_retires_input_stream(){assert!(fixture(false,2,InputFormat::Opus16).await.unwrap_err().contains("omitted type107"));}
+    #[cfg(target_os="android")]
+    #[tokio::test] async fn business_rejection_despite_200_only_retires_input_stream(){assert!(fixture(false,3,InputFormat::Opus16).await.unwrap_err().contains("root business"));}
 }

@@ -88,6 +88,10 @@ data class MediaPlaybackPositionAnchor(val positionMs: Long, val updatedAtMs: Lo
         val projectedMs = (positionMs + elapsedMs * speed).toLong()
         return projectedMs.coerceIn(0L, if (durationMs > 0) durationMs else Long.MAX_VALUE)
     }
+
+    internal fun hasDiscontinuity(next: MediaPlaybackPositionAnchor): Boolean =
+        next.updatedAtMs > updatedAtMs &&
+            kotlin.math.abs(next.positionMs.toDouble() - positionAt(next.updatedAtMs, 0)) > 1_500
 }
 
 data class MediaPlaybackDetails(
@@ -743,12 +747,18 @@ object MusicBridge {
     }
 
     private fun sessionCallback(owner: Long) = object : MediaController.Callback() {
+        private var lastPlayingAnchor = playingAnchor(playback)
         private val audioResume = PlaybackAudioResume(playback?.state,
             onPlaying = { HyperCarRepo.notifyMediaPlayback(owner, true) },
             onPause = { HyperCarRepo.notifyMediaPlayback(owner, false) },
         )
         override fun onMetadataChanged(value: MediaMetadata?) {
             if (callback !== this) return
+            val previous = metadata
+            if (previous != null && value != null && mediaTrackChanged(previous, value)) {
+                lastPlayingAnchor = null
+                HyperCarRepo.notifyMediaBoundary(owner)
+            }
             snapshotEpoch.metadataChanged()
             metadata = value
             publish()
@@ -756,6 +766,18 @@ object MusicBridge {
         override fun onPlaybackStateChanged(value: PlaybackState?) {
             if (callback !== this) return
             snapshotEpoch.playbackChanged()
+            val position = playingAnchor(value)
+            if (position != null) {
+                val previousPosition = lastPlayingAnchor
+                if (previousPosition?.hasDiscontinuity(position) == true) {
+                    HyperCarRepo.notifyMediaBoundary(owner)
+                }
+                if (previousPosition == null || position.updatedAtMs >= previousPosition.updatedAtMs) {
+                    lastPlayingAnchor = position
+                }
+            } else if (value?.state != PlaybackState.STATE_BUFFERING && value?.state != PlaybackState.STATE_CONNECTING) {
+                lastPlayingAnchor = null
+            }
             val resumed = audioResume.onState(value?.state)
             playback = value
             recordAudioListener("stateCallback resumeIntent=$resumed", force = resumed)
@@ -778,6 +800,21 @@ object MusicBridge {
             queueIds = queue?.map { it.queueId }
             publish()
         }
+    }
+
+    private fun playingAnchor(state: PlaybackState?): MediaPlaybackPositionAnchor? =
+        state?.takeIf { it.state == PlaybackState.STATE_PLAYING && it.position >= 0 &&
+            it.lastPositionUpdateTime > 0 && it.playbackSpeed.isFinite() && it.playbackSpeed > 0f }
+            ?.let { MediaPlaybackPositionAnchor(it.position, it.lastPositionUpdateTime, it.playbackSpeed) }
+
+    private fun mediaTrackChanged(previous: MediaMetadata, current: MediaMetadata): Boolean {
+        val previousId = previous.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
+        val currentId = current.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
+        if (!previousId.isNullOrBlank() && !currentId.isNullOrBlank()) return previousId != currentId
+        val before = musicTrackText(previous::getString)
+        val after = musicTrackText(current::getString)
+        return before.title.isNotBlank() && after.title.isNotBlank() &&
+            (before.title != after.title || before.artist != after.artist)
     }
 
     private fun clearController() {

@@ -38,6 +38,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -128,7 +129,8 @@ private enum class SettingsPage(@androidx.annotation.StringRes val title: Int) {
     Display(R.string.phone_display_and_sound),
     Permissions(R.string.phone_permissions_and_background),
     Advanced(R.string.phone_advanced_settings),
-    Appearance(R.string.phone_appearance);
+    Appearance(R.string.phone_appearance),
+    Developer(R.string.phone_developer_menu);
 
     val parent: SettingsPage get() = when (this) {
         ElectricVehicle -> HeadUnitPicker
@@ -150,7 +152,11 @@ fun SettingsScreen(
     val pickerState = rememberSaveableStateHolder()
     var showProjectionApps by rememberSaveable { mutableStateOf(false) }
     val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
-    val page = SettingsPage.entries.firstOrNull { it.name == pageName } ?: SettingsPage.Main
+    val developerMode = remember(SettingsRevision.value) { SettingsStore.developerModeEnabled }
+    val developerMenuVisible = remember(SettingsRevision.value) { SettingsStore.developerMenuVisible }
+    val page = SettingsPage.entries.firstOrNull {
+        it.name == pageName && (it != SettingsPage.Developer || developerMenuVisible)
+    } ?: SettingsPage.Main
     fun open(destination: SettingsPage) { pageName = destination.name }
     BackHandler(enabled = page != SettingsPage.Main && page != SettingsPage.HeadUnitPicker) { open(page.parent) }
 
@@ -200,6 +206,11 @@ fun SettingsScreen(
                             SettingsMenuItem(stringResource(R.string.phone_permissions_and_background), stringResource(R.string.phone_permission_settings_summary)) { open(SettingsPage.Permissions) }
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
                             SettingsMenuItem(stringResource(R.string.phone_advanced_settings), stringResource(R.string.phone_advanced_settings_summary)) { open(SettingsPage.Advanced) }
+                            if (developerMenuVisible) {
+                                HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+                                SettingsMenuItem(stringResource(R.string.phone_developer_menu),
+                                    stringResource(R.string.phone_bmw_wifi_tests)) { open(SettingsPage.Developer) }
+                            }
                         }
                     }
                     SettingsPage.Car -> {
@@ -227,7 +238,18 @@ fun SettingsScreen(
                     SettingsPage.Advanced -> {
                         IdentitySection()
                         ResetPairingSection()
+                        if (developerMode) {
+                            GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
+                                SwitchRow(
+                                    title = stringResource(R.string.phone_show_developer_menu),
+                                    subtitle = stringResource(R.string.phone_show_developer_menu_hint),
+                                    checked = developerMenuVisible,
+                                    onCheckedChange = { SettingsStore.developerMenuVisible = it },
+                                )
+                            }
+                        }
                     }
+                    SettingsPage.Developer -> BmwDeveloperMenu()
                     SettingsPage.HeadUnitPicker -> Unit
                 }
                 Spacer(Modifier.height(8.dp))
@@ -236,6 +258,29 @@ fun SettingsScreen(
     }
     if (page == SettingsPage.Main && showProjectionApps) {
         ProjectionAppsDialog { showProjectionApps = false }
+    }
+}
+
+@Composable
+private fun BmwDeveloperMenu() {
+    val context = LocalContext.current
+    val snapshot by HyperCarRepo.snapshots.collectAsStateWithLifecycle()
+    SectionLabel(stringResource(R.string.phone_bmw_wifi_tests))
+    GlassPanel(contentPadding = PaddingValues(16.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.phone_bmw_wifi_tests_hint), color = TextSecondary,
+                style = MaterialTheme.typography.bodySmall)
+            OutlinedButton(
+                onClick = { HyperCarRepo.startBmwWifiExperiment(context) },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(stringResource(R.string.phone_bmw_wifi_test_connect)) }
+            OutlinedButton(onClick = { HyperCarRepo.runBmwScreenTest(snapshot.connectionAttemptId, 0) },
+                modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phone_bmw_wifi_test_request_ui)) }
+            OutlinedButton(onClick = { HyperCarRepo.runBmwScreenTest(snapshot.connectionAttemptId, 1) },
+                modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phone_bmw_wifi_test_take)) }
+            OutlinedButton(onClick = { HyperCarRepo.runBmwScreenTest(snapshot.connectionAttemptId, 2) },
+                modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phone_bmw_wifi_test_reopen)) }
+        }
     }
 }
 

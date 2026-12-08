@@ -328,6 +328,7 @@ pub struct AudioOut {
     nbt_synced_generation: Option<u64>,
     pub(crate) realtime_flush_enabled: bool,
     pub(crate) main_playback_generation: Option<u64>,
+    media_timestamp_floor: Option<u32>,
     realtime_flush_cut: Option<crate::realtime_flush::Cut>,
     realtime_flush_resync: Option<crate::realtime_flush::Cut>,
     expired_aac_fade_generation: Option<u64>,
@@ -372,6 +373,7 @@ pub struct AudioOut {
     pub(crate) expired_pcm_frames: u64,
     pub(crate) aac_queue_dropped_frames: u64,
     opus: Option<crate::opus_encode::OpusEncoder>,
+    speech_pcm: bool,
     pub(crate) navigation_eld: Option<crate::navigation_eld::NavigationEncoder>,
     aac_needs_reset: bool,
     sample_rate: u32,
@@ -413,6 +415,7 @@ impl AudioOut {
             nbt_synced_generation: None,
             realtime_flush_enabled: false,
             main_playback_generation: None,
+            media_timestamp_floor: None,
             realtime_flush_cut: None,
             realtime_flush_resync: None,
             expired_aac_fade_generation: None,
@@ -449,6 +452,7 @@ impl AudioOut {
             expired_pcm_frames: 0,
             aac_queue_dropped_frames: 0,
             opus: None,
+            speech_pcm: false,
             navigation_eld: None,
             aac_needs_reset: false,
             sample_rate: 48000,
@@ -513,6 +517,10 @@ impl AudioOut {
     pub(crate) fn install_opus(&mut self, encoder: crate::opus_encode::OpusEncoder) {
         self.sample_rate = encoder.sample_rate();
         self.opus = Some(encoder);
+    }
+    pub(crate) fn install_speech_pcm(&mut self) {
+        self.sample_rate = 24_000;
+        self.speech_pcm = true;
     }
     pub(crate) fn set_resend_active(&self, active: bool) {
         if let Some(observer) = &self.control_observer { observer.set_resend_active(active); }
@@ -730,7 +738,7 @@ impl AudioOut {
             AudioTransport::Realtime(_) => self.payload_bytes,
         }
     }
-    pub fn samples_per_packet(&self) -> usize { if let Some(opus)=self.opus.as_ref() {opus.samples_per_packet()} else if self.navigation_eld.is_some() { crate::call_aac_eld::SAMPLES_PER_AU } else if self.is_aac() { crate::aac::FRAMES } else { SAMPLES_PER_PACKET } }
+    pub fn samples_per_packet(&self) -> usize { if let Some(opus)=self.opus.as_ref() {opus.samples_per_packet()} else if self.navigation_eld.is_some() { crate::call_aac_eld::SAMPLES_PER_AU } else if self.speech_pcm { 480 } else if self.is_aac() { crate::aac::FRAMES } else { SAMPLES_PER_PACKET } }
     pub fn buffered_loss_generation(&self) -> Option<u64> {
         match &self.transport {
             AudioTransport::Realtime(_) => None,
@@ -829,6 +837,29 @@ impl AudioOut {
     pub(crate) fn take_realtime_flush(&mut self, playback: Option<u64>) -> Option<crate::realtime_flush::Cut> {
         self.realtime_flush_cut.take().filter(|cut| playback == Some(cut.playback_generation))
     }
+
+    pub(crate) fn flush_media_boundary(&mut self, input: &Arc<crate::aux_audio::Input>, playback_generation: u64, at: Instant) {
+        // Encoder output can already be queued while the receiver has no packets.
+        if matches!(self.pt, 102 | 103) && self.aac_worker.is_some() {
+            self.media_timestamp_floor = Some(self.aac_input_ts);
+        }
+        self.realtime_flush_cut = None;
+        self.realtime_flush_resync = None;
+        if !self.owns_audio() || at.elapsed() > crate::realtime_flush::MAX_QUEUE_AGE { return; }
+        let Some(grant) = self.rtp_ownership_generation() else { return; };
+        if let AudioTransport::Buffered(link) = &self.transport {
+            if !link.flush_media_boundary(input, playback_generation, grant, at) { return; }
+        } else {
+            if !self.realtime_flush_enabled || self.packets == 0 { return; }
+            let Some(stream) = self.pacing_id else { return; };
+            let Some(last) = self.rtp_position.as_ref().and_then(|(position, _)| position.read(grant)) else { return; };
+            input.realtime_flush.send_replace(Some(crate::realtime_flush::Cut {
+                stream, grant, playback_generation, playback_boundary: true,
+                seq: self.seq, ts: last.wrapping_add(self.samples_per_packet() as u32), issued: at,
+            }));
+            if let Some(observer) = &self.control_observer { observer.discard_previous_media(); }
+        }
+    }
     pub fn blocked_samples(&self) -> u64 { self.blocked_samples }
 
     /// Retire elapsed source time without sending late packets. Sequence and AEAD nonce
@@ -857,6 +888,14 @@ impl AudioOut {
         if let Some(eld) = self.navigation_eld.as_mut() {
             let au = eld.encode(frames)?;
             self.send_payload(&au, crate::call_aac_eld::SAMPLES_PER_AU as u32, None).await
+        } else if self.speech_pcm {
+            let samples = self.samples_per_packet();
+            // Each 24 kHz mono sample covers two stereo frames from the 48 kHz mixer.
+            frames.resize(samples * 4, 0);
+            let payload: Vec<u8> = frames.chunks_exact(4)
+                .flat_map(|pair| ((pair.iter().copied().map(i32::from).sum::<i32>() / 4) as i16).to_be_bytes())
+                .collect();
+            self.send_payload(&payload, samples as u32, None).await
         } else {
             frames.resize(1920, 0);
             self.send_pcm(frames).await
@@ -886,7 +925,7 @@ impl AudioOut {
         self.send_main_tick_with_recovery(frames, generation, recover_until, due, rtp_generation, None).await
     }
 
-    pub(crate) fn uses_realtime_pcm(&self) -> bool { self.pt == 100 && self.opus.is_none() }
+    pub(crate) fn uses_realtime_pcm(&self) -> bool { self.pt == 100 && self.opus.is_none() && !self.speech_pcm }
 
     pub(crate) fn uses_realtime_aac_worker(&self) -> bool { self.pt == 102 && self.aac_worker.is_some() }
 
@@ -1154,6 +1193,7 @@ impl AudioOut {
             return Ok(false);
         }
         for _ in 0..aac_worker::QUEUED_BLOCKS {
+            if matches!(&self.transport, AudioTransport::Buffered(link) if link.media_boundary_pending()) { break; }
             let Some(output) = self.aac_worker.as_ref().unwrap().try_output()? else { break; };
             if output.generation != generation { continue; }
             if self.aac_worker.as_ref().unwrap().generation() != Some(generation) { return Ok(false); }
@@ -1162,6 +1202,11 @@ impl AudioOut {
             if let Some(payload) = output.payload? {
                 let prepared_generation = output.timing.and_then(|timing| timing.rtp_generation);
                 if track_ownership && prepared_generation != Some(generation) { continue; }
+                if let Some(floor) = self.media_timestamp_floor {
+                    let Some(timing) = output.timing else { continue; };
+                    if (timing.ts.wrapping_sub(floor) as i32) < 0 { continue; }
+                    self.media_timestamp_floor = None;
+                }
                 let mut flush = None;
                 let mut flush_resync = false;
                 if let Some(timing) = output.timing {
@@ -1177,7 +1222,7 @@ impl AudioOut {
                                 last.wrapping_add(crate::aac::FRAMES as u32), timing.ts, self.sample_rate)) {
                         flush = self.pacing_id.zip(prepared_generation).zip(timing.playback_generation)
                             .map(|((stream, grant), playback_generation)| crate::realtime_flush::Cut {
-                                stream, grant, playback_generation, seq: self.seq, ts: timing.ts, issued: now,
+                                stream, grant, playback_generation, playback_boundary: false, seq: self.seq, ts: timing.ts, issued: now,
                             });
                     }
                     flush_resync = self.realtime_flush_resync.is_some_and(|cut| {
@@ -1728,6 +1773,34 @@ mod ownership_tests {
         }
     }
 
+    #[cfg(target_os = "android")]
+    #[tokio::test]
+    async fn new_track_retires_queued_aac_before_first_packet() {
+        let input = Arc::new(crate::aux_audio::Input::default());
+        for buffered in [false, true] {
+            let (mut sender, _peer, _rtcp, ownership, _gate) = nbt_media(48_000, 102).await;
+            let _buffered_peer = if buffered {
+                let (control, _, control_peer) = control_pair(48_000).await;
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let data = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                let (data_peer, _) = listener.accept().await.unwrap();
+                sender.transport = AudioTransport::Buffered(buffered::BufferedTransport::new(data, control, 100_000));
+                sender.pt = 103;
+                Some((data_peer, control_peer))
+            } else { None };
+            sender.realtime_flush_enabled = true;
+            let old = vec![11; crate::aac::FRAMES * CHANNELS];
+            let due = Instant::now();
+            let grant = ownership.subscribe().borrow().losses;
+            sender.send_main_tick(&old, Some(grant), None, due, Some(grant)).await.unwrap();
+            assert_eq!(sender.packets_sent(), 0);
+            let at = Instant::now();
+            let generation = input.playback_boundary(at).unwrap();
+            sender.flush_media_boundary(&input, generation, at);
+            assert_eq!(sender.media_timestamp_floor, Some(crate::aac::FRAMES as u32));
+        }
+    }
+
     #[tokio::test]
     async fn nbt_aac_partial_frame_does_not_cross_ownership_and_syncs_to_first_new_au() {
         let (mut sender, peer, control, owner, gate) = nbt_media(44_100, 102).await;
@@ -2104,6 +2177,7 @@ mod ownership_tests {
         let rebuild_generation = playback.playing_generation();
         let now = Instant::now();
         let cut = crate::realtime_flush::Cut {
+            playback_boundary: false,
             stream: crate::audio_pacing::StreamId { rtsp: 1, stream_id: 2, setup_accepted_at: now },
             grant: 0, playback_generation, seq: 1, ts: 9600, issued: now,
         };

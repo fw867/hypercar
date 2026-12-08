@@ -7,6 +7,23 @@ class KnownCarNetworkPolicyTest {
     private val first = "11:22:33:44:55:66"
     private val second = "22:33:44:55:66:77"
 
+    @Test fun primaryStationAddressMustIdentifyOneWifiLink() {
+        val networks = listOf("home", "car")
+        val carIp = "192.168.42.2"
+        assertEquals("car", KnownCarNetworkPolicy.uniqueStationLink(networks, carIp) {
+            if (it == "car") listOf(carIp) else listOf("192.168.1.2")
+        })
+        assertNull(KnownCarNetworkPolicy.uniqueStationLink(networks, carIp) { listOf(carIp) })
+        assertNull(KnownCarNetworkPolicy.uniqueStationLink(networks, carIp) { emptyList() })
+    }
+
+    @Test fun sameHandleBssidChangeInvalidatesProofButRedactionDoesNot() {
+        assertTrue(KnownCarNetworkPolicy.conflictingBssid(first, second))
+        assertFalse(KnownCarNetworkPolicy.conflictingBssid(first, first.lowercase()))
+        assertFalse(KnownCarNetworkPolicy.conflictingBssid(first, null))
+        assertFalse(KnownCarNetworkPolicy.conflictingBssid(null, first))
+    }
+
     @Test fun id85CtrlRequiresSameCarAndCurrentNetworkEvidence() {
         fun proof(peer: String? = first, visible: String? = "BMW", bssid: String? = null,
                   remembered: String? = null, owned: Boolean = false) =
@@ -43,14 +60,22 @@ class KnownCarNetworkPolicyTest {
         assertNull(proof(first, "Other", "BMW"))
     }
 
-    @Test fun dualWifiFindsOnlyTheUnambiguousLiveHandleForThisCar() {
+    @Test fun id85CanRecoverOnSecondaryWifiWithoutABluetoothPeer() {
         val saved = setOf("BMW-A|$first", "BMW-B|$second")
-        val live = listOf(1 to "Home", 2 to "BMW-A", 3 to "BMW-B")
-        assertEquals(2 to "BMW-A", KnownCarNetworkPolicy.associatedHotspot(live, saved, first.lowercase()))
-        assertNull(KnownCarNetworkPolicy.associatedHotspot(live, saved, null))
-        assertNull(KnownCarNetworkPolicy.associatedHotspot(live + (4 to "BMW-A"), saved, first))
-        assertNull(KnownCarNetworkPolicy.associatedHotspot(live, saved + "BMW-A|$second", first))
-        assertNull(KnownCarNetworkPolicy.associatedHotspot(listOf(1 to "Home"), saved, first))
+        val live = listOf(1 to "Home", 2 to "BMW-A")
+        fun select(stations: List<Pair<Int, String>>, target: String? = null, paired: Set<String> = setOf(first, second)) =
+            KnownCarNetworkPolicy.id85RecoveryHotspot(stations, saved, target) { ssid ->
+                KnownCarNetworkPolicy.receiver(ssid, saved, target)?.takeIf { it in paired }
+            }
+        assertEquals(2 to "BMW-A", select(live))
+        assertEquals(2 to "BMW-A", select(live + (3 to "BMW-B"), first.lowercase()))
+        assertNull(select(listOf(1 to "Home"), first))
+        assertNull(select(live, second))
+        assertNull(select(live, paired = setOf(second)))
+        assertNull(select(live + (3 to "BMW-A")))
+        assertNull(select(live + (3 to "BMW-B")))
+        assertEquals(3 to "BMW-B", select(live + (3 to "BMW-B"), second))
+        assertNull(KnownCarNetworkPolicy.id85RecoveryHotspot(live, saved + "BMW-A|$second", first) { first })
     }
 
     @Test fun sessionSsidComesFromTheNetworkThatCarriesCarplay() {

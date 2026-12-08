@@ -147,6 +147,11 @@ impl<'a> VolumeRestore<'a> {
         (state.restore_pending && state.latest_duck == trace_id).then_some(state.duck_revision)
     }
 
+    fn has_pending_restore(self) -> bool {
+        self.receiver.is_some_and(|receiver| RECEIVER_VOLUME.lock().get(&receiver.to_ascii_lowercase())
+            .is_some_and(|state| state.restore_pending))
+    }
+
     fn defer(self, trace_id: u64, ready_at: tokio::time::Instant) {
         let Some(receiver) = self.receiver else { return };
         if let Some(state) = RECEIVER_VOLUME.lock().get_mut(&receiver.to_ascii_lowercase()) {
@@ -344,11 +349,17 @@ pub struct OpenError {
     /// True only when no receiver mutation occurred, or all required cleanup ACKs arrived.
     pub cleanup_confirmed:bool,
     pub cleanup_state:CloseState,
+    retry_opus: bool,
 }
 impl std::fmt::Display for OpenError {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str(&self.message)}
 }
 impl std::error::Error for OpenError {}
+impl OpenError {
+    fn before_write(message: String, withdrawn: bool) -> Self {
+        Self { message, withdrawn, cleanup_confirmed: true, cleanup_state: CloseState::default(), retry_opus: false }
+    }
+}
 impl Kind {
     pub fn stream_type(self)->i64 {match self {Self::Speech=>100,Self::Navigation=>101}}
     pub fn rate(self)->u32 {match self {Self::Speech=>24000,Self::Navigation=>48000}}
@@ -357,25 +368,35 @@ impl Kind {
     fn format(self)->i64 {match self {Self::Speech=>1<<29,Self::Navigation=>1<<30}}
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Codec { Opus, Eld }
+enum Codec { Opus, Eld, SpeechPcm }
 
 impl Codec {
-    fn mask(self, kind: Kind) -> i64 {
-        match self { Self::Opus => kind.format(), Self::Eld => 1_i64 << 32 }
+    fn compression(self) -> i64 {
+        match self { Self::Opus => 32, Self::Eld => 8, Self::SpeechPcm => 1 }
     }
-    fn select(info: &Value, kind: Kind) -> Option<Self> {
-        let formats = info.get("audioFormats")?.as_array()?;
-        let mask = formats.iter().filter(|row|
+
+    fn mask(self, kind: Kind) -> i64 {
+        match self { Self::Opus => kind.format(), Self::Eld => 1_i64 << 32, Self::SpeechPcm => 1 << 6 }
+    }
+    fn declared_mask(info: &Value, kind: Kind) -> i64 {
+        let Some(formats) = info.get("audioFormats").and_then(Value::as_array) else { return 0; };
+        formats.iter().filter(|row|
             row.get("type").and_then(Value::as_int) == Some(kind.stream_type()) &&
             row.get("audioType").and_then(Value::as_str) == Some(kind.label()))
             .filter_map(|row| row.get("audioOutputFormats")?.as_int().filter(|bits| *bits >= 0))
-            .fold(0, |mask, bits| mask | bits);
-        if mask & kind.format() != 0 { Some(Self::Opus) }
-        else if kind == Kind::Navigation && mask & Self::Eld.mask(kind) != 0 { Some(Self::Eld) }
+            .fold(0, |mask, bits| mask | bits)
+    }
+
+    fn select(info: &Value, kind: Kind) -> Option<Self> {
+        let mask = Self::declared_mask(info, kind);
+        if kind == Kind::Navigation && mask & Self::Eld.mask(kind) != 0 { Some(Self::Eld) }
+        else if mask & kind.format() != 0 { Some(Self::Opus) }
+        else if kind == Kind::Speech && mask & Self::SpeechPcm.mask(kind) != 0 { Some(Self::SpeechPcm) }
         else { None }
     }
 }
 pub fn supports(info: &Value, kind: Kind) -> bool { Codec::select(info, kind).is_some() }
+#[derive(Clone, Copy)]
 pub(crate) struct NavigationWriteChecks<'a> {
     pub(crate) setup: CheckedWrite<'a>,
     pub(crate) duck: CheckedWrite<'a>,
@@ -385,37 +406,47 @@ pub(crate) async fn open(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvid
     info:&Value,kind:Kind,checks:Option<NavigationWriteChecks<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64,Option<PendingDuck>),OpenError> {
     open_at(control,factory,&params.car_ip,params.airplay_port,shared,info,kind,checks,restore,cancel).await
 }
-fn latency_ms(info:&Value,kind:Kind, codec: Codec)->Option<i64> {
-    let compression = match codec { Codec::Opus => 32, Codec::Eld => 8 };
+fn latency_ms(info:&Value,kind:Kind, codec: Codec)->i64 {
     crate::airplay::output_audio_latency_ms(info, kind.stream_type(), kind.label(),
-        [i64::from(kind.rate()), 16, 1, compression], true)
-        .or((kind == Kind::Speech).then_some(0))
+        [i64::from(kind.rate()), 16, 1, codec.compression()], true)
+        .unwrap_or(if kind == Kind::Navigation { DEFAULT_NAVIGATION_LATENCY_MS } else { 0 })
 }
-fn box_navigation_latency_ms(info: &Value) -> Option<i64> {
+
+const DEFAULT_NAVIGATION_LATENCY_MS: i64 = 80;
+
+fn box_navigation_latency_ms(info: &Value, codec: Codec) -> i64 {
     // xiap2 parseAudioFormats: the last matching output latency wins.
     // AltAudio rounds up to milliseconds and uses 80–350 ms for Opus/ELD.
     let micros = info.get("audioLatencies").and_then(Value::as_array).and_then(|rows| {
         rows.iter().rev().find_map(|row| {
-            if !matches!(row.get("type").and_then(Value::as_int), Some(0 | 101))
+            if ["type", "streamType"].into_iter().any(|key|
+                    row.get(key).is_some_and(|v| !matches!(v.as_int(), Some(0 | 101))))
                 || !row.get("audioType").is_none_or(|v| matches!(v.as_str(), Some("" | "default")))
-                || [("sr", 48_000), ("ss", 16), ("ch", 1)].into_iter().any(|(key, expected)|
+                || [("sr", 48_000), ("ss", 16), ("ch", 1), ("ct", codec.compression())].into_iter().any(|(key, expected)|
                     row.get(key).is_some_and(|v| !v.as_int().is_some_and(|n| n == 0 || n == expected)))
             {
                 return None;
             }
             row.get("outputLatencyMicros").and_then(Value::as_int).filter(|&n| n >= 0)
         })
-    })?;
-    Some(if micros == 0 { 0 } else { (micros.saturating_add(999) / 1000).clamp(80, 350) })
+    });
+    match micros {
+        None => DEFAULT_NAVIGATION_LATENCY_MS,
+        Some(0) => 0,
+        Some(micros) => (micros.saturating_add(999) / 1000).clamp(DEFAULT_NAVIGATION_LATENCY_MS, 350),
+    }
 }
 
-fn setup(kind:Kind,codec:Codec,id:i64,latency_ms:Option<i64>)->Vec<u8> {
+fn setup(kind:Kind,codec:Codec,id:i64,latency_ms:i64)->Vec<u8> {
     let mut stream = vec![
         ("type",Value::int(kind.stream_type())),("streamConnectionID",Value::int(id)),
         ("audioFormat",Value::int(codec.mask(kind))),
         ("audioType",Value::str(kind.label())),
+        ("audioLatencyMs", Value::int(latency_ms)),
     ];
-    if let Some(latency) = latency_ms { stream.push(("audioLatencyMs", Value::int(latency))); }
+    if codec == Codec::SpeechPcm {
+        stream.push(("spf", Value::int(kind.spf() as i64)));
+    }
     bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(stream)]))]))
 }
 fn ack(reply:&RtspMessage)->Result<(),String> {
@@ -497,19 +528,48 @@ async fn duck_after_setup(control: &RtspChannel, stream_id: i64, check: Option<C
 
 async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host:&str,port:u16,shared:&[u8;32],
     info:&Value,kind:Kind,checks:Option<NavigationWriteChecks<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64,Option<PendingDuck>),OpenError> {
-    let before_write = |message, withdrawn| OpenError { message, withdrawn, cleanup_confirmed: true, cleanup_state: CloseState::default() };
+    let codec = Codec::select(info, kind)
+        .ok_or_else(|| OpenError::before_write(format!("{} output format unsupported", kind.label()), false))?;
+    let allow_opus_fallback = kind == Kind::Navigation && codec == Codec::Eld &&
+        Codec::declared_mask(info, kind) & Codec::Opus.mask(kind) != 0;
+    tokio::pin!(cancel);
+    let result = open_codec_at(control, factory, host, port, shared, info, kind, codec, checks, restore, allow_opus_fallback, cancel.as_mut()).await;
+    let Some(error) = result.as_ref().err().filter(|error| error.retry_opus && error.cleanup_confirmed) else { return result; };
+    tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(OpenError::before_write("navigation superseded before Opus fallback".into(), true)),
+        _ = std::future::ready(()) => {}
+    }
+    crate::emit_log(&format!("NAV-SETUP: RTSP#{} AAC-ELD unavailable; trying declared Opus: {}", control.trace_id(), error.message));
+    open_codec_at(control, factory, host, port, shared, info, kind, Codec::Opus, checks, restore, false, cancel.as_mut()).await
+}
+
+pub(crate) fn format_rejected(reply: &RtspMessage) -> bool {
+    reply.first_line.starts_with("RTSP/") && matches!(reply.status(), 400 | 415 | 451 | 461) &&
+        (reply.body.is_empty() || bplist::parse(&reply.body).is_ok_and(|body| {
+            body.as_dict().is_some() && body.get("status").is_none_or(|status| status.as_int().is_some_and(|code| code != 0))
+                && ["streams", "dataPort", "controlPort", "streamConnectionID"]
+                .into_iter().all(|key| body.get(key).is_none())
+        }))
+}
+
+async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host:&str,port:u16,shared:&[u8;32],
+    info:&Value,kind:Kind,codec:Codec,checks:Option<NavigationWriteChecks<'_>>,restore:VolumeRestore<'_>,
+    allow_opus_fallback:bool,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64,Option<PendingDuck>),OpenError> {
+    let before_write = OpenError::before_write;
     let setup_check = checks.as_ref().map(|checks| checks.setup);
-    let codec = Codec::select(info,kind).ok_or_else(|| before_write(format!("{} output format unsupported",kind.label()), false))?;
     // Verify the actual local component before ducking or allocating a receiver stream.
-    enum Encoder { Opus(crate::opus_encode::OpusEncoder), Eld(crate::navigation_eld::NavigationEncoder) }
+    enum Encoder { Opus(crate::opus_encode::OpusEncoder), Eld(crate::navigation_eld::NavigationEncoder), SpeechPcm }
     let encoder = match codec {
         Codec::Eld => Encoder::Eld(crate::navigation_eld::NavigationEncoder::new()
-            .map_err(|e| before_write(format!("navigation AAC-ELD preflight: {e}"), false))?),
+            .map_err(|e| OpenError { retry_opus: allow_opus_fallback,
+                ..before_write(format!("navigation AAC-ELD preflight: {e}"), false) })?),
         Codec::Opus => Encoder::Opus(crate::opus_encode::OpusEncoder::new(kind.rate(), kind.spf())
             .map_err(|e| before_write(format!("Opus preflight: {e}"), false))?),
+        Codec::SpeechPcm => Encoder::SpeechPcm,
     };
     let id=crate::airplay::random_positive_i64();
-    let latency_ms = if restore.box_navigation { box_navigation_latency_ms(info) } else { latency_ms(info, kind, codec) };
+    let latency_ms = if restore.box_navigation { box_navigation_latency_ms(info, codec) } else { latency_ms(info, kind, codec) };
     let body = setup(kind, codec, id, latency_ms);
     let audio_uri = crate::rtsp_uri::audio_uri(host, port);
     let uri = if restore.box_navigation { control.absolute_session_uri().unwrap_or(&audio_uri) } else { &audio_uri };
@@ -518,6 +578,7 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
             control.trace_id(), codec.mask(kind)));
     }
     let mut phone_setup_written = false;
+    let new_overlay_revision = std::sync::OnceLock::new();
     let receiver_handles_gain = kind == Kind::Navigation && !restore.phone_handles_gain;
     tokio::pin!(cancel);
     let (reply, setup_started) = if restore.phone_handles_gain {
@@ -528,10 +589,15 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
             if !restore.can_write(control.trace_id(), true) { return None; }
             let mut track = || {
                 let result = write();
-                if matches!(result, Ok(n) if n > 0) {
-                    started.store(true, Ordering::Relaxed);
+                if matches!(result, Ok(n) if n > 0) && !started.swap(true, Ordering::Relaxed) {
                     if !restore.retained_navigation {
+                        let track_revision = allow_opus_fallback && restore.restores_realtime_gain() && !restore.has_pending_restore();
                         restore.observe_overlay(control.trace_id(), restore.restores_realtime_gain());
+                        if track_revision {
+                            if let Some(revision) = restore.pending_revision(control.trace_id()) {
+                                let _ = new_overlay_revision.set(revision);
+                            }
+                        }
                     }
                 }
                 result
@@ -554,15 +620,34 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
         (control.request_plist_while("SETUP", uri, &body, Duration::from_secs(8), setup_check).await, false)
     };
     if kind == Kind::Navigation {
-        let latency = latency_ms.map_or_else(|| "omitted".into(), |value| value.to_string());
         let cseq = reply.as_ref().ok().and_then(RtspMessage::cseq);
-        crate::emit_log(&format!("NAV-SETUP: RTSP#{} navStream={id} cseq={cseq:?} setup_started={setup_started} audioFormat={:#x} audioLatencyMs={latency} monoNs={}",
+        crate::emit_log(&format!("NAV-SETUP: RTSP#{} navStream={id} cseq={cseq:?} setup_started={setup_started} audioFormat={:#x} audioLatencyMs={latency_ms} monoNs={}",
             control.trace_id(), codec.mask(kind), crate::timing::monotonic_nanos()));
     }
     let mut withdrawn = matches!(reply, Err(RequestError::Withdrawn));
     let setup_unwritten = withdrawn && !setup_started;
     if (receiver_handles_gain || restore.retained_navigation) && setup_unwritten {
         return Err(before_write(RequestError::Withdrawn.to_string(), true));
+    }
+    if allow_opus_fallback && reply.as_ref().is_ok_and(format_rejected) {
+        let status = reply.as_ref().unwrap().status();
+        // No duck command has been sent. Retire the rejected slot with the same
+        // stream-scoped ACK checks used for retained navigation before retrying.
+        let mut cleanup_state = CloseState { no_duck: true, ..CloseState::default() };
+        cleanup_state.confirm_gain_restored();
+        let cleanup = close(control, kind, &mut cleanup_state, restore.with_retained_navigation(true)).await;
+        if cleanup.is_ok() {
+            if let Some(&revision) = new_overlay_revision.get() {
+                restore.clear_revision(control.trace_id(), Some(revision));
+            }
+        }
+        return Err(OpenError {
+            message: format!("navigation AAC-ELD SETUP rejected status={status}; cleanup={cleanup:?}"),
+            withdrawn: false,
+            cleanup_confirmed: cleanup.is_ok(),
+            cleanup_state,
+            retry_opus: true,
+        });
     }
     let result: Result<AudioOut, String> = (|| {
         let reply=reply.map_err(|e|e.to_string())?;
@@ -579,11 +664,16 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
             },
             None => None,
         };
+        crate::traffic_qos::configure_audio(&data, "aux_rtp", true, control.trace_id(), id);
+        if let Some(socket) = &sync {
+            crate::traffic_qos::configure_audio(socket, "aux_rtcp", true, control.trace_id(), id);
+        }
         let key = crate::airplay::stream_key(shared,id as u64);
         let mut output = AudioOut::new(data, sync, key, kind.stream_type() as u8);
         match encoder {
             Encoder::Opus(encoder) => output.install_opus(encoder),
             Encoder::Eld(encoder) => output.navigation_eld = Some(encoder),
+            Encoder::SpeechPcm => output.install_speech_pcm(),
         }
         output.observe_d4(control.trace_id(), id, control_port.unwrap_or(0));
         Ok(output)
@@ -619,11 +709,11 @@ async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host
                 // restore. Doing the teardown here would hide it from that path.
                 return Err(OpenError { message: format!("{} SETUP failed: {error}", kind.label()),
                     withdrawn, cleanup_confirmed: false,
-                    cleanup_state });
+                    cleanup_state, retry_opus: false });
             }
             if setup_unwritten { cleanup_state.restored_after_teardown = true; }
             let cleanup=close(control,kind,&mut cleanup_state,restore).await;
-            Err(OpenError{message:format!("{} SETUP failed: {error}; cleanup={cleanup:?}",kind.label()),withdrawn,cleanup_confirmed:cleanup.is_ok(),cleanup_state})
+            Err(OpenError{message:format!("{} SETUP failed: {error}; cleanup={cleanup:?}",kind.label()),withdrawn,cleanup_confirmed:cleanup.is_ok(),cleanup_state,retry_opus:false})
         }
     }
 }
@@ -822,6 +912,55 @@ mod tests {
         let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let stream=TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();let(peer,_)=listener.accept().await.unwrap();let(r,w)=stream.into_split();let(c,_)=RtspChannel::spawn(r,w,None);(c,peer)
     }
     #[tokio::test]
+    async fn navigation_retries_declared_opus_only_after_a_confirmed_rejection_cleanup() {
+        for (cleanup_ok, superseded) in [(true, false), (false, false), (true, true)] {
+            let (control, mut peer) = channel().await;
+            let factory: Arc<dyn SocketProvider> = Arc::new(Factory { fail: false });
+            let (cancel, cancelled) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                let info = Value::dict(vec![("audioFormats", Value::array(vec![Value::dict(vec![
+                    ("type", Value::int(101)), ("audioType", Value::str("default")),
+                    ("audioOutputFormats", Value::int((1_i64 << 30) | (1_i64 << 32))),
+                ])]))]);
+                open_at(&control, &factory, "127.0.0.1", 7000, &[7; 32], &info, Kind::Navigation,
+                    None, VolumeRestore::default().with_retained_navigation(true), async { let _ = cancelled.await; }).await
+            });
+            let mut buf = Vec::new();
+            let first = next(&mut peer, &mut buf).await;
+            let body = bplist::parse(&first.body).unwrap();
+            let eld = &body.get("streams").unwrap().as_array().unwrap()[0];
+            assert_eq!(eld.get("audioFormat").and_then(Value::as_int), Some(1_i64 << 32));
+            peer.write_all(format!("RTSP/1.0 415 Unsupported Media Type\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
+                first.cseq().unwrap()).as_bytes()).await.unwrap();
+            let teardown = next(&mut peer, &mut buf).await;
+            assert!(teardown.first_line.starts_with("TEARDOWN "));
+            if superseded { cancel.send(()).unwrap(); }
+            reply(&mut peer, &teardown, (!cleanup_ok).then(|| Value::dict(vec![("dataPort", Value::int(5555))]))).await;
+            if !cleanup_ok {
+                assert!(!task.await.unwrap().err().unwrap().cleanup_confirmed);
+                continue;
+            }
+            if superseded {
+                let error = task.await.unwrap().err().unwrap();
+                assert!(error.withdrawn && error.cleanup_confirmed);
+                continue;
+            }
+            let second = next(&mut peer, &mut buf).await;
+            assert!(second.first_line.starts_with("SETUP "));
+            let body = bplist::parse(&second.body).unwrap();
+            let opus = &body.get("streams").unwrap().as_array().unwrap()[0];
+            assert_eq!(opus.get("audioFormat").and_then(Value::as_int), Some(1_i64 << 30));
+            assert_ne!(opus.get("streamConnectionID"), eld.get("streamConnectionID"));
+            reply(&mut peer, &second, Some(Value::dict(vec![("streams", Value::array(vec![
+                Value::dict(vec![("type", Value::int(101)), ("dataPort", Value::int(5555))]),
+            ]))]))).await;
+            let duck = next(&mut peer, &mut buf).await;
+            assert_eq!(bplist::parse(&duck.body).unwrap().get("type").and_then(Value::as_str), Some("duckAudio"));
+            reply(&mut peer, &duck, None).await;
+            assert_eq!(task.await.unwrap().unwrap().0.codec_name(), "OPUS");
+        }
+    }
+    #[tokio::test]
     async fn id85_recovers_an_interrupted_volume_restore_only_for_the_same_receiver() {
         let restore = VolumeRestore { after_teardown: true, receiver: Some("bt_0200000000A1"), ..VolumeRestore::default() };
         let (old, old_peer) = channel().await;
@@ -1015,6 +1154,17 @@ mod tests {
         let _ = opening.await;
     }
     #[test]
+    fn box_navigation_latency_matches_the_selected_compression() {
+        let row = |compression, micros| Value::dict(vec![
+            ("type", Value::int(101)), ("audioType", Value::str("default")),
+            ("ct", Value::int(compression)), ("outputLatencyMicros", Value::int(micros)),
+        ]);
+        let receiver = Value::dict(vec![("audioLatencies", Value::array(vec![row(32, 160_000), row(8, 90_000)]))]);
+        assert_eq!(box_navigation_latency_ms(&receiver, Codec::Opus), 160);
+        assert_eq!(box_navigation_latency_ms(&receiver, Codec::Eld), 90);
+    }
+
+    #[test]
     fn bmw_box_alt_audio_latency_uses_matching_output_rows_and_box_limits() {
         let row = |stream, channels, micros| Value::dict(vec![
             ("type", Value::int(stream)), ("audioType", Value::str("default")),
@@ -1022,23 +1172,23 @@ mod tests {
             ("outputLatencyMicros", Value::int(micros)),
         ]);
         let info = |rows| Value::dict(vec![("audioLatencies", Value::array(rows))]);
-        assert_eq!(box_navigation_latency_ms(&info(vec![])), None);
-        assert_eq!(box_navigation_latency_ms(&info(vec![row(101, 1, 0)])), Some(0));
-        assert_eq!(box_navigation_latency_ms(&info(vec![row(101, 1, 34_999)])), Some(80));
-        assert_eq!(box_navigation_latency_ms(&info(vec![row(101, 1, 888_888)])), Some(350));
+        assert_eq!(box_navigation_latency_ms(&info(vec![]), Codec::Opus), 80);
+        assert_eq!(box_navigation_latency_ms(&info(vec![row(101, 1, 0)]), Codec::Opus), 0);
+        assert_eq!(box_navigation_latency_ms(&info(vec![row(101, 1, 34_999)]), Codec::Opus), 80);
+        assert_eq!(box_navigation_latency_ms(&info(vec![row(101, 1, 888_888)]), Codec::Opus), 350);
         assert_eq!(box_navigation_latency_ms(&info(vec![
             row(101, 1, 95_000), row(0, 0, 123_001), row(101, 2, 180_000), row(102, 1, 240_000),
-        ])), Some(124));
+        ]), Codec::Opus), 124);
     }
 
     #[test]
-    fn navigation_accepts_only_declared_eld_mono_output_and_prefers_opus() {
+    fn navigation_prefers_declared_eld_mono_output() {
         let row = |stream, label, field, mask| Value::dict(vec![
             ("type", Value::int(stream)), ("audioType", Value::str(label)), (field, Value::int(mask))]);
         let info = |rows| Value::dict(vec![("audioFormats", Value::array(rows))]);
         let mask = 1_i64 << 32;
         let nav = |bits| row(101, "default", "audioOutputFormats", bits);
-        for (rows, expected) in [(vec![nav(mask)], mask), (vec![nav(mask), nav(1<<30)], 1<<30)] {
+        for (rows, expected) in [(vec![nav(mask)], mask), (vec![nav(1<<30), nav(mask)], mask), (vec![nav(1<<30)], 1<<30)] {
             let receiver = info(rows);
             assert!(supports(&receiver, Kind::Navigation));
             let codec = Codec::select(&receiver, Kind::Navigation).unwrap();
@@ -1079,18 +1229,19 @@ mod tests {
         let info=Value::dict(vec![("audioLatencies",Value::array(vec![
             entry(101,"default","outputLatencyMicros",98000),entry(100,"speechRecognition","inputLatencyMicros",98000),
             entry(100,"speechRecognition","outputLatencyMicros",72555)]))]);
-        assert_eq!(latency_ms(&info,Kind::Speech,Codec::Opus),Some(72));assert_eq!(latency_ms(&info,Kind::Navigation,Codec::Opus),Some(98));
-        assert_eq!(latency_ms(&Value::dict(vec![]),Kind::Speech,Codec::Opus),Some(0));
+        assert_eq!(latency_ms(&info,Kind::Speech,Codec::Opus),72);assert_eq!(latency_ms(&info,Kind::Navigation,Codec::Opus),98);
+        assert_eq!(latency_ms(&Value::dict(vec![]),Kind::Speech,Codec::Opus),0);
     }
     #[test]
-    fn navigation_setup_omits_missing_latency_but_keeps_explicit_zero() {
+    fn navigation_setup_uses_wireless_default_but_keeps_explicit_zero() {
         for (rows, expected) in [
-            (vec![], None),
-            (vec![Value::dict(vec![("type", Value::int(102)), ("outputLatencyMicros", Value::int(123_000))])], None),
+            (vec![], Some(80)),
+            (vec![Value::dict(vec![("type", Value::int(102)), ("outputLatencyMicros", Value::int(123_000))])], Some(80)),
+            (vec![Value::dict(vec![("type", Value::int(101)), ("ct", Value::int(8)), ("outputLatencyMicros", Value::int(123_000))])], Some(80)),
             (vec![Value::dict(vec![("type", Value::int(101)), ("outputLatencyMicros", Value::int(0))])], Some(0)),
         ] {
             let receiver = Value::dict(vec![("audioLatencies", Value::array(rows))]);
-            for latency in [latency_ms(&receiver, Kind::Navigation, Codec::Opus), box_navigation_latency_ms(&receiver)] {
+            for latency in [latency_ms(&receiver, Kind::Navigation, Codec::Opus), box_navigation_latency_ms(&receiver, Codec::Opus)] {
                 let body = bplist::parse(&setup(Kind::Navigation, Codec::Opus, 42, latency)).unwrap();
                 let stream = &body.get("streams").unwrap().as_array().unwrap()[0];
                 assert_eq!(stream.get("audioLatencyMs").and_then(Value::as_int), expected);

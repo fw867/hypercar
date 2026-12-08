@@ -6,6 +6,7 @@ import java.util.Base64
 /** A successful session's AP is a join hint for the same receiver and exact SSID. */
 internal object CarWifiApMemory {
     data class AccessPoint(val bssid: String, val frequency: Int?)
+    data class StatusStation(val ssid: String, val address: String, val ap: AccessPoint)
 
     fun key(receiver: String?, ssid: String): String? {
         val car = PairingEvidence.receiverKey(receiver) ?: return null
@@ -28,8 +29,10 @@ internal object CarWifiApMemory {
     fun encode(ap: AccessPoint): String = ap.frequency?.let { "${ap.bssid}|$it" } ?: ap.bssid
 
     /** Shell WifiInfo can describe another STA: match the exact SSID and a unique local address. */
-    fun recordFromStatus(status: String, localAddresses: Set<String>, expectedSsid: String): AccessPoint? {
-        if (localAddresses.isEmpty()) return null
+    fun recordFromStatus(status: String, localAddresses: Set<String>, expectedSsid: String): AccessPoint? =
+        stationsFromStatus(status).filter { it.ssid == expectedSsid && it.address in localAddresses }.singleOrNull()?.ap
+
+    fun stationsFromStatus(status: String): List<StatusStation> {
         val quoted = Regex("\"(?:\\\\.|[^\"\\\\])*\"")
         val ip = Regex("(?:^|,\\s*)IP:\\s*/?([^,\\s]+)(?=,|$)")
         val completed = Regex("(?:^|,\\s*)Supplicant state:\\s*COMPLETED(?=,|$)")
@@ -38,12 +41,14 @@ internal object CarWifiApMemory {
         return status.lineSequence().filter { it.startsWith(header) }.mapNotNull { line ->
             val fieldsWithSsid = line.removePrefix(header)
             val name = quoted.matchAt(fieldsWithSsid, 0) ?: return@mapNotNull null
-            if (name.value.removeSurrounding("\"") != expectedSsid || fieldsWithSsid.getOrNull(name.range.last + 1) != ',')
-                return@mapNotNull null
+            val ssid = CarWifiPolicy.visibleSsid(name.value.removeSurrounding("\"")) ?: return@mapNotNull null
+            if (fieldsWithSsid.getOrNull(name.range.last + 1) != ',') return@mapNotNull null
             val fields = quoted.replace(fieldsWithSsid.substring(name.range.last + 1), "")
             val address = ip.findAll(fields).toList().singleOrNull()?.groupValues?.get(1)
-            if (address !in localAddresses || !completed.containsMatchIn(fields)) null
-            else observed(CarNetworkReuse.parseBssid(line), frequency.findAll(fields).singleOrNull()?.groupValues?.get(1)?.toIntOrNull())
-        }.toList().singleOrNull()
+            if (address == null || !completed.containsMatchIn(fields)) return@mapNotNull null
+            val ap = observed(CarNetworkReuse.parseBssid(line),
+                frequency.findAll(fields).singleOrNull()?.groupValues?.get(1)?.toIntOrNull()) ?: return@mapNotNull null
+            StatusStation(ssid, address, ap)
+        }.toList()
     }
 }

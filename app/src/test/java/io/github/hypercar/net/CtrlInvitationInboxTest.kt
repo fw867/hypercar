@@ -47,6 +47,18 @@ class CtrlInvitationInboxTest {
             pool.shutdownNow()
         }
     }
+    @Test fun radioObservationRevokesAnAckOnlyWhenItInvalidatesTheCurrentProof() {
+        val gate = CtrlAckGate()
+        val listener = gate.generation()
+        assertFalse(gate.revokeIf({ false }) { error("stale observation revoked the current proof") })
+        assertEquals(1, gate.write(listener, { true }) { 1 })
+
+        var revoked = false
+        assertTrue(gate.revokeIf({ true }) { revoked = true })
+        assertTrue(revoked)
+        assertNull(gate.write(listener, { true }) { error("old proof wrote an ACK") })
+    }
+
     @Test fun replacingTheListenerOnTheSameNetworkRetiresItsOpenAcknowledgement() {
         val inbox = CtrlInvitationInbox<String, String, String> { _, _ -> fail("retired invite published") }
         val old = checkNotNull(inbox.select("wifi"))

@@ -23,6 +23,7 @@ import io.github.hypercar.ui.theme.TextSecondary
 fun InfoRow(
     label: String,
     value: String,
+    emphasizeClick: Boolean = true,
     onClick: (() -> Unit)? = null,
 ) {
     Row(
@@ -41,7 +42,7 @@ fun InfoRow(
         Text(
             text = value,
             style = MaterialTheme.typography.bodySmall,
-            color = if (onClick != null) ElectricCyan else TextPrimary,
+            color = if (onClick != null && emphasizeClick) ElectricCyan else TextPrimary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

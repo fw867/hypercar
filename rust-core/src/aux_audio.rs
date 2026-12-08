@@ -394,6 +394,21 @@ impl Input {
     pub(crate) fn observe_phone_playback(&self, playing: bool, at: std::time::Instant) {
         self.update_realtime_playback(at, !playing, false, false);
     }
+    pub(crate) fn playback_boundary(&self, at: Instant) -> Option<u64> {
+        let mut generation = None;
+        self.realtime_playback.send_if_modified(|state| {
+            if state.at.is_some_and(|previous| at < previous) { return false; }
+            state.at = Some(at);
+            state.flush_generation = state.flush_generation.wrapping_add(1);
+            generation = Some(state.flush_generation);
+            true
+        });
+        generation
+    }
+    pub(crate) fn boundary_guard(&self, generation: u64) -> Option<watch::Ref<'_, RealtimePlayback>> {
+        let state = self.realtime_playback.borrow();
+        (state.flush_generation == generation).then_some(state)
+    }
     fn update_realtime_playback(&self, at: std::time::Instant, stopped: bool, retry_while_playing: bool, restarted: bool) {
         self.realtime_playback.send_if_modified(|state| {
             if state.at.is_some_and(|previous| at < previous || (at == previous && state.stopped && !stopped)) {
@@ -715,7 +730,7 @@ impl Controller {
                         changed = requests.changed() => if changed.is_err() { return; },
                     }
                     let Some(cut) = *requests.borrow_and_update() else { continue; };
-                    if last_confirmed.is_some_and(|(stream, at)| stream == cut.stream &&
+                    if !cut.playback_boundary && last_confirmed.is_some_and(|(stream, at)| stream == cut.stream &&
                         cut.issued.saturating_duration_since(at) < Duration::from_secs(10)) { continue; }
                     let Ok(transition) = stopping.main_transition.try_lock() else { continue; };
                     if transition.call_media_paused || input.without_aux_audio(&allocated, || ()).is_none() { continue; }
@@ -733,7 +748,8 @@ impl Controller {
                                 source.target.rtsp == cut.stream.rtsp && source.target.stream_id == cut.stream.stream_id &&
                                 source.target.stream_type == 102 && source.position.strong_count() != 0);
                         if !current { return None; }
-                        let _playback = input.flush_playback_guard(cut.playback_generation)?;
+                        let _playback = if cut.playback_boundary { input.boundary_guard(cut.playback_generation) }
+                            else { input.flush_playback_guard(cut.playback_generation) }?;
                         input.without_aux_audio(&allocated, write)
                     };
                     let result = session.control.flush_realtime_audio(cut, &check).await;
@@ -745,7 +761,10 @@ impl Controller {
                     crate::emit_log(&format!("AAC-REALTIME-FLUSH: RTSP#{} streamConnectionID={} monoNs={} seq={} rtptime={} status={:?} confirmed={ack}",
                         cut.stream.rtsp, cut.stream.stream_id, crate::timing::monotonic_nanos(), cut.seq, cut.ts,
                         result.as_ref().ok().map(|reply| reply.status())));
-                    if !ack { return; }
+                    if !ack {
+                        if cut.playback_boundary { continue; }
+                        return;
+                    }
                     last_confirmed = Some((cut.stream, Instant::now()));
                     input.realtime_flush_ack.send_replace(Some(cut));
                 }
@@ -1723,6 +1742,9 @@ impl Session {
         const SHARED_CLEANUP_ATTEMPTS: u32 = 3;
         let (_armed, mut rx) = trigger.arm();
         let input = InputStream::Shared(format);
+        let independent = mic_probe::independent_format(&self.info).map(InputStream::Independent);
+        let capture = mic_probe::InputSession { control: &self.control, factory: self.factory.as_ref(),
+            shared: &self.shared, host: &self.params.car_ip, port: self.params.airplay_port };
         let learn_sender_port = crate::airplay::is_diplay_receiver(&self.info);
         crate::emit_log(&format!("MIC-PROBE: armed declared shared type100 {format:?}; waiting for an explicit capture request"));
         let mut cleanup = Cleanup::default();
@@ -1732,6 +1754,7 @@ impl Session {
         let mut retry_at = tokio::time::Instant::now();
         let mut media_epoch = mix_input.media_epoch.load(Ordering::Acquire);
         let mut awaiting_capture = None;
+        let mut shared_fallback_for = None;
         loop {
             if stop.requested.load(Ordering::Acquire) || self.control.is_closed() { break; }
             let generation = *rx.borrow_and_update();
@@ -1790,6 +1813,22 @@ impl Session {
                 tokio::select! { biased; _ = stop.wait() => break, change = rx.changed() => if change.is_err() { break; } }
                 continue;
             };
+            if let Some(independent) = independent.filter(|_| shared_fallback_for != Some(generation)) {
+                use mic_probe::IndependentResult;
+                match capture.capture_independent(independent, &mut rx, stop.wait(), &trigger, generation).await {
+                    IndependentResult::Refused if trigger.generation() == generation && !stop.requested.load(Ordering::Acquire) => {
+                        shared_fallback_for = Some(generation);
+                        awaiting_capture = None;
+                        crate::emit_log("MIC-PROBE: type107 refused and retired; trying declared shared type100");
+                    }
+                    IndependentResult::CleanupUnconfirmed | IndependentResult::Stopped => break,
+                    _ => {
+                        handled = generation;
+                        trigger.finish(generation);
+                    }
+                }
+                continue;
+            }
             let transition = tokio::select! {
                 biased;
                 _ = stop.wait() => break,
@@ -1828,9 +1867,8 @@ impl Session {
                     return Err("capture superseded after recognition grant".into());
                 }
                 self.pause_main(commands, &mut cleanup, true).await?;
-                let capture = mic_probe::InputSession { control: &self.control, factory: self.factory.as_ref(),
-                    shared: &self.shared, host: &self.params.car_ip, port: self.params.airplay_port };
-                capture.sample(input, &mut rx, stop.wait(), &trigger, generation, Duration::from_secs(20), learn_sender_port, valid, |id| {
+                capture.sample(input, &mut rx, stop.wait(), &trigger, generation, Duration::from_secs(20), learn_sender_port, valid, |event| {
+                    let id = match event { mic_probe::Allocation::Proposed(id) => Some(id), mic_probe::Allocation::Refused => None };
                     allocated[index(Kind::Speech)].store(id.is_some(), Ordering::Release);
                     cleanup.shared_input = id.map(|id| (input, id));
                 }).await
