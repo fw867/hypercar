@@ -113,13 +113,19 @@ pub(crate) struct ReceiverAudioReturn {
     pub requires_claim: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HidScreenGrant {
+    pub ownership: u64,
+    pub configuration: u64,
+}
+
 /// 一条已解析的 RTSP 消息（请求或应答）。
 #[derive(Debug, Clone)]
 pub struct RtspMessage {
     /// Local monotonic time when the complete message was parsed, before CSeq dispatch.
     pub received_at: std::time::Instant,
-    /// Local screen grant observed when the event reader accepted a HID report.
-    pub(crate) hid_screen_grant: Option<u64>,
+    /// Ownership and configuration observed when the event reader accepted a HID report.
+    pub(crate) hid_screen_grant: Option<HidScreenGrant>,
     /// Local recovery token, delivered only after the release response is written.
     pub(crate) main_audio_return: Option<ReceiverAudioReturn>,
     /// 应答："RTSP/1.0 200 OK"；请求："POST /command RTSP/1.0"。

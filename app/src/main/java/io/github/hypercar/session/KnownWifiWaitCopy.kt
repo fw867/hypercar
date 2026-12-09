@@ -15,6 +15,14 @@ internal object KnownWifiWaitCopy {
     /** Negotiating step while Mercedes is still waiting for this round's 0x4301. */
     const val ENDPOINT_STEP = "等待车机这轮 iAP2 的 0x4301"
 
+    fun invitationStep(wifiFailure: String?, defaultStep: String): String =
+        wifiFailure?.let { "等待车机新邀请：$it" } ?: defaultStep
+
+    fun invitationTimeout(wifiFailure: String?): String {
+        val timeout = "同车 Wi-Fi 恢复等待邀请超时"
+        return wifiFailure?.let { "$timeout：$it" } ?: timeout
+    }
+
     fun waitsForHeadUnitEndpoint(profileId: String?): Boolean =
         profileId == HeadUnitProfiles.MERCEDES_MBUX.id
 

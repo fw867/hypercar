@@ -49,11 +49,14 @@ pub struct Pipeline {
     pub video_format: Option<VideoFormat>,
     /// Processing used by the latest frame written on the current main connection.
     pub video_output_mode: Option<VideoOutputMode>,
+    pub video_projection_failed: bool,
     /// Dimensions in the current sender's last successfully written VideoConfig header.
     #[serde(skip)]
     pub screen_config_size: Option<(u32,u32)>,
     #[serde(skip)]
     pub viewport_projection: Option<crate::display_layout::ViewportProjection>,
+    #[serde(skip)]
+    pub viewport_revision: u64,
     #[serde(skip)]
     pub viewport_presented: Option<crate::display_layout::Rect>,
     #[serde(skip)]
@@ -167,8 +170,14 @@ impl Pipeline {
         }
     }
 
+    pub(crate) fn withdraw_viewport(&mut self) {
+        if self.viewport_presented.take().is_some() {
+            self.screen_config_generation = self.screen_config_generation.wrapping_add(1);
+        }
+    }
+
     pub fn new() -> Self {
-        Self { keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, video_output_mode:None, screen_config_size:None, viewport_projection:None, viewport_presented:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
+        Self { keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, video_output_mode:None, video_projection_failed:false, screen_config_size:None, viewport_projection:None, viewport_revision:0, viewport_presented:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
             screen_setup_accepted:false,video_channel_ready:false,wifi_id:0,
             wifi_iap2:"WAIT_SESSION".into(),screen_owned:None,video_stream:"WAIT_SETUP".into(),
             video_source_units:0,video_frames_written:0,main_video_connection:None,main_video_clock:None,main_video_projection_trace:None,audio_ready:false,audio_codec:String::new(),main_audio_stream_type:None,

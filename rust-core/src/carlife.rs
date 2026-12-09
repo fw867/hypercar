@@ -1575,11 +1575,32 @@ mod input_lease_tests {
 
     #[tokio::test]
     async fn carwith_writer_discards_a_queued_click_and_cancels_a_sent_down_after_screen_return() {
+        check_carwith_writer_retires_old_touch(false).await;
+    }
+
+    #[tokio::test]
+    async fn carwith_writer_discards_a_queued_click_and_cancels_a_sent_down_after_viewport_change() {
+        check_carwith_writer_retires_old_touch(true).await;
+    }
+
+    async fn check_carwith_writer_retires_old_touch(viewport_change: bool) {
         use crate::bplist::Value;
         let (hub, mut rx) = hub();
         let modes = Arc::new(Mutex::new(crate::modes::Modes::initial()));
-        let stamp = || TouchGrant::new(&modes, modes.lock().screen_grant_generation());
+        let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+        pipeline.lock().set_screen_config_size(Some((1920, 560)));
+        let stamp = || {
+            let grant = TouchGrant::new(&modes, modes.lock().screen_grant_generation());
+            if viewport_change { grant.with_screen_config(&pipeline, pipeline.lock().screen_config_generation) }
+            else { grant }
+        };
         let handover = || {
+            if viewport_change {
+                let mut screen = pipeline.lock();
+                screen.set_screen_config_size(None);
+                screen.set_screen_config_size(Some((1920, 560)));
+                return;
+            }
             let mut state = modes.lock();
             let borrow = Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
                 ("resourceID", Value::int(1)), ("transferType", Value::int(3)),

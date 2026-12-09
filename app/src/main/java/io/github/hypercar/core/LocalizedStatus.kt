@@ -5,6 +5,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import io.github.hypercar.R
+import io.github.hypercar.net.CarWifiFailure
 import io.github.hypercar.yadea.YadeaInstrumentNetwork
 
 @Composable
@@ -189,6 +190,21 @@ private fun String.exactStatus(strings: StatusStrings): String? {
         "系统 Wi‑Fi 直连服务响应超时，请重试" -> R.string.status_wifi_service_timeout
         "没有匹配本车且可绑定的有效网络" -> R.string.status_no_network
         "没有匹配本车的有效网络" -> R.string.status_no_matching_network
+        CarWifiFailure.BIND_REFUSED.message -> R.string.status_car_hotspot_bind_refused
+        CarWifiFailure.BIND_EXCEPTION.message -> R.string.status_car_hotspot_bind_exception
+        CarWifiFailure.CHECK_EXCEPTION.message -> R.string.status_car_hotspot_check_exception
+        CarWifiFailure.CAPABILITIES_UNAVAILABLE.message -> R.string.status_car_hotspot_network_details
+        CarWifiFailure.NOT_WIFI.message -> R.string.status_car_hotspot_not_wifi
+        CarWifiFailure.AP_MISMATCH.message -> R.string.status_car_hotspot_ap_mismatch
+        CarWifiFailure.UNVERIFIED_NETWORK.message -> R.string.status_car_hotspot_unverified
+        CarWifiFailure.NO_USABLE_ADDRESS.message -> R.string.status_car_hotspot_no_usable_address
+        CarWifiFailure.NO_INVITATION_ROUTE.message -> R.string.status_car_hotspot_no_invitation_route
+        CarWifiFailure.ACCESS_POINT_NOT_FOUND.message -> R.string.status_car_hotspot_not_found
+        CarWifiFailure.ACCESS_POINT_NO_RESPONSE.message -> R.string.status_car_hotspot_no_response
+        CarWifiFailure.ASSOCIATION_FAILED.message -> R.string.status_car_hotspot_association_failed
+        CarWifiFailure.AUTHENTICATION_FAILED.message -> R.string.status_car_hotspot_authentication_failed
+        CarWifiFailure.IP_PROVISIONING_FAILED.message -> R.string.status_car_hotspot_ip_provisioning_failed
+        CarWifiFailure.USER_REJECTED.message -> R.string.status_car_hotspot_user_reject
         "系统未找到车机" -> R.string.status_receiver_not_found
         "Wi‑Fi 直连清理期限已过或通道已关闭" -> R.string.status_wifi_cleanup
         "热点密码不足 8 位，无法按 WPA2 入网" -> R.string.status_wifi_password
@@ -274,6 +290,8 @@ private val statusTemplates = listOf(
     StatusTemplate("会话异常: ", "", R.string.status_session_error, localizedArgument = true),
     StatusTemplate("车机热点入网失败：", "", R.string.status_car_wifi_error, localizedArgument = true),
     StatusTemplate("车机热点重新入网失败：", "", R.string.status_car_rejoin_error, localizedArgument = true),
+    StatusTemplate("等待车机新邀请：", "", R.string.status_waiting_for_invitation_after_wifi_failure, localizedArgument = true),
+    StatusTemplate("同车 Wi-Fi 恢复等待邀请超时：", "", R.string.status_wifi_invite_timeout_with_failure, localizedArgument = true),
     StatusTemplate("无法打开系统确认：", "", R.string.status_system_confirm),
     StatusTemplate("关联未完成：", "", R.string.status_association_incomplete, localizedArgument = true),
     StatusTemplate("无法关联车机：", "", R.string.status_association_failed),

@@ -101,9 +101,12 @@ class WifiApRetryTest {
         denied.record("authentication")
         denied.record("unknown")
         assertFalse(denied.submit { fail("fallback after authentication failure"); true })
+        assertEquals(CarWifiFailure.AUTHENTICATION_FAILED.message, SpecifierJoinFailure.reported(denied.blockedByStage()))
         val accepted = WifiApRetry.FallbackDecision()
         accepted.record("ap_not_found")
         assertTrue(accepted.submit { true })
+        accepted.record("authentication")
+        assertNull(accepted.blockedByStage())
         assertFalse(accepted.submit { fail("fallback submitted twice"); true })
     }
 
@@ -115,6 +118,7 @@ class WifiApRetryTest {
         decision.record("user_reject")
         decision.record("ap_not_found")
         assertFalse(decision.submit(requireMissingAp = true) { fail("submitted after user rejection"); true })
+        assertEquals(CarWifiFailure.USER_REJECTED.message, SpecifierJoinFailure.reported(decision.blockedByStage()))
     }
 
     @Test fun channelChangeWhileFallbackAdmissionSuspendsPreventsTheSecondRequest() = runTest {
@@ -204,6 +208,27 @@ class WifiApRetryTest {
             null
         })
         assertEquals(1, calls)
+    }
+
+    @Test fun scannedApFallbackKeepsObservingThePreviousRequestUntilSubmission() = runTest {
+        val failure = WifiApRetry.FallbackDecision()
+        var requests = 0
+        val result = WifiApRetry.join(history, 60_000, { true }, { false }, protocolFrequency = 5320,
+            now = { testScheduler.currentTime }) { target, budget ->
+            if (target.source == "iap2") {
+                assertTrue(budget.watchHintFailure)
+                requests++
+                null
+            } else {
+                assertEquals("scan", target.source)
+                assertFalse(budget.watchHintFailure)
+                assertTrue(failure.observingFailure())
+                failure.record("authentication")
+                if (failure.submit { requests++; true }) "scanned AP" else null
+            }
+        }
+        assertNull(result)
+        assertEquals(1, requests)
     }
 
     @Test fun failedCarChannelRequestRetriesTheScannedAp() = runTest {

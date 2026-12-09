@@ -45,6 +45,7 @@ data class PipelineDiagnostics(
     val videoTcpEvidence: String? = null,
     val displayMaxFps: Int? = null,
     private val videoOutputMode: VideoOutputMode? = null,
+    val videoProjectionFailed: Boolean = false,
 ) {
     internal fun canReplace(previous: PipelineDiagnostics): Boolean =
         generation > previous.generation || (generation == previous.generation &&
@@ -149,6 +150,7 @@ data class PipelineDiagnostics(
                 displaySize = display?.let { resolution(it.optInt(0), it.optInt(1)) },
                 displayMaxFps = j.number("display_max_fps")?.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt(),
                 videoFormat = format,
+                videoProjectionFailed = j.optBoolean("video_projection_failed"),
                 videoOutputMode = when (j.optString("video_output_mode")) {
                     "passthrough" -> VideoOutputMode.PASSTHROUGH
                     "transcoded" -> VideoOutputMode.TRANSCODED

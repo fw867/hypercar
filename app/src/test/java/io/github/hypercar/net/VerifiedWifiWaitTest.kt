@@ -10,6 +10,18 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VerifiedWifiWaitTest {
+    @Test fun frameworkFailureCanArriveAfterUnavailableWithinTheSameRequest() = runTest {
+        val failed = SpecifierJoinFailure.Evidence()
+        val next = SpecifierJoinFailure.Evidence()
+        launch {
+            delay(80)
+            failed.record(7)
+        }
+        assertEquals(7, failed.awaitAfterUnavailable())
+        assertEquals(80L, testScheduler.currentTime)
+        assertNull(next.awaitAfterUnavailable())
+        assertEquals(280L, testScheduler.currentTime)
+    }
     @Test fun associationStartingDuringTheGracePeriodKeepsTheOriginalRequest() = runTest {
         val now = { testScheduler.currentTime }
         val result = VerifiedWifiWait.awaitCallback(60_000, now, { true }, poll = {

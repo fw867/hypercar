@@ -48,11 +48,18 @@ object MapPreview {
                                     val deferredCardLayout: Boolean = false,
                                     val cardFirstFrame: CardFirstFrame? = null)
 
-    internal class CardFirstFrame(val trace: MainScreenFirstFrame, val routeStartedAtMs: Long) {
-        @Volatile var atMs = 0L
-        // Only the session monitor reports these. Keep the first late callback after the timeout.
-        var timeoutReported = false
-        var frameReported = false
+    internal class CardFirstFrame(val trace: MainScreenFirstFrame, val routeStartedAtMs: Long, val deferred: Boolean) {
+        private val evidence = MapCardFirstFrameEvidence(routeStartedAtMs)
+
+        fun attached(id: Int) = report(evidence.attached(id))
+        fun frame(atMs: Long) = report(evidence.frame(atMs))
+        fun timeout(nowMs: Long) = report(evidence.timeout(nowMs))
+
+        private fun report(event: MapCardFirstFrameEvidence.Observation?) {
+            event ?: return
+            trace.log("map_card_frame", "mapDisplay=${event.displayId} routeStartedUptimeMs=$routeStartedAtMs deferredLayout=$deferred " +
+                "firstSurfaceUptimeMs=${event.atMs ?: "unknown"} result=${event.result}")
+        }
     }
 
     @Volatile private var mapDisplay = ProjectionDisplay(-1, -1)
@@ -75,7 +82,7 @@ object MapPreview {
     private var stopped = true
     private var carMode = false
     private var presentation: MapPresentation? = null
-    private var nextCardTrace: MainScreenFirstFrame? = null
+    private val cardTrace = MapCardFirstFrameTrace<MainScreenFirstFrame>()
     private val cardInput = MapCardInputState()
     private val instrumentMap = InstrumentMapSource()
 
@@ -97,7 +104,7 @@ object MapPreview {
         val probe = card.firstFrame
         val now = SystemClock.uptimeMillis()
         card.lastFrameAtMs = now
-        if (probe != null && probe.atMs == 0L) probe.atMs = now
+        if (target === card && visibleTarget === card && card.firstFrame === probe) probe?.frame(now)
     }
 
     internal fun acquireInstrumentMapWrite(binding: InstrumentMapSource.Binding): Long = instrumentMap.tryAcquire(binding)
@@ -268,7 +275,7 @@ object MapPreview {
         }
         mapDisplay = ProjectionDisplay(ticket, retainedId)
         activeProvider = provider.takeIf { displayId > 0 }
-        nextCardTrace = trace
+        cardTrace.reset(trace)
         trace?.log("prepare_map", "provider=${provider?.id ?: "none"} retainedMapDisplay=$retainedId presentation=$presentation")
         HyperCarRepo.log("CARUI-PREVIEW: 重连复用检查 $result presentation=$presentation")
     }
@@ -401,9 +408,11 @@ object MapPreview {
                 currentProjectionOutput() != null
             }
             MapUnlockRecovery.Action.RESUME_TASK -> {
+                val beganAt = SystemClock.uptimeMillis()
+                val probe = if (id > 0) armCardFrame(card, beganAt, deferred = true) else null
                 val attached = if (id > 0) SpikeShell.updateDisplaySurface(id, output, 0, 0, 0) else "missing"
                 if (!canRun()) {
-                    if (sameCard() && attached.startsWith("OK")) recordDeferredCardOutput(SystemClock.uptimeMillis())
+                    if (sameCard() && attached.startsWith("OK")) recordDeferredCardOutput(beganAt, probe)
                     return@withLock false
                 }
                 if (attached.contains("missing")) {
@@ -414,7 +423,7 @@ object MapPreview {
                     }.onFailure { if (it is CancellationException) throw it }.isSuccess
                 }
                 if (!attached.startsWith("OK")) return@withLock false
-                val beganAt = SystemClock.uptimeMillis()
+                if (sameCard()) publishCardFrame(probe, reused = true)
                 val layout = presentation ?: MapPresentation.CARD
                 val restarted = if (provider == MapProvider.AMAP) {
                     val entry = if (carMode) AmapEntry.CAR_MAP else AmapEntry.PHONE_LAUNCHER
@@ -423,7 +432,7 @@ object MapPreview {
                     val result = ShizukuTools.exec(resumeMapCommand(provider, id, layout, carMode), 3_000, ::canRun)
                     result.ok && !result.err.contains("Error") && !result.out.contains("Error")
                 }
-                if (sameCard()) recordDeferredCardOutput(beganAt)
+                if (sameCard()) recordDeferredCardOutput(beganAt, probe)
                 restarted
             }
             MapUnlockRecovery.Action.OFFER_RETRY -> false
@@ -434,9 +443,21 @@ object MapPreview {
         if (native) provider.carLaunchCommand(id, layout, initial = false)
         else "am start --activity-single-top -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p ${provider.packageName} --display $id"
 
-    private fun recordDeferredCardOutput(beganAt: Long) {
+    private fun armCardFrame(card: CardTarget, beganAt: Long, deferred: Boolean): CardFirstFrame? =
+        cardTrace.forAttach(deferred)?.let { CardFirstFrame(it, beganAt, deferred) }.also { card.firstFrame = it }
+
+    private fun publishCardFrame(probe: CardFirstFrame?, reused: Boolean) {
+        val card = target
+        if (probe == null || card !== visibleTarget || card?.firstFrame !== probe ||
+            !cardTrace.attached(probe.trace, probe.deferred)) return
+        probe.trace.log("map_card_attached", "mapDisplay=$displayId reused=$reused deferredLayout=${probe.deferred}")
+        probe.attached(displayId)
+    }
+
+    private fun recordDeferredCardOutput(beganAt: Long, probe: CardFirstFrame?) {
         attachedOutput = ProjectionOutput(mapDisplay, MapPresentation.CARD, beganAt, displayAlwaysUnlocked,
-            deferredCardLayout = true)
+            deferredCardLayout = true, cardFirstFrame = probe)
+        publishCardFrame(probe, reused = true)
     }
 
     private suspend fun routeCard(output: Surface, deferLayout: Boolean, canStart: (() -> Boolean)? = null): Boolean {
@@ -450,12 +471,13 @@ object MapPreview {
             if (displayId <= 0) return false
             attachedOutput = null
             val beganAt = SystemClock.uptimeMillis()
+            val probe = armCardFrame(card, beganAt, deferred = true)
             val attached = SpikeShell.updateDisplaySurface(displayId, output, 0, 0, 0)
             if (!attached.startsWith("OK")) {
                 HyperCarRepo.log("CARUI-PREVIEW: 锁屏期间暂无法接回地图画面 $attached")
                 return false
             }
-            if (current()) recordDeferredCardOutput(beganAt)
+            if (current()) recordDeferredCardOutput(beganAt, probe)
             return current()
         }
         return runCatching { route(output, width, height, MapPresentation.CARD, canStart = ::current) }.onFailure {
@@ -468,7 +490,7 @@ object MapPreview {
 
     suspend fun suspendProjection() = lock.withLock {
         clearMapOutputs()
-        nextCardTrace = null
+        cardTrace.reset(null)
         stopped = true
         fullscreen = false
         try {
@@ -549,15 +571,11 @@ object MapPreview {
         if (activeProvider != null && activeProvider != provider) releaseMapTask()
         activeProvider = provider
         val card = target?.takeIf { nextPresentation == MapPresentation.CARD && it === visibleTarget }
-        val probe = card?.let { nextCardTrace?.let { trace -> CardFirstFrame(trace, beganAt) } }
-        if (probe != null) card?.firstFrame = probe
+        val probe = card?.let { armCardFrame(it, beganAt, deferred = false) }
         fun publishOutput(reused: Boolean) {
             attachedOutput = ProjectionOutput(mapDisplay, nextPresentation, beganAt, displayAlwaysUnlocked,
                 cardFirstFrame = probe)
-            if (probe != null) {
-                nextCardTrace = null
-                probe.trace.log("map_card_attached", "mapDisplay=$displayId reused=$reused")
-            }
+            publishCardFrame(probe, reused)
         }
         HyperCarRepo.log("MAP-SCENE: request provider=${provider.id} display=$displayId from=$presentation to=$nextPresentation size=${w}x$h carMode=$carMode fullscreen=$fullscreen")
         checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }

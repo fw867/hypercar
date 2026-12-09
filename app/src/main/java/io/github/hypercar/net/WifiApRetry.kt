@@ -15,7 +15,8 @@ internal object WifiApRetry {
         ap?.takeIf { it.frequency != null && (declaredFrequency == null || it.frequency == declaredFrequency) }
 
     data class Budget(val associationWaitMs: Long, val deadlineMillis: Long, val hintCheckMillis: Long? = null,
-        val repeatedFullScan: Boolean = false, val guardedFullScan: Boolean = false)
+        val repeatedFullScan: Boolean = false, val guardedFullScan: Boolean = false,
+        val watchHintFailure: Boolean = false)
 
     data class Target(val ap: WifiApHint?, val protocolFrequency: Int? = null, val successfulAp: CarWifiApMemory.AccessPoint? = null,
         val advertisedBssid: String? = null) {
@@ -72,7 +73,8 @@ internal object WifiApRetry {
         val hintCheck = checkAfter?.let { started + it }?.takeIf { it < deadline }
         if (!mayStartRequest()) return null
         // Android applies the requestNetwork timeout before the app can inspect STA progress.
-        attempt(first, Budget(normalWaitMs, deadline, hintCheck, guardedFullScan = guardedFullScan))?.let { return it }
+        attempt(first, Budget(normalWaitMs, deadline, hintCheck, guardedFullScan = guardedFullScan,
+            watchHintFailure = fallback != null))?.let { return it }
         // A delivered request, including one still waiting for DHCP/capabilities, belongs
         // to the Wi-Fi lifetime. Do not withdraw or replace it to retry an AP hint.
         suspend fun remainingForRetry(allowed: () -> Boolean): Long {
@@ -108,24 +110,25 @@ internal object WifiApRetry {
 
     /** A framework failure and the submission that would replace its request share one lock. */
     class FallbackDecision {
-        private var blocked = false
+        private var blockingStage: String? = null
         private var submitted = false
         private var detachedUnavailable = false
         private var missingAp = false
 
         @Synchronized fun record(stage: String) {
             if (submitted) return
-            if (!CarWifiJoinPolicy.canRetryHint(stage, timedOut = true)) blocked = true
+            if (!CarWifiJoinPolicy.canRetryHint(stage, timedOut = true)) blockingStage = stage
             if (stage != "unknown") missingAp = stage == "ap_not_found"
         }
 
         @Synchronized fun detachedUnavailable() { detachedUnavailable = true }
         @Synchronized fun observingFailure(): Boolean = !submitted
-        @Synchronized fun mayAwaitMissingAp(): Boolean = detachedUnavailable && !blocked && !submitted
+        @Synchronized fun blockedByStage(): String? = blockingStage
+        @Synchronized fun mayAwaitMissingAp(): Boolean = detachedUnavailable && blockingStage == null && !submitted
         @Synchronized fun canRepeatFullScan(): Boolean = mayAwaitMissingAp() && missingAp
 
         @Synchronized fun submit(requireMissingAp: Boolean = false, request: () -> Boolean): Boolean {
-            if (blocked || submitted || requireMissingAp && !canRepeatFullScan()) return false
+            if (blockingStage != null || submitted || requireMissingAp && !canRepeatFullScan()) return false
             return request().also { submitted = it }
         }
     }

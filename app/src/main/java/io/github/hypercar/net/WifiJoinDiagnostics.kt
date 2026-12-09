@@ -39,13 +39,17 @@ internal class WifiJoinDiagnostics(
     private val multiSta = runCatching { wifi?.isStaConcurrencyForLocalOnlyConnectionsSupported }.getOrNull()
     private var previousStation: String? = null
     private var removeListener: (() -> Unit)? = null
-    @Volatile private var failureCode: Int? = null
+    private val failureEvidence = SpecifierJoinFailure.Evidence()
     @Volatile private var sawTargetStation = false
     @Volatile private var submittedAt: Long? = null
     @Volatile private var available: Pair<Long, Long>? = null
     @Volatile private var releasedAt: Long? = null
     private var firstLoss: Pair<Long, Long>? = null
-    val failureStage: String? get() = failureCode?.let(::failureReason)
+    val failureStage: String? get() = failureEvidence.code?.let(::failureReason)
+
+    suspend fun awaitFailureAfterUnavailable() {
+        if (removeListener != null) failureEvidence.awaitAfterUnavailable()
+    }
 
     fun log(message: String, at: Long = SystemClock.elapsedRealtime()) =
         output("request_id=$id elapsed_ms=${at - started} mono_ms=$at $message")
@@ -109,7 +113,7 @@ internal class WifiJoinDiagnostics(
         val listener = WifiManager.LocalOnlyConnectionFailureListener { failed, code ->
             if (isCurrent() && failed == specifier) {
                 recordFailure(failureReason(code))
-                failureCode = code
+                failureEvidence.record(code)
                 log("framework_failure=${failureReason(code)} code=$code")
                 scanCache("framework_failure")
             }
@@ -203,7 +207,7 @@ internal class WifiJoinDiagnostics(
     fun close() {
         runCatching { removeListener?.invoke() }.onFailure { log("failure_listener_remove_error=${it.javaClass.simpleName}") }
         removeListener = null
-        failureCode?.let { log("failure_summary stage=${failureReason(it)} code=$it; framework category only, not peer rejection cause") }
+        failureEvidence.code?.let { log("failure_summary stage=${failureReason(it)} code=$it; framework category only, not peer rejection cause") }
         station()
         scanCache("end_request")
     }

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools" tools:locale="en">
     <string name="phone_brand_logo">"%1$s logo"</string>
+    <string name="phone_video_projection_failed">Unable to fit video within the receiver’s safe area. Try Self-drawn UI or lower the video frame rate, then reconnect.</string>
     <string name="phone_seconds_ago">"%1$d s ago"</string>
     <string name="phone_no_data">"No data"</string>
     <string name="phone_unknown">"Unknown"</string>

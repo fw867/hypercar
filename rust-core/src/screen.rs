@@ -159,6 +159,7 @@ pub struct ScreenSender {
     keyframe_trace: Option<Arc<keyframe::Trace>>,
     /** 是否已发过 VideoConfig（未发前丢弃视频帧，对齐参考实现）。 */
     config_sent: bool,
+    viewport_revision: u64,
     /** 当前源参数集（配置变化和分包缓存；codec切换时清空）。 */
     last_sps: Option<Vec<u8>>,
     last_pps: Option<Vec<u8>>,
@@ -217,6 +218,7 @@ impl ScreenSender {
             bytes_since_keep_alive: 0,
             keep_alive_count: 0,
             config_sent: false,
+            viewport_revision: 0,
             last_sps: None,
             last_pps: None,
             logged_first_frame: false,
@@ -308,7 +310,8 @@ impl ScreenSender {
     fn publish_format(&self, sps_size: Option<(u32,u32)>, header_size: Option<(u32,u32)>) {
         if let Some((pipeline,id)) = &self.tcp_diagnostics {
             let mut p = pipeline.lock();
-            if p.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == *id) {
+            if p.viewport_revision == self.viewport_revision &&
+                p.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == *id) {
                 p.set_screen_config_size(header_size);
                 p.video_output_mode = None;
                 p.video_format = sps_size.map(|(width,height)| crate::pipeline::VideoFormat {
@@ -316,6 +319,10 @@ impl ScreenSender {
                 });
             }
         }
+    }
+
+    pub(crate) fn set_viewport_revision(&mut self, revision: u64) {
+        self.viewport_revision = revision;
     }
     fn publish_main_video_ready(&self, ready: bool) {
         if let Some((pipeline, id)) = &self.tcp_diagnostics {
@@ -924,6 +931,26 @@ pub fn build_avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn old_viewport_configuration_cannot_restore_touch_after_a_round_trip() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        let mut sender = ScreenSender::new(client.into_split().1, ScreenCipher::ChaCha([7; 32]), 64, 48, false);
+        let pipeline = Arc::new(parking_lot::Mutex::new(crate::pipeline::Pipeline::new()));
+        sender.attach_diagnostics(pipeline.clone(), 1);
+        sender.set_viewport_revision(1);
+        pipeline.lock().viewport_revision = 3;
+        let size = Some((64, 48));
+        sender.publish_format(size, size);
+        assert!(pipeline.lock().screen_config_size.is_none());
+        sender.set_viewport_revision(3);
+        sender.reset_source();
+        assert!(!sender.config_sent);
+        sender.publish_format(size, size);
+        assert_eq!(pipeline.lock().screen_config_size, size);
+    }
 
     #[tokio::test]
     async fn instrument_config_and_idr_each_use_the_current_write_authority() {

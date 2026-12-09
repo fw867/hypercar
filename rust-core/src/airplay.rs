@@ -108,18 +108,46 @@ pub struct TouchInput {
 pub(crate) struct TouchGrant {
     modes: std::sync::Weak<Mutex<crate::modes::Modes>>,
     pub(crate) generation: u64,
+    screen_config: Option<(std::sync::Weak<Mutex<crate::pipeline::Pipeline>>, u64)>,
 }
 
 impl TouchGrant {
     pub(crate) fn new(modes: &Arc<Mutex<crate::modes::Modes>>, generation: u64) -> Self {
-        Self { modes: Arc::downgrade(modes), generation }
+        Self { modes: Arc::downgrade(modes), generation, screen_config: None }
+    }
+
+    pub(crate) fn with_screen_config(mut self, pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>, generation: u64) -> Self {
+        self.screen_config = Some((Arc::downgrade(pipeline), generation));
+        self
+    }
+
+    fn matches_mapping(&self, mapping: TouchMapping) -> bool {
+        self.screen_config.as_ref().is_none_or(|(_, generation)| *generation == mapping.config_generation)
     }
 
     pub(crate) fn same_as(&self, other: &Self) -> bool {
-        self.generation == other.generation && self.modes.ptr_eq(&other.modes)
+        self.generation == other.generation && self.modes.ptr_eq(&other.modes) &&
+            match (&self.screen_config, &other.screen_config) {
+                (Some((a, x)), Some((b, y))) => x == y && a.ptr_eq(b),
+                (None, None) => true,
+                _ => false,
+            }
     }
 
     pub(crate) fn with_current<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        self.with_screen_ownership(|| {
+            if let Some((pipeline, generation)) = &self.screen_config {
+                let pipeline = pipeline.upgrade()?;
+                let state = pipeline.lock();
+                (state.screen_config_generation == *generation && state.screen_config_size.is_some() &&
+                    (state.viewport_projection.is_none() || state.viewport_presented.is_some())).then(action)
+            } else {
+                Some(action())
+            }
+        }).flatten()
+    }
+
+    pub(crate) fn with_screen_ownership<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
         let modes = self.modes.upgrade()?;
         let current = modes.lock();
         current.can_restore_screen(self.generation).then(action)
@@ -705,7 +733,7 @@ async fn negotiate_connection(
         if !message.first_line.contains("/command") { return None; }
         let command = bplist::parse(&message.body).ok()?;
         let mut modes = reply_modes.lock();
-        capture_hid_screen_grant(message, &command, &modes);
+        capture_hid_screen_grant(message, &command, &modes, &reply_pipeline);
         if command.get("type").and_then(Value::as_str) == Some("requestUI")
             && crate::receiver_ui::main_target(&command, Some(&reply_display)) { modes.request_ui(); }
         let response = modes.response(&command, &reply_audio_generation);
@@ -3263,6 +3291,15 @@ mod display_size_tests {
 
     #[tokio::test]
     async fn queued_hid_does_not_click_after_the_event_reader_applies_a_take_and_return() {
+        check_queued_hid_after_screen_change(false).await;
+    }
+
+    #[tokio::test]
+    async fn queued_hid_does_not_click_after_the_viewport_changes_without_an_ownership_transfer() {
+        check_queued_hid_after_screen_change(true).await;
+    }
+
+    async fn check_queued_hid_after_screen_change(change_viewport: bool) {
         use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}};
 
         async fn request(peer: &mut TcpStream, cseq: i32, command: Value) {
@@ -3296,21 +3333,29 @@ mod display_size_tests {
         let (read, write) = phone.into_split();
         let modes = Arc::new(Mutex::new(crate::modes::Modes::initial()));
         modes.lock().request_ui();
+        let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+        pipeline.lock().set_screen_config_size(Some((1920, 720)));
+        let reply_pipeline = pipeline.clone();
         let reply_modes = modes.clone();
         let reply: crate::rtsp::CommandReply = Arc::new(move |message| {
             let command = bplist::parse(&message.body).ok()?;
             let mut modes = reply_modes.lock();
-            capture_hid_screen_grant(message, &command, &modes);
+            capture_hid_screen_grant(message, &command, &modes, &reply_pipeline);
             if command.get("type").and_then(Value::as_str) == Some("requestUI") { modes.request_ui(); }
             modes.response(&command, &Default::default()).map(|reply| reply.body)
         });
-        let (_event, inbound) = control.spawn_event(read, write, Some(reply.clone()), Arc::new(|_, _| {}));
+        let (_event, mut inbound) = control.spawn_event(read, write, Some(reply.clone()), Arc::new(|_, _| {}));
         let report = |pressed, x| Value::dict(vec![
             ("type", Value::str("hidSendReport")), ("hidReport", Value::Data(vec![pressed, x, 0, 100, 0])),
         ]);
         request(&mut peer, 1, report(1, 20)).await;
         request(&mut peer, 2, report(0, 20)).await;
-        request(&mut peer, 3, Value::dict(vec![
+        if change_viewport {
+            let mut pipeline = pipeline.lock();
+            pipeline.set_screen_config_size(None);
+            pipeline.set_screen_config_size(Some((1920, 720)));
+        } else {
+            request(&mut peer, 3, Value::dict(vec![
             ("type", Value::str("changeModes")), ("params", Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
                 ("resourceID", Value::int(1)), ("transferType", Value::int(3)),
                 ("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(100)),
@@ -3320,21 +3365,33 @@ mod display_size_tests {
         request(&mut peer, 4, report(1, 30)).await;
         request(&mut peer, 5, Value::dict(vec![("type", Value::str("requestUI"))])).await;
         assert!(modes.lock().screen_owned());
-        request(&mut peer, 6, report(0, 30)).await;
+            request(&mut peer, 6, report(0, 30)).await;
+        }
         request(&mut peer, 7, report(1, 40)).await;
         request(&mut peer, 8, report(0, 40)).await;
+
+        if change_viewport {
+            // A second control channel can finish delivering an old UP after the new DOWN.
+            let old_down = inbound.recv().await.unwrap();
+            let old_up = inbound.recv().await.unwrap();
+            let new_down = inbound.recv().await.unwrap();
+            let new_up = inbound.recv().await.unwrap();
+            let (tx, reordered) = mpsc::unbounded_channel();
+            for event in [old_down, old_up.clone(), new_down, old_up, new_up] { tx.send(event).unwrap(); }
+            inbound = reordered;
+        }
 
         // The dispatcher first sees the old HID messages after the newer grant is already live.
         let (_ui, ui_rx) = mpsc::unbounded_channel();
         let (touch, mut touch_rx) = mpsc::unbounded_channel();
         let (keys, _key_rx) = mpsc::unbounded_channel();
         let info = Value::dict(vec![]);
-        let dispatcher = spawn_event_dispatcher(inbound, ui_rx, reply, control,
-            Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
+        let surface = TouchSurface::for_receiver(change_viewport, false, (1920, 720), None, &pipeline);
+        let dispatcher = spawn_event_dispatcher(inbound, ui_rx, reply, control, pipeline,
             crate::cluster_screen::Commands::default(), 0, modes, None, touch, keys, true,
             crate::consumer_hid::ConsumerHid::for_session(0, &info, "main"),
             crate::receiver_ui::LimitedUi::from_info(&info), Some("main".into()),
-            (1920, 720), TouchSurface::Display, Arc::new(Mutex::new((1920, 720))), Arc::default());
+            (1920, 720), surface, Arc::new(Mutex::new((1920, 720))), Arc::default());
         for action in [0, 1] {
             let input = tokio::time::timeout(Duration::from_secs(1), touch_rx.recv()).await.unwrap().unwrap();
             assert_eq!((input.action, input.x, input.y), (action, 40, 100));
@@ -6013,12 +6070,18 @@ fn spawn_event_dispatcher(
                         let owned = sync_touch_grant(&state, &mut touch_grant, &mut contact, &mut multi_touch, &touch_tx);
                         // A delayed report still carries physical press/release state, but it
                         // cannot dispatch coordinates after ownership was taken and returned.
-                        let owned = owned && msg.hid_screen_grant == Some(touch_grant);
-                        let grant = owned.then(|| TouchGrant::new(&modes, touch_grant));
+                        let received = msg.hid_screen_grant.filter(|stamp| owned && stamp.ownership == touch_grant);
+                        let owned = received.is_some();
+                        let grant = received.map(|stamp| touch_surface.bind_grant(
+                            TouchGrant::new(&modes, stamp.ownership), stamp.configuration));
                         match decoded {
                             Ok(Some(report)) if matches!(contact, TouchContact::Idle) => {
-                                let mapping = owned.then(|| touch_surface.mapping(display_size, *target_size.lock())).flatten();
-                                if multi_touch.source.is_none() { multi_touch.grant = grant; }
+                                let current = owned.then(|| touch_surface.mapping(display_size, *target_size.lock())).flatten();
+                                let mapping = current.filter(|mapping| grant.as_ref().is_none_or(|grant| grant.matches_mapping(*mapping)));
+                                if current.is_some() && mapping.is_none() && multi_touch.mapping == current { continue; }
+                                if multi_touch.source.is_none() {
+                                    multi_touch.grant = grant.filter(|_| mapping.is_some());
+                                }
                                 let mapped = multi_touch.update(report, mapping, mapping.is_some_and(|m| m.exclude_dead_space));
                                 touch_logged = touch_logged.wrapping_add(mapped);
                             }
@@ -6207,6 +6270,42 @@ fn receiver_centers_carwith(info: &Value) -> bool {
 
 #[cfg(test)]
 #[test]
+fn queued_touch_is_rejected_when_composited_video_is_withdrawn() {
+    use crate::display_layout::{Rect, ViewportProjection};
+    let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+    let modes = Arc::new(Mutex::new(crate::modes::Modes::initial()));
+    modes.lock().request_ui();
+    let canvas = (1920, 960);
+    let view = Rect { x: 10, y: 10, w: 1900, h: 940 };
+    let generation = {
+        let mut p = pipeline.lock();
+        p.set_screen_config_size(Some(canvas));
+        p.viewport_projection = Some(ViewportProjection { canvas, view });
+        p.viewport_presented = Some(view);
+        p.screen_config_generation
+    };
+    let ownership = modes.lock().screen_grant_generation();
+    let grant = TouchGrant::new(&modes, ownership).with_screen_config(&pipeline, generation);
+    assert_eq!(grant.with_current(|| ()), Some(()));
+    pipeline.lock().withdraw_viewport();
+    assert_eq!(grant.with_current(|| ()), None);
+    assert_eq!(grant.with_screen_ownership(|| ()), Some(()));
+    let mut report = crate::rtsp::parse_rtsp_messages(&mut b"POST /command RTSP/1.0\r\nCSeq: 1\r\n\r\n".to_vec())
+        .unwrap().pop().unwrap();
+    let command = Value::dict(vec![("type", Value::str("hidSendReport"))]);
+    capture_hid_screen_grant(&mut report, &command, &modes.lock(), &pipeline);
+    assert!(report.hid_screen_grant.is_none());
+    let restored = {
+        let mut p = pipeline.lock();
+        p.viewport_presented = Some(view);
+        TouchGrant::new(&modes, ownership).with_screen_config(&pipeline, p.screen_config_generation)
+    };
+    assert_eq!(grant.with_current(|| ()), None);
+    assert_eq!(restored.with_current(|| ()), Some(()));
+}
+
+#[cfg(test)]
+#[test]
 fn system_carlife_touch_waits_for_composited_video_and_excludes_bars() {
     use crate::display_layout::{Rect, ViewportProjection};
     let display = (1920, 960);
@@ -6229,7 +6328,42 @@ fn system_carlife_touch_waits_for_composited_video_and_excludes_bars() {
     assert_eq!((center.x, center.y), (960, 540));
 }
 
+#[cfg(test)]
+#[test]
+fn reduced_composition_maps_receiver_pixels_and_excludes_only_the_actual_bars() {
+    use crate::display_layout::{Rect, ViewportProjection};
+    let display = (1920, 960);
+    let source = (1920, 1080);
+    let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+    let projection = ViewportProjection { canvas: display, view: Rect { x: 40, y: 32, w: 1840, h: 896 } };
+    let reduced = projection.smaller().unwrap();
+    {
+        let mut p = pipeline.lock();
+        p.set_screen_config_size(Some(reduced.canvas));
+        p.viewport_projection = Some(projection);
+        p.viewport_presented = Some(reduced.content(source));
+    }
+    let surface = TouchSurface::for_receiver(true, false, display, None, &pipeline);
+    let mapping = surface.mapping(display, source).unwrap();
+    assert!(mapping.contains(1500, 480));
+    assert!(!mapping.contains(160, 480));
+    let center = mapping.point(0, 960, 480);
+    assert!(center.x.abs_diff(960) <= 1);
+    assert_eq!(center.y, 540);
+
+    let centered = TouchSurface::for_receiver(true, true, display, None, &pipeline).mapping(display, source).unwrap();
+    assert_eq!(centered.viewport, (363, 144, 1194, 672));
+    assert_eq!(centered.point(0, 960, 480), TouchPoint { id: 0, x: 960, y: 540 });
+}
+
 impl TouchSurface {
+    fn bind_grant(&self, grant: TouchGrant, configuration: u64) -> TouchGrant {
+        match self {
+            Self::CarWith { pipeline, .. } => grant.with_screen_config(pipeline, configuration),
+            _ => grant,
+        }
+    }
+
     fn for_receiver(carwith: bool, center_smaller_canvas: bool, display: (u32,u32),
         window: Option<(u32,u32,u32,u32)>, pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>) -> Self {
         let display_known = display.0 >= 320 && display.1 >= 240;
@@ -6252,13 +6386,24 @@ impl TouchSurface {
                 let pipeline = pipeline.lock();
                 let (w,h) = pipeline.screen_config_size?;
                 if w == 0 || h == 0 { return None; }
+                let centered = center_smaller_canvas && w <= dw && h <= dh;
+                let (left, top, width, height) = if centered {
+                    ((dw-w)/2, (dh-h)/2, w, h)
+                } else { (0, 0, dw, dh) };
                 let (viewport, exclude_dead_space) = if pipeline.viewport_projection.is_some() {
                     let rect = pipeline.viewport_presented?;
-                    ((rect.x as u32, rect.y as u32, rect.w as u32, rect.h as u32), true)
-                } else if center_smaller_canvas && w <= dw && h <= dh {
-                    (((dw-w)/2, (dh-h)/2, w, h), true)
+                    // The presented rectangle is in encoded pixels, but HID uses the receiver display.
+                    let scale = |pixel: i32, encoded, rendered| {
+                        (u64::from((pixel.max(0) as u32).min(encoded)) * u64::from(rendered) / u64::from(encoded)) as u32
+                    };
+                    let x = scale(rect.x, w, width);
+                    let y = scale(rect.y, h, height);
+                    let right = scale(rect.x + rect.w, w, width);
+                    let bottom = scale(rect.y + rect.h, h, height);
+                    if right <= x || bottom <= y { return None; }
+                    ((left + x, top + y, right - x, bottom - y), true)
                 } else {
-                    ((0, 0, dw, dh), center_smaller_canvas)
+                    ((left, top, width, height), center_smaller_canvas)
                 };
                 (viewport, pipeline.screen_config_generation, exclude_dead_space)
             }
@@ -6411,9 +6556,15 @@ impl Drop for TouchContacts {
     fn drop(&mut self) { self.cancel(); }
 }
 
-fn capture_hid_screen_grant(message: &mut crate::rtsp::RtspMessage, command: &Value, modes: &crate::modes::Modes) {
+fn capture_hid_screen_grant(message: &mut crate::rtsp::RtspMessage, command: &Value, modes: &crate::modes::Modes,
+    pipeline: &Mutex<crate::pipeline::Pipeline>) {
     if command.get("type").and_then(Value::as_str) == Some("hidSendReport") {
-        message.hid_screen_grant = modes.screen_owned().then(|| modes.screen_grant_generation());
+        let pipeline = pipeline.lock();
+        let viewport_ready = pipeline.viewport_projection.is_none() || pipeline.viewport_presented.is_some();
+        message.hid_screen_grant = (modes.screen_owned() && viewport_ready).then(|| crate::rtsp::HidScreenGrant {
+            ownership: modes.screen_grant_generation(),
+            configuration: pipeline.screen_config_generation,
+        });
     }
 }
 
@@ -6455,7 +6606,12 @@ fn handle_touch_sample(
     }
     let (dw,dh) = (display.0.max(1), display.1.max(1));
     let mapping = owned.then(|| surface.mapping((dw, dh), target)).flatten();
-    let Some(mapping) = mapping.filter(|current| !matches!(*contact, TouchContact::Active {
+    // A report from another event channel can arrive after a new gesture has started.
+    if mapping.is_some_and(|current| grant.as_ref().is_some_and(|grant| !grant.matches_mapping(current)) &&
+        matches!(*contact, TouchContact::Active { mapping, .. } if mapping == current)) {
+        return;
+    }
+    let Some(mapping) = mapping.filter(|current| grant.as_ref().is_none_or(|grant| grant.matches_mapping(*current)) && !matches!(*contact, TouchContact::Active {
         mapping, ..
     } if mapping != *current)) else {
         // A screen take, a config reset or a replacement sender invalidates a held press.

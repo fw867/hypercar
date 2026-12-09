@@ -331,7 +331,7 @@ jobs:
           {
             printf '### 本次更新\n\n'
             if [ -n "$PREVIOUS_TAG" ]; then
-              git log --first-parent --format='%h%x09%s' "${PREVIOUS_TAG}..${GITHUB_SHA}"
+              git log --topo-order --format='%h%x09%s' "${PREVIOUS_TAG}..${GITHUB_SHA}"
             else
               git log -1 --format='%h%x09%s' "$GITHUB_SHA"
             fi | while IFS=$'\t' read -r commit subject; do

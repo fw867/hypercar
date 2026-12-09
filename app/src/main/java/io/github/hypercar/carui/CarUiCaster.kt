@@ -323,19 +323,7 @@ object CarUiCaster {
                 val map = MapPreview.diagnosticDisplay()
                 val output = MapPreview.currentProjectionOutput()
                 output?.cardFirstFrame?.let { probe ->
-                    val firstAt = probe.atMs
-                    val frame = firstAt > 0L && !probe.frameReported
-                    val timeout = firstAt == 0L && !probe.timeoutReported &&
-                        SystemClock.uptimeMillis() - probe.routeStartedAtMs >= 2_000L
-                    if ((frame || timeout) && active() &&
-                        output === MapPreview.currentProjectionOutput()) {
-                        probe.frameReported = frame
-                        val result = if (timeout) "frame_timeout" else if (probe.timeoutReported) "late_frame" else "frame"
-                        if (timeout) probe.timeoutReported = true
-                        probe.trace.log("map_card_frame", "mapDisplay=${output.display.id} " +
-                            "routeStartedUptimeMs=${probe.routeStartedAtMs} firstSurfaceUptimeMs=${firstAt.takeIf { it > 0 } ?: "unknown"} " +
-                            "result=$result")
-                    }
+                    if (active() && output === MapPreview.currentProjectionOutput()) probe.timeout(SystemClock.uptimeMillis())
                 }
                 val mode = map?.let(::mapMode)
                 val mapState = map?.let { "$lockState mode=$mode ${displayState(it.id, displays?.getDisplay(it.id))}" }

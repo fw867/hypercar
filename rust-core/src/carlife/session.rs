@@ -1120,7 +1120,7 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
 async fn write_touch_frames(
     stream: &mut TcpStream, state: &Shared, frames: Vec<Vec<u8>>, grant: Option<&crate::airplay::TouchGrant>,
 ) -> std::io::Result<bool> {
-    let (wire,epoch,system) = {
+    let (wire, epoch, system) = {
         let session = state.lock();
         if !session.started { return Ok(false); }
         let mut wire = Vec::new();
@@ -1129,21 +1129,27 @@ async fn write_touch_frames(
             let encrypted = session.encrypt(&body).map_err(std::io::Error::other)?;
             wire.extend(build_cmd_frame(kind, &encrypted));
         }
-        (wire,session.encoder_epoch,session.is_system_plain())
+        (wire, session.encoder_epoch, session.is_system_plain())
     };
-    if wire.is_empty() { return Ok(true); }
-    if grant.is_none() && !system {stream.write_all(&wire).await?;return Ok(true);}
+    if grant.is_none() && !system {
+        stream.write_all(&wire).await?;
+        return Ok(true);
+    }
     let mut written = 0;
     while written < wire.len() {
         stream.writable().await?;
-        let result=if system {
-            // Revalidate immediately around each nonblocking write. A reconfiguration
-            // during socket backpressure cannot deliver old coordinates to a new canvas.
-            let session=state.lock();
-            if session.encoder_epoch!=epoch || !session.started {None}
-            else if let Some(grant)=grant {grant.with_current(||stream.try_write(&wire[written..]))}
-            else {Some(stream.try_write(&wire[written..]))}
-        } else {grant.unwrap().with_current(||stream.try_write(&wire[written..]))};
+        let session = system.then(|| state.lock());
+        let write = || stream.try_write(&wire[written..]);
+        let result = if session.as_ref().is_some_and(|s| s.encoder_epoch != epoch || !s.started) {
+            None
+        } else if let Some(grant) = grant {
+            // A viewport change forbids starting an old report. Finish a report whose
+            // first byte already went out so the receiving CTRL parser stays in sync.
+            if written == 0 { grant.with_current(write) }
+            else { grant.with_screen_ownership(write) }
+        } else {
+            Some(write())
+        };
         match result {
             None if written == 0 => return Ok(false),
             None => return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "touch ownership changed during CTRL write")),

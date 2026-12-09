@@ -45,28 +45,29 @@ class CarWifiPolicyTest {
         assertEquals(" Car Wi-Fi ", CarWifiPolicy.visibleSsid("\" Car Wi-Fi \""))
     }
     @Test fun repeatInvitationCanUseItsVerifiedHandleWithRedactedSsid() {
-        fun reuse(current: String?, sameNetwork: Boolean) = CarWifiPolicy.canReuseInvitedCar(
+        fun failure(current: String?, sameNetwork: Boolean) = CarWifiPolicy.invitationNetworkFailure(
             knownCar = true, sameNetwork = sameNetwork, peerMatches = true, announcedSsid = null,
             currentSsid = current, hasAddress = true, routeToPeer = true, boundSsid = "car")
-        assertTrue(reuse(null, true))
-        assertFalse(reuse(null, false))
-        assertFalse(reuse("home", true))
+        assertNull(failure(null, true))
+        assertEquals(CarWifiFailure.UNVERIFIED_NETWORK, failure(null, false))
+        assertEquals(CarWifiFailure.AP_MISMATCH, failure("home", true))
     }
     @Test fun invitationBeforeBluetoothCredentialsReusesKnownCarWithoutInternetValidation() {
-        val verified = CarWifiPolicy.canReuseInvitedCar(true, true, true, null, "car", true, true)
+        val verified = CarWifiPolicy.invitationNetworkFailure(true, true, true, null, "car", true, true) == null
         assertTrue(verified)
         assertTrue(CarWifiPolicy.safe(internet = true, validated = false, verifiedRequest = verified))
-        assertTrue(CarWifiPolicy.canReuseInvitedCar(true, true, true, "car", "car", true, true))
+        assertNull(CarWifiPolicy.invitationNetworkFailure(true, true, true, "car", "car", true, true))
     }
 
     @Test fun invitationCannotAuthorizeOtherNetworksOrOverrideDifferentHotspotInformation() {
-        assertFalse(CarWifiPolicy.canReuseInvitedCar(false, true, true, null, "home", true, true))
-        assertFalse(CarWifiPolicy.canReuseInvitedCar(true, false, true, null, "car", true, true))
-        assertFalse(CarWifiPolicy.canReuseInvitedCar(true, true, false, null, "car", true, true))
-        assertFalse(CarWifiPolicy.canReuseInvitedCar(true, true, true, "other", "car", true, true))
-        assertFalse(CarWifiPolicy.canReuseInvitedCar(true, true, true, null, null, true, true))
-        assertFalse(CarWifiPolicy.canReuseInvitedCar(true, true, true, null, "car", false, true))
-        assertFalse(CarWifiPolicy.canReuseInvitedCar(true, true, true, null, "car", true, false))
+        val unverified = CarWifiFailure.UNVERIFIED_NETWORK
+        assertEquals(unverified, CarWifiPolicy.invitationNetworkFailure(false, true, true, null, "home", true, true))
+        assertEquals(unverified, CarWifiPolicy.invitationNetworkFailure(true, false, true, null, "car", true, true))
+        assertEquals(unverified, CarWifiPolicy.invitationNetworkFailure(true, true, false, null, "car", true, true))
+        assertEquals(CarWifiFailure.AP_MISMATCH, CarWifiPolicy.invitationNetworkFailure(true, true, true, "other", "car", true, true))
+        assertEquals(unverified, CarWifiPolicy.invitationNetworkFailure(true, true, true, null, null, true, true))
+        assertEquals(CarWifiFailure.NO_USABLE_ADDRESS, CarWifiPolicy.invitationNetworkFailure(true, true, true, null, "car", false, true))
+        assertEquals(CarWifiFailure.NO_INVITATION_ROUTE, CarWifiPolicy.invitationNetworkFailure(true, true, true, null, "car", true, false))
     }
     @Test fun pairedCarsFreshHotspotMatchesCurrentAssociationWithoutRejoining() {
         assertTrue(CarWifiPolicy.samePairedHotspot(true, true, "car", "car"))

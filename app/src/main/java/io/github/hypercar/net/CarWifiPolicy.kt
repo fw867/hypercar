@@ -47,13 +47,18 @@ internal object CarWifiPolicy {
         pairedPeer && freshInformation && !announcedSsid.isNullOrBlank() && announcedSsid == currentSsid
 
     /** A current invitation on the already identified car network can arrive before 0x5703. */
-    fun canReuseInvitedCar(knownCar: Boolean, sameNetwork: Boolean, peerMatches: Boolean,
-                          announcedSsid: String?, currentSsid: String?,
-                          hasAddress: Boolean, routeToPeer: Boolean, boundSsid: String? = null): Boolean {
+    fun invitationNetworkFailure(knownCar: Boolean, sameNetwork: Boolean, peerMatches: Boolean,
+                                 announcedSsid: String?, currentSsid: String?,
+                                 hasAddress: Boolean, routeToPeer: Boolean, boundSsid: String? = null): CarWifiFailure? {
         val ssid = currentSsid ?: boundSsid
-        return knownCar && sameNetwork && peerMatches && hasAddress && routeToPeer &&
-            !ssid.isNullOrBlank() && (boundSsid == null || boundSsid == ssid) &&
-            (announcedSsid.isNullOrBlank() || announcedSsid == ssid)
+        return when {
+            !knownCar || !sameNetwork || !peerMatches || ssid.isNullOrBlank() -> CarWifiFailure.UNVERIFIED_NETWORK
+            (boundSsid != null && boundSsid != ssid) ||
+                (!announcedSsid.isNullOrBlank() && announcedSsid != ssid) -> CarWifiFailure.AP_MISMATCH
+            !hasAddress -> CarWifiFailure.NO_USABLE_ADDRESS
+            !routeToPeer -> CarWifiFailure.NO_INVITATION_ROUTE
+            else -> null
+        }
     }
 
     /** Desktop receivers share an internet LAN; their device MAC is not the router's BSSID. */

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="phone_brand_logo">"%1$s 品牌标识"</string>
+    <string name="phone_video_projection_failed">无法合成车机安全区画面。可切换到自绘 UI，或调低视频帧率后重连。</string>
     <string name="phone_seconds_ago">"%1$ds前"</string>
     <string name="phone_no_data">"暂无"</string>
     <string name="phone_unknown">"未知"</string>

@@ -1,6 +1,7 @@
 package io.github.hypercar.core
 
 import io.github.hypercar.R
+import io.github.hypercar.net.CarWifiFailure
 import io.github.hypercar.net.SpecifierJoinFailure
 import io.github.hypercar.yadea.YadeaInstrumentNetwork
 import io.github.hypercar.yadea.YadeaRouteText
@@ -53,6 +54,39 @@ class LocalizedStatusTest {
         assertEquals(error, error.localizedStatus(resources("values-b+zh+Hans")))
     }
 
+    @Test fun verifiedHotspotBindingRefusalIsDistinctFromJoinFailureInBothLanguages() {
+        val chinese = "已连接车机热点，但 Android 拒绝为 HyperCar 绑定此网络"
+        val english = "Connected to the receiver hotspot, but Android refused to bind HyperCar to this network"
+        val message = CarWifiFailure.BIND_REFUSED.message
+        assertEquals(chinese, message.localizedStatus(resources("values-b+zh+Hans")))
+        assertEquals(english, message.localizedStatus(resources("values")))
+        assertEquals("Session error: $english",
+            "会话异常: $message".localizedStatus(resources("values")))
+        assertEquals("No network matches this receiver",
+            "没有匹配本车的有效网络".localizedStatus(resources("values")))
+    }
+
+    @Test fun wifiStagesShowDifferentErrorsAndDoNotInferRejectionFromOnUnavailable() {
+        val english = resources("values")
+        val chinese = resources("values-b+zh+Hans")
+        val authentication = SpecifierJoinFailure.describe(1_500, 30_000, true, true, "authentication")
+        val address = SpecifierJoinFailure.describe(30_000, 30_000, true, true, "ip_provisioning")
+        assertEquals("Android reported that receiver hotspot authentication failed",
+            authentication.localizedStatus(english))
+        assertEquals("Android 报告未能为车机热点分配 IP 地址", address.localizedStatus(chinese))
+        assertEquals("The receiver hotspot has no usable local IP address yet",
+            CarWifiFailure.NO_USABLE_ADDRESS.message.localizedStatus(english))
+        assertEquals("Android encountered an error while binding HyperCar to the receiver network",
+            CarWifiFailure.BIND_EXCEPTION.message.localizedStatus(english))
+        val withoutFrameworkReason = SpecifierJoinFailure.describe(1_500, 30_000, true, true)
+        assertEquals(withoutFrameworkReason, SpecifierJoinFailure.describe(1_500, 30_000, true, true, "unknown"))
+        assertTrue(withoutFrameworkReason.localizedStatus(english).contains("onUnavailable=true"))
+        for (failure in CarWifiFailure.entries) {
+            assertEquals(failure.message, failure.message.localizedStatus(chinese))
+            assertTrue(failure.message.localizedStatus(english) != failure.message)
+        }
+    }
+
     @Test fun mixedAudioRoutesPreserveUserNamesEvenWhenTheyLookLikeStatusMessages() {
         val name = YadeaRouteText(R.string.status_audio_device_name, "手机扬声器")
         val route = YadeaRouteText(R.string.status_audio_lanes, name, YadeaRouteText(R.string.status_audio_actual,
@@ -61,6 +95,30 @@ class LocalizedStatusTest {
             route.resolve(resources("values")))
         assertEquals("媒体：手机扬声器 · 提示音：未路由到手机扬声器，实际输出：手机扬声器",
             route.resolve(resources("values-b+zh+Hans")))
+    }
+
+    @Test fun waitingForANewInvitationKeepsTheLocalizedNetworkFailure() {
+        for (failure in listOf(CarWifiFailure.NO_USABLE_ADDRESS, CarWifiFailure.NO_INVITATION_ROUTE,
+            CarWifiFailure.BIND_REFUSED, CarWifiFailure.BIND_EXCEPTION)) {
+            val status = "等待车机新邀请：${failure.message}"
+            val english = resources("values")
+            assertEquals("Waiting for a new receiver invitation · ${failure.message.localizedStatus(english)}",
+                status.localizedStatus(english))
+            assertEquals(status, status.localizedStatus(resources("values-b+zh+Hans")))
+            assertEquals("Wi-Fi reconnection timed out waiting for a receiver invitation · ${failure.message.localizedStatus(english)}",
+                "同车 Wi-Fi 恢复等待邀请超时：${failure.message}".localizedStatus(english))
+        }
+    }
+
+    @Test fun detachedDirectedRequestPreservesCurrentFrameworkEvidence() {
+        assertEquals(CarWifiFailure.AUTHENTICATION_FAILED.message,
+            SpecifierJoinFailure.describeDirected("authentication", hintSuperseded = false, hintExpired = true))
+        assertEquals(CarWifiFailure.USER_REJECTED.message,
+            SpecifierJoinFailure.describeDirected("user_reject", hintSuperseded = false, hintExpired = false))
+        assertEquals("定向入网未获系统网络",
+            SpecifierJoinFailure.describeDirected(null, hintSuperseded = false, hintExpired = false))
+        assertEquals("现场热点信道已更新",
+            SpecifierJoinFailure.describeDirected("authentication", hintSuperseded = true, hintExpired = false))
     }
 
     @Test fun nestedArbitraryFailureTextHasBoundedParsingDepth() {

@@ -8,6 +8,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class KnownWifiWaitCopyTest {
+    @Test fun hotspotFailureSurvivesAnotherInvitationWaitAndFinalTimeout() {
+        val failure = "当前车机热点没有通往邀请地址的本地路由"
+        val expected = "等待车机新邀请：$failure"
+        assertEquals(expected, KnownWifiWaitCopy.invitationStep(failure, "等待车机开启 CarPlay"))
+        assertEquals(expected, KnownWifiWaitCopy.invitationStep(failure, "等车机 CarPlay（保持 iAP2，不拆链）"))
+        assertEquals("同车 Wi-Fi 恢复等待邀请超时：$failure", KnownWifiWaitCopy.invitationTimeout(failure))
+        assertEquals("等待车机开启 CarPlay", KnownWifiWaitCopy.invitationStep(null, "等待车机开启 CarPlay"))
+    }
+
     @Test fun boundWifiWithNoSessionAfterWindowIsNotAHandoff() {
         assertTrue(KnownWifiWaitCopy.awaitingHeadUnitIap2(true, 0, 0, true))
         assertEquals("车机尚未发起 iAP2，ctrl 邀请要等这次蓝牙连入", KnownWifiWaitCopy.HERO)

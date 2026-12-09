@@ -38,6 +38,21 @@ pub(crate) enum ProjectionArea {
 }
 
 impl ViewportProjection {
+    pub(crate) fn smaller(self) -> Option<Self> {
+        let (width, height) = self.canvas;
+        let max_edge = width.max(height) * 3 / 4;
+        let canvas = crate::carlife::fit_video_canvas(width, height, max_edge);
+        if canvas.0 < 64 || canvas.1 < 64 || canvas == self.canvas { return None; }
+        // Round inward so a lower encoder resolution never draws outside the receiver's area.
+        let near = |px: i32, output, input| (px as u64 * u64::from(output)).div_ceil(u64::from(input)) as i32;
+        let far = |px: i32, output, input| (px as u64 * u64::from(output) / u64::from(input)) as i32;
+        let x = near(self.view.x, canvas.0, width);
+        let y = near(self.view.y, canvas.1, height);
+        let w = far(self.view.x + self.view.w, canvas.0, width) - x;
+        let h = far(self.view.y + self.view.h, canvas.1, height) - y;
+        (w > 0 && h > 0).then_some(Self { canvas, view: Rect { x, y, w, h } })
+    }
+
     pub fn content(self, source: (u32, u32)) -> Rect {
         let (sw, sh) = (u64::from(source.0.max(1)), u64::from(source.1.max(1)));
         let (vw, vh) = (self.view.w as u64, self.view.h as u64);
@@ -233,7 +248,9 @@ impl ViewAreas {
             let mut pipeline = pipeline.lock();
             if pipeline.viewport_projection != projection {
                 pipeline.viewport_projection = projection;
-                pipeline.viewport_presented = None;
+                pipeline.viewport_revision = pipeline.viewport_revision.wrapping_add(1);
+                pipeline.withdraw_viewport();
+                pipeline.video_projection_failed = false;
                 pipeline.set_screen_config_size(None);
             }
         }
@@ -455,6 +472,31 @@ mod tests {
         assert!(p.viewport_presented.is_none());
         assert!(p.screen_config_size.is_none());
     }
+    #[test]
+    fn round_trip_before_the_video_pump_reads_it_changes_the_revision() {
+        let source = Value::dict(vec![("viewAreas", Value::array(vec![
+            rect(0, 6, 1920, 834), rect(0, 0, 1920, 960),
+        ]))]);
+        let pipeline = std::sync::Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+        let areas = ViewAreas::new(&source, 1920, 960, Some("Main"), true, false)
+            .with_projection_pipeline(pipeline.clone(), Some(ProjectionArea::Safe));
+        areas.publish_initial(&read(&source, 1920, 960, Some("Main")).unwrap());
+        let (initial_projection, initial_revision) = {
+            let mut p = pipeline.lock();
+            p.set_screen_config_size(Some((1920, 960)));
+            (p.viewport_projection, p.viewport_revision)
+        };
+        for index in [1, 0] {
+            let update = Value::dict(vec![("uuid", Value::str("Main")), ("viewAreaIndex", Value::int(index))]);
+            assert!(match_update(Some(&areas), Some(&update), |_| {}).is_ok());
+        }
+        let p = pipeline.lock();
+        assert_eq!(p.viewport_projection, initial_projection);
+        assert_eq!(p.viewport_revision, initial_revision + 2);
+        assert!(p.screen_config_size.is_none());
+        assert!(p.viewport_presented.is_none());
+    }
+
     #[test]
     fn current_area_controls_outgoing_switch_even_when_the_target_is_adjacent() {
         let disabled = Value::dict(vec![("widthPixels", Value::int(400)), ("heightPixels", Value::int(480)),

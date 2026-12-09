@@ -107,6 +107,9 @@ fun ConnectionStageCard(pipeline: PipelineDiagnostics, modifier: Modifier = Modi
                     }
                     Facts(stringResource(R.string.phone_head_unit_reports) to neutral, p.displayDeclarationLabel.localizedStatus() to neutral)
                     Facts(stringResource(R.string.phone_video_output_heading) to neutral, output to observed(p.videoFormat != null || mode != null))
+                    if (p.videoProjectionFailed) {
+                        Text(stringResource(R.string.phone_video_projection_failed), color = error, fontSize = 11.sp, lineHeight = 15.sp)
+                    }
                 }
                 Facts(stringResource(R.string.phone_video_heading) to neutral, stringResource(R.string.phone_frames_written, p.writtenFrames) to observed(p.writtenFrames > 0),
                     stringResource(R.string.phone_video_source_counts, p.sourceUnits, p.uiRequests, p.rebuilds) to neutral)
