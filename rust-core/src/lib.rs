@@ -236,10 +236,14 @@ fn notify_log_listener(line: &str) {
     });
 }
 
-pub(crate) fn reopen_carwith_entry(owner: u64, startup: bool) {
+pub(crate) fn reopen_carwith_entry(owner: u64, startup: bool, ticket: u64) -> bool {
+    let mut delivered = false;
     call_listener("onCarWithReopen", |env, obj| {
-        env.call_method(obj, "onCarWithReopen", "(JZ)V", &[(owner as jlong).into(), jni::sys::jboolean::from(startup).into()]).map(|_| ())
+        env.call_method(obj, "onCarWithReopen", "(JZJ)V", &[(owner as jlong).into(), jni::sys::jboolean::from(startup).into(), (ticket as jlong).into()])?;
+        delivered = true;
+        Ok(())
     });
+    delivered
 }
 
 pub(crate) fn emit_pipeline(json: &str) {
@@ -942,6 +946,41 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePrepare
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStopCarWith(
     _env:JNIEnv,_class:JClass,owner:jlong,
 ) {carwith_source::stop(owner as u64);}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWithInitialLaunchFinished(
+    _env: JNIEnv, _class: JClass, owner: jlong,
+) {
+    carwith_source::initial_launch_finished(owner as u64);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWithNeedsInitialEntry(
+    _env: JNIEnv, _class: JClass, owner: jlong,
+) -> jboolean {
+    jboolean::from(carwith_source::needs_initial_entry(owner as u64))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWithReopenCurrent(
+    _env: JNIEnv, _class: JClass, owner: jlong, ticket: jlong,
+) -> jboolean {
+    jboolean::from(carwith_source::reopen_ticket_is_current(owner as u64, ticket as u64))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWithSubmitReopen(
+    _env: JNIEnv, _class: JClass, owner: jlong, ticket: jlong,
+) -> jboolean {
+    jboolean::from(carwith_source::submit_reopen(owner as u64, ticket as u64))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWithFinishReopen(
+    _env: JNIEnv, _class: JClass, owner: jlong, ticket: jlong,
+) {
+    carwith_source::finish_reopen(owner as u64, ticket as u64);
+}
 
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStart(

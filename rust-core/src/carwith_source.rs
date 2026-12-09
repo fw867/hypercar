@@ -58,8 +58,6 @@ struct Feed {
     formats: [Option<CarLifeEvent>;3], handshake: bool,
     navigation: Arc<Mutex<NavigationCache>>,
     media_rate: tokio::sync::watch::Sender<Option<u32>>,
-    #[cfg(test)]
-    frames: u64,
 }
 impl Feed {
     fn clear_video(&mut self) {self.gop.clear(); self.bytes=0; self.since=None;}
@@ -100,7 +98,6 @@ impl Feed {
             CarLifeEvent::VideoFrameTagged{pts_us,data,codec}=>Some((*pts_us,data,*codec)), _=>None,
         };
         if let Some((pts_us,data,codec))=frame {
-            #[cfg(test)] {self.frames+=1;}
             if self.codec!=Some(codec) {self.clear_video();self.parameters.clear();self.codec=Some(codec);}
             let mut idr=false;
             for nal in crate::screen::annexb_nals(data) {
@@ -178,7 +175,30 @@ static SOURCE: Lazy<Mutex<Slot>>=Lazy::new(||Mutex::new(Slot::default()));
 pub(crate) fn prepare(owner:u64,cfg:&EngineConfig, system_canvas:Option<crate::carlife::SystemCanvasHint>,
     source_budget: Option<CarWithSourcePolicy>,
 )->Result<(),String> {
-    prepare_source(owner, cfg, system_canvas, None, source_budget, move |startup| crate::reopen_carwith_entry(owner, startup))
+    prepare_source(owner, cfg, system_canvas, None, source_budget, DialStop::after_receiver_display().with_android_reopen_ack(),
+        move |startup| {
+            let ticket = SOURCE.lock().current.as_ref().filter(|source| source.owner == owner)
+                .and_then(|source| source.stop.pending_reopen_ticket(startup));
+            if let Some(ticket) = ticket {
+                if !crate::reopen_carwith_entry(owner, startup, ticket) { finish_reopen(owner, ticket); }
+            }
+        })
+}
+
+pub(crate) fn reopen_ticket_is_current(owner: u64, ticket: u64) -> bool {
+    SOURCE.lock().current.as_ref().filter(|source| source.owner == owner)
+        .is_some_and(|source| source.stop.reopen_ticket_is_current(ticket))
+}
+
+pub(crate) fn submit_reopen(owner: u64, ticket: u64) -> bool {
+    SOURCE.lock().current.as_ref().filter(|source| source.owner == owner)
+        .is_some_and(|source| source.stop.submit_reopen(ticket))
+}
+
+pub(crate) fn finish_reopen(owner: u64, ticket: u64) {
+    if let Some(source) = SOURCE.lock().current.as_ref().filter(|source| source.owner == owner) {
+        source.stop.finish_reopen(ticket);
+    }
 }
 
 pub(crate) fn prepare_for(
@@ -188,7 +208,7 @@ pub(crate) fn prepare_for(
     receiver: Option<crate::carlife::ReceiverDisplay>,
     reopen: impl Fn(bool) + Send + Sync + 'static,
 ) -> Result<(), String> {
-    prepare_source(owner, cfg, system_canvas, receiver, None, reopen)
+    prepare_source(owner, cfg, system_canvas, receiver, None, DialStop::default(), reopen)
 }
 
 fn prepare_source(
@@ -197,13 +217,14 @@ fn prepare_source(
     system_canvas: Option<crate::carlife::SystemCanvasHint>,
     receiver: Option<crate::carlife::ReceiverDisplay>,
     source_budget: Option<CarWithSourcePolicy>,
+    stop: DialStop,
     reopen: impl Fn(bool) + Send + Sync + 'static,
 ) -> Result<(), String> {
     let mut slot=SOURCE.lock();
     if slot.current.as_ref().is_some_and(|s|s.owner==owner) {return Ok(());}
     if owner==0 || owner<=slot.newest {return Err("stale CarWith source owner".into());}
     slot.current=None;slot.newest=owner;
-    let stop=Arc::new(DialStop::default());
+    let stop=Arc::new(stop);
     let system=cfg.system_carlife_source;
     // Cached display values are INIT hints. The AirPlay session confirms the live display.
     let cached = if cfg.carwith_cached_canvas && !system {
@@ -260,6 +281,18 @@ pub(crate) fn stop(owner:u64) {
     // A tap may retire this attempt before its off-thread prepare reaches Rust.
     slot.newest = slot.newest.max(owner);
     if slot.current.as_ref().is_some_and(|s|s.owner==owner) {slot.current=None;}
+}
+
+pub(crate) fn initial_launch_finished(owner: u64) {
+    let slot = SOURCE.lock();
+    if let Some(source) = slot.current.as_ref().filter(|source| source.owner == owner) {
+        source.stop.initial_launch_finished();
+    }
+}
+
+pub(crate) fn needs_initial_entry(owner: u64) -> bool {
+    SOURCE.lock().current.as_ref().filter(|source| source.owner == owner)
+        .is_some_and(|source| source.stop.needs_initial_entry())
 }
 
 pub(crate) fn observe_source_budget(owner: u64) -> Option<tokio::sync::watch::Receiver<Option<CarWithSourceBudget>>> {
@@ -422,39 +455,6 @@ mod tests {
             assert_eq!(waiting.await.unwrap(), !pause);
         }
     }
-    #[tokio::test]
-    #[ignore = "requires Xiaomi phone; launch CarWith after READY; no car connection or input injection"]
-    async fn live_prewarm_survives_delayed_media_and_reattach() {
-        let config:EngineConfig=serde_json::from_value(serde_json::json!({
-            "device_id":"02:00:00:00:00:01","car_ip":"127.0.0.1","airplay_port":0,
-            "width":2736,"height":800,"fps":30,"identity_path":"","carlife_source":true
-        })).unwrap();
-        let owner=90001;
-        prepare(owner,&config,None,None).unwrap();
-        println!("SOURCE-PREWARM READY: launch CarWith now; wait 25s without AirPlay");
-        tokio::time::sleep(Duration::from_secs(25)).await;
-        {
-            let slot=SOURCE.lock();let source=slot.current.as_ref().unwrap();let feed=source.feed.lock();
-            println!("SOURCE-PREWARM detached: authenticated={} frames={} cached_bytes={}",feed.handshake,feed.frames,feed.bytes);
-            assert!(feed.handshake && feed.frames>20);
-        }
-        for round in 1..=2 {
-            let mut source=attach(owner).unwrap();
-            let began=Instant::now();let mut frames=0;
-            tokio::time::timeout(Duration::from_secs(10),async {
-                while let Some((event,_))=source.events.recv().await {
-                    if matches!(event,CarLifeEvent::VideoFrame{..}|CarLifeEvent::VideoFrameTagged{..}) {frames+=1;}
-                    if began.elapsed()>=Duration::from_secs(3) && frames>=20 {break;}
-                }
-            }).await.unwrap();
-            assert!(frames>=20);println!("SOURCE-PREWARM media attach round={round} frames={frames}");
-            drop(source);
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-        stop(owner);
-        assert!(SOURCE.lock().current.is_none());
-    }
-
     #[test] fn changed_parameter_set_invalidates_old_gop() {
         let mut feed=Feed::default();feed.receive(video(0x67));feed.receive(video(0x65));
         feed.receive(CarLifeEvent::VideoFrame{pts_us:2,data:vec![0,0,0,1,0x67,9]});

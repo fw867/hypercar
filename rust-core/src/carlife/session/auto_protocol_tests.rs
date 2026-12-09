@@ -415,6 +415,163 @@ fn spawn_deadline(progress: Arc<Progress>) -> tokio::task::JoinHandle<()> {
 }
 
 #[tokio::test]
+async fn deferred_source_recovery_outlives_a_half_open_encrypted_round() {
+    let (listeners, ports) = listeners().await;
+    let stop = Arc::new(DialStop::after_receiver_display());
+    let mut config = config();
+    config.dialect = CarLifeDialect::CarWithEncrypted41;
+    config.recover_missing_first_frame = true;
+    let display = DisplayRequest::new(ReceiverDisplay { confirmed: true, ..Default::default() });
+    let (reopens, mut reopened) = mpsc::unbounded_channel();
+    let (_hub, mut events) = CarLifeHub::connect_to_ports(config, "127.0.0.1".into(), ports,
+        stop.clone(), Some(display), move |startup| { let _ = reopens.send(startup); }).unwrap();
+    let cache = tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let CarLifeEvent::SourceReset { cache_cleared: Some(cleared) } = event { cleared.notify_one(); }
+        }
+    });
+
+    let mut first = accept_round(&listeners).await;
+    encrypted_start(&mut first[0], None).await;
+    let mut retired_video = Vec::new();
+    tokio::time::timeout(Duration::from_secs(7), first[1].read_to_end(&mut retired_video)).await.unwrap().unwrap();
+    let mut second = accept_round(&listeners).await;
+    assert!(reopened.try_recv().is_err());
+    let connected = tokio::time::Instant::now();
+    let (_read, mut write) = second.remove(0).into_split();
+    let controls = tokio::spawn(async move {
+        let frame = build_cmd_frame(0x10022, &[]);
+        while write.write_all(&frame).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+    stop.initial_launch_finished();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(11), reopened.recv()).await.unwrap(), Some(true));
+    assert!(connected.elapsed() >= Duration::from_secs(7));
+    stop.cancel();
+    controls.abort();
+    cache.abort();
+}
+
+#[tokio::test]
+async fn receiver_gated_source_recovers_from_the_first_half_open_handshake() {
+    let (listeners, ports) = listeners().await;
+    let stop = Arc::new(DialStop::after_receiver_display());
+    let mut config = config();
+    config.dialect = CarLifeDialect::CarWithEncrypted41;
+    let display = DisplayRequest::new(ReceiverDisplay { confirmed: true, ..Default::default() });
+    let (reopens, mut reopened) = mpsc::unbounded_channel();
+    let (_hub, mut events) = CarLifeHub::connect_to_ports(config, "127.0.0.1".into(), ports,
+        stop.clone(), Some(display), move |startup| { let _ = reopens.send(startup); }).unwrap();
+    let cache = tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let CarLifeEvent::SourceReset { cache_cleared: Some(cleared) } = event { cleared.notify_one(); }
+        }
+    });
+    stop.initial_launch_finished();
+    let mut peers = accept_round(&listeners).await;
+    assert_eq!(frame(&mut peers[0]).await.0, CMD_HU_PROTOCOL_VERSION);
+    let started = tokio::time::Instant::now();
+    let (_read, mut write) = peers.remove(0).into_split();
+    let controls = tokio::spawn(async move {
+        let frame = build_cmd_frame(0x10022, &[]);
+        while write.write_all(&frame).await.is_ok() { tokio::time::sleep(Duration::from_millis(250)).await; }
+    });
+    assert_eq!(tokio::time::timeout(Duration::from_secs(11), reopened.recv()).await.unwrap(), Some(true));
+    assert!(started.elapsed() >= Duration::from_secs(7));
+    stop.cancel();
+    controls.abort();
+    cache.abort();
+}
+
+#[tokio::test]
+async fn receiver_gated_source_recovers_once_after_sockets_close_before_the_first_handshake() {
+    let (listeners, ports) = listeners().await;
+    let stop = Arc::new(DialStop::after_receiver_display().with_android_reopen_ack());
+    let mut config = config();
+    config.dialect = CarLifeDialect::CarWithEncrypted41;
+    let display = DisplayRequest::new(ReceiverDisplay { confirmed: true, ..Default::default() });
+    let (reopens, mut reopened) = mpsc::unbounded_channel();
+    let (_hub, mut events) = CarLifeHub::connect_to_ports(config, "127.0.0.1".into(), ports,
+        stop.clone(), Some(display), move |startup| { let _ = reopens.send(startup); }).unwrap();
+
+    let mut peers = accept_round(&listeners).await;
+    assert_eq!(frame(&mut peers[0]).await.0, CMD_HU_PROTOCOL_VERSION);
+    drop(listeners);
+    drop(peers);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !matches!(events.recv().await.unwrap(), CarLifeEvent::NavigationAudioReset) {}
+    }).await.unwrap();
+
+    assert!(stop.needs_initial_entry());
+    assert!(reopened.try_recv().is_err());
+    stop.initial_launch_finished();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(12), reopened.recv()).await
+        .expect("closed pre-handshake sockets must leave startup recovery eligible"), Some(true));
+    let ticket = stop.pending_reopen_ticket(true).unwrap();
+    assert!(stop.submit_reopen(ticket));
+    stop.finish_reopen(ticket);
+    assert!(tokio::time::timeout(Duration::from_secs(10), reopened.recv()).await.is_err());
+    stop.cancel();
+    while events.recv().await.is_some() {}
+}
+
+#[tokio::test]
+async fn receiver_gated_source_does_not_reopen_after_a_completed_first_handshake() {
+    let (listeners, ports) = listeners().await;
+    let stop = Arc::new(DialStop::after_receiver_display().with_android_reopen_ack());
+    let mut config = config();
+    config.dialect = CarLifeDialect::CarWithEncrypted41;
+    let display = DisplayRequest::new(ReceiverDisplay { confirmed: true, ..Default::default() });
+    let (reopens, mut reopened) = mpsc::unbounded_channel();
+    let (_hub, mut events) = CarLifeHub::connect_to_ports(config, "127.0.0.1".into(), ports,
+        stop.clone(), Some(display), move |startup| { let _ = reopens.send(startup); }).unwrap();
+
+    let mut peers = accept_round(&listeners).await;
+    encrypted_start(&mut peers[0], None).await;
+    drop(listeners);
+    drop(peers);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !matches!(events.recv().await.unwrap(), CarLifeEvent::NavigationAudioReset) {}
+    }).await.unwrap();
+
+    assert!(stop.needs_initial_entry());
+    stop.initial_launch_finished();
+    assert!(tokio::time::timeout(Duration::from_secs(12), reopened.recv()).await.is_err());
+    stop.cancel();
+    while events.recv().await.is_some() {}
+}
+
+#[tokio::test]
+async fn receiver_gated_source_recovers_once_when_its_reused_entry_disappears() {
+    let (listeners, ports) = listeners().await;
+    let stop = Arc::new(DialStop::after_receiver_display());
+    let mut config = config();
+    config.dialect = CarLifeDialect::CarWithEncrypted41;
+    config.recover_missing_first_frame = true;
+    let display = DisplayRequest::new(ReceiverDisplay { confirmed: true, ..Default::default() });
+    let (reopens, mut reopened) = mpsc::unbounded_channel();
+    let (_hub, mut events) = CarLifeHub::connect_to_ports(config, "127.0.0.1".into(), ports,
+        stop.clone(), Some(display), move |startup| { let _ = reopens.send(startup); }).unwrap();
+
+    let mut peers = accept_round(&listeners).await;
+    let (seed, _, _) = encrypted_start(&mut peers[0], None).await;
+    peers[1].write_all(&build_media_frame(VIDEO_DATA, 0, &crypt(H264_SYNC, Some(&seed), true).unwrap())).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !matches!(events.recv().await.unwrap(), CarLifeEvent::VideoFrameTagged { .. }) {}
+    }).await.unwrap();
+    assert!(!stop.needs_initial_entry());
+    stop.initial_launch_finished();
+    assert!(reopened.try_recv().is_err());
+    drop(listeners);
+    drop(peers);
+
+    assert_eq!(tokio::time::timeout(Duration::from_secs(12), reopened.recv()).await.unwrap(), Some(true));
+    assert!(tokio::time::timeout(Duration::from_secs(9), reopened.recv()).await.is_err());
+    stop.cancel();
+}
+
+#[tokio::test]
 async fn generic_carwith_reopens_once_when_start_has_no_sync_picture() {
     let (listeners, ports) = listeners().await;
     let stop = Arc::new(DialStop::default());

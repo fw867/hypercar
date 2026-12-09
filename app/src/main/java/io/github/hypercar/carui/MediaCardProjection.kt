@@ -7,6 +7,7 @@ import android.view.MotionEvent
 import android.view.Surface
 import io.github.hypercar.R
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.shizuku.ExecResult
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.spike.SpikeDisplay
 import io.github.hypercar.spike.SpikeShell
@@ -25,7 +26,7 @@ internal class MediaCardProjection(context: Context, private val packageName: St
     private val app = context.applicationContext
     val size = PhoneProjectionSize.read(context)
     val error = MutableStateFlow<Int?>(null)
-    val expandedWindowReady = MutableStateFlow(false)
+    val windowViewport = MutableStateFlow<WindowViewport?>(null)
     private val shortVideo = ShortVideoApps.isSupported(packageName)
     private val customApp = packageName != dialer && !shortVideo && !MusicApps.isKnownPlayer(packageName)
     val stabilizeExpandedWindow = customApp || shortVideo
@@ -54,14 +55,17 @@ internal class MediaCardProjection(context: Context, private val packageName: St
         val texture: SurfaceTexture, val size: PhoneProjectionSize, val expanded: Boolean,
         val viewWidth: Int, val viewHeight: Int,
     )
-    private data class Attachment(val request: Request, val surface: Surface, val displayId: Int)
+    data class WindowViewport(val width: Int, val height: Int, val region: ProjectionRegion?)
+    private data class Attachment(
+        val request: Request, val surface: Surface, val displayId: Int, val region: ProjectionRegion?,
+    )
 
     fun show(texture: SurfaceTexture, viewWidth: Int, viewHeight: Int, expanded: Boolean) {
         if (closed || viewWidth <= 0 || viewHeight <= 0) return
         val viewport = if (expanded) size.expanded(viewWidth, viewHeight) else size
         val request = Request(texture, viewport, expanded && viewport.width > viewport.height, viewWidth, viewHeight)
         if (!input.replace(request)) return
-        expandedWindowReady.value = false
+        windowViewport.value = null
         texture.setDefaultBufferSize(viewport.width, viewport.height)
         error.value = null
         scope.launch {
@@ -75,6 +79,10 @@ internal class MediaCardProjection(context: Context, private val packageName: St
                 var attached = false
                 try {
                     if (display?.owner?.asBinder()?.isBinderAlive == false) releaseDisplay()
+                    if (displayId > 0 && customApp && request.expanded != (window.shortVideo != null)) {
+                        // Changing an occupied custom-app display between window modes can restart its task.
+                        releaseDisplay()
+                    }
                     if (displayId > 0 && !request.expanded && !window.collapse(displayId)) {
                         HyperCarRepo.log("VIDEO-CARD: package=$packageName display=$displayId rebuilding for home card")
                         releaseDisplay()
@@ -88,7 +96,7 @@ internal class MediaCardProjection(context: Context, private val packageName: St
                         ).startsWith("OK") }.getOrDefault(false)
                         if (updated && applyWindowMode(request)) {
                             attachment?.surface?.release()
-                            attachment = Attachment(request, surface, displayId)
+                            attachment = Attachment(request, surface, displayId, window.projectedRegion)
                             attached = true
                             markWindowReady(request)
                             HyperCarRepo.log("VIDEO-CARD: package=$packageName surface reattached display=$displayId size=${viewport.width}x${viewport.height} dpi=${viewport.dpi}")
@@ -157,17 +165,32 @@ internal class MediaCardProjection(context: Context, private val packageName: St
         var launched = false
         try {
             if (!isCurrent(request)) return false
-            if (stabilizeExpandedWindow && request.expanded) prepareExpandedWindow()
+            if (stabilizeExpandedWindow && request.expanded && !prepareExpandedWindow(request)) return false
             if (!isCurrent(request)) return false
-            val result = SpikeDisplay.amStartLauncherOnDisplay(id, component.flattenToShortString())
+            fun active() = isCurrent(request) && display === created && created.owner.asBinder().isBinderAlive
+            suspend fun launchApp() = SpikeDisplay.amStartLauncherOnDisplay(
+                id, component.flattenToShortString(), window.customFreeform, ::active,
+            )
             var windowUsable = true
-            val confirmed = result.ok && MediaTaskWindow.confirmLaunch(id, packageName, stillOpen = { isCurrent(request) }) {
-                if (!customApp) windowUsable = applyWindowMode(request)
+            suspend fun confirmApp(): Boolean {
+                val confirmed = MediaTaskWindow.confirmLaunch(id, packageName, stillOpen = ::active) {
+                    if (!customApp) windowUsable = applyWindowMode(request)
+                }
+                if (confirmed && customApp) windowUsable = applyWindowMode(request)
+                return confirmed
             }
-            if (confirmed && customApp) windowUsable = applyWindowMode(request)
+            var result = launchApp()
+            var confirmed = result.ok && confirmApp()
+            if (window.customFreeform && result.ok && !(confirmed && windowUsable) &&
+                MediaTaskWindow.canRetryExitedApp(packageName, ::active)
+            ) {
+                HyperCarRepo.log("VIDEO-CARD: package=$packageName display=$id retry after task exit")
+                result = launchApp()
+                confirmed = result.ok && confirmApp()
+            }
             launched = confirmed && windowUsable
             if (launched) {
-                attachment = Attachment(request, surface, id)
+                attachment = Attachment(request, surface, id, window.projectedRegion)
                 markWindowReady(request)
             } else if (isCurrent(request)) {
                 error.value = when {
@@ -186,7 +209,7 @@ internal class MediaCardProjection(context: Context, private val packageName: St
     fun hide(texture: SurfaceTexture) {
         if (desired?.texture === texture) {
             input.replace(null)
-            expandedWindowReady.value = false
+            windowViewport.value = null
         }
         scope.launch {
             changes.withLock {
@@ -207,7 +230,7 @@ internal class MediaCardProjection(context: Context, private val packageName: St
         if (closed) return
         closeReason = reason
         input.replace(null)
-        expandedWindowReady.value = false
+        windowViewport.value = null
         scope.launch { changes.withLock { releaseDisplay() } }
     }
 
@@ -218,7 +241,7 @@ internal class MediaCardProjection(context: Context, private val packageName: St
             return
         }
         val viewport = display.request.size
-        val frame = CarTouchFrame.fromView(event, viewWidth, viewHeight, viewport.width, viewport.height) ?: return
+        val frame = CarTouchFrame.fromView(event, viewWidth, viewHeight, viewport.width, viewport.height, display.region) ?: return
         input.touch(display.request, display.displayId, frame, event.downTime)
     }
 
@@ -231,25 +254,46 @@ internal class MediaCardProjection(context: Context, private val packageName: St
     private suspend fun markWindowReady(request: Request) {
         if (!stabilizeExpandedWindow) return
         withContext(Dispatchers.Main.immediate) {
-            if (isCurrent(request)) expandedWindowReady.value = true
+            if (isCurrent(request)) {
+                windowViewport.value = WindowViewport(request.size.width, request.size.height, window.projectedRegion)
+            }
         }
     }
 
-    private suspend fun prepareExpandedWindow() {
-        val prepared = MediaTaskWindow.prepareExpandedShortVideo(displayId)
+    private suspend fun prepareExpandedWindow(request: Request): Boolean {
+        val target = display ?: return false
+        fun current() = isCurrent(request) && display === target && target.owner.asBinder().isBinderAlive
+        val exec: suspend (String) -> ExecResult = { ShizukuTools.exec(it, 2_000, ::current) }
+        val prepared = MediaTaskWindow.prepareExpandedShortVideo(target.id, exec)
         window.shortVideo = prepared
-        HyperCarRepo.log("VIDEO-CARD: package=$packageName display=$displayId landscapePreparation=${prepared.ready}")
+        if (customApp && prepared.ready && current()) {
+            window.needsFullscreenReset = true
+            window.customFreeform = MediaTaskWindow.freeform(target.id, exec)
+            if (!window.customFreeform && !window.resetFullscreen(target.id, exec)) {
+                if (current()) error.value = R.string.car_projection_landscape_failed
+                return false
+            }
+        }
+        HyperCarRepo.log("VIDEO-CARD: package=$packageName display=${target.id} landscapePreparation=${prepared.ready} freeform=${window.customFreeform}")
+        return current()
     }
 
     private suspend fun applyWindowMode(request: Request): Boolean {
         if (!isCurrent(request) || !request.expanded) return true
-        if (stabilizeExpandedWindow && window.shortVideo == null) prepareExpandedWindow()
+        if (shortVideo && window.shortVideo == null && !prepareExpandedWindow(request)) return false
         if (!isCurrent(request)) return false
         if (customApp) {
-            val ready = MediaTaskWindow.awaitLandscapeFullscreen(
-                displayId, packageName, request.size.width, request.size.height, { isCurrent(request) },
-            )
-            HyperCarRepo.log("VIDEO-CARD: package=$packageName display=$displayId landscapeFullscreen=$ready")
+            val target = display ?: return false
+            val viewport = request.size
+            val current = { isCurrent(request) && display === target && target.owner.asBinder().isBinderAlive }
+            val ready = if (window.customFreeform) {
+                window.projectedRegion = MediaTaskWindow.resizeExpandedApp(
+                    target.id, packageName, viewport.width, viewport.height, current,
+                )
+                window.projectedRegion != null
+            } else MediaTaskWindow.awaitLandscapeFullscreen(target.id, packageName, viewport.width, viewport.height, current)
+            HyperCarRepo.log("VIDEO-CARD: package=$packageName display=${target.id} landscapeWindow=$ready " +
+                "freeform=${window.customFreeform} region=${window.projectedRegion}")
             return ready
         }
         if (shortVideo && window.shortVideo?.ready != true) return true
@@ -269,6 +313,7 @@ internal class MediaCardProjection(context: Context, private val packageName: St
         lease.retireIfHidden = null
         val previous = tasksBeforeLaunch
         val fullscreen = window.needsFullscreenReset
+        val moveTasksBeforeReset = window.customFreeform
         val closeTasks = endProjectedTask
         val orientation = window.shortVideo?.restoreIgnoreOrientation?.takeUnless { closeTasks }
         val expectedDestinations = mutableMapOf<Int, Int?>()
@@ -279,6 +324,7 @@ internal class MediaCardProjection(context: Context, private val packageName: St
                 MediaTaskWindow.restoreBeforeRelease(
                     target.id, pkg, previous, fullscreen, orientation, closeTasks, expectedDestinations,
                     reportWindow = { HyperCarRepo.log("VIDEO-CARD: package=$pkg restored window differs: $it") },
+                    moveTasksBeforeReset = moveTasksBeforeReset,
                 ) { command ->
                     ShizukuTools.exec(command, 2_000) { target.owner.asBinder().isBinderAlive }
                 }

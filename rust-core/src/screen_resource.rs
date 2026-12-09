@@ -307,13 +307,31 @@ pub(crate) mod tests {
     }
     pub(crate) async fn read(car:&mut TcpStream)->RtspMessage {
         tokio::time::timeout(Duration::from_secs(2),async {
-            let mut buffer=Vec::new();let mut chunk=[0;4096];
-            loop {
-                let n=car.read(&mut chunk).await.unwrap();assert!(n>0);
-                buffer.extend_from_slice(&chunk[..n]);
-                if let Some(message)=crate::rtsp::parse_rtsp_messages(&mut buffer).unwrap().pop() {return message;}
+            let mut buffer = Vec::new();
+            while !buffer.ends_with(b"\r\n\r\n") {
+                buffer.push(car.read_u8().await.unwrap());
             }
+            let header = std::str::from_utf8(&buffer).unwrap();
+            let length = header.lines().filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+                .map_or(0, |(_, length)| length.trim().parse::<usize>().unwrap());
+            let header_len = buffer.len();
+            buffer.resize(header_len + length, 0);
+            car.read_exact(&mut buffer[header_len..]).await.unwrap();
+            crate::rtsp::parse_rtsp_messages(&mut buffer).unwrap().pop().unwrap()
         }).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn fixture_reads_coalesced_rtsp_requests_in_wire_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        client.write_all(b"POST /command RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 3\r\n\r\nabcSETUP / RTSP/1.0\r\nCSeq: 2\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        let command = read(&mut server).await;
+        assert_eq!(command.cseq(), Some(1));
+        assert_eq!(command.body, b"abc");
+        assert_eq!(read(&mut server).await.cseq(), Some(2));
     }
     pub(crate) async fn reply(car:&mut TcpStream,message:&RtspMessage,status:u16,body:&[u8]) {
         car.write_all(format!("RTSP/1.0 {status} Reply\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",message.cseq().unwrap(),body.len()).as_bytes()).await.unwrap();

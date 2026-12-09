@@ -72,6 +72,17 @@ class MapAppsTest {
         }
     }
 
+    @Test fun amapProjectionKeepsItsNativeDisplayMetricsInBothPresentations() {
+        for (presentation in MapPresentation.entries) {
+            for (entry in listOf(AmapEntry.CAR_SPLASH, AmapEntry.CAR_MAP)) {
+                assertFalse(amapStartArguments(42, presentation, entry).contains("isActivityMetricsFirst"))
+            }
+            for (entry in listOf(AmapEntry.PHONE_LAUNCHER, AmapEntry.PHONE_SPLASH)) {
+                assertFalse(amapStartArguments(42, presentation, entry).contains("isActivityMetricsFirst"))
+            }
+        }
+    }
+
     @Test fun launchAndLayoutUpdatesLetMapControlItsOwnCruise() {
         for (provider in MapProvider.entries) {
             for (presentation in MapPresentation.entries) {

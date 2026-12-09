@@ -22,5 +22,10 @@ class SpikeDisplayTest {
                 "-n 'com.example.reader/.LaunchAlias' --display 8",
             SpikeDisplay.launcherCommand(8, "com.example.reader/.LaunchAlias"),
         )
+        assertEquals(
+            "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " +
+                "-n 'com.example.reader/.LaunchAlias' --display 8 --windowingMode 5",
+            SpikeDisplay.launcherCommand(8, "com.example.reader/.LaunchAlias", freeform = true),
+        )
     }
 }

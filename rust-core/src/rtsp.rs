@@ -11,9 +11,12 @@
 //!    不应答 → 车机塞 3 条就断通道（§9c「触摸无报文（三）」）。
 
 use std::collections::{HashMap, VecDeque};
+use std::future::{poll_fn, Future};
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -574,14 +577,14 @@ fn preview_wire(cipher: &SharedCipher, plaintext: Vec<u8>) -> (Vec<u8>, Option<u
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum FeedbackFailure { Timeout, Rejected, EmptyServerError }
 
-#[derive(Clone, Copy)]
 enum RequestPurpose<'a> {
     Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure), BluetoothHandoff,
-    InstrumentSetup(&'a DeferredReply), NavigationDuck(&'a DeferredReply),
+    InstrumentSetup(&'a DeferredReply, Option<ReplyCancellation<'a>>), NavigationDuck(&'a DeferredReply),
     Metrics, RealtimeFlush, CheckedModes(ModeWriteCondition<'a>),
 }
 
 type ModeWriteCondition<'a> = &'a (dyn Fn(&crate::modes::Modes) -> bool + Sync);
+type ReplyCancellation<'a> = Pin<&'a mut (dyn Future<Output = ()> + Send)>;
 
 impl RtspEndCause {
     fn detail(self) -> &'static str {
@@ -676,6 +679,7 @@ pub(crate) async fn checked_prefix(w: &OwnedWriteHalf, wire: &[u8], check: Check
 #[derive(Debug)]
 pub(crate) enum RequestError {
     Withdrawn,
+    ReplyDeferred,
     ReplyTimeout(String),
     Rejected(String),
     Other(String),
@@ -689,6 +693,7 @@ impl std::fmt::Display for RequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Withdrawn => f.write_str("RTSP request withdrawn before write"),
+            Self::ReplyDeferred => f.write_str("RTSP SETUP reply deferred after write"),
             Self::ReplyTimeout(detail) | Self::Rejected(detail) | Self::Other(detail) => f.write_str(detail),
         }
     }
@@ -726,12 +731,16 @@ pub(crate) struct DeferredReply {
 }
 
 impl DeferredReply {
-    pub(crate) fn received(&self) -> bool {
-        self.reply.lock().as_mut().is_some_and(|(_, reply)| reply.try_recv().is_ok())
-    }
-
     pub(crate) fn take_reply(&self) -> Option<RtspMessage> {
         self.reply.lock().as_mut()?.1.try_recv().ok().map(|(message, _)| message)
+    }
+
+    pub(crate) async fn wait_for_reply(&self) -> Option<RtspMessage> {
+        poll_fn(|cx| {
+            let mut reply = self.reply.lock();
+            let Some((_, reply)) = reply.as_mut() else { return Poll::Ready(None); };
+            Pin::new(reply).poll(cx).map(|result| result.ok().map(|(message, _)| message))
+        }).await
     }
 
     pub(crate) fn pending(&self) -> bool { self.reply.lock().is_some() }
@@ -1146,10 +1155,10 @@ impl RtspChannel {
         DeferredReply { pending: self.pending.clone(), reply: Mutex::new(None) }
     }
 
-    pub(crate) async fn screen_setup_while(&self, body: &[u8], check: CheckedWrite<'_>,
-        late: Option<&DeferredReply>) -> Result<Option<RtspMessage>, RequestError> {
+    pub(crate) async fn screen_setup_while<'a>(&self, body: &[u8], check: CheckedWrite<'_>,
+        late: Option<&'a DeferredReply>, cancel_reply: Option<ReplyCancellation<'a>>) -> Result<Option<RtspMessage>, RequestError> {
         let path = self.session_uri.get().map_or("/", |uri| uri.as_str());
-        let purpose = late.map_or(RequestPurpose::Ordinary, RequestPurpose::InstrumentSetup);
+        let purpose = late.map_or(RequestPurpose::Ordinary, |late| RequestPurpose::InstrumentSetup(late, cancel_reply));
         match self.request_resolved("SETUP", path, body, "application/x-apple-binary-plist", &[],
             Self::SCREEN_SETUP_TIMEOUT, None, purpose, Some(check)).await {
             Err(RequestError::Withdrawn) => Ok(None),
@@ -1157,10 +1166,16 @@ impl RtspChannel {
         }
     }
 
-    pub(crate) async fn screen_teardown_while(&self, body: &[u8], check: CheckedWrite<'_>) -> Result<Option<RtspMessage>, RequestError> {
+    pub(crate) async fn screen_teardown_while(&self, body: &[u8], check: CheckedWrite<'_>,
+        cancel: Option<impl Future<Output = ()>>) -> Result<Option<RtspMessage>, RequestError> {
         let path = self.session_uri.get().map_or("/", |uri| uri.resolve("TEARDOWN", "/"));
-        match self.request_resolved("TEARDOWN", path, body, "application/x-apple-binary-plist", &[],
-            Duration::from_secs(3), None, RequestPurpose::Ordinary, Some(check)).await {
+        let timeout = Duration::from_secs(3);
+        let result = match cancel {
+            Some(cancel) => self.request_plist_until("TEARDOWN", path, body, timeout, check, cancel, None).await.0,
+            None => self.request_resolved("TEARDOWN", path, body, "application/x-apple-binary-plist", &[],
+                timeout, None, RequestPurpose::Ordinary, Some(check)).await,
+        };
+        match result {
             Err(RequestError::Withdrawn) => Ok(None),
             result => result.map(Some),
         }
@@ -1395,6 +1410,7 @@ impl RtspChannel {
         let mut written_snapshot = None;
         let mut idc23_written_ms = None;
         let mut handoff_written_ms = None;
+        let bluetooth_handoff = matches!(purpose, RequestPurpose::BluetoothHandoff);
 
         {
             self.pending.lock().insert(cseq, PendingReply { tx, trace_head: id9_kind.is_some(), is_setup: method == "SETUP", idc23_trace: idc23_trace.cloned(), idc23_queue: queue.cloned() });
@@ -1436,7 +1452,7 @@ impl RtspChannel {
                 w.write_all(&wire[offset..]).await?;
                 w.flush().await?;
                 idc23_written_ms = idc23_trace.map(|_| crate::timing::monotonic_nanos() / 1_000_000);
-                if matches!(purpose, RequestPurpose::BluetoothHandoff) {
+                if bluetooth_handoff {
                     handoff_written_ms = Some(crate::timing::monotonic_nanos() / 1_000_000);
                 }
                 Ok::<_, io::Error>(true)
@@ -1485,28 +1501,43 @@ impl RtspChannel {
         let reply_deadline = if matches!(purpose, RequestPurpose::NavigationDuck(_)) {
             deadline.min(tokio::time::Instant::now() + Duration::from_millis(100))
         } else { deadline };
-        let reply = match (tokio::time::timeout_at(reply_deadline, &mut rx).await, purpose) {
-            (Err(error), RequestPurpose::NavigationDuck(late)) => {
-                *late.reply.lock() = Some((cseq, rx));
-                transaction.retain_reply = true;
-                Err(error)
-            }
-            (Err(_), RequestPurpose::InstrumentSetup(late)) => {
-                // Keep the original CSeq briefly. After the grace period the screen
-                // worker owns recovery and must retire this allocation before reuse.
-                log(format!("CLUSTER: RTSP#{} CSeq={cseq} SETUP reply late", self.trace_id));
+        let feedback_retry = match &purpose { RequestPurpose::FeedbackRetry(previous) => Some(*previous), _ => None };
+        let reply = match purpose {
+            RequestPurpose::InstrumentSetup(late, cancel) => {
+                let retire_at = deadline + Self::INSTRUMENT_LATE_REPLY_GRACE;
+                let wait = async {
+                    let reply = tokio::time::timeout_at(reply_deadline, &mut rx).await;
+                    if reply.is_ok() { return Ok(reply); }
+                    log(format!("CLUSTER: RTSP#{} CSeq={cseq} SETUP reply late", self.trace_id));
+                    tokio::select! {
+                        biased;
+                        reply = tokio::time::timeout_at(retire_at, &mut rx) => Ok(reply),
+                        _ = self.wait_for_session_end() => Err(RequestError::Other("instrument SETUP session ended".into())),
+                    }
+                };
                 let reply = tokio::select! {
                     biased;
-                    reply = tokio::time::timeout_at(deadline + Self::INSTRUMENT_LATE_REPLY_GRACE, &mut rx) => reply,
-                    _ = self.wait_for_session_end() => return Err(RequestError::Other("instrument SETUP session ended".into())),
+                    reply = wait => Some(reply?),
+                    _ = async {
+                        match cancel { Some(cancel) => cancel.await, None => std::future::pending().await }
+                    } => None,
                 };
+                // A withdrawn probe still owns any allocation from its written SETUP.
+                if reply.as_ref().is_none_or(Result::is_err) {
+                    *late.reply.lock() = Some((cseq, rx));
+                    transaction.retain_reply = true;
+                }
+                reply.ok_or(RequestError::ReplyDeferred)?
+            }
+            RequestPurpose::NavigationDuck(late) => {
+                let reply = tokio::time::timeout_at(reply_deadline, &mut rx).await;
                 if reply.is_err() {
                     *late.reply.lock() = Some((cseq, rx));
                     transaction.retain_reply = true;
                 }
                 reply
             }
-            (reply, _) => reply,
+            _ => tokio::time::timeout_at(reply_deadline, &mut rx).await,
         };
         let result = match reply {
             Ok(Ok((msg, raw_head))) => {
@@ -1528,7 +1559,7 @@ impl RtspChannel {
                 Err(RequestError::ReplyTimeout(format!("RTSP 超时（{timeout:?}，CSeq={cseq} {method} {path}）")))
             }
         };
-        if let RequestPurpose::FeedbackRetry(previous) = purpose {
+        if let Some(previous) = feedback_retry {
             let transport_confirmed = result.as_ref().is_ok_and(|reply| reply.status() == 200 ||
                 (previous == FeedbackFailure::EmptyServerError && reply.is_empty_server_error()));
             if !transport_confirmed {

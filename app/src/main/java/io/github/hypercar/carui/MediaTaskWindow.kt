@@ -2,6 +2,7 @@ package io.github.hypercar.carui
 
 import io.github.hypercar.shizuku.ExecResult
 import io.github.hypercar.shizuku.ShizukuTools
+import io.github.hypercar.shizuku.shellQuote
 import kotlinx.coroutines.delay
 
 private val shellExec: suspend (String) -> ExecResult = { ShizukuTools.exec(it, 2_000) }
@@ -9,6 +10,8 @@ private val shellExec: suspend (String) -> ExecResult = { ShizukuTools.exec(it, 
 internal class MediaCardWindowState {
     var needsFullscreenReset = false
     var shortVideo: MediaTaskWindow.ExpandedShortVideo? = null
+    var customFreeform = false
+    var projectedRegion: ProjectionRegion? = null
 
     suspend fun resetFullscreen(displayId: Int, exec: suspend (String) -> ExecResult = shellExec): Boolean {
         val restored = MediaTaskWindow.fullscreen(displayId, exec)
@@ -21,6 +24,8 @@ internal class MediaCardWindowState {
         val original = shortVideo?.restoreIgnoreOrientation
         if (original != null && !MediaTaskWindow.setIgnoreOrientationRequest(displayId, original, exec)) return false
         shortVideo = null
+        customFreeform = false
+        projectedRegion = null
         return true
     }
 }
@@ -30,6 +35,12 @@ internal object MediaTaskWindow {
     private val taskRow = Regex("""taskId=(\d+):\s+(\S+)\s+bounds=(\S+).*\bvisible=(true|false)\b""")
     private val windowMode = Regex("""\bmWindowingMode=(\w+)""")
     private val boundsPattern = Regex("""\[(-?\d+),(-?\d+)]\[(-?\d+),(-?\d+)]""")
+    private val windowRow = Regex("""(?m)^[ \t]*Window #\d+ Window\{([\da-fA-F]+) u\d+ ([^/\s]+)/[^\r\n]*""")
+    private val windowDisplay = Regex("""(?m)^[ \t]*mDisplayId=(\d+)\b""")
+    private val windowTask = Regex("""(?m)^[ \t]*mDisplayId=\d+\b[^\r\n]*\btaskId=(\d+)\b""")
+    private val windowFrame = Regex("""(?m)^[ \t]*Frames:.*?\bframe=(\[-?\d+,-?\d+]\[-?\d+,-?\d+])""")
+    private val visibleWindow = Regex("""(?m)^[ \t]*isVisible=true\b""")
+    private val inputWindow = Regex("""\bdisplayId=(\d+),.*?\bframe=(\[-?\d+,-?\d+]\[-?\d+,-?\d+]),""")
     data class Task(
         val id: Int, val bounds: String, val packageName: String, val displayId: Int,
         val rootId: Int, val visible: Boolean, val mode: String? = null,
@@ -83,6 +94,77 @@ internal object MediaTaskWindow {
         return false
     }
 
+    suspend fun resizeExpandedApp(
+        displayId: Int, packageName: String, width: Int, height: Int, stillOpen: () -> Boolean,
+        exec: suspend (String) -> ExecResult = { ShizukuTools.exec(it, 2_000, stillOpen) },
+    ): ProjectionRegion? {
+        if (displayId <= 0 || height <= 0 || width <= height || !stillOpen()) return null
+        val bounds = "[0,0][$width,$height]"
+        val task = exec("am stack list").takeIf { it.ok }?.let { visibleTask(it.out, displayId, packageName) }
+            ?: return null
+        if (!stillOpen()) return null
+        if (task.bounds != bounds && !exec("am task resize ${task.id} 0 0 $width $height").ok) return null
+        var lastRegion: Pair<String, ProjectionRegion>? = null
+        var lastUnfilledToken: String? = null
+        var resizeRetries = 0
+        repeat(8) { attempt ->
+            if (!stillOpen()) return null
+            val windows = exec("dumpsys window ${shellQuote(packageName)}").takeIf { it.ok }?.out
+            if (!stillOpen()) return null
+            val appWindow = windows?.let { visibleAppWindow(it, displayId, packageName) }
+            val token = appWindow?.takeIf { it.frame == bounds }?.token
+            val unfilled = appWindow?.takeIf { token == null }
+            val previousUnfilledToken = lastUnfilledToken
+            lastUnfilledToken = unfilled?.token
+            if (unfilled != null && unfilled.token == previousUnfilledToken && resizeRetries < 2 && attempt < 7) {
+                // OEM window management can reapply portrait bounds after a warm launch or the first resize.
+                val liveTask = exec("am stack list").takeIf { it.ok }?.let { visibleTask(it.out, displayId, packageName) }
+                if (!stillOpen()) return null
+                if (liveTask != null && (unfilled.taskId == null || unfilled.taskId == liveTask.id)) {
+                    resizeRetries++
+                    lastUnfilledToken = null
+                    exec("am task resize ${liveTask.id} 0 0 $width $height")
+                }
+            }
+            val region = token?.let {
+                val filter = shellQuote("name=$it $packageName/")
+                val input = exec("dumpsys input | grep -F $filter").takeIf { result -> result.ok }?.out
+                input?.let { displayRegion(it, displayId, width, height) }
+            }
+            if (!stillOpen()) return null
+            // InputDispatcher reports display pixels after the window animation and vendor scaling.
+            val observed = if (token != null && region != null) token to region else null
+            if (observed != null && observed == lastRegion) return observed.second
+            lastRegion = observed
+            if (attempt < 7) delay(220)
+        }
+        return null
+    }
+
+    private data class AppWindow(val token: String, val frame: String, val taskId: Int?)
+
+    private fun visibleAppWindow(windows: String, displayId: Int, packageName: String): AppWindow? {
+        val entries = windowRow.findAll(windows).toList()
+        return entries.withIndex().firstNotNullOfOrNull { (index, entry) ->
+            if (entry.groupValues[2] != packageName) return@firstNotNullOfOrNull null
+            val end = entries.getOrNull(index + 1)?.range?.first ?: windows.length
+            val body = windows.substring(entry.range.last + 1, end)
+            if (windowDisplay.find(body)?.groupValues?.get(1)?.toIntOrNull() != displayId ||
+                !body.contains("ty=BASE_APPLICATION") || !visibleWindow.containsMatchIn(body)) return@firstNotNullOfOrNull null
+            val frame = windowFrame.find(body)?.groupValues?.get(1) ?: return@firstNotNullOfOrNull null
+            AppWindow(entry.groupValues[1], frame, windowTask.find(body)?.groupValues?.get(1)?.toIntOrNull())
+        }
+    }
+
+    private fun displayRegion(input: String, displayId: Int, width: Int, height: Int): ProjectionRegion? {
+        val frame = inputWindow.findAll(input).firstOrNull { it.groupValues[1].toIntOrNull() == displayId }
+            ?.groupValues?.get(2) ?: return null
+        val (left, top, right, bottom) = boundsPattern.matchEntire(frame)?.groupValues?.drop(1)
+            ?.mapNotNull { it.toIntOrNull() }?.takeIf { it.size == 4 } ?: return null
+        if (left !in 0 until right || top !in 0 until bottom || right > width || bottom > height) return null
+        return ProjectionRegion(left, top, right, bottom)
+    }
+
     suspend fun confirmLaunch(
         displayId: Int,
         packageName: String,
@@ -125,21 +207,33 @@ internal object MediaTaskWindow {
 
     suspend fun snapshot(): List<Task>? = readStackList()?.let(::parseStacks)
 
+    suspend fun canRetryExitedApp(
+        packageName: String, stillOpen: () -> Boolean, readTasks: suspend () -> List<Task>? = { snapshot() },
+    ): Boolean {
+        if (!stillOpen()) return false
+        val tasks = readTasks() ?: return false
+        return stillOpen() && tasks.none { it.packageName == packageName }
+    }
+
     suspend fun restoreBeforeRelease(
         displayId: Int, packageName: String, previous: List<Task>?, restoreFullscreen: Boolean,
         originalOrientation: Boolean?, closeProjectedTasks: Boolean,
         expectedDestinations: MutableMap<Int, Int?> = mutableMapOf(),
-        reportWindow: (String) -> Unit = {}, exec: suspend (String) -> ExecResult,
+        reportWindow: (String) -> Unit = {}, moveTasksBeforeReset: Boolean = false,
+        exec: suspend (String) -> ExecResult,
     ): Boolean {
         // Unsupported wm commands are best effort. A lost broker prevents even attempting the handoff.
         var lostTransport: ExecResult? = null
         val shell: suspend (String) -> ExecResult = { command ->
             lostTransport ?: exec(command).also { if (it.code < 0) lostTransport = it }
         }
+        suspend fun restoreTasks() =
+            releaseTasks(displayId, packageName, previous, closeProjectedTasks, expectedDestinations, reportWindow, shell)
+
+        if (moveTasksBeforeReset && !restoreTasks()) return false
         if (restoreFullscreen) fullscreen(displayId, shell)
         if (originalOrientation != null) setIgnoreOrientationRequest(displayId, originalOrientation, shell)
-        return lostTransport == null &&
-            releaseTasks(displayId, packageName, previous, closeProjectedTasks, expectedDestinations, reportWindow, shell)
+        return lostTransport == null && (moveTasksBeforeReset || restoreTasks())
     }
 
     private suspend fun releaseTasks(
@@ -250,12 +344,21 @@ internal object MediaTaskWindow {
     suspend fun fullscreen(
         displayId: Int,
         exec: suspend (String) -> ExecResult = shellExec,
+    ): Boolean = setDisplayWindowingMode(displayId, 1, "fullscreen", exec)
+
+    suspend fun freeform(
+        displayId: Int,
+        exec: suspend (String) -> ExecResult = shellExec,
+    ): Boolean = setDisplayWindowingMode(displayId, 5, "freeform", exec)
+
+    private suspend fun setDisplayWindowingMode(
+        displayId: Int, mode: Int, name: String, exec: suspend (String) -> ExecResult,
     ): Boolean {
         if (displayId <= 0) return false
         repeat(2) {
-            runCatching { exec("wm set-display-windowing-mode -d $displayId 1") }
-            val mode = runCatching { exec("wm get-display-windowing-mode -d $displayId") }.getOrNull()
-            if (mode?.ok == true && mode.out.contains("windowing mode=fullscreen")) return true
+            runCatching { exec("wm set-display-windowing-mode -d $displayId $mode") }
+            val result = runCatching { exec("wm get-display-windowing-mode -d $displayId") }.getOrNull()
+            if (result?.ok == true && result.out.contains("windowing mode=$name")) return true
         }
         return false
     }

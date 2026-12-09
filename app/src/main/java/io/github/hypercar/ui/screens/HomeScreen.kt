@@ -1,5 +1,7 @@
 package io.github.hypercar.ui.screens
 
+import android.content.Intent
+import android.provider.Settings
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -126,10 +128,10 @@ fun HomeScreen(
             CarSourceSection(startup = startup, onRefreshSetup = onRefreshSetup,
                 connected = snapshot.link is io.github.hypercar.core.LinkState.Connected ||
                     snapshot.link is io.github.hypercar.core.LinkState.Negotiating)
-            val ctx = androidx.compose.ui.platform.LocalContext.current
-            if (!startup.bluetoothEnabled || !startup.wifiEnabled) {
-                io.github.hypercar.ui.components.CapsuleButton(stringResource(R.string.phone_turn_on_bluetooth_wi_fi), onClick = {
-                    ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS))
+            for ((label, action) in startup.radioSettingsEntries()) {
+                CapsuleButton(stringResource(label), onClick = {
+                    runCatching { context.startActivity(Intent(action)) }
+                        .recoverCatching { context.startActivity(Intent(Settings.ACTION_SETTINGS)) }
                 }, modifier = Modifier.fillMaxWidth(), filled = false)
             }
         }
@@ -339,6 +341,11 @@ private fun PhoneVideoPerformance(source: String?, snapshot: SessionSnapshot, pr
  *
  * 只留一句最要紧的：还差什么动作。null = 不需要提示（Shizuku 已启用）。
  */
+internal fun StartupReadiness.radioSettingsEntries(): List<Pair<Int, String>> = buildList {
+    if (!bluetoothEnabled) add(R.string.phone_open_bluetooth_settings to Settings.ACTION_BLUETOOTH_SETTINGS)
+    if (!wifiEnabled) add(R.string.phone_open_wifi_settings to Settings.ACTION_WIFI_SETTINGS)
+}
+
 @Composable
 private fun degradedChipHint(snapshot: SessionSnapshot, startup: StartupReadiness): String? = when {
     snapshot.shizukuReady -> null

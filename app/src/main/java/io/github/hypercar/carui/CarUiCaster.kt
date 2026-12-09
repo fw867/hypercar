@@ -388,6 +388,12 @@ object CarUiCaster {
                     }) {
                     unlockRecovery.finished(action, SystemClock.uptimeMillis())
                 }
+                if (unlocked && mapRecoveryTarget != null &&
+                    output?.surfaceRebind?.isDue(uptime, MapPreview.lastCardFrameAtMs()) == true) {
+                    MapController.rebindRetainedCard(output, mapRecoveryTarget,
+                        sessionCurrent = { active() && displayId == id },
+                        unlocked = { MapController.screenCycle == observedCycle && phoneUnlocked() })
+                }
                 val changed = activityKey != previousActivityState
                 val probeMap = output != null && uptime >= nextMapWindowProbe &&
                     (outputChanged || keyguardShowing != MapController.mapPausedForLock)

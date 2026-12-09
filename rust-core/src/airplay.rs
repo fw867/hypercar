@@ -270,30 +270,11 @@ async fn negotiate_connection(
     };
     let early_info_available = early_info.is_some();
     let mut info = early_info.unwrap_or_else(|| Value::dict(vec![]));
-    // CarWith prewarms before pairing. Give its encoder INIT this receiver's
-    // declaration as soon as we have it, even on the first uncached connection.
+    // Keep this connection's early display declaration as a fallback after session SETUP.
     let early_connection = channel.trace_id();
     let early_display = if p.id9_screen_bootstrap { select_id9_display(&info) } else { select_display(&info) };
     let early_rate = early_display.and_then(|d| Some((uuid_text(d.get("uuid")), display_max_fps(d)?)));
-    let preliminary_outback = p.denso_outback_hint || is_denso_outback(&info, false);
-    let early_carwith_size = p.carwith_display.as_ref().and_then(|requested| {
-        let size = early_display.map(read_display_size);
-        let preserve = preliminary_outback && !p.system_carlife_source;
-        if let Some((width, height)) = size.or_else(|| preserve.then_some((0, 0))) {
-            let max_fps = early_rate.as_ref().map(|(_, fps)| *fps);
-            requested.send_modify(|d| {
-                if p.system_carlife_source {
-                    if !preliminary_outback && width >= 2 && height >= 2 { d.size = (width, height); }
-                    d.max_fps = max_fps;
-                    d.confirmed = false;
-                } else {
-                    d.update_carwith((width, height), max_fps, preserve, false);
-                }
-            });
-            emit_log(&format!("CARWITH-SIZE: pre-SETUP /info display={width}x{height} maxFPS={max_fps:?}"));
-        }
-        size
-    });
+    let early_carwith_size = p.carwith_display.as_ref().and_then(|_| early_display.map(read_display_size));
     let receiver_pk = info.get("pk").and_then(parse_receiver_info_key);
 
     // ---- 2. 配对：**先试 pair-verify（快路径），不行再 pair-setup** ----
@@ -627,17 +608,6 @@ async fn negotiate_connection(
         pipeline.display_size = (disp_w >= 2 && disp_h >= 2).then_some((disp_w,disp_h));
         pipeline.display_max_fps = max_fps;
     }
-    if let Some(requested) = &p.carwith_display {
-        requested.send_modify(|d| {
-            if p.system_carlife_source {
-                d.size = (disp_w, disp_h);
-                d.max_fps = max_fps;
-                d.confirmed = true;
-            } else {
-                d.update_carwith((disp_w, disp_h), max_fps, outback_carwith, true);
-            }
-        });
-    }
     // 车机能力位图：判断是否支持 HEVC 等能力，只能靠它（codec 由本机编码器决定）
     let car_features = info.get("features").and_then(Value::as_int).unwrap_or(0);
     emit_log(&format!(
@@ -647,7 +617,7 @@ async fn negotiate_connection(
 
     // The receiver defines the viewport ratio, not the phone's encoding workload.
     // Kotlin chooses a proportional capped canvas and reports the actual size before its first frame.
-    crate::emit_display_size(disp_w, disp_h, max_fps);
+    if p.carwith_display.is_none() { crate::emit_display_size(disp_w, disp_h, max_fps); }
     if let Some(layout) = crate::display_layout::read(area_source, disp_w, disp_h, display_uuid.as_deref()) {
         emit_log(&format!("DISPLAY: canvas={disp_w}x{disp_h} view={:?} safe={:?} drawOutside={}", layout.view,layout.safe,layout.draw_outside));
         let negotiated = root.get("enabledFeatures").and_then(Value::as_array)
@@ -670,6 +640,29 @@ async fn negotiate_connection(
     // ---- 5. 事件通道 ----
     if event_port == 0 {
         return Err("SETUP 未返回 eventPort".to_string());
+    }
+    if let Some(requested) = &p.carwith_display {
+        let current_info = session_info.fresh || same_connection && early_info_available;
+        let projection = p.pipeline.lock().viewport_projection;
+        let (width, height) = if !current_info {
+            (0, 0)
+        } else if let Some(view) = projection.map(|projection| projection.view) {
+            (view.w as u32, view.h as u32)
+        } else {
+            (disp_w, disp_h)
+        };
+        let source_fps = max_fps.filter(|_| current_info);
+        emit_log(&format!("CARWITH-START: RTSP#{} /info resolved current={current_info} display={disp_w}x{disp_h} source={width}x{height} maxFPS={source_fps:?} preserve={outback_carwith}", channel.trace_id()));
+        requested.send_modify(|d| {
+            if p.system_carlife_source {
+                d.size = (width, height);
+                d.max_fps = source_fps;
+                d.confirmed = true;
+            } else {
+                d.update_carwith((width, height), source_fps, outback_carwith, true);
+            }
+        });
+        crate::emit_display_size(disp_w, disp_h, max_fps);
     }
     let event_stream = factory
         .open_tcp(&p.car_ip, event_port, 5_000)

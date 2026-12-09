@@ -1,7 +1,48 @@
 package io.github.hypercar.carui
 
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
+
+private const val FIRST_FRAME_TIMEOUT_MS = 2_000L
+
+/** One recovery attempt for the first card output of a retained map display. */
+internal class MapCardSurfaceRebind(
+    private val attachedAtMs: Long,
+    private val routeStartedAtMs: Long = attachedAtMs,
+) {
+    @Volatile private var attempted = false
+
+    fun isDue(nowMs: Long, lastFrameAtMs: Long?): Boolean =
+        !attempted && nowMs - attachedAtMs >= FIRST_FRAME_TIMEOUT_MS &&
+            (lastFrameAtMs == null || lastFrameAtMs < routeStartedAtMs)
+
+    @Synchronized fun claim(nowMs: Long, lastFrameAtMs: Long?): Boolean {
+        if (!isDue(nowMs, lastFrameAtMs)) return false
+        attempted = true
+        return true
+    }
+}
+
+internal enum class MapCardSurfaceRestore { ATTACHED, RETIRED, FAILED }
+
+/** A late frame can dismiss only the retry belonging to its attachment. */
+internal class RetainedCardRetry<T : Any>(private val output: T?, private val frameFromMs: Long) {
+    private val claimed = AtomicBoolean(false)
+
+    fun matches(candidate: T?, atMs: Long): Boolean = output != null && candidate === output && atMs >= frameFromMs
+
+    fun claimLateFrame(candidate: T?, atMs: Long): Boolean = matches(candidate, atMs) && claimed.compareAndSet(false, true)
+}
+
+/** Give a failed attach one retry without detaching the map display again. */
+internal fun restoreMapCardSurface(current: () -> Boolean, attach: () -> Boolean): MapCardSurfaceRestore {
+    repeat(2) {
+        if (!current()) return MapCardSurfaceRestore.RETIRED
+        if (attach()) return MapCardSurfaceRestore.ATTACHED
+    }
+    return MapCardSurfaceRestore.FAILED
+}
 
 /** A deferred attach and the real card layout share the trace, with separate observations. */
 internal class MapCardFirstFrameTrace<T : Any> {
@@ -27,7 +68,7 @@ internal suspend fun awaitProjectionFirstFrame(
     current: () -> Boolean,
     drawn: () -> Boolean,
     encoded: () -> Boolean,
-): Boolean = withTimeoutOrNull(2_000) {
+): Boolean = withTimeoutOrNull(FIRST_FRAME_TIMEOUT_MS) {
     while (current()) {
         if (drawn() && encoded() && current()) return@withTimeoutOrNull true
         delay(25)
@@ -56,7 +97,7 @@ internal class MapCardFirstFrameEvidence(private val startedAtMs: Long) {
 
     @Synchronized fun timeout(nowMs: Long): Observation? {
         val id = displayId ?: return null
-        if (timeoutReported || firstAtMs != null || nowMs - startedAtMs < 2_000L) return null
+        if (timeoutReported || firstAtMs != null || nowMs - startedAtMs < FIRST_FRAME_TIMEOUT_MS) return null
         timeoutReported = true
         return Observation(id, null, "frame_timeout")
     }
@@ -69,3 +110,9 @@ internal class MapCardFirstFrameEvidence(private val startedAtMs: Long) {
         return Observation(id, at, if (timeoutReported) "late_frame" else "frame")
     }
 }
+
+internal suspend fun awaitRetainedCardFrame(
+    isCurrent: () -> Boolean,
+    frameAtMs: () -> Long,
+    attachedAtMs: Long,
+): Boolean = awaitProjectionFirstFrame(isCurrent, drawn = { frameAtMs() >= attachedAtMs }, encoded = { true })

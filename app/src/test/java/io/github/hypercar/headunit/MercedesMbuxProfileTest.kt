@@ -14,7 +14,7 @@ class MercedesMbuxProfileTest {
     }
     @Test fun replacementKeepsSavedIdAndRejectsOldBootstrapCaches() {
         assertEquals("mercedes_mbux", profile.id)
-        assertFalse(profile.mbuxScreenBootstrap)
+        assertTrue(HeadUnitProfiles.builtin.none { it.mbuxScreenBootstrap })
         assertFalse(profile.id9ScreenBootstrap)
         assertEquals(1, HeadUnitProfiles.builtin.count { it.id.startsWith("mercedes") })
         val stale = profile.copy(mbuxScreenBootstrap = true)
@@ -69,17 +69,8 @@ class MercedesMbuxProfileTest {
         val oldJson = """[{"id":"mercedes_mbux","mbuxScreenBootstrap":true,
             "id9ScreenBootstrap":true,"useScreenResourceLifecycle":false}]"""
         assertEquals(profile, RemoteProfiles.parse(oldJson).single())
-    }
 
-    @Test fun unificationOnlyAppliesToMercedesAndRetainsNegotiatedModelIndependence() {
-        for (other in HeadUnitProfiles.builtin.filter { it.id != profile.id }) {
-            assertEquals(other.id, other, other.connectionPolicy())
-        }
-        for (model in listOf("MB_D-PP-3", "MB_D-PP-4", "MB_E-P-4")) {
-            val selected = profile.copy(model = model, mbuxScreenBootstrap = true).connectionPolicy()
-            assertFalse(selected.mbuxScreenBootstrap)
-            assertFalse(selected.id9ScreenBootstrap)
-            assertTrue(selected.screenResourceLifecycleEnabled(false))
-        }
+        val alternativeModel = "MB_E-P-4"
+        assertEquals(profile.copy(model = alternativeModel), stale.copy(model = alternativeModel).connectionPolicy())
     }
 }

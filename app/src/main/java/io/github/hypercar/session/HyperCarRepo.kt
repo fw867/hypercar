@@ -321,6 +321,7 @@ object HyperCarRepo {
                     }
 
                     override fun onDisplaySize(width: Int, height: Int, maxFps: Int) {
+                        if (sessionCarLifeMode) appContext()?.let { startCarWithSource(it, attempt) }
                         recordDisplaySize(width, height, maxFps, displayKey)
                         _snapshots.update {
                             if (it.connectionAttemptId == attempt) it.copy(receiverVideoTarget =
@@ -6531,21 +6532,31 @@ object HyperCarRepo {
             mediaLog.tryOffer(line, eventWallMs)
         }
 
-        override fun onCarWithReopen(attempt: Long, startup: Boolean) {
-            if (!CarLifeSourcePolicy.shouldReopen(sessionCarSource,startup)) return
-            if (!carWithEntries.claimReopen(attempt, startup)) return
+        override fun onCarWithReopen(attempt: Long, startup: Boolean, ticket: Long) {
             scope.launch {
-                val ctx = appContext() ?: return@launch
-                if (!sessionLive.get() || connectionAttemptId != attempt || !sessionCarLifeMode) return@launch
-                val reason = when {
-                    startup && sessionSystemCarLife -> "源端 CMD 持续拒绝连接"
-                    startup -> "恢复源端启动"
-                    else -> "收到车机显示尺寸或帧率声明"
+                try {
+                    if (!CarLifeSourcePolicy.shouldReopen(sessionCarSource, startup)) return@launch
+                    val ctx = appContext() ?: return@launch
+                    fun current() = sessionLive.get() && connectionAttemptId == attempt && sessionCarLifeMode &&
+                        RustCoreBridge.nativeCarWithReopenCurrent(attempt, ticket)
+                    if (!current()) return@launch
+                    var submitted = false
+                    fun admit() = current() && (submitted ||
+                        RustCoreBridge.nativeCarWithSubmitReopen(attempt, ticket).also { submitted = it })
+                    val reason = when {
+                        startup && sessionSystemCarLife -> "源端 CMD 持续拒绝连接"
+                        startup -> "恢复源端启动"
+                        else -> "收到车机显示尺寸或帧率声明"
+                    }
+                    log("CARWITH-START: $reason，处理本机车联入口 attempt=$attempt")
+                    val result = if (sessionSystemCarLife) {
+                        if (!admit()) return@launch
+                        waitForSystemCarLife(ctx, attempt)
+                    } else launchCarWith(ctx, attempt, canStart = ::admit)
+                    log("CARWITH-START: attempt=$attempt $result")
+                } finally {
+                    RustCoreBridge.nativeCarWithFinishReopen(attempt, ticket)
                 }
-                log("CARWITH-START: $reason，处理本机车联入口 attempt=$attempt")
-                val result = if (sessionSystemCarLife) waitForSystemCarLife(ctx, attempt)
-                    else launchCarWith(ctx, attempt)
-                log("CARWITH-START: attempt=$attempt $result")
             }
         }
 
@@ -8113,16 +8124,32 @@ object HyperCarRepo {
             RustCoreBridge.nativeStopCarWith(diagnosticId)
             return false
         }
+        return true
+    }
+
+    private fun startCarWithSource(context: Context, diagnosticId: Long) {
+        fun current() = sessionLive.get() && connectionAttemptId == diagnosticId && carWithEntries.current(diagnosticId)
+        if (!current() || !carWithEntries.claimInitialLaunch(diagnosticId)) return
+        val systemCarLife = sessionSystemCarLife
+        val provider = carWithEntries.provider(diagnosticId)
         sessionUiJob?.cancel()
         sessionUiJob = scope.launch {
             try {
-                CarUiCaster.releaseForCarWith()
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 if (!current()) return@launch
-                log("CARWITH: 车联守候与接收服务就绪；启动源端 attempt=$diagnosticId；独立保持至本轮连接结束")
-                val launchTime = System.currentTimeMillis()
-                val result = if (systemCarLife) waitForSystemCarLife(context, diagnosticId)
-                    else launchCarWith(context, diagnosticId)
+                val launchTime: Long
+                val result = try {
+                    CarUiCaster.releaseForCarWith()
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (!current()) return@launch
+                    log("CARWITH: 本轮车机 /info 显示协商已完成，启动源端 attempt=$diagnosticId")
+                    launchTime = System.currentTimeMillis()
+                    if (systemCarLife) waitForSystemCarLife(context, diagnosticId)
+                    else launchCarWith(context, diagnosticId, canStart = {
+                        current() && RustCoreBridge.nativeCarWithNeedsInitialEntry(diagnosticId)
+                    })
+                } finally {
+                    if (current()) RustCoreBridge.nativeCarWithInitialLaunchFinished(diagnosticId)
+                }
                 if (!current()) return@launch
                 val version = runCatching {
                     val pkg = if (systemCarLife) StartupRequirements.systemCarLifePackage(context) else provider?.packageName
@@ -8149,7 +8176,6 @@ object HyperCarRepo {
                 if (!current()) RustCoreBridge.nativeStopCarWith(diagnosticId)
             }
         }
-        return true
     }
 
     /** 重启时从落盘日志带回环形缓冲的行数（够覆盖崩溃前的一段现场）。 */
@@ -8178,6 +8204,7 @@ object HyperCarRepo {
         ctx: Context,
         attempt: Long,
         entries: CarWithEntryGate = carWithEntries,
+        canStart: () -> Boolean = { true },
     ): String {
         val provider = entries.provider(attempt) ?: return "本轮没有可启动的 CarWith 或 Car+ 入口"
         if (!StartupRequirements.canLaunchCarWith(ctx, provider)) return "${provider.label} 启动入口已不可用"
@@ -8186,7 +8213,7 @@ object HyperCarRepo {
         var shellStatus = "Shizuku 未就绪"
         val launched = entries.launch(attempt, shell = {
             if (!ShizukuTools.isReady) return@launch false
-            val result = runCatching { ShizukuTools.exec("am start -n $comp", 8_000) { entries.current(attempt) } }.getOrNull()
+            val result = runCatching { ShizukuTools.exec("am start -n $comp", 8_000) { entries.current(attempt) && canStart() } }.getOrNull()
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             shellStatus = result?.let { "am start exit=${it.code} out=${it.out.take(320)} err=${it.err.take(240)}" }
                 ?: "am start 未取得结果"
@@ -8198,7 +8225,7 @@ object HyperCarRepo {
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 "；startActivity($comp) 已调用"
             }.getOrElse { "；startActivity($comp) 失败 ${it.javaClass.simpleName}" }
-        })
+        }, canFallback = canStart)
         return if (launched) shellStatus else "已跳过过期 CarWith 启动 attempt=$attempt"
     }
 }

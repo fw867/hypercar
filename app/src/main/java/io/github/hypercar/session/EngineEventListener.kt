@@ -28,7 +28,8 @@ internal class EngineEventListener(
     override fun onLog(line: String) = target.onLog(line) // Keep old cleanup diagnostics.
     override fun onQueuedMediaDiagnostic(line: String, eventWallMs: Long) =
         target.onQueuedMediaDiagnostic(line, eventWallMs)
-    override fun onCarWithReopen(attempt: Long, startup: Boolean) = target.onCarWithReopen(attempt, startup) // The source belongs to the connection attempt.
+    override fun onCarWithReopen(attempt: Long, startup: Boolean, ticket: Long) =
+        target.onCarWithReopen(attempt, startup, ticket) // The source belongs to the connection attempt.
     override fun onPipeline(json: String) = deliver { target.onPipeline(json) }
     // The journal checks the captured attempt and engine, including during late teardown.
     override fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) =

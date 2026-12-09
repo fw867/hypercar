@@ -604,6 +604,7 @@ private fun DockButton(
 private fun MapCard(modifier: Modifier, limited: Boolean) {
     val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
     val status by MapPreview.status.collectAsStateWithLifecycle()
+    val cardRetry by MapPreview.cardRetry.collectAsStateWithLifecycle()
     val lockState by MapController.mapLockState.collectAsStateWithLifecycle()
     val pausedForLock = lockState != MapController.LockState.NORMAL
     val guidance by produceState<NavigationCue?>(null) {
@@ -615,7 +616,7 @@ private fun MapCard(modifier: Modifier, limited: Boolean) {
     }
     Box(modifier.clip(CardShape).background(Color(0xFF1B2637))) {
         // Keep the SurfaceTexture attached so a new map frame can be observed after unlock.
-        MapPreviewView(Modifier.fillMaxSize(), interactive = !limited && !pausedForLock)
+        MapPreviewView(Modifier.fillMaxSize(), interactive = !limited && !pausedForLock && cardRetry == null)
         if (pausedForLock) {
             Box(Modifier.fillMaxSize().background(Color(0xFF1B2637)))
         } else if (receiver.effectiveMapNight == true) {
@@ -638,6 +639,10 @@ private fun MapCard(modifier: Modifier, limited: Boolean) {
                 Text(message, color = CarInk, fontSize = 15.sp)
                 if (lockState == MapController.LockState.RETRY && !limited) {
                     TextButton(onClick = MapController::requestMapUnlockRetry) { Text(carString(R.string.car_map_retry)) }
+                } else if (lockState == MapController.LockState.NORMAL && !limited) {
+                    cardRetry?.let { token ->
+                        TextButton(onClick = { MapController.requestRetainedCardRetry(token) }) { Text(carString(R.string.car_map_retry)) }
+                    }
                 }
             }
         }
@@ -1132,8 +1137,8 @@ private fun ProjectedMediaPanel(
     onClose: () -> Unit,
 ) {
     val error by projection.error.collectAsStateWithLifecycle()
-    val expandedWindowReady by projection.expandedWindowReady.collectAsStateWithLifecycle()
-    val settlingWindow = expanded && projection.stabilizeExpandedWindow && !expandedWindowReady
+    val viewport by projection.windowViewport.collectAsStateWithLifecycle()
+    val settlingWindow = expanded && projection.stabilizeExpandedWindow && viewport == null
     BoxWithConstraints(modifier.background(Color.Black), contentAlignment = Alignment.Center) {
         val density = LocalDensity.current
         val surfaceModifier = if (expanded) Modifier.fillMaxSize() else {
@@ -1167,6 +1172,19 @@ private fun ProjectedMediaPanel(
             update = {
                 if (it.isEnabled && !interactive) projection.cancelTouch()
                 it.isEnabled = interactive
+                val window = viewport
+                val region = window?.region
+                val transform = android.graphics.Matrix()
+                if (window != null && region != null && it.width > 0 && it.height > 0) {
+                    val sx = (region.right - region.left).toFloat() / window.width
+                    val sy = (region.bottom - region.top).toFloat() / window.height
+                    transform.setScale(1f / sx, 1f / sy)
+                    transform.postTranslate(
+                        -it.width * region.left.toFloat() / (region.right - region.left),
+                        -it.height * region.top.toFloat() / (region.bottom - region.top),
+                    )
+                }
+                it.setTransform(transform)
             },
             onRelease = { view -> view.surfaceTexture?.let(projection::hide) },
         )

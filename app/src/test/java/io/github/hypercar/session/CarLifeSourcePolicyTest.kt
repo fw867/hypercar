@@ -12,7 +12,6 @@ class CarLifeSourcePolicyTest {
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("carwith", null))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("system_carlife", CarWithSourceProvider.Xiaomi))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("car_ui", CarWithSourceProvider.Xiaomi))
-        assertTrue(CarLifeSourcePolicy.allowsLinkTrip("carwith"))
     }
 
     @Test fun profileFallbackKeepsItsOriginalCarLifeIdentityWhenTheDisplayLanguageChanges() {
@@ -21,12 +20,6 @@ class CarLifeSourcePolicyTest {
         assertEquals("丰田 Toyota", CarLifeSourcePolicy.huIdentity(mac, null, null, setOf(row))?.name)
     }
 
-    @Test fun systemCarLifeCanSupplyTripsForAnyReceiverThatNegotiatesHud() {
-        assertTrue(CarLifeSourcePolicy.allowsLinkTrip("carwith"))
-        assertTrue(CarLifeSourcePolicy.allowsLinkTrip("system_carlife"))
-        assertFalse(CarLifeSourcePolicy.allowsLinkTrip("car_ui"))
-        assertFalse(CarLifeSourcePolicy.allowsLinkTrip("unknown"))
-    }
     @Test fun id85CanHoldItsReceiversSocketWhileThePhoneSourceStarts() {
         val peer = "20:30:40:50:60:70"
         for (source in listOf("carwith", "system_carlife")) {
@@ -58,10 +51,15 @@ class CarLifeSourcePolicyTest {
 
     private val first="10:11:12:13:14:15"
     private val second="20:21:22:23:24:25"
-    @Test fun onlyCarLifeSourcesShareTheGateway() {
-        assertTrue(CarLifeSourcePolicy.isGateway("carwith"))
-        assertTrue(CarLifeSourcePolicy.isGateway("system_carlife"))
-        for (source in listOf("car_ui","dex","unknown","")) assertFalse(CarLifeSourcePolicy.isGateway(source))
+    @Test fun onlyCarLifeSourcesUseTheGatewayAndSupplyLinkTrips() {
+        for (source in listOf("carwith", "system_carlife")) {
+            assertTrue(source, CarLifeSourcePolicy.isGateway(source))
+            assertTrue(source, CarLifeSourcePolicy.allowsLinkTrip(source))
+        }
+        for (source in listOf("car_ui", "dex", "unknown", "")) {
+            assertFalse(source, CarLifeSourcePolicy.isGateway(source))
+            assertFalse(source, CarLifeSourcePolicy.allowsLinkTrip(source))
+        }
     }
     @Test fun liveSystemEngineIsNeverRelaunchedForALateDisplay() {
         assertTrue(CarLifeSourcePolicy.shouldReopen("carwith",false))
@@ -80,10 +78,9 @@ class CarLifeSourcePolicyTest {
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", generic, CarWithSourceProvider.Oppo))
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("system_carlife", generic, xiaomi))
     }
-    @Test fun systemPrewarmUsesTheReceiverCacheThenTheManualCanvas() {
+    @Test fun carWithPrewarmUsesTheReceiverCacheOrTheDefaultCanvas() {
         val manual = 2880 to 900
-        assertEquals(2736 to 800, CarLifeSourcePolicy.prewarmSize(true, CarWithDisplay(2736, 800, 60), manual))
-        assertEquals(manual, CarLifeSourcePolicy.prewarmSize(true, null, manual))
+        assertEquals(2736 to 800, CarLifeSourcePolicy.prewarmSize(false, CarWithDisplay(2736, 800, 60), manual))
         assertEquals(1920 to 1080, CarLifeSourcePolicy.prewarmSize(false, null, manual))
     }
 

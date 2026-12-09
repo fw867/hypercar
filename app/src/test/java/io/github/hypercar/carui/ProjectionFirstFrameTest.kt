@@ -10,6 +10,73 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProjectionFirstFrameTest {
+    @Test fun retainedCardCanRebindOnlyOnceAfterItsFirstFrameDeadline() {
+        val rebind = MapCardSurfaceRebind(attachedAtMs = 300)
+        assertFalse(rebind.claim(2_299, null))
+        assertTrue(rebind.claim(2_300, null))
+        assertFalse(rebind.claim(3_000, null))
+    }
+
+    @Test fun frameArrivingWhileRebindWaitsForTheCurrentOutputCancelsIt() {
+        val rebind = MapCardSurfaceRebind(attachedAtMs = 300)
+        assertTrue(rebind.isDue(2_300, 299))
+        assertFalse(rebind.claim(2_301, 2_301))
+        assertFalse(rebind.isDue(3_000, 2_301))
+    }
+
+    @Test fun attachedSurfaceWithoutANewFrameStillNeedsRecovery() = runTest {
+        assertFalse(awaitRetainedCardFrame(isCurrent = { true }, frameAtMs = { 499 }, attachedAtMs = 500))
+    }
+
+    @Test fun retainedCardWaitAcceptsAFreshFrameOnlyFromTheCurrentAttachment() = runTest {
+        for (replaceCard in listOf(false, true)) {
+            var current = true
+            var lastFrameAt = 499L
+            launch {
+                delay(100)
+                current = !replaceCard
+                lastFrameAt = 600
+            }
+            assertEquals(!replaceCard, awaitRetainedCardFrame(
+                isCurrent = { current }, frameAtMs = { lastFrameAt }, attachedAtMs = 500))
+        }
+    }
+
+    @Test fun retryCanBeDismissedOnceByALateFrameFromItsOwnOutput() {
+        val output = Any()
+        val retry = RetainedCardRetry(output, frameFromMs = 1_000)
+        assertFalse(retry.claimLateFrame(output, 999))
+        assertFalse(retry.claimLateFrame(Any(), 2_007))
+        assertFalse(retry.claimLateFrame(null, 2_007))
+        assertTrue(retry.claimLateFrame(output, 2_007))
+        // A tap racing the queued dismissal still sees the accepted frame before it launches anything.
+        assertTrue(retry.matches(output, 2_007))
+        assertFalse(retry.claimLateFrame(output, 2_008))
+        assertFalse(RetainedCardRetry<Any>(null, 1_000).claimLateFrame(null, 2_007))
+    }
+
+    @Test fun slowSurfaceAttachStillAllowsTwoSecondsAndKeepsFramesDrawnDuringLayout() {
+        val waiting = MapCardSurfaceRebind(routeStartedAtMs = 100, attachedAtMs = 2_500)
+        assertFalse(waiting.isDue(4_499, null))
+        assertTrue(waiting.isDue(4_500, null))
+        assertFalse(waiting.isDue(4_500, 1_800))
+    }
+
+    @Test fun failedAttachRetriesOnlyTheCurrentSurfaceAndReportsExhaustion() {
+        for (retired in listOf(false, true)) {
+            var calls = 0
+            val result = restoreMapCardSurface(current = { !retired || calls == 0 }) {
+                calls++
+                false
+            }
+            assertEquals(if (retired) 1 else 2, calls)
+            assertEquals(if (retired) MapCardSurfaceRestore.RETIRED else MapCardSurfaceRestore.FAILED, result)
+        }
+        var calls = 0
+        assertEquals(MapCardSurfaceRestore.ATTACHED, restoreMapCardSurface(current = { true }) { ++calls == 2 })
+        assertEquals(2, calls)
+    }
+
     @Test fun deferredAttachLeavesTheReconnectTraceForTheUnlockedLayout() {
         val trace = Any()
         val routes = MapCardFirstFrameTrace<Any>()

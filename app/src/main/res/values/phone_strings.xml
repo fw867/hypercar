@@ -183,7 +183,8 @@
     <string name="phone_local_fallback">"Local fallback"</string>
     <string name="phone_issue_separator">"; "</string>
     <string name="phone_first_setup_title">"First-time setup · Complete these steps to connect"</string>
-    <string name="phone_turn_on_bluetooth_wi_fi">"Turn on Bluetooth / Wi-Fi"</string>
+    <string name="phone_open_bluetooth_settings">"Open Bluetooth settings"</string>
+    <string name="phone_open_wifi_settings">"Open Wi-Fi settings"</string>
     <string name="phone_awaiting_assessment">"Awaiting assessment"</string>
     <string name="phone_phone_streaming_capability">"Phone streaming capability: %1$s"</string>
     <string name="phone_max_fps">"Up to %1$s fps"</string>

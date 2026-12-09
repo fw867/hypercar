@@ -43,7 +43,7 @@ object RustCoreBridge {
 
         fun onLog(line: String)
         fun onQueuedMediaDiagnostic(line: String, eventWallMs: Long) = onLog(line)
-        fun onCarWithReopen(attempt: Long, startup: Boolean) {}
+        fun onCarWithReopen(attempt: Long, startup: Boolean, ticket: Long) {}
         fun onPipeline(json: String) {}
         fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) {}
         fun onCarWithNavigation(token: Long, json: String) {
@@ -159,6 +159,11 @@ object RustCoreBridge {
     external fun nativePrepareCarWith(configJson: String, owner: Long, cachedWidth: Int, cachedHeight: Int,
                                       validator: CarWithCanvasValidator?): Boolean
     external fun nativeStopCarWith(owner: Long)
+    external fun nativeCarWithInitialLaunchFinished(owner: Long)
+    external fun nativeCarWithNeedsInitialEntry(owner: Long): Boolean
+    external fun nativeCarWithReopenCurrent(owner: Long, ticket: Long): Boolean
+    external fun nativeCarWithSubmitReopen(owner: Long, ticket: Long): Boolean
+    external fun nativeCarWithFinishReopen(owner: Long, ticket: Long)
 
     // JNI asks only when a cached or live receiver viewport becomes available.
     private fun resolveCarWithSourceMode(width: Int, height: Int, fps: Int): IntArray {

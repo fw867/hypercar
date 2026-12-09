@@ -72,6 +72,13 @@ object MapController {
     internal fun recoveryTarget(): MapRecoveryTarget? =
         MapPreview.visibleRecoveryCard()?.let { MapRecoveryTarget(pageRequest.get(), it) }
 
+    internal suspend fun rebindRetainedCard(output: MapPreview.ProjectionOutput, expected: MapRecoveryTarget,
+                                            sessionCurrent: () -> Boolean, unlocked: () -> Boolean) = transitions.withLock {
+        fun canStart() = sessionCurrent() && unlocked() && homeCaster != null && !mapPausedForLock &&
+            !mapActive && !fullscreenRequested && recoveryTarget() == expected
+        if (canStart()) MapPreview.rebindRetainedCard(output, sessionCurrent, ::canStart)
+    }
+
     private var downX = 0
     private var downY = 0
     private var lastX = 0
@@ -160,6 +167,19 @@ object MapController {
 
     internal fun requestMapUnlockRetry() {
         if (lockState.compareAndSet(LockState.RETRY, LockState.RECOVERING)) retries.incrementAndGet()
+    }
+
+    internal fun requestRetainedCardRetry(token: Any) {
+        val home = homeCaster ?: return
+        val target = recoveryTarget() ?: return
+        val cycle = screenCycle
+        scope.launch {
+            transitions.withLock {
+                fun current() = homeCaster === home && recoveryTarget() == target && screenCycle == cycle &&
+                    !mapPausedForLock && !mapActive && !fullscreenRequested && !CarReceiverUi.state.value.limits.blockMapApp
+                if (current()) MapPreview.retryRetainedCard(token, ::current)
+            }
+        }
     }
 
     internal fun updateMapPhoneLock(locked: Boolean, screenCycleChanged: Boolean) {

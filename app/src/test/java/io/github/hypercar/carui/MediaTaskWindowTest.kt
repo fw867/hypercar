@@ -11,6 +11,104 @@ class MediaTaskWindowTest {
     private fun stacks(display: Int) =
         "RootTask id=42 displayId=$display\n  taskId=31: player/.UI bounds=[0,0][1,1] visible=true"
 
+    private fun appWindow(display: Int, frame: String, visible: Boolean = true) = """
+        Window #0 Window{abcd u0 player/.UI}:
+          mDisplayId=$display taskId=31
+          mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION}
+          Frames: parent=$frame display=$frame frame=$frame last=$frame insetsChanged=false
+          isVisible=$visible
+    """.trimIndent()
+
+    @Test fun expandedAppWaitsForItsRealWindowAfterResizingTheProjectionTask() = runTest {
+        val commands = mutableListOf<String>()
+        var windowReads = 0
+        val region = MediaTaskWindow.resizeExpandedApp(8, "player", 2691, 800, { true }) { command ->
+            commands += command
+            ExecResult(0, when (command) {
+                "am stack list" -> stacks(0).replace("taskId=31", "taskId=13") + "\n" + stacks(8)
+                "am task resize 31 0 0 2691 800" -> ""
+                "dumpsys window 'player'" -> when (++windowReads) {
+                    1 -> appWindow(8, "[1018,0][1674,800]")
+                    2 -> appWindow(0, "[0,0][2691,800]") + "\n" + appWindow(8, "[0,0][2691,800]", false)
+                    else -> appWindow(8, "[0,0][2691,800]")
+                }
+                "dumpsys input | grep -F 'name=abcd player/'" -> """
+                    1: name=abcd player/player.UI, id=41, displayId=0, inputConfig=0x0, alpha=1, frame=[0,0][2691,800], globalScale=1
+                    2: name=abcd player/player.UI, id=42, displayId=8, inputConfig=0x0, alpha=1, frame=[0,0][1884,560], globalScale=1
+                """.trimIndent()
+                else -> error(command)
+            }, "")
+        }
+        assertEquals(ProjectionRegion(0, 0, 1884, 560), region)
+        assertEquals(1883, region?.sourceX(2690f, 2691))
+        assertEquals(559, region?.sourceY(799f, 800))
+        assertTrue(windowReads >= 3)
+        assertEquals(listOf("am task resize 31 0 0 2691 800"), commands.filter { it.startsWith("am task resize") })
+    }
+
+    @Test fun aRetiredProjectionNeverResizesATaskReturnedByTheOldRead() = runTest {
+        var current = true
+        assertNull(MediaTaskWindow.resizeExpandedApp(8, "player", 2691, 800, { current }) { command ->
+            assertEquals("am stack list", command)
+            current = false
+            ExecResult(0, stacks(8), "")
+        })
+    }
+
+    @Test fun expandedAppReappliesBoundsWhenTheRunningTaskReturnsToPortrait() = runTest {
+        val landscape = "[0,0][2691,800]"
+        val portrait = "[344,144][1552,2076]"
+        var windowReads = 0
+        var stackReads = 0
+        var resizes = 0
+        val region = MediaTaskWindow.resizeExpandedApp(8, "player", 2691, 800, { true }) { command ->
+            ExecResult(0, when (command) {
+                "am stack list" -> {
+                    val bounds = if (++stackReads == 1) landscape else portrait
+                    stacks(0).replace("taskId=31", "taskId=13") + "\n" + stacks(8).replace("[0,0][1,1]", bounds)
+                }
+                "am task resize 31 0 0 2691 800" -> { resizes++; "" }
+                "dumpsys window 'player'" -> appWindow(8, if (++windowReads == 1 || resizes > 0) landscape else portrait)
+                "dumpsys input | grep -F 'name=abcd player/'" ->
+                    "name=abcd player/player.UI, id=42, displayId=8, frame=[0,0][1884,560], globalScale=1"
+                else -> error(command)
+            }, "")
+        }
+        assertEquals(ProjectionRegion(0, 0, 1884, 560), region)
+        assertEquals(1, resizes)
+        assertEquals(2, stackReads)
+    }
+
+    @Test fun aRetiredProjectionNeverIssuesASecondResize() = runTest {
+        var current = true
+        var stackReads = 0
+        val region = MediaTaskWindow.resizeExpandedApp(8, "player", 2691, 800, { current }) { command ->
+            ExecResult(0, when (command) {
+                "am stack list" -> if (++stackReads == 1) {
+                    stacks(8).replace("[0,0][1,1]", "[0,0][2691,800]")
+                } else {
+                    current = false
+                    stacks(8)
+                }
+                "dumpsys window 'player'" -> appWindow(8, "[344,144][1552,2076]")
+                else -> error(command)
+            }, "")
+        }
+        assertNull(region)
+        assertEquals(2, stackReads)
+    }
+
+    @Test fun retryingAnExitedAppNeverMovesAnExistingTaskOrRestartsARetiredProjection() = runTest {
+        assertTrue(MediaTaskWindow.canRetryExitedApp("player", { true }) { emptyList() })
+        assertFalse(MediaTaskWindow.canRetryExitedApp("player", { true }) { original })
+        assertFalse(MediaTaskWindow.canRetryExitedApp("player", { true }) { null })
+        var current = true
+        assertFalse(MediaTaskWindow.canRetryExitedApp("player", { current }) {
+            current = false
+            emptyList()
+        })
+    }
+
     @Test fun customExpansionWaitsForLandscapeFullscreenOnItsOwnDisplay() = runTest {
         val portrait = stacks(8).replace("[1,1]", "[800,1200]")
         val landscape = portrait.replace("[800,1200]", "[2523,800]")
@@ -124,6 +222,24 @@ class MediaTaskWindowTest {
             }
         })
         assertTrue(moved)
+    }
+
+    @Test fun customFreeformTaskReturnsBeforeItsProjectionDisplayChangesMode() = runTest {
+        var moved = false
+        assertTrue(MediaTaskWindow.restoreBeforeRelease(
+            8, "player", original, true, false, false, moveTasksBeforeReset = true,
+        ) { command ->
+            ExecResult(0, when (command) {
+                "am stack list" -> stacks(if (moved) 2 else 8)
+                "am display move-stack 42 2" -> { moved = true; "" }
+                "wm get-display-windowing-mode -d 8" -> "windowing mode=fullscreen"
+                "wm get-ignore-orientation-request -d 8" -> "ignoreOrientationRequest false for displayId=8"
+                else -> {
+                    assertTrue("The app still occupied the projection display during $command", moved)
+                    ""
+                }
+            }, "")
+        })
     }
 
     @Test fun samePackageMustFinishItsHandoffBeforeAnotherSnapshot() {

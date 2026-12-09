@@ -19,7 +19,7 @@ internal fun amapStartArguments(displayId: Int, presentation: MapPresentation, e
         AmapEntry.CAR_SPLASH, AmapEntry.CAR_MAP -> {
             val component = if (entry == AmapEntry.CAR_SPLASH) "UcarSplashActivity" else "UcarMapActivity"
             val category = if (presentation == MapPresentation.CARD) "MAP_PREVIEW" else "UCAR"
-            // Both modes use the same horizontal navigation task.
+            // Both modes use the same horizontal task with the virtual display's own metrics.
             arrayOf("start", "--activity-single-top", "-n", "$pkg/$activity$component",
                 "-a", "com.ucar.intent.action.UCAR", "-c", "com.ucar.intent.category.$category",
                 "--ez", "isUcarMode", "true", "--ei", "screenMode", presentation.mode.toString(),

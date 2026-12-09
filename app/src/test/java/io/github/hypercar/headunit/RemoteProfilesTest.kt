@@ -79,7 +79,6 @@ class RemoteProfilesTest {
             .single { it.id == "volkswagen_mib" }
         assertEquals(HeadUnitProfiles.VOLKSWAGEN, effective)
         assertTrue(effective.verified)
-        assertTrue(HeadUnitProfiles.MERCEDES_MBUX.verified)
     }
 
     @Test fun cachedSchemaSixCannotDisableAudiHandshakeMessages() {

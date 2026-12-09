@@ -7,6 +7,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWithEntryGateTest {
+    @Test fun fallbackRechecksAdmissionAfterTheSourceRecovers() = runBlocking {
+        val gate = CarWithEntryGate {}
+        gate.begin(41)
+        val inShell = CompletableDeferred<Unit>()
+        val shellReturned = CompletableDeferred<Unit>()
+        var recovered = false
+        val result = async {
+            gate.launch(41, { inShell.complete(Unit); shellReturned.await(); false },
+                fallback = { error("recovered source must not reopen") }, canFallback = { !recovered })
+        }
+        inShell.await()
+        recovered = true
+        shellReturned.complete(Unit)
+        assertFalse(result.await())
+    }
+    @Test fun repeatedDisplayCallbacksLaunchOnlyOncePerConnectionAttempt() {
+        val gate = CarWithEntryGate {}
+        gate.begin(41)
+        assertTrue(gate.claimInitialLaunch(41))
+        assertFalse(gate.claimInitialLaunch(41))
+        assertTrue(gate.claimReopen(41, startup = true))
+        gate.retire(41)
+        gate.begin(42, CarWithSourceProvider.Xiaomi)
+        assertFalse(gate.claimInitialLaunch(41))
+        assertTrue(gate.claimInitialLaunch(42))
+    }
+
     @Test fun sameAttemptReopensThePinnedProviderAndRetiredAttemptCannotSeeTheNewProvider() {
         val gate = CarWithEntryGate {}
         gate.begin(41, CarWithSourceProvider.Oppo)
