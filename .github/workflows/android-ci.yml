@@ -307,6 +307,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
           TAG: ${{ steps.version.outputs.tag }}
           NAME: ${{ steps.package.outputs.name }}
           SHA: ${{ steps.package.outputs.sha }}
@@ -314,60 +315,39 @@ jobs:
           SIZE: ${{ steps.package.outputs.size }}
           REPO: ${{ github.repository }}
         run: |
-          set -eu
-          # 本次发布的"更新说明"取**提交标题**（subject，即第一行）。
-          # 用 git 读而不是 github.event.head_commit.message：后者是多行全文，
-          # 且格式随触发方式（push / 手工补发）变化。
-          # 注意：本块内不要出现 Actions 的表达式插值（双花括号），否则会先被
-          # 替换成提交内容——多行内容会把这里撑成可执行的 shell 代码。
-          SUBJECT=$(git log -1 --format=%s)
-          # 注意：这里是**未加引号**的 heredoc，会展开 $VAR；正文里不要出现反引号
-          # （未引号 heredoc 里反引号是命令替换，会执行 adb 并把错误写进 notes）。
-          # SUBJECT 里的反引号无此问题：变量展开的结果不会被再次求值。
-          cat > notes.md <<EOF
-          HyperCar ${VERSION}（正式签名）
+          set -euo pipefail
+          # 只在发布时补齐提交历史和标签，普通构建继续用浅克隆。
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+            git fetch --unshallow --tags origin
+          else
+            git fetch --tags origin
+          fi
+          # 从发布提交的第一父提交查找基准，重跑时跳过已经指向本提交的标签。
+          PREVIOUS_TAG=$(git describe --first-parent --tags --abbrev=0 \
+            --match 'v[0-9]*.[0-9]*.[0-9]*.[0-9]*' "${GITHUB_SHA}^" 2>/dev/null) || PREVIOUS_TAG=
 
-          **更新说明**：${SUBJECT}
+          REPO_URL="${GITHUB_SERVER_URL}/${REPO}"
+          DOCS_URL="${REPO_URL}/blob/${GITHUB_SHA}"
+          {
+            printf '### 本次更新\n\n'
+            if [ -n "$PREVIOUS_TAG" ]; then
+              git log --first-parent --format='%h%x09%s' "${PREVIOUS_TAG}..${GITHUB_SHA}"
+            else
+              git log -1 --format='%h%x09%s' "$GITHUB_SHA"
+            fi | while IFS=$'\t' read -r commit subject; do
+              subject=$(printf '%s\n' "$subject" | sed -E 's/([[:space:]]+\[(release|publish|skip ci)\])+[[:space:]]*$//I')
+              printf -- '- %s ([%s](%s/commit/%s))\n' "$subject" "$commit" "$REPO_URL" "$commit"
+            done
+            if [ -n "$PREVIOUS_TAG" ]; then
+              printf '\n[完整变更](%s/compare/%s...%s)\n' "$REPO_URL" "$PREVIOUS_TAG" "$GITHUB_SHA"
+            fi
 
-          Android 自绘车机 UI，通过无线 CarPlay / AirPlay 投送高德／百度地图与音乐卡片。Kotlin / Compose 绘制界面并使用 MediaCodec 编码，Rust 负责协议协商和 H.264 / PCM 推流；无需 CarLife、CarWith 或 PC hub，不需要 root。
-
-          ### 当前功能
-
-          - 高德／百度地图卡片与车联全屏布局，卡片和全屏共用地图任务，切换时保留导航。
-          - 音乐专辑封面支持媒体元数据、URI 与通知大图回退；播放进度和控制保留，更多应用显示已安装的受支持音乐 App。
-          - 白天 / 暗夜 / 自动主题、三套日夜壁纸、默认地图／音乐与连接自动播放设置；巡航由地图应用自身设置。
-          - 返回车机系统使用 requestUI，保持 CarPlay 会话和音频通道，需接收端支持。
-          - 系统播放采集 48kHz 双声道；真正断连先暂停音乐，音频通道恢复后续播。
-
-          ### 本次修正
-
-          - 已配对车机 Wi-Fi 后出现时及时恢复绑定与 ctrl 广播，修复提前手动连接后需等待整轮 5 分钟的问题。
-          - 新增蓝牙回连唤醒：网络、广播和监听就绪 5 秒仍无会话时，尝试一次最多 30 秒经典可发现窗口，独立守护进程负责到期及提前清理。
-          - 点击目标车机即可申请增强发现授权，批准后显示标签；统一授权结果出口，避免重复弹窗、提示及日志。
-          - 蓝牙监听失败/重启后自动重新注册；补齐手动会话的音频 profile 策略及旧任务清理。
-          - 本地 88 项单元测试通过，可发现窗口的到期与提前恢复已在 HyperOS 实机验证；车机二次上车效果仍待实车复测。
-
-          ### 使用要求与适配状态
-
-          - Android 12+、arm64-v8a；Shizuku 需启动并授权，用于虚拟屏、触摸和应用启动。
-          - 安装高德地图或百度地图；音乐卡片需授予通知使用权，并安装受支持的音乐播放器。
-          - 接收端需支持无线 Apple CarPlay。BMW MGU-55 / iD8.5 为实车开发基准，WinPlay 用于联调；其他车型档案不代表已实车验证。
-          - 分辨率优先采用车机 /info 像素尺寸，无有效上报时使用设置兜底。使用原生尺寸并做偶数对齐，默认 60 fps，仍可手动选择较低帧率，下次连接生效；UI 按上报安全区域布局。
-          - 已移除编码输出端的预测帧抽帧，切源后等待关键帧；偶发红绿斑块仍需具体车机长期复测。高德升级后车联入口也需复验。
-
-          截图、使用说明与架构：https://github.com/${REPO}/blob/${GITHUB_SHA}/README.md
-
-          | 项 | 值 |
-          |---|---|
-          | APK | ${NAME} |
-          | 大小 | ${SIZE} |
-          | SHA-256 | ${SHA} |
-          | 签名证书 SHA-256 | ${CERT} |
-
-          安装：adb install -r ${NAME}
-
-          > 使用相同正式签名且 versionCode 不低于已安装版本时可覆盖安装。本地与 CI 均读取仓库 version.properties；重复构建不递增，发布前统一升级显示版本和安装编号。
-          EOF
+            printf '\n[简体中文 README](%s/README.md) · [English README](%s/README.en.md) · [Wiki 使用指南](%s/wiki)\n' "$DOCS_URL" "$DOCS_URL" "$REPO_URL"
+            printf '\nAndroid 单元测试已通过。 [CI 构建与测试记录](%s/actions/runs/%s)\n' "$REPO_URL" "$GITHUB_RUN_ID"
+            printf '\n### APK（正式签名）\n\n| 项 | 值 |\n|---|---|\n'
+            printf '| APK | `%s` |\n| versionCode | %s |\n| 大小 | %s |\n| SHA-256 | `%s` |\n| 签名证书 SHA-256 | `%s` |\n' "$NAME" "$VERSION_CODE" "$SIZE" "$SHA" "$CERT"
+            printf '\n覆盖安装命令 `adb install -r %s`\n' "$NAME"
+          } > notes.md
 
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             echo "Release $TAG 已存在，覆盖附件"

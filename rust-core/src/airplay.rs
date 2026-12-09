@@ -627,10 +627,10 @@ async fn negotiate_connection(
         let areas = channel.view_areas.get_or_init(|| crate::display_layout::ViewAreas::new(
             area_source, disp_w, disp_h, display_uuid.as_deref(), negotiated,
             crate::display_layout::right_hand_drive(&info))
-            .with_outback_pipeline(outback_carwith.then(|| p.pipeline.clone())));
+            .with_projection_pipeline(p.pipeline.clone(), p.projection_area(outback_carwith)));
         areas.publish_initial(&layout);
         if outback_carwith {
-            let projection = p.pipeline.lock().outback_projection;
+            let projection = p.pipeline.lock().viewport_projection;
             if let Some(projection) = projection {
                 crate::emit_receiver_ui("densoOutbackCanvas", serde_json::json!({
                     "width": projection.view.w, "height": projection.view.h, "maxFps": max_fps
@@ -823,10 +823,8 @@ async fn negotiate_connection(
             };
             (dw.max(1), dh.max(1))
         },
-        if outback_carwith && disp_w >= 2 && disp_h >= 2 { TouchSurface::Outback(p.pipeline.clone()) } else {
-            TouchSurface::for_receiver(p.carwith_display.is_some(), !desktop && receiver_centers_carwith(&info),
-                (disp_w,disp_h), p.touch_rect, &p.pipeline)
-        },
+        TouchSurface::for_receiver(p.carwith_display.is_some(), !desktop && receiver_centers_carwith(&info),
+            (disp_w,disp_h), p.touch_rect, &p.pipeline),
         p.touch_size.clone(),
         stop.clone(),
     ));
@@ -4777,6 +4775,16 @@ pub(crate) fn effective_desktop(p: &AirplayParams, info: &Value) -> bool {
 }
 
 impl AirplayParams {
+    fn projection_area(&self, outback_carwith: bool) -> Option<crate::display_layout::ProjectionArea> {
+        use crate::display_layout::ProjectionArea;
+        if outback_carwith {
+            Some(ProjectionArea::View)
+        } else if self.carwith_display.is_some() || self.system_carlife_source {
+            Some(ProjectionArea::Safe)
+        } else {
+            None
+        }
+    }
     fn can_bridge_calls(&self, info: &Value) -> bool {
         self.enable_audio && self.call_audio_enabled && crate::call_audio::formats(info).next().is_some()
     }
@@ -4806,6 +4814,18 @@ fn buffered_profile_params_for_test() -> AirplayParams {
         carwith_display:None, carwith_media_rate:None, carwith_stretch:false, system_carlife_source:false, screen_resource_lifecycle:true,
         pipeline:Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
     }
+}
+
+#[test]
+fn external_video_sources_respect_receiver_viewports() {
+    use crate::display_layout::ProjectionArea;
+    let mut params = buffered_profile_params_for_test();
+    assert!(params.projection_area(false).is_none());
+    params.carwith_display = Some(crate::carlife::DisplayRequest::new(Default::default()));
+    assert!(matches!(params.projection_area(false), Some(ProjectionArea::Safe)));
+    assert!(matches!(params.projection_area(true), Some(ProjectionArea::View)));
+    params.system_carlife_source = true;
+    assert!(matches!(params.projection_area(false), Some(ProjectionArea::Safe)));
 }
 
 fn uses_classic_buffered_packets(value: &Value) -> bool {
@@ -5999,7 +6019,7 @@ fn spawn_event_dispatcher(
                             Ok(Some(report)) if matches!(contact, TouchContact::Idle) => {
                                 let mapping = owned.then(|| touch_surface.mapping(display_size, *target_size.lock())).flatten();
                                 if multi_touch.source.is_none() { multi_touch.grant = grant; }
-                                let mapped = multi_touch.update(report, mapping, touch_surface.excludes_dead_space());
+                                let mapped = multi_touch.update(report, mapping, mapping.is_some_and(|m| m.exclude_dead_space));
                                 touch_logged = touch_logged.wrapping_add(mapped);
                             }
                             Ok(None) if multi_touch.source.is_none() => {
@@ -6178,12 +6198,35 @@ enum TouchSurface {
         pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
         center_smaller_canvas: bool,
     },
-    Outback(Arc<Mutex<crate::pipeline::Pipeline>>),
 }
 
 fn receiver_centers_carwith(info: &Value) -> bool {
     // VideoConfig states the encoded size. The receiver decides how to present it.
     info.get("model").and_then(Value::as_str) == Some("MGU-55")
+}
+
+#[cfg(test)]
+#[test]
+fn system_carlife_touch_waits_for_composited_video_and_excludes_bars() {
+    use crate::display_layout::{Rect, ViewportProjection};
+    let display = (1920, 960);
+    let source = (1920, 1080);
+    let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+    let surface = TouchSurface::for_receiver(true, false, display, None, &pipeline);
+    let projection = ViewportProjection { canvas: display, view: Rect { x: 4, y: 6, w: 1910, h: 834 } };
+    {
+        let mut p = pipeline.lock();
+        p.set_screen_config_size(Some(display));
+        p.viewport_projection = Some(projection);
+    }
+    assert!(surface.mapping(display, source).is_none());
+    pipeline.lock().viewport_presented = Some(projection.content(source));
+    let mapping = surface.mapping(display, source).unwrap();
+    assert!(mapping.exclude_dead_space);
+    assert!(!mapping.contains(960, 840));
+    assert!(!mapping.contains(217, 6));
+    let center = mapping.point(0, 959, 423);
+    assert_eq!((center.x, center.y), (960, 540));
 }
 
 impl TouchSurface {
@@ -6199,31 +6242,28 @@ impl TouchSurface {
         Self::Display
     }
 
-    fn excludes_dead_space(&self) -> bool {
-        matches!(self, Self::CarWith { center_smaller_canvas: true, .. } | Self::Outback(_))
-    }
-
     fn mapping(&self, (dw, dh): (u32, u32), target: (u32, u32)) -> Option<TouchMapping> {
         if target.0 < 2 || target.1 < 2 { return None; }
         let (dw, dh) = (dw.max(1), dh.max(1));
-        let (viewport, config_generation) = match *self {
-            Self::Display => ((0, 0, dw, dh), 0),
-            Self::DesktopWindow(l, t, r, b) => ((l, t, r.saturating_sub(l).max(1), b.saturating_sub(t).max(1)), 0),
+        let (viewport, config_generation, exclude_dead_space) = match *self {
+            Self::Display => ((0, 0, dw, dh), 0, false),
+            Self::DesktopWindow(l, t, r, b) => ((l, t, r.saturating_sub(l).max(1), b.saturating_sub(t).max(1)), 0, false),
             Self::CarWith { ref pipeline, center_smaller_canvas } => {
                 let pipeline = pipeline.lock();
                 let (w,h) = pipeline.screen_config_size?;
                 if w == 0 || h == 0 { return None; }
-                let viewport = if center_smaller_canvas && w <= dw && h <= dh { ((dw-w)/2, (dh-h)/2, w, h) }
-                    else { (0, 0, dw, dh) };
-                (viewport, pipeline.screen_config_generation)
-            }
-            Self::Outback(ref pipeline) => {
-                let pipeline = pipeline.lock();
-                let rect = pipeline.outback_presented?;
-                ((rect.x as u32, rect.y as u32, rect.w as u32, rect.h as u32), pipeline.screen_config_generation)
+                let (viewport, exclude_dead_space) = if pipeline.viewport_projection.is_some() {
+                    let rect = pipeline.viewport_presented?;
+                    ((rect.x as u32, rect.y as u32, rect.w as u32, rect.h as u32), true)
+                } else if center_smaller_canvas && w <= dw && h <= dh {
+                    (((dw-w)/2, (dh-h)/2, w, h), true)
+                } else {
+                    ((0, 0, dw, dh), center_smaller_canvas)
+                };
+                (viewport, pipeline.screen_config_generation, exclude_dead_space)
             }
         };
-        Some(TouchMapping { config_generation, ..TouchMapping::new(viewport, target) })
+        Some(TouchMapping { config_generation, exclude_dead_space, ..TouchMapping::new(viewport, target) })
     }
 }
 
@@ -6248,11 +6288,12 @@ struct TouchMapping {
     viewport: (u32, u32, u32, u32),
     target: (u32, u32),
     config_generation: u64,
+    exclude_dead_space: bool,
 }
 
 impl TouchMapping {
     fn new(viewport: (u32, u32, u32, u32), (width, height): (u32, u32)) -> Self {
-        Self { viewport, target: (width.max(2), height.max(2)), config_generation: 0 }
+        Self { viewport, target: (width.max(2), height.max(2)), config_generation: 0, exclude_dead_space: false }
     }
 
     fn contains(self, x: u32, y: u32) -> bool {
@@ -6422,7 +6463,7 @@ fn handle_touch_sample(
         *contact = if pressed { TouchContact::Ignored } else { TouchContact::Idle };
         return;
     };
-    if surface.excludes_dead_space() &&
+    if mapping.exclude_dead_space &&
         matches!(contact, TouchContact::Idle) && pressed
         && !mapping.contains(x_raw, y_raw) {
         *contact = TouchContact::Ignored;

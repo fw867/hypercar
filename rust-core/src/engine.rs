@@ -1692,8 +1692,8 @@ pub(crate) async fn video_pump(
             capacity_warning_shown = true;
             emit_state("carwith_video_capacity", "unavailable");
         }
-        let outback_projection = video_pipeline.lock().outback_projection;
-        if converter.set_outback_projection(outback_projection) {
+        let viewport_projection = video_pipeline.lock().viewport_projection;
+        if converter.set_viewport_projection(viewport_projection) {
             converted.clear();
             if let Some(s) = &mut sender {
                 s.reset_source();
@@ -1720,7 +1720,7 @@ pub(crate) async fn video_pump(
             command = screen_ready_rx.recv(), if commands_open => match command {
                 Some(crate::screen_session::ScreenCommand::Install(mut s)) => {
                     diagnostic_phase.set_streaming(false);
-                    video_pipeline.lock().outback_presented = None;
+                    video_pipeline.lock().viewport_presented = None;
                     converter.set_target(s.receiver_size(), video_pipeline.lock().display_max_fps);
                     converted.clear();
                     if let Some((w, h)) = pending_size.take() {
@@ -1741,7 +1741,7 @@ pub(crate) async fn video_pump(
                         let state = modes.lock();
                         if state.can_restore_screen(revision) && next.session_is_live() {
                             diagnostic_phase.set_streaming(false);
-                            video_pipeline.lock().outback_presented = None;
+                            video_pipeline.lock().viewport_presented = None;
                             converter.set_target(next.receiver_size(), video_pipeline.lock().display_max_fps);
                             converted.clear();
                             next.set_resource_grant(modes.clone(),revision);
@@ -1765,7 +1765,7 @@ pub(crate) async fn video_pump(
                 }
                 Some(crate::screen_session::ScreenCommand::Pause(reply)) => {
                     diagnostic_phase.set_streaming(false);
-                    video_pipeline.lock().outback_presented = None;
+                    video_pipeline.lock().viewport_presented = None;
                     converter.pause(); converted.clear();
                     drop(sender.take());
                     recovering_backlog = false;
@@ -1793,7 +1793,7 @@ pub(crate) async fn video_pump(
                 }
             } => { let (output_mode,ev)=ev; match ev {
                 Some(SourceEvent::VideoBacklogDropped { frames, bytes, oldest_ms }) => {
-                    if outback_projection.is_some() { video_pipeline.lock().outback_presented = None; }
+                    if viewport_projection.is_some() { video_pipeline.lock().viewport_presented = None; }
                     converted.clear();
                     converter.discard_backlog();
                     recovering_backlog = sender.is_some();
@@ -1804,7 +1804,7 @@ pub(crate) async fn video_pump(
                     }
                 }
                 Some(event @ (SourceEvent::ResetVideoSource | SourceEvent::ReplayVideoSource)) => {
-                    if outback_projection.is_some() { video_pipeline.lock().outback_presented = None; }
+                    if viewport_projection.is_some() { video_pipeline.lock().viewport_presented = None; }
                     encoder_size = None; pending_size = None;
                     let fresh_source = matches!(event, SourceEvent::ResetVideoSource);
                     if fresh_source {
@@ -1822,8 +1822,8 @@ pub(crate) async fn video_pump(
                 Some(SourceEvent::EncoderResolution { width, height }) => {
                     // 手机回报实际编码尺寸 → 同步 AirPlay 画布（VideoConfig 宽高）。
                     // 必须在首帧引出 VideoConfig 之前生效，否则车机按旧画布解码。
-                    if outback_projection.is_some() && encoder_size != Some((width, height)) {
-                        video_pipeline.lock().outback_presented = None;
+                    if viewport_projection.is_some() && encoder_size != Some((width, height)) {
+                        video_pipeline.lock().viewport_presented = None;
                     }
                     encoder_size = Some((width, height));
                     if let Some(s) = sender.as_mut() {
@@ -1835,6 +1835,9 @@ pub(crate) async fn video_pump(
                     }
                 }
                 Some(ev @ (SourceEvent::VideoFrame { .. } | SourceEvent::VideoFrameTagged { .. })) => {
+                    if transcode && video_pipeline.lock().viewport_projection != viewport_projection {
+                        continue;
+                    }
                     let (pts_us,data,codec,origin,projection_trace)=match ev {
                         SourceEvent::VideoFrame {pts_us,data}=>(pts_us,data,crate::video_format::VideoCodec::H264,FrameOrigin::Live,0),
                         SourceEvent::VideoFrameTagged {pts_us,data,codec,origin,projection_trace}=>(pts_us,data,codec,origin,projection_trace),
@@ -1932,8 +1935,11 @@ pub(crate) async fn video_pump(
                                         trace_socket = Some((pipeline.generation, pipeline.control_trace_id, conn));
                                     }
                                 }
-                                if let Some((projection, content)) = converter.outback_content() {
-                                    if pipeline.outback_projection == Some(projection) { pipeline.outback_presented = Some(content); }
+                                if let Some((projection, content)) = converter.viewport_content() {
+                                    if pipeline.viewport_projection == Some(projection) &&
+                                        pipeline.main_video_connection.as_ref().is_some_and(|current| Some(current.id) == s.connection_id()) {
+                                        pipeline.viewport_presented = Some(content);
+                                    }
                                 }
                             }
                             if let Some((generation, rtsp, conn)) = trace_socket {
