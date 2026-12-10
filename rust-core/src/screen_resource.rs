@@ -364,7 +364,7 @@ pub(crate) mod tests {
                 receiver_id:None,receiver_model:None,receiver_previously_connected:true,enable_audio:true,audio_codec:String::new(),video_codec:String::new(),bmw_capabilities:true,microphone_probe:None,keep_alive_stats:false,request_receiver_stats:false,
                 call_audio_enabled: false, independent_navigation_audio: true,
                 head_unit_profile:if mbux { "mercedes_mbux" } else { "bmw_id85" }.into(),
-                bmw_box_bootstrap:!mbux,skip_bluetooth_handoff:false,m2pro_bluetooth_handoff:false,m2pro_can_learn:false,denso_outback_hint:false,mbux_screen_bootstrap:mbux,id9_screen_bootstrap:false,nbt_audio_first:false,mbux_media_compat:false,desktop_receiver:false,width:1920,height:720,touch_display:None,touch_rect:None,
+                bmw_box_bootstrap:!mbux,bmw_instrument_probe:false,skip_bluetooth_handoff:false,m2pro_bluetooth_handoff:false,m2pro_can_learn:false,denso_outback_hint:false,mbux_screen_bootstrap:mbux,id9_screen_bootstrap:false,nbt_audio_first:false,mbux_media_compat:false,desktop_receiver:false,width:1920,height:720,touch_display:None,touch_rect:None,
                 encoder_size:Arc::new(Mutex::new((1920,720))),touch_size:Arc::new(Mutex::new((1920,720))),
                 carwith_display:None,carwith_media_rate:None,carwith_stretch:false,system_carlife_source:false,screen_resource_lifecycle:true,pipeline:pipeline.clone(),
             };

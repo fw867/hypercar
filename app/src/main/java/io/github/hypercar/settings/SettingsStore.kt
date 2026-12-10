@@ -129,6 +129,14 @@ object SettingsStore {
             SettingsRevision.bump()
         }
 
+    var bmwInstrumentProbe: Boolean
+        get() = p().getBoolean("bmw_instrument_probe", false)
+        set(value) {
+            if (bmwInstrumentProbe == value) return
+            p().edit().putBoolean("bmw_instrument_probe", value).apply()
+            SettingsRevision.bump()
+        }
+
     var appThemeMode: AppThemeMode
         get() = AppThemeMode.fromValue(p().getString("app_theme_mode", null))
         set(value) {
@@ -637,6 +645,7 @@ object SettingsStore {
             append("\"self_microphone_asr\":").append(profile.airplayAudioEnabled && carVoiceRecognition && !carWithSource).append(",")
             append("\"keep_alive_stats\":").append(keepAliveStats).append(",")
             append("\"request_receiver_stats\":").append(debugLogEnabled).append(",")
+            append("\"bmw_instrument_probe\":").append(bmwInstrumentProbe).append(",")
             append("\"bmw_box_bootstrap\":").append(io.github.hypercar.headunit.ReceiverCompatibility.useBmwBootstrap(
                 selectedProfileId, io.github.hypercar.iap2.Iap2Peer.softwareIdentityFor(receiverBluetoothMac))).append(",")
             append("\"skip_bluetooth_handoff\":").append(profile.skipBluetoothHandoff).append(",")

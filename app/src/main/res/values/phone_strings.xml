@@ -203,6 +203,10 @@
     <string name="phone_head_unit_summary">"Head unit: %1$s"</string>
     <string name="phone_hide_connection_steps">"Hide connection steps"</string>
     <string name="phone_show_first_time_connection_steps">"Show first-time connection steps"</string>
+    <string name="phone_show_pairing_and_reconnect_steps">"Show pairing and reconnection steps"</string>
+    <string name="phone_guide_bmw_reconnect_title">"If your BMW does not reconnect"</string>
+    <string name="phone_guide_bmw_reconnect">"If the car does not connect automatically or tapping the paired phone’s CarPlay icon gives an error, make sure HyperCar is waiting for a connection. Tap Start connection on Home if needed.\n\nIn iDrive, open Mobile devices → Connect new device. Select your phone from the search results and follow the prompts. You can keep the existing pairing on both devices for this retry."</string>
+    <string name="phone_guide_bmw_forget_devices">"Use this step only when starting over with a new pairing. Forget the car in the phone’s Bluetooth settings, then remove the phone from Mobile devices on the head unit. Skip this step for a first pairing or when retrying the connection as described above."</string>
     <string name="phone_guide_hypercar_source">"Start Shizuku on your phone, then return to HyperCar to authorize the HyperCar interface."</string>
     <string name="phone_guide_carwith_source">"CarWith requires a compatible Xiaomi phone with system CarWith enabled. Before pairing, download and install the CarLife+ plug-in under Settings → More connectivity options → CarWith → CarLife connection."</string>
     <string name="phone_guide_car_plus_source">"Enable system Car+ on a compatible OPPO phone. HyperCar opens Car+ when connecting."</string>
@@ -442,5 +446,6 @@
     <string name="phone_developer_mode_enabled">Developer menu is available in Settings</string>
     <string name="phone_show_developer_menu">Show developer menu</string>
     <string name="phone_show_developer_menu_hint">Show the developer menu on the main Settings page</string>
-    <string name="phone_developer_menu_empty">No test tools available.</string>
+    <string name="phone_bmw_instrument_probe">BMW ID8.5 instrument display probe</string>
+    <string name="phone_bmw_instrument_probe_hint">Tests sending a first map frame before the vehicle requests it. Takes effect on the next connection.</string>
 </resources>

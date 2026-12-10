@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import io.github.hypercar.core.LinkState
 import io.github.hypercar.core.SessionSnapshot
 import io.github.hypercar.headunit.displayText
+import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.perm.PermGroup
 import io.github.hypercar.perm.PermissionSummary
 import io.github.hypercar.settings.SettingsStore
@@ -361,7 +362,8 @@ private fun degradedChipHint(snapshot: SessionSnapshot, startup: StartupReadines
 private fun FirstConnectGuideCard(startup: StartupReadiness, snapshot: SessionSnapshot, expanded: Boolean, onToggleGuide: () -> Unit) {
     val context = LocalContext.current
     val revision = SettingsRevision.value
-    val headUnit = remember(revision) { io.github.hypercar.headunit.HeadUnitProfiles.selection().profile }
+    val headUnit = remember(revision) { HeadUnitProfiles.selection().profile }
+    val showBmwReconnectHelp = headUnit?.id == HeadUnitProfiles.BMW_ID85.id
     LocalConfiguration.current
     val headUnitText = headUnit?.displayText(context)
     val connected = snapshot.link is LinkState.Connected
@@ -393,14 +395,19 @@ private fun FirstConnectGuideCard(startup: StartupReadiness, snapshot: SessionSn
         if (connected) return@GlassPanel
         Spacer(modifier = Modifier.height(4.dp))
         TextButton(onClick = onToggleGuide, contentPadding = PaddingValues(end = 12.dp)) {
-            Text(if (expanded) stringResource(R.string.phone_hide_connection_steps) else stringResource(R.string.phone_show_first_time_connection_steps))
+            val label = when {
+                expanded -> R.string.phone_hide_connection_steps
+                showBmwReconnectHelp -> R.string.phone_show_pairing_and_reconnect_steps
+                else -> R.string.phone_show_first_time_connection_steps
+            }
+            Text(stringResource(label))
         }
-        if (expanded) FirstConnectSteps(startup, headUnitText?.pairingHint)
+        if (expanded) FirstConnectSteps(startup, headUnitText?.pairingHint, showBmwReconnectHelp)
     }
 }
 
 @Composable
-private fun FirstConnectSteps(startup: StartupReadiness, pairingHint: String?) {
+private fun FirstConnectSteps(startup: StartupReadiness, pairingHint: String?, showBmwReconnectHelp: Boolean) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val source = startup.source
     val sourceTip = when (source) {
@@ -419,13 +426,20 @@ private fun FirstConnectSteps(startup: StartupReadiness, pairingHint: String?) {
     // Older downloaded profiles can still contain the obsolete manual CarPlay selection prompt.
     val vehicleTip = pairingHint?.takeUnless { it.isBlank() || "选成 CarPlay 手机" in it }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (showBmwReconnectHelp) {
+            PairingGuideStep(
+                stringResource(R.string.phone_guide_bmw_reconnect_title),
+                stringResource(R.string.phone_guide_bmw_reconnect),
+            )
+        }
         PairingGuideStep(
             stringResource(R.string.phone_guide_prepare_title),
             stringResource(R.string.phone_guide_prepare_phone, sourceTip),
         )
         PairingGuideStep(
             stringResource(R.string.phone_remove_previous_pairing_records),
-            stringResource(R.string.phone_guide_forget_devices),
+            stringResource(if (showBmwReconnectHelp) R.string.phone_guide_bmw_forget_devices
+                else R.string.phone_guide_forget_devices),
         )
         PairingGuideStep(
             stringResource(R.string.phone_guide_pair_title),

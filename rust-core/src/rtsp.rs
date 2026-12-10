@@ -318,6 +318,7 @@ struct SessionEnd {
     trace_library: AtomicBool,
     library_posts: Mutex<VecDeque<LibraryPost>>,
     map_suggestion_replies: Mutex<VecDeque<(u64, i32)>>,
+    probe_setup_replies: Mutex<VecDeque<(u64, i32)>>,
     cluster_ingress: Arc<crate::cluster_screen::Ingress>,
     native_navigation_pending: Mutex<NativeNavigationPending>,
     modes: std::sync::OnceLock<Arc<Mutex<crate::modes::Modes>>>,
@@ -703,6 +704,7 @@ impl std::fmt::Display for RequestError {
 // written encrypted transaction cannot be resumed: its cipher counter has already advanced.
 struct TransactionGuard<'a> {
     channel: &'a RtspChannel, cseq: i32, writing: bool, retain_reply: bool, map_suggestion: bool, iap_post: bool,
+    unwritten_probe: bool,
 }
 impl Drop for TransactionGuard<'_> {
     fn drop(&mut self) {
@@ -714,6 +716,10 @@ impl Drop for TransactionGuard<'_> {
         if self.iap_post && !self.retain_reply {
             self.channel.session_end.iap_post_replies.lock()
                 .retain(|post| post.channel != self.channel.trace_id || post.cseq != self.cseq);
+        }
+        if self.unwritten_probe {
+            let key = (self.channel.trace_id, self.cseq);
+            self.channel.session_end.probe_setup_replies.lock().retain(|entry| *entry != key);
         }
         if self.writing {
             self.channel.record_close("local_write_cancelled");
@@ -1357,6 +1363,7 @@ impl RtspChannel {
         let (tx, rx) = oneshot::channel();
         let mut transaction = TransactionGuard {
             channel: self, cseq, writing: false, retain_reply: false, map_suggestion: false, iap_post: false,
+            unwritten_probe: false,
         };
 
         // Snapshot after taking the writer so queued requests can use the latest SETUP reply.
@@ -1414,6 +1421,14 @@ impl RtspChannel {
 
         {
             self.pending.lock().insert(cseq, PendingReply { tx, trace_head: id9_kind.is_some(), is_setup: method == "SETUP", idc23_trace: idc23_trace.cloned(), idc23_queue: queue.cloned() });
+            // Only the first-frame probe uses a cancellable instrument SETUP. Its diagnostic
+            // entry survives early TEARDOWN, even when the allocation stops waiting for SETUP.
+            if matches!(purpose, RequestPurpose::InstrumentSetup(_, Some(_))) {
+                let mut replies = self.session_end.probe_setup_replies.lock();
+                if replies.len() >= 8 { replies.pop_front(); }
+                replies.push_back((self.trace_id, cseq));
+                transaction.unwritten_probe = true;
+            }
             // 心跳与 RECORD 可并发等待应答；加密 nonce 的分配顺序必须等于上线路序。
             let written = tokio::time::timeout_at(deadline, async {
                 let (offset, wire, counter) = if let Some(snapshot) = snapshot {
@@ -1461,7 +1476,10 @@ impl RtspChannel {
                 format!("RTSP 发送超时 CSeq={cseq} {method} {path}")
             })?;
             match written {
-                Ok(true) => transaction.writing = false,
+                Ok(true) => {
+                    transaction.writing = false;
+                    transaction.unwritten_probe = false;
+                }
                 Ok(false) => return Err(RequestError::Withdrawn),
                 Err(error) => {
                     if self.event_trace.is_some() { self.record_close(&io_close_reason("write_error", &error)); }
@@ -1633,7 +1651,7 @@ impl RtspChannel {
         let cseq = self.next_cseq();
         let mut transaction = TransactionGuard {
             channel: self, cseq, writing: false, retain_reply: false, map_suggestion: suggestion_check.is_some(),
-            iap_post: start.is_some(),
+            iap_post: start.is_some(), unwritten_probe: false,
         };
         let lock = tokio::time::timeout_at(deadline, self.write.lock());
         let mut w = if let Some(start) = start {
@@ -1756,6 +1774,7 @@ impl RtspChannel {
         self.reader.abort();
         self.pending.lock().clear();
         self.session_end.map_suggestion_replies.lock().retain(|(channel, _)| *channel != self.trace_id);
+        self.session_end.probe_setup_replies.lock().retain(|(channel, _)| *channel != self.trace_id);
         self.session_end.iap_post_replies.lock().retain(|post| post.channel != self.trace_id);
         self.finish_library_posts("local_close");
     }
@@ -1790,6 +1809,7 @@ impl Drop for RtspChannel {
         self.record_close("local_drop");
         self.reader.abort();
         self.session_end.map_suggestion_replies.lock().retain(|(channel, _)| *channel != self.trace_id);
+        self.session_end.probe_setup_replies.lock().retain(|(channel, _)| *channel != self.trace_id);
         self.session_end.iap_post_replies.lock().retain(|post| post.channel != self.trace_id);
         self.finish_library_posts("local_drop");
     }
@@ -2020,6 +2040,14 @@ async fn read_messages<'a>(
             if msg.is_response() {
                 if let Some(c) = msg.cseq() {
                     let reply = pending.lock().remove(&c);
+                    let probe_setup = if msg.status() >= 200 {
+                        let mut replies = session_end.probe_setup_replies.lock();
+                        replies.iter().position(|entry| *entry == (trace_id, c))
+                            .and_then(|index| replies.remove(index)).is_some()
+                    } else { false };
+                    if probe_setup {
+                        crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace_id} type111 SETUP reply CSeq={c} status={}", msg.status()));
+                    }
                     session_header.observe_response(&msg, c, reply.as_ref(), trace_id);
                     if let Some(reply) = reply {
                         responses.push((reply, msg, raw_head));
@@ -2065,7 +2093,7 @@ async fn read_messages<'a>(
                         } else if let Some(hud) = hud {
                             crate::emit_log(&format!("HUD {hud} RTSP#{trace_id} CSeq={c} response status={} business_status={business_status:?} body={}B",
                                 msg.status(), msg.body.len()));
-                        } else if msg.status() != 200 || business_status.is_some_and(|s|s != 0) || unsolicited_responses <= 128 {
+                        } else if !probe_setup && (msg.status() != 200 || business_status.is_some_and(|s|s != 0) || unsolicited_responses <= 128) {
                             crate::emit_log(&format!("RTSP#{trace_id} async RX CSeq={c} status={} business_status={business_status:?} body={}B; link ACK separate", msg.status(), msg.body.len()));
                         }
                     }
@@ -3568,6 +3596,35 @@ mod cancellation_tests {
             }
         }).await.unwrap();
         assert_eq!(channel.hud_replies.lock().front().map(|(seq, trace)| (*seq, trace.serial)), Some((cseq, 3)));
+    }
+
+    #[tokio::test]
+    async fn probe_setup_trace_survives_dropped_reply_waiter_and_matches_cseq() {
+        let (channel, mut peer) = pair().await;
+        let worker_channel = channel.clone();
+        let (cancel, stopped) = oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let late = worker_channel.deferred_reply();
+            let allow = |write: &mut dyn FnMut() -> std::io::Result<usize>| Some(write());
+            let stopped = async { let _ = stopped.await; };
+            tokio::pin!(stopped);
+            let result = worker_channel.screen_setup_while(b"probe", &allow, Some(&late), Some(stopped)).await;
+            assert!(matches!(result, Err(RequestError::ReplyDeferred)));
+        });
+        let cseq = read_request(&mut peer).await.cseq().unwrap();
+        cancel.send(()).unwrap();
+        worker.await.unwrap();
+        let key = (channel.trace_id(), cseq);
+        assert!(!channel.pending.lock().contains_key(&cseq));
+        assert!(channel.session_end.probe_setup_replies.lock().contains(&key));
+
+        let next = channel.post_traced("/command", b"other", "application/octet-stream", None).await.unwrap();
+        assert_eq!(read_request(&mut peer).await.cseq(), Some(next));
+        peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {next}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while channel.session_end.probe_setup_replies.lock().contains(&key) { tokio::task::yield_now().await; }
+        }).await.unwrap();
     }
 
     #[tokio::test]

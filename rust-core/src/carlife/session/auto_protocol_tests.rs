@@ -454,6 +454,117 @@ async fn deferred_source_recovery_outlives_a_half_open_encrypted_round() {
 }
 
 #[tokio::test]
+async fn carwith_listener_recovery_tries_native_canvas_before_falling_back() {
+    exercise_native_canvas_after_listener_recovery(NativeFallback::ListenerReady).await;
+}
+
+#[tokio::test]
+async fn carwith_native_canvas_timeout_reopens_a_closed_listener_once() {
+    exercise_native_canvas_after_listener_recovery(NativeFallback::ListenerClosed).await;
+}
+
+#[tokio::test]
+async fn carwith_transport_close_during_native_canvas_trial_keeps_native() {
+    exercise_native_canvas_after_listener_recovery(NativeFallback::TransportClosed).await;
+}
+
+#[tokio::test]
+async fn carwith_native_fallback_waits_if_only_video_listener_is_late() {
+    exercise_native_canvas_after_listener_recovery(NativeFallback::VideoListenerLate).await;
+}
+
+#[tokio::test]
+async fn carwith_native_fallback_reopens_if_lower_canvas_never_produces_video() {
+    exercise_native_canvas_after_listener_recovery(NativeFallback::NoVideo).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeFallback { ListenerReady, ListenerClosed, TransportClosed, VideoListenerLate, NoVideo }
+
+async fn wait_for_startup_reopen(reopened: &mut mpsc::UnboundedReceiver<bool>,
+    events: &mut mpsc::UnboundedReceiver<CarLifeEvent>) -> Option<bool> {
+    loop {
+        tokio::select! {
+            retry = reopened.recv() => return retry,
+            event = events.recv() => match event? {
+                CarLifeEvent::SourceReset { cache_cleared: Some(cleared) } => cleared.notify_one(),
+                _ => (),
+            },
+        }
+    }
+}
+
+async fn exercise_native_canvas_after_listener_recovery(scenario: NativeFallback) {
+    let (mut listeners, mut ports) = listeners().await;
+    let cmd_listener = tokio::net::TcpSocket::new_v4().unwrap();
+    cmd_listener.set_reuseaddr(true).unwrap();
+    cmd_listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    ports[0] = cmd_listener.local_addr().unwrap().port();
+
+    let stop = Arc::new(DialStop::after_receiver_display());
+    stop.initial_launch_finished();
+    let mut config = config();
+    config.dialect = CarLifeDialect::CarWithEncrypted41;
+    config.recover_missing_first_frame = true;
+    let native_canvas = (2736, 800);
+    let display = DisplayRequest::new(ReceiverDisplay {
+        size: native_canvas, max_fps: Some(30), confirmed: true, ..Default::default()
+    });
+    let (reopens, mut reopened) = mpsc::unbounded_channel();
+    let (_hub, mut events) = CarLifeHub::connect_to_ports(config, "127.0.0.1".into(), ports,
+        stop.clone(), Some(display), move |startup| { let _ = reopens.send(startup); }).unwrap();
+
+    assert_eq!(tokio::time::timeout(Duration::from_secs(12), reopened.recv()).await.unwrap(), Some(true));
+    listeners[0] = cmd_listener.listen(8).unwrap();
+    let mut first = accept_round(&listeners).await;
+    encrypted_start_with_canvas(&mut first[0], None, native_canvas).await;
+    if scenario == NativeFallback::TransportClosed {
+        drop(first);
+        let mut replacement = accept_round(&listeners).await;
+        encrypted_start_with_canvas(&mut replacement[0], None, native_canvas).await;
+        assert!(reopened.try_recv().is_err());
+        stop.cancel();
+        return;
+    }
+
+    // A real native-canvas failure consumes the trial, even when the entry launch already ran once.
+    let mut retired_video = Vec::new();
+    tokio::time::timeout(Duration::from_secs(7), first[1].read_to_end(&mut retired_video)).await.unwrap().unwrap();
+    drop(first);
+    if scenario == NativeFallback::ListenerClosed {
+        drop(listeners.remove(0));
+        let cmd_listener = tokio::net::TcpSocket::new_v4().unwrap();
+        cmd_listener.set_reuseaddr(true).unwrap();
+        cmd_listener.bind((std::net::Ipv4Addr::LOCALHOST, ports[0]).into()).unwrap();
+        let retry = tokio::time::timeout(Duration::from_secs(6), wait_for_startup_reopen(&mut reopened, &mut events)).await.unwrap();
+        assert_eq!(retry, Some(true));
+        listeners.insert(0, cmd_listener.listen(8).unwrap());
+    }
+    if scenario == NativeFallback::VideoListenerLate {
+        drop(listeners.remove(1));
+        let _cmd = accept(&listeners[0]).await;
+        assert!(tokio::time::timeout(Duration::from_millis(450),
+            wait_for_startup_reopen(&mut reopened, &mut events)).await.is_err());
+        listeners.insert(1, TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, ports[1])).await.unwrap());
+    }
+    let mut fallback = accept_round(&listeners).await;
+    let (mut seed, _, _) = encrypted_start_with_canvas(&mut fallback[0], None, (2560, 748)).await;
+    if scenario == NativeFallback::NoVideo {
+        let retry = tokio::time::timeout(Duration::from_secs(7), wait_for_startup_reopen(&mut reopened, &mut events)).await.unwrap();
+        assert_eq!(retry, Some(true));
+        drop(fallback);
+        fallback = accept_round(&listeners).await;
+        (seed, _, _) = encrypted_start_with_canvas(&mut fallback[0], None, (2560, 748)).await;
+    }
+    assert!(reopened.try_recv().is_err());
+    fallback[1].write_all(&build_media_frame(VIDEO_DATA, 0, &crypt(H264_SYNC, Some(&seed), true).unwrap())).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !matches!(events.recv().await.unwrap(), CarLifeEvent::VideoFrameTagged { .. }) {}
+    }).await.unwrap();
+    stop.cancel();
+}
+
+#[tokio::test]
 async fn receiver_gated_source_recovers_from_the_first_half_open_handshake() {
     let (listeners, ports) = listeners().await;
     let stop = Arc::new(DialStop::after_receiver_display());

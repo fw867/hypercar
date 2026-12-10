@@ -1598,20 +1598,20 @@ mod tests {
             let stop = DialStop::after_receiver_display();
             let mut deferred = DeferredSourceReopen::default();
             deferred.observe_round(false, Some(SourceReopen::NativeCanvas));
-            assert_eq!(deferred.take_ready(&stop), None);
+            assert_eq!(deferred.take_ready(&stop, true), None);
             deferred.observe_round(video_ready, None);
             if retired { stop.cancel(); }
             stop.initial_launch_finished();
-            assert_eq!(deferred.take_ready(&stop),
+            assert_eq!(deferred.take_ready(&stop, true),
                 (!video_ready && !retired).then_some(SourceReopen::NativeCanvas));
-            assert_eq!(deferred.take_ready(&stop), None);
+            assert_eq!(deferred.take_ready(&stop, true), None);
         }
     }
 
     #[test]
     fn configured_video_revokes_a_queued_source_reopen_ticket() {
         let stop = DialStop::after_receiver_display();
-        let ticket = stop.queue_reopen(false).unwrap();
+        let ticket = stop.queue_reopen(SourceReopen::Display).unwrap();
         let sync = watch::Sender::new(VideoSync::Waiting);
         stop.track_reopen_video(Some(&sync));
         assert!(stop.reopen_ticket_is_current(ticket));
@@ -1619,7 +1619,7 @@ mod tests {
         assert!(!stop.reopen_ticket_is_current(ticket));
         stop.retire_reopen_video();
         assert!(!stop.reopen_ticket_is_current(ticket));
-        let next = stop.queue_reopen(false).unwrap();
+        let next = stop.queue_reopen(SourceReopen::Display).unwrap();
         assert!(stop.reopen_ticket_is_current(next));
         stop.cancel();
         assert!(!stop.reopen_ticket_is_current(next));

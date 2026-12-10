@@ -203,6 +203,10 @@
     <string name="phone_head_unit_summary">"车机：%1$s"</string>
     <string name="phone_hide_connection_steps">"收起连接步骤"</string>
     <string name="phone_show_first_time_connection_steps">"查看首次连接步骤"</string>
+    <string name="phone_show_pairing_and_reconnect_steps">"查看首次连接和回连步骤"</string>
+    <string name="phone_guide_bmw_reconnect_title">"宝马回连失败时"</string>
+    <string name="phone_guide_bmw_reconnect">"如果上车后没有自动连接，或点击已配对手机的 CarPlay 图标时报错，请先确认 HyperCar 正在等待连接。若尚未启动，在首页点「启动连接」。\n\n在 iDrive 打开「移动设备 → 连接新设备」，从搜索结果中选择这部手机，按提示继续。可以先保留手机和车机上的原有配对记录。"</string>
+    <string name="phone_guide_bmw_forget_devices">"这一步仅用于从头重新配对。取消手机蓝牙设置中与这台车的配对，再从车机「移动设备」列表删除这部手机。首次配对或按上面的步骤重试回连时可以跳过。"</string>
     <string name="phone_guide_hypercar_source">"自绘界面需要在手机上启动 Shizuku，再回 HyperCar 授权。"</string>
     <string name="phone_guide_carwith_source">"CarWith 需要支持并已启用系统 CarWith 的小米手机。请在手机「设置 → 更多连接 → CarWith → CarLife 连接」中下载并安装 CarLife+ 插件，再开始配对。"</string>
     <string name="phone_guide_car_plus_source">"在支持 Car+ 的 OPPO 手机中启用系统 Car+。连接时 HyperCar 会打开 Car+。"</string>
@@ -442,5 +446,6 @@
     <string name="phone_developer_mode_enabled">已在设置中显示开发者菜单</string>
     <string name="phone_show_developer_menu">显示开发者菜单</string>
     <string name="phone_show_developer_menu_hint">在设置首页显示开发者菜单</string>
-    <string name="phone_developer_menu_empty">暂无测试工具。</string>
+    <string name="phone_bmw_instrument_probe">BMW ID8.5 仪表首帧探针</string>
+    <string name="phone_bmw_instrument_probe_hint">测试在车机请求仪表地图前主动发送首帧。下次连接生效。</string>
 </resources>

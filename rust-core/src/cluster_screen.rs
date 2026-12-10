@@ -949,6 +949,28 @@ impl Commands {
         let suggestion_url = displays.iter().any(|display| !display.suggest_urls.is_empty());
         crate::emit_log(&format!("CLUSTER: /info type111_ids={} peer_enabled={} request_listener={} initial_map={} suggestion_url={suggestion_url} confirmed_displays={confirmed_displays} matched_displays={matched_displays} source_ready_displays={}",
             ids.len(),enabled,!displays.is_empty(),initial_map.is_some(),displays.len()));
+        let probe = if session.params.head_unit_profile == "bmw_id85" {
+            let configured = session.params.bmw_instrument_probe;
+            let reason = if !configured {
+                "setting_off"
+            } else if session.software_receiver {
+                "software_receiver"
+            } else if !enabled {
+                "alt_screen_not_enabled"
+            } else if !displays.iter().any(|display| display.bmw_instrument && same_uuid(&display.uuid, BMW_IC_UUID)) {
+                "instrument_display_unavailable"
+            } else if !suggestion_url {
+                "no_suggestion_url"
+            } else if initial_map.is_some() {
+                "initial_map_selected"
+            } else {
+                "eligible"
+            };
+            crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{} enabled={configured} reason={reason}", session.control.trace_id()));
+            reason == "eligible"
+        } else {
+            false
+        };
         let ingress = session.control.cluster_ingress();
         if !displays.is_empty() {
             // A BMW IC can stop before its first showUI, even when /info also lists Stage.
@@ -969,8 +991,6 @@ impl Commands {
                         foreground, Duration::from_millis(300), Some(ack))));
                     ForegroundMapContext { foreground, received }
                 });
-            // Local experiment. Regular builds leave the pre-showUI path disabled.
-            let probe = option_env!("HYPERCAR_BMW_IC_FIRST_IDR_PROBE") == Some("1");
             tasks.push(crate::callback_context::spawn(run(displays,session,rx,open_source,map_status,map_context,probe)));
             Self { ids, ingress: Some(ingress) }
         } else {
@@ -1279,6 +1299,8 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
     let mut probe_first_deadline = None;
     let mut retiring_probe: Option<(ProbeOrigin, tokio::task::JoinHandle<()>)> = None;
     let mut late_probe_reply = None;
+    let mut reported_probe_waits = Vec::new();
+    let mut reported_bmw_show = 0;
     while session.session_is_live() {
         let desired = rx.borrow_and_update().clone();
         let context_ack = map_context.as_mut().and_then(|context| *context.received.borrow_and_update());
@@ -1305,6 +1327,33 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
         }
         let status = (suggestion_target.is_some() || pending_cleanup.is_some() || desired.has_live_grant()).then(map_status);
         let ready_round = status.and_then(MapStatus::ready_round);
+        if session.params.head_unit_profile == "bmw_id85" && desired.has_live_grant() &&
+            desired.show_revision > reported_bmw_show && desired.display_index.and_then(|i| displays.get(i))
+                .is_some_and(|display| same_uuid(&display.uuid, BMW_IC_UUID)) {
+            reported_bmw_show = desired.show_revision;
+            crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{} instrument showUI accepted revision={} setup_written={probed}",
+                session.control.trace_id(), desired.show_revision));
+        }
+        if probe_before_show && !probed {
+            let control_ready = session.params.pipeline.lock().control_ready;
+            let reason = if desired.has_live_grant() {
+                Some("receiver_selected")
+            } else if desired.selection != 0 {
+                Some("receiver_stopped")
+            } else if ready_round.is_none() {
+                Some("map_not_ready")
+            } else if !control_ready || current_main_connection(&session).is_none() {
+                Some("main_not_ready")
+            } else if probe_hint.is_none() {
+                Some("suggest_ui_not_written")
+            } else {
+                None
+            };
+            if let Some(reason) = reason.filter(|reason| !reported_probe_waits.contains(reason)) {
+                reported_probe_waits.push(reason);
+                crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{} deferred reason={reason}", session.control.trace_id()));
+            }
+        }
         let card = status.map_or(0, |status| status.card);
         let cleanup_card = if ready_round.is_some() && desired.has_live_grant() { card } else { 0 };
         if let Some(status) = status {
@@ -1315,8 +1364,6 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
             let reply = late_probe_reply.take().or_else(|| cleanup.stream.late_setup.as_ref().and_then(|setup| setup.take_reply()));
             if let Some(reply) = reply {
                 if cleanup.is_probe && reply.status() != 200 {
-                    crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{} late SETUP rejection CSeq={:?} status={}; released probe reservation",
-                        session.control.trace_id(), reply.cseq(), reply.status()));
                     pending_cleanup = None;
                     continue;
                 }
@@ -1361,7 +1408,10 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                 if suggestion.needs_update(&current) {
                     suggestion.observe(&current, map_status(), Some(cleanup));
                 }
-                if let Some(reply) = received.into_inner().filter(|reply| reply.status() != 200 || outcome.is_err()) {
+                let reply = received.into_inner().or_else(|| {
+                    cleanup.stream.late_setup.as_ref().filter(|_| cleanup.is_probe).and_then(|setup| setup.take_reply())
+                });
+                if let Some(reply) = reply.filter(|reply| reply.status() != 200 || outcome.is_err()) {
                     late_probe_reply = Some(reply);
                     continue;
                 }
@@ -1900,7 +1950,6 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
             return Err(error.to_string());
         }
     };
-    crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} type111 SETUP CSeq={:?} status={}", response.cseq(), response.status()));
     if response.status() != 200 { return Err(format!("SETUP status {}", response.status())); }
     let retirement = retired.insert(ProbeRetirement { stream: RetiredStream { connection: conn, late_setup: None,
         recover_after_timeout: false, sender_until_teardown: None }, wrote_idr: false });
@@ -2689,6 +2738,37 @@ mod tests {
         reply(&mut f.car, &setup, 400, &[]).await;
         drop(commands);
         workers.pop().unwrap().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn instrument_probe_session_setting_controls_only_pre_show_setup() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, time::timeout};
+        for enabled in [false, true] {
+            let (mut f, info, _main, _peer) =
+                fixture_with_live_main_display(true, BMW_IC_UUID, Offer::BmwInstrument).await;
+            let session = Arc::get_mut(&mut f.session).unwrap();
+            session.software_receiver = false;
+            session.params.bmw_instrument_probe = enabled;
+            session.params.pipeline.lock().control_ready = true;
+            let mut workers = Vec::new();
+            let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers,
+                |_| true, |_, _, _| Some(FixtureMap), ready_map);
+            let hint = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
+            assert_eq!(bplist::parse(&hint.body).unwrap().get("type").and_then(Value::as_str), Some("suggestUI"));
+            reply(&mut f.car, &hint, 200, &[]).await;
+            if !enabled {
+                assert!(timeout(Duration::from_millis(350), f.car.read_u8()).await.is_err());
+                assert!(commands.handle("showUI", &command(BMW_IC_UUID, BMW_MAP_URL)));
+            }
+            let setup = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
+            assert!(setup.first_line.starts_with("SETUP "));
+            let body = bplist::parse(&setup.body).unwrap();
+            assert_eq!(setup_stream::select(&body, 111, false).unwrap().get("uuid").and_then(Value::as_str), Some(BMW_IC_UUID));
+            reply(&mut f.car, &setup, 503, &[]).await;
+            drop(commands);
+            timeout(Duration::from_secs(2), workers.pop().unwrap()).await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]
