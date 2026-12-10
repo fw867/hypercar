@@ -726,6 +726,7 @@ fn verify_mfi_sap(certificate: &[u8], transcript: &[u8; 64], signature: &[u8]) -
 /// All self-rendered gestures use the same generation-aware callback.
 fn emit_touch_frame(generation: u64, input: TouchInput) {
     let Some(grant) = input.grant.as_ref() else { return };
+    let (width, height) = input.mapped_size.unwrap_or_default();
     let guard = TOUCH_LISTENER.read();
     let Some(global) = guard.as_ref() else { return };
     let single = airplay::TouchPoint { id: 0, x: input.x, y: input.y };
@@ -739,8 +740,9 @@ fn emit_touch_frame(generation: u64, input: TouchInput) {
         let packed = env.new_int_array(points.len() as i32)?;
         env.set_int_array_region(&packed, 0, points)?;
         env.call_method(
-            global.as_obj(), "onTouchFrame", "(JJI[I)V",
-            &[(generation as jlong).into(), (grant.generation as jlong).into(), (input.action as jint).into(), (&packed).into()],
+            global.as_obj(), "onTouchFrame", "(JJIII[I)V",
+            &[(generation as jlong).into(), (grant.generation as jlong).into(),
+                (width as jint).into(), (height as jint).into(), (input.action as jint).into(), (&packed).into()],
         ).map(|_| ())
     }));
 }
@@ -1103,13 +1105,8 @@ fn native_start_impl(
         }
     }));
     // Self-rendered media still uses source_tx/source_rx; CarWith routes only its own input above.
-    // 触摸坐标目标：手机实际编码尺寸（nativeSetVideoSize 直接更新）；
-    // 与 /info 的 encoder_size 分开，避免车机显示参数覆盖后 HID 坐标被缩放错。
-    let touch_size = Arc::new(parking_lot::Mutex::new(if carwith_source {
-        (0, 0)
-    } else {
-        (cfg.width.max(2), cfg.height.max(2))
-    }));
+    // Wait for the actual encoder canvas. The requested size can differ after fallback.
+    let touch_size = Arc::new(parking_lot::Mutex::new((0, 0)));
     let touch_size_engine = touch_size.clone();
     let pipeline = Arc::new(parking_lot::Mutex::new(pipeline::Pipeline::new()));
     let engine_pipeline = pipeline.clone();
@@ -1238,19 +1235,38 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushVid
     }
 }
 
-/// Codec-tagged Annex B: 0=H.264, 1=HEVC. Unknown tags are rejected.
+fn owns_self_rendered_video(engine_token: u64, source_token: jlong, stopping: bool) -> bool {
+    source_token > 0 && source_token as u64 == engine_token && !stopping
+}
+
+#[cfg(test)]
+#[test]
+fn self_rendered_video_rejects_retired_and_unbound_sources() {
+    assert!(owns_self_rendered_video(8, 8, false));
+    assert!(!owns_self_rendered_video(8, 7, false));
+    assert!(!owns_self_rendered_video(8, 8, true));
+    assert!(!owns_self_rendered_video(0, 0, false));
+}
+
+/// Codec-tagged Annex B from the self-rendered screen: 0=H.264, 1=HEVC.
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushVideoFrameWithCodec(
-    env:JNIEnv, _class:JClass, data:JByteArray, pts_us:jlong, codec:jint,
-    trace_id:jlong, trace_engine_token:jlong,
+    env: JNIEnv, _class: JClass, data: JByteArray, pts_us: jlong, codec: jint,
+    trace_id: jlong, source_token: jlong,
 ) {
-    let Some(codec)=video_format::VideoCodec::from_id(codec) else {return;};
-    let Ok(bytes)=env.convert_byte_array(&data) else {return;};
-    if bytes.is_empty() {return;}
-    if let Some(handle)=ENGINE.lock().as_ref() {
-        let projection_trace = if trace_id > 0 && trace_engine_token as u64 == handle.voice_input.token &&
-            !handle.shutdown.requested() { trace_id as u64 } else { 0 };
-        let _=handle.source_tx.send(engine::SourceEvent::VideoFrameTagged {pts_us:pts_us.max(0) as u64,data:bytes,codec,origin:video_format::FrameOrigin::Live,projection_trace});
+    let Some(codec) = video_format::VideoCodec::from_id(codec) else { return; };
+    let Ok(bytes) = env.convert_byte_array(&data) else { return; };
+    if bytes.is_empty() { return; }
+    if let Some(handle) = ENGINE.lock().as_ref().filter(|handle|
+        owns_self_rendered_video(handle.voice_input.token, source_token, handle.shutdown.requested())
+    ) {
+        let _ = handle.source_tx.send(engine::SourceEvent::VideoFrameTagged {
+            pts_us: pts_us.max(0) as u64,
+            data: bytes,
+            codec,
+            origin: video_format::FrameOrigin::Live,
+            projection_trace: trace_id.max(0) as u64,
+        });
     }
 }
 
@@ -1261,12 +1277,17 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSetVide
     _class: JClass,
     width: jint,
     height: jint,
+    source_token: jlong,
 ) {
-    if let Some(handle) = ENGINE.lock().as_ref() {
+    if let Some(handle) = ENGINE.lock().as_ref().filter(|handle|
+        owns_self_rendered_video(handle.voice_input.token, source_token, handle.shutdown.requested())
+    ) {
         *handle.touch_size.lock() = (width.max(2) as u32, height.max(2) as u32);
         let _ = handle.source_tx.send(engine::SourceEvent::EncoderResolution {
             width: width.max(2) as u32,
             height: height.max(2) as u32,
+            carwith: false,
+            source_epoch: None,
         });
     }
 }

@@ -102,7 +102,8 @@ object RustCoreBridge {
      */
     interface TouchListener {
         /** Android action with any pointer index and ordered [id, x, y] triples. */
-        fun onTouchFrame(engineGeneration: Long, screenGrant: Long, action: Int, pointers: IntArray)
+        fun onTouchFrame(engineGeneration: Long, screenGrant: Long, canvasWidth: Int, canvasHeight: Int,
+                         action: Int, pointers: IntArray)
     }
 
     external fun nativeTouchGrantCurrent(engineGeneration: Long, screenGrant: Long): Boolean
@@ -243,10 +244,10 @@ object RustCoreBridge {
 
     /** Explicit actual codec: 0=H.264, 1=HEVC; Annex B access unit. */
     external fun nativePushVideoFrameWithCodec(data: ByteArray, ptsUs: Long, codec: Int,
-                                               traceId: Long, traceEngineToken: Long)
+                                               traceId: Long, engineToken: Long)
 
     /** 投喂画面新尺寸（对齐 AirPlay VideoConfig）。 */
-    external fun nativeSetVideoSize(width: Int, height: Int)
+    external fun nativeSetVideoSize(width: Int, height: Int, engineToken: Long)
 
     /** 投喂一包 PCM（16-bit 小端交错；本机采集的音频）。 */
     external fun nativePushAudioPcm(pcm: ShortArray, rate: Int, channels: Int, captureNanos: Long)

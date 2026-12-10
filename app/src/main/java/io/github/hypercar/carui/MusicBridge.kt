@@ -9,6 +9,7 @@ import android.media.MediaMetadata
 import android.media.AudioAttributes
 import android.media.Rating
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Handler
@@ -292,11 +293,12 @@ object MusicBridge {
         val ratingType: Int,
         val count: Int,
         val denied: Boolean = false,
-        val queueIds: List<Long>? = null,
+        val queue: List<MediaPlaybackDiagnostics.QueueEntry>? = null,
     )
     private var metadata: MediaMetadata? = null
     private var playback: PlaybackState? = null
     private var queueIds: List<Long>? = null
+    private var queueEvidence = MediaPlaybackDiagnostics.QueueEvidence()
     private var ratingType = Rating.RATING_NONE
     @Volatile private var sessionGeneration = 0L
     private val snapshotEpoch = MusicSnapshotEpoch()
@@ -340,6 +342,20 @@ object MusicBridge {
     private var resumePackage: String? = null
     private var playbackEngine = 0L
     private val carConnected get() = playbackEngine != 0L
+    private class ProjectionMediaDiagnostics(val attempt: Long, val engine: Long, val source: String) {
+        val playback = MediaPlaybackDiagnostics()
+        val admission = MediaPlaybackDiagnostics.ReportAdmission()
+        var reported: ReportedPlayback? = null
+    }
+    private data class ReportedPlayback(val player: MediaPlaybackDiagnostics.Player, val state: PlaybackState)
+    private var projectionMediaDiagnostics: ProjectionMediaDiagnostics? = null
+    private val progressTicker = object : Runnable {
+        override fun run() {
+            val projection = projectionMediaDiagnostics ?: return
+            samplePlayerProgress(projection)
+            main.postDelayed(this, 5_000)
+        }
+    }
     private var carAudioReady = false
     private var playbackPrefs: android.content.SharedPreferences? = null
     private var manualPauseRequested = false
@@ -415,7 +431,7 @@ object MusicBridge {
         }
     }
 
-    fun onCarConnected(owner: Long) = onMusicThread {
+    fun onCarConnected(owner: Long, attempt: Long, source: String) = onMusicThread {
         if (playbackEngine != owner) {
             stopMediaHold()
             playbackEngine = owner
@@ -428,10 +444,58 @@ object MusicBridge {
             }
         }
         recordAudioListener("connected", force = true)
+        if (projectionMediaDiagnostics?.let { it.engine == owner && it.attempt == attempt && it.source == source } != true) {
+            projectionMediaDiagnostics = ProjectionMediaDiagnostics(attempt, owner, source).also {
+                selectPlayerForDiagnostics(it)
+            }
+            main.removeCallbacks(progressTicker)
+            main.post(progressTicker)
+        }
         mediaDiagnosticCount = 0
         carAudioReady = false
         autoPlayPending = CarUiSettings.autoPlayOnConnect && receiverAudioTake?.invoke() != true
         autoPlayDeadline = 0L
+    }
+
+    private fun selectedPlayerForDiagnostics(): MediaPlaybackDiagnostics.Player? {
+        val music = _state.value
+        if (service == null || permissionDenied || controller == null || !music.available ||
+            music.mediaDetails.sessionRevision != sessionGeneration) return null
+        return MediaPlaybackDiagnostics.Player(sessionGeneration, music.mediaDetails.trackRevision, music.playbackRun)
+    }
+
+    private fun selectPlayerForDiagnostics(diagnostics: ProjectionMediaDiagnostics? = projectionMediaDiagnostics) {
+        val player = selectedPlayerForDiagnostics()
+        val provenId = player?.let {
+            queueEvidence.provenId(metadata?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID), it.track,
+                playback?.knownActiveQueueId())
+        }
+        if (diagnostics != null && diagnostics.admission.select(player, provenId, SystemClock.elapsedRealtime())) {
+            diagnostics.reported = null
+            diagnostics.playback.reset()
+        }
+    }
+
+    private fun samplePlayerProgress(projection: ProjectionMediaDiagnostics) {
+        val player = selectedPlayerForDiagnostics()
+        val durationMs = _state.value.durationMs
+        val reported = projection.reported?.takeIf { it.player == player }?.state
+        val state = playback.takeIf { player != null }
+        val bootMs = SystemClock.elapsedRealtime()
+        // MediaController.getPlaybackState() may extrapolate the position and rewrite its timestamp in Android.
+        // The callback forwards the player's state directly. Only that anchor can contribute to reportedDeltaMs.
+        val progress = projection.playback.observe(bootMs, player, playingAnchor(reported), durationMs, playingAnchor(state))
+        val rawPosition = reported?.position?.takeIf { it >= 0 }
+        val anchorBootMs = reported?.lastPositionUpdateTime?.takeIf { it > 0 }
+        val controllerSpeed = state?.playbackSpeed?.takeIf { it.isFinite() }
+        HyperCarRepo.logMediaPlaybackDiagnostic(projection.attempt, projection.engine, projection.source,
+            "bootMs=$bootMs listener=${service != null} callback=$callbackRegistered denied=$permissionDenied " +
+                "session=${player?.session} track=${player?.track} playbackRun=${player?.run} " +
+                "controllerState=${state?.state} controllerSpeed=$controllerSpeed reportedTrackProven=${reported != null} " +
+                "reportedState=${reported?.state} rawPositionMs=$rawPosition " +
+                "anchorBootMs=$anchorBootMs extrapolatedPositionMs=${progress.extrapolatedMs} " +
+                "reportedDeltaMs=${progress.reportedDeltaMs} unattributedEstimateMs=${progress.unattributedEstimateMs} " +
+                "durationMs=${durationMs.takeIf { it > 0 }}")
     }
 
     fun onCarAudioReady() = onMusicThread(wait = false) {
@@ -549,84 +613,11 @@ object MusicBridge {
         }.getOrElse { "fail:${it.javaClass.simpleName}" }
     }
 
-    /** 音乐 App 用的不可见虚显（8×8）；建好后整场复用。 */
     private var idleDisplayId = -1
-    /** 卡片里那块 TextureView 的 Surface（关闭时要释放）。 */
-    private var viewSurface: android.view.Surface? = null
-    /** 卡片里那块视图的实际像素尺寸（触摸换算要用它，和虚显一致）。 */
-    @Volatile var viewW = 1080; private set
-    @Volatile var viewH = 1920; private set
-    private var baseW = 1080; private var baseH = 1920
-    private var viewTexture: android.graphics.SurfaceTexture? = null
     private var idleReader: android.media.ImageReader? = null
 
-    // ---- 音乐 App 在卡片里显示（2026-11-01）----
-    /** 音乐虚显的逻辑尺寸（触摸换算、建屏都用它）。 */
-    val MUSIC_DISPLAY_W = 1080
-    val MUSIC_DISPLAY_H = 1920
-
-    /** 音乐 App 的虚显 id（未创建时为 -1）。 */
-
-    /** 把音乐虚显的输出面换成卡片里的 TextureView，画面就"搬进"音乐卡。 */
-    /**
-     * 把音乐 App 显示在音乐卡里（2026-11-01 第二版）。
-     *
-     * 关键变化：**按卡片的真实像素尺寸重建虚显**（而不是把 1080×1920 的画面硬塞进横卡），
-     * 这样宽高比和卡片一致 —— 既不变形，也不会黑屏（上一次黑屏是因为把竖屏虚显的
-     * 输出面直接换到了比例完全不同的卡面上）。
-     */
-    fun showInView(texture: android.graphics.SurfaceTexture, w: Int, h: Int) {
-        if (w <= 0 || h <= 0) return
-        texture.setDefaultBufferSize(w, h)
-        viewW = w; viewH = h
-        val surface = android.view.Surface(texture)
-        viewSurface = surface
-        launchScope.launch { createViewDisplay(surface, w, h) }
-    }
-
-    private suspend fun createViewDisplay(surface: android.view.Surface, dw: Int, dh: Int) {
-        releaseIdleDisplay()
-        val created = runCatching {
-            io.github.hypercar.spike.SpikeShell.createDisplay(surface, dw, dh, 160, 0, "hypercar-music-view")
-        }.getOrNull().orEmpty()
-        val id = Regex("id=(\\d+)").find(created)?.groupValues?.get(1)?.toIntOrNull() ?: -1
-        if (id <= 0) {
-            HyperCarRepo.log("MUSIC: 建卡片虚显失败：${created.take(100)}")
-            return
-        }
-        idleDisplayId = id
-        HyperCarRepo.log("MUSIC: 音乐画面进卡片 display=$id ${dw}x$dh")
-        val pkg = controller?.packageName ?: CarUiSettings.defaultMusicPackage.takeIf { it.isNotBlank() }
-        if (pkg != null) {
-            val comp = runCatching {
-                service?.packageManager?.getLaunchIntentForPackage(pkg)?.component
-            }.getOrNull()
-            if (comp != null) {
-                val r = runCatching {
-                    io.github.hypercar.shizuku.ShizukuTools.exec(
-                        "am start -n ${comp.flattenToShortString()} --display $id", 8_000)
-                }.getOrNull()
-                HyperCarRepo.log("MUSIC: 卡片内拉起 $pkg（${if (r?.ok == true) "ok" else r?.err?.take(60)}）")
-            }
-        }
-    }
-
-    /** 卡片收起：拆掉卡片虚显，重建后台虚显并让 App 继续在后台跑（不中断播放）。 */
-    fun hideFromView() {
-        launchScope.launch {
-            viewSurface = null
-            val pkg = controller?.packageName
-            releaseIdleDisplay()
-            val id = ensureIdleDisplay()
-            HyperCarRepo.log("MUSIC: 音乐 App 回到后台 display=$id")
-        }
-    }
-
-    fun touch(action: Int, x: Int, y: Int) {
-        val id = idleDisplayId
-        if (id <= 0) return
-        runCatching { io.github.hypercar.spike.SpikeShell.motion(id, action, x, y, SystemClock.uptimeMillis()) }
-    }
+    private const val MUSIC_DISPLAY_W = 1080
+    private const val MUSIC_DISPLAY_H = 1920
 
     private suspend fun ensureIdleDisplay(): Int {
         if (idleDisplayId > 0) return idleDisplayId
@@ -649,20 +640,14 @@ object MusicBridge {
         return id
     }
 
-    /** 会话结束/切换时释放音乐虚显（由 detach 调用）。 */
-    private fun releaseIdleDisplay() {
-        if (idleDisplayId > 0) runCatching { io.github.hypercar.spike.SpikeShell.releaseDisplay(idleDisplayId) }
-        idleDisplayId = -1
-        runCatching { idleReader?.close() }
-        idleReader = null
-    }
-
     fun onCarDisconnected() = onMusicThread {
         stopMediaHold()
         receiverAudioTake = null
         packageSwitchRevision.incrementAndGet()
         if (!carConnected) return@onMusicThread
         playbackEngine = 0L
+        projectionMediaDiagnostics = null
+        main.removeCallbacks(progressTicker)
         carAudioReady = false
         autoPlayPending = false
         autoPlayDeadline = 0L
@@ -765,6 +750,9 @@ object MusicBridge {
         }
         override fun onPlaybackStateChanged(value: PlaybackState?) {
             if (callback !== this) return
+            val receivedAtBootMs = SystemClock.elapsedRealtime()
+            val callbackQueueId = value?.knownActiveQueueId()
+            queueEvidence.observeCallback(callbackQueueId)
             snapshotEpoch.playbackChanged()
             val position = playingAnchor(value)
             if (position != null) {
@@ -786,6 +774,13 @@ object MusicBridge {
                 manualPauseRequested = false
             }
             publish()
+            val diagnostics = projectionMediaDiagnostics ?: return
+            val player = selectedPlayerForDiagnostics()
+            if (value == null) diagnostics.reported = null
+            else if (player != null && diagnostics.admission.accept(player, callbackQueueId,
+                    value.lastPositionUpdateTime, receivedAtBootMs)) {
+                diagnostics.reported = ReportedPlayback(player, value)
+            }
         }
         override fun onSessionDestroyed() {
             if (callback !== this) return
@@ -794,10 +789,10 @@ object MusicBridge {
             publish()
             choose()
         }
-        override fun onQueueChanged(queue: MutableList<android.media.session.MediaSession.QueueItem>?) {
+        override fun onQueueChanged(queue: MutableList<MediaSession.QueueItem>?) {
             if (callback !== this) return
             snapshotEpoch.queueChanged()
-            queueIds = queue?.map { it.queueId }
+            updateQueue(queue?.map(::musicQueueEntry))
             publish()
         }
     }
@@ -827,6 +822,7 @@ object MusicBridge {
         metadata = null
         playback = null
         queueIds = null
+        queueEvidence = MediaPlaybackDiagnostics.QueueEvidence()
         ratingType = Rating.RATING_NONE
     }
 
@@ -986,7 +982,7 @@ object MusicBridge {
                 ?: players.firstOrNull()
             SessionSnapshot(target, target?.metadata, target?.playbackState,
                 target?.ratingType ?: Rating.RATING_NONE, sessions.size, denied,
-                runCatching { target?.queue?.map { it.queueId } }.getOrNull())
+                runCatching { target?.queue?.map(::musicQueueEntry) }.getOrNull())
         }, { snapshot ->
             if (service !== s) return@submit
             observedSelectionRevision = selectionRevision
@@ -999,7 +995,7 @@ object MusicBridge {
                 controller = target
                 metadata = snapshot.metadata
                 playback = snapshot.playback
-                queueIds = snapshot.queueIds
+                updateQueue(snapshot.queue)
                 ratingType = snapshot.ratingType
                 if (target != null) registerPlayerCallback(target)
                 val key = "${target?.packageName ?: "-"}|${snapshot.count}"
@@ -1012,7 +1008,7 @@ object MusicBridge {
                 // discovery snapshot must not replace newer metadata or playback callbacks.
                 if (snapshotEpoch.acceptsMetadata(epoch)) metadata = snapshot.metadata
                 if (snapshotEpoch.acceptsPlayback(epoch)) playback = snapshot.playback
-                if (snapshotEpoch.acceptsQueue(epoch)) queueIds = snapshot.queueIds
+                if (snapshotEpoch.acceptsQueue(epoch)) updateQueue(snapshot.queue)
                 ratingType = snapshot.ratingType
                 if (!callbackRegistered) registerPlayerCallback(target)
             }
@@ -1036,10 +1032,22 @@ object MusicBridge {
         "metadata=${metadata != null} playback=${playback?.state} art=${_state.value.albumArt?.let { "${it.width}x${it.height}" }} " +
         "playing=${_state.value.playing} sessionGeneration=$sessionGeneration"
 
+    private fun musicQueueEntry(item: MediaSession.QueueItem) =
+        MediaPlaybackDiagnostics.QueueEntry(item.queueId, item.description.mediaId)
+
+    private fun updateQueue(queue: List<MediaPlaybackDiagnostics.QueueEntry>?) {
+        queueIds = queue?.map { it.queueId }
+        queueEvidence.replace(queue)
+    }
+
+    private fun PlaybackState.knownActiveQueueId() =
+        activeQueueItemId.takeUnless { it == MediaSession.QueueItem.UNKNOWN_ID.toLong() }
+
     private fun publishNowPlaying(value: NowPlaying) {
         val previous = _state.value
         val run = previous.playbackRun + if (previous.playing == value.playing) 0 else 1
         _state.value = value.copy(playbackRun = run)
+        selectPlayerForDiagnostics()
     }
 
     private fun publish() {
@@ -1077,7 +1085,7 @@ object MusicBridge {
         }
         val likeAction = favoriteAction(ps, rated)
         val liked = rated ?: likeAction?.name?.toString()?.let(FavoriteActionLabels::liked)
-        val activeQueueId = ps?.activeQueueItemId?.takeUnless { it == android.media.session.MediaSession.QueueItem.UNKNOWN_ID.toLong() }
+        val activeQueueId = ps?.knownActiveQueueId()
         val currentTrackRevision = trackEpoch.update(listOf(pkg, itemId, track.title, track.artist,
             md?.getString(MediaMetadata.METADATA_KEY_ALBUM), activeQueueId))
         val durationMs = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L

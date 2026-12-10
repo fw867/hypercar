@@ -10,6 +10,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Surface
 import io.github.hypercar.R
 import io.github.hypercar.core.CodecSurfaceBridge
@@ -17,16 +18,21 @@ import io.github.hypercar.spike.SpikeCaster
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** Buttons are part of the encoded map frame. Android can hide application overlay windows. */
 internal class MapHomeOverlay(
     private val context: Context, private val caster: SpikeCaster, output: Surface,
-    private val width: Int, private val height: Int,
+    private val width: Int, private val height: Int, fps: Int,
     private val onFailure: (Exception) -> Unit,
 ) : AutoCloseable {
-    private val bridge = CodecSurfaceBridge(output, width, height, width, height, onFailure)
+    private val bridge = CodecSurfaceBridge(output, width, height, width, height,
+        projectionFps = fps, projectionFailure = onFailure)
     val inputSurface get() = bridge.input
+    fun prioritizeAfterTouch(issuedAtNs: Long) = bridge.prioritizeProjectionAfterTouch(issuedAtNs)
+    fun refreshFrame() = bridge.refreshProjectionFrame()
+    fun retireFrames() = bridge.retireProjection()
     val lastFrameAtMs get() = bridge.lastProjectionFrameAtMs.takeIf { it > 0L }
     val firstFrameAtMs get() = bridge.firstProjectionFrameAtMs.takeIf { it > 0L }
     @Volatile var input: MapOverlayInput? = null
@@ -63,6 +69,27 @@ internal class MapHomeOverlay(
         bridge.setMapNight(CarReceiverUi.state.value.effectiveMapNight == true)
         scope.launch {
             CarReceiverUi.state.collect { bridge.setMapNight(it.effectiveMapNight == true) }
+        }
+        scope.launch {
+            var at = SystemClock.uptimeMillis()
+            var composited = bridge.projectionCompositeCount
+            var encoded = caster.encodedFrameCount
+            repeat(4) {
+                delay(5_000)
+                val now = SystemClock.uptimeMillis()
+                val nextComposited = bridge.projectionCompositeCount
+                val nextEncoded = caster.encodedFrameCount
+                val elapsed = now - at
+                if (elapsed > 0) {
+                    val compositeFps = (nextComposited - composited) * 1000 / elapsed
+                    val encodedFps = (nextEncoded - encoded) * 1000 / elapsed
+                    io.github.hypercar.session.HyperCarRepo.log("CARUI-MAP-PERF: canvas=${width}x$height " +
+                        "compositeFps=$compositeFps encodedFps=$encodedFps sampleMs=$elapsed")
+                }
+                at = now
+                composited = nextComposited
+                encoded = nextEncoded
+            }
         }
         context.applicationContext.registerComponentCallbacks(localeChanges)
         observingLocale = true

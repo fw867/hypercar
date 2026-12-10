@@ -232,11 +232,11 @@ mod tests {
     async fn stale_backlog_drops_video_preserves_controls_and_accepts_fresh_frames() {
         let (tx, mut rx) = channel();
         tx.send(SourceEvent::VideoFrame { pts_us: 1, data: vec![1; 8] }).unwrap();
-        tx.send(SourceEvent::EncoderResolution { width: 1280, height: 720 }).unwrap();
+        tx.send(SourceEvent::EncoderResolution { width: 1280, height: 720, carwith: false, source_epoch: None }).unwrap();
         advance(Duration::from_millis(350)).await;
         tx.send(SourceEvent::VideoFrame { pts_us: 2, data: vec![2; 9] }).unwrap();
         assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoBacklogDropped { frames: 1, bytes: 8, .. })));
-        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::EncoderResolution { width: 1280, height: 720 })));
+        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::EncoderResolution { width: 1280, height: 720, .. })));
         assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrame { pts_us: 2, .. })));
     }
 
@@ -259,7 +259,7 @@ mod tests {
         tx.send(SourceEvent::VideoFrame { pts_us: 0, data: vec![1] }).unwrap();
         advance(Duration::from_millis(70)).await;
         tx.send(SourceEvent::VideoFrame { pts_us: 0, data: vec![2] }).unwrap();
-        tx.send(SourceEvent::ResetVideoSource).unwrap();
+        tx.send(SourceEvent::ResetVideoSource(1)).unwrap();
         advance(Duration::from_millis(10)).await;
         rx.recv(Some(7)).await.unwrap();
         assert_eq!(rx.last_dequeue_age_ms(), Some(80));
@@ -276,7 +276,7 @@ mod tests {
         let (tx, mut rx) = channel();
         let observer = rx.observer();
         tx.send(SourceEvent::VideoFrame { pts_us: 0, data: vec![1; 7] }).unwrap();
-        tx.send(SourceEvent::ResetVideoSource).unwrap();
+        tx.send(SourceEvent::ResetVideoSource(1)).unwrap();
         advance(Duration::from_millis(140)).await;
         tx.clone().send(SourceEvent::VideoFrameTagged {
             pts_us: 9000, codec: VideoCodec::H264, origin: FrameOrigin::Cached, data: vec![2; 3], projection_trace: 0,
@@ -286,7 +286,7 @@ mod tests {
         let sample = observer.report(Some(42)).expect("queued frames visible while pump stalls");
         assert_eq!((sample.queued_frames, sample.queued_bytes, sample.oldest_ms), (2, 10, Some(200)));
         assert!(matches!(rx.recv(Some(42)).await, Some(SourceEvent::VideoFrame { .. })));
-        assert!(matches!(rx.recv(Some(42)).await, Some(SourceEvent::ResetVideoSource)));
+        assert!(matches!(rx.recv(Some(42)).await, Some(SourceEvent::ResetVideoSource(1))));
         advance(Duration::from_secs(2)).await;
         let sample = observer.report(Some(42)).unwrap();
         assert_eq!((sample.queued_frames, sample.queued_bytes, sample.oldest_ms), (1, 3, Some(2060)));

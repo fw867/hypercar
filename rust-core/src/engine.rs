@@ -12,6 +12,7 @@
 //!                         └──audio─▶ audio pump ─▶ AudioOut(RTP)
 
 use std::collections::VecDeque;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,7 +44,7 @@ pub enum SourceEvent {
     CarWithTouch(TouchInput),
     RequestCarWithKeyFrame,
     EncoderFrameRate(u32),
-    ResetVideoSource,
+    ResetVideoSource(u64),
     ReplayVideoSource,
     VideoBacklogDropped { frames: usize, bytes: usize, oldest_ms: u64 },
     RequestHostUi,
@@ -58,7 +59,7 @@ pub enum SourceEvent {
     VideoFrame { pts_us: u64, data: Vec<u8> },
     VideoFrameTagged { pts_us:u64, data:Vec<u8>, codec:crate::video_format::VideoCodec, origin:FrameOrigin, projection_trace:u64 },
     /// 编码器画布尺寸变化（对齐 AirPlay VideoConfig 宽高）。
-    EncoderResolution { width: u32, height: u32 },
+    EncoderResolution { width: u32, height: u32, carwith: bool, source_epoch: Option<u64> },
     /// 音频流开始（tts=true 表示提示音，参与闪避混音）。
     AudioInit { tts: bool, rate: u32, channels: u8 },
     VoiceAudioInit { rate:u32, channels:u8 },
@@ -349,6 +350,8 @@ pub async fn run_engine(
                 let voice_keys = key_tx.clone();
                 let carwith_ui = host_ui_tx.clone();
                 let navigation_token = cfg.carwith_navigation_token;
+                let carwith = !cfg.system_carlife_source;
+                let source_pipeline = pipeline.clone();
                 tasks.spawn(async move {
                     // Keep channel senders and the hub alive for the entire source task.
                     let _input = crate::carwith_source::InputLease(hub);
@@ -359,12 +362,19 @@ pub async fn run_engine(
                                 emit_log(&format!("CARWITH-UI: GO_TO_DESKTOP -> AirPlay requestUI queued={queued}"));
                             }
                             CarLifeEvent::SourceReset { .. } => {
+                                let epoch = source_pipeline.lock().invalidate_external_video();
                                 *carwith_touch_size.lock() = (0, 0);
                                 crate::emit_carwith_navigation(navigation_token, None, true, None);
-                                let _ = voice_keys.send(crate::voice_key::RESET.into()); let _ = vtx.send(SourceEvent::ResetVideoSource);
+                                let _ = voice_keys.send(crate::voice_key::RESET.into());
+                                let _ = vtx.send(SourceEvent::ResetVideoSource(epoch));
                                 let _=atx.send(SourceEvent::AudioStop{tts:false});
                                 let _=atx.send(SourceEvent::ResetNavigationAudio);
                                 let _=atx.send(SourceEvent::VoiceAudioStop);
+                            }
+                            CarLifeEvent::VideoTransportRetired => {
+                                let epoch = source_pipeline.lock().invalidate_external_video();
+                                *carwith_touch_size.lock() = (0, 0);
+                                let _ = vtx.send(SourceEvent::ResetVideoSource(epoch));
                             }
                             CarLifeEvent::VideoReplay => {let _=vtx.send(SourceEvent::ReplayVideoSource);}
                             CarLifeEvent::NavigationReset => crate::emit_carwith_navigation(navigation_token, None, true, None),
@@ -388,8 +398,14 @@ pub async fn run_engine(
                             }
                             CarLifeEvent::EncoderFrameRate(fps) => { let _ = vtx.send(SourceEvent::EncoderFrameRate(fps)); }
                             CarLifeEvent::EncoderResolution { width, height } => {
-                                *carwith_touch_size.lock() = (width, height);
-                                let _ = vtx.send(SourceEvent::EncoderResolution { width, height });
+                                let size = (width, height);
+                                let changed = *carwith_touch_size.lock() != size;
+                                let source_epoch = {
+                                    let mut pipeline = source_pipeline.lock();
+                                    if changed { pipeline.invalidate_external_video() } else { pipeline.external_video_epoch }
+                                };
+                                *carwith_touch_size.lock() = size;
+                                let _ = vtx.send(SourceEvent::EncoderResolution { width, height, carwith, source_epoch: Some(source_epoch) });
                             }
                             CarLifeEvent::VoiceAudioInit {rate,channels} => {
                                 let _=atx.send(SourceEvent::VoiceAudioInit {rate,channels});
@@ -1711,6 +1727,7 @@ pub(crate) async fn video_pump(
     let mut capacity_warning_shown = false;
     let mut capacity_reported_ready = false;
     let mut observed_viewport_revision = 0;
+    let mut applied_source_epoch = 0;
     // 16ms tick：仅用于 keepAlive 节拍（真帧由视频泵推送）
     let mut tick = tokio::time::interval(Duration::from_millis(16));
     loop {
@@ -1830,9 +1847,9 @@ pub(crate) async fn video_pump(
                 if !converted.is_empty() {
                     if let Some(gap) = video_rx.take_discontinuity() { (None, Some(gap)) }
                     else if let Some(unit) = converted.pop_front() {
-                        let crate::video_transcode::Unit { pts, data, codec, origin, transcoded } = unit;
+                        let crate::video_transcode::Unit { pts, data, codec, origin, transcoded, viewport_content } = unit;
                         let mode = if transcoded { VideoOutputMode::Transcoded } else { VideoOutputMode::Passthrough };
-                        (Some(mode), Some(SourceEvent::VideoFrameTagged { pts_us: pts, data, codec, origin, projection_trace: 0 }))
+                        (Some((mode, viewport_content)), Some(SourceEvent::VideoFrameTagged { pts_us: pts, data, codec, origin, projection_trace: 0 }))
                     } else { (None, None) }
                 } else {
                     let connection = sender.as_ref().and_then(ScreenSender::connection_id);
@@ -1850,15 +1867,17 @@ pub(crate) async fn video_pump(
                         emit_log(&format!("VIDEO-QUEUE: recovery conn={:?} dropped_frames={frames} dropped_bytes={bytes} oldest_ms={oldest_ms}; waiting for live sync", s.connection_id()));
                     }
                 }
-                Some(event @ (SourceEvent::ResetVideoSource | SourceEvent::ReplayVideoSource)) => {
+                Some(event @ (SourceEvent::ResetVideoSource(_) | SourceEvent::ReplayVideoSource)) => {
                     if viewport_projection.is_some() { video_pipeline.lock().withdraw_viewport(); }
                     encoder_size = None; pending_size = None;
-                    let fresh_source = matches!(event, SourceEvent::ResetVideoSource);
-                    if fresh_source {
+                    let fresh_source = if let SourceEvent::ResetVideoSource(epoch) = event {
+                        applied_source_epoch = epoch;
                         converter.reset_source();
+                        true
                     } else {
                         converter.reset();
-                    }
+                        false
+                    };
                     converted.clear();
                     waiting_for_live_sync = recovering_backlog;
                     if let Some(s) = sender.as_mut() { s.reset_source(); }
@@ -1866,12 +1885,24 @@ pub(crate) async fn video_pump(
                     emit_log(&format!("CARWITH-VIDEO: {path}; waiting for current configuration and IDR"));
                 }
                 Some(SourceEvent::EncoderFrameRate(rate)) => converter.set_source_fps(Some(rate)),
-                Some(SourceEvent::EncoderResolution { width, height }) => {
+                Some(SourceEvent::EncoderResolution { width, height, carwith, source_epoch }) => {
                     // 手机回报实际编码尺寸 → 同步 AirPlay 画布（VideoConfig 宽高）。
                     // 必须在首帧引出 VideoConfig 之前生效，否则车机按旧画布解码。
                     if viewport_projection.is_some() && encoder_size != Some((width, height)) {
                         video_pipeline.lock().withdraw_viewport();
                     }
+                    if let Some(epoch) = source_epoch.filter(|&epoch| epoch != applied_source_epoch) {
+                        applied_source_epoch = epoch;
+                        let request_idr = encoder_size.is_some() || converter.output_size().is_some();
+                        converter.reset();
+                        converted.clear();
+                        if let Some(s) = sender.as_mut() { s.reset_source(); }
+                        if request_idr {
+                            if let Some(owner) = source_owner { crate::carwith_source::request_fresh_video(owner); }
+                            else { crate::emit_force_keyframe(); }
+                        }
+                    }
+                    if carwith { converter.set_source_canvas((width, height)); }
                     encoder_size = Some((width, height));
                     if let Some(s) = sender.as_mut() {
                         if converter.output_size().is_none() {
@@ -1882,8 +1913,11 @@ pub(crate) async fn video_pump(
                     }
                 }
                 Some(ev @ (SourceEvent::VideoFrame { .. } | SourceEvent::VideoFrameTagged { .. })) => {
-                    if transcode && video_pipeline.lock().viewport_revision != viewport_revision {
-                        continue;
+                    if transcode {
+                        let pipeline = video_pipeline.lock();
+                        if pipeline.viewport_revision != viewport_revision || pipeline.external_video_epoch != applied_source_epoch {
+                            continue;
+                        }
                     }
                     let (pts_us,data,codec,origin,projection_trace)=match ev {
                         SourceEvent::VideoFrame {pts_us,data}=>(pts_us,data,crate::video_format::VideoCodec::H264,FrameOrigin::Live,0),
@@ -1945,8 +1979,29 @@ pub(crate) async fn video_pump(
                         } else {
                             pts_us
                         };
-                        let written = slow_writes.write(s.connection_id(), "frame", &video_pipeline,
-                            resource_lifecycle, s.send_video_annexb_from(&data,pts,origin)).await;
+                        let content = output_mode.and_then(|(_, rect)| rect);
+                        if transcode {
+                            let mut pipeline = video_pipeline.lock();
+                            if !s.connection_id().is_some_and(|id| pipeline.video_frame_is_current(id, viewport_revision, applied_source_epoch)) {
+                                continue;
+                            }
+                            if pipeline.viewport_presented != content {
+                                pipeline.withdraw_viewport();
+                            }
+                        }
+                        let connection = s.connection_id();
+                        let check = |write: &mut dyn FnMut() -> io::Result<usize>| {
+                            let pipeline = video_pipeline.lock();
+                            connection.is_some_and(|id| pipeline.video_frame_is_current(id, viewport_revision, applied_source_epoch))
+                                .then(write)
+                        };
+                        let written = slow_writes.write(connection, "frame", &video_pipeline, resource_lifecycle, async {
+                            if transcode {
+                                s.send_external_video_while(&data, pts, origin, &check).await.map(|_| ())
+                            } else {
+                                s.send_video_annexb_from(&data, pts, origin).await
+                            }
+                        }).await;
                         if let Err(error) = written {
                             emit_log(&format!("VIDEO: write failed: {error}; {}; tcp_at_failure=[{}]", s.diagnostics(),s.transport_diagnostics()));
                             video_pipeline.lock().video_stream="FAILED".into();
@@ -1968,13 +2023,22 @@ pub(crate) async fn video_pump(
                                 emit_state("carwith_video_capacity", "available");
                             }
                             let mut trace_socket = None;
+                            let mut updated_content = None;
                             {
                                 let mut pipeline = video_pipeline.lock();
                                 if let Some(conn) = s.connection_id() {
-                                    pipeline.main_video_clock = Some((conn, pts, crate::timing::monotonic_nanos()));
-                                    if pipeline.viewport_revision == viewport_revision &&
+                                    if pipeline.video_frame_is_current(conn, viewport_revision, applied_source_epoch) &&
                                         pipeline.main_video_connection.as_ref().is_some_and(|current| current.id == conn) {
-                                        pipeline.video_output_mode = Some(output_mode.unwrap_or(VideoOutputMode::SelfDrawn));
+                                        pipeline.main_video_clock = Some((conn, pts, crate::timing::monotonic_nanos()));
+                                        pipeline.video_output_mode = Some(output_mode.map_or(VideoOutputMode::SelfDrawn, |(mode, _)| mode));
+                                        let target_confirmed = !transcode ||
+                                            encoder_size.is_some_and(|(width, height)| width >= 2 && height >= 2);
+                                        if target_confirmed && (pipeline.viewport_projection.is_none() || content.is_some()) {
+                                            pipeline.set_screen_config_size(s.written_header_size());
+                                            if let Some(rect) = content {
+                                                if pipeline.present_viewport(rect) { updated_content = Some(rect); }
+                                            }
+                                        }
                                     }
                                     if trace_sync_before.is_some_and(|previous| s.written_sync_count() > previous) {
                                         if pipeline.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == conn) {
@@ -1983,12 +2047,10 @@ pub(crate) async fn video_pump(
                                         trace_socket = Some((pipeline.generation, pipeline.control_trace_id, conn));
                                     }
                                 }
-                                if let Some((projection, content)) = converter.viewport_content() {
-                                    if pipeline.viewport_revision == viewport_revision && pipeline.viewport_projection == Some(projection) &&
-                                        pipeline.main_video_connection.as_ref().is_some_and(|current| Some(current.id) == s.connection_id()) {
-                                        pipeline.viewport_presented = Some(content);
-                                    }
-                                }
+                            }
+                            if let Some(content) = updated_content {
+                                crate::media_log::offer(format!("CARWITH-VIEWPORT: conn={:?} revision={viewport_revision} pts_us={pts} content={content:?}",
+                                    s.connection_id()));
                             }
                             if let Some((generation, rtsp, conn)) = trace_socket {
                                 last_projection_trace_written = projection_trace;
@@ -2125,6 +2187,62 @@ mod video_pump_tests {
         assert!(config.screen_resource_lifecycle);assert!(config.enable_audio);
     }
     use tokio::io::AsyncReadExt;
+    #[tokio::test]
+    async fn external_source_reconnect_drops_old_pictures_even_with_the_same_touch_size() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let phone = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut car, _) = listener.accept().await.unwrap();
+        let (commands, rx) = mpsc::channel(2);
+        let (source, video_rx) = crate::video_queue::channel();
+        let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+        let mut sender = ScreenSender::new(phone.into_split().1,
+            crate::screen::ScreenCipher::ChaCha([7; 32]), 64, 48, false);
+        sender.attach_diagnostics(pipeline.clone(), 1);
+        commands.send(crate::screen_session::ScreenCommand::Install(sender)).await.unwrap();
+        let pump = tokio::spawn(video_pump(Arc::new(Notify::new()), Arc::new(Mutex::new(PumpStat::default())),
+            true, pipeline.clone(), rx, video_rx, Some("bmw_id9".into()), 30, None, None));
+        let ack = |epoch| SourceEvent::EncoderResolution { width: 64, height: 48, carwith: true, source_epoch: Some(epoch) };
+        let sync = |tag| SourceEvent::VideoFrame { pts_us: 1000 + u64::from(tag),
+            data: vec![0,0,1,0x67,0x42,0,0x1f,0,0,1,0x68,1,0,0,1,0x65,tag] };
+        async fn read_idr(car: &mut tokio::net::TcpStream, nonce: u64, tag: u8) {
+            for opcode in [1, 0] {
+                let (header, body) = loop {
+                    let mut header = [0; 128];
+                    car.read_exact(&mut header).await.unwrap();
+                    let mut body = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
+                    car.read_exact(&mut body).await.unwrap();
+                    if matches!(header[4], 2 | 5) { continue; }
+                    assert_eq!(header[4], opcode);
+                    break (header, body);
+                };
+                if opcode == 0 {
+                    let frame = crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce), &body, &header).unwrap();
+                    assert_eq!(frame, [0, 0, 0, 2, 0x65, tag]);
+                }
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pipeline.lock().keyframe_trace.upgrade().is_none() {
+                tokio::task::yield_now().await;
+            }
+            let first = pipeline.lock().invalidate_external_video();
+            source.send(ack(first)).unwrap();
+            source.send(sync(2)).unwrap();
+            read_idr(&mut car, 0, 2).await;
+            assert_eq!(pipeline.lock().screen_config_size, Some((64, 48)));
+
+            source.send(sync(3)).unwrap();
+            let next = pipeline.lock().invalidate_external_video();
+            assert!(pipeline.lock().screen_config_size.is_none());
+            source.send(SourceEvent::ResetVideoSource(next)).unwrap();
+            source.send(ack(next)).unwrap();
+            source.send(sync(4)).unwrap();
+            read_idr(&mut car, 1, 4).await;
+            assert_eq!(pipeline.lock().screen_config_size, Some((64, 48)));
+        }).await.unwrap();
+        pump.abort();
+    }
+
     #[tokio::test]
     async fn backlog_recovery_writes_fresh_sync_on_the_same_encrypted_connection() {
         use crate::pipeline::VideoOutputMode;
@@ -2570,6 +2688,7 @@ pub enum CarLifeEvent {
     NavigationReset,
     NavigationAudioReset,
     SourceReset { cache_cleared: Option<Arc<Notify>> },
+    VideoTransportRetired,
     /// Replay for a new screen transport without resetting active audio/navigation.
     VideoReplay,
     EncoderFrameRate(u32),

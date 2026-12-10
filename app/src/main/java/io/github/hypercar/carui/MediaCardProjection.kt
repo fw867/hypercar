@@ -21,10 +21,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** One application task can move between a full-sized pane and the home card. */
+/** Projects one application task onto the full-sized pane. */
 internal class MediaCardProjection(context: Context, private val packageName: String, private val dialer: String?) {
     private val app = context.applicationContext
-    val size = PhoneProjectionSize.read(context)
+    private val size = PhoneProjectionSize.read(context)
     val error = MutableStateFlow<Int?>(null)
     val windowViewport = MutableStateFlow<WindowViewport?>(null)
     private val shortVideo = ShortVideoApps.isSupported(packageName)
@@ -50,23 +50,23 @@ internal class MediaCardProjection(context: Context, private val packageName: St
     private var displayLease: MediaCardHandoffs.Lease? = null
     private var tasksBeforeLaunch: List<MediaTaskWindow.Task>? = null
     private var window = MediaCardWindowState()
+    private var weChatTabletFailed = false
 
     private data class Request(
         val texture: SurfaceTexture, val size: PhoneProjectionSize, val expanded: Boolean,
         val viewWidth: Int, val viewHeight: Int,
     )
-    data class WindowViewport(val width: Int, val height: Int, val region: ProjectionRegion?)
+    data class WindowViewport(val size: PhoneProjectionSize, val region: ProjectionRegion?, val fit: Boolean)
     private data class Attachment(
-        val request: Request, val surface: Surface, val displayId: Int, val region: ProjectionRegion?,
+        val request: Request, val surface: Surface, val displayId: Int, val viewport: WindowViewport,
     )
 
-    fun show(texture: SurfaceTexture, viewWidth: Int, viewHeight: Int, expanded: Boolean) {
+    fun show(texture: SurfaceTexture, viewWidth: Int, viewHeight: Int) {
         if (closed || viewWidth <= 0 || viewHeight <= 0) return
-        val viewport = if (expanded) size.expanded(viewWidth, viewHeight) else size
-        val request = Request(texture, viewport, expanded && viewport.width > viewport.height, viewWidth, viewHeight)
+        val viewport = size.expanded(viewWidth, viewHeight)
+        val request = Request(texture, viewport, viewport.width > viewport.height, viewWidth, viewHeight)
         if (!input.replace(request)) return
         windowViewport.value = null
-        texture.setDefaultBufferSize(viewport.width, viewport.height)
         error.value = null
         scope.launch {
             changes.withLock {
@@ -84,22 +84,25 @@ internal class MediaCardProjection(context: Context, private val packageName: St
                         releaseDisplay()
                     }
                     if (displayId > 0 && !request.expanded && !window.collapse(displayId)) {
-                        HyperCarRepo.log("VIDEO-CARD: package=$packageName display=$displayId rebuilding for home card")
+                        HyperCarRepo.log("VIDEO-CARD: package=$packageName display=$displayId rebuilding for portrait viewport")
                         releaseDisplay()
                     }
                     if (!isCurrent(request)) return@withLock
                     val target = display
                     if (target != null) {
                         if (!isCurrent(request)) return@withLock
+                        val reuseSize = if (window.weChatTablet) PhoneProjectionSize.WECHAT_TABLET else viewport
+                        texture.setDefaultBufferSize(reuseSize.width, reuseSize.height)
                         val updated = runCatching { target.owner.updateDisplaySurface(
-                            target.id, surface, viewport.width, viewport.height, viewport.dpi,
+                            target.id, surface, reuseSize.width, reuseSize.height, reuseSize.dpi,
                         ).startsWith("OK") }.getOrDefault(false)
-                        if (updated && applyWindowMode(request)) {
+                        if (updated && (window.weChatTablet || applyWindowMode(request)) && isCurrent(request)) {
                             attachment?.surface?.release()
-                            attachment = Attachment(request, surface, displayId, window.projectedRegion)
+                            val output = WindowViewport(reuseSize, window.projectedRegion, window.weChatTablet)
+                            attachment = Attachment(request, surface, target.id, output)
                             attached = true
-                            markWindowReady(request)
-                            HyperCarRepo.log("VIDEO-CARD: package=$packageName surface reattached display=$displayId size=${viewport.width}x${viewport.height} dpi=${viewport.dpi}")
+                            markWindowReady(request, output)
+                            HyperCarRepo.log("VIDEO-CARD: package=$packageName surface reattached display=$displayId size=${reuseSize.width}x${reuseSize.height} dpi=${reuseSize.dpi}")
                             return@withLock
                         }
                         releaseDisplay()
@@ -113,11 +116,21 @@ internal class MediaCardProjection(context: Context, private val packageName: St
     }
 
     private suspend fun open(request: Request, surface: Surface): Boolean {
+        if (packageName == ProjectionApps.WECHAT_PACKAGE && request.expanded && !weChatTabletFailed) {
+            if (tryOpen(request, surface, weChatTablet = true)) return true
+            if (!isCurrent(request)) return false
+            weChatTabletFailed = true
+            HyperCarRepo.log("VIDEO-CARD: package=$packageName tablet layout unavailable; retrying landscape")
+        }
+        return tryOpen(request, surface, weChatTablet = false)
+    }
+
+    private suspend fun tryOpen(request: Request, surface: Surface, weChatTablet: Boolean): Boolean {
         while (isCurrent(request)) {
             val lease = handoffs.tryAcquire(packageName)
             if (lease != null) {
                 try {
-                    return open(request, surface, lease)
+                    return open(request, surface, lease, weChatTablet)
                 } finally {
                     // Failures before display creation have no owner or cleanup to wait for.
                     if (lease.ownerAlive == null) handoffs.finish(packageName, lease)
@@ -128,23 +141,26 @@ internal class MediaCardProjection(context: Context, private val packageName: St
         return false
     }
 
-    private suspend fun open(request: Request, surface: Surface, lease: MediaCardHandoffs.Lease): Boolean {
-        val viewport = request.size
+    private suspend fun open(
+        request: Request, surface: Surface, lease: MediaCardHandoffs.Lease, weChatTablet: Boolean,
+    ): Boolean {
+        val viewport = if (weChatTablet) PhoneProjectionSize.WECHAT_TABLET else request.size
         val component = runCatching { ProjectionApps.launcherComponent(app, packageName) }.getOrNull()
         if (component == null) {
-            if (isCurrent(request)) error.value = R.string.car_projection_launch_failed
+            if (!weChatTablet && isCurrent(request)) error.value = R.string.car_projection_launch_failed
             return false
         }
         SpikeShell.connect(app)
         if (!isCurrent(request)) return false
         val previous = runCatching { MediaTaskWindow.snapshot() }.getOrNull() ?: run {
-            if (isCurrent(request)) error.value = R.string.car_projection_task_failed
+            if (!weChatTablet && isCurrent(request)) error.value = R.string.car_projection_task_failed
             return false
         }
         if (!isCurrent(request)) return false
+        request.texture.setDefaultBufferSize(viewport.width, viewport.height)
         // Leave Android's task migration enabled if the display owner dies or cleanup cannot run.
         val created = SpikeShell.createMediaCardDisplay(surface, viewport.width, viewport.height, viewport.dpi).getOrElse {
-            if (isCurrent(request)) error.value = R.string.car_projection_shizuku_failed
+            if (!weChatTablet && isCurrent(request)) error.value = R.string.car_projection_shizuku_failed
             HyperCarRepo.log("VIDEO-CARD: display failed package=$packageName result=${it.message?.take(120)}")
             return false
         }
@@ -162,6 +178,7 @@ internal class MediaCardProjection(context: Context, private val packageName: St
         displayLease = lease
         display = created
         tasksBeforeLaunch = previous
+        window.weChatTablet = weChatTablet
         var launched = false
         try {
             if (!isCurrent(request)) return false
@@ -169,14 +186,18 @@ internal class MediaCardProjection(context: Context, private val packageName: St
             if (!isCurrent(request)) return false
             fun active() = isCurrent(request) && display === created && created.owner.asBinder().isBinderAlive
             suspend fun launchApp() = SpikeDisplay.amStartLauncherOnDisplay(
-                id, component.flattenToShortString(), window.customFreeform, ::active,
+                id, component.flattenToShortString(), window.customFreeform,
+                newFullscreenTask = weChatTablet, canStart = ::active,
             )
             var windowUsable = true
             suspend fun confirmApp(): Boolean {
                 val confirmed = MediaTaskWindow.confirmLaunch(id, packageName, stillOpen = ::active) {
-                    if (!customApp) windowUsable = applyWindowMode(request)
+                    if (weChatTablet) {
+                        // The second pane can depend on a chat selection in the first window.
+                        windowUsable = MediaTaskWindow.awaitUsableTabletWindow(id, packageName, viewport, ::active)
+                    } else if (!customApp) windowUsable = applyWindowMode(request)
                 }
-                if (confirmed && customApp) windowUsable = applyWindowMode(request)
+                if (confirmed && customApp && !weChatTablet) windowUsable = applyWindowMode(request)
                 return confirmed
             }
             var result = launchApp()
@@ -188,18 +209,19 @@ internal class MediaCardProjection(context: Context, private val packageName: St
                 result = launchApp()
                 confirmed = result.ok && confirmApp()
             }
-            launched = confirmed && windowUsable
+            launched = confirmed && windowUsable && active()
             if (launched) {
-                attachment = Attachment(request, surface, id, window.projectedRegion)
-                markWindowReady(request)
-            } else if (isCurrent(request)) {
+                val output = WindowViewport(viewport, window.projectedRegion, weChatTablet)
+                attachment = Attachment(request, surface, id, output)
+                markWindowReady(request, output)
+            } else if (!weChatTablet && isCurrent(request)) {
                 error.value = when {
                     confirmed && customApp -> R.string.car_projection_landscape_failed
                     result.ok -> R.string.car_projection_app_closed
                     else -> R.string.car_projection_app_failed
                 }
             }
-            HyperCarRepo.log("VIDEO-CARD: package=$packageName display=$id size=${viewport.width}x${viewport.height} dpi=${viewport.dpi} ready=$launched result=${result.detail.take(300)}")
+            HyperCarRepo.log("VIDEO-CARD: package=$packageName display=$id size=${viewport.width}x${viewport.height} dpi=${viewport.dpi} tablet=$weChatTablet ready=$launched result=${result.detail.take(300)}")
             return launched
         } finally {
             if (!launched) releaseDisplay()
@@ -240,8 +262,17 @@ internal class MediaCardProjection(context: Context, private val packageName: St
             cancelTouch()
             return
         }
-        val viewport = display.request.size
-        val frame = CarTouchFrame.fromView(event, viewWidth, viewHeight, viewport.width, viewport.height, display.region) ?: return
+        val viewport = display.viewport
+        val fitted = if (viewport.fit && viewWidth > 0 && viewHeight > 0) {
+            if (windowViewport.value !== viewport) return
+            viewport.size.fitRegion(viewWidth, viewHeight)
+        } else null
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && fitted?.contains(event.x, event.y) == false) {
+            cancelTouch()
+            return
+        }
+        val frame = CarTouchFrame.fromView(event, viewWidth, viewHeight, viewport.size.width, viewport.size.height,
+            viewport.region, fitted) ?: return
         input.touch(display.request, display.displayId, frame, event.downTime)
     }
 
@@ -251,11 +282,10 @@ internal class MediaCardProjection(context: Context, private val packageName: St
 
     private fun isCurrent(request: Request) = !closed && desired === request
 
-    private suspend fun markWindowReady(request: Request) {
-        if (!stabilizeExpandedWindow) return
+    private suspend fun markWindowReady(request: Request, viewport: WindowViewport) {
         withContext(Dispatchers.Main.immediate) {
             if (isCurrent(request)) {
-                windowViewport.value = WindowViewport(request.size.width, request.size.height, window.projectedRegion)
+                windowViewport.value = viewport
             }
         }
     }
@@ -266,6 +296,8 @@ internal class MediaCardProjection(context: Context, private val packageName: St
         val exec: suspend (String) -> ExecResult = { ShizukuTools.exec(it, 2_000, ::current) }
         val prepared = MediaTaskWindow.prepareExpandedShortVideo(target.id, exec)
         window.shortVideo = prepared
+        // The launcher still requests fullscreen; judge the result by its actual window.
+        if (window.weChatTablet) return current()
         if (customApp && prepared.ready && current()) {
             window.needsFullscreenReset = true
             window.customFreeform = MediaTaskWindow.freeform(target.id, exec)

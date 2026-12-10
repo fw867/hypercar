@@ -19,6 +19,70 @@ class MediaTaskWindowTest {
           isVisible=$visible
     """.trimIndent()
 
+    @Test fun tabletTouchCanStartBeforeTheSecondPaneExists() {
+        val tablet = PhoneProjectionSize(3584, 1800, 400)
+        val left = appWindow(8, "[0,0][1075,1800]")
+        val right = appWindow(8, "[1075,0][3584,1800]").replace("abcd", "cdef")
+        val launcher = appWindow(8, "[0,0][3584,1800]")
+        fun usable(windows: String) = MediaTaskWindow.hasUsableTabletWindow(windows, 8, "player", tablet)
+        assertTrue(usable(launcher))
+        assertTrue(usable(left))
+        assertTrue(usable("$left\n$right"))
+        assertFalse(usable(launcher.replace("mDisplayId=8", "mDisplayId=9")))
+        assertFalse(usable(launcher.replace("isVisible=true", "isVisible=false")))
+        assertFalse(usable(launcher.replace("ty=BASE_APPLICATION", "ty=APPLICATION_STARTING")))
+        assertFalse(usable(appWindow(8, "[3584,0][4659,1800]")))
+        assertFalse(usable(appWindow(8, "[0,0][0,1800]")))
+        assertFalse(usable(appWindow(8, "[1055,0][2530,1800]")))
+        assertFalse(usable(appWindow(8, "[0,0][1075,220]")))
+        assertFalse(usable(appWindow(8, "[0,0][12,1800]")))
+    }
+
+    @Test fun tabletReadinessUsesOnlyTheCurrentProjectionAndStillTimesOutWithoutAWindow() = runTest {
+        val tablet = PhoneProjectionSize.WECHAT_TABLET
+        val left = appWindow(8, "[0,0][1075,1800]")
+        var reads = 0
+        assertTrue(MediaTaskWindow.awaitUsableTabletWindow(8, "player", tablet, { true }) {
+            assertEquals("dumpsys window 'player'", it)
+            reads++
+            ExecResult(0, left, "")
+        })
+        assertEquals(1, reads)
+
+        var current = true
+        assertFalse(MediaTaskWindow.awaitUsableTabletWindow(8, "player", tablet, { current }) {
+            current = false
+            reads++
+            ExecResult(0, left, "")
+        })
+        assertEquals(2, reads)
+
+        reads = 0
+        assertFalse(MediaTaskWindow.awaitUsableTabletWindow(8, "player", tablet, { true }) {
+            reads++
+            ExecResult(0, appWindow(9, "[0,0][3584,1800]"), "")
+        })
+        assertEquals(6, reads)
+    }
+
+    @Test fun tabletReadinessRetriesLetterboxedCompatibilityWindowThenFallsBack() = runTest {
+        val tablet = PhoneProjectionSize.WECHAT_TABLET
+        val portrait = appWindow(8, "[1055,0][2530,1800]")
+        val leftPane = appWindow(8, "[0,12][1075,1788]")
+        var reads = 0
+        assertTrue(MediaTaskWindow.awaitUsableTabletWindow(8, "player", tablet, { true }) {
+            ExecResult(0, if (++reads == 1) portrait else leftPane, "")
+        })
+        assertEquals(2, reads)
+
+        reads = 0
+        assertFalse(MediaTaskWindow.awaitUsableTabletWindow(8, "player", tablet, { true }) {
+            reads++
+            ExecResult(0, portrait, "")
+        })
+        assertEquals(6, reads)
+    }
+
     @Test fun expandedAppWaitsForItsRealWindowAfterResizingTheProjectionTask() = runTest {
         val commands = mutableListOf<String>()
         var windowReads = 0

@@ -58,6 +58,8 @@ pub struct Pipeline {
     #[serde(skip)]
     pub viewport_revision: u64,
     #[serde(skip)]
+    pub(crate) external_video_epoch: u64,
+    #[serde(skip)]
     pub viewport_presented: Option<crate::display_layout::Rect>,
     #[serde(skip)]
     pub(crate) screen_config_generation: u64,
@@ -117,6 +119,7 @@ impl Pipeline {
         self.main_video_projection_trace = None;
         self.main_video_writes = Default::default();
         self.video_output_mode = None;
+        self.withdraw_viewport();
         self.set_screen_config_size(None);
         if let Some(sample) = self.video_tcp.take() { self.retired_video_tcp = Some(sample); }
     }
@@ -176,8 +179,27 @@ impl Pipeline {
         }
     }
 
+    pub(crate) fn present_viewport(&mut self, content: crate::display_layout::Rect) -> bool {
+        if self.viewport_presented == Some(content) { return false; }
+        self.viewport_presented = Some(content);
+        self.screen_config_generation = self.screen_config_generation.wrapping_add(1);
+        true
+    }
+
+    pub(crate) fn invalidate_external_video(&mut self) -> u64 {
+        self.external_video_epoch = self.external_video_epoch.wrapping_add(1);
+        self.withdraw_viewport();
+        self.set_screen_config_size(None);
+        self.external_video_epoch
+    }
+
+    pub(crate) fn video_frame_is_current(&self, connection: u64, viewport_revision: u64, source_epoch: u64) -> bool {
+        self.viewport_revision == viewport_revision && self.external_video_epoch == source_epoch &&
+            self.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == connection)
+    }
+
     pub fn new() -> Self {
-        Self { keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, video_output_mode:None, video_projection_failed:false, screen_config_size:None, viewport_projection:None, viewport_revision:0, viewport_presented:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
+        Self { keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, video_output_mode:None, video_projection_failed:false, screen_config_size:None, viewport_projection:None, viewport_revision:0, external_video_epoch:0, viewport_presented:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
             screen_setup_accepted:false,video_channel_ready:false,wifi_id:0,
             wifi_iap2:"WAIT_SESSION".into(),screen_owned:None,video_stream:"WAIT_SETUP".into(),
             video_source_units:0,video_frames_written:0,main_video_connection:None,main_video_clock:None,main_video_projection_trace:None,audio_ready:false,audio_codec:String::new(),main_audio_stream_type:None,

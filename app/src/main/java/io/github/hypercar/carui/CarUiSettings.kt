@@ -23,6 +23,8 @@ object CarUiSettings {
         private set
     var projectionPackages: Set<String> by mutableStateOf(emptySet())
         private set
+    internal var recentProjectionPackage: String by mutableStateOf("")
+        private set
     var themeMode: CarThemeMode by mutableStateOf(CarThemeMode.AUTO)
         private set
     internal var drivingMode: CarDrivingMode by mutableStateOf(CarDrivingMode.AUTO)
@@ -39,6 +41,7 @@ object CarUiSettings {
         projectionPackages = ProjectionApps.eligiblePackages(
             p.getStringSet("projection_packages", emptySet()).orEmpty(), context.packageName,
         ).toSet()
+        recentProjectionPackage = p.getString("recent_projection_package", "").orEmpty()
         themeMode = runCatching {
             CarThemeMode.valueOf(p.getString("theme_mode", CarThemeMode.AUTO.name)!!)
         }.getOrDefault(CarThemeMode.AUTO)
@@ -77,6 +80,12 @@ object CarUiSettings {
         val selected = if (enabled) projectionPackages + packageName else projectionPackages - packageName
         projectionPackages = selected
         prefs?.edit()?.putStringSet("projection_packages", selected)?.apply()
+    }
+
+    internal fun recordRecentProjection(packageName: String, dockMusicPackage: String) {
+        if (recentProjectionPackage == packageName || !ProjectionApps.canUseRecentShortcut(packageName, dockMusicPackage)) return
+        recentProjectionPackage = packageName
+        prefs?.edit()?.putString("recent_projection_package", packageName)?.apply()
     }
 
     fun updateWallpaper(wallpaper: CarWallpaper) {

@@ -24,7 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** One persistent map task. Projection controls never change the source density. */
+/** The map card and fullscreen output share one navigation task. */
 object MapPreview {
     private var appContext: android.content.Context? = null
     @Volatile private var activeProvider: MapProvider? = null
@@ -714,13 +714,14 @@ object MapPreview {
     }
 
     private suspend fun route(output: Surface, w: Int, h: Int, nextPresentation: MapPresentation,
-                              mapDpi: Int = CarUiCaster.DPI, canStart: (() -> Boolean)? = null,
+                              canStart: (() -> Boolean)? = null,
                               recoveringProvider: MapProvider? = null, resumeRetainedCard: Boolean = false): Int {
         checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
         clearMapOutputs()
         val beganAt = SystemClock.uptimeMillis()
         val context = appContext ?: throw CarUiTextError(CarUiText(R.string.car_map_uninitialized), null)
         val provider = MapApps.selected(context) ?: throw CarUiTextError(CarUiText(R.string.car_map_install), context)
+        val mapDpi = provider.projectionDensityDpi(CarUiCaster.DPI)
         checkMap(recoveringProvider == null || recoveringProvider == provider && activeProvider == provider) { CarUiText(R.string.car_map_source_changed) }
         if (activeProvider != null && activeProvider != provider) releaseMapTask()
         activeProvider = provider
@@ -736,7 +737,7 @@ object MapPreview {
                 cardFirstFrame = probe, surfaceRebind = surfaceRebind)
             publishCardFrame(probe, reused)
         }
-        HyperCarRepo.log("MAP-SCENE: request provider=${provider.id} display=$displayId from=$presentation to=$nextPresentation size=${w}x$h carMode=$carMode fullscreen=$fullscreen")
+        HyperCarRepo.log("MAP-SCENE: request provider=${provider.id} display=$displayId from=$presentation to=$nextPresentation size=${w}x$h dpi=$mapDpi carMode=$carMode fullscreen=$fullscreen")
         checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
         if (displayId > 0) {
             val update = SpikeShell.updateDisplaySurface(displayId, output, w, h, mapDpi)

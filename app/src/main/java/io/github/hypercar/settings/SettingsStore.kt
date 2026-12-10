@@ -423,7 +423,7 @@ object SettingsStore {
         }
 
     var videoFps: Int
-        get() = p().getInt(KEY_FPS, 60)
+        get() = p().getInt(KEY_FPS, VideoEncodingPlan.DEFAULT_FPS)
         set(v) = p().edit().putInt(KEY_FPS, v.coerceIn(20, 60)).apply()
 
     internal var projectionTarget: ProjectionTarget

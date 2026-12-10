@@ -11,6 +11,7 @@ internal class MediaCardWindowState {
     var needsFullscreenReset = false
     var shortVideo: MediaTaskWindow.ExpandedShortVideo? = null
     var customFreeform = false
+    var weChatTablet = false
     var projectedRegion: ProjectionRegion? = null
 
     suspend fun resetFullscreen(displayId: Int, exec: suspend (String) -> ExecResult = shellExec): Boolean {
@@ -25,6 +26,7 @@ internal class MediaCardWindowState {
         if (original != null && !MediaTaskWindow.setIgnoreOrientationRequest(displayId, original, exec)) return false
         shortVideo = null
         customFreeform = false
+        weChatTablet = false
         projectedRegion = null
         return true
     }
@@ -143,26 +145,57 @@ internal object MediaTaskWindow {
 
     private data class AppWindow(val token: String, val frame: String, val taskId: Int?)
 
-    private fun visibleAppWindow(windows: String, displayId: Int, packageName: String): AppWindow? {
+    private fun visibleAppWindow(windows: String, displayId: Int, packageName: String): AppWindow? =
+        visibleAppWindows(windows, displayId, packageName).firstOrNull()
+
+    private fun visibleAppWindows(windows: String, displayId: Int, packageName: String): Sequence<AppWindow> {
         val entries = windowRow.findAll(windows).toList()
-        return entries.withIndex().firstNotNullOfOrNull { (index, entry) ->
-            if (entry.groupValues[2] != packageName) return@firstNotNullOfOrNull null
+        return entries.withIndex().asSequence().mapNotNull { (index, entry) ->
+            if (entry.groupValues[2] != packageName) return@mapNotNull null
             val end = entries.getOrNull(index + 1)?.range?.first ?: windows.length
             val body = windows.substring(entry.range.last + 1, end)
             if (windowDisplay.find(body)?.groupValues?.get(1)?.toIntOrNull() != displayId ||
-                !body.contains("ty=BASE_APPLICATION") || !visibleWindow.containsMatchIn(body)) return@firstNotNullOfOrNull null
-            val frame = windowFrame.find(body)?.groupValues?.get(1) ?: return@firstNotNullOfOrNull null
+                !body.contains("ty=BASE_APPLICATION") || !visibleWindow.containsMatchIn(body)) return@mapNotNull null
+            val frame = windowFrame.find(body)?.groupValues?.get(1) ?: return@mapNotNull null
             AppWindow(entry.groupValues[1], frame, windowTask.find(body)?.groupValues?.get(1)?.toIntOrNull())
         }
+    }
+
+    fun hasUsableTabletWindow(windows: String, displayId: Int, packageName: String, size: PhoneProjectionSize): Boolean {
+        val inset = size.height / 32
+        return visibleAppWindows(windows, displayId, packageName).any { window ->
+            val frame = coordinates(window.frame, size.width, size.height) ?: return@any false
+            if (frame.left > inset || frame.top > inset || frame.bottom < size.height - inset) return@any false
+            // WeChat can show a full-width launcher or just its left conversation pane until a chat is tapped.
+            frame.right >= size.width - inset || frame.width in size.width / 5..size.width / 2
+        }
+    }
+
+    suspend fun awaitUsableTabletWindow(
+        displayId: Int, packageName: String, size: PhoneProjectionSize, stillOpen: () -> Boolean,
+        exec: suspend (String) -> ExecResult = { ShizukuTools.exec(it, 2_000, stillOpen) },
+    ): Boolean {
+        repeat(6) { attempt ->
+            if (!stillOpen()) return false
+            val result = exec("dumpsys window ${shellQuote(packageName)}")
+            if (!stillOpen() || result.code < 0) return false
+            if (result.ok && hasUsableTabletWindow(result.out, displayId, packageName, size)) return true
+            if (attempt < 5) delay(220)
+        }
+        return false
+    }
+
+    private fun coordinates(frame: String, width: Int, height: Int): ProjectionRegion? {
+        val (left, top, right, bottom) = boundsPattern.matchEntire(frame)?.groupValues?.drop(1)
+            ?.mapNotNull { it.toIntOrNull() }?.takeIf { it.size == 4 } ?: return null
+        if (left !in 0 until right || top !in 0 until bottom || right > width || bottom > height) return null
+        return ProjectionRegion(left, top, right, bottom)
     }
 
     private fun displayRegion(input: String, displayId: Int, width: Int, height: Int): ProjectionRegion? {
         val frame = inputWindow.findAll(input).firstOrNull { it.groupValues[1].toIntOrNull() == displayId }
             ?.groupValues?.get(2) ?: return null
-        val (left, top, right, bottom) = boundsPattern.matchEntire(frame)?.groupValues?.drop(1)
-            ?.mapNotNull { it.toIntOrNull() }?.takeIf { it.size == 4 } ?: return null
-        if (left !in 0 until right || top !in 0 until bottom || right > width || bottom > height) return null
-        return ProjectionRegion(left, top, right, bottom)
+        return coordinates(frame, width, height)
     }
 
     suspend fun confirmLaunch(

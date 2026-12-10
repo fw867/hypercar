@@ -25,9 +25,7 @@
     <string name="car_distance_remaining">剩余 %1$s</string>
     <string name="car_duration_hours_minutes">%1$d小时%2$d分</string>
     <string name="car_duration_minutes">%1$d分钟</string>
-    <string name="car_switch_card_app">切换卡片应用</string>
-    <string name="car_control_music_app">在卡片里操作音乐 App</string>
-    <string name="car_open_music_app">在卡片里打开音乐 App</string>
+    <string name="car_switch_music_source">切换音乐来源</string>
     <string name="car_playing">正在播放</string>
     <string name="car_music_idle">听点喜欢的</string>
     <string name="car_select_track">选择一首音乐</string>
@@ -41,7 +39,7 @@
     <string name="car_play_on_phone">在手机上播放音乐，即可在这里控制</string>
     <string name="car_grant_notification_access">请在手机的 HyperCar 设置中开启通知使用权</string>
     <string name="car_choose_app">选择应用</string>
-    <string name="car_no_card_apps">未发现可切换的应用</string>
+    <string name="car_no_music_sources">未发现可用的音乐应用</string>
     <string name="car_apps">应用</string>
     <string name="car_use_app">使用%1$s</string>
     <string name="car_open_app">打开%1$s</string>
@@ -50,7 +48,6 @@
     <string name="car_close_app_page">关闭应用页面</string>
     <string name="car_phone_input_limited">车机已限制电话输入</string>
     <string name="car_no_dialer">未设置默认电话应用</string>
-    <string name="car_close_music_view">关闭音乐 App 视图</string>
     <string name="car_not_connected">尚未连接车机</string>
     <string name="car_distance_meters">%1$d 米</string>
     <string name="car_distance_km">%1$.1f 公里</string>

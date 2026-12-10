@@ -39,6 +39,7 @@ internal class CarAudioCaptureRecovery {
 /** Mutually exclusive MEDIA / map-app playback capture; never records a microphone. */
 object CarAudioCapture {
     private class Pump(
+        val generation: Long,
         val inputs: Array<ParcelFileDescriptor>,
         val owner: Binder,
         val context: Context,
@@ -55,6 +56,7 @@ object CarAudioCapture {
         @Volatile var mediaSignalRevision = 0L
     }
     private var pump: Pump? = null
+    private var captureGeneration = 0L
     private var wanted = false
     private val recovery = CarAudioCaptureRecovery()
     private val captureMonitor = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -112,7 +114,7 @@ object CarAudioCapture {
             HyperCarRepo.log("CARUI-AUDIO: capture unavailable: ${runCatching { SpikeShell.audioCaptureStatus() }.getOrDefault("shell disconnected")}")
             return
         }
-        val current = Pump(inputs, owner, context, split, timed,externalSink)
+        val current = Pump(++captureGeneration, inputs, owner, context, split, timed, externalSink)
         current.navigation = if (split) NavigationPcmGate(object : NavigationPcmGate.Sink {
             override fun start() = synchronized(this@CarAudioCapture) {
                 if (pump === current && current.live.get()) {
@@ -222,15 +224,14 @@ object CarAudioCapture {
 
     private fun read(current: Pump, lane: Int, descriptor: ParcelFileDescriptor) {
         var samples = 0L
-        var peak = 0
-        var squareSum = 0.0
-        var windowSamples = 0L
         var nonzeroSamples = 0L
-        var lastLog = SystemClock.elapsedRealtime()
+        val diagnosticWindow = CapturePcmDiagnosticWindow(SystemClock.elapsedRealtime())
+        val scopedMedia = lane == 0 && current.externalSink == null
         try {
             DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(descriptor)).use { input ->
                 val bytes = ByteArray(3840)
                 while (current.live.get()) {
+                    val before = if (scopedMedia) HyperCarRepo.currentProjectionAudioDiagnosticScope() else null
                     val timed = lane == 0 && current.timedMedia
                     val length = if (timed) input.readInt() else bytes.size
                     check(length in 4..bytes.size && length % 4 == 0) { "invalid capture block size=$length" }
@@ -245,17 +246,21 @@ object CarAudioCapture {
                     val pcm = ShortArray(count / 2) { i ->
                         ((bytes[i * 2].toInt() and 255) or (bytes[i * 2 + 1].toInt() shl 8)).toShort()
                     }
-                    var hasSignal = false
+                    val after = if (scopedMedia) HyperCarRepo.currentProjectionAudioDiagnosticScope() else null
+                    val receivedBootMs = SystemClock.elapsedRealtime()
+                    var peak = 0
+                    var squareSum = 0.0
+                    var blockNonzero = 0
                     for (sample in pcm) {
                         peak = maxOf(peak, kotlin.math.abs(sample.toInt()))
                         squareSum += sample.toDouble() * sample
                         if (sample.toInt() != 0) {
-                            nonzeroSamples++
-                            hasSignal = true
+                            blockNonzero++
                         }
                     }
                     samples += pcm.size
-                    windowSamples += pcm.size
+                    nonzeroSamples += blockNonzero
+                    val hasSignal = blockNonzero > 0
                     synchronized(this) {
                         if (pump !== current || !current.live.get()) return
                         if (current.externalSink != null) current.externalSink.invoke(pcm, 48000, 2)
@@ -267,12 +272,17 @@ object CarAudioCapture {
                             RustCoreBridge.nativePushAudioPcm(pcm, 48000, 2, captureNanos)
                         }
                     }
-                    val now = SystemClock.elapsedRealtime()
-                    if (now - lastLog >= 5000) {
-                        val rms = kotlin.math.sqrt(squareSum / windowSamples.coerceAtLeast(1)).toInt()
-                        HyperCarRepo.log("CARUI-${if (lane == 1) "NAV-AUDIO" else "AUDIO"}: samples=$samples nonzeroSamples=$nonzeroSamples peak=$peak rms=$rms split=${current.split} → ${if (lane == 1) "navigation PCM" else "MEDIA PCM48k stereo"}")
+                    val window = diagnosticWindow.observe(before, after, captureNanos, receivedBootMs,
+                        pcm.size, blockNonzero, peak, squareSum)
+                    if (window != null) {
+                        val mediaWindow = if (lane == 0) {
+                            val projection = window.scope
+                            " capture=${current.generation} attempt=${projection?.attempt} engine=${projection?.engine} " +
+                                "source=${projection?.source} windowStartBootMs=${window.startBootMs} bootMs=$receivedBootMs " +
+                                "windowSamples=${window.samples} windowNonzero=${window.nonzero} rate=48000 channels=2"
+                        } else ""
+                        HyperCarRepo.log("CARUI-${if (lane == 1) "NAV-AUDIO" else "AUDIO"}: samples=$samples nonzeroSamples=$nonzeroSamples peak=${window.peak} rms=${window.rms} split=${current.split} → ${if (lane == 1) "navigation PCM" else "MEDIA PCM48k stereo"}$mediaWindow")
                         if (lane == 0) HyperCarRepo.log("CARUI-AUDIO: ${runCatching { SpikeShell.audioCaptureStatus() }.getOrDefault("shell status unavailable")}")
-                        peak = 0; squareSum = 0.0; windowSamples = 0; lastLog = now
                     }
                 }
             }

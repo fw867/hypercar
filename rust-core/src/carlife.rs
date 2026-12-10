@@ -373,6 +373,10 @@ impl DialStop {
         Self { android_reopen_ack: true, ..self }
     }
 
+    pub(crate) fn with_source_attempt(self, source_attempt: u64) -> Self {
+        Self { diagnostic_phase: Arc::new(DiagnosticPhase { source_attempt, ..DiagnosticPhase::default() }), ..self }
+    }
+
     pub(crate) fn initial_launch_finished(&self) {
         self.initial_launch.store(true, Ordering::Release);
     }
@@ -536,13 +540,16 @@ impl DeferredSourceReopen {
 
 /// Diagnostic metadata only. The video pump opens the gate after writing a real frame.
 #[derive(Default)]
-pub(crate) struct DiagnosticPhase(std::sync::atomic::AtomicBool);
+pub(crate) struct DiagnosticPhase {
+    streaming: AtomicBool,
+    source_attempt: u64,
+}
 impl DiagnosticPhase {
     pub(crate) fn set_streaming(&self, active: bool) {
-        self.0.store(active, std::sync::atomic::Ordering::Relaxed);
+        self.streaming.store(active, Ordering::Relaxed);
     }
     pub(crate) fn streaming(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.streaming.load(Ordering::Relaxed)
     }
     fn inspect_video_unit(&self, units: u64) -> bool { units == 1 || self.streaming() }
 }
@@ -755,7 +762,7 @@ impl CarLifeHub {
                     (sockets.next().unwrap(),MediaKind::Media,"MEDIA"),
                     (sockets.next().unwrap(),MediaKind::Tts,"TTS"),
                 ] {
-                    children.spawn(handle_media_client(stream,events_task.clone(),kind,label,Some(state.clone()),stop.diagnostic_phase()));
+                    children.spawn(handle_media_client(stream,events_task.clone(),kind,label,Some(state.clone()),stop.diagnostic_phase(),None));
                 }
                 let vr = sockets.next().unwrap();
                 if let Some(mic) = config.microphone.clone() {
@@ -802,10 +809,14 @@ impl CarLifeHub {
                     // Every owned lane has stopped. Invalidate formats and replay
                     // state before waiting for a new CMD, even in the same mode.
                     let _=events_task.send(CarLifeEvent::SourceReset {cache_cleared:None});
-                } else if outcome.is_err() {
-                    // An encrypted CarWith round can lose its sockets without sending TTS_STOP.
-                    // Release navigation audio while the source waits for a new connection.
-                    let _ = events_task.send(CarLifeEvent::NavigationAudioReset);
+                } else {
+                    if !config.dialect.is_system_plain() {
+                        let _ = events_task.send(CarLifeEvent::VideoTransportRetired);
+                    }
+                    if outcome.is_err() {
+                        // An encrypted round can lose its sockets without sending TTS_STOP.
+                        let _ = events_task.send(CarLifeEvent::NavigationAudioReset);
+                    }
                 }
                 let native_canvas_failed = outcome.is_err() && native_canvas.as_ref().is_some_and(|trial| {
                     let state = *trial.borrow();
@@ -1028,15 +1039,17 @@ async fn supervise_system_lane(host:String, port:u16, lane:SystemLane, cfg:CarLi
             tokio::select! { biased; _=stop.cancelled()=>return, _=initial_barrier.wait()=>{} }
         }
         if let Some(socket) = socket {
-            if matches!(lane,SystemLane::Video) { state.lock().request_reconfigure(); }
+            let retired_encoder = if matches!(lane, SystemLane::Video) {
+                state.lock().request_reconfigure()
+            } else { None };
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => return,
                 _ = async {
                     match lane {
-                        SystemLane::Video => handle_media_client(socket,events.clone(),MediaKind::Video,"VIDEO",Some(state.clone()),stop.diagnostic_phase()).await,
-                        SystemLane::Media => handle_media_client(socket,events.clone(),MediaKind::Media,"MEDIA",Some(state.clone()),stop.diagnostic_phase()).await,
-                        SystemLane::Tts => handle_media_client(socket,events.clone(),MediaKind::Tts,"TTS",Some(state.clone()),stop.diagnostic_phase()).await,
+                        SystemLane::Video => handle_media_client(socket,events.clone(),MediaKind::Video,"VIDEO",Some(state.clone()),stop.diagnostic_phase(),retired_encoder).await,
+                        SystemLane::Media => handle_media_client(socket,events.clone(),MediaKind::Media,"MEDIA",Some(state.clone()),stop.diagnostic_phase(),None).await,
+                        SystemLane::Tts => handle_media_client(socket,events.clone(),MediaKind::Tts,"TTS",Some(state.clone()),stop.diagnostic_phase(),None).await,
                         SystemLane::Vr => if let Some(mic)=cfg.microphone.clone() {
                             microphone::run(socket,state.clone(),mic,stop.signal.clone(),events.clone(),stop.diagnostic_phase()).await;
                         } else { drain_stream(socket,state.clone(),events.clone(),stop.diagnostic_phase()).await; },
@@ -1046,6 +1059,9 @@ async fn supervise_system_lane(host:String, port:u16, lane:SystemLane, cfg:CarLi
                 } => {}
             }
             match lane {
+                SystemLane::Video if cfg.dialect.is_system_plain() => {
+                    let _ = events.send(CarLifeEvent::VideoTransportRetired);
+                }
                 SystemLane::Vr => {
                     if let Some(mic)=cfg.microphone.as_ref() { mic.request(false); }
                     let _=events.send(CarLifeEvent::VoiceAudioStop);
@@ -1318,6 +1334,7 @@ async fn handle_media_client(
     label: &'static str,
     encryption: Option<session::Shared>,
     diagnostic_phase: Arc<DiagnosticPhase>,
+    retired_encoder: Option<u64>,
 ) {
     let (mut rd, mut wr) = stream.into_split();
     let is_video = matches!(kind, MediaKind::Video);
@@ -1354,9 +1371,19 @@ async fn handle_media_client(
     static NEXT_MEDIA_LANE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let media_lane = matches!(kind, MediaKind::Media)
         .then(|| NEXT_MEDIA_LANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    if let Some(lane) = media_lane {
+        channel_stats.begin_media(diagnostic_phase.source_attempt, lane, rate, channels,
+            crate::timing::elapsed_realtime_millis());
+    }
     let media_lane_state = |active| {
         if let Some(lane) = media_lane {
             let _ = events.send(CarLifeEvent::MediaTransportState { lane, active });
+        }
+    };
+    let log_media_marker = |marker: std::fmt::Arguments<'_>| {
+        if let Some(lane) = media_lane {
+            crate::emit_hid_log(&format!("CARWITH-MEDIA: 9240 {marker} attempt={} lane={lane} bootMs={}",
+                diagnostic_phase.source_attempt, crate::timing::elapsed_realtime_millis()));
         }
     };
     let mut diagnostics = tokio::time::interval(Duration::from_secs(5));
@@ -1443,21 +1470,9 @@ async fn handle_media_client(
                 channel_stats.frame(service_type);
                 if service_type==0 {channel_stats.parse_fail+=1;}
             }
-            if matches!(kind, MediaKind::Media) {
-                let marker = match service_type {
-                    MEDIA_INIT => Some("INIT"),
-                    MEDIA_PAUSE => Some("PAUSE"),
-                    MEDIA_RESUME => Some("RESUME"),
-                    _ => None,
-                };
-                if let Some(marker) = marker {
-                    channel_stats.awaiting_signal_after = Some(marker);
-                    emit_log(&format!("CARWITH-MEDIA: 9240 rx={marker} service=0x{service_type:x} frame={}", channel_stats.frames));
-                }
-            }
             let video_epoch = if let Some(state) = &encryption {
                 let state = state.lock();
-                if (service_type == VIDEO_DATA && !state.started) ||
+                if (service_type == VIDEO_DATA && (!state.started || retired_encoder == Some(state.encoder_epoch))) ||
                     (state.is_system_plain() && matches!(service_type, MEDIA_DATA | TTS_DATA) && !state.media_ready()) {
                     continue;
                 }
@@ -1556,6 +1571,11 @@ async fn handle_media_client(
                             if (1..=2).contains(&c) {
                                 channels = c as u8;
                             }
+                            if !tts {
+                                let marker = if service_type == MEDIA_INIT { "init" } else { "ttsInitOnMedia" };
+                                channel_stats.media_boundary(marker, rate, channels, crate::timing::elapsed_realtime_millis());
+                                log_media_marker(format_args!("rx=INIT service=0x{service_type:x} frame={}", channel_stats.frames));
+                            }
                             if events.send(CarLifeEvent::AudioInit {
                                 tts,
                                 rate,
@@ -1567,12 +1587,26 @@ async fn handle_media_client(
                             ));
                         }
                         MEDIA_STOP | TTS_STOP => {
+                            if !tts {
+                                let marker = if service_type == MEDIA_STOP { "stop" } else { "ttsStopOnMedia" };
+                                channel_stats.media_boundary(marker, rate, channels, crate::timing::elapsed_realtime_millis());
+                                log_media_marker(format_args!("rx=STOP service=0x{service_type:x} frame={}", channel_stats.frames));
+                            }
                             if events.send(CarLifeEvent::AudioStop { tts }).is_err() {channel_stats.event_closed+=1;}
                         }
-                        MEDIA_PAUSE | MEDIA_RESUME if !tts => media_lane_state(service_type == MEDIA_RESUME),
+                        MEDIA_PAUSE | MEDIA_RESUME if !tts => {
+                            let resumed = service_type == MEDIA_RESUME;
+                            let marker = if resumed { "resume" } else { "pause" };
+                            channel_stats.media_boundary(marker, rate, channels, crate::timing::elapsed_realtime_millis());
+                            let event = if resumed { "RESUME" } else { "PAUSE" };
+                            log_media_marker(format_args!("rx={event} service=0x{service_type:x} frame={}", channel_stats.frames));
+                            media_lane_state(resumed);
+                        }
                         MEDIA_DATA | TTS_DATA => {
-                            if let Some(marker) = channel_stats.pcm(&payload) {
-                                emit_log(&format!("CARWITH-MEDIA: 9240 rx=firstNonSilentPCM after={marker} frame={} bytes={} rate={rate} channels={channels}", channel_stats.frames, payload.len()));
+                            let signal = if tts || service_type == MEDIA_DATA { channel_stats.pcm(&payload) } else { None };
+                            if let Some(marker) = signal {
+                                log_media_marker(format_args!("rx=firstNonSilentPCM after={marker} frame={} bytes={} rate={rate} channels={channels}",
+                                    channel_stats.frames, payload.len()));
                             }
                             if !payload.is_empty() {
                                 // **剥掉 12 字节 PCM 包头**（2026-10-27 23:56 定案）：
@@ -1967,7 +2001,7 @@ mod media_tts_downlink_tests {
         let client=TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let(mut peer,_)=listener.accept().await.unwrap();peer.set_nodelay(true).unwrap();
         let state=session::microphone_test_session();let(tx,mut rx)=mpsc::unbounded_channel();
-        let worker=tokio::spawn(handle_media_client(client,tx,kind,if tts {"TTS"}else{"MEDIA"},Some(state.clone()),Arc::default()));
+        let worker=tokio::spawn(handle_media_client(client,tx,kind,if tts {"TTS"}else{"MEDIA"},Some(state.clone()),Arc::default(),None));
         let encrypted_init=state.lock().encrypt(init).unwrap();
         // The first twelve PCM bytes resemble an outer header. They remain samples;
         // a second header strip or incorrect MEDIA decryption must fail this assertion.

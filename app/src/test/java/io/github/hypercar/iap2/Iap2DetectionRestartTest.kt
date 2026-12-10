@@ -30,6 +30,106 @@ class Iap2DetectionRestartTest {
 
     @Test fun badPayloadChecksumKeepsTheNextFrameInTheNextRead() = goodFrameSurvivesBadChecksum(splitReads = true)
 
+    @Test fun silentId6OutboundFirstPairSendsOnlyDetectAndStillWaitsForReceiverSyn() {
+        val link = Iap2LinkEngine(rfcommWriteFeedback = true)
+        val transport = RfcommTransport(java.io.Closeable {})
+        link.start(100, passive = true, detectAfterSilenceMillis = 2_000)
+        link.advanceTime(2_099)
+        assertArrayEquals(byteArrayOf(), link.takeOutput())
+        link.advanceTime(2_100)
+        val wire = java.io.ByteArrayOutputStream()
+        assertEquals(6, transport.writeOutputFrom(link, silentDetectAllowed = { true }) { wire })
+        assertArrayEquals(Iap2LinkEngine.MARKER, wire.toByteArray())
+        link.noteSilentDetectWritten(2_100)
+        link.advanceTime(4_100)
+        assertArrayEquals(byteArrayOf(), link.takeOutput())
+        link.feed(syn(), 4_150)
+        var reply = byteArrayOf()
+        transport.writeOutput(link) { reply = it }
+        assertEquals(0xc0, reply[4].toInt() and 255)
+        val echoSequence = reply[5].toInt() and 255
+        link.feed(packet(0x40, 40, echoSequence), 4_151,
+            writtenSynAck = transport.confirmedSynchronizationAtRead(transport.synchronizationAtRead()))
+        assertEquals(Iap2LinkEngine.State.NORMAL, link.state)
+    }
+
+    @Test fun firstByteSuppressesId6DetectFallbackAndOrdinaryLinksStayPassive() {
+        val marker = Iap2LinkEngine.MARKER
+        val link = Iap2LinkEngine()
+        link.start(0, passive = true, detectAfterSilenceMillis = 2_000)
+        link.feed(marker.copyOfRange(0, 1), 1_999)
+        link.advanceTime(2_000)
+        assertArrayEquals(byteArrayOf(), link.takeOutput())
+        link.feed(marker.copyOfRange(1, marker.size), 2_001)
+        assertArrayEquals(marker, link.takeOutput())
+
+        val ordinary = Iap2LinkEngine()
+        ordinary.start(0, passive = true)
+        ordinary.advanceTime(2_000)
+        assertArrayEquals(byteArrayOf(), ordinary.takeOutput())
+
+        val echo = Iap2LinkEngine()
+        echo.start(0, passive = true, detectAfterSilenceMillis = 2_000)
+        echo.advanceTime(2_000)
+        assertArrayEquals(marker, echo.takeOutput())
+        echo.noteSilentDetectWritten(2_000)
+        echo.feed(marker, 2_001)
+        assertArrayEquals(byteArrayOf(), echo.takeOutput())
+    }
+
+    @Test fun queuedDetectCannotWriteAfterNewPeerInputOrTargetRevocation() {
+        for (readPending in listOf(false, true)) {
+            val link = Iap2LinkEngine(rfcommWriteFeedback = true)
+            val transport = RfcommTransport(java.io.Closeable {})
+            link.start(0, passive = true, detectAfterSilenceMillis = 2_000)
+            link.advanceTime(2_000)
+            transport.setSocketReadPending(readPending)
+            assertEquals(0, transport.writeOutputFrom(link, silentDetectAllowed = { readPending }) {
+                throw AssertionError("superseded Detect reached the stream")
+            })
+            transport.setSocketReadPending(false)
+            link.feed(Iap2LinkEngine.MARKER, 2_001)
+            assertEquals(6, transport.writeOutput(link) { assertArrayEquals(Iap2LinkEngine.MARKER, it) })
+        }
+    }
+
+    @Test fun preparingDetectOutputCannotOvertakeAReceiverFirstByteOrAnAcceptedWifiHead() {
+        for (receiverByte in listOf(false, true)) {
+            val link = Iap2LinkEngine(rfcommWriteFeedback = true)
+            val transport = RfcommTransport(java.io.Closeable {})
+            val wifi = io.github.hypercar.net.CtrlInvitationInbox<String, String, String> { _, _ -> }
+            val receipt = checkNotNull(wifi.accept(checkNotNull(wifi.select("current"))))
+            link.start(0, passive = true, detectAfterSilenceMillis = 2_000)
+            link.advanceTime(2_000)
+            val out = java.io.ByteArrayOutputStream()
+            assertEquals(0, transport.writeOutputFrom(link, silentDetectAllowed = { !wifi.awaitingAcknowledgement }) {
+                if (receiverByte) transport.setSocketReadPending(true)
+                else assertTrue(wifi.beginAcknowledgement(receipt))
+                out
+            })
+            assertEquals(0, out.size())
+        }
+    }
+
+    @Test fun queuedSynAckCannotWriteAfterTheId6FirstPairTargetWasSuperseded() {
+        for (changeBeforeWrite in listOf(false, true)) {
+            var current = true
+            val transport = RfcommTransport(java.io.Closeable {}).apply { bindId6FirstPairTarget { current } }
+            val link = Iap2LinkEngine(rfcommWriteFeedback = true)
+            link.start(0, passive = true)
+            link.feed(syn(), 1)
+            if (changeBeforeWrite) current = false
+            val wire = java.io.ByteArrayOutputStream()
+            assertThrows(java.io.InterruptedIOException::class.java) {
+                transport.writeOutputFrom(link) {
+                    current = false
+                    wire
+                }
+            }
+            assertEquals(0, wire.size())
+        }
+    }
+
     @Test fun extendedAcknowledgementFitsThePeerPacketLimit() {
         val link = Iap2LinkEngine()
         link.start(0, passive = true)

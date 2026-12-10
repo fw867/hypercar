@@ -56,7 +56,7 @@ pub(crate) struct Trace {
 
 pub(super) fn now_ms() -> u64 { crate::timing::monotonic_nanos() / 1_000_000 }
 
-pub(super) fn sync_frame(codec: VideoCodec, nals: &[&[u8]]) -> Option<&'static str> {
+pub(crate) fn sync_frame(codec: VideoCodec, nals: &[&[u8]]) -> Option<&'static str> {
     nals.iter().find_map(|nal| match codec {
         VideoCodec::H264 => (super::nal_type(nal) == 5).then_some("idr"),
         VideoCodec::Hevc => match crate::hevc::nal_type(nal) {

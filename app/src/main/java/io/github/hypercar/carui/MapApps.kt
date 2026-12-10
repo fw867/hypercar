@@ -35,6 +35,9 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
 
     internal val usesCarInterface: Boolean get() = this != GOOGLE
 
+    // AMap's activity relaunches on a density change, even when Android keeps its task ID.
+    internal fun projectionDensityDpi(defaultDpi: Int): Int = if (this == AMAP) 280 else defaultDpi
+
     fun carLaunchCommand(displayId: Int, presentation: MapPresentation, initial: Boolean): String {
         val activity = when (this) {
             AMAP -> return "am " + amapStartArguments(displayId, presentation,

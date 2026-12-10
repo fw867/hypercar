@@ -7,12 +7,26 @@ import android.content.pm.ActivityInfo
 import java.text.Collator
 
 internal object ProjectionApps {
+    const val WECHAT_PACKAGE = "com.tencent.mm"
+
     data class Candidate(val packageName: String, val label: String)
+
+    fun canUseRecentShortcut(packageName: String, dockMusicPackage: String): Boolean =
+        packageName.isNotBlank() && packageName != dockMusicPackage &&
+            !MusicApps.isKnownPlayer(packageName) && MapProvider.entries.none { it.packageName == packageName }
+
+    fun recentShortcut(available: List<MusicApps.Entry>, lastOpened: String,
+                       dockMusicPackage: String = ""): MusicApps.Entry? {
+        fun find(packageName: String) = available.firstOrNull { it.packageName == packageName }
+            ?.takeIf { canUseRecentShortcut(it.packageName, dockMusicPackage) }
+        return find(lastOpened) ?: find(WECHAT_PACKAGE)
+    }
 
     fun eligiblePackages(packages: Iterable<String>, ownPackage: String, activeMap: MapProvider? = null): List<String> =
         packages.filter { pkg ->
             pkg.isNotBlank() && pkg != ownPackage && pkg != "com.miui.carlink" &&
-                pkg != activeMap?.packageName && MapProvider.entries.none { it.usesCarInterface && it.packageName == pkg } &&
+                pkg != WECHAT_PACKAGE && pkg != activeMap?.packageName &&
+                MapProvider.entries.none { it.usesCarInterface && it.packageName == pkg } &&
                 !MusicApps.isKnownPlayer(pkg) && !ShortVideoApps.isSupported(pkg)
         }.distinct()
 
@@ -26,6 +40,10 @@ internal object ProjectionApps {
 
     fun launcherComponent(context: Context, packageName: String): ComponentName? =
         launcherActivities(context, packageName).firstOrNull()?.let { ComponentName(it.packageName, it.name) }
+
+    fun weChat(context: Context): MusicApps.Entry? =
+        MusicApps.installedEntries(context, listOf(WECHAT_PACKAGE)).singleOrNull()
+            ?.takeIf { launcherComponent(context, it.packageName) != null }
 
     fun candidates(context: Context): List<Candidate> = candidates(context, selected = null)
 

@@ -168,6 +168,7 @@ class Iap2Coordinator(
     private val log: (String) -> Unit,
     private val onInboundSession: (String?, RfcommStamp, RfcommStamp) -> Unit = { _, _, _ -> },
     private val captureRfcommStamp: (Long) -> RfcommStamp = { RfcommStamp(0L, it) },
+    private val carSelectionProvider: (() -> RfcommCarSelection?)? = null,
     private val wifiCredentialHistory: () -> Iap2WifiCredentialHistory = { Iap2WifiCredentialHistory() },
 ) {
 
@@ -198,6 +199,8 @@ class Iap2Coordinator(
 
     fun onTargetChanged() = bluetooth?.onTargetChanged()
 
+    internal fun completeId6FirstPair(registration: Long): Boolean = bluetooth?.completeId6FirstPair(registration) == true
+
     internal fun retireCafeHandoff(attempt: Long, reason: String, currentInvite: (() -> Boolean)? = null, peer: String? = null) {
         bluetooth?.retireCafeHandoff(attempt, reason, currentInvite, peer)
     }
@@ -221,8 +224,10 @@ class Iap2Coordinator(
 
     internal fun pollBmwProbe(probe: BmwCaffProbe, device: android.bluetooth.BluetoothDevice,
                              since: Long, ctrlReady: Boolean, targetAclOnline: (() -> Boolean?)?,
+                             id6TargetCurrent: (() -> Boolean)?,
+                             firstDetectCurrent: (() -> Boolean)?,
                              valid: () -> Boolean) {
-        bluetooth?.pollBmwProbe(probe, device, since, ctrlReady, targetAclOnline, valid)
+        bluetooth?.pollBmwProbe(probe, device, since, ctrlReady, targetAclOnline, id6TargetCurrent, firstDetectCurrent, valid)
     }
 
     fun pauseSessions(closeCurrent: Boolean = true) {
@@ -261,6 +266,7 @@ class Iap2Coordinator(
                     onEndpoint = { proposed -> endpointCallback?.invoke(proposed) == true },
                     onInboundSession = onInboundSession,
                     captureRfcommStamp = captureRfcommStamp,
+                    carSelectionProvider = carSelectionProvider,
                     wifiCredentialHistory = wifiCredentialHistory,
                     onSessionEnded = { reason -> log("IAP2: 会话结束（$reason），继续监听/出站等待重连") },
                 )

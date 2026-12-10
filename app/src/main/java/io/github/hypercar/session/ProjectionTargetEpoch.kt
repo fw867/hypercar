@@ -1,6 +1,7 @@
 package io.github.hypercar.session
 
 import io.github.hypercar.settings.ProjectionTarget
+import io.github.hypercar.iap2.RfcommCarSelection
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
@@ -9,6 +10,7 @@ internal class ProjectionTargetEpoch {
     private val generation = AtomicLong()
     private val serviceOrigin = UUID.randomUUID().toString()
     @Volatile private var carSelection = 0L
+    @Volatile private var publishingId6Target = false
     private var aclSequence = 0L
     private var currentAcl: Wake.Acl? = null
     private var companionSequence = 0L
@@ -31,6 +33,25 @@ internal class ProjectionTargetEpoch {
 
     fun capture(): Long = generation.get()
     fun captureCarSelection(): Long = carSelection
+
+    /** The repository serializes writers. RFCOMM can sample without acquiring the target lock. */
+    fun <T> publishId6Target(publish: () -> T): T {
+        publishingId6Target = true
+        try {
+            return publish()
+        } finally {
+            publishingId6Target = false
+        }
+    }
+
+    fun captureId6Selection(target: () -> String?): RfcommCarSelection? {
+        val generation = carSelection
+        if (publishingId6Target) return null
+        val address = target()
+        return RfcommCarSelection(generation, address).takeIf {
+            !publishingId6Target && generation == carSelection
+        }
+    }
     @Synchronized fun advance() {
         generation.incrementAndGet()
         currentAcl = null

@@ -9,6 +9,19 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class CtrlInvitationInboxTest {
+    @Test fun acknowledgementStaysVisibleUntilTheInviteIsPublished() {
+        lateinit var inbox: CtrlInvitationInbox<String, String, String>
+        inbox = CtrlInvitationInbox { _, _ -> assertTrue(inbox.awaitingAcknowledgement) }
+        val epoch = checkNotNull(inbox.select("wifi"))
+        inbox.advertise(epoch)
+        inbox.addresses(epoch, setOf("local"))
+        val receipt = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(receipt))
+        inbox.acknowledge(receipt, "local", "invite")
+        assertFalse(inbox.awaitingAcknowledgement)
+        assertEquals("invite", inbox.latest.get())
+    }
+
     @Test fun credentialRevocationRejectsTheOldAckBeforeItsFirstWrite() {
         val gate = CtrlAckGate()
         val old = gate.generation()

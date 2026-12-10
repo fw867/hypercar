@@ -1,4 +1,14 @@
 //! Content-free, bounded observation of the audio/VR transport boundaries.
+struct MediaScope {
+    attempt: u64,
+    lane: u64,
+    epoch: u64,
+    state: &'static str,
+    rate: u32,
+    channels: u8,
+    window_start_ms: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Stats {
     pub rx_bytes: u64, pub frames: u64, pub decrypt_ok: u64, pub decrypt_fail: u64,
@@ -8,8 +18,32 @@ pub(super) struct Stats {
     services: Vec<(u32,u64)>, other_services: u64,
     pub awaiting_signal_after: Option<&'static str>,
     level: crate::audio_levels::PcmLevel,
+    media_scope: Option<MediaScope>,
 }
 impl Stats {
+    pub fn begin_media(&mut self, attempt: u64, lane: u64, rate: u32, channels: u8, now_ms: u64) {
+        self.media_scope = Some(MediaScope {
+            attempt, lane, epoch: 0, state: "socket", rate, channels, window_start_ms: now_ms,
+        });
+    }
+
+    pub fn media_boundary(&mut self, state: &'static str, rate: u32, channels: u8, now_ms: u64) {
+        if let Some(scope) = self.media_scope.as_mut() {
+            scope.epoch += 1;
+            scope.state = state;
+            scope.rate = rate;
+            scope.channels = channels;
+            scope.window_start_ms = now_ms;
+            self.level = Default::default();
+            self.awaiting_signal_after = match state {
+                "init" => Some("INIT"),
+                "pause" => Some("PAUSE"),
+                "resume" => Some("RESUME"),
+                _ => None,
+            };
+        }
+    }
+
     pub fn frame(&mut self, service:u32) {
         self.frames+=1;
         if let Some((_,count))=self.services.iter_mut().find(|(s,_)|*s==service) {*count+=1;}
@@ -24,9 +58,20 @@ impl Stats {
         if nonzero > 0 { self.awaiting_signal_after.take() } else { None }
     }
     pub fn report(&mut self,label:&str,reason:&str,pending:usize)->String {
+        let now_ms = self.media_scope.as_ref().map(|_| crate::timing::elapsed_realtime_millis()).unwrap_or(0);
+        self.report_at(label, reason, pending, now_ms)
+    }
+
+    fn report_at(&mut self, label: &str, reason: &str, pending: usize, now_ms: u64) -> String {
         let services=self.services.iter().map(|(s,n)|format!("0x{s:x}:{n}")).collect::<Vec<_>>().join(",");
         let level = self.level.take_report("window");
-        format!("CARWITH-CHANNEL: {label} reason={reason} rxBytes={} frames={} services=[{services}] otherServices={} decryptOk={} decryptFail={} plain={} pcmBytes={} nonzeroSamples={} oddBytes={} forwarded={} eventClosed={} empty={} unknown={} parseFail={} observedOnly={} notReady={} pending={pending} {level}; counters=cumulative level=since_previous_report no_content",self.rx_bytes,self.frames,self.other_services,self.decrypt_ok,self.decrypt_fail,self.plain,self.pcm_bytes,self.nonzero_samples,self.odd_bytes,self.forwarded,self.event_closed,self.empty,self.unknown,self.parse_fail,self.observed_only,self.not_ready)
+        let media = self.media_scope.as_mut().map(|scope| {
+            let start = std::mem::replace(&mut scope.window_start_ms, now_ms);
+            format!(" attempt={} lane={} mediaEpoch={} mediaState={} rate={} channels={} windowStartBootMs={start} bootMs={now_ms} stage=ingress_pcm16",
+                scope.attempt, scope.lane, scope.epoch, scope.state, scope.rate, scope.channels)
+        }).unwrap_or_default();
+        let window = if self.media_scope.is_some() { "current_window" } else { "since_previous_report" };
+        format!("CARWITH-CHANNEL: {label} reason={reason} rxBytes={} frames={} services=[{services}] otherServices={} decryptOk={} decryptFail={} plain={} pcmBytes={} nonzeroSamples={} oddBytes={} forwarded={} eventClosed={} empty={} unknown={} parseFail={} observedOnly={} notReady={} pending={pending} {level}{media}; counters=cumulative level={window} no_content",self.rx_bytes,self.frames,self.other_services,self.decrypt_ok,self.decrypt_fail,self.plain,self.pcm_bytes,self.nonzero_samples,self.odd_bytes,self.forwarded,self.event_closed,self.empty,self.unknown,self.parse_fail,self.observed_only,self.not_ready)
     }
 }
 const MAX_PAYLOAD:usize=256*1024;
@@ -58,6 +103,45 @@ impl Observer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn media_stop_clears_first_signal_marker_and_next_resume_replaces_it() {
+        let mut stats = Stats::default();
+        stats.begin_media(3, 12, 48_000, 2, 100);
+        stats.media_boundary("init", 48_000, 2, 110);
+        stats.pcm(&[0, 0]);
+        stats.media_boundary("stop", 48_000, 2, 120);
+        assert_eq!(stats.pcm(&[1, 0]), None);
+        stats.media_boundary("resume", 48_000, 2, 130);
+        assert_eq!(stats.pcm(&[0, 0]), None);
+        assert_eq!(stats.pcm(&[1, 0]), Some("RESUME"));
+        assert_eq!(stats.pcm(&[1, 0]), None);
+    }
+    #[test]
+    fn media_ingress_windows_are_bound_to_lane_format_and_transport_epoch() {
+        let mut stats = Stats::default();
+        stats.begin_media(284, 12, 44_100, 2, 100);
+        stats.pcm(&[1, 0, 255, 255]);
+        stats.media_boundary("init", 48_000, 2, 120);
+        stats.pcm(&[0, 0, 0, 0]);
+        let silent = stats.report_at("MEDIA", "periodic", 0, 5000);
+        assert!(silent.contains("attempt=284 lane=12 mediaEpoch=1 mediaState=init rate=48000 channels=2"), "{silent}");
+        assert!(silent.contains("windowStartBootMs=120 bootMs=5000"), "{silent}");
+        assert!(silent.contains("windowSamples=2 windowNonzero=0 windowPeak=0 windowRmsDbfs=-inf"), "{silent}");
+        assert_eq!(stats.nonzero_samples, 2);
+
+        stats.pcm(&[1, 0]);
+        stats.media_boundary("pause", 48_000, 2, 5100);
+        let idle = stats.report_at("MEDIA", "periodic", 0, 10000);
+        assert!(idle.contains("mediaEpoch=2 mediaState=pause"), "{idle}");
+        assert!(idle.contains("windowSamples=0 windowNonzero=0 windowPeak=0 windowRmsDbfs=none"), "{idle}");
+
+        let mut new_lane = Stats::default();
+        new_lane.begin_media(285, 13, 44_100, 2, 11000);
+        let reconnect = new_lane.report_at("MEDIA", "periodic", 0, 15000);
+        assert!(reconnect.contains("attempt=285 lane=13 mediaEpoch=0 mediaState=socket rate=44100 channels=2"), "{reconnect}");
+        assert!(reconnect.contains("windowSamples=0"), "{reconnect}");
+    }
+
     #[test]
     fn level_windows_distinguish_weak_pcm_from_silence_and_do_not_reuse_old_audio() {
         let mut s = Stats::default();

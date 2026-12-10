@@ -1,10 +1,11 @@
 @file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
 package io.github.hypercar.carui
 
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
-import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
@@ -49,6 +50,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hypercar.R
 import io.github.hypercar.navigation.AmapLinkNavigation
@@ -59,10 +61,16 @@ import io.github.hypercar.core.StatusStrings
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 
 private val White = Color(0xFFF5F5FA)
 private val Muted = Color(0xFFB4B5C5)
 private val CardShape = RoundedCornerShape(22.dp)
+private val DockSideWidth = 88.dp
+private val DockBottomHeight = 72.dp
+private val DockButtonSize = 60.dp
+private val DockIconSize = 48.dp
 
 @Composable
 fun CarHomeScreen() {
@@ -110,20 +118,10 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
     }
     val music by MusicBridge.state.collectAsStateWithLifecycle()
     val selectedPlayer by MusicBridge.preferredPlayer.collectAsStateWithLifecycle()
-    var time by remember { mutableStateOf(LocalTime.now()) }
     var apps by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
     var about by remember { mutableStateOf(false) }
     var projectedApp by remember { mutableStateOf<MusicApps.Entry?>(null) }
-    var expandedMedia by remember { mutableStateOf(false) }
-    val enterMap: () -> Unit = {
-        CarReceiverUi.showDestination(null)
-        apps = false
-        settings = false
-        about = false
-        expandedMedia = false
-        if (limits.blockMapApp) CarReceiverUi.showDestination(CarUiDestination.MAPS) else MapController.requestEnter()
-    }
     val context = LocalContext.current
     val dialer = remember(context) { context.getSystemService(android.telecom.TelecomManager::class.java)?.defaultDialerPackage }
     val projection = remember(context, projectedApp?.packageName, dialer) {
@@ -137,25 +135,41 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
         if (projectedApp?.packageName != next?.packageName) projection?.dismiss()
         projectedApp = next
     }
+    val projectingWeChat = projectedApp?.packageName == ProjectionApps.WECHAT_PACKAGE
+    val enterMap: () -> Unit = {
+        CarReceiverUi.showDestination(null)
+        apps = false
+        settings = false
+        about = false
+        selectProjection(null)
+        if (limits.blockMapApp) CarReceiverUi.showDestination(CarUiDestination.MAPS) else MapController.requestEnter()
+    }
     androidx.activity.compose.BackHandler {
         when {
             destination != null -> CarReceiverUi.showDestination(null)
             settings -> settings = false
             about -> about = false
             apps -> apps = false
-            expandedMedia -> expandedMedia = false
             projectedApp != null -> selectProjection(null)
-            MusicUiState.appView -> {
-                MusicBridge.hideFromView()
-                MusicUiState.appView = false
-            }
         }
     }
     val locales = carStringResources().configuration.locales
+    val weChat = remember(context, apps, locales) { ProjectionApps.weChat(context) }
+        ?.takeIf { limits.allowsProjection(it.packageName, dialer) }
     var musicApps by remember(context, apps, locales) { mutableStateOf(MusicApps.installed(context)) }
-    var videoApps by remember(context, apps, locales) { mutableStateOf(ShortVideoApps.installed(context)) }
+    val videoApps = remember(context, apps, locales) { ShortVideoApps.installed(context) }
+    val selectedProjections = CarUiSettings.projectionPackages
+    val customApps = remember(context, apps, selectedProjections, CarUiSettings.defaultMap, locales) {
+        ProjectionApps.installed(context, selectedProjections)
+    }
+    val mediaApps = remember(musicApps, weChat, videoApps, customApps, limits, dialer) {
+        (musicApps + listOfNotNull(weChat) + videoApps + customApps)
+            .filter { limits.allowsProjection(it.packageName, dialer) }
+    }
     val idlePlayer = MusicApps.idlePlayer(musicApps.map { it.packageName }, selectedPlayer, CarUiSettings.defaultMusicPackage)
     val displayedPackage = music.packageName.ifBlank { idlePlayer.orEmpty() }
+    val recentApp = ProjectionApps.recentShortcut(mediaApps, CarUiSettings.recentProjectionPackage, displayedPackage)
+    val dockMusicPackage by rememberUpdatedState(displayedPackage)
     val displayedApp = musicApps.firstOrNull { it.packageName == displayedPackage }
     val musicLabel = music.appLabel.ifBlank { displayedApp?.label ?: carString(R.string.car_music) }
     val musicIcon = displayedApp?.icon ?: remember(context, displayedPackage) {
@@ -165,42 +179,48 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
     fun openMusicPicker() {
         if (limits.musicLists) return
         musicApps = MusicApps.installed(context)
-        videoApps = ShortVideoApps.installed(context)
         musicPicker = true
     }
-    fun selectMediaApp(app: MusicApps.Entry, fromAppsPage: Boolean) {
-        val currentLimits = CarReceiverUi.state.value.limits
-        val shortVideo = ShortVideoApps.isSupported(app.packageName)
-        if (fromAppsPage && currentLimits.nonMusicLists || !fromAppsPage && currentLimits.musicLists) return
-        if ((shortVideo || fromAppsPage) && !currentLimits.allowsProjection(app.packageName, dialer)) return
+    fun selectMusicSource(app: MusicApps.Entry) {
+        if (CarReceiverUi.state.value.limits.musicLists) return
         CarReceiverUi.showDestination(null)
         musicPicker = false
-        MusicUiState.appView = false
-        if (shortVideo) {
+        MusicBridge.selectPackage(context, app.packageName)
+    }
+    fun openMediaApp(app: MusicApps.Entry) {
+        val currentLimits = CarReceiverUi.state.value.limits
+        if (currentLimits.nonMusicLists || !currentLimits.allowsProjection(app.packageName, dialer)) return
+        CarReceiverUi.showDestination(null)
+        musicPicker = false
+        if (ShortVideoApps.isSupported(app.packageName)) {
             MusicBridge.pauseForShortVideo()
         } else if (MusicApps.isKnownPlayer(app.packageName)) {
-            MusicBridge.selectPackage(context, app.packageName, launchOnPhone = !fromAppsPage)
+            MusicBridge.selectPackage(context, app.packageName, launchOnPhone = false)
         }
-        if (shortVideo || fromAppsPage) {
-            selectProjection(app)
-            expandedMedia = fromAppsPage
-            apps = false
-            settings = false
-            about = false
-        } else {
-            selectProjection(null)
-        }
+        selectProjection(app)
+        apps = false
+        settings = false
+        about = false
     }
     val host = LocalView.current
     val inputMode = LocalInputModeManager.current
-    LaunchedEffect(apps, settings, about, expandedMedia, musicPicker) {
-        if (apps || settings || about || expandedMedia || musicPicker) {
+    LaunchedEffect(projection) {
+        val activeProjection = projection ?: return@LaunchedEffect
+        val packageName = projectedApp?.packageName ?: return@LaunchedEffect
+        activeProjection.windowViewport.filterNotNull().first()
+        if (projectedApp?.packageName == packageName) CarUiSettings.recordRecentProjection(packageName, dockMusicPackage)
+    }
+    LaunchedEffect(apps, settings, about, projection, musicPicker) {
+        if (apps || settings || about || projection != null || musicPicker) {
             MapController.cancelPendingFullscreen()
         }
     }
     LaunchedEffect(limits) {
         if (limits.blockMapApp) MapController.cancelMapGesture()
         io.github.hypercar.session.HyperCarRepo.log("CARUI: limitedUI applied enabled=${limits.enabled} elements=${limits.elements}")
+    }
+    LaunchedEffect(projectingWeChat, weChat?.packageName) {
+        if (projectingWeChat && weChat == null) selectProjection(null)
     }
     LaunchedEffect(receiver.route, host) {
         val request = receiver.route ?: return@LaunchedEffect
@@ -209,10 +229,8 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
         apps = false
         settings = false
         about = false
-        expandedMedia = false
         projectedApp = null
         musicPicker = request.value == CarUiDestination.MUSIC
-        MusicUiState.appView = false
         io.github.hypercar.session.HyperCarRepo.log("CARUI: receiver destination=${request.value}")
     }
     LaunchedEffect(receiver.focus, receiver.route, host) {
@@ -228,18 +246,265 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
         }
         io.github.hypercar.session.HyperCarRepo.log("CARUI: focus heading=${request.value.direction} applied=$applied")
     }
+    val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
+    val dark = when (CarUiSettings.themeMode) {
+        CarThemeMode.LIGHT -> false
+        CarThemeMode.DARK -> true
+        CarThemeMode.AUTO -> receiver.effectiveUiNight ?: systemDark
+    }
+    CarThemeState.dark = dark
+    val wallpaper = remember(CarUiSettings.wallpaper, dark) {
+        CarWallpapers.load(context, CarUiSettings.wallpaper, dark)
+    }
+    val edgeFocus = if (receiver.phoneFocus == true && receiver.allowsFocusTransfer) Modifier.focusProperties {
+        exit = { direction ->
+            val heading = when (direction) {
+                FocusDirection.Up -> 1
+                FocusDirection.Down -> 2
+                FocusDirection.Left -> 4
+                FocusDirection.Right -> 8
+                FocusDirection.Next -> 16
+                FocusDirection.Previous -> 32
+                else -> 0
+            }
+            val rect = android.graphics.Rect()
+            host.getFocusedRect(rect)
+            if (heading != 0 && CarHomeWindow.current?.dispatchHeading == heading &&
+                !MapController.fullscreenInputActive && !rect.isEmpty &&
+                CarReceiverUi.offerFocus(DisplayRect(rect.left, rect.top, rect.width(), rect.height()),
+                    host.width, host.height, heading)) FocusRequester.Cancel else FocusRequester.Default
+        }
+    }.focusGroup() else Modifier
+    Box(Modifier.fillMaxSize().then(edgeFocus).background(Color.Black)) {
+      Box(bounds(background).background(CarBg)) {
+        wallpaper?.let {
+            Image(it.asImageBitmap(), carString(R.string.car_wallpaper), Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        }
+        Box(Modifier.fillMaxSize().background(
+            if (dark) Color.Black.copy(alpha = .22f) else Color.White.copy(alpha = .10f),
+        ))
+      }
+      Box(bounds(safe)) {
+        val bottomDock = drivingArrangement.dockEdge == CarDockEdge.BOTTOM
+        val dockOnRight = drivingArrangement.dockEdge == CarDockEdge.RIGHT
+        val dockWidth = with(density) { safe.width.toDp() }
+        val dockShape = when {
+            bottomDock -> RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+            dockOnRight -> androidx.compose.foundation.shape.AbsoluteRoundedCornerShape(topLeft = 30.dp, bottomLeft = 30.dp)
+            else -> androidx.compose.foundation.shape.AbsoluteRoundedCornerShape(topRight = 30.dp, bottomRight = 30.dp)
+        }
+        val dockPosition = when {
+            bottomDock -> Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(DockBottomHeight)
+            dockOnRight -> Modifier.align(AbsoluteAlignment.CenterRight).width(DockSideWidth).fillMaxHeight()
+            else -> Modifier.align(AbsoluteAlignment.CenterLeft).width(DockSideWidth).fillMaxHeight()
+        }
+            // **Dock 玻璃底板**（2026-10-31）：以前 Dock 直接浮在地图上，没有承托。
+            // 参考 CarWith 的磨砂玻璃观感——Compose 做不到"背景模糊"（需要系统级 backdrop），
+            // 所以用三层叠加模拟：半透明渐变底 + 细描边高光 + 圆角裁切，
+            // 地图在下面移动时能透出来，视觉上就是一块玻璃条。
+            DockItems(bottomDock,
+                dockPosition
+                    .clip(dockShape)
+                    .background(
+                        Brush.verticalGradient(
+                            if (CarThemeState.dark) listOf(
+                                Color.White.copy(alpha = .12f), Color.White.copy(alpha = .05f))
+                            else listOf(
+                                Color.White.copy(alpha = .58f), Color.White.copy(alpha = .30f))
+                        )
+                    )
+                    .border(
+                        width = 1.dp,
+                        color = if (CarThemeState.dark) Color.White.copy(alpha = .14f)
+                        else Color.White.copy(alpha = .70f),
+                        shape = dockShape,
+                    )
+                    .padding(horizontal = if (bottomDock) 12.dp else 0.dp, vertical = if (bottomDock) 0.dp else 12.dp)
+                    .then(if (bottomDock && dockWidth < 520.dp)
+                        Modifier.horizontalScroll(rememberScrollState()) else Modifier),
+            ) { flexibleSpace ->
+                CarDockStatus()
+                Spacer(Modifier.size(16.dp))
+                DockItems(bottomDock, spacing = 10.dp) {
+                    // **地图/音乐用当前 App 的真实图标**（2026-10-31）：
+                    // 之前是固定的「导航针 / 音符」矢量图，切到高德/百度、QQ音乐/汽水后
+                    // 图标不变，看不出当前用的是谁。这里按包名取 PackageManager 图标，
+                    // 取不到（未选/未安装）才退回内置矢量图。
+                    val mapProvider = MapApps.selected(context)
+                    val mapIcon = remember(mapProvider?.packageName) {
+                        mapProvider?.let { MusicApps.iconFor(context, it.packageName) }
+                    }
+                    DockButton(Icons.Rounded.Navigation, carString(mapProvider?.labelRes ?: R.string.car_map),
+                        if (CarThemeState.dark) Color(0xFF12B5D2) else CarAccent,
+                        bitmap = mapIcon) { enterMap() }
+                    DockButton(Icons.Rounded.MusicNote, musicLabel, Color(0xFF7B51EB),
+                        bitmap = musicIcon) {
+                        MapController.cancelPendingFullscreen()
+                        CarReceiverUi.showDestination(null)
+                        apps = false
+                        settings = false
+                        about = false
+                        when {
+                            limits.blockMusicApp -> {
+                                selectProjection(null)
+                                musicPicker = false
+                                CarReceiverUi.showDestination(CarUiDestination.NOW_PLAYING)
+                            }
+                            music.packageName.isNotBlank() && displayedApp != null -> openMediaApp(displayedApp)
+                            music.packageName.isNotBlank() -> {
+                                selectProjection(null)
+                                musicPicker = false
+                                CarReceiverUi.showDestination(CarUiDestination.NOW_PLAYING)
+                            }
+                            else -> {
+                                selectProjection(null)
+                                if (idlePlayer != null) MusicBridge.selectPackage(context, idlePlayer) else openMusicPicker()
+                            }
+                        }
+                    }
+                    if (!limits.nonMusicLists) {
+                        DockButton(Icons.Rounded.Apps, recentApp?.label ?: carString(R.string.car_apps), CarAccent,
+                            bitmap = recentApp?.icon) {
+                            if (recentApp != null) {
+                                openMediaApp(recentApp)
+                            } else {
+                                CarReceiverUi.showDestination(null)
+                                selectProjection(null)
+                                settings = false
+                                about = false
+                                apps = true
+                            }
+                        }
+                    }
+                    if (!limits.nonMusicLists) DockButton(Icons.Rounded.Settings, carString(R.string.car_settings), Color(0xFF5B5675)) {
+                        MapController.cancelPendingFullscreen()
+                        CarReceiverUi.showDestination(null)
+                        selectProjection(null)
+                        settings = true
+                        apps = false
+                    }
+                }
+                Spacer(flexibleSpace)
+                // **底部「更多应用 / 返回首页」移进 Dock 列**（2026-10-31）：
+                // 之前是外面单独一个 BottomStart 的 Box，和 Dock 列的中轴对不齐（偏右约 10dp）。
+                // 放进同一列后由 CenterHorizontally 统一对齐。
+                val onHome = !apps && !settings && !about && projection == null && destination == null
+                if (!limits.nonMusicLists || !onHome) Box(
+                    Modifier
+                        .size(DockButtonSize)
+                        .clip(RoundedCornerShape(22.dp))
+                        .clickable {
+                            MapController.cancelPendingFullscreen()
+                            if (onHome) {
+                                apps = true
+                            } else {
+                                CarReceiverUi.showDestination(null)
+                                apps = false
+                                settings = false
+                                about = false
+                                selectProjection(null)
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(if (onHome) Icons.Rounded.Apps else Icons.Rounded.Home,
+                        if (onHome) carString(R.string.car_more_apps) else carString(R.string.car_return_home), tint = CarInk,
+                        modifier = Modifier.size(32.dp))
+                }
+            }
+            // Reserve the dock edge inside the receiver's safe rectangle.
+            val expandedPane = projection != null && !apps && !settings && !about
+            val appMargin = if (expandedPane && projectingWeChat) 0.dp else 22.dp
+            val dockInset = DockSideWidth + if (expandedPane && projectingWeChat) 0.dp else 16.dp
+            Column(Modifier.fillMaxSize().absolutePadding(
+                left = if (bottomDock || dockOnRight) appMargin else dockInset,
+                right = if (!bottomDock && dockOnRight) dockInset else appMargin,
+                bottom = if (bottomDock) DockBottomHeight else 0.dp)
+                .padding(vertical = if (expandedPane) 0.dp else cardVerticalInset)) {
+                if (destination == CarUiDestination.MAPS) {
+                    MapCard(Modifier.weight(1f).fillMaxWidth(), limits.blockMapApp)
+                } else if (destination == CarUiDestination.PHONE) {
+                    ReceiverPhonePage(Modifier.weight(1f).fillMaxWidth(), dialer, limits.blockPhoneApp) { CarReceiverUi.showDestination(null) }
+                } else if (destination == CarUiDestination.MUSIC || destination == CarUiDestination.NOW_PLAYING) {
+                    MusicCard(music, musicApps, displayedPackage, musicLabel, musicIcon, Modifier.weight(1f).fillMaxWidth(),
+                        musicPicker, ::openMusicPicker, { musicPicker = false }, limits, ::selectMusicSource)
+                } else if (settings && !limits.nonMusicLists) {
+                    CarSettingsPage(Modifier.weight(1f), musicListsAllowed = !limits.musicLists) { settings = false }
+                } else if (about && !limits.nonMusicLists) {
+                    CarAboutPage(Modifier.weight(1f)) { about = false }
+                } else if (apps && !limits.nonMusicLists) {
+                    AppsPage(Modifier.weight(1f), mediaApps,
+                        onSettings = { settings = true }, onAbout = { about = true },
+                        onMapSelected = { apps = false }, onMediaSelected = ::openMediaApp)
+                } else if (projection != null) {
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        key(projection) {
+                            ProjectedMediaPanel(
+                                projection, Modifier.fillMaxSize().clip(CardShape), interactive = projectionInteractive,
+                                showClose = !projectingWeChat,
+                            ) {
+                                selectProjection(null)
+                            }
+                        }
+                    }
+                } else {
+                    val contentDirection = LocalLayoutDirection.current
+                    val cardOrder = if (drivingArrangement.mapOnRight) LayoutDirection.Rtl else LayoutDirection.Ltr
+                    // Keep both card compositions and their surfaces at the same slots when changing sides.
+                    CompositionLocalProvider(LocalLayoutDirection provides cardOrder) {
+                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                            CompositionLocalProvider(LocalLayoutDirection provides contentDirection) {
+                                MapCard(Modifier.weight(1f).fillMaxHeight(), limits.blockMapApp)
+                                MusicCard(music, musicApps, displayedPackage, musicLabel, musicIcon,
+                                    Modifier.width(musicCardWidth).fillMaxHeight(), musicPicker, ::openMusicPicker,
+                                    onClosePicker = { musicPicker = false }, limits = limits, onSelectApp = ::selectMusicSource)
+                            }
+                        }
+                    }
+                }
+                if (!expandedPane) {
+                    Row(Modifier.fillMaxWidth().height(homeFooterHeight), horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.Bottom) {
+                        repeat(2) { index ->
+                            Box(Modifier.padding(horizontal = 4.dp).size(5.dp).clip(CircleShape)
+                                .background(if ((index == 1) == apps) CarInk else CarInk.copy(alpha = .3f)))
+                        }
+                    }
+                }
+            }
+      }
+    }
+}
+
+private val DockClockFormat = DateTimeFormatter.ofPattern("HH:mm")
+
+@Composable
+private fun CarDockStatus() {
+    val context = LocalContext.current.applicationContext
+    var time by remember { mutableStateOf(LocalTime.now().format(DockClockFormat)) }
     var battery by remember { mutableIntStateOf(0) }
     var charging by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            time = LocalTime.now()
-            context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.let {
-                val scale = it.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
-                battery = it.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / scale
-                charging = it.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
-            }
-            delay(1000)
+    DisposableEffect(context) {
+        fun updateBattery(intent: Intent) {
+            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+            battery = (intent.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / scale).coerceIn(0, 100)
+            charging = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
         }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == Intent.ACTION_BATTERY_CHANGED) updateBattery(intent)
+                else time = LocalTime.now().format(DockClockFormat)
+            }
+        }
+        val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED).apply {
+            addAction(Intent.ACTION_TIME_TICK)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            ?.takeIf { it.action == Intent.ACTION_BATTERY_CHANGED }
+            ?.let(::updateBattery)
+        onDispose { context.unregisterReceiver(receiver) }
     }
     // **蜂窝信号**（2026-10-31）：Dock 顶部只显示「信号柱 + 制式(4G/5G)」，不显示 Wi-Fi。
     // 电平与制式都靠 Shizuku 读 telephony.registry，避开 READ_PHONE_STATE 权限。
@@ -282,237 +547,11 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
             delay(15_000)
         }
     }
-    val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
-    val dark = when (CarUiSettings.themeMode) {
-        CarThemeMode.LIGHT -> false
-        CarThemeMode.DARK -> true
-        CarThemeMode.AUTO -> receiver.effectiveUiNight ?: systemDark
-    }
-    CarThemeState.dark = dark
-    val wallpaper = remember(CarUiSettings.wallpaper, dark) {
-        CarWallpapers.load(context, CarUiSettings.wallpaper, dark)
-    }
-    // Keep the encoder's display rendering even while the application page is idle.
-    val pulse by rememberInfiniteTransition(label = "homeFrames").animateFloat(
-        0.3f, 1f, infiniteRepeatable(tween(1200), RepeatMode.Reverse), label = "frame",
-    )
-    val edgeFocus = if (receiver.phoneFocus == true && receiver.allowsFocusTransfer) Modifier.focusProperties {
-        exit = { direction ->
-            val heading = when (direction) {
-                FocusDirection.Up -> 1
-                FocusDirection.Down -> 2
-                FocusDirection.Left -> 4
-                FocusDirection.Right -> 8
-                FocusDirection.Next -> 16
-                FocusDirection.Previous -> 32
-                else -> 0
-            }
-            val rect = android.graphics.Rect()
-            host.getFocusedRect(rect)
-            if (heading != 0 && CarHomeWindow.current?.dispatchHeading == heading &&
-                !MapController.fullscreenInputActive && !rect.isEmpty &&
-                CarReceiverUi.offerFocus(DisplayRect(rect.left, rect.top, rect.width(), rect.height()),
-                    host.width, host.height, heading)) FocusRequester.Cancel else FocusRequester.Default
-        }
-    }.focusGroup() else Modifier
-    Box(Modifier.fillMaxSize().then(edgeFocus).background(Color.Black)) {
-      Box(bounds(background).background(CarBg)) {
-        wallpaper?.let {
-            Image(it.asImageBitmap(), carString(R.string.car_wallpaper), Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        }
-        Box(Modifier.fillMaxSize().background(
-            if (dark) Color.Black.copy(alpha = .22f) else Color.White.copy(alpha = .10f),
-        ))
-        Canvas(Modifier.fillMaxSize()) {
-            drawCircle(Color(0x01000000), pulse, Offset.Zero)
-        }
-      }
-      Box(bounds(safe)) {
-        val bottomDock = drivingArrangement.dockEdge == CarDockEdge.BOTTOM
-        val dockOnRight = drivingArrangement.dockEdge == CarDockEdge.RIGHT
-        val dockShape = when {
-            bottomDock -> RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
-            dockOnRight -> androidx.compose.foundation.shape.AbsoluteRoundedCornerShape(topLeft = 30.dp, bottomLeft = 30.dp)
-            else -> androidx.compose.foundation.shape.AbsoluteRoundedCornerShape(topRight = 30.dp, bottomRight = 30.dp)
-        }
-        val dockPosition = when {
-            bottomDock -> Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(80.dp)
-            dockOnRight -> Modifier.align(AbsoluteAlignment.CenterRight).width(100.dp).fillMaxHeight()
-            else -> Modifier.align(AbsoluteAlignment.CenterLeft).width(100.dp).fillMaxHeight()
-        }
-            // **Dock 玻璃底板**（2026-10-31）：以前 Dock 直接浮在地图上，没有承托。
-            // 参考 CarWith 的磨砂玻璃观感——Compose 做不到"背景模糊"（需要系统级 backdrop），
-            // 所以用三层叠加模拟：半透明渐变底 + 细描边高光 + 圆角裁切，
-            // 地图在下面移动时能透出来，视觉上就是一块玻璃条。
-            DockItems(bottomDock,
-                dockPosition
-                    .clip(dockShape)
-                    .background(
-                        Brush.verticalGradient(
-                            if (CarThemeState.dark) listOf(
-                                Color.White.copy(alpha = .12f), Color.White.copy(alpha = .05f))
-                            else listOf(
-                                Color.White.copy(alpha = .58f), Color.White.copy(alpha = .30f))
-                        )
-                    )
-                    .border(
-                        width = 1.dp,
-                        color = if (CarThemeState.dark) Color.White.copy(alpha = .14f)
-                        else Color.White.copy(alpha = .70f),
-                        shape = dockShape,
-                    )
-                    .padding(horizontal = if (bottomDock) 12.dp else 0.dp, vertical = if (bottomDock) 0.dp else 12.dp)
-                    .then(if (bottomDock && with(density) { safe.width.toDp() } < 500.dp)
-                        Modifier.horizontalScroll(rememberScrollState()) else Modifier),
-            ) { flexibleSpace ->
-                Text(time.format(DateTimeFormatter.ofPattern("HH:mm")), color = CarInk,
-                    fontSize = 25.sp, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.size(6.dp))
-                NetworkIndicator(cellLevel = cellLevel, cellKnown = cellKnown, label = cellLabel)
-                Spacer(Modifier.size(6.dp))
-                BatteryIndicator(battery, charging)
-                Spacer(Modifier.size(16.dp))
-                // Dock 4 个：高德 / 音乐 / 设置 / 更多（更多按钮在应用页和首页之间切换）
-                DockItems(bottomDock, spacing = 16.dp) {
-                    // **地图/音乐用当前 App 的真实图标**（2026-10-31）：
-                    // 之前是固定的「导航针 / 音符」矢量图，切到高德/百度、QQ音乐/汽水后
-                    // 图标不变，看不出当前用的是谁。这里按包名取 PackageManager 图标，
-                    // 取不到（未选/未安装）才退回内置矢量图。
-                    val mapProvider = MapApps.selected(context)
-                    val mapIcon = remember(mapProvider?.packageName) {
-                        mapProvider?.let { MusicApps.iconFor(context, it.packageName) }
-                    }
-                    DockButton(Icons.Rounded.Navigation, carString(mapProvider?.labelRes ?: R.string.car_map),
-                        if (CarThemeState.dark) Color(0xFF12B5D2) else CarAccent,
-                        buttonSize = 68, bitmap = mapIcon) { enterMap() }
-                    DockButton(Icons.Rounded.MusicNote, musicLabel, Color(0xFF7B51EB),
-                        buttonSize = 68, bitmap = musicIcon) {
-                        MapController.cancelPendingFullscreen()
-                        CarReceiverUi.showDestination(null)
-                        apps = false
-                        settings = false
-                        about = false
-                        expandedMedia = false
-                        selectProjection(null)
-                        when {
-                            limits.blockMusicApp -> {
-                                musicPicker = false
-                                CarReceiverUi.showDestination(CarUiDestination.NOW_PLAYING)
-                            }
-                            music.packageName.isNotBlank() -> {
-                                musicPicker = false
-                                MusicUiState.appView = true
-                            }
-                            idlePlayer != null -> MusicBridge.selectPackage(context, idlePlayer)
-                            else -> {
-                                MusicUiState.appView = false
-                                openMusicPicker()
-                            }
-                        }
-                    }
-                    if (!limits.nonMusicLists) DockButton(Icons.Rounded.Settings, carString(R.string.car_settings), Color(0xFF5B5675), buttonSize = 68) {
-                        MapController.cancelPendingFullscreen()
-                        CarReceiverUi.showDestination(null)
-                        settings = true
-                        apps = false
-                    }
-                }
-                Spacer(flexibleSpace)
-                // **底部「更多应用 / 返回首页」移进 Dock 列**（2026-10-31）：
-                // 之前是外面单独一个 BottomStart 的 Box，和 Dock 列的中轴对不齐（偏右约 10dp）。
-                // 放进同一列后由 CenterHorizontally 统一对齐。
-                val onHome = !apps && !settings && !about && !expandedMedia && destination == null
-                if (!limits.nonMusicLists || !onHome) Box(
-                    Modifier
-                        .size(68.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .clickable {
-                            MapController.cancelPendingFullscreen()
-                            if (onHome) {
-                                apps = true
-                            } else {
-                                CarReceiverUi.showDestination(null)
-                                apps = false
-                                settings = false
-                                about = false
-                                expandedMedia = false
-                            }
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(if (onHome) Icons.Rounded.Apps else Icons.Rounded.Home,
-                        if (onHome) carString(R.string.car_more_apps) else carString(R.string.car_return_home), tint = CarInk,
-                        modifier = Modifier.size(38.dp))
-                }
-            }
-            // Reserve the dock edge inside the receiver's safe rectangle.
-            val expandedPane = expandedMedia && projection != null && !apps && !settings && !about
-            Column(Modifier.fillMaxSize().absolutePadding(
-                left = if (bottomDock || dockOnRight) 22.dp else 120.dp,
-                right = if (!bottomDock && dockOnRight) 120.dp else 22.dp,
-                bottom = if (bottomDock) 80.dp else 0.dp)
-                .padding(vertical = if (expandedPane) 0.dp else cardVerticalInset)) {
-                if (destination == CarUiDestination.MAPS) {
-                    MapCard(Modifier.weight(1f).fillMaxWidth(), limits.blockMapApp)
-                } else if (destination == CarUiDestination.PHONE) {
-                    ReceiverPhonePage(Modifier.weight(1f).fillMaxWidth(), dialer, limits.blockPhoneApp) { CarReceiverUi.showDestination(null) }
-                } else if (destination == CarUiDestination.MUSIC || destination == CarUiDestination.NOW_PLAYING) {
-                    MusicCard(music, musicApps, displayedPackage, musicLabel, musicIcon, Modifier.weight(1f).fillMaxWidth(),
-                        musicPicker, ::openMusicPicker, { musicPicker = false }, null, null, {}, limits) {
-                        selectMediaApp(it, fromAppsPage = false)
-                    }
-                } else if (settings && !limits.nonMusicLists) {
-                    CarSettingsPage(Modifier.weight(1f), musicListsAllowed = !limits.musicLists) { settings = false }
-                } else if (about && !limits.nonMusicLists) {
-                    CarAboutPage(Modifier.weight(1f)) { about = false }
-                } else if (apps && !limits.nonMusicLists) {
-                    val selected = CarUiSettings.projectionPackages
-                    val customApps = remember(context, selected, CarUiSettings.defaultMap, locales) { ProjectionApps.installed(context, selected) }
-                    val media = (musicApps + videoApps + customApps).filter { limits.allowsProjection(it.packageName, dialer) }
-                    AppsPage(Modifier.weight(1f), media,
-                        onSettings = { settings = true }, onAbout = { about = true },
-                        onMapSelected = { apps = false }, onMediaSelected = { selectMediaApp(it, fromAppsPage = true) })
-                } else if (expandedMedia && projection != null) {
-                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        key(projection) {
-                            ProjectedMediaPanel(
-                                projection, Modifier.fillMaxSize().clip(CardShape), expanded = true, interactive = projectionInteractive,
-                            ) {
-                                selectProjection(null)
-                                expandedMedia = false
-                            }
-                        }
-                    }
-                } else {
-                    val contentDirection = LocalLayoutDirection.current
-                    val cardOrder = if (drivingArrangement.mapOnRight) LayoutDirection.Rtl else LayoutDirection.Ltr
-                    // Keep both card compositions and their surfaces at the same slots when changing sides.
-                    CompositionLocalProvider(LocalLayoutDirection provides cardOrder) {
-                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                            CompositionLocalProvider(LocalLayoutDirection provides contentDirection) {
-                                MapCard(Modifier.weight(1f).fillMaxHeight(), limits.blockMapApp)
-                                MusicCard(music, musicApps + videoApps.filter { limits.allowsProjection(it.packageName, dialer) }, displayedPackage, musicLabel, musicIcon,
-                                    Modifier.width(musicCardWidth).fillMaxHeight(), musicPicker, ::openMusicPicker,
-                                    onClosePicker = { musicPicker = false }, projectedApp = projectedApp, limits = limits,
-                                    projectionInteractive = projectionInteractive,
-                                    projection = projection, onCloseProjection = { selectProjection(null) },
-                                    onSelectApp = { selectMediaApp(it, fromAppsPage = false) })
-                            }
-                        }
-                    }
-                }
-                if (!expandedPane) {
-                    Row(Modifier.fillMaxWidth().height(homeFooterHeight), horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.Bottom) {
-                        repeat(2) { index ->
-                            Box(Modifier.padding(horizontal = 4.dp).size(5.dp).clip(CircleShape)
-                                .background(if ((index == 1) == apps) CarInk else CarInk.copy(alpha = .3f)))
-                        }
-                    }
-                }
-            }
-      }
-    }
+    Text(time, color = CarInk, fontSize = 25.sp, fontWeight = FontWeight.Medium)
+    Spacer(Modifier.size(6.dp))
+    NetworkIndicator(cellLevel = cellLevel, cellKnown = cellKnown, label = cellLabel)
+    Spacer(Modifier.size(6.dp))
+    BatteryIndicator(battery, charging)
 }
 
 @Composable
@@ -570,31 +609,25 @@ private fun DockButton(
     icon: ImageVector,
     label: String,
     color: Color,
-    buttonSize: Int = 68,
     /** 当前 App 的图标（2026-10-31）；为 null 时退回内置矢量图标。 */
     bitmap: android.graphics.Bitmap? = null,
     onClick: () -> Unit,
 ) {
-    // **统一图标尺寸**（2026-10-31，对齐 CarWith 观感）：
-    // 三种按钮的可视块统一 56dp —— App 图标直接画 56dp；
-    // 内置矢量图标（设置齿轮）画在 56dp 实色圆角块上、齿轮 30dp。
-    // 外框 68dp 只作为点击热区。这样三个图标外轮廓一致，不再一大一小。
-    val visual = 56.dp
-    val visualShape = RoundedCornerShape(15.dp)
+    val visualShape = RoundedCornerShape(13.dp)
     Box(
-        modifier = Modifier.size(buttonSize.dp).clickable(onClick = onClick),
+        modifier = Modifier.size(DockButtonSize).clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         if (bitmap != null) {
             Image(bitmap.asImageBitmap(), label,
-                modifier = Modifier.size(visual).clip(visualShape),
+                modifier = Modifier.size(DockIconSize).clip(visualShape),
                 contentScale = ContentScale.Crop)
         } else {
             Box(
-                modifier = Modifier.size(visual).clip(visualShape).background(color),
+                modifier = Modifier.size(DockIconSize).clip(visualShape).background(color),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(icon, label, tint = White, modifier = Modifier.size(30.dp))
+                Icon(icon, label, tint = White, modifier = Modifier.size(26.dp))
             }
         }
     }
@@ -734,11 +767,7 @@ private fun MusicCard(
     picker: Boolean,
     onOpenPicker: () -> Unit,
     onClosePicker: () -> Unit,
-    projectedApp: MusicApps.Entry?,
-    projection: MediaCardProjection?,
-    onCloseProjection: () -> Unit,
     limits: UiLimits,
-    projectionInteractive: Boolean = true,
     onSelectApp: (MusicApps.Entry) -> Unit,
 ) {
     val context = LocalContext.current
@@ -757,33 +786,6 @@ private fun MusicCard(
     Box(modifier.clip(CardShape).background(Brush.verticalGradient(
         if (dark) listOf(Color(0xFF484265), Color(0xFF25203A), Color(0xFF171623))
         else listOf(Color(0xFFD6E5F5), Color(0xFFF1F7FE), Color(0xFFE4EFFA))))) {
-        // **音乐 App 直接显示在这张卡片里**（2026-11-01）：打开后可直接在车机上操作它的
-        // 音乐应用界面/设置；右上角关闭按钮收起、回到常规音乐卡。画面来自音乐虚显，触摸经 shell 注入。
-        if (projection != null || (MusicUiState.appView && !limits.blockMusicApp)) {
-            if (projection != null) {
-                key(projection) {
-                    ProjectedMediaPanel(projection, Modifier.fillMaxSize(), interactive = projectionInteractive, onClose = onCloseProjection)
-                }
-            } else {
-                MusicAppPanel(Modifier.fillMaxSize()) { MusicUiState.appView = false }
-            }
-            if (!limits.musicLists) Row(
-                Modifier.align(Alignment.TopStart).padding(10.dp)
-                    .clip(RoundedCornerShape(12.dp)).background(Color(0xCC1B1930))
-                    .widthIn(max = 145.dp).focusRequester(pickerButton)
-                    .clickable(onClickLabel = carString(R.string.car_switch_card_app), onClick = onOpenPicker)
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                (if (projectedApp != null) projectedApp.icon else appIcon)?.let {
-                    Image(it.asImageBitmap(), null, Modifier.size(22.dp).clip(CircleShape))
-                    Spacer(Modifier.width(6.dp))
-                }
-                Text(projectedApp?.label ?: appLabel, color = White, fontSize = 12.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                Icon(Icons.Rounded.ExpandMore, null, tint = White, modifier = Modifier.size(18.dp))
-            }
-        } else {
         music.albumArt?.let {
             Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         }
@@ -800,18 +802,6 @@ private fun MusicCard(
                 Color(0xFFF2F7FD).copy(alpha = .10f), Color(0xFFF2F7FD).copy(alpha = .32f),
                 Color(0xFFF2F7FD).copy(alpha = .86f), Color(0xFFF2F7FD).copy(alpha = .95f)))
         }))
-        // **右上角 ⤢**（2026-11-01）：在卡片内打开音乐 App（原来放在应用名旁边，位置不直观）
-        if (music.packageName.isNotBlank() && !limits.blockMusicApp) {
-            Box(
-                Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 10.dp).size(34.dp)
-                    .clip(CircleShape).background(ink.copy(alpha = .10f))
-                    .clickable(onClickLabel = carString(R.string.car_control_music_app)) { MusicUiState.appView = true },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Icons.Rounded.OpenInFull, carString(R.string.car_open_music_app),
-                    tint = ink.copy(alpha = .85f), modifier = Modifier.size(18.dp))
-            }
-        }
         Column(Modifier.fillMaxSize().padding(18.dp)) {
             Row(
                 Modifier
@@ -819,7 +809,7 @@ private fun MusicCard(
                     // 只让"图标 + 应用名"这一小段可点（原来整行/整条顶部都能点，容易误触）
                     .widthIn(max = 150.dp)
                     .focusRequester(pickerButton)
-                    .clickable(enabled = !limits.musicLists, onClickLabel = carString(R.string.car_switch_card_app), onClick = onOpenPicker)
+                    .clickable(enabled = !limits.musicLists, onClickLabel = carString(R.string.car_switch_music_source), onClick = onOpenPicker)
                     .padding(horizontal = 4.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -883,13 +873,11 @@ private fun MusicCard(
                 }
             }
         }
-        }
         if (picker && !limits.musicLists) {
-            val selectedPackage = projectedApp?.packageName ?: displayedPackage
             val choices = remember(installed) { installed.map { FocusRequester() } }
             LaunchedEffect(inputMode.inputMode, choices) {
                 if (inputMode.inputMode == InputMode.Keyboard) {
-                    val selected = installed.indexOfFirst { it.packageName == selectedPackage }
+                    val selected = installed.indexOfFirst { it.packageName == displayedPackage }
                     choices.getOrNull(selected.coerceAtLeast(0))?.requestFocus()
                 }
             }
@@ -911,10 +899,10 @@ private fun MusicCard(
                     .verticalScroll(rememberScrollState())
                     .padding(vertical = 8.dp),
             ) {
-                Text(carString(R.string.car_switch_card_app), color = sub, fontSize = 12.sp,
+                Text(carString(R.string.car_switch_music_source), color = sub, fontSize = 12.sp,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                 if (installed.isEmpty()) {
-                    Text(carString(R.string.car_no_card_apps), color = sub, fontSize = 13.sp,
+                    Text(carString(R.string.car_no_music_sources), color = sub, fontSize = 13.sp,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp))
                 }
                 installed.forEachIndexed { index, app ->
@@ -946,7 +934,7 @@ private fun MusicCard(
                         }
                         Spacer(Modifier.width(12.dp))
                         Text(app.label, color = ink, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                        if (app.packageName == selectedPackage) {
+                        if (app.packageName == displayedPackage) {
                             Icon(Icons.Rounded.Check, carString(R.string.car_current), tint = Color(0xFF6EE7B7), modifier = Modifier.size(18.dp))
                         }
                     }
@@ -1123,30 +1111,20 @@ private fun AppTile(
     }
 }
 
-/**
- * 音乐 App 面板（2026-11-01）：把音乐虚显的画面直接铺在这张卡片里，
- * 触摸按比例换算成虚显像素后经 SpikeShell 注入，于是可以在车机上操作它的
- * 音乐应用界面/设置；右上角「关闭」收起回到常规音乐卡。
- */
 @Composable
 private fun ProjectedMediaPanel(
     projection: MediaCardProjection,
     modifier: Modifier,
-    expanded: Boolean = false,
     interactive: Boolean = true,
+    showClose: Boolean = true,
     onClose: () -> Unit,
 ) {
     val error by projection.error.collectAsStateWithLifecycle()
     val viewport by projection.windowViewport.collectAsStateWithLifecycle()
-    val settlingWindow = expanded && projection.stabilizeExpandedWindow && viewport == null
-    BoxWithConstraints(modifier.background(Color.Black), contentAlignment = Alignment.Center) {
-        val density = LocalDensity.current
-        val surfaceModifier = if (expanded) Modifier.fillMaxSize() else {
-            val (width, height) = projection.size.fit(constraints.maxWidth, constraints.maxHeight)
-            with(density) { Modifier.size(width.toDp(), height.toDp()) }
-        }
+    val settlingWindow = projection.stabilizeExpandedWindow && viewport == null
+    Box(modifier.background(Color.Black), contentAlignment = Alignment.Center) {
         AndroidView(
-            modifier = surfaceModifier,
+            modifier = Modifier.fillMaxSize(),
             factory = { context ->
                 android.view.TextureView(context).apply {
                     setOnTouchListener { view, event ->
@@ -1155,10 +1133,10 @@ private fun ProjectedMediaPanel(
                     }
                     surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
                         override fun onSurfaceTextureAvailable(texture: android.graphics.SurfaceTexture, width: Int, height: Int) =
-                            projection.show(texture, width, height, expanded)
+                            projection.show(texture, width, height)
 
                         override fun onSurfaceTextureSizeChanged(texture: android.graphics.SurfaceTexture, width: Int, height: Int) =
-                            projection.show(texture, width, height, expanded)
+                            projection.show(texture, width, height)
 
                         override fun onSurfaceTextureDestroyed(texture: android.graphics.SurfaceTexture): Boolean {
                             projection.hide(texture)
@@ -1175,14 +1153,16 @@ private fun ProjectedMediaPanel(
                 val window = viewport
                 val region = window?.region
                 val transform = android.graphics.Matrix()
-                if (window != null && region != null && it.width > 0 && it.height > 0) {
-                    val sx = (region.right - region.left).toFloat() / window.width
-                    val sy = (region.bottom - region.top).toFloat() / window.height
-                    transform.setScale(1f / sx, 1f / sy)
-                    transform.postTranslate(
-                        -it.width * region.left.toFloat() / (region.right - region.left),
-                        -it.height * region.top.toFloat() / (region.bottom - region.top),
-                    )
+                if (window != null && it.width > 0 && it.height > 0) {
+                    if (window.fit) {
+                        val fitted = window.size.fitRegion(it.width, it.height)
+                        transform.setScale(fitted.width.toFloat() / it.width, fitted.height.toFloat() / it.height)
+                        transform.postTranslate(fitted.left.toFloat(), fitted.top.toFloat())
+                    } else if (region != null) {
+                        transform.setScale(window.size.width.toFloat() / region.width, window.size.height.toFloat() / region.height)
+                        transform.postTranslate(-it.width * region.left.toFloat() / region.width,
+                            -it.height * region.top.toFloat() / region.height)
+                    }
                 }
                 it.setTransform(transform)
             },
@@ -1190,7 +1170,7 @@ private fun ProjectedMediaPanel(
         )
         if (settlingWindow) Box(Modifier.matchParentSize().background(Color.Black))
         error?.let { Text(carString(it), color = White, textAlign = TextAlign.Center, modifier = Modifier.padding(18.dp)) }
-        Box(
+        if (showClose) Box(
             Modifier.align(Alignment.TopEnd).padding(10.dp).size(38.dp).clip(CircleShape)
                 .background(Color(0xCC1B1930)).clickable(onClickLabel = carString(R.string.car_close_app_page), onClick = onClose),
             contentAlignment = Alignment.Center,
@@ -1211,66 +1191,5 @@ private fun ReceiverPhonePage(modifier: Modifier, dialer: String?, limited: Bool
     }
     val projection = remember(context, dialer) { MediaCardProjection(context, dialer, dialer) }
     DisposableEffect(projection) { onDispose { projection.dispose() } }
-    ProjectedMediaPanel(projection, modifier, expanded = true, onClose = close)
-}
-
-@Composable
-private fun MusicAppPanel(modifier: Modifier, onClose: () -> Unit) {
-    Box(modifier.background(Color.Black)) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { context ->
-                android.view.TextureView(context).apply {
-                    // **触摸转发**（2026-11-01）：用 View 自己的 MotionEvent 坐标换算成虚显像素。
-                    // 之前事件根本没进来（TextureView 不消费触摸），所以怎么改换算都没反应。
-                    setOnTouchListener { v, ev ->
-                        val w = v.width; val h = v.height
-                        if (w > 0 && h > 0) {
-                            val x = (ev.x / w * MusicBridge.viewW).toInt()
-                            val y = (ev.y / h * MusicBridge.viewH).toInt()
-                            val action = when (ev.actionMasked) {
-                                android.view.MotionEvent.ACTION_DOWN -> 0
-                                android.view.MotionEvent.ACTION_MOVE -> 2
-                                android.view.MotionEvent.ACTION_UP,
-                                android.view.MotionEvent.ACTION_CANCEL -> 1
-                                else -> -1
-                            }
-                            if (action >= 0) {
-                                if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
-                                    io.github.hypercar.session.HyperCarRepo.log(
-                                        "MUSIC-TOUCH: v=(${ev.x.toInt()},${ev.y.toInt()}) view=${w}x$h d=($x,$y)")
-                                }
-                                MusicBridge.touch(action, x, y)
-                            }
-                        }
-                        true
-                    }
-                    surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
-                        override fun onSurfaceTextureAvailable(
-                            texture: android.graphics.SurfaceTexture, width: Int, height: Int,
-                        ) = MusicBridge.showInView(texture, width, height)
-
-                        override fun onSurfaceTextureSizeChanged(
-                            texture: android.graphics.SurfaceTexture, width: Int, height: Int,
-                        ) = MusicBridge.showInView(texture, width, height)
-
-                        override fun onSurfaceTextureDestroyed(texture: android.graphics.SurfaceTexture): Boolean {
-                            MusicBridge.hideFromView(); return true
-                        }
-
-                        override fun onSurfaceTextureUpdated(texture: android.graphics.SurfaceTexture) = Unit
-                    }
-                }
-            },
-        )
-        // 关闭按钮
-        Box(
-            Modifier.align(Alignment.TopEnd).padding(10.dp).size(38.dp).clip(CircleShape)
-                .background(Color(0xCC1B1930))
-                .clickable(onClickLabel = carString(R.string.car_close_music_view)) { MusicBridge.hideFromView(); onClose() },
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(Icons.Rounded.Close, carString(R.string.car_close), tint = White, modifier = Modifier.size(20.dp))
-        }
-    }
+    ProjectedMediaPanel(projection, modifier, onClose = close)
 }

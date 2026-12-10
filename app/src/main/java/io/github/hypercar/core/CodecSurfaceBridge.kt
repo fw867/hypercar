@@ -14,8 +14,8 @@ import java.util.concurrent.TimeUnit
 /** GPU-only scaling between hardware codecs; no decoded YUV readback. */
 internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private val sh: Int,
                                   private val tw: Int, private val th: Int,
-                                  private val projectionFailure: ((Exception) -> Unit)? = null,
-                                  private val contentRect: android.graphics.Rect? = null) : AutoCloseable {
+                                  projectionFps: Int? = null,
+                                  private val projectionFailure: ((Exception) -> Unit)? = null) : AutoCloseable {
     private var display = EGL14.EGL_NO_DISPLAY
     private var context = EGL14.EGL_NO_CONTEXT
     private var window = EGL14.EGL_NO_SURFACE
@@ -31,15 +31,24 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     @Volatile private var worker: Handler? = null
     @Volatile private var requestedOrigin = 0 to 0
     private var presentedOrigin = 0 to 0
+    private val projectionCadence = projectionFps?.let(::MapCompositeCadence)
+    @Volatile private var projectionRetired = false
+    private var projectionPending = false
+    private var projectionPendingAtNs = 0L
+    private var projectionTimestampNs = 0L
+    private val touchFramePriority = MapTouchFramePriority()
+    private val drawPendingProjection = Runnable { synchronized(this) { renderPendingProjectionIfDue() } }
     private val redrawPosition = Runnable {
         synchronized(this) {
-            if (hasFrame && requestedOrigin != presentedOrigin) renderProjection(false)
+            if (hasFrame && requestedOrigin != presentedOrigin) renderProjection(overlayChanged = true)
         }
     }
     private var hasFrame = false
     @Volatile var lastProjectionFrameAtMs = 0L
         private set
     @Volatile var firstProjectionFrameAtMs = 0L
+        private set
+    @Volatile var projectionCompositeCount = 0L
         private set
     private var failed = false
     private var thread: HandlerThread? = null
@@ -112,7 +121,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             worker = Handler(checkNotNull(thread).looper)
             texture=SurfaceTexture(textureId).also { tex -> tex.setDefaultBufferSize(sw,sh)
                 tex.setOnFrameAvailableListener({
-                    if (projectionFailure == null) available.offer(true) else renderProjection(true)
+                    if (projectionFailure == null) available.offer(true) else onProjectionFrameAvailable()
                 }, worker) }
             decoderSurface=Surface(checkNotNull(texture))
             detach()
@@ -120,14 +129,15 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     }
     private fun current(){check(EGL14.eglMakeCurrent(display,window,window,context)){"Codec EGL makeCurrent failed"}}
     private fun detach(){EGL14.eglMakeCurrent(display,EGL14.EGL_NO_SURFACE,EGL14.EGL_NO_SURFACE,EGL14.EGL_NO_CONTEXT)}
-    fun render(pts: Long) {
+    fun render(pts: Long, content: TranscodeRect? = null, sourceWidth: Int = sw, sourceHeight: Int = sh) {
         check(available.poll(250,TimeUnit.MILLISECONDS)!=null){"Decoder Surface frame timeout"}
-        draw(pts * 1000, true)
+        draw(pts * 1000, true, content, sourceWidth, sourceHeight)
     }
 
     /** Replace toolbar geometry and its hit-test callback together, even on a static map. */
     @Synchronized fun installOverlay(bitmap: Bitmap, x: Int, y: Int, presented: (Boolean, Int, Int) -> Unit) {
         check(projectionFailure != null)
+        if (projectionRetired) return
         current()
         try {
             if (overlayId == 0) {
@@ -149,11 +159,11 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             onPresented = presented
             presentedOverlay = null
         } finally { detach() }
-        if (hasFrame) renderProjection(false)
+        if (hasFrame) renderProjection(overlayChanged = true)
     }
 
     fun moveOverlay(x: Int, y: Int) {
-        if (requestedOrigin.first == x && requestedOrigin.second == y) return
+        if (projectionRetired || (requestedOrigin.first == x && requestedOrigin.second == y)) return
         requestedOrigin = x to y
         worker?.let { it.removeCallbacks(redrawPosition); it.post(redrawPosition) }
     }
@@ -161,9 +171,9 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     fun setMapNight(night: Boolean) {
         worker?.post {
             synchronized(this) {
-                if (texture != null && mapNight != night) {
+                if (!projectionRetired && texture != null && mapNight != night) {
                     mapNight = night
-                    if (hasFrame) renderProjection(false)
+                    if (hasFrame) renderProjection(overlayChanged = true)
                 }
             }
         }
@@ -172,25 +182,75 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     fun setOverlayVisible(visible: Boolean) {
         worker?.post {
             synchronized(this) {
-                if (texture != null && showOverlay != visible) {
+                if (!projectionRetired && texture != null && showOverlay != visible) {
                     showOverlay = visible
-                    if (hasFrame) renderProjection(false)
+                    if (hasFrame) renderProjection(overlayChanged = true)
                 }
             }
         }
     }
 
-    @Synchronized private fun renderProjection(newFrame: Boolean) {
-        if (texture == null || failed) return
+    fun prioritizeProjectionAfterTouch(issuedAtNs: Long) {
+        worker?.post {
+            synchronized(this) {
+                if (projectionRetired || texture == null || failed) return@synchronized
+                touchFramePriority.request(issuedAtNs)
+                renderPendingProjectionIfDue()
+            }
+        }
+    }
+
+    /** Wake a static map when a replacement video stream needs a fresh keyframe. */
+    fun refreshProjectionFrame() {
+        worker?.post {
+            synchronized(this) {
+                if (hasFrame) renderProjection(overlayChanged = true)
+            }
+        }
+    }
+
+    @Synchronized private fun onProjectionFrameAvailable() {
+        if (projectionRetired || texture == null || failed) return
+        projectionPending = true
+        projectionPendingAtNs = System.nanoTime()
+        renderPendingProjectionIfDue()
+    }
+
+    private fun renderPendingProjectionIfDue() {
+        if (projectionRetired || texture == null || failed || !projectionPending) return
+        val handler = worker ?: return
+        val now = System.nanoTime()
+        val interactive = touchFramePriority.isPending(projectionPendingAtNs, now)
+        val waitNs = if (interactive) 0L else projectionCadence?.waitNs(now) ?: 0L
+        if (waitNs > 0) {
+            if (!handler.hasCallbacks(drawPendingProjection)) {
+                handler.postDelayed(drawPendingProjection, (waitNs + 999_999L) / 1_000_000L)
+            }
+            return
+        }
+        renderProjection(overlayChanged = false, interactive = interactive)
+    }
+
+    private fun renderProjection(overlayChanged: Boolean, interactive: Boolean = false) {
+        if (projectionRetired || texture == null || failed) return
+        worker?.removeCallbacks(drawPendingProjection)
+        val newFrame = projectionPending
+        val hadFrame = hasFrame
+        val previousTimestamp = projectionTimestampNs
+        projectionPending = false
         try {
             val origin = requestedOrigin
             overlayBounds[0] = origin.first.toFloat()
             overlayBounds[1] = th - origin.second - overlayBounds[3]
-            draw(System.nanoTime(), newFrame)
-            if (newFrame) {
-                val now = android.os.SystemClock.uptimeMillis()
-                if (firstProjectionFrameAtMs == 0L) firstProjectionFrameAtMs = now
-                lastProjectionFrameAtMs = now
+            val now = System.nanoTime()
+            if (!draw(now, newFrame, allowUnchangedMap = overlayChanged)) return
+            projectionCadence?.presented(now, immediate = overlayChanged || interactive)
+            projectionCompositeCount++
+            if (newFrame && (!hadFrame || projectionTimestampNs <= 0L || projectionTimestampNs != previousTimestamp)) {
+                touchFramePriority.onPresented(projectionTimestampNs, projectionPendingAtNs, now)
+                val presentedAt = android.os.SystemClock.uptimeMillis()
+                if (firstProjectionFrameAtMs == 0L) firstProjectionFrameAtMs = presentedAt
+                lastProjectionFrameAtMs = presentedAt
             }
             if (presentedOverlay != showOverlay || presentedOrigin != origin) {
                 presentedOrigin = origin
@@ -203,22 +263,27 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         }
     }
 
-    private fun draw(timeNs: Long, newFrame: Boolean) {
+    private fun draw(timeNs: Long, newFrame: Boolean, content: TranscodeRect? = null,
+                     sourceWidth: Int = sw, sourceHeight: Int = sh, allowUnchangedMap: Boolean = true): Boolean {
         current()
         try {
             if (newFrame) {
                 val tex = checkNotNull(texture)
                 tex.updateTexImage()
+                if (projectionFailure != null) {
+                    val timestamp = tex.timestamp
+                    if (!allowUnchangedMap && hasFrame && timestamp > 0L && timestamp == projectionTimestampNs) return false
+                    projectionTimestampNs = timestamp
+                }
                 tex.getTransformMatrix(matrix)
                 hasFrame = true
             }
             GLES20.glViewport(0,0,tw,th);GLES20.glClearColor(0f,0f,0f,1f);GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            val content = contentRect
             if (content != null) {
                 // Display coordinates are top-left based; GL viewport placement is bottom-left based.
-                GLES20.glViewport(content.left, th - content.bottom, content.width(), content.height())
+                GLES20.glViewport(content.x, th - content.y - content.height, content.width, content.height)
             }
-            val scale=maxOf((content?.width() ?: tw).toDouble()/sw,(content?.height() ?: th).toDouble()/sh)
+            val scale=maxOf((content?.width ?: tw).toDouble()/sourceWidth,(content?.height ?: th).toDouble()/sourceHeight)
             GLES20.glUseProgram(program)
             val pos=GLES20.glGetAttribLocation(program,"p");val uv=GLES20.glGetAttribLocation(program,"uv")
             vertices.position(0);GLES20.glVertexAttribPointer(pos,2,GLES20.GL_FLOAT,false,16,vertices);GLES20.glEnableVertexAttribArray(pos)
@@ -226,7 +291,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program,"m"),1,false,matrix,0)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,textureId)
             GLES20.glUniform1i(GLES20.glGetUniformLocation(program,"image"),0)
-            GLES20.glUniform2f(GLES20.glGetUniformLocation(program,"stepSize"),1f/sw,1f/sh)
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(program,"stepSize"),1f/sourceWidth,1f/sourceHeight)
             GLES20.glUniform1f(GLES20.glGetUniformLocation(program,"sharp"),if(scale>1.001) .18f else 0f)
             if (projectionFailure != null) {
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
@@ -240,9 +305,21 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             check(GLES20.glGetError()==GLES20.GL_NO_ERROR){"Codec GPU draw failed"}
             check(EGLExt.eglPresentationTimeANDROID(display,window,timeNs))
             check(EGL14.eglSwapBuffers(display,window)){"Codec EGL swap failed"}
+            return true
         } finally {detach()}
     }
+    /** Stop drawing before the map display is rebound, while leaving its surface valid. */
+    @Synchronized fun retireProjection() {
+        if (projectionFailure == null || projectionRetired) return
+        projectionRetired = true
+        projectionPending = false
+        touchFramePriority.clear()
+        worker?.removeCallbacksAndMessages(null)
+        onPresented = null
+    }
+
     @Synchronized override fun close() {
+        retireProjection()
         worker = null
         decoderSurface?.release();decoderSurface=null
         texture?.release();texture=null
@@ -261,4 +338,5 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         }
         window=EGL14.EGL_NO_SURFACE;context=EGL14.EGL_NO_CONTEXT;display=EGL14.EGL_NO_DISPLAY
     }
+
 }

@@ -96,6 +96,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import io.github.hypercar.iap2.BmwCaffProbe
+import io.github.hypercar.iap2.Id6CaffProbeRounds
 
 /**
  * 会话总管：上车秒连的完整链路。
@@ -138,6 +139,17 @@ object HyperCarRepo {
     private val authenticationLog = MediaDiagnosticLog(overflowLabel = "AUTH-LOG", eventClock = System::currentTimeMillis, write = ::writeLog)
     private val hfpTimeline = io.github.hypercar.bluetooth.CarHfpTimeline(scope, hfpLog::offer, mediaLog::tryOffer)
     internal fun noteHfpIap2CallState(id: Long, state: String) = hfpTimeline.iap2CallState(id, state)
+    @Volatile private var projectionAudioDiagnosticScope: io.github.hypercar.carui.CapturePcmDiagnosticWindow.Scope? = null
+    internal fun currentProjectionAudioDiagnosticScope() = projectionAudioDiagnosticScope?.takeIf {
+        sessionLive.get() && connectionAttemptId == it.attempt && sessionCarSource == it.source &&
+            engineCallbacks.projectionOwner.value == it.engine
+    }
+    internal fun logMediaPlaybackDiagnostic(attempt: Long, engine: Long, source: String, line: String) {
+        val projection = currentProjectionAudioDiagnosticScope()
+        if (projection?.attempt == attempt && projection.engine == engine && projection.source == source) {
+            mediaLog.offer("AUDIO-PLAYER-PROGRESS: attempt=$attempt engine=$engine source=$source $line")
+        }
+    }
     private val mediaSummaryWrites = Channel<Unit>(Channel.CONFLATED)
     @Volatile private var mediaSummaryStore: MediaSummaryStore? = null
 
@@ -1429,7 +1441,7 @@ object HyperCarRepo {
                 cachedHotspotAcl.disconnected()
                 _snapshots.update { it.copy(receiverPairingRecovery = null) }
                 SettingsStore.headUnitProfileId = profileId
-                updateTargetCar(target.takeIf { keepTarget }, targetName.takeIf { keepTarget })
+                updateTargetCar(target.takeIf { keepTarget }, targetName.takeIf { keepTarget }, profileChanged = true)
                 null
             }
         }
@@ -1441,48 +1453,70 @@ object HyperCarRepo {
     private fun cachedHotspotMatchesTarget(): Boolean =
         hotspotHandoff.matchesTarget(cachedHotspotTarget(), established = sessionHadLink)
 
+    private data class Id6TargetCleanup(val attempt: Long, val selection: Long)
+
+    private fun targetWifiCleanupNeeded() =
+        !hotspotHandoff.matchesTarget(SettingsStore.targetCarMac, established = sessionHadLink) ||
+            sessionWifiRetryTarget != null && !sessionHadLink
+
     /** 切换目标立即更新入站过滤，并退出旧目标尚未激活的缓存连接。 */
-    fun updateTargetCar(mac: String?, name: String?) = synchronized(targetCarChanges) {
+    fun updateTargetCar(mac: String?, name: String?) = updateTargetCar(mac, name, profileChanged = false)
+
+    private fun updateTargetCar(mac: String?, name: String?, profileChanged: Boolean) = synchronized(targetCarChanges) {
         val target = io.github.hypercar.bluetooth.CarTargetPolicy.normalizeAddress(mac)
         val changed = !target.orEmpty().equals(SettingsStore.targetCarMac.orEmpty(), ignoreCase = true)
-        if (changed) {
-            projectionTargetEpoch.advanceCarSelection()
-            _snapshots.update { it.clearVideoAssessment().copy(receiverPairingRecovery = null) }
-            SettingsStore.lastAirplayEndpoint = "" // Legacy endpoint had no receiver association.
-            cachedHotspotAcl.disconnected()
+        val id6 = headUnitProfile.id == HeadUnitProfiles.BMW_ID6.id
+        if (id6 && !changed && !profileChanged) {
+            SettingsStore.setTargetCar(target, name)
+            SettingsRevision.bump()
+            return@synchronized
         }
-        CarProfileGuard.stop()
-        val publish = { SettingsStore.setTargetCar(target, name) }
-        if (changed) synchronized(ctrlTargetProofLock) {
-            val advertiser = ctrlAdvertiser
-            if (advertiser != null) advertiser.changeProofReceiver(publish) else publish()
-        } else publish()
-        CarProfileGuard.noteCar(null)
-        aclCarMac = null
-        announcedHotspot.set(null)
-        clearEndpointHandoff()
-        iap2?.onTargetChanged()
+        fun publishTarget(): RfcommClose? {
+            // A new ID6 inbound socket may arrive as soon as the new target is published.
+            val oldId6Rfcomm = if (id6 && changed) iap2?.captureSessionClose() else null
+            if (changed) {
+                projectionTargetEpoch.advanceCarSelection()
+                _snapshots.update { it.clearVideoAssessment().copy(receiverPairingRecovery = null) }
+                SettingsStore.lastAirplayEndpoint = "" // Legacy endpoint had no receiver association.
+                cachedHotspotAcl.disconnected()
+            }
+            CarProfileGuard.stop()
+            val publish = { SettingsStore.setTargetCar(target, name) }
+            if (changed) synchronized(ctrlTargetProofLock) {
+                val advertiser = ctrlAdvertiser
+                if (advertiser != null) advertiser.changeProofReceiver(publish) else publish()
+            } else publish()
+            CarProfileGuard.noteCar(null)
+            aclCarMac = null
+            announcedHotspot.set(null)
+            clearEndpointHandoff()
+            iap2?.onTargetChanged()
+            return oldId6Rfcomm
+        }
+        val oldId6Rfcomm = if (id6 && changed) projectionTargetEpoch.publishId6Target(::publishTarget) else publishTarget()
         appContext()?.let { context ->
             if (!changed) startAutomaticListening(context)
             else {
                 val attempt = connectionAttemptId
-                val endOldRfcomm = iap2?.captureSessionClose()
+                val selection = projectionTargetEpoch.captureCarSelection()
+                val endOldRfcomm = if (id6) oldId6Rfcomm else iap2?.captureSessionClose()
                 scope.launch {
                     autoConnectChanges.withLock {
-                        if (connectionAttemptId == attempt &&
-                            (!hotspotHandoff.matchesTarget(SettingsStore.targetCarMac, established = sessionHadLink) ||
-                                sessionWifiRetryTarget != null && !sessionHadLink)) {
+                        val reason = "目标已切换，撤销尚未建立会话的缓存热点"
+                        if (id6) {
+                            runDisconnect(reason, endOldRfcomm, graceful = true, stopOrigin = "target_change",
+                                id6TargetCleanup = Id6TargetCleanup(attempt, selection))
+                        } else if (connectionAttemptId == attempt && targetWifiCleanupNeeded()) {
                             prepareEndpointHandoff(endOldRfcomm)
                             sessionSockets?.invalidate()
                             val pending = connectJob
                             connectJob = null
                             pending?.cancel()
                             withTimeoutOrNull(JOIN_TIMEOUT_MILLIS) { pending?.join() }
-                            runDisconnect("目标已切换，撤销尚未建立会话的缓存热点", endOldRfcomm,
-                                graceful = true, stopOrigin = "target_change")
+                            runDisconnect(reason, endOldRfcomm, graceful = true, stopOrigin = "target_change")
                         }
                     }
-                    startAutomaticListening(context)
+                    if (!id6 || selection == projectionTargetEpoch.captureCarSelection()) startAutomaticListening(context)
                 }
             }
         }
@@ -1801,6 +1835,9 @@ object HyperCarRepo {
                 val publishedAttempt = connectionAttemptId.takeIf { sessionLive.get() } ?: 0L
                 connectionDiagnostics.captureRfcommStamp(uptime, publishedAttempt)
             },
+            carSelectionProvider = if (profile.id == HeadUnitProfiles.BMW_ID6.id) {
+                { projectionTargetEpoch.captureId6Selection { SettingsStore.targetCarMac ?: sessionTargetCar() } }
+            } else null,
             wifiCredentialHistory = { iap2WifiHistory },
             log = ::log,
         ).also { iap2 = it }
@@ -3048,15 +3085,19 @@ object HyperCarRepo {
         private val compatibility = compatibilityTarget != null
         private val probe = if (compatibility) BmwCaffProbe(attempt, inboundGraceMs = 8_000L)
             else BmwCaffProbe(attempt)
-        private val target = SettingsStore.targetCarMac
-        private val carSelection = projectionTargetEpoch.captureCarSelection()
+        private val selectedAtStart = synchronized(targetCarChanges) {
+            SettingsStore.targetCarMac to projectionTargetEpoch.captureCarSelection()
+        }
+        private val target = selectedAtStart.first
+        private val carSelection = selectedAtStart.second
         private val id6 = profile.id == HeadUnitProfiles.BMW_ID6.id
+        private val id6Probes = Id6CaffProbeRounds(attempt).takeIf { id6 }
         private val id85 = profile.id == HeadUnitProfiles.BMW_ID85.id && !profile.allowOutboundIap2
-        private val device = resolveTarget(wakePeer)
+        private val device = if (id6) null else resolveTarget(wakePeer)
         private var coordinatorBaseline = baseline
         private var job: Job? = null
 
-        private fun resolveTarget(wakePeer: String?): BluetoothDevice? {
+        private fun resolveTarget(wakePeer: String?, target: String? = this.target): BluetoothDevice? {
             if (profile.allowOutboundIap2 || !(compatibility || id85 || id6 && !target.isNullOrBlank())) return null
             if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
                 return null
@@ -3067,8 +3108,9 @@ object HyperCarRepo {
                     return@runCatching devices.firstOrNull { compatibilityTarget.equals(it.address, true) &&
                         compatibilityTarget.equals(current, true) }
                 }
+                if (id6) return@runCatching devices.firstOrNull { it.address.equals(target, true) }
                 val bonded = devices.map { it.address }.toSet()
-                val knownBmw = if (id6) emptySet() else devices.filter {
+                val knownBmw = devices.filter {
                     io.github.hypercar.bluetooth.CarTargetPolicy.acceptsAcl(
                         null, it.address, it.name.orEmpty(), knownCar = false, hasIap2 = false)
                 }.map { it.address }.toSet()
@@ -3078,15 +3120,15 @@ object HyperCarRepo {
         }
 
         fun recordCoordinatorBaseline(coordinator: Iap2Coordinator) {
-            if (id6 || compatibility) coordinatorBaseline = coordinator.sessionStartCount
+            if (compatibility) coordinatorBaseline = coordinator.sessionStartCount
         }
 
         fun start(scope: CoroutineScope, coordinator: Iap2Coordinator, advertiser: CarPlayCtrlAdvertiser,
                   invited: AtomicBoolean) {
-            val peer = device
-            if (peer == null) {
+            if (id6) {
+                if (target == null) log("BT-CAFF#$attempt: ID6 主动兜底需要在目标车机中选中已蓝牙配对的设备；继续监听")
+            } else if (device == null) {
                 when {
-                    id6 -> log("BT-CAFF#$attempt: ID6 主动兜底需要在目标车机中选中已蓝牙配对的设备；继续监听")
                     id85 -> log("BT-CAFF#$attempt: stage=target_selection selected=false explicit_target=${!target.isNullOrBlank()}；继续监听")
                     compatibility -> log("BT-CAFF#$attempt: 兼容模式目标没有当前蓝牙配对；继续监听")
                 }
@@ -3095,15 +3137,20 @@ object HyperCarRepo {
             fun compatibilityStillCurrent() = !compatibility ||
                 carSelection == projectionTargetEpoch.captureCarSelection() &&
                 SettingsStore.projectionTarget == ProjectionTarget.CarPlay && SettingsStore.headUnitProfileId == profile.id
-            fun waiting() = connectionAttemptId == attempt && sessionLive.get() && !userDisconnectRequested &&
-                headUnitProfile.id == profile.id && SettingsStore.targetCarMac == target &&
-                iap2 === coordinator && coordinator.sessionStartCount == coordinatorBaseline &&
+            fun roundCurrent() = connectionAttemptId == attempt && sessionLive.get() && !userDisconnectRequested &&
+                headUnitProfile.id == profile.id &&
+                iap2 === coordinator &&
                 !invited.get() && !hasAirPlayTransport && compatibilityStillCurrent()
-            val targetAclOnline: (() -> Boolean?)? = if (id6) {
-                { liveCarAclConnected(context, peer.address) }
-            } else null
+            fun roundWaiting() = roundCurrent() && coordinator.sessionStartCount == coordinatorBaseline
+            fun ctrlAllowsFallback() = ctrlAdvertiser === advertiser && !advertiser.hasUnresolvedOrPublishedInvite
             job = scope.launch {
                 try {
+                    if (id6Probes != null) {
+                        pollId6(coordinator, advertiser, id6Probes, ::roundCurrent, ::ctrlAllowsFallback)
+                        return@launch
+                    }
+                    val peer = device ?: return@launch
+                    fun waiting() = roundWaiting() && SettingsStore.targetCarMac == target
                     while (waiting() && !probe.finished && !probe.attempted) {
                         if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
                             break
@@ -3111,30 +3158,68 @@ object HyperCarRepo {
                         val network = boundNetwork
                         val ctrlReady = network != null && ctrlAdvertiser === advertiser &&
                             peer.address.equals(wifiReceiverMac, ignoreCase = true) && advertiser.listeningOn(network)
-                        coordinator.pollBmwProbe(probe, peer, since, ctrlReady, targetAclOnline) {
-                            waiting() && (!(id6 || compatibility) || ctrlAdvertiser === advertiser &&
-                                !advertiser.hasUnresolvedOrPublishedInvite)
+                        coordinator.pollBmwProbe(probe, peer, since, ctrlReady, null, null, null) {
+                            waiting() && (!compatibility || ctrlAllowsFallback())
                         }
                         delay(300)
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
-                    probe.cancel()
+                    cancelProbe()
                     log("BT-CAFF#$attempt: probe failed=${error.message}")
                 }
             }
         }
 
-        fun onInvitation() {
+        private suspend fun pollId6(coordinator: Iap2Coordinator, advertiser: CarPlayCtrlAdvertiser,
+                                    probes: Id6CaffProbeRounds, roundCurrent: () -> Boolean,
+                                    ctrlAllowsFallback: () -> Boolean) {
+            var knownPeer: Pair<Long, BluetoothDevice>? = null
+            while (roundCurrent()) {
+                val selected = projectionTargetEpoch.captureId6Selection { SettingsStore.targetCarMac }
+                if (selected != null) {
+                    val currentProbe = probes.select(selected.generation) ?: return
+                    val address = selected.target
+                    if (address != null && !currentProbe.finished && !currentProbe.attempted &&
+                        context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
+                        val peer = knownPeer?.takeIf { it.first == selected.generation &&
+                            it.second.bondState == BluetoothDevice.BOND_BONDED }?.second
+                            ?: resolveTarget(wakePeer = null, target = address)?.also {
+                                knownPeer = selected.generation to it
+                                log("BT-CAFF#$attempt: ID6 已选定本轮目标，等待入站及主动兜底")
+                            }
+                        if (peer != null) {
+                            fun selectionCurrent() =
+                                projectionTargetEpoch.captureId6Selection { SettingsStore.targetCarMac } == selected
+                            // Do not use the attempt-wide Bluetooth session count after retargeting.
+                            // Bluetooth checks the last inbound arrival for the selected generation.
+                            fun canProbe() = roundCurrent() && selectionCurrent() && ctrlAllowsFallback()
+                            val network = boundNetwork
+                            val ctrlReady = network != null && ctrlAdvertiser === advertiser &&
+                                peer.address.equals(wifiReceiverMac, ignoreCase = true) && advertiser.listeningOn(network)
+                            coordinator.pollBmwProbe(currentProbe, peer, since, ctrlReady,
+                                { liveCarAclConnected(context, peer.address) }, ::selectionCurrent, ::canProbe, ::canProbe)
+                        }
+                    }
+                }
+                delay(300)
+            }
+        }
+
+        private fun cancelProbe(): Boolean = id6Probes?.close() ?: run {
             probe.cancel()
-            if (probe.attempted) log("BT-CAFF#$attempt: ctrl invitation received")
+            probe.attempted
+        }
+
+        fun onInvitation() {
+            if (cancelProbe()) log("BT-CAFF#$attempt: ctrl invitation received")
         }
 
         fun close(invited: Boolean) {
-            probe.cancel()
+            val attempted = cancelProbe()
             job?.cancel()
-            if (probe.attempted && !invited) log("BT-CAFF#$attempt: wait ended without ctrl invitation")
+            if (attempted && !invited) log("BT-CAFF#$attempt: wait ended without ctrl invitation")
         }
     }
 
@@ -4247,14 +4332,41 @@ object HyperCarRepo {
         graceful: Boolean = false,
         lossNetwork: Network? = null,
         stopOrigin: String = "transport_or_policy",
+        id6TargetCleanup: Id6TargetCleanup? = null,
     ) {
         val engine = engineCallbacks.current()
-        carWithEntries.retire(connectionAttemptId)
-        videoCapabilityGeneration.incrementAndGet()
-        SettingsStore.videoCapabilities.clear()
+        fun retirePresentationSources() {
+            carWithEntries.retire(connectionAttemptId)
+            videoCapabilityGeneration.incrementAndGet()
+            SettingsStore.videoCapabilities.clear()
+        }
+        val ended = if (id6TargetCleanup == null) {
+            retirePresentationSources()
+            engineCallbacks.endConnection { sessionLive.compareAndSet(true, false) }
+        } else {
+            val claimed = synchronized(targetCarChanges) {
+                // Claim the old attempt before waiting for its connect job. A later selection
+                // can be published during the wait, but its admission is outside the captured close.
+                id6TargetCleanup.attempt == connectionAttemptId &&
+                    id6TargetCleanup.selection == projectionTargetEpoch.captureCarSelection() &&
+                    targetWifiCleanupNeeded() && sessionLive.compareAndSet(true, false)
+            }
+            if (!claimed) return
+            // autoConnectChanges still owns the attempt. Do not nest the audio and target locks.
+            engineCallbacks.endConnection { true }
+        }
+        if (id6TargetCleanup != null) {
+            retirePresentationSources()
+            prepareEndpointHandoff(endOldRfcomm)
+            sessionSockets?.invalidate()
+            val pending = connectJob
+            connectJob = null
+            pending?.cancel()
+            withTimeoutOrNull(JOIN_TIMEOUT_MILLIS) { pending?.join() }
+        }
         // 幂等：重复的断开事件（ACL 断开广播 + 引擎 ended + service 转交）只真正拆一次。
         // 但**状态必须回 Idle**——曾经这里直接 return，导致链路已断、界面还显示"已连接"。
-        if (!engineCallbacks.endConnection { sessionLive.compareAndSet(true, false) }) {
+        if (!ended) {
             _snapshots.update { s ->
                 if (s.link is LinkState.Connected) {
                     s.clearVideoAssessment().copy(link = LinkState.Idle, pipeline = s.pipeline.copy(active = false))
@@ -4276,7 +4388,7 @@ object HyperCarRepo {
         val wifiLost = !graceful && confirmedBmwWifiLoss(lossNetwork)
         val wifiRetry = sessionWifiRetryTarget ?: if (wifiLost && hadLink) captureWifiRetryTarget() else null
         val receiver = retryReceiver()
-        prepareEndpointHandoff(endOldRfcomm)
+        if (id6TargetCleanup == null) prepareEndpointHandoff(endOldRfcomm)
         releaseSessionResources(endOldRfcomm, keepListening, graceful, stopOrigin)
         log("SESSION: 已断开（$reason）")
         _snapshots.update { s ->
@@ -6387,14 +6499,24 @@ object HyperCarRepo {
                 "connected" -> {
                     synchronized(targetCarChanges) {
                         if (!cachedHotspotMatchesTarget()) return
+                        if (sessionProfile?.id == HeadUnitProfiles.BMW_ID6.id && sockets === sessionSockets &&
+                            sockets?.blocksBluetoothInbound == true && engineCallbacks.isCurrent(callbackOwner)) {
+                            // RECORD accepted. Only the RFCOMM registration bound to this engine's
+                            // route can outlive the first-pair target selection.
+                            sockets.rfcommRegistration?.let { iap2?.completeId6FirstPair(it) }
+                        }
                         sessionHadLink = true
                     }
                     engineCallbacks.setProjection(callbackOwner, true)
                     sessionIdentity?.let { ensurePairingIdentity(it) }
                     val diagnosticId = connectionAttemptId
+                    if (engineCallbacks.projectionOwner.value == callbackOwner && currentProjectionAudioDiagnosticScope() == null) {
+                        projectionAudioDiagnosticScope = io.github.hypercar.carui.CapturePcmDiagnosticWindow.Scope(
+                            diagnosticId, callbackOwner, sessionCarSource, System.nanoTime())
+                    }
                     connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.CONTROL_READY)
                     connectionDiagnostics.report().lastOrNull()?.let { log(it) }
-                    MusicBridge.onCarConnected(callbackOwner)
+                    MusicBridge.onCarConnected(callbackOwner, diagnosticId, sessionCarSource)
                     streaming = true
                     val mac = sessionReceiverMac ?: iap2?.activePeerAddress ?: aclCarMac ?: SettingsStore.targetCarMac
                     val receiverName = knownReceiverName(
@@ -6521,7 +6643,7 @@ object HyperCarRepo {
         }
 
         override fun onLog(line: String) {
-            if (line.startsWith("CARWITH-MEDIA:") || line.startsWith("AUDIO-RESOURCE:")) {
+            if (line.startsWith("AUDIO-RESOURCE:")) {
                 log("$line ${MusicBridge.audioListenerSnapshot}")
             } else {
                 log(line)

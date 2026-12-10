@@ -1,6 +1,8 @@
 package io.github.hypercar.carui
 
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Rect
 import android.os.SystemClock
 import android.view.FocusFinder
@@ -31,6 +33,23 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         isFocusable = false
     }
+    private var pulseLight = false
+    private val pulsePixel = object : View(context) {
+        private val paint = Paint()
+
+        override fun onDraw(canvas: Canvas) {
+            // A changed pixel submits a buffer even when the Compose content is static.
+            paint.color = if (pulseLight) 0x01FFFFFF else 0x01000000
+            canvas.drawRect(0f, 0f, 1f, 1f, paint)
+        }
+    }.apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+    private val heartbeat = object : Runnable {
+        override fun run() {
+            if (current !== this@CarHomeWindow || !root.isAttachedToWindow || MapController.mapActive) return
+            refreshFrame()
+            root.postDelayed(this, IDLE_FRAME_INTERVAL_MS)
+        }
+    }
     private val content = ComposeView(context).apply {
         setContent {
             ProvideCarStringResources {
@@ -53,12 +72,30 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
     }.apply {
         addView(content, FrameLayout.LayoutParams(-1, -1))
         addView(focusAnchor, FrameLayout.LayoutParams(1, 1))
+        addView(pulsePixel, FrameLayout.LayoutParams(1, 1))
     }
 
-    fun publish() { current = this }
+    fun publish() {
+        current = this
+        updateHeartbeat()
+    }
+
+    fun updateHeartbeat() {
+        root.post {
+            root.removeCallbacks(heartbeat)
+            heartbeat.run()
+        }
+    }
+
+    fun refreshFrame() {
+        if (current !== this || !root.isAttachedToWindow || MapController.mapActive) return
+        pulseLight = !pulseLight
+        pulsePixel.postInvalidateOnAnimation()
+    }
 
     fun close() {
         if (current === this) current = null
+        root.removeCallbacks(heartbeat)
         downTime = 0L
         content.disposeComposition()
     }
@@ -90,6 +127,7 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
             runCatching {
                 window.decorView.dispatchTouchEvent(event)
                 window.decorView.postInvalidateOnAnimation()
+                if (frame.masked == MotionEvent.ACTION_DOWN || frame.masked == MotionEvent.ACTION_UP) refreshFrame()
             }
         } finally {
             event.recycle()
@@ -111,6 +149,7 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
                 FocusFinder.getInstance().findNextFocus(root, root.findFocus(), direction)?.requestFocus(direction)
             }
         } finally { dispatchHeading = previous }
+        refreshFrame()
     }
 
     private fun focusHeading(event: KeyEvent): Int =
@@ -124,6 +163,7 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
         } else 0
 
     companion object {
+        private const val IDLE_FRAME_INTERVAL_MS = 500L
         @Volatile var current: CarHomeWindow? = null
             private set
 

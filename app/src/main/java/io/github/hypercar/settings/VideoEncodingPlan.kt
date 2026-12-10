@@ -107,7 +107,9 @@ data class VideoEncodingPlan(val width: Int, val height: Int, val fps: Int, val 
     }
 
     companion object {
-        fun fit(viewportWidth: Int, viewportHeight: Int, requestedFps: Int = 60): VideoEncodingPlan {
+        internal const val DEFAULT_FPS = 30
+
+        fun fit(viewportWidth: Int, viewportHeight: Int, requestedFps: Int = DEFAULT_FPS): VideoEncodingPlan {
             // Reject pathological dimensions; do not apply a software encoding pixel budget.
             val w = viewportWidth.coerceIn(320, 16384)
             val h = viewportHeight.coerceIn(240, 16384)

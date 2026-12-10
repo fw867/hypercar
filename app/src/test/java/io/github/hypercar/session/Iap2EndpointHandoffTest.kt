@@ -11,6 +11,121 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Iap2EndpointHandoffTest {
+    @Test fun id6CannotCaptureAnOldMacWithTheNewEpochDuringPublication() {
+        val selection = ProjectionTargetEpoch()
+        var target: String? = "A"
+        val initial = checkNotNull(selection.captureId6Selection { target })
+        val fromA = io.github.hypercar.iap2.RfcommStamp(1, 10, initial.generation)
+        assertTrue(initial.admits(fromA, "A"))
+
+        selection.publishId6Target {
+            selection.advanceCarSelection()
+            assertNull(selection.captureId6Selection { target })
+            target = "B"
+            assertNull(selection.captureId6Selection { target })
+        }
+        val current = checkNotNull(selection.captureId6Selection { target })
+        val fromB = io.github.hypercar.iap2.RfcommStamp(1, 20, current.generation)
+        assertFalse(current.admits(fromA, "A"))
+        assertFalse(current.admits(fromB, "A"))
+        assertTrue(current.admits(fromB, "B"))
+    }
+
+    @Test fun switchingId6FirstPairTargetReleasesAdmissionAndRevokesOldEndpointBeforeClose() {
+        val selection = ProjectionTargetEpoch()
+        val revision = selection.captureCarSelection()
+        var oldCloses = 0
+        val old = sockets.register(Closeable { oldCloses++ })
+        old.bindId6FirstPairTarget { selection.captureCarSelection() == revision }
+        sockets.admit(old)
+        assertNull(sockets.retireSupersededId6FirstPair())
+        val late = report(old, "192.168.1.2")
+        assertFalse(send(late) { null }) // Proposal queued before the selected target changes.
+
+        selection.advanceCarSelection()
+        assertFalse(late.sourceIsCurrent)
+        assertFalse(send(late) { fail("retired endpoint reached the receiver"); true })
+        handoff.prepare(null)
+        assertNull(handoff.take())
+        assertEquals(0, deferredCommits)
+        assertSame(old, sockets.retireSupersededId6FirstPair())
+        assertTrue(old.localStopRequested)
+        assertEquals(0, oldCloses)
+        assertNull(sockets.session.get())
+        assertNull(sockets.current.get())
+
+        val incoming = sockets.register(Closeable { fail("new receiver socket was closed") })
+        sockets.admit(incoming)
+        old.cancelSocket()
+        sockets.forget(old)
+        assertEquals(1, oldCloses)
+        assertSame(incoming, sockets.session.get())
+        assertTrue(send(report(incoming, "192.168.1.3")) { it.commit(); true })
+        assertEquals(1, commits)
+    }
+
+    @Test fun targetSwitchRetirementLeavesAnOrdinaryRfcommOwnerInPlace() {
+        val owner = sockets.register(Closeable { fail("ordinary RFCOMM closed") })
+        sockets.admit(owner)
+        assertNull(sockets.retireSupersededId6FirstPair())
+        assertSame(owner, sockets.session.get())
+        assertTrue(report(owner, "192.168.1.2").sourceIsCurrent)
+    }
+
+    @Test fun targetSwitchLeavesAnEstablishedId6RfcommAndItsEndpointAlive() {
+        val selection = ProjectionTargetEpoch()
+        val revision = selection.captureCarSelection()
+        var closes = 0
+        val owner = sockets.register(Closeable { closes++ })
+        owner.bindId6FirstPairTarget { selection.captureCarSelection() == revision }
+        sockets.admit(owner)
+        val endpoint = report(owner, "192.168.1.2")
+
+        assertTrue(sockets.completeId6FirstPair(owner.registration))
+        selection.publishId6Target {
+            selection.advanceCarSelection()
+            assertNull(sockets.retireSupersededId6FirstPair())
+        }
+        assertSame(owner, sockets.session.get())
+        assertTrue(endpoint.sourceIsCurrent)
+        assertFalse(owner.localStopRequested)
+        assertEquals(0, closes)
+
+        sockets.captureWifiClose(owner.registration).close()
+        assertFalse(endpoint.sourceIsCurrent)
+        assertEquals(1, closes)
+    }
+
+    @Test fun returningToTheSameMacCannotReuseItsPreviousRfcommAdmissionOrCleanup() {
+        val selections = ProjectionTargetEpoch()
+        val original = selections.captureCarSelection()
+        val oldArrival = io.github.hypercar.iap2.RfcommStamp(1, 10, original)
+        val old = sockets.register(Closeable {})
+        old.bindId6FirstPairTarget { oldArrival.isForCarSelection(selections.captureCarSelection()) }
+        sockets.admit(old)
+        val cleanup = sockets.captureClose()
+        val staleEndpoint = report(old, "192.168.1.2")
+
+        selections.advanceCarSelection() // A to B.
+        selections.advanceCarSelection() // B to A before either worker finishes.
+        assertFalse(oldArrival.isForCarSelection(selections.captureCarSelection()))
+        assertFalse(staleEndpoint.sourceIsCurrent)
+        assertFalse(sockets.completeId6FirstPair(old.registration))
+        assertSame(old, sockets.retireSupersededId6FirstPair())
+
+        val currentArrival = io.github.hypercar.iap2.RfcommStamp(1, 30, selections.captureCarSelection())
+        val fresh = sockets.register(Closeable { fail("old cleanup closed the new A socket") })
+        fresh.bindId6FirstPairTarget { currentArrival.isForCarSelection(selections.captureCarSelection()) }
+        sockets.admit(fresh)
+        assertFalse(sockets.completeId6FirstPair(old.registration))
+        cleanup.close()
+        assertSame(fresh, sockets.session.get())
+        assertNull(sockets.retireSupersededId6FirstPair())
+        assertTrue(report(fresh, "192.168.1.2").sourceIsCurrent)
+        selections.advanceCarSelection()
+        assertSame(fresh, sockets.retireSupersededId6FirstPair())
+    }
+
     @Test fun revocationBetweenPreparingAndCommittingCannotMakeUncommittedAddressUsable() {
         val owner = sockets.register(Closeable {})
         var checks = 0

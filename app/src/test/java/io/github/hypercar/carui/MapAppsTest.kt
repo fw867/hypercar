@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MapAppsTest {
+    @Test fun amapKeepsCarWithDensityAcrossAllMapSurfaces() {
+        assertEquals(280, MapProvider.AMAP.projectionDensityDpi(240))
+        assertEquals(280, MapProvider.AMAP.projectionDensityDpi(200))
+        assertEquals(200, MapProvider.BAIDU.projectionDensityDpi(200))
+        assertEquals(240, MapProvider.GOOGLE.projectionDensityDpi(240))
+    }
+
     @Test fun installedPreferredMapWinsWhenBothArePresent() {
         assertEquals(MapProvider.BAIDU, MapApps.resolve(MapProvider.BAIDU, MapProvider.entries))
         assertEquals(MapProvider.AMAP, MapApps.resolve(MapProvider.AMAP, MapProvider.entries))

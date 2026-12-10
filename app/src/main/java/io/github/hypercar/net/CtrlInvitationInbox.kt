@@ -72,8 +72,12 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
 
     fun acknowledge(receipt: Receipt<N>, local: A, value: V) {
         if (!acknowledging.remove(receipt)) return
-        awaitingAcknowledgement = acknowledging.isNotEmpty()
-        offer(receipt, local, value)
+        // Lock-free readers must always see the ACK, the pending proof, or the published invite.
+        try {
+            offer(receipt, local, value)
+        } finally {
+            awaitingAcknowledgement = acknowledging.isNotEmpty()
+        }
     }
 
     fun canAcknowledge(receipt: Receipt<N>): Boolean =

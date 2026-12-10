@@ -8,6 +8,17 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class TranscodeComponentTest {
+    @Test fun composedVideoUsesTheVisibleDecoderCropAndPreservesTheBottomBar() {
+        val safe = TranscodeRect(10, 4, 2860, 836)
+        val decoded = requireNotNull(TranscodeRect.decoderCrop(2560, 900, 0, 52, 2559, 799))
+        assertEquals(TranscodeRect(0, 52, 2560, 748), decoded)
+        assertEquals(TranscodeRect(10, 4, 2860, 835), safe.fit(decoded.width, decoded.height))
+        assertEquals(safe, safe.forSource(decoded, fill = true))
+        assertEquals(TranscodeRect(251, 4, 2377, 836),
+            safe.forSource(TranscodeRect(0, 0, 2560, 900), fill = false))
+        assertNull(TranscodeRect.decoderCrop(2560, 900, 0, null, 2560, 899))
+    }
+
     @Test fun prefersRealtimeOverThePlatformOrderForBothSidesOfTranscode() {
         val components = linkedMapOf(
             "earlier unguaranteed" to HardwareVideoSupport.UNGUARANTEED,

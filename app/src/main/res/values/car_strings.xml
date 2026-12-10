@@ -25,9 +25,7 @@
     <string name="car_distance_remaining">%1$s left</string>
     <string name="car_duration_hours_minutes">%1$d h %2$d min</string>
     <string name="car_duration_minutes">%1$d min</string>
-    <string name="car_switch_card_app">Switch card app</string>
-    <string name="car_control_music_app">Control music app in card</string>
-    <string name="car_open_music_app">Open music app in card</string>
+    <string name="car_switch_music_source">Switch music source</string>
     <string name="car_playing">Playing</string>
     <string name="car_music_idle">Play something you like</string>
     <string name="car_select_track">Choose a track</string>
@@ -41,7 +39,7 @@
     <string name="car_play_on_phone">Play music on your phone to control it here</string>
     <string name="car_grant_notification_access">Enable notification access in HyperCar settings on your phone</string>
     <string name="car_choose_app">Choose app</string>
-    <string name="car_no_card_apps">No other apps available</string>
+    <string name="car_no_music_sources">No music apps available</string>
     <string name="car_apps">Apps</string>
     <string name="car_use_app">Use %1$s</string>
     <string name="car_open_app">Open %1$s</string>
@@ -50,7 +48,6 @@
     <string name="car_close_app_page">Close app page</string>
     <string name="car_phone_input_limited">Phone input is restricted by the car</string>
     <string name="car_no_dialer">No default phone app</string>
-    <string name="car_close_music_view">Close music app view</string>
     <string name="car_not_connected">Car is disconnected</string>
     <string name="car_distance_meters">%1$d m</string>
     <string name="car_distance_km">%1$.1f km</string>

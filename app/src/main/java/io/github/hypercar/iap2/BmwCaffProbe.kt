@@ -24,6 +24,8 @@ internal class BmwCaffProbe(val attempt: Long, val inboundGraceMs: Long = NORMAL
         private set
     @Volatile var finished = false
         private set
+    @Volatile var cancelled = false
+        private set
     private var closePending: (() -> Unit)? = null
     private var advertised = false
     private var ctrlReadyLast = false
@@ -84,8 +86,33 @@ internal class BmwCaffProbe(val attempt: Long, val inboundGraceMs: Long = NORMAL
     }
 
     @Synchronized fun cancel() {
+        cancelled = true
         finished = true
         closePending?.invoke()
         closePending = null
+    }
+}
+
+/** One outbound opportunity per explicit target generation in an ID6 connection attempt. */
+internal class Id6CaffProbeRounds(private val attempt: Long) {
+    private var generation: Long? = null
+    private var probe: BmwCaffProbe? = null
+    private var closed = false
+
+    @Synchronized fun select(selectedGeneration: Long): BmwCaffProbe? {
+        if (closed || generation?.let { selectedGeneration < it } == true) return null
+        if (generation != selectedGeneration) {
+            probe?.cancel()
+            generation = selectedGeneration
+            probe = BmwCaffProbe(attempt)
+        }
+        return probe
+    }
+
+    @Synchronized fun close(): Boolean {
+        closed = true
+        val current = probe ?: return false
+        current.cancel()
+        return current.attempted
     }
 }

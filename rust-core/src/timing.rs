@@ -77,6 +77,18 @@ pub fn monotonic_nanos() -> u64 {
     PROCESS_START.elapsed().as_nanos() as u64
 }
 
+/// Android's SystemClock.elapsedRealtime(), including time spent suspended.
+pub(crate) fn elapsed_realtime_millis() -> u64 {
+    #[cfg(target_os = "android")]
+    {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } == 0 {
+            return (time.tv_sec as u64) * 1000 + (time.tv_nsec as u64) / 1_000_000;
+        }
+    }
+    monotonic_nanos() / 1_000_000
+}
+
 /// Translate a mixer deadline into the same clock domain as screen PTS and D4.
 pub(crate) fn monotonic_at(at: std::time::Instant) -> u64 {
     let now = std::time::Instant::now();

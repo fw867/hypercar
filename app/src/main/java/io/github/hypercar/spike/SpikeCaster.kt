@@ -37,9 +37,12 @@ class SpikeCaster(
     val receiverRateLimited: Boolean = false,
     private val independentOutput: ((ByteArray, Long, VideoCodec) -> Unit)? = null,
     val encoderMode: VideoEncoderMode = VideoEncoderMode.PLATFORM,
+    engineToken: Long = 0L,
 ) {
 
     private val lock = Any()
+    private val frameAdmission = VideoFrameAdmission(engineToken)
+    internal val videoEngineToken get() = frameAdmission.binding.engineToken
     private var codec: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var thread: HandlerThread? = null
@@ -60,7 +63,6 @@ class SpikeCaster(
     private var framesAtStats = 0L
     private var statsAtNs = System.nanoTime()
     private var startedAtNs = 0L
-    private var awaitingKeyFrame = true
     @Volatile internal var encodedFrameCount = 0L
         private set
     @Volatile internal var firstEncodedAtMs = 0L
@@ -91,7 +93,7 @@ class SpikeCaster(
     /** P2：切源时暂停/恢复推帧；暂停期间仍排空编码器，恢复时先请求关键帧。 */
     fun setPushing(enabled: Boolean) {
         synchronized(lock) {
-            if (enabled && !pushing) awaitingKeyFrame = true
+            if (enabled && !pushing) frameAdmission.requireKeyFrame()
             pushing = enabled
         }
     }
@@ -99,6 +101,24 @@ class SpikeCaster(
     internal fun traceFirstFrame(trace: MainScreenFirstFrame?) = synchronized(lock) {
         firstFrameTrace = trace
         loggedTraceKey = false
+    }
+
+    internal fun rebindVideoEngine(engineToken: Long, trace: MainScreenFirstFrame?) = synchronized(lock) {
+        traceFirstFrame(trace)
+        if (independentOutput != null) return@synchronized
+        // Self-rendered virtual displays and the fullscreen compositor use a monotonic
+        // surface timestamp. A callback already queued by MediaCodec can start after this bind.
+        val rebindAtUs = System.nanoTime() / 1_000
+        // Publish the canvas before any keyframe can enter the replacement engine.
+        if (pushing) RustCoreBridge.nativeSetVideoSize(width, height, engineToken)
+        frameAdmission.requireKeyFrame(engineToken, earliestPresentationUs = rebindAtUs)
+        if (pushing) requestSyncFrame()
+    }
+
+    internal fun reportVideoSize(expectedEngineToken: Long = videoEngineToken) {
+        if (independentOutput == null && expectedEngineToken != 0L && videoEngineToken == expectedEngineToken) {
+            RustCoreBridge.nativeSetVideoSize(width, height, expectedEngineToken)
+        }
     }
 
     /** P2：暂停/恢复编码器（MediaCodec suspend 丢帧，不释放 InputSurface/显示）。 */
@@ -215,7 +235,7 @@ class SpikeCaster(
             synchronized(lock) {
                 csdFromConfig.reset()
                 csdFromFormat.reset()
-                awaitingKeyFrame = true
+                frameAdmission.requireKeyFrame()
             }
             try {
                 enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -255,7 +275,7 @@ class SpikeCaster(
             running = true
 
             // 先对齐画布，再出帧（send_config 由帧里的 SPS/PPS 触发）
-            if (independentOutput == null) RustCoreBridge.nativeSetVideoSize(width, height)
+            if (pushing) reportVideoSize()
             val msg = "编码器启动：${width}x${height}@${fps} ${bitrate / 1000}kbps " +
                 "surface=${surface.isValid} encoder=${enc.name}"
             SpikeReport.add(tag, msg)
@@ -298,11 +318,11 @@ class SpikeCaster(
     }
 
     internal fun deliverEncodedFrame(payload: ByteArray, ptsUs: Long, encodedCodec: VideoCodec,
-                                     trace: MainScreenFirstFrame? = null) {
+                                     trace: MainScreenFirstFrame? = null, engineToken: Long = videoEngineToken) {
         if (independentOutput != null) independentOutput.invoke(payload, ptsUs, encodedCodec)
         else {
             RustCoreBridge.nativePushVideoFrameWithCodec(payload, ptsUs, encodedCodec.wireId,
-                trace?.id ?: 0L, trace?.engineToken ?: 0L)
+                trace?.id ?: 0L, engineToken)
         }
     }
 
@@ -313,6 +333,7 @@ class SpikeCaster(
         }
 
         override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            val frameBinding = frameAdmission.binding
             var firstKey: FirstKeyLog? = null
             try {
                 if (codec !== this@SpikeCaster.codec) return
@@ -345,14 +366,19 @@ class SpikeCaster(
                             sourceFrames++
                             // Never discard encoded reference frames. Rate limiting belongs before encoding.
                             synchronized(lock) {
-                                if (pushing && (!awaitingKeyFrame || key)) {
-                                    awaitingKeyFrame = false
+                                if (codec === this@SpikeCaster.codec && pushing) {
+                                    if (!frameAdmission.admit(frameBinding, key, info.presentationTimeUs)) {
+                                        if (frameAdmission.takeReplacementSync(frameBinding, key, info.presentationTimeUs)) {
+                                            requestSyncFrame()
+                                        }
+                                        return@synchronized
+                                    }
                                     val trace = if (key && independentOutput == null) firstFrameTrace else null
                                     if (trace != null && !loggedTraceKey) {
                                         loggedTraceKey = true
                                         firstKey = FirstKeyLog(trace, info.presentationTimeUs, payload.size, SystemClock.uptimeMillis())
                                     }
-                                    deliverEncodedFrame(payload, info.presentationTimeUs, encodedCodec, trace)
+                                    deliverEncodedFrame(payload, info.presentationTimeUs, encodedCodec, trace, frameBinding.engineToken)
                                     onFrame(info.presentationTimeUs, payload.size, now)
                                 }
                             }

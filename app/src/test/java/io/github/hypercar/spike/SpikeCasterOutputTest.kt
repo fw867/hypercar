@@ -3,9 +3,44 @@ package io.github.hypercar.spike
 import io.github.hypercar.settings.VideoCodec
 import io.github.hypercar.settings.VideoCodecPolicy
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SpikeCasterOutputTest {
+    @Test fun aReusedEncoderAcceptsTheFirstKeyframeFromTheNewBinding() {
+        val admission = VideoFrameAdmission(1)
+        val old = admission.binding
+        assertTrue(admission.admit(old, keyFrame = true, presentationTimeUs = 1))
+        admission.requireKeyFrame(2)
+        val rebound = admission.binding
+        assertEquals(2L, rebound.engineToken)
+        assertFalse(admission.admit(old, keyFrame = true, presentationTimeUs = 2))
+        assertFalse(admission.admit(rebound, keyFrame = false, presentationTimeUs = 3))
+        assertTrue(admission.admit(rebound, keyFrame = true, presentationTimeUs = 4))
+        assertTrue(admission.admit(rebound, keyFrame = false, presentationTimeUs = 5))
+    }
+
+    @Test fun oldCallbacksCannotConsumeTheFirstKeyframeAfterReturningToTheSameEncoder() {
+        val admission = VideoFrameAdmission(1)
+        val outgoing = admission.binding
+        admission.requireKeyFrame()
+        assertFalse(admission.admit(outgoing, keyFrame = true, presentationTimeUs = 1))
+        assertTrue(admission.admit(admission.binding, keyFrame = true, presentationTimeUs = 2))
+    }
+
+    @Test fun aQueuedIdrCannotTakeTheNewBindingEvenIfItsCallbackStartsLate() {
+        val admission = VideoFrameAdmission(1)
+        admission.requireKeyFrame(2, earliestPresentationUs = 1_000)
+        val rebound = admission.binding
+        assertFalse(admission.admit(rebound, keyFrame = true, presentationTimeUs = 999))
+        assertTrue(admission.takeReplacementSync(rebound, keyFrame = true, presentationTimeUs = 999))
+        assertFalse(admission.takeReplacementSync(rebound, keyFrame = true, presentationTimeUs = 998))
+        assertFalse(admission.admit(rebound, keyFrame = false, presentationTimeUs = 1_001))
+        assertTrue(admission.admit(rebound, keyFrame = true, presentationTimeUs = 1_002))
+        assertTrue(admission.admit(rebound, keyFrame = false, presentationTimeUs = 1_003))
+    }
+
     @Test fun independentSinkGetsActualCodecWhenSwitchingFromHomeToMapAndBack() {
         val homePayload = byteArrayOf(0, 1, 2)
         val mapPayload = byteArrayOf(1, 2, 3)

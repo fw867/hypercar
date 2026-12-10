@@ -12,6 +12,15 @@ internal data class PhoneProjectionSize(val width: Int, val height: Int, val dpi
         return (width * scale).roundToInt() to (height * scale).roundToInt()
     }
 
+    fun fitRegion(availableWidth: Int, availableHeight: Int): ProjectionRegion {
+        val (fitWidth, fitHeight) = fit(availableWidth, availableHeight)
+        val width = fitWidth.coerceAtLeast(1)
+        val height = fitHeight.coerceAtLeast(1)
+        val left = (availableWidth - width) / 2
+        val top = (availableHeight - height) / 2
+        return ProjectionRegion(left, top, left + width, top + height)
+    }
+
     fun expanded(width: Int, height: Int): PhoneProjectionSize {
         // Offer a tablet-sized window using the actual CarPlay canvas, without stretching a phone buffer.
         val tabletDpi = (minOf(width, height) * 160 / 600).coerceAtLeast(120)
@@ -19,6 +28,8 @@ internal data class PhoneProjectionSize(val width: Int, val height: Int, val dpi
     }
 
     companion object {
+        val WECHAT_TABLET = PhoneProjectionSize(3584, 1800, 400)
+
         @Suppress("DEPRECATION")
         fun read(context: Context): PhoneProjectionSize {
             val display = context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)

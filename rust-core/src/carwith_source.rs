@@ -37,18 +37,6 @@ impl NavigationReplay {
     }
 }
 
-fn elapsed_realtime_millis() -> u64 {
-    #[cfg(target_os = "android")]
-    {
-        // Same clock as Android SystemClock.elapsedRealtime(), including suspend.
-        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) } == 0 {
-            return (t.tv_sec as u64) * 1000 + (t.tv_nsec as u64) / 1_000_000;
-        }
-    }
-    crate::timing::monotonic_nanos() / 1_000_000
-}
-
 #[derive(Default)]
 struct Feed {
     target: Option<mpsc::UnboundedSender<(CarLifeEvent, FrameOrigin)>>,
@@ -61,18 +49,23 @@ struct Feed {
 }
 impl Feed {
     fn clear_video(&mut self) {self.gop.clear(); self.bytes=0; self.since=None;}
+    fn reset_video(&mut self) {
+        self.clear_video(); self.parameters.clear(); self.codec=None;
+        self.size=None; self.source_fps=None; self.handshake=false;
+    }
     fn receive(&mut self, event: CarLifeEvent) {
         match &event {
             CarLifeEvent::SourceReset { cache_cleared } => {
-                self.clear_video(); self.parameters.clear(); self.codec=None;
-                self.size=None; self.source_fps=None; self.formats=[None,None,None]; self.handshake=false;
+                self.reset_video();
+                self.formats=[None,None,None];
                 self.navigation.lock().replace(None);
                 self.media_rate.send_replace(None);
                 if let Some(cleared) = cache_cleared { cleared.notify_one(); }
             }
+            CarLifeEvent::VideoTransportRetired => self.reset_video(),
             CarLifeEvent::Handshake => self.handshake=true,
             CarLifeEvent::Navigation(Some(update)) if matches!(update.action, 1 | 2) =>
-                self.navigation.lock().replace(Some((update.clone(), elapsed_realtime_millis()))),
+                self.navigation.lock().replace(Some((update.clone(), crate::timing::elapsed_realtime_millis()))),
             CarLifeEvent::Navigation(Some(update)) if update.action == 3 => self.navigation.lock().replace(None),
             CarLifeEvent::NavigationReset => self.navigation.lock().replace(None),
             CarLifeEvent::EncoderFrameRate(rate) => self.source_fps = Some(*rate),
@@ -224,7 +217,7 @@ fn prepare_source(
     if slot.current.as_ref().is_some_and(|s|s.owner==owner) {return Ok(());}
     if owner==0 || owner<=slot.newest {return Err("stale CarWith source owner".into());}
     slot.current=None;slot.newest=owner;
-    let stop=Arc::new(stop);
+    let stop=Arc::new(stop.with_source_attempt(owner));
     let system=cfg.system_carlife_source;
     // Cached display values are INIT hints. The AirPlay session confirms the live display.
     let cached = if cfg.carwith_cached_canvas && !system {
@@ -352,6 +345,24 @@ mod tests {
     use tokio::sync::Notify;
     fn video(kind: u8) -> CarLifeEvent {
         CarLifeEvent::VideoFrame { pts_us: 1, data: vec![0,0,0,1,kind,8] }
+    }
+
+    #[test]
+    fn retired_video_cannot_replay_same_size_parameters_while_awaiting_reconnect() {
+        let mut feed = Feed::default();
+        feed.receive(CarLifeEvent::EncoderResolution { width: 2560, height: 748 });
+        feed.receive(video(0x67));
+        feed.receive(video(0x65));
+        feed.receive(CarLifeEvent::AudioInit { tts: false, rate: 48_000, channels: 2 });
+        let mut receiver = feed.attach();
+        while receiver.try_recv().is_ok() {}
+
+        feed.receive(CarLifeEvent::VideoTransportRetired);
+        assert!(matches!(receiver.try_recv(), Ok((CarLifeEvent::VideoTransportRetired, _))));
+        feed.replay();
+        assert!(matches!(receiver.try_recv(), Ok((CarLifeEvent::VideoReplay, _))));
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(*feed.media_rate.borrow(), Some(48_000));
     }
 
     #[test]

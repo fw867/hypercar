@@ -65,6 +65,28 @@ internal fun <T> startTranscodeComponents(
     throw checkNotNull(otherFailure ?: unavailable)
 }
 
+internal data class TranscodeRect(val x: Int, val y: Int, val width: Int, val height: Int) {
+    fun fit(sourceWidth: Int, sourceHeight: Int): TranscodeRect {
+        val wide = width.toLong() * sourceHeight > height.toLong() * sourceWidth
+        val w = if (wide) (height.toLong() * sourceWidth / sourceHeight).toInt().coerceAtLeast(1) else width
+        val h = if (wide) height else (width.toLong() * sourceHeight / sourceWidth).toInt().coerceAtLeast(1)
+        return TranscodeRect(x + (width - w) / 2, y + (height - h) / 2, w, h)
+    }
+
+    fun forSource(decoded: TranscodeRect, fill: Boolean): TranscodeRect =
+        if (fill) this else fit(decoded.width, decoded.height)
+
+    companion object {
+        fun decoderCrop(width: Int, height: Int, left: Int?, top: Int?, right: Int?, bottom: Int?): TranscodeRect? {
+            if (width !in 1..16384 || height !in 1..16384) return null
+            if (left == null && top == null && right == null && bottom == null) return TranscodeRect(0, 0, width, height)
+            if (left == null || top == null || right == null || bottom == null ||
+                right !in 0 until width || bottom !in 0 until height || left !in 0..right || top !in 0..bottom) return null
+            return TranscodeRect(left, top, right - left + 1, bottom - top + 1)
+        }
+    }
+}
+
 private inline fun <T> startMediaCodec(name: String, action: () -> T): T = try {
     action()
 } catch (error: MediaCodec.CodecException) {
@@ -95,6 +117,8 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
     private val failure = AtomicReference<Throwable?>(null)
     private val output = ArrayDeque<ByteArray>()
     private val outputLock = Object()
+    // Keep the geometry of the submitted picture through asynchronous encoder output.
+    private val renderedContent = LinkedHashMap<Long, TranscodeRect>()
     private var outputBytes = 0
     private val info = MediaCodec.BufferInfo()
     private var initThread: Thread? = null
@@ -109,6 +133,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
     private var lastMetrics = System.nanoTime()
     private var awaitingIdr = false
     private val keyframeNeeded = AtomicBoolean(false)
+    private val outputSyncNeeded = AtomicBoolean(false)
     private var inputIndex = -1 // decoder worker owns a dequeued slot across a concurrent queue retirement
 
     companion object {
@@ -161,9 +186,8 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                             "No hardware $mime ${if (encode) "encoder" else "decoder"} for ${codecWidth}x$codecHeight@$fps")
                     }
                 }
-                val contentRect = content.takeIf { it.size == 4 }?.let { (x, y, w, h) ->
-                    android.graphics.Rect(x, y, x + w, y + h)
-                }
+                val viewport = content.takeIf { it.size == 5 }?.let { (x, y, w, h) -> TranscodeRect(x, y, w, h) }
+                val fill = content.getOrNull(4) == 1
                 val (enc, dec) = startTranscodeComponents(hardware(outputMime, true, format), hardware(sourceMime, false, decoderFormat),
                     isOpen = { !pair.closed },
                     startEncoder = { component ->
@@ -174,8 +198,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                             pair.surface = codec.createInputSurface()
                             codec
                         }
-                        pair.bridge = CodecSurfaceBridge(checkNotNull(pair.surface), width, height, targetWidth, targetHeight,
-                            contentRect = contentRect)
+                        pair.bridge = CodecSurfaceBridge(checkNotNull(pair.surface), width, height, targetWidth, targetHeight)
                         startMediaCodec(component.name) { encoder.start() }
                     },
                     startDecoder = { component ->
@@ -191,7 +214,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                     resetDecoder = pair::cleanupDecoder,
                 ) ?: return@Thread
                 android.util.Log.i("HyperCar-Transcode", "hardware ${dec.name} ${width}x$height -> GPU full-screen stretch/sharpen -> ${enc.name} ${targetWidth}x$targetHeight@$fps")
-                if (!pair.closed) pair.startWorkers()
+                if (!pair.closed) pair.startWorkers(width, height, viewport, fill)
               } catch (error: Throwable) {
                 if (!pair.closed) pair.failure.compareAndSet(null, error)
                 pair.closed = true
@@ -228,6 +251,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
         }
     }
     fun needsKeyFrame(): Boolean = keyframeNeeded.getAndSet(false)
+    fun requestOutputSync() { outputSyncNeeded.set(true) }
     fun lacksHardwareCodec(): Boolean = failure.get() is TranscodeHardwareUnavailable
     private fun hasIdr(data: ByteArray): Boolean {
         for (i in 0 until data.size - 4) {
@@ -273,15 +297,29 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
             }
         }
     }
-    private fun startWorkers() {
+    private fun startWorkers(width: Int, height: Int, viewport: TranscodeRect?, fill: Boolean) {
         decodeThread = Thread({
             try {
                 val dec = checkNotNull(decoder)
                 val decoded = MediaCodec.BufferInfo()
                 var nextRender = 0L
+                val assumed = TranscodeRect(0, 0, width, height)
+                var visible = assumed
+                var content = viewport?.forSource(visible, fill)
                 while (!closed) {
                     feed()
                     val index = dec.dequeueOutputBuffer(decoded, 1_000)
+                    if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && viewport != null) {
+                        val format = dec.outputFormat
+                        fun value(key: String): Int? = runCatching { format.getInteger(key) }.getOrNull()
+                        visible = TranscodeRect.decoderCrop(
+                            value(MediaFormat.KEY_WIDTH) ?: width, value(MediaFormat.KEY_HEIGHT) ?: height,
+                            value(MediaFormat.KEY_CROP_LEFT), value(MediaFormat.KEY_CROP_TOP),
+                            value(MediaFormat.KEY_CROP_RIGHT), value(MediaFormat.KEY_CROP_BOTTOM),
+                        ) ?: assumed
+                        content = viewport.forSource(visible, fill)
+                        android.util.Log.i("HyperCar-Transcode", "decoder visible=$visible content=$content fill=$fill")
+                    }
                     if (index >= 0) {
                         check(decoded.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM == 0) { "Unexpected decoder EOS" }
                         this.decoded++
@@ -290,7 +328,15 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                         dec.releaseOutputBuffer(index, render)
                         if (render) {
                             nextRender = maxOf(nextRender + framePeriodUs, pts + framePeriodUs / 4)
-                            checkNotNull(bridge).render(pts)
+                            content?.let {
+                                synchronized(renderedContent) {
+                                    if (renderedContent.size == 256) renderedContent.remove(renderedContent.keys.first())
+                                    renderedContent[pts] = it
+                                }
+                            }
+                            // SurfaceTexture applies the crop via its UV transform. Apply its size
+                            // to the destination geometry without cropping those coordinates twice.
+                            checkNotNull(bridge).render(pts, content, visible.width, visible.height)
                             rendered++
                         }
                     }
@@ -309,6 +355,13 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                     if (closed) {
                         if (closingAt == 0L) closingAt = System.nanoTime()
                         if (System.nanoTime() - closingAt > 2_000_000_000L) break
+                    }
+                    if (!closed && outputSyncNeeded.getAndSet(false)) {
+                        runCatching {
+                            encoder?.setParameters(android.os.Bundle().apply {
+                                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                            })
+                        }
                     }
                     val packet = readEncoded()
                     if (packet != null && !closed) {
@@ -380,8 +433,12 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                             if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) configuration = data
                             else {
                                 val config = if (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0) configuration else byteArrayOf()
-                                return ByteBuffer.allocate(8 + config.size + data.size).order(ByteOrder.LITTLE_ENDIAN)
-                                    .putLong(info.presentationTimeUs).put(config).put(data).array()
+                                val rect = synchronized(renderedContent) { renderedContent.remove(info.presentationTimeUs) }
+                                return ByteBuffer.allocate(24 + config.size + data.size).order(ByteOrder.LITTLE_ENDIAN)
+                                    .putLong(info.presentationTimeUs)
+                                    .putInt(rect?.x ?: 0).putInt(rect?.y ?: 0)
+                                    .putInt(rect?.width ?: 0).putInt(rect?.height ?: 0)
+                                    .put(config).put(data).array()
                             }
                         }
                     } finally { enc.releaseOutputBuffer(index, false) }

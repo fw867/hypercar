@@ -20,10 +20,8 @@ internal class MainScreenFirstFrame private constructor(
     companion object {
         private val nextId = AtomicLong()
 
-        fun home(attempt: Long, projection: Long, reuse: Boolean): MainScreenFirstFrame? {
-            if (attempt <= 0) return null
-            val engineToken = RustCoreBridge.nativeVoiceKeyToken()
-            if (engineToken == 0L) return null
+        fun home(attempt: Long, engineToken: Long, projection: Long, reuse: Boolean): MainScreenFirstFrame? {
+            if (attempt <= 0 || engineToken == 0L) return null
             return MainScreenFirstFrame(attempt, engineToken, projection, if (reuse) "home_reused" else "home")
         }
     }

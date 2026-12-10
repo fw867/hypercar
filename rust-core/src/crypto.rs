@@ -181,6 +181,7 @@ type Aes128Ctr = Ctr128BE<Aes128>;
 
 /// AES-128-CTR 密钥流（未配对屏幕流路径）。计数器是标准 CTR128 大端，
 /// 且**状态跨帧连续**：同一个流的所有帧共享这一个实例，逐帧异或。
+#[derive(Clone)]
 pub struct Aes128CtrStream {
     cipher: Aes128Ctr,
 }

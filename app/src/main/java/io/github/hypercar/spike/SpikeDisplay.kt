@@ -17,13 +17,20 @@ object SpikeDisplay {
         return amStart(command).detail
     }
 
-    internal fun launcherCommand(displayId: Int, component: String, freeform: Boolean = false): String =
+    internal fun launcherCommand(
+        displayId: Int, component: String, freeform: Boolean = false, newFullscreenTask: Boolean = false,
+    ): String =
         "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " +
-            "-n ${shellQuote(component)} --display $displayId" + if (freeform) " --windowingMode 5" else ""
+            "-n ${shellQuote(component)} --display $displayId" + when {
+                newFullscreenTask -> " --windowingMode 1 -f 0x18000000"
+                freeform -> " --windowingMode 5"
+                else -> ""
+            }
 
     internal suspend fun amStartLauncherOnDisplay(
-        displayId: Int, component: String, freeform: Boolean = false, canStart: () -> Boolean = { true },
-    ): LaunchResult = amStart(launcherCommand(displayId, component, freeform), canStart)
+        displayId: Int, component: String, freeform: Boolean = false,
+        newFullscreenTask: Boolean = false, canStart: () -> Boolean = { true },
+    ): LaunchResult = amStart(launcherCommand(displayId, component, freeform, newFullscreenTask), canStart)
 
     private suspend fun amStart(command: String, canStart: () -> Boolean = { true }): LaunchResult {
         if (!ShizukuTools.isReady) return LaunchResult(false, "Shizuku 未就绪——跳过 shell 启动")

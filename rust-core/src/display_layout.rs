@@ -38,6 +38,12 @@ pub(crate) enum ProjectionArea {
 }
 
 impl ViewportProjection {
+    pub(crate) fn contains(self, rect: Rect) -> bool {
+        rect.w > 0 && rect.h > 0 && rect.x >= self.view.x && rect.y >= self.view.y &&
+            i64::from(rect.x) + i64::from(rect.w) <= i64::from(self.view.x) + i64::from(self.view.w) &&
+            i64::from(rect.y) + i64::from(rect.h) <= i64::from(self.view.y) + i64::from(self.view.h)
+    }
+
     pub(crate) fn smaller(self) -> Option<Self> {
         let (width, height) = self.canvas;
         let max_edge = width.max(height) * 3 / 4;

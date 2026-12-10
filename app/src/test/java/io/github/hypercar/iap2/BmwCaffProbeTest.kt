@@ -4,10 +4,45 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BmwCaffProbeTest {
+    @Test fun id6RetargetResetsTheSingleShotEvenWhenReturningToTheSameCar() {
+        val rounds = Id6CaffProbeRounds(281)
+        val first = checkNotNull(rounds.select(12))
+        first.poll("A", 0, false)
+        assertTrue(first.due("A", 3_000))
+        assertSame(first, rounds.select(12))
+
+        val next = checkNotNull(rounds.select(13))
+        assertTrue(first.cancelled)
+        assertFalse(next.due("B", 3_100))
+        assertFalse(next.due("B", 6_099))
+        assertTrue(next.due("B", 6_100))
+
+        val returned = checkNotNull(rounds.select(14))
+        assertTrue(next.cancelled)
+        assertNull(rounds.select(13))
+        assertFalse(returned.due("A", 6_200))
+        assertTrue(returned.due("A", 9_200))
+        assertTrue(rounds.close())
+        assertTrue(returned.cancelled)
+        assertNull(rounds.select(15))
+    }
+
     private fun BmwCaffProbe.due(peer: String?, now: Long) = poll(peer, now, false) == BmwCaffProbe.Decision.DIAL
     private val wait = BmwCaffProbe.Decision.WAIT
     private val extended = BmwCaffProbe.Decision.ENTER_CTRL_GRACE
     private val dial = BmwCaffProbe.Decision.DIAL
+
+    @Test fun lateExplicitId6TargetGetsItsOwnInboundWindowAndOnlyOneDial() {
+        val probe = BmwCaffProbe(281)
+        val bonded = setOf("FIRST", "TARGET")
+        assertNull(BmwCaffProbe.target("bmw_id6", null, "FIRST", bonded, bonded))
+        val peer = BmwCaffProbe.target("bmw_id6", "TARGET", "FIRST", bonded, bonded)
+        assertEquals("TARGET", peer)
+        assertEquals(wait, probe.poll(peer, 30_000, false))
+        assertEquals(wait, probe.poll(peer, 32_999, false))
+        assertEquals(dial, probe.poll(peer, 33_000, false))
+        assertEquals(wait, probe.poll(peer, 60_000, false))
+    }
 
     @Test fun compatibilityWaitsEightSecondsAndStopsAfterMissingSdp() {
         val probe = BmwCaffProbe(17, inboundGraceMs = 8_000L)

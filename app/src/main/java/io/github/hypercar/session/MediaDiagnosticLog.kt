@@ -83,6 +83,8 @@ internal class MediaDiagnosticLog(
                 line.startsWith("AUDIO-CLOCK: ") || line.startsWith("AAC-SELFCHECK: ") ||
                 line.startsWith("AUDIO-PACING: ") || line.startsWith("AV-CLOCK: ") ||
                 line.startsWith("AUDIO: 发包 ") ||
+                line.startsWith("CARUI-AUDIO: samples=") ||
+                line.startsWith("CARWITH-MEDIA: ") ||
                 line.startsWith("CARWITH-CHANNEL: ") || line.startsWith("CARLINK-AUDIO: ") ||
                 line.startsWith("MAIN-FIRST-FRAME: ") ||
                 line.startsWith("WIFI-RESUME: ") || line.startsWith("CAR-WIFI-RESUME: ") ||

@@ -20,7 +20,7 @@ class VideoEncodingPlanTest {
     }
 
     @Test fun realtimeAvcWinsWhenOnlyThePreferredHevcLacksCoverage() {
-        val request = VideoEncodingPlan.fit(2736, 800)
+        val request = VideoEncodingPlan.fit(2736, 800, 60)
         val attempts = request.encoderAttempts(VideoCodec.HEVC) { plan, codec ->
             setOf(when {
                 plan == request && codec == VideoCodec.H264 -> HardwareVideoSupport.GUARANTEED
@@ -34,7 +34,7 @@ class VideoEncodingPlanTest {
     }
 
     @Test fun unknownHardwareKeepsASafeRateAndPrecedesSoftware() {
-        val request = VideoEncodingPlan.fit(2736, 800)
+        val request = VideoEncodingPlan.fit(2736, 800, 60)
         val attempts = request.encoderAttempts(VideoCodec.HEVC) { plan, codec ->
             setOf(when {
                 plan.width == 1280 && codec == VideoCodec.H264 -> HardwareVideoSupport.UNKNOWN
@@ -57,7 +57,7 @@ class VideoEncodingPlanTest {
 
     @Test fun emptyPerformancePointsStillAllowTheSmallestViableHardwareAttemptBeforeSoftware() {
         val mode = HardwareVideoSupport.fromPerformancePoints(emptyList<Boolean>()) { it }
-        val request = VideoEncodingPlan.fit(2736, 800)
+        val request = VideoEncodingPlan.fit(2736, 800, 60)
         val attempts = request.encoderAttempts(VideoCodec.H264) { plan, _ ->
             if (plan.width in 960..1920) setOf(mode) else emptySet()
         }
@@ -76,7 +76,7 @@ class VideoEncodingPlanTest {
     }
 
     @Test fun carWithSelectsTheLargestSupportedCanvasAtTheReceiversActualAspectRatio() {
-        val request = VideoEncodingPlan.fit(2736, 800)
+        val request = VideoEncodingPlan.fit(2736, 800, 60)
         val mode = request.carWithSourcePlan { plan ->
             if (plan.width <= 1920 && plan.fps <= 30) HardwareVideoSupport.GUARANTEED else HardwareVideoSupport.UNSUPPORTED
         }
@@ -152,22 +152,20 @@ class VideoEncodingPlanTest {
         }
     }
 
-    @Test fun bmwUltrawideUsesNativePixelsAndDefaultsToSixtyFps() {
+    @Test fun bmwUltrawideUsesNativePixelsAndDefaultsToThirtyFps() {
         val plan = VideoEncodingPlan.fit(2736, 800)
         assertEquals(2736, plan.width)
         assertEquals(800, plan.height)
-        assertEquals(60, plan.fps)
+        assertEquals(30, plan.fps)
         val safeArea = VideoEncodingPlan.fit(2732, 794)
         assertEquals(2732, safeArea.width)
         assertEquals(794, safeArea.height)
     }
 
-    @Test fun manualLowerFrameRateKeepsNativeResolution() {
+    @Test fun manualFrameRatesKeepNativeResolution() {
         val defaultPlan = VideoEncodingPlan.fit(2732, 794)
-        val thirtyPlan = VideoEncodingPlan.fit(2732, 794, 30)
-        assertEquals(defaultPlan.width, thirtyPlan.width)
-        assertEquals(defaultPlan.height, thirtyPlan.height)
-        assertEquals(30, thirtyPlan.fps)
+        assertEquals(defaultPlan.copy(fps = 24), VideoEncodingPlan.fit(2732, 794, 24))
+        assertEquals(defaultPlan.copy(fps = 60), VideoEncodingPlan.fit(2732, 794, 60))
         assertEquals(60, VideoEncodingPlan.fit(2732, 794, 120).fps)
     }
 
@@ -177,7 +175,7 @@ class VideoEncodingPlanTest {
             val plan = VideoEncodingPlan.fit(w, h)
             assertEquals(w / 2 * 2, plan.width)
             assertEquals(h / 2 * 2, plan.height)
-            assertEquals(60, plan.fps)
+            assertEquals(30, plan.fps)
         }
     }
 

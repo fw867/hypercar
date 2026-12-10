@@ -387,6 +387,7 @@ class Iap2LinkEngine(
     private var rfcommControlPrefixDeadline = 0L
 
     private var markerDeadline: Long? = null
+    private var silentDetectDeadline: Long? = null
     private var syncDeadline: Long? = null
     private var syncEchoDeadline: Long? = null
     private var syncEchoRetries = 0
@@ -461,13 +462,14 @@ class Iap2LinkEngine(
     val isDead: Boolean get() = state == State.DEAD
 
     /** 进入协商：发 marker + 同步包（发送端=发起方）。 */
-    fun start(nowMillis: Long, passive: Boolean = false) {
+    fun start(nowMillis: Long, passive: Boolean = false, detectAfterSilenceMillis: Long? = null) {
         if (state != State.IDLE) return
         state = State.NEGOTIATING
         if (passive) {
             passiveNegotiation = true
+            silentDetectDeadline = detectAfterSilenceMillis?.let { nowMillis + it }
             lastOutputMillis = nowMillis
-            return // 对端先发探测和 SYN。收到 FF 55 再回，不主动发同步包。
+            return // 仍由车机提出 SYN，即使本轮允许在静默后补发 Detect。
         }
         appendOutput(MARKER)
         markerDeadline = nowMillis + MARKER_RESEND_MILLIS
@@ -475,6 +477,10 @@ class Iap2LinkEngine(
         syncDeadline = nowMillis + SYNC_RESEND_MILLIS
         lastOutputMillis = nowMillis
     }
+
+    private fun cancelSilentDetect() { silentDetectDeadline = null }
+
+    internal fun noteSilentDetectWritten(nowMillis: Long) { lastMarkerEchoMillis = nowMillis }
 
     fun feed(
         bytes: ByteArray,
@@ -484,6 +490,7 @@ class Iap2LinkEngine(
         eventChannel: Boolean? = null,
     ) {
         if (state == State.DEAD) return
+        if (bytes.isNotEmpty()) cancelSilentDetect()
         // RTSP TCP ordering is local to each socket. Never join one reader's partial
         // iAP2 packet to another reader's bytes, even when their commands arrive together.
         val input = if (reliableTransport && eventChannel == false) {
@@ -557,7 +564,7 @@ class Iap2LinkEngine(
 
     fun nextDeadlineMillis(): Long? {
         val keepAlive = keepAliveDeadlineMillis()
-        return listOfNotNull(markerDeadline, syncDeadline, nextRetryDeadlineMillis(), keepAlive, lincolnAckDeadline).minOrNull()
+        return listOfNotNull(markerDeadline, silentDetectDeadline, syncDeadline, nextRetryDeadlineMillis(), keepAlive, lincolnAckDeadline).minOrNull()
     }
 
     internal fun nextRetryDeadlineMillis(): Long? =
@@ -571,6 +578,10 @@ class Iap2LinkEngine(
         if (allowRetryExpiry && zeroAckGapDeadline?.let { it <= nowMillis } == true) {
             die("sequence gap on reliable link without retransmissions")
             return
+        }
+        if (silentDetectDeadline?.let { nowMillis >= it } == true) {
+            cancelSilentDetect()
+            if (state == State.NEGOTIATING) appendOutput(MARKER)
         }
         if (markerDeadline != null && markerDeadline!! <= nowMillis) {
             markerDeadline = null
@@ -895,6 +906,7 @@ class Iap2LinkEngine(
         synchronizationEcho = null
         declaredMaxOutgoing = maxOutgoing
         markerDeadline = null
+        cancelSilentDetect()
         syncDeadline = null
         syncEchoDeadline = null
         syncEchoRetries = 0
@@ -1577,6 +1589,7 @@ class Iap2LinkEngine(
         outOfOrder.clear()
         zeroAckGapDeadline = null
         markerDeadline = null
+        cancelSilentDetect()
         syncDeadline = null
         syncEchoDeadline = null
         retransmitDeadline = null

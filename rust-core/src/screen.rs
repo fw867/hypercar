@@ -43,9 +43,9 @@ use std::sync::Arc;
 pub(crate) mod keyframe;
 
 #[derive(Clone, Copy)]
-struct InstrumentWrite<'a> {
-    check: CheckedWrite<'a>,
-    first_write_budget: Duration,
+enum VideoWrite<'a> {
+    Instrument { check: CheckedWrite<'a>, first_write_budget: Duration },
+    External { check: CheckedWrite<'a> },
 }
 
 #[derive(Debug)]
@@ -128,6 +128,7 @@ pub enum ScreenCipher {
 /// 屏幕流发送器：持有 TCP 写半部（由调用方 `split_owned` 后传入）与加密形态。
 pub struct ScreenSender {
     instrument_map: bool,
+    instrument_probe: Option<(u64, i64)>,
     w: OwnedWriteHalf,
     cipher: ScreenCipher,
     /** ChaCha 帧计数（每帧自增；AES-CTR 形态不使用但照常计数，对齐参考实现）。 */
@@ -159,6 +160,7 @@ pub struct ScreenSender {
     keyframe_trace: Option<Arc<keyframe::Trace>>,
     /** 是否已发过 VideoConfig（未发前丢弃视频帧，对齐参考实现）。 */
     config_sent: bool,
+    written_header_size: Option<(u32, u32)>,
     viewport_revision: u64,
     /** 当前源参数集（配置变化和分包缓存；codec切换时清空）。 */
     last_sps: Option<Vec<u8>>,
@@ -204,6 +206,7 @@ impl ScreenSender {
             cipher,
             frame_counter: 0,
             instrument_map: false,
+            instrument_probe: None,
             width: even_width as f32,
             height: even_height as f32,
             display_target: None,
@@ -218,6 +221,7 @@ impl ScreenSender {
             bytes_since_keep_alive: 0,
             keep_alive_count: 0,
             config_sent: false,
+            written_header_size: None,
             viewport_revision: 0,
             last_sps: None,
             last_pps: None,
@@ -246,6 +250,11 @@ impl ScreenSender {
     }
 
     pub(crate) fn mark_instrument_map(&mut self) { self.instrument_map = true; }
+
+    pub(crate) fn mark_instrument_probe(&mut self, trace: u64, connection: i64) {
+        self.mark_instrument_map();
+        self.instrument_probe = Some((trace, connection));
+    }
 
     pub(crate) fn connection_id(&self) -> Option<u64> {
         self.tcp_diagnostics.as_ref().map(|(_, id)| *id)
@@ -307,12 +316,24 @@ impl ScreenSender {
         self.tcp_diagnostics=Some((pipeline,connection_id));
         self.feedback_writes=Some(writes);
     }
-    fn publish_format(&self, sps_size: Option<(u32,u32)>, header_size: Option<(u32,u32)>) {
+    fn invalidate_touch_config(&self) {
+        if let Some((pipeline, id)) = &self.tcp_diagnostics {
+            let mut p = pipeline.lock();
+            if p.viewport_revision == self.viewport_revision &&
+                p.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == *id) {
+                p.withdraw_viewport();
+                p.set_screen_config_size(None);
+            }
+        }
+    }
+
+    fn publish_format(&mut self, sps_size: Option<(u32,u32)>, header_size: Option<(u32,u32)>) {
+        self.written_header_size = header_size;
+        self.invalidate_touch_config();
         if let Some((pipeline,id)) = &self.tcp_diagnostics {
             let mut p = pipeline.lock();
             if p.viewport_revision == self.viewport_revision &&
                 p.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == *id) {
-                p.set_screen_config_size(header_size);
                 p.video_output_mode = None;
                 p.video_format = sps_size.map(|(width,height)| crate::pipeline::VideoFormat {
                     width, height, codec: self.codec.as_str()
@@ -320,6 +341,8 @@ impl ScreenSender {
             }
         }
     }
+
+    pub(crate) fn written_header_size(&self) -> Option<(u32, u32)> { self.written_header_size }
 
     pub(crate) fn set_viewport_revision(&mut self, revision: u64) {
         self.viewport_revision = revision;
@@ -489,27 +512,42 @@ impl ScreenSender {
         self.write_config(avcc,size,None).await.map(|_| ())
     }
 
-    async fn write_video_record(&mut self, bytes: &[u8], instrument: Option<InstrumentWrite<'_>>) -> std::io::Result<bool> {
-        let Some(instrument) = instrument else {
-            self.w.write_all(bytes).await?;
-            return Ok(true);
+    async fn write_video_record(&mut self, bytes: &[u8], scope: Option<VideoWrite<'_>>) -> std::io::Result<bool> {
+        let offset = match scope {
+            None => {
+                self.w.write_all(bytes).await?;
+                return Ok(true);
+            }
+            Some(VideoWrite::Instrument { check, first_write_budget }) => {
+                tokio::time::timeout(first_write_budget, checked_prefix(&self.w, bytes, check))
+                    .await.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, InstrumentFirstWriteTimeout))??
+            }
+            Some(VideoWrite::External { check }) => checked_prefix(&self.w, bytes, check).await?,
         };
-        let offset = tokio::time::timeout(instrument.first_write_budget, checked_prefix(&self.w, bytes, instrument.check))
-            .await.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, InstrumentFirstWriteTimeout))??;
         let Some(offset) = offset else { return Ok(false); };
         if offset < bytes.len() {
-            // Once a record has started, retain the old socket while the peer makes progress.
-            // The card and session permits only guard the nonblocking first write.
-            let fd = self.w.as_ref().as_raw_fd();
-            crate::screen_write::with_progress(self.w.write_all(&bytes[offset..]), || {
-                crate::tcp_diagnostics::TcpSnapshot::capture(fd, 0).acked_bytes
-            }).await?;
+            // A started record must be completed even after its source is retired.
+            if matches!(scope, Some(VideoWrite::Instrument { .. })) {
+                let fd = self.w.as_ref().as_raw_fd();
+                crate::screen_write::with_progress(self.w.write_all(&bytes[offset..]), || {
+                    crate::tcp_diagnostics::TcpSnapshot::capture(fd, 0).acked_bytes
+                }).await?;
+            } else {
+                self.w.write_all(&bytes[offset..]).await?;
+            }
         }
         Ok(true)
     }
 
-    async fn write_config(&mut self, avcc: &[u8], sps_size: Option<(u32,u32)>, instrument: Option<InstrumentWrite<'_>>)
+    async fn write_config(&mut self, avcc: &[u8], sps_size: Option<(u32,u32)>, scope: Option<VideoWrite<'_>>)
         -> std::io::Result<bool> {
+        if let Some((trace, connection)) = self.instrument_probe {
+            let (width, height) = self.size();
+            if sps_size != Some((width, height)) {
+                crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} rejected type111 config connection={connection} canvas={width}x{height} sps={sps_size:?}"));
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "probe SPS does not match its canvas"));
+            }
+        }
         let mut header = build_header(OP_CONFIG, avcc.len(), &ZERO_TS);
         header[6] = SCREEN_FLAG_ENCRYPTED;
         if self.codec == VideoCodec::Hevc {header[6]=0x1e;header[7]=1;}
@@ -521,12 +559,16 @@ impl ScreenSender {
         let mut wire = Vec::with_capacity(HEADER_LEN + avcc.len());
         wire.extend_from_slice(&header);
         wire.extend_from_slice(avcc);
-        if !self.write_video_record(&wire, instrument).await? { return Ok(false); }
+        self.invalidate_touch_config();
+        if !self.write_video_record(&wire, scope).await? { return Ok(false); }
         self.publish_format(sps_size, Some((display_w, display_h)));
         self.config_sent = true;
         self.waiting_idr = true;
         self.video_log(format_args!("config TCP written {}B codec={} header={}x{} encoder_report={}x{} sps={sps_size:?} report_matches_sps={:?} flags=0x{:02x} header_stretch=false requested_target={:?}; receiver decode/display unconfirmed",
             avcc.len(), self.codec.as_str(), display_w, display_h, self.width, self.height, sps_size.map(|s| s == self.size()), header[6], self.display_target));
+        if let Some((trace, connection)) = self.instrument_probe {
+            crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} type111 config written connection={connection} header={display_w}x{display_h} sps={sps_size:?}"));
+        }
         Ok(true)
     }
 
@@ -534,7 +576,7 @@ impl ScreenSender {
         match self.codec {VideoCodec::H264=>nal_type(nal),VideoCodec::Hevc=>crate::hevc::nal_type(nal).unwrap_or(255)}
     }
 
-    async fn update_hevc_config(&mut self,nals:&[&[u8]], instrument: Option<InstrumentWrite<'_>>)->std::io::Result<bool> {
+    async fn update_hevc_config(&mut self,nals:&[&[u8]], scope: Option<VideoWrite<'_>>)->std::io::Result<bool> {
         let get=|kind|nals.iter().copied().find(|n|crate::hevc::nal_type(n)==Some(kind));
         let (v,s,p)=(get(32),get(33),get(34));
         let changed=v.map(|n|self.last_vps.as_deref()!=Some(n)).unwrap_or(false)
@@ -552,7 +594,7 @@ impl ScreenSender {
         if !self.config_sent {
             if let (Some(v),Some(s),Some(p))=(&self.last_vps,&self.last_sps,&self.last_pps) {
                 let (config,size)=crate::hevc::build_config(v,s,p).ok_or_else(||std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid or unsupported HEVC parameter sets"))?;
-                return self.write_config(&config,Some(size),instrument).await;
+                return self.write_config(&config,Some(size),scope).await;
             }
         }
         Ok(true)
@@ -571,7 +613,12 @@ impl ScreenSender {
 
     pub(crate) async fn send_instrument_map_while(&mut self, annexb: &[u8], pts_us: u64,
         check: CheckedWrite<'_>, first_write_budget: Duration) -> std::io::Result<bool> {
-        self.send_video_access_unit(annexb, pts_us, FrameOrigin::Live, Some(InstrumentWrite { check, first_write_budget })).await
+        self.send_video_access_unit(annexb, pts_us, FrameOrigin::Live, Some(VideoWrite::Instrument { check, first_write_budget })).await
+    }
+
+    pub(crate) async fn send_external_video_while(&mut self, annexb: &[u8], pts_us: u64, origin: FrameOrigin,
+        check: CheckedWrite<'_>) -> std::io::Result<bool> {
+        self.send_video_access_unit(annexb, pts_us, origin, Some(VideoWrite::External { check })).await
     }
 
     pub async fn send_video_annexb_from(&mut self, annexb: &[u8], pts_us: u64, origin: crate::video_format::FrameOrigin) -> std::io::Result<()> {
@@ -579,7 +626,7 @@ impl ScreenSender {
     }
 
     async fn send_video_access_unit(&mut self, annexb: &[u8], pts_us: u64, origin: FrameOrigin,
-        instrument: Option<InstrumentWrite<'_>>) -> std::io::Result<bool> {
+        scope: Option<VideoWrite<'_>>) -> std::io::Result<bool> {
         self.source_frames += 1;
         self.last_source = Some(tokio::time::Instant::now());
         let owned = self.observe_owner();
@@ -603,7 +650,7 @@ impl ScreenSender {
             self.ownership_skips += 1;
             self.waiting_idr = true;
             self.last_sync_request = None;
-            return Ok(instrument.is_none());
+            return Ok(scope.is_none());
         }
         if nals.is_empty() {
             return Ok(true);
@@ -617,7 +664,7 @@ impl ScreenSender {
             if nals.iter().any(|n|crate::hevc::nal_type(n).is_none()) {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid HEVC NAL header"));
             }
-            if !self.update_hevc_config(&nals, instrument).await? { return Ok(false); }
+            if !self.update_hevc_config(&nals, scope).await? { return Ok(false); }
         }
         if self.codec == VideoCodec::H264 {
         let mut sps: Option<&[u8]> = None;
@@ -643,7 +690,7 @@ impl ScreenSender {
                 let avcc = build_avcc(s, p);
                 if !avcc.is_empty() {
                     let size = crate::h264::avcc_dimensions(&avcc);
-                    if !self.write_config(&avcc, size, instrument).await? { return Ok(false); }
+                    if !self.write_config(&avcc, size, scope).await? { return Ok(false); }
                     self.last_sps = Some(s.to_vec());
                     self.last_pps = Some(p.to_vec());
                 }
@@ -667,7 +714,6 @@ impl ScreenSender {
         let resuming = self.waiting_idr;
         if self.waiting_idr {
             self.video_log(format_args!("first IDR ready pts={pts_us}us clock={}us", crate::timing::monotonic_nanos() / 1000));
-            if instrument.is_none() { self.waiting_idr = false; }
         }
 
         // 打包「4 字节 BE 长度前缀 NAL 序列」（SPS/PPS 已经走 VideoConfig，不进帧体）
@@ -686,6 +732,7 @@ impl ScreenSender {
 
         let ntp = ntp_le_from_us(pts_us);
         // 头只能构造一次：ChaCha 的 AAD 必须是最终写出的那 128 字节
+        let mut next_aes = None;
         let (header, body) = match &mut self.cipher {
             ScreenCipher::ChaCha(key) => {
                 let mut header = build_header(OP_FRAME, plain.len() + TAG_SIZE, &ntp);
@@ -698,17 +745,22 @@ impl ScreenSender {
                 let mut header = build_header(OP_FRAME, plain.len(), &ntp);
                 if self.codec==VideoCodec::Hevc {header[5]=0x10;}
                 let mut encrypted = plain.clone();
-                stream.apply_keystream(&mut encrypted);
+                if scope.is_some() {
+                    let mut next = stream.clone();
+                    next.apply_keystream(&mut encrypted);
+                    next_aes = Some(next);
+                } else {
+                    stream.apply_keystream(&mut encrypted);
+                }
                 (header, encrypted)
             }
         };
         let mut wire = Vec::with_capacity(HEADER_LEN + body.len());
         wire.extend_from_slice(&header);
         wire.extend_from_slice(&body);
-        let next_counter = self.frame_counter.wrapping_add(1);
-        if instrument.is_none() { self.frame_counter = next_counter; }
-        if !self.write_video_record(&wire, instrument).await? { return Ok(false); }
-        self.frame_counter = next_counter;
+        if !self.write_video_record(&wire, scope).await? { return Ok(false); }
+        if let Some(next) = next_aes { self.cipher = ScreenCipher::AesCtr(next); }
+        self.frame_counter = self.frame_counter.wrapping_add(1);
         self.waiting_idr = false;
 
         if cutoff != 0 {
@@ -933,6 +985,19 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     #[tokio::test]
+    async fn screen_config_alone_cannot_enable_touch_before_the_new_picture() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        let mut sender = ScreenSender::new(client.into_split().1, ScreenCipher::ChaCha([7; 32]), 64, 48, false);
+        let pipeline = Arc::new(parking_lot::Mutex::new(crate::pipeline::Pipeline::new()));
+        sender.attach_diagnostics(pipeline.clone(), 1);
+        pipeline.lock().set_screen_config_size(Some((96, 72)));
+        sender.publish_format(Some((64, 48)), Some((64, 48)));
+        assert!(pipeline.lock().screen_config_size.is_none(), "configuration is not a presented picture");
+    }
+
+    #[tokio::test]
     async fn old_viewport_configuration_cannot_restore_touch_after_a_round_trip() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
@@ -945,11 +1010,14 @@ mod tests {
         let size = Some((64, 48));
         sender.publish_format(size, size);
         assert!(pipeline.lock().screen_config_size.is_none());
+        assert!(pipeline.lock().video_format.is_none());
         sender.set_viewport_revision(3);
         sender.reset_source();
         assert!(!sender.config_sent);
         sender.publish_format(size, size);
-        assert_eq!(pipeline.lock().screen_config_size, size);
+        assert_eq!(sender.written_header_size(), size);
+        assert!(pipeline.lock().video_format.is_some());
+        assert!(pipeline.lock().screen_config_size.is_none());
     }
 
     #[tokio::test]
@@ -985,6 +1053,81 @@ mod tests {
         body.resize(u32::from_le_bytes(header[..4].try_into().unwrap()) as usize, 0);
         peer.read_exact(&mut body).await.unwrap();
         assert!(crate::crypto::chacha_open(&key, &nonce64(0), &body, &header).is_ok());
+    }
+
+    #[tokio::test]
+    async fn external_video_revocation_before_first_byte_preserves_aes_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let key = [7; 16];
+        let iv = [0; 16];
+        let mut sender = ScreenSender::new(client.into_split().1,
+            ScreenCipher::AesCtr(Aes128CtrStream::new(&key, &iv)), 64, 48, false);
+        let idr = [0,0,1,0x67,0x42,0,0x1e,0xf4,0,0,1,0x68,0xce,0x3c,0x80,0,0,1,0x65,0x88,0x84];
+        let writes = AtomicUsize::new(0);
+        let blocked_config = |_: &mut dyn FnMut() -> std::io::Result<usize>| None;
+        assert!(!sender.send_external_video_while(&idr, 1_000, FrameOrigin::Live, &blocked_config).await.unwrap());
+        assert!(!sender.config_sent);
+
+        let block_picture = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+            match writes.fetch_add(1, Ordering::Relaxed) {
+                0 => Some(write()),
+                1 => Some(Err(std::io::ErrorKind::WouldBlock.into())),
+                _ => None,
+            }
+        };
+        assert!(!sender.send_external_video_while(&idr, 2_000, FrameOrigin::Live, &block_picture).await.unwrap());
+        assert_eq!(writes.load(Ordering::Relaxed), 3);
+        assert_eq!(sender.frame_counter, 0);
+        let mut header = [0; HEADER_LEN];
+        peer.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[4], OP_CONFIG);
+        let mut body = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
+        peer.read_exact(&mut body).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(40), peer.read_u8()).await.is_err());
+
+        assert!(sender.send_external_video_while(&idr, 3_000, FrameOrigin::Live, &|write| Some(write())).await.unwrap());
+        peer.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[4], OP_FRAME);
+        body.resize(u32::from_le_bytes(header[..4].try_into().unwrap()) as usize, 0);
+        peer.read_exact(&mut body).await.unwrap();
+        Aes128CtrStream::new(&key, &iv).apply_keystream(&mut body);
+        assert_eq!(body, [0,0,0,3,0x65,0x88,0x84]);
+    }
+
+    #[tokio::test]
+    async fn instrument_probe_rejects_a_changed_canvas_before_writing_video_config() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut sender = ScreenSender::new(client.into_split().1, ScreenCipher::ChaCha([7; 32]), 1920, 900, false);
+        sender.mark_instrument_probe(1, 2);
+
+        // The Xiaomi hardware encoder's visible SPS is 1920×900 after cropping.
+        let mut sample = vec![0,0,0,1,0x67,0x42,0x80,0x28,0xda,0x01,0xe0,0x1c,0xfe,0x79,0xa8,0x28,0x30,0x28,0x36,0x85,0x09,0xa8];
+        sample.extend_from_slice(&[0,0,1,0x68,0xce,0x3c,0x80,0,0,1,0x65,0x88,0x84]);
+        let write = |write: &mut dyn FnMut() -> std::io::Result<usize>| Some(write());
+        let budget = Duration::from_millis(750);
+        assert!(sender.send_instrument_map_while(&sample, 1_000, &write, budget).await.unwrap());
+        for opcode in [OP_CONFIG, OP_FRAME] {
+            let mut header = [0; HEADER_LEN];
+            peer.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[4], opcode);
+            let mut body = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
+            peer.read_exact(&mut body).await.unwrap();
+            if opcode == OP_CONFIG {
+                assert_eq!(f32::from_le_bytes(header[16..20].try_into().unwrap()), 1920.0);
+                assert_eq!(f32::from_le_bytes(header[20..24].try_into().unwrap()), 900.0);
+                assert_eq!(crate::h264::avcc_dimensions(&body), Some((1920, 900)));
+            }
+        }
+
+        let changed = [0,0,1,0x67,0x42,0,0x1e,0xf4,0,0,1,0x68,0xce,0x3c,0x80,0,0,1,0x41,0x88,0x84];
+        let error = sender.send_instrument_map_while(&changed, 2_000, &write, budget).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(tokio::time::timeout(Duration::from_millis(40), peer.read_u8()).await.is_err());
     }
 
     #[tokio::test]
