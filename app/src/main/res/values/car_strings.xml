@@ -26,6 +26,8 @@
     <string name="car_duration_hours_minutes">%1$d h %2$d min</string>
     <string name="car_duration_minutes">%1$d min</string>
     <string name="car_switch_music_source">Switch music source</string>
+    <string name="car_open_in_music_card">Open in music card</string>
+    <string name="car_expand_projected_app">Expand projected app</string>
     <string name="car_playing">Playing</string>
     <string name="car_music_idle">Play something you like</string>
     <string name="car_select_track">Choose a track</string>

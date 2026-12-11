@@ -26,6 +26,8 @@
     <string name="car_duration_hours_minutes">%1$d小时%2$d分</string>
     <string name="car_duration_minutes">%1$d分钟</string>
     <string name="car_switch_music_source">切换音乐来源</string>
+    <string name="car_open_in_music_card">在音乐卡片中打开</string>
+    <string name="car_expand_projected_app">放大投屏应用</string>
     <string name="car_playing">正在播放</string>
     <string name="car_music_idle">听点喜欢的</string>
     <string name="car_select_track">选择一首音乐</string>

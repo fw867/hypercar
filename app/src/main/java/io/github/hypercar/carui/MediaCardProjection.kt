@@ -2,6 +2,7 @@ package io.github.hypercar.carui
 
 import android.content.Context
 import android.graphics.SurfaceTexture
+import android.media.session.MediaSession
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.Surface
@@ -13,6 +14,7 @@ import io.github.hypercar.spike.SpikeDisplay
 import io.github.hypercar.spike.SpikeShell
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,17 +23,23 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** Projects one application task onto the full-sized pane. */
-internal class MediaCardProjection(context: Context, private val packageName: String, private val dialer: String?) {
+/** Projects one application task into the chosen car UI pane. */
+internal class MediaCardProjection(
+    context: Context, private val packageName: String, private val dialer: String?,
+    private val receiverSession: Long? = null,
+) {
     private val app = context.applicationContext
     private val size = PhoneProjectionSize.read(context)
     val error = MutableStateFlow<Int?>(null)
     val windowViewport = MutableStateFlow<WindowViewport?>(null)
     private val shortVideo = ShortVideoApps.isSupported(packageName)
-    private val customApp = packageName != dialer && !shortVideo && !MusicApps.isKnownPlayer(packageName)
+    val isMusicPlayer = MusicApps.isKnownPlayer(packageName)
+    private val customApp = packageName != dialer && !shortVideo && !isMusicPlayer
     val stabilizeExpandedWindow = customApp || shortVideo
+    private val views = ProjectionViewBindings<SurfaceTexture>(::hide)
+    private val surfaceHandoff = ProjectionSurfaceHandoff<SurfaceTexture>(SurfaceTexture::release)
 
-    private val input = ProjectionSurfaceInput<Request> { id, frame, downTime ->
+    private val input = ProjectionSurfaceInput<Request>(active = ::sessionCurrent) { id, frame, downTime ->
         val event = frame.obtain(downTime, SystemClock.uptimeMillis())
         try {
             val target = display?.takeIf { it.id == id }
@@ -39,33 +47,57 @@ internal class MediaCardProjection(context: Context, private val packageName: St
         } finally { event.recycle() }
     }
     private val desired get() = input.desired
-    private enum class CloseReason { UserDismissed, ViewDisposed }
+    private enum class CloseReason { UserDismissed, MusicCardDismissed, ViewDisposed }
     @Volatile private var closeReason: CloseReason? = null
+    @Volatile private var usedMusicCard = false
     private val closed get() = closeReason != null
-    private val endProjectedTask get() = closeReason == CloseReason.UserDismissed && shortVideo
     @Volatile private var attachment: Attachment? = null
     @Volatile private var display: SpikeShell.MediaCardDisplay? = null
     private val displayId get() = display?.id ?: -1
     private val changes = Mutex()
     private var displayLease: MediaCardHandoffs.Lease? = null
     private var tasksBeforeLaunch: List<MediaTaskWindow.Task>? = null
+    @Volatile private var projectedPlayback: ProjectedPlayback<MediaSession.Token>? = null
+    private var playbackObservation: Job? = null
     private var window = MediaCardWindowState()
     private var weChatTabletFailed = false
 
     private data class Request(
         val texture: SurfaceTexture, val size: PhoneProjectionSize, val expanded: Boolean,
-        val viewWidth: Int, val viewHeight: Int,
+        val viewWidth: Int, val viewHeight: Int, val inMusicCard: Boolean,
     )
-    data class WindowViewport(val size: PhoneProjectionSize, val region: ProjectionRegion?, val fit: Boolean)
+    // Each attachment publishes its own mapping, including two successive surfaces of equal size.
+    class WindowViewport(
+        val size: PhoneProjectionSize, val region: ProjectionRegion?, private val fit: Boolean,
+        val watchRegion: Boolean = false,
+    ) {
+        fun withRegion(region: ProjectionRegion) = WindowViewport(size, region, fit, watchRegion)
+
+        fun fitRegion(width: Int, height: Int): ProjectionRegion? = if (fit ||
+            region != null && (region.width != size.width || region.height != size.height)) {
+            val source = region?.let { size.copy(width = it.width, height = it.height) } ?: size
+            source.fitRegion(width, height)
+        } else null
+    }
     private data class Attachment(
         val request: Request, val surface: Surface, val displayId: Int, val viewport: WindowViewport,
     )
 
-    fun show(texture: SurfaceTexture, viewWidth: Int, viewHeight: Int) {
-        if (closed || viewWidth <= 0 || viewHeight <= 0) return
-        val viewport = size.expanded(viewWidth, viewHeight)
-        val request = Request(texture, viewport, viewport.width > viewport.height, viewWidth, viewHeight)
-        if (!input.replace(request)) return
+    fun bindView() = views.bind()
+
+    fun preparePaneHandoff() {
+        attachment?.takeIf { isCurrent(it.request) }?.let { surfaceHandoff.prepare(it.request.texture) }
+    }
+
+    fun retainTextureOnDestroy(texture: SurfaceTexture) = surfaceHandoff.retainOnDestroy(texture)
+
+    fun show(texture: SurfaceTexture, viewWidth: Int, viewHeight: Int, inMusicCard: Boolean): Boolean {
+        if (closed || viewWidth <= 0 || viewHeight <= 0) return false
+        val viewport = if (inMusicCard) size.musicCard(viewWidth, viewHeight) else size.expanded(viewWidth, viewHeight)
+        val request = Request(texture, viewport, !inMusicCard && viewport.width > viewport.height,
+            viewWidth, viewHeight, inMusicCard)
+        if (!input.replace(request)) return false
+        if (inMusicCard) usedMusicCard = true
         windowViewport.value = null
         error.value = null
         scope.launch {
@@ -73,38 +105,48 @@ internal class MediaCardProjection(context: Context, private val packageName: St
                 if (!isCurrent(request)) return@withLock
                 val surface = runCatching { Surface(texture) }.getOrNull()
                 if (surface == null) {
-                    if (isCurrent(request)) error.value = R.string.car_projection_create_failed
+                    if (isCurrent(request)) {
+                        error.value = R.string.car_projection_create_failed
+                        releaseDisplay()
+                    }
                     return@withLock
                 }
                 var attached = false
                 try {
                     if (display?.owner?.asBinder()?.isBinderAlive == false) releaseDisplay()
-                    if (displayId > 0 && customApp && request.expanded != (window.shortVideo != null)) {
-                        // Changing an occupied custom-app display between window modes can restart its task.
-                        releaseDisplay()
-                    }
                     if (displayId > 0 && !request.expanded && !window.collapse(displayId)) {
-                        HyperCarRepo.log("VIDEO-CARD: package=$packageName display=$displayId rebuilding for portrait viewport")
+                        if (!isCurrent(request)) return@withLock
+                        HyperCarRepo.log("VIDEO-CARD: package=$packageName display=$displayId rebuilding for compact viewport")
                         releaseDisplay()
                     }
                     if (!isCurrent(request)) return@withLock
                     val target = display
                     if (target != null) {
                         if (!isCurrent(request)) return@withLock
-                        val reuseSize = if (window.weChatTablet) PhoneProjectionSize.WECHAT_TABLET else viewport
+                        // Keep the task and display during the handoff, while sizing the new surface to its pane.
+                        val reuseSize = if (request.expanded && window.weChatTablet) PhoneProjectionSize.WECHAT_TABLET else viewport
                         texture.setDefaultBufferSize(reuseSize.width, reuseSize.height)
                         val updated = runCatching { target.owner.updateDisplaySurface(
                             target.id, surface, reuseSize.width, reuseSize.height, reuseSize.dpi,
                         ).startsWith("OK") }.getOrDefault(false)
-                        if (updated && (window.weChatTablet || applyWindowMode(request)) && isCurrent(request)) {
-                            attachment?.surface?.release()
-                            val output = WindowViewport(reuseSize, window.projectedRegion, window.weChatTablet)
-                            attachment = Attachment(request, surface, target.id, output)
-                            attached = true
-                            markWindowReady(request, output)
-                            HyperCarRepo.log("VIDEO-CARD: package=$packageName surface reattached display=$displayId size=${reuseSize.width}x${reuseSize.height} dpi=${reuseSize.dpi}")
-                            return@withLock
+                        if (updated) {
+                            surfaceHandoff.finish()
+                            val landscapeReady = applyWindowMode(request)
+                            if (!isCurrent(request)) return@withLock
+                            // If the app refuses the new bounds, fit the existing window and keep playback alive.
+                            val output = outputViewport(request, target, reuseSize, fitWindow = !landscapeReady,
+                                checkExpandedBounds = true)
+                            if (isCurrent(request)) {
+                                attachment?.surface?.release()
+                                attachment = Attachment(request, surface, target.id, output)
+                                attached = true
+                                markWindowReady(request, target, output)
+                                HyperCarRepo.log("VIDEO-CARD: package=$packageName surface reattached display=$displayId " +
+                                    "size=${reuseSize.width}x${reuseSize.height} dpi=${reuseSize.dpi} musicCard=${request.inMusicCard} region=${output.region}")
+                                return@withLock
+                            }
                         }
+                        if (!isCurrent(request)) return@withLock
                         releaseDisplay()
                     }
                     if (isCurrent(request)) attached = open(request, surface)
@@ -113,6 +155,7 @@ internal class MediaCardProjection(context: Context, private val packageName: St
                 }
             }
         }
+        return true
     }
 
     private suspend fun open(request: Request, surface: Surface): Boolean {
@@ -156,6 +199,7 @@ internal class MediaCardProjection(context: Context, private val packageName: St
             if (!weChatTablet && isCurrent(request)) error.value = R.string.car_projection_task_failed
             return false
         }
+        val previousTokens = MusicBridge.projectedTokens(app, packageName)?.toSet()
         if (!isCurrent(request)) return false
         request.texture.setDefaultBufferSize(viewport.width, viewport.height)
         // Leave Android's task migration enabled if the display owner dies or cleanup cannot run.
@@ -209,11 +253,23 @@ internal class MediaCardProjection(context: Context, private val packageName: St
                 result = launchApp()
                 confirmed = result.ok && confirmApp()
             }
-            launched = confirmed && windowUsable && active()
-            if (launched) {
-                val output = WindowViewport(viewport, window.projectedRegion, weChatTablet)
+            val output = if (confirmed && windowUsable && active()) outputViewport(request, created, viewport) else null
+            if (output != null && active()) {
+                if (previousTokens != null) {
+                    val current = MediaTaskWindow.snapshot { ShizukuTools.exec(it, 2_000, ::active) }
+                    val task = current?.let { MediaTaskWindow.exclusiveProjectedTask(it, id, packageName) }
+                    if (task != null && active()) {
+                        val reused = previous.filter { it.involves(packageName) }.singleOrNull()
+                            ?.let { it.id == task.id && it.belongsTo(packageName) } == true
+                        projectedPlayback = ProjectedPlayback(task.id, reused, previousTokens).also { playback ->
+                            MusicBridge.projectedTokens(app, packageName)?.let { playback.observe(task.id, it) }
+                        }
+                    }
+                }
+                if (!active()) return false
                 attachment = Attachment(request, surface, id, output)
-                markWindowReady(request, output)
+                launched = true
+                markWindowReady(request, created, output)
             } else if (!weChatTablet && isCurrent(request)) {
                 error.value = when {
                     confirmed && customApp -> R.string.car_projection_landscape_failed
@@ -228,15 +284,16 @@ internal class MediaCardProjection(context: Context, private val packageName: St
         }
     }
 
-    fun hide(texture: SurfaceTexture) {
+    private fun hide(texture: SurfaceTexture) {
         if (desired?.texture === texture) {
             input.replace(null)
             windowViewport.value = null
         }
+        if (closed || surfaceHandoff.isPending(texture)) return
         scope.launch {
             changes.withLock {
                 val old = attachment?.takeIf { it.request.texture === texture } ?: return@withLock
-                if (desired?.texture === texture) return@withLock
+                if (closed || desired?.texture === texture) return@withLock
                 runCatching { display?.owner?.updateDisplaySurface(old.displayId, null, 0, 0, 0) }
                 attachment = null
                 old.surface.release()
@@ -245,6 +302,8 @@ internal class MediaCardProjection(context: Context, private val packageName: St
     }
 
     fun dismiss() = close(CloseReason.UserDismissed)
+
+    fun dismissMusicCard() = close(CloseReason.MusicCardDismissed)
 
     fun dispose() = close(CloseReason.ViewDisposed)
 
@@ -256,37 +315,94 @@ internal class MediaCardProjection(context: Context, private val packageName: St
         scope.launch { changes.withLock { releaseDisplay() } }
     }
 
-    fun touch(texture: SurfaceTexture, event: MotionEvent, viewWidth: Int, viewHeight: Int) {
+    fun touch(texture: SurfaceTexture, event: MotionEvent, viewWidth: Int, viewHeight: Int, applied: WindowViewport?) {
         val display = attachment?.takeIf { isCurrent(it.request) && it.request.texture === texture } ?: return
         if (!allowsInteraction(CarReceiverUi.state.value.limits)) {
             cancelTouch()
             return
         }
         val viewport = display.viewport
-        val fitted = if (viewport.fit && viewWidth > 0 && viewHeight > 0) {
-            if (windowViewport.value !== viewport) return
-            viewport.size.fitRegion(viewWidth, viewHeight)
-        } else null
+        if (applied !== viewport || windowViewport.value !== viewport ||
+            viewWidth != display.request.viewWidth || viewHeight != display.request.viewHeight) return
+        val fitted = viewport.fitRegion(viewWidth, viewHeight)
         if (event.actionMasked == MotionEvent.ACTION_DOWN && fitted?.contains(event.x, event.y) == false) {
             cancelTouch()
             return
         }
         val frame = CarTouchFrame.fromView(event, viewWidth, viewHeight, viewport.size.width, viewport.size.height,
             viewport.region, fitted) ?: return
-        input.touch(display.request, display.displayId, frame, event.downTime)
+        if (input.touch(display.request, display.displayId, frame, event.downTime) && frame.masked == MotionEvent.ACTION_UP) {
+            observePlaybackAfterTouch(display)
+        }
+    }
+
+    private fun observePlaybackAfterTouch(view: Attachment) {
+        val playback = projectedPlayback?.takeIf { it.needsObservation } ?: return
+        if (playbackObservation?.isActive == true) return
+        playbackObservation = scope.launch {
+            // A player may publish its MediaSession only after a projected play control is used.
+            delay(350)
+            changes.withLock {
+                fun active() = isCurrent(view.request) && projectedPlayback === playback && displayId == view.displayId
+                if (!active()) return@withLock
+                val tasks = MediaTaskWindow.snapshot { ShizukuTools.exec(it, 2_000, ::active) } ?: return@withLock
+                val task = MediaTaskWindow.exclusiveProjectedTask(tasks, view.displayId, packageName) ?: return@withLock
+                val tokens = MusicBridge.projectedTokens(app, packageName) ?: return@withLock
+                if (active()) playback.observe(task.id, tokens)
+            }
+        }
+    }
+
+    fun readyViewport(texture: SurfaceTexture?, viewport: WindowViewport?): WindowViewport? {
+        val current = attachment ?: return null
+        return viewport?.takeIf { current.viewport === it && windowViewport.value === it &&
+            current.request.texture === texture && isCurrent(current.request) }
     }
 
     fun allowsInteraction(limits: UiLimits) = limits.allowsProjection(packageName, dialer)
 
     fun cancelTouch() = input.cancel()
 
-    private fun isCurrent(request: Request) = !closed && desired === request
+    private fun sessionCurrent() = receiverSession == null || CarReceiverUi.state.value.session == receiverSession
 
-    private suspend fun markWindowReady(request: Request, viewport: WindowViewport) {
-        withContext(Dispatchers.Main.immediate) {
-            if (isCurrent(request)) {
-                windowViewport.value = viewport
-            }
+    private fun isCurrent(request: Request) = !closed && desired === request && sessionCurrent()
+
+    private suspend fun outputViewport(
+        request: Request, target: SpikeShell.MediaCardDisplay, size: PhoneProjectionSize,
+        fitWindow: Boolean = false, checkExpandedBounds: Boolean = false,
+    ): WindowViewport {
+        val measureWindow = request.inMusicCard || fitWindow ||
+            checkExpandedBounds && request.expanded && !window.weChatTablet && window.projectedRegion == null
+        val measured = if (measureWindow) {
+            MediaTaskWindow.projectedAppRegion(target.id, packageName, size, stillOpen = {
+                isCurrent(request) && display === target && target.owner.asBinder().isBinderAlive
+            })
+        } else null
+        return WindowViewport(size, measured ?: window.projectedRegion,
+            fit = window.weChatTablet || request.inMusicCard || fitWindow, watchRegion = measureWindow)
+    }
+
+    private suspend fun markWindowReady(request: Request, target: SpikeShell.MediaCardDisplay, viewport: WindowViewport) {
+        fun active() = isCurrent(request) && display === target && attachment?.request === request &&
+            target.owner.asBinder().isBinderAlive
+        withContext(Dispatchers.Main.immediate) { if (active()) windowViewport.value = viewport }
+        if (!viewport.watchRegion || !active()) return
+        scope.launch {
+            MediaTaskWindow.watchProjectedAppRegion(target.id, packageName, viewport.size, viewport.region, ::active,
+                onChange = { region ->
+                    changes.withLock {
+                        withContext(Dispatchers.Main.immediate) {
+                            val current = attachment
+                            if (current != null && active()) {
+                                // An ongoing gesture still uses the old coordinate transform.
+                                input.cancel()
+                                val next = current.viewport.withRegion(region)
+                                attachment = current.copy(viewport = next)
+                                windowViewport.value = next
+                            }
+                        }
+                    }
+                })
         }
     }
 
@@ -312,8 +428,9 @@ internal class MediaCardProjection(context: Context, private val packageName: St
 
     private suspend fun applyWindowMode(request: Request): Boolean {
         if (!isCurrent(request) || !request.expanded) return true
-        if (shortVideo && window.shortVideo == null && !prepareExpandedWindow(request)) return false
+        if (stabilizeExpandedWindow && window.shortVideo == null && !prepareExpandedWindow(request)) return false
         if (!isCurrent(request)) return false
+        if (window.weChatTablet) return true
         if (customApp) {
             val target = display ?: return false
             val viewport = request.size
@@ -344,47 +461,75 @@ internal class MediaCardProjection(context: Context, private val packageName: St
         val lease = checkNotNull(displayLease)
         lease.retireIfHidden = null
         val previous = tasksBeforeLaunch
+        val playback = projectedPlayback
         val fullscreen = window.needsFullscreenReset
-        val moveTasksBeforeReset = window.customFreeform
-        val closeTasks = endProjectedTask
-        val orientation = window.shortVideo?.restoreIgnoreOrientation?.takeUnless { closeTasks }
-        val expectedDestinations = mutableMapOf<Int, Int?>()
         val pkg = packageName
+        val closeMusicCard = closeReason == CloseReason.MusicCardDismissed ||
+            closeReason == CloseReason.UserDismissed && usedMusicCard
+        // The ordinary music card still controls this player after its projected UI closes.
+        val finishCardTasks = closeMusicCard && !(closeReason == CloseReason.MusicCardDismissed && isMusicPlayer)
+        val closeTasks = closeReason == CloseReason.UserDismissed && shortVideo && !closeMusicCard
+        val orientation = window.shortVideo?.restoreIgnoreOrientation?.takeUnless { closeTasks || finishCardTasks }
+        val moveTasksBeforeReset = window.customFreeform || closeMusicCard
+        val expectedDestinations = mutableMapOf<Int, Int?>()
+        val shell: suspend (String) -> ExecResult = { command ->
+            ShizukuTools.exec(command, 2_000) { target.owner.asBinder().isBinderAlive }
+        }
+        var pauseChecked = false
         val cleanup = MediaCardRelease(
             ownerAlive = { target.owner.asBinder().isBinderAlive },
             restore = {
+                if (finishCardTasks && playback != null && !pauseChecked && sessionCurrent()) {
+                    pauseChecked = true
+                    val tasks = MediaTaskWindow.snapshot(shell)
+                    val task = tasks?.let { MediaTaskWindow.exclusiveProjectedTask(it, target.id, pkg, requireVisible = false) }
+                    if (task != null) {
+                        MusicBridge.pauseProjectedPlayback(app, pkg, task.id, playback) {
+                            sessionCurrent() && target.owner.asBinder().isBinderAlive
+                        }
+                    }
+                }
                 MediaTaskWindow.restoreBeforeRelease(
                     target.id, pkg, previous, fullscreen, orientation, closeTasks, expectedDestinations,
                     reportWindow = { HyperCarRepo.log("VIDEO-CARD: package=$pkg restored window differs: $it") },
                     moveTasksBeforeReset = moveTasksBeforeReset,
-                ) { command ->
-                    ShizukuTools.exec(command, 2_000) { target.owner.asBinder().isBinderAlive }
-                }
+                    keepNewTasksOnDisplay = closeMusicCard, exec = shell,
+                )
             },
-            release = { target.owner.releaseDisplayById(target.id).startsWith("OK") },
+            release = {
+                val released = if (finishCardTasks) MediaTaskWindow.closeMusicCard(target.id, pkg, previous,
+                    closeOnRemoval = { target.owner.closeMediaCardDisplay(target.id) },
+                    releaseDisplay = { target.owner.releaseDisplayById(target.id) },
+                    report = { HyperCarRepo.log("VIDEO-CARD: package=$pkg display=${target.id} close $it") },
+                    exec = shell,
+                ) else target.owner.releaseDisplayById(target.id).startsWith("OK")
+                if (released) HyperCarRepo.log("VIDEO-CARD: package=$pkg display=${target.id} released")
+                released
+            },
         )
         display = null
         displayLease = null
         tasksBeforeLaunch = null
+        projectedPlayback = null
         window = MediaCardWindowState()
         val surface = attachment?.surface
         attachment = null
         try {
-            if (cleanup.attempt()) {
-                handoffs.finish(pkg, lease)
-            } else {
+            if (!handoffs.cleanUp(pkg, lease, cleanup::attempt)) {
                 HyperCarRepo.log("VIDEO-CARD: package=$pkg display=${target.id} cleanup pending")
                 scope.launch {
                     var retryMs = 500L
                     do {
                         delay(retryMs)
                         retryMs = (retryMs * 2).coerceAtMost(10_000L)
-                    } while (!cleanup.attempt())
-                    handoffs.finish(pkg, lease)
+                    } while (!handoffs.cleanUp(pkg, lease, cleanup::attempt))
                     HyperCarRepo.log("VIDEO-CARD: package=$pkg display=${target.id} cleanup finished")
                 }
             }
-        } finally { surface?.release() }
+        } finally {
+            surface?.release()
+            surfaceHandoff.finish()
+        }
     }
 
     private companion object {
@@ -398,12 +543,13 @@ internal class MediaCardHandoffs {
     class Lease {
         @Volatile var ownerAlive: (() -> Boolean)? = null
         @Volatile var retireIfHidden: (() -> Unit)? = null
+        var cleaning = false
     }
     private val leases = mutableMapOf<String, Lease>()
 
     @Synchronized fun tryAcquire(packageName: String): Lease? {
         val held = leases[packageName]
-        if (held != null && held.ownerAlive?.invoke() != false) {
+        if (held != null && (held.cleaning || held.ownerAlive?.invoke() != false)) {
             held.retireIfHidden?.invoke()
             return null
         }
@@ -413,19 +559,38 @@ internal class MediaCardHandoffs {
     @Synchronized fun finish(packageName: String, lease: Lease) {
         if (leases[packageName] === lease) leases.remove(packageName)
     }
+
+    suspend fun cleanUp(packageName: String, lease: Lease, attempt: suspend () -> Boolean): Boolean {
+        synchronized(this) {
+            if (leases[packageName] !== lease) return true
+            if (lease.cleaning) return false
+            lease.cleaning = true
+        }
+        var done = false
+        try {
+            done = attempt()
+            return done
+        } finally {
+            synchronized(this) {
+                lease.cleaning = false
+                if (done) finish(packageName, lease)
+            }
+        }
+    }
 }
 
 /** Each retired display keeps its creating service and task snapshot until release is acknowledged. */
 internal class MediaCardRelease(
     private val ownerAlive: () -> Boolean,
     private val restore: suspend () -> Boolean,
-    private val release: () -> Boolean,
+    private val release: suspend () -> Boolean,
 ) {
     private var restored = false
 
     suspend fun attempt(): Boolean {
         if (!ownerAlive()) return true
         if (!restored) restored = runCatching { restore() }.getOrDefault(false)
-        return !ownerAlive() || (restored && runCatching { release() }.getOrDefault(false))
+        if (!ownerAlive()) return true
+        return restored && runCatching { release() }.getOrDefault(false)
     }
 }

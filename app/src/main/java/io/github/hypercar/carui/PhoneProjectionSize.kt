@@ -27,6 +27,18 @@ internal data class PhoneProjectionSize(val width: Int, val height: Int, val dpi
         return PhoneProjectionSize(width, height, minOf(dpi, tabletDpi))
     }
 
+    fun musicCard(width: Int, height: Int): PhoneProjectionSize {
+        // Keep phone controls readable on a small card without requesting tablet UI.
+        val minimumDensity = minOf(dpi, 120)
+        val minimumShortSide = 360 * minimumDensity / 160.0
+        val scale = maxOf(1.0, minimumShortSide / minOf(width, height))
+            .coerceAtMost(2048.0 / maxOf(width, height))
+        val w = (width * scale).roundToInt().coerceAtLeast(1)
+        val h = (height * scale).roundToInt().coerceAtLeast(1)
+        val cardDpi = (minOf(w, h) * 160 / 360).coerceIn(minimumDensity, dpi)
+        return PhoneProjectionSize(w, h, cardDpi)
+    }
+
     companion object {
         val WECHAT_TABLET = PhoneProjectionSize(3584, 1800, 400)
 

@@ -247,13 +247,9 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    SettingsPage.Developer -> GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
-                        SwitchRow(
-                            title = stringResource(R.string.phone_bmw_instrument_probe),
-                            subtitle = stringResource(R.string.phone_bmw_instrument_probe_hint),
-                            checked = remember(SettingsRevision.value) { SettingsStore.bmwInstrumentProbe },
-                            onCheckedChange = { SettingsStore.bmwInstrumentProbe = it },
-                        )
+                    SettingsPage.Developer -> GlassPanel(contentPadding = PaddingValues(16.dp)) {
+                        Text(stringResource(R.string.phone_no_developer_options), color = TextSecondary,
+                            style = MaterialTheme.typography.bodyMedium)
                     }
                     SettingsPage.HeadUnitPicker -> Unit
                 }

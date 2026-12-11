@@ -146,9 +146,10 @@ object MapPreview {
     internal fun releaseInstrumentMapWrite(stamp: Long) = instrumentMap.release(stamp)
 
     /** Encoder thread. Reject pixels if the map output changed while capture was in flight. */
-    internal fun clusterMap(binding: InstrumentMapSource.Binding, w: Int, h: Int): android.graphics.Bitmap? {
+    internal fun clusterMap(binding: InstrumentMapSource.Binding, w: Int, h: Int, fillBackground: Boolean): android.graphics.Bitmap? {
         if (currentInstrumentMap() !== binding) return null
-        val image = SpikeShell.captureInstrumentMap(binding.displayId, binding.width, binding.height, w, h) ?: return null
+        val image = SpikeShell.captureInstrumentMap(binding.displayId, binding.width, binding.height, w, h, fillBackground)
+            ?: return null
         if (currentInstrumentMap() === binding) return image
         image.recycle()
         return null

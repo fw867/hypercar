@@ -38,6 +38,61 @@ class MediaTaskWindowTest {
         assertFalse(usable(appWindow(8, "[0,0][12,1800]")))
     }
 
+    @Test fun musicCardUsesTheStableInputRegionOfItsOwnVisibleAppWindow() = runTest {
+        val size = PhoneProjectionSize(450, 690, 200)
+        var inputReads = 0
+        val crop = MediaTaskWindow.projectedAppRegion(8, "player", size, { true }) { command ->
+            ExecResult(0, when (command) {
+                "dumpsys window 'player'" -> appWindow(0, "[0,0][450,690]") + "\n" +
+                    appWindow(8, "[45,25][405,665]").replace("abcd", "cdef")
+                "dumpsys input | grep -F 'name=cdef player/'" -> {
+                    val frame = if (++inputReads == 1) "[0,0][450,690]" else "[45,25][405,665]"
+                    "name=cdef player/.UI, id=41, displayId=8, frame=$frame, globalScale=1"
+                }
+                else -> error(command)
+            }, "")
+        }
+        assertEquals(ProjectionRegion(45, 25, 405, 665), crop)
+        assertEquals(3, inputReads)
+    }
+
+    @Test fun musicCardDiscardsBoundsWhenTheSurfaceIsRetiredDuringTheirRead() = runTest {
+        var active = true
+        assertNull(MediaTaskWindow.projectedAppRegion(8, "player", PhoneProjectionSize(450, 690, 200), { active }) { command ->
+            assertEquals("dumpsys window 'player'", command)
+            active = false
+            ExecResult(0, appWindow(8, "[0,0][450,690]"), "")
+        })
+    }
+
+    @Test fun attachedMusicCardAdoptsLateStableBoundsAndDropsReadFromRetiredSurface() = runTest {
+        val size = PhoneProjectionSize(450, 690, 200)
+        val original = ProjectionRegion(0, 0, 450, 690)
+        val updated = mutableListOf<ProjectionRegion>()
+        var reads = 0
+        var active = true
+        MediaTaskWindow.watchProjectedAppRegion(8, "player", size, original, { active }, { updated += it }) { command ->
+            val result = when (command) {
+                "dumpsys window 'player'" -> appWindow(8, "[0,0][450,690]")
+                "dumpsys input | grep -F 'name=abcd player/'" -> {
+                    val frame = when (++reads) {
+                        1 -> "[0,0][450,690]"
+                        2 -> "[25,0][425,690]"
+                        3, 4 -> "[45,25][405,665]"
+                        5 -> "[0,0][450,690]"
+                        6 -> { active = false; "[0,0][450,690]" }
+                        else -> error("read after pane was replaced")
+                    }
+                    "name=abcd player/.UI, id=41, displayId=8, frame=$frame, globalScale=1"
+                }
+                else -> error(command)
+            }
+            ExecResult(0, result, "")
+        }
+        assertEquals(listOf(ProjectionRegion(45, 25, 405, 665)), updated)
+        assertEquals(6, reads)
+    }
+
     @Test fun tabletReadinessUsesOnlyTheCurrentProjectionAndStillTimesOutWithoutAWindow() = runTest {
         val tablet = PhoneProjectionSize.WECHAT_TABLET
         val left = appWindow(8, "[0,0][1075,1800]")
@@ -321,6 +376,36 @@ class MediaTaskWindowTest {
         assertNotNull(handoffs.tryAcquire("player"))
     }
 
+    @Test fun inFlightCleanupKeepsTheSamePackageBlockedEvenIfItsDisplayOwnerDies() = runTest {
+        val handoffs = MediaCardHandoffs()
+        val old = handoffs.tryAcquire("player")!!
+        var alive = true
+        old.ownerAlive = { alive }
+        assertTrue(handoffs.cleanUp("player", old) {
+            alive = false
+            assertNull(handoffs.tryAcquire("player"))
+            assertNotNull(handoffs.tryAcquire("map"))
+            true
+        })
+        val reopened = handoffs.tryAcquire("player")!!
+        assertTrue(handoffs.cleanUp("player", old) { error("retired cleanup ran after reopening") })
+        assertNull(handoffs.tryAcquire("player"))
+        handoffs.finish("player", reopened)
+    }
+
+    @Test fun restoresTasksBeforeReleasingTheirDisplay() = runTest {
+        val events = mutableListOf<String>()
+        val release = MediaCardRelease({ true }, {
+            events += "task"
+            true
+        }, {
+            events += "display"
+            true
+        })
+        assertTrue(release.attempt())
+        assertEquals(listOf("task", "display"), events)
+    }
+
     @Test fun aSecondVisibleCardCanRequestHandoffFromAHiddenOwner() {
         val handoffs = MediaCardHandoffs()
         val first = handoffs.tryAcquire("dialer")!!
@@ -499,6 +584,126 @@ class MediaTaskWindowTest {
             MediaTaskWindow.releaseCommands(previous, current, 8, "com.ss.android.ugc.aweme", closeProjectedTasks = true))
         assertEquals(listOf("am display move-stack 42 0"),
             MediaTaskWindow.releaseCommands(previous, current, 8, "com.ss.android.ugc.aweme"))
+    }
+
+    @Test fun closingMusicCardRestoresTheOriginalTaskBeforeFinishingOnlyOnItsDisplay() = runTest {
+        var moved = false
+        val commands = mutableListOf<String>()
+        val projected = "RootTask id=81 displayId=8\n  taskId=82: player/.Card bounds=[0,0][1,1] visible=true topActivity=ComponentInfo{player/.Card}"
+        val phone = "RootTask id=19 displayId=0\n  taskId=99: player/.Other bounds=[0,0][1,1] visible=false"
+        fun tasks() = listOf(stacks(if (moved) 2 else 8), projected, phone).joinToString("\n")
+        val shell: suspend (String) -> ExecResult = { command ->
+            commands += command
+            when (command) {
+                "am stack list" -> ExecResult(0, tasks(), "")
+                "am display move-stack 42 2" -> { moved = true; ExecResult(0, "", "") }
+                else -> error(command)
+            }
+        }
+        assertFalse(MediaTaskWindow.canCloseDisplayTasks(8, "player", original, MediaTaskWindow.parseStacks(tasks())))
+        assertTrue(MediaTaskWindow.restoreBeforeRelease(8, "player", original, false, null, false,
+            keepNewTasksOnDisplay = true, exec = shell))
+        assertTrue(MediaTaskWindow.canCloseDisplayTasks(8, "player", original, MediaTaskWindow.parseStacks(tasks())))
+        assertEquals(listOf("am stack list", "am display move-stack 42 2", "am stack list"), commands)
+    }
+
+    @Test fun closingMusicCardLeavesTasksOnOtherDisplaysOutOfCleanup() = runTest {
+        val phone = "${stacks(0)}\nRootTask id=19 displayId=0\n  taskId=99: player/.Other bounds=[0,0][1,1] visible=false"
+        val projected = "RootTask id=81 displayId=8\n  taskId=82: player/.Card bounds=[0,0][1,1] visible=true topActivity=ComponentInfo{player/.Card}"
+        val listing = "$phone\n$projected"
+        assertTrue(MediaTaskWindow.restoreBeforeRelease(8, "player", original, false, null, false,
+            keepNewTasksOnDisplay = true) { command ->
+            assertEquals("am stack list", command)
+            ExecResult(0, listing, "")
+        })
+        assertTrue(MediaTaskWindow.canCloseDisplayTasks(8, "player", original, MediaTaskWindow.parseStacks(listing)))
+    }
+
+    @Test fun returningToMusicCardLeavesANewPlayerTaskForNormalDisplayRemoval() = runTest {
+        val listing = """
+            RootTask id=81 displayId=8
+              taskId=82: player/.Card bounds=[0,0][1,1] visible=true topActivity=ComponentInfo{player/.Card}
+        """.trimIndent()
+        assertTrue(MediaTaskWindow.restoreBeforeRelease(8, "player", emptyList(), false, null, false,
+            moveTasksBeforeReset = true, keepNewTasksOnDisplay = true) { command ->
+            assertEquals("am stack list", command)
+            ExecResult(0, listing, "")
+        })
+    }
+
+    @Test fun closingMusicCardRequiresEvidenceThatTheRemainingTasksBelongToTheCard() {
+        val unknown = MediaTaskWindow.Task(82, "", "", 8, 81, true)
+        assertFalse(MediaTaskWindow.canCloseDisplayTasks(8, "player", original, null))
+        assertFalse(MediaTaskWindow.canCloseDisplayTasks(8, "player", null, emptyList()))
+        assertFalse(MediaTaskWindow.canCloseDisplayTasks(8, "player", original, listOf(unknown)))
+    }
+
+    @Test fun closingMusicCardMigratesForeignTasksAndFinishesOnlyTheProvenProjectionRoot() = runTest {
+        val projected = "RootTask id=81 displayId=8\n  taskId=82: player/.Card bounds=[0,0][1,1] visible=true topActivity=ComponentInfo{player/.Card}"
+        val foreign = "RootTask id=91 displayId=8\n  taskId=92: browser/.Login bounds=[0,0][1,1] visible=true topActivity=ComponentInfo{browser/.Login}"
+        val mixed = "RootTask id=101 displayId=8\n  taskId=102: player/.Other bounds=[0,0][1,1] visible=true topActivity=ComponentInfo{browser/.Login}"
+        var finished = false
+        assertTrue(MediaTaskWindow.closeMusicCard(8, "player", original,
+            closeOnRemoval = { error("must not destroy foreign tasks on the display") },
+            releaseDisplay = { assertTrue(finished); "OK released=true" }, report = {}, exec = { command ->
+                when (command) {
+                    "am stack list" -> ExecResult(0,
+                        listOfNotNull(stacks(2), projected.takeUnless { finished }, foreign, mixed).joinToString("\n"), "")
+                    "am stack remove 81" -> { finished = true; ExecResult(0, "", "") }
+                    else -> error(command)
+                }
+            }))
+    }
+
+    @Test fun playbackTaskIsExclusiveToTheProjectionEvenIfThePhoneTaskIsHidden() {
+        val card = MediaTaskWindow.Task(82, "", "player", 8, 81, true, topPackageName = "player")
+        val phone = card.copy(id = 18, displayId = 0, visible = false)
+        val externalActivity = card.copy(topPackageName = "browser")
+        assertEquals(card, MediaTaskWindow.exclusiveProjectedTask(listOf(card), 8, "player"))
+        assertNull(MediaTaskWindow.exclusiveProjectedTask(listOf(card, phone), 8, "player"))
+        assertNull(MediaTaskWindow.exclusiveProjectedTask(listOf(externalActivity), 8, "player"))
+        assertNull(MediaTaskWindow.exclusiveProjectedTask(listOf(phone), 8, "player", requireVisible = false))
+    }
+
+    @Test fun unsupportedDisplayPolicyRestoresPhoneTaskAndFinishesOnlyNewCardTask() = runTest {
+        var moved = false
+        var removed = false
+        var policyAttempts = 0
+        var listingUnavailable = false
+        val projected = "RootTask id=81 displayId=8\n  taskId=82: player/.Card bounds=[0,0][1,1] visible=true topActivity=ComponentInfo{player/.Card}"
+        val phone = "RootTask id=19 displayId=0\n  taskId=99: player/.Other bounds=[0,0][1,1] visible=false"
+        val shell: suspend (String) -> ExecResult = { command ->
+            when (command) {
+                "am stack list" -> if (listingUnavailable) ExecResult(1, "", "unavailable") else ExecResult(0,
+                    listOfNotNull(stacks(if (moved) 2 else 8), projected.takeUnless { removed }, phone).joinToString("\n"), "")
+                "am display move-stack 42 2" -> { moved = true; ExecResult(0, "", "") }
+                "am stack remove 81" -> { removed = true; ExecResult(0, "", "") }
+                else -> error(command)
+            }
+        }
+        assertTrue(MediaTaskWindow.restoreBeforeRelease(8, "player", original, false, null, false,
+            keepNewTasksOnDisplay = true, exec = shell))
+        suspend fun finish() = MediaTaskWindow.closeMusicCard(8, "player", original,
+            closeOnRemoval = { policyAttempts++; "UNSUPPORTED contentOnRemoval=unavailable" },
+            releaseDisplay = { assertTrue(moved && removed); "OK released=true" }, report = {}, exec = shell)
+        listingUnavailable = true
+        assertFalse(finish())
+        assertEquals(0, policyAttempts)
+        listingUnavailable = false
+        assertTrue(finish())
+        assertEquals(1, policyAttempts)
+    }
+
+    @Test fun fallbackDoesNotRemoveProjectedRootThatHasMovedToThePhone() = runTest {
+        var reads = 0
+        assertTrue(MediaTaskWindow.closeMusicCard(8, "player", original,
+            closeOnRemoval = { "UNSUPPORTED contentOnRemoval=unavailable" },
+            releaseDisplay = { "OK released=true" }, report = {}, exec = { command ->
+                assertEquals("am stack list", command)
+                val destination = if (++reads < 3) 8 else 0
+                val task = "RootTask id=81 displayId=$destination\n  taskId=82: player/.Card bounds=[0,0][1,1] visible=true topActivity=ComponentInfo{player/.Card}"
+                ExecResult(0, "${stacks(2)}\n$task", "")
+            }))
     }
 
     @Test fun fullscreenRequiresReadbackAndRetriesAnUnappliedChange() = runBlocking {

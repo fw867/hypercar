@@ -50,6 +50,27 @@ internal fun <T : Any, K> shortVideoPauseTargets(
     active: List<T>, selected: T?, tokenOf: (T) -> K, isActiveMusic: (T) -> Boolean,
 ): List<T> = (active + listOfNotNull(selected)).distinctBy(tokenOf).filter(isActiveMusic)
 
+internal fun canPausePlayback(state: Int?) = state == PlaybackState.STATE_PLAYING ||
+    state == PlaybackState.STATE_BUFFERING || state == PlaybackState.STATE_CONNECTING
+
+internal class ProjectedPlayback<Token : Any>(
+    private val taskId: Int, private val reusedTask: Boolean, private val before: Set<Token>,
+) {
+    @Volatile private var observed: Token? = null
+    val needsObservation get() = observed == null
+
+    fun observe(currentTaskId: Int, tokens: List<Token>) {
+        if (currentTaskId != taskId) return
+        val token = tokens.singleOrNull() ?: return
+        if (observed == null && (before.isEmpty() || reusedTask && before == setOf(token))) observed = token
+    }
+
+    fun pauseToken(currentTaskId: Int?, tokens: List<Token>): Token? {
+        if (currentTaskId != taskId) return null
+        return observed?.takeIf { tokens.singleOrNull() == it }
+    }
+}
+
 /**
  * 音乐卡片的数据源：NotificationListenerService 权限 + MediaSessionManager.getActiveSessions。
  *
@@ -851,18 +872,18 @@ object MusicBridge {
     }
 
     /** 音乐卡片左上角切换 App：记住选择并把目标 App 拉到手机前台（车机只显示媒体卡片）。 */
-    fun selectPackage(context: Context, packageName: String, launchOnPhone: Boolean = true) {
+    fun selectPackage(context: Context, packageName: String, launchOnPhone: Boolean = true, closePrevious: Boolean = true) {
         if (packageName.isBlank()) return
         val switchRevision = packageSwitchRevision.incrementAndGet()
-        // 切换前先停掉/关掉上一个 App（即使它已暂停，也一并清掉，避免后台残留）。
-        val previous = controller?.packageName
-        val previousPlaying = playback?.state == PlaybackState.STATE_PLAYING
-        if (!previous.isNullOrBlank() && previous != packageName) {
-            if (previousPlaying) {
-                runCatching { controller?.transportControls?.pause() }
-                HyperCarRepo.log("MUSIC: 停止上一个播放器 $previous")
+        val previous = controller
+        if (previous != null && previous.packageName != packageName) {
+            val previousState = runCatching { previous.playbackState?.state }.getOrNull() ?: playback?.state
+            if (canPausePlayback(previousState)) {
+                runCatching { previous.transportControls.pause() }.onSuccess {
+                    HyperCarRepo.log("MUSIC: 已请求暂停上一个播放器 ${previous.packageName} state=$previousState")
+                }
             }
-            closePackage(previous, switchRevision)
+            if (closePrevious) closePackage(previous.packageName, switchRevision)
         }
         preferredPackage = packageName
         val prefs = playbackPrefs
@@ -876,7 +897,7 @@ object MusicBridge {
             val cmd = "am start -n ${component.flattenToShortString()} --display 0"
             launchScope.launch {
                 if (packageSwitchRevision.get() == switchRevision) {
-                    runCatching { ShizukuTools.exec(cmd, 4_000) }
+                    runCatching { ShizukuTools.exec(cmd, 4_000) { packageSwitchRevision.get() == switchRevision } }
                 }
             }
         } else if (intent != null) {
@@ -905,7 +926,9 @@ object MusicBridge {
         launchScope.launch {
             kotlinx.coroutines.delay(250)
             if (packageSwitchRevision.get() != revision) return@launch
-            runCatching { ShizukuTools.exec("am force-stop $packageName", 4_000) }
+            runCatching {
+                ShizukuTools.exec("am force-stop $packageName", 4_000) { packageSwitchRevision.get() == revision }
+            }
         }
     }
 
@@ -1151,8 +1174,7 @@ object MusicBridge {
             val state = player.playbackState?.state ?: playback?.state.takeIf {
                 player.sessionToken == selected?.sessionToken
             }
-            (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING ||
-                state == PlaybackState.STATE_CONNECTING) && player.isLocalMusic(s, preferredPackage)
+            canPausePlayback(state) && player.isLocalMusic(s, preferredPackage)
         }
         for (player in players) {
             runCatching { player.transportControls.pause() }
@@ -1160,6 +1182,29 @@ object MusicBridge {
                 .onFailure {
                     HyperCarRepo.log("MUSIC: 打开短视频时暂停失败 ${it.javaClass.simpleName}")
                 }
+        }
+    }
+
+    private fun projectedSessions(context: Context, packageName: String): List<MediaController>? = runCatching {
+        context.getSystemService(MediaSessionManager::class.java)
+            ?.getActiveSessions(ComponentName(context, MusicNotificationListener::class.java))
+            ?.filter { it.packageName == packageName }
+            ?.distinctBy { it.sessionToken }
+    }.getOrNull()
+
+    internal fun projectedTokens(context: Context, packageName: String): List<MediaSession.Token>? =
+        projectedSessions(context, packageName)?.map { it.sessionToken }
+
+    internal fun pauseProjectedPlayback(context: Context, packageName: String, taskId: Int?,
+                                        playback: ProjectedPlayback<MediaSession.Token>, current: () -> Boolean) {
+        if (!current()) return
+        val player = projectedSessions(context, packageName)?.singleOrNull() ?: return
+        val token = playback.pauseToken(taskId, listOf(player.sessionToken)) ?: return
+        runCatching {
+            if (player.sessionToken == token && canPausePlayback(player.playbackState?.state) && current()) {
+                player.transportControls.pause()
+                HyperCarRepo.log("MUSIC: paused projected session package=$packageName task=$taskId")
+            }
         }
     }
 

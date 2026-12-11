@@ -446,6 +446,5 @@
     <string name="phone_developer_mode_enabled">Developer menu is available in Settings</string>
     <string name="phone_show_developer_menu">Show developer menu</string>
     <string name="phone_show_developer_menu_hint">Show the developer menu on the main Settings page</string>
-    <string name="phone_bmw_instrument_probe">BMW ID8.5 instrument display probe</string>
-    <string name="phone_bmw_instrument_probe_hint">Tests sending a first map frame before the vehicle requests it. Takes effect on the next connection.</string>
+    <string name="phone_no_developer_options">No developer options available</string>
 </resources>

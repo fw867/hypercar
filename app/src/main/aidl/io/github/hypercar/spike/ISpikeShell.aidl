@@ -69,7 +69,7 @@ interface ISpikeShell {
 
     /** Copy only the focused native AMap card's UID-owned layers into the caller's bounded RGBA buffer. */
     int[] captureInstrumentMap(IBinder owner, int displayId, int width, int height,
-                               int maxWidth, int maxHeight, in SharedMemory pixels);
+                               int areaWidth, int areaHeight, boolean fillBackground, in SharedMemory pixels);
 
     ParcelFileDescriptor openCallAudio(IBinder owner, long token, long offer, String callId, int rate, ICallAudioRoute route);
     void closeCallAudio(long token);
@@ -90,7 +90,7 @@ interface ISpikeShell {
     /** Capture identity plus main-page status, status alone, or ["focused", parentUniqueId] for focus without pixels. */
     String[] observeCarWithMap();
     int[] captureCarWithMap(IBinder owner, in String[] identity,
-                           int maxWidth, int maxHeight, in SharedMemory pixels);
+                           int areaWidth, int areaHeight, boolean fillBackground, in SharedMemory pixels);
     /** Media pipe includes a byte count and CLOCK_MONOTONIC sample timestamp per block. */
     ParcelFileDescriptor[] startTimedAudioCapture(IBinder owner, int navigationUid);
 
@@ -105,4 +105,7 @@ interface ISpikeShell {
 
     String renewBluetoothDiscoverable(String token);
     boolean isWifiSelectionAwaitingChoice(String token);
+
+    /** Release the owned media display only if Android confirms it will finish the remaining activities. */
+    String closeMediaCardDisplay(int displayId);
 }

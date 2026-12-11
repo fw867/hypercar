@@ -47,6 +47,70 @@ class ProjectionSurfaceInputTest {
             "9:3@30,40/20"), events)
     }
 
+    @Test fun sessionResetRejectsOldTouchesBeforeTheViewDisposesButCanCancelTheGesture() {
+        var session = 41L
+        val oldSession = session
+        val sent = mutableListOf<Int>()
+        val card = ProjectionSurfaceInput<Viewport>(active = { session == oldSession }) { _, frame, _ ->
+            sent.add(frame.masked)
+        }
+        val original = Viewport(1, 600)
+        assertTrue(card.replace(original))
+        val down = requireNotNull(CarTouchFrame.fromNative(0, intArrayOf(0, 10, 20)))
+        card.touch(original, 7, down, 10)
+        session++
+        assertFalse(card.replace(Viewport(2, 600)))
+        card.touch(original, 7, requireNotNull(CarTouchFrame.fromNative(2, intArrayOf(0, 30, 40))), 10)
+        card.touch(original, 7, down, 11)
+        assertTrue(card.replace(null))
+        assertEquals(listOf(0, 3), sent)
+    }
+
+    @Test fun aRetiredViewCannotClaimAReplacementTextureOrDetachTheNewCard() {
+        val detached = mutableListOf<Any>()
+        val views = ProjectionViewBindings<Any> { detached.add(it) }
+        val oldA = views.bind()
+        val a1 = Any()
+        val b = Any()
+        val a2 = Any()
+        assertTrue(oldA.attach(a1))
+        val middle = views.bind()
+        assertTrue(middle.attach(b))
+        val newA = views.bind()
+        assertTrue(newA.attach(a2))
+
+        assertFalse(oldA.attach(a1))
+        assertFalse(middle.owns(b))
+        oldA.detach(a1)
+        middle.release()
+        assertTrue(newA.owns(a2))
+        assertEquals(listOf(a1, b), detached)
+
+        newA.release()
+        assertFalse(newA.attach(a2))
+        assertEquals(listOf(a1, b, a2), detached)
+    }
+
+    @Test fun aHandoffKeepsTheOldProducerUntilTheNewViewCanTakeOver() {
+        val retired = mutableListOf<Any>()
+        val handoff = ProjectionSurfaceHandoff<Any> { retired.add(it) }
+        val fullscreen = Any()
+        val card = Any()
+        handoff.prepare(fullscreen)
+        assertTrue(handoff.isPending(fullscreen))
+        assertFalse(handoff.retainOnDestroy(card))
+        assertTrue(handoff.retainOnDestroy(fullscreen))
+        assertTrue(retired.isEmpty())
+        handoff.finish()
+        handoff.finish()
+        assertEquals(listOf(fullscreen), retired)
+        assertFalse(handoff.retainOnDestroy(fullscreen))
+        handoff.prepare(card)
+        handoff.finish()
+        assertFalse(handoff.retainOnDestroy(card))
+        assertEquals(listOf(fullscreen), retired)
+    }
+
     @Test fun liftingFirstPointerThenReplacingSurfaceCancelsOnlyTheRemainingPointer() {
         val old = Viewport(1, 600)
         input.replace(old)

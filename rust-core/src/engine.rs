@@ -114,8 +114,6 @@ pub struct EngineConfig {
     #[serde(default)]
     pub bmw_box_bootstrap: bool,
     #[serde(default)]
-    pub bmw_instrument_probe: bool,
-    #[serde(default)]
     pub skip_bluetooth_handoff: bool,
     #[serde(default)]
     pub m2pro_bluetooth_handoff: bool,
@@ -650,7 +648,6 @@ pub async fn run_engine(
         keep_alive_stats: cfg.keep_alive_stats,
         request_receiver_stats: cfg.request_receiver_stats,
         bmw_box_bootstrap: cfg.bmw_box_bootstrap,
-        bmw_instrument_probe: cfg.bmw_instrument_probe,
         skip_bluetooth_handoff: cfg.skip_bluetooth_handoff,
         m2pro_bluetooth_handoff: cfg.m2pro_bluetooth_handoff,
         m2pro_can_learn: cfg.m2pro_can_learn,
@@ -2139,19 +2136,14 @@ mod video_pump_tests {
 
     use super::*;
     #[test]
-    fn instrument_probe_is_opt_in_for_each_native_config() {
+    fn native_configs_accept_the_retired_instrument_probe_preference() {
         let mut json = serde_json::json!({
             "device_id":"test","car_ip":"127.0.0.1","airplay_port":7000,
             "width":1920,"height":720,"fps":60,"identity_path":"unused",
         });
-        let default: EngineConfig = serde_json::from_value(json.clone()).unwrap();
-        json["bmw_instrument_probe"] = serde_json::json!(true);
-        let enabled: EngineConfig = serde_json::from_value(json.clone()).unwrap();
         json["bmw_instrument_probe"] = serde_json::json!(false);
-        let disabled: EngineConfig = serde_json::from_value(json).unwrap();
-        assert!(!default.bmw_instrument_probe);
-        assert!(enabled.bmw_instrument_probe);
-        assert!(!disabled.bmw_instrument_probe);
+        let config: EngineConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(config.device_id, "test");
     }
 
     #[test]

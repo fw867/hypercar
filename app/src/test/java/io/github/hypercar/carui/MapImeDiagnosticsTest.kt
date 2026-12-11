@@ -21,6 +21,8 @@ class MapImeDiagnosticsTest {
             mCurMethodId=com.test.ime/.Selected
             mCurClient=ClientState{abcd uid=10223 pid=1234 displayId=12} mCurSeq=4
             mCurId=com.test.ime/.Bound mHaveConnection=true
+            mCurTokenDisplayId=0
+            mDisplayIdToShowIme=12
             mShowRequested=true mShowExplicitlyRequested=false mInputShown=true
         """, """
             Window #0 Window{456 u0 OEM keyboard}:
@@ -34,7 +36,7 @@ class MapImeDiagnosticsTest {
         assertTrue(sample.visible)
         for (field in listOf("keyboardDisplay=0", "inputClientDisplay=12", "mapFocus=$map",
             "clientFocus=$map", "currentIme=com.test.ime/.Bound", "selectedIme=com.test.ime/.Selected",
-            "inputShown=true")) assertTrue(sample.summary, field in sample.summary)
+            "inputShown=true", "imeTokenDisplay=0", "imeRequestedDisplay=12")) assertTrue(sample.summary, field in sample.summary)
         assertFalse("Private search text" in sample.summary)
     }
 
@@ -70,7 +72,7 @@ class MapImeDiagnosticsTest {
         assertTrue("keyboardDisplay=unknown" in incomplete.summary)
         val denied = MapImeSnapshot.parse(12, "")
         assertFalse(denied.visible)
-        for (field in listOf("mapFocus", "currentIme", "inputShown", "keyboardDisplay")) {
+        for (field in listOf("mapFocus", "currentIme", "inputShown", "keyboardDisplay", "imeTokenDisplay", "imeRequestedDisplay")) {
             assertTrue("$field=unknown" in denied.summary)
         }
     }

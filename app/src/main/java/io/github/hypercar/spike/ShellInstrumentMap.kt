@@ -17,21 +17,20 @@ import io.github.hypercar.carui.visibleInstrumentMapWindow
 /** No composed-display readback: SurfaceFlinger filters by UID during composition. */
 internal object ShellInstrumentMap {
     fun capture(
-        context: Context, id: Int, width: Int, height: Int, maxWidth: Int, maxHeight: Int,
-        pixels: SharedMemory, allowUnfocusedMap: Boolean = false, bound: () -> Boolean,
+        context: Context, id: Int, width: Int, height: Int, areaWidth: Int, areaHeight: Int,
+        fillBackground: Boolean, pixels: SharedMemory, allowUnfocusedMap: Boolean = false, bound: () -> Boolean,
     ): IntArray? {
-        if (!bound() || maxWidth !in 1..960 || maxHeight !in 1..540 ||
-            width !in 1..16384 || height !in 1..16384 || pixels.size != maxWidth * maxHeight * 4) return null
+        val plan = InstrumentMapCapture.plan(width, height, areaWidth, areaHeight, fillBackground) ?: return null
+        if (!bound() || pixels.size != plan.byteCount) return null
         val pkg = MapProvider.AMAP.packageName
         val pm = context.packageManager
         val uid = pm.getApplicationInfo(pkg, 0).uid
         // Shared UIDs cannot distinguish other packages' layers.
         if (uid < android.os.Process.FIRST_APPLICATION_UID || pm.getPackagesForUid(uid)?.singleOrNull() != pkg) return null
         val user = UserHandle::class.java.getMethod("getUserId", Int::class.javaPrimitiveType).invoke(null, uid) as Int
-        val scale = minOf(maxWidth.toFloat() / width, maxHeight.toFloat() / height)
         return readInstrumentMap(uid, user,
             window = { mapWindow(id, allowUnfocusedMap)?.takeIf { bound() } },
-            captureUid = { ownerUid -> captureLayers(id, width, height, maxWidth, maxHeight, scale, ownerUid) },
+            captureUid = { ownerUid -> captureLayers(id, plan, ownerUid) },
             publish = publish@{ image ->
                 if (image.rowBytes != image.width * 4) return@publish null
                 val buffer = pixels.mapReadWrite()
@@ -60,7 +59,7 @@ internal object ShellInstrumentMap {
         } finally { process.destroy() }
     }
 
-    private fun captureLayers(id: Int, w: Int, h: Int, maxW: Int, maxH: Int, scale: Float, uid: Int): Bitmap? {
+    private fun captureLayers(id: Int, plan: InstrumentMapCapture, uid: Int): Bitmap? {
         val binder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
             .invoke(null, "window") as IBinder
         val windowApi = Class.forName("android.view.IWindowManager")
@@ -78,16 +77,16 @@ internal object ShellInstrumentMap {
             val api = argsType.declaringClass ?: return null
             val builderType = Class.forName(argsType.name + "\$Builder")
             val builder = builderType.getConstructor(surfaceType).newInstance(mirror)
-            builderType.getMethod("setSourceCrop", Rect::class.java).invoke(builder, Rect(0, 0, w, h))
-            builderType.getMethod("setFrameScale", Float::class.javaPrimitiveType).invoke(builder, scale)
+            val crop = Rect(plan.left, plan.top, plan.left + plan.width, plan.top + plan.height)
+            builderType.getMethod("setSourceCrop", Rect::class.java).invoke(builder, crop)
+            builderType.getMethod("setFrameScale", Float::class.javaPrimitiveType).invoke(builder, plan.scale)
             val args = filteredArgs(builder, uid)
             val capture = api.getMethod("captureLayers", argsType)
             val shot = captureLatchedMirror { capture.invoke(null, args) } ?: return null
             val shotType = shot.javaClass
             val buffer = shotType.getMethod("getHardwareBuffer").invoke(shot) as? HardwareBuffer ?: return null
             buffer.use {
-                if (buffer.width !in 1..maxW || buffer.height !in 1..maxH ||
-                    kotlin.math.abs(buffer.width - w * scale) > 1f || kotlin.math.abs(buffer.height - h * scale) > 1f ||
+                if (!plan.accepts(buffer.width, buffer.height) ||
                     shotType.getMethod("containsSecureLayers").invoke(shot) != false) return null
                 val image = shotType.getMethod("asBitmap").invoke(shot) as? Bitmap ?: return null
                 try { return image.copy(Bitmap.Config.ARGB_8888, false) } finally { image.recycle() }

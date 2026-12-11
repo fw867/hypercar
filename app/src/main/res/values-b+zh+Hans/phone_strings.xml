@@ -446,6 +446,5 @@
     <string name="phone_developer_mode_enabled">已在设置中显示开发者菜单</string>
     <string name="phone_show_developer_menu">显示开发者菜单</string>
     <string name="phone_show_developer_menu_hint">在设置首页显示开发者菜单</string>
-    <string name="phone_bmw_instrument_probe">BMW ID8.5 仪表首帧探针</string>
-    <string name="phone_bmw_instrument_probe_hint">测试在车机请求仪表地图前主动发送首帧。下次连接生效。</string>
+    <string name="phone_no_developer_options">暂无开发者选项</string>
 </resources>

@@ -40,9 +40,13 @@ BMW ID8.5 的 CarWith 在最近一次路口匹配后的 30 秒内，允许对已
 
 DiPlay 通过 iAP2 组件 42 订阅导航，可从 `0x5202` 和 `0x5201` 解析出转向和路口距离。Beam Pro 上可以验证这一接收过程，实体 HUD 的显示还取决于车端输出服务。
 
-DiPlay 在认证后的 `/info` 中声明自己的 type 111 副屏 UUID。若该屏的 `initialURL` 已选择 `maps:/car/instrumentcluster/map`，自绘或 CarWith 的高德画面就绪后即可建流，无需等到发起导航。其他页面按车机对该 UUID 的 `showUI` 或 `stopUI` 处理。BMW MGU22 的仪表仍使用其专属 UUID 和 `suggestUI` / `showUI` 流程。
+DiPlay 在认证后的 `/info` 中声明自己的 type 111 副屏 UUID。若该屏的 `initialURL` 已选择 `maps:/car/instrumentcluster/map`，自绘或 CarWith 的高德画面就绪后即可建流，无需等到发起导航。其他页面按车机对该 UUID 的 `showUI` 或 `stopUI` 处理。
 
-DiPlay 会把副屏视频 TCP 的意外 EOF 视为整场投屏断开。地图卡和全屏切换需要更换画面源时，应先让接收端确认只拆除 type 111，再释放旧副屏连接，随后用新画面的关键帧恢复。
+`type 111` 共用首帧流程。协商 `altScreen`、唯一确认仪表目标且本轮已发出地图建议时，App 可以先申请流，在有效的 `SETUP 200` 后等待 `showUI`。500 毫秒后仍未收到才发送探针首帧。提前获得选屏授权时直接发送正式地图，探针后收到 `showUI` 时沿用已分配的流和编码器。车机通过 `stopUI` 结束仪表显示。
+
+仪表编码画布采用车机声明的 `widthPixels` 和 `heightPixels`。视图切换按车机的 `viewAreas` 更新背景范围和提示安全区，编码画布大小保持固定。手机编码器须支持车机声明的尺寸。
+
+仪表地图随地图卡和全屏切换时，同一会话内可重绑的地图源沿用 type 111 和编码器，以新画面的 IDR 恢复推流。巡航与导航场景变化也触发 IDR。确需重建时，先让接收端确认只拆除 type 111，再释放旧副屏 TCP。DiPlay 等接收端可能把提前收到的 EOF 视为整场投屏断开。
 
 ## 车机订阅及发送
 

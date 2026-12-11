@@ -43,9 +43,9 @@
 
 ## 键盘
 
-虚拟屏的 OWN_FOCUS 并不保证输入法本地显示。Shizuku UserService 创建受信任屏后、启动 Activity 前，设置并读回 DISPLAY_IME_POLICY_LOCAL；创建日志 ime=local 表示设置成功。未获得 TRUSTED 或 ROM 拒绝时记录 unavailable，保留可用画面，不改主屏及 CarWith 的输入法策略。
+Shizuku UserService 从系统读回虚拟屏实际授予的 TRUSTED 标志，再在启动地图前设置并读回 `DISPLAY_IME_POLICY_LOCAL`。地图屏调整尺寸或复用时再次读回，只有策略已经变化时才恢复。日志 `ime=local` 表示策略为本地显示，`restored_from` 记录恢复前的值。ROM 拒绝请求时保留地图画面，并记录 `unavailable`。
 
-在新地图屏启动前设置输入法路由可避免运行中切换造成的解绑。实车确认输入法能显示在地图屏，系统状态读回与实际显示、触摸需分别核对。
+排查时对照 `MAP-IME` 的输入目标屏、系统绑定的输入法屏和实际键盘窗口所在屏。有些 ROM 的诊断只提供其中一部分字段。触摸验证以实际显示的键盘为准。
 
 依据：[AOSP 多屏输入法](https://source.android.com/docs/core/display/multi_display/ime-support)。持续回归：搜索输入、收起键盘、卡片/全屏往返、重连及不同输入法。
 

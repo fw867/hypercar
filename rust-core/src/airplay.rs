@@ -57,7 +57,6 @@ pub struct AirplayParams {
     pub keep_alive_stats: bool,
     pub request_receiver_stats: bool,
     pub bmw_box_bootstrap: bool,
-    pub bmw_instrument_probe: bool,
     pub skip_bluetooth_handoff: bool,
     pub m2pro_bluetooth_handoff: bool,
     pub m2pro_can_learn: bool,
@@ -252,9 +251,6 @@ async fn negotiate_connection(
     };
     let (mut channel, mut control_inbound) = spawn_control(read, write);
     emit_log(&format!("AIRPLAY: 控制连接 RTSP#{} 开始", channel.trace_id()));
-    if p.head_unit_profile == "bmw_id85" {
-        emit_log(&format!("CLUSTER-PROBE: RTSP#{} connection start enabled={}", channel.trace_id(), p.bmw_instrument_probe));
-    }
 
     // 保留配对前的 best-effort 身份读取，供旧凭证公钥索引兼容使用。
     // 此阶段的 455 不表示缺少显示能力；显示信息在会话 SETUP 成功后重新读取。
@@ -4883,7 +4879,7 @@ fn buffered_profile_params_for_test() -> AirplayParams {
         car_ip:"127.0.0.1".into(), airplay_port:7000, device_id:String::new(), device_name:String::new(),
         wifi_mac_address:None, identity_path:String::new(), receiver_id:None, receiver_model:None, receiver_previously_connected:true,
         enable_audio:true, call_audio_enabled:false, independent_navigation_audio:true, audio_codec:"auto".into(), video_codec:"h264".into(), bmw_capabilities:true,
-        microphone_probe:None, keep_alive_stats:false, request_receiver_stats:false, bmw_box_bootstrap:true, bmw_instrument_probe:false, skip_bluetooth_handoff:false, m2pro_bluetooth_handoff:false, m2pro_can_learn:false,denso_outback_hint:false, head_unit_profile:"bmw_id9".into(),
+        microphone_probe:None, keep_alive_stats:false, request_receiver_stats:false, bmw_box_bootstrap:true, skip_bluetooth_handoff:false, m2pro_bluetooth_handoff:false, m2pro_can_learn:false,denso_outback_hint:false, head_unit_profile:"bmw_id9".into(),
         mbux_screen_bootstrap:false, id9_screen_bootstrap:true, nbt_audio_first:false, mbux_media_compat:false,
         desktop_receiver:false, width:1920, height:720, touch_display:None, touch_rect:None,
         encoder_size:Arc::new(Mutex::new((1920,720))), touch_size:Arc::new(Mutex::new((1920,720))),

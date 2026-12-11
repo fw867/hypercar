@@ -53,6 +53,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     private var failed = false
     private var thread: HandlerThread? = null
     private val available = LinkedBlockingQueue<Boolean>(1)
+    private val canvasFrames = CanvasFrameLatch()
     private var decoderSurface: Surface? = null
     val input: Surface get() = checkNotNull(decoderSurface)
     private val matrix = FloatArray(16)
@@ -132,6 +133,30 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     fun render(pts: Long, content: TranscodeRect? = null, sourceWidth: Int = sw, sourceHeight: Int = sh) {
         check(available.poll(250,TimeUnit.MILLISECONDS)!=null){"Decoder Surface frame timeout"}
         draw(pts * 1000, true, content, sourceWidth, sourceHeight)
+    }
+
+    // Instrument maps have one synchronous canvas producer. If a draw timed out, latch
+    // that outstanding buffer without putting it into the encoder before posting another.
+    fun renderFreshCanvas(pts: Long, paint: (android.graphics.Canvas) -> Unit): Boolean {
+        if (canvasFrames.pending && !awaitCanvasFrame(pts, encode = false)) return false
+        val surface = input
+        val canvas = surface.lockCanvas(null)
+        try {
+            paint(canvas)
+        } finally {
+            surface.unlockCanvasAndPost(canvas)
+            canvasFrames.posted()
+        }
+        return awaitCanvasFrame(pts, encode = true)
+    }
+
+    private fun awaitCanvasFrame(pts: Long, encode: Boolean): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250)
+        while (true) {
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0 || available.poll(remaining, TimeUnit.NANOSECONDS) == null) return false
+            if (draw(pts * 1000, true, canvasFrame = true, encode = encode)) return true
+        }
     }
 
     /** Replace toolbar geometry and its hit-test callback together, even on a static map. */
@@ -264,12 +289,17 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     }
 
     private fun draw(timeNs: Long, newFrame: Boolean, content: TranscodeRect? = null,
-                     sourceWidth: Int = sw, sourceHeight: Int = sh, allowUnchangedMap: Boolean = true): Boolean {
+                     sourceWidth: Int = sw, sourceHeight: Int = sh, allowUnchangedMap: Boolean = true,
+                     canvasFrame: Boolean = false, encode: Boolean = true): Boolean {
         current()
         try {
             if (newFrame) {
                 val tex = checkNotNull(texture)
                 tex.updateTexImage()
+                if (canvasFrame) {
+                    if (!canvasFrames.consume(tex.timestamp)) return false
+                    if (!encode) return true
+                }
                 if (projectionFailure != null) {
                     val timestamp = tex.timestamp
                     if (!allowUnchangedMap && hasFrame && timestamp > 0L && timestamp == projectionTimestampNs) return false
@@ -339,4 +369,22 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         window=EGL14.EGL_NO_SURFACE;context=EGL14.EGL_NO_CONTEXT;display=EGL14.EGL_NO_DISPLAY
     }
 
+}
+
+internal class CanvasFrameLatch {
+    var pending = false
+        private set
+    private var timestamp = 0L
+
+    fun posted() {
+        check(!pending)
+        pending = true
+    }
+
+    fun consume(latchedTimestamp: Long): Boolean {
+        if (!pending || latchedTimestamp <= timestamp) return false
+        timestamp = latchedTimestamp
+        pending = false
+        return true
+    }
 }

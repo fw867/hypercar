@@ -13,6 +13,7 @@ import android.view.MotionEvent
 import io.github.hypercar.BuildConfig
 import io.github.hypercar.carui.AmapEntry
 import io.github.hypercar.carui.MapPresentation
+import io.github.hypercar.core.CarWithMapIdentity
 import io.github.hypercar.core.RustCoreBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -219,10 +220,12 @@ object SpikeShell {
     fun prepareProjection(retainedMapName: String): String =
         call("prepareProjection") { it.prepareProjection(retainedMapName) }
 
-    internal fun captureInstrumentMap(id: Int, w: Int, h: Int, maxW: Int, maxH: Int): android.graphics.Bitmap? {
+    internal fun captureInstrumentMap(id: Int, w: Int, h: Int, areaWidth: Int, areaHeight: Int,
+                                      fillBackground: Boolean): android.graphics.Bitmap? {
         val shell = service ?: return null
-        return readMapPixels(maxW, maxH) { memory ->
-            shell.captureInstrumentMap(displayOwner, id, w, h, maxW, maxH, memory)
+        val plan = InstrumentMapCapture.plan(w, h, areaWidth, areaHeight, fillBackground) ?: return null
+        return readMapPixels(plan) { memory ->
+            shell.captureInstrumentMap(displayOwner, id, w, h, areaWidth, areaHeight, fillBackground, memory)
         }
     }
 
@@ -232,23 +235,24 @@ object SpikeShell {
             .takeIf { userServiceBinder === expected }
     }
 
-    internal fun captureCarWithMap(expected: IBinder, identity: Array<String>, maxW: Int, maxH: Int): android.graphics.Bitmap? {
+    internal fun captureCarWithMap(expected: IBinder, source: CarWithMapIdentity, areaWidth: Int, areaHeight: Int,
+                                   fillBackground: Boolean): android.graphics.Bitmap? {
         val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
-        val image = readMapPixels(maxW, maxH) { memory ->
-            bound.captureCarWithMap(processHost, identity, maxW, maxH, memory)
+        val plan = InstrumentMapCapture.plan(source.width, source.height, areaWidth, areaHeight, fillBackground) ?: return null
+        val image = readMapPixels(plan) { memory ->
+            bound.captureCarWithMap(processHost, source.wire(), areaWidth, areaHeight, fillBackground, memory)
         } ?: return null
         if (userServiceBinder === expected) return image
         image.recycle()
         return null
     }
 
-    private inline fun readMapPixels(maxW: Int, maxH: Int,
+    private inline fun readMapPixels(plan: InstrumentMapCapture,
         capture: (android.os.SharedMemory) -> IntArray?): android.graphics.Bitmap? {
-        if (maxW !in 1..960 || maxH !in 1..540) return null
         return runCatching {
-            android.os.SharedMemory.create("hypercar-instrument-map", maxW * maxH * 4).use { memory ->
+            android.os.SharedMemory.create("hypercar-instrument-map", plan.byteCount).use { memory ->
                 val size = capture(memory) ?: return null
-                if (size.size != 2 || size[0] !in 1..maxW || size[1] !in 1..maxH) return null
+                if (size.size != 2 || !plan.accepts(size[0], size[1])) return null
                 val buffer = memory.mapReadOnly()
                 try {
                     val bitmap = android.graphics.Bitmap.createBitmap(size[0], size[1], android.graphics.Bitmap.Config.ARGB_8888)
@@ -372,7 +376,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 32)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 36)
         }
         synchronized(bindingState) { binding = attempt }
         SpikeReport.add("SHELL", "调用 bindUserService → ${context.packageName}:spike")

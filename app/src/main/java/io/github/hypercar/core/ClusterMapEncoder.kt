@@ -25,6 +25,7 @@ import io.github.hypercar.navigation.CarWithNavigation
 import io.github.hypercar.navigation.NavigationCue
 import io.github.hypercar.navigation.clusterBannerText
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.spike.InstrumentMapCapture
 import io.github.hypercar.spike.SpikeCaster
 import java.time.Instant
 import java.time.ZoneId
@@ -35,12 +36,12 @@ import java.util.concurrent.TimeUnit
 /** Dedicated type-111 AVC producer. Only a verified native AMap display supplies pixels. */
 class ClusterMapEncoder private constructor(
     private val width: Int, private val height: Int, private val safe: RectF, fps: Int,
-    private val card: MapInput,
+    card: MapInput,
 ) : AutoCloseable {
     private interface MapInput {
         val generation: Long
         fun isCurrent(): Boolean
-        fun snapshot(w: Int, h: Int): Bitmap?
+        fun snapshot(w: Int, h: Int, fillBackground: Boolean = false): Bitmap?
         fun acquireWrite(): Long
         fun releaseWrite(stamp: Long)
     }
@@ -48,7 +49,7 @@ class ClusterMapEncoder private constructor(
     private class SelfMap(private val binding: InstrumentMapSource.Binding) : MapInput {
         override val generation get() = binding.generation
         override fun isCurrent() = MapPreview.currentInstrumentMap() === binding
-        override fun snapshot(w: Int, h: Int) = MapPreview.clusterMap(binding, w, h)
+        override fun snapshot(w: Int, h: Int, fillBackground: Boolean) = MapPreview.clusterMap(binding, w, h, fillBackground)
         override fun acquireWrite() = MapPreview.acquireInstrumentMapWrite(binding)
         override fun releaseWrite(stamp: Long) = MapPreview.releaseInstrumentMapWrite(stamp)
     }
@@ -56,7 +57,7 @@ class ClusterMapEncoder private constructor(
     private class CarWithMap(private val binding: CarWithInstrumentMap.Binding) : MapInput {
         override val generation get() = binding.generation
         override fun isCurrent() = CarWithInstrumentMap.isCurrent(binding)
-        override fun snapshot(w: Int, h: Int) = CarWithInstrumentMap.snapshot(binding, w, h)
+        override fun snapshot(w: Int, h: Int, fillBackground: Boolean) = CarWithInstrumentMap.snapshot(binding, w, h, fillBackground)
         override fun acquireWrite() = CarWithInstrumentMap.acquireWrite(binding)
         override fun releaseWrite(stamp: Long) = CarWithInstrumentMap.releaseWrite(stamp)
     }
@@ -96,7 +97,7 @@ class ClusterMapEncoder private constructor(
         internal fun mapObservation(): LongArray {
             val card = currentMap()
             val map = observeMap(card != null)
-            return longArrayOf(map.packedStatus, card?.generation ?: 0L, map.revision)
+            return longArrayOf(map.packedStatus, card?.generation ?: 0L, map.revision, map.sceneRevision)
         }
 
         internal fun hasMapImage(cardGeneration: Long, w: Int, h: Int): Boolean {
@@ -144,7 +145,7 @@ class ClusterMapEncoder private constructor(
         }
     }
 
-    private data class Frame(val cue: NavigationCue?, val map: Bitmap, val guidance: Long)
+    private data class Frame(val source: MapInput, val cue: NavigationCue?, val map: Bitmap, val guidance: Long)
     private data class Sample(val bytes: ByteArray, val pts: Long)
     private val samples = ArrayBlockingQueue<Sample>(2)
     private var submittedPts = 0L
@@ -155,13 +156,30 @@ class ClusterMapEncoder private constructor(
         independentOutput = { bytes, pts, _ -> if (!samples.offer(Sample(bytes, pts))) overflow = true })
     private var bridge: CodecSurfaceBridge? = null
     private val paint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    @Volatile private var card = card
+    private val background = RectF()
+    private val mapBounds get() = if (background.isEmpty) safe else background
+    private data class CaptureLog(val card: Long, val areaWidth: Int, val areaHeight: Int,
+                                  val width: Int, val height: Int, val nativeCrop: Boolean)
+    private var lastCaptureLog: CaptureLog? = null
 
     private var uiNight: Boolean? = null
     private var mapNight = false
 
     // Rust serializes presentation and capture on the stream's sampling path.
-    fun setPresentation(x: Int, y: Int, w: Int, h: Int, uiMode: Int, mapMode: Int) {
+    fun setPresentation(x: Int, y: Int, w: Int, h: Int, uiMode: Int, mapMode: Int,
+                        backgroundX: Int, backgroundY: Int, backgroundWidth: Int, backgroundHeight: Int) {
         require(w in 64..width && h in 48..height && x in 0..width - w && y in 0..height - h)
+        if (backgroundWidth == 0 && backgroundHeight == 0) {
+            background.setEmpty()
+        } else {
+            require(backgroundWidth in w..width && backgroundHeight in h..height &&
+                backgroundX in 0..minOf(x, width - backgroundWidth) &&
+                backgroundY in 0..minOf(y, height - backgroundHeight) &&
+                x + w <= backgroundX + backgroundWidth && y + h <= backgroundY + backgroundHeight)
+            background.set(backgroundX.toFloat(), backgroundY.toFloat(),
+                (backgroundX + backgroundWidth).toFloat(), (backgroundY + backgroundHeight).toFloat())
+        }
         safe.set(x.toFloat(), y.toFloat(), (x + w).toFloat(), (y + h).toFloat())
         uiNight = when (uiMode) { 0 -> false; 1 -> true; else -> null }
         mapNight = mapMode == 1
@@ -170,46 +188,74 @@ class ClusterMapEncoder private constructor(
     private val panelColor get() = if (uiNight == false) 0xEAF4F7F9.toInt() else 0xEA10232B.toInt()
     private val labelColor get() = if (uiNight == false) 0xFF13242C.toInt() else Color.WHITE
 
-    // Every access unit belongs to the map binding that supplied the first snapshot.
+    // The Rust sampler rebinds between writes. Both bindings must use the same source's write lock.
+    fun rebindCard(generation: Long): Boolean {
+        val next = currentMap() ?: return false
+        if (next.generation != generation || next.javaClass != card.javaClass || !next.isCurrent()) return false
+        card = next
+        return true
+    }
+
     fun isCardCurrent(): Boolean = card.isCurrent()
 
     fun acquireCardWrite(): Long = card.acquireWrite()
 
     fun releaseCardWrite(stamp: Long) = card.releaseWrite(stamp)
 
-    private fun mapSample() = if (isCardCurrent()) observeMap(bound = true).takeIf { it.ready } else null
+    private fun mapSample(source: MapInput = card) =
+        if (card === source && source.isCurrent()) observeMap(bound = true).takeIf { it.ready } else null
 
     private fun snapshot(): Frame? {
-        val before = mapSample() ?: return null
-        val map = card.snapshot(safe.width().toInt(), safe.height().toInt()) ?: return null
-        if (mapSample()?.revision == before.revision) {
-            return Frame(before.cue, map, before.revision)
+        val source = card
+        val before = mapSample(source) ?: return null
+        val bounds = mapBounds
+        val areaWidth = bounds.width().toInt()
+        val areaHeight = bounds.height().toInt()
+        val beganAt = SystemClock.elapsedRealtime()
+        val native = source.snapshot(areaWidth, areaHeight, fillBackground = true)
+        val map = native ?: source.takeIf { it.isCurrent() }?.snapshot(
+            areaWidth.coerceAtMost(InstrumentMapCapture.LEGACY_WIDTH),
+            areaHeight.coerceAtMost(InstrumentMapCapture.LEGACY_HEIGHT),
+        ) ?: return null
+        if (mapSample(source)?.revision == before.revision) {
+            val capture = CaptureLog(source.generation, areaWidth, areaHeight, map.width, map.height, native != null)
+            if (lastCaptureLog != capture) {
+                lastCaptureLog = capture
+                HyperCarRepo.log("CLUSTER: map sample card=${capture.card} area=${areaWidth}x$areaHeight " +
+                    "sample=${map.width}x${map.height} nativeCrop=${capture.nativeCrop} elapsed=${SystemClock.elapsedRealtime() - beganAt}ms")
+            }
+            return Frame(source, before.cue, map, before.revision)
         }
         map.recycle()
         return null
     }
 
-    private fun paintFrame(frame: Frame?, options: Int = 0) {
+    private fun paintFrame(frame: Frame?, options: Int = 0): Boolean {
         val compositor = checkNotNull(bridge)
-        val surface = compositor.input
-        val canvas = surface.lockCanvas(null)
-        try {
+        val pts = SystemClock.elapsedRealtimeNanos() / 1000
+        if (!compositor.renderFreshCanvas(pts) { canvas ->
             canvas.drawColor(Color.BLACK)
             if (frame != null) drawMap(canvas, frame, options)
-        } finally { surface.unlockCanvasAndPost(canvas) }
-        submittedPts = SystemClock.elapsedRealtimeNanos() / 1000
-        compositor.render(submittedPts)
+        }) return false
+        submittedPts = pts
+        return true
     }
 
     private fun drawMap(canvas: android.graphics.Canvas, frame: Frame, options: Int) {
-        canvas.clipRect(safe)
         val map = frame.map
-        val left = safe.centerX() - map.width / 2f
-        val top = safe.centerY() - map.height / 2f
+        val bounds = mapBounds
+        val scale = maxOf(bounds.width() / map.width, bounds.height() / map.height)
+        val halfWidth = map.width * scale / 2f
+        val halfHeight = map.height * scale / 2f
+        val mapClip = canvas.save()
+        canvas.clipRect(bounds)
         paint.color = Color.WHITE
-        canvas.drawBitmap(map, null, RectF(left, top, left + map.width, top + map.height), paint)
+        canvas.drawBitmap(map, null, RectF(bounds.centerX() - halfWidth, bounds.centerY() - halfHeight,
+            bounds.centerX() + halfWidth, bounds.centerY() + halfHeight), paint)
         if (mapNight) canvas.drawARGB(64, 0, 0, 0)
+        canvas.restoreToCount(mapClip)
         val cue = frame.cue ?: return
+        canvas.clipRect(safe)
         paint.color = panelColor
         val banner = minOf(safe.height() * 0.36f, safe.width() * 0.22f)
         canvas.drawRect(safe.left, safe.bottom - banner, safe.right, safe.bottom, paint)
@@ -277,7 +323,7 @@ class ClusterMapEncoder private constructor(
             (mapSample() != null) == requireReady
         if (!permitted()) return null
         caster.requestSyncFrame()
-        paintFrame(null)
+        if (!paintFrame(null)) return null
         return currentSample(700)?.takeIf { permitted() }
     }
 
@@ -289,9 +335,9 @@ class ClusterMapEncoder private constructor(
         val next = snapshot() ?: return null
         try {
             if (sync) caster.requestSyncFrame()
-            paintFrame(next, options)
+            if (!paintFrame(next, options)) return null
         } finally { next.map.recycle() }
-        return currentSample(timeout)?.takeIf { mapSample()?.revision == next.guidance }
+        return currentSample(timeout)?.takeIf { mapSample(next.source)?.revision == next.guidance }
             ?.also { lastSampleGuidance = next.guidance }
     }
 

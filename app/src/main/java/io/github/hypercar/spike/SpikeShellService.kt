@@ -419,8 +419,9 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                             displayCreationFlags[vd.display.displayId] = candidate
                             // Trusted secondary displays still default to FALLBACK_DISPLAY on some ROMs.
                             // Set this before launching any activity so search keyboards join the encoded display.
-                            val ime = ShellDisplayIme.configure(vd.display.displayId, candidate and trusted != 0)
-                            val grantedFlags = runCatching { "0x${vd.display.flags.toString(16)}" }.getOrDefault("unknown")
+                            val flagsGranted = runCatching { vd.display.flags }.getOrNull()
+                            val ime = ShellDisplayWindow.configureIme(vd.display, flagsGranted)
+                            val grantedFlags = flagsGranted?.let { "0x${it.toString(16)}" } ?: "unknown"
                             val failures = failedCandidates.joinToString(" | ").ifEmpty { "none" }
                             val msg = "OK id=${vd.display.displayId} flags=0x${candidate.toString(16)} package=$pkg ime=$ime " +
                                 "grantedDisplayFlags=$grantedFlags rejected=[$failures]"
@@ -462,7 +463,12 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                 displaySizes[displayId] = size
             }
             vd.surface = surface
-            "OK display=$displayId ${width}x$height surface=${surface != null}"
+            // A resized or reused map display can return to the ROM's default keyboard policy.
+            val ime = if (surface != null && vd.display.name.startsWith("hypercar-map-")) {
+                val grantedFlags = runCatching { vd.display.flags }.getOrNull()
+                " ime=${ShellDisplayWindow.configureIme(vd.display, grantedFlags, checkFirst = true)}"
+            } else ""
+            "OK display=$displayId ${width}x$height surface=${surface != null}$ime"
         }.getOrElse { "ERR ${it.message}" }
     }
 
@@ -479,6 +485,14 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         mapTouches.remove(displayId)
         if (display === vd) display = displays.values.lastOrNull()
         "OK released=${vd != null} remaining=${displays.size}"
+    }
+
+    override fun closeMediaCardDisplay(displayId: Int): String = synchronized(lock) {
+        val owned = displays[displayId] ?: return@synchronized "OK released=false"
+        if (owned.display.name != SpikeShell.MEDIA_CARD_DISPLAY_NAME) return@synchronized "ERR not a media display"
+        val mode = ShellDisplayWindow.destroyContentOnRemoval(displayId)
+        if (mode != "destroy") return@synchronized "UNSUPPORTED contentOnRemoval=$mode"
+        "${releaseDisplayById(displayId)} contentOnRemoval=$mode"
     }
 
     override fun prepareProjection(retainedMapName: String): String = synchronized(lock) {
@@ -630,7 +644,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     private var setDisplayIdMethod: Method? = null
     private var inputError: String = "未初始化"
 
-    override fun readDisplayImePolicy(displayId: Int): String = ShellDisplayIme.read(displayId)
+    override fun readDisplayImePolicy(displayId: Int): String = ShellDisplayWindow.readIme(displayId)
 
     override fun observeCarWithMap(): Array<String>? {
         val ctx = appContext ?: return null
@@ -642,8 +656,8 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         finally { android.os.Binder.restoreCallingIdentity(token) }
     }
 
-    override fun captureCarWithMap(owner: IBinder, identity: Array<String>?, maxWidth: Int,
-                                   maxHeight: Int, pixels: android.os.SharedMemory?): IntArray? {
+    override fun captureCarWithMap(owner: IBinder, identity: Array<String>?, areaWidth: Int,
+                                    areaHeight: Int, fillBackground: Boolean, pixels: android.os.SharedMemory?): IntArray? {
         if (pixels == null) return null
         return pixels.use { memory ->
             val ctx = appContext ?: return null
@@ -652,7 +666,8 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                 android.os.Process.myUid() !in listOf(0, 2000)) return null
             val token = android.os.Binder.clearCallingIdentity()
             try {
-                ShellInstrumentMap.capture(ctx, source.id, source.width, source.height, maxWidth, maxHeight, memory,
+                ShellInstrumentMap.capture(ctx, source.id, source.width, source.height, areaWidth, areaHeight,
+                    fillBackground, memory,
                     allowUnfocusedMap = true) {
                     owner.isBinderAlive && ShellCarWithMap.matches(ctx, source)
                 }
@@ -663,7 +678,8 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 
     override fun captureInstrumentMap(owner: IBinder, displayId: Int, width: Int, height: Int,
-                                      maxWidth: Int, maxHeight: Int, pixels: android.os.SharedMemory?): IntArray? {
+                                      areaWidth: Int, areaHeight: Int, fillBackground: Boolean,
+                                      pixels: android.os.SharedMemory?): IntArray? {
         if (pixels == null) return null
         return pixels.use { memory ->
             val ctx = appContext ?: return null
@@ -676,7 +692,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                     val vd = displays[displayId] ?: return null
                     vd to (vd.surface ?: return null)
                 }
-                ShellInstrumentMap.capture(ctx, displayId, width, height, maxWidth, maxHeight, memory) {
+                ShellInstrumentMap.capture(ctx, displayId, width, height, areaWidth, areaHeight, fillBackground, memory) {
                     synchronized(lock) {
                         val size = displaySizes[displayId]
                         val actual = android.graphics.Point()

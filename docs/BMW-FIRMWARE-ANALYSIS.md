@@ -231,7 +231,7 @@ MGU22 的 AirTunes 450.14 在会话中的 `/info` 请求解析 `altScreenURLs`�
 
 车机的 `OnSuggestUI` 把来包 URL 转交 `AlternateDisplays`（`libNmeCarPlay.so 0xab114–0xab2b0`，`carplay 0x1054b0–0x105524`）。`carplay.conf` 给 IC 配置了两个地址。IC 构造函数通过配置虚表槽 `+0x48/+0x50` 读取 `2ND_VIDEO_MAIN_SUGGEST_URL` 和 `2ND_VIDEO_MAP_SUGGEST_URL`，分别存入 `+0x138/+0x158`（配置加载 `0x4ad8ec–0x4ad9b4`，构造 `0x10e810–0x10e874`）。`ICDisplay::onSuggestUiUrls` 总是查找根地址 `maps:/car/instrumentcluster`，仅在配置标志 `+0x50` 置位时还查找 `maps:/car/instrumentcluster/map`。比较函数先核对字符串长度，再用 `memcmp` 比较全部字节（`0x10f99c–0x10f9b8`），因此建议使用配置里的裸地址。匹配后根据 IC 状态记录建议或调用 `suggestStream`（`0x10c3a0–0x10c484`）。
 
-`onStatusHUDChanged` 更新 HUD active 标志，`setShowUiUrl` 在 HUD 关闭时取根地址，开启时取地图地址，再附加 IC 选项（`0x10d060–0x10d130`、`0x10cb8c–0x10cbc4`）。两个地址属于同一台仪表。手机收到当前 IC 的有效 `showUI` 后才能建立 type 111 流。切走时的 `stopUI` 撤销授权，恢复需要新的 `showUI`。单独的 RTSP 200 只能确认命令已收到。
+`onStatusHUDChanged` 更新 HUD active 标志，`setShowUiUrl` 在 HUD 关闭时取根地址，开启时取地图地址，再附加 IC 选项（`0x10d060–0x10d130`、`0x10cb8c–0x10cbc4`）。两个地址属于同一台仪表。HyperCar 在 `type 111` 共用流程中校验 `SETUP 200` 的仪表流和端口后等待 `showUI`。500 毫秒仍无选择时发送探针首帧。有效的 `showUI` 授权续推同一条流，`stopUI` 撤销授权。
 
 `ICDisplay::onSuggestUiUrls` 会保存 URL 匹配结果。IC 尚未就绪时只记录建议（`0x10c3dc–0x10c438`）。`suggestStream` 也会在本机流状态为 2、3 或已有待处理操作时返回（`0x1095b8–0x109628`）。诊断记录实际发送的 URL、同一 RTSP 连接和 CSeq 的回包，以及等待 `showUI` 的结果。空字典回包不授予副屏，也不能用 HUD 的 iAP2 回执代替。
 

@@ -26,7 +26,6 @@ internal class MediaCardWindowState {
         if (original != null && !MediaTaskWindow.setIgnoreOrientationRequest(displayId, original, exec)) return false
         shortVideo = null
         customFreeform = false
-        weChatTablet = false
         projectedRegion = null
         return true
     }
@@ -35,6 +34,7 @@ internal class MediaCardWindowState {
 internal object MediaTaskWindow {
     private val rootRow = Regex("""RootTask id=(\d+).*\bdisplayId=(\d+)\b""")
     private val taskRow = Regex("""taskId=(\d+):\s+(\S+)\s+bounds=(\S+).*\bvisible=(true|false)\b""")
+    private val topActivity = Regex("""\btopActivity=ComponentInfo\{([^/\s}]+)/""")
     private val windowMode = Regex("""\bmWindowingMode=(\w+)""")
     private val boundsPattern = Regex("""\[(-?\d+),(-?\d+)]\[(-?\d+),(-?\d+)]""")
     private val windowRow = Regex("""(?m)^[ \t]*Window #\d+ Window\{([\da-fA-F]+) u\d+ ([^/\s]+)/[^\r\n]*""")
@@ -46,11 +46,15 @@ internal object MediaTaskWindow {
     data class Task(
         val id: Int, val bounds: String, val packageName: String, val displayId: Int,
         val rootId: Int, val visible: Boolean, val mode: String? = null,
-    )
+        val topPackageName: String? = null,
+    ) {
+        fun involves(packageName: String) = this.packageName == packageName || topPackageName == packageName
+        fun belongsTo(packageName: String) = this.packageName == packageName && topPackageName == packageName
+    }
 
     fun tasks(stacks: String): List<Task> = parseStacks(stacks).orEmpty()
 
-    private fun parseStacks(stacks: String): List<Task>? {
+    internal fun parseStacks(stacks: String): List<Task>? {
         val result = mutableListOf<Task>()
         var root = -1
         var display = -1
@@ -69,7 +73,8 @@ internal object MediaTaskWindow {
                 val match = taskRow.find(row) ?: return null
                 val id = match.groupValues[1].toIntOrNull() ?: return null
                 val packageName = match.groupValues[2].substringBefore('/', missingDelimiterValue = "")
-                result.add(Task(id, match.groupValues[3], packageName, display, root, match.groupValues[4] == "true", mode))
+                result.add(Task(id, match.groupValues[3], packageName, display, root, match.groupValues[4] == "true", mode,
+                    topActivity.find(row)?.groupValues?.get(1)))
             }
         }
         return result.takeIf { root >= 0 }
@@ -198,6 +203,54 @@ internal object MediaTaskWindow {
         return coordinates(frame, width, height)
     }
 
+    suspend fun projectedAppRegion(
+        displayId: Int, packageName: String, size: PhoneProjectionSize, stillOpen: () -> Boolean,
+        exec: suspend (String) -> ExecResult = { ShizukuTools.exec(it, 2_000, stillOpen) },
+    ): ProjectionRegion? {
+        var previous: Pair<String, ProjectionRegion>? = null
+        repeat(3) { attempt ->
+            if (!stillOpen()) return null
+            val region = readProjectedAppRegion(displayId, packageName, size, stillOpen, exec)
+            if (region != null && region == previous) return region.second
+            previous = region
+            if (attempt < 2) delay(100)
+        }
+        return null
+    }
+
+    suspend fun watchProjectedAppRegion(
+        displayId: Int, packageName: String, size: PhoneProjectionSize, initial: ProjectionRegion?,
+        stillOpen: () -> Boolean, onChange: suspend (ProjectionRegion) -> Unit,
+        exec: suspend (String) -> ExecResult = { ShizukuTools.exec(it, 2_000, stillOpen) },
+    ) {
+        var applied = initial
+        var candidate: Pair<String, ProjectionRegion>? = null
+        while (stillOpen()) {
+            delay(if (candidate == null) 1_250 else 150)
+            val observed = readProjectedAppRegion(displayId, packageName, size, stillOpen, exec)
+            candidate = if (observed == null || observed.second == applied) null else if (candidate == observed) {
+                onChange(observed.second)
+                applied = observed.second
+                null
+            } else observed
+        }
+    }
+
+    private suspend fun readProjectedAppRegion(
+        displayId: Int, packageName: String, size: PhoneProjectionSize, stillOpen: () -> Boolean,
+        exec: suspend (String) -> ExecResult,
+    ): Pair<String, ProjectionRegion>? {
+        if (!stillOpen()) return null
+        val windows = exec("dumpsys window ${shellQuote(packageName)}").takeIf { it.ok } ?: return null
+        if (!stillOpen()) return null
+        val window = visibleAppWindow(windows.out, displayId, packageName) ?: return null
+        val filter = shellQuote("name=${window.token} $packageName/")
+        val input = exec("dumpsys input | grep -F $filter").takeIf { it.ok } ?: return null
+        if (!stillOpen()) return null
+        val region = displayRegion(input.out, displayId, size.width, size.height) ?: return null
+        return window.token to region
+    }
+
     suspend fun confirmLaunch(
         displayId: Int,
         packageName: String,
@@ -222,23 +275,67 @@ internal object MediaTaskWindow {
 
     fun releaseCommands(
         previous: List<Task>?, current: List<Task>, displayId: Int, packageName: String,
-        closeProjectedTasks: Boolean = false,
+        closeProjectedTasks: Boolean = false, keepNewTasksOnDisplay: Boolean = false,
+        requireVerifiedTopForRemoval: Boolean = false,
     ): List<String> {
         if (displayId <= 0 || previous == null && !closeProjectedTasks) return emptyList()
         val origins = previous.orEmpty().associateBy { it.id }
         return current.filter { it.displayId == displayId }.groupBy { it.rootId }.mapNotNull { (root, tasks) ->
-            if (tasks.any { it.packageName != packageName }) return@mapNotNull null
+            if (tasks.any { it.packageName != packageName || closeProjectedTasks &&
+                    it.topPackageName?.let { top -> top != packageName } == true }) return@mapNotNull null
             if (closeProjectedTasks) return@mapNotNull "am stack remove $root"
             val destinations = tasks.map { origins[it.id]?.displayId }.distinct()
             if (destinations.size != 1) return@mapNotNull null
             val destination = destinations.single()
-            if (destination == null) "am stack remove $root"
+            if (destination == null) {
+                if (keepNewTasksOnDisplay || tasks.any { task ->
+                        task.topPackageName?.let { it != packageName } ?: requireVerifiedTopForRemoval
+                    }) null
+                else "am stack remove $root"
+            }
             else if (destination != displayId) "am display move-stack $root $destination"
             else null
         }
     }
 
-    suspend fun snapshot(): List<Task>? = readStackList()?.let(::parseStacks)
+    suspend fun snapshot(exec: suspend (String) -> ExecResult = shellExec): List<Task>? = readTasks(exec)
+
+    fun exclusiveProjectedTask(tasks: List<Task>, displayId: Int, packageName: String,
+                               requireVisible: Boolean = true): Task? =
+        tasks.filter { it.involves(packageName) }.singleOrNull()
+            ?.takeIf { it.displayId == displayId && (!requireVisible || it.visible) && it.belongsTo(packageName) }
+
+    fun canCloseDisplayTasks(displayId: Int, packageName: String, previous: List<Task>?, current: List<Task>?): Boolean {
+        if (displayId <= 0 || previous == null || current == null) return false
+        val original = previous.mapTo(mutableSetOf()) { it.id }
+        return current.filter { it.displayId == displayId }.all { it.id !in original && it.belongsTo(packageName) }
+    }
+
+    suspend fun closeMusicCard(
+        displayId: Int, packageName: String, previous: List<Task>?,
+        closeOnRemoval: () -> String, releaseDisplay: () -> String, report: (String) -> Unit,
+        exec: suspend (String) -> ExecResult,
+    ): Boolean {
+        if (previous == null) return false
+        val current = readTasks(exec) ?: return false
+        if (current.none { it.displayId == displayId }) return releaseDisplay().startsWith("OK")
+        if (canCloseDisplayTasks(displayId, packageName, previous, current)) {
+            val result = closeOnRemoval()
+            report(result)
+            if (!result.startsWith("UNSUPPORTED ")) return result.startsWith("OK")
+        }
+        // Public displays can migrate their remaining tasks to the phone when removed.
+        // Finish only exclusive roots created on this display and leave shared roots to Android.
+        if (!releaseTasks(displayId, packageName, previous, closeProjectedTasks = false,
+                expectedDestinations = mutableMapOf(), reportWindow = report,
+                keepNewTasksOnDisplay = false, exec = exec, verifyRemovals = true)) return false
+        val remaining = readTasks(exec) ?: return false
+        if (remaining.any { it.displayId == displayId }) report("shared or unverified tasks left for Android to migrate")
+        return releaseDisplay().startsWith("OK")
+    }
+
+    private suspend fun readTasks(exec: suspend (String) -> ExecResult): List<Task>? =
+        exec("am stack list").takeIf { it.ok }?.let { parseStacks(it.out) }
 
     suspend fun canRetryExitedApp(
         packageName: String, stillOpen: () -> Boolean, readTasks: suspend () -> List<Task>? = { snapshot() },
@@ -253,6 +350,7 @@ internal object MediaTaskWindow {
         originalOrientation: Boolean?, closeProjectedTasks: Boolean,
         expectedDestinations: MutableMap<Int, Int?> = mutableMapOf(),
         reportWindow: (String) -> Unit = {}, moveTasksBeforeReset: Boolean = false,
+        keepNewTasksOnDisplay: Boolean = false,
         exec: suspend (String) -> ExecResult,
     ): Boolean {
         // Unsupported wm commands are best effort. A lost broker prevents even attempting the handoff.
@@ -261,7 +359,8 @@ internal object MediaTaskWindow {
             lostTransport ?: exec(command).also { if (it.code < 0) lostTransport = it }
         }
         suspend fun restoreTasks() =
-            releaseTasks(displayId, packageName, previous, closeProjectedTasks, expectedDestinations, reportWindow, shell)
+            releaseTasks(displayId, packageName, previous, closeProjectedTasks, expectedDestinations, reportWindow,
+                keepNewTasksOnDisplay, shell)
 
         if (moveTasksBeforeReset && !restoreTasks()) return false
         if (restoreFullscreen) fullscreen(displayId, shell)
@@ -271,26 +370,33 @@ internal object MediaTaskWindow {
 
     private suspend fun releaseTasks(
         displayId: Int, packageName: String, previous: List<Task>?, closeProjectedTasks: Boolean,
-        expectedDestinations: MutableMap<Int, Int?>, reportWindow: (String) -> Unit, exec: suspend (String) -> ExecResult,
+        expectedDestinations: MutableMap<Int, Int?>, reportWindow: (String) -> Unit,
+        keepNewTasksOnDisplay: Boolean, exec: suspend (String) -> ExecResult, verifyRemovals: Boolean = false,
     ): Boolean {
         if (previous == null && !closeProjectedTasks) return false
-        suspend fun currentTasks() = exec("am stack list").takeIf { it.ok }?.let { parseStacks(it.out) }
-        val current = currentTasks() ?: return false
+        val current = readTasks(exec) ?: return false
         expectedDestinations.keys.retainAll(current.map { it.id }.toSet())
         val origins = previous.orEmpty().associateBy { it.id }
         for (task in current.filter { it.displayId == displayId && it.packageName == packageName }) {
+            if (keepNewTasksOnDisplay && task.id !in origins) continue
             expectedDestinations[task.id] = if (closeProjectedTasks) null else origins[task.id]?.displayId
         }
-        val commands = releaseCommands(previous, current, displayId, packageName, closeProjectedTasks)
+        fun commandsFor(tasks: List<Task>) = releaseCommands(previous, tasks, displayId, packageName,
+            closeProjectedTasks, keepNewTasksOnDisplay, requireVerifiedTopForRemoval = verifyRemovals)
+        val commands = commandsFor(current)
         for (command in commands) {
+            if (verifyRemovals && command.startsWith("am stack remove ")) {
+                val observed = readTasks(exec) ?: return false
+                if (command !in commandsFor(observed)) continue
+            }
             if (!exec(command).ok) return false
         }
         var lastExternal: Map<Int, Int>? = null
         repeat(4) { attempt ->
-            val observed = if (attempt == 0 && commands.isEmpty()) current else currentTasks() ?: return false
+            val observed = if (attempt == 0 && commands.isEmpty()) current else readTasks(exec) ?: return false
             // A shared root cannot be moved or removed without affecting another task. Leave
             // such roots to Android's normal migration on removal of this public display.
-            val actionable = releaseCommands(previous, observed, displayId, packageName, closeProjectedTasks)
+            val actionable = commandsFor(observed)
             val unknownOnCard = observed.any { it.displayId == displayId && it.packageName.isEmpty() &&
                 it.id in expectedDestinations }
             if (actionable.isEmpty() && !unknownOnCard) {

@@ -57,7 +57,7 @@ internal class MapImeDiagnostics(private val mapDisplay: Int) {
         val DUMP = """
             dumpsys -t 2 window displays | grep -E 'Display: mDisplayId=|mCurrentFocus=|mImeInputTarget=|mInputMethodTarget='
             echo '#IMMS'
-            dumpsys -t 2 input_method | grep -E '^[[:space:]]*(mCurClient|mCurId|mCurImeId|mCurMethodId|mSelectedImeId|mShowRequested|mInputShown)='
+            dumpsys -t 2 input_method | grep -E '^[[:space:]]*(mCurClient|mCurId|mCurImeId|mCurMethodId|mSelectedImeId|mShowRequested|mInputShown|mCurTokenDisplayId|mDisplayIdToShowIme)='
             echo '#WINDOWS'
             dumpsys -t 2 window windows | grep -E 'Window #[0-9]+ Window\{|mDisplayId=|ty=(INPUT_METHOD|2011)|isVisible='
         """.trimIndent()
@@ -69,6 +69,7 @@ internal data class MapImeSnapshot(val summary: String, val visible: Boolean) {
         private val component = Regex("""[A-Za-z][\w]*(?:\.[\w]+)+/[\w.$]+""")
         private val displayHeader = Regex("""Display: mDisplayId=(\d+)""")
         private val clientDisplay = Regex("""\b(?:mSelfReportedDisplayId|selfReportedDisplayId|displayId)=(\d+)""")
+        private val imeDisplayField = Regex("""(?m)^[ \t]*(mCurTokenDisplayId|mDisplayIdToShowIme)=(-?\d+)\b""")
         private val shown = Regex("""\bmInputShown=(true|false)\b""")
         private val windowHeader = Regex("""(?m)^[ \t]*Window #\d+ Window\{""")
         private val imeType = Regex("""\bty=(INPUT_METHOD|2011)\b""")
@@ -118,12 +119,18 @@ internal data class MapImeSnapshot(val summary: String, val visible: Boolean) {
             }
             val client = imms.lineSequence().firstOrNull { it.trimStart().startsWith("mCurClient=") }.orEmpty()
             val inputDisplay = clientDisplay.find(client)?.groupValues?.get(1) ?: "unknown"
+            val imeDisplays = imeDisplayField.findAll(imms).associate { match ->
+                match.groupValues[1] to match.groupValues[2]
+            }
+            val tokenDisplay = imeDisplays["mCurTokenDisplayId"] ?: "unknown"
+            val requestedDisplay = imeDisplays["mDisplayIdToShowIme"] ?: "unknown"
             val inputShown = shown.find(imms)?.groupValues?.get(1) ?: "unknown"
             val clientFocus = displayFocus[inputDisplay.toIntOrNull()] ?: "unknown"
             val mapFocus = displayFocus[mapDisplay] ?: "unknown"
             return MapImeSnapshot("mapFocus=$mapFocus imeTarget=$target inputClientDisplay=$inputDisplay clientFocus=$clientFocus " +
                 "currentIme=${imeValue("mCurId", "mCurImeId")} selectedIme=${imeValue("mCurMethodId", "mSelectedImeId")} " +
-                "inputShown=$inputShown keyboardDisplay=$actual", visibleIds.isNotEmpty())
+                "inputShown=$inputShown keyboardDisplay=$actual imeTokenDisplay=$tokenDisplay imeRequestedDisplay=$requestedDisplay",
+                visibleIds.isNotEmpty())
         }
     }
 }
