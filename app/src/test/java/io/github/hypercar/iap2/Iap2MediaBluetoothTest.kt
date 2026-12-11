@@ -109,8 +109,9 @@ class Iap2MediaBluetoothTest {
             Iap2Csm.param(7, byteArrayOf(0x57, 2, 0xea.toByte(), 0)) +
             Iap2Csm.group(10, Iap2Csm.u8(0, 8), Iap2Csm.string(1, "com.bmw.carplay")) +
             Iap2Csm.group(0x12, Iap2Csm.u16(0, 1), Iap2Csm.u8(2, 1)))
-    private fun identity(serial:Boolean=false)=Iap2Csm.encode(0x1d01,
+    private fun identity(serial:Boolean=false, manufacturer: String? = null)=Iap2Csm.encode(0x1d01,
         Iap2Csm.string(0,"BMW-test")+Iap2Csm.string(1,"MGU-fixture")+
+        (manufacturer?.let { Iap2Csm.string(2, it) } ?: byteArrayOf())+
         Iap2Csm.param(6,byteArrayOf(0x57,3,0x68,0,0x68,2,0x68,3)+(if(serial) byteArrayOf(0xaa.toByte(),6) else byteArrayOf()))+
         Iap2Csm.param(7,byteArrayOf(0x57,2))+
         Iap2Csm.group(0x12,Iap2Csm.u16(0,1),Iap2Csm.u8(2,1)))
@@ -704,6 +705,14 @@ class Iap2MediaBluetoothTest {
         callStopCancelsUnwrittenStatus(stopCarriesAck = true, linkSplit = 8)
     }
 
+    @Test fun bmwRfcommCommunicationsStopCancelsAnUnwrittenReplyInAFullWindow() {
+        for (split in 0 until Iap2Csm.HEADER_BYTES) {
+            stopCancelsUnwrittenStatus(stopCarriesAck = true, csmSplit = split,
+                start = Iap2Csm.encode(0x4157, Iap2Csm.param(17, byteArrayOf())), stopId = 0x4159,
+                identity = identity(manufacturer = "BMW Group") + start() + report(1))
+        }
+    }
+
     @Test fun bluetoothCallStopFinishesAStartedStatusBeforeSendingTheNextMessage() {
         val link = Iap2LinkEngine(rfcommWriteFeedback = true, declaredWindow = 1)
         val transport = RfcommTransport(java.io.Closeable {})
@@ -751,11 +760,16 @@ class Iap2MediaBluetoothTest {
         assertEquals((sequence(last) + 1) and 255, sequence(nextPacket))
     }
 
-    private fun callStopCancelsUnwrittenStatus(stopCarriesAck: Boolean, csmSplit: Int = 0, linkSplit: Int = 0) {
-        val handshake = Channel()
+    private fun callStopCancelsUnwrittenStatus(stopCarriesAck: Boolean, csmSplit: Int = 0, linkSplit: Int = 0) =
+        stopCancelsUnwrittenStatus(stopCarriesAck, csmSplit, linkSplit,
+            start = Iap2Csm.encode(0x4154), stopId = 0x4156)
+
+    private fun stopCancelsUnwrittenStatus(stopCarriesAck: Boolean, csmSplit: Int = 0, linkSplit: Int = 0,
+        start: ByteArray, stopId: Int, identity: ByteArray? = null) {
+        val handshake = Channel(identificationExchange = identity)
         val link = Iap2LinkEngine(rfcommHudWriteFeedback = true)
         val wire = mutableListOf<ByteArray>()
-        val stop = Iap2Csm.encode(0x4156)
+        val stop = Iap2Csm.encode(stopId)
         var negotiated = false
         var read = 0
         var initialSequence = 0
@@ -786,7 +800,7 @@ class Iap2MediaBluetoothTest {
                 val stopPacket = rfcommPacket(0x40, 42, lastSequence, 10, stop)
                 val inbound = when (read++) {
                     0 -> rfcommPacket(0x40, 41, initialSequence, 10,
-                        Iap2Csm.encode(0x4154) + Iap2Csm.encode(0x4c00))
+                        start + Iap2Csm.encode(0x4c00))
                     1 -> {
                         assertEquals(2, link.queuedControlPackets)
                         when {
@@ -847,7 +861,7 @@ class Iap2MediaBluetoothTest {
         val channel = Channel(statusEarly=true, communicationsBody=byteArrayOf(0,4,0,17,0,4,0,6))
         Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.WINPLAY,
             nanoTime={channel.time}, verifyAccessory = ::fixtureProof).run(10_000)
-        assertArrayEquals(byteArrayOf(0,5,0,6,0,0,5,0,17,0),
+        assertArrayEquals(Iap2Csm.u8(17, 0),
             channel.statusUpdates.single { it.messageId==0x4158 }.body)
     }
 

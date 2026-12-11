@@ -14,27 +14,52 @@ class Iap2StatusSubscriptionsTest {
         assertTrue(session.drain(0).isEmpty())
         assertEquals(0, reads)
         session.authenticated()
-        assertArrayEquals(hex("0005000003000500010400050002000005001100"), session.drain(0).single().body)
+        fun writeReply(now: Long): ByteArray {
+            val frame = session.drain(now).single()
+            val reply = session.guardCommunicationsReply(frame)!!
+            assertTrue(reply.canStart())
+            reply.onWritten?.invoke()
+            return frame.body
+        }
+        assertArrayEquals(hex("0005000003000500010400050002000005001100"), writeReply(0))
 
         sample = Iap2Communications()
         assertTrue(session.drain(1_999).isEmpty())
         assertEquals(1, reads)
         assertTrue(session.drain(2_000).isEmpty())
         sample = Iap2Communications(signal = 3, registration = 5)
-        assertArrayEquals(Iap2Csm.u8(1, 5), session.drain(4_000).single().body)
+        assertArrayEquals(Iap2Csm.u8(1, 5), writeReply(4_000))
         session.handle(Iap2Csm.Frame(0x4159, hex("00040000")))
         sample = Iap2Communications(signal = 0, registration = 1)
-        assertArrayEquals(Iap2Csm.u8(0, 0) + Iap2Csm.u8(1, 1), session.drain(6_000).single().body)
+        assertArrayEquals(Iap2Csm.u8(0, 0) + Iap2Csm.u8(1, 1), writeReply(6_000))
         session.handle(frame(0x4159))
         assertTrue(session.drain(8_000).isEmpty())
         assertEquals(4, reads)
 
         session.handle(Iap2Csm.Frame(0x4157, hex("00040002")))
         sample = Iap2Communications(signal = 2, registration = 4, airplane = true)
-        assertArrayEquals(Iap2Csm.u8(2, 1), session.drain(8_000).single().body)
+        assertArrayEquals(Iap2Csm.u8(2, 1), writeReply(8_000))
         session.restartLink()
         assertTrue(session.drain(10_000).isEmpty())
         assertEquals(5, reads)
+    }
+
+    @Test fun mguCommunicationsKeepsItsImmediateReplyWhileTheFirstSampleIsPending() {
+        val jobs = ArrayDeque<Runnable>()
+        var now = 0L
+        val session = Iap2StatusSubscriptions(communicationsSampler = Iap2CommunicationsSampler(
+            read = { Iap2Communications(signal = 3) }, submit = jobs::addLast,
+            clock = { now }, simRevision = { 0L },
+        ))
+        session.identify("MGU-55-BMW", "BMW Group")
+        session.authenticated()
+        session.handle(Iap2Csm.Frame(0x4157, hex("000400000004000500040011")))
+        val first = session.drain(now).single()
+        assertArrayEquals(Iap2Csm.u8(17, 0), first.body)
+        session.guardCommunicationsReply(first)!!.onWritten?.invoke()
+        jobs.removeFirst().run()
+        now = 100L
+        assertArrayEquals(Iap2Csm.u8(0, 3), session.drain(now).single().body)
     }
 
     @Test fun mguAppDiscoveryReportsUnsupportedAndValidatesTheRequest() {
@@ -356,6 +381,138 @@ class Iap2StatusSubscriptionsTest {
         assertArrayEquals(Iap2Csm.u8(9, 0), reply(9))
     }
 
+    @Test fun wifiCommunicationsReportsAvailableRequestedStateAndChanges() {
+        val jobs = ArrayDeque<Runnable>()
+        var now = 0L
+        var sample = Iap2Communications(airplane = false, cellularSupported = true, microphoneMuted = false)
+        val session = Iap2StatusSubscriptions(wifi = true,
+            communicationsSampler = Iap2CommunicationsSampler(
+                read = { fields ->
+                    assertEquals(setOf(0, 1, 2, 4, 5, 9), fields)
+                    sample
+                },
+                submit = { jobs.addLast(it) }, clock = { now }, simRevision = { 0L },
+            ))
+        val request = Iap2Csm.Frame(0x4157, hex("000400000004000100040002000400040004000500040009"))
+        session.handle(request)
+        assertTrue(session.drain(now).isEmpty())
+        assertTrue(jobs.isEmpty())
+        session.authenticated()
+        assertTrue(session.drain(now).isEmpty())
+        jobs.removeFirst().run()
+        now = 100L
+        val initial = session.drain(now).single()
+        assertEquals(0x4158, initial.messageId)
+        assertArrayEquals(Iap2Csm.u8(2, 0) + Iap2Csm.u8(5, 1) + Iap2Csm.u8(9, 0), initial.body)
+        val queuedInitial = session.guardWifiReply(initial)!!
+        assertTrue(queuedInitial.canStart())
+        queuedInitial.onWritten?.invoke()
+
+        sample = sample.copy(signal = 3, registration = 4, carrier = "Carrier", microphoneMuted = true)
+        now = 2_000L
+        assertTrue(session.drain(now).isEmpty())
+        jobs.removeFirst().run()
+        now = 2_100L
+        val update = session.drain(now).single()
+        assertArrayEquals(Iap2Csm.u8(0, 3) + Iap2Csm.u8(1, 4) + Iap2Csm.string(4, "Carrier") + Iap2Csm.u8(9, 1), update.body)
+        val old = session.guardWifiReply(update)!!
+        session.handle(frame(0x4159))
+        assertFalse(old.canStart())
+        old.onDiscarded?.invoke()
+        now = 5_000L
+        assertTrue(session.drain(now).isEmpty())
+        assertTrue(jobs.isEmpty())
+
+    }
+
+    @Test fun wifiCommunicationsRepliesAfterDeadlineAndIgnoresSampleFromOldLink() {
+        val jobs = ArrayDeque<Runnable>()
+        var now = 0L
+        val session = Iap2StatusSubscriptions(wifi = true,
+            communicationsSampler = Iap2CommunicationsSampler(
+                read = { Iap2Communications(airplane = true) },
+                submit = { jobs.addLast(it) }, clock = { now }, simRevision = { 0L },
+            ))
+        val request = Iap2Csm.Frame(0x4157, Iap2Csm.param(2, byteArrayOf()))
+        session.authenticated()
+        session.handle(request)
+        assertTrue(session.drain(now).isEmpty())
+        now = 399L
+        assertTrue(session.drain(now).isEmpty())
+        now = 400L
+        val timedOut = session.drain(now).single()
+        assertEquals(0x4158, timedOut.messageId)
+        assertEquals(0, timedOut.body.size)
+        val queued = session.guardWifiReply(timedOut)!!
+        session.restartLink()
+        assertFalse(queued.canStart())
+        session.handle(request)
+        assertTrue(session.drain(now).isEmpty())
+        jobs.removeFirst().run()
+        now = 500L
+        assertTrue(session.drain(now).isEmpty())
+        jobs.removeFirst().run()
+        now = 600L
+        val fresh = session.drain(now).single()
+        assertArrayEquals(Iap2Csm.u8(2, 1), fresh.body)
+        session.guardWifiReply(fresh)?.onWritten?.invoke()
+        assertTrue(session.drain(700L).isEmpty())
+    }
+
+    @Test fun communicationsSignalUsesRadioAndAirplaneStatusWithoutSendingUnrequestedFields() {
+        var sample = Iap2Communications(signal = 4, airplane = true, cellularSupported = false)
+        val session = Iap2StatusSubscriptions(wifi = true,
+            communicationsSampler = Iap2CommunicationsSampler(
+                read = { fields ->
+                    assertEquals(setOf(0, 2, 5), fields)
+                    sample
+                },
+                submit = Runnable::run, clock = { 0L }, simRevision = { 0L },
+            ))
+        val request = Iap2Csm.Frame(0x4157, Iap2Csm.param(0, byteArrayOf()))
+        session.authenticated()
+        session.handle(request)
+        val withoutRadio = session.drain(0L).single()
+        assertTrue(withoutRadio.body.isEmpty())
+        session.guardWifiReply(withoutRadio)?.onWritten?.invoke()
+
+        sample = sample.copy(cellularSupported = true)
+        session.handle(request)
+        val airplaneMode = session.drain(0L).single()
+        assertArrayEquals(Iap2Csm.u8(0, 0), airplaneMode.body)
+    }
+
+    @Test fun rfcommCommunicationsTracksWrittenChangesAndDiscardsOldRepliesOnResubscribeAndStop() {
+        var muted = false
+        val session = Iap2StatusSubscriptions(communications = { Iap2Communications(microphoneMuted = muted) })
+        val request = Iap2Csm.Frame(0x4157, Iap2Csm.param(9, byteArrayOf()))
+        session.authenticated()
+        session.handle(request)
+        val initial = session.drain(0).single()
+        assertArrayEquals(Iap2Csm.u8(9, 0), initial.body)
+        session.guardCommunicationsReply(initial)!!.onWritten?.invoke()
+        assertTrue(session.drain(2_000).isEmpty())
+
+        muted = true
+        val update = session.drain(4_000).single()
+        assertArrayEquals(Iap2Csm.u8(9, 1), update.body)
+        val retired = session.guardCommunicationsReply(update)!!
+        session.handle(request)
+        muted = false
+        val fresh = session.drain(4_000).single()
+        val queued = session.guardCommunicationsReply(fresh)!!
+        assertFalse(retired.canStart())
+        retired.onWritten?.invoke()
+        retired.onDiscarded?.invoke()
+        assertTrue(queued.canStart())
+        assertArrayEquals(Iap2Csm.u8(9, 0), fresh.body)
+
+        session.handle(frame(0x4159))
+        assertFalse(queued.canStart())
+        queued.onDiscarded?.invoke()
+        assertTrue(session.drain(6_000).isEmpty())
+    }
+
     @Test fun communicationsSamplerNeverReadsInlineOrPublishesARetiredOrExpiredSample() {
         val jobs = ArrayDeque<Runnable>()
         var now = 100L
@@ -370,9 +527,11 @@ class Iap2StatusSubscriptionsTest {
         assertEquals(Iap2Communications(), sampler.snapshot(setOf(0)))
         assertEquals(0, reads)
         assertEquals(Iap2Communications(), sampler.snapshot(setOf(9)))
-        assertEquals(1, jobs.size)
+        assertEquals(2, jobs.size)
         jobs.removeFirst().run()
+        assertEquals(0, reads)
         assertEquals(Iap2Communications(), sampler.snapshot(setOf(9)))
+        assertEquals(1, jobs.size)
         jobs.removeFirst().run()
         assertEquals(Iap2Communications(microphoneMuted = true), sampler.snapshot(setOf(9)))
         now += 4_000
@@ -380,6 +539,26 @@ class Iap2StatusSubscriptionsTest {
         sampler.reset()
         jobs.removeFirst().run()
         assertEquals(Iap2Communications(), sampler.snapshot(setOf(9)))
+    }
+
+    @Test fun newCommunicationsSampleCanFinishWhileThePreviousGenerationIsStillReading() {
+        val jobs = ArrayDeque<Runnable>()
+        lateinit var sampler: Iap2CommunicationsSampler
+        var reads = 0
+        sampler = Iap2CommunicationsSampler(read = {
+            if (++reads == 1) {
+                sampler.reset()
+                assertNull(sampler.snapshotForReply(setOf(9)))
+                jobs.removeFirst().run()
+                assertEquals(true, sampler.snapshotForReply(setOf(9))?.values?.microphoneMuted)
+                Iap2Communications(microphoneMuted = false)
+            } else Iap2Communications(microphoneMuted = true)
+        }, submit = jobs::addLast, clock = { 100L })
+        assertNull(sampler.snapshotForReply(setOf(9)))
+        jobs.removeFirst().run()
+        assertEquals(2, reads)
+        assertEquals(true, sampler.snapshotForReply(setOf(9))?.values?.microphoneMuted)
+        assertTrue(jobs.isEmpty())
     }
 
     @Test fun communicationsSimChangeInvalidatesTheCacheAndAReplyAlreadyStagedForFirstWrite() {
@@ -399,28 +578,28 @@ class Iap2StatusSubscriptionsTest {
     }
 
     @Test fun communicationsReplyContainsOnlyRequestedKnownFlagsInBoxOrder() {
-        val s = Iap2StatusSubscriptions(); s.authenticated()
+        val s = Iap2StatusSubscriptions(communications = { Iap2Communications(cellularSupported = true) }); s.authenticated()
         // Presence tests follow the firmware, including duplicate and out-of-order fields.
         val request = hex("000400110004000c000400080004000500040005000400040004ffff")
         s.handle(Iap2Csm.Frame(0x4157, request))
         val reply = s.drain().single()
         assertEquals(0x4158, reply.messageId)
-        assertArrayEquals(hex("000500050000050008000005000c000005001100"), reply.body)
+        assertArrayEquals(hex("000500050100050008000005000c000005001100"), reply.body)
         assertEquals(20, reply.body.size) // Four u8 TLVs, not the old unconditional 50 bytes.
     }
 
     @Test fun communicationsEmptyOrUnavailableFieldsDoNotInventTelephonyState() {
-        val s = Iap2StatusSubscriptions(); s.authenticated()
+        val s = Iap2StatusSubscriptions(communications = { Iap2Communications() }); s.authenticated()
         for (request in listOf("", "000400000004000100040002000400040004ffff")) {
             s.handle(Iap2Csm.Frame(0x4157, hex(request)))
             val reply = s.drain().single()
             assertEquals(0x4158, reply.messageId)
             assertTrue(reply.body.isEmpty())
         }
-        val supported = listOf(5,6,7,8,12,13,14,15,16,17)
-        s.handle(Iap2Csm.Frame(0x4157, supported.fold(byteArrayOf()) { b, id -> b + Iap2Csm.param(id, byteArrayOf()) }))
+        val requested = listOf(5,6,7,8,12,13,14,15,16,17)
+        s.handle(Iap2Csm.Frame(0x4157, requested.fold(byteArrayOf()) { b, id -> b + Iap2Csm.param(id, byteArrayOf()) }))
         val fields = Iap2Csm.parseParams(s.drain().single().body)
-        assertEquals(supported, fields.map { it.id })
+        assertEquals(listOf(7, 8, 12, 13, 14, 15, 16, 17), fields.map { it.id })
         fields.forEach { assertArrayEquals(byteArrayOf(0), it.value) }
     }
 
@@ -438,13 +617,13 @@ class Iap2StatusSubscriptionsTest {
 
     @Test fun malformedCommunicationsRequestsAreRejectedAndLogsNeverEchoValues() {
         val logs = mutableListOf<String>()
-        val s = Iap2StatusSubscriptions(log = logs::add); s.authenticated()
+        val s = Iap2StatusSubscriptions(log = logs::add, communications = { Iap2Communications(cellularSupported = true) }); s.authenticated()
         for (request in listOf("00", "00030005", "00050005", "0004000500")) {
             s.handle(Iap2Csm.Frame(0x4157, hex(request)))
             assertTrue(s.drain().isEmpty())
         }
         s.handle(Iap2Csm.Frame(0x4157, Iap2Csm.string(4,"private-operator") + hex("00040005")))
-        assertArrayEquals(hex("0005000500"), s.drain().single().body)
+        assertArrayEquals(hex("0005000501"), s.drain().single().body)
         assertTrue(logs.any { "0x4158 fields=[5] body_bytes=5" in it })
         assertFalse(logs.any { "private-operator" in it })
     }

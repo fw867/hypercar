@@ -52,6 +52,7 @@ internal class WifiIap2Protocol(
     bluetoothProfiles: (Long) -> Iap2BluetoothProfiles? = { null },
     phoneLists: Iap2PhoneListSubscription = Iap2PhoneListSubscription(),
     private val verifyAccessory: (ByteArray) -> MfiAccessoryProof = Mfi3AccessoryVerifier::proof,
+    communicationsSampler: Iap2CommunicationsSampler? = null,
 ) {
     private class ControlPrefixDeadlines {
         private data class Prefix(val offset: Long, val controlMessage: Boolean)
@@ -160,6 +161,7 @@ internal class WifiIap2Protocol(
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = callSample, observeCalls = { callStateSource?.setSubscribed(it) }, wifi = true, clock = callClock,
         detailedCalls = callControlEnabled, onWifiCallWritten = onCallStateWritten,
+        communicationsSampler = communicationsSampler,
         toyotaWildlander = profileId == io.github.hypercar.headunit.HeadUnitProfiles.TOYOTA_WILDLANDER_ID,
         confirmedToyotaRoute = confirmedToyotaRoute,
         bluetoothReceiver = bluetoothReceiver,
@@ -713,7 +715,8 @@ internal class WifiIap2Protocol(
             return
         }
         if (subscriptions.handle(frame)) {
-            if (id == 0xae00 || id == 0xae02 || id == 0x4157 || id == 0x4159 || id == Iap2MessageIds.START_CALL_STATE_UPDATES ||
+            if (id == 0xae00 || id == 0xae02 || id == Iap2MessageIds.START_COMMUNICATIONS_UPDATES ||
+                id == Iap2MessageIds.STOP_COMMUNICATIONS_UPDATES || id == Iap2MessageIds.START_CALL_STATE_UPDATES ||
                 id == Iap2MessageIds.STOP_CALL_STATE_UPDATES || id == Iap2MessageIds.STOP_BLUETOOTH_CONNECTION_UPDATES) {
                 cancelStaleOutput()
             }
@@ -905,9 +908,9 @@ internal class WifiIap2Protocol(
         navigation.declareReceiveSupport(peer)
         declareDestinationReceiveSupport(peer)
         subscriptions.identifyLibraryPeer(peer)
+        subscriptions.identify(peer.model, peer.manufacturer)
         cancelStaleOutput()
         updateDestinationTarget()
-        subscriptions.identify(peer.model, peer.manufacturer)
         media.identify(peer.hidComponents)
     }
 

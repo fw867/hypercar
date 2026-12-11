@@ -1839,6 +1839,7 @@ class Iap2SenderSession internal constructor(
             serviceControlUpdates()
             val pollMillis = when {
                 channel.hasQueuedGuardedControl -> 50L
+                subscriptions.awaitingFirstCommunicationsSample -> Iap2CommunicationsSampler.CACHE_POLL_MILLIS
                 nowPlaying.hasFileWork || nowPlaying.metadataUpdatesActive -> Iap2NowPlayingSession.POLL_INTERVAL_MS
                 else -> IDLE_POLL_MILLIS
             }
@@ -1899,6 +1900,7 @@ class Iap2SenderSession internal constructor(
         val now = nanoTime() / 1_000_000
         subscriptions.drain(now).forEach { frame ->
             val phoneList = subscriptions.guardPhoneListReply(frame)
+            val communications = subscriptions.guardCommunicationsReply(frame)
             if (frame.messageId == Iap2MessageIds.CALL_STATE_UPDATE) {
                 ensureActive("发送 0x4155 前")
                 // Only the control worker may start 0x4155, after dispatching pending STOP messages.
@@ -1907,6 +1909,15 @@ class Iap2SenderSession internal constructor(
                         stopMessageId = Iap2MessageIds.STOP_CALL_STATE_UPDATES)) {
                     ensureCurrentLink()
                     throw IOException("iAP2 链路在排队 0x4155 时关闭")
+                }
+            } else if (communications != null) {
+                ensureActive("发送 0x4158 前")
+                if (!channel.queueGuardedControl(Iap2Csm.encode(frame.messageId, frame.body),
+                        canStart = communications.canStart, ordered = true,
+                        stopMessageId = Iap2MessageIds.STOP_COMMUNICATIONS_UPDATES,
+                        onWritten = communications.onWritten, onDiscarded = communications.onDiscarded)) {
+                    ensureCurrentLink()
+                    throw IOException("iAP2 链路在排队 0x4158 时关闭")
                 }
             } else if (phoneList != null) {
                 ensureActive("发送 0x4171 前")

@@ -79,6 +79,8 @@ object Iap2MessageIds {
     /** 0xAE01 电源状态上报（车机发 0xAE00 后手机回）。 */
     const val POWER_UPDATE = 0xAE01
     const val START_COMMUNICATIONS_UPDATES = 0x4157
+    const val COMMUNICATIONS_UPDATE = 0x4158
+    const val STOP_COMMUNICATIONS_UPDATES = 0x4159
     const val START_CALL_STATE_UPDATES = 0x4154
     const val CALL_STATE_UPDATE = 0x4155
     const val STOP_CALL_STATE_UPDATES = 0x4156
@@ -137,6 +139,8 @@ object Iap2MessageIds {
             STOP_VEHICLE_STATUS_UPDATES -> "StopVehicleStatusUpdates"
             START_POWER_UPDATES -> "StartPowerUpdates"
             START_COMMUNICATIONS_UPDATES -> "StartCommunicationsUpdates"
+            COMMUNICATIONS_UPDATE -> "CommunicationsUpdate"
+            STOP_COMMUNICATIONS_UPDATES -> "StopCommunicationsUpdates"
             START_CALL_STATE_UPDATES -> "StartCallStateUpdates"
             CALL_STATE_UPDATE -> "CallStateUpdate"
             STOP_CALL_STATE_UPDATES -> "StopCallStateUpdates"

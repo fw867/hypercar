@@ -69,7 +69,11 @@ internal object Iap2CommunicationsSource {
     }
 
     @Suppress("DEPRECATION", "MissingPermission")
-    fun snapshot(requested: Set<Int>, detailedCalls: Boolean = false): Iap2Communications {
+    fun snapshot(
+        requested: Set<Int>,
+        detailedCalls: Boolean = false,
+        reportCellularRadio: Boolean = false,
+    ): Iap2Communications {
         val airplane = if (2 in requested) runCatching {
             settings?.let { Settings.Global.getInt(it, Settings.Global.AIRPLANE_MODE_ON) != 0 }
         }.getOrNull() else null
@@ -77,9 +81,13 @@ internal object Iap2CommunicationsSource {
         val context = application?.takeIf { detailedCalls && requested.any { it in callFields } }
         val callAccess = context?.let(Iap2InCallService::access)
         val calls = if (callAccess?.canManage == true) Iap2InCallService.snapshot() else null
-        val cellular = if (detailedCalls && 5 in requested) runCatching {
-            if (Build.VERSION.SDK_INT >= 35) packageManager?.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_CALLING)
-            else telephonyManager?.isVoiceCapable
+        val cellular = if (5 in requested) runCatching {
+            when {
+                reportCellularRadio -> packageManager?.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
+                !detailedCalls -> null
+                Build.VERSION.SDK_INT >= 35 -> packageManager?.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_CALLING)
+                else -> telephonyManager?.isVoiceCapable
+            }
         }.getOrNull() else null
         val partial = Iap2Communications(airplane = airplane, microphoneMuted = muted, cellularSupported = cellular,
             telephonyEnabled = true.takeIf { detailedCalls && 6 in requested && calls.orEmpty().any { it.service == 1 } },
@@ -166,6 +174,7 @@ internal class Iap2CommunicationsSampler(
 
     @Synchronized fun reset() {
         generation++
+        inFlight = false
         fields = emptySet()
         sample = null
         nextReadAt = 0L
@@ -201,11 +210,12 @@ internal class Iap2CommunicationsSampler(
             nextReadAt = now + SAMPLE_INTERVAL_MILLIS
             try {
                 submit(Runnable {
+                    if (synchronized(this) { generation != current }) return@Runnable
                     val startedAt = clock()
                     val value = runCatching { read(live) }.getOrNull()
                     synchronized(this) {
-                        inFlight = false
                         if (generation == current) {
+                            inFlight = false
                             if (sim == null || sim == simRevision()) {
                                 sample = value?.let { Sample(startedAt + MAX_SAMPLE_AGE_MILLIS, sim, it) }
                             } else nextReadAt = 0L

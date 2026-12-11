@@ -18,6 +18,7 @@ internal class Iap2StatusSubscriptions(
     bluetoothProfiles: (Long) -> Iap2BluetoothProfiles? = { null },
     requireConfirmedBluetoothProfiles: Boolean = false,
     private val phoneLists: Iap2PhoneListSubscription = Iap2PhoneListSubscription(),
+    communicationsSampler: Iap2CommunicationsSampler? = null,
 ) {
     private class CallReply(val frame: Iap2Csm.Frame, val sample: Iap2CallSample.Known,
         val report: Iap2CallReport, val previouslySent: Map<String?, Iap2CallReport>, val initial: Boolean)
@@ -44,8 +45,11 @@ internal class Iap2StatusSubscriptions(
     private var lastPower: Iap2Power? = null
     private var nextPowerSampleAt = 0L
     private var communicationsRequested: Set<Int>? = null
-    private val communicationsSampler = Iap2CommunicationsSampler(
-        read = { Iap2CommunicationsSource.snapshot(it, detailedCalls) })
+    private var firstCommunicationsSampleDeadline: Long? = null
+    val awaitingFirstCommunicationsSample get() = firstCommunicationsSampleDeadline != null
+    private val communicationsSampler = communicationsSampler ?: Iap2CommunicationsSampler(
+        read = { Iap2CommunicationsSource.snapshot(it, detailedCalls, reportCellularRadio = !mgu) },
+    )
     @Volatile private var communicationsReply: CommunicationsReply? = null
     private val lastCommunicationsFields = mutableMapOf<Int, ByteArray>()
     private var lastCommunicationsSimRevision: Long? = null
@@ -64,13 +68,20 @@ internal class Iap2StatusSubscriptions(
         clearCommunicationsSubscription()
         phoneLists.stop()
     }
-    private var mgu = false
+    @Volatile private var mgu = false
     @Volatile private var suppressLibraryUpdates = wifi && toyotaWildlander && confirmedToyotaRoute
     private var libraryDiagnostics = 0
 
     fun identify(model: String?, manufacturer: String?) {
         val bmw = manufacturer.equals("BMW Group", ignoreCase = true)
-        mgu = bmw && (model.equals("MGU", ignoreCase = true) || model?.startsWith("MGU-", ignoreCase = true) == true)
+        val isMgu = bmw && (model.equals("MGU", ignoreCase = true) || model?.startsWith("MGU-", ignoreCase = true) == true)
+        if (mgu == isMgu) return
+        mgu = isMgu
+        communicationsRequested?.let { requested ->
+            clearCommunicationsSubscription()
+            communicationsRequested = requested
+            pending[Iap2MessageIds.START_COMMUNICATIONS_UPDATES] = emptyList()
+        }
     }
 
     fun identifyLibraryPeer(peer: Iap2Messages.Identification) {
@@ -88,7 +99,7 @@ internal class Iap2StatusSubscriptions(
 
     fun reset() {
         authenticated = false
-        identify(null, null)
+        mgu = false
         suppressLibraryUpdates = wifi && toyotaWildlander && confirmedToyotaRoute
         restartLink()
     }
@@ -118,10 +129,10 @@ internal class Iap2StatusSubscriptions(
                 clearCallSubscription()
                 Iap2MessageIds.START_CALL_STATE_UPDATES
             }
-            0x4159 -> {
+            Iap2MessageIds.STOP_COMMUNICATIONS_UPDATES -> {
                 if (frame.body.isNotEmpty()) return true
                 clearCommunicationsSubscription()
-                0x4157
+                Iap2MessageIds.START_COMMUNICATIONS_UPDATES
             }
             0x4172 -> {
                 if (frame.body.isNotEmpty()) return true
@@ -186,7 +197,7 @@ internal class Iap2StatusSubscriptions(
                 observeCalls(authenticated && callStatusRequested)
                 emptyList() // Keep initial-response order and sample the current state at drain time.
             }
-            0x4157 -> {
+            Iap2MessageIds.START_COMMUNICATIONS_UPDATES -> {
                 val fields = Iap2Csm.parseParams(frame.body)
                 if (fields.sumOf { it.value.size + 4 } != frame.body.size) {
                     if (diagnostics++ < 64) log("IAP2-COMMS: malformed 0x4157 ignored")
@@ -268,7 +279,8 @@ internal class Iap2StatusSubscriptions(
             else rememberCall(it, currentCalls.orEmpty())
             frame
         }
-        val initialCommunicationsReply = 0x4157 in pending
+        val communicationsStart = Iap2MessageIds.START_COMMUNICATIONS_UPDATES
+        val initialCommunicationsReply = communicationsStart in pending
         val initialPowerReply = 0xae00 in pending
         val listReply = phoneLists.drain(nowMillis)?.also { reply ->
             if (diagnostics++ < 64) log("IAP2-LIST: 0x4171 fields=${Iap2Csm.parseParams(reply.body).map { it.id }} body_bytes=${reply.body.size}")
@@ -277,7 +289,7 @@ internal class Iap2StatusSubscriptions(
             for ((id, frames) in pending) {
                 when (id) {
                     callStart -> callReply?.let(::add)
-                    0x4157 -> communicationsRequested?.let {
+                    communicationsStart -> communicationsRequested?.let {
                         communicationsUpdate(it, nowMillis, initial = true)?.let(::add)
                     }
                     0x4170 -> listReply?.let(::add)
@@ -296,7 +308,7 @@ internal class Iap2StatusSubscriptions(
                 addAll(powerUpdates(nowMillis, initial = false))
             }
             val requested = communicationsRequested
-            if (!initialCommunicationsReply && mgu && requested != null &&
+            if (!initialCommunicationsReply && requested != null &&
                 communicationsSamplingFields(requested).any { it in Iap2CommunicationsSampler.liveFields } &&
                 nowMillis >= nextCommunicationsSampleAt) {
                 communicationsUpdate(requested, nowMillis, initial = false)?.let(::add)
@@ -304,7 +316,7 @@ internal class Iap2StatusSubscriptions(
             val deferredBluetooth = bluetoothStart in pending && !bluetoothReady
             pending.clear()
             if (deferredBluetooth) pending[bluetoothStart] = emptyList()
-            if (!mgu) communicationsRequested = null
+            if (awaitingFirstCommunicationsSample) pending[communicationsStart] = emptyList()
             if (awaitingFirstSample) pending[callStart] = emptyList() else firstCallSampleDeadline = null
         }
     }
@@ -317,33 +329,36 @@ internal class Iap2StatusSubscriptions(
     fun guardPhoneListReply(frame: Iap2Csm.Frame): Iap2QueuedControl? =
         if (frame.messageId == 0x4171) phoneLists.guard(frame) else null
 
+    fun guardCommunicationsReply(frame: Iap2Csm.Frame): Iap2QueuedControl? {
+        if (frame.messageId != Iap2MessageIds.COMMUNICATIONS_UPDATE) return null
+        val reply = checkNotNull(communicationsReply?.takeIf { it.frame === frame })
+        val current = {
+            communicationsReply === reply && (reply.sample == null || communicationsSampler.isCurrent(reply.sample))
+        }
+        return Iap2QueuedControl(frame, canStart = current, liveSourceAllowsFirstWrite = current,
+            firstWriteDeadline = reply.sample?.validUntil ?: 0,
+            onWritten = {
+                if (communicationsReply === reply) {
+                    lastCommunicationsFields.putAll(reply.fields)
+                    reply.sample?.simRevision?.let { lastCommunicationsSimRevision = it }
+                    communicationsReply = null
+                }
+            },
+            onDiscarded = {
+                if (communicationsReply === reply) {
+                    communicationsReply = null
+                    nextCommunicationsSampleAt = 0
+                    if (reply.initial) pending[Iap2MessageIds.START_COMMUNICATIONS_UPDATES] = emptyList()
+                }
+            })
+    }
+
     fun guardWifiReply(frame: Iap2Csm.Frame): Iap2QueuedControl? = when (frame.messageId) {
         0x4c04 -> if (wifi && toyotaWildlander) {
             val allowed = { !suppressLibraryUpdates }
             Iap2QueuedControl(frame, canStart = allowed, liveSourceAllowsFirstWrite = allowed)
         } else null
-        0x4158 -> {
-            val reply = checkNotNull(communicationsReply?.takeIf { it.frame === frame })
-            val current = {
-                communicationsReply === reply && (reply.sample == null || communicationsSampler.isCurrent(reply.sample))
-            }
-            Iap2QueuedControl(frame, canStart = current, liveSourceAllowsFirstWrite = current,
-                firstWriteDeadline = reply.sample?.validUntil ?: 0,
-                onWritten = {
-                    if (communicationsReply === reply) {
-                        lastCommunicationsFields.putAll(reply.fields)
-                        reply.sample?.simRevision?.let { lastCommunicationsSimRevision = it }
-                        communicationsReply = null
-                    }
-                },
-                onDiscarded = {
-                    if (communicationsReply === reply) {
-                        communicationsReply = null
-                        nextCommunicationsSampleAt = 0
-                        if (reply.initial) pending[0x4157] = emptyList()
-                    }
-                })
-        }
+        Iap2MessageIds.COMMUNICATIONS_UPDATE -> guardCommunicationsReply(frame)
         Iap2MessageIds.CALL_STATE_UPDATE -> {
             val reply = checkNotNull(callReplyInFlight?.takeIf { it.frame === frame })
             val current = {
@@ -435,50 +450,58 @@ internal class Iap2StatusSubscriptions(
     }
 
     private fun communicationsUpdate(requested: Set<Int>, nowMillis: Long, initial: Boolean): Iap2Csm.Frame? {
-        if (wifi && communicationsReply != null) return null
-        val sample = if (mgu && communications == null) {
-            communicationsSampler.snapshotForReply(communicationsSamplingFields(requested))
+        if (communicationsReply != null) return null
+        val samplingFields = communicationsSamplingFields(requested)
+        val sample = if (communications == null) {
+            communicationsSampler.snapshotForReply(samplingFields)
         } else null
-        val samples = if (mgu) communications?.invoke(requested) ?: sample?.values ?: Iap2Communications()
-            else Iap2Communications()
+        if (!mgu && initial && communications == null && sample == null &&
+            samplingFields.any { it in Iap2CommunicationsSampler.liveFields }) {
+            val deadline = firstCommunicationsSampleDeadline ?: (nowMillis + COMMUNICATIONS_FIRST_SAMPLE_MILLIS)
+            if (nowMillis < deadline) {
+                firstCommunicationsSampleDeadline = deadline
+                return null
+            }
+        }
+        firstCommunicationsSampleDeadline = null
+        val samples = communications?.invoke(requested) ?: sample?.values ?: Iap2Communications()
         val available = buildMap {
-            if (mgu) {
-                samples.signal?.takeIf { it in 0..4 }?.let { put(0, Iap2Csm.u8(0, it)) }
+            val reportNetwork = mgu || samples.cellularSupported == true
+            if (reportNetwork) {
+                val signal = if (!mgu && samples.airplane == true) 0 else samples.signal
+                signal?.takeIf { it in 0..4 }?.let { put(0, Iap2Csm.u8(0, it)) }
                 samples.registration?.let { put(1, Iap2Csm.u8(1, it)) }
-                samples.airplane?.let { put(2, Iap2Csm.u8(2, if (it) 1 else 0)) }
+            }
+            samples.airplane?.let { put(2, Iap2Csm.u8(2, if (it) 1 else 0)) }
+            if (reportNetwork) {
                 samples.carrier?.substringBefore('\u0000')?.trim()?.take(64)?.takeIf { it.isNotEmpty() }
                     ?.let { put(4, Iap2Csm.string(4, it)) }
-                samples.cellularSupported?.let { put(5, Iap2Csm.u8(5, if (it) 1 else 0)) }
-                samples.telephonyEnabled?.let { put(6, Iap2Csm.u8(6, if (it) 1 else 0)) }
-                samples.microphoneMuted?.let { put(9, Iap2Csm.u8(9, if (it) 1 else 0)) }
-                samples.currentCallCount?.let { put(10, Iap2Csm.u8(10, it)) }
-                putAll(mguUnavailableCapabilities)
-                samples.callActions.forEach { (id, available) -> put(id, Iap2Csm.u8(id, if (available) 1 else 0)) }
-            } else putAll(defaultCommunicationsFields)
+            }
+            samples.cellularSupported?.let { put(5, Iap2Csm.u8(5, if (it) 1 else 0)) }
+            samples.telephonyEnabled?.let { put(6, Iap2Csm.u8(6, if (it) 1 else 0)) }
+            samples.microphoneMuted?.let { put(9, Iap2Csm.u8(9, if (it) 1 else 0)) }
+            samples.currentCallCount?.let { put(10, Iap2Csm.u8(10, it)) }
+            putAll(unavailableCommunicationsCapabilities)
+            samples.callActions.forEach { (id, available) -> put(id, Iap2Csm.u8(id, if (available) 1 else 0)) }
         }.filterKeys { it in requested }
         val fields = available.filter { (id, value) ->
-            initial || (sample?.simRevision != null && sample.simRevision != lastCommunicationsSimRevision &&
+            initial || (mgu && sample?.simRevision != null && sample.simRevision != lastCommunicationsSimRevision &&
                 id in Iap2CommunicationsSampler.simFields) || lastCommunicationsFields[id]?.contentEquals(value) != true
         }
-        if (mgu) {
-            if (!wifi) {
-                lastCommunicationsFields.putAll(available)
-                sample?.simRevision?.let { lastCommunicationsSimRevision = it }
-            }
-            nextCommunicationsSampleAt = nowMillis + if (communications == null) Iap2CommunicationsSampler.CACHE_POLL_MILLIS
-                else COMMUNICATIONS_SAMPLE_INTERVAL_MILLIS
-        }
+        nextCommunicationsSampleAt = nowMillis + if (communications == null) Iap2CommunicationsSampler.CACHE_POLL_MILLIS
+            else COMMUNICATIONS_SAMPLE_INTERVAL_MILLIS
         if (!initial && fields.isEmpty()) return null
         val body = fields.values.fold(byteArrayOf()) { bytes, field -> bytes + field }
         if (diagnostics++ < 64) log("IAP2-COMMS: 0x4157 fields=${requested.take(32)} -> " +
             "0x4158 fields=${fields.keys} body_bytes=${body.size}")
-        val frame = Iap2Csm.Frame(0x4158, body)
-        if (wifi) communicationsReply = CommunicationsReply(frame, sample, fields, initial)
+        val frame = Iap2Csm.Frame(Iap2MessageIds.COMMUNICATIONS_UPDATE, body)
+        communicationsReply = CommunicationsReply(frame, sample, fields, initial)
         return frame
     }
 
     private fun clearCommunicationsSubscription() {
         communicationsReply = null
+        firstCommunicationsSampleDeadline = null
         communicationsSampler.reset()
         communicationsRequested = null
         lastCommunicationsFields.clear()
@@ -486,8 +509,16 @@ internal class Iap2StatusSubscriptions(
         nextCommunicationsSampleAt = 0L
     }
 
-    private fun communicationsSamplingFields(requested: Set<Int>) =
-        if (detailedCalls) requested else requested - Iap2CommunicationsSource.callFields - 5
+    private fun communicationsSamplingFields(requested: Set<Int>): Set<Int> {
+        val fields = if (detailedCalls) requested else requested - Iap2CommunicationsSource.callFields
+        if (mgu) return if (detailedCalls) fields else fields - 5
+        // Network fields require a cellular radio, and the signal is zero in airplane mode.
+        return buildSet {
+            addAll(fields)
+            if (0 in fields || 1 in fields || 4 in fields) add(5)
+            if (0 in fields) add(2)
+        }
+    }
 
     private fun clearCallSubscription() {
         callSubscriptionGeneration++
@@ -514,10 +545,9 @@ internal class Iap2StatusSubscriptions(
     private companion object {
         const val POWER_SAMPLE_INTERVAL_MILLIS = 1_000L
         const val COMMUNICATIONS_SAMPLE_INTERVAL_MILLIS = 2_000L
+        const val COMMUNICATIONS_FIRST_SAMPLE_MILLIS = 400L
         const val CALL_FIRST_SAMPLE_MILLIS = 2_500L
-        val defaultCommunicationsFields = listOf(5, 6, 7, 8, 12, 13, 14, 15, 16, 17)
-            .associateWith { Iap2Csm.u8(it, 0) }
-        val mguUnavailableCapabilities = listOf(7, 8, 12, 13, 14, 15, 16, 17)
+        val unavailableCommunicationsCapabilities = listOf(7, 8, 12, 13, 14, 15, 16, 17)
             .associateWith { Iap2Csm.u8(it, 0) }
     }
 }

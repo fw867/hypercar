@@ -1,6 +1,6 @@
 //! Reliable iAP2 bytes through RTSP commands or the negotiated DiPlay data stream.
 //! A generation guard prevents an old Kotlin worker writing into a new CarPlay session.
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::time::Duration;
 use once_cell::sync::Lazy;
@@ -17,7 +17,9 @@ struct Handoff {
     event_packets: u64, event_bytes: u64, control_packets: u64, control_bytes: u64,
     rtsp_owner: Option<u64>,
     startup_detect: Option<StartupDetect>,
-    cancelled_writes: HashSet<u64>,
+    // True once the cancellation has already been reported to the link engine.
+    cancelled_writes: HashMap<u64, bool>,
+    started_cancellable: Option<u64>,
     completed_cancellable: u64,
     writes: Vec<i64>,
     hud_replay: HudReplayHistory,
@@ -389,6 +391,7 @@ pub fn mark_ready_generation(id: u64, generation: Option<u64>, ready: bool) -> b
             state.link_established = false;
             state.ready_token = state.ready_token.wrapping_add(1);
             state.cancelled_writes.clear();
+            state.started_cancellable = None;
             state.completed_cancellable = 0;
             state.writes.clear();
             state.started_hud_ticket = None;
@@ -816,7 +819,7 @@ impl WriteStart {
     fn allowed(&self, state: &Handoff) -> bool {
         write_is_current(state, self.id, self.generation, self.startup_detect) &&
             (self.first_write_deadline == 0 || crate::timing::monotonic_nanos() / 1_000_000 < self.first_write_deadline) &&
-            (self.ticket >= 0 || (!state.cancelled_writes.contains(&self.ticket.unsigned_abs()) && state.ingress.is_empty()))
+            (self.ticket >= 0 || (!state.cancelled_writes.contains_key(&self.ticket.unsigned_abs()) && state.ingress.is_empty()))
     }
 
     pub(crate) async fn cancelled(&self) {
@@ -923,6 +926,9 @@ impl WriteStart {
         }
         let result = write();
         if result.as_ref().is_ok_and(|&count| count != 0) {
+            if self.ticket < 0 {
+                state.started_cancellable = Some(self.ticket.unsigned_abs());
+            }
             if self.hud_start.is_some() && !self.live_first && self.ticket != 0 {
                 state.started_hud_ticket = Some(self.ticket.unsigned_abs());
             }
@@ -1015,8 +1021,13 @@ impl WriteStart {
         if self.ticket == 0 { return; }
         let ticket = self.ticket.unsigned_abs() as i64;
         if self.ticket < 0 {
-            state.cancelled_writes.remove(&(ticket as u64));
-            state.completed_cancellable = ticket as u64;
+            let ticket = ticket as u64;
+            let cancellation_reported = state.cancelled_writes.remove(&ticket) == Some(true);
+            if state.started_cancellable == Some(ticket) {
+                state.started_cancellable = None;
+            }
+            state.completed_cancellable = state.completed_cancellable.max(ticket);
+            if cancellation_reported { return; }
         }
         let time = if written {
             (crate::timing::monotonic_nanos() / 1_000_000) as i64
@@ -1030,8 +1041,12 @@ impl WriteStart {
 pub fn cancel_pending_start(id: u64, generation: u64, ticket: u64) {
     let mut state = HANDOFF.lock();
     if !write_is_current(&state, id, generation, false) { return; }
-    if ticket <= state.completed_cancellable { return; }
-    state.cancelled_writes.insert(ticket);
+    if ticket <= state.completed_cancellable || state.cancelled_writes.contains_key(&ticket) { return; }
+    // The first socket write also holds HANDOFF. An unstarted packet can release its
+    // provisional sequence now, even if the writer hasn't reached it in the queue.
+    let unstarted = state.started_cancellable != Some(ticket);
+    state.cancelled_writes.insert(ticket, unstarted);
+    if unstarted { state.writes.extend([ticket as i64, -1]); }
     drop(state);
     wake_writer();
 }
@@ -1869,8 +1884,11 @@ pub(crate) mod tests {
         let cancel = async { tokio::task::yield_now().await; cancel_pending_start(id, 0, 4); };
         let (written, ()) = tokio::join!(waiting, cancel);
         assert_eq!(written.unwrap(), None);
-        start.complete(false);
         assert_eq!(take_write_completions(id, 0), vec![4, -1]);
+        cancel_pending_start(id, 0, 4);
+        start.complete(false);
+        assert!(take_write_completions(id, 0).is_empty());
+        assert!(HANDOFF.lock().cancelled_writes.is_empty());
         assert!(mark_ready_generation(id, Some(0), false));
         let old = WriteStart { id, generation: 0, startup_detect: false, ticket: 7, syn_ack: false, hud_start: None, first_write_deadline: 0, live_first: false, hud_replay: None };
         assert!(old.try_first_write(1, || panic!("retired packet reached the socket")).is_none());
@@ -2167,12 +2185,33 @@ pub(crate) mod tests {
         assert_eq!(start.try_first_write(3, || Ok(1)).unwrap().unwrap(), 1);
         assert!(take_write_completions(id, 0).is_empty());
         cancel_pending_start(id, 0, 4);
+        assert!(take_write_completions(id, 0).is_empty());
         start.finish_tracked(3, 1, || std::future::ready(Ok(())), |_| Ok(2)).await.unwrap();
         let writes = take_write_completions(id, 0);
         assert_eq!(writes.len(), 2);
         assert_eq!(writes[0], 4);
         assert!(writes[1] >= 0);
         assert!(HANDOFF.lock().cancelled_writes.is_empty());
+        clear_handoff(id);
+    }
+
+    #[test]
+    fn cancel_queued_write_releases_its_sequence_before_the_writer_reaches_it() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let id = 797;
+        *HANDOFF.lock() = Handoff::new_session(id);
+        let old = WriteStart { id, generation: 0, startup_detect: false, ticket: -4, syn_ack: false,
+            hud_start: None, first_write_deadline: 0, live_first: false, hud_replay: None };
+        let fresh = WriteStart { ticket: -5, hud_start: None, ..old };
+        cancel_pending_start(id, 0, 4);
+        assert_eq!(take_write_completions(id, 0), vec![4, -1]);
+        assert!(old.try_first_write(1, || panic!("cancelled frame reached the socket")).is_none());
+        assert_eq!(fresh.try_first_write(1, || Ok(1)).unwrap().unwrap(), 1);
+        old.complete(false);
+        let completed = take_write_completions(id, 0);
+        assert_eq!(completed.len(), 2);
+        assert_eq!(completed[0], 5);
+        assert!(completed[1] >= 0);
         clear_handoff(id);
     }
 
