@@ -332,13 +332,6 @@ pub(crate) fn request_fresh_video(owner: u64) {
     }
 }
 
-pub(crate) fn report_video_rate_failure(owner: u64, fps: u32) {
-    let slot = SOURCE.lock();
-    if let Some(source) = slot.current.as_ref().filter(|s| s.owner == owner) {
-        source.stop.report_video_rate_failure(fps);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

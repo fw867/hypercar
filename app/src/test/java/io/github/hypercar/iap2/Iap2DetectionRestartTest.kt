@@ -111,18 +111,20 @@ class Iap2DetectionRestartTest {
         }
     }
 
-    @Test fun queuedSynAckCannotWriteAfterTheId6FirstPairTargetWasSuperseded() {
+    @Test fun queuedSynAckCannotWriteAfterSwitchingAwayAndBackToTheFirstPairTarget() {
         for (changeBeforeWrite in listOf(false, true)) {
-            var current = true
-            val transport = RfcommTransport(java.io.Closeable {}).apply { bindId6FirstPairTarget { current } }
+            val first = RfcommCarSelection(1, "AA:BB:CC:DD:EE:01")
+            val selectedAgain = first.copy(generation = 3)
+            var current = first
+            val transport = RfcommTransport(java.io.Closeable {}).apply { bindFirstPairTarget { first.isCurrent(current) } }
             val link = Iap2LinkEngine(rfcommWriteFeedback = true)
             link.start(0, passive = true)
             link.feed(syn(), 1)
-            if (changeBeforeWrite) current = false
+            if (changeBeforeWrite) current = selectedAgain
             val wire = java.io.ByteArrayOutputStream()
             assertThrows(java.io.InterruptedIOException::class.java) {
                 transport.writeOutputFrom(link) {
-                    current = false
+                    current = selectedAgain
                     wire
                 }
             }

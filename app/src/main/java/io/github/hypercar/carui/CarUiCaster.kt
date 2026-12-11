@@ -552,7 +552,7 @@ object CarUiCaster {
             val next = SpikeCaster(width = candidate.width, height = candidate.height, fps = candidate.fps,
                 bitrate = candidate.bitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
                 independentOutput = if (isYadeaSource) ::offerYadeaVideo else null,
-                encoderMode = mode, engineToken = engineToken)
+                encoderMode = mode, engineToken = engineToken, projectionTimestamps = true)
             try {
                 encoder = if (support == null) next.startEncoder() else next.startHardwareEncoder(codec, support)
             } catch (e: Exception) {

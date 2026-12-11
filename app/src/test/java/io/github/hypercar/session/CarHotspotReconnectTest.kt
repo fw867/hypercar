@@ -5,6 +5,7 @@ import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.iap2.Iap2EndpointGeneration
 import io.github.hypercar.iap2.Iap2Messages
 import io.github.hypercar.net.BluetoothHotspot
+import io.github.hypercar.net.CarWifiJoinPolicy
 import io.github.hypercar.net.CarWifiRequestIdentity
 import io.github.hypercar.net.CtrlInvitation
 import io.github.hypercar.net.CtrlInvitationInbox
@@ -110,6 +111,73 @@ class CarHotspotReconnectTest {
         assertFalse(cached.matchesLiveReport(peer, current.copy(wifiSecurityType = 4)))
         assertFalse(cached.matchesLiveReport(peer,
             current.copy(bluetoothHotspot = BluetoothHotspot.fromPeer("10:11:22:33:44:56", cached.ssid))))
+    }
+
+    @Test fun matchingLiveCredentialsPreserveOnlyAnAlreadySubmittedCompatibleRequest() {
+        val cached = CarHotspotReconnect.Credentials("CAR-WIFI", "my-passphrase", 2)
+        val join = CarHotspotReconnect.CachedJoin(receiver, cached)
+        val hotspot = checkNotNull(BluetoothHotspot.fromPeer(receiver, cached.ssid))
+        val report = CarPlayEndpoint(cached.ssid, cached.passphrase, 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = hotspot, wifiSecurityType = 2, wifiChannel = 149)
+        val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.passphrase != null })
+        assertFalse(join.canReuse(report))
+        join.markSubmitted(null, CarWifiJoinPolicy.frequency(149))
+        assertTrue(inbox.offer(report))
+        assertEquals(report, inbox.poll())
+        assertTrue(join.canReuse(checkNotNull(inbox.latestFreshCredentials())))
+        assertFalse(join.canReuse(report.copy(wifiChannel = 157)))
+        assertFalse(join.canReuse(report.copy(passphrase = "new-passphrase")))
+        assertFalse(join.canReuse(report.copy(wifiSecurityType = 4)))
+    }
+
+    @Test fun lateExactApCanCompleteAnAlreadySubmittedSsidOnlyRequest() {
+        val cached = CarHotspotReconnect.Credentials("CAR-WIFI", "my-passphrase", 2)
+        val join = CarHotspotReconnect.CachedJoin(receiver, cached)
+        val bssid = "02:11:22:33:44:EE"
+        val otherAp = "02:11:22:33:44:FF"
+        val hotspot = checkNotNull(BluetoothHotspot.fromPeer(receiver, cached.ssid, bssid))
+        val report = CarPlayEndpoint(cached.ssid, cached.passphrase, 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = hotspot, wifiSecurityType = 2, wifiChannel = 149)
+
+        join.markSubmitted(null, null)
+        assertTrue(join.canReuse(report))
+        assertFalse(join.matchesAssociatedAp(report, null))
+        assertFalse(join.matchesAssociatedAp(report, otherAp))
+        assertTrue(join.matchesAssociatedAp(report, bssid))
+
+        join.markSubmitted(bssid, CarWifiJoinPolicy.frequency(149))
+        assertTrue(join.matchesAssociatedAp(report, null))
+        assertFalse(join.matchesAssociatedAp(report, otherAp))
+        join.markSubmitted(otherAp, null)
+        assertFalse(join.canReuse(report))
+    }
+
+    @Test fun finalCachedRequestAdmissionLetsTheSystemCtrlAndCurrentCredentialsWin() {
+        val acl = CarHotspotReconnect.AclTrigger()
+        val attempt = CarHotspotReconnect.RestoreAttempt(acl)
+        val ctrlLock = Any()
+        val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.passphrase != null })
+        acl.connected(receiver, 1_000)
+        val trigger = checkNotNull(attempt.candidate(receiver, 1_000))
+        acl.onDisconnect(receiver, profileDrop = false, observedAt = 3_781, retainForBmwWifiHandoff = true)
+        var requests = 0
+        fun submit(systemJoined: Boolean = false, ctrlPending: Boolean = false): Boolean =
+            inbox.submitCachedWifi(ctrlLock, { !systemJoined && !ctrlPending && inbox.latestFreshCredentials() == null }) {
+                attempt.submit(trigger, 9_000) { requests++ }
+            }
+        assertFalse(submit(systemJoined = true))
+        assertFalse(submit(ctrlPending = true))
+        val source = Iap2EndpointGeneration()
+        val report = CarPlayEndpoint("car", "password", 0, null, null, null, emptyList(), null, sourceGeneration = source)
+        assertTrue(inbox.offer(report))
+        assertFalse(submit())
+        assertEquals(0, requests)
+        assertSame(report, inbox.poll())
+        assertFalse(submit())
+        source.retire()
+        assertTrue(submit())
+        assertFalse(submit())
+        assertEquals(1, requests)
     }
 
     @Test fun channelOnlyUpdateRetriesAnUnfinishedJoinForTheSameHotspot() {
@@ -287,6 +355,41 @@ class CarHotspotReconnectTest {
         assertFalse(allows(31_001))
         acl.connected(other, 1_007, epoch.observeAcl(other, 1_007))
         assertFalse(allows(1_008))
+    }
+
+    @Test fun pairedBmwAclDropKeepsOneCachedJoinThroughSystemAutojoinGrace() {
+        val acl = CarHotspotReconnect.AclTrigger()
+        val attempt = CarHotspotReconnect.RestoreAttempt(acl)
+        val epoch = ProjectionTargetEpoch()
+        val projection = io.github.hypercar.settings.ProjectionTarget.CarPlay
+        val source = epoch.observeAcl(receiver, 1_000)
+        acl.connected(receiver, 1_000, source)
+        val start = checkNotNull(epoch.captureServiceStart(projection, 1, source = source))
+        val trigger = checkNotNull(attempt.candidate(receiver, 1_010))
+        val edge = checkNotNull(trigger.acl)
+
+        // Observed on a paired car, the ACL was gone in 2,781 ms.
+        assertTrue(acl.onDisconnect(receiver, profileDrop = false, observedAt = 3_781,
+            retainForBmwWifiHandoff = true))
+        epoch.retireAcl(receiver)
+        assertTrue(epoch.allowsServiceStart(start, projection, automaticRequest = 1, currentPeer = receiver,
+            retainedAcl = { acl.matchesWake(it, 3_782) }))
+        assertEquals(5_219L, CarHotspotReconnect.systemAutojoinWaitMillis(edge, 3_781, savedAutojoin = true))
+        assertTrue(attempt.submit(trigger, 9_000))
+        assertTrue(acl.isCurrent(edge, 21_000))
+        assertNull(attempt.candidate(receiver, 21_000))
+        assertFalse(acl.isCurrent(edge, 31_001))
+    }
+
+    @Test fun pairedBmwAclDisconnectAfterTheRestoreWindowClearsTheOldWake() {
+        val acl = CarHotspotReconnect.AclTrigger()
+        acl.connected(receiver, 1_000)
+        val edge = checkNotNull(acl.candidate(receiver, 1_000))
+        assertTrue(acl.onDisconnect(receiver, profileDrop = false, observedAt = 31_001,
+            retainForBmwWifiHandoff = true))
+        assertFalse(acl.isCurrent(edge, 31_001))
+        acl.connected(receiver, 31_002)
+        assertEquals(31_002L, acl.candidate(receiver, 31_002)?.observedAt)
     }
 
     @Test

@@ -252,7 +252,6 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
     }
     fun needsKeyFrame(): Boolean = keyframeNeeded.getAndSet(false)
     fun requestOutputSync() { outputSyncNeeded.set(true) }
-    fun lacksHardwareCodec(): Boolean = failure.get() is TranscodeHardwareUnavailable
     private fun hasIdr(data: ByteArray): Boolean {
         for (i in 0 until data.size - 4) {
             if (data[i] == 0.toByte() && data[i+1] == 0.toByte()) {

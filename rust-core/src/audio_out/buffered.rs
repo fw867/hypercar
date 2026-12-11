@@ -1,7 +1,8 @@
 //! Classic type-103 TCP records (not packetFormatAPAP).
 use crate::buffered_control::BufferedControl;
 use crate::crypto::{chacha_seal, nonce64};
-use std::{io, time::Duration};
+use crate::aux_audio::Input;
+use std::{io, sync::Arc, time::{Duration, Instant}};
 use tokio::net::TcpStream;
 
 const RECORD_OVERHEAD: usize = 2 + 12 + 16 + 8;
@@ -19,11 +20,20 @@ pub(super) struct BufferedTransport {
     priming_bytes: u32,
     pub(super) written: u64,
     pub(super) payload_bytes: u64,
+    first_record_boundary: Option<(Arc<Input>, Option<Instant>)>,
     #[cfg(test)]
     before_record_write: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl BufferedTransport {
+    pub(super) fn guard_first_record(&mut self, input: &Arc<Input>, applied: Option<Instant>) {
+        self.first_record_boundary = Some((input.clone(), applied));
+    }
+
+    pub(super) fn suppresses_player_flush(&self) -> bool {
+        self.endpoint.as_ref().is_some_and(|(_, control)| control.suppresses_player_flush())
+    }
+
     pub(super) fn flush_media_boundary(&self, input: &std::sync::Arc<crate::aux_audio::Input>,
         playback: u64, grant: u64, at: std::time::Instant) -> bool {
         self.endpoint.as_ref().is_some_and(|(_, control)| control.request_media_boundary(
@@ -43,6 +53,7 @@ impl BufferedTransport {
             buffer_bytes,
             written: 0,
             payload_bytes: 0,
+            first_record_boundary: None,
             #[cfg(test)]
             before_record_write: None,
             priming_bytes: 0,
@@ -102,7 +113,8 @@ impl BufferedTransport {
         #[cfg(test)]
         if let Some(handover) = self.before_record_write.take() { handover(); }
         let start = crate::timing::monotonic_nanos();
-        let written = tokio::time::timeout(WRITE_TIMEOUT, write_record(&data, &control, &packet, expected_generation))
+        let written = tokio::time::timeout(WRITE_TIMEOUT,
+            write_record(&data, &control, &packet, expected_generation, self.first_record_boundary.as_ref()))
             .await
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::TimedOut, "type 103 audio TCP write stalled")
@@ -112,6 +124,7 @@ impl BufferedTransport {
             self.endpoint = Some((data, control));
             return Ok(false);
         }
+        self.first_record_boundary = None;
         self.written = next;
         self.payload_bytes = self.payload_bytes.saturating_add(raw.len() as u64);
         if priming {
@@ -129,10 +142,20 @@ impl BufferedTransport {
     }
 }
 
-async fn write_record(data: &TcpStream, control: &BufferedControl, record: &[u8], generation: u64) -> io::Result<bool> {
+async fn write_record(data: &TcpStream, control: &BufferedControl, record: &[u8], generation: u64,
+    first_record_boundary: Option<&(Arc<Input>, Option<Instant>)>) -> io::Result<bool> {
     let mut written = 0;
     while written < record.len() {
         data.writable().await?;
+        // Once a length-prefixed record starts, finish it with the original nonce.
+        // Before byte one, a published player cut invalidates the queued AU.
+        let _boundary = match first_record_boundary.filter(|_| written == 0) {
+            Some((input, applied)) => {
+                let Some(boundary) = input.media_boundary_guard(*applied) else { return Ok(false); };
+                Some(boundary)
+            }
+            None => None,
+        };
         // The watch guard is held only over a nonblocking syscall, never over a wait.
         match control.with_packet_ownership(generation, || data.try_write(&record[written..])) {
             None if written == 0 => return Ok(false),
@@ -213,6 +236,11 @@ pub(super) mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     pub(crate) async fn control_pair(rate: u32) -> (BufferedControl, Arc<RtspChannel>, TcpStream) {
+        control_pair_with_player_flush_policy(rate, false).await
+    }
+
+    pub(crate) async fn control_pair_with_player_flush_policy(rate: u32, suppress_player_flush: bool)
+        -> (BufferedControl, Arc<RtspChannel>, TcpStream) {
         let rtsp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let controller = TcpStream::connect(rtsp.local_addr().unwrap())
             .await
@@ -222,7 +250,7 @@ pub(super) mod tests {
         let (channel, _) = RtspChannel::spawn(read, write, None);
         channel.buffered_ownership.publish(true);
         (
-            BufferedControl::new(channel.clone(), "/".into(), None, rate, 1024),
+            BufferedControl::new(channel.clone(), "/".into(), None, rate, 1024, suppress_player_flush),
             channel,
             peer,
         )
@@ -257,6 +285,35 @@ pub(super) mod tests {
             peer.write_all(response.as_bytes()).await.unwrap();
             peer.write_all(&body).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn player_cut_before_the_first_tcp_byte_keeps_the_nonce_for_fresh_audio() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut car, _) = listener.accept().await.unwrap();
+        let (control, _, peer) = control_pair_with_player_flush_policy(48_000, true).await;
+        let start = tokio::spawn(accept_start(peer));
+        let mut out = BufferedTransport::new(data, control, 100_000);
+        let input = Arc::new(Input::default());
+        out.guard_first_record(&input, None);
+        let publisher = input.clone();
+        let cut = Instant::now();
+        out.before_record_write = Some(Box::new(move || { publisher.playback_boundary(cut); }));
+        assert!(!out.send(&[7; 32], &[11, 11], 0, 48_000, 0).await.unwrap());
+        assert_eq!(out.written, 0);
+
+        out.guard_first_record(&input, Some(cut));
+        assert!(out.send(&[7; 32], &[22, 22], 1024, 48_000, 0).await.unwrap());
+        let mut record = [0; 38];
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert_eq!(car.read_u16().await.unwrap(), 40);
+            car.read_exact(&mut record).await.unwrap();
+        }).await.unwrap();
+        let plain = crate::crypto::chacha_open(&[7; 32], &nonce64(0), &record[12..30], &record[4..12]).unwrap();
+        assert_eq!(plain, [22, 22]);
+        assert_eq!(out.written, 1);
+        start.await.unwrap();
     }
 
     #[tokio::test]

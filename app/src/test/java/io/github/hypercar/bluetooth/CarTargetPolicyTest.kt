@@ -11,26 +11,29 @@ class CarTargetPolicyTest {
     @Test fun clearingBmwTargetAllowsDiPlayEvenWhenOldAclArrivesAgain() {
         val bonded = listOf(diplay, bmw, headset)
         val services = setOf(diplay)
-        assertEquals(listOf(bmw), CarTargetPolicy.outgoingCandidates(bmw, null, bonded) { false })
-        assertEquals(listOf(bmw, diplay), CarTargetPolicy.outgoingCandidates(null, bmw, bonded) { it in services })
+        assertTrue(CarTargetPolicy.matchesSelectedBond(bmw, bmw, bonded = true))
+        assertEquals(listOf(bmw, diplay), CarTargetPolicy.automaticOutgoingCandidates(bmw, bonded) { it in services })
         assertTrue(CarTargetPolicy.acceptsIncoming(null, diplay))
         assertFalse(CarTargetPolicy.acceptsIncoming(bmw, diplay))
     }
 
-    @Test fun explicitTargetRemainsExclusiveAndDoesNotNeedSdp() {
-        assertEquals(listOf(bmw), CarTargetPolicy.outgoingCandidates(bmw.lowercase(), diplay,
-            listOf(diplay, bmw)) { error("Explicit target must bypass SDP") })
+    @Test fun onlyTheSelectedCarsCompletedSystemBondCanWakeItsOutboundDial() {
+        assertTrue(CarTargetPolicy.matchesSelectedBond(bmw.lowercase(), bmw, bonded = true))
+        assertFalse(CarTargetPolicy.matchesSelectedBond(bmw, bmw, bonded = false))
+        assertFalse(CarTargetPolicy.matchesSelectedBond(bmw, diplay, bonded = true))
+        assertFalse(CarTargetPolicy.matchesSelectedBond(bmw, null, bonded = true))
+        assertFalse(CarTargetPolicy.matchesSelectedBond(null, bmw, bonded = true))
         assertTrue(CarTargetPolicy.acceptsIncoming(bmw, bmw.lowercase()))
         assertFalse(CarTargetPolicy.acceptsIncoming(bmw, diplay))
     }
 
     @Test fun automaticWithoutAclIncludesOnlyIap2Devices() {
-        assertEquals(listOf(diplay), CarTargetPolicy.outgoingCandidates(null, null,
+        assertEquals(listOf(diplay), CarTargetPolicy.automaticOutgoingCandidates(null,
             listOf(headset, diplay)) { it == diplay })
     }
 
     @Test fun staleAclCannotInventAnUnpairedCandidate() {
-        assertEquals(listOf(diplay), CarTargetPolicy.outgoingCandidates(null, bmw,
+        assertEquals(listOf(diplay), CarTargetPolicy.automaticOutgoingCandidates(bmw,
             listOf(headset, diplay)) { it == diplay })
     }
 

@@ -49,7 +49,7 @@ internal suspend fun <P, T> handOffControlSocket(
     }
 }
 
-internal class AirplayEndpointChanged : CancellationException()
+internal open class AirplayEndpointChanged : CancellationException()
 
 internal data class AirplayTarget(val host: String, val port: Int, val verifiedNetworkHandle: Long? = null,
     val sourceGeneration: Iap2EndpointGeneration? = null) {
@@ -98,6 +98,14 @@ internal fun CarPlayEndpoint.preferredAirplayHost(): String? {
         ?: gateway?.takeIf { it.isNotBlank() }
 }
 
+/** A fresh dual-stack report can confirm the route of an already connected discovery socket. */
+internal fun CarPlayEndpoint.hostMatchingAirplayRoute(route: AirplayTarget): String? {
+    if (airPlayPort != route.port) return null
+    return ipAddresses.firstOrNull { host ->
+        host.isNotBlank() && route.sameRoute(AirplayTarget(host, airPlayPort, verifiedAirplayNetworkHandle, sourceGeneration))
+    }
+}
+
 /** Invitations identify a host, not a port. Preserve a recent explicit SRV/iAP2 port. */
 internal class AirplayEndpointHints(private val defaultPort: Int = 7000) {
     private val advertised = mutableMapOf<String, AirplayTarget>()
@@ -127,11 +135,12 @@ internal class AirplayEndpointConnector<T>(
     private val discover: suspend (remainingMillis: Long) -> List<AirplayTarget>,
     private val pause: suspend () -> Unit,
     private val networkHandle: Long? = null,
+    private val allowTarget: (AirplayTarget) -> Boolean = { true },
 ) {
     data class Connected<T>(val target: AirplayTarget, val socket: T)
 
     private fun availableTargets(targets: List<AirplayTarget>): List<AirplayTarget> =
-        targets.filter { it.sourceIsCurrent && (networkHandle == null || it.allowsNetwork(networkHandle)) }.distinct()
+        targets.filter { it.sourceIsCurrent && (networkHandle == null || it.allowsNetwork(networkHandle)) && allowTarget(it) }.distinct()
 
     private suspend fun checkCurrent() {
         currentCoroutineContext().ensureActive()
@@ -167,7 +176,7 @@ internal class AirplayEndpointConnector<T>(
             if (fresh.isNotEmpty()) candidates = fresh
             for (target in candidates) {
                 checkCurrent()
-                if (!target.sourceIsCurrent) continue
+                if (!target.sourceIsCurrent || !allowTarget(target)) continue
                 if (attempted && now() >= deadline) return null
                 attempted = true
                 val socket = open(target)

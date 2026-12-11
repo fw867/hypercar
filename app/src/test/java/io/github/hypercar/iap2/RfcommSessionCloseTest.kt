@@ -9,6 +9,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RfcommSessionCloseTest {
+    @Test fun aDialStaysCancellableUntilItsOwnSocketIsAdmitted() {
+        val connections = RfcommConnections<Closeable>()
+        val dial = connections.register(Closeable {})
+        connections.pending.set(dial)
+        val inbound = connections.register(Closeable {})
+
+        connections.admit(inbound)
+        assertSame(dial, connections.pending.get())
+        connections.forget(inbound)
+
+        connections.admit(dial)
+        assertNull(connections.pending.get())
+        assertSame(dial, connections.session.get())
+    }
+
     @Test fun finishingTheWorkerCannotReleaseHandoffWhileSocketCloseStillBlocks() {
         val closing = CountDownLatch(1)
         val allowClose = CountDownLatch(1)

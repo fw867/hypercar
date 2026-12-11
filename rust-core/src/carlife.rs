@@ -362,7 +362,6 @@ pub(crate) struct DialStop {
     android_reopen_ack: bool,
     reopen: Mutex<SourceEntryReopen>,
     diagnostic_phase: Arc<DiagnosticPhase>,
-    video_rate_failure: watch::Sender<Option<u32>>,
 }
 impl DialStop {
     pub(crate) fn after_receiver_display() -> Self {
@@ -461,10 +460,6 @@ impl DialStop {
         let mut entry = self.reopen.lock();
         if Self::has_ready_video(entry.video.as_ref()) { entry.request = None; }
         entry.video = None;
-    }
-
-    pub(crate) fn report_video_rate_failure(&self, fps: u32) {
-        self.video_rate_failure.send_replace(Some(fps));
     }
 
     pub(crate) fn cancel(&self) {
@@ -718,7 +713,6 @@ impl CarLifeHub {
                 queue.lock().clear();
                 let _ = events_task.send(CarLifeEvent::SourceReset { cache_cleared: None });
                 let mut round = session::Session::new(config.dialect);
-                round.video_rate_failure = stop.video_rate_failure.clone();
                 let native_canvas = (!native_canvas_fallback && config.dialect.supports_native_canvas())
                     .then(|| watch::Sender::new(NativeCanvas::Idle));
                 round.native_canvas = native_canvas.clone();
@@ -1368,10 +1362,10 @@ async fn handle_media_client(
     let mut hb_sent: u64 = 0;
     let mut periodic = log_sampling::Repeats::default();
     let mut channel_stats = channel_diagnostics::Stats::default();
-    static NEXT_MEDIA_LANE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let media_lane = matches!(kind, MediaKind::Media)
-        .then(|| NEXT_MEDIA_LANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    if let Some(lane) = media_lane {
+    static NEXT_AUDIO_LANE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let audio_lane = (!is_video).then(|| NEXT_AUDIO_LANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let media_lane = audio_lane.filter(|_| matches!(kind, MediaKind::Media));
+    if let Some(lane) = audio_lane {
         channel_stats.begin_media(diagnostic_phase.source_attempt, lane, rate, channels,
             crate::timing::elapsed_realtime_millis());
     }
@@ -1571,10 +1565,19 @@ async fn handle_media_client(
                             if (1..=2).contains(&c) {
                                 channels = c as u8;
                             }
+                            if channel_stats.has_pcm_window() {
+                                emit_log(&channel_stats.report(label, "beforeInit", buf.len()));
+                            }
+                            let marker = match (tts, service_type) {
+                                (false, TTS_INIT) => "ttsInitOnMedia",
+                                (true, MEDIA_INIT) => "mediaInitOnTts",
+                                _ => "init",
+                            };
+                            channel_stats.media_boundary(marker, rate, channels, crate::timing::elapsed_realtime_millis());
                             if !tts {
-                                let marker = if service_type == MEDIA_INIT { "init" } else { "ttsInitOnMedia" };
-                                channel_stats.media_boundary(marker, rate, channels, crate::timing::elapsed_realtime_millis());
                                 log_media_marker(format_args!("rx=INIT service=0x{service_type:x} frame={}", channel_stats.frames));
+                            } else {
+                                emit_log(&channel_stats.report(label, "init", buf.len()));
                             }
                             if events.send(CarLifeEvent::AudioInit {
                                 tts,
@@ -1587,26 +1590,42 @@ async fn handle_media_client(
                             ));
                         }
                         MEDIA_STOP | TTS_STOP => {
+                            if channel_stats.has_pcm_window() {
+                                emit_log(&channel_stats.report(label, "beforeStop", buf.len()));
+                            }
+                            let marker = match (tts, service_type) {
+                                (false, TTS_STOP) => "ttsStopOnMedia",
+                                (true, MEDIA_STOP) => "mediaStopOnTts",
+                                _ => "stop",
+                            };
+                            channel_stats.media_boundary(marker, rate, channels, crate::timing::elapsed_realtime_millis());
                             if !tts {
-                                let marker = if service_type == MEDIA_STOP { "stop" } else { "ttsStopOnMedia" };
-                                channel_stats.media_boundary(marker, rate, channels, crate::timing::elapsed_realtime_millis());
                                 log_media_marker(format_args!("rx=STOP service=0x{service_type:x} frame={}", channel_stats.frames));
+                            } else {
+                                emit_log(&channel_stats.report(label, "stop", buf.len()));
                             }
                             if events.send(CarLifeEvent::AudioStop { tts }).is_err() {channel_stats.event_closed+=1;}
                         }
                         MEDIA_PAUSE | MEDIA_RESUME if !tts => {
                             let resumed = service_type == MEDIA_RESUME;
                             let marker = if resumed { "resume" } else { "pause" };
+                            if channel_stats.has_pcm_window() {
+                                emit_log(&channel_stats.report(label, marker, buf.len()));
+                            }
                             channel_stats.media_boundary(marker, rate, channels, crate::timing::elapsed_realtime_millis());
                             let event = if resumed { "RESUME" } else { "PAUSE" };
                             log_media_marker(format_args!("rx={event} service=0x{service_type:x} frame={}", channel_stats.frames));
                             media_lane_state(resumed);
                         }
                         MEDIA_DATA | TTS_DATA => {
-                            let signal = if tts || service_type == MEDIA_DATA { channel_stats.pcm(&payload) } else { None };
+                            let signal = channel_stats.observe_audio_data(tts, service_type, &payload);
                             if let Some(marker) = signal {
-                                log_media_marker(format_args!("rx=firstNonSilentPCM after={marker} frame={} bytes={} rate={rate} channels={channels}",
-                                    channel_stats.frames, payload.len()));
+                                if tts {
+                                    emit_log(&channel_stats.report(label, "firstNonSilentPCM", buf.len()));
+                                } else {
+                                    log_media_marker(format_args!("rx=firstNonSilentPCM after={marker} frame={} bytes={} rate={rate} channels={channels}",
+                                        channel_stats.frames, payload.len()));
+                                }
                             }
                             if !payload.is_empty() {
                                 // **剥掉 12 字节 PCM 包头**（2026-10-27 23:56 定案）：
@@ -1993,6 +2012,8 @@ mod media_tts_downlink_tests {
     async fn tts_decrypts_init_and_pcm_preserves_format_and_accepts_empty_stop() {
         exercise_audio(MediaKind::Tts, true, 16000, 1,
             &[8,128,125,16,1,24,16], 0x40001, 0x40003, 0x40002).await;
+        exercise_audio(MediaKind::Tts, true, 16000, 1,
+            &[8,128,125,16,1,24,16], MEDIA_INIT, MEDIA_DATA, MEDIA_STOP).await;
     }
 
     async fn exercise_audio(kind:MediaKind, tts:bool, rate:u32, channels:u8,

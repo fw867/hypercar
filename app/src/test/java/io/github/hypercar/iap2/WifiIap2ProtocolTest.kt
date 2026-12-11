@@ -2750,10 +2750,40 @@ class WifiIap2ProtocolTest {
         assertEquals(listOf(0x1d00), messages(car.feed(packet(0x40, 23, echo.seq))).map { it.messageId })
     }
 
+    @Test fun bmwId9CompletesTheIssue294WifiExchangeOnlyForTheCurrentWrittenEcho() {
+        val car = Car(profileId = "bmw_id9", deviceUuidProfileId = "bmw_id9", managedWrites = true)
+        val offer = Iap2LinkEngine.SynchronizationPayload(5, 65535, 0, 0, 0, 0,
+            listOf(Iap2LinkEngine.SessionDescriptor(175, 0, 2), Iap2LinkEngine.SessionDescriptor(191, 1, 2),
+                Iap2LinkEngine.SessionDescriptor(234, 2, 1)))
+        val syn = packet(0x80, 128, 0, body = offer.encode())
+        car.protocol.feed(Iap2LinkEngine.MARKER, car.time++)
+        val oldEcho = car.feed(syn).single()
+        val oldTicket = car.protocol.takeSocketWrites().single().ticket
+        car.protocol.feed(Iap2LinkEngine.MARKER, car.time++)
+        val echo = car.feed(syn).single()
+        val ticket = car.protocol.takeSocketWrites().single().ticket
+        assertEquals(16, echo.body.size)
+        assertNotEquals(oldEcho.seq, echo.seq)
+        fun ingest(seq: Int, ack: Int, body: ByteArray, written: Long) =
+            split(car.protocol.feed(packet(0xc0, seq, ack, body = body), car.time++, written, eventChannel = true))
+        assertTrue(ingest(129, oldEcho.seq, oldEcho.body, oldTicket).isEmpty())
+        assertTrue(ingest(129, echo.seq, echo.body, oldTicket).isEmpty())
+        assertTrue(ingest(128, echo.seq, echo.body, ticket).isEmpty())
+        assertTrue(ingest(129, echo.seq, offer.encode(), ticket).isEmpty())
+        assertEquals("LINK", car.protocol.diagnosticPhase)
+
+        val out = ingest(129, echo.seq, echo.body, ticket)
+        assertEquals(listOf(0, 175), out.map { it.session })
+        assertEquals(listOf(0x40, 0x40), out.map { it.control })
+        assertEquals(listOf(129, 129), out.map { it.ack })
+        assertEquals(listOf(0x1d00), messages(out).map { it.messageId })
+        assertTrue(ingest(129, echo.seq, echo.body, ticket).isEmpty())
+    }
+
     @Test fun genericAndBmwWifiStillRequireTheirExistingFinalAck() {
         val peer = Iap2LinkEngine.SynchronizationPayload(64, 8192, 10000, 500, 30, 20,
             listOf(Iap2LinkEngine.SessionDescriptor(1, 0, 2)))
-        for (profile in listOf("generic", "bmw_id85")) {
+        for (profile in listOf("generic", "bmw_id6", "bmw_id85", "audi_mib3")) {
             val car = Car(profileId = profile, managedWrites = true)
             car.protocol.feed(Iap2LinkEngine.MARKER, car.time++)
             val echo = car.feed(packet(0x80, 70, 0, body = peer.encode())).single()

@@ -603,7 +603,7 @@ async fn mgu_call_without_control_port_keeps_handset_output_with_advancing_feedb
     });
     let control = fixture.controller.session.control.clone();
     let pipeline = fixture.controller.session.params.pipeline.clone();
-    let feedback = tokio::spawn(async move { crate::airplay::run_feedback(&control, None, &pipeline).await });
+    let feedback = tokio::spawn(async move { crate::airplay::run_feedback(&control, None, &pipeline, false).await });
     for i in 0..3 {
         let (request, _) = fixture.request("feedback").await;
         fixture.ack(&request, Some(Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![

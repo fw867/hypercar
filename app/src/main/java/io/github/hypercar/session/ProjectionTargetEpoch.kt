@@ -10,7 +10,7 @@ internal class ProjectionTargetEpoch {
     private val generation = AtomicLong()
     private val serviceOrigin = UUID.randomUUID().toString()
     @Volatile private var carSelection = 0L
-    @Volatile private var publishingId6Target = false
+    @Volatile private var publishingCarTarget = false
     private var aclSequence = 0L
     private var currentAcl: Wake.Acl? = null
     private var companionSequence = 0L
@@ -34,22 +34,26 @@ internal class ProjectionTargetEpoch {
     fun capture(): Long = generation.get()
     fun captureCarSelection(): Long = carSelection
 
-    /** The repository serializes writers. RFCOMM can sample without acquiring the target lock. */
-    fun <T> publishId6Target(publish: () -> T): T {
-        publishingId6Target = true
+    /** The repository retires old admission state before commit. RFCOMM may read the new target after commit. */
+    fun <T> publishCarTarget(change: (commit: (() -> Unit) -> Unit) -> T): T {
+        publishingCarTarget = true
         try {
-            return publish()
+            return change { write ->
+                advanceCarSelection()
+                write()
+                publishingCarTarget = false
+            }
         } finally {
-            publishingId6Target = false
+            publishingCarTarget = false
         }
     }
 
-    fun captureId6Selection(target: () -> String?): RfcommCarSelection? {
+    fun captureRfcommSelection(target: () -> String?): RfcommCarSelection? {
         val generation = carSelection
-        if (publishingId6Target) return null
+        if (publishingCarTarget) return null
         val address = target()
         return RfcommCarSelection(generation, address).takeIf {
-            !publishingId6Target && generation == carSelection
+            !publishingCarTarget && generation == carSelection
         }
     }
     @Synchronized fun advance() {

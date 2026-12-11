@@ -621,7 +621,8 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
     };
     if kind == Kind::Navigation {
         let cseq = reply.as_ref().ok().and_then(RtspMessage::cseq);
-        crate::emit_log(&format!("NAV-SETUP: RTSP#{} navStream={id} cseq={cseq:?} setup_started={setup_started} audioFormat={:#x} audioLatencyMs={latency_ms} monoNs={}",
+        let status = reply.as_ref().ok().map(RtspMessage::status);
+        crate::emit_log(&format!("NAV-SETUP: RTSP#{} navStream={id} cseq={cseq:?} rtsp_status={status:?} setup_started={setup_started} audioFormat={:#x} audioLatencyMs={latency_ms} monoNs={} receiver_audio=unknown",
             control.trace_id(), codec.mask(kind), crate::timing::monotonic_nanos()));
     }
     let mut withdrawn = matches!(reply, Err(RequestError::Withdrawn));

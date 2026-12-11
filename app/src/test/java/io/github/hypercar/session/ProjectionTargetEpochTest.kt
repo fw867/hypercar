@@ -1,5 +1,6 @@
 package io.github.hypercar.session
 
+import io.github.hypercar.iap2.RfcommStamp
 import io.github.hypercar.settings.ProjectionTarget
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -7,6 +8,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProjectionTargetEpochTest {
+    @Test fun newTargetCanAdmitWhilePublicationCallerFinishes() {
+        val epoch = ProjectionTargetEpoch()
+        var selected = "A"
+        val oldGeneration = epoch.captureCarSelection()
+        val old = RfcommStamp(1, 100, carSelection = oldGeneration)
+
+        epoch.publishCarTarget { commit ->
+            assertNull(epoch.captureRfcommSelection { selected })
+            commit { selected = "B" }
+            val current = checkNotNull(epoch.captureRfcommSelection { selected })
+            assertTrue(current.admits(RfcommStamp(1, 101, carSelection = current.generation), "B"))
+            assertFalse(current.admits(old, "A"))
+        }
+        epoch.publishCarTarget { commit ->
+            commit { selected = "A" }
+            assertFalse(checkNotNull(epoch.captureRfcommSelection { selected }).admits(old, "A"))
+        }
+    }
+
     @Test fun oldCarPlayRequestsStayRetiredEvenAfterSwitchingBack() {
         val epoch = ProjectionTargetEpoch()
         val old = epoch.capture()

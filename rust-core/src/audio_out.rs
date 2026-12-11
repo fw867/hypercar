@@ -29,7 +29,7 @@ use crate::crypto::{chacha_seal, nonce64};
 mod buffered;
 mod aac_worker;
 #[cfg(all(test, target_os = "android"))]
-pub(crate) use buffered::tests::{accept_start, control_pair};
+pub(crate) use buffered::tests::{accept_start, control_pair, control_pair_with_player_flush_policy};
 use crate::timing::ntp_be;
 use std::collections::VecDeque;
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
@@ -864,11 +864,29 @@ impl AudioOut {
         self.realtime_flush_cut.take().filter(|cut| playback == Some(cut.playback_generation))
     }
 
-    pub(crate) fn flush_media_boundary(&mut self, input: &Arc<crate::aux_audio::Input>, playback_generation: u64, at: Instant) {
+    pub(crate) fn suppresses_buffered_player_flush(&self) -> bool {
+        matches!(&self.transport, AudioTransport::Buffered(link) if link.suppresses_player_flush())
+    }
+
+    pub(crate) fn guard_first_buffered_record(&mut self, input: &Arc<crate::aux_audio::Input>, applied: Option<Instant>) {
+        if let AudioTransport::Buffered(link) = &mut self.transport {
+            link.guard_first_record(input, applied);
+        }
+    }
+
+    pub(crate) fn retire_queued_media_aac(&mut self) {
         // Encoder output can already be queued while the receiver has no packets.
         if matches!(self.pt, 102 | 103) && self.aac_worker.is_some() {
             self.media_timestamp_floor = Some(self.aac_input_ts);
         }
+    }
+
+    pub(crate) fn flush_media_boundary(&mut self, input: &Arc<crate::aux_audio::Input>,
+        playback_generation: u64, at: Instant, auxiliary_active: bool) {
+        // ID9's local-only cut retires unsent old-track AUs even during a prompt.
+        // Other paths keep their existing prompt protection around remote flushes.
+        if auxiliary_active && !self.suppresses_buffered_player_flush() { return; }
+        self.retire_queued_media_aac();
         self.realtime_flush_cut = None;
         self.realtime_flush_resync = None;
         if !self.owns_audio() || at.elapsed() > crate::realtime_flush::MAX_QUEUE_AGE { return; }
@@ -1936,14 +1954,20 @@ mod ownership_tests {
     #[tokio::test]
     async fn new_track_retires_queued_aac_before_first_packet() {
         let input = Arc::new(crate::aux_audio::Input::default());
-        for buffered in [false, true] {
+        for (buffered, auxiliary_active, local_only, expected_floor) in [
+            (false, false, false, true), (true, false, false, true),
+            (true, true, false, false), (true, true, true, true),
+        ] {
             let (mut sender, _peer, _rtcp, ownership, _gate) = nbt_media(48_000, 102).await;
             let _buffered_peer = if buffered {
-                let (control, _, control_peer) = control_pair(48_000).await;
+                let (control, _, control_peer) = control_pair_with_player_flush_policy(48_000, local_only).await;
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let data = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
                 let (data_peer, _) = listener.accept().await.unwrap();
-                sender.transport = AudioTransport::Buffered(buffered::BufferedTransport::new(data, control, 100_000));
+                let mut transport = buffered::BufferedTransport::new(data, control, 100_000);
+                // A navigation prompt can overlap a cut after the first record is already on the wire.
+                transport.written = u64::from(auxiliary_active);
+                sender.transport = AudioTransport::Buffered(transport);
                 sender.pt = 103;
                 Some((data_peer, control_peer))
             } else { None };
@@ -1952,11 +1976,11 @@ mod ownership_tests {
             let due = Instant::now();
             let grant = ownership.subscribe().borrow().losses;
             sender.send_main_tick(&old, Some(grant), None, due, Some(grant)).await.unwrap();
-            assert_eq!(sender.packets_sent(), 0);
+            assert_eq!(sender.packets_sent(), u64::from(auxiliary_active));
             let at = Instant::now();
             let generation = input.playback_boundary(at).unwrap();
-            sender.flush_media_boundary(&input, generation, at);
-            assert_eq!(sender.media_timestamp_floor, Some(crate::aac::FRAMES as u32));
+            sender.flush_media_boundary(&input, generation, at, auxiliary_active);
+            assert_eq!(sender.media_timestamp_floor, expected_floor.then_some(crate::aac::FRAMES as u32));
         }
     }
 

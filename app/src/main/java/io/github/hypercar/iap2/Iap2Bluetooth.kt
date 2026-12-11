@@ -15,6 +15,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
 import io.github.hypercar.bluetooth.BtProfiles
+import io.github.hypercar.bluetooth.CarTargetPolicy
 import io.github.hypercar.bluetooth.isBmwBluetoothName
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.net.PhoneIdentitySnapshot
@@ -40,6 +41,12 @@ data class RfcommStamp(val attempt: Long, val uptime: Long, val carSelection: Lo
 }
 
 data class RfcommCarSelection(val generation: Long, val target: String?) {
+    internal fun isCurrent(revision: Long, address: String?): Boolean =
+        generation == revision && target.equals(address, ignoreCase = true)
+
+    internal fun isCurrent(current: RfcommCarSelection?): Boolean =
+        current != null && isCurrent(current.generation, current.target)
+
     internal fun admits(arrival: RfcommStamp, peer: String?): Boolean =
         arrival.carSelection == generation && io.github.hypercar.bluetooth.CarTargetPolicy.acceptsIncoming(target, peer)
 }
@@ -149,8 +156,7 @@ class Iap2Bluetooth internal constructor(
     @Volatile private var activePrimaryInbound: RfcommTransport<BluetoothSocket>? = null
     private val cafeReservations = BmwCafeReservations<RfcommTransport<BluetoothSocket>>(::cancelAdmittedSocket)
     private var legacyReplacement: RfcommTransport<BluetoothSocket>? = null
-    @Volatile private var lastInboundAdmission = -1L
-    private val lastId6InboundAdmission = AtomicReference<RfcommStamp?>()
+    private val lastInboundAdmission = AtomicReference<RfcommStamp?>()
 
     private class AcceptWorker(
         val generation: Long,
@@ -159,8 +165,16 @@ class Iap2Bluetooth internal constructor(
     ) {
         val accepted = AtomicLong()
         val rejected = AtomicLong()
+        val outboundRetry = ArrayBlockingQueue<Unit>(1)
         @Volatile var lastAcceptAt = 0L
         @Volatile var lastWorkerAt = 0L
+
+        fun awaitOutboundRetry(millis: Long): Boolean = try {
+            outboundRetry.poll(millis, TimeUnit.MILLISECONDS)
+            true
+        } catch (_: InterruptedException) {
+            false
+        }
     }
 
     @Volatile private var acceptWorker: AcceptWorker? = null
@@ -243,7 +257,7 @@ class Iap2Bluetooth internal constructor(
         val acceptsTarget = if (carSelectionProvider != null) matchesArrivalSelection(arrival, peerAddress)
             else io.github.hypercar.bluetooth.CarTargetPolicy.acceptsIncoming(targetProvider(), peerAddress)
         val admittable = current && sessions.admitInbound(acceptedTicket) != null && acceptsTarget
-        if (admittable && !(carSelectionProvider != null && tag == "BT-MARKER" && isSessionActive)) {
+        if (admittable && !(profileId == HeadUnitProfiles.BMW_ID6.id && tag == "BT-MARKER" && isSessionActive)) {
             noteInboundAdmission(arrival)
         }
         val elapsedAt = SystemClock.elapsedRealtime()
@@ -259,12 +273,15 @@ class Iap2Bluetooth internal constructor(
     private fun matchesArrivalSelection(arrival: RfcommStamp, peer: String?): Boolean =
         carSelectionProvider == null || carSelectionProvider.invoke()?.admits(arrival, peer) == true
 
+    private fun outboundCarSelection(): RfcommCarSelection? =
+        if (carSelectionProvider != null) carSelectionProvider.invoke()
+        else RfcommCarSelection(targetRevision.get(), targetProvider())
+
     private fun noteInboundAdmission(arrival: RfcommStamp) {
-        lastInboundAdmission = arrival.uptime
-        val generation = arrival.carSelection ?: return
-        lastId6InboundAdmission.updateAndGet { previous ->
-            val previousGeneration = previous?.carSelection
-            if (previous != null && previousGeneration != null && (previousGeneration > generation ||
+        lastInboundAdmission.updateAndGet { previous ->
+            val generation = arrival.carSelection ?: 0L
+            val previousGeneration = previous?.carSelection ?: 0L
+            if (previous != null && (previousGeneration > generation ||
                     previousGeneration == generation && previous.uptime > arrival.uptime)) previous else arrival
         }
     }
@@ -291,6 +308,7 @@ class Iap2Bluetooth internal constructor(
         if (promote) inboundPreparation = null
         else preparation?.let { cancelPreparedInbound(it.attempt) }
         sessions.setEnabled(enabled)
+        if (enabled) acceptWorker?.outboundRetry?.offer(Unit)
         if (!enabled) {
             cancelBmwProbe("sessions disabled")
             cafeReservations.clear()
@@ -342,6 +360,7 @@ class Iap2Bluetooth internal constructor(
         if (sessions.outboundPausedForWifi == paused) return
         sessions.outboundPausedForWifi = paused
         if (paused) cancelBmwProbe("Wi-Fi handoff")
+        else acceptWorker?.outboundRetry?.offer(Unit)
         logAdmission("BT-HANDOFF: outboundPausedForWifi=$paused generation=${generation.get()}")
     }
 
@@ -541,7 +560,7 @@ class Iap2Bluetooth internal constructor(
 
     internal fun captureWifiClose(registration: Long): RfcommClose = rfcomm.captureWifiClose(registration)
 
-    internal fun completeId6FirstPair(registration: Long): Boolean = rfcomm.completeId6FirstPair(registration)
+    internal fun completeFirstPair(registration: Long): Boolean = rfcomm.completeFirstPair(registration)
 
     internal fun invalidatePhoneIdentity(retired: RfcommClose?, snapshot: PhoneIdentitySnapshot, keepListening: Boolean) =
         rfcomm.invalidatePhoneIdentity(retired, snapshot, keepListening)
@@ -549,13 +568,13 @@ class Iap2Bluetooth internal constructor(
     private fun dropCurrentSession() = closeAfterAdmission(captureSessionClose())
 
     /** Called under the admission monitor. The old worker may still be blocked in read(). */
-    private fun releaseSupersededId6FirstPair() {
-        val old = rfcomm.retireSupersededId6FirstPair() ?: return
+    private fun releaseSupersededFirstPair() {
+        val old = rfcomm.retireSupersededFirstPair() ?: return
         sessionOwner.compareAndSet(old, null)
         if (previousSession === old) previousSession = null
         if (activeCaffSocket === old) activeCaffSocket = null
         rfcommCleanup.execute { old.cancelSocket() }
-        logAdmission("BT-CAFF: ID6 first-pair target changed, released RFCOMM registration=${old.registration}")
+        logAdmission("BT: first-pair target changed, released RFCOMM registration=${old.registration}")
     }
 
     @Synchronized fun onTargetChanged() {
@@ -566,11 +585,13 @@ class Iap2Bluetooth internal constructor(
         targetRevision.incrementAndGet()
         iap2ServiceCache.clear()
         skippedNoService.clear()
-        releaseSupersededId6FirstPair()
+        releaseSupersededFirstPair()
         // Other admitted sessions stay in place. Cancel an unfinished outbound dial.
         rfcomm.pending.getAndSet(null)?.let(::cancelAdmittedSocket)
-        logAdmission("BT: 目标已更新 explicit=${targetProvider() ?: "自动"} hint=${preferredProvider() ?: "无"} active=$isSessionActive")
+        logAdmission("BT: 已清理旧目标的待处理连接 active=$isSessionActive")
     }
+
+    fun wakeOutboundForTarget() { acceptWorker?.outboundRetry?.offer(Unit) }
 
     // ---- 入站：车机连入 ----
 
@@ -637,8 +658,8 @@ class Iap2Bluetooth internal constructor(
             logAdmission("$tag: 保留入站 RFCOMM，等待本轮端点处理就绪 attempt=${preparation.attempt} ticket=$ticket")
             return
         }
-        releaseSupersededId6FirstPair()
-        if (carSelectionProvider != null && isSessionActive && tag == "BT-MARKER") {
+        releaseSupersededFirstPair()
+        if (profileId == HeadUnitProfiles.BMW_ID6.id && isSessionActive && tag == "BT-MARKER") {
             reject("duplicate-marker")
             return
         }
@@ -813,18 +834,19 @@ class Iap2Bluetooth internal constructor(
         val ticket = sessions.ticket() ?: return
         val id6 = profileId == HeadUnitProfiles.BMW_ID6.id
         val selectionRevision = targetRevision.get()
-        val id6Selection = carSelectionProvider?.invoke()
+        val selection = carSelectionProvider?.invoke()
+        if (carSelectionProvider != null && selection == null) return
         val address = device.address
         val compatibilityTarget = profile.compatibilityCaffTarget
         val compatibility = compatibilityTarget != null
         fun targetCurrent() = when {
-            id6 -> targetRevision.get() == selectionRevision && id6Selection != null &&
-                id6Selection == carSelectionProvider?.invoke() && address.equals(id6Selection.target, true)
+            selection != null && !selection.isCurrent(carSelectionProvider?.invoke()) -> false
+            id6 -> targetRevision.get() == selectionRevision && selection != null && address.equals(selection.target, true)
             compatibility -> compatibilityTarget.equals(address, true) && compatibilityTarget.equals(targetProvider(), true)
             else -> true
         }
-        fun inboundWon() = if (!id6) lastInboundAdmission >= since else lastId6InboundAdmission.get()?.let {
-            it.carSelection == id6Selection?.generation && it.uptime >= since
+        fun inboundWon() = lastInboundAdmission.get()?.let {
+            it.isForCarSelection(selection?.generation) && it.uptime >= since
         } == true
         fun eligible() = running && isListening && sessions.allowsOutbound(ticket) && valid() &&
             !probe.finished && !isSessionActive && !inboundWon() &&
@@ -923,8 +945,9 @@ class Iap2Bluetooth internal constructor(
                                 logAdmission("$tag: RFCOMM stage=handshake_admission result=${if (it) "accepted" else "withdrawn"}")
                             }
                         }, socketWorker = origin,
-                        id6FirstPairTarget = id6TargetCurrent?.takeIf { id6 }?.let { isCurrent ->
-                            { targetCurrent() && isCurrent() }
+                        probeFirstPairTarget = {
+                            targetRevision.get() == selectionRevision && targetCurrent() &&
+                                (!id6 || id6TargetCurrent?.invoke() != false)
                         },
                         initialDetectAllowed = firstDetectCurrent?.takeIf { id6 }?.let { isCurrent ->
                             { !probe.cancelled && targetCurrent() && isCurrent() }
@@ -950,6 +973,35 @@ class Iap2Bluetooth internal constructor(
 
     @SuppressLint("MissingPermission")
     private fun connectLoop(worker: AcceptWorker) {
+        val bondReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (!running || generation.get() != worker.generation) return
+                if (intent.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
+                val bonded = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR) ==
+                    BluetoothDevice.BOND_BONDED
+                @Suppress("DEPRECATION")
+                val peer = safeAddress(intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE))
+                if (CarTargetPolicy.matchesSelectedBond(targetProvider(), peer, bonded)) worker.outboundRetry.offer(Unit)
+            }
+        }
+        val registered = runCatching {
+            val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.registerReceiver(bondReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                appContext.registerReceiver(bondReceiver, filter)
+            }
+        }.onFailure { log("BT-C: 配对状态监听不可用，继续定时检查 ${bluetoothError(it)}") }.isSuccess
+        try {
+            dialOutbound(worker)
+        } finally {
+            if (registered) runCatching { appContext.unregisterReceiver(bondReceiver) }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun dialOutbound(worker: AcceptWorker) {
         val myGeneration = worker.generation
         val adapter = adapterOrNull() ?: return
         var inboundGraceDone = false
@@ -957,7 +1009,7 @@ class Iap2Bluetooth internal constructor(
             // 会话期间静默：两条 RFCOMM 会互相踩（见 sessionOwner 注释）
             val ticket = sessions.ticket()
             if (ticket == null || sessions.outboundPausedForWifi || isSessionActive || !canStartSession()) {
-                sleepQuietly(2_000)
+                if (!worker.awaitOutboundRetry(2_000)) return
                 continue
             }
             // 首轮先给车机主动连入的机会——但只对「会因此断配置文件」的档案有意义：
@@ -974,17 +1026,36 @@ class Iap2Bluetooth internal constructor(
                 if (!sessions.allowsOutbound(ticket) || isSessionActive || !running || generation.get() != myGeneration) continue
                 log("BT-C: ${INBOUND_GRACE_MILLIS / 1000}s 内车机未主动连入——改走出站（会先断开该车机的 HFP/A2DP）")
             }
-            val explicitTarget = targetProvider()
+            worker.outboundRetry.poll()
+            val selection = outboundCarSelection()
+            if (selection == null) {
+                if (!worker.awaitOutboundRetry(RETRY_DELAY_MILLIS)) return
+                continue
+            }
+            val explicitTarget = selection.target
             val preferred = preferredProvider()
-            val candidates = candidateDevices(adapter, explicitTarget, preferred)
+            // Explicit selections already identify the peer. Read its system bond directly;
+            // SDP and the adapter's bonded-device list are only needed for auto discovery.
+            val targetDevice = explicitTarget?.let { runCatching { adapter.getRemoteDevice(it) }.getOrNull() }
+            val targetBond = targetDevice?.let { runCatching { it.bondState }.getOrNull() }
+            val candidates = when {
+                explicitTarget == null -> candidateDevices(adapter, preferred)
+                CarTargetPolicy.matchesSelectedBond(explicitTarget, safeAddress(targetDevice),
+                    targetBond == BluetoothDevice.BOND_BONDED) -> listOfNotNull(targetDevice)
+                else -> emptyList()
+            }
             if (candidates.isEmpty()) {
                 if (explicitTarget != null) {
-                    log("BT-C: 目标 $explicitTarget 不在已配对列表（或未声明 iAP2 服务）——请先在系统设置里与车机完成配对")
-                    sleepQuietly(RETRY_DELAY_MILLIS * 4)
+                    val state = when (targetBond) {
+                        BluetoothDevice.BOND_NONE -> "系统尚未配对"
+                        BluetoothDevice.BOND_BONDING -> "系统正在配对，等待确认"
+                        else -> "无法读取系统配对状态"
+                    }
+                    log("BT-C: 目标 $explicitTarget $state；确认配对后尝试 RFCOMM")
                 } else {
                     log("BT-C: 没有「已配对且声明 iAP2 服务」的设备——请先与车机完成系统蓝牙配对")
-                    sleepQuietly(RETRY_DELAY_MILLIS * 4)
                 }
+                if (!worker.awaitOutboundRetry(RETRY_DELAY_MILLIS * 4)) return
                 continue
             }
             var connected: RfcommTransport<BluetoothSocket>? = null
@@ -992,20 +1063,17 @@ class Iap2Bluetooth internal constructor(
                 if (!running || generation.get() != myGeneration) return
                 if (!sessions.allowsOutbound(ticket) || isSessionActive) break
                 // SDP 等待期间目标可能由 ACL 广播锁定；旧候选不能继续拨号。
-                if (targetProvider() != explicitTarget || preferredProvider() != preferred) break
+                if (!selection.isCurrent(outboundCarSelection()) || preferredProvider() != preferred) break
                 if (device.bondState != BluetoothDevice.BOND_BONDED) continue
-                val name = safeName(device) ?: device.address
                 // 系统正进行发现/配对时让路，不能由后台循环全局取消发现。
-                if (adapter.isDiscovering) {
-                    sleepQuietly(RETRY_DELAY_MILLIS)
-                    break
-                }
+                if (adapter.isDiscovering) break
                 // 「只配对、不连接」：断开该车机的 HFP/A2DP/LeAudio——车机在音频配置
                 // 文件在线时不开放 iAP2 服务窗口（奥迪 MIB3 实测每 3s 连接失败）。
                 // **宝马档案不做这一步**：它的 HFP/A2DP 在线时照样主动连入 iAP2，而断开
                 // 会连带把 ACL 拽掉（车机反复重连），反而再也不发起 CarPlay。
                 if (!sessions.allowsOutbound(ticket) || !canStartSession()) break
                 val evidence = io.github.hypercar.session.PairingEvidence.read(appContext.filesDir, device.address)
+                if (!selection.isCurrent(outboundCarSelection())) break
                 if (profile.dropProfilesBeforeIap2 && evidence.mayDropProfiles) {
                     // 注意：BtProfiles.disconnect 内部会打「自己断开」归因标记——断开
                     // 配置文件（个别 ROM 退到设备级断开）会让系统广播 ACL 断开，接收器
@@ -1016,6 +1084,7 @@ class Iap2Bluetooth internal constructor(
                         if (now - lastProfileLogAt > PROFILE_LOG_THROTTLE_MILLIS) {
                             lastProfileLogAt = now
                             val left = BtProfiles.stillConnected(appContext, device.address)
+                            val name = safeName(device) ?: device.address
                             log(
                                 "BT-C: $name 蓝牙已连接（${dropped.joinToString("/")}）——已断开" +
                                     if (left.isEmpty()) "" else "（仍有 ${left.joinToString("/")} 在线）",
@@ -1026,42 +1095,23 @@ class Iap2Bluetooth internal constructor(
                     profileDropSkippedLogged = true
                     log("BT-C: 保留 HFP/A2DP：档案允许断开=${profile.dropProfilesBeforeIap2} 身份=${evidence.identityPresent} 本车凭证=${evidence.receiverCredentialPresent}；首配/未知状态不主动断配置文件")
                 }
-                val socket = tryConnect(device, ticket)
+                val socket = tryConnect(device, ticket, worker, selection)
                 if (socket != null) {
-                    log("BT-C: ✓ 已连入 $name 的 iAP2 服务（RFCOMM 建立）")
                     connected = socket
                     break
-                } else {
-                    val now = SystemClock.uptimeMillis()
-                    if (now - lastFailureLogAt > FAILURE_LOG_THROTTLE_MILLIS) {
-                        lastFailureLogAt = now
-                        log("BT-C: 连接 $name 失败（车机未就绪或不在无线配对窗口），${RETRY_DELAY_MILLIS / 1000}s 后重试…")
-                    }
                 }
             }
-            if (connected == null) {
-                sleepQuietly(RETRY_DELAY_MILLIS)
-                continue
-            }
-            if (generation.get() != myGeneration || !running) {
-                // stop() 与 connect() 成功竞争：本线程已过期，不建会话
-                runCatching { connected.close() }
-                return
-            }
-            runSession(connected, "BT-C", ticket, socketWorker = worker)
-            sleepQuietly(RETRY_DELAY_MILLIS)
+            if (connected != null) runSession(connected, "BT-C", ticket, socketWorker = worker, outboundSelection = selection)
+            if (!worker.awaitOutboundRetry(RETRY_DELAY_MILLIS)) return
         }
     }
 
     /**
-     * 出站候选：只保留「已配对且（声明 iAP2 服务 或 用户选定）」的设备。
-     * 未指定目标时，靠系统 uuids 缓存 + SDP 探测过滤掉耳机/手表——否则既连不上
-     * 还白断它们的 HFP/A2DP（cardeck 2026-10-19 实测踩坑）。
+     * 自动模式出站候选：用系统配对记录、ACL 线索和 SDP 过滤掉耳机/手表。
      */
     @SuppressLint("MissingPermission")
     private fun candidateDevices(
         adapter: android.bluetooth.BluetoothAdapter,
-        target: String?,
         preferred: String?,
     ): List<BluetoothDevice> {
         val bonded =
@@ -1071,9 +1121,7 @@ class Iap2Bluetooth internal constructor(
                 emptyList()
             }
         val byAddress = bonded.associateBy { it.address }
-        val addresses = io.github.hypercar.bluetooth.CarTargetPolicy.outgoingCandidates(
-            target, preferred, byAddress.keys.toList(),
-        ) { address ->
+        val addresses = CarTargetPolicy.automaticOutgoingCandidates(preferred, byAddress.keys.toList()) { address ->
             val device = byAddress.getValue(address)
             val found = awaitIap2Service(device)
             if (!found && skippedNoService.add(address)) {
@@ -1167,39 +1215,54 @@ class Iap2Bluetooth internal constructor(
     }
 
     @SuppressLint("MissingPermission")
-    private fun tryConnect(device: BluetoothDevice, ticket: Long): RfcommTransport<BluetoothSocket>? {
-        if (!sessions.allowsOutbound(ticket)) return null
+    private fun tryConnect(device: BluetoothDevice, ticket: Long, worker: AcceptWorker,
+                           selection: RfcommCarSelection): RfcommTransport<BluetoothSocket>? {
+        fun current() = running && acceptWorker === worker && selection.isCurrent(outboundCarSelection())
+        fun mayDial() = current() && sessions.allowsOutbound(ticket) && !isSessionActive && canStartSession()
+        if (!mayDial()) return null
         val socket =
             try {
                 device.createRfcommSocketToServiceRecord(ACCESSORY_IAP2_UUID)
-            } catch (_: IOException) {
+            } catch (error: IOException) {
+                if (current()) noteOutboundFailure(device, ticket, "create_socket", error)
                 return null
             }
         val transport = rfcomm.register(socket)
         // 连接前就登记：connect() 是阻塞调用（SDP 查询 + 建链最长可达数十秒），
         // stop()/dropCurrentSession() 只有拿到 socket 引用才能 close() 打断它。
         synchronized(this) {
-            if (!running || !sessions.allowsOutbound(ticket)) {
+            if (!mayDial()) {
                 cancelAdmittedSocket(transport)
                 return null
             }
             rfcomm.current.set(transport)
             rfcomm.pending.set(transport)
         }
+        var readyForAdmission = false
         return try {
+            if (transport.localStopRequested || !mayDial()) return null
             socket.connect()
-            if (!sessions.allows(ticket)) {
-                rfcomm.current.compareAndSet(transport, null)
-                transport.endIo()
-                null
-            } else transport
-        } catch (_: IOException) {
-            rfcomm.current.compareAndSet(transport, null)
-            transport.endIo()
+            // Keep the connected socket cancellable until runSession claims it.
+            readyForAdmission = current() && sessions.allows(ticket) && !transport.localStopRequested
+            transport.takeIf { readyForAdmission }
+        } catch (error: IOException) {
+            if (current() && !transport.localStopRequested) noteOutboundFailure(device, ticket, "connect", error)
             null
         } finally {
-            rfcomm.pending.compareAndSet(transport, null)
+            if (!readyForAdmission) {
+                rfcomm.forget(transport)
+                transport.endIo()
+            }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun noteOutboundFailure(device: BluetoothDevice, ticket: Long, stage: String, error: IOException) {
+        val now = SystemClock.uptimeMillis()
+        if (!sessions.allowsOutbound(ticket) || now - lastFailureLogAt <= FAILURE_LOG_THROTTLE_MILLIS) return
+        lastFailureLogAt = now
+        val peer = safeName(device) ?: device.address
+        log("BT-C: $peer RFCOMM stage=$stage ${bluetoothError(error)}；${RETRY_DELAY_MILLIS / 1000}s 后重试")
     }
 
     // ---- 会话 ----
@@ -1213,17 +1276,19 @@ class Iap2Bluetooth internal constructor(
         probeAdmission: (() -> Boolean)? = null,
         socketWorker: AcceptWorker? = null,
         handoff: BmwCaffHandoff<RfcommTransport<BluetoothSocket>>? = null,
-        id6FirstPairTarget: (() -> Boolean)? = null,
+        probeFirstPairTarget: (() -> Boolean)? = null,
         initialDetectAllowed: (() -> Boolean)? = null,
+        outboundSelection: RfcommCarSelection? = null,
     ) {
         val socket = transport.socket
         val workerEndpoints = Iap2RfcommEndpointState()
         val inboundAt = inbound?.uptime
         val id6Inbound = inboundAt != null && profileId == HeadUnitProfiles.BMW_ID6.id
-        val admissionAddress = if (id6FirstPairTarget != null || id6Inbound) safeAddress(socket.remoteDevice) else null
-        val inboundTarget = inbound?.takeIf { id6Inbound && it.carSelection != null }
+        val admissionAddress = safeAddress(socket.remoteDevice)
+        val inboundTarget = inbound?.takeIf { it.carSelection != null }
             ?.let { arrival -> { matchesArrivalSelection(arrival, admissionAddress) } }
-        val proposedTarget = id6FirstPairTarget ?: inboundTarget
+        val outboundTarget = outboundSelection?.let { selection -> { selection.isCurrent(outboundCarSelection()) } }
+        val proposedTarget = probeFirstPairTarget ?: inboundTarget ?: outboundTarget
         val earlyEvidence = proposedTarget?.let {
             io.github.hypercar.session.PairingEvidence.read(appContext.filesDir, admissionAddress)
         }
@@ -1231,15 +1296,17 @@ class Iap2Bluetooth internal constructor(
             admissionAddress != null && earlyEvidence?.receiverCredentialPresent == false &&
                 !io.github.hypercar.settings.SettingsStore.isCarPaired(admissionAddress)
         }
-        firstPairTarget?.let(transport::bindId6FirstPairTarget)
+        firstPairTarget?.let(transport::bindFirstPairTarget)
         // Publish the socket atomically with the pause check, so pausing can always close it.
         val admitted: RfcommStamp
         synchronized(this) {
             val rejected = when {
                 transport.localStopRequested -> "transport-cancelled"
-                !transport.id6FirstPairTargetIsCurrent || inbound != null &&
+                !transport.firstPairTargetIsCurrent || inbound != null &&
                     !matchesArrivalSelection(inbound, admissionAddress) -> "target-selection-expired"
                 !running -> "not-running"
+                outboundSelection != null && (socketWorker !== acceptWorker || rfcomm.pending.get() !== transport ||
+                    !outboundSelection.isCurrent(outboundCarSelection())) -> "outbound-target-expired"
                 inboundAt != null && socketWorker != null && generation.get() != socketWorker.generation -> "stale-worker-generation"
                 !sessions.allows(ticket) -> "stale-session-ticket"
                 !canStartSession() -> "profile-no-longer-available"
@@ -1259,6 +1326,7 @@ class Iap2Bluetooth internal constructor(
             }
             if (handoff != null) cafeReservations.finish(handoff)
             if (rejected != null) {
+                if (outboundSelection != null) rfcomm.forget(transport)
                 rejectSocket(transport, tag, rejected, socketWorker, handoff)
                 return
             }
@@ -1277,7 +1345,7 @@ class Iap2Bluetooth internal constructor(
         }
         val attempt = admitted.attempt
         fun ownsSession() = sessionOwner.get() === transport && sessions.allows(ticket) &&
-            !transport.localStopRequested && transport.id6FirstPairTargetIsCurrent
+            !transport.localStopRequested && transport.firstPairTargetIsCurrent
         val wifiHistory = wifiCredentialHistory()
         val handshakeId = HANDSHAKE_IDS.incrementAndGet()
         val started = SystemClock.elapsedRealtime()
@@ -1297,6 +1365,9 @@ class Iap2Bluetooth internal constructor(
             val receiver = socket.remoteDevice
             val receiverAddress = admissionAddress ?: safeAddress(receiver)
             val receiverName = runCatching { safeName(receiver) }.getOrNull()
+            if (outboundSelection != null) {
+                log("BT-C: ✓ 已连入 ${receiverName ?: receiverAddress ?: "unknown"} 的 iAP2 服务（RFCOMM 建立）")
+            }
             if (inbound != null) {
                 val admission = if (handoff == null) "车机已连入" else "接管保留的入站 RFCOMM"
                 log("$tag: $admission name=${receiverName ?: receiverAddress ?: "unknown"}，开始 iAP2 发送端会话")
@@ -1338,9 +1409,12 @@ class Iap2Bluetooth internal constructor(
                     },
                     deviceName = deviceName,
                     onIdentification = { ident ->
-                        if (ownsSession()) Iap2Peer.rememberIdentification(safeAddress(socket.remoteDevice),
-                            listOfNotNull(ident.name, ident.model, ident.manufacturer).joinToString(" "), ident.model,
-                            ident.manufacturer)
+                        val remember = {
+                            if (ownsSession()) Iap2Peer.rememberIdentification(receiverAddress,
+                                listOfNotNull(ident.name, ident.model, ident.manufacturer).joinToString(" "), ident.model,
+                                ident.manufacturer)
+                        }
+                        if (firstPairTarget != null) synchronized(this, remember) else remember()
                     },
                     // 端点回调顺手标记「本轮已拿到凭据」：acceptLoop 用它决定是否允许
                     // 车机的新连入顶替本轮（空转轮次可顶替，有凭据的不许抢）
@@ -1666,9 +1740,10 @@ private class RfcommLinkChannel(
     }
 
     private fun workerCanSendLocked(): Boolean = !terminated &&
-        workerGeneration == linkGeneration && engine.state == Iap2LinkEngine.State.NORMAL && transport.id6FirstPairTargetIsCurrent
+        workerGeneration == linkGeneration && engine.state == Iap2LinkEngine.State.NORMAL && transport.firstPairTargetIsCurrent
 
     override fun recvControl(timeoutMillis: Long): ByteArray? {
+        if (!transport.firstPairTargetIsCurrent) return null
         val polled =
             try {
                 controls.poll(timeoutMillis, TimeUnit.MILLISECONDS)
@@ -1676,7 +1751,7 @@ private class RfcommLinkChannel(
                 Thread.currentThread().interrupt()
                 return null
             }
-        return if (polled == null || polled === POISON) null else polled
+        return if (polled == null || polled === POISON || !transport.firstPairTargetIsCurrent) null else polled
     }
 
     override fun close() {
@@ -1690,7 +1765,7 @@ private class RfcommLinkChannel(
     private fun runReader() {
         try {
             synchronized(lock) {
-                transport.requireId6FirstPairTarget()
+                transport.requireFirstPairTarget()
                 engine.start(nowMillis(), passive = true,
                     detectAfterSilenceMillis = ID6_FIRST_BYTE_WAIT_MILLIS.takeIf { initialDetectAllowed?.invoke() == true })
             }
@@ -1707,7 +1782,7 @@ private class RfcommLinkChannel(
                 synchronized(lock) {
                     try {
                         if (terminated) return
-                        transport.requireId6FirstPairTarget()
+                        transport.requireFirstPairTarget()
                         if (socketReadBytes == 0L) log("RFCOMM-IO: first-read bytes=$count elapsed=${SystemClock.elapsedRealtime() - openedAt}ms")
                         socketReadBytes += count
                         engine.feed(buffer.copyOf(count), nowMillis(),

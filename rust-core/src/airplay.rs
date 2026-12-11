@@ -855,7 +855,7 @@ async fn negotiate_connection(
     let idle_only = crate::udp_keepalive::idle_only(&p.head_unit_profile, p.id9_screen_bootstrap, mbux_media_compat, desktop);
     let mut heartbeat_tasks = spawn_keepalive_loops(
         channel.clone(), factory.clone(), keep_alive_port, p.car_ip.clone(), stop.clone(), Some(wifi_iap_id), idle_only,
-        p.pipeline.clone(),
+        p.pipeline.clone(), p.head_unit_profile == "bmw_id9",
     );
     keepalive.0.append(&mut heartbeat_tasks.0);
     if p.head_unit_profile == "bmw_id85" && !desktop && p.request_receiver_stats {
@@ -1554,7 +1554,7 @@ mod shutdown_tests {
         let (control, mut peer) = pair().await;
         let mut tasks = spawn_keepalive_loops(
             control, Arc::new(super::display_size_tests::LocalSockets), 0, "127.0.0.1".into(),
-            Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
+            Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())), false,
         );
         let mut previous = 0;
         for attempt in 1..=4 {
@@ -1580,7 +1580,7 @@ mod shutdown_tests {
         let (control, mut peer) = pair().await;
         let mut tasks = spawn_keepalive_loops(
             control.clone(), Arc::new(super::display_size_tests::LocalSockets), 0, "127.0.0.1".into(),
-            Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
+            Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())), false,
         );
         for cseq in 1..=2 {
             let request = read_request_with_timeout(&mut peer, Duration::from_secs(2)).await;
@@ -1616,7 +1616,7 @@ mod shutdown_tests {
         control.set_session_uri(crate::rtsp_uri::SessionUri::new("127.0.0.1", 42).unwrap()).unwrap();
         let mut tasks = spawn_keepalive_loops(
             control.clone(), Arc::new(super::display_size_tests::LocalSockets), 0, "127.0.0.1".into(),
-            Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
+            Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())), false,
         );
         for (cseq, status) in [(1, 200), (2, 500), (3, 500)] {
             let request = read_request_with_timeout(&mut peer, Duration::from_secs(2)).await;
@@ -1641,7 +1641,7 @@ mod shutdown_tests {
         let (control, mut peer) = pair().await;
         let mut tasks = spawn_keepalive_loops(
             control.clone(), Arc::new(super::display_size_tests::LocalSockets), 0, "127.0.0.1".into(),
-            Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
+            Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())), false,
         );
         for (cseq, status, body) in [(1, 500, ""), (2, 200, ""), (3, 500, ""), (4, 500, "error")] {
             let request = read_request_with_timeout(&mut peer, Duration::from_secs(2)).await;
@@ -1669,7 +1669,7 @@ mod shutdown_tests {
             let (_event, _inbound) = control.spawn_event(read, write, None, Arc::new(|_, _| {}));
             let mut tasks = spawn_keepalive_loops(
                 control.clone(), Arc::new(super::display_size_tests::LocalSockets), 0, "127.0.0.1".into(),
-                Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
+                Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())), false,
             );
             let feedback = read_request_with_timeout(&mut control_peer, Duration::from_secs(2)).await;
             assert_eq!(feedback.first_line, "POST /feedback RTSP/1.0");
@@ -1691,7 +1691,7 @@ mod shutdown_tests {
         control.set_session_uri(crate::rtsp_uri::SessionUri::new("127.0.0.1", 42).unwrap()).unwrap();
         let mut tasks = spawn_keepalive_loops(
             control.clone(), Arc::new(super::display_size_tests::LocalSockets), 0, "127.0.0.1".into(),
-            Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
+            Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())), false,
         );
         let feedback = read_request_with_timeout(&mut peer, Duration::from_secs(2)).await;
         assert_eq!(feedback.first_line, "POST /feedback RTSP/1.0");
@@ -4235,7 +4235,7 @@ mod display_size_tests {
         let socket = TcpStream::connect(addr).await.unwrap();
         let (read, write) = socket.into_split();
         let (channel, _) = RtspChannel::spawn(read, write, None);
-        let tasks = spawn_keepalive_loops(channel.clone(), Arc::new(LocalSockets), udp_port, "127.0.0.1".to_string(), Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())));
+        let tasks = spawn_keepalive_loops(channel.clone(), Arc::new(LocalSockets), udp_port, "127.0.0.1".to_string(), Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())), false);
         let handles: Vec<_> = tasks.0.iter().map(|task| task.abort_handle()).collect();
         let record = record_session(&channel);
         let ping = async {
@@ -5335,9 +5335,9 @@ async fn negotiate_buffered_audio(channel: &Arc<RtspChannel>, factory: &Arc<dyn 
     shared: &[u8;32], p: &AirplayParams, desktop: bool, info: &Value) -> Option<AudioOut> {
     use std::sync::atomic::Ordering;
     use std::time::Instant;
-    let allow_id9_setrate = p.head_unit_profile == "bmw_id9";
+    let is_bmw_id9 = p.head_unit_profile == "bmw_id9";
     let uri = crate::rtsp_uri::audio_uri(&p.car_ip, p.airplay_port);
-    let anchor_uri = if allow_id9_setrate { channel.absolute_session_uri().map(str::to_owned) } else { None };
+    let anchor_uri = if is_bmw_id9 { channel.absolute_session_uri().map(str::to_owned) } else { None };
     let codec = AudioCodec::BufferedAac;
     let encoder = match crate::aac::AacEncoder::at_rate(codec.rate()) {
         Ok(encoder) => encoder,
@@ -5372,12 +5372,16 @@ async fn negotiate_buffered_audio(channel: &Arc<RtspChannel>, factory: &Arc<dyn 
             .map_err(|_| "TCP connect deadline")?.map_err(|e| e.to_string())?
             .ok_or("network-bound TCP connection failed")?;
         let connect_ms = connect_started.elapsed().as_millis();
-        let control = crate::buffered_control::BufferedControl::new(channel.clone(), uri, anchor_uri, codec.rate(), codec.spf() as u32);
-        control.probe_anchor_for_profile(allow_id9_setrate, desktop).await.map_err(|e| format!("GETANCHOR preflight: {e}"))?;
+        let control = crate::buffered_control::BufferedControl::new(
+            channel.clone(), uri, anchor_uri, codec.rate(), codec.spf() as u32, is_bmw_id9);
+        control.probe_anchor_for_profile(is_bmw_id9, desktop).await.map_err(|e| format!("GETANCHOR preflight: {e}"))?;
         let control_mode = control.control_mode();
         let mut out = AudioOut::new_buffered_aac(data, key, encoder, control, buffer_bytes);
         out.offload_aac(&channel.buffered_ownership).map_err(|error| format!("AAC worker: {error}"))?;
         out.observe_main_stream(channel.trace_id(), id, 0, reply.received_at, &channel.buffered_ownership, None);
+        if is_bmw_id9 {
+            emit_log(&format!("BUFFERED-AUDIO: RTSP#{} type103 streamConnectionID={id} playerBoundaryRemoteFlush=disabled experiment=298", channel.trace_id()));
+        }
         emit_log(&format!("BUFFERED-AUDIO: type103 SETUP accepted rtsp_ms={setup_ms} tcp_port={data_port} tcp_ms={connect_ms} audioBufferSize={buffer_bytes} control_mode={control_mode} elapsed_ms={} playback_unconfirmed",
             started.elapsed().as_millis()));
         Ok(out)
@@ -5728,6 +5732,7 @@ fn spawn_keepalive_loops(
     wifi_iap_id: Option<u64>,
     idle_only: bool,
     pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
+    trace_buffered_recovery: bool,
 ) -> KeepaliveTasks {
     let mut tasks = Vec::new();
     if keep_alive_port != 0 {
@@ -5746,7 +5751,7 @@ fn spawn_keepalive_loops(
             biased;
             _ = stop.notified() => return,
             cause = &mut teardown => cause,
-            failure = run_feedback(&channel, wifi_iap_id, &pipeline) => {
+            failure = run_feedback(&channel, wifi_iap_id, &pipeline, trace_buffered_recovery) => {
                 if channel.peer_teardown_pending() {
                     tokio::select! {
                         _ = stop.notified() => return,
@@ -5767,10 +5772,11 @@ pub(crate) async fn run_feedback(
     channel: &RtspChannel,
     wifi_iap_id: Option<u64>,
     pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>,
+    trace_buffered_recovery: bool,
 ) -> RtspEndCause {
     let mut first_reply = true;
     let mut previous_failure = None;
-    let mut audio_trace = crate::audio_diagnostics::FeedbackTrace::default();
+    let mut audio_trace = crate::audio_diagnostics::FeedbackTrace::new(trace_buffered_recovery);
     let mut video_trace = crate::video_feedback::FeedbackTrace::default();
     let (nav_probe_tx, mut nav_probe_rx) = tokio::sync::mpsc::channel(crate::nav_recovery_diagnostics::FEEDBACK_QUEUE);
     let _ = channel.nav_recovery_feedback.set(nav_probe_tx);
@@ -5779,10 +5785,16 @@ pub(crate) async fn run_feedback(
     let audio_snapshot = || {
         let ownership = *audio_ownership.borrow();
         let snapshot = pipeline.lock().main_audio_feedback.as_ref()
-            .filter(|source| ownership.owned && source.target.rtsp == channel.trace_id())
-            .map(|source| source.snapshot(ownership.losses));
+            .filter(|source| source.target.rtsp == channel.trace_id())
+            .and_then(|source| {
+                if trace_buffered_recovery && source.target.stream_type == 103 {
+                    Some(source.snapshot_buffered_recovery(ownership))
+                } else {
+                    ownership.owned.then(|| source.snapshot(ownership.losses))
+                }
+            });
         let current = audio_ownership.borrow();
-        snapshot.filter(|_| current.owned && current.losses == ownership.losses)
+        snapshot.filter(|_| current.owned == ownership.owned && current.losses == ownership.losses)
     };
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;

@@ -22,6 +22,47 @@ class CtrlInvitationInboxTest {
         assertEquals("invite", inbox.latest.get())
     }
 
+    @Test fun handoffRequiresBothACompletedAckAndTheCurrentNetworksLocalAddress() {
+        val targets = CtrlReceiverEpoch()
+        var now = 100L
+        val inbox = CtrlInvitationInbox<String, String, CtrlInvitation<String>>(
+            clockMillis = { now }, valueIsCurrent = { it.isOn(it.network) },
+        ) { _, _ -> }
+        val epoch = checkNotNull(inbox.select("car wifi"))
+        val ticket = checkNotNull(targets.ticket())
+        fun invite(host: String) = CtrlInvitation(host, now, epoch, null) { targets.isCurrent(ticket) }
+        inbox.addresses(epoch, setOf("car-local"))
+
+        val failed = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(failed))
+        assertNull(inbox.pendingRoute())
+        inbox.finishAcknowledgement(failed)
+        assertNull(inbox.pendingRoute())
+
+        val offNetwork = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(offNetwork))
+        inbox.acknowledge(offNetwork, "other-wifi-local", invite("192.168.0.1"))
+        assertNull(inbox.pendingRoute())
+
+        val next = invite("192.168.230.1")
+        val receipt = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(receipt))
+        assertNull(inbox.pendingRoute())
+        inbox.acknowledge(receipt, "car-local", next)
+        assertSame(next, inbox.pendingRoute())
+        assertNull(inbox.latest.get()) // The ACK and the address proof precede advertisement.
+        now += CtrlInvitationInbox.CONFIRMATION_WAIT_MILLIS
+        assertNull(inbox.pendingRoute())
+
+        val later = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(later))
+        inbox.acknowledge(later, "car-local", invite("192.168.230.2"))
+        assertNotNull(inbox.pendingRoute())
+        targets.change {}
+        targets.change {}
+        assertNull(inbox.pendingRoute())
+    }
+
     @Test fun credentialRevocationRejectsTheOldAckBeforeItsFirstWrite() {
         val gate = CtrlAckGate()
         val old = gate.generation()
@@ -29,6 +70,86 @@ class CtrlInvitationInboxTest {
         assertNull(gate.write(old, { true }) { error("revoked HTTP 200") })
         assertNull(gate.write(gate.generation(), { false }) { error("lost Wi-Fi HTTP 200") })
         assertEquals(3, gate.write(gate.generation(), { true }) { 3 })
+    }
+
+    @Test fun changingTheSelectedReceiverRetiresAnUnverifiedInvitationOnTheSameWifi() {
+        val targets = CtrlReceiverEpoch()
+        val published = mutableListOf<String>()
+        val inbox = CtrlInvitationInbox<String, String, CtrlInvitation<String>>(
+            valueIsCurrent = { it.isOn(it.network) },
+        ) { _, invite -> published.add(invite.host) }
+        val network = checkNotNull(inbox.select("car wifi"))
+        val a = checkNotNull(targets.ticket())
+        val old = CtrlInvitation("old peer", 0L, network, null, proofIsCurrent = { targets.isCurrent(a) })
+        val receipt = checkNotNull(inbox.accept(network))
+        inbox.advertise(network)
+        assertTrue(inbox.beginAcknowledgement(receipt))
+        inbox.acknowledge(receipt, "local", old) // ACK written, local address confirmation pending.
+        assertTrue(inbox.awaitingConfirmation)
+        targets.change {
+            assertNull(targets.ticket())
+            assertFalse(old.isOn("car wifi"))
+        }
+        targets.change {} // B to A. The network and address are still the same.
+        inbox.addresses(network, setOf("local"))
+        assertNull(inbox.latest.get())
+        assertFalse(inbox.awaitingConfirmation)
+
+        val replacement = checkNotNull(inbox.select("car wifi", replace = true))
+        val current = checkNotNull(targets.ticket())
+        val fresh = CtrlInvitation("current peer", 1L, replacement, null, proofIsCurrent = { targets.isCurrent(current) })
+        inbox.advertise(replacement)
+        inbox.addresses(replacement, setOf("local"))
+        inbox.offer(checkNotNull(inbox.accept(replacement)), "local", fresh)
+        assertEquals(listOf("current peer"), published)
+        assertFalse(inbox.latest.discard(old))
+        assertSame(fresh, inbox.latest.get())
+    }
+
+    @Test fun anAckWaitingForPublicationCannotPublishOrExpireTheNewTargetsInvitation() {
+        val targets = CtrlReceiverEpoch()
+        var now = 100L
+        var switchAtPublication = true
+        val published = mutableListOf<CtrlInvitation<String>>()
+        val inbox = CtrlInvitationInbox<String, String, CtrlInvitation<String>>(
+            clockMillis = { now }, valueIsCurrent = { it.isOn(it.network) },
+            publishWhileCurrent = { invite, commit ->
+                if (switchAtPublication) {
+                    switchAtPublication = false
+                    targets.change {} // A to B, after the old ACK and address check.
+                    targets.change {} // B to A, with the same network and address.
+                }
+                targets.runIfCurrent(checkNotNull(invite.receiverTicket), commit)
+            },
+        ) { _, invite -> published += invite }
+        val oldEpoch = checkNotNull(inbox.select("car wifi"))
+        val oldTicket = checkNotNull(targets.ticket())
+        val oldInvite = CtrlInvitation("same peer", now, oldEpoch, null, receiverTicket = oldTicket) { targets.isCurrent(oldTicket) }
+        val oldAck = checkNotNull(inbox.accept(oldEpoch))
+        val lateAck = checkNotNull(inbox.accept(oldEpoch))
+        assertTrue(inbox.beginAcknowledgement(oldAck))
+        assertTrue(inbox.beginAcknowledgement(lateAck))
+        inbox.advertise(oldEpoch)
+        inbox.acknowledge(oldAck, "local", oldInvite)
+        assertFalse(inbox.retireConnectRequests(200L))
+        inbox.addresses(oldEpoch, setOf("local"))
+        assertNull(inbox.latest.get())
+        assertTrue(published.isEmpty())
+
+        now = 201L
+        val currentEpoch = checkNotNull(inbox.select("car wifi", receiverChanged = true))
+        val ticket = checkNotNull(targets.ticket())
+        val newInvite = CtrlInvitation("same peer", now, currentEpoch, null, receiverTicket = ticket) { targets.isCurrent(ticket) }
+        val currentAck = checkNotNull(inbox.accept(currentEpoch))
+        assertTrue(inbox.beginAcknowledgement(currentAck))
+        inbox.acknowledge(lateAck, "local", oldInvite)
+        inbox.finishAcknowledgement(lateAck)
+        assertTrue(inbox.awaitingAcknowledgement)
+        inbox.advertise(currentEpoch)
+        inbox.addresses(currentEpoch, setOf("local"))
+        inbox.acknowledge(currentAck, "local", newInvite)
+        assertEquals(listOf(newInvite), published)
+        assertSame(newInvite, inbox.latest.get())
     }
     @Test fun networkLossPublicationAndAckWriteAreSerialized() {
         val gate = CtrlAckGate()

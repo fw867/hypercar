@@ -74,6 +74,10 @@ impl Stream {
         let response = self.channel.request_plist_while(method, uri, &bplist::encode(&body),
             timeout, check).await.map_err(|error| io::Error::other(error.to_string()))?;
         let status = response.status();
+        if matches!(method, "FLUSHBUFFERED" | "SETRATE" | "SETRATEANCHORTIME") {
+            self.channel.log_idc23(format!("BUFFERED-AUDIO: RTSP#{} type=103 method={method} CSeq={:?} rtsp_status={status} bodyBytes={} monoNs={} receiver_audio=unknown",
+                self.channel.trace_id(), response.cseq(), response.body.len(), crate::timing::monotonic_nanos()));
+        }
         // The shared channel can also parse HTTP replies. Only RTSP is evidence
         // for either an accepted control command or the GETANCHOR 501 fallback.
         if !response.first_line.starts_with("RTSP/") {
@@ -253,10 +257,12 @@ pub(crate) struct BufferedControl {
     first_write: Option<oneshot::Sender<u64>>,
     retire: watch::Sender<bool>,
     boundaries: watch::Sender<Option<MediaBoundary>>,
+    suppress_player_flush: bool,
 }
 
 impl BufferedControl {
-    pub(crate) fn new(channel: Arc<RtspChannel>, uri: String, anchor_uri: Option<String>, sample_rate: u32, samples_per_packet: u32) -> Self {
+    pub(crate) fn new(channel: Arc<RtspChannel>, uri: String, anchor_uri: Option<String>,
+        sample_rate: u32, samples_per_packet: u32, suppress_player_flush: bool) -> Self {
         let mut changes = channel.buffered_ownership.subscribe();
         let losses = changes.borrow().losses;
         let (retire, mut retired) = watch::channel(false);
@@ -298,13 +304,20 @@ impl BufferedControl {
                 }
             }
         });
-        Self { stream, state, reservation: None, first_write: Some(first_write), retire, boundaries }
+        Self { stream, state, reservation: None, first_write: Some(first_write), retire, boundaries, suppress_player_flush }
     }
 
     pub(crate) fn loss_generation(&self) -> u64 { self.stream.ownership.borrow().losses }
 
     pub(crate) fn request_media_boundary(&self, boundary: MediaBoundary) -> bool {
         if self.first_write.is_some() || !self.stream.permits(boundary.grant) { return false; }
+        if self.suppress_player_flush {
+            // The caller has already advanced the local AAC timestamp floor.
+            // Leave the ownership-loss flush in reconcile_loss active.
+            crate::media_log::offer(format!("BUFFERED-AUDIO: RTSP#{} playbackBoundary={} grant={} remoteFlush=skipped experiment=298",
+                self.stream.channel.trace_id(), boundary.playback, boundary.grant));
+            return false;
+        }
         self.boundaries.send_replace(Some(boundary));
         true
     }
@@ -312,6 +325,8 @@ impl BufferedControl {
     pub(crate) fn media_boundary_pending(&self) -> bool {
         self.boundaries.borrow().as_ref().is_some_and(|boundary| Instant::now() < boundary.deadline())
     }
+
+    pub(crate) fn suppresses_player_flush(&self) -> bool { self.suppress_player_flush }
 
     pub(crate) fn playing(&self) -> bool {
         let confirmed = *self.stream.playing_generation.lock();
@@ -375,6 +390,7 @@ impl BufferedControl {
         if !state.start_requested && self.stream.permits(state.losses) {
             state.start_requested = true;
             let generation = state.losses;
+            let skip_stale_error = self.suppress_player_flush;
             let stream = self.stream.clone();
             // Keep RTSP waits off the shared mixer. Same-generation AUs may prime
             // within the negotiated byte capacity until rate=1 is acknowledged.
@@ -382,7 +398,14 @@ impl BufferedControl {
                 let started = Instant::now();
                 let result = stream.start(generation, ts).await;
                 if *stream.retired.borrow() { return; }
-                if let Err(error) = &result { let _ = stream.failure.set(error.to_string()); }
+                if let Err(error) = &result {
+                    // A late rate=1 rejection from an ID9 grant already taken back
+                    // must not prevent the next grant from anchoring its own RTP.
+                    let owner = stream.ownership.borrow();
+                    if !skip_stale_error || owner.owned && owner.losses == generation {
+                        let _ = stream.failure.set(error.to_string());
+                    }
+                }
                 crate::emit_log(&format!(
                     "BUFFERED-AUDIO: type103 rate=1 seq={seq} rtp={ts} sampleRate={} lossGeneration={generation} mode={} playing={} elapsed_ms={} result={result:?}",
                     stream.sample_rate, stream.mode().name(), *stream.playing_generation.lock() == Some(generation) && stream.permits(generation), started.elapsed().as_millis()));
@@ -409,13 +432,17 @@ mod tests {
     const URI: &str = "rtsp://127.0.0.1:7000/";
 
     async fn pair() -> (BufferedControl, Arc<RtspChannel>, TcpStream) {
+        pair_with_player_flush_suppressed(false).await
+    }
+
+    async fn pair_with_player_flush_suppressed(suppress_player_flush: bool) -> (BufferedControl, Arc<RtspChannel>, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (peer, _) = listener.accept().await.unwrap();
         let (read, write) = client.into_split();
         let (channel, _) = RtspChannel::spawn(read, write, None);
         channel.buffered_ownership.publish(true);
-        (BufferedControl::new(channel.clone(), URI.into(), None, 48_000, 1024), channel, peer)
+        (BufferedControl::new(channel.clone(), URI.into(), None, 48_000, 1024, suppress_player_flush), channel, peer)
     }
 
     async fn read_message(peer: &mut TcpStream) -> RtspMessage {
@@ -713,12 +740,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn id9_setrate_waits_for_written_au_then_flushes_pauses_and_reanchors_on_regain() {
-        let (mut control, channel, mut peer) = pair().await;
+    async fn id9_skips_player_flush_and_reanchors_on_ownership_return() {
+        let (mut control, channel, mut peer) = pair_with_player_flush_suppressed(true).await;
         probe(&control, &mut peer, true, 501, None).await.unwrap();
         assert_eq!(control.control_mode(), "ID9_SETRATE");
         let generation = control.loss_generation();
-        let ts = u32::MAX - 1023;
+        let ts = u32::MAX - 2047;
         assert!(control.prepare_packet(7, ts, generation).await.unwrap());
         let mut byte = [0; 1];
         assert!(timeout(Duration::from_millis(30), peer.peek(&mut byte)).await.is_err());
@@ -727,8 +754,18 @@ mod tests {
         assert!(!control.playing());
         reply(&mut peer, &play, 200, Some(mapping(i64::from(ts) * 2, 96000))).await;
         until(|| control.playing()).await;
+        let input = Arc::new(crate::aux_audio::Input::default());
+        let at = Instant::now();
+        let playback = input.playback_boundary(at).unwrap();
+        assert!(!control.request_media_boundary(MediaBoundary { input, playback, grant: generation, at }));
+        assert!(!control.media_boundary_pending());
+        assert!(timeout(Duration::from_millis(30), peer.peek(&mut byte)).await.is_err());
+        assert!(control.prepare_packet(8, ts + 1024, generation).await.unwrap());
+        control.packet_written(8, ts + 1024).await.unwrap();
+        assert!(control.playing());
         channel.buffered_ownership.publish(false);
         let (flush, body) = request(&mut peer, "FLUSHBUFFERED").await;
+        assert_eq!(body.get("flushUntilSeq"), Some(&Value::int(8)));
         assert_eq!(body.get("flushUntilTS"), Some(&Value::int(u32::MAX.into())));
         reply(&mut peer, &flush, 200, None).await;
         let (pause, body) = request(&mut peer, "SETRATE").await;
@@ -739,12 +776,44 @@ mod tests {
         let fresh = control.loss_generation();
         assert_ne!(generation, fresh);
         timeout(Duration::from_secs(1), async {
-            while !control.prepare_packet(8, 0, fresh).await.unwrap() { tokio::task::yield_now().await; }
+            while !control.prepare_packet(9, 0, fresh).await.unwrap() { tokio::task::yield_now().await; }
         }).await.unwrap();
-        control.packet_written(8, 0).await.unwrap();
+        control.packet_written(9, 0).await.unwrap();
         let play = next_setrate(&mut peer, 0).await;
         reply(&mut peer, &play, 200, Some(mapping(0, 48000))).await;
         until(|| control.playing()).await;
+    }
+
+    #[tokio::test]
+    async fn id9_late_start_rejection_cannot_poison_the_next_grant() {
+        let (mut control, channel, mut peer) = pair_with_player_flush_suppressed(true).await;
+        probe(&control, &mut peer, true, 501, None).await.unwrap();
+        let old = control.loss_generation();
+        assert!(control.prepare_packet(7, 0, old).await.unwrap());
+        control.packet_written(7, 0).await.unwrap();
+        let old_start = next_setrate(&mut peer, 0).await;
+
+        channel.buffered_ownership.publish(false);
+        channel.buffered_ownership.publish(true);
+        let fresh = control.loss_generation();
+        assert_ne!(old, fresh);
+        reply(&mut peer, &old_start, 501, None).await;
+        let (flush, cutoff) = request(&mut peer, "FLUSHBUFFERED").await;
+        assert_eq!(cutoff.get("flushUntilTS"), Some(&Value::int(1023)));
+        reply(&mut peer, &flush, 200, None).await;
+        let (pause, body) = request(&mut peer, "SETRATE").await;
+        assert_eq!(body, rate(0));
+        reply(&mut peer, &pause, 200, None).await;
+
+        timeout(Duration::from_secs(1), async {
+            while !control.prepare_packet(8, 1024, fresh).await.unwrap() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        control.packet_written(8, 1024).await.unwrap();
+        let fresh_start = next_setrate(&mut peer, 1024).await;
+        assert!(!control.playing());
+        reply(&mut peer, &fresh_start, 200, Some(mapping(1024, 48000))).await;
+        until(|| control.playing()).await;
+        assert!(!control.failed());
     }
 
     #[tokio::test]
@@ -761,7 +830,7 @@ mod tests {
             (200, Some(with_field("networkTimeFrac", Value::str("0")))),
             (200, Some(with_field("status", Value::int(501)))),
             (200, Some(Value::dict(vec![("mediaTimeValue", Value::int(110)), ("mediaTimeScale", Value::int(48000))])))] {
-            let (mut control, _, mut peer) = pair().await;
+            let (mut control, _, mut peer) = pair_with_player_flush_suppressed(true).await;
             probe(&control, &mut peer, true, 501, None).await.unwrap();
             let generation = control.loss_generation();
             assert!(control.prepare_packet(8, 110, generation).await.unwrap());

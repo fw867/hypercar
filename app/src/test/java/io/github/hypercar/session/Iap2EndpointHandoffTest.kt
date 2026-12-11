@@ -3,7 +3,9 @@ package io.github.hypercar.session
 import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.iap2.AirplayRouteBinding
 import io.github.hypercar.net.BluetoothHotspot
+import io.github.hypercar.net.SessionSocketLease
 import io.github.hypercar.iap2.Iap2EndpointUpdate
+import io.github.hypercar.iap2.RfcommCarSelection
 import io.github.hypercar.iap2.RfcommConnections
 import io.github.hypercar.iap2.RfcommTransport
 import java.io.Closeable
@@ -11,20 +13,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Iap2EndpointHandoffTest {
-    @Test fun id6CannotCaptureAnOldMacWithTheNewEpochDuringPublication() {
+    @Test fun switchingTheOutboundTargetInvalidatesACandidateEvenIfTheAddressChangesBack() {
+        val oldA = RfcommCarSelection(1, "AA:BB:CC:DD:EE:01")
+        val b = "AA:BB:CC:DD:EE:02"
+        assertTrue(oldA.isCurrent(1, oldA.target?.lowercase()))
+        assertFalse(oldA.isCurrent(1, b)) // The new address is visible before the change callback.
+        assertFalse(oldA.isCurrent(2, b))
+        assertFalse(oldA.isCurrent(3, oldA.target))
+        assertTrue(RfcommCarSelection(3, oldA.target).isCurrent(3, oldA.target))
+    }
+
+    @Test fun rfcommCannotCaptureAnOldMacWithTheNewEpochDuringPublication() {
         val selection = ProjectionTargetEpoch()
         var target: String? = "A"
-        val initial = checkNotNull(selection.captureId6Selection { target })
+        val initial = checkNotNull(selection.captureRfcommSelection { target })
         val fromA = io.github.hypercar.iap2.RfcommStamp(1, 10, initial.generation)
         assertTrue(initial.admits(fromA, "A"))
 
-        selection.publishId6Target {
-            selection.advanceCarSelection()
-            assertNull(selection.captureId6Selection { target })
-            target = "B"
-            assertNull(selection.captureId6Selection { target })
+        selection.publishCarTarget { commit ->
+            commit {
+                assertNull(selection.captureRfcommSelection { target })
+                target = "B"
+            }
         }
-        val current = checkNotNull(selection.captureId6Selection { target })
+        val current = checkNotNull(selection.captureRfcommSelection { target })
         val fromB = io.github.hypercar.iap2.RfcommStamp(1, 20, current.generation)
         assertFalse(current.admits(fromA, "A"))
         assertFalse(current.admits(fromB, "A"))
@@ -36,9 +48,9 @@ class Iap2EndpointHandoffTest {
         val revision = selection.captureCarSelection()
         var oldCloses = 0
         val old = sockets.register(Closeable { oldCloses++ })
-        old.bindId6FirstPairTarget { selection.captureCarSelection() == revision }
+        old.bindFirstPairTarget { selection.captureCarSelection() == revision }
         sockets.admit(old)
-        assertNull(sockets.retireSupersededId6FirstPair())
+        assertNull(sockets.retireSupersededFirstPair())
         val late = report(old, "192.168.1.2")
         assertFalse(send(late) { null }) // Proposal queued before the selected target changes.
 
@@ -48,7 +60,7 @@ class Iap2EndpointHandoffTest {
         handoff.prepare(null)
         assertNull(handoff.take())
         assertEquals(0, deferredCommits)
-        assertSame(old, sockets.retireSupersededId6FirstPair())
+        assertSame(old, sockets.retireSupersededFirstPair())
         assertTrue(old.localStopRequested)
         assertEquals(0, oldCloses)
         assertNull(sockets.session.get())
@@ -67,7 +79,7 @@ class Iap2EndpointHandoffTest {
     @Test fun targetSwitchRetirementLeavesAnOrdinaryRfcommOwnerInPlace() {
         val owner = sockets.register(Closeable { fail("ordinary RFCOMM closed") })
         sockets.admit(owner)
-        assertNull(sockets.retireSupersededId6FirstPair())
+        assertNull(sockets.retireSupersededFirstPair())
         assertSame(owner, sockets.session.get())
         assertTrue(report(owner, "192.168.1.2").sourceIsCurrent)
     }
@@ -77,14 +89,14 @@ class Iap2EndpointHandoffTest {
         val revision = selection.captureCarSelection()
         var closes = 0
         val owner = sockets.register(Closeable { closes++ })
-        owner.bindId6FirstPairTarget { selection.captureCarSelection() == revision }
+        owner.bindFirstPairTarget { selection.captureCarSelection() == revision }
         sockets.admit(owner)
         val endpoint = report(owner, "192.168.1.2")
 
-        assertTrue(sockets.completeId6FirstPair(owner.registration))
-        selection.publishId6Target {
-            selection.advanceCarSelection()
-            assertNull(sockets.retireSupersededId6FirstPair())
+        assertTrue(sockets.completeFirstPair(owner.registration))
+        selection.publishCarTarget { commit ->
+            commit {}
+            assertNull(sockets.retireSupersededFirstPair())
         }
         assertSame(owner, sockets.session.get())
         assertTrue(endpoint.sourceIsCurrent)
@@ -101,29 +113,38 @@ class Iap2EndpointHandoffTest {
         val original = selections.captureCarSelection()
         val oldArrival = io.github.hypercar.iap2.RfcommStamp(1, 10, original)
         val old = sockets.register(Closeable {})
-        old.bindId6FirstPairTarget { oldArrival.isForCarSelection(selections.captureCarSelection()) }
+        old.bindFirstPairTarget { oldArrival.isForCarSelection(selections.captureCarSelection()) }
         sockets.admit(old)
         val cleanup = sockets.captureClose()
         val staleEndpoint = report(old, "192.168.1.2")
+        val oldLease = SessionSocketLease("old network")
+        val staleRoute = checkNotNull(staleEndpoint.sourceGeneration).unpublishedRoute()
+        oldLease.bindRfcomm(old.registration, staleRoute::isFirstPairTargetCurrent)
+        assertTrue(oldLease.rfcommTargetCurrent)
 
         selections.advanceCarSelection() // A to B.
         selections.advanceCarSelection() // B to A before either worker finishes.
         assertFalse(oldArrival.isForCarSelection(selections.captureCarSelection()))
         assertFalse(staleEndpoint.sourceIsCurrent)
-        assertFalse(sockets.completeId6FirstPair(old.registration))
-        assertSame(old, sockets.retireSupersededId6FirstPair())
+        assertFalse(oldLease.rfcommTargetCurrent)
+        assertFalse(sockets.completeFirstPair(old.registration))
+        assertSame(old, sockets.retireSupersededFirstPair())
 
         val currentArrival = io.github.hypercar.iap2.RfcommStamp(1, 30, selections.captureCarSelection())
         val fresh = sockets.register(Closeable { fail("old cleanup closed the new A socket") })
-        fresh.bindId6FirstPairTarget { currentArrival.isForCarSelection(selections.captureCarSelection()) }
+        fresh.bindFirstPairTarget { currentArrival.isForCarSelection(selections.captureCarSelection()) }
         sockets.admit(fresh)
-        assertFalse(sockets.completeId6FirstPair(old.registration))
+        val newLease = SessionSocketLease("current network")
+        newLease.bindRfcomm(fresh.registration, fresh.endpointGeneration()::isFirstPairTargetCurrent)
+        assertFalse(sockets.completeFirstPair(old.registration))
         cleanup.close()
         assertSame(fresh, sockets.session.get())
-        assertNull(sockets.retireSupersededId6FirstPair())
+        assertNull(sockets.retireSupersededFirstPair())
         assertTrue(report(fresh, "192.168.1.2").sourceIsCurrent)
+        assertTrue(newLease.rfcommTargetCurrent)
         selections.advanceCarSelection()
-        assertSame(fresh, sockets.retireSupersededId6FirstPair())
+        assertFalse(newLease.rfcommTargetCurrent)
+        assertSame(fresh, sockets.retireSupersededFirstPair())
     }
 
     @Test fun revocationBetweenPreparingAndCommittingCannotMakeUncommittedAddressUsable() {

@@ -980,7 +980,7 @@ class Iap2LinkEngine(
                         "expected_sessions=${echo.reply.sessions.joinToString { "${it.id}/${it.kind}/${it.version}" }}",
                 )
                 if (result == "accepted") {
-                    // HFT1 consumes the next peer sequence for its final confirmation.
+                    // The peer consumes the next sequence for its final confirmation.
                     lastReceivedInOrder = sequence
                     writePacket(null, sentSequence, CONTROL_ACKNOWLEDGEMENT, 0)
                     handleAcknowledgement(ack, nowMillis)

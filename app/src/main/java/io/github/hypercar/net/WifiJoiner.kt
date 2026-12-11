@@ -55,7 +55,7 @@ class WifiJoiner(
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     /** 当前持有的网络回调（join 时注册，供 onLost 使用）。 */
-    private abstract class SpecifierCallback(val trace: WifiJoinDiagnostics, captureAp: Boolean) :
+    private abstract class SpecifierCallback(val trace: WifiJoinDiagnostics, val requestedBssid: String?, captureAp: Boolean) :
         ConnectivityManager.NetworkCallback(if (captureAp) FLAG_INCLUDE_LOCATION_INFO else 0) {
         var observedAp: Pair<Network, CarWifiApMemory.AccessPoint?>? = null
     }
@@ -119,6 +119,7 @@ class WifiJoiner(
         channelCurrent: () -> Boolean = { true },
         associationInProgress: suspend () -> Boolean = { false },
         advertisedBssid: String? = null,
+        onRequestSubmitted: ((String?, Int?) -> Unit)? = null,
         deviceIdentifierHint: () -> String? = { null }): JoinResult {
         lastFailureReason = null
         hintRetryAllowed = false
@@ -233,8 +234,13 @@ class WifiJoiner(
                 firstAttempt = false
                 usedHint = usedHint || (preferSuccessfulAp || budget.watchHintFailure) &&
                     (target.bssid != null || target.frequency != null)
-                joinViaSpecifier(ssid, psk, security, target, verifiedFallback, credentialsCurrent, submit, budget,
-                    preferSuccessfulAp, allowShellSelection, channelCurrent, associationInProgress,
+                val submitWithAp: (() -> Unit) -> Boolean = { request -> submit {
+                    request()
+                    onRequestSubmitted?.invoke(target.bssid, target.frequency.takeIf { android.os.Build.VERSION.SDK_INT >= 34 })
+                } }
+                joinViaSpecifier(ssid, psk, security, target, verifiedFallback, credentialsCurrent, submitWithAp, budget,
+                    preferSuccessfulAp, captureAp = preferSuccessfulAp || onRequestSubmitted != null,
+                    allowShellSelection, channelCurrent, associationInProgress,
                     fallbackDecision, fullScanFailure.takeIf { !budget.repeatedFullScan && target.bssid == null && target.frequency == null },
                     { retryTraces.add(it) }) as? JoinResult.Joined
             } ?: run {
@@ -265,7 +271,7 @@ class WifiJoiner(
     private suspend fun joinViaSpecifier(ssid: String, psk: String, security: CarWifiJoinPolicy.Security,
         target: WifiApRetry.Target, verifiedFallback: suspend (allowShell: Boolean) -> Network?,
         credentialsCurrent: () -> Boolean, submitRequest: (() -> Unit) -> Boolean, budget: WifiApRetry.Budget,
-        preferSuccessfulAp: Boolean, allowShellSelection: Boolean, channelCurrent: () -> Boolean,
+        preferSuccessfulAp: Boolean, captureAp: Boolean, allowShellSelection: Boolean, channelCurrent: () -> Boolean,
         associationInProgress: suspend () -> Boolean, fallbackDecision: WifiApRetry.FallbackDecision,
         fullScanFailure: WifiApRetry.FallbackDecision?, keepRetryTrace: (WifiJoinDiagnostics) -> Unit): JoinResult =
         withContext(Dispatchers.IO) {
@@ -296,7 +302,7 @@ class WifiJoiner(
                 .build()
 
             val network = awaitSpecifierHandle(request, specifier, ssid, target, budget, verifiedFallback,
-                credentialsCurrent, submitRequest, security, frequency, preferSuccessfulAp, allowShellSelection,
+                credentialsCurrent, submitRequest, security, frequency, preferSuccessfulAp, captureAp, allowShellSelection,
                 channelCurrent, associationInProgress, fallbackDecision, fullScanFailure, keepRetryTrace)
                 ?: return@withContext JoinResult.Failed
             val caps = connectivityManager.getNetworkCapabilities(network)
@@ -315,7 +321,7 @@ class WifiJoiner(
     private suspend fun awaitSpecifierHandle(request: NetworkRequest, specifier: WifiNetworkSpecifier, ssid: String, target: WifiApRetry.Target, budget: WifiApRetry.Budget,
         verifiedFallback: suspend (allowShell: Boolean) -> Network?, credentialsCurrent: () -> Boolean,
         submitRequest: (() -> Unit) -> Boolean, security: CarWifiJoinPolicy.Security, frequency: Int?,
-        preferSuccessfulAp: Boolean, allowShellSelection: Boolean, channelCurrent: () -> Boolean,
+        preferSuccessfulAp: Boolean, captureAp: Boolean, allowShellSelection: Boolean, channelCurrent: () -> Boolean,
         associationInProgress: suspend () -> Boolean, fallbackDecision: WifiApRetry.FallbackDecision,
         fullScanFailure: WifiApRetry.FallbackDecision?, keepRetryTrace: (WifiJoinDiagnostics) -> Unit): Network? {
         val now = SystemClock.uptimeMillis()
@@ -336,7 +342,7 @@ class WifiJoiner(
         if (keepTrace) keepRetryTrace(trace)
         val submitting = java.util.concurrent.atomic.AtomicBoolean(false)
         val waiting = java.util.concurrent.atomic.AtomicBoolean(true)
-        val cb = object : SpecifierCallback(trace, preferSuccessfulAp) {
+        val cb = object : SpecifierCallback(trace, CarWifiApMemory.normalize(target.bssid), captureAp) {
             private var sawCapabilities = false
             private var sawProperties = false
             override fun onAvailable(network: Network) {
@@ -381,7 +387,7 @@ class WifiJoiner(
 
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 val info = caps.transportInfo as? WifiInfo
-                if (preferSuccessfulAp) synchronized(bindLock) {
+                if (captureAp) synchronized(bindLock) {
                     if (association.owner() === this && association.owns(network)) {
                         val observed = CarWifiApMemory.observed(info?.bssid, info?.frequency)
                         observedAp = network to observed
@@ -649,9 +655,10 @@ class WifiJoiner(
     internal fun wasStartedFor(attempt: Long, receiver: String): Boolean =
         initialAttempt == attempt && receiver.equals(requestReceiver, ignoreCase = true)
 
-    internal fun matchesAdvertisedAp(network: Network, expected: String?, observed: String?): Boolean {
-        val actual = CarWifiApMemory.normalize(observed) ?: observedApFor(network)?.bssid
-        return CarWifiApMemory.matchesAdvertised(expected, actual, hotspotIdentityFor(network)?.bssid)
+    internal fun matchesAdvertisedAp(network: Network, expected: String?, observed: String?): Boolean = synchronized(bindLock) {
+        val owner = association.owner()?.takeIf { association.owns(network) }
+        val actual = CarWifiApMemory.normalize(observed) ?: owner?.observedAp?.takeIf { it.first == network }?.second?.bssid
+        CarWifiApMemory.matchesAdvertised(expected, actual, owner?.requestedBssid)
     }
 
     internal fun observedApFor(network: Network): CarWifiApMemory.AccessPoint? = synchronized(bindLock) {

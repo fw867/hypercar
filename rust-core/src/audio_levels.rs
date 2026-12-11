@@ -8,6 +8,8 @@ pub(crate) struct PcmLevel {
 }
 
 impl PcmLevel {
+    pub fn is_empty(&self) -> bool { self.samples == 0 }
+
     pub fn observe_le(&mut self, data: &[u8]) -> u64 {
         self.observe(data.chunks_exact(2).map(|v| i16::from_le_bytes([v[0], v[1]])))
     }

@@ -8,7 +8,7 @@ import kotlinx.coroutines.delay
 internal class SessionSocketLease<N>(val network: N, rfcommRegistration: Long? = null) {
     private val lock = Any()
     @Volatile private var active = true
-    val isActive: Boolean get() = active
+    val isActive: Boolean get() = active && rfcommTargetCurrent
     @Volatile private var transportEnded = false
     private var lastFeedbackUptimeMs = -1L
     fun noteFeedbackReply(uptimeMs: Long) = synchronized(lock) {
@@ -17,9 +17,18 @@ internal class SessionSocketLease<N>(val network: N, rfcommRegistration: Long? =
     fun hasFeedbackAfter(uptimeMs: Long): Boolean = synchronized(lock) {
         active && !transportEnded && lastFeedbackUptimeMs > uptimeMs
     }
-    val blocksBluetoothInbound: Boolean get() = active && !transportEnded
+    val blocksBluetoothInbound: Boolean get() = isActive && !transportEnded
     @Volatile var rfcommRegistration: Long? = rfcommRegistration
         private set
+    @Volatile private var isRfcommTargetCurrent: () -> Boolean = { true }
+    val rfcommTargetCurrent: Boolean get() = isRfcommTargetCurrent()
+
+    fun acceptRecord(): Boolean = synchronized(lock) {
+        if (!isActive || transportEnded) return false
+        // RECORD established the Wi-Fi session even if Bluetooth has already reached EOF.
+        isRfcommTargetCurrent = { true }
+        true
+    }
 
     private var pendingWifiLossChecks = 0
     @Volatile var endedDuringWifiLossCheck = false
@@ -54,14 +63,17 @@ internal class SessionSocketLease<N>(val network: N, rfcommRegistration: Long? =
 
     fun endedWithRfcomm(registration: Long): Boolean = transportEnded && rfcommRegistration == registration
 
-    fun bindRfcomm(registration: Long) = synchronized(lock) {
-        if (active && !transportEnded) rfcommRegistration = registration
+    fun bindRfcomm(registration: Long, targetCurrent: () -> Boolean = { true }) = synchronized(lock) {
+        if (active && !transportEnded) {
+            rfcommRegistration = registration
+            isRfcommTargetCurrent = targetCurrent
+        }
     }
 
     fun invalidate() = synchronized(lock) { active = false }
 
     private fun checkActive() {
-        if (!active) throw IOException("session socket lease closed")
+        if (!isActive) throw IOException("session socket lease closed")
     }
 
     /** handoff 必须导出独立 FD；原 Java socket 成功失败都关闭（本项目 minSdk=31）。 */

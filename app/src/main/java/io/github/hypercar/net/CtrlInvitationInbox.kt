@@ -6,6 +6,7 @@ internal class CtrlInvitation<N : Any>(
     private val epoch: CtrlInvitationInbox.Epoch<N>,
     val receiverId: String?,
     val verifiedReceiver: String? = null,
+    internal val receiverTicket: Long? = null,
     private val proofIsCurrent: () -> Boolean = { true },
 ) {
     val network: N get() = epoch.network
@@ -16,6 +17,7 @@ internal class CtrlInvitation<N : Any>(
 internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
     private val clockMillis: () -> Long = { System.nanoTime() / 1_000_000 },
     private val valueIsCurrent: (V) -> Boolean = { true },
+    private val publishWhileCurrent: (V, () -> Unit) -> Unit = { _, commit -> commit() },
     private val publish: (Epoch<N>, V) -> Unit,
 ) {
     companion object { const val CONFIRMATION_WAIT_MILLIS = 2_000L }
@@ -42,16 +44,20 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
     @Volatile var awaitingAcknowledgement: Boolean = false
         private set
 
-    fun select(network: N?, replace: Boolean = false): Epoch<N>? {
-        if (!replace && current?.network == network) return current
+    fun select(network: N?, replace: Boolean = false, receiverChanged: Boolean = false): Epoch<N>? {
+        if (!replace && !receiverChanged && current?.network == network) return current
         current?.isCurrent = false
         current = network?.let { Epoch(it) }
         advertised = false
         localAddresses = emptySet()
         waiting.clear()
-        if (replace) {
+        if (replace || receiverChanged) {
             acknowledging.clear()
             awaitingAcknowledgement = false
+        }
+        if (receiverChanged) {
+            connectRequestsRetired = false
+            retryConfirmationDeadline = Long.MAX_VALUE
         }
         awaitingConfirmation = false
         latest.set(null)
@@ -83,6 +89,14 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
     fun canAcknowledge(receipt: Receipt<N>): Boolean =
         !connectRequestsRetired && current === receipt.epoch && receipt in acknowledging
 
+    /** Only a completed ACK with an address proved for this epoch can influence socket reuse. */
+    fun pendingRoute(): V? {
+        val now = clockMillis()
+        return localAddresses.asSequence().mapNotNull(waiting::get)
+            .filter { it.sequence > published && now < minOf(it.expiresAt, retryConfirmationDeadline) && valueIsCurrent(it.value) }
+            .maxByOrNull { it.sequence }?.value
+    }
+
     fun retireConnectRequests(confirmationDeadline: Long = Long.MAX_VALUE): Boolean {
         retryConfirmationDeadline = minOf(retryConfirmationDeadline, confirmationDeadline)
         if (acknowledging.isNotEmpty()) return false
@@ -98,7 +112,7 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
     }
 
     fun offer(receipt: Receipt<N>, local: A, value: V) {
-        if (connectRequestsRetired || current !== receipt.epoch || receipt.sequence <= published) return
+        if (connectRequestsRetired || current !== receipt.epoch || receipt.sequence <= published || !valueIsCurrent(value)) return
         val previous = waiting[local]
         if (previous != null && previous.sequence >= receipt.sequence) return
         awaitingConfirmation = true
@@ -124,11 +138,16 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
         awaitingConfirmation = waiting.isNotEmpty()
         if (!advertised) return
         val next = localAddresses.mapNotNull(waiting::get).maxByOrNull { it.sequence } ?: return
-        published = next.sequence
-        waiting.entries.removeAll { it.value.sequence <= published }
-        latest.set(next.value)
+        publishWhileCurrent(next.value) {
+            if (!valueIsCurrent(next.value)) return@publishWhileCurrent
+            published = next.sequence
+            waiting.entries.removeAll { it.value.sequence <= published }
+            latest.set(next.value)
+            awaitingConfirmation = waiting.isNotEmpty()
+            publish(epoch, next.value)
+        }
+        waiting.entries.removeAll { !valueIsCurrent(it.value.value) }
         awaitingConfirmation = waiting.isNotEmpty()
-        publish(epoch, next.value)
     }
 
     private fun expireConfirmation() {

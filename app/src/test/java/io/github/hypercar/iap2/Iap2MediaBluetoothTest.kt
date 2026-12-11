@@ -80,7 +80,10 @@ class Iap2MediaBluetoothTest {
         val endpoints = mutableListOf<CarPlayEndpoint>()
         val sender = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add, profile = HeadUnitProfiles.WINPLAY,
             nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
-        assertEquals("fixture-pass", sender.run(10_000).passphrase)
+        val legacy = sender.run(10_000)
+        assertEquals("fixture-pass", legacy.passphrase)
+        assertTrue(legacy.legacyWifiConfiguration)
+        assertTrue(endpoints.any { it.ssid == "fixture-ap" && it.legacyWifiConfiguration })
         channel.queue += Iap2Csm.encode(0x4301, Iap2Csm.group(1, Iap2Csm.string(3, "192.168.5.2")) +
             Iap2Csm.u32(2, 7000)) + Iap2Csm.encode(0x4301, Iap2Csm.group(1,
             Iap2Csm.string(0, "fixture-ap"), Iap2Csm.string(1, "fixture-pass"), Iap2Csm.u8(4, 4))) + Iap2Csm.encode(0x4301,
@@ -92,6 +95,7 @@ class Iap2MediaBluetoothTest {
         assertEquals(4, endpoints.last().wifiSecurityType)
         assertEquals(0, endpoints.last().airPlayPort)
         assertTrue(endpoints.last().ipAddresses.isEmpty())
+        assertFalse(endpoints.last().legacyWifiConfiguration)
         assertTrue(endpoints.none { it.passphrase == "wrong-password" })
     }
     private val descriptor=byteArrayOf(5,12,9,1,0xa1.toByte(),1,0x15,0,0x25,2,9,0,9,0xb5.toByte(),9,0xb6.toByte(),0x75,8,0x95.toByte(),1,0x81.toByte(),0,0xc0.toByte())

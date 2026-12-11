@@ -45,10 +45,13 @@ object MapController {
                                           trace: MainScreenFirstFrame?, current: () -> Boolean): Boolean =
         transitions.withLock {
             if (homeCaster !== home || !current()) return@withLock false
+            val overlay = mapOverlay.takeIf { mapActive }
+            overlay?.stopPerformanceSampling()
             home.rebindVideoEngine(engineToken, trace)
             if (mapActive) {
                 mapCaster?.rebindVideoEngine(engineToken, trace)
-                if (engineToken != 0L) mapOverlay?.refreshFrame()
+                overlay?.startPerformanceSampling()
+                if (engineToken != 0L) overlay?.refreshFrame()
             }
             true
         }
@@ -284,7 +287,7 @@ object MapController {
         val plan = CarUiCaster.plan
         val c = SpikeCaster(width = W, height = H, fps = plan.fps, bitrate = plan.bitrate, tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
             independentOutput = if (CarUiCaster.isYadeaSource) CarUiCaster::offerYadeaVideo else null,
-            encoderMode = home.encoderMode, engineToken = home.videoEngineToken)
+            encoderMode = home.encoderMode, engineToken = home.videoEngineToken, projectionTimestamps = true)
         mapCaster = c
         val trace = home.firstFrameTrace?.fullscreen()
         trace?.log("switch_requested", "provider=${provider.id} canvas=${W}x$H")
@@ -304,7 +307,7 @@ object MapController {
         try {
             c.startEncoder()
             val surface = c.encoderSurface ?: error("地图编码器没有 InputSurface")
-            val overlay = MapHomeOverlay(ctx, c, surface, W, H, plan.fps) { error ->
+            val overlay = MapHomeOverlay(ctx, c, surface, W, H, plan.fps, provider) { error ->
                 HyperCarRepo.log("CARUI-MAP: 地图画面合成失败 ${error.message}")
                 scope.launch { transitions.withLock { if (mapCaster === c && mapActive) exit() } }
             }
@@ -336,6 +339,7 @@ object MapController {
             CarUiCaster.yadeaVideoPageChanged()
             c.reportVideoSize()
             c.setPushing(true)
+            overlay.startPerformanceSampling()
             c.requestSyncFrame()
             showMapPage(true)
             if (c.videoEngineToken != 0L) overlay.refreshFrame()
@@ -344,6 +348,7 @@ object MapController {
             return "ok display=$id（保留${ctx.getString(provider.labelRes)}任务）"
         } catch (cancelled: CancellationException) {
             report("cancelled")
+            observedOverlay?.stopPerformanceSampling()
             c.setPushing(false)
             observedOverlay?.retireFrames()
             // The owning lifecycle releases the surfaces if the session was cancelled mid-restore.
@@ -388,6 +393,7 @@ object MapController {
 
     private fun resumeHomeVideo() {
         mapDisplayId = -1
+        mapOverlay?.stopPerformanceSampling()
         mapCaster?.setPushing(false)
         if (mapActive) CarUiCaster.yadeaVideoPageChanged()
         // Publish the home touch canvas before releasing the home encoder.
@@ -718,6 +724,7 @@ object MapController {
     /** Stop projection only; retain the map display, task, route and native camera. */
     suspend fun stop() = transitions.withLock {
         pageRequest.set(PageRequest(false))
+        mapOverlay?.stopPerformanceSampling()
         mapCaster?.setPushing(false)
         homeCaster?.setPushing(false)
         showMapPage(false)

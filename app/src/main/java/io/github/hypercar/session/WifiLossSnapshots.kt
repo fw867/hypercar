@@ -1,21 +1,31 @@
 package io.github.hypercar.session
 
 import io.github.hypercar.iap2.RfcommClose
+import io.github.hypercar.net.SessionSocketLease
 
 /** Android loss and native termination share the first RFCOMM cutoff for this network and attempt. */
 internal class WifiLossSnapshots<N>(val attempt: Long) {
+    private data class RfcommBinding(val registration: Long, val firstPairTargetCurrent: () -> Boolean)
     private val snapshots = mutableMapOf<N, RfcommClose?>()
-    private val rfcommBindings = mutableMapOf<N, Long>()
+    private val rfcommBindings = mutableMapOf<N, RfcommBinding>()
     @Volatile private var lostNetworks = emptySet<N>()
     private var retired = false
 
-    @Synchronized fun bindRfcomm(network: N, registration: Long) {
+    @Synchronized fun bindRfcomm(network: N, registration: Long, firstPairTargetCurrent: () -> Boolean = { true }) {
         if (retired || snapshots.containsKey(network)) return
-        rfcommBindings.entries.removeAll { it.value == registration }
-        rfcommBindings[network] = registration
+        rfcommBindings.entries.removeAll { it.value.registration == registration }
+        rfcommBindings[network] = RfcommBinding(registration, firstPairTargetCurrent)
     }
 
-    @Synchronized fun boundRfcomm(network: N): Long? = rfcommBindings[network]
+    @Synchronized fun boundRfcomm(network: N): Long? = rfcommBindings[network]?.registration
+
+    /** A ctrl-only endpoint still belongs to the Bluetooth report that bound this WLAN. */
+    @Synchronized fun socketLease(network: N): SessionSocketLease<N> {
+        val binding = rfcommBindings[network]
+        return SessionSocketLease(network).also { lease ->
+            binding?.let { lease.bindRfcomm(it.registration, it.firstPairTargetCurrent) }
+        }
+    }
 
     @Synchronized fun observeNetworkLoss(network: N) {
         if (!retired) lostNetworks = lostNetworks + network
@@ -32,7 +42,7 @@ internal class WifiLossSnapshots<N>(val attempt: Long) {
 
     @Synchronized fun first(network: N, capture: (Long?) -> RfcommClose?): RfcommClose? {
         if (retired) return null
-        if (!snapshots.containsKey(network)) snapshots[network] = capture(rfcommBindings.remove(network))
+        if (!snapshots.containsKey(network)) snapshots[network] = capture(rfcommBindings.remove(network)?.registration)
         return snapshots[network]
     }
 

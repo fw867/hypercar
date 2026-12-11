@@ -80,6 +80,22 @@ class SessionSocketLeaseTest {
         assertFalse(lease.isActive)
     }
 
+    @Test fun aRetiredFirstPairRouteReleasesInboundAndCannotHandOffAnAlreadyConnectingSocket() {
+        val retiring = SessionSocketLease("car")
+        val connected = SessionSocketLease("car", 2)
+        var selected = true
+        retiring.bindRfcomm(1) { selected }
+        assertTrue(retiring.blocksBluetoothInbound)
+        val socket = FakeSocket()
+        assertThrows(IOException::class.java) {
+            retiring.open({ socket }, { _, _ -> }, { selected = false }, { fail("retired socket reached the engine") })
+        }
+        assertTrue(socket.closed)
+        assertFalse(retiring.blocksBluetoothInbound)
+        assertFalse(retiring.isActive)
+        assertTrue(connected.blocksBluetoothInbound)
+    }
+
     private class FakeSocket : Closeable {
         var closed = false
         override fun close() { closed = true }

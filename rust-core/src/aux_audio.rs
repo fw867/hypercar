@@ -151,6 +151,7 @@ pub struct Input {
 pub(crate) struct RealtimePlayback {
     generation: u64,
     flush_generation: u64,
+    media_boundary_at: Option<Instant>,
     stopped: bool,
     at: Option<std::time::Instant>,
 }
@@ -399,11 +400,19 @@ impl Input {
         self.realtime_playback.send_if_modified(|state| {
             if state.at.is_some_and(|previous| at < previous) { return false; }
             state.at = Some(at);
+            state.media_boundary_at = Some(at);
             state.flush_generation = state.flush_generation.wrapping_add(1);
             generation = Some(state.flush_generation);
             true
         });
         generation
+    }
+    pub(crate) fn latest_media_boundary(&self) -> Option<Instant> {
+        self.realtime_playback.borrow().media_boundary_at
+    }
+    pub(crate) fn media_boundary_guard(&self, applied: Option<Instant>) -> Option<watch::Ref<'_, RealtimePlayback>> {
+        let state = self.realtime_playback.borrow();
+        (state.media_boundary_at == applied).then_some(state)
     }
     pub(crate) fn boundary_guard(&self, generation: u64) -> Option<watch::Ref<'_, RealtimePlayback>> {
         let state = self.realtime_playback.borrow();

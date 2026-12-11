@@ -8,6 +8,7 @@ import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.net.BluetoothHotspot
+import io.github.hypercar.net.CarWifiApMemory
 import io.github.hypercar.net.CarWifiJoinPolicy
 import io.github.hypercar.net.CarWifiRequestIdentity
 import io.github.hypercar.net.CtrlInvitation
@@ -120,10 +121,15 @@ internal object CarHotspotReconnect {
             }
         }
 
-        @Synchronized fun onDisconnect(receiver: String, profileDrop: Boolean, observedAt: Long): Boolean {
+        @Synchronized fun onDisconnect(receiver: String, profileDrop: Boolean, observedAt: Long,
+                                        retainForBmwWifiHandoff: Boolean = false): Boolean {
             val started = connectedAt
-            if (started != null && current?.receiver.equals(receiver, ignoreCase = true)) {
-                if (observedAt - started in 0L..SHORT_ACL_MILLIS) connectedAt = null
+            val edge = current
+            if (started != null && edge != null && edge.receiver.equals(receiver, ignoreCase = true)) {
+                // A paired BMW can end ACL while the system or our cached hotspot request is joining.
+                // Keep the original one-shot window so a short reconnect cannot extend it.
+                val wifiHandoff = retainForBmwWifiHandoff && edge.isRecent(observedAt)
+                if (observedAt >= started && (observedAt - started <= SHORT_ACL_MILLIS || wifiHandoff)) connectedAt = null
                 else disconnected(receiver)
             }
             return !profileDrop
@@ -185,6 +191,30 @@ internal object CarHotspotReconnect {
             request()
             return true
         }
+    }
+
+    /** A live report can reuse a compatible Android request only after it was submitted. */
+    class CachedJoin(val receiver: String, val credentials: Credentials) {
+        private class SubmittedAp(val bssid: String?, val frequency: Int?)
+        @Volatile private var submittedAp: SubmittedAp? = null
+        val submitted: Boolean get() = submittedAp != null
+
+        fun markSubmitted(bssid: String?, frequency: Int?) {
+            submittedAp = SubmittedAp(CarWifiApMemory.normalize(bssid), frequency)
+        }
+
+        fun canReuse(report: CarPlayEndpoint): Boolean {
+            val ap = submittedAp ?: return false
+            val reportedAp = report.bluetoothHotspot?.bssid
+            val frequency = CarWifiJoinPolicy.frequency(report.wifiChannel)
+            return report.sourceIsCurrent && credentials.matchesLiveReport(receiver, report) &&
+                (reportedAp == null || ap.bssid == null || reportedAp.equals(ap.bssid, ignoreCase = true)) &&
+                (frequency == null || ap.frequency == null || frequency == ap.frequency)
+        }
+
+        fun matchesAssociatedAp(report: CarPlayEndpoint, observedBssid: String?): Boolean =
+            canReuse(report) && CarWifiApMemory.matchesAdvertised(
+                report.bluetoothHotspot?.bssid, observedBssid, submittedAp?.bssid)
     }
 
     /** Serialize endpoint arrivals with the decision to activate on a cached network. */
@@ -420,7 +450,15 @@ internal object CarHotspotReconnect {
             if (credentialsPending()) null else activate()
         }
 
+        /** Share the admission boundary with ctrl ACK registration and 0x5703 receipt. */
+        fun submitCachedWifi(ctrlLock: Any, canSubmit: () -> Boolean, submit: () -> Boolean): Boolean =
+            synchronized(ctrlLock) { whenCredentialsDrained { canSubmit() && submit() } == true }
+
         fun hasPendingCredentials(): Boolean = synchronized(lock) { credentialsPending() }
+
+        fun latestFreshCredentials(): CarPlayEndpoint? = synchronized(lock) {
+            newestPendingCredentials() ?: latestReceivedCredentials?.takeIf { canQueue(it) && eligibleCredentials(it) }
+        }
 
         fun hasPendingActivation(): Boolean = synchronized(lock) {
             credentialsPending() || pending.any { it.endpoint.ipAddresses.isNotEmpty() && canQueue(it.endpoint) } ||

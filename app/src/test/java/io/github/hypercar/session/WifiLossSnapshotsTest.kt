@@ -1,9 +1,11 @@
 package io.github.hypercar.session
 
 import io.github.hypercar.iap2.RfcommClose
+import io.github.hypercar.iap2.RfcommTransport
 import io.github.hypercar.net.WifiRequestAssociation
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.Closeable
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -11,6 +13,40 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class WifiLossSnapshotsTest {
+    @Test fun ctrlOnlyLeaseRetainsTheHotspotFirstPairGuardAcrossTargetChanges() {
+        val targets = ProjectionTargetEpoch()
+        var target = "A"
+        val firstSelection = checkNotNull(targets.captureRfcommSelection { target })
+        val first = RfcommTransport(Closeable {})
+        first.bindFirstPairTarget { firstSelection.isCurrent(targets.captureRfcommSelection { target }) }
+        val source = first.endpointGeneration()
+        val losses = WifiLossSnapshots<String>(7)
+        losses.bindRfcomm("hotspot", source.rfcommRegistration, source::isFirstPairTargetCurrent)
+        // The ctrl route has no 0x4301, so the lease must inherit the verified Wi-Fi binding.
+        val oldLease = losses.socketLease("hotspot")
+        assertEquals(first.registration, oldLease.rfcommRegistration)
+        assertTrue(oldLease.blocksBluetoothInbound)
+
+        targets.publishCarTarget { commit -> commit { target = "B" } }
+        assertFalse(oldLease.acceptRecord())
+        assertFalse(oldLease.blocksBluetoothInbound)
+        targets.publishCarTarget { commit -> commit { target = "A" } }
+        assertFalse(oldLease.acceptRecord())
+
+        val newSelection = checkNotNull(targets.captureRfcommSelection { target })
+        val second = RfcommTransport(Closeable {})
+        second.bindFirstPairTarget { newSelection.isCurrent(targets.captureRfcommSelection { target }) }
+        val replacement = second.endpointGeneration()
+        // Android may reuse the same Network. Its newer binding must not revive the old lease.
+        losses.bindRfcomm("hotspot", replacement.rfcommRegistration, replacement::isFirstPairTargetCurrent)
+        val newLease = losses.socketLease("hotspot")
+        assertFalse(oldLease.acceptRecord())
+        assertTrue(newLease.acceptRecord())
+        targets.publishCarTarget { commit -> commit { target = "B" } }
+        assertTrue(newLease.isActive)
+        assertEquals(second.registration, newLease.rfcommRegistration)
+    }
+
     @Test fun nativeCutoffIsSeparateFromWifiLossAndRetirementRejectsLateObservations() {
         val losses = WifiLossSnapshots<String>(7)
         losses.first("old network") { null }

@@ -39,4 +39,10 @@ internal class ServiceRegistrationState {
         pending = false
         ready = false
     }
+
+    @Synchronized fun invalidateIfCurrent(token: Long): Boolean {
+        if (token != generation) return false
+        invalidate()
+        return true
+    }
 }

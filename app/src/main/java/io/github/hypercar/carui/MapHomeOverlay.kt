@@ -10,29 +10,42 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.view.Surface
 import io.github.hypercar.R
 import io.github.hypercar.core.CodecSurfaceBridge
+import io.github.hypercar.core.MapProjectionStatistics
+import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.spike.SpikeCaster
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /** Buttons are part of the encoded map frame. Android can hide application overlay windows. */
 internal class MapHomeOverlay(
     private val context: Context, private val caster: SpikeCaster, output: Surface,
-    private val width: Int, private val height: Int, fps: Int,
+    private val width: Int, private val height: Int, fps: Int, private val provider: MapProvider,
     private val onFailure: (Exception) -> Unit,
 ) : AutoCloseable {
+    private val performance = MapProjectionStatistics()
     private val bridge = CodecSurfaceBridge(output, width, height, width, height,
-        projectionFps = fps, projectionFailure = onFailure)
+        projectionFps = fps, projectionStatistics = performance, projectionFailure = onFailure)
+    init {
+        caster.mapProjectionStatistics = performance
+    }
     val inputSurface get() = bridge.input
     fun prioritizeAfterTouch(issuedAtNs: Long) = bridge.prioritizeProjectionAfterTouch(issuedAtNs)
-    fun refreshFrame() = bridge.refreshProjectionFrame()
-    fun retireFrames() = bridge.retireProjection()
+    fun refreshFrame() {
+        val run = performance.currentRun ?: return
+        bridge.refreshProjectionFrame(run)
+    }
+    fun retireFrames() {
+        stopPerformanceSampling()
+        bridge.retireProjection()
+    }
     val lastFrameAtMs get() = bridge.lastProjectionFrameAtMs.takeIf { it > 0L }
     val firstFrameAtMs get() = bridge.firstProjectionFrameAtMs.takeIf { it > 0L }
     @Volatile var input: MapOverlayInput? = null
@@ -41,6 +54,8 @@ internal class MapHomeOverlay(
     @Volatile private var closed = false
     private val hide = Runnable { synchronized(this) { if (!closed && call == null) bridge.setOverlayVisible(false) } }
     private val scope = CoroutineScope(Dispatchers.Default)
+    private val performanceLock = Any()
+    private var performanceJob: Job? = null
     private lateinit var placement: MapButtonPlacement
     private var previouslyShown = false
     @Volatile private var focused: MapControl? = null
@@ -63,33 +78,56 @@ internal class MapHomeOverlay(
         }
     }
 
+    fun startPerformanceSampling() = synchronized(performanceLock) {
+        performanceJob?.cancel()
+        val run = performance.currentRun ?: return@synchronized
+        performanceJob = scope.launch {
+            var windowStartNs = run.awaitFirstFrame()
+            while (isActive) {
+                val remaining = windowStartNs + MapProjectionStatistics.WINDOW_NS - System.nanoTime()
+                if (remaining > 0) delay((remaining + 999_999L) / 1_000_000L)
+                synchronized(performanceLock) {
+                    if (!isActive || performance.currentRun !== run) return@launch
+                    val now = System.nanoTime()
+                    if (now - windowStartNs < MapProjectionStatistics.WINDOW_NS) return@synchronized
+                    val sample = performance.sample(run, windowStartNs, now) ?: return@launch
+                    windowStartNs = sample.startedAtNs + sample.elapsedNs
+                    logPerformance(run, sample, final = false)
+                }
+            }
+        }
+    }
+
+    fun stopPerformanceSampling() = synchronized(performanceLock) {
+        performanceJob?.cancel()
+        performanceJob = null
+        val run = performance.currentRun ?: return@synchronized
+        val sample = performance.finish(run) ?: return@synchronized
+        logPerformance(run, sample, final = true)
+    }
+
+    private fun logPerformance(run: MapProjectionStatistics.Run, sample: MapProjectionStatistics.Window, final: Boolean) {
+        val composite = sample.compositeUs
+        val submit = sample.encoderSubmitUs
+        // A partial final window preserves counts, but its rate can be dominated by the cutoff.
+        fun fps(frames: Long) = if (sample.elapsedNs >= MapProjectionStatistics.WINDOW_NS) sample.fps(frames).toString() else "na"
+        HyperCarRepo.log("CARUI-MAP-PERF: provider=${provider.id} canvas=${width}x$height " +
+            "engine=${run.engineToken} runStartMonoNs=${run.startedAtNs} " +
+            "windowStartMonoMs=${sample.startedAtNs / 1_000_000} final=$final " +
+            "sourceCallbackFps=${fps(sample.sourceFrames)} compositeFps=${fps(sample.compositeFrames)} " +
+            "encodedFps=${fps(sample.encodedFrames)} sourceCallbacks=${sample.sourceFrames} " +
+            "compositeFrames=${sample.compositeFrames} encodedFrames=${sample.encodedFrames} " +
+            "sampleMs=${sample.elapsedNs / 1_000_000} " +
+            "compositeAvgUs=${composite?.average ?: "na"} compositeMaxUs=${composite?.max ?: "na"} " +
+            "encoderSubmitAvgUs=${submit?.average ?: "na"} encoderSubmitMaxUs=${submit?.max ?: "na"}")
+    }
+
     @Synchronized fun attach(withReset: Boolean) {
         placement = MapButtonPlacement(CarDisplayLayout.contentBounds(width, height), withReset,
             CarUiSettings.mapButtonPosition())
         bridge.setMapNight(CarReceiverUi.state.value.effectiveMapNight == true)
         scope.launch {
             CarReceiverUi.state.collect { bridge.setMapNight(it.effectiveMapNight == true) }
-        }
-        scope.launch {
-            var at = SystemClock.uptimeMillis()
-            var composited = bridge.projectionCompositeCount
-            var encoded = caster.encodedFrameCount
-            repeat(4) {
-                delay(5_000)
-                val now = SystemClock.uptimeMillis()
-                val nextComposited = bridge.projectionCompositeCount
-                val nextEncoded = caster.encodedFrameCount
-                val elapsed = now - at
-                if (elapsed > 0) {
-                    val compositeFps = (nextComposited - composited) * 1000 / elapsed
-                    val encodedFps = (nextEncoded - encoded) * 1000 / elapsed
-                    io.github.hypercar.session.HyperCarRepo.log("CARUI-MAP-PERF: canvas=${width}x$height " +
-                        "compositeFps=$compositeFps encodedFps=$encodedFps sampleMs=$elapsed")
-                }
-                at = now
-                composited = nextComposited
-                encoded = nextEncoded
-            }
         }
         context.applicationContext.registerComponentCallbacks(localeChanges)
         observingLocale = true
@@ -299,6 +337,8 @@ internal class MapHomeOverlay(
 
     @Synchronized override fun close() {
         closed = true
+        stopPerformanceSampling()
+        caster.mapProjectionStatistics = null
         if (observingLocale) {
             context.applicationContext.unregisterComponentCallbacks(localeChanges)
             observingLocale = false

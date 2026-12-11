@@ -74,6 +74,39 @@ class BmwCaffProbeTest {
         assertTrue(closed)
     }
 
+    @Test fun promotedCaffFirstPairReleasesTheOldOwnerWithoutRetiringAnEstablishedPeer() {
+        for (established in listOf(false, true)) {
+            val probe = BmwCaffProbe(1)
+            val owners = RfcommConnections<java.io.Closeable>()
+            val old = owners.register(java.io.Closeable {})
+            val selection = RfcommCarSelection(1, "A")
+            var current = selection
+            assertEquals(wait, probe.poll("A", 0, false))
+            assertEquals(dial, probe.poll("A", BmwCaffProbe.NORMAL_GRACE_MS, false))
+            assertTrue(probe.recordSdp(true))
+            assertTrue(probe.attach(old::cancelSocket))
+            old.bindFirstPairTarget { selection.isCurrent(current) }
+            assertTrue(probe.promote())
+            owners.admit(old)
+            if (established) assertTrue(owners.completeFirstPair(old.registration))
+
+            current = RfcommCarSelection(2, "B")
+            probe.cancel()
+            assertFalse(old.localStopRequested)
+            if (established) {
+                assertNull(owners.retireSupersededFirstPair())
+                assertSame(old, owners.session.get())
+            } else {
+                assertSame(old, owners.retireSupersededFirstPair())
+                assertNull(owners.session.get())
+                val replacement = owners.register(java.io.Closeable {})
+                owners.admit(replacement)
+                owners.forget(old)
+                assertSame(replacement, owners.session.get())
+            }
+        }
+    }
+
     @Test fun repeatedShortWindowsCannotRestartPreparedCtrlGrace() {
         val p = BmwCaffProbe(1)
         assertEquals(extended, p.poll("BMW", 0, true))

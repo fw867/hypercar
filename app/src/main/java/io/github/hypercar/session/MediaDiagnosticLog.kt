@@ -87,6 +87,7 @@ internal class MediaDiagnosticLog(
                 line.startsWith("CARWITH-MEDIA: ") ||
                 line.startsWith("CARWITH-CHANNEL: ") || line.startsWith("CARLINK-AUDIO: ") ||
                 line.startsWith("MAIN-FIRST-FRAME: ") ||
+                line.startsWith("CARUI-MAP-PERF: ") ||
                 line.startsWith("WIFI-RESUME: ") || line.startsWith("CAR-WIFI-RESUME: ") ||
                 line.startsWith("BMW-RESUME: ") ||
                 line.startsWith("SPIKE: [HyperCar-CarUI] ") || line.startsWith("SPIKE: [CARUI-MAP] ") ||

@@ -1,4 +1,6 @@
 //! Content-free, bounded observation of the audio/VR transport boundaries.
+use super::{MEDIA_DATA, TTS_DATA};
+
 struct MediaScope {
     attempt: u64,
     lane: u64,
@@ -21,6 +23,8 @@ pub(super) struct Stats {
     media_scope: Option<MediaScope>,
 }
 impl Stats {
+    pub fn has_pcm_window(&self) -> bool { !self.level.is_empty() }
+
     pub fn begin_media(&mut self, attempt: u64, lane: u64, rate: u32, channels: u8, now_ms: u64) {
         self.media_scope = Some(MediaScope {
             attempt, lane, epoch: 0, state: "socket", rate, channels, window_start_ms: now_ms,
@@ -36,7 +40,7 @@ impl Stats {
             scope.window_start_ms = now_ms;
             self.level = Default::default();
             self.awaiting_signal_after = match state {
-                "init" => Some("INIT"),
+                "init" | "mediaInitOnTts" => Some("INIT"),
                 "pause" => Some("PAUSE"),
                 "resume" => Some("RESUME"),
                 _ => None,
@@ -57,6 +61,16 @@ impl Stats {
         self.odd_bytes+=(data.len()%2) as u64;
         if nonzero > 0 { self.awaiting_signal_after.take() } else { None }
     }
+
+    pub(super) fn observe_audio_data(&mut self, tts: bool, service: u32, data: &[u8]) -> Option<&'static str> {
+        // The TTS lane can carry prompts with either data ID.
+        if service == MEDIA_DATA || (tts && service == TTS_DATA) {
+            self.pcm(data)
+        } else {
+            None
+        }
+    }
+
     pub fn report(&mut self,label:&str,reason:&str,pending:usize)->String {
         let now_ms = self.media_scope.as_ref().map(|_| crate::timing::elapsed_realtime_millis()).unwrap_or(0);
         self.report_at(label, reason, pending, now_ms)
@@ -140,6 +154,54 @@ mod tests {
         let reconnect = new_lane.report_at("MEDIA", "periodic", 0, 15000);
         assert!(reconnect.contains("attempt=285 lane=13 mediaEpoch=0 mediaState=socket rate=44100 channels=2"), "{reconnect}");
         assert!(reconnect.contains("windowSamples=0"), "{reconnect}");
+    }
+
+    #[test]
+    fn short_tts_windows_keep_their_level_before_stop_and_reset_for_the_next_prompt() {
+        let mut media = Stats::default();
+        media.begin_media(294, 12, 48_000, 2, 100);
+        media.pcm(&[0, 0]);
+        let mut tts = Stats::default();
+        tts.begin_media(294, 13, 44_100, 2, 100);
+        tts.media_boundary("init", 16_000, 1, 120);
+        assert_eq!(tts.pcm(&[0, 0]), None);
+        assert!(tts.has_pcm_window());
+        assert_eq!(tts.pcm(&[0, 128]), Some("INIT"));
+        let first = tts.report_at("TTS", "firstNonSilentPCM", 0, 130);
+        assert!(first.contains("attempt=294 lane=13 mediaEpoch=1 mediaState=init rate=16000 channels=1"), "{first}");
+        assert!(first.contains("windowSamples=2 windowNonzero=1 windowPeak=32768"), "{first}");
+        assert!(!tts.has_pcm_window());
+
+        tts.pcm(&[1, 0]);
+        let tail = tts.report_at("TTS", "beforeStop", 0, 145);
+        assert!(tail.contains("windowSamples=1 windowNonzero=1 windowPeak=1"), "{tail}");
+        tts.media_boundary("stop", 16_000, 1, 145);
+        tts.media_boundary("init", 24_000, 1, 170);
+        tts.pcm(&[0, 0]);
+        let next = tts.report_at("TTS", "beforeStop", 0, 175);
+        assert!(next.contains("mediaEpoch=3 mediaState=init rate=24000 channels=1"), "{next}");
+        assert!(next.contains("windowSamples=1 windowNonzero=0 windowPeak=0"), "{next}");
+        let music = media.report_at("MEDIA", "periodic", 0, 180);
+        assert!(music.contains("lane=12") && music.contains("windowSamples=1 windowNonzero=0"), "{music}");
+    }
+
+    #[test]
+    fn tts_media_alias_counts_on_tts_without_polluting_media_windows() {
+        let mut tts = Stats::default();
+        tts.begin_media(294, 12, 16_000, 1, 100);
+        tts.media_boundary("mediaInitOnTts", 16_000, 1, 110);
+        assert_eq!(tts.observe_audio_data(true, MEDIA_DATA, &[1, 0]), Some("INIT"));
+        tts.observe_audio_data(true, TTS_DATA, &[0, 0, 0, 128]);
+        let tts_window = tts.report_at("TTS", "beforeStop", 0, 120);
+        assert!(tts_window.contains("windowSamples=3 windowNonzero=2 windowPeak=32768"), "{tts_window}");
+
+        let mut media = Stats::default();
+        media.begin_media(294, 13, 48_000, 2, 100);
+        media.media_boundary("init", 48_000, 2, 110);
+        assert_eq!(media.observe_audio_data(false, TTS_DATA, &[0, 128]), None);
+        assert_eq!(media.observe_audio_data(false, MEDIA_DATA, &[1, 0]), Some("INIT"));
+        let music_window = media.report_at("MEDIA", "periodic", 0, 120);
+        assert!(music_window.contains("windowSamples=1 windowNonzero=1 windowPeak=1"), "{music_window}");
     }
 
     #[test]
