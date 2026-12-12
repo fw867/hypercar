@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import io.github.hypercar.R
 
@@ -20,8 +21,8 @@ import io.github.hypercar.R
 fun CarSpeechPanel(modifier: Modifier = Modifier) {
     val state by CarSpeechValidation.state.collectAsState()
     val message = state.message ?: return
-    Surface(modifier = modifier, shape = MaterialTheme.shapes.large, shadowElevation = 8.dp,
-        color = MaterialTheme.colorScheme.surface) {
+    Surface(modifier = modifier.carGlass(16.dp, CarGlass.Popup),
+        color = Color.Transparent, contentColor = CarInk) {
         Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
             Row(Modifier.fillMaxWidth()) {
                 Text(carString(R.string.car_speech_verification), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))

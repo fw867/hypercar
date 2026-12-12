@@ -42,6 +42,11 @@ internal object KnownWifiWaitCopy {
     fun sessionsThisRound(sessionStartCount: Int, roundBaseline: Int): Int =
         (sessionStartCount - roundBaseline).coerceAtLeast(0)
 
+    fun wakeStep(profileId: String, wifiBound: Boolean, sessionsThisRound: Int): String =
+        if (profileId == HeadUnitProfiles.BMW_ID6.id && !wifiBound && sessionsThisRound == 0)
+            "等待车机蓝牙 iAP2 协商"
+        else "车机已回连，等待 CarPlay 邀请"
+
     fun awaitingHeadUnitIap2(
         wifiBound: Boolean,
         sessionStartCount: Int,

@@ -2,6 +2,7 @@ package io.github.hypercar.ui.screens
 
 import android.Manifest
 import androidx.compose.ui.res.stringResource
+import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.R
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -21,7 +22,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
+import io.github.hypercar.ui.components.GlassSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -159,13 +160,17 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
             Row(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)) { ConnectionCard() }
+                    verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    ConnectionCard()
+                    Spacer(Modifier.height(LocalFloatingNavBarClearance.current))
+                }
                 Column(
                     Modifier.weight(1f).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     PreviewPanel(state)
                     YadeaAudioOutputPanel(sectionTitle = stringResource(R.string.phone_yadea_output_device))
+                    Spacer(Modifier.height(LocalFloatingNavBarClearance.current))
                 }
             }
         } else {
@@ -176,6 +181,7 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
                     PreviewPanel(state)
                     YadeaAudioOutputPanel(sectionTitle = stringResource(R.string.phone_yadea_output_device))
                 }
+                Spacer(Modifier.height(LocalFloatingNavBarClearance.current))
             }
         }
     }
@@ -580,6 +586,6 @@ private fun InstrumentNameFilter(checked: Boolean, enabled: Boolean) {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(stringResource(R.string.phone_yadea_filter_names), modifier = Modifier.weight(1f))
-        Switch(checked = checked, enabled = enabled, onCheckedChange = null)
+        GlassSwitch(checked = checked, enabled = enabled, onCheckedChange = null)
     }
 }

@@ -4,8 +4,6 @@ import android.graphics.BlurMaskFilter
 import android.graphics.Paint
 import android.graphics.RectF
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,8 +15,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -26,10 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
@@ -37,7 +30,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import io.github.hypercar.ui.theme.DeepSpace
+import io.github.hypercar.ui.theme.LocalAppPalette
 import io.github.hypercar.ui.theme.ElectricCyan
 import io.github.hypercar.ui.theme.LocalGlass
 
@@ -53,18 +46,7 @@ fun Modifier.glassPanel(
     glowColor: Color = LocalGlass.current.glowColor,
 ): Modifier {
     val glass = LocalGlass.current
-    val dark = io.github.hypercar.ui.theme.LocalAppPalette.current.dark
-    val accent = ElectricCyan
-    val shape = RoundedCornerShape(cornerRadius)
-    val strokeBrush = remember(glass, cornerRadius, accent, dark) {
-        Brush.verticalGradient(
-            listOf(
-                if (dark) accent.copy(alpha = 0.28f) else glass.strokeColor,
-                glass.strokeColor,
-                if (dark) NebulaVioletStroke else glass.strokeColor,
-            ),
-        )
-    }
+    val dark = LocalAppPalette.current.dark
     val glowPaint = remember {
         Paint().apply {
             style = Paint.Style.STROKE
@@ -99,10 +81,12 @@ fun Modifier.glassPanel(
     }
     return this
         .then(glowModifier)
-        .shadow(if (dark) 0.dp else 1.dp, shape, clip = false)
-        .clip(shape)
-        .background(glass.panelBrush)
-        .border(glass.strokeWidth, strokeBrush, shape)
+        .liquidSurface(
+            radius = cornerRadius,
+            tint = glass.panelTint,
+            rim = glass.strokeColor,
+            stroke = glass.strokeWidth,
+        )
 }
 
 /** 玻璃拟态卡片：半透背景 + 1px 描边 + 圆角 20dp + 可选辉光，内容统一 20dp 内边距。 */
@@ -137,9 +121,7 @@ fun SectionLabel(text: String, modifier: Modifier = Modifier) {
  * 胶囊按钮（主按钮全宽 52dp，最小触达 44dp）：
  * [filled] = true 电光青实心；false 描边（用于停止 / 断开等次要动作）。
  *
- * 文字颜色默认值随 [filled] 自动切换：实心用深空色（压在亮底上），
- * 描边用 [containerColor]（压在深色背景上）。此前默认恒为 `DeepSpace`，
- * 描边按钮没有底色时就是「深色字 + 深色背景」——字直接看不见。
+ * 实心按钮使用主题的强调色前景，描边按钮保留各自的文字颜色。
  */
 @Composable
 fun CapsuleButton(
@@ -158,9 +140,9 @@ fun CapsuleButton(
      */
     horizontalPadding: Dp = 20.dp,
 ) {
-    val shape = CircleShape
+    val palette = LocalAppPalette.current
     val resolvedContent = if (contentColor == Color.Unspecified) {
-        if (filled) DeepSpace else containerColor
+        if (filled) palette.onAccent else containerColor
     } else {
         contentColor
     }
@@ -169,27 +151,11 @@ fun CapsuleButton(
     Row(
         modifier = modifier
             .heightIn(min = 52.dp)
-            .clip(shape)
-            .then(
-                if (filled) {
-                    Modifier.background(
-                        Brush.horizontalGradient(
-                            listOf(containerColor, containerColor.copy(alpha = 0.82f)),
-                        ),
-                    )
-                } else {
-                    Modifier
-                },
-            )
-            .border(
-                width = 1.dp,
-                brush = Brush.horizontalGradient(
-                    listOf(
-                        borderTint.copy(alpha = borderTint.alpha * if (filled) 0f else 1f),
-                        borderTint,
-                    ),
-                ),
-                shape = shape,
+            .liquidSurface(
+                radius = 100.dp,
+                tint = if (filled) containerColor.copy(alpha = if (enabled) 0.94f else 0.32f)
+                    else borderTint.copy(alpha = borderTint.alpha * 0.09f),
+                rim = borderTint,
             )
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = horizontalPadding),
@@ -222,6 +188,3 @@ fun StatusDot(color: Color, modifier: Modifier = Modifier, dotSize: Dp = 8.dp) {
         drawCircle(color = color, radius = dotSize.toPx() / 3.2f)
     }
 }
-
-/** 玻璃面板描边渐变里使用的暗紫端（避免循环引用，这里内联定义）。 */
-private val NebulaVioletStroke = Color(0x337C4DFF)

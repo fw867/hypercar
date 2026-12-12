@@ -17,17 +17,16 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
+import io.github.hypercar.ui.components.GlassSwitch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,6 +39,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.R
 import io.github.hypercar.session.GitHubFeedback
 import io.github.hypercar.session.HyperCarRepo
@@ -51,7 +51,6 @@ import io.github.hypercar.ui.theme.CoralError
 import io.github.hypercar.ui.theme.ElectricCyan
 import io.github.hypercar.ui.theme.MintGreen
 import io.github.hypercar.ui.theme.MonoLogLine
-import io.github.hypercar.ui.theme.StrokeGlass
 import io.github.hypercar.ui.theme.TextPrimary
 import io.github.hypercar.ui.theme.TextSecondary
 
@@ -62,6 +61,7 @@ import io.github.hypercar.ui.theme.TextSecondary
 @Composable
 fun DiagnosticsScreen(
     logs: List<String>,
+    lastLogId: Long,
     recording: Boolean,
     lastExportPath: String?,
     onToggleRecording: (Boolean) -> Unit,
@@ -109,6 +109,7 @@ fun DiagnosticsScreen(
         ExportPathHint(path = lastExportPath, onCopyPath = { toast = context.getString(R.string.phone_path_copied) })
         LogList(
             logs = logs,
+            lastLogId = lastLogId,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
@@ -159,15 +160,9 @@ private fun Header(
                     modifier = Modifier.width(18.dp),
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Switch(
+                GlassSwitch(
                     checked = recording,
                     onCheckedChange = onToggleRecording,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = ElectricCyan,
-                        checkedTrackColor = ElectricCyan.copy(alpha = 0.25f),
-                        uncheckedThumbColor = TextSecondary,
-                        uncheckedTrackColor = StrokeGlass,
-                    ),
                 )
             }
         }
@@ -241,7 +236,6 @@ private fun Header(
                     .height(44.dp),
                 filled = true,
                 containerColor = ElectricCyan,
-                contentColor = io.github.hypercar.ui.theme.DeepSpace,
                 borderColor = ElectricCyan,
                 horizontalPadding = 8.dp,
             )
@@ -285,11 +279,8 @@ private fun ExportPathHint(path: String?, onCopyPath: () -> Unit) {
 /* ---------- 日志列表 ---------- */
 
 @Composable
-private fun LogList(logs: List<String>, modifier: Modifier = Modifier) {
+private fun LogList(logs: List<String>, lastLogId: Long, modifier: Modifier = Modifier) {
     val listState = rememberLazyListState()
-    LaunchedEffect(logs.size) {
-        if (logs.isNotEmpty()) listState.scrollToItem(0)
-    }
     GlassPanel(
         modifier = modifier,
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
@@ -315,16 +306,24 @@ private fun LogList(logs: List<String>, modifier: Modifier = Modifier) {
                 )
             }
         } else {
+            // Only override key-based anchoring when already following the newest line.
+            SideEffect {
+                if (!listState.isScrollInProgress && listState.firstVisibleItemIndex == 0 &&
+                    listState.firstVisibleItemScrollOffset == 0) {
+                    listState.requestScrollToItem(0)
+                }
+            }
             LazyColumn(
                 state = listState,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
+                contentPadding = PaddingValues(bottom = LocalFloatingNavBarClearance.current),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 // 反转显示：最新日志在最上方
-                items(logs.reversed()) { line ->
-                    DiagnosticsLogRow(line = line)
+                items(logs.size, key = { index -> lastLogId - index }) { index ->
+                    DiagnosticsLogRow(line = logs[logs.lastIndex - index])
                 }
             }
         }

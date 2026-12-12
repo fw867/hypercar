@@ -4,7 +4,6 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.text.TextPaint
 import android.text.TextUtils
-import io.github.hypercar.R
 
 internal data class MapCallPopup(val call: CarCallPopup, val bounds: DisplayRect) {
     private val width = bounds.width.toFloat()
@@ -33,7 +32,7 @@ internal data class MapCallPopup(val call: CarCallPopup, val bounds: DisplayRect
         canvas.drawText(context.getString(call.titleRes), padding, height * .25f, paint)
         paint.textSize = height * .20f
         paint.color = android.graphics.Color.WHITE
-        val caller = TextUtils.ellipsize(call.number ?: context.getString(R.string.car_number_hidden), paint, width - 2 * padding, TextUtils.TruncateAt.END)
+        val caller = TextUtils.ellipsize(call.callerLabel ?: context.getString(call.fallbackLabelRes), paint, width - 2 * padding, TextUtils.TruncateAt.END)
         canvas.drawText(caller.toString(), padding, height * .49f, paint)
         for (action in call.actions) {
             val left = buttonLeft(action)

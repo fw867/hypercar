@@ -147,6 +147,7 @@ class MusicNotificationListener : NotificationListenerService() {
         if (connected !== this || !shouldListen()) return
         ensureAttached()
         notification?.let {
+            if (it.packageName == WechatCalls.PACKAGE) refreshWechatCall()
             if (it.notification.category == android.app.Notification.CATEGORY_CALL ||
                 runCatching { DialerCallNotification.isCallStyle(it.notification) }.getOrDefault(false) ||
                 it.key == dialerCall.value?.popup?.id) refreshDialerCall()
@@ -160,6 +161,7 @@ class MusicNotificationListener : NotificationListenerService() {
         if (connected !== this || !shouldListen()) return
         ensureAttached()
         notification?.let {
+            if (it.packageName == WechatCalls.PACKAGE) refreshWechatCall()
             if (it.key == dialerCall.value?.popup?.id) refreshDialerCall()
             MusicBridge.onNotificationChanged(it.packageName)
             io.github.hypercar.navigation.AmapNavigation.removed(it)
@@ -171,6 +173,16 @@ class MusicNotificationListener : NotificationListenerService() {
         runCatching { activeNotifications?.let(io.github.hypercar.navigation.AmapNavigation::activeSnapshot) }
         runCatching { activeNotifications?.let { io.github.hypercar.navigation.GoogleNavigation.activeSnapshot(this, it) } }
         refreshDialerCall()
+        refreshWechatCall()
+    }
+
+    private fun readWechatCall() = runCatching {
+        WechatCalls.select(this, activeNotifications.orEmpty())
+    }.getOrNull()
+
+    private fun refreshWechatCall() {
+        val latest = readWechatCall()
+        if (connected === this && shouldListen()) WechatCalls.publish(latest)
     }
 
     private fun readDialerCall() = runCatching {
@@ -213,6 +225,7 @@ class MusicNotificationListener : NotificationListenerService() {
     private fun disconnectNavigation() {
         if (connected !== this) return
         connected = null
+        WechatCalls.publish(null)
         publishDialerCall(null)
         io.github.hypercar.navigation.AmapNavigation.listenerDisconnected()
         io.github.hypercar.navigation.GoogleNavigation.listenerDisconnected()
@@ -236,10 +249,11 @@ class MusicNotificationListener : NotificationListenerService() {
 
         internal fun dispatchCall(popup: CarCallPopup, action: CarCallAction, current: () -> Boolean) {
             val listener = connected ?: return
-            val expected = dialerCall.value?.takeIf { it.popup == popup } ?: return
+            val expected = (if (popup.wechat) WechatCalls.notice.value else dialerCall.value)
+                ?.takeIf { it.popup == popup } ?: return
             main.post {
                 if (connected !== listener || !shouldListen() || !current()) return@post
-                val latest = listener.readDialerCall()
+                val latest = if (popup.wechat) listener.readWechatCall() else listener.readDialerCall()
                 if (latest != null && latest == expected && current()) runCatching { latest.intent(listener, action)?.send() }
             }
         }
@@ -260,6 +274,7 @@ class MusicNotificationListener : NotificationListenerService() {
             HyperCarRepo.hasCurrentSession
 
         private fun pauseListening() {
+            WechatCalls.publish(null)
             publishDialerCall(null)
             val listener = connected ?: return
             if (MusicBridge.isAttachedTo(listener)) {

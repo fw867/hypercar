@@ -1,12 +1,15 @@
 package io.github.hypercar.iap2
 
 import io.github.hypercar.headunit.HeadUnitProfiles
+import java.util.concurrent.CountDownLatch
 
 /** One opportunity per connection attempt, even when the ordinary profiles reconnect. */
 internal class BmwCaffProbe(val attempt: Long, val inboundGraceMs: Long = NORMAL_GRACE_MS) {
     companion object {
         const val NORMAL_GRACE_MS = 3_000L
         const val CTRL_GRACE_MS = 15_000L
+        const val DEFAULT_SDP_MS = 2_500L
+        private const val ID6_SDP_MS = 7_000L
 
         fun target(profile: String, explicit: String?, hint: String?, bonded: Set<String>, knownBmw: Set<String>): String? {
             if (profile != HeadUnitProfiles.BMW_ID85.id && profile != HeadUnitProfiles.BMW_ID6.id) return null
@@ -32,6 +35,32 @@ internal class BmwCaffProbe(val attempt: Long, val inboundGraceMs: Long = NORMAL
     private var ordinarySince = 0L
 
     enum class Decision { WAIT, ENTER_CTRL_GRACE, DIAL }
+
+    // One fetch per probe. An inbound connection or invitation can end the wait immediately.
+    internal val sdpDone = CountDownLatch(1)
+    internal data class Service(val result: String, val source: String)
+
+    internal fun resolveService(
+        id6: Boolean,
+        compatibility: Boolean,
+        current: () -> Boolean,
+        cached: () -> Boolean,
+        fetch: (Long) -> String,
+    ): Service {
+        val id6Fallback = id6 && !compatibility
+        fun active() = !finished && current()
+        if (!active()) return Service("cancelled", "none")
+        if (!compatibility && cached()) {
+            return Service(if (active()) "present" else "cancelled", "uuid-cache")
+        }
+        val result = fetch(if (id6Fallback) ID6_SDP_MS else DEFAULT_SDP_MS)
+        if (!active()) return Service("cancelled", "uuid-fetch")
+        // A late platform cache update may outlive ACTION_UUID. Never override an explicit absence.
+        if (id6Fallback && result == "timeout" && cached()) {
+            return Service(if (active()) "present" else "cancelled", "uuid-cache-after-timeout")
+        }
+        return Service(result, "uuid-fetch")
+    }
 
     /** The caller proves ctrlReady belongs to this attempt's target and current network.
      * Give that listener time even while classic is offline, then retain a fresh inbound
@@ -88,6 +117,7 @@ internal class BmwCaffProbe(val attempt: Long, val inboundGraceMs: Long = NORMAL
     @Synchronized fun cancel() {
         cancelled = true
         finished = true
+        sdpDone.countDown()
         closePending?.invoke()
         closePending = null
     }

@@ -92,6 +92,9 @@
     <string name="car_answer">Answer</string>
     <string name="car_end_call">End call</string>
     <string name="car_call_incoming">Incoming call</string>
+    <string name="car_wechat_call">WeChat call</string>
+    <string name="car_wechat_incoming">Incoming WeChat call</string>
+    <string name="car_wechat_active">WeChat call in progress</string>
     <string name="car_call_active">Call in progress</string>
     <string name="car_call_held">Call on hold</string>
     <string name="car_call_generic">Call</string>

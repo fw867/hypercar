@@ -104,6 +104,11 @@ object SpikeShell {
         service?.startSplitAudioCapture(owner, navigationUid)
     fun startTimedAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
         service?.startTimedAudioCapture(owner, navigationUid)
+    internal fun startWechatSplitCapture(owner: IBinder, navUid: Int, wxUid: Int, offer: IWechatAudioOffer) =
+        requestOutputJournal()?.startWechatSplitCapture(owner, navUid, wxUid, offer)
+    internal fun setWechatIncoming(owner: IBinder, incoming: Boolean) {
+        service?.setWechatIncoming(owner, incoming)
+    }
     fun stopAudioCapture() { service?.stopAudioCapture() }
     fun requestPlaybackMediaRefresh(owner: IBinder, admission: IPlaybackMediaRefreshAdmission): Boolean =
         service?.requestPlaybackMediaRefresh(owner, admission) == true

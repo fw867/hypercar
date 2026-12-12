@@ -9,23 +9,31 @@ import android.view.FocusFinder
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.Window
 import android.widget.FrameLayout
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
 import io.github.hypercar.session.HyperCarRepo
-import io.github.hypercar.ui.theme.HyperCarTheme
+
+internal val LocalDockFocusVisible = compositionLocalOf { false }
 
 /** The same home content and input handling for an Activity or an app-owned Presentation. */
 internal class CarHomeWindow(val context: Context, private val window: Window, val displayId: Int) {
     private var downTime = 0L
     private var touchLogs = 0
+    private var showDockFocus by mutableStateOf(false)
+    private val hideDockFocus = Runnable { showDockFocus = false }
     var dispatchHeading = 0
         private set
 
@@ -53,9 +61,8 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
     private val content = ComposeView(context).apply {
         setContent {
             ProvideCarStringResources {
-                HyperCarTheme {
-                    Box(Modifier.fillMaxSize()) {
-                        CarHomeScreen()
+                CompositionLocalProvider(LocalDockFocusVisible provides showDockFocus) {
+                    CarHomeScreen {
                         CarSpeechPanel(Modifier.align(Alignment.TopCenter).fillMaxWidth(0.8f).padding(top = 16.dp))
                         CarHomeCallPopup(this@CarHomeWindow, Modifier.fillMaxSize())
                     }
@@ -64,15 +71,48 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
         }
     }
     val root: FrameLayout = object : FrameLayout(context) {
+        // Android may consume the first navigation key when leaving touch mode,
+        // before dispatchKeyEvent can see it.
+        private val modeListener = ViewTreeObserver.OnTouchModeChangeListener { touch ->
+            if (current === this@CarHomeWindow) setDockFocusHint(!touch)
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            viewTreeObserver.addOnTouchModeChangeListener(modeListener)
+        }
+
+        override fun onDetachedFromWindow() {
+            viewTreeObserver.removeOnTouchModeChangeListener(modeListener)
+            setDockFocusHint(false)
+            super.onDetachedFromWindow()
+        }
+
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            // Receiver touches can bypass Android's input-mode change. Hide only the
+            // indication, leaving focus ownership and rotary traversal untouched.
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) setDockFocusHint(false)
+            return super.dispatchTouchEvent(event)
+        }
+
         override fun dispatchKeyEvent(event: KeyEvent): Boolean {
             val previous = dispatchHeading
             dispatchHeading = focusHeading(event)
+            if (dispatchHeading != 0) setDockFocusHint(true)
             return try { super.dispatchKeyEvent(event) } finally { dispatchHeading = previous }
         }
     }.apply {
         addView(content, FrameLayout.LayoutParams(-1, -1))
         addView(focusAnchor, FrameLayout.LayoutParams(1, 1))
         addView(pulsePixel, FrameLayout.LayoutParams(1, 1))
+    }
+
+    // Input and expiry run on the window thread. One timeout per home window,
+    // restarted by every rotary step even if the focused button hasn't changed.
+    private fun setDockFocusHint(visible: Boolean) {
+        root.removeCallbacks(hideDockFocus)
+        showDockFocus = visible
+        if (visible) root.postDelayed(hideDockFocus, DOCK_FOCUS_TIMEOUT_MS)
     }
 
     fun publish() {
@@ -96,6 +136,7 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
     fun close() {
         if (current === this) current = null
         root.removeCallbacks(heartbeat)
+        setDockFocusHint(false)
         downTime = 0L
         content.disposeComposition()
     }
@@ -105,6 +146,7 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
 
     fun transferFocus(host: View, request: ReceiverFocus): Boolean {
         if (host.width <= 0 || host.height <= 0 || !host.isAttachedToWindow) return false
+        setDockFocusHint(true)
         val box = request.onCanvas(host.width, host.height)
         // Start the Compose focus search at the receiver's rectangle even if Compose already has focus.
         focusAnchor.isFocusableInTouchMode = true
@@ -140,6 +182,7 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
         val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, key.keyCode, 0, key.metaState)
         val up = KeyEvent.changeAction(down, KeyEvent.ACTION_UP)
         val heading = focusHeading(down)
+        if (heading != 0) setDockFocusHint(true)
         val previous = dispatchHeading
         dispatchHeading = heading
         try {
@@ -163,6 +206,7 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
         } else 0
 
     companion object {
+        private const val DOCK_FOCUS_TIMEOUT_MS = 5_000L
         private const val IDLE_FRAME_INTERVAL_MS = 500L
         @Volatile var current: CarHomeWindow? = null
             private set

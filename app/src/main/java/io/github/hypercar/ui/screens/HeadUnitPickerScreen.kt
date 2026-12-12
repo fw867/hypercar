@@ -41,6 +41,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.R
 import io.github.hypercar.headunit.HeadUnitPicker
 import io.github.hypercar.headunit.ElectricVehicleProfile
@@ -170,7 +171,7 @@ internal fun HeadUnitPickerScreen(
             LazyColumn(
                 Modifier.fillMaxWidth().weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 12.dp),
+                contentPadding = PaddingValues(bottom = 12.dp + LocalFloatingNavBarClearance.current),
             ) {
                 if (blockedMessage != null || (!searching && groupId == null)) {
                     item("current") {

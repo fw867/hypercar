@@ -6,7 +6,6 @@ import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -41,8 +40,7 @@ fun CarAboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
     Column(
         modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
-            .background(CarPanel)
+            .carGlass(22.dp, CarGlass.Page)
             .verticalScroll(rememberScrollState())
             .padding(26.dp),
     ) {
@@ -56,7 +54,7 @@ fun CarAboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
 
         Spacer(Modifier.height(18.dp))
         Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(CarCard).padding(24.dp),
+            Modifier.fillMaxWidth().carGlass(18.dp, CarGlass.Group).padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             icon?.let {

@@ -38,4 +38,5 @@
 # invalid direct field read. Preserve optimization elsewhere in the app.
 -keepclassmembers,allowobfuscation class io.github.hypercar.session.HyperCarRepo {
     java.lang.Object runConnect(...);
+    java.lang.Object runConnect$runActivationLoop(...);
 }

@@ -21,11 +21,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
@@ -35,14 +40,11 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -61,8 +63,14 @@ import androidx.lifecycle.withResumed
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,8 +110,11 @@ import io.github.hypercar.ui.theme.ElectricCyan
 import io.github.hypercar.ui.theme.HyperCarBackground
 import io.github.hypercar.ui.theme.HyperCarTheme
 import io.github.hypercar.ui.theme.MintGreen
+import io.github.hypercar.ui.components.GlassLighting
+import io.github.hypercar.ui.components.LiquidGlassNavBar
+import io.github.hypercar.ui.components.LiquidGlassNavItem
+import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.ui.theme.SurfaceInset
-import io.github.hypercar.ui.theme.SurfaceNavBar
 import io.github.hypercar.update.UpdateCenter
 import io.github.hypercar.update.UpdateUiState
 import io.github.hypercar.ui.theme.TextPrimary
@@ -399,108 +410,108 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         )
     }
 
-    Scaffold(
-        containerColor = DeepSpace,
-        topBar = { StatusStrip(link = currentLink) },
-        bottomBar = {
-            NavigationBar(
-                containerColor = SurfaceNavBar,
-                tonalElevation = 0.dp,
-            ) {
-                tabs.forEachIndexed { index, tab ->
-                    NavigationBarItem(
-                        selected = tabIndex == index,
-                        onClick = { tabIndex = index },
-                        icon = {
-                            Icon(
-                                imageVector = tab.icon,
-                                contentDescription = stringResource(tab.title),
-                                modifier = Modifier.size(22.dp),
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = stringResource(tab.title),
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                            )
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = ElectricCyan,
-                            selectedTextColor = ElectricCyan,
-                            unselectedIconColor = TextSecondary,
-                            unselectedTextColor = TextSecondary,
-                            indicatorColor = ElectricCyan.copy(alpha = 0.14f),
-                        ),
-                    )
-                }
-            }
-        },
-    ) { innerPadding ->
+    val navItems = tabs.map { tab ->
+        LiquidGlassNavItem(label = stringResource(tab.title), icon = tab.icon)
+    }
+    val backdropLayer = rememberGraphicsLayer()
+    var backdropOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    val navBarClearance = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 76.dp
+
+    Box(modifier = Modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .onGloballyPositioned { coords -> backdropOriginInRoot = coords.positionInRoot() }
+                .drawWithContent {
+                    backdropLayer.record { this@drawWithContent.drawContent() }
+                    drawLayer(backdropLayer)
+                },
         ) {
             HyperCarBackground()
-            Crossfade(
-                targetState = current,
-                animationSpec = tween(300),
-                label = "tab-crossfade",
-            ) { tab ->
-                when (tab) {
-                    AppTab.Home -> if (showingYadea) {
-                        io.github.hypercar.ui.screens.YadeaHomeScreen(startup, yadea)
-                    } else HomeScreen(
-                        startup = startup,
-                        onRefreshSetup = { permVersion++ },
-                        snapshot = snapshot,
-                        onStart = onStart,
-                        onMakeDiscoverable = discoveryOffer?.takeIf { it.attempt == visibleConnectionAttempt }
-                            ?.let { offer -> { offer.choose(systemPrompt) } },
-                        onStop = { HyperCarRepo.disconnect(visibleConnectionAttempt) },
-                        onToggleAutoConnect = { HyperCarRepo.setAutoConnect(context, it) },
-                        onRequestDegradedPermission = {
-                            permissionLauncher.launch(HyperCarRepo.degradedPermissionsToRequest())
-                        },
-                        permissions = permissions,
-                        locationServiceOn = locationServiceOn,
-                        onRequestPermission = { requestGroup(it) },
-                        onRequestAllPermissions = {
-                            val all = AppPermissions.missingForPermissionSetup(context, startup.source == "car_ui")
-                            if (all.isNotEmpty()) permissionLauncher.launch(all)
-                        },
-                        onOpenOverlay = { AppPermissions.openOverlaySettings(context) },
-                        onBatteryOptimization = {
-                            AppPermissions.requestIgnoreBatteryOptimizations(context)
-                        },
-                        onAutostart = {
-                            if (!AppPermissions.openAutostartSettings(context)) {
-                                AppPermissions.openAppDetails(context)
+            GlassLighting {
+                CompositionLocalProvider(LocalFloatingNavBarClearance provides navBarClearance) {
+                    Scaffold(
+                        containerColor = Color.Transparent,
+                        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
+                        topBar = { StatusStrip(link = currentLink) },
+                    ) { innerPadding ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding),
+                        ) {
+                            Crossfade(
+                                targetState = current,
+                                animationSpec = tween(300),
+                                label = "tab-crossfade",
+                            ) { tab ->
+                                when (tab) {
+                                    AppTab.Home -> if (showingYadea) {
+                                        io.github.hypercar.ui.screens.YadeaHomeScreen(startup, yadea)
+                                    } else HomeScreen(
+                                        startup = startup,
+                                        onRefreshSetup = { permVersion++ },
+                                        snapshot = snapshot,
+                                        onStart = onStart,
+                                        onMakeDiscoverable = discoveryOffer?.takeIf { it.attempt == visibleConnectionAttempt }
+                                            ?.let { offer -> { offer.choose(systemPrompt) } },
+                                        onStop = { HyperCarRepo.disconnect(visibleConnectionAttempt) },
+                                        onToggleAutoConnect = { HyperCarRepo.setAutoConnect(context, it) },
+                                        onRequestDegradedPermission = {
+                                            permissionLauncher.launch(HyperCarRepo.degradedPermissionsToRequest())
+                                        },
+                                        permissions = permissions,
+                                        locationServiceOn = locationServiceOn,
+                                        onRequestPermission = { requestGroup(it) },
+                                        onRequestAllPermissions = {
+                                            val all = AppPermissions.missingForPermissionSetup(context, startup.source == "car_ui")
+                                            if (all.isNotEmpty()) permissionLauncher.launch(all)
+                                        },
+                                        onOpenOverlay = { AppPermissions.openOverlaySettings(context) },
+                                        onBatteryOptimization = {
+                                            AppPermissions.requestIgnoreBatteryOptimizations(context)
+                                        },
+                                        onAutostart = {
+                                            if (!AppPermissions.openAutostartSettings(context)) {
+                                                AppPermissions.openAppDetails(context)
+                                            }
+                                        },
+                                        onOpenShizukuSettings = { tabIndex = AppTab.Settings.ordinal },
+                                    )
+
+                                    AppTab.Settings -> SettingsScreen(
+                                        startup = startup,
+                                        onRefreshSetup = { permVersion++ },
+                                        linkConnected = projectionBusy,
+                                    )
+
+                                    AppTab.Diagnostics -> DiagnosticsScreen(
+                                        logs = snapshot.recentLogs,
+                                        lastLogId = snapshot.lastLogId,
+                                        recording = snapshot.logRecording,
+                                        lastExportPath = snapshot.lastExportPath,
+                                        onToggleRecording = { HyperCarRepo.setLogRecording(it) },
+                                        onClearLogs = { HyperCarRepo.clearLogs() },
+                                        onExport = { HyperCarRepo.exportLogs() },
+                                    )
+
+                                    AppTab.About -> AboutScreen()
+                                }
                             }
-                        },
-                        onOpenShizukuSettings = { tabIndex = AppTab.Settings.ordinal },
-                    )
-
-                    AppTab.Settings -> SettingsScreen(
-                            startup = startup,
-                            onRefreshSetup = { permVersion++ },
-                            linkConnected = projectionBusy,
-                    )
-
-                    AppTab.Diagnostics -> DiagnosticsScreen(
-                        logs = snapshot.recentLogs,
-                        recording = snapshot.logRecording,
-                        lastExportPath = snapshot.lastExportPath,
-                        onToggleRecording = { HyperCarRepo.setLogRecording(it) },
-                        onClearLogs = { HyperCarRepo.clearLogs() },
-                        onExport = { HyperCarRepo.exportLogs() },
-                    )
-
-                    AppTab.About -> AboutScreen()
+                        }
+                    }
                 }
             }
         }
+        LiquidGlassNavBar(
+            items = navItems,
+            selectedIndex = tabIndex,
+            onSelect = { tabIndex = it },
+            backdropLayer = backdropLayer,
+            backdropOriginInRoot = backdropOriginInRoot,
+            projectionBusy = projectionBusy,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
     }
 }
 
@@ -529,7 +540,7 @@ private fun StatusStrip(link: LinkState, modifier: Modifier = Modifier) {
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .background(DeepSpace)
+            .background(DeepSpace.copy(alpha = 0.24f))
             .windowInsetsPadding(WindowInsets.statusBars)
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,

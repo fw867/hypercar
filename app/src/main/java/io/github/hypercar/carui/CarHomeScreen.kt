@@ -8,7 +8,11 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import androidx.compose.foundation.*
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -73,7 +77,7 @@ private val DockButtonSize = 60.dp
 private val DockIconSize = 48.dp
 
 @Composable
-fun CarHomeScreen() {
+fun CarHomeScreen(overlays: @Composable BoxScope.() -> Unit = {}) {
     // 以 1920x720@240dpi（Compose 1280x480dp）为设计基准；
     // 分辨率变化时整体按比例缩放，而不是让 Dock/卡片在高分屏上显得越来越小。
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -87,17 +91,23 @@ fun CarHomeScreen() {
         val base = LocalDensity.current
         val scale = minOf(maxWidth.value / 1280f, maxHeight.value / 480f).coerceIn(0.75f, 2.0f)
         LaunchedEffect(drivingArrangement) { CarUiCaster.cancelHomeLayoutTouches() }
-        CompositionLocalProvider(
-            LocalDensity provides Density(base.density * scale, base.fontScale),
-        ) {
-            CarHomeContent(safe = safe, background = background, drivingArrangement = drivingArrangement)
+        CarGlassTheme(background) { wallpaper ->
+            CompositionLocalProvider(LocalDensity provides Density(base.density * scale, base.fontScale)) {
+                CarHomeContent(safe, background, drivingArrangement, wallpaper)
+            }
+            overlays()
         }
     }
 }
 
 @Composable
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
-private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingArrangement: CarHomeArrangement) {
+private fun CarHomeContent(
+    safe: DisplayRect,
+    background: DisplayRect,
+    drivingArrangement: CarHomeArrangement,
+    wallpaper: android.graphics.Bitmap?,
+) {
     val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
     val focusManager = LocalFocusManager.current
     LaunchedEffect(receiver.phoneFocus) {
@@ -291,16 +301,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
         }
         io.github.hypercar.session.HyperCarRepo.log("CARUI: focus heading=${request.value.direction} applied=$applied")
     }
-    val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
-    val dark = when (CarUiSettings.themeMode) {
-        CarThemeMode.LIGHT -> false
-        CarThemeMode.DARK -> true
-        CarThemeMode.AUTO -> receiver.effectiveUiNight ?: systemDark
-    }
-    CarThemeState.dark = dark
-    val wallpaper = remember(CarUiSettings.wallpaper, dark) {
-        CarWallpapers.load(context, CarUiSettings.wallpaper, dark)
-    }
+    val dark = CarDark
     val edgeFocus = if (receiver.phoneFocus == true && receiver.allowsFocusTransfer) Modifier.focusProperties {
         exit = { direction ->
             val heading = when (direction) {
@@ -333,37 +334,15 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
         val bottomDock = drivingArrangement.dockEdge == CarDockEdge.BOTTOM
         val dockOnRight = drivingArrangement.dockEdge == CarDockEdge.RIGHT
         val dockWidth = with(density) { safe.width.toDp() }
-        val dockShape = when {
-            bottomDock -> RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
-            dockOnRight -> androidx.compose.foundation.shape.AbsoluteRoundedCornerShape(topLeft = 30.dp, bottomLeft = 30.dp)
-            else -> androidx.compose.foundation.shape.AbsoluteRoundedCornerShape(topRight = 30.dp, bottomRight = 30.dp)
-        }
         val dockPosition = when {
             bottomDock -> Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(DockBottomHeight)
             dockOnRight -> Modifier.align(AbsoluteAlignment.CenterRight).width(DockSideWidth).fillMaxHeight()
             else -> Modifier.align(AbsoluteAlignment.CenterLeft).width(DockSideWidth).fillMaxHeight()
         }
-            // **Dock 玻璃底板**（2026-10-31）：以前 Dock 直接浮在地图上，没有承托。
-            // 参考 CarWith 的磨砂玻璃观感——Compose 做不到"背景模糊"（需要系统级 backdrop），
-            // 所以用三层叠加模拟：半透明渐变底 + 细描边高光 + 圆角裁切，
-            // 地图在下面移动时能透出来，视觉上就是一块玻璃条。
             DockItems(bottomDock,
                 dockPosition
-                    .clip(dockShape)
-                    .background(
-                        Brush.verticalGradient(
-                            if (CarThemeState.dark) listOf(
-                                Color.White.copy(alpha = .12f), Color.White.copy(alpha = .05f))
-                            else listOf(
-                                Color.White.copy(alpha = .58f), Color.White.copy(alpha = .30f))
-                        )
-                    )
-                    .border(
-                        width = 1.dp,
-                        color = if (CarThemeState.dark) Color.White.copy(alpha = .14f)
-                        else Color.White.copy(alpha = .70f),
-                        shape = dockShape,
-                    )
+                    .carGlass(if (bottomDock) 24.dp else 30.dp, CarGlass.Dock)
+                    .dockLight(horizontal = bottomDock)
                     .padding(horizontal = if (bottomDock) 12.dp else 0.dp, vertical = if (bottomDock) 0.dp else 12.dp)
                     .then(if (bottomDock && dockWidth < 520.dp)
                         Modifier.horizontalScroll(rememberScrollState()) else Modifier),
@@ -380,7 +359,7 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
                         mapProvider?.let { MusicApps.iconFor(context, it.packageName) }
                     }
                     DockButton(Icons.Rounded.Navigation, carString(mapProvider?.labelRes ?: R.string.car_map),
-                        if (CarThemeState.dark) Color(0xFF12B5D2) else CarAccent,
+                        if (CarDark) Color(0xFF12B5D2) else CarAccent,
                         bitmap = mapIcon) { enterMap() }
                     DockButton(Icons.Rounded.MusicNote, musicLabel, Color(0xFF7B51EB),
                         bitmap = musicIcon) {
@@ -435,24 +414,21 @@ private fun CarHomeContent(safe: DisplayRect, background: DisplayRect, drivingAr
                 // 之前是外面单独一个 BottomStart 的 Box，和 Dock 列的中轴对不齐（偏右约 10dp）。
                 // 放进同一列后由 CenterHorizontally 统一对齐。
                 val onHome = !apps && !settings && !about && (projection == null || projectionInMusicCard) && destination == null
-                if (!limits.nonMusicLists || !onHome) Box(
-                    Modifier
-                        .size(DockButtonSize)
-                        .clip(RoundedCornerShape(22.dp))
-                        .clickable {
-                            MapController.cancelPendingFullscreen()
-                            if (onHome) {
-                                selectProjection(null)
-                                apps = true
-                            } else {
-                                returnHome()
-                            }
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
+                if (!limits.nonMusicLists || !onHome) DockAction(
+                    modifier = Modifier.carGlass(22.dp, CarGlass.Control),
+                    onClick = {
+                        MapController.cancelPendingFullscreen()
+                        if (onHome) {
+                            selectProjection(null)
+                            apps = true
+                        } else {
+                            returnHome()
+                        }
+                    },
+                ) { visual ->
                     Icon(if (onHome) Icons.Rounded.Apps else Icons.Rounded.Home,
                         if (onHome) carString(R.string.car_more_apps) else carString(R.string.car_return_home), tint = CarInk,
-                        modifier = Modifier.size(32.dp))
+                        modifier = visual.size(32.dp))
                 }
             }
             // Reserve the dock edge inside the receiver's safe rectangle.
@@ -662,6 +638,37 @@ private fun BatteryIndicator(level: Int, charging: Boolean) {
 }
 
 @Composable
+private fun DockAction(
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+    content: @Composable (Modifier) -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed = interaction.collectIsPressedAsState()
+    val hasFocus by interaction.collectIsFocusedAsState()
+    val focused = hasFocus && LocalDockFocusVisible.current
+    val hovered by interaction.collectIsHoveredAsState()
+    val visual = Modifier.graphicsLayer {
+        val scale = if (pressed.value) .91f else 1f
+        scaleX = scale
+        scaleY = scale
+    }
+    Box(
+        modifier = Modifier.size(DockButtonSize).then(modifier).clickable(interactionSource = interaction,
+            indication = null, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        // Keep the full touch target transparent. Show rotary focus around the icon only.
+        if (focused || hovered) {
+            Spacer(Modifier.size(DockIconSize + 6.dp).border(
+                if (focused) 2.dp else 1.dp, CarAccent, RoundedCornerShape(16.dp),
+            ))
+        }
+        content(visual)
+    }
+}
+
+@Composable
 private fun DockButton(
     icon: ImageVector,
     label: String,
@@ -670,18 +677,15 @@ private fun DockButton(
     bitmap: android.graphics.Bitmap? = null,
     onClick: () -> Unit,
 ) {
-    val visualShape = RoundedCornerShape(13.dp)
-    Box(
-        modifier = Modifier.size(DockButtonSize).clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
+    DockAction(onClick = onClick) { press ->
+        val visual = press.size(DockIconSize).carGlassFrame(13.dp, gloss = true)
         if (bitmap != null) {
             Image(bitmap.asImageBitmap(), label,
-                modifier = Modifier.size(DockIconSize).clip(visualShape),
+                modifier = visual,
                 contentScale = ContentScale.Crop)
         } else {
             Box(
-                modifier = Modifier.size(DockIconSize).clip(visualShape).background(color),
+                modifier = visual.background(color),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(icon, label, tint = White, modifier = Modifier.size(26.dp))
@@ -704,7 +708,7 @@ private fun MapCard(modifier: Modifier, limited: Boolean) {
             delay(500)
         }
     }
-    Box(modifier.clip(CardShape).background(Color(0xFF1B2637))) {
+    Box(modifier.carGlassFrame(22.dp).background(Color(0xFF1B2637))) {
         // Keep the SurfaceTexture attached so a new map frame can be observed after unlock.
         MapPreviewView(Modifier.fillMaxSize(), interactive = !limited && !pausedForLock && cardRetry == null)
         if (pausedForLock) {
@@ -722,8 +726,7 @@ private fun MapCard(modifier: Modifier, limited: Boolean) {
             MapController.LockState.RETRY -> carString(R.string.car_map_retry_needed)
         }
         if (message.isNotEmpty()) {
-            Column(Modifier.align(Alignment.Center).clip(RoundedCornerShape(18.dp))
-                .background(if (CarThemeState.dark) Color(0xDD10141F) else Color(0xEAF6FAFF)).padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.align(Alignment.Center).carGlass(18.dp, CarGlass.Popup).padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(Icons.Rounded.Navigation, null, tint = CarAccent, modifier = Modifier.size(40.dp))
                 Spacer(Modifier.height(12.dp))
                 Text(message, color = CarInk, fontSize = 15.sp)
@@ -841,13 +844,15 @@ private fun MusicCard(
         Unit
     }
     androidx.activity.compose.BackHandler(enabled = picker && !limits.musicLists, onBack = closePicker)
-    val dark = CarThemeState.dark
+    val dark = CarDark
     val ink = if (dark) White else Color(0xFF1B1730)
     val sub = if (dark) White.copy(alpha = .65f) else Color(0xFF5F5870)
-    val pickerBg = if (dark) Color(0xF21B1930) else Color(0xF7FFFFFF)
-    Box(modifier.clip(CardShape).background(Brush.verticalGradient(
-        if (dark) listOf(Color(0xFF484265), Color(0xFF25203A), Color(0xFF171623))
-        else listOf(Color(0xFFD6E5F5), Color(0xFFF1F7FE), Color(0xFFE4EFFA))))) {
+    val frame = when {
+        projectedApp != null && projection != null -> modifier.clip(CardShape)
+        music.albumArt != null -> modifier.carGlassFrame(22.dp)
+        else -> modifier.carGlass(22.dp, CarGlass.Page)
+    }
+    Box(frame) {
       if (projectedApp != null && projection != null) {
         Column(Modifier.fillMaxSize().background(Color.Black)) {
             Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -999,8 +1004,7 @@ private fun MusicCard(
                     .align(Alignment.TopStart)
                     .padding(18.dp)
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(pickerBg)
+                    .carGlass(18.dp, CarGlass.Popup)
                     .verticalScroll(rememberScrollState())
                     .padding(vertical = 8.dp),
             ) {
@@ -1075,7 +1079,7 @@ private fun AppsPage(
     onMediaSelected: (MusicApps.Entry) -> Unit,
 ) {
     val context = LocalContext.current
-    Box(modifier.fillMaxWidth().clip(CardShape).background(CarPanel)) {
+    Box(modifier.fillMaxWidth().carGlass(22.dp, CarGlass.Page)) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(28.dp)) {
             Text(carString(R.string.car_apps), color = CarInk, fontSize = 27.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(28.dp))
@@ -1092,7 +1096,7 @@ private fun AppsPage(
                             MusicApps.iconFor(context, provider.packageName)
                         }
                         AppTile(bitmap = icon, fallback = Icons.Rounded.Navigation,
-                            color = if (CarThemeState.dark) Color(0xFF12B5D2) else CarAccent,
+                            color = if (CarDark) Color(0xFF12B5D2) else CarAccent,
                             label = carString(provider.labelRes),
                             onClickLabel = carString(R.string.car_use_app, carString(provider.labelRes)),
                             label2 = if (provider == selectedMap) carString(R.string.car_current) else null) {
@@ -1106,7 +1110,7 @@ private fun AppsPage(
                     key(app.packageName) {
                         AppTile(bitmap = app.icon, fallback = if (MusicApps.isKnownPlayer(app.packageName))
                             Icons.Rounded.MusicNote else Icons.Rounded.PlayArrow,
-                            color = CarCard, label = app.label,
+                            color = Color(0xFF465575), label = app.label,
                             onClickLabel = carString(R.string.car_open_app, app.label)) {
                             onMediaSelected(app)
                         }
@@ -1149,6 +1153,7 @@ private fun formatTime(ms: Long): String {
 @Composable
 private fun NetworkIndicator(cellLevel: Int, cellKnown: Boolean, label: String) {
     if (!cellKnown) return
+    val ink = CarInk
     Row(verticalAlignment = Alignment.CenterVertically) {
         Canvas(Modifier.width(24.dp).height(14.dp)) {
             val bars = 4
@@ -1157,7 +1162,7 @@ private fun NetworkIndicator(cellLevel: Int, cellKnown: Boolean, label: String) 
             for (i in 0 until bars) {
                 val h = size.height * (0.32f + 0.22f * i)
                 drawRoundRect(
-                    color = CarInk.copy(alpha = if (i < cellLevel) .9f else .22f),
+                    color = ink.copy(alpha = if (i < cellLevel) .9f else .22f),
                     topLeft = Offset(i * (barW + gap), size.height - h),
                     size = androidx.compose.ui.geometry.Size(barW, h),
                     cornerRadius = androidx.compose.ui.geometry.CornerRadius(1.5f),
@@ -1193,7 +1198,7 @@ private fun AppTile(
     Column(Modifier.width(104.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             // 有系统图标时不铺底色：Adaptive Icon 边缘透明，底色会透出来变成"外框"
-            Modifier.size(88.dp).clip(RoundedCornerShape(22.dp))
+            Modifier.size(88.dp).carGlassFrame(22.dp, gloss = true)
                 .background(if (bitmap == null) color else Color.Transparent)
                 .clickable(onClickLabel = onClickLabel, onClick = onClick),
             contentAlignment = Alignment.Center,
@@ -1341,7 +1346,7 @@ private fun ProjectedMediaPanel(
 private fun ReceiverPhonePage(modifier: Modifier, dialer: String?, limited: Boolean, close: () -> Unit) {
     val context = LocalContext.current
     if (dialer.isNullOrBlank() || limited) {
-        Box(modifier.background(CarPanel), contentAlignment = Alignment.Center) {
+        Box(modifier.carGlass(22.dp, CarGlass.Page), contentAlignment = Alignment.Center) {
             Text(if (limited) carString(R.string.car_phone_input_limited) else carString(R.string.car_no_dialer), color = CarInk)
         }
         return

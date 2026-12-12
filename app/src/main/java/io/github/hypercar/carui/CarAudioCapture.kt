@@ -52,6 +52,7 @@ object CarAudioCapture {
         var mediaFrames = 0
         var mediaHadSignal = false
         var callMonitor: Job? = null
+        var wechatMonitor: Job? = null
         @Volatile var monitorEpoch = 0L
         @Volatile var mediaSignalRevision = 0L
     }
@@ -95,8 +96,14 @@ object CarAudioCapture {
         }.getOrNull()?.takeIf { it >= 10000 } else null
         var split = false
         var timed = false
+        var watchWechat = false
         var inputs = if (uid != null) runCatching {
-            val capture = runCatching { SpikeShell.startTimedAudioCapture(owner, uid) }.getOrNull()
+            val wechat = if (android.os.Build.VERSION.SDK_INT >= 37 && HyperCarRepo.selfCallsEnabled()) runCatching {
+                val wx = context.packageManager.getApplicationInfo(WechatCalls.PACKAGE, 0).uid
+                SpikeShell.startWechatSplitCapture(owner, uid, wx, io.github.hypercar.session.WechatCallOffers)
+            }.getOrNull() else null
+            watchWechat = wechat != null
+            val capture = wechat ?: runCatching { SpikeShell.startTimedAudioCapture(owner, uid) }.getOrNull()
             timed = capture != null
             capture ?: SpikeShell.startSplitAudioCapture(owner, uid)
         }.onFailure { HyperCarRepo.log("CARUI-AUDIO: UID split unavailable: ${it.message}") }.getOrNull() else null
@@ -133,6 +140,13 @@ object CarAudioCapture {
             }
         }) else null
         pump = current
+        if (watchWechat && split) current.wechatMonitor = captureMonitor.launch {
+            WechatCalls.popup.collect { call ->
+                if (current.live.get()) runCatching {
+                    SpikeShell.setWechatIncoming(owner, call?.state == io.github.hypercar.iap2.Iap2CallState.RINGING)
+                }
+            }
+        }
         navigationCapturePath = if (split) 2 else 1
         inputs.forEachIndexed { lane, descriptor ->
             Thread({ read(current, lane, descriptor) }, if (lane == 1) "hypercar-navigation-pcm" else "hypercar-media-pcm")
@@ -307,6 +321,7 @@ object CarAudioCapture {
             RustCoreBridge.nativeResetNavigationAudio()
         }
         current.live.set(false)
+        current.wechatMonitor?.cancel()
         current.callMonitor?.cancel()
         if (pump === current) {
             pump = null

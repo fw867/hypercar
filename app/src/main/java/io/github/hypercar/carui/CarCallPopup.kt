@@ -21,15 +21,21 @@ internal data class CarCallActionTicket(val popup: CarCallPopup, val epoch: Any,
 internal data class CarCallPopup(
     val id: String?, val state: Iap2CallState, val number: String?, val notificationTime: Long? = null,
     val controlsAvailable: Boolean = true, val notificationActions: List<CarCallAction>? = null,
+    val wechat: Boolean = false,
+    val wechatCaller: String? = null,
 ) {
     @get:androidx.annotation.StringRes
-    val titleRes get() = when (state) {
+    val titleRes get() = if (wechat && wechatCaller != null) {
+        if (state == Iap2CallState.RINGING) R.string.car_wechat_incoming else R.string.car_wechat_active
+    } else when (state) {
         Iap2CallState.RINGING -> R.string.car_call_incoming
         Iap2CallState.ACTIVE -> R.string.car_call_active
         Iap2CallState.HELD -> R.string.car_call_held
         Iap2CallState.CONNECTING -> if (id == null) R.string.car_call_generic else R.string.car_call_outgoing
         else -> R.string.car_call_outgoing
     }
+    val callerLabel get() = if (wechat) wechatCaller else number
+    val fallbackLabelRes get() = if (wechat) R.string.car_wechat_call else R.string.car_number_hidden
     val actions = when {
         !controlsAvailable -> emptyList()
         notificationActions != null -> notificationActions
@@ -38,7 +44,7 @@ internal data class CarCallPopup(
     }
 
     fun command(action: CarCallAction): Iap2CallCommand? {
-        if (id == null || notificationTime != null || action !in actions) return null
+        if (wechat || id == null || notificationTime != null || action !in actions) return null
         return when (action) {
             CarCallAction.ANSWER -> Iap2CallCommand.Accept(id, endAndAccept = false)
             CarCallAction.END -> Iap2CallCommand.End(id)
@@ -70,15 +76,15 @@ internal data class CarCallPopup(
 
     companion object {
         internal fun epoch(): Any = Triple(Iap2InCallService.callEpoch(), MusicNotificationListener.callEpoch,
-            CarCellularCall.epoch)
+            CarCellularCall.epoch to WechatCalls.epoch)
         fun updates(context: Context) =
             combine(Iap2InCallService.callReports, MusicNotificationListener.dialerCall,
-                CarCellularCall.states(context)) { reports, dialer, cellular ->
-                select(context, reports, dialer?.popup, cellular)
+                CarCellularCall.states(context), WechatCalls.popup) { reports, dialer, cellular, wechat ->
+                select(context, reports, dialer?.popup, cellular) ?: wechat
             }
 
         fun current(context: Context): CarCallPopup? = select(context, Iap2InCallService.callReports.value,
-            MusicNotificationListener.dialerCall.value?.popup, CarCellularCall.states(context).value)
+            MusicNotificationListener.dialerCall.value?.popup, CarCellularCall.states(context).value) ?: WechatCalls.popup.value
 
         private fun select(context: Context, reports: List<Iap2CallReport>?, dialer: CarCallPopup?,
             cellular: Iap2CallState?) =

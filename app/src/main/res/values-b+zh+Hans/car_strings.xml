@@ -92,6 +92,9 @@
     <string name="car_answer">接听</string>
     <string name="car_end_call">挂断</string>
     <string name="car_call_incoming">来电</string>
+    <string name="car_wechat_call">微信通话</string>
+    <string name="car_wechat_incoming">微信来电</string>
+    <string name="car_wechat_active">微信通话中</string>
     <string name="car_call_active">通话中</string>
     <string name="car_call_held">通话已保持</string>
     <string name="car_call_generic">通话</string>

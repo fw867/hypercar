@@ -2,6 +2,7 @@ package io.github.hypercar.iap2
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.concurrent.TimeUnit
 
 class BmwCaffProbeTest {
     @Test fun id6RetargetResetsTheSingleShotEvenWhenReturningToTheSameCar() {
@@ -31,6 +32,95 @@ class BmwCaffProbeTest {
     private val wait = BmwCaffProbe.Decision.WAIT
     private val extended = BmwCaffProbe.Decision.ENTER_CTRL_GRACE
     private val dial = BmwCaffProbe.Decision.DIAL
+
+    private fun readyProbe() = BmwCaffProbe(314).apply {
+        assertEquals(wait, poll("BMW", 0, false))
+        assertEquals(wait, poll("BMW", 2_999, false))
+        assertEquals(dial, poll("BMW", 3_000, false))
+    }
+
+    @Test fun id6CachedCaffSkipsFetchButKeepsInboundGraceAndOneSocket() {
+        val probe = readyProbe()
+        val service = probe.resolveService(true, false, { true }, { true }) { error("unexpected fetch") }
+        assertEquals(BmwCaffProbe.Service("present", "uuid-cache"), service)
+        assertTrue(probe.recordSdp(service.result == "present"))
+        assertTrue(probe.attach { })
+        assertFalse(probe.attach { })
+        assertEquals(wait, probe.poll(null, 4_000, false))
+        assertEquals(wait, probe.poll("BMW", 15_000, false))
+    }
+
+    @Test fun id6AllowsDelayedBroadcastAndOnlyRechecksCacheOnTimeout() {
+        for (result in listOf("present", "absent", "unknown", "not-started", "cancelled", "timeout")) {
+            val probe = readyProbe()
+            var reads = 0
+            var fetches = 0
+            val service = probe.resolveService(true, false, { true }, { ++reads == 2 }) { budget ->
+                assertEquals(7_000L, budget)
+                fetches++
+                result
+            }
+            assertEquals(1, fetches)
+            assertEquals(if (result == "timeout") 2 else 1, reads)
+            assertEquals(if (result == "timeout") "uuid-cache-after-timeout" else "uuid-fetch", service.source)
+            assertEquals(if (result == "timeout") "present" else result, service.result)
+        }
+    }
+
+    @Test fun id6TimeoutWithoutCaffDoesNotDialOrRetry() {
+        val probe = readyProbe()
+        var reads = 0
+        val service = probe.resolveService(true, false, { true }, { reads++; false }) { "timeout" }
+        assertEquals(2, reads)
+        assertEquals("timeout", service.result)
+        assertFalse(probe.recordSdp(service.result == "present"))
+        assertFalse(probe.attach { })
+        assertEquals(wait, probe.poll("BMW", 30_000, false))
+    }
+
+    @Test fun inboundOrInviteWakesSdpAndWinsOverLateResults() {
+        for (late in listOf("present", "timeout")) {
+            val probe = readyProbe()
+            var reads = 0
+            val service = probe.resolveService(true, false, { true }, { reads++; false }) {
+                probe.cancel()
+                assertTrue(probe.sdpDone.await(0, TimeUnit.MILLISECONDS))
+                late
+            }
+            assertEquals(1, reads)
+            assertEquals("cancelled", service.result)
+            assertFalse(probe.recordSdp(true))
+            assertFalse(probe.attach { })
+        }
+    }
+
+    @Test fun id6RechecksEligibilityAfterEitherCacheHit() {
+        for (hit in 1..2) {
+            var current = true
+            var reads = 0
+            val probe = readyProbe()
+            val service = probe.resolveService(true, false, { current }, {
+                current = ++reads != hit
+                !current
+            }) { "timeout" }
+            assertEquals("cancelled", service.result)
+            assertFalse(probe.recordSdp(service.result == "present"))
+        }
+    }
+
+    @Test fun id85AndCompatibilityRetainTheirOwnCacheAndTimeoutRules() {
+        val cached = readyProbe().resolveService(false, false, { true }, { true }) { error("cache hit") }
+        assertEquals("uuid-cache", cached.source)
+        for (compatibility in listOf(false, true)) {
+            var reads = 0
+            val service = readyProbe().resolveService(false, compatibility, { true }, { reads++; false }) {
+                assertEquals(2_500L, it)
+                "timeout"
+            }
+            assertEquals(if (compatibility) 0 else 1, reads)
+            assertEquals("timeout", service.result)
+        }
+    }
 
     @Test fun lateExplicitId6TargetGetsItsOwnInboundWindowAndOnlyOneDial() {
         val probe = BmwCaffProbe(281)

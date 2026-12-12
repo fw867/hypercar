@@ -17,19 +17,20 @@ internal class SplitPlaybackAudio {
         val bytes = AtomicLongArray(2)
         val nonzero = AtomicLongArray(2)
         var media: PlaybackMediaRecorder? = null
+        var calls: WechatCallAudio? = null
     }
     private var session: Session? = null
     @Volatile var status = "split stopped"
         private set
 
     @Synchronized
-    fun start(context: Context, owner: IBinder, navigationUid: Int, timedMedia: Boolean = false): Array<ParcelFileDescriptor>? {
+    fun start(context: Context, owner: IBinder, navigationUid: Int, timedMedia: Boolean = false, wechat: WechatCallAudio? = null): Array<ParcelFileDescriptor>? {
         stop()
         val cleanup = PlaybackCaptureCleanup()
         val current = Session(cleanup, navigationUid, owner)
         return try {
             val (mediaRule, navigationRule) = playbackUidRules(navigationUid)
-            val policy = PolicyInputFactory(context)
+            val policy = PolicyInputFactory(context, wechat != null)
             val mediaInput = policy.open(mediaRule)
             val media = PlaybackMediaRecorder(mediaInput, policy.audio, replacesPolicy = true) {
                 // Re-opening the old sink leaves the same remote output and its lost patch.
@@ -51,6 +52,11 @@ internal class SplitPlaybackAudio {
             cleanup.own { owner.unlinkToDeath(death, 0) }
             owner.linkToDeath(death, 0)
             check(owner.isBinderAlive && current.live.get()) { "capture owner no longer alive" }
+            if (wechat != null) {
+                current.calls = wechat
+                cleanup.own { wechat.close() }
+                wechat.listen()
+            }
             session = current
             status = "split capturing 48000Hz stereo PCM16; MEDIA excludes UID=$navigationUid NAV includes UID=$navigationUid; policy LOOP_BACK"
             records.forEachIndexed { lane, record ->
@@ -69,7 +75,7 @@ internal class SplitPlaybackAudio {
         }
     }
 
-    private class PolicyInputFactory(context: Context) {
+    private class PolicyInputFactory(context: Context, private val redirect: Boolean) {
         private val shell = PlaybackAudioContext(context)
         val audio: AudioManager = AudioManager::class.java.getDeclaredConstructor(Context::class.java)
             .apply { isAccessible = true }.newInstance(shell)
@@ -95,6 +101,17 @@ internal class SplitPlaybackAudio {
                 val ruleMethod = if (rule.exclude) "excludeMixRule" else "addMixRule"
                 ruleBuilderClass.getMethod(ruleMethod, Int::class.javaPrimitiveType, Any::class.java)
                     .invoke(rb, matchUid, rule.uid)
+                if (redirect && rule.exclude) {
+                    val exclude = ruleBuilderClass.getMethod("excludeMixRule", Int::class.javaPrimitiveType, Any::class.java)
+                    val byUsage = ruleClass.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null)
+                    val virtual = android.media.AudioAttributes::class.java.getField("USAGE_VIRTUAL_SOURCE").getInt(null)
+                    for (usage in intArrayOf(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION,
+                        android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING, virtual)) {
+                        val attr = android.media.AudioAttributes.Builder().setUsage(usage).build()
+                        check(attr.usage == usage)
+                        exclude.invoke(rb, byUsage, attr)
+                    }
+                }
                 val mb = mixBuilderClass.getConstructor(ruleClass).newInstance(ruleBuilderClass.getMethod("build").invoke(rb))
                 mixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, loopBack)
                 mixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mb, format)
@@ -171,6 +188,10 @@ internal class SplitPlaybackAudio {
             status = "split stopped: $reason; both lanes and policy released"
             android.util.Log.i("HyperCar", "CARUI-AUDIO: $status")
         }
+    }
+
+    @Synchronized fun setWechatIncoming(owner: IBinder, incoming: Boolean) {
+        session?.takeIf { it.live.get() && it.owner == owner }?.calls?.incoming(incoming)
     }
 
     @Synchronized fun hasActiveCapture(): Boolean = session != null

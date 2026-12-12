@@ -163,14 +163,19 @@ fun StatusHeroCard(
                     onCheckedChange = onToggleAutoConnect,
                     enabled = autoConnectToggleEnabled,
                     colors = IconButtonDefaults.iconToggleButtonColors(
-                        containerColor = StrokeGlass.copy(alpha = 0.35f),
+                        containerColor = Color.Transparent,
                         contentColor = TextSecondary,
-                        checkedContainerColor = ElectricCyan.copy(alpha = 0.16f),
+                        checkedContainerColor = Color.Transparent,
                         checkedContentColor = ElectricCyan,
                     ),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .size(48.dp)
+                        .liquidSurface(
+                            24.dp,
+                            if (autoConnectEnabled) ElectricCyan.copy(alpha = 0.14f) else StrokeGlass.copy(alpha = 0.35f),
+                            if (autoConnectEnabled) ElectricCyan.copy(alpha = 0.56f) else StrokeGlass,
+                        )
                         .semantics { stateDescription = toggleState },
                 ) {
                     Icon(Icons.Rounded.Autorenew,

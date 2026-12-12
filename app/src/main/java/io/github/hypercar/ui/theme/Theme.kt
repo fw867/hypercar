@@ -41,7 +41,7 @@ data class GradientSpecs(
 @Immutable
 data class GlassSpecs(
     /** 面板半透填充。 */
-    val panelBrush: Brush,
+    val panelTint: Color,
     /** 1px 描边基色。 */
     val strokeColor: Color,
     /** 描边宽度。 */
@@ -66,9 +66,8 @@ private fun gradientsFor(p: AppPalette) = GradientSpecs(
 )
 
 private fun glassFor(p: AppPalette) = GlassSpecs(
-    panelBrush = Brush.verticalGradient(if (p.dark)
-        listOf(Color(0xB3101826), Color(0xD90A1019)) else listOf(p.panel, p.panel)),
-    strokeColor = p.outline,
+    panelTint = if (p.dark) Color(0xAD101827) else Color(0xAFFFFFFF),
+    strokeColor = p.accent.copy(alpha = if (p.dark) 0.24f else 0.18f),
     glowColor = p.accent,
     scrimColor = p.scrim,
     cornerRadius = if (p.dark) 20.dp else 24.dp,

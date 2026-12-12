@@ -10,6 +10,8 @@ import io.github.hypercar.spike.ICallAudioRoute;
 import io.github.hypercar.spike.IMapCardTouchAdmission;
 import io.github.hypercar.spike.IPlaybackMediaRefreshAdmission;
 
+import io.github.hypercar.spike.IWechatAudioOffer;
+
 interface ISpikeShell {
     /** 返回 "OK id=<n> flags=0x<hex>" 或 "ERR ..."。 */
     String createDisplay(IBinder owner, in Surface surface, int width, int height, int dpi, int flags, String name);
@@ -111,4 +113,6 @@ interface ISpikeShell {
 
     /** Read-only discovery restricted to Car+ owned virtual displays. */
     String[] observeCarPlusMap();
+    ParcelFileDescriptor[] startWechatSplitCapture(IBinder owner, int navigationUid, int wechatUid, IWechatAudioOffer offer);
+    void setWechatIncoming(IBinder owner, boolean incoming);
 }

@@ -28,6 +28,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.hypercar.R
+import io.github.hypercar.ui.components.GlassSwitch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -41,8 +42,7 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
     Column(
         modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
-            .background(CarPanel)
+            .carGlass(22.dp, CarGlass.Page)
             .verticalScroll(rememberScrollState())
             .padding(26.dp),
     ) {
@@ -135,7 +135,7 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
                         Spacer(Modifier.width(12.dp))
                         Text(app.label, color = CarInk, fontSize = 15.sp, modifier = Modifier.weight(1f))
                         if (app.packageName == CarUiSettings.defaultMusicPackage) {
-                            Icon(Icons.Rounded.Check, carString(R.string.car_current_default), tint = Color(0xFF22D3EE), modifier = Modifier.size(22.dp))
+                            Icon(Icons.Rounded.Check, carString(R.string.car_current_default), tint = CarAccent, modifier = Modifier.size(22.dp))
                         }
                     }
                 }
@@ -247,7 +247,7 @@ private fun WallpaperPicker() {
 
 @Composable
 private fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(CarCard).padding(14.dp)) {
+    Column(Modifier.fillMaxWidth().carGlass(16.dp, CarGlass.Group).padding(14.dp)) {
         Text(title, color = CarMuted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
         Spacer(Modifier.height(8.dp))
         content()
@@ -269,16 +269,7 @@ private fun SettingSwitch(
             Text(title, color = CarInk, fontSize = 16.sp)
             Text(subtitle, color = CarMuted, fontSize = 12.sp)
         }
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color(0xFF22D3EE),
-                checkedTrackColor = Color(0xFF22D3EE).copy(alpha = .32f),
-                uncheckedThumbColor = CarMuted,
-                uncheckedTrackColor = CarMuted.copy(alpha = .25f),
-            ),
-        )
+        GlassSwitch(checked, onCheckedChange)
     }
 }
 
@@ -301,7 +292,7 @@ private fun MusicDefaultRow(
             Text(carString(R.string.car_default_music), color = CarInk, fontSize = 16.sp)
             Text(label, color = CarMuted, fontSize = 12.sp)
         }
-        Text(if (expanded) carString(R.string.car_collapse) else carString(R.string.car_choose), color = Color(0xFF22D3EE), fontSize = 13.sp)
+        Text(if (expanded) carString(R.string.car_collapse) else carString(R.string.car_choose), color = CarAccent, fontSize = 13.sp)
     }
 }
 
@@ -316,14 +307,13 @@ private fun ThemeButton(
     Row(
         modifier
             .height(48.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (selected) Color(0xFF22D3EE).copy(alpha = .22f) else CarMuted.copy(alpha = .10f))
+            .carGlass(12.dp, if (selected) CarGlass.Selected else CarGlass.Control)
             .clickable(onClick = onClick),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
-        Icon(icon, null, tint = if (selected) Color(0xFF22D3EE) else CarMuted, modifier = Modifier.size(22.dp))
+        Icon(icon, null, tint = if (selected) CarAccent else CarMuted, modifier = Modifier.size(22.dp))
         Spacer(Modifier.width(6.dp))
-        Text(text, color = if (selected) Color(0xFF22D3EE) else CarInk, fontSize = 14.sp)
+        Text(text, color = if (selected) CarAccent else CarInk, fontSize = 14.sp)
     }
 }

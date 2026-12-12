@@ -5,6 +5,7 @@ import android.provider.Settings
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.R
 import io.github.hypercar.core.localizedStatus
 import androidx.compose.foundation.rememberScrollState
@@ -174,6 +175,7 @@ fun HomeScreen(
                         onOpenShizuku = onOpenShizukuSettings,
                         degradedHint = degradedChipHint(snapshot, startup),
                     )
+                    Spacer(modifier = Modifier.height(LocalFloatingNavBarClearance.current))
                 }
                 Column(
                     modifier = Modifier
@@ -188,7 +190,7 @@ fun HomeScreen(
                             ?: io.github.hypercar.core.PipelineDiagnostics())
                     }
                     FirstConnectGuideCard(startup, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
-
+                    Spacer(modifier = Modifier.height(LocalFloatingNavBarClearance.current))
                 }
             }
         } else {
@@ -229,7 +231,7 @@ fun HomeScreen(
                 }
                 FirstConnectGuideCard(startup, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(8.dp + LocalFloatingNavBarClearance.current))
             }
         }
     }

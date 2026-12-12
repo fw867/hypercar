@@ -393,7 +393,8 @@
     <string name="phone_select_carlife">"Select CarLife+"</string>
     <string name="phone_authorization_refresh_hint">"Status refreshes when you return from the installation or authorization screen."</string>
     <string name="phone_hypercar_calls">"Calls in the HyperCar interface (experimental)"</string>
-    <string name="phone_hypercar_calls_hint">"Use the head unit speakers and microphone. Requires support on both devices and Shizuku authorization. Applies at the next connection."</string>
+    <string name="phone_calls_require_shizuku">"Start Shizuku and authorize HyperCar to use the head unit for calls."</string>
+    <string name="phone_hypercar_calls_hint">"Use the head unit speakers and microphone. Requires compatible devices and Shizuku authorization. The HyperCar UI offers experimental WeChat calls on Android 17 and later. Applies at the next connection."</string>
     <string name="phone_carlife_calls_experimental">"CarLife+ calls (experimental)"</string>
     <string name="phone_carlife_calls_hint">"Use the head unit speakers and microphone for cellular calls. Start and authorize Shizuku first. Applies at the next connection."</string>
     <string name="phone_open_vehicle_connectivity">"Open vehicle connectivity"</string>
@@ -448,5 +449,5 @@
     <string name="phone_show_developer_menu_hint">Show the developer menu on the main Settings page</string>
     <string name="phone_no_developer_options">No developer options available</string>
     <string name="phone_car_ringtone">Car ringtone</string>
-    <string name="phone_car_ringtone_hint">Play a built-in ringtone for cellular calls on supported receivers, even when the phone is silent or vibrating. Takes effect on the next connection.</string>
+    <string name="phone_car_ringtone_hint">Play a built-in ringtone on supported receivers, even when the phone is silent or vibrating. The HyperCar UI also supports incoming WeChat calls with notification access. Applies at the next connection.</string>
 </resources>

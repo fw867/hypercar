@@ -124,9 +124,6 @@ class Iap2Bluetooth internal constructor(
          */
         private const val INBOUND_GRACE_MILLIS = 8_000L
 
-        /** SDP 服务探测等待窗（fetchUuidsWithSdp → ACTION_UUID 广播）。 */
-        private const val SDP_PROBE_TIMEOUT_MILLIS = 2_500L
-
         /** 无本车凭证才附加首次说明；已有凭证时不要把这行读成首次配对。 */
         internal fun handshakeBeginLine(
             direction: String,
@@ -910,14 +907,14 @@ class Iap2Bluetooth internal constructor(
             }
         }
         val tag = "BT-CAFF#${probe.attempt}"
-        // ID6 needs a live SDP result. The existing ID8.5 path can consult the UUID cache
-        // and still uses a secure socket which resolves the service on the target.
         val sdpStarted = SystemClock.elapsedRealtime()
-        val cacheHit = !id6 && !compatibility && device.uuids?.any { it.uuid == ACCESSORY_IAP2_UUID } == true
-        val service = if (cacheHit) "present" else freshIap2Service(device, ::mayContinue, tag)
-        logAdmission("$tag: SDP result=$service source=${if (cacheHit) "uuid-cache" else "uuid-fetch"} " +
+        val service = probe.resolveService(id6, compatibility, ::mayContinue,
+            cached = { hasCachedIap2Service(device) },
+            fetch = { timeout -> freshIap2Service(device, ::mayContinue, tag, timeout, probe.sdpDone) },
+        )
+        logAdmission("$tag: SDP result=${service.result} source=${service.source} " +
             "elapsed_ms=${SystemClock.elapsedRealtime() - sdpStarted} profiles=$profiles")
-        if (!probe.recordSdp(service == "present")) return
+        if (!probe.recordSdp(service.result == "present")) return
         val stillOnline = compatibility || (targetAclOnline?.invoke()
             ?: BtProfiles.connectedNames(appContext, device.address, classicOnly = true).isNotEmpty())
         if (!mayContinue() || !stillOnline) {
@@ -1174,23 +1171,28 @@ class Iap2Bluetooth internal constructor(
         val previous = iap2ServiceCache[device.address]?.takeIf { it.canReuse(revision, SystemClock.elapsedRealtime()) }
         if (previous?.available == true) return current()
 
-        fun cachedHas(): Boolean =
-            runCatching {
-                device.uuids?.any { it.uuid == ACCESSORY_IAP2_UUID } == true
-            }.getOrDefault(false)
-
-        val cached = cachedHas()
+        val cached = hasCachedIap2Service(device)
         if (!cached && previous != null) return false
         val probe = if (cached) "present" else freshIap2Service(device, ::current)
-        val evidence = ServiceResult.fromProbe(revision, probe, cached || cachedHas(), SystemClock.elapsedRealtime())
+        val evidence = ServiceResult.fromProbe(revision, probe, cached || hasCachedIap2Service(device), SystemClock.elapsedRealtime())
         if (!current()) return false
         iap2ServiceCache[device.address] = evidence
         return evidence.available
     }
 
     @SuppressLint("MissingPermission")
-    private fun freshIap2Service(device: BluetoothDevice, allowed: () -> Boolean, tag: String? = null): String {
-        val latch = CountDownLatch(1)
+    private fun hasCachedIap2Service(device: BluetoothDevice): Boolean = runCatching {
+        device.uuids?.any { it.uuid == ACCESSORY_IAP2_UUID } == true
+    }.getOrDefault(false)
+
+    @SuppressLint("MissingPermission")
+    private fun freshIap2Service(
+        device: BluetoothDevice,
+        allowed: () -> Boolean,
+        tag: String? = null,
+        timeoutMillis: Long = BmwCaffProbe.DEFAULT_SDP_MS,
+        latch: CountDownLatch = CountDownLatch(1),
+    ): String {
         var result = "timeout"
         val receiver =
             object : BroadcastReceiver() {
@@ -1225,7 +1227,7 @@ class Iap2Bluetooth internal constructor(
                 stage = "fetch_uuids"
                 if (!allowed()) false
                 else {
-                    if (tag != null) logAdmission("$tag: SDP stage=fetch_uuids timeout_ms=$SDP_PROBE_TIMEOUT_MILLIS")
+                    if (tag != null) logAdmission("$tag: SDP stage=fetch_uuids timeout_ms=$timeoutMillis")
                     device.fetchUuidsWithSdp()
                 }
             }.onFailure { error ->
@@ -1233,7 +1235,7 @@ class Iap2Bluetooth internal constructor(
             }.getOrDefault(false)
         return try {
             if (!started) "not-started"
-            else if (latch.await(SDP_PROBE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)) result else "timeout"
+            else if (latch.await(timeoutMillis, TimeUnit.MILLISECONDS)) result else "timeout"
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             "cancelled"

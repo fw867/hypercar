@@ -393,7 +393,8 @@
     <string name="phone_select_carlife">"选择 CarLife+"</string>
     <string name="phone_authorization_refresh_hint">"从安装或授权页面返回后会自动重新检查。"</string>
     <string name="phone_hypercar_calls">"自绘车机通话（实验）"</string>
-    <string name="phone_hypercar_calls_hint">"使用车机扬声器和麦克风。需手机与车机支持，并授权 Shizuku。下次连接生效。"</string>
+    <string name="phone_calls_require_shizuku">"请先启动 Shizuku 并授权 HyperCar，才能使用车机通话。"</string>
+    <string name="phone_hypercar_calls_hint">"使用车机扬声器和麦克风，需设备支持并授权 Shizuku。自绘界面可在 Android 17 及以上试用微信通话。下次连接生效。"</string>
     <string name="phone_carlife_calls_experimental">"CarLife+ 车机通话（实验）"</string>
     <string name="phone_carlife_calls_hint">"使用车机扬声器和麦克风进行蜂窝通话。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_open_vehicle_connectivity">"打开手机车联"</string>
@@ -448,5 +449,5 @@
     <string name="phone_show_developer_menu_hint">在设置首页显示开发者菜单</string>
     <string name="phone_no_developer_options">暂无开发者选项</string>
     <string name="phone_car_ringtone">车机来电铃声</string>
-    <string name="phone_car_ringtone_hint">蜂窝来电时，支持的车机会播放固定铃声，手机静音或振动时也会响。下次连接生效。</string>
+    <string name="phone_car_ringtone_hint">支持的车机会在手机静音或振动时照常播放固定来电铃声。自绘界面开启通知访问后也支持微信来电。下次连接生效。</string>
 </resources>

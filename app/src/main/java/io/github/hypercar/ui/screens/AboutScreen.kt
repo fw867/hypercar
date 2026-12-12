@@ -2,6 +2,7 @@ package io.github.hypercar.ui.screens
 
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.R
 import android.content.Intent
 import android.net.Uri
@@ -216,7 +217,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                 )
             }
         }
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(8.dp + LocalFloatingNavBarClearance.current))
     }
 }
 

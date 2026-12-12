@@ -311,6 +311,27 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         } finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 
+    @Synchronized override fun startWechatSplitCapture(owner: IBinder, navigationUid: Int, wechatUid: Int,
+                                                       offer: IWechatAudioOffer): Array<ParcelFileDescriptor>? {
+        val context = appContext ?: return null
+        if (android.os.Binder.getCallingUid() != context.applicationInfo.uid || !acceptsCallAudio() ||
+            Build.VERSION.SDK_INT < 37 || Process.myUid() != 2000 || wechatUid < 10000) return null
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            if (context.packageManager.getApplicationInfo("com.tencent.mm", 0).uid != wechatUid) return null
+            playbackAudio.stop()
+            splitPlaybackAudio.stop()
+            splitCaptureRequested = true
+            splitPlaybackAudio.start(context, owner, navigationUid, timedMedia = true,
+                wechat = WechatCallAudio(context, wechatUid, offer, ::acceptsCallAudio))
+        } finally { android.os.Binder.restoreCallingIdentity(identity) }
+    }
+
+    override fun setWechatIncoming(owner: IBinder, incoming: Boolean) {
+        if (acceptsCallAudio() && android.os.Binder.getCallingUid() == appContext?.applicationInfo?.uid)
+            splitPlaybackAudio.setWechatIncoming(owner, incoming)
+    }
+
     @Synchronized override fun stopAudioCapture() {
         val identity = android.os.Binder.clearCallingIdentity()
         try {

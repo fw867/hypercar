@@ -1,6 +1,5 @@
 package io.github.hypercar.carui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,7 +11,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -32,7 +30,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.hypercar.R
 
 @Composable
 internal fun CarHomeCallPopup(home: CarHomeWindow, modifier: Modifier = Modifier) {
@@ -52,13 +49,13 @@ internal fun CarHomeCallPopup(home: CarHomeWindow, modifier: Modifier = Modifier
             contentAlignment = Alignment.TopCenter) {
             Column(
                 Modifier.widthIn(max = 360.dp).fillMaxWidth(0.92f)
-                    .background(Color(0xFF171B24), RoundedCornerShape(20.dp))
+                    .carGlass(20.dp, CarGlass.Popup)
                     .pointerInput(Unit) { detectTapGestures { } }
                     .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(carString(popup.titleRes), color = Color(0xFFD6DFEF), style = MaterialTheme.typography.titleMedium)
-                Text(popup.number ?: carString(R.string.car_number_hidden), color = Color.White, style = MaterialTheme.typography.headlineSmall,
+                Text(carString(popup.titleRes), color = CarMuted, style = MaterialTheme.typography.titleMedium)
+                Text(popup.callerLabel ?: carString(popup.fallbackLabelRes), color = CarInk, style = MaterialTheme.typography.headlineSmall,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     for (action in popup.actions) {
