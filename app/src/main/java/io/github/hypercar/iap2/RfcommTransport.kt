@@ -31,7 +31,9 @@ internal class RfcommTransport<S : Closeable>(
     }
 
     internal val registration = registrations.incrementAndGet()
-    fun endpointGeneration() = Iap2EndpointGeneration(registration,
+    // DETECT restarts authentication on the same socket, not the AirPlay re-pair budget.
+    private val pairingRecovery = AtomicBoolean()
+    fun endpointGeneration() = Iap2EndpointGeneration(registration, pairingRecovery = pairingRecovery,
         publisher = { !endpointPublicationRevoked }, current = { !localStopRequested && firstPairTargetIsCurrent },
         firstPairCurrent = { firstPairTargetIsCurrent })
     @Volatile private var firstPairTarget: (() -> Boolean)? = null

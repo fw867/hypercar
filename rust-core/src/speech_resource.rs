@@ -10,14 +10,15 @@ pub(crate) use crate::modes::CallAudioLease;
 use crate::aux_audio::NavigationOutput;
 use crate::call_audio::CallTrace;
 
-pub(crate) struct BmwNavigationAudio {
+pub(crate) struct NavigationAudio {
+    pub profile: &'static str,
     pub input: Arc<crate::aux_audio::Input>,
     pub self_capture: bool,
     pub independent_output: bool,
     pub pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
 }
 
-impl BmwNavigationAudio {
+impl NavigationAudio {
     fn output(&self, modes: &Modes) -> NavigationOutput {
         self.with_output(modes, |output| output)
     }
@@ -46,7 +47,7 @@ impl BmwNavigationAudio {
                 pipeline.audio_packets_written, pipeline.audio_signal_packets)
         };
         let mono_ns = crate::timing::monotonic_nanos();
-        crate::emit_log(&format!("NAVIGATION-RESOURCE: RTSP#{rtsp} profile=bmw_id85 route={route} appStateID=3 declaration={declaration} mono_ns={mono_ns}"));
+        crate::emit_log(&format!("NAVIGATION-RESOURCE: RTSP#{rtsp} profile={} route={route} appStateID=3 declaration={declaration} mono_ns={mono_ns}", self.profile));
         crate::emit_log(&format!("AUDIO-SOURCE: RTSP#{rtsp} route={route} navigation_output={output:?} main_type={stream:?} codec={codec} sender_ready={ready} owner_phone={owner_phone} rtp_packets={sent} signal_packets={signal} receiver_audio=unknown mono_ns={mono_ns}"));
     }
 }
@@ -251,7 +252,7 @@ impl SpeechResource {
     pub(crate) async fn follow_navigation_route(&self, shutdown: Arc<crate::shutdown::EngineShutdown>,
         route_generation: impl Fn() -> Option<Option<u64>> + Sync,
         with_route_write: impl Fn(Option<u64>, &mut dyn FnMut() -> std::io::Result<usize>) -> Option<std::io::Result<usize>> + Sync,
-        bmw_audio: Option<BmwNavigationAudio>) {
+        navigation_audio: Option<NavigationAudio>) {
         const POLL: Duration = Duration::from_millis(250);
         const RETRY: Duration = Duration::from_secs(1);
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + POLL, POLL);
@@ -273,9 +274,9 @@ impl SpeechResource {
             let (receiver_epoch, audio_output) = {
                 let modes = self.modes.lock();
                 (modes.navigation_receiver_epoch(),
-                    source_route.and_then(|route| bmw_audio.as_ref().map(|audio| (route, audio.output(&modes)))))
+                    source_route.and_then(|route| navigation_audio.as_ref().map(|audio| (route, audio.output(&modes)))))
             };
-            if let Some(audio) = &bmw_audio {
+            if let Some(audio) = &navigation_audio {
                 self.control.set_unclaimed_hud_route(source_route, receiver_epoch);
                 if audio_output != logged_output {
                     logged_output = audio_output;
@@ -315,7 +316,7 @@ impl SpeechResource {
             let previous_wire_state = Mutex::new(None);
             let expected_output = if active { NavigationOutput::Independent } else { NavigationOutput::Mixed };
             let audio_path_current = || source_route.is_none() ||
-                bmw_audio.as_ref().is_none_or(|audio| audio.output(&self.modes.lock()) == expected_output);
+                navigation_audio.as_ref().is_none_or(|audio| audio.output(&self.modes.lock()) == expected_output);
             let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
                 // Match the cluster sender's modes -> shutdown -> RTSP lock order.
                 let mut modes = self.modes.lock();
@@ -323,7 +324,7 @@ impl SpeechResource {
                 let mut changed = false;
                 let result = shutdown.while_running(|| self.control.while_session_live(|| {
                     self.control.without_pending_native_navigation(|| with_route_write(source_route, &mut || {
-                        let Some(audio) = bmw_audio.as_ref().filter(|_| source_route.is_some()) else { return write(); };
+                        let Some(audio) = navigation_audio.as_ref().filter(|_| source_route.is_some()) else { return write(); };
                         audio.with_output(&modes, |output| {
                             if output != expected_output {
                                 changed = true;
@@ -360,7 +361,7 @@ impl SpeechResource {
                 // change. Retain that lease for release, but require fresh proof for replay.
                 let confirmed = generation.zip(new_lease.clone())
                     .filter(|(route, _)| route_generation() == Some(Some(*route)) &&
-                        bmw_audio.as_ref().is_none_or(|audio| audio.output(&self.modes.lock()) == NavigationOutput::Independent));
+                        navigation_audio.as_ref().is_none_or(|audio| audio.output(&self.modes.lock()) == NavigationOutput::Independent));
                 *self.control.navigation_confirmation.lock() = confirmed;
                 lease = new_lease;
                 crate::emit_log(&format!("NAVIGATION-RESOURCE: route active={active} acknowledged"));
@@ -593,15 +594,20 @@ mod tests {
 
     #[tokio::test]
     async fn bmw_mixed_navigation_keeps_hud_without_claiming_the_car_audio_source() {
-        assert_bmw_hud_without_audio_claim(false).await;
+        assert_hud_without_audio_claim("bmw_id85", false).await;
+    }
+
+    #[tokio::test]
+    async fn cadillac_mixed_navigation_keeps_hud_without_claiming_the_car_audio_source() {
+        assert_hud_without_audio_claim("gm_cadillac", false).await;
     }
 
     #[tokio::test]
     async fn bmw_hud_does_not_wait_for_independent_navigation_audio() {
-        assert_bmw_hud_without_audio_claim(true).await;
+        assert_hud_without_audio_claim("bmw_id85", true).await;
     }
 
-    async fn assert_bmw_hud_without_audio_claim(independent_output: bool) {
+    async fn assert_hud_without_audio_claim(profile: &'static str, independent_output: bool) {
         let (resource, mut peer) = route_fixture().await;
         let shutdown = Arc::new(crate::shutdown::EngineShutdown::new());
         let worker = tokio::spawn({
@@ -610,8 +616,8 @@ mod tests {
             async move {
                 resource.follow_navigation_route(shutdown, || Some(Some(7)),
                     |route, write| (route == Some(7)).then(write),
-                    Some(BmwNavigationAudio {
-                        input: Arc::new(crate::aux_audio::Input::default()), self_capture: false,
+                    Some(NavigationAudio {
+                        profile, input: Arc::new(crate::aux_audio::Input::default()), self_capture: false,
                         independent_output, pipeline: Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
                     })).await
             }

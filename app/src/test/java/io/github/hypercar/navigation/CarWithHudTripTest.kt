@@ -6,6 +6,78 @@ import org.junit.Test
 
 class CarWithHudTripTest {
     private val lanes = listOf(NavigationLane(0, false), NavigationLane(1, true, 1))
+    private val laneEvent get() = JSONObject("""{"laneCount":2,"backLane":[0,1],"frontLane":[255,1]}""")
+
+    @Test fun carPlusCanRecoverOnSameLiveLinkAfterTransportResetButNotFromReplay() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        val trip = CarPlusLinkTrip(link.copy(lanes = lanes), 1, 1100, 1100, 1100, null)
+        car.update(token, source, 1000)
+        assertEquals(lanes, car.carPlusSnapshot(1100, trip, true)!!.lanes)
+        assertTrue(car.reset(token))
+        car.update(token, source, 1200, replaySampledAt = 1050)
+        assertNull(car.carPlusSnapshot(1300, trip.copy(guidanceAt = 1300), true)?.remainingDistanceMeters)
+        car.update(token, source, 1400)
+        assertNull(car.carPlusSnapshot(1400, trip, true)?.remainingDistanceMeters)
+        val wrong = trip.copy(guidanceAt = 1450, cue = link.copy(nextRoad = "辅路"))
+        assertNull(car.carPlusSnapshot(1450, wrong, true)?.remainingDistanceMeters)
+        val live = car.carPlusSnapshot(1500, trip.copy(guidanceAt = 1500), true)!!
+        assertEquals(3200L, live.remainingDistanceMeters)
+        assertTrue(live.lanes.isEmpty())
+        assertEquals(lanes, car.carPlusSnapshot(1550, trip.copy(guidanceAt = 1500, lanesAt = 1550), true)!!.lanes)
+        for (i in 1..45) {
+            val now = 1500 + i * 1000L
+            car.update(token, source, now)
+            assertEquals(3200L, car.carPlusSnapshot(now, trip.copy(guidanceAt = now), true)?.remainingDistanceMeters)
+        }
+    }
+
+    @Test fun partialPathChangeBetweenPollsCannotUseBmwContinuity() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val binding = amap.begin()
+        car.update(token, source.copy(distanceMeters = 723), 1000)
+        amap.accept(binding, 4, linkTurn(3), 1100)
+        val old = amap.carPlusTrip(1100)!!
+        assertEquals(3200L, car.carPlusSnapshot(1100, old, true)?.remainingDistanceMeters)
+        val reroute = linkTurn(3, "新路", 100, 2).put("routeRemainDist", 2650)
+        assertTrue(amap.accept(binding, 4, JSONObject(reroute.toString()).apply { remove("segmentRemainDist") }, 1200))
+        assertNull(amap.carPlusTrip(1200))
+        assertTrue(amap.accept(binding, 4, reroute, 1250))
+        val fresh = amap.carPlusTrip(1300)!!
+        assertTrue(fresh.epoch > old.epoch)
+        assertNull(car.carPlusSnapshot(1300, fresh, true)?.remainingDistanceMeters)
+        car.update(token, source.copy(distanceMeters = 100, nextRoad = "新路"), 1400)
+        assertEquals(2650L, car.carPlusSnapshot(1400, fresh, true)?.remainingDistanceMeters)
+    }
+
+    @Test fun carPlusReplacementBeforeFirstPollRetiresEvenAnUnseenMatchingTrip() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        car.update(token, source, 1000, startsRoute = true)
+        val old = CarPlusLinkTrip(link.copy(lanes = lanes), 1, 1100, 1100, 1100, null)
+        car.update(token, source, 1400, startsRoute = true)
+        assertNull(car.carPlusSnapshot(1500, old, true)?.remainingDistanceMeters)
+        assertNull(car.carPlusSnapshot(1600, old.copy(guidanceAt = 1600), true)?.remainingDistanceMeters)
+        val fresh = old.copy(epoch = 2, startedAt = 1700, guidanceAt = 1700, lanesAt = 1700)
+        assertEquals(lanes, car.carPlusSnapshot(1700, fresh, true)!!.lanes)
+    }
+
+    @Test fun carPlusIncludesEarlyLanesOnlyFromTheMatchedJunction() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val binding = amap.begin()
+        amap.accept(binding, 4, linkTurn(), 1000)
+        amap.accept(binding, 14, laneEvent, 1100)
+        car.update(token, source.copy(distanceMeters = 723), 1376, startsRoute = true)
+        val trip = amap.carPlusTrip(1400)!!
+        assertEquals(lanes, car.carPlusSnapshot(1400, trip, true)!!.lanes)
+        assertTrue(car.carPlusSnapshot(1400, trip.copy(lanesAt = 999), true)!!.lanes.isEmpty())
+        amap.accept(binding, 4, linkTurn(road = "新路"), 1450)
+        assertTrue(car.carPlusSnapshot(1450, amap.carPlusTrip(1450), true)!!.lanes.isEmpty())
+    }
     private fun linkTurn(icon: Int = 999, road: String = "测试路", meters: Int = 723, path: Int = 1) =
         JSONObject().put("curManeuverID", icon).put("nextRouteName", road)
             .put("segmentRemainDist", meters).put("routeRemainDist", 3200).put("routeRemainTime", 500)

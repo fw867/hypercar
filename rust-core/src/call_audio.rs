@@ -46,7 +46,7 @@ impl Format {
 }
 
 pub(crate) fn formats(info: &Value) -> impl Iterator<Item = Format> + '_ {
-    let rows = info.get("audioFormats").and_then(Value::as_array).into_iter().flatten();
+    let rows = crate::audio_formats::rows(info, TYPE, TELEPHONY);
     // Keep the established PCM/Opus priority when a receiver also supports ELD.
     use Codec::{AacEld, Opus, Pcm};
     [(24_000, 1, 6, Pcm), (16_000, 1, 4, Pcm), (48_000, 2, 15, Pcm),
@@ -54,12 +54,10 @@ pub(crate) fn formats(info: &Value) -> impl Iterator<Item = Format> + '_ {
         (24_000, 1, 27, AacEld), (16_000, 1, 26, AacEld)]
         .into_iter().filter_map(move |(rate, channels, bit, codec)| {
             let mask = 1 << bit;
-            rows.clone().any(|row| {
-                row.get("type").and_then(Value::as_int) == Some(TYPE)
-                    && row.get("audioType").and_then(Value::as_str) == Some(TELEPHONY)
-                    && ["audioInputFormats", "audioOutputFormats"].iter().all(|key| {
-                        row.get(key).and_then(Value::as_int).is_some_and(|value| value >= 0 && value & mask != 0)
-                    })
+            rows.clone().any(|(_, row)| {
+                ["audioInputFormats", "audioOutputFormats"].iter().all(|key| {
+                    row.get(key).and_then(Value::as_int).is_some_and(|value| value >= 0 && value & mask != 0)
+                })
             }).then_some(Format { rate, channels, mask, codec })
         })
 }

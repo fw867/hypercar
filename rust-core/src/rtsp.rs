@@ -2360,6 +2360,7 @@ fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::
                 .map(Some).map_err(|_| if areas.is_none() { (501, "Not Implemented") } else { bad });
         }
         "iAPSendMessage" => crate::wifi_iap2::command_data(&command).is_some(),
+        "updateVehicleInformation" => crate::receiver_ui::vehicle_flags(&command).is_some(),
         kind if is_box_observation_command(kind) => command.get("params").is_none_or(|p|matches!(p,Value::Dict(_))),
         "hidSendReport" => {
             let report = command.get("hidReport").and_then(Value::as_bytes)
@@ -2802,7 +2803,7 @@ mod tests {
             ("POST /command-extra RTSP/1.0", b"opaque".to_vec(), 200),
         ];
         for kind in ["iAPSendMessage", "hidSendReport", "requestUI", "changeUIContext", "changeModes",
-            "requestSiri", "setNightMode", "uiAppearanceUpdate", "mapAppearanceUpdate", "forceKeyFrame", "hidSetInputMode", "ping", "fps"] {
+            "requestSiri", "setNightMode", "updateVehicleInformation", "uiAppearanceUpdate", "mapAppearanceUpdate", "forceKeyFrame", "hidSetInputMode", "ping", "fps"] {
             let params = match kind {
                 "iAPSendMessage" => Value::dict(vec![("data",Value::Data(vec![1]))]),
                 "hidSendReport" => Value::dict(vec![("report",Value::Data(vec![1]))]),
@@ -2811,6 +2812,9 @@ mod tests {
                     ("uuid", Value::str("panel")), ("appearanceMode", Value::int(1)), ("appearanceSetting", Value::int(0)),
                 ]),
                 "setNightMode" => Value::dict(vec![("nightMode",Value::bool(true))]),
+                "updateVehicleInformation" => Value::dict(vec![("vehicleInformation", Value::dict(vec![
+                    ("NavigationAidedDriving", Value::dict(vec![("active", Value::bool(true))])),
+                ]))]),
                 _ => Value::dict(vec![]),
             };
             cases.push(("POST /command RTSP/1.0", encode(&Value::dict(vec![("type",Value::str(kind)),("params",params)])), 200));
@@ -2825,6 +2829,8 @@ mod tests {
             ("mapAppearanceUpdate", Value::dict(vec![("appearanceMode", Value::int(1))])),
             ("uiAppearanceUpdate", Value::dict(vec![("uuid", Value::str("panel")), ("appearanceMode", Value::int(2))])),
             ("setNightMode", Value::dict(vec![])),
+            ("updateVehicleInformation", Value::dict(vec![])),
+            ("updateVehicleInformation", Value::dict(vec![("vehicleInformation", Value::str("invalid"))])),
         ] {
             cases.push(("POST /command RTSP/1.0",encode(&Value::dict(vec![("type",Value::str(kind)),("params",params)])),400));
         }

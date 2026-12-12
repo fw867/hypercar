@@ -64,7 +64,7 @@ class ClusterMapEncoder private constructor(
         override val generation get() = binding.generation
         override val width get() = binding.ticket.source.width
         override val height get() = binding.ticket.source.height
-        override val fullscreen get() = binding.ticket.source.name == "com.miui.carlink"
+        override val fullscreen get() = binding.ticket.source.xiaomiParent
         override fun isCurrent() = CarWithInstrumentMap.isCurrent(binding)
         override fun snapshot(plan: InstrumentMapCapture) = CarWithInstrumentMap.snapshot(binding, plan)
         override fun acquireWrite() = CarWithInstrumentMap.acquireWrite(binding)
@@ -300,18 +300,20 @@ class ClusterMapEncoder private constructor(
         val banner = layout.bannerHeight
         canvas.drawRect(safe.left, layout.bannerTop, safe.right, layout.bannerBottom, paint)
         paint.color = labelColor
-        paint.textSize = layout.textSize
         val eta = cue.estimatedArrivalEpochSeconds?.takeIf { it > 0 && options and SHOW_ETA != 0 }?.let {
             runCatching { Instant.ofEpochSecond(it).atZone(ZoneId.systemDefault()).format(etaFormat) }.getOrNull()
         }
-        val padding = banner * 0.16f
-        val baseline = layout.bannerTop + banner * 0.5f - (paint.ascent() + paint.descent()) / 2
-        val etaWidth = eta?.let { paint.measureText(it) + padding } ?: 0f
         val resources = HyperCarRepo.applicationResources ?: return
         val text = cue.clusterBannerText(StatusStrings(resources::getString))
-        val label = TextUtils.ellipsize(text, paint, (safe.width() - padding * 2 - etaWidth).coerceAtLeast(0f), TextUtils.TruncateAt.END)
-        canvas.drawText(label.toString(), safe.left + padding, baseline, paint)
-        if (eta != null) canvas.drawText(eta, safe.right - etaWidth, baseline, paint)
+        val fit = layout.fitBanner(text, eta) { value, size ->
+            paint.textSize = size
+            paint.measureText(value)
+        }
+        paint.textSize = fit.size
+        val baseline = layout.bannerTop + banner * 0.5f - (paint.ascent() + paint.descent()) / 2
+        val label = TextUtils.ellipsize(text, paint, fit.labelWidth, TextUtils.TruncateAt.END)
+        canvas.drawText(label.toString(), safe.left + fit.padding, baseline, paint)
+        if (eta != null) canvas.drawText(eta, fit.etaX, baseline, paint)
         // The source supplies map pixels, not a reliable speed limit. For the compass,
         // use only a fresh course from the current iAP2 link.
         if (options and COMPASS_USER != 0) {

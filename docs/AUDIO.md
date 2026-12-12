@@ -1,12 +1,30 @@
 # 音频采集、资源与无声排查
 
+## 车机声明的音频用途
+
+各档案共用 `/info.audioFormats` 的用途匹配规则。先按流类型分别选择表中最靠前、车机有声明的用途，再在这一组记录内检查编码、采样率、收发方向和封包。省略 `audioType` 的记录归入 `compatibility`，空字符串、错误类型和无关用途不参与匹配。
+
+| 用途 | 流类型 | 声明匹配顺序 | SETUP 发送的用途 |
+|---|---|---|---|
+| 音乐 | 100、102、103 | `media` → `default` → `compatibility` | `media` |
+| 导航 | 101 | `default` → `compatibility` | `default` |
+| 电话 | 100 | `telephony` → `default` → `compatibility` | `telephony` |
+| 来电铃声 | 100 仅输出 | `alert` → `default` → `compatibility` | `alert` |
+| 助手收音与回复 | 107 收音、100 双向或输出 | `speechRecognition` → `default` → `compatibility` | `speechRecognition` |
+
+自动选择音乐流时优先使用明确声明的用途，同级沿用原有档案和采样率顺序。手动 PCM 只选 PCM，AAC 优先设置仍优先尝试 AAC。电话和共享麦克风要求同一条记录的输入和输出同时支持同一格式。独立麦克风继续优先使用 type 107。用途回退只用于选择能力，不改变资源授权、SETUP 回执检查和 `audioLatencies` 的匹配规则。
+
 ## 蜂窝通话
 
 通话 Opus 上行在连续的 20 ms 帧之间确认丢失单个包时，用 Opus PLC 补一帧。要求序号和 RTP 时间戳都吻合，跨更大间隔或上行超时重新建立解码状态。
 
-`telephony` 桥接用于已接通的蜂窝电话。CarPlay 的独立 `alert` 角色需要单独的铃声或提醒 PCM。Android 标准播放采集只允许媒体、游戏及未分类用途，CarWith 当前接入的音频通道也没有确认独立铃声来源。来电状态仍通过现有路径上报。
+音频设置中的「车机来电铃声」默认开启，下次连接生效。需要电话状态权限。确认蜂窝来电后，应用每三秒合成一组双音铃声，不读取手机铃声或采集手机声音。手机静音或振动时仍会响。系统向应用发送本次来电的消音通知后停铃。已有通话时不为插拨来电起流。
 
-CarWith、开启[车机通话实验](SYSTEM-CARLIFE-SOURCE.md#使用)的系统 CarLife+，以及在设置中开启「自绘车机通话（实验）」的自绘会话，均可按本轮能力协商蜂窝通话。手机进入普通蜂窝通话、Shizuku 已授权、本机支持 Android PSTN 双向接口且车机 `/info` 声明同一条 type 100 `telephony` 双向格式时，暂停媒体流并建立通话主音频。支持 24/16 kHz 单声道 PCM、48/44.1 kHz 立体声 PCM 和 24/16 kHz 单声道 Opus。若车机声明 24/16 kHz 单声道 AAC‑ELD，先用 Android MediaCodec 验证双向每包 480 个采样，验证通过才使用。SETUP 的 `dataPort` 用于手机接收车机麦克风，响应的 `dataPort` 用于向车机扬声器发送音频。已有主音频授权时，SETUP 确认后公布 `phoneCall` 并启动端点。车机持有主音频时，按其约束临时借用，在借用确认后建流，通话结束归还。iAP2 通话状态独立上报。
+来电铃声只在取得主音频授权后播放，支持 Opus 48 kHz 单声道及 PCM 48/44.1 kHz 立体声。车机未声明兼容输出时保留原媒体流。接听、拒接或对方挂断后，按连接 ID 清理 `alert`，再交给通话桥接或恢复媒体。响铃不申请麦克风，也不提前声明 `phoneCall`。iAP2 来电状态仍独立上报。可通过 `RING:` 日志核对授权等待、流 ID、格式和清理结果。
+
+铃声按起流时间和累计采样数计算每包的发送时刻。线程晚醒不足一包时保留当前采样，跨过整包时同步推进铃声位置与 RTP 时间戳，只发送当前包，并按该包的计划时刻重发 D4 同步。停铃时的 `RING:` 摘要记录持续时间、成功写入的 RTP 包数、跳过的过期包数和最大调度延迟。接收端是否实际出声仍需结合车机播放统计和听感确认。
+
+CarWith、开启[车机通话实验](SYSTEM-CARLIFE-SOURCE.md#使用)的系统 CarLife+，以及在设置中开启「自绘车机通话（实验）」的自绘会话，均可按本轮能力协商蜂窝通话。手机进入普通蜂窝通话、Shizuku 已授权、本机支持 Android PSTN 双向接口且按上表匹配到支持双向通话的同一条 type 100 记录时，暂停媒体流并建立通话主音频。支持 24/16 kHz 单声道 PCM、48/44.1 kHz 立体声 PCM 和 24/16 kHz 单声道 Opus。若车机声明 24/16 kHz 单声道 AAC‑ELD，先用 Android MediaCodec 验证双向每包 480 个采样，验证通过才使用。SETUP 的 `dataPort` 用于手机接收车机麦克风，响应的 `dataPort` 用于向车机扬声器发送音频。已有主音频授权时，SETUP 确认后公布 `phoneCall` 并启动端点。车机持有主音频时，按其约束临时借用，在借用确认后建流，通话结束归还。iAP2 通话状态独立上报。
 
 电话 SETUP 校验流级状态及车机回填的音频参数。遇到明确的 RTSP 400、451、461 时，先用同一格式只省略 `controlPort`，再次被明确拒绝后再试省略 `ct`、`sr`、`spf`、`supportsRTPPacketRedundancy` 的精简请求，随后按 `/info` 声明尝试下一种双方支持的格式。麦克风 `dataPort` 在重试期间保持一致。车机未声明匹配的延迟时省略 `audioLatencyMs`。拒绝回包同时带有流或端口信息、应答超时或内容不一致时，先确认可能占用的主音频槽已清理，再恢复媒体。
 
@@ -44,7 +62,7 @@ BMW ID8.5 的 MGU 接收端没有返回通话控制端口时，继续桥接通�
 
 新增 AAC-LC48k 双声道发送：Android NDK MediaCodec 编码，目标 256kbps；type102 / audioFormat0x800000 / spf1024 / ct4 / sr48000。一包一个裸 AAC 帧，不加 ADTS/AU 头、不换字节序；RTP 时间戳和同步包按1024采样推进。编码器配置输出不作音频发送；采集、重采样、TTS 混音仍共用48k PCM输入，CarWith和自绘均可使用。资源被车机接管时停止编码/发包并丢弃待编码数据，重新取得资源时重建编码器，保持密钥/nonce计数连续。
 
-自动或 AAC 优先的加密会话在 SETUP 时提议 `mainBuffered`（NBT 专用音频路径除外）。不使用配对前可能不完整的格式表否决提议；只有会话内 `/info` 的同一条记录声明 type103、media 和 AAC-LC 48 kHz（bit23），且使用支持的非 APAP 封包时，才尝试 TCP 缓冲音频。103 建流或起播失败时，如车机可能已分配 103，须先确认该流已释放，再尝试实时音频；运行时回退可按本轮声明尝试 AAC/type102 或 PCM/type100。日志记录 SETUP、TCP 首包和播放锚点，不代表接收端已经实际出声。
+自动或 AAC 优先的加密会话在 SETUP 时提议 `mainBuffered`（NBT 专用音频路径除外）。不使用配对前可能不完整的格式表否决提议；只有会话内 `/info` 匹配音乐用途的 type103 记录支持 AAC-LC 48 kHz 输出（bit23），且使用支持的非 APAP 封包时，才尝试 TCP 缓冲音频。103 建流或起播失败时，如车机可能已分配 103，须先确认该流已释放，再尝试实时音频；运行时回退可按本轮声明尝试 AAC/type102 或 PCM/type100。日志记录 SETUP、TCP 首包和播放锚点，不代表接收端已经实际出声。
 
 实时主媒体（type100/102）和缓冲主媒体（type103）的 `audioLatencyMs` 使用当前 RTSP 连接 `/info` 中与该流匹配的首个正整数毫秒值。按微秒换算后没有可用值时，使用 200 ms。WinPlay 1.3.2 会把 SETUP 中的 0 ms 当成 1,000 ms。48 kHz、每包 352 帧的 PCM 在 200 ms 内约有 27 包，在 1,000 ms 内约有 136 包，WinPlay 的播放队列上限为 128 包。
 
@@ -108,7 +126,7 @@ CarWith 的 `CARWITH-CHANNEL` 每 5 秒记录 MEDIA、TTS 及 VR 接收字节、
 
 ## 独立助手和导航输出
 
-独立导航按本轮 `/info` 能力启用。同一条 `audioFormats` 记录须声明 `type=101`、`audioType=default` 且 `audioOutputFormats` 含 bit30（Opus 48 kHz 单声道）或 bit32（AAC-ELD 48 kHz 单声道）。优先使用 AAC-ELD，使用随 APK 分发的 OxideAV 软件编码器，在降音和 SETUP 前检查实际 AudioSpecificConfig。车机同时声明 Opus 且明确拒绝 AAC-ELD SETUP 时，先确认 type 101 清理，再用新的流 ID 尝试一次 Opus。若 AAC-ELD 编码器在发出 SETUP 前预检失败，也可直接尝试车机声明的 Opus。AAC-ELD 每 10 ms 发送一个 480 采样的原始访问单元，播报最后一个短帧补零，并发出末尾重叠帧后拆流。没有可用的独立编码格式时，将待播导航 PCM 按本轮资源授权退回媒体混音。独立助手/Siri 要求同一条记录的 `type=100`、`audioType=speechRecognition`。优先使用 `audioOutputFormats` 声明的 24 kHz 单声道 Opus（bit29），仅声明 24 kHz 单声道 PCM16（bit6）时按该格式发送，每包 480 个采样。只有收到对应 PCM 才申请资源并建立独立流。语音经过主音频借用、暂停或关闭、语音流释放、结束资源确认和按原编码及采样率恢复媒体。未声明对应输出格式时沿用媒体混音。SETUP 拒绝时确认清理并恢复媒体后只回退一次。清理未完成则保留有界 PCM 等待，资源归属拒绝不绕过。
+独立导航按本轮 `/info` 能力启用。匹配导航用途的 `type=101` 记录须在 `audioOutputFormats` 中声明 bit30（Opus 48 kHz 单声道）或 bit32（AAC-ELD 48 kHz 单声道）。优先使用 AAC-ELD，使用随 APK 分发的 OxideAV 软件编码器，在降音和 SETUP 前检查实际 AudioSpecificConfig。车机同时声明 Opus 且明确拒绝 AAC-ELD SETUP 时，先确认 type 101 清理，再用新的流 ID 尝试一次 Opus。若 AAC-ELD 编码器在发出 SETUP 前预检失败，也可直接尝试车机声明的 Opus。AAC-ELD 每 10 ms 发送一个 480 采样的原始访问单元，播报最后一个短帧补零，并发出末尾重叠帧后拆流。没有可用的独立编码格式时，将待播导航 PCM 按本轮资源授权退回媒体混音。独立助手/Siri 使用匹配助手用途的 `type=100` 记录。优先使用 `audioOutputFormats` 声明的 24 kHz 单声道 Opus（bit29），仅声明 24 kHz 单声道 PCM16（bit6）时按该格式发送，每包 480 个采样。只有收到对应 PCM 才申请资源并建立独立流。语音经过主音频借用、暂停或关闭、语音流释放、结束资源确认和按原编码及采样率恢复媒体。未声明对应输出格式时沿用媒体混音。SETUP 拒绝时确认清理并恢复媒体后只回退一次。清理未完成则保留有界 PCM 等待，资源归属拒绝不绕过。
 
 首句 PCM 到达后先发送 type 101 SETUP。确认回包和音频端口有效后，按本轮主音频归属处理增益。手机持有主音频时，直接降低主媒体 PCM 的增益。车机持有主音频时，发送 `duckAudio`。在同一条 type 101 上切换音源也重新判断归属。
 
@@ -149,7 +167,7 @@ DiPlay 实测两次建立并排空 type101 / Opus 48 kHz 单声道导航流，�
 
 ## ID6 / NBT Evo 实验路径
 
-独立 ID6 档案只接受 NBT Evo 身份，并按本轮 `/info` 的 media 输出能力依次选择 AAC-LC 44.1 kHz、AAC-LC 48 kHz、PCM 48 kHz、PCM 44.1 kHz；缺失声明不猜测格式。手动 PCM 只尝试声明的 PCM 两采样率。顺序为屏幕 TCP、音频 SETUP、单次成功 RECORD，失败不能伪装激活。
+独立 ID6 档案只接受 NBT Evo 身份，并在本轮 `/info` 同级音乐输出能力中依次选择 AAC-LC 44.1 kHz、AAC-LC 48 kHz、PCM 48 kHz、PCM 44.1 kHz；缺失声明不猜测格式。手动 PCM 只尝试声明的 PCM 两采样率。顺序为屏幕 TCP、音频 SETUP、单次成功 RECORD，失败不能伪装激活。
 
 ID6 的采集以 48 kHz 为基准，媒体协商 44.1 kHz 时使用保留相位的流式重采样。MediaCodec、SETUP 与 RTP 样本时钟采用实际协商采样率，AAC 每包 1024 帧、PCM 每包 352 帧。车机借用主音频时丢弃旧缓存，归还时按协商采样率刷新 AAC 编码器并复用原有 RTP 流。首次连接维持单次 `RECORD`，归还主音频时无需再次 `SETUP` 或 `RECORD`（#197）。实车音画仍待验证。
 

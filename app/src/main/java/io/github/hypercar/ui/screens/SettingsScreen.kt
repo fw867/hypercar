@@ -1299,6 +1299,7 @@ private fun ScreenResourceSection() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AudioSection() {
+    var ringtone by remember { mutableStateOf(SettingsStore.carRingtone) }
     var codec by rememberSaveable { mutableStateOf(SettingsStore.audioCodec) }
     var independentNavigationAudio by rememberSaveable { mutableStateOf(SettingsStore.independentNavigationAudio) }
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
@@ -1320,6 +1321,15 @@ private fun AudioSection() {
             onCheckedChange = {
                 SettingsStore.independentNavigationAudio = it
                 independentNavigationAudio = it
+            },
+        )
+        SwitchRow(
+            title = stringResource(R.string.phone_car_ringtone),
+            subtitle = stringResource(R.string.phone_car_ringtone_hint),
+            checked = ringtone,
+            onCheckedChange = {
+                SettingsStore.carRingtone = it
+                ringtone = it
             },
         )
     }

@@ -1786,6 +1786,19 @@ class WifiIap2ProtocolTest {
         assertFalse(car.protocol.failed)
     }
 
+    @Test fun recoveryProofIsBoundToTheAuthenticatedWifiLink() {
+        val key = java.security.KeyPairGenerator.getInstance("EC").generateKeyPair().public
+        val car = Car(verifyAccessory = {
+            val fixture = fixtureProof(it)
+            MfiAccessoryProof(fixture.challengeSize, publicKey = key, verify = fixture.verify)
+        })
+        assertEquals(null, car.protocol.verifiedMfiKey)
+        car.ready()
+        assertEquals(key, car.protocol.verifiedMfiKey)
+        car.ready(beforeIdentification = { assertEquals(null, car.protocol.verifiedMfiKey) })
+        assertEquals(key, car.protocol.verifiedMfiKey)
+    }
+
     @Test fun detectRevokesTransportReadinessUntilNewAuthenticationOutputIsEnqueued() {
         val car = Car().apply { autoRegisterReady = false }
         car.ready()

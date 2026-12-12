@@ -228,9 +228,9 @@ object SpikeShell {
         }
     }
 
-    internal fun observeCarWithMap(expected: IBinder): Array<String>? {
+    internal fun observeCarWithMap(expected: IBinder, carPlus: Boolean): Array<String>? {
         val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
-        return runCatching { bound.observeCarWithMap() }.getOrNull()
+        return runCatching { if (carPlus) bound.observeCarPlusMap() else bound.observeCarWithMap() }.getOrNull()
             .takeIf { userServiceBinder === expected }
     }
 
@@ -377,7 +377,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 37)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 38)
         }
         synchronized(bindingState) { binding = attempt }
         SpikeReport.add("SHELL", "调用 bindUserService → ${context.packageName}:spike")

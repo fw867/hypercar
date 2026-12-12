@@ -26,6 +26,13 @@ impl PcmLevel {
         self.nonzero - before
     }
 
+    fn merge(&mut self, other: Self) {
+        self.samples += other.samples;
+        self.nonzero += other.nonzero;
+        self.peak = self.peak.max(other.peak);
+        self.squares = self.squares.saturating_add(other.squares);
+    }
+
     pub fn take_report(&mut self, prefix: &str) -> String {
         let window = std::mem::take(self);
         let rms = if window.samples == 0 { "none".into() }
@@ -34,6 +41,41 @@ impl PcmLevel {
                 (32768.0 * 32768.0)).log10()) };
         format!("{prefix}Samples={} {prefix}Nonzero={} {prefix}Peak={} {prefix}RmsDbfs={rms}",
             window.samples, window.nonzero, window.peak)
+    }
+}
+
+// Collect only counters for a datagram. A queued retry carries them until the actual write.
+#[derive(Default)]
+pub(crate) struct PcmPacketLevels {
+    pub media_after_gain: PcmLevel,
+    pub tts: PcmLevel,
+    pub payload: PcmLevel,
+}
+
+#[derive(Default)]
+pub(crate) struct SentPcmLevels {
+    ownership: Option<u64>,
+    packets: u64,
+    levels: PcmPacketLevels,
+}
+
+impl SentPcmLevels {
+    pub fn record(&mut self, ownership: Option<u64>, packet: PcmPacketLevels) {
+        if self.ownership != ownership {
+            *self = Self { ownership, ..Default::default() };
+        }
+        self.packets += 1;
+        self.levels.media_after_gain.merge(packet.media_after_gain);
+        self.levels.tts.merge(packet.tts);
+        self.levels.payload.merge(packet.payload);
+    }
+
+    pub fn take_report(&mut self) -> Option<String> {
+        if self.packets == 0 { return None; }
+        let mut window = std::mem::take(self);
+        Some(format!("ownership={:?} packets={} {} {} {}", window.ownership, window.packets,
+            window.levels.media_after_gain.take_report("mediaAfterGain"),
+            window.levels.tts.take_report("tts"), window.levels.payload.take_report("payload")))
     }
 }
 

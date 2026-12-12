@@ -85,6 +85,8 @@ internal data class ReceiverUiState(
     val uiNight: Boolean? = null,
     val mapNight: Boolean? = null,
     val limits: UiLimits = UiLimits(),
+    val electronicTollCollectionActive: Boolean? = null,
+    val navigationAidedDrivingActive: Boolean? = null,
     val destination: CarUiDestination? = null,
     val route: UiRequest<CarUiDestination>? = null,
     val focus: UiRequest<ReceiverFocus>? = null,
@@ -98,10 +100,17 @@ internal open class ReceiverUiStore {
     val state = current.asStateFlow()
     private var sequence = 0L
 
-    @Synchronized fun handle(kind: String, payload: String) {
+    @Synchronized fun handle(kind: String, payload: String, externalSource: Boolean = false) {
+        // External sources own primary navigation/focus. Their instrument
+        // renderer still consumes receiver restrictions from this session.
+        if (externalSource && kind != "setLimitedUI" && kind != "updateVehicleInformation") return
         val p = runCatching { JSONObject(payload) }.getOrNull() ?: return
         val old = current.value
         current.value = when (kind) {
+            "updateVehicleInformation" -> old.copy(
+                electronicTollCollectionActive = p.opt("ElectronicTollCollection") as? Boolean ?: old.electronicTollCollectionActive,
+                navigationAidedDrivingActive = p.opt("NavigationAidedDriving") as? Boolean ?: old.navigationAidedDrivingActive,
+            )
             "uiAppearanceUpdate" -> old.copy(uiNight = p.opt("night") as? Boolean ?: return)
             "mapAppearanceUpdate" -> old.copy(mapNight = p.opt("night") as? Boolean ?: return)
             "setLimitedUI" -> {

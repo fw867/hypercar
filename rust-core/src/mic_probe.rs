@@ -89,12 +89,10 @@ impl InputFormat {
 }
 
 fn declares_input(info: &Value, kind: i64, format: InputFormat) -> bool {
-    info.get("audioFormats").and_then(Value::as_array).into_iter().flatten().any(|entry| {
+    crate::audio_formats::rows(info, kind, "speechRecognition").any(|(_, entry)| {
         let declares = |key| entry.get(key).and_then(Value::as_int)
             .is_some_and(|mask| mask >= 0 && mask & format.mask() != 0);
-        entry.get("type").and_then(Value::as_int) == Some(kind)
-            && entry.get("audioType").and_then(Value::as_str) == Some("speechRecognition")
-            && declares("audioInputFormats") && (kind != 100 || declares("audioOutputFormats"))
+        declares("audioInputFormats") && (kind != 100 || declares("audioOutputFormats"))
     })
 }
 
@@ -489,13 +487,17 @@ fn close_ack(reply: &RtspMessage, input: InputStream, id: i64) -> Result<(), Str
 }
 
 pub(crate) fn speech_teardown_ack(reply: &RtspMessage, kind: i64, id: i64) -> Result<(), String> {
+    audio_teardown_ack(reply, kind, id, "speechRecognition")
+}
+
+pub(crate) fn audio_teardown_ack(reply: &RtspMessage, kind: i64, id: i64, role: &str) -> Result<(), String> {
     const AIRPLAY_NOT_FOUND: i64 = -6727; // R14G17 CommonServices kNotFoundErr.
     if !reply.first_line.starts_with("RTSP/") { return Err("MICROPHONE_TEARDOWN missing RTSP confirmation".into()); }
     let validate_scope = |row: &Value| {
         if row.get("dataPort").is_some() || row.get("controlPort").is_some()
             || row.get("type").is_some_and(|value| value.as_int() != Some(kind))
             || row.get("streamConnectionID").is_some_and(|value| value.as_int() != Some(id))
-            || row.get("audioType").is_some_and(|value| value.as_str() != Some("speechRecognition")) {
+            || row.get("audioType").is_some_and(|value| value.as_str() != Some(role)) {
             return Err("MICROPHONE_TEARDOWN result does not describe the requested input");
         }
         Ok(())

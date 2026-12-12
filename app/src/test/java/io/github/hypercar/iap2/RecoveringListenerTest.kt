@@ -108,9 +108,16 @@ class RecoveringListenerTest {
         val stale = Resource()
         val recovered = Resource()
         var opens = 0
+        var now = 0L
         val loop = RecoveringListener(
             ownerAlive = { true },
-            open = { if (++opens == 1) stale else recovered },
+            open = {
+                when (++opens) {
+                    1 -> stale
+                    2 -> throw IOException("registration unavailable")
+                    else -> recovered
+                }
+            },
             accept = { server ->
                 if (server === stale) throw IllegalStateException("Phone marker socket lost")
                 Resource()
@@ -120,10 +127,14 @@ class RecoveringListenerTest {
                 assertFalse(primary.closed)
                 assertFalse(discovery.closed)
             },
-            awaitRetry = {},
+            awaitRetry = { now += 5_000 },
+            nowMillis = { now },
         )
         assertNotNull(loop.acceptNext())
-        assertEquals(2, opens)
+        assertEquals(3, opens)
+        assertEquals(1, loop.diagnostics.acceptFailures)
+        assertEquals(1, loop.diagnostics.registerFailures)
+        assertEquals(10_000L, loop.diagnostics.lastRecoveryMs)
         assertFalse(primary.closed)
         assertFalse(discovery.closed)
         loop.close()

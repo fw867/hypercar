@@ -64,7 +64,7 @@ internal object Mfi3AccessoryVerifier {
         fun value(parameters: ByteArray) = Iap2Csm.nonEmptyParameter(parameters, 0)?.value
             ?: throw IOException("MFi 参数 0 不完整或重复")
         val key = verifiedKey(value(body))
-        return MfiAccessoryProof(challengeSize(key), signatureSize(key), signatureAlgorithm(key)) { challenge, response ->
+        return MfiAccessoryProof(challengeSize(key), signatureSize(key), signatureAlgorithm(key), key) { challenge, response ->
             verifyDigest(key, challenge, value(response))
         }
     }

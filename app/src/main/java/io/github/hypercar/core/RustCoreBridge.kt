@@ -26,6 +26,7 @@ object RustCoreBridge {
      * 保证不走手机流量；返回 Linux FD（已 detach），失败返回 -1。
      */
     interface SocketProvider {
+        fun pairingRecoveryAllowed(begin: Boolean, wifiIapId: Long): Boolean = false
         fun openTcpFd(host: String, port: Int, timeoutMs: Int): Int
         /** port=0 binds an ephemeral, network-scoped receive socket without connecting a peer. */
         fun openUdpFd(host: String, port: Int): Int
@@ -254,6 +255,7 @@ object RustCoreBridge {
 
     /** UID-isolated navigation utterances, independent from continuous media PCM. */
     external fun nativeStartNavigationAudio(rate: Int, channels: Int)
+    external fun nativeSetCarRingtone(state: Long): Boolean
     external fun nativeCallAudioArmed(token: Long): Boolean
     external fun nativeOfferCallAudio(token: Long, attempt: Long, rate: Int, socketFd: Int): Boolean
     external fun nativeTryCallOutputJournalLock(fd: Int): Boolean

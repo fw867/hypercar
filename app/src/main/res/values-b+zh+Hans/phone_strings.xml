@@ -447,4 +447,6 @@
     <string name="phone_show_developer_menu">显示开发者菜单</string>
     <string name="phone_show_developer_menu_hint">在设置首页显示开发者菜单</string>
     <string name="phone_no_developer_options">暂无开发者选项</string>
+    <string name="phone_car_ringtone">车机来电铃声</string>
+    <string name="phone_car_ringtone_hint">蜂窝来电时，支持的车机会播放固定铃声，手机静音或振动时也会响。下次连接生效。</string>
 </resources>

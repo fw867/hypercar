@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.os.IBinder
 import android.os.SystemClock
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.spike.InstrumentMapCapture
 import io.github.hypercar.spike.SpikeShell
 import io.github.hypercar.shizuku.ShizukuTools
@@ -12,7 +13,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-/** Samples CarWith's existing native map display; it never launches navigation. */
+/** Samples CarWith or Car+ native map displays without launching navigation. */
 internal object CarWithInstrumentMap {
     class Binding internal constructor(internal val ticket: CarWithMapBindingState.Binding<IBinder>) {
         val generation get() = ticket.generation
@@ -32,6 +33,7 @@ internal object CarWithInstrumentMap {
     @Volatile private var active = false
     @Volatile private var published: Binding? = null
     @Volatile private var nextProbe = 0L
+    private var nextCarPlusDiagnostic = 0L
 
     init { clock.scheduleWithFixedDelay({ runCatching { probe() } }, 0, 100, TimeUnit.MILLISECONDS) }
 
@@ -60,10 +62,12 @@ internal object CarWithInstrumentMap {
             foreground.observe(null, null)
             state.clear()
             nextProbe = 0L
+            nextCarPlusDiagnostic = 0L
         }
     }
 
     fun isCurrent(binding: Binding): Boolean = active && canCapture() &&
+        binding.ticket.source.ownerPackage == HyperCarRepo.instrumentMapProvider?.packageName &&
         SpikeShell.userServiceBinder === binding.ticket.service && state.isCurrent(binding.ticket)
 
     fun acquireWrite(binding: Binding): Long {
@@ -87,6 +91,7 @@ internal object CarWithInstrumentMap {
     private fun probe() {
         if (!active) return
         if (!canCapture()) { invalidate(); return }
+        val provider = HyperCarRepo.instrumentMapProvider ?: return
         val now = SystemClock.elapsedRealtime()
         if (now < nextProbe || !observing.compareAndSet(false, true)) return
         nextProbe = now + 1000L
@@ -105,15 +110,22 @@ internal object CarWithInstrumentMap {
         }, 2500, TimeUnit.MILLISECONDS)
         worker.execute {
             try {
-                val observation = CarWithMapObservation.parse(SpikeShell.observeCarWithMap(binder))
+                val carPlus = provider == CarWithSourceProvider.Oppo
+                val fields = SpikeShell.observeCarWithMap(binder, carPlus)
+                val observation = CarWithMapObservation.parse(fields, provider)
                 val source = observation.source
                 synchronized(lifecycle) {
                     if (revisions.get() != request || !active || !canCapture() ||
-                        SpikeShell.userServiceBinder !== binder) return@synchronized
+                        SpikeShell.userServiceBinder !== binder || HyperCarRepo.instrumentMapProvider != provider) return@synchronized
                     // Complete the request so its timeout does not retire a successful observation.
                     revisions.incrementAndGet()
                     foreground.observe(observation.focused, observation.parentId)
                     if (source == null) {
+                        if (carPlus && now >= nextCarPlusDiagnostic) {
+                            val reason = fields?.takeIf { it.size == 2 && it[0] == "away" }?.get(1) ?: "observation_failed"
+                            HyperCarRepo.log("CARWITH-MAP: Car+ waiting reason=$reason")
+                            nextCarPlusDiagnostic = now + 30_000
+                        }
                         if (published != null) HyperCarRepo.log("CARWITH-MAP: native map display no longer available")
                         published = null
                         state.clear()
@@ -121,7 +133,7 @@ internal object CarWithInstrumentMap {
                         val ticket = state.update(source, binder)
                         if (published?.ticket !== ticket) {
                             published = Binding(ticket)
-                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} name=${source.name} size=${source.width}x${source.height}")
+                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} provider=${provider.label} size=${source.width}x${source.height}")
                         }
                     }
                 }

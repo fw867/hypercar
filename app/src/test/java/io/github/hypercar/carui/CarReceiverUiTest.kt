@@ -4,6 +4,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarReceiverUiTest {
+    @Test fun externalSourceReceivesClusterRestrictionsWithoutTakingMainScreenFocus() {
+        val ui = ReceiverUiStore()
+        ui.handle("setLimitedUI", """{"limitedUI":true,"limitedUIElements":["japanMaps"]}""", externalSource = true)
+        assertTrue(ui.state.value.limits.blockMapApp)
+        val restricted = ui.state.value
+        ui.handle("focusOwner", """{"phone":true,"token":23}""", externalSource = true)
+        ui.handle("requestUI", """{"url":"maps:"}""", externalSource = true)
+        assertEquals(restricted, ui.state.value)
+        ui.handle("setLimitedUI", """{"limitedUI":false}""", externalSource = true)
+        assertFalse(ui.state.value.limits.blockMapApp)
+    }
+
+    @Test fun vehicleUpdatesPreserveMissingFlagsAndResetOnDisconnect() {
+        val ui = ReceiverUiStore()
+        ui.handle("updateVehicleInformation", """{"ElectronicTollCollection":true}""", externalSource = true)
+        assertNull(ui.state.value.navigationAidedDrivingActive)
+        ui.handle("updateVehicleInformation", """{"NavigationAidedDriving":false}""", externalSource = true)
+        assertEquals(true, ui.state.value.electronicTollCollectionActive)
+        assertEquals(false, ui.state.value.navigationAidedDrivingActive)
+        ui.handle("updateVehicleInformation", """{"ElectronicTollCollection":false,"NavigationAidedDriving":"true"}""")
+        assertEquals(false, ui.state.value.electronicTollCollectionActive)
+        assertEquals(false, ui.state.value.navigationAidedDrivingActive)
+        ui.reset()
+        assertNull(ui.state.value.electronicTollCollectionActive)
+        assertNull(ui.state.value.navigationAidedDrivingActive)
+    }
+
     @Test fun accessoryAcquisitionClearsFocusAndOlderCallbacksCannotRestoreIt() {
         val ui = ReceiverUiStore()
         ui.handle("focusOwner", """{"phone":true,"token":23}""")

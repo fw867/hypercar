@@ -83,11 +83,35 @@ class ClusterMapLayoutTest {
     }
 
     @Test fun smallerPromptLeavesMoreMapVisibleAndRoomForBothTurnAndEta() {
-        assertTrue(layout.bannerHeight in 95f..110f)
-        assertTrue(layout.textSize in 44f..52f)
+        // The 612px inset must fit a three-digit distance, turn, six-character road and ETA.
+        assertTrue(layout.bannerHeight in 74f..82f)
+        assertTrue(layout.textSize in 34f..37f)
+        assertTrue(15f * layout.textSize + 3 * layout.bannerHeight * .16f <= safe.width)
+        val full = ClusterMapLayout(view, view)
+        assertEquals(246.24f, full.bannerHeight, .01f)
+        assertEquals(115.73f, full.textSize, .01f)
         val tiny = ClusterMapLayout(view, DisplayRect(0, 0, 64, 48))
         assertTrue(tiny.bannerHeight <= 48f)
         assertTrue(tiny.textSize >= 6f)
+    }
+
+    @Test fun insetBannerRemeasuresEtaAndUsesTheWholeRowWhenEtaIsHidden() {
+        val measure = { text: String, size: Float -> if (text == "18:21") 2.6f * size else text.length * size }
+        val label = "路".repeat(15)
+        val fit = layout.fitBanner(label, "18:21", measure)
+        assertTrue(fit.size < layout.textSize)
+        assertTrue(measure(label, fit.size) <= fit.labelWidth)
+        assertEquals(safe.right.toFloat(), fit.etaX + measure("18:21", fit.size) + fit.padding, .01f)
+        assertEquals(fit.etaX, safe.x + fit.padding * 2 + fit.labelWidth, .01f)
+
+        val noEta = layout.fitBanner(label, null, measure)
+        assertEquals(layout.textSize, noEta.size, .01f)
+        assertEquals(safe.width.toFloat(), noEta.labelWidth + 2 * noEta.padding, .01f)
+        val long = layout.fitBanner("路".repeat(80), "18:21", measure)
+        assertTrue(long.size in 29f..31f)
+        assertTrue(long.labelWidth > 0 && long.labelWidth < long.etaX - safe.x)
+        val ordinary = ClusterMapLayout(view, view)
+        assertEquals(ordinary.textSize, ordinary.fitBanner(label, "18:21", measure).size, .01f)
     }
 
     @Test fun insetSafeAreaKeepsThePromptAndCompassClearOfTheRecenteredCar() {

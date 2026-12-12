@@ -447,4 +447,6 @@
     <string name="phone_show_developer_menu">Show developer menu</string>
     <string name="phone_show_developer_menu_hint">Show the developer menu on the main Settings page</string>
     <string name="phone_no_developer_options">No developer options available</string>
+    <string name="phone_car_ringtone">Car ringtone</string>
+    <string name="phone_car_ringtone_hint">Play a built-in ringtone for cellular calls on supported receivers, even when the phone is silent or vibrating. Takes effect on the next connection.</string>
 </resources>

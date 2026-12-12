@@ -47,7 +47,8 @@ class MediaDiagnosticLogTest {
     @Test fun audioLevelsUseABoundedQueueAndPreserveEventTimeWhileDiskWritingIsBlocked() = runTest {
         val messages = listOf("AUDIO-LEVEL: RTSP#1 stream=Some(2)", "AAC-LEVEL: RTSP#1 generation=3",
             "CARWITH-CHANNEL: MEDIA windowRmsDbfs=-20.0",
-            "CARLINK-AUDIO: RTSP#3 streamConnectionID=4 gapMaxUs=90000 zeroFillFrames=52")
+            "CARLINK-AUDIO: RTSP#3 streamConnectionID=4 gapMaxUs=90000 zeroFillFrames=52",
+            "AUDIO-RTP-LEVEL: RTSP#1 stream=Some(2) type=100 rate=48000 packets=20")
         messages.forEach {
             assertTrue(it, MediaDiagnosticLog.queuesNativeLine(it))
             assertTrue(it, MediaDiagnosticLog.queuesInputLine(it))

@@ -79,7 +79,7 @@ internal class MediaDiagnosticLog(
         private val wifiAuthEvents = setOf("RX", "QUEUED", "WAIT")
 
         fun queuesInputLine(line: String): Boolean =
-            line.startsWith("AUDIO-LEVEL: ") || line.startsWith("AAC-LEVEL: ") ||
+            line.startsWith("AUDIO-LEVEL: ") || line.startsWith("AUDIO-RTP-LEVEL: ") || line.startsWith("AAC-LEVEL: ") ||
                 line.startsWith("AUDIO-CLOCK: ") || line.startsWith("AAC-SELFCHECK: ") ||
                 line.startsWith("AUDIO-PACING: ") || line.startsWith("AV-CLOCK: ") ||
                 line.startsWith("AUDIO: 发包 ") ||

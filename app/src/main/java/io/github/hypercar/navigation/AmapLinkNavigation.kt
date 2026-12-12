@@ -109,8 +109,10 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
                 val previous = cue
                 val segmentChanged = currentPath != null && path != null &&
                     (path != currentPath || segment != null && currentSegment != null && segment != currentSegment)
-                if (distance != null && (carPlusStartedAt == null || now - fullGuidanceAt !in 0..GUIDANCE_MAX_AGE_MS ||
-                        path != null && currentPath != null && path != currentPath)) {
+                // A partial turn also advances currentPath below. Retire the previous
+                // trip now so the next complete sample must establish a new epoch.
+                if (path != null && currentPath != null && path != currentPath) carPlusStartedAt = null
+                if (distance != null && (carPlusStartedAt == null || now - fullGuidanceAt !in 0..GUIDANCE_MAX_AGE_MS)) {
                     carPlusEpoch++
                     carPlusStartedAt = now
                 }

@@ -82,11 +82,18 @@ class Iap2EndpointGeneration internal constructor(
     internal val rfcommRegistration: Long = 0,
     private val publisher: () -> Boolean = { true },
     private val parent: Iap2EndpointGeneration? = null,
+    private val pairingRecovery: java.util.concurrent.atomic.AtomicBoolean = parent?.pairingRecovery ?: java.util.concurrent.atomic.AtomicBoolean(),
     private val firstPairCurrent: () -> Boolean = { true },
     private val current: () -> Boolean = { true },
 ) {
     @Volatile private var retired = false
     @Volatile private var wildlanderPeer: String? = null
+    @Volatile private var verifiedMfiKey: java.security.PublicKey? = null
+    internal fun confirmMfi(key: java.security.PublicKey) { verifiedMfiKey = key }
+    internal fun mfiKey(): java.security.PublicKey? =
+        if (canPublish) verifiedMfiKey ?: parent?.mfiKey() else null
+    internal fun claimPairingRecovery(): Boolean =
+        canPublish && pairingRecovery.compareAndSet(false, true)
     internal val isCurrent: Boolean get() = !retired && current()
     internal val canPublish: Boolean get() = isCurrent && publisher()
     internal fun isFirstPairTargetCurrent(): Boolean = firstPairCurrent() && parent?.isFirstPairTargetCurrent() != false
@@ -193,9 +200,19 @@ class Iap2Coordinator(
     )
 
     val isRunning: Boolean get() = bluetooth?.isRunning == true
+    internal val activeRegistration: Long? get() = bluetooth?.activeRegistration
+    internal val endedRegistration: Long? get() = bluetooth?.endedRegistration
     val activePeerAddress: String? get() = bluetooth?.activePeerAddress
     val isSessionActive: Boolean get() = bluetooth?.isSessionActive == true
     val isListening: Boolean get() = bluetooth?.isListening == true
+    internal fun discoveryListenerCheck(enqueueDiagnostic: (String) -> Unit): () -> Boolean {
+        val gate = CarPlayDiscoveryGate(enqueueDiagnostic)
+        return {
+            val bt = bluetooth
+            bt != null && bt.discoveryReady(gate) && bluetooth === bt
+        }
+    }
+
     val rfcommAccepting: Boolean get() = bluetooth?.rfcommAccepting == true
 
     /** 本次启动以来成功建过几轮 iAP2 会话（0 = 车机一次都没连进来）。 */

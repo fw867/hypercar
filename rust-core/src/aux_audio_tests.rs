@@ -17,6 +17,7 @@ impl SocketProvider for Factory {
     }
 }
 struct Fixture {
+    ring: watch::Sender<i64>,
     media: tokio::sync::watch::Receiver<crate::udp_keepalive::MediaState>,
     controller:Controller,input:Arc<Input>,peer:TcpStream,data:UdpSocket,sync:UdpSocket,
     commands:mpsc::UnboundedReceiver<&'static str>,fallback:mpsc::UnboundedReceiver<crate::engine::SourceEvent>,
@@ -79,7 +80,7 @@ impl Fixture {
         let kinds = crate::airplay::independent_audio_kinds(&params, &info);
         let realtime_media_rebuild = crate::airplay::supports_realtime_media_rebuild(&params, &info, params.desktop_receiver);
         let calls = crate::call_audio::formats(&info).next().is_some();
-        if calls { control.buffered_ownership.publish(true); }
+        if calls || super::ringtone::supported(&info) { control.buffered_ownership.publish(true); }
         let factory=Arc::new(Factory { receive: params.microphone_probe.is_some() || calls });
         let pipeline = params.pipeline.clone();
         let box_navigation = input.box_navigation && kinds.contains(&Kind::Navigation);
@@ -133,8 +134,10 @@ impl Fixture {
         }});
         let shutdown = Arc::new(crate::shutdown::EngineShutdown::new());
         let mut controller=Controller::spawn(session,input.clone(),command_tx.clone(),fallback_tx,shutdown.clone());
+        let (ring, state) = watch::channel(0);
+        controller.arm_ringtone(command_tx.clone(), state);
         if calls { controller.arm_calls(command_tx); }
-        Self{media,controller,input,peer,data:UdpSocket::bind("127.0.0.1:0").await.unwrap(),sync:UdpSocket::bind("127.0.0.1:0").await.unwrap(),commands,fallback,command_task,buffer:Vec::new(),order:Vec::new(),received:VecDeque::new(),shutdown,installed_rate}
+        Self{ring,media,controller,input,peer,data:UdpSocket::bind("127.0.0.1:0").await.unwrap(),sync:UdpSocket::bind("127.0.0.1:0").await.unwrap(),commands,fallback,command_task,buffer:Vec::new(),order:Vec::new(),received:VecDeque::new(),shutdown,installed_rate}
     }
     async fn request(&mut self,expected:&str)->(RtspMessage,Value){
         let message=tokio::time::timeout(Duration::from_secs(3),async {loop {
@@ -191,6 +194,97 @@ impl Fixture {
 }
 
 static CALL_AUDIO_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn ringing_fixture(mask: i64, bridge: bool) -> Fixture {
+    let mut f = Fixture::with_config(|params, info| {
+        params.call_audio_enabled = bridge;
+        let mut formats = info.get("audioFormats").unwrap().as_array().unwrap().clone();
+        if bridge { formats.push(telephony_formats_row()); }
+        formats.push(Value::dict(vec![("type", Value::int(100)), ("audioType", Value::str("alert")),
+            ("audioOutputFormats", Value::int(mask))]));
+        *info = Value::dict(vec![("audioFormats", Value::array(formats))]);
+    }).await;
+    f.ring.send(1).unwrap();
+    let (pause, _) = f.request("teardown:100").await;
+    assert_eq!(f.commands.recv().await, Some("pause"));
+    f.ack(&pause, None).await;
+    f
+}
+
+#[tokio::test]
+async fn ringtone_is_output_only_and_restores_media_once_after_scoped_ack() {
+    for (mask, frames) in [(1 << 30, 960), (1 << 15, 352), (1 << 11, 352)] {
+        let mut f = ringing_fixture(mask, false).await;
+        let (request, setup) = f.request("setup:100:alert").await;
+        let row = &setup.get("streams").unwrap().as_array().unwrap()[0];
+        assert_eq!(row.get("audioFormat").unwrap().as_int(), Some(mask));
+        assert!(row.get("dataPort").is_none() && row.get("audioInputFormats").is_none());
+        f.setup_reply(&request, &setup).await;
+        let mut data = [0u8; 2048];
+        let mut first = None;
+        for _ in 0..2 {
+            let n = tokio::time::timeout(Duration::from_secs(1), f.data.recv(&mut data)).await.unwrap().unwrap();
+            assert!(n > 36);
+            assert_eq!(data[1] & 127, 100);
+            let ts = u32::from_be_bytes(data[4..8].try_into().unwrap());
+            if let Some(prev) = first {
+                // A real scheduler stall can skip complete packets. Only the first
+                // packet after a gap may carry a discontinuity marker.
+                let delta = ts.wrapping_sub(prev);
+                assert!(delta >= frames && delta % frames == 0);
+                assert_eq!(data[1] & 128 != 0, delta > frames);
+            }
+            first = Some(ts);
+        }
+        f.ring.send(0).unwrap();
+        let (close, cleanup) = f.request("teardown:100").await;
+        assert_eq!(cleanup.get("streams").unwrap().as_array().unwrap()[0].get("streamConnectionID").unwrap().as_int(),
+            row.get("streamConnectionID").unwrap().as_int());
+        assert!(f.commands.try_recv().is_err());
+        f.ack(&close, None).await;
+        let (restore, body) = f.request("setup:100:media").await;
+        f.setup_reply(&restore, &body).await;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("install"));
+        f.stopped().await;
+    }
+}
+
+#[tokio::test]
+async fn ringtone_clean_refusal_restores_media_without_tearing_down_an_absent_stream() {
+    let mut f = ringing_fixture(1 << 30, false).await;
+    let (setup, _) = f.request("setup:100:alert").await;
+    f.reject(&setup, 451).await;
+    let (restore, body) = f.request("setup:100:media").await;
+    f.setup_reply(&restore, &body).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("install"));
+    f.ring.send(0).unwrap();
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn ringtone_answer_during_setup_ignores_late_ack_and_hands_slot_to_telephony() {
+    let _guard = CALL_AUDIO_TESTS.lock().await;
+    let mut f = ringing_fixture(1 << 30, true).await;
+    let token = call_audio_token().await;
+    let (setup, body) = f.request("setup:100:alert").await;
+    f.ring.send(-1).unwrap();
+    let (close, _) = f.request("teardown:100").await;
+    let (offered, phone) = tokio::net::UnixStream::pair().unwrap();
+    assert!(crate::call_audio::offer(token, 1, 24_000, offered.into_std().unwrap()));
+    f.setup_reply(&setup, &body).await;
+    f.ack(&close, None).await;
+    let (call, _) = f.request("setup:100:telephony").await;
+    assert!(f.commands.try_recv().is_err());
+    assert!(f.data.try_recv(&mut [0u8; 2048]).is_err());
+    drop(phone);
+    f.reject(&call, 500).await;
+    let (close, _) = f.request("teardown:100").await;
+    f.ack(&close, None).await;
+    let (restore, body) = f.request("setup:100:media").await;
+    f.setup_reply(&restore, &body).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("install"));
+    f.stopped().await;
+}
 
 fn telephony_formats_row() -> Value {
     Value::dict(vec![("type", Value::int(100)), ("audioType", Value::str("telephony")),

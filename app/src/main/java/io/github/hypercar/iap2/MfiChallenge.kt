@@ -5,5 +5,6 @@ class MfiAccessoryProof internal constructor(
     internal val challengeSize: Int,
     internal val signatureSize: Int? = null,
     internal val algorithm: String? = null,
+    internal val publicKey: java.security.PublicKey? = null,
     internal val verify: (ByteArray, ByteArray) -> Unit,
 )

@@ -63,6 +63,14 @@ class Iap2InCallService : InCallService() {
         publish(callChanged = true)
     }
 
+    override fun onSilenceRinger() {
+        if (active === this) {
+            silenced.value = entries.mapNotNull { (call, entry) ->
+                entry.id.takeIf { call.stateOf() == Iap2CallState.RINGING }
+            }.toSet()
+        }
+    }
+
     override fun onCallRemoved(call: Call) {
         val removed = entries.remove(call)
         removed?.let { call.unregisterCallback(it.callback) }
@@ -211,6 +219,8 @@ class Iap2InCallService : InCallService() {
         @Volatile private var active: Iap2InCallService? = null
         private val reports = MutableStateFlow<List<Iap2CallReport>?>(null)
         internal val callReports = reports.asStateFlow()
+        private val silenced = MutableStateFlow(emptySet<String>())
+        internal val ringerSilenced = silenced.asStateFlow()
         internal fun callEpoch(): Any? = active?.dtmfCallScope
         @Volatile private var confirmedIdleAt: Long? = null
         private var lastDialAt: Long? = null

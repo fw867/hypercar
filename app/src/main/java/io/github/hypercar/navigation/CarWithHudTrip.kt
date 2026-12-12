@@ -1,5 +1,7 @@
 package io.github.hypercar.navigation
 
+internal const val CAR_PLUS_EARLY_MS = 1_000L
+
 /** Joins real Link trip metadata to the current CarLife turn; never invents trip totals. */
 internal class CarWithHudTrip {
     private class Match(val source: NavigationCue, val sourceAt: Long, val linkRoute: Long,
@@ -34,7 +36,7 @@ internal class CarWithHudTrip {
         val remaining = link?.remainingDistanceMeters
         if (source.state != 1 || sourceRoute == null || source.maneuver == null || linkRoute == null ||
             link.state != 1 || linkAt == null || now - linkAt !in 0..JUNCTION_SAMPLE_MAX_AGE_MS ||
-            linkAt < routeStartedAt && !(carPlus && linkBinding != null && routeStartedAt - linkBinding in 0..1_000L) ||
+            linkAt < routeStartedAt && !(carPlus && linkBinding != null && routeStartedAt - linkBinding in 0..CAR_PLUS_EARLY_MS) ||
             linkDistance == null || remaining == null || remaining !in linkDistance..0xffff_ffffL ||
             link.estimatedArrivalEpochSeconds?.let { it > 0 } != true) {
             clear()

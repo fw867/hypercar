@@ -23,6 +23,53 @@ pub(crate) fn accept_timestamp(last: &mut Option<Instant>, at: Instant) -> bool 
 const LIMITED_ELEMENTS: [&str; 5] =
     ["softKeyboard", "softPhoneKeypad", "nonMusicLists", "musicLists", "japanMaps"];
 
+fn flag(value: &Value) -> Option<bool> {
+    value.as_bool().or_else(|| match value.as_int()? {
+        0 => Some(false), 1 => Some(true), _ => None,
+    })
+}
+
+pub(crate) fn initial_night(info: &Value) -> Option<bool> {
+    flag(info.get("nightMode")?)
+}
+
+const VEHICLE_FIELDS: [&str; 2] = ["ElectronicTollCollection", "NavigationAidedDriving"];
+
+// R14G17 sends params.vehicleInformation, with an active flag per feature.
+// Ignore unknown extensions and never forward the raw vehicle dictionary.
+pub(crate) fn vehicle_flags(value: &Value) -> Option<[Option<bool>; 2]> {
+    let info = field(value, "vehicleInformation")?;
+    info.as_dict()?;
+    let mut flags = [None; 2];
+    for (i, key) in VEHICLE_FIELDS.iter().enumerate() {
+        if let Some(feature) = info.get(key) {
+            flags[i] = Some(flag(feature.get("active")?)?);
+        }
+    }
+    Some(flags)
+}
+
+#[derive(Default)]
+pub(crate) struct VehicleUpdates {
+    // The event and control readers can deliver partial updates out of order.
+    last: [Option<Instant>; 2],
+}
+
+impl VehicleUpdates {
+    pub(crate) fn update(&mut self, value: &Value, at: Instant) -> Option<Json> {
+        let flags = vehicle_flags(value)?;
+        let mut payload = json!({});
+        for (i, active) in flags.into_iter().enumerate() {
+            if let Some(active) = active {
+                if accept_timestamp(&mut self.last[i], at) {
+                    payload[VEHICLE_FIELDS[i]] = Json::Bool(active);
+                }
+            }
+        }
+        (!payload.as_object()?.is_empty()).then_some(payload)
+    }
+}
+
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.get("params").and_then(|params| params.get(key)).or_else(|| value.get(key))
 }
@@ -145,18 +192,23 @@ impl FocusSession {
 
 pub(crate) struct LimitedUi {
     elements: Vec<&'static str>,
+    last: Option<Instant>,
 }
 
 impl LimitedUi {
     pub(crate) fn from_info(info: &Value) -> Self {
-        Self { elements: elements(info.get("limitedUIElements")) }
+        Self { elements: elements(info.get("limitedUIElements")), last: None }
+    }
+
+    pub(crate) fn update_at(&mut self, value: &Value, at: Instant) -> Option<Json> {
+        if self.last.is_some_and(|last| at < last) { return None; }
+        let value = self.update(value)?;
+        self.last = Some(at);
+        Some(value)
     }
 
     pub(crate) fn update(&mut self, value: &Value) -> Option<Json> {
-        let flag = field(value, "limitedUI")?;
-        let enabled = flag.as_bool().or_else(|| match flag.as_int()? {
-            0 => Some(false), 1 => Some(true), _ => None,
-        })?;
+        let enabled = flag(field(value, "limitedUI")?)?;
         if let Some(list) = field(value, "limitedUIElements") {
             list.as_array()?;
             self.elements = elements(Some(list));
@@ -304,6 +356,33 @@ mod tests {
     }
 
     #[test]
+    fn initial_night_preserves_unknown_and_explicit_day() {
+        assert_eq!(initial_night(&Value::dict(vec![])), None);
+        for (value, expected) in [(Value::bool(true), Some(true)), (Value::int(0), Some(false)),
+            (Value::int(2), None), (Value::str("1"), None)] {
+            assert_eq!(initial_night(&Value::dict(vec![("nightMode", value)])), expected);
+        }
+    }
+
+    #[test]
+    fn vehicle_initial_and_partial_updates_are_ordered_per_feature() {
+        let feature = |active| Value::dict(vec![("active", Value::bool(active))]);
+        let info = |fields| Value::dict(vec![("vehicleInformation", Value::dict(fields))]);
+        let early = Instant::now();
+        let later = early + std::time::Duration::from_millis(1);
+        let mut vehicle = VehicleUpdates::default();
+        let first = info(vec![("ElectronicTollCollection", feature(true)), ("other", Value::str("private"))]);
+        assert_eq!(vehicle.update(&first, early), Some(json!({"ElectronicTollCollection":true})));
+        let command = Value::dict(vec![("params", info(vec![("ElectronicTollCollection", feature(false))]))]);
+        assert_eq!(vehicle.update(&command, later), Some(json!({"ElectronicTollCollection":false})));
+        let delayed = info(vec![("ElectronicTollCollection", feature(true)), ("NavigationAidedDriving", feature(true))]);
+        assert_eq!(vehicle.update(&delayed, early), Some(json!({"NavigationAidedDriving":true})));
+        assert!(vehicle.update(&first, early).is_none());
+        assert!(vehicle.update(&info(vec![("other", feature(true))]), later).is_none());
+        assert!(vehicle_flags(&info(vec![("ElectronicTollCollection", Value::dict(vec![]))])).is_none());
+    }
+
+    #[test]
     fn limit_toggle_preserves_declaration_and_malformed_update_is_atomic() {
         let info = Value::dict(vec![("limitedUIElements", Value::array(vec![Value::str("musicLists")]))]);
         let mut ui = LimitedUi::from_info(&info);
@@ -315,6 +394,11 @@ mod tests {
         assert!(ui.update(&command(2, Some(Value::array(vec![])))).is_none());
         assert_eq!(ui.update(&command(1, None)).unwrap(), json!({"limitedUI":true,"limitedUIElements":["musicLists"]}));
         assert_eq!(ui.update(&command(0, None)).unwrap()["limitedUI"], false);
+        let early = Instant::now();
+        let later = early + std::time::Duration::from_millis(1);
+        assert!(ui.update_at(&command(1, None), later).is_some());
+        assert!(ui.update_at(&command(0, Some(Value::array(vec![]))), early).is_none());
+        assert_eq!(ui.update_at(&command(0, None), later).unwrap()["limitedUIElements"], json!(["musicLists"]));
     }
 
     #[test]

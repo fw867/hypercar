@@ -42,7 +42,11 @@ BMW ID8.5 的 CarWith 在最近一次路口匹配后的 30 秒内，允许对已
 
 DiPlay 通过 iAP2 组件 42 订阅导航，可从 `0x5202` 和 `0x5201` 解析出转向和路口距离。Beam Pro 上可以验证这一接收过程，实体 HUD 的显示还取决于车端输出服务。
 
-DiPlay 在认证后的 `/info` 中声明自己的 type 111 副屏 UUID。若该屏的 `initialURL` 已选择 `maps:/car/instrumentcluster/map`，自绘或 CarWith 的高德画面就绪后即可建流，无需等到发起导航。其他页面按车机对该 UUID 的 `showUI` 或 `stopUI` 处理。
+DiPlay 在认证后的 `/info` 中声明自己的 type 111 副屏 UUID。若该屏的 `initialURL` 已选择 `maps:/car/instrumentcluster/map`，自绘、CarWith 或 Car+ 的高德画面就绪后即可建流，无需等到发起导航。其他页面按车机对该 UUID 的 `showUI` 或 `stopUI` 处理。
+
+OPPO / 真我 Car+ 的仪表地图需要在连接前授权 Shizuku。只从本轮 `com.oplus.ocar` 创建的虚拟屏中选择唯一符合条件的高德 `UcarMapActivity` 窗口。取图前后核对屏幕身份和窗口，只读取高德 UID 的图层。Car+ 按地图中心取图，不套用小米全屏导航的左侧面板估算。没有可用画面时仍可独立发送结构化导航。
+
+排查时先看 `CLUSTER: /info` 中的 `type111_ids` 和 `peer_enabled`。若车机已提供并允许副屏，再看 `CARWITH-MAP` 中的 `provider=Car+` 和画面尺寸。等待期间的 `no_virtual_display` 表示未发现符合条件的 Car+ 虚拟屏，`unverified_owner` 表示无法确认独立归属，`no_unique_amap_window` 表示没有唯一可用的高德窗口。
 
 `type 111` 共用首帧流程。协商 `altScreen`、唯一确认仪表目标且本轮已发出地图建议时，App 可以先申请流，在有效的 `SETUP 200` 后等待 `showUI`。500 毫秒后仍未收到才发送探针首帧。提前获得选屏授权时直接发送正式地图，探针后收到 `showUI` 时沿用已分配的流和编码器。车机通过 `stopUI` 结束仪表显示。
 

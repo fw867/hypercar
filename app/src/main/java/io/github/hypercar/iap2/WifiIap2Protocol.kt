@@ -157,6 +157,8 @@ internal class WifiIap2Protocol(
     private var pendingCallCommandIngressStart = 0L
     private var destinationReceiveEnabled = true // Preserve peers that never declare a receive list.
     private val destinationFragments = ControlPrefixDeadlines()
+    @Volatile var verifiedMfiKey: java.security.PublicKey? = null
+        private set
     private var authenticated = false
     private val hudReplayHistory = HudReplayHistory()
     private val receiverTripCache = if (profileId in setOf("bmw_id85", "bmw_id6", "bmw_id9"))
@@ -306,6 +308,7 @@ internal class WifiIap2Protocol(
             destinationFragments.clear()
             hudStopFragments.clear()
             holdHudFirstWrite = false
+            verifiedMfiKey = null
             authenticated = false
             subscriptions.reset()
             navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
@@ -811,6 +814,7 @@ internal class WifiIap2Protocol(
         log("AUTH AA03 signature=verified elapsedSinceSubmitMs=${now - proof.submittedAt}")
         send(0xaa05)
         if (failed) return
+        verifiedMfiKey = proof.verifier.publicKey
         authenticated = true
         // A 1D01 already in this ingress batch cannot answer a 1D00 we have yet to send.
         phase = "POST_AUTH"

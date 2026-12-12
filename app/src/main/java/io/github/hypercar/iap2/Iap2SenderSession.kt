@@ -1394,6 +1394,7 @@ class Iap2SenderSession internal constructor(
             log("MGU-AUTH: AA03 ${Mfi3AccessoryVerifier.failureFields(error, "challenge_signature")} result=rejected $signatureFields elapsedSinceSubmitMs=$elapsed")
             rejectMfi(error)
         }
+        endpointGeneration.confirmMfi(key)
         log("MGU-AUTH: AA03 signature=verified $signatureFields elapsedSinceSubmitMs=$elapsed")
         send(Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED)
     }
@@ -1443,6 +1444,7 @@ class Iap2SenderSession internal constructor(
                 log("iap2 rx=0xaa03 ${Mfi3AccessoryVerifier.failureFields(error, "challenge_signature")} result=rejected $signatureFields elapsedSinceSubmitMs=$elapsed")
                 rejectMfi(error)
             }
+            verifier.publicKey?.let(endpointGeneration::confirmMfi)
             log("iap2 rx=0xaa03 signature=verified $signatureFields elapsedSinceSubmitMs=$elapsed")
             ensureActive("MFi 响应接收后")
             channel.commitMfi { MfiLengthMemory.recordSuccess(context, receiverKey, challenge.size) }

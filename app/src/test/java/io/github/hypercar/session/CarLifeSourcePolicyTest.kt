@@ -6,9 +6,11 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
-    @Test fun onlyXiaomiCarWithCanOfferItsPrivateInstrumentMap() {
+    @Test fun onlyNativeCarWithAndCarPlusCanOfferTheirPrivateInstrumentMap() {
         assertTrue(CarLifeSourcePolicy.allowsInstrumentMap("carwith", CarWithSourceProvider.Xiaomi))
-        assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("carwith", CarWithSourceProvider.Oppo))
+        assertTrue(CarLifeSourcePolicy.allowsInstrumentMap("carwith", CarWithSourceProvider.Oppo))
+        assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("system_carlife", CarWithSourceProvider.Oppo))
+        assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("car_ui", CarWithSourceProvider.Oppo))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("carwith", null))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("system_carlife", CarWithSourceProvider.Xiaomi))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("car_ui", CarWithSourceProvider.Xiaomi))

@@ -199,7 +199,16 @@ class Iap2Bluetooth internal constructor(
     // EOF can leave an accepted route usable. A later admission retires the old producer.
     private var previousSession: RfcommTransport<BluetoothSocket>? = null
     private val sessions = Iap2SessionGate()
-    fun diagnosticSummary(): String = diagnosticSummary(acceptWorker)
+    fun diagnosticSummary(): String = diagnosticSummary(acceptWorker) + synchronized(markerLock) {
+        CarPlayBluetoothMarker.forProfile(profileId).joinToString("") { service ->
+            val marker = carPlayMarkers[service]
+            val stats = marker?.registrationDiagnostics
+            val name = service.name.lowercase()
+            " ${name}_registered=${marker?.isRegistered == true} ${name}_registrations=${stats?.registrations ?: 0}" +
+                " ${name}_register_failures=${stats?.registerFailures ?: 0} ${name}_accept_failures=${stats?.acceptFailures ?: 0}" +
+                " ${name}_last_recovery_ms=${stats?.lastRecoveryMs ?: "none"}"
+        }
+    }
 
     private fun diagnosticSummary(worker: AcceptWorker?): String {
         val now = SystemClock.elapsedRealtime()
@@ -367,11 +376,30 @@ class Iap2Bluetooth internal constructor(
     val isRunning: Boolean get() = running
 
     /** 当前是否有会话在跑（上层诊断用）。 */
+    internal val activeRegistration: Long? get() = rfcomm.session.get()?.registration
+    internal val endedRegistration: Long? get() = synchronized(this) {
+        previousSession?.takeIf { it.endedByIo && rfcomm.session.get() == null }?.registration
+    }
     val activePeerAddress: String?
         get() = rfcomm.session.get()?.let { runCatching { safeAddress(it.socket.remoteDevice) }.getOrNull() }
 
     val isSessionActive: Boolean get() = sessionOwner.get() != null
     val isListening: Boolean get() = running && acceptWorker?.listener?.isRegistered == true
+
+    internal fun discoveryReady(gate: CarPlayDiscoveryGate): Boolean {
+        if (!CarPlayBluetoothMarker.usesDiscoveryMarker(profileId)) return isListening
+        return synchronized(markerLock) {
+            val worker = acceptWorker
+            val registration = worker?.listener?.takeIf { it.isRegistered }?.diagnostics
+            gate.ready(
+                registration,
+                discovery = carPlayMarkers[CarPlayBluetoothMarker.Service.DISCOVERY]?.isRegistered == true,
+                phone = carPlayMarkers[CarPlayBluetoothMarker.Service.PHONE]?.isRegistered == true,
+                now = SystemClock.elapsedRealtime(),
+            ) && worker === acceptWorker && isListening
+        }
+    }
+
     val rfcommAccepting: Boolean get() = acceptWorker?.let {
         it.listener.isRegistered && it.thread.isAlive && sessions.inboundTicket() != null
     } == true

@@ -11,6 +11,7 @@ internal class RecoveringListener<S : Closeable, C : Closeable>(
     private val accept: (S) -> C,
     private val onFailure: (FailureStage, IOException) -> Unit,
     private val awaitRetry: () -> Unit,
+    private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000 },
     private val onRegistered: () -> Unit = {},
 ) : Closeable {
     enum class FailureStage { REGISTER, ACCEPT }
@@ -20,11 +21,13 @@ internal class RecoveringListener<S : Closeable, C : Closeable>(
         val registerFailures: Int = 0,
         val acceptFailures: Int = 0,
         val lastFailure: FailureStage? = null,
+        val lastRecoveryMs: Long? = null,
     )
 
     // Only the accept worker updates these counters. Readers get one immutable snapshot.
     @Volatile var diagnostics = Diagnostics()
         private set
+    private var failedSince: Long? = null
     @Volatile private var stopped = false
     private val socket = AtomicReference<S?>(null)
     val isRegistered: Boolean get() = active() && socket.get() != null
@@ -38,7 +41,11 @@ internal class RecoveringListener<S : Closeable, C : Closeable>(
                     if (!active()) { runCatching { created.close() }; return null }
                     if (socket.compareAndSet(null, created)) {
                         if (!active()) { close(); return null }
-                        diagnostics = diagnostics.copy(registrations = diagnostics.registrations + 1)
+                        diagnostics = diagnostics.copy(
+                            registrations = diagnostics.registrations + 1,
+                            lastRecoveryMs = failedSince?.let { nowMillis() - it },
+                        )
+                        failedSince = null
                         onRegistered()
                     } else runCatching { created.close() }
                     socket.get()
@@ -51,6 +58,7 @@ internal class RecoveringListener<S : Closeable, C : Closeable>(
             } catch (error: IOException) {
                 socket.getAndSet(null)?.let { runCatching { it.close() } }
                 if (!active()) return null
+                if (failedSince == null) failedSince = nowMillis()
                 diagnostics = when (stage) {
                     FailureStage.REGISTER -> diagnostics.copy(registerFailures = diagnostics.registerFailures + 1, lastFailure = stage)
                     FailureStage.ACCEPT -> diagnostics.copy(acceptFailures = diagnostics.acceptFailures + 1, lastFailure = stage)

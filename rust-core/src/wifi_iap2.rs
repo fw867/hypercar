@@ -684,7 +684,8 @@ async fn run_control_ingress(
             let kind=command.get("type").and_then(Value::as_str).unwrap_or("unknown");
             // updateViewArea is applied once by the RTSP reader on either socket.
             if matches!(kind, "showUI" | "stopUI" | "setLimitedUI" | "accessoryGiveFocus" | "accessoryAcquireFocus" |
-                "forceKeyFrame" | "requestUI" | "changeUIContext" | "setNightMode" | "uiAppearanceUpdate" | "mapAppearanceUpdate") {
+                "forceKeyFrame" | "requestUI" | "changeUIContext" | "setNightMode" | "uiAppearanceUpdate" | "mapAppearanceUpdate" |
+                "updateVehicleInformation") {
                 if message.received_at >= ui_since { ui(message); }
                 continue;
             }
@@ -1514,10 +1515,12 @@ pub(crate) mod tests {
         let (to_dispatch, mut ui) = mpsc::unbounded_channel();
         let receiver = tokio::spawn(run_control_ingress(requests, 1, Arc::new(Notify::new()), std::time::Instant::now(), || true,
             |_| panic!("unexpected iAP"), move |message| { to_dispatch.send(message).unwrap(); }));
-        let expected = ["setLimitedUI","showUI","forceKeyFrame","stopUI","accessoryGiveFocus","accessoryAcquireFocus","requestUI","setNightMode","uiAppearanceUpdate","mapAppearanceUpdate"];
+        let expected = ["setLimitedUI","showUI","forceKeyFrame","stopUI","accessoryGiveFocus","accessoryAcquireFocus","requestUI","setNightMode","updateVehicleInformation","uiAppearanceUpdate","mapAppearanceUpdate"];
         for (seq, kind) in expected.iter().enumerate() {
             let body = bplist::encode(&Value::dict(vec![("type", Value::str(kind)),("params",Value::dict(vec![
                 ("uuid",Value::str("target")), ("nightMode",Value::bool(true)), ("limitedUI", Value::bool(true)),
+                ("vehicleInformation", Value::dict(vec![("ElectronicTollCollection",
+                    Value::dict(vec![("active", Value::bool(false))]))])),
                 ("appearanceMode", Value::int(1)), ("appearanceSetting", Value::int(0))
             ]))]));
             peer.write_all(format!("POST /command RTSP/1.0\r\nCSeq: {seq}\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();

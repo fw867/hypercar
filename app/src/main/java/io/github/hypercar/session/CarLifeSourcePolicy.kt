@@ -11,7 +11,7 @@ import io.github.hypercar.settings.SettingsStore
 internal object CarLifeSourcePolicy {
     fun isGateway(source: String) = source == "carwith" || source == "system_carlife"
     fun allowsInstrumentMap(source: String, provider: CarWithSourceProvider?) =
-        source == "carwith" && provider == CarWithSourceProvider.Xiaomi
+        source == "carwith" && (provider == CarWithSourceProvider.Xiaomi || provider == CarWithSourceProvider.Oppo)
 
     fun allowsLinkTrip(source: String) = isGateway(source)
     fun canPrepareBmwInbound(source: String, profile: HeadUnitProfile, peer: String?): Boolean =

@@ -380,11 +380,8 @@ impl Codec {
         match self { Self::Opus => kind.format(), Self::Eld => 1_i64 << 32, Self::SpeechPcm => 1 << 6 }
     }
     fn declared_mask(info: &Value, kind: Kind) -> i64 {
-        let Some(formats) = info.get("audioFormats").and_then(Value::as_array) else { return 0; };
-        formats.iter().filter(|row|
-            row.get("type").and_then(Value::as_int) == Some(kind.stream_type()) &&
-            row.get("audioType").and_then(Value::as_str) == Some(kind.label()))
-            .filter_map(|row| row.get("audioOutputFormats")?.as_int().filter(|bits| *bits >= 0))
+        crate::audio_formats::rows(info, kind.stream_type(), kind.label())
+            .filter_map(|(_, row)| row.get("audioOutputFormats")?.as_int().filter(|bits| *bits >= 0))
             .fold(0, |mask, bits| mask | bits)
     }
 
@@ -457,14 +454,18 @@ fn check_status(v:&Value)->Result<(),String>{
     match v.get("status"){None|Some(Value::Int(0))=>Ok(()),_=>Err("invalid/rejected stream business status".into())}
 }
 fn response(reply:&RtspMessage,kind:Kind,codec:Codec,id:i64)->Result<(u16,Option<u16>),String> {
+    output_response(reply, kind.stream_type(), kind.label(), codec.mask(kind), id)
+}
+pub(crate) fn output_response(reply: &RtspMessage, stream_type: i64, role: &str, mask: i64, id: i64)
+    -> Result<(u16, Option<u16>), String> {
     ack(reply)?;
     let value=bplist::parse(&reply.body).map_err(|e|format!("invalid SETUP plist: {e:?}"))?;
-    let stream=crate::screen_session::setup_stream::select(&value,kind.stream_type(),false)?;
+    let stream=crate::screen_session::setup_stream::select(&value,stream_type,false)?;
     check_status(stream)?;
-    for (field,expected) in [("streamConnectionID",id),("audioFormat",codec.mask(kind))] {
+    for (field,expected) in [("streamConnectionID",id),("audioFormat",mask)] {
         if let Some(actual)=stream.get(field){if actual.as_int()!=Some(expected){return Err(format!("SETUP {field} mismatch"));}}
     }
-    if let Some(actual)=stream.get("audioType"){if actual.as_str()!=Some(kind.label()){return Err("SETUP audioType mismatch".into());}}
+    if let Some(actual)=stream.get("audioType"){if actual.as_str()!=Some(role){return Err("SETUP audioType mismatch".into());}}
     let data=stream.get("dataPort").and_then(Value::as_int).filter(|n|(1..=65535).contains(n)).ok_or("SETUP missing/invalid dataPort")? as u16;
     let control=if let Some(port)=stream.get("controlPort") {
         match port.as_int(){Some(0)=>None,Some(n) if (1..=65535).contains(&n)=>Some(n as u16),_=>return Err("SETUP invalid controlPort".into())}

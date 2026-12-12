@@ -12,6 +12,7 @@ mod airplay;
 mod nbt;
 mod negotiation_cleanup;
 mod audio_out;
+mod audio_formats;
 mod audio_diagnostics;
 mod audio_levels;
 mod nav_media_diagnostics;
@@ -195,6 +196,7 @@ struct EngineHandle {
     abort: tokio::task::AbortHandle,
     /// 自绘界面投喂给引擎的视频帧 / 音频 PCM（nativePushVideoFrame / nativePushAudioPcm）
     source_tx: mpsc::UnboundedSender<engine::SourceEvent>,
+    ringtone: tokio::sync::watch::Sender<i64>,
     carwith_source: bool,
     carwith_source_owner: Option<u64>,
     /// 手机实际编码尺寸（触摸坐标目标）。与 /info 的 encoder_size 分开。
@@ -804,6 +806,12 @@ impl SocketProvider for JniSocketProvider {
         if bound { Ok(()) } else { Err(std::io::Error::other("session Wi-Fi bind failed")) }
     }
 
+    fn pairing_recovery_allowed(&self, begin: bool, wifi_id: u64) -> bool {
+        let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else { return false };
+        env.call_method(self.obj.as_obj(), "pairingRecoveryAllowed", "(ZJ)Z", &[jni::objects::JValue::Bool(begin as u8), (wifi_id as i64).into()])
+            .and_then(|value| value.z()).unwrap_or(false)
+    }
+
     fn open_tcp(&self, host: &str, port: u16, timeout_ms: u32) -> Option<TcpStream> {
         let fd = self.call_fd("openTcpFd", host, port, timeout_ms)?;
         unsafe {
@@ -1084,6 +1092,8 @@ fn native_start_impl(
     });
 
     let (source_tx, source_rx) = mpsc::unbounded_channel::<engine::SourceEvent>();
+    // A stop supersedes pending starts, even when the video source queue is backed up.
+    let (ringtone, ring_state) = tokio::sync::watch::channel(0i64);
     let carwith_source = cfg.carlife_source;
     let carwith_source_owner = carwith_source.then_some(cfg.carwith_source_owner);
     let carwith_touch_source = cfg.carlife_source.then(|| source_tx.clone());
@@ -1131,6 +1141,7 @@ fn native_start_impl(
             key_tx_engine,
             key_rx,
             source_rx,
+            ring_state,
             stop_run,
             touch_size_engine,
             engine_pipeline,
@@ -1156,6 +1167,7 @@ fn native_start_impl(
     // 发送端留在句柄里（触摸/按键通道 P1 起接给自绘 UI）
     // 发送端留在句柄里，供 nativePushVideoFrame / nativePushAudioPcm 投喂数据
     *ENGINE.lock() = Some(EngineHandle {
+        ringtone,
         receiver_audio_generation,
         voice_input,
         shutdown,
@@ -1419,6 +1431,18 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeRequest
     }) {
         JNI_TRUE
     } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSetCarRingtone(
+    _env: JNIEnv, _class: JClass, state: jlong,
+) -> jboolean {
+    ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested()
+        && h.ringtone.send_if_modified(|old| {
+            if *old == state { return false; }
+            *old = state;
+            true
+        })) as jboolean
 }
 
 #[no_mangle]

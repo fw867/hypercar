@@ -2,6 +2,10 @@
 
 本文对应 MGU-55 实车与盒子的成功连接。盒子代表手机内容源，作为 Wi-Fi STA 加入车机热点。固件里的手机侧 USB gadget 和车机侧 CarPlay 是两条路径。宝马原厂车机的分析另见[宝马车机固件](BMW-FIRMWARE-ANALYSIS.md)，iPhone 样本见[苹果手机 HCI 与网络抓包](IPHONE-HCI-CAPTURE.md)。
 
+## 音频用途匹配
+
+`xiap2` 的 `parseAudioFormats` 在 `0x20ad4` 读取 `audioType`，缺失时在 `0x20b00` 使用 `compatibility`。用途表位于 `0xc6d58`，查找函数 `0x18a1c` 比较流类型、字符串长度和内容。主用途查找点为 `0x2169c`，未命中才走 `0x218d0`、`0x21948`。按所选记录检查收发掩码后，`0x21858` 保存原用途，`0x1f7f8` 取出并传给 SETUP，`0x41998` 写入 `audioType`。HyperCar 的适用范围见[音频用途匹配](AUDIO.md#车机声明的音频用途)。
+
 ## 样本与定位
 
 | 资料 | 可复核范围 |
@@ -71,6 +75,16 @@ Bonjour 路径为 `0x34cfc` Browse → `0x256d8` Resolve → `0x27dc4` GetAddrIn
 | 后续 | ACK 160，仍有 A101 | ACK 21，仍有 A101 |
 
 iAP2 累计 ACK 有时由后续业务包携带。MGU-55 样本分别出现 `0x5001` 获得 RTSP 200 后控制连接关闭、以及链接确认后仍关闭的情形。首个 H.264 IDR 已就绪的样本也可能在连接关闭前没有写出视频。RTSP 回执、iAP2 链路确认和业务处理各有独立证据，车机关闭原因仍待确认。
+
+## 已配对车机换钥与重配
+
+085004 二次上车日志第 347–374 行显示，盒子先执行 `pair-verify`、`pair find succ`、`pair-verify ok`，再发 `auth-setup`、SETUP 和 `get info`。该日志只覆盖正常重连。以下失败分支来自同一固件的静态分析。
+
+- `xiap2` 从车辆配置加载配对记录（`0x2bea4`）。`libxCoreUtils.so` 的客户端解密 M2 后按标识查钥（`0x8be34`，盒子回调 `0x25314`），随后执行 Ed25519 验签（`0x8bf3c`）。
+- `xiap2` 的验证交换返回错误（`0x2ba40–0x2ba48`）后，`0x2bfb8–0x2bfcc` 标记需要重配，调度状态 `0x20`，延迟 100 ms。`0x34e98 → 0x34f40–0x35024` 重建控制连接并启动 `pair-setup`。
+- `libxCoreUtils.so` 在 M6 验签通过后调用保存回调（`0x8e7e4 → 0x8e838`）。`xiap2` 在 `0x2b228` 写车辆配置，再调度 `pair-verify`。
+
+HyperCar 的[主线恢复流程](../rust-core/src/airplay.rs)只对已配对实车、结构完整且解密成功的 M2 签名不匹配启用。经[本轮蓝牙和热点校验](../app/src/main/java/io/github/hypercar/session/ReceiverKeyRecovery.kt)后，同一条 RFCOMM 最多允许一次换钥重配。新连接直接执行 Pair-Setup，以签名有效的 M6 标识和公钥验证本轮 Pair-Verify。车机可在重配时再次换钥。加密会话的 `/info` 若带 `pk`，须与新钥一致，早期已声明的 `pk` 也不能消失。待蓝牙和 Wi-Fi 的 MFi 身份一致且会话仍有效后才替换原凭证。日志 `pin pending` 表示仍在核对，`stage=pin_recovered` 表示本地凭证已更新。
 
 ## RTSP、资源与视频
 

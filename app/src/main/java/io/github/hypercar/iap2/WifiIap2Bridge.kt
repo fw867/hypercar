@@ -32,6 +32,9 @@ object WifiIap2Bridge {
     private val liveWheelSpeed = MutableStateFlow<Iap2WheelSpeed?>(null)
     val wheelSpeed = liveWheelSpeed.asStateFlow()
 
+    @Synchronized internal fun verifiedMfiKey(id: Long) =
+        active?.takeIf { it.id == id && !it.closed }?.verifiedMfiKey
+
     @Synchronized fun destinationTarget() = active?.takeUnless { it.closed }?.destinationTarget
 
     @Synchronized fun start(id: Long, deviceId: String, deviceName: String, profileId: String,
@@ -144,6 +147,7 @@ object WifiIap2Bridge {
         private val callControlEnabled = profileId == "bmw_id85" && HyperCarRepo.isBmwId85CallSession()
         private val sampleClassicProfiles = profileId == "bmw_id85" && deviceUuidProfileId == "bmw_id85"
         private val bmwNavigationReplay = callControlEnabled || profileId == "bmw_id6" || profileId == "bmw_id9"
+        val verifiedMfiKey get() = protocol.verifiedMfiKey
         private val protocol = WifiIap2Protocol(deviceId, { HyperCarRepo.log("WIFI-IAP#$id: $it") },
             navigationEnabled = { HyperCarRepo.hudNavigationAllowed },
             navigationCue = { io.github.hypercar.navigation.NavigationSources.snapshot() },

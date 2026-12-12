@@ -437,6 +437,10 @@ object SettingsStore {
     val systemCarLifeMode: Boolean get() = carSource == "system_carlife"
     val carLifeMode: Boolean get() = io.github.hypercar.session.CarLifeSourcePolicy.isGateway(carSource)
 
+    var carRingtone: Boolean
+        get() = p().getBoolean("car_ringtone", true)
+        set(value) = p().edit().putBoolean("car_ringtone", value).apply()
+
     var systemCarLifeCallAudio: Boolean
         get() = p().getBoolean("system_carlife_call_audio", false)
         set(value) = p().edit().putBoolean("system_carlife_call_audio", value).apply()

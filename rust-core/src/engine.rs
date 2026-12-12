@@ -300,6 +300,7 @@ pub async fn run_engine(
     key_tx: mpsc::UnboundedSender<crate::media_key::QueuedKey>,
     mut key_rx: mpsc::UnboundedReceiver<crate::media_key::QueuedKey>,
     mut source_rx: mpsc::UnboundedReceiver<SourceEvent>,
+    ring_state: tokio::sync::watch::Receiver<i64>,
     shutdown: Arc<crate::shutdown::EngineShutdown>,
     touch_size: Arc<Mutex<(u32, u32)>>,
     pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
@@ -722,6 +723,7 @@ pub async fn run_engine(
     // Requests share the encrypted control channel, with their own CSeq; feedback continues independently.
     let mut auxiliary=outcome.aux_audio.map(|session| {
         let mut controller = crate::aux_audio::Controller::spawn(session,auxiliary_input.clone(),main_audio_tx.clone(),fallback_audio_tx,shutdown.clone());
+        controller.arm_ringtone(main_audio_tx.clone(), ring_state);
         if call_audio_enabled { controller.arm_calls(main_audio_tx); }
         controller
     });
@@ -1691,6 +1693,7 @@ async fn audio_pump(
                         rtsp.unwrap_or(0), sender_id.map(|id| id.stream_id), out.as_ref().map(AudioOut::stream_type),
                         levels.take_report(),
                         crate::timing::monotonic_nanos()));
+                    if let Some(line) = out.as_mut().and_then(AudioOut::take_sent_pcm_report) { crate::media_log::offer(line); }
                     if let Some(line) = out.as_mut().and_then(AudioOut::take_aac_level_report) { crate::media_log::offer(line); }
                     let queue = crate::audio_clock::MediaQueue { generation: mixed_generation, rate: mix_rate, frames: media_mix.len()/2 };
                     if let Some((scope,snapshot))=out.as_ref().and_then(|sender|sender.clock_observation(paused,clock_source_epoch,clock_source_frames.total,queue)) {

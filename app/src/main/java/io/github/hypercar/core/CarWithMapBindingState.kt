@@ -1,5 +1,6 @@
 package io.github.hypercar.core
 
+import io.github.hypercar.session.CarWithSourceProvider
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.StampedLock
 
@@ -8,6 +9,7 @@ internal data class CarWithMapIdentity(
     val id: Int, val uniqueId: String, val name: String, val ownerUid: Int,
     val ownerPackage: String, val type: Int, val width: Int, val height: Int,
 ) {
+    val xiaomiParent get() = ownerPackage == CarWithSourceProvider.Xiaomi.packageName && name == ownerPackage
     fun wire() = arrayOf(id.toString(), uniqueId, name, ownerUid.toString(), ownerPackage,
         type.toString(), width.toString(), height.toString())
     companion object {
@@ -18,8 +20,14 @@ internal data class CarWithMapIdentity(
             val type = fields[5].toIntOrNull() ?: return null
             val w = fields[6].toIntOrNull() ?: return null
             val h = fields[7].toIntOrNull() ?: return null
-            if (id <= 0 || fields[1].isBlank() || fields[2] !in setOf("com.xiaomi.ucar.minimap", "com.miui.carlink") ||
-                fields[4] != "com.miui.carlink" || uid < 10000 || type != 5 ||
+            // Do not assume a fixed Car+ display name. The shell also verifies the unique
+            // owner UID and the AMap UCar window before and after each filtered read.
+            val validName = when (fields[4]) {
+                CarWithSourceProvider.Xiaomi.packageName -> fields[2] == "com.xiaomi.ucar.minimap" || fields[2] == fields[4]
+                CarWithSourceProvider.Oppo.packageName -> fields[2].isNotBlank()
+                else -> false
+            }
+            if (id <= 0 || fields[1].isBlank() || !validName || uid < 10000 || type != 5 ||
                 w !in 1..16384 || h !in 1..16384) return null
             return CarWithMapIdentity(id, fields[1], fields[2], uid, fields[4], type, w, h)
         }
@@ -30,12 +38,14 @@ internal data class CarWithMapObservation(
     val source: CarWithMapIdentity?, val focused: Boolean?, val parentId: String?,
 ) {
     companion object {
-        fun parse(fields: Array<String>?): CarWithMapObservation {
-            if (fields?.size == 2 && fields[0] == "focused" && fields[1].isNotBlank())
+        fun parse(fields: Array<String>?, provider: CarWithSourceProvider = CarWithSourceProvider.Xiaomi): CarWithMapObservation {
+            if (provider == CarWithSourceProvider.Xiaomi && fields?.size == 2 && fields[0] == "focused" && fields[1].isNotBlank())
                 return CarWithMapObservation(null, true, fields[1])
+            if (fields?.size == 2 && fields[0] == "away") return CarWithMapObservation(null, false, null)
             // Older shell services return just the capture identity.
             val source = CarWithMapIdentity.parse(if (fields?.size == 9) fields.copyOfRange(0, 8) else fields)
-            val parent = source?.takeIf { it.name == "com.miui.carlink" }?.uniqueId
+                ?.takeIf { it.ownerPackage == provider.packageName }
+            val parent = source?.takeIf { it.xiaomiParent || provider == CarWithSourceProvider.Oppo }?.uniqueId
             val focused = when (fields?.takeIf { it.size == 1 || it.size == 9 }?.last()) {
                 "focused" -> true.takeIf { parent != null }
                 "away" -> false

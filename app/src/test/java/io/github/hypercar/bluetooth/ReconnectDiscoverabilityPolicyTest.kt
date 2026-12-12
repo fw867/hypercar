@@ -1,6 +1,8 @@
 package io.github.hypercar.bluetooth
 
 import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.iap2.CarPlayDiscoveryGate
+import io.github.hypercar.iap2.RecoveringListener
 import io.github.hypercar.session.AclDiscoverabilityTicket
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancelAndJoin
@@ -13,6 +15,28 @@ class ReconnectDiscoverabilityPolicyTest {
     private val bmw = "AA:BB:CC:DD:EE:01"
     private val second = "AA:BB:CC:DD:EE:02"
     private val desktop = "AA:BB:CC:DD:EE:03"
+
+    @Test fun markerWaitDoesNotConsumeAnAclOrOpenAfterInboundSessionStarts() {
+        for (inbound in listOf(false, true)) {
+            val gate = CarPlayDiscoveryGate {}
+            val policy = ReconnectDiscoverabilityPolicy(immediatePreparation = true)
+            val primary = RecoveringListener.Diagnostics(registrations = 1)
+            val ticket = AclDiscoverabilityTicket(bmw, 0, bmw, "bmw_id85", 0)
+            ticket.assign(1)
+            fun poll(now: Long, phone: Boolean, started: Boolean): Boolean {
+                val ready = gate.ready(primary, discovery = true, phone = phone, now = now)
+                return policy.shouldAttempt(true, "wifi", ready, started, now,
+                    preparationKey = bmw.takeIf { ready },
+                    aclPreparationKey = bmw.takeIf { ready && ticket.pendingFor(1) },
+                    aclObservedAt = ticket.receivedAt, claimAclPreparation = { ticket.take(1) })
+            }
+            assertFalse(poll(0, phone = false, started = false))
+            assertTrue(ticket.pendingFor(1))
+            assertEquals(!inbound, poll(5_000, phone = true, started = inbound))
+            assertEquals(!inbound, ticket.takenBy(1))
+            assertFalse(poll(6_000, phone = true, started = false))
+        }
+    }
 
     private fun automaticKey(
         bonded: Map<String, String?>,

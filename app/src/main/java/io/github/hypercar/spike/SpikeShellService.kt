@@ -646,12 +646,15 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
 
     override fun readDisplayImePolicy(displayId: Int): String = ShellDisplayWindow.readIme(displayId)
 
-    override fun observeCarWithMap(): Array<String>? {
+    override fun observeCarWithMap() = observeNativeMap(io.github.hypercar.session.CarWithSourceProvider.Xiaomi)
+    override fun observeCarPlusMap() = observeNativeMap(io.github.hypercar.session.CarWithSourceProvider.Oppo)
+
+    private fun observeNativeMap(provider: io.github.hypercar.session.CarWithSourceProvider): Array<String>? {
         val ctx = appContext ?: return null
         if (android.os.Binder.getCallingUid() != ctx.applicationInfo.uid ||
             android.os.Process.myUid() !in listOf(0, 2000)) return null
         val token = android.os.Binder.clearCallingIdentity()
-        return try { ShellCarWithMap.observe(ctx) } catch (_: Exception) { null }
+        return try { ShellCarWithMap.observe(ctx, provider) } catch (_: Exception) { null }
         catch (_: LinkageError) { null }
         finally { android.os.Binder.restoreCallingIdentity(token) }
     }

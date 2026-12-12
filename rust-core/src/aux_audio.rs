@@ -11,6 +11,7 @@ use crate::mic_probe::{self, InputFormat, InputStream, ProbeControl};
 use crate::pipeline::PendingAacReplacement;
 use crate::shutdown::EngineShutdown;
 pub(crate) mod duplex;
+pub(crate) mod ringtone;
 
 #[derive(Clone, Copy)]
 pub(crate) enum RealtimeReplacement {
@@ -548,17 +549,9 @@ impl Stop {
     }
 }
 impl Controller {
-    pub(crate) fn arm_calls(&mut self, commands: mpsc::UnboundedSender<MainCommand>) {
-        let session = self.session.clone();
-        let stop = self.stop.clone();
-        let call_allocated = self.call_allocated.clone();
-        let Some(format) = crate::call_audio::formats(&session.info).next().filter(|_| session.params.enable_audio) else {
-            crate::emit_log("CALL-AUDIO: receiver has no compatible bidirectional telephony format");
-            return;
-        };
-        let recovery = session.clone();
-        let recovery_stop = stop.clone();
-        let recovery_commands = commands.clone();
+    fn arm_media_restore(&mut self, recovery_commands: mpsc::UnboundedSender<MainCommand>) {
+        let recovery = self.session.clone();
+        let recovery_stop = self.stop.clone();
         self.tasks.push(crate::callback_context::spawn(async move {
             let mut ownership = recovery.control.buffered_ownership.subscribe();
             loop {
@@ -582,6 +575,16 @@ impl Controller {
                 }
             }
         }));
+    }
+
+    pub(crate) fn arm_calls(&mut self, commands: mpsc::UnboundedSender<MainCommand>) {
+        let session = self.session.clone();
+        let stop = self.stop.clone();
+        let call_allocated = self.call_allocated.clone();
+        let Some(format) = crate::call_audio::formats(&session.info).next().filter(|_| session.params.enable_audio) else {
+            crate::emit_log("CALL-AUDIO: receiver has no compatible bidirectional telephony format");
+            return;
+        };
         self.tasks.push(crate::callback_context::spawn(async move {
             let mut offers = crate::call_audio::Offers::arm(format);
             let mut ownership = session.control.buffered_ownership.subscribe();
@@ -877,7 +880,11 @@ impl Controller {
                 }
             }));
         }
-        Self{session,stop,tasks,allocated,call_allocated:Arc::default()}
+        let mut controller = Self{session,stop,tasks,allocated,call_allocated:Arc::default()};
+        if controller.session.params.call_audio_enabled || ringtone::supported(&controller.session.info) {
+            controller.arm_media_restore(commands);
+        }
+        controller
     }
     pub(crate) fn media_stream_type(&self) -> Option<i64> {
         self.session.media_codec.lock().map(AudioCodec::stream_type)

@@ -3,6 +3,7 @@ package io.github.hypercar.core
 import io.github.hypercar.spike.activeCarWithMapDisplay
 import io.github.hypercar.spike.carWithMapIdentity
 import io.github.hypercar.spike.carWithForeground
+import io.github.hypercar.session.CarWithSourceProvider
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -18,6 +19,40 @@ class CarWithMapDisplaySelectionTest {
     @Test fun recognizesBothRealMapDisplayNames() {
         assertNotNull(CarWithMapIdentity.parse(mini.wire()))
         assertNotNull(CarWithMapIdentity.parse(full.wire()))
+    }
+
+    @Test fun carPlusAcceptsOnlyItsOwnVirtualDisplayWithAnUnambiguousUcarWindow() {
+        val provider = CarWithSourceProvider.Oppo
+        val source = full.copy(name = "external map", ownerPackage = provider.packageName)
+        val displayInfo = DisplayInfo(provider.packageName, source)
+        assertEquals(source, carWithMapIdentity(source.id, displayInfo))
+        assertNull(carWithMapIdentity(0, displayInfo))
+        assertNull(carWithMapIdentity(source.id, DisplayInfo("other.app", source)))
+        assertNull(CarWithMapIdentity.parse(source.copy(type = 1).wire()))
+        assertNull(CarWithMapIdentity.parse(source.copy(ownerUid = 1000).wire()))
+        assertFalse(source.copy(name = full.name).xiaomiParent)
+        val windows = display(13, true)
+        assertEquals(source, activeCarWithMapDisplay(listOf(source), windows.lines()))
+        assertNull(activeCarWithMapDisplay(listOf(source), windows.replace("u0 ", "u1 ").lines()))
+        assertNull(activeCarWithMapDisplay(listOf(source), display(13, true, true).lines()))
+        assertNull(activeCarWithMapDisplay(listOf(source), display(13, false).lines()))
+        assertEquals(source, activeCarWithMapDisplay(listOf(source), display(13, false).lines()) { visibleMapWindow(13).lines() })
+        val card = source.copy(id = 12, uniqueId = "card")
+        assertNull(activeCarWithMapDisplay(listOf(source, card), (windows + "\n" + display(12, true)).lines()))
+    }
+
+    @Test fun delayedObservationsCannotSwitchProviderOrClaimAnotherProvidersFocus() {
+        val provider = CarWithSourceProvider.Oppo
+        val source = full.copy(name = "map", ownerPackage = provider.packageName)
+        val reply = source.wire() + "focused"
+        val current = CarWithMapObservation.parse(reply, provider)
+        assertEquals(source, current.source)
+        assertTrue(current.focused == true)
+        assertEquals(source.uniqueId, current.parentId)
+        assertNull(CarWithMapObservation.parse(reply, CarWithSourceProvider.Xiaomi).source)
+        assertNull(CarWithMapObservation.parse(full.wire() + "focused", provider).source)
+        assertNull(CarWithMapObservation.parse(arrayOf("focused", full.uniqueId), provider).focused)
+        assertEquals(false, CarWithMapObservation.parse(arrayOf("away", "no_unique_amap_window"), provider).focused)
     }
 
     @Test fun mainContextRequiresFocusOnTheParentDisplay() {

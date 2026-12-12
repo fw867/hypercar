@@ -10,7 +10,7 @@ import java.io.IOException
 import java.util.UUID
 
 /**
- * CatPlay 的手机 EIR 标记。Android 通过系统服务注册更新 EIR，而非 Linux MGMT add_uuid。
+ * Android RFCOMM 标记。监听成功只说明本地注册完成，不能确认对端看到的 SDP/EIR。
  * 原有 Phone 标记可接入 iAP2；宝马档案的额外 UUID 只用于发现。
  * 主 iAP2 监听先注册，本服务失败不影响它；关闭 socket 由系统撤销 SDP/EIR。
  */
@@ -29,6 +29,7 @@ internal class CarPlayBluetoothMarker(
     }
 
     companion object {
+        const val RETRY_MS = 5_000L
         fun usesDiscoveryMarker(profileId: String): Boolean = profileId.startsWith("bmw_")
 
         fun forProfile(profileId: String): List<Service> =
@@ -62,7 +63,10 @@ internal class CarPlayBluetoothMarker(
         },
         accept = { socket: BluetoothServerSocket -> socket.accept() },
         onRegistered = {
+            val stats = registrationDiagnostics
             log("BT-MARKER: 系统标记服务已注册 service=${service.name.lowercase()} uuid=${service.uuid} " +
+                "registrations=${stats.registrations} register_failures=${stats.registerFailures} " +
+                "accept_failures=${stats.acceptFailures} last_recovery_ms=${stats.lastRecoveryMs ?: "none"} " +
                 "scope=local peer_sdp_eir=unverified")
             onRegistrationChanged()
         },
@@ -76,7 +80,8 @@ internal class CarPlayBluetoothMarker(
                 lastErrorAt[stage] = now
             }
         },
-        awaitRetry = { try { Thread.sleep(5_000) } catch (_: InterruptedException) { } },
+        awaitRetry = { try { Thread.sleep(RETRY_MS) } catch (_: InterruptedException) { } },
+        nowMillis = SystemClock::elapsedRealtime,
     )
     private val thread = Thread({
         try {
@@ -101,5 +106,34 @@ internal class CarPlayBluetoothMarker(
     override fun close() {
         listener.close()
         thread.interrupt()
+    }
+}
+
+/** Shared by the shell and foreground checks of one discovery attempt. Never gates RFCOMM. */
+internal class CarPlayDiscoveryGate(private val log: (String) -> Unit) {
+    private var primary: RecoveringListener.Diagnostics? = null
+    private var waitingSince: Long? = null
+    private var timedOut = false
+
+    @Synchronized
+    fun ready(registration: RecoveringListener.Diagnostics?, discovery: Boolean, phone: Boolean, now: Long): Boolean {
+        // A new main listener publishes a new snapshot even if the counters are identical.
+        if (primary !== registration || discovery && phone) {
+            primary = registration
+            waitingSince = null
+            timedOut = false
+        }
+        if (registration == null) return false
+        if (discovery && phone || timedOut) return true
+        val since = waitingSince ?: now.also {
+            waitingSince = it
+            log("等待本地标记 discovery_registered=$discovery phone_registered=$phone")
+        }
+        // Allow one 5 s retry plus scheduling margin. Partial recovery must not extend the wait.
+        if (now - since < CarPlayBluetoothMarker.RETRY_MS + 1_000L) return false
+        timedOut = true
+        log("标记等待超时，按主监听判断开窗资格 waited_ms=${now - since} " +
+            "discovery_registered=$discovery phone_registered=$phone scope=local")
+        return true
     }
 }

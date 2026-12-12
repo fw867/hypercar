@@ -108,4 +108,7 @@ interface ISpikeShell {
 
     /** Release the owned media display only if Android confirms it will finish the remaining activities. */
     String closeMediaCardDisplay(int displayId);
+
+    /** Read-only discovery restricted to Car+ owned virtual displays. */
+    String[] observeCarPlusMap();
 }
