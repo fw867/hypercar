@@ -5,6 +5,103 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWithHudTripTest {
+    private val lanes = listOf(NavigationLane(0, false), NavigationLane(1, true, 1))
+    private fun linkTurn(icon: Int = 999, road: String = "测试路", meters: Int = 723, path: Int = 1) =
+        JSONObject().put("curManeuverID", icon).put("nextRouteName", road)
+            .put("segmentRemainDist", meters).put("routeRemainDist", 3200).put("routeRemainTime", 500)
+            .put("pathID", path).put("curSegIdx", 2)
+
+    @Test fun carPlusJoinsUnknownLinkIconAndLanesWithoutPromotingItToAnInstrumentTurn() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val binding = amap.begin()
+        val turn = source.copy(distanceMeters = 723)
+        amap.accept(binding, 4, linkTurn(), 1000)
+        car.update(token, turn, 1376)
+        val laneEvent = JSONObject("""{"laneCount":2,"backLane":[0,1],"frontLane":[255,1]}""")
+        assertTrue(amap.accept(binding, 14, laneEvent, 1400))
+        assertNull(amap.clusterRoute(1400).guidanceAt)
+        assertNull(car.snapshot(1400, amap.clusterRoute(1400), true)?.remainingDistanceMeters)
+        val joined = car.carPlusSnapshot(1400, amap.carPlusTrip(1400), true)!!
+        assertEquals(3200L, joined.remainingDistanceMeters)
+        assertEquals(2500L, joined.estimatedArrivalEpochSeconds)
+        assertEquals(2, joined.maneuver)
+        assertEquals(lanes, joined.lanes)
+        amap.accept(binding, 14, JSONObject().put("laneCount", 0), 1500)
+        assertTrue(car.carPlusSnapshot(1500, amap.carPlusTrip(1500), true)!!.lanes.isEmpty())
+        amap.accept(binding, 14, laneEvent, 6500)
+        assertNull(car.carPlusSnapshot(6500, amap.carPlusTrip(6500), true)?.remainingDistanceMeters)
+    }
+
+    @Test fun carPlusRequiresCurrentJunctionEvidenceAcrossRerouteRebindAndStop() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val binding = amap.begin()
+        val turn = source.copy(distanceMeters = 723)
+        fun sample(at: Long) = car.carPlusSnapshot(at, amap.carPlusTrip(at), true)!!
+        car.update(token, turn, 1000)
+        for (invalid in listOf(linkTurn(2), linkTurn(road = ""), linkTurn(road = "辅路"),
+            linkTurn(meters = 703), linkTurn().put("routeRemainTime", 0))) {
+            amap.accept(binding, 4, invalid, 1100)
+            assertNull(sample(1100).remainingDistanceMeters)
+        }
+        amap.accept(binding, 4, linkTurn(3), 1200)
+        car.update(token, turn, 1300)
+        amap.accept(binding, 14, JSONObject("""{"laneCount":2,"backLane":[0,1],"frontLane":[255,1]}"""), 1350)
+        assertEquals(lanes, sample(1350).lanes)
+        val oldPath = amap.carPlusTrip(1350)
+        amap.accept(binding, 4, linkTurn(3, path = 2), 1400)
+        assertNull(sample(1400).remainingDistanceMeters)
+        assertTrue(sample(1400).lanes.isEmpty())
+        car.update(token, turn, 1500)
+        assertEquals(3200L, sample(1500).remainingDistanceMeters)
+        assertNull(car.carPlusSnapshot(1501, oldPath, true)?.remainingDistanceMeters)
+        val rebound = amap.begin()
+        amap.accept(rebound, 4, linkTurn(3, path = 2), 1600)
+        assertNull(sample(1600).remainingDistanceMeters)
+        car.update(token, turn, 1700)
+        assertEquals(3200L, sample(1700).remainingDistanceMeters)
+        car.update(token, source.copy(state = 0), 1800)
+        car.update(token, turn, 1900, startsRoute = true)
+        assertNull(sample(1900).remainingDistanceMeters)
+        assertFalse(amap.accept(binding, 4, linkTurn(3), 1950))
+        amap.accept(rebound, 4, linkTurn(3, path = 2), 2000)
+        assertNull(sample(2000).remainingDistanceMeters)
+        amap.accept(rebound, 4, linkTurn(3, path = 3), 2100)
+        car.update(token, turn, 2200)
+        assertEquals(3200L, sample(2200).remainingDistanceMeters)
+    }
+
+    @Test fun carPlusStopBeforeTheFirstHudPollStillRetiresLinkEvenWhenRoadAndDistanceRepeat() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        car.update(token, source, 1000)
+        car.update(token, source.copy(state = 0), 1150)
+        car.update(token, source, 1200)
+        val stale = CarPlusLinkTrip(link.copy(lanes = lanes), 1, 1100, 1100, 1100, null)
+        assertNull(car.carPlusSnapshot(1200, stale, true)?.remainingDistanceMeters)
+        assertNull(car.carPlusSnapshot(1300, stale.copy(guidanceAt = 1300), true)?.remainingDistanceMeters)
+        val fresh = stale.copy(epoch = 2, startedAt = 1350, guidanceAt = 1350, lanesAt = 1350)
+        assertEquals(lanes, car.carPlusSnapshot(1350, fresh, true)!!.lanes)
+    }
+
+    @Test fun carPlusContinuityNeverCarriesLanesOrAPreviewAcrossJunctions() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        car.update(token, source, 1000)
+        val trip = CarPlusLinkTrip(link.copy(lanes = lanes), 1, 1100, 1100, 1100, null)
+        assertEquals(lanes, car.carPlusSnapshot(1100, trip, true)!!.lanes)
+        val ahead = trip.copy(cue = link.copy(lanes = lanes, distanceMeters = 98, remainingDistanceMeters = 3000,
+            upcomingManeuver = UpcomingNavigationManeuver(1, 6, 75, "环岛", 0)),
+            guidanceAt = 1200, sameRoadJunctionChangedAt = 1200)
+        val interim = car.carPlusSnapshot(1200, ahead, true)!!
+        assertEquals(3000L, interim.remainingDistanceMeters)
+        assertTrue(interim.lanes.isEmpty())
+        assertNull(interim.upcomingManeuver)
+    }
+
     private val source = NavigationCue("右转 测试路", 2, 23, nextRoad = "测试路", sourceName = "CarWith", routeGeneration = 10)
     private val link = source.copy(sourceName = "高德地图", routeGeneration = 20,
         estimatedArrivalEpochSeconds = 2_000_000, remainingDistanceMeters = 3200, remainingTimeSeconds = 500)

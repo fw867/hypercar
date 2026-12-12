@@ -1,5 +1,6 @@
 package io.github.hypercar.carui
 
+import io.github.hypercar.spike.InstrumentMapCapture
 import io.github.hypercar.spike.ShellInstrumentMap
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
@@ -72,7 +73,8 @@ class InstrumentMapWindowTest {
     }
 
     @Test fun emptyCompositorResultCannotQualifyAsMapPixels() {
-        fun detail(vararg pixels: Int) = ShellInstrumentMap.hasMapPixels(java.nio.IntBuffer.wrap(pixels))
+        val plan = checkNotNull(InstrumentMapCapture.plan(3, 1, 3, 1, fillBackground = true))
+        fun detail(vararg pixels: Int) = plan.hasMapPixels(java.nio.IntBuffer.wrap(pixels), 3, 1)
         assertFalse(detail())
         assertFalse(detail(0, 0, 0))
         assertFalse(detail(-16777216, -16777216, -16777216))

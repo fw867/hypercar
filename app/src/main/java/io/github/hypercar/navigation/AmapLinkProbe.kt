@@ -254,7 +254,9 @@ internal object AmapLinkProbe {
                 if (changed && now >= nextGuidanceLogAt) {
                     nextGuidanceLogAt = now + 5000
                     val cue = AmapLinkNavigation.snapshot()
-                    log("guidance state=${cue?.state} maneuver=${cue?.maneuver} distance=${cue?.distanceMeters}m; road text omitted")
+                    log("guidance state=${cue?.state} maneuver=${cue?.maneuver} distance=${cue?.distanceMeters}m " +
+                        "nextRoadPresent=${!cue?.nextRoad.isNullOrBlank()} etaPresent=${cue?.estimatedArrivalEpochSeconds != null} " +
+                        "remainingPresent=${cue?.remainingDistanceMeters != null} lanes=${cue?.lanes?.size ?: 0}; road text omitted")
                 }
             }
             if (json.optInt("bizType") == 113 && capture.length() < 16) {

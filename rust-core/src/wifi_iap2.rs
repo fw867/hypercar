@@ -429,9 +429,26 @@ pub fn can_keep_generation(id: u64) -> bool {
     can_keep(Some(id))
 }
 fn can_keep(id: Option<u64>) -> bool {
-    transport_state(id).is_some_and(|(readiness, health)| {
-        readiness.ready && health.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
-    })
+    transport_state(id).is_some_and(|(view, health)| healthy_transport(view, health))
+}
+fn healthy_transport(view: TransportReadiness, health: Option<std::time::Instant>) -> bool {
+    view.ready && health.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+}
+
+// The receiver can retire RFCOMM immediately on reading disableBluetooth. Require the
+// same evidence used by the ACL-disconnect path, including a recent successful feedback.
+pub(crate) async fn wait_for_retirement(id: u64, stop: Arc<Notify>) -> Option<u64> {
+    if !wait_ready_barrier(|| transport_readiness(id).is_some(), || can_keep_generation(id),
+        stop, Duration::from_secs(15)).await { return None; }
+    let (view, health) = transport_state(Some(id))?;
+    healthy_transport(view, health).then_some(view.generation)
+}
+
+pub(crate) fn while_retirement_ready<T>(id: u64, generation: u64, write: impl FnOnce() -> T) -> Option<T> {
+    // Called with the control session lock held. Do not re-enter it via transport_state.
+    let state = HANDOFF.lock();
+    let view = state.readiness(id)?;
+    (view.generation == generation && healthy_transport(view, state.health)).then(write)
 }
 fn clear_handoff(id: u64) { HANDOFF.lock().clear_writer(id); wake_writer(); }
 
@@ -1334,6 +1351,12 @@ impl Drop for WifiIap2 {
 pub(crate) mod tests {
     use super::*;
     pub(crate) static OUTPUT_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    pub(crate) fn set_handoff_session(id: u64) {
+        *HANDOFF.lock() = if id == 0 { Handoff::default() } else { Handoff::new_session(id) };
+    }
+    pub(crate) fn reach_handoff_barrier(id: u64) {
+        assert!(ready_written(id, 0));
+    }
     impl WriteStart {
         fn try_first_write(&self, remaining: usize, write: impl FnOnce() -> std::io::Result<usize>) -> Option<std::io::Result<usize>> {
             self.try_first_write_while(remaining, write, None)
@@ -1364,7 +1387,7 @@ pub(crate) mod tests {
         assert_eq!(frame_diagnostic(&[0xff,0x55,2,0,0xee,0x10]),"link=detect_or_unparsed");
     }
     fn incoming(data: Vec<u8>) -> crate::rtsp::RtspMessage {
-        crate::rtsp::RtspMessage { received_at: std::time::Instant::now(), hid_screen_grant: None, main_audio_return: None, first_line:"POST /command RTSP/1.0".into(),headers:Default::default(),body:data }
+        crate::rtsp::RtspMessage { received_at: std::time::Instant::now(), response_order: 0, hid_screen_grant: None, main_audio_return: None, first_line:"POST /command RTSP/1.0".into(),headers:Default::default(),body:data }
     }
     fn iap(data:Vec<u8>)->Vec<u8> {
         bplist::encode(&Value::dict(vec![("type",Value::str("iAPSendMessage")),("params",Value::dict(vec![("data",Value::Data(data))]))]))
@@ -1827,8 +1850,12 @@ pub(crate) mod tests {
         assert!(!barrier_reached(76, token));
         assert!(!barrier_reached(77, token + 1));
         assert!(can_keep_generation(77)); assert!(!can_keep_generation(76));
+        assert_eq!(while_retirement_ready(77, token, || 1), Some(1));
+        assert_eq!(while_retirement_ready(77, token + 1, || 1), None);
+        assert_eq!(while_retirement_ready(76, token, || 1), None);
         clear_handoff(76); assert!(can_keep_session());
         HANDOFF.lock().health = Some(std::time::Instant::now() - Duration::from_secs(6));
+        assert_eq!(while_retirement_ready(77, token, || 1), None);
         assert!(!can_keep_session()); feedback(77, true); mark_ready(77, false); assert!(!can_keep_session());
         mark_ready(77,true);
         let token=match rx.try_recv().unwrap() { Outbound::Ready(t)=>t, _=>panic!("expected barrier") };

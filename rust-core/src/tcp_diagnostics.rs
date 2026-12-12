@@ -19,8 +19,17 @@ impl TcpMonitor {
                 ticks.tick().await;
                 let sample={let d=descriptor_task.lock();d.map(|fd|TcpSnapshot::capture(fd,connection_id))};
                 let Some(sample)=sample else {break;};
-                let mut p=pipeline.lock();
-                if p.video_tcp.as_ref().map(|s|s.connection_id)==Some(connection_id) {p.video_tcp=Some(sample);}
+                // Slow writes rely on this 1 Hz ACK sample. Wait cooperatively so
+                // RTSP readers keep running and never overwrite a newer snapshot.
+                loop {
+                    if let Some(mut p)=pipeline.try_lock() {
+                        if p.video_tcp.as_ref().is_some_and(|s| s.connection_id==connection_id && s.sampled_ms<=sample.sampled_ms) {
+                            p.video_tcp=Some(sample);
+                        }
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
             }
         });
         Self {descriptor,task}

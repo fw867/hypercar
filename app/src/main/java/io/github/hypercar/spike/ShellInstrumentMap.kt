@@ -18,9 +18,9 @@ import io.github.hypercar.carui.visibleInstrumentMapWindow
 internal object ShellInstrumentMap {
     fun capture(
         context: Context, id: Int, width: Int, height: Int, areaWidth: Int, areaHeight: Int,
-        fillBackground: Boolean, pixels: SharedMemory, allowUnfocusedMap: Boolean = false, bound: () -> Boolean,
+        fillBackground: Boolean, cropLeft: Int, pixels: SharedMemory, allowUnfocusedMap: Boolean = false, bound: () -> Boolean,
     ): IntArray? {
-        val plan = InstrumentMapCapture.plan(width, height, areaWidth, areaHeight, fillBackground) ?: return null
+        val plan = InstrumentMapCapture.plan(width, height, areaWidth, areaHeight, fillBackground) { cropLeft } ?: return null
         if (!bound() || pixels.size != plan.byteCount) return null
         val pkg = MapProvider.AMAP.packageName
         val pm = context.packageManager
@@ -37,7 +37,7 @@ internal object ShellInstrumentMap {
                 try {
                     image.copyPixelsToBuffer(buffer)
                     buffer.flip()
-                    if (!hasMapPixels(buffer.asIntBuffer())) return@publish null
+                    if (!plan.hasMapPixels(buffer.asIntBuffer(), image.width, image.height)) return@publish null
                 } finally { SharedMemory.unmap(buffer) }
                 intArrayOf(image.width, image.height)
             }, release = Bitmap::recycle)
@@ -119,12 +119,5 @@ internal object ShellInstrumentMap {
                 policy.getField("PROTECTED_CONTENT_POLICY_REDACT").getInt(null))
         }
         return type.getMethod("build").invoke(builder)
-    }
-
-    internal fun hasMapPixels(pixels: java.nio.IntBuffer): Boolean {
-        if (!pixels.hasRemaining()) return false
-        val first = pixels.get()
-        while (pixels.hasRemaining()) if (pixels.get() != first) return true
-        return false
     }
 }

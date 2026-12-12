@@ -62,6 +62,7 @@ impl ScreenSession {
     pub(crate) fn with_current_main_frame<T>(&self, frame: GrantedTransport, write: impl FnOnce() -> T) -> Option<T> {
         let modes = self.first_frame_written.as_ref()?.modes.lock();
         if !modes.can_restore_screen(frame.revision) { return None; }
+        if self.params.cadillac_bluetooth_handoff && modes.phone_entity() != 0 { return None; }
         // Match the pump's modes -> pipeline lock order and hold both through try_write.
         let pipeline = self.params.pipeline.lock();
         if !self.owned.load(Ordering::Acquire)

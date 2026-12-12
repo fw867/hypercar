@@ -74,8 +74,16 @@ fn parse_format(bytes: &[u8]) -> Result<(u32, u8), &'static str> {
 
 /// Shared by both VR socket owners; reading never writes or changes microphone capture.
 #[derive(Default)]
-pub(super) struct Receiver { observer: super::channel_diagnostics::Observer, decoder: Decoder }
+pub(super) struct Receiver {
+    observer: super::channel_diagnostics::Observer,
+    decoder: Decoder,
+    control: Option<std::sync::Arc<crate::mic_probe::ProbeControl>>,
+    generation: Option<u64>,
+}
 impl Receiver {
+    pub(super) fn with_control(control: std::sync::Arc<crate::mic_probe::ProbeControl>) -> Self {
+        Self { control: Some(control), ..Default::default() }
+    }
     pub fn pending(&self) -> usize { self.observer.pending() }
     pub fn push(&mut self, input: &[u8], stats: &mut super::channel_diagnostics::Stats,
         state: &super::session::Shared, events: &tokio::sync::mpsc::UnboundedSender<crate::engine::CarLifeEvent>) {
@@ -103,9 +111,16 @@ impl Receiver {
                 }
             };
             let event = match decoder.receive(service, &plain) {
-                Ok(Some(Event::Init { rate, channels })) => crate::engine::CarLifeEvent::VoiceAudioInit { rate, channels },
+                Ok(Some(Event::Init { rate, channels })) => {
+                    self.generation = self.control.as_ref().map(|mic| mic.generation());
+                    crate::engine::CarLifeEvent::VoiceAudioInit { rate, channels, generation: self.generation }
+                }
                 Ok(Some(Event::Data { rate, channels, data })) => {
+                    let before = stats.nonzero_samples;
                     stats.pcm(&data);
+                    if let Some(sink) = self.control.as_ref().and_then(|mic| mic.carwith.as_ref()) {
+                        sink.observe_vr(self.generation, data.len(), stats.nonzero_samples - before);
+                    }
                     crate::engine::CarLifeEvent::VoiceAudioData { rate, channels, data }
                 }
                 Ok(Some(Event::Stop)) => crate::engine::CarLifeEvent::VoiceAudioStop,

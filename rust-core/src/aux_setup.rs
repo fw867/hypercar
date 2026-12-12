@@ -329,6 +329,7 @@ impl<'a> VolumeRestore<'a> {
 /// Preserve each successful cleanup ACK when the other step needs retrying.
 #[derive(Debug,Default,Clone,Copy)]
 pub struct CloseState {
+    pub(crate) speech_id: Option<i64>,
     unducked:bool,
     torn_down:bool,
     restored_after_teardown:bool,
@@ -397,13 +398,13 @@ impl Codec {
 }
 pub fn supports(info: &Value, kind: Kind) -> bool { Codec::select(info, kind).is_some() }
 #[derive(Clone, Copy)]
-pub(crate) struct NavigationWriteChecks<'a> {
-    pub(crate) setup: CheckedWrite<'a>,
-    pub(crate) duck: CheckedWrite<'a>,
+pub(crate) enum StreamWriteChecks<'a> {
+    Navigation { setup: CheckedWrite<'a>, duck: CheckedWrite<'a> },
+    SpeechTail(CheckedWrite<'a>),
 }
 
 pub(crate) async fn open(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,params:&AirplayParams,shared:&[u8;32],
-    info:&Value,kind:Kind,checks:Option<NavigationWriteChecks<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64,Option<PendingDuck>),OpenError> {
+    info:&Value,kind:Kind,checks:Option<StreamWriteChecks<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64,Option<PendingDuck>),OpenError> {
     open_at(control,factory,&params.car_ip,params.airplay_port,shared,info,kind,checks,restore,cancel).await
 }
 fn latency_ms(info:&Value,kind:Kind, codec: Codec)->i64 {
@@ -527,7 +528,7 @@ async fn duck_after_setup(control: &RtspChannel, stream_id: i64, check: Option<C
 }
 
 async fn open_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host:&str,port:u16,shared:&[u8;32],
-    info:&Value,kind:Kind,checks:Option<NavigationWriteChecks<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64,Option<PendingDuck>),OpenError> {
+    info:&Value,kind:Kind,checks:Option<StreamWriteChecks<'_>>,restore:VolumeRestore<'_>,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64,Option<PendingDuck>),OpenError> {
     let codec = Codec::select(info, kind)
         .ok_or_else(|| OpenError::before_write(format!("{} output format unsupported", kind.label()), false))?;
     let allow_opus_fallback = kind == Kind::Navigation && codec == Codec::Eld &&
@@ -554,10 +555,15 @@ pub(crate) fn format_rejected(reply: &RtspMessage) -> bool {
 }
 
 async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider>,host:&str,port:u16,shared:&[u8;32],
-    info:&Value,kind:Kind,codec:Codec,checks:Option<NavigationWriteChecks<'_>>,restore:VolumeRestore<'_>,
+    info:&Value,kind:Kind,codec:Codec,checks:Option<StreamWriteChecks<'_>>,restore:VolumeRestore<'_>,
     allow_opus_fallback:bool,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64,Option<PendingDuck>),OpenError> {
     let before_write = OpenError::before_write;
-    let setup_check = checks.as_ref().map(|checks| checks.setup);
+    let (setup_check, duck_check) = match checks {
+        Some(StreamWriteChecks::Navigation { setup, duck }) => (Some(setup), Some(duck)),
+        Some(StreamWriteChecks::SpeechTail(setup)) => (Some(setup), None),
+        None => (None, None),
+    };
+    let speech_tail = matches!(checks, Some(StreamWriteChecks::SpeechTail(_)));
     // Verify the actual local component before ducking or allocating a receiver stream.
     enum Encoder { Opus(crate::opus_encode::OpusEncoder), Eld(crate::navigation_eld::NavigationEncoder), SpeechPcm }
     let encoder = match codec {
@@ -612,7 +618,7 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
         };
         phone_setup_written = started.into_inner();
         (reply, phone_setup_written)
-    } else if receiver_handles_gain {
+    } else if receiver_handles_gain || speech_tail {
         let session_live = |write: &mut dyn FnMut() -> std::io::Result<usize>| control.while_session_live(write);
         control.request_plist_until("SETUP", uri, &body, Duration::from_secs(8),
             setup_check.unwrap_or(&session_live), cancel.as_mut(), None).await
@@ -627,7 +633,7 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
     }
     let mut withdrawn = matches!(reply, Err(RequestError::Withdrawn));
     let setup_unwritten = withdrawn && !setup_started;
-    if (receiver_handles_gain || restore.retained_navigation) && setup_unwritten {
+    if (receiver_handles_gain || restore.retained_navigation || speech_tail) && setup_unwritten {
         return Err(before_write(RequestError::Withdrawn.to_string(), true));
     }
     if allow_opus_fallback && reply.as_ref().is_ok_and(format_rejected) {
@@ -683,7 +689,6 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
     let mut pending_duck = None;
     let result = match result {
         Ok(out) if receiver_handles_gain => {
-            let duck_check = checks.as_ref().map(|checks| checks.duck);
             let (duck, started) = duck_after_setup(control, id, duck_check, restore, cancel.as_mut()).await;
             duck_started = started;
             match duck {
@@ -700,7 +705,8 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
         Ok(out)=>Ok((out,id,pending_duck)),
         // Even a malformed 200 or lost reply may have allocated a receiver stream.
         Err(error)=>{
-            let mut cleanup_state = CloseState { torn_down: setup_unwritten, ..CloseState::default() };
+            let mut cleanup_state = CloseState { torn_down: setup_unwritten,
+                speech_id: speech_tail.then_some(id), ..CloseState::default() };
             if (receiver_handles_gain || restore.retained_navigation) && !duck_started {
                 cleanup_state.no_duck = true;
                 cleanup_state.confirm_gain_restored();
@@ -785,15 +791,22 @@ pub(crate) async fn close_before_next_prompt(control: &Arc<RtspChannel>, kind: K
     });
     tokio::pin!(next);
     let already_torn_down = state.torn_down;
+    let speech_id = state.speech_id;
     let teardown = async {
-        control.udp_media.set(kind.stream_type(), false);
+        if speech_id.is_none() { control.udp_media.set(kind.stream_type(), false); }
         if already_torn_down { return Ok(None); }
-        let body = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
-            ("type", Value::int(kind.stream_type())),
-        ])]))]));
-        let reply = control.request("TEARDOWN", "/", &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3))
+        let (body, timeout) = match speech_id {
+            Some(id) => (crate::mic_probe::teardown(kind.stream_type(), id), Duration::from_secs(1)),
+            None => (bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+                ("type", Value::int(kind.stream_type())),
+            ])]))])), Duration::from_secs(3)),
+        };
+        let reply = control.request("TEARDOWN", "/", &body, "application/x-apple-binary-plist", &[], timeout)
             .await.map_err(|error| error.to_string())?;
-        if kind == Kind::Navigation && (restore.box_navigation || restore.retained_navigation) {
+        if let Some(id) = speech_id {
+            crate::mic_probe::speech_teardown_ack(&reply, kind.stream_type(), id)?;
+            control.udp_media.set(kind.stream_type(), false);
+        } else if kind == Kind::Navigation && (restore.box_navigation || restore.retained_navigation) {
             crate::airplay::validate_realtime_teardown(&reply, kind.stream_type())?;
         } else {
             ack(&reply)?;

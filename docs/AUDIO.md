@@ -48,9 +48,15 @@ BMW ID8.5 的 MGU 接收端没有返回通话控制端口时，继续桥接通�
 
 实时主媒体（type100/102）和缓冲主媒体（type103）的 `audioLatencyMs` 使用当前 RTSP 连接 `/info` 中与该流匹配的首个正整数毫秒值。按微秒换算后没有可用值时，使用 200 ms。WinPlay 1.3.2 会把 SETUP 中的 0 ms 当成 1,000 ms。48 kHz、每包 352 帧的 PCM 在 200 ms 内约有 27 包，在 1,000 ms 内约有 136 包，WinPlay 的播放队列上限为 128 包。
 
-`AUDIO-PACING` 每个统计窗口记录各阶段最长的一次，格式为 `起始单调纳秒,结束单调纳秒,Android线程ID`。`wake` 对应节拍期限到音频任务实际执行，`pcmDispatch` 对应 PCM 到达至音频任务取出，`pcmEnqueue` 含重采样、入队和淘汰旧帧，`mix` 是混音，`aac` 是编码调用，`udp` 是主音频 RTP 的非阻塞 socket 写入。`NA` 表示窗口内未执行该阶段。各阶段最大值可以来自不同时刻。若调度轨迹用 BOOTTIME，按 `clockAnchorMonoBootNs` 中的 `bootNs - monoNs` 将日志时间换算到轨迹时钟，再按线程 ID 核对。
+`AUDIO-PACING` 每个统计窗口记录各阶段最长的一次，格式为 `起始单调纳秒,结束单调纳秒,Android线程ID`。`wake` 对应节拍期限到音频任务实际执行，`pcmDispatch` 对应 PCM 到达至音频任务取出，`pcmEnqueue` 含重采样、入队和淘汰旧帧，`mix` 是混音，`aac` 是编码调用，`udp` 包含主音频 RTP 写入和本拍可写等待。`NA` 表示窗口内未执行该阶段。各阶段最大值可以来自不同时刻。若调度轨迹用 BOOTTIME，按 `clockAnchorMonoBootNs` 中的 `bootNs - monoNs` 将日志时间换算到轨迹时钟，再按线程 ID 核对。
 
-主音频泵使用专用线程 `hypercar-audio`，AAC 编码交给 `hypercar-aac`。编码输入和完成队列各有八项上限，实时 AAC 每个混音节拍最多发一个已完成的 AU。实时 AAC 普通 PCM 输入和 AU 按最早源节拍设 100 ms 的队列时效，到期分别在编码前和发送前淘汰。若 MediaCodec 内仍有过期输入，等新 PCM 凑够一个 AU 后重建编码器，保留新 AU 及剩余半帧的原时间戳。连续三个有效 AU 结束恢复状态。如果编码器已继续输出但连续三个 AU 依然过了实时队列时限，且旧输入仍积压，可以在距上次重建至少一秒后用新 AU 再次恢复。恢复期间按实际采样率限制待编码 AU 数量。编码前淘汰和编码后过期都会触发下一轮可混音媒体的 5 ms 淡入。带淡入起点的 AU 被丢弃时，下一次混音重新应用淡入。编码输入队列满时累计 `aac_queue_dropped_frames` 并推进采样时钟，音频资源转交后淘汰上一次授权的输入和结果。测试时可用 `AUDIO-THREAD` 和 `AUDIO-PACING` 的线程 ID 核对混音、发包与编码是否已分开。
+`peakMixCpuUs` 取耗时最长的那次混音在线程 CPU 时钟上的用时。它与 `window_max_mix_us` 相差很大时应检查线程调度和锁等待。时钟不可用时记 `NA`。专用音频线程尝试申请音频优先级，`AUDIO-THREAD` 记录申请结果。上报 Android 状态前释放混音统计锁。
+
+实时主媒体 PCM 的当前包遇到 EAGAIN 或 ENOBUFS 时，在当前节拍内最多等 2 ms，预留 1 ms 给下一拍。等待期间不持有音频归属锁，恢复可写后重新检查期限和归属代次，再尝试一次原密文。仍然受阻时沿用原有单包补发策略。补拍、NBT 归还首包、通话和独立辅助流不走这次等待。`AUDIO-UDP-RETRY` 的 `liveBlocked` 和 `liveRecovered` 分别统计本拍首次受阻和本拍成功补发的包数。
+
+主音频泵使用专用线程 `hypercar-audio`，AAC 编码交给 `hypercar-aac`。编码输入和完成队列各有八项上限，实时 AAC 每个混音节拍最多发一个已完成的 AU。实时 AAC 普通 PCM 输入和 AU 按最早源节拍设 100 ms 的队列时效，到期分别在编码前和发送前淘汰。type102 请求 Android 实时编码优先级，配置失败时重试原格式。若已正常出帧的编码器积压不超过三个 AU 且播放代次一致，允许再提交一次完整输入，取回已完成的输出，过期 AU 仍按原时限淘汰。若旧输入仍未排出，下一次完整输入触发重建，保留新 AU 及剩余半帧的原时间戳。连续三个有效 AU 结束恢复状态。如果编码器已继续输出但连续三个 AU 依然过了实时队列时限，且旧输入仍积压，可以在距上次重建至少一秒后用新 AU 再次恢复。恢复期间按实际采样率限制待编码 AU 数量。编码前淘汰和编码后过期都会触发下一轮可混音媒体的 5 ms 淡入。带淡入起点的 AU 被丢弃时，下一次混音重新应用淡入。编码输入队列满时累计 `aac_queue_dropped_frames` 并推进采样时钟，音频资源转交后淘汰上一次授权的输入和结果。测试时可用 `AUDIO-THREAD` 和 `AUDIO-PACING` 的线程 ID 核对混音、发包与编码是否已分开。
+
+`AAC-LEVEL` 中的 `maxNormalCallUs` 和 `maxRecoveryCallUs` 分别记录窗口内普通调用、因积压重建编码器的调用的最长耗时，单位为微秒。后者包含重建及首次编码，两个值都包含线程等待时间。
 
 实时 PCM/type100 和 AAC/type102 每次最多追回八个完整的 352 帧块，并为当前拍保留样本。每个补拍块按原定时刻计算 60 ms 截止时间，写入 UDP 前再检查一次。队列不足时优先保留当前块，长停顿后只把短队列中新收到的样本用于恢复。AAC 组帧时裁掉过期的前缀，对夹在有效样本之间的过期区间补静音。已编码的 1024 帧 AU 若包含过期块则整体丢弃，后续 AU 保留各自的 RTP 时间戳。车机可有自己的播放截止时间。`recovered_source_frames` 统计纳入恢复的源帧，`expired_media_frames` 和 `expired_aac_frames` 分别统计淘汰的 PCM 和丢弃的已编码 AAC 帧。
 
@@ -119,7 +125,8 @@ MGU22 的 `OnSessionUnDuckAudio` 转交车载音频服务异步恢复音量，`o
 | 输入类别 | AirPlay流 | 编码与时钟 | 生命周期 |
 |---|---|---|---|
 | 媒体MEDIA | 原media type100/102 | 保留用户选定PCM/AAC；当前PCM不改成AAC | 仍受主音频资源门禁 |
-| 助手VR回复 | type100 / speechRecognition，audioFormat bit29 或 bit6 | 24 kHz 单声道 Opus 或 PCM16，20 ms，每包 480 采样 | Speaking及临时mainAudio借用；暂停/退掉旧媒体，结束后重新SETUP原媒体 |
+| 共享识别期间的 CarWith VR 回复 | 复用已确认的双向 type100 / speechRecognition | 沿用 16 或 24 kHz 单声道 Opus 或 PCM16，每 20 ms 发送 320 或 480 个采样 | 保持 Recognizing，使用原连接 ID，不再借用主音频 |
+| 独立助手 VR 回复 | type100 / speechRecognition，audioFormat bit29 或 bit6 | 24 kHz 单声道 Opus 或 PCM16，20 ms，每包 480 采样 | Speaking 及临时 mainAudio 借用，结束后重新 SETUP 原媒体 |
 | 导航TTS | type101 / default，audioFormat bit30 或 bit32 | 48 kHz 单声道，Opus 每包 960 帧（20 ms），AAC-ELD 每包 480 帧（10 ms） | 按主音频归属选择手机或车机降音 |
 
 复用 type 101 时，手机侧降音跟随当前播报的 PCM 和尾帧，新播报接续时继续维持增益。只在车机侧有待恢复的降音时发送 `unduckAudio`。通话占用主音频时暂停车机增益写入，通话结束后按会话和音频归属恢复。SETUP 已写出但音频端口不可用时，先清理可能分配的流，再回退混音。写出首字节前复核会话、播报代次、媒体输出权、通话状态及原导航授权。

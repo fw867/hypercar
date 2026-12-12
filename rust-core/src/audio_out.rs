@@ -198,6 +198,8 @@ struct PcmPacketOutcome {
 
 #[derive(Default)]
 struct PcmRetryWindow {
+    live_blocked: u64,
+    live_recovered: u64,
     new_writes: u64,
     max_new_delay_us: u128,
     saved: u64,
@@ -549,7 +551,7 @@ impl AudioOut {
     pub(crate) fn offload_aac(&mut self, ownership: &crate::buffered_ownership::BufferedOwnership) -> std::io::Result<()> {
         if let Some(encoder) = self.aac.take() {
             self.aac_input_ts = self.ts;
-            self.aac_worker = Some(aac_worker::AacWorker::start(encoder, ownership.subscribe())?);
+            self.aac_worker = Some(aac_worker::AacWorker::start(encoder, ownership.subscribe(), self.pt == 102)?);
         }
         Ok(())
     }
@@ -737,8 +739,9 @@ impl AudioOut {
         let w = std::mem::take(&mut self.pcm_retry);
         if w.new_writes == 0 && w.discarded == 0 && w.expired == 0 && w.outcomes[0].is_none() { return None; }
         let stream = self.pacing_id.map(|id| format!("RTSP#{} streamConnectionID={}", id.rtsp, id.stream_id)).unwrap_or_default();
-        let mut line = format!("AUDIO-UDP-RETRY: {stream} type=100 monoNs={} newWrites={} maxNewWriteDelayUs={} saved={} replaced={} expired={} noSlack={} discarded={} retrySent={} retryFailed={} lastRetryErrno={:?} detailSuppressed={}",
-            crate::timing::monotonic_nanos(), w.new_writes, w.max_new_delay_us, w.saved, w.replaced, w.expired, w.no_slack, w.discarded, w.sent, w.failed, w.last_errno, w.suppressed);
+        let mut line = format!("AUDIO-UDP-RETRY: {stream} type=100 monoNs={} newWrites={} maxNewWriteDelayUs={} saved={} replaced={} expired={} noSlack={} discarded={} retrySent={} retryFailed={} lastRetryErrno={:?} detailSuppressed={} liveBlocked={blocked} liveRecovered={recovered}",
+            crate::timing::monotonic_nanos(), w.new_writes, w.max_new_delay_us, w.saved, w.replaced, w.expired, w.no_slack, w.discarded, w.sent, w.failed, w.last_errno, w.suppressed,
+            blocked = w.live_blocked, recovered = w.live_recovered);
         for detail in w.outcomes.into_iter().flatten() {
             use std::fmt::Write;
             let p = detail.write;
@@ -1108,6 +1111,24 @@ impl AudioOut {
         None
     }
 
+    fn retry_live_pcm(&self, socket: &UdpSocket, generation: Option<u64>, due: Instant, wire: &[u8]) -> Option<std::io::Result<usize>> {
+        use std::os::fd::AsRawFd;
+        // Wait outside the ownership lock on the dedicated pump only. Reserve
+        // at least 1 ms for the next slot and recheck after a late wake.
+        let cutoff = due + crate::audio_pacing::period(self.sample_rate) - Duration::from_millis(1);
+        let budget = cutoff.saturating_duration_since(Instant::now()).as_millis().min(2);
+        if budget == 0 { return None; }
+        let mut fd = libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+        if unsafe { libc::poll(&mut fd, 1, budget as i32) } <= 0 || fd.revents != libc::POLLOUT { return None; }
+        self.with_pcm_retry_ownership(generation, || {
+            if Instant::now() >= cutoff { return Err("no_slack"); }
+            Ok(match &self.data_refusals {
+                Some(refusals) => refusals.send(socket, wire, generation),
+                None => socket2::SockRef::from(socket).send_with_flags(wire, libc::MSG_DONTWAIT),
+            })
+        }).ok()
+    }
+
     fn with_pcm_retry_ownership<T>(&self, generation: Option<u64>, write: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &'static str> {
         let guard = self.pcm_ownership.as_ref().map(|rx| rx.borrow());
         if !self.owns_audio() { return Err("ownership_lost"); }
@@ -1167,7 +1188,8 @@ impl AudioOut {
         } else if self.is_aac() {
             if self.aac_needs_reset {
                 self.aac_needs_reset = false;
-                self.aac = Some(crate::aac::AacEncoder::at_rate(self.sample_rate)?);
+                self.aac = Some(if self.pt == 102 { crate::aac::AacEncoder::realtime(self.sample_rate)? }
+                    else { crate::aac::AacEncoder::at_rate(self.sample_rate)? });
             }
             let encoder = self.aac.as_mut().ok_or_else(|| std::io::Error::other("AAC encoder stopped"))?;
             let started = self.io_costs.as_ref().map(|_| crate::timing::monotonic_nanos());
@@ -1332,7 +1354,9 @@ impl AudioOut {
             let Some(output) = self.aac_worker.as_ref().unwrap().try_output()? else { break; };
             if output.generation != generation { continue; }
             if self.aac_worker.as_ref().unwrap().generation() != Some(generation) { return Ok(false); }
-            if let Some(observation) = output.observation { self.aac_levels.observe(generation, observation); }
+            if let Some(observation) = output.observation {
+                self.aac_levels.observe(generation, observation, output.encode_span.duration_ns());
+            }
             if let Some(costs) = self.io_costs.as_mut() { costs.aac.observe(output.encode_span); }
             if let Some(payload) = output.payload? {
                 let prepared_generation = output.timing.and_then(|timing| timing.rtp_generation);
@@ -1538,13 +1562,8 @@ impl AudioOut {
         header[2..4].copy_from_slice(&self.seq.to_be_bytes());
         header[4..8].copy_from_slice(&self.ts.to_be_bytes());
         let rtp = RtpHeader { marker: header[1] & 0x80 != 0, seq: self.seq, rtp_ts: self.ts };
-        let sealed = chacha_seal(&self.key, &nonce64(self.nonce), payload, &header[4..12]);
-        let mut wire = Vec::with_capacity(RTP_HEADER_LEN + sealed.len() + NONCE_TAIL_LEN);
-        wire.extend_from_slice(&header);
-        wire.extend_from_slice(&sealed);
-        wire.extend_from_slice(&self.nonce.to_le_bytes());
-        // The connected Tokio socket is nonblocking. Attempt one kernel write per RTP
-        // packet, even on the first tick before Tokio has observed writable readiness.
+        let wire = seal_audio_rtp(&self.key, self.nonce, &header, payload);
+        // Attempt the first nonblocking write without waiting for Tokio readiness.
         let AudioTransport::Realtime(udp) = &self.transport else {
             return Err(std::io::Error::other("UDP payload on a buffered stream"));
         };
@@ -1554,7 +1573,7 @@ impl AudioOut {
         if let Some(before) = self.before_rtp_write.take() { before(); }
         let started = self.io_costs.as_ref().map(|_| crate::timing::monotonic_nanos());
         let mut resume_sync = None;
-        let sent = {
+        let mut sent = {
             // Publish take/return and authorize this actual syscall under the same watch lock.
             let ownership = self.rtp_position.as_ref().map(|(_, rx)| rx.borrow());
             if !self.owns_audio() || ownership.as_ref().is_some_and(|state|
@@ -1592,6 +1611,18 @@ impl AudioOut {
                 result
             } else { write() }
         };
+        // Only live main PCM can spend this slot's slack. A catch-up burst,
+        // NBT resume, phone or auxiliary packet must not delay the current tick.
+        if let Some(due) = self.pcm_tick_due.filter(|_| deadline.is_none() && !nbt_resume &&
+            self.pcm_ownership.is_some() && ownership_generation == rtp_generation &&
+            phone_endpoint.is_none() && self.navigation_grant.is_none() &&
+            sent.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::ENOBUFS))) {
+            self.pcm_retry.live_blocked += 1;
+            if let Some(retry) = self.retry_live_pcm(udp, ownership_generation, due, &wire) {
+                if retry.as_ref().is_ok_and(|n| *n == wire.len()) { self.pcm_retry.live_recovered += 1; }
+                sent = retry;
+            }
+        }
         // A rejected generation never reaches the kernel. Consume the nonce only
         // on an actual attempt, even if that attempt reports a send error.
         self.nonce = self.nonce.wrapping_add(1);
@@ -1822,9 +1853,18 @@ mod opus_output_tests {
     }
 }
 
+pub(crate) fn seal_audio_rtp(key: &[u8;32], nonce: u64, header: &[u8; RTP_HEADER_LEN], payload: &[u8]) -> Vec<u8> {
+    let sealed = chacha_seal(key, &nonce64(nonce), payload, &header[4..12]);
+    let mut wire = Vec::with_capacity(RTP_HEADER_LEN + sealed.len() + NONCE_TAIL_LEN);
+    wire.extend_from_slice(header);
+    wire.extend_from_slice(&sealed);
+    wire.extend_from_slice(&nonce.to_le_bytes());
+    wire
+}
+
 /// R14G17 RTCPTimeAnnouncePacket marks the first successful send.
 /// The RTCP length counts 32-bit words minus one, followed by the RTP/NTP anchors.
-fn build_sync_packet_for_frames(first: bool, rtp_ts: u32, ntp_nanos: u64, sample_frames: u32) -> Vec<u8> {
+pub(crate) fn build_sync_packet_for_frames(first: bool, rtp_ts: u32, ntp_nanos: u64, sample_frames: u32) -> Vec<u8> {
     let mut packet = vec![0u8; SYNC_PACKET_LEN];
     packet[0] = if first { 0x90 } else { 0x80 };
     packet[1] = 0xD4;
@@ -3395,6 +3435,29 @@ mod ownership_tests {
         let mut received = [0; 4];
         let size = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut received)).await.unwrap().unwrap();
         assert_eq!(&received[..size], &wire);
+    }
+
+    #[tokio::test]
+    async fn live_pcm_retries_the_same_wire_only_with_slack_and_current_grant() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(peer.local_addr().unwrap()).await.unwrap();
+        let ownership = crate::buffered_ownership::BufferedOwnership::default();
+        ownership.publish(true);
+        let mut out = AudioOut::new_pcm(socket, None, [7; 32], 48000);
+        out.pcm_ownership = Some(ownership.subscribe());
+        let AudioTransport::Realtime(socket) = &out.transport else { unreachable!() };
+        let wire = [19; 1444];
+        let late = Instant::now() - crate::audio_pacing::period(48000);
+        assert!(out.retry_live_pcm(socket, Some(0), late, &wire).is_none());
+        ownership.publish(false);
+        ownership.publish(true);
+        assert!(out.retry_live_pcm(socket, Some(0), Instant::now(), &wire).is_none());
+        assert_eq!(out.retry_live_pcm(socket, Some(1), Instant::now(), &wire).unwrap().unwrap(), wire.len());
+        let mut buf = [0; 1500];
+        let n = peer.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], wire.as_slice());
+        assert!(peer.try_recv(&mut buf).is_err());
     }
 
     #[tokio::test]

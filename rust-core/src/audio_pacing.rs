@@ -393,6 +393,7 @@ struct MissedTicks {
 pub(crate) struct WindowCosts {
     pub sync_us: u128,
     pub mix_us: u128,
+    mix_cpu_us: Option<u64>,
     pub send_us: u128,
     pub wake: StagePeak,
     pub pcm_dispatch: StagePeak,
@@ -400,6 +401,22 @@ pub(crate) struct WindowCosts {
     pub mix: StagePeak,
     pub aac: StagePeak,
     pub udp: StagePeak,
+}
+
+impl WindowCosts {
+    pub fn observe_mix(&mut self, span: StageSpan, cpu_ns: Option<u64>) {
+        if self.mix.0.is_none_or(|previous| span.duration_ns() > previous.duration_ns()) {
+            self.mix_us = u128::from(span.duration_ns() / 1_000);
+            self.mix_cpu_us = cpu_ns.map(|n| n / 1_000);
+            self.mix.observe(span);
+        }
+    }
+}
+
+pub(crate) fn thread_cpu_ns() -> Option<u64> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 { return None; }
+    Some(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
 }
 
 #[derive(Clone, Copy)]
@@ -567,7 +584,7 @@ impl PacingTrace {
             "startup_silence_recoveries={} startup_silence_skipped_frames={} startup_max_late_us={} firstMediaMonoNs={} ",
             "nav_only_recoveries={} nav_only_skipped_frames={} nav_only_max_late_us={} ",
             "speech_without_media_recoveries={} speech_without_media_skipped_frames={} speech_without_media_max_late_us={} ",
-            "clockAnchorMonoBootNs={} wake={} pcmDispatch={} pcmEnqueue={} mix={} aac={} udp={}"),
+            "clockAnchorMonoBootNs={} wake={} pcmDispatch={} pcmEnqueue={} mix={} aac={} udp={} peakMixCpuUs={}"),
             label, now, start, reason, self.playback.recoveries, self.playback.skipped, self.dropped.media, self.dropped.tts_overflow,
             self.dropped.voice_overflow, self.recovered, self.expired_media, self.expired_aac,
             self.aac_input_overflow, self.playback.max_late_us, media_delta,
@@ -578,7 +595,8 @@ impl PacingTrace {
             self.startup.max_late_us, first_media,
             self.navigation_only.recoveries, self.navigation_only.skipped, self.navigation_only.max_late_us,
             self.speech_without_media.recoveries, self.speech_without_media.skipped, self.speech_without_media.max_late_us,
-            anchor, costs.wake, costs.pcm_dispatch, costs.pcm_enqueue, costs.mix, costs.aac, costs.udp)
+            anchor, costs.wake, costs.pcm_dispatch, costs.pcm_enqueue, costs.mix, costs.aac, costs.udp,
+            costs.mix_cpu_us.map_or_else(|| "NA".into(), |n| n.to_string()))
     }
 }
 
@@ -949,11 +967,15 @@ mod tests {
     #[test]
     fn stage_costs_reset_after_each_report() {
         let mut trace = PacingTrace::new();
-        trace.costs = WindowCosts { sync_us: 15, mix_us: 37, send_us: 120, ..Default::default() };
+        trace.costs = WindowCosts { sync_us: 15, send_us: 120, ..Default::default() };
+        trace.costs.observe_mix(StageSpan::from_end(40_000, 37_000, 1), Some(4_000));
+        trace.costs.observe_mix(StageSpan::from_end(60_000, 18_000, 1), Some(16_000));
         let first = trace.sample("periodic", 1);
+        assert!(first.contains("peakMixCpuUs=4"));
         assert!(first.contains("window_max_sync_us=15 window_max_mix_us=37 window_max_send_us=120"));
         let next = trace.sample("periodic", 2);
         assert!(next.contains("window_max_sync_us=0 window_max_mix_us=0 window_max_send_us=0"));
+        assert!(next.contains("peakMixCpuUs=NA"));
     }
 
     #[test]

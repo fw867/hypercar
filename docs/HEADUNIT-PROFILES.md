@@ -21,11 +21,19 @@
 | citroen_generic | false | true | true | 等待车机邀请或当前 iAP2 端点，未声明端口时用 7000 |
 | mercedes_mbux | false | true | true | 使用本轮 iAP2 端点，单次 RECORD 后协商屏幕与音频 |
 | lincoln_generic | false | false | true | 车机主动拨入，接收本轮热点和 AirPlay 端点 |
-| gm_cadillac | false | true | true | 以 2024 款 CT4（GM / Cinemo）为蓝本，手机主动连车机的 iAP2 服务。未声明控制端口时用 7000。 |
+| gm_cadillac | false | true | true | 以 2024 款 CT4（GM / Cinemo）为蓝本，手机主动连车机的 iAP2 服务。未声明控制端口时用 7000。#306 对照保留建链前的 HFP/A2DP，主屏首帧写出、Wi-Fi iAP2 就绪且近期 feedback 成功后，向已验证的凯迪拉克请求一次 `disableBluetooth`。 |
 
 MGU BMW/generic/Audi 启用0x4300、EA及0x4E0E；大众/奔驰启用0x4300、0x4E0E但不主动打开EA；WinPlay关闭三项。ID6 仅启用0x4300，不套用MGU的EA、传输标识及SAP引导；nbtAudioFirst只允许ID6启用，禁止与ID9/MBUX前置策略混用。全部回复电源更新，不因CarPlay窗口关闭就主动中止。音频配置保护只涉及HFP/A2DP，不能因此提前断掉RFCOMM控制链。
 
 首次使用默认选 BMW。已选档案被移除或受版本限制时，保留选择和配对，等待用户重选或升级后再连接。档案 ID 不同，连接参数不能因同名 Wi-Fi 混用。真实接收端身份与 UI 所选档案需同时记录。
+
+## 凯迪拉克 CT4 蓝牙交接对照（#306）
+
+沿用原配对、凯迪拉克档案和自绘屏，保持手机蓝牙、HFP/A2DP 和音量设置不变。停车时播放同一首本地歌曲，确认播放器进度实际在走。与 #306 原日志对照，连续观察至少 90 秒，再用原配对重连一次。断开后也请导出诊断。
+
+- 按同一 `attempt` 和 `engine` 查找 `CADILLAC:`。主屏首帧写出后最多等 15 秒，要求 Wi-Fi iAP2 就绪且最近 5 秒内收到成功的 feedback。以 `disable_bluetooth_written` 确认请求已发出，仅有 `queued` 或 `eligible=true` 的记录不能算作有效对照。
+- 分别记录 `rtsp_status`、`business_status`、HFP/A2DP 状态、RFCOMM 断开时刻和 Wi-Fi 会话持续时间。业务状态缺失时保留未知。拒绝或超时均不重发。
+- 对照 `CARUI-AUDIO` 的 `route`、`windowNonzero` 及 `AUDIO-LEVEL` 的 `mediaNonzero`，单独记录车内是否有声。若仍断开，核对事件通道建立到首个 EOF 的间隔及最后一次 feedback。
 
 ## 配置字段与覆盖
 

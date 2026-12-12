@@ -657,7 +657,8 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 
     override fun captureCarWithMap(owner: IBinder, identity: Array<String>?, areaWidth: Int,
-                                    areaHeight: Int, fillBackground: Boolean, pixels: android.os.SharedMemory?): IntArray? {
+                                    areaHeight: Int, fillBackground: Boolean, cropLeft: Int,
+                                    pixels: android.os.SharedMemory?): IntArray? {
         if (pixels == null) return null
         return pixels.use { memory ->
             val ctx = appContext ?: return null
@@ -667,7 +668,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             val token = android.os.Binder.clearCallingIdentity()
             try {
                 ShellInstrumentMap.capture(ctx, source.id, source.width, source.height, areaWidth, areaHeight,
-                    fillBackground, memory,
+                    fillBackground, cropLeft, memory,
                     allowUnfocusedMap = true) {
                     owner.isBinderAlive && ShellCarWithMap.matches(ctx, source)
                 }
@@ -678,7 +679,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 
     override fun captureInstrumentMap(owner: IBinder, displayId: Int, width: Int, height: Int,
-                                      areaWidth: Int, areaHeight: Int, fillBackground: Boolean,
+                                      areaWidth: Int, areaHeight: Int, fillBackground: Boolean, cropLeft: Int,
                                       pixels: android.os.SharedMemory?): IntArray? {
         if (pixels == null) return null
         return pixels.use { memory ->
@@ -692,7 +693,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                     val vd = displays[displayId] ?: return null
                     vd to (vd.surface ?: return null)
                 }
-                ShellInstrumentMap.capture(ctx, displayId, width, height, areaWidth, areaHeight, fillBackground, memory) {
+                ShellInstrumentMap.capture(ctx, displayId, width, height, areaWidth, areaHeight, fillBackground, cropLeft, memory) {
                     synchronized(lock) {
                         val size = displaySizes[displayId]
                         val actual = android.graphics.Point()

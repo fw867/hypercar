@@ -362,17 +362,24 @@ pub(super) struct AacWorker {
 }
 
 impl AacWorker {
-    pub fn start(encoder: AacEncoder, ownership: watch::Receiver<Ownership>) -> io::Result<Self> {
+    pub fn start(encoder: AacEncoder, ownership: watch::Receiver<Ownership>, realtime: bool) -> io::Result<Self> {
         let rate = encoder.sample_rate();
         let mut encoder = Some(encoder);
         let mut previous = ownership.borrow().losses;
+        #[cfg(target_os = "android")]
+        let mut prioritize = realtime;
         Self::spawn_resettable(ownership, rate, move |generation, restart, pcm| {
+            // This closure runs only on the dedicated AAC thread, never on the shared runtime.
+            #[cfg(target_os = "android")]
+            if std::mem::take(&mut prioritize) {
+                let _ = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -16) };
+            }
             if generation != previous || restart {
                 encoder.take();
                 previous = generation;
             }
             if encoder.is_none() {
-                encoder = Some(AacEncoder::at_rate(rate)?);
+                encoder = Some(if realtime { AacEncoder::realtime(rate)? } else { AacEncoder::at_rate(rate)? });
             }
             let result = encoder.as_mut().unwrap().encode(pcm);
             if result.is_err() { encoder.take(); }
@@ -416,6 +423,7 @@ impl AacWorker {
             let mut pcm = AacInput::default();
             let mut ready = Vec::new();
             let mut recovery: Option<CodecRecovery> = None;
+            let mut can_catch_up = false;
             while let Ok(job) = jobs.recv() {
                 let state = *worker_owner.borrow();
                 if !state.owned || state.losses != job.generation { continue; }
@@ -424,6 +432,7 @@ impl AacWorker {
                     generation = Some(job.generation);
                     pcm = AacInput { fade_frames, fade_position: fade_frames, ..AacInput::default() };
                     recovery = None;
+                    can_catch_up = false;
                 }
                 // Accepted PCM keeps its original splice across a source transition.
                 // A lost splice may only be retried within the same source and grant.
@@ -443,7 +452,12 @@ impl AacWorker {
                 let stale_codec = pcm.submitted.front().is_some_and(|timing| timing.live_expired(now));
                 // An encoder that resumes at input speed may keep emitting only expired
                 // audio. Permit a new reset after observed stale output and a cooldown.
-                let can_restart = stale_codec && recovery.as_ref().is_none_or(|state|
+                // A delayed Android worker can have completed AUs waiting in MediaCodec.
+                // Let a previously healthy encoder drain once with fresh input before
+                // tearing it down. Keep every old deadline and timestamp on the FIFO.
+                let catch_up = stale_codec && recovery.is_none() && can_catch_up && submitted <= 3
+                    && pcm.submitted.iter().all(|t| t.playback_generation == job.timing.playback_generation);
+                let can_restart = stale_codec && !catch_up && recovery.as_ref().is_none_or(|state|
                     state.expired_units >= RECOVERY_EXPIRED_UNITS && now >= state.restart_after);
                 let (samples, timing) = job.timing.trim_expired_recovery(&job.pcm, now, block_period);
                 let trimmed_recovery = samples.len() != job.pcm.len();
@@ -472,6 +486,7 @@ impl AacWorker {
                     pcm.prepare_after_trim(samples, mix, scope, timing, &mut ready, block_period, trimmed_recovery);
                 }
                 let restart = can_restart && !ready.is_empty();
+                if (catch_up || restart) && !ready.is_empty() { can_catch_up = false; }
                 if restart {
                     // Keep the new complete unit and any remaining fresh partial PCM.
                     pcm.submitted.drain(..submitted);
@@ -481,6 +496,7 @@ impl AacWorker {
                 let started = crate::timing::monotonic_nanos();
                 let frames = encode(job.generation, restart, &ready);
                 if frames.is_err() {
+                    can_catch_up = false;
                     pcm.retire_partial_splice();
                     let splice_at_next_input = pcm.splice_at_next_input.or_else(||
                         pcm.submitted.iter().rev().find_map(|timing| timing.media_fade));
@@ -506,11 +522,11 @@ impl AacWorker {
                             };
                             if results.send(Output { generation, payload, encode_span, timing,
                                 observation: observation.take() }).is_err() { return; }
+                            let now = Instant::now();
+                            let timely = timing.is_some_and(|timing| timing.deadline().is_none_or(|deadline| now < deadline));
+                            if timely { can_catch_up = true; }
                             if let Some(state) = &mut recovery {
-                                let now = Instant::now();
                                 let expired = timing.is_some_and(|timing| timing.live_expired(now));
-                                let timely = timing.is_some_and(|timing| !timing.live_expired(now) &&
-                                    timing.recover_until.is_none_or(|deadline| now < deadline));
                                 state.expired_units = if expired { state.expired_units.saturating_add(1) } else { 0 };
                                 state.timely_units = if timely { state.timely_units + 1 } else { 0 };
                                 if state.timely_units >= RECOVERY_GOOD_UNITS { recovery = None; }
@@ -638,7 +654,7 @@ mod tests {
         assert_eq!(second.payload.unwrap().unwrap().len(), 3);
         assert!(second.observation.is_none());
         let mut levels = crate::audio_levels::AacLevelWindow::default();
-        levels.observe(0, first.observation.take().unwrap());
+        levels.observe(0, first.observation.take().unwrap(), first.encode_span.duration_ns());
         let report = levels.take_report(0);
         assert!(report.contains(&format!("codecInputSamples={} codecInputNonzero={}", input.len(), input.len())), "{report}");
         assert!(report.contains("completedCodecCalls=1 producedAu=2 producedBytes=6 codecErrors=0"), "{report}");
@@ -795,6 +811,38 @@ mod tests {
     }
 
     #[test]
+    fn live_encoder_can_drain_a_short_expired_backlog_without_restarting() {
+        let owner = BufferedOwnership::default();
+        owner.publish(true);
+        let worker = AacWorker::spawn_resettable(owner.subscribe(), 48_000, |_, restart, pcm| {
+            assert!(!restart, "one delayed AU must not tear down a working encoder");
+            Ok(match pcm[0] {
+                1 => vec![vec![1]],
+                2 => vec![],
+                3 => vec![vec![2], vec![3]],
+                _ => unreachable!(),
+            })
+        }).unwrap();
+        let timeout = Duration::from_secs(2);
+        let submit = |sample: i16, deadline| {
+            let timing = AacTiming { ts: sample as u32 * 1024, recover_until: None, live_until: Some(deadline),
+                schedule: None, rtp_generation: None, playback_generation: None, auxiliary: AuxiliaryPcm::None, media_fade: None };
+            assert!(worker.submit(0, &[sample; AU_SAMPLES], timing).unwrap());
+            worker.output.recv_timeout(timeout).unwrap()
+        };
+        assert_eq!(submit(1, Instant::now() + timeout).payload.unwrap(), Some(vec![1]));
+        let deadline = Instant::now() + Duration::from_millis(100);
+        assert!(submit(2, deadline).payload.unwrap().is_none());
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        let old = submit(3, Instant::now() + timeout);
+        assert_eq!(old.payload.unwrap(), Some(vec![2]));
+        assert!(old.timing.unwrap().live_expired(Instant::now()));
+        let fresh = worker.output.recv_timeout(timeout).unwrap();
+        assert_eq!(fresh.payload.unwrap(), Some(vec![3]));
+        assert_eq!(fresh.timing.unwrap().ts, 3072);
+    }
+
+    #[test]
     fn sustained_aac_backlog_keeps_fresh_partial_audio_and_restarts_only_once() {
         use std::time::Duration;
         let owner = BufferedOwnership::default();
@@ -846,7 +894,11 @@ mod tests {
         assert!(worker.output.recv_timeout(timeout).unwrap().payload.unwrap().is_none());
         std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
 
-        let next = timing(6144, Instant::now() + timeout);
+        let retry = timing(6144, Instant::now() + timeout);
+        assert!(worker.submit(0, &[9; AU_SAMPLES], retry).unwrap());
+        assert_eq!(observed.recv_timeout(timeout).unwrap(), (false, Some(9), Some(9)));
+        assert!(worker.output.recv_timeout(timeout).unwrap().payload.unwrap().is_none());
+        let next = timing(7168, Instant::now() + timeout);
         assert!(worker.submit(0, &[10; AU_SAMPLES], next).unwrap());
         assert_eq!(observed.recv_timeout(timeout).unwrap(), (true, Some(10), Some(10)), "fresh output must rearm recovery for a separate stall");
         assert_eq!(worker.output.recv_timeout(timeout).unwrap().timing, Some(next));
@@ -894,7 +946,7 @@ mod tests {
             owner.publish(true);
             let encoder = AacEncoder::at_rate(rate).unwrap();
             let worker = crate::callback_context::sync_scope(context, || {
-                AacWorker::start(encoder, owner.subscribe()).unwrap()
+                AacWorker::start(encoder, owner.subscribe(), true).unwrap()
             });
             let mut packets = 0;
             let mut ts = 0;

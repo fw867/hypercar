@@ -58,6 +58,7 @@ pub struct AirplayParams {
     pub request_receiver_stats: bool,
     pub bmw_box_bootstrap: bool,
     pub skip_bluetooth_handoff: bool,
+    pub cadillac_bluetooth_handoff: bool,
     pub m2pro_bluetooth_handoff: bool,
     pub m2pro_can_learn: bool,
     pub denso_outback_hint: bool,
@@ -791,7 +792,12 @@ async fn negotiate_connection(
     p.pipeline.lock().wifi_id=wifi_iap_id;
     let initially_owned=modes.lock().screen_owned();
     p.pipeline.lock().screen_owned=Some(initially_owned);
-    let (first_frame_written, m2pro_first_frame) = if m2pro_handoff {
+    let cadillac_handoff = cadillac_handoff_allowed(p, desktop, box_bootstrap, verified_receiver_key.is_some());
+    if p.head_unit_profile == "gm_cadillac" {
+        emit_log(&format!("CADILLAC: RTSP#{rtsp_id} handoff={cadillac_handoff} peer={} verified={} desktop={desktop} box={box_bootstrap}",
+            p.cadillac_bluetooth_handoff, verified_receiver_key.is_some()));
+    }
+    let (first_frame_written, handoff_first_frame) = if m2pro_handoff || cadillac_handoff {
         let (written, first_frame) = watch::channel(None);
         (Some(MainFrameSignal { modes: modes.clone(), written }), Some(first_frame))
     } else { (None, None) };
@@ -919,12 +925,17 @@ async fn negotiate_connection(
             emit_log(&format!("M2PRO: control=RTSP#{rtsp_id} startup screen {screen}"));
         }
     }
-    if let Some(first_frame) = m2pro_first_frame {
+    if let Some(first_frame) = handoff_first_frame {
         let session = screen_session.clone();
         let event = event_channel.clone();
         let device = p.device_id.clone();
-        emit_log(&format!("M2PRO: RTSP#{rtsp_id} disableBluetooth waiting for first screen frame"));
+        let stop_handoff = stop.clone();
         keepalive.0.push(crate::callback_context::spawn(async move {
+            if cadillac_handoff {
+                cadillac_handoff_after_screen(&session, first_frame, stop_handoff, &event).await;
+                return;
+            }
+            emit_log(&format!("M2PRO: RTSP#{rtsp_id} disableBluetooth waiting for first screen frame"));
             let handoff_current = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
                 event.while_event_open(|| crate::wifi_iap2::while_rtsp_live(wifi_iap_id, write)).flatten()
             };
@@ -1186,7 +1197,12 @@ fn m2pro_endpoint_matches(
     }
 }
 
-async fn wait_for_m2pro_first_frame(
+fn cadillac_handoff_allowed(p: &AirplayParams, desktop: bool, box_bootstrap: bool, verified: bool) -> bool {
+    p.head_unit_profile == "gm_cadillac" && p.cadillac_bluetooth_handoff && p.receiver_id.is_some()
+        && verified && !desktop && !box_bootstrap && !p.skip_bluetooth_handoff
+}
+
+async fn wait_for_main_frame(
     control: &RtspChannel, shutdown: &crate::shutdown::EngineShutdown,
     first_frame: &mut watch::Receiver<Option<GrantedTransport>>,
 ) -> Option<GrantedTransport> {
@@ -1198,12 +1214,44 @@ async fn wait_for_m2pro_first_frame(
     }
 }
 
+/// #306: one request per verified wireless session. Never disconnect Android profiles
+/// locally or block screen/audio setup on the receiver's reply.
+pub(crate) async fn cadillac_handoff_after_screen(
+    session: &ScreenSession, mut first_frame: watch::Receiver<Option<GrantedTransport>>,
+    stop: Arc<Notify>, event: &RtspChannel,
+) {
+    let control = &session.control;
+    let id = session.wifi_iap_id;
+    let tag = format!("CADILLAC: RTSP#{} iap={id}", control.trace_id());
+    let Some(frame) = wait_for_main_frame(control, &session.shutdown, &mut first_frame).await else { return };
+    emit_log(&format!("{tag} first screen frame written connId={} waiting for Wi-Fi iAP2 and feedback", frame.connection_id));
+    let Some(generation) = crate::wifi_iap2::wait_for_retirement(id, stop).await else {
+        emit_log(&format!("{tag} disableBluetooth skipped: no healthy Wi-Fi handoff"));
+        return;
+    };
+    let checked = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+        session.with_current_main_frame(frame, || {
+            event.while_event_open(|| crate::wifi_iap2::while_retirement_ready(id, generation, write)).flatten()
+        }).flatten()
+    };
+    let body = disable_bluetooth_body(&session.params.device_id);
+    emit_log(&format!("{tag} disableBluetooth queued generation={generation}"));
+    match control.bluetooth_handoff(&body, None, Some(&checked)).await {
+        Ok(reply) => {
+            let status = bplist::parse(&reply.body).ok().and_then(|v| v.get("status").and_then(Value::as_int));
+            emit_log(&format!("{tag} disableBluetooth rtsp_status={} business_status={status:?}", reply.status()));
+        }
+        Err(crate::rtsp::RequestError::Withdrawn) => emit_log(&format!("{tag} disableBluetooth withdrawn before write")),
+        Err(error) => emit_log(&format!("{tag} disableBluetooth failed: {error}; no resend")),
+    }
+}
+
 pub(crate) async fn m2pro_handoff_after_screen(
     session: &ScreenSession, device: &str, mut first_frame: watch::Receiver<Option<GrantedTransport>>,
     current: crate::rtsp::CheckedWrite<'_>,
 ) {
     let control = &session.control;
-    while let Some(frame) = wait_for_m2pro_first_frame(control, &session.shutdown, &mut first_frame).await {
+    while let Some(frame) = wait_for_main_frame(control, &session.shutdown, &mut first_frame).await {
         emit_log(&format!("M2PRO: RTSP#{} first screen frame written connId={} grant={}; requesting Bluetooth handoff",
             control.trace_id(), frame.connection_id, frame.revision));
         let checked = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
@@ -2229,6 +2277,26 @@ mod shutdown_tests {
             server.await.unwrap();
         }
     }
+    #[test]
+    fn cadillac_handoff_is_only_for_verified_wireless_cadillac() {
+        let mut p = buffered_profile_params_for_test();
+        p.receiver_id = Some("bt_001122334455".into());
+        p.head_unit_profile = "gm_cadillac".into();
+        assert!(!cadillac_handoff_allowed(&p, false, false, true));
+        p.cadillac_bluetooth_handoff = true;
+        assert!(cadillac_handoff_allowed(&p, false, false, true));
+        assert!(!cadillac_handoff_allowed(&p, true, false, true));
+        assert!(!cadillac_handoff_allowed(&p, false, true, true));
+        assert!(!cadillac_handoff_allowed(&p, false, false, false));
+        p.skip_bluetooth_handoff = true;
+        assert!(!cadillac_handoff_allowed(&p, false, false, true));
+        p.skip_bluetooth_handoff = false;
+        for profile in ["generic", "bmw_id85", "bmw_id9", "honda", "motorcycle"] {
+            p.head_unit_profile = profile.into();
+            assert!(!cadillac_handoff_allowed(&p, false, false, true));
+        }
+    }
+
     #[tokio::test]
     async fn handoff_requests_before_wifi_auth_and_rejection_is_not_replayed() {
         for status in [200,503] {
@@ -2299,7 +2367,7 @@ mod shutdown_tests {
             let (written, mut first_frame) = watch::channel(None);
             written.send_replace(Some(GrantedTransport { revision: 1, connection_id: 2 }));
             if stop_engine { shutdown.request(false); } else { control.record_feedback_failure(); }
-            assert!(wait_for_m2pro_first_frame(&control, &shutdown, &mut first_frame).await.is_none());
+            assert!(wait_for_main_frame(&control, &shutdown, &mut first_frame).await.is_none());
         }
     }
     #[tokio::test]
@@ -4879,7 +4947,7 @@ fn buffered_profile_params_for_test() -> AirplayParams {
         car_ip:"127.0.0.1".into(), airplay_port:7000, device_id:String::new(), device_name:String::new(),
         wifi_mac_address:None, identity_path:String::new(), receiver_id:None, receiver_model:None, receiver_previously_connected:true,
         enable_audio:true, call_audio_enabled:false, independent_navigation_audio:true, audio_codec:"auto".into(), video_codec:"h264".into(), bmw_capabilities:true,
-        microphone_probe:None, keep_alive_stats:false, request_receiver_stats:false, bmw_box_bootstrap:true, skip_bluetooth_handoff:false, m2pro_bluetooth_handoff:false, m2pro_can_learn:false,denso_outback_hint:false, head_unit_profile:"bmw_id9".into(),
+        microphone_probe:None, keep_alive_stats:false, request_receiver_stats:false, bmw_box_bootstrap:true, skip_bluetooth_handoff:false, cadillac_bluetooth_handoff:false, m2pro_bluetooth_handoff:false, m2pro_can_learn:false,denso_outback_hint:false, head_unit_profile:"bmw_id9".into(),
         mbux_screen_bootstrap:false, id9_screen_bootstrap:true, nbt_audio_first:false, mbux_media_compat:false,
         desktop_receiver:false, width:1920, height:720, touch_display:None, touch_rect:None,
         encoder_size:Arc::new(Mutex::new((1920,720))), touch_size:Arc::new(Mutex::new((1920,720))),
@@ -5503,7 +5571,7 @@ pub(crate) async fn negotiate_realtime_audio(
     let replacing = replacement.is_some();
     let setup_deadline = replacement.as_ref().and_then(|setup| setup.deadline);
     let encoder = if codec.stream_type() == 102 {
-        match crate::aac::AacEncoder::at_rate(codec.rate()) {
+        match crate::aac::AacEncoder::realtime(codec.rate()) {
             Ok(encoder) => { emit_log(&format!("AUDIO: AAC-LC encoder ready {}Hz stereo 256kbps raw/SPF1024",codec.rate())); Some(encoder) }
             Err(error) => {
                 emit_log(&format!("AUDIO: AAC encoder unavailable: {error}"));

@@ -2891,7 +2891,7 @@ mod system_plain_tests {
             let mut session=Session::new(cfg().dialect);
             session.receive(CMD_MD_INFO,&[],&cfg()).unwrap();session.receive(CMD_VERSION_MATCH_STATUS,&[8,1],&cfg()).unwrap();
             let state=Arc::new(Mutex::new(session));let (tx,mut rx)=mpsc::unbounded_channel();
-            let task=tokio::spawn(handle_media_client(stream,tx,kind,"audio-test",Some(state.clone()),Arc::new(DiagnosticPhase::default()),None));
+            let task=tokio::spawn(handle_media_client(stream,tx,kind,"audio-test",Some(state.clone()),Arc::new(DiagnosticPhase::default()),None,None));
             peer.write_all(&build_media_frame(init,0,&[8,128,247,2,16,1])).await.unwrap(); // 48000/mono
             if !tts { assert!(matches!(rx.recv().await, Some(CarLifeEvent::MediaTransportState { active: true, .. }))); }
             assert!(matches!(tokio::time::timeout(Duration::from_secs(1),rx.recv()).await.unwrap(),

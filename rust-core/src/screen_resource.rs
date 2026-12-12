@@ -364,7 +364,7 @@ pub(crate) mod tests {
                 receiver_id:None,receiver_model:None,receiver_previously_connected:true,enable_audio:true,audio_codec:String::new(),video_codec:String::new(),bmw_capabilities:true,microphone_probe:None,keep_alive_stats:false,request_receiver_stats:false,
                 call_audio_enabled: false, independent_navigation_audio: true,
                 head_unit_profile:if mbux { "mercedes_mbux" } else { "bmw_id85" }.into(),
-                bmw_box_bootstrap:!mbux,skip_bluetooth_handoff:false,m2pro_bluetooth_handoff:false,m2pro_can_learn:false,denso_outback_hint:false,mbux_screen_bootstrap:mbux,id9_screen_bootstrap:false,nbt_audio_first:false,mbux_media_compat:false,desktop_receiver:false,width:1920,height:720,touch_display:None,touch_rect:None,
+                bmw_box_bootstrap:!mbux,skip_bluetooth_handoff:false,cadillac_bluetooth_handoff:false,m2pro_bluetooth_handoff:false,m2pro_can_learn:false,denso_outback_hint:false,mbux_screen_bootstrap:mbux,id9_screen_bootstrap:false,nbt_audio_first:false,mbux_media_compat:false,desktop_receiver:false,width:1920,height:720,touch_display:None,touch_rect:None,
                 encoder_size:Arc::new(Mutex::new((1920,720))),touch_size:Arc::new(Mutex::new((1920,720))),
                 carwith_display:None,carwith_media_rate:None,carwith_stretch:false,system_carlife_source:false,screen_resource_lifecycle:true,pipeline:pipeline.clone(),
             };
@@ -1151,6 +1151,65 @@ pub(crate) mod tests {
         let task=f.reconcile();f.modes_reply(1).await;f.teardown_reply().await;
         let setup=read(&mut f.car).await;let (mut peer,new_id)=f.setup_reply(&setup).await;
         task.await.unwrap().unwrap();assert_ne!(id,new_id);f.video_frame(&mut peer,new_id).await;
+    }
+
+    #[tokio::test]
+    async fn cadillac_handoff_needs_frame_and_healthy_wifi_and_rechecks_at_write() {
+        use crate::wifi_iap2::{feedback, tests::{OUTPUT_TEST_LOCK, set_handoff_session, reach_handoff_barrier}};
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        for case in ["wifi_first", "screen_first", "feedback_last", "reconnect", "call"] {
+            let mut f = Fixture::new(Modes::initial()).await;
+            let (written, first_frame) = tokio::sync::watch::channel(None);
+            let session = Arc::get_mut(&mut f.session).unwrap();
+            session.params.cadillac_bluetooth_handoff = true;
+            session.wifi_iap_id = 923;
+            session.first_frame_written = Some(crate::screen_session::MainFrameSignal { modes: f.modes.clone(), written });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (_peer, _) = listener.accept().await.unwrap();
+            let (r, w) = socket.into_split();
+            let (event, _rx) = session.control.spawn_event(r, w, None, Arc::new(|_, _| {}));
+            let task = f.reconcile();
+            f.modes_reply(1).await;
+            let setup = read(&mut f.car).await;
+            let (mut video, id) = f.setup_reply(&setup).await;
+            task.await.unwrap().unwrap();
+            set_handoff_session(923);
+            if case != "screen_first" { reach_handoff_barrier(923); }
+            if case != "feedback_last" { feedback(923, true); }
+            let session = f.session.clone();
+            let control = session.control.clone();
+            let before = control.last_cseq_for_test();
+            let writer = control.hold_writer_for_test().await;
+            let handoff = tokio::spawn(async move {
+                crate::airplay::cadillac_handoff_after_screen(&session, first_frame, Arc::new(Notify::new()), &event).await
+            });
+            tokio::task::yield_now().await;
+            assert_eq!(before, control.last_cseq_for_test());
+            f.video_frame(&mut video, id).await;
+            if matches!(case, "screen_first" | "feedback_last") {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                assert_eq!(before, control.last_cseq_for_test(), "queued too early: {case}");
+                if case == "screen_first" { reach_handoff_barrier(923); } else { feedback(923, true); }
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while control.last_cseq_for_test() == before { tokio::task::yield_now().await; }
+            }).await.unwrap();
+            if case == "reconnect" { set_handoff_session(924); reach_handoff_barrier(924); feedback(924, true); }
+            if case == "call" { f.update(|m| m.set_phone_entity(2)); }
+            drop(writer);
+            if matches!(case, "wifi_first" | "screen_first" | "feedback_last") {
+                let request = read(&mut f.car).await;
+                let command = bplist::parse(&request.body).unwrap();
+                assert_eq!(command.get("type").and_then(Value::as_str), Some("disableBluetooth"));
+                assert_eq!(command.get("params").unwrap().get("deviceID").and_then(Value::as_str), Some("test"));
+                reply(&mut f.car, &request, if case == "wifi_first" { 200 } else { 503 }, &[]).await;
+            }
+            tokio::time::timeout(Duration::from_secs(2), handoff).await.unwrap().unwrap();
+            assert!(matches!(f.car.try_read(&mut [0]), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock));
+            assert!(control.session_is_live());
+            set_handoff_session(0);
+        }
     }
 
     #[tokio::test]

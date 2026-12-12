@@ -50,7 +50,7 @@ impl Fixture {
             car_ip:"127.0.0.1".into(),airplay_port:7000,device_id:"test".into(),device_name:"Test phone".into(),identity_path:"unused".into(),
             receiver_id:None,receiver_model:None,receiver_previously_connected:true,enable_audio:true,audio_codec:"pcm".into(),video_codec:String::new(),bmw_capabilities:true,microphone_probe:None,keep_alive_stats:false,request_receiver_stats:false,
             call_audio_enabled: true, independent_navigation_audio: true,
-            head_unit_profile:"bmw_id85".into(),bmw_box_bootstrap:true,skip_bluetooth_handoff:false,m2pro_bluetooth_handoff:false,m2pro_can_learn:false,denso_outback_hint:false,mbux_screen_bootstrap:false,id9_screen_bootstrap:false,nbt_audio_first:false,mbux_media_compat:false,desktop_receiver:false,
+            head_unit_profile:"bmw_id85".into(),bmw_box_bootstrap:true,skip_bluetooth_handoff:false,cadillac_bluetooth_handoff:false,m2pro_bluetooth_handoff:false,m2pro_can_learn:false,denso_outback_hint:false,mbux_screen_bootstrap:false,id9_screen_bootstrap:false,nbt_audio_first:false,mbux_media_compat:false,desktop_receiver:false,
             width:1920,height:720,touch_display:None,touch_rect:None,encoder_size:Arc::new(Mutex::new((1920,720))),touch_size:Arc::new(Mutex::new((1920,720))),
             carwith_display:None,carwith_media_rate:None,carwith_stretch:false,system_carlife_source:false,screen_resource_lifecycle:true,pipeline:Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
         };
@@ -867,6 +867,194 @@ async fn shared_main_microphone_requires_an_explicit_start_and_restores_media_af
 }
 
 #[tokio::test]
+async fn shared_carwith_speech_then_quiet_restores_media_without_record_end() {
+    shared_microphone_handoff(SharedSetup::Quiet).await;
+}
+
+async fn shared_pcm16_recognition() -> (Fixture, Arc<crate::mic_probe::ProbeControl>) {
+    let probe = Arc::new(crate::mic_probe::ProbeControl::for_carwith());
+    let f = Fixture::with_config(|p,info|{
+        p.microphone_probe = Some(probe.clone());
+        let rows = fixture_audio_formats(info);
+        rows.retain(|row| row.get("audioType").and_then(Value::as_str) != Some("speechRecognition"));
+        rows.push(Value::dict(vec![
+            ("type",Value::int(100)), ("audioType",Value::str("speechRecognition")),
+            ("audioInputFormats",Value::int(16)), ("audioOutputFormats",Value::int(16))
+        ]));
+    }).await;
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    probe.request(true);
+    assert_eq!(probe.generation() & 1, 1);
+    (f,probe)
+}
+
+#[tokio::test]
+async fn rapid_restart_engine_exit_after_late_setup_keeps_new_mic_packet() {
+    let (mut f, probe) = shared_pcm16_recognition().await;
+    let (m,_) = f.request("modesChanged").await;
+    f.ack(&m,None).await;
+    let (m,_) = f.request("teardown:100").await;
+    f.ack(&m,None).await;
+    let (old,s) = f.request("setup:100:speechRecognition").await;
+    // A replacement engine attaches to the same prepared source before the
+    // previous capture gets either its SETUP response or its cleanup ACK.
+    let (replacement, _) = probe.arm();
+    probe.request(true);
+    let current = probe.generation();
+    let mic = probe.carwith.as_ref().unwrap();
+    mic.push(current, &[421; 512], 16000).unwrap();
+    f.setup_reply(&old,&s).await;
+    let (m,scope) = f.request("teardown:100").await;
+    let id = |value: &Value| value.get("streams").unwrap().as_array().unwrap()[0]
+        .get("streamConnectionID").unwrap().as_int().unwrap();
+    assert_eq!(id(&scope), id(&s));
+    f.ack(&m,None).await;
+    let (m,_) = f.request("modesChanged").await;
+    f.ack(&m,None).await;
+    f.stopped().await;
+    assert!(replacement.current());
+    assert_eq!(probe.generation(), current);
+    assert_eq!(mic.queued_bytes(), 1024);
+}
+
+#[tokio::test]
+async fn rapid_restart_during_tail_setup_retires_old_speaker_before_new_capture() {
+    restart_tail_setup(TailReply::BeforeTeardown).await;
+}
+
+#[tokio::test]
+async fn rapid_restart_old_setup_200_during_teardown_cannot_ack_the_cleanup() {
+    restart_tail_setup(TailReply::DuringTeardown).await;
+}
+
+#[tokio::test]
+async fn rapid_restart_old_setup_200_after_teardown_cannot_replace_new_capture() {
+    restart_tail_setup(TailReply::DuringNextSetup).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TailReply { BeforeTeardown, DuringTeardown, DuringNextSetup }
+
+async fn restart_tail_setup(order: TailReply) {
+    let probe = Arc::new(crate::mic_probe::ProbeControl::for_carwith());
+    let mut f = Fixture::with_config(|p,info| {
+        p.microphone_probe = Some(probe.clone());
+        fixture_audio_formats(info).push(Value::dict(vec![
+            ("type",Value::int(100)), ("audioType",Value::str("speechRecognition")),
+            ("audioInputFormats",Value::int(16)), ("audioOutputFormats",Value::int(16))
+        ]));
+    }).await;
+    tokio::task::yield_now().await;
+    probe.request(true);
+    assert_eq!(probe.generation() & 1, 1);
+    f.source(Kind::Speech);
+    probe.request(false);
+    let (m,_) = f.request("modesChanged").await;
+    f.ack(&m,None).await;
+    let (m,_) = f.request("teardown:100").await;
+    f.ack(&m,None).await;
+    let (old,desc) = f.request("setup:100:speechRecognition").await;
+    let stream_id = |body: &Value| body.get("streams").unwrap().as_array().unwrap()[0]
+        .get("streamConnectionID").and_then(Value::as_int);
+    let old_id = stream_id(&desc).unwrap();
+    probe.request(true);
+    let current = probe.generation();
+    if order == TailReply::BeforeTeardown { f.setup_reply(&old,&desc).await; }
+    let (mut retire,scope) = tokio::time::timeout(Duration::from_secs(1), f.request("teardown:100"))
+        .await.expect("tail SETUP blocked the next recognition");
+    assert_eq!(stream_id(&scope), Some(old_id));
+    if order == TailReply::DuringTeardown {
+        f.setup_reply(&old,&desc).await;
+        let wrong = Value::dict(vec![("type",Value::int(100)), ("streamConnectionID",Value::int(old_id ^ 1))]);
+        f.ack(&retire, Some(Value::dict(vec![("streams",Value::array(vec![wrong]))]))).await;
+        let (retry, scope) = f.request("teardown:100").await;
+        assert_eq!(stream_id(&scope), Some(old_id));
+        retire = retry;
+    }
+    let mut wire = [0; 1500];
+    assert!(f.data.try_recv(&mut wire).is_err(), "superseded speaker sent old RTP");
+    f.source(Kind::Speech);
+    f.ack(&retire,None).await;
+    let (m,_) = f.request("modesChanged").await;
+    f.ack(&m,None).await;
+    let (m,s) = f.request("setup:100:media").await;
+    f.setup_reply(&m,&s).await;
+    let (m,_) = f.request("modesChanged").await;
+    f.ack(&m,None).await;
+    let (m,_) = f.request("teardown:100").await;
+    f.ack(&m,None).await;
+    let (m,s) = f.request("setup:100:speechRecognition").await;
+    assert_ne!(stream_id(&s), Some(old_id));
+    if order == TailReply::DuringNextSetup {
+        f.setup_reply(&old,&desc).await;
+        f.ack(&retire,None).await;
+    }
+    f.setup_reply(&m,&s).await;
+    let n = tokio::time::timeout(Duration::from_secs(1), f.data.recv(&mut wire)).await.unwrap().unwrap();
+    assert_eq!(n, 12 + 640 + 24);
+    assert_eq!(probe.generation(), current);
+    probe.request(false);
+    let (m,scope) = f.request("teardown:100").await;
+    assert_eq!(stream_id(&scope), stream_id(&s));
+    f.ack(&m,None).await;
+    let (m,_) = f.request("modesChanged").await;
+    f.ack(&m,None).await;
+    let (m,s) = f.request("setup:100:media").await;
+    f.setup_reply(&m,&s).await;
+    for expected in ["pause", "install", "pause", "install"] {
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some(expected));
+    }
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn shared_carwith_early_vr_init_reserves_the_current_capture() {
+    let (mut f, probe) = shared_pcm16_recognition().await;
+    f.input.init(Kind::Speech, 48000, 2);
+    let pcm = 800i16.to_le_bytes().repeat(1920);
+    assert_eq!(f.input.push(Kind::Speech,48000,2,&pcm), super::Route::Independent);
+    let (m,_) = f.request("modesChanged").await;
+    f.ack(&m,None).await;
+    let (m,_) = f.request("teardown:100").await;
+    f.ack(&m,None).await;
+    let (m,s) = f.request("setup:100:speechRecognition").await;
+    f.setup_reply(&m,&s).await;
+    assert_eq!(f.input.push(Kind::Speech,48000,2,&pcm), super::Route::Independent);
+    f.input.stop(Kind::Speech);
+    for _ in 0..2 {
+        let mut wire = [0; 1500];
+        let n = tokio::time::timeout(Duration::from_secs(1), f.data.recv(&mut wire)).await.unwrap().unwrap();
+        assert_eq!(n, 12 + 640 + 24);
+        assert_eq!(wire[1] & 127, 100);
+    }
+    assert!(!f.media.borrow().idle());
+    probe.request(false);
+}
+#[tokio::test]
+async fn shared_carwith_superseded_before_grant_discards_old_tail() {
+    let (mut f,probe)=shared_pcm16_recognition().await;
+    let (m,_) = f.request("modesChanged").await;
+    f.source(Kind::Speech);
+    probe.request(false);
+    probe.request(true);
+    f.ack(&m,None).await;
+    let (_end,_) = f.request("modesChanged").await;
+    let tail=f.input.speech_mix_tick().1.map(|t|t.len()).unwrap_or_default();
+    assert_eq!(tail, 0, "old grant must not forward its cancelled VR to the mixer");
+}
+
+#[tokio::test]
+async fn shared_carwith_duplex_uses_one_stream_and_distinct_direction_keys() {
+    shared_microphone_handoff(SharedSetup::Duplex).await;
+}
+
+#[cfg(target_os = "android")]
+#[tokio::test]
+async fn shared_carwith_duplex_opus24_keeps_nonce_and_clock_across_replies() {
+    shared_microphone_handoff(SharedSetup::OpusDuplex).await;
+}
+
+#[tokio::test]
 async fn rejected_shared_microphone_transport_restores_media_without_tearing_down_a_missing_stream() {
     for status in [400, 451, 461] {
         shared_microphone_handoff(SharedSetup::Rejected(status)).await;
@@ -912,7 +1100,7 @@ async fn shared_microphone_exhausts_cleanup_when_absence_is_not_scoped() {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SharedSetup { Audio, Rejected(u16), ConflictingRejection, Fallback, FallbackCancelled, FallbackUnconfirmed, Cancelled, DiPlay, Busy, Absent, Unknown }
+enum SharedSetup { Audio, Quiet, Duplex, OpusDuplex, Rejected(u16), ConflictingRejection, Fallback, FallbackCancelled, FallbackUnconfirmed, Cancelled, DiPlay, Busy, Absent, Unknown }
 
 fn shared_input_absent(id: i64) -> Value {
     Value::dict(vec![("status", Value::int(-6727)), ("streams", Value::array(vec![Value::dict(vec![
@@ -922,15 +1110,27 @@ fn shared_input_absent(id: i64) -> Value {
 
 async fn shared_microphone_handoff(outcome: SharedSetup) {
     let probe = Arc::new(crate::mic_probe::ProbeControl::for_carwith());
-    let mut f = Fixture::with_config(|params, info| {
+    let format = if outcome == SharedSetup::OpusDuplex { 1 << 29 } else { 16 };
+    let media = if outcome == SharedSetup::OpusDuplex { AudioCodec::Aac } else { AudioCodec::Pcm };
+    let mut f = Fixture::with_codec(media, |params, info| {
         params.microphone_probe = Some(probe.clone());
-        params.pipeline.lock().main_audio_stream_type = Some(100);
+        params.pipeline.lock().main_audio_stream_type = Some(media.stream_type());
         let Value::Dict(fields) = info else { panic!("/info dictionary"); };
         if outcome == SharedSetup::DiPlay { fields.push((Value::str("model"), Value::str("DiPlay"))); }
         let (_, Value::Array(formats)) = fields.iter_mut().find(|(key, _)| key.as_str() == Some("audioFormats")).unwrap() else { panic!("audioFormats array"); };
+        if outcome == SharedSetup::Duplex {
+            // No standalone 24 kHz speech output. The negotiated duplex format is sufficient.
+            formats.retain(|row| row.get("audioType").and_then(Value::as_str) != Some("speechRecognition"));
+        }
+        if outcome == SharedSetup::OpusDuplex {
+            formats.push(Value::dict(vec![
+                ("type", Value::int(102)), ("audioType", Value::str("media")),
+                ("audioOutputFormats", Value::int(1 << 23)),
+            ]));
+        }
         formats.push(Value::dict(vec![
             ("type", Value::int(100)), ("audioType", Value::str("speechRecognition")),
-            ("audioInputFormats", Value::int(16)), ("audioOutputFormats", Value::int(16)),
+            ("audioInputFormats", Value::int(format)), ("audioOutputFormats", Value::int(format)),
         ]));
         if matches!(outcome, SharedSetup::Fallback | SharedSetup::FallbackCancelled | SharedSetup::FallbackUnconfirmed) {
             formats.push(Value::dict(vec![("type", Value::int(107)), ("audioType", Value::str("speechRecognition")),
@@ -971,17 +1171,24 @@ async fn shared_microphone_handoff(outcome: SharedSetup) {
     let app = &modes.get("params").unwrap().get("appStates").unwrap().as_array().unwrap()[0];
     assert_eq!(app.get("speechMode").and_then(Value::as_int), Some(2));
     f.ack(&m, None).await;
-    let (m, _) = f.request("teardown:100").await;
+    let (m, _) = f.request(if media == AudioCodec::Aac { "teardown:102" } else { "teardown:100" }).await;
     assert_eq!(f.commands.try_recv().unwrap(), "pause");
     f.ack(&m, None).await;
     let (m, setup) = f.request("setup:100:speechRecognition").await;
     let stream = &setup.get("streams").unwrap().as_array().unwrap()[0];
     assert_eq!(stream.get("input").and_then(Value::as_bool), Some(true));
-    assert_eq!(stream.get("audioFormat").and_then(Value::as_int), Some(16));
+    assert_eq!(stream.get("audioFormat").and_then(Value::as_int), Some(format));
     let id = stream.get("streamConnectionID").and_then(Value::as_int).unwrap();
     let port = stream.get("dataPort").and_then(Value::as_int).unwrap() as u16;
     if let SharedSetup::Rejected(status) = outcome {
         f.reject(&m, status).await;
+    } else if outcome == SharedSetup::OpusDuplex {
+        // #304 returns just these three fields, without controlPort or format echoes.
+        let port = f.data.local_addr().unwrap().port();
+        f.ack(&m, Some(Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(100)), ("streamConnectionID", Value::int(id)),
+            ("dataPort", Value::int(port.into())),
+        ])]))]))).await;
     } else if outcome == SharedSetup::ConflictingRejection {
         let bytes = bplist::encode(&setup);
         f.peer.write_all(format!("RTSP/1.0 451 Rejected\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",
@@ -995,11 +1202,48 @@ async fn shared_microphone_handoff(outcome: SharedSetup) {
         f.setup_reply(&m, &setup).await;
     }
 
-    if matches!(outcome, SharedSetup::Audio | SharedSetup::DiPlay) {
+    if outcome == SharedSetup::OpusDuplex {
+        assert_eq!(stream.get("spf").and_then(Value::as_int), Some(480));
+        let key = crate::airplay::stream_key(&[9;32], id as u64);
+        let microphone = crate::mic_probe::input_key(&[9;32], id as u64);
+        let mut encoder = crate::opus_encode::OpusEncoder::new_call(24000, 480).unwrap();
+        let mut wire = [0u8; 1500];
+        let mut previous = None;
+        for n in 0..10u64 {
+            if n % 5 == 0 { f.source(Kind::Speech); }
+            let (len, from) = tokio::time::timeout(Duration::from_secs(1), f.data.recv_from(&mut wire)).await.unwrap().unwrap();
+            assert_eq!(from.port(), port);
+            assert_eq!(wire[1] & 127, 100);
+            if n % 5 == 0 { assert_ne!(wire[1] & 128, 0); }
+            assert_eq!(u16::from_be_bytes(wire[2..4].try_into().unwrap()), n as u16);
+            let timestamp = u32::from_be_bytes(wire[4..8].try_into().unwrap());
+            if let Some(last) = previous {
+                assert!(timestamp > last && (timestamp-last) % 480 == 0);
+            }
+            previous = Some(timestamp);
+            assert_eq!(&wire[len-8..len], &n.to_le_bytes());
+            let data = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(n), &wire[12..len-8], &wire[4..12]).unwrap();
+            assert_eq!(unsafe { audiopus_sys::opus_packet_get_nb_samples(data.as_ptr(), data.len() as i32, 24000) }, 480);
+            let opus = encoder.encode_mono_packet(&[1500;480]).unwrap();
+            let mut header = [0;12];
+            header[0] = 0x80;
+            header[1] = 100;
+            header[3] = n as u8;
+            header[4..8].copy_from_slice(&(n as u32 * 480).to_be_bytes());
+            let mic = crate::audio_out::seal_audio_rtp(&microphone, n, &header, &opus);
+            f.data.send_to(&mic, from).await.unwrap();
+        }
+        assert!(f.sync.try_recv(&mut wire).is_err());
+        assert!(sink.queued_bytes() > 0);
+        assert!(f.input.lanes[0].lock().samples.is_empty());
+        probe.request(false);
+    }
+    if matches!(outcome, SharedSetup::Audio | SharedSetup::Quiet | SharedSetup::DiPlay | SharedSetup::Duplex) {
     let key = crate::mic_probe::input_key(&[9; 32], id as u64);
     let packet = |kind, sequence: u8, key: &[u8;32]| {
         let mut wire = vec![0x80, kind, 0, sequence, 0, 0, 0, 0, 0, 0, 0, 0];
-        let payload = 1234i16.to_be_bytes().repeat(512);
+        let sample: i16 = if outcome == SharedSetup::Quiet && sequence > 20 { 40 } else { 1234 };
+        let payload = sample.to_be_bytes().repeat(512);
         wire.extend(crate::crypto::chacha_seal(key, &crate::crypto::nonce64(u64::from(sequence)), &payload, &[0;8]));
         wire.extend(u64::from(sequence).to_le_bytes());
         wire
@@ -1024,7 +1268,48 @@ async fn shared_microphone_handoff(outcome: SharedSetup) {
         assert_eq!(sink.queued_bytes(), 1024, "an established sender cannot migrate to another port");
     }
 
-    probe.request(false);
+    if outcome == SharedSetup::Duplex {
+        assert!(!f.media.borrow().idle(), "shared speech must suppress idle keepalive");
+        let out_key = crate::airplay::stream_key(&[9;32], id as u64);
+        f.input.init(Kind::Speech, 48000, 2);
+        let data = [1000i16.to_le_bytes(), 3000i16.to_le_bytes()].concat().repeat(1920);
+        assert_eq!(f.input.push(Kind::Speech, 48000, 2, &data), super::Route::Independent);
+        f.input.stop(Kind::Speech);
+        let mut wire = [0; 1500];
+        for n in 0..2u64 {
+            let (len, from) = tokio::time::timeout(Duration::from_secs(1), f.data.recv_from(&mut wire)).await.unwrap().unwrap();
+            assert_eq!(from.port(), port);
+            assert_eq!(wire[1] & 127, 100);
+            assert_eq!(u16::from_be_bytes(wire[2..4].try_into().unwrap()), n as u16);
+            let timestamp = u32::from_be_bytes(wire[4..8].try_into().unwrap());
+            assert_eq!(timestamp % 320, 0);
+            assert_eq!(timestamp == 0, n == 0);
+            assert_eq!(&wire[len-8..len], &n.to_le_bytes());
+            let open = |key| crate::crypto::chacha_open(key, &crate::crypto::nonce64(n), &wire[12..len-8], &wire[4..12]);
+            assert!(open(&key).is_err());
+            assert_eq!(open(&out_key).unwrap(), 2000i16.to_be_bytes().repeat(320));
+            if n == 0 { uplink.send_to(&packet(100, 2, &key), address).await.unwrap(); }
+        }
+        let (_, from) = tokio::time::timeout(Duration::from_secs(1), f.sync.recv_from(&mut wire)).await.unwrap().unwrap();
+        assert_eq!(from.port(), port);
+        assert_eq!(&wire[..2], &[0x90, 0xd4]);
+        assert!(tokio::time::timeout(Duration::from_millis(60), f.data.recv(&mut wire)).await.is_err());
+        assert_eq!(sink.queued_bytes(), 2048);
+        assert!(f.input.lanes[0].lock().samples.is_empty());
+        assert!(f.commands.try_recv().is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(30), f.peer.read_u8()).await.is_err());
+    }
+    if outcome == SharedSetup::Quiet {
+        for seq in 2..=65 {
+            uplink.send_to(&packet(100, seq, &key), address).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while probe.generation() & 1 != 0 { tokio::time::sleep(Duration::from_millis(2)).await; }
+        }).await.expect("shared microphone must release the media slot without waiting 20s");
+    } else {
+        probe.request(false);
+    }
     assert_eq!(sink.queued_bytes(), 0);
     if outcome == SharedSetup::Audio {
     f.input.init(Kind::Speech, 48000, 2);
@@ -1064,15 +1349,19 @@ async fn shared_microphone_handoff(outcome: SharedSetup) {
     if !matches!(outcome, SharedSetup::Rejected(_) | SharedSetup::Absent) {
         let (m, cleanup) = f.request("teardown:100").await;
         assert_eq!(cleanup.get("streams").unwrap().as_array().unwrap()[0].get("streamConnectionID").and_then(Value::as_int), Some(id));
+        if matches!(outcome, SharedSetup::Duplex | SharedSetup::OpusDuplex | SharedSetup::Cancelled | SharedSetup::Audio) {
+            assert!(!f.media.borrow().idle(), "accepted stream stays active until confirmed cleanup");
+        }
         f.ack(&m, None).await;
     }
     let (m, _) = f.request("modesChanged").await;
     f.ack(&m, None).await;
-    let (m, restored) = f.request("setup:100:media").await;
+    let (m, restored) = f.request(if media == AudioCodec::Aac { "setup:102:media" } else { "setup:100:media" }).await;
+    assert!(f.media.borrow().idle(), "shared stream retired before media SETUP is accepted");
     let stream = &restored.get("streams").unwrap().as_array().unwrap()[0];
     assert_ne!(stream.get("streamConnectionID").and_then(Value::as_int), Some(id));
     assert_eq!(stream.get("input").and_then(Value::as_bool), Some(false));
-    assert_eq!(stream.get("audioFormat").and_then(Value::as_int), Some(1 << 15));
+    assert_eq!(stream.get("audioFormat").and_then(Value::as_int), Some(if media == AudioCodec::Aac { 1 << 23 } else { 1 << 15 }));
     f.setup_reply(&m, &restored).await;
     assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("install"));
     if outcome == SharedSetup::Audio {

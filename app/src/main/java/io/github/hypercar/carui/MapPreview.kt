@@ -15,6 +15,7 @@ import io.github.hypercar.core.MainScreenFirstFrame
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.spike.IMapCardTouchAdmission
+import io.github.hypercar.spike.InstrumentMapCapture
 import io.github.hypercar.spike.MapCompat
 import io.github.hypercar.spike.SpikeShell
 import kotlinx.coroutines.*
@@ -146,9 +147,9 @@ object MapPreview {
     internal fun releaseInstrumentMapWrite(stamp: Long) = instrumentMap.release(stamp)
 
     /** Encoder thread. Reject pixels if the map output changed while capture was in flight. */
-    internal fun clusterMap(binding: InstrumentMapSource.Binding, w: Int, h: Int, fillBackground: Boolean): android.graphics.Bitmap? {
+    internal fun clusterMap(binding: InstrumentMapSource.Binding, plan: InstrumentMapCapture): android.graphics.Bitmap? {
         if (currentInstrumentMap() !== binding) return null
-        val image = SpikeShell.captureInstrumentMap(binding.displayId, binding.width, binding.height, w, h, fillBackground)
+        val image = SpikeShell.captureInstrumentMap(binding.displayId, binding.width, binding.height, plan)
             ?: return null
         if (currentInstrumentMap() === binding) return image
         image.recycle()

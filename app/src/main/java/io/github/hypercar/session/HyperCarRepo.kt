@@ -279,6 +279,16 @@ object HyperCarRepo {
                     sessionLive.get() && connectionAttemptId == attempt && sessionSockets === sockets &&
                         engineCallbacks.isCurrent(callbackOwner) && receiver.equals(sessionReceiverMac, ignoreCase = true)
                 }
+                fun sampleCadillacProfiles(stage: String, delayMs: Long) {
+                    if (iap2Profile?.id != HeadUnitProfiles.GM_CADILLAC_ID || bluetoothProfileReceiver == null) return
+                    scope.launch {
+                        delay(delayMs)
+                        if (!bluetoothReceiverCurrent()) return@launch
+                        val state = CadillacHandoff.audioProfiles(appContext() ?: return@launch, bluetoothProfileReceiver)
+                        if (bluetoothReceiverCurrent()) mediaLog.offer("CADILLAC: attempt=$attempt engine=$callbackOwner stage=$stage $state")
+                    }
+                }
+                if (json.contains("\"cadillac_bluetooth_handoff\":true")) sampleCadillacProfiles("engine_start", 0)
                 val assessmentSource = sessionCarSource
                 var assessmentHevc: Boolean? = null
                 _snapshots.update { it.clearVideoAssessment() }
@@ -362,6 +372,16 @@ object HyperCarRepo {
 
                     override fun onLog(line: String) {
                         hfpTrace?.nativeLine(line)
+                        if (iap2Profile?.id == HeadUnitProfiles.GM_CADILLAC_ID) {
+                            if (line.startsWith("HFP-NATIVE: disable_bluetooth_written ")) {
+                                mediaLog.offer("CADILLAC: attempt=$attempt engine=$callbackOwner ${line.substringAfter("HFP-NATIVE: ")}")
+                                sampleCadillacProfiles("written+2s", 2_000)
+                                sampleCadillacProfiles("written+90s", 90_000)
+                            } else if (line.startsWith("CADILLAC: ")) {
+                                mediaLog.offer("$line attempt=$attempt engine=$callbackOwner")
+                                return
+                            }
+                        }
                         if (line.startsWith("HFP-NATIVE: ")) return
                         if (toyotaDiagnostics && (line.startsWith("IAP2-LIBRARY: ") ||
                                 line.startsWith("RTSP#") && (" ERROR CSeq=" in line ||
@@ -961,6 +981,8 @@ object HyperCarRepo {
         CarLifeSourcePolicy.allowsInstrumentMap(sessionCarSource, carWithEntries.provider(connectionAttemptId))
     internal val carWithBmwHudTripContinuityAllowed: Boolean get() = carWithHudNavigationAllowed && sessionCarSource == "carwith" &&
         headUnitProfile.protocolProfileId == HeadUnitProfiles.BMW_ID85.id
+    internal val carPlusLinkTripAllowed: Boolean get() = carLifeLinkTripAllowed && sessionCarSource == "carwith" &&
+        carWithEntries.provider(connectionAttemptId) == CarWithSourceProvider.Oppo
     internal val carLifeLinkTripAllowed: Boolean get() = carWithHudNavigationAllowed &&
         CarLifeSourcePolicy.allowsLinkTrip(sessionCarSource)
     internal val instrumentMapAllowed: Boolean get() = mapNavigationAllowed || carWithInstrumentMapAllowed
@@ -3331,6 +3353,11 @@ object HyperCarRepo {
                 })
             }
             val observedController = AtomicReference<String?>()
+            if (p.id == HeadUnitProfiles.GM_CADILLAC_ID) {
+                CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).launch {
+                    observedController.set(kotlinx.coroutines.withTimeoutOrNull(2_000) { BluetoothMac.resolve() })
+                }
+            }
             fun controllerCheck(address: String?): String {
                 val controller = observedController.get()
                 return when {
@@ -4146,7 +4173,20 @@ object HyperCarRepo {
                                 } == true ||
                                 joinedNetwork == sockets.network && receiver.equals(knownWifiReceiver(joinedSsid), true) &&
                                 SettingsStore.carWithDisplay(PairingEvidence.canvasKey("denso_outback", receiver)) != null)
-                        val sessionJson = if (densoPeer) org.json.JSONObject(json).put("denso_outback_hint", true).toString() else json
+                        val sessionJson = when {
+                            p.id == HeadUnitProfiles.GM_CADILLAC_ID -> {
+                                val active = coordinator.activePeerAddress
+                                val idle = CadillacHandoff.idle(context)
+                                val enabled = CadillacHandoff.eligible(p.id, receiver, active,
+                                    io.github.hypercar.iap2.Iap2Peer.softwareIdentityFor(receiver),
+                                    enginePhoneIdentity, observedController.get(), idle)
+                                log("CADILLAC: attempt=$diagnosticId eligible=$enabled idle=$idle source=${enginePhoneIdentity.source} " +
+                                    "controller=${controllerCheck(engineDeviceMac)} active_peer=${receiver != null && receiver.equals(active, true)}")
+                                org.json.JSONObject(json).put("cadillac_bluetooth_handoff", enabled).toString()
+                            }
+                            densoPeer -> org.json.JSONObject(json).put("denso_outback_hint", true).toString()
+                            else -> json
+                        }
                         if (p.id == HeadUnitProfiles.BMW_ID85.id) {
                             ctrlDiscoveryTrace.enqueue("BMW-IDENTITY: attempt=$diagnosticId stage=airplay_start " +
                                 "deviceID=$engineDeviceMac source=${enginePhoneIdentity.source} check=${controllerCheck(engineDeviceMac)} " +

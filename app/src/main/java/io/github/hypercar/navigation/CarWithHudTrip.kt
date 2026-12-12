@@ -27,13 +27,14 @@ internal class CarWithHudTrip {
 
     fun enrich(source: NavigationCue, sourceAt: Long, routeStartedAt: Long,
         link: NavigationCue?, linkAt: Long?, now: Long, linkBinding: Long? = null,
-        allowRouteContinuity: Boolean = false, canMatchJunction: Boolean = true): NavigationCue {
+        allowRouteContinuity: Boolean = false, canMatchJunction: Boolean = true, carPlus: Boolean = false): NavigationCue {
         val sourceRoute = source.routeGeneration
         val linkRoute = link?.routeGeneration
         val linkDistance = link?.distanceMeters
         val remaining = link?.remainingDistanceMeters
         if (source.state != 1 || sourceRoute == null || source.maneuver == null || linkRoute == null ||
-            link.state != 1 || linkAt == null || linkAt < routeStartedAt || now - linkAt !in 0..JUNCTION_SAMPLE_MAX_AGE_MS ||
+            link.state != 1 || linkAt == null || now - linkAt !in 0..JUNCTION_SAMPLE_MAX_AGE_MS ||
+            linkAt < routeStartedAt && !(carPlus && linkBinding != null && routeStartedAt - linkBinding in 0..1_000L) ||
             linkDistance == null || remaining == null || remaining !in linkDistance..0xffff_ffffL ||
             link.estimatedArrivalEpochSeconds?.let { it > 0 } != true) {
             clear()
@@ -47,7 +48,9 @@ internal class CarWithHudTrip {
         // reaffirm exactly the distance pair we already observed together.
         val repeated = sameRoute && previous.sourceAt == sourceAt &&
             previous.source == source && previous.linkDistance == linkDistance
-        val matchingTurn = canMatchJunction && source.maneuver == link.maneuver && source.nextRoad.isNotBlank() &&
+        val compatible = source.maneuver == link.maneuver || carPlus && link.maneuver == null &&
+            source.distanceMeters?.let { it in 0..0xffff_ffffL && kotlin.math.abs(it - linkDistance) <= 5 } == true
+        val matchingTurn = canMatchJunction && compatible && source.nextRoad.isNotBlank() &&
             source.nextRoad == link.nextRoad && (repeated || now - sourceAt in 0..JUNCTION_SAMPLE_MAX_AGE_MS &&
                 sameJunctionDistance(source.distanceMeters, sourceAt, linkDistance, linkAt))
         if (matchingTurn) {
@@ -64,6 +67,7 @@ internal class CarWithHudTrip {
         return source.copy(estimatedArrivalEpochSeconds = link.estimatedArrivalEpochSeconds,
             remainingDistanceMeters = remaining, remainingTimeSeconds = link.remainingTimeSeconds,
             currentRoad = if (matchingTurn) link.currentRoad else source.currentRoad,
+            lanes = if (carPlus && matchingTurn) link.lanes else source.lanes,
             upcomingManeuver = link.upcomingManeuver?.takeIf { upcoming ->
                 matchingTurn && source.distanceMeters?.let { it + upcoming.distanceFromPreviousMeters <= remaining } == true
             })

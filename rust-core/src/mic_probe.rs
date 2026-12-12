@@ -1,23 +1,31 @@
 //! Explicit, bounded microphone capture; never stores or plays received speech.
-use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},time::Duration};
+use std::{sync::{Arc,atomic::{AtomicU64,Ordering}},time::Duration};
 use tokio::{sync::{watch,Notify}};
 use crate::{airplay::{AirplayParams,SocketProvider},bplist::{self,Value},rtsp::{RtspChannel, RtspMessage}};
 
-pub struct ProbeControl {tx:watch::Sender<u64>,armed:AtomicBool,self_asr:bool,owner:u64,asr_token:std::sync::atomic::AtomicU64,pub carwith:Option<Arc<crate::carlife::microphone::Microphone>>}
+pub struct ProbeControl {tx:watch::Sender<u64>,armed:AtomicU64,self_asr:bool,owner:u64,asr_token:AtomicU64,pub carwith:Option<Arc<crate::carlife::microphone::Microphone>>}
 impl std::fmt::Debug for ProbeControl {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_struct("ProbeControl").field("carwith",&self.carwith.is_some()).finish()}}
 impl ProbeControl {
-    pub fn new()->Self {let(tx,_)=watch::channel(0);Self{tx,armed:AtomicBool::new(false),self_asr:false,owner:0,asr_token:std::sync::atomic::AtomicU64::new(0),carwith:None}}
+    pub fn new()->Self {let(tx,_)=watch::channel(0);Self{tx,armed:AtomicU64::new(0),self_asr:false,owner:0,asr_token:AtomicU64::new(0),carwith:None}}
     pub fn for_self_asr(owner:u64)->Self {Self{self_asr:true,owner,..Self::new()}}
     pub fn for_carwith()->Self {Self{carwith:Some(Arc::new(Default::default())),..Self::new()}}
-    #[cfg(test)] pub(crate) fn arm_test(&self){self.armed.store(true,Ordering::Release);}
+    #[cfg(test)] pub(crate) fn arm_test(&self){self.armed.store(1,Ordering::Release);}
     pub fn generation(&self)->u64 {*self.tx.borrow()}
+    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> { self.tx.subscribe() }
     pub fn request(&self,active:bool){
-        if active && !self.armed.load(Ordering::Acquire){crate::emit_log("MIC-PROBE: unavailable/not ready; no assistant or phone microphone started");return;}
+        let mut unavailable = false;
+        let mut report = None;
         self.tx.send_if_modified(|v| {
+            if active && self.armed.load(Ordering::Acquire) & 1 == 0 {
+                unavailable = true;
+                return false;
+            }
             if (*v&1!=0)==active {return false;}
             *v=((*v>>1).wrapping_add(1)<<1)|u64::from(active);
-            if let Some(sink)=self.carwith.as_ref(){sink.reset(*v);}true
+            if let Some(sink)=self.carwith.as_ref(){report = sink.transition(*v);}true
         });
+        if unavailable { crate::emit_log("MIC-PROBE: unavailable/not ready; no assistant or phone microphone started"); }
+        if let Some(line) = report { crate::emit_log(&line); }
     }
     pub fn cancel_asr(&self,id:u64) {
         self.tx.send_if_modified(|v| {
@@ -27,12 +35,33 @@ impl ProbeControl {
     }
     pub fn toggle(&self){self.request(self.generation()&1==0);}
     pub(crate) fn finish(&self,generation:u64){
-        self.tx.send_if_modified(|v| {if *v!=generation{return false;}*v=v.wrapping_add(1);if let Some(sink)=self.carwith.as_ref(){sink.reset(*v);}true});
+        let mut report = None;
+        self.tx.send_if_modified(|v| {if *v!=generation{return false;}*v=v.wrapping_add(1);if let Some(sink)=self.carwith.as_ref(){report = sink.transition(*v);}true});
+        if let Some(line) = report { crate::emit_log(&line); }
     }
     pub(crate) fn arm(self: &Arc<Self>) -> (Armed, watch::Receiver<u64>) {
-        let rx = self.tx.subscribe();
-        self.armed.store(true, Ordering::Release);
-        (Armed(self.clone()), rx)
+        let id = self.change_owner(None);
+        (Armed(self.clone(), id), self.tx.subscribe())
+    }
+
+    // A prepared CarWith source can outlive the engine using it. Serialize
+    // owner changes with START/STOP so a retiring engine cannot stop the replacement.
+    fn change_owner(&self, retiring: Option<u64>) -> u64 {
+        let mut id = 0;
+        let mut report = None;
+        self.tx.send_if_modified(|generation| {
+            let old = self.armed.load(Ordering::Acquire);
+            if retiring.is_some_and(|expected| expected != old) { return false; }
+            id = if retiring.is_some() { old.wrapping_add(1) } else { old.wrapping_add(1) | 1 };
+            self.armed.store(id, Ordering::Release);
+            if *generation & 1 != 0 {
+                *generation = generation.wrapping_add(1);
+                if let Some(sink) = &self.carwith { report = sink.transition(*generation); }
+            }
+            old & 1 != 0 // wake the replaced worker even if it was idle
+        });
+        if let Some(line) = report { crate::emit_log(&line); }
+        id
     }
 }
 struct AsrLease(Option<(Arc<ProbeControl>,u64,u32)>);
@@ -40,8 +69,11 @@ impl Drop for AsrLease {fn drop(&mut self){if let Some((control,id,rate))=&self.
     let _=control.asr_token.compare_exchange(*id,0,Ordering::AcqRel,Ordering::Acquire);
     crate::emit_microphone_pcm(control.owner,*id,&[],*rate,true);
 }}}
-pub(crate) struct Armed(Arc<ProbeControl>);
-impl Drop for Armed {fn drop(&mut self){self.0.armed.store(false,Ordering::Release);self.0.request(false);}}
+pub(crate) struct Armed(Arc<ProbeControl>, u64);
+impl Armed {
+    pub(crate) fn current(&self) -> bool { self.0.armed.load(Ordering::Acquire) == self.1 }
+}
+impl Drop for Armed { fn drop(&mut self) { self.0.change_owner(Some(self.1)); } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InputFormat { Opus16, Pcm16, Opus24, Pcm24 }
@@ -51,7 +83,7 @@ impl InputFormat {
         match self { Self::Opus16 => 1 << 28, Self::Pcm16 => 1 << 4, Self::Opus24 => 1 << 29, Self::Pcm24 => 1 << 6 }
     }
 
-    fn rate(self) -> u32 {
+    pub(crate) fn rate(self) -> u32 {
         match self { Self::Opus16 | Self::Pcm16 => 16_000, Self::Opus24 | Self::Pcm24 => 24_000 }
     }
 }
@@ -98,7 +130,7 @@ fn description(input:InputStream,id:i64,data:u16,control:Option<u16>)->Vec<u8>{
     bplist::encode(&Value::dict(vec![("streams",Value::array(vec![Value::dict(fields)]))]))
 }
 
-fn teardown(kind:i64,id:i64)->Vec<u8>{bplist::encode(&Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![
+pub(crate) fn teardown(kind:i64,id:i64)->Vec<u8>{bplist::encode(&Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![
     ("type",Value::int(kind)),("streamConnectionID",Value::int(id)),
 ])]))]))}
 pub fn input_key(shared:&[u8;32],id:u64)->[u8;32]{
@@ -192,11 +224,12 @@ pub fn spawn(control:Arc<RtspChannel>,factory:Arc<dyn SocketProvider>,shared:Opt
         crate::emit_log(&format!("MIC-PROBE: armed type107 {format:?}; long voice press toggles <=20s sample"));
     }
     Some(crate::callback_context::spawn(async move{
-        let _guard=guard;let mut handled=0;
+        let mut handled=0;
         loop {
             let generation=*rx.borrow_and_update();
+            if !guard.current() { return; }
             if generation&1==0 || generation==handled {
-                tokio::select!{biased;_=stop.notified()=>{trigger.request(false);return;},change=rx.changed()=>if change.is_err(){return;}};continue;
+                tokio::select!{biased;_=stop.notified()=>return,change=rx.changed()=>if change.is_err(){return;}};continue;
             }
             handled=generation;
             let session = InputSession { control: &control, factory: factory.as_ref(), shared: &shared, host: &host, port };
@@ -217,6 +250,47 @@ pub(crate) struct InputSession<'a> {
 }
 
 enum Decoder { Opus(crate::opus::OpusDecoder), Pcm(u32) }
+
+// Some CarWith sources never send MIC_RECORD_END. Only shared recognition
+// holds the media slot. Count actual decoded mono samples, never elapsed time
+// without packets. A quiet start or a short prompt must not arm the endpoint.
+#[derive(Default)]
+struct SharedSpeechEnd {
+    active_ms: u32,
+    quiet_ms: u32,
+    samples: u32,
+    squares: u64,
+}
+
+impl SharedSpeechEnd {
+    fn observe(&mut self, pcm: &[i16], rate: u32) -> bool {
+        const FRAME_MS: u32 = 20;
+        const ARM_MS: u32 = 240;
+        const END_MS: u32 = 1200;
+        for &sample in pcm {
+            self.squares += i64::from(sample).pow(2) as u64;
+            self.samples += 1;
+            if self.samples < rate / (1000 / FRAME_MS) { continue; }
+            let mean_square = self.squares / u64::from(self.samples);
+            self.samples = 0;
+            self.squares = 0;
+            if self.active_ms < ARM_MS {
+                // About -38 dBFS to arm, -48 dBFS to count as quiet.
+                self.active_ms = if mean_square >= 400 * 400 {
+                    self.active_ms + FRAME_MS
+                } else {
+                    self.active_ms.saturating_sub(FRAME_MS)
+                };
+            } else if mean_square <= 128 * 128 {
+                self.quiet_ms += FRAME_MS;
+                if self.quiet_ms >= END_MS { return true; }
+            } else {
+                self.quiet_ms = 0;
+            }
+        }
+        false
+    }
+}
 
 impl Decoder {
     fn new(format: InputFormat) -> std::io::Result<Self> {
@@ -242,7 +316,7 @@ pub(crate) async fn capture_independent(&self, input: InputStream, rx: &mut watc
     stop: impl std::future::Future<Output=()>, trigger: &Arc<ProbeControl>, generation: u64) -> IndependentResult {
     let mut id = None;
     let mut refused = false;
-    let result = self.sample(input, rx, stop, trigger, generation, Duration::from_secs(20), false, || true, |event| match event {
+    let result = self.sample(input, rx, stop, trigger, generation, Duration::from_secs(20), false, None, || true, |event| match event {
         Allocation::Proposed(stream) => id = Some(stream),
         Allocation::Refused => refused = true,
     }).await;
@@ -263,7 +337,7 @@ pub(crate) async fn capture_independent(&self, input: InputStream, rx: &mut watc
 }
 
 pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,stop:impl std::future::Future<Output=()>,trigger:&Arc<ProbeControl>,generation:u64,
-    limit:Duration,learn_sender_port:bool,valid:impl Fn()->bool,mut allocated:impl FnMut(Allocation))->Result<Stats,String>{
+    limit:Duration,learn_sender_port:bool,duplex:Option<crate::aux_audio::duplex::Grant<'_>>,valid:impl Fn()->bool,mut allocated:impl FnMut(Allocation))->Result<Stats,String>{
     let Self { control, factory, shared, host, port } = *self;
     tokio::pin!(stop);
     let generation_valid = || trigger.generation() == generation && valid();
@@ -296,7 +370,9 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
         // writing. Dropping a partial encrypted write would close RTSP itself.
         let reply = control.request("SETUP", &uri, &setup_body, "application/x-apple-binary-plist", &[], Duration::from_secs(3)).await?;
         if crate::aux_setup::format_rejected(&reply) { allocated(Allocation::Refused); }
-        if !generation_valid() { return Err("capture cancelled during SETUP".into()); }
+        if matches!(input, InputStream::Independent(_)) && !generation_valid() {
+            return Err("capture cancelled during SETUP".into());
+        }
         let parsed=bplist::parse(&reply.body);
         crate::emit_log(&format!("MIC-PROBE: RTSP#{} CSeq={:?} SETUP response status={} bytes={} {}; RTSP success alone is not input acceptance",
             control.trace_id(),reply.cseq(),reply.status(),reply.body.len(),parsed.as_ref().map(|root|setup_summary(root,id)).unwrap_or_else(|_|"body=empty-or-invalid-bplist".into())));
@@ -313,6 +389,34 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                     .filter(|&port| port != 0).ok_or("shared input SETUP missing peer dataPort")?)
             }
         };
+        // A valid late SETUP still occupies main audio until its scoped cleanup ACK.
+        if advertised_port.is_some() { control.udp_media.set(input.kind(), true); }
+        if !generation_valid() { return Err("capture cancelled during SETUP".into()); }
+        let mut output = if let (Some(grant), Some(port)) = (duplex, advertised_port) {
+            let mut address = std::net::SocketAddr::new(peer, port);
+            match (&mut address, data.local_addr()) {
+                (std::net::SocketAddr::V4(v4), Ok(local)) if local.is_ipv6() => {
+                    address = std::net::SocketAddr::new(v4.ip().to_ipv6_mapped().into(), port);
+                }
+                (std::net::SocketAddr::V6(v6), _) => {
+                    if let Some(scope) = host.trim_matches(['[',']']).split_once('%').and_then(|(_, s)| s.parse().ok()) {
+                        v6.set_scope_id(scope);
+                    }
+                }
+                _ => {}
+            }
+            let sync = stream.get("controlPort").and_then(Value::as_int)
+                .and_then(|port| u16::try_from(port).ok()).filter(|&p| p != 0);
+            if stream.get("spf").is_some_and(|v| v.as_int() != Some(i64::from(input.format().rate()/50))) {
+                crate::emit_log("CARWITH-VR: shared type100 unexpected spf, defer reply");
+                None
+            } else {
+                crate::aux_audio::duplex::Sender::new(grant, address, sync, crate::airplay::stream_key(shared,id as u64), input.format())
+                    .map_err(|e| crate::emit_log(&format!("CARWITH-VR: shared type100 output unavailable: {e}"))).ok()
+            }
+        } else { None };
+        let mut reply_tick = tokio::time::interval(Duration::from_millis(20));
+        reply_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // DiPlay advertises its downlink listener in SETUP. Its separate uplink
         // socket can be identified only by a valid RTP packet from the car IP.
         let mut sender_port = if learn_sender_port { None } else { advertised_port };
@@ -320,6 +424,8 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
         let mut stats=Stats::default();let mut wire=[0u8;8193];let mut feedback=[0u8;2048];
         let mut tick=tokio::time::interval(Duration::from_secs(1));tick.tick().await;
         let mut last_packet=std::time::Instant::now();
+        let mut speech_end = (matches!(input, InputStream::Shared(_)) && trigger.carwith.is_some())
+            .then(SharedSpeechEnd::default);
         loop {tokio::select!{biased;
             _=&mut stop=>{crate::emit_log(&format!("MIC-PROBE: final {}",stats.line(decoder.rate())));return Err("session stopped".into());},
             _=rx.changed()=>{rx.borrow_and_update();break;},
@@ -329,6 +435,14 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                 if started.elapsed()>=limit {break;}
                 if stats.authenticated==0&&started.elapsed()>=Duration::from_secs(5){return Err("no authenticated microphone RTP within 5s".into());}
                 if stats.authenticated>0&&last_packet.elapsed()>=Duration::from_secs(3){return Err("microphone RTP idle 3s".into());}
+            },
+            scheduled=reply_tick.tick(), if output.is_some()=>{
+                if !generation_valid() { return Err("capture ownership changed".into()); }
+                let periods = 1 + scheduled.elapsed().as_millis() as u32 / 20;
+                if let Err(e) = output.as_mut().unwrap().tick(&data, rx, generation, periods) {
+                    crate::emit_log(&format!("CARWITH-VR: shared type100 output failed, defer unsent reply: {e}"));
+                    output = None;
+                }
             },
             packet=async { match &ctrl { Some(socket) => socket.recv_from(&mut feedback).await, None => std::future::pending().await } }=>{if packet.is_err(){return Err("control UDP closed".into());}},
             packet=data.recv_from(&mut wire)=>{
@@ -352,6 +466,11 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                         crate::emit_microphone_pcm(trigger.owner,id as u64,&bytes,decoder.rate(),false);
                     }
                     if let Some(target)=trigger.carwith.as_ref(){target.push(generation,&pcm,decoder.rate())?;}
+                    if speech_end.as_mut().is_some_and(|end| end.observe(&pcm, decoder.rate()))
+                        && !output.as_ref().is_some_and(|sender| sender.has_ready_reply()) {
+                        crate::emit_log("CARWITH-MIC: shared type100 speech followed by 1200ms quiet; end capture");
+                        break;
+                    }
                 },Err(e)=>{stats.decode_errors+=1;if stats.decode_errors>=8{return Err(format!("microphone decode failed: {e}"));}}}
             }
         }}
@@ -366,11 +485,15 @@ pub(crate) async fn close(control: &RtspChannel, input: InputStream, id: i64) ->
 }
 
 fn close_ack(reply: &RtspMessage, input: InputStream, id: i64) -> Result<(), String> {
+    speech_teardown_ack(reply, input.kind(), id)
+}
+
+pub(crate) fn speech_teardown_ack(reply: &RtspMessage, kind: i64, id: i64) -> Result<(), String> {
     const AIRPLAY_NOT_FOUND: i64 = -6727; // R14G17 CommonServices kNotFoundErr.
     if !reply.first_line.starts_with("RTSP/") { return Err("MICROPHONE_TEARDOWN missing RTSP confirmation".into()); }
     let validate_scope = |row: &Value| {
         if row.get("dataPort").is_some() || row.get("controlPort").is_some()
-            || row.get("type").is_some_and(|value| value.as_int() != Some(input.kind()))
+            || row.get("type").is_some_and(|value| value.as_int() != Some(kind))
             || row.get("streamConnectionID").is_some_and(|value| value.as_int() != Some(id))
             || row.get("audioType").is_some_and(|value| value.as_str() != Some("speechRecognition")) {
             return Err("MICROPHONE_TEARDOWN result does not describe the requested input");
@@ -384,7 +507,7 @@ fn close_ack(reply: &RtspMessage, input: InputStream, id: i64) -> Result<(), Str
                 return Err("MICROPHONE_TEARDOWN unscoped stream results".into());
             };
             validate_scope(row)?;
-            if row.get("type").and_then(Value::as_int) != Some(input.kind()) ||
+            if row.get("type").and_then(Value::as_int) != Some(kind) ||
                 row.get("streamConnectionID").and_then(Value::as_int) != Some(id) {
                 return Err("MICROPHONE_TEARDOWN stream result does not identify the requested input".into());
             }
@@ -405,6 +528,22 @@ fn close_ack(reply: &RtspMessage, input: InputStream, id: i64) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quiet_endpoint_requires_activity_then_uninterrupted_quiet_at_the_decoded_rate() {
+        for rate in [16_000, 24_000, 48_000] {
+            let mut end = SharedSpeechEnd::default();
+            let mut feed = |ms: usize, amplitude| vec![amplitude; rate as usize * ms / 1000]
+                .chunks(173).any(|pcm| end.observe(pcm, rate));
+            assert!(!feed(2000, 0));
+            assert!(!feed(100, i16::MIN));
+            assert!(!feed(1800, 35));
+            assert!(!feed(600, 1000));
+            assert!(!feed(1180, 40));
+            assert!(!feed(300, 200));
+            assert!(!feed(1180, 40));
+            assert!(feed(20, 40));
+        }
+    }
     #[test]
     fn shared_main_input_uses_the_same_declared_bidirectional_format_and_prefers_type107() {
         let row = |kind, role, input, output| Value::dict(vec![
@@ -540,6 +679,43 @@ mod tests {
         control.request(false);control.request(true);let new=control.generation();assert_ne!(old,new);
         control.finish(old);assert_eq!(control.generation(),new);control.finish(new);assert_eq!(control.generation()&1,0);
     }
+    #[test]
+    fn rapid_restart_replacing_an_active_owner_requires_a_fresh_start() {
+        let control = Arc::new(ProbeControl::for_carwith());
+        let (old, mut rx) = control.arm();
+        control.request(true);
+        let first = *rx.borrow_and_update();
+        let (new, _) = control.arm();
+        assert!(rx.has_changed().unwrap());
+        assert!(!old.current() && new.current());
+        assert_eq!(control.generation(), first + 1);
+        control.request(true);
+        drop(old);
+        assert_eq!(control.generation(), first + 4);
+    }
+
+    #[test]
+    fn rapid_restart_late_arm_cleanup_cannot_stop_the_replacement_engine() {
+        let control = Arc::new(ProbeControl::for_carwith());
+        let (old, _) = control.arm();
+        control.request(true);
+        let before = control.generation();
+        control.request(false);
+        let (new, _) = control.arm();
+        control.request(true);
+        let current = control.generation();
+        let mic = control.carwith.as_ref().unwrap();
+        mic.push(current, &[22; 512], 16000).unwrap();
+        drop(old);
+        control.finish(before);
+        assert_eq!(control.generation(), current);
+        assert_eq!(mic.queued_bytes(), 1024);
+        control.request(false);
+        control.request(true);
+        assert_eq!(control.generation() & 1, 1);
+        drop(new);
+        assert_eq!(control.generation() & 1, 0);
+    }
     #[test] fn unarmed_voice_does_not_queue_a_probe(){
         let control=ProbeControl::new();let rx=control.tx.subscribe();control.toggle();assert!(!rx.has_changed().unwrap());
     }
@@ -576,7 +752,7 @@ mod tests {
             let session = InputSession { control: &client, factory: &Factory, shared: &[7;32], host: "127.0.0.1", port: 7000 };
             let mut id = None;
             let stream = InputStream::Independent(format);
-            let result = session.sample(stream, &mut rx, std::future::pending(), &input, generation, Duration::from_millis(250), false, || true, |event| {
+            let result = session.sample(stream, &mut rx, std::future::pending(), &input, generation, Duration::from_millis(250), false, None, || true, |event| {
                 if let Allocation::Proposed(stream) = event { id = Some(stream); }
             }).await;
             if let Some(id) = id { close(&client, stream, id).await.unwrap(); }

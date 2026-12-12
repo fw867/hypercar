@@ -363,7 +363,7 @@ mod tests {
         let mut feed=Feed::default();
         let rate=feed.media_rate.subscribe();
         feed.receive(CarLifeEvent::AudioInit{tts:false,rate:44100,channels:2});
-        feed.receive(CarLifeEvent::VoiceAudioInit{rate:16000,channels:1});
+        feed.receive(CarLifeEvent::VoiceAudioInit{rate:16000,channels:1,generation:None});
         feed.receive(CarLifeEvent::AudioInit{tts:true,rate:24000,channels:1});
         feed.receive(CarLifeEvent::AudioStop{tts:false});
         assert_eq!(*rate.borrow(),Some(44100));

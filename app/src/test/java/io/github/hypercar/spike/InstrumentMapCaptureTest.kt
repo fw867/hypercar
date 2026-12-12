@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class InstrumentMapCaptureTest {
+    @Test fun shellAcceptsOnlyInBoundsCropOriginsWithoutChangingBufferSize() {
+        fun capture(left: Int) = InstrumentMapCapture.plan(2736, 800, 1920, 900, true) { left }
+        assertNull(capture(-1))
+        assertNull(capture(1031))
+        val plan = checkNotNull(capture(1030))
+        assertEquals(1030, plan.left)
+        assertEquals(1706 * 800 * 4, plan.byteCount)
+        assertNull(InstrumentMapCapture.plan(2736, 800, 960, 540, false) { 1 })
+    }
+
     @Test fun bmwBackgroundReadsOnlyTheVisibleNativePixelsFromTheMapCard() {
         val plan = checkNotNull(InstrumentMapCapture.plan(1956, 701, 1920, 900, fillBackground = true))
         assertEquals(listOf(230, 0, 1495, 701), listOf(plan.left, plan.top, plan.width, plan.height))

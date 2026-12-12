@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.os.IBinder
 import android.os.SystemClock
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.spike.InstrumentMapCapture
 import io.github.hypercar.spike.SpikeShell
 import io.github.hypercar.shizuku.ShizukuTools
 import java.util.concurrent.Executors
@@ -74,10 +75,10 @@ internal object CarWithInstrumentMap {
     }
     fun releaseWrite(stamp: Long) = state.releaseWrite(stamp)
 
-    fun snapshot(binding: Binding, w: Int, h: Int, fillBackground: Boolean): Bitmap? {
+    fun snapshot(binding: Binding, plan: InstrumentMapCapture): Bitmap? {
         if (!isCurrent(binding)) return null
         val ticket = binding.ticket
-        val frame = SpikeShell.captureCarWithMap(ticket.service, ticket.source, w, h, fillBackground) ?: return null
+        val frame = SpikeShell.captureCarWithMap(ticket.service, ticket.source, plan) ?: return null
         if (isCurrent(binding)) return frame
         frame.recycle()
         return null

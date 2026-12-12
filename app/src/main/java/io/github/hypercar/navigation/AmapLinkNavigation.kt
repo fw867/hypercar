@@ -34,6 +34,9 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
     private var notificationGuidanceFloor: Long? = null
     private var stoppedByNotification = false
     private var fullGuidanceAt = 0L
+    // Car+ supplies its own arrow. Its Link samples must not confer instrument ownership.
+    private var carPlusEpoch = 0L
+    private var carPlusStartedAt: Long? = null
     private var replanning: TimedNavigationCue? = null
     private var lanesAt: Long? = null
     private var initialLanes = emptyList<NavigationLane>()
@@ -106,6 +109,11 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
                 val previous = cue
                 val segmentChanged = currentPath != null && path != null &&
                     (path != currentPath || segment != null && currentSegment != null && segment != currentSegment)
+                if (distance != null && (carPlusStartedAt == null || now - fullGuidanceAt !in 0..GUIDANCE_MAX_AGE_MS ||
+                        path != null && currentPath != null && path != currentPath)) {
+                    carPlusEpoch++
+                    carPlusStartedAt = now
+                }
                 val sameJunction = distance != null && previous?.state == 1 && rawManeuver == maneuver &&
                     !segmentChanged &&
                     (previous.nextRoad.isEmpty() || road.isEmpty() || previous.nextRoad == road) &&
@@ -218,6 +226,12 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
     @Synchronized fun routeInProgress(): Boolean? = cue?.let { it.state == 1 }
     @Synchronized fun explicitRouteEnd(): Long = lastExplicitRouteEnd
 
+    @Synchronized fun carPlusTrip(now: Long): CarPlusLinkTrip? {
+        val start = carPlusStartedAt ?: return null
+        val turn = snapshot(now)?.takeIf { it.state == 1 && it.distanceMeters != null } ?: return null
+        return CarPlusLinkTrip(turn, carPlusEpoch, start, fullGuidanceAt, lanesAt, sameRoadJunctionChangedAt)
+    }
+
     @Synchronized fun clusterRoute(now: Long): ClusterRouteObservation {
         return ClusterRouteObservation(if (stoppedByNotification || guidanceExpired(now)) null else snapshot(now), bindingGuidanceAt,
             lastExplicitRouteEnd.takeIf { it != 0L }, endedRouteStartedAt = endedRouteStartedAt,
@@ -291,6 +305,7 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
         guidanceAt?.let { now - it in 0..ROUTE_OWNERSHIP_GRACE_MS } == true
 
     private fun resetBindingGuidance() {
+        carPlusStartedAt = null
         clearRoutePlan()
         bindingGuidanceAt = null
         lastUsableGuidanceAt = null
@@ -478,6 +493,7 @@ internal object AmapLinkNavigation {
     fun observeNotification(now: Long, notification: ClusterRouteObservation) = state.observeNotification(now, notification)
     fun routeInProgress(): Boolean? = state.routeInProgress()
     fun clusterRoute(now: Long) = state.clusterRoute(now)
+    fun carPlusTrip(now: Long) = state.carPlusTrip(now)
     fun snapshot(): NavigationCue? = state.snapshot(android.os.SystemClock.elapsedRealtime())
     fun ownedRouteGeneration(now: Long, notification: ClusterRouteObservation) = state.ownedRouteGeneration(now, notification)
     fun ownsRoute(now: Long, notification: ClusterRouteObservation) = state.ownsRoute(now, notification)
