@@ -11,7 +11,7 @@
 | 奥迪 MIB3 | 有档案适配、软件回归和单车音画成功反馈。 | 补录车型、档案和构建版本，复测冷启动与重连。 |
 | 大众 MIB | 有单车音画和方向盘切歌成功反馈。CarLetter 接收端另有音频切换问题记录。 | 复测音源切换、长按、语音和恢复，按日志里的真实接收端区分样本。 |
 | 雪铁龙凡尔赛 C5 X | Marelli CARLINE_1 的日志记录 `0x5703` 凭据、控制邀请及 TCP 7000 投屏成功。 | 用新档案复测冷启动和蓝牙通话后恢复。见 [#122](https://github.com/fw867/hypercar/issues/122)。 |
-| 通用摩托车 / M2PRO | [#320](https://github.com/fw867/hypercar/issues/320) 兼容性对照。仅已核实的 M2PRO 在车机初始持有主屏且接管、借用均为 Never 时预建 type 110，等本轮主屏 `forceKeyFrame` 才放行视频。维持 H.264、禁用音频、首帧写入后交接蓝牙。 | 实车核对关键帧请求、首帧写入、车机实际显示和回连。确认主屏索回后停止发送。兼容路径不授予触摸或仪表权限。另见 [#115](https://github.com/fw867/hypercar/issues/115) 和 [#156](https://github.com/fw867/hypercar/issues/156)。 |
+| 通用摩托车 / M2PRO | [#320](https://github.com/fw867/hypercar/issues/320) 仅已核实的 M2PRO 在车机初始持有主屏且接管、借用均为 Never 时预建 type 110，预建期间收到本轮主屏 `forceKeyFrame` 才放行视频。正式归还早于 SETUP 200 或首个关键帧请求时也复用已申请的连接。[#326](https://github.com/fw867/hypercar/issues/326) 单变量对照仅改变正式授权时的视频连接复用。维持 H.264、禁用音频、首帧写入后发送一次 `disableBluetooth`。 | 实车核对 `first screen frame written` 和 `retained type 110` 的 connId 一致，正常归还主屏时无 TEARDOWN 或第二次 SETUP。记录蓝牙断开后画面是否持续、是否仍有 `peer_eof`。真正索回主屏须停流，预建阶段不授予触摸或仪表权限。另见 [#115](https://github.com/fw867/hypercar/issues/115) 和 [#156](https://github.com/fw867/hypercar/issues/156)。 |
 | WinPlay / DiPlay | 桌面接收端已有音视频和触摸联调。DiPlay 验证了 2400×1080 HEVC 铺满、点击滑动，以及 `type101/default/Opus48k` 导航播报时音乐降低、播报后恢复。 | 高负载和断开重连，以及不同实体车机的等效表现待验证。 |
 
 车型配置见[车机档案](HEADUNIT-PROFILES.md)。宝马固件与线上样本见[宝马固件分析](BMW-FIRMWARE-ANALYSIS.md)。

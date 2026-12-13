@@ -9,8 +9,12 @@ internal class MapLockRecovery(initiallyBlocked: Boolean = false) {
     private var lockedAt: Long? = null
     private var unlockedAt: Long? = null
     private var wasProducingFrames = false
+    private var lastOff: Long? = null
+    val waitingForPower get() = lastOff != null
 
-    fun invalidateEvidence() {
+    fun invalidateEvidence(sameDisplayAndCycle: Boolean = false) {
+        // A fullscreen fallback attaches a new card surface on the same virtual display.
+        if (!sameDisplayAndCycle) lastOff = null
         lockedAt = null
         unlockedAt = null
         wasProducingFrames = false
@@ -18,6 +22,7 @@ internal class MapLockRecovery(initiallyBlocked: Boolean = false) {
 
     fun restored() {
         blocked = false
+        lastOff = null
         unlockedAt = null
     }
 
@@ -33,8 +38,19 @@ internal class MapLockRecovery(initiallyBlocked: Boolean = false) {
             val keyguardOnMap = recentWindow?.let { it.at >= start && it.window == Window.KEYGUARD } == true
             val frameStalled = checkFrameStall && wasProducingFrames && now - start >= FRAME_STALL_MS &&
                 (frameAt == null || now - frameAt >= FRAME_STALL_MS)
-            blocked = blocked || displayOn == false || keyguardOnMap || frameStalled
+            // Only a power loss is reversible while locked. A stalled surface during
+            // that outage is expected, but a real keyguard must always latch.
+            if (keyguardOnMap || (frameStalled && !waitingForPower && displayOn != false)) {
+                lastOff = null
+                blocked = true
+            } else if (displayOn == false && (!blocked || waitingForPower)) {
+                lastOff = now
+                blocked = true
+            }
+            if (waitingForPower && displayOn == true &&
+                powerRestored(now, frameAt, recentWindow)) return false
         } else {
+            lastOff = null
             lockedAt = null
             if (blocked) {
                 val start = unlockedAt ?: now.also { unlockedAt = it }
@@ -45,6 +61,12 @@ internal class MapLockRecovery(initiallyBlocked: Boolean = false) {
             }
         }
         return blocked
+    }
+
+    fun powerRestored(now: Long, frameAt: Long?, window: Sample?): Boolean {
+        val since = maxOf(lastOff ?: return false, lockedAt ?: return false)
+        return window?.window == Window.MAP && window.at >= since && now - window.at in 0..WINDOW_MAX_AGE_MS &&
+            frameAt != null && frameAt > since && now - frameAt in 0 until FRAME_STALL_MS
     }
 
     private companion object {

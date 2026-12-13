@@ -1,0 +1,155 @@
+package io.github.hypercar.ui
+
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
+import io.github.hypercar.R
+import io.github.hypercar.ui.theme.ElectricCyan
+import io.github.hypercar.ui.theme.SurfaceInset
+import io.github.hypercar.ui.theme.TextPrimary
+import io.github.hypercar.ui.theme.TextSecondary
+import io.github.hypercar.update.InstallState
+import io.github.hypercar.update.ReleaseInfo
+import io.github.hypercar.update.UpdateCenter
+import io.github.hypercar.update.UpdateInstaller
+
+@Composable
+internal fun UpdateDialogs() {
+    val context = LocalContext.current
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val pending by UpdateCenter.startupOffer.collectAsStateWithLifecycle()
+    val install by UpdateInstaller.state.collectAsStateWithLifecycle()
+    var offer by remember { mutableStateOf<ReleaseInfo?>(null) }
+    LaunchedEffect(Unit) { UpdateCenter.check(context, startup = true) }
+    LaunchedEffect(pending, lifecycle, install == null) {
+        val info = pending ?: return@LaunchedEffect
+        if (lifecycle == Lifecycle.State.RESUMED && install == null && UpdateCenter.takeStartupOffer(context, info)) {
+            offer = info
+        }
+    }
+    install?.let {
+        InstallDialog(it)
+        return
+    }
+    val info = offer ?: return
+    val titles = remember(info) { info.updateTitles() }
+    AlertDialog(
+        onDismissRequest = { offer = null },
+        containerColor = SurfaceInset,
+        title = { Text(stringResource(R.string.phone_new_version_available, info.version), color = TextPrimary) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.phone_installed_version, UpdateCenter.currentVersion),
+                    color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                titles.forEach { title ->
+                    Text(if (titles.size > 1) "• $title" else title,
+                        color = TextPrimary, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                offer = null
+                if (info.apkUrl != null) UpdateInstaller.download(context, info)
+                else runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.pageUrl))) }
+            }) {
+                Text(stringResource(if (info.apkUrl != null) R.string.phone_download_update else R.string.phone_open_release_page),
+                    color = ElectricCyan)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { offer = null }) { Text(stringResource(R.string.phone_later), color = TextSecondary) }
+        },
+    )
+}
+
+@Composable
+private fun InstallDialog(state: InstallState) {
+    val context = LocalContext.current
+    val ready = state as? InstallState.Ready
+    var installError by remember(ready) { mutableStateOf(false) }
+    var allowed by remember(ready) { mutableStateOf(ready != null && context.packageManager.canRequestPackageInstalls()) }
+    fun install() {
+        if (ready == null || UpdateInstaller.state.value !== ready) return
+        runCatching {
+            context.startActivity(UpdateInstaller.installIntent(context, ready))
+            UpdateInstaller.close()
+        }.onFailure { installError = true }
+    }
+    val settings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        allowed = context.packageManager.canRequestPackageInstalls()
+        if (allowed) install()
+    }
+    AlertDialog(
+        onDismissRequest = UpdateInstaller::close,
+        containerColor = SurfaceInset,
+        title = { Text("HyperCar ${state.info.version}", color = TextPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                val message = when (state) {
+                    is InstallState.Downloading -> stringResource(R.string.phone_update_progress, state.percent)
+                    is InstallState.Failed -> stringResource(if (state.verification)
+                        R.string.phone_update_invalid else R.string.phone_update_download_failed)
+                    is InstallState.Ready -> stringResource(when {
+                        installError -> R.string.phone_update_install_failed
+                        !allowed -> R.string.phone_update_allow_install
+                        else -> R.string.phone_update_ready
+                    })
+                }
+                Text(message, color = TextSecondary)
+                if (state is InstallState.Downloading) {
+                    LinearProgressIndicator(progress = { state.percent / 100f },
+                        modifier = Modifier.fillMaxWidth(), color = ElectricCyan)
+                }
+            }
+        },
+        confirmButton = {
+            when (state) {
+                is InstallState.Downloading -> Unit
+                is InstallState.Failed -> TextButton(onClick = { UpdateInstaller.download(context, state.info) }) {
+                    Text(stringResource(R.string.phone_update_retry), color = ElectricCyan)
+                }
+                is InstallState.Ready -> TextButton(onClick = {
+                    allowed = context.packageManager.canRequestPackageInstalls()
+                    if (allowed) install()
+                    else runCatching {
+                        settings.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")))
+                    }.onFailure { installError = true }
+                }) {
+                    Text(stringResource(if (allowed) R.string.phone_update_install else R.string.phone_open_settings), color = ElectricCyan)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = UpdateInstaller::close) {
+                Text(stringResource(if (ready != null) R.string.phone_later else R.string.phone_cancel), color = TextSecondary)
+            }
+        },
+    )
+}

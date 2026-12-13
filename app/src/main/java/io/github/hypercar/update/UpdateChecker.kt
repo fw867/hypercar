@@ -2,9 +2,12 @@ package io.github.hypercar.update
 
 import android.content.Context
 import io.github.hypercar.BuildConfig
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -26,7 +29,24 @@ data class ReleaseInfo(
     val apkUrl: String?,
     val apkSize: Long,
     val publishedAt: String,
-)
+    val sha256: String? = null,
+) {
+    // CI puts one commit subject per bullet before the comparison and APK sections.
+    internal fun updateTitles(): List<String> {
+        val lines = notes.lineSequence().map(String::trim).dropWhile { it.isBlank() || it.startsWith('#') }
+        val type = Regex("""^(?:feat|fix|perf|refactor|chore|docs|test|build|ci|style|revert)(?:\([^)]*\))?!?[:：]\s*""",
+            RegexOption.IGNORE_CASE)
+        val link = Regex("""\[([^]]+)]\(https?://[^)]+\)""")
+        val change = Regex("""^[-*+]\s+""")
+        return lines.takeWhile { change.containsMatchIn(it) }
+            .map { line ->
+                line.replaceFirst(change, "").substringBeforeLast(" ([")
+                    .replace(link, "$1").replace("**", "").replace("`", "").trim()
+                    .replaceFirst(type, "").trim()
+            }
+            .filter { it.isNotBlank() }.distinct().toList()
+    }
+}
 
 sealed interface UpdateUiState {
     data object Idle : UpdateUiState
@@ -42,43 +62,77 @@ object UpdateCenter {
     private const val PREFS = "hypercar_update"
     private const val KEY_LAST_CHECK = "last_check_at"
     private const val KEY_DISMISSED = "dismissed_tag"
+    private const val KEY_STARTUP = "check_on_startup"
 
     /** 自动检查间隔：6 小时（手动检查不受限）。 */
     private const val AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
 
     private val _state = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val state: StateFlow<UpdateUiState> = _state
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val _startupOffer = MutableStateFlow<ReleaseInfo?>(null)
+    internal val startupOffer: StateFlow<ReleaseInfo?> = _startupOffer
+    private var allowOffer = false
 
     /** 当前安装版本（来自共享版本文件）。 */
     val currentVersion: String get() = BuildConfig.VERSION_NAME
 
     val currentBuild: Int get() = BuildConfig.VERSION_CODE
 
-    /** 启动时是否该自动检查（距上次检查超过 6 小时）。 */
-    fun shouldAutoCheck(context: Context): Boolean {
-        val last = prefs(context).getLong(KEY_LAST_CHECK, 0L)
-        return System.currentTimeMillis() - last > AUTO_CHECK_INTERVAL_MS
+    fun startupEnabled(context: Context) = prefs(context).getBoolean(KEY_STARTUP, true)
+
+    fun setStartupEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_STARTUP, enabled).apply()
+        if (!enabled) {
+            allowOffer = false
+            _startupOffer.value = null
+        }
     }
 
-    /** 用户已经点过"稍后"的版本不再自动弹窗（仍可在设置里手动检查）。 */
-    fun isDismissed(context: Context, tag: String): Boolean =
-        prefs(context).getString(KEY_DISMISSED, null) == tag
+    internal fun due(enabled: Boolean, last: Long, now: Long) =
+        enabled && (last <= 0 || now < last || now - last >= AUTO_CHECK_INTERVAL_MS)
 
-    fun dismiss(context: Context, tag: String) {
-        prefs(context).edit().putString(KEY_DISMISSED, tag).apply()
+    internal fun shouldOffer(version: String, previousTag: String?) =
+        previousTag.isNullOrBlank() || isNewer(version, previousTag.trimStart('v', 'V'))
+
+    // Only a foreground UI consumes an offer. Reuse the old "later" key for upgrades.
+    internal fun takeStartupOffer(context: Context, info: ReleaseInfo): Boolean {
+        if (!_startupOffer.compareAndSet(info, null) || !startupEnabled(context)) return false
+        val prefs = prefs(context)
+        if (!shouldOffer(info.version, prefs.getString(KEY_DISMISSED, null))) return false
+        prefs.edit().putString(KEY_DISMISSED, info.tag).apply()
+        return true
     }
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    /**
-     * 查询最新 Release 并与本地版本比较。
-     * @param force 手动检查：忽略 6 小时间隔（但仍会写入检查时间）
-     */
-    suspend fun check(context: Context) {
+    /** Share one check across tab changes. A manual check only updates the About page. */
+    fun check(context: Context, startup: Boolean = false) {
+        val app = context.applicationContext
+        val prefs = prefs(app)
+        if (startup && !due(startupEnabled(app), prefs.getLong(KEY_LAST_CHECK, 0L), System.currentTimeMillis())) return
+        if (!startup) {
+            allowOffer = false
+            _startupOffer.value = null
+        }
+        if (_state.value == UpdateUiState.Checking) return
+        allowOffer = startup
         _state.value = UpdateUiState.Checking
-        prefs(context).edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
-        _state.value = try {
+        scope.launch {
+            val result = load(app)
+            _state.value = result
+            if (result !is UpdateUiState.Failed) {
+                prefs.edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
+            }
+            if (allowOffer && result is UpdateUiState.Available && startupEnabled(app)) {
+                _startupOffer.value = result.info
+            }
+        }
+    }
+
+    private suspend fun load(context: Context): UpdateUiState =
+        try {
             val latest = fetchLatest(context)
             when {
                 latest == null -> UpdateUiState.Failed("仓库还没有发布任何 Release")
@@ -90,7 +144,6 @@ object UpdateCenter {
         } catch (e: Exception) {
             UpdateUiState.Failed(e.message ?: "检查失败")
         }
-    }
 
     private suspend fun fetchLatest(context: Context): ReleaseInfo? = withContext(Dispatchers.IO) {
         // 会话期间进程被绑到车机热点（无外网）——必须挑一条真有外网的网络，
@@ -110,27 +163,26 @@ object UpdateCenter {
             }
             if (code !in 200..299) throw IllegalStateException("GitHub 返回 HTTP $code")
 
-            val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-            val tag = json.optString("tag_name").ifBlank { return@withContext null }
-            val version = tag.removePrefix("v").removePrefix("V")
-            val apk = json.optJSONArray("assets")
-                ?.let { assets ->
-                    (0 until assets.length())
-                        .map { assets.getJSONObject(it) }
-                        .firstOrNull { it.optString("name").endsWith(".apk", ignoreCase = true) }
-                }
-            ReleaseInfo(
-                tag = tag,
-                version = version,
-                notes = json.optString("body").trim(),
-                pageUrl = json.optString("html_url"),
-                apkUrl = apk?.optString("browser_download_url")?.takeIf { it.isNotBlank() },
-                apkSize = apk?.optLong("size") ?: 0L,
-                publishedAt = json.optString("published_at"),
-            )
+            parseRelease(JSONObject(conn.inputStream.bufferedReader().use { it.readText() }))
         } finally {
             conn.disconnect()
         }
+    }
+
+    internal fun parseRelease(json: JSONObject): ReleaseInfo? {
+        val tag = json.optString("tag_name")
+        if (!tag.matches(Regex("""[vV]?\d+(\.\d+){1,4}"""))) return null
+        val version = tag.trimStart('v', 'V')
+        val base = "https://github.com/fw867/hypercar/releases"
+        val name = "HyperCar-$version-release.apk"
+        val url = "$base/download/$tag/$name"
+        val apk = json.optJSONArray("assets")?.let { assets ->
+            (0 until assets.length()).asSequence().mapNotNull(assets::optJSONObject)
+                .firstOrNull { it.optString("name") == name && it.optString("browser_download_url") == url }
+        }
+        return ReleaseInfo(tag, version, json.optString("body").trim(), "$base/tag/$tag",
+            apk?.let { url }, apk?.optLong("size") ?: 0L, json.optString("published_at"),
+            apk?.optString("digest")?.takeIf { it.isNotBlank() && it != "null" }?.removePrefix("sha256:"))
     }
 
     /**

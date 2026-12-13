@@ -26,6 +26,7 @@ object RustCoreBridge {
      * 保证不走手机流量；返回 Linux FD（已 detach），失败返回 -1。
      */
     interface SocketProvider {
+        fun pairingRecoveryPending(): Boolean = false
         fun pairingRecoveryAllowed(begin: Boolean, wifiIapId: Long): Boolean = false
         fun openTcpFd(host: String, port: Int, timeoutMs: Int): Int
         /** port=0 binds an ephemeral, network-scoped receive socket without connecting a peer. */

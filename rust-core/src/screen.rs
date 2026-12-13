@@ -174,6 +174,7 @@ pub struct ScreenSender {
     last_sync_request: Option<tokio::time::Instant>,
     ownership: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     resource_grant: Option<(std::sync::Arc<parking_lot::Mutex<crate::modes::Modes>>,u64)>,
+    m2pro_transport: bool,
     pub(crate) transport_monitor: Option<crate::screen_session::TransportMonitor>,
     pub(crate) first_frame_written: Option<crate::screen_session::MainFrameSignal>,
     source_frames: u64,
@@ -233,6 +234,7 @@ impl ScreenSender {
             last_sync_request: None,
             ownership: None,
             resource_grant: None,
+            m2pro_transport: false,
             transport_monitor: None,
             first_frame_written: None,
             source_frames: 0,
@@ -421,9 +423,10 @@ impl ScreenSender {
         self.observe_owner();
     }
 
-    pub fn set_resource_grant(&mut self, modes:std::sync::Arc<parking_lot::Mutex<crate::modes::Modes>>, revision:u64) {
+    pub fn set_resource_grant(&mut self, modes:Arc<parking_lot::Mutex<crate::modes::Modes>>, revision:u64, m2pro: bool) {
         // Do not observe here: installation validates while holding the same arbitration lock.
         self.resource_grant=Some((modes,revision));
+        self.m2pro_transport = m2pro;
     }
 
     pub(crate) fn session_is_live(&self) -> bool {
@@ -512,7 +515,39 @@ impl ScreenSender {
         self.write_config(avcc,size,None).await.map(|_| ())
     }
 
+    // The car can take back the screen while TCP is blocked, including between
+    // config and IDR. Only hold the modes lock for the nonblocking write.
+    async fn write_m2pro_record(&self, bytes: &[u8], keepalive: bool, source: Option<CheckedWrite<'_>>)
+        -> std::io::Result<bool> {
+        let Some((modes, revision)) = &self.resource_grant else { return Ok(false); };
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+                let Some(m) = modes.try_lock() else { return Some(Err(std::io::ErrorKind::ResourceBusy.into())); };
+                let allowed = if keepalive { m.can_open_main(*revision) } else { m.can_write_main(*revision) };
+                if !allowed || !self.session_is_live() { return None; }
+                if let Some(current) = source.filter(|_| offset == 0) { return current(write); }
+                Some(write())
+            };
+            match checked_prefix(&self.w, &bytes[offset..], &check).await? {
+                Some(n) => offset += n,
+                None if offset == 0 => return Ok(false),
+                // A partial record cannot be reused. Retire this socket and
+                // let resource reconciliation perform its normal TEARDOWN.
+                None => return Err(std::io::ErrorKind::ConnectionAborted.into()),
+            }
+        }
+        Ok(true)
+    }
+
     async fn write_video_record(&mut self, bytes: &[u8], scope: Option<VideoWrite<'_>>) -> std::io::Result<bool> {
+        if self.m2pro_transport {
+            let check = match scope {
+                Some(VideoWrite::External { check }) => Some(check),
+                _ => None,
+            };
+            return self.write_m2pro_record(bytes, false, check).await;
+        }
         let offset = match scope {
             None => {
                 self.w.write_all(bytes).await?;
@@ -745,7 +780,7 @@ impl ScreenSender {
                 let mut header = build_header(OP_FRAME, plain.len(), &ntp);
                 if self.codec==VideoCodec::Hevc {header[5]=0x10;}
                 let mut encrypted = plain.clone();
-                if scope.is_some() {
+                if scope.is_some() || self.m2pro_transport {
                     let mut next = stream.clone();
                     next.apply_keystream(&mut encrypted);
                     next_aes = Some(next);
@@ -841,7 +876,11 @@ impl ScreenSender {
         let mut wire = Vec::with_capacity(HEADER_LEN + body.len());
         wire.extend_from_slice(&header);
         wire.extend_from_slice(&body);
-        self.w.write_all(&wire).await?;
+        if self.m2pro_transport {
+            if !self.write_m2pro_record(&wire, true, None).await? { return Ok(()); }
+        } else {
+            self.w.write_all(&wire).await?;
+        }
         let completed = tokio::time::Instant::now();
         self.keep_alive_count = self.keep_alive_count.wrapping_add(1);
         self.last_interval_ms = self.last_keep_alive_write.replace(completed)

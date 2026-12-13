@@ -4,6 +4,27 @@ import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.net.CarWifiJoinPolicy
 import java.security.PublicKey
 
+/** Bind a ctrl-first invitation to the RFCOMM registration already present at handoff. */
+internal class PairingRecoveryAttempt(
+    private val receiver: String,
+    initial: CarPlayEndpoint?,
+    private val registration: Long?,
+) {
+    private var recovery = initial?.let { ReceiverKeyRecovery(receiver, it) }
+
+    private fun sameLink(active: Long?, peer: String?) =
+        registration != null && registration > 0 && registration == active && receiver.equals(peer, true)
+
+    fun pending(active: Long?, peer: String?, current: CarPlayEndpoint?) =
+        recovery == null && current == null && sameLink(active, peer)
+
+    fun gate(begin: Boolean, active: Long?, peer: String?, current: CarPlayEndpoint): ReceiverKeyRecovery? {
+        recovery?.let { return it }
+        if (!begin || !sameLink(active, peer) || current.sourceGeneration?.rfcommRegistration != registration) return null
+        return ReceiverKeyRecovery(receiver, current).also { recovery = it }
+    }
+}
+
 /** One provisional AirPlay re-pair per authenticated Bluetooth link. */
 internal class ReceiverKeyRecovery(
     private val receiver: String,

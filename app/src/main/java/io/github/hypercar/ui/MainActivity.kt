@@ -8,7 +8,6 @@ import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -39,11 +38,9 @@ import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Composable
@@ -114,9 +111,6 @@ import io.github.hypercar.ui.components.GlassLighting
 import io.github.hypercar.ui.components.LiquidGlassNavBar
 import io.github.hypercar.ui.components.LiquidGlassNavItem
 import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
-import io.github.hypercar.ui.theme.SurfaceInset
-import io.github.hypercar.update.UpdateCenter
-import io.github.hypercar.update.UpdateUiState
 import io.github.hypercar.ui.theme.TextPrimary
 import kotlinx.coroutines.delay
 import io.github.hypercar.ui.theme.TextSecondary
@@ -359,58 +353,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         if (perms.isNotEmpty()) permissionLauncher.launch(perms)
     }
 
-    // ---- 自动更新：启动时按 6 小时节流检查一次；有新版弹一次（可"稍后"）----
-    val updateState by UpdateCenter.state.collectAsStateWithLifecycle()
-    var updateDialogClosed by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        if (UpdateCenter.shouldAutoCheck(context)) UpdateCenter.check(context)
-    }
-    val newRelease = (updateState as? UpdateUiState.Available)?.info
-    if (newRelease != null && !updateDialogClosed &&
-        !UpdateCenter.isDismissed(context, newRelease.tag)
-    ) {
-        AlertDialog(
-            onDismissRequest = { updateDialogClosed = true },
-            containerColor = SurfaceInset,
-            title = {
-                Text(
-                    text = stringResource(R.string.phone_new_version_available, newRelease.version),
-                    color = TextPrimary,
-                )
-            },
-            text = {
-                Text(
-                    text = buildString {
-                        append(stringResource(R.string.phone_installed_version, UpdateCenter.currentVersion))
-                        if (newRelease.notes.isNotBlank()) {
-                            append("\n\n")
-                            append(newRelease.notes.take(600))
-                        }
-                    },
-                    color = TextSecondary,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    updateDialogClosed = true
-                    val url = newRelease.apkUrl ?: newRelease.pageUrl
-                    runCatching {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
-                    }
-                }) { Text(stringResource(R.string.phone_download), color = ElectricCyan) }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    updateDialogClosed = true
-                    UpdateCenter.dismiss(context, newRelease.tag)
-                }) { Text(stringResource(R.string.phone_later), color = TextSecondary) }
-            },
-        )
-    }
+    UpdateDialogs()
 
     val navItems = tabs.map { tab ->
         LiquidGlassNavItem(label = stringResource(tab.title), icon = tab.icon)

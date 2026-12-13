@@ -241,6 +241,7 @@ object HyperCarRepo {
     ): Boolean {
         var confirmedTarget = target
         val transferLosses = wifiLosses
+        val initialRegistration = iap2?.activeRegistration
         val initialCredentials = freshCredentials()
         return handOffControlSocket(autoConnectChanges, iap2EndpointChanges,
             closeUnclaimed = { runCatching { ParcelFileDescriptor.adoptFd(fd).close() } },
@@ -274,7 +275,7 @@ object HyperCarRepo {
                 val videoGeneration = videoCapabilityGeneration.incrementAndGet()
                 SettingsStore.videoCapabilities.begin(videoGeneration)
                 val receiver = sessionReceiverMac
-                val recovery = receiver?.let { peer -> initialCredentials?.let { ReceiverKeyRecovery(peer, it) } }
+                val recovery = receiver?.let { PairingRecoveryAttempt(it, initialCredentials, initialRegistration) }
                 val bmwId85 = iap2Profile?.id == HeadUnitProfiles.BMW_ID85.id
                 val bluetoothProfileReceiver = if (bmwId85) {
                     receiver?.takeIf { PairingEvidence.receiverKey(it) != null }
@@ -485,12 +486,22 @@ object HyperCarRepo {
                                     put("m2pro_can_learn", false)
                                 }
                             }.toString() else json
-                            RustCoreBridge.nativeStart(finalJson, fd, socketProvider(sockets) { begin, wifiId ->
+                            fun currentRecovery() = bluetoothReceiverCurrent() && sockets.isActive &&
+                                boundNetwork == sockets.network && confirmedTarget.sourceIsCurrent && !activation.rejected
+                            RustCoreBridge.nativeStart(finalJson, fd, socketProvider(sockets, pending = {
+                                val coordinator = iap2
+                                recovery != null && currentRecovery() && coordinator?.isSessionActive == true &&
+                                    recovery.pending(coordinator.activeRegistration, coordinator.activePeerAddress, freshCredentials())
+                            }) { begin, wifiId ->
                                 val current = freshCredentials()
-                                val allowed = recovery != null && current != null &&
-                                    bluetoothReceiverCurrent() && sockets.isActive && boundNetwork == sockets.network &&
-                                    pairingRecoveryAllowed(recovery, receiver, current, sockets.network, confirmedTarget,
-                                        requireLiveWifiAtTransfer, begin, wifiId) && bluetoothReceiverCurrent()
+                                val coordinator = iap2
+                                val gate = if (current != null && coordinator != null && currentRecovery())
+                                    recovery?.gate(begin, coordinator.activeRegistration, coordinator.activePeerAddress, current)
+                                else null
+                                val allowed = gate != null && receiver != null && current != null &&
+                                    pairingRecoveryAllowed(gate, receiver, current, sockets.network, confirmedTarget,
+                                        requireLiveWifiAtTransfer, begin, wifiId) && currentRecovery() &&
+                                    (!begin || activation.awaitPairingCommit())
                                 if (begin || !allowed) mediaLog.offer("PAIR: attempt=$attempt recovery " +
                                     "begin=$begin wifiProof=${wifiId != 0L} allowed=$allowed")
                                 allowed
@@ -6669,8 +6680,10 @@ object HyperCarRepo {
             if (wifiId > 0L) coordinator.endedRegistration else null)
     }
 
-    private fun socketProvider(sockets: SessionSocketLease<Network>,
+    private fun socketProvider(sockets: SessionSocketLease<Network>, pending: () -> Boolean,
         recovery: (Boolean, Long) -> Boolean) = object : RustCoreBridge.SocketProvider {
+        override fun pairingRecoveryPending() = runCatching(pending).getOrDefault(false)
+
         override fun pairingRecoveryAllowed(begin: Boolean, wifiIapId: Long): Boolean =
             runCatching { recovery(begin, wifiIapId) }.getOrDefault(false)
 
@@ -6852,6 +6865,7 @@ object HyperCarRepo {
                         sessionHadLink = true
                         sessionReceiverMac ?: iap2?.activePeerAddress ?: aclCarMac ?: SettingsStore.targetCarMac
                     }
+                    activation?.connected()
                     engineCallbacks.setProjection(callbackOwner, true)
                     sessionIdentity?.let { ensurePairingIdentity(it) }
                     val diagnosticId = connectionAttemptId

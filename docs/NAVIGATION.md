@@ -20,6 +20,12 @@ type100 表示取消，type200 表示到达。type7 导航模式快照和同批 
 
 实测 Xiaomi M154FF（Android 17 / HyperOS 4，高德 17.02.0.2010）注册后持续收到 bizType=113，记录达到 1024 次并持续解封装，约每秒三次。另一次绑定失败时，MIUI WakePathChecker 记录了关联启动拒绝。服务能否绑定取决于 ROM 的关联启动设置和高德进程状态。当前代码使用 HyperCar 的 ServiceConnection，系统拒绝时等待地图正常启动或允许关联启动。
 
+### HUD 红绿灯倒计时
+
+高德 Link 的 type12 提供灯色和剩余秒数，type13 撤销显示。结合 type2 路线和 type4 当前路段，按坐标匹配前方 120 米内最近的路口，并核对通行方向。转弯前的直行灯单独标注“直行”。位置或方向不明确、已过路口、切换路线、秒数归零或 2 秒未更新时恢复原转向提示。CarWith 等来源还须与 Link 匹配到同一路口，仅行程总量匹配时不带灯色。
+
+先发送正常转向和导航状态。等当前转向写入且发送队列空闲后，仅在当前 `0x5202` 描述能完整容纳文字时追加倒计时，例如“左转 新城路 · 红灯23秒”。同色倒计时每秒最多更新一次，灯色变化不受此限，撤回时立即恢复原文。倒计时不占用转向刷新周期，不重发车道、下一路口或行程状态。车机是否显示该字段需实车确认。保留转向图标、路名、下一路口预告和 ETA，`type 111` 沿用地图原画面。
+
 ## CarLife 结构化来源
 
 小米 CarWith 可通过配套 CarLife SDK 发出 CarlifeNaviNextTurnInfo（`0x10030`）。字段 1 至 6 依次为 action、nextTurn、roadName、totalDistance、remainDistance、turnIconData。action 1/2/3 分别表示开始、更新和停止或隐藏。totalDistance 是路段信息。桌面导航卡片和 CarLife 来源订阅有各自的启用条件。
@@ -85,6 +91,17 @@ OPPO / 真我 Car+ 的仪表地图需要在连接前授权 Shizuku。`com.oplus.
 车机确认路线归属后的重放逐个记录路口槽位。已写出主路口、尚未写出预告时，重连后先补预告，再发送引用它的状态。
 
 常规刷新最多每秒一次，活动路线相同内容每 10 秒发送一次。订阅和旧路线按本轮链路及来源代次清理。`HUD` 日志记录来源、状态、组件、方向及距离，`QUEUED` 表示进入发送队列。实车核对订阅、发送与车机 HUD/仪表显示，取消导航或断开后检查旧箭头是否清除。
+
+## 调试版模拟导航
+
+在调试版连接支持 HUD 订阅的测试接收端、开启 HUD 且没有真实导航时，用下列命令开始 30 秒演示。第二条命令可提前停止。
+
+```sh
+adb shell am broadcast -n io.github.hypercar/.navigation.DebugNavigationReceiver --es step demo
+adb shell am broadcast -n io.github.hypercar/.navigation.DebugNavigationReceiver --es step off
+```
+
+演示依次经过车道、左转灯倒计时、右转、直行、重算、环岛、左转和结束。独立的 Link 状态只向 HUD 提供提示，真实导航优先，不启动地图任务或申请 type 111。发布版不包含广播接收器。无需车机时可执行 `./gradlew :app:testDebugUnitTest --tests '*DebugHudDriveTest'` 检查模拟数据到 iAP2 消息的输出。
 
 ## 协议对照资料
 

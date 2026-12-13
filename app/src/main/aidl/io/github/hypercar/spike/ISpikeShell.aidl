@@ -120,4 +120,5 @@ interface ISpikeShell {
     boolean findWechatVoiceWindow(String caller);
     boolean clickWechatVoiceButton(String caller, boolean answer, IWechatClickGuard guard);
     String[] observeSystemCarLifeMap(String ownerPackage);
+    String restoreProjectionDisplayPower(IBinder owner, int displayId);
 }

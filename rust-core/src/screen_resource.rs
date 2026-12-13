@@ -207,10 +207,10 @@ impl ScreenSession {
         let mut state = self.resource_state.lock().await;
         loop {
             if !self.session_is_live() { return Err("屏幕控制会话已结束".into()); }
-            let (revision, can_open, declaration, note) = {
+            let (revision, transport, can_open, declaration, note) = {
                 let m = modes.lock();
-                let revision = m.screen_grant_generation();
-                (revision, m.can_open_main(revision), m.declaration(), m.diagnostics())
+                let transport = m.main_transport_generation();
+                (m.screen_grant_generation(), transport, m.can_open_main(transport), m.declaration(), m.diagnostics())
             };
             crate::emit_log(&format!("SCREEN-LIFECYCLE: reconcile {note} negotiated={} installed={:?}", state.negotiated, state.installed));
             // This also publishes audio/app updates while video is awaiting screen ownership.
@@ -225,7 +225,7 @@ impl ScreenSession {
             }
             if modes.lock().screen_grant_generation() != revision { continue; }
             let failed = self.params.pipeline.lock().video_stream == "FAILED";
-            if state.negotiated && (!can_open || state.installed.map(|s|s.revision) != Some(revision) || failed) {
+            if state.negotiated && (!can_open || state.installed.map(|s|s.revision) != Some(transport) || failed) {
                 self.release_resource_stream(&mut state).await?;
                 // A grant arriving during TEARDOWN needs its own current declaration before SETUP.
                 if modes.lock().screen_grant_generation() != revision { continue; }
@@ -235,9 +235,14 @@ impl ScreenSession {
                 crate::emit_log("SCREEN-LIFECYCLE: no screen grant; no video socket; audio/control remain active");
                 return Ok(());
             }
-            if state.negotiated { return Ok(()); }
+            if state.negotiated {
+                if let Some(stream) = state.installed.filter(|_| transport != revision) {
+                    crate::emit_log(&format!("M2PRO: retained type 110 connId={} transport={transport} grant={revision}", stream.connection_id));
+                }
+                return Ok(());
+            }
             crate::emit_log(&format!("SCREEN-LIFECYCLE: SETUP after modes feedback revision={revision}"));
-            if !self.establish_resource_stream(&mut state, modes, revision, false).await? { continue; }
+            if !self.establish_resource_stream(&mut state, modes, transport, false).await? { continue; }
             // A change concurrent with installation must be reconciled even on the initial call.
             if modes.lock().screen_grant_generation() != revision { continue; }
             return Ok(());
@@ -393,11 +398,14 @@ pub(crate) mod tests {
             self.session.owned.store(modes.screen_owned(),Ordering::Release);
         }
         async fn modes_reply(&mut self,owner:i64) {
+            self.modes_reply_with_audio(owner, 1).await;
+        }
+        async fn modes_reply_with_audio(&mut self,owner:i64,audio:i64) {
             let request=read(&mut self.car).await;assert!(request.first_line.starts_with("POST /command "));
             let body=bplist::parse(&request.body).unwrap();assert_eq!(body.get("type").and_then(Value::as_str),Some("modesChanged"));
             let resources=body.get("params").unwrap().get("resources").unwrap().as_array().unwrap();
             assert_eq!(resources[0].get("entity").and_then(Value::as_int),Some(owner));
-            assert_eq!(resources[1].get("entity").and_then(Value::as_int),Some(1));
+            assert_eq!(resources[1].get("entity").and_then(Value::as_int),Some(audio));
             reply(&mut self.car,&request,200,&[]).await;
         }
         async fn setup_reply(&mut self,request:&RtspMessage)->(TcpStream,u64) {
@@ -492,7 +500,7 @@ pub(crate) mod tests {
             let mut tasks = Vec::new();
             let handoff = crate::airplay::start_mgu_handoff(&mut tasks, session.control.clone(),
                 "phone".into(), session.shutdown.clone(), |write| Some(write()));
-            assert!(!crate::airplay::activate_screen_before_handoff(&session, &modes, Some(handoff), false).await.unwrap());
+            assert!(!crate::airplay::activate_screen_before_handoff(&session, &modes, Some(handoff), false, false).await.unwrap());
             tasks.pop().unwrap()
         });
         f.modes_reply(1).await;
@@ -1326,6 +1334,163 @@ pub(crate) mod tests {
         assert_eq!(pipeline.screen_rebuilds, 0);
         assert_eq!(pipeline.video_stream, "WAIT_OWNERSHIP");
         assert!(pipeline.video_tcp.is_none());
+    }
+
+    fn m2pro_release(m: &mut Modes, ids: &[i64]) {
+        let entries = ids.iter().map(|id| Value::dict(vec![
+            ("resourceID", Value::int(*id)), ("transferType", Value::int(2)),
+        ])).collect();
+        let command = Value::dict(vec![("type", Value::str("changeModes")),
+            ("params", Value::dict(vec![("resources", Value::array(entries))]))]);
+        let ack = m.response(&command, &std::sync::atomic::AtomicU64::new(0)).unwrap();
+        assert_eq!(bplist::parse(&ack.body).unwrap().get("status").and_then(Value::as_int), Some(0));
+    }
+
+    #[tokio::test]
+    async fn m2pro_first_frame_then_untake_keeps_socket_id_and_cipher_until_real_take() {
+        // #326: initial receiver ownership of both resources, audio disabled.
+        let mut modes = m2pro_modes(true);
+        assert!(modes.change(&Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
+            ("resourceID", Value::int(2)), ("transferType", Value::int(1)),
+            ("transferPriority", Value::int(500)), ("takeConstraint", Value::int(100)),
+            ("borrowConstraint", Value::int(100)),
+        ])]))])));
+        let mut f = Fixture::new(modes).await;
+        let (written, frames) = tokio::sync::watch::channel(None);
+        let session = Arc::get_mut(&mut f.session).unwrap();
+        session.params.m2pro_bluetooth_handoff = true;
+        session.first_frame_written = Some(crate::screen_session::MainFrameSignal {
+            modes: f.modes.clone(), written,
+        });
+        let task = f.reconcile();
+        f.modes_reply_with_audio(2, 2).await;
+        let setup = read(&mut f.car).await;
+        let (mut video, id) = f.setup_reply(&setup).await;
+        task.await.unwrap().unwrap();
+        f.session.on_main_keyframe_request(&f.modes, std::time::Instant::now());
+        assert!(!f.modes.lock().owns_main_transport(0));
+        f.video_frame(&mut video, id).await;
+        let session = f.session.clone();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(crate::airplay::m2pro_handoff_after_screen(
+                &session, "test", frames, &|write| Some(write())), async {
+                let command = read(&mut f.car).await;
+                assert_eq!(bplist::parse(&command.body).unwrap().get("type").and_then(Value::as_str),
+                    Some("disableBluetooth"));
+                // The event can precede the control reply by a few milliseconds.
+                f.update(|m| m2pro_release(m, &[1, 2]));
+                reply(&mut f.car, &command, 200, &[]).await;
+            });
+        }).await.unwrap();
+        for repeat in [false, true] {
+            if repeat { f.update(|m| { m.request_ui(); m2pro_release(m, &[1]); }); }
+            let task = f.reconcile();
+            f.modes_reply_with_audio(1, 0).await;
+            tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
+            let m = f.modes.lock();
+            assert!(m.owns_main_transport(0));
+            assert!(!m.can_restore_screen(0));
+            assert!(m.can_restore_screen(m.screen_grant_generation()));
+        }
+        // The very next P frame must decrypt with the original key and nonce 1.
+        verify_followup_frame(&f, &mut video, id, 0x43).await;
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
+        f.update(|m| assert!(m.change(&m2pro_take())));
+        assert!(!f.modes.lock().can_write_main(0));
+        let task = f.reconcile();
+        f.modes_reply_with_audio(2, 0).await;
+        f.teardown_reply().await;
+        task.await.unwrap().unwrap();
+        f.update(|m| m2pro_release(m, &[1]));
+        assert!(!f.modes.lock().can_open_main(0));
+        let task = f.reconcile();
+        f.modes_reply_with_audio(1, 0).await;
+        let setup = read(&mut f.car).await;
+        let (_replacement, new_id) = f.setup_reply(&setup).await;
+        task.await.unwrap().unwrap();
+        assert_ne!(new_id, id);
+    }
+
+    #[tokio::test]
+    async fn m2pro_untake_before_keyframe_keeps_the_inflight_or_installed_setup() {
+        for early in [true, false] {
+            let mut f = Fixture::new(m2pro_modes(true)).await;
+            Arc::get_mut(&mut f.session).unwrap().params.m2pro_bluetooth_handoff = true;
+            let task = f.reconcile();
+            f.modes_reply(2).await;
+            let setup = read(&mut f.car).await;
+            if early { f.update(|m| m2pro_release(m, &[1])); }
+            let (mut video, id) = f.setup_reply(&setup).await;
+            let task = if early { task } else {
+                task.await.unwrap().unwrap();
+                assert!(!f.modes.lock().can_write_main(0));
+                f.update(|m| m2pro_release(m, &[1]));
+                f.reconcile()
+            };
+            f.modes_reply(1).await;
+            tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
+            assert!(!f.modes.lock().can_restore_screen(0));
+            f.video_frame(&mut video, id).await;
+            assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn m2pro_take_while_idr_is_queued_stops_at_the_config_boundary() {
+        let mut f = Fixture::new(m2pro_modes(true)).await;
+        f.update(|m| {
+            assert!(m.begin_main_setup(0));
+            m2pro_release(m, &[1]);
+        });
+        let session = f.session.clone();
+        let (mut sender, (mut video, _)) = tokio::join!(async { session.open().await.unwrap() }, async {
+            let setup = read(&mut f.car).await;
+            f.setup_reply(&setup).await
+        });
+        sender.set_resource_grant(f.modes.clone(), 0, true);
+        let config = AtomicBool::new(false);
+        let blocked = Notify::new();
+        let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+            if !config.load(Ordering::Acquire) {
+                let result = write();
+                if result.is_ok() { config.store(true, Ordering::Release); }
+                return Some(result);
+            }
+            blocked.notify_one();
+            Some(Err(std::io::ErrorKind::ResourceBusy.into()))
+        };
+        let idr = [0,0,0,1,0x67,0x42,0,0x1f,0,0,0,1,0x68,1,0,0,0,1,0x65,2];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (written, ()) = tokio::join!(
+                sender.send_external_video_while(&idr, 1000, crate::video_format::FrameOrigin::Live, &check),
+                async {
+                    blocked.notified().await;
+                    f.update(|m| assert!(m.change(&m2pro_take())));
+                });
+            assert!(!written.unwrap());
+        }).await.unwrap();
+        assert_eq!(sender.frames_sent(), 0);
+        drop(sender);
+        let mut bytes = Vec::new();
+        video.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes[4], 1);
+        assert_eq!(bytes.len(), 128 + u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize);
+    }
+
+    #[test]
+    fn m2pro_untake_before_setup_or_after_borrow_cannot_retain_old_video() {
+        let mut pending = m2pro_modes(true);
+        m2pro_release(&mut pending, &[1]);
+        assert!(!pending.can_open_main(0));
+        let mut streaming = m2pro_modes(true);
+        assert!(streaming.begin_main_setup(0));
+        assert!(streaming.accept_m2pro_keyframe_request(std::time::Instant::now()));
+        m2pro_release(&mut streaming, &[1]);
+        assert!(streaming.can_write_main(0));
+        borrow(&mut streaming, 100);
+        streaming.request_ui();
+        assert!(streaming.screen_owned());
+        assert!(!streaming.can_write_main(0));
     }
 
     #[tokio::test]

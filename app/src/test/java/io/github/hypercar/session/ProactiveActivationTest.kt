@@ -5,6 +5,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ProactiveActivationTest {
+    @Test fun pinCommitBeforeVideoStillRequiresVideo() = runBlocking {
+        val activation = ProactiveActivation()
+        assertTrue(activation.awaitPairingCommit())
+        assertFalse(activation.awaitPairingCommit())
+        activation.connected()
+        assertFalse(activation.result.isCompleted)
+        activation.videoReady()
+        assertNull(activation.result.await())
+        assertFalse(activation.awaitPairingCommit())
+    }
+
+    @Test fun failureBetweenVideoAndPinCommitRejectsLateSuccess() = runBlocking {
+        val activation = ProactiveActivation()
+        assertTrue(activation.awaitPairingCommit())
+        activation.videoReady()
+        assertTrue(activation.interceptTerminal("invalid receiver identity proof"))
+        activation.connected()
+        activation.videoReady()
+        assertTrue(activation.rejected)
+        assertEquals("invalid receiver identity proof", activation.result.await())
+    }
+
     @Test fun failureRequiresAnInvitationAndRepeatedClosureCannotUndoIt() = runBlocking {
         val activation = ProactiveActivation()
         activation.interceptTerminal("control EOF")

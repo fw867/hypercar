@@ -29,6 +29,10 @@
     <string name="car_open_in_music_card">在音乐卡片中打开</string>
     <string name="car_expand_projected_app">放大投屏应用</string>
     <string name="car_playing">正在播放</string>
+    <string name="car_show_lyrics">显示歌词</string>
+    <string name="car_show_track">显示歌曲信息</string>
+    <string name="car_no_lyrics">暂无同步歌词</string>
+    <string name="car_music_paused">已暂停</string>
     <string name="car_music_idle">听点喜欢的</string>
     <string name="car_select_track">选择一首音乐</string>
     <string name="car_connect_music">连接你的音乐</string>
@@ -170,5 +174,9 @@
     <string name="car_turn_roundabout_uturn">在环岛掉头</string>
     <string name="car_turn_roundabout_exit">驶出环岛</string>
     <string name="car_turn_continue">顺行</string>
+    <string name="hud_signal_red">红灯%1$d秒</string>
+    <string name="hud_signal_green">绿灯%1$d秒</string>
+    <string name="hud_signal_yellow">黄灯%1$d秒</string>
+    <string name="hud_signal_straight">直行%1$s</string>
     <string name="car_turn_and_road">%1$s %2$s</string>
 </resources>

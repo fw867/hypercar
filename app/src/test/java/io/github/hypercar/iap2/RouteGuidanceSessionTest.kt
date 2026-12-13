@@ -1,5 +1,8 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.navigation.HudSignal
+import io.github.hypercar.navigation.AmapTrafficSignal
+import io.github.hypercar.R
 import io.github.hypercar.navigation.NavigationCue
 import io.github.hypercar.navigation.NavigationLane
 import io.github.hypercar.navigation.UpcomingNavigationManeuver
@@ -7,6 +10,121 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RouteGuidanceSessionTest {
+    @Test fun writtenGreenIsReplacedByRedEvenInsideTheCountdownThrottle() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        fun signal(color: Int, seconds: Int, now: Long) = cue.copy(
+            hudSignal = AmapTrafficSignal.Reading(color, seconds, now, 0).display(now, 30, null)!!)
+        session.updates(0, true, cue)
+        fun description(now: Long, color: Int, seconds: Int): String {
+            val frame = session.updates(now, true, signal(color, seconds, now)).single()
+            assertEquals(0x5202, frame.messageId)
+            return label(frame)
+        }
+        assertEquals("${cue.instruction} · 绿灯1秒", description(900, R.string.hud_signal_green, 1))
+        assertEquals("${cue.instruction} · 红灯30秒", description(1000, R.string.hud_signal_red, 30))
+        assertTrue(session.updates(1900, true, signal(R.string.hud_signal_red, 29, 1900)).isEmpty())
+        assertEquals("${cue.instruction} · 红灯29秒", description(2000, R.string.hud_signal_red, 29))
+        assertEquals(cue.instruction, label(session.updates(2001, true, cue).single()))
+    }
+
+    private fun label(frame: Iap2Csm.Frame) = fields(frame).getValue(2).dropLast(1).toByteArray().decodeToString()
+
+    @Test fun signalUpdatesOnlyTheCurrentDescriptionAndNeverTruncatesSeconds() {
+        val session = RouteGuidanceSession {}
+        val text = "${cue.instruction} · 红灯23秒"
+        val bytes = text.encodeToByteArray().size
+        session.declareReceiveSupport(true, maneuverTextLimits = mapOf(
+            42 to Iap2Messages.GuidanceTextLimits(null, null, bytes + 1, maneuverCapacity = 2),
+            43 to Iap2Messages.GuidanceTextLimits(null, null, bytes),
+        ))
+        session.handle(start(42))
+        session.handle(start(43))
+        val turn = cue.copy(routeGeneration = 10, upcomingManeuver = UpcomingNavigationManeuver(1, 6, 75, "环岛", 0))
+        val signal = turn.copy(hudSignal = HudSignal("红灯23秒", 0, R.string.hud_signal_red))
+        val first = session.updates(0, true, signal).filter { it.messageId == 0x5202 }
+        assertEquals(listOf(turn.instruction, "环岛", turn.instruction), first.map(::label))
+        fun onlyDescription(now: Long, live: NavigationCue): String {
+            val frame = session.updates(now, true, live).single()
+            assertEquals(0x5202, frame.messageId)
+            val data = fields(frame)
+            assertEquals(42, data.getValue(0).last().toInt())
+            assertArrayEquals(byteArrayOf(0, 0), data[1])
+            assertArrayEquals(byteArrayOf(2), data[3])
+            return label(frame)
+        }
+        assertEquals(text, onlyDescription(10, signal))
+        val tick = signal.copy(hudSignal = HudSignal("红灯22秒", 1000, R.string.hud_signal_red))
+        assertTrue(session.updates(1000, true, tick).isEmpty())
+        assertEquals("${turn.instruction} · 红灯22秒", onlyDescription(1010, tick))
+        assertEquals(turn.instruction, onlyDescription(1050, turn))
+        assertTrue(session.updates(1051, true, turn).isEmpty())
+    }
+
+    @Test fun countdownCannotRevokeQueuedPrimaryOrStatusEvenOnNarrowReceivers() {
+        for (limit in listOf(16, 120)) for (matched in listOf(false, true)) {
+            val session = RouteGuidanceSession {}
+            session.declareReceiveSupport(true, maneuverTextLimits = mapOf(
+                42 to Iap2Messages.GuidanceTextLimits(null, null, limit)))
+            session.handle(start(42))
+            val turn = cue.copy(instruction = "右转 新路", usesMatchedTrip = matched, routeGeneration = 1)
+            var live = turn
+            val queued = session.queuedUpdates(0, true, live, liveCue = { true to live })
+            assertEquals(listOf(0x5202, 0x5201), queued.map { it.frame.messageId })
+            for (light in listOf(HudSignal("绿灯1秒", 10, R.string.hud_signal_green),
+                HudSignal("红灯30秒", 20, R.string.hud_signal_red), null)) {
+                live = turn.copy(hudSignal = light)
+                session.refreshLaneSource(true, live)
+                assertTrue(queued.all { it.canStart() && it.liveSourceAllowsFirstWrite!!.invoke() })
+            }
+        }
+    }
+
+    @Test fun signalHideDoesNotDelayTheNextTurnOrSendStatusOnNarrowReceivers() {
+        for (limit in listOf(16, 120)) for (matched in listOf(false, true)) {
+            val session = RouteGuidanceSession {}
+            session.declareReceiveSupport(true, maneuverTextLimits = mapOf(
+                42 to Iap2Messages.GuidanceTextLimits(null, null, limit)))
+            session.handle(start(42))
+            val turn = cue.copy(instruction = "右转 新路", usesMatchedTrip = matched, routeGeneration = 1)
+            val signal = turn.copy(hudSignal = HudSignal("绿灯5秒", 1000, R.string.hud_signal_green))
+            session.updates(0, true, turn)
+            val expected = if (limit == 16) emptyList() else listOf(0x5202)
+            assertEquals(expected, session.updates(1000, true, signal).map { it.messageId })
+            assertEquals(expected, session.updates(1500, true, turn).map { it.messageId })
+            val left = turn.copy(instruction = "左转 南路", maneuver = 1, nextRoad = "南路")
+            val frames = session.updates(1600, true, left)
+            assertEquals(listOf(0x5202, 0x5201), frames.map { it.messageId })
+            assertEquals(left.instruction, label(frames.first()))
+        }
+    }
+
+    @Test fun queuedCountdownCannotStartAfterHideOrPhaseChangeOrUndoANewTurn() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        var live = cue.copy(hudSignal = HudSignal("绿灯1秒", 0, R.string.hud_signal_green))
+        session.updates(0, true, live)
+        fun queued(now: Long) = session.queuedUpdates(now, true, live, liveCue = { true to live }).single()
+        val green = queued(1)
+        assertTrue(green.canStart())
+        live = cue.copy(hudSignal = HudSignal("红灯30秒", 2, R.string.hud_signal_red))
+        assertFalse(green.liveSourceAllowsFirstWrite!!.invoke())
+        green.onDiscarded!!.invoke()
+        val red = queued(3)
+        live = cue
+        assertFalse(red.canStart())
+        red.onDiscarded!!.invoke()
+        assertTrue(session.updates(10, true, live).isEmpty())
+        live = cue.copy(hudSignal = HudSignal("红灯29秒", 1000, R.string.hud_signal_red))
+        val late = queued(1001)
+        live = cue.copy(instruction = "左转", maneuver = 1)
+        assertFalse(late.canStart())
+        assertEquals(listOf(0x5202, 0x5201), session.updates(1010, true, live).map { it.messageId })
+        late.onWritten!!.invoke()
+        assertTrue(session.updates(1011, true, live).isEmpty())
+        assertEquals(listOf(0x5201), session.updates(2010, true, live.copy(distanceMeters = 42)).map { it.messageId })
+    }
+
     @Test fun ownershipReplayRestoresBothManeuverSlotsBeforeTheirReference() {
         val session = RouteGuidanceSession {}
         session.declareReceiveSupport(true, maneuverTextLimits = mapOf(

@@ -1,5 +1,8 @@
 package io.github.hypercar.iap2
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
 /**
  * 本轮 iAP2 会话的**对端车机**（蓝牙地址 + 名称）。
  *
@@ -24,7 +27,9 @@ object Iap2Peer {
 
     private var softwareIdentity: String? = null
 
-    private var model: String? = null
+    internal data class Model(val peer: String, val name: String)
+    private val identified = MutableStateFlow<Model?>(null)
+    internal val identifiedModel = identified.asStateFlow()
     private var densoOutback = false
 
     @Synchronized
@@ -33,13 +38,13 @@ object Iap2Peer {
 
     @Synchronized
     fun modelFor(address: String?): String? =
-        if (address != null && address.equals(this.address, ignoreCase = true)) model else null
+        identified.value?.takeIf { it.peer.equals(address, ignoreCase = true) }?.name
 
     @Synchronized
     fun rememberIdentification(address: String?, identity: String, model: String? = null, manufacturer: String? = null) {
         if (address != null && address.equals(this.address, ignoreCase = true)) {
             softwareIdentity = identity
-            this.model = model
+            identified.value = model?.let { Model(address, it) }
             densoOutback = io.github.hypercar.net.DensoOutbackProbe.matches(model, manufacturer)
         }
     }
@@ -53,7 +58,7 @@ object Iap2Peer {
         val mac = address?.trim().orEmpty()
         if (mac.isEmpty()) return
         softwareIdentity = null
-        model = null
+        identified.value = null
         densoOutback = false
         this.address = mac
         this.name = name?.takeIf { it.isNotBlank() }
@@ -63,7 +68,7 @@ object Iap2Peer {
     @Synchronized
     fun clear() {
         softwareIdentity = null
-        model = null
+        identified.value = null
         densoOutback = false
         address = null
         name = null

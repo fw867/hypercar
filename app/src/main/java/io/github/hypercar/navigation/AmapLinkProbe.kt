@@ -87,7 +87,6 @@ internal object AmapLinkProbe {
         private inner class Attempt(private val token: Long) {
             private val payload = LinkPayload()
             private val navigationToken = if (diagnosticOnly) 0L else AmapLinkNavigation.begin()
-            private fun deliver(text: String) = receive(text, navigationToken)
             @Volatile private var retired = false
             @Volatile private var authenticated = false
             @Volatile private var registered = false
@@ -110,11 +109,12 @@ internal object AmapLinkProbe {
                     if (code == INTERFACE_TRANSACTION) { reply?.writeString(CALLBACK); return true }
                     if (code !in 1..2 || Binder.getCallingUid() != sourceUid) return false
                     data.enforceInterface(CALLBACK)
+                    val receivedAt = android.os.SystemClock.elapsedRealtime()
                     if (code == 1) {
                         val text = data.readString()
                         // A synchronous initial callback can arrive before registerListener returns.
                         if (alive() && authenticated && text != null && text.length <= 131072)
-                            queue { if (alive() && registered) payload.accept(text, android.os.SystemClock.elapsedRealtime())?.let(::deliver) }
+                            queue { if (alive() && registered) payload.accept(text, android.os.SystemClock.elapsedRealtime())?.let { receive(it, navigationToken, receivedAt) } }
                     } else {
                         // Actual SDK AIDL is (String metadata, ParcelFileDescriptor fd).
                         val metadata = data.readString()
@@ -134,7 +134,7 @@ internal object AmapLinkProbe {
                                             if (alive() && registered) {
                                                 fdCount++
                                                 if (fdCount <= 4 || fdCount and (fdCount - 1) == 0) log("FD payload chars=${text.length} count=$fdCount; content not logged")
-                                                payload.accept(text, android.os.SystemClock.elapsedRealtime())?.let(::deliver)
+                                                payload.accept(text, android.os.SystemClock.elapsedRealtime())?.let { receive(it, navigationToken, receivedAt) }
                                             }
                                         }
                                     } catch (error: Exception) { if (alive()) log("FD payload error=${error.javaClass.simpleName}") }
@@ -212,7 +212,7 @@ internal object AmapLinkProbe {
             } catch (error: Exception) { reply.recycle(); throw error }
             finally { request.recycle() }
         }
-        private fun receive(raw: String, navigationToken: Long) {
+        private fun receive(raw: String, navigationToken: Long, receivedAt: Long) {
             val text = LinkEnvelope.decode(raw) ?: run { log("callback envelope invalid bytes=${raw.length}"); return }
             val json = JSONObject(text)
             if (json.optInt("bizType") == 113 && io.github.hypercar.settings.SettingsStore.debugLogEnabled && mapDiagnosticLines < 64) {
@@ -240,7 +240,8 @@ internal object AmapLinkProbe {
                     val value = item.opt("data")
                     val data = value as? JSONObject ?: (value as? String)?.let { LinkJson.objectValue(it) }
                     val type = item.optInt("type", -1)
-                    val accepted = AmapLinkNavigation.accept(navigationToken, type, data, now)
+                    // Count down from arrival, including time queued behind a large route payload.
+                    val accepted = AmapLinkNavigation.accept(navigationToken, type, data, now, receivedAt)
                     if (accepted && type == 200) {
                         val action = data?.opt("action")?.toString()
                             ?.takeIf { it.length in 1..32 && it.all { c -> c.isLetterOrDigit() || c == '_' || c == '-' } }

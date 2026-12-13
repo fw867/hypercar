@@ -116,9 +116,8 @@
     <string name="phone_settings">"Settings"</string>
     <string name="phone_diagnostics">"Diagnostics"</string>
     <string name="phone_about">"About"</string>
-    <string name="phone_new_version_available">"New version available: %1$s"</string>
-    <string name="phone_installed_version">"Installed version: %1$s."</string>
-    <string name="phone_download">"Download"</string>
+    <string name="phone_new_version_available">"Latest version %1$s"</string>
+    <string name="phone_installed_version">"Installed version %1$s"</string>
     <string name="phone_later">"Later"</string>
     <string name="phone_disconnecting_status">"Disconnecting"</string>
     <string name="phone_hypercar_logo">"HyperCar logo"</string>
@@ -136,7 +135,17 @@
     <string name="phone_up_to_date">"Up to date (%1$s)"</string>
     <string name="phone_update_check_failed">"Update check failed: %1$s"</string>
     <string name="phone_checking_for_updates">"Checking for updates…"</string>
-    <string name="phone_update_source_hint">"Updates come from GitHub Releases. CI builds an officially signed APK on each push."</string>
+    <string name="phone_update_source_hint">"Check GitHub Releases for signed updates and download them here."</string>
+    <string name="phone_update_on_start">"Check for updates on startup"</string>
+    <string name="phone_update_on_start_hint">"Show one reminder per version. You can always check manually in About."</string>
+    <string name="phone_update_progress">"Downloading update %1$d%%"</string>
+    <string name="phone_update_invalid">"The APK did not pass verification. Download it again."</string>
+    <string name="phone_update_download_failed">"Download failed. Check your connection and available storage, then try again."</string>
+    <string name="phone_update_install_failed">"Could not open the installer. Check your installation permission or download again."</string>
+    <string name="phone_update_allow_install">"APK verified. Allow HyperCar to install apps in Settings, then return to confirm the update. Installation interrupts projection."</string>
+    <string name="phone_update_ready">"APK verified. Installation interrupts projection. We recommend updating after disconnecting from the car."</string>
+    <string name="phone_update_retry">"Retry download"</string>
+    <string name="phone_update_install">"Install now"</string>
     <string name="phone_checking">"Checking…"</string>
     <string name="phone_check_for_updates">"Check for updates"</string>
     <string name="phone_discovery_authorization_timeout">"Enhanced discovery authorization timed out. Turn on the head unit’s Bluetooth, then tap it to try again."</string>
@@ -201,6 +210,7 @@
     <string name="phone_hypercar_requires_shizuku">"Install, start, and authorize Shizuku for the HyperCar interface"</string>
     <string name="phone_streaming_assessment_and_connection_guide">"Streaming assessment and connection guide"</string>
     <string name="phone_head_unit_summary">"Head unit: %1$s"</string>
+    <string name="phone_bmw_nbt_profile_hint">"NBT Evo detected. Select BMW ID6 in Settings → My head unit, then reconnect."</string>
     <string name="phone_hide_connection_steps">"Hide connection steps"</string>
     <string name="phone_show_first_time_connection_steps">"Show first-time connection steps"</string>
     <string name="phone_show_pairing_and_reconnect_steps">"Show pairing and reconnection steps"</string>
@@ -245,7 +255,7 @@
     <string name="phone_selected_apps_count">"HyperCar interface only · Selected apps: %1$s"</string>
     <string name="phone_appearance_settings_summary">"Follow system or choose Liquid Glass Light or Dark"</string>
     <string name="phone_permission_settings_summary">"System permissions, background operation, and Shizuku access"</string>
-    <string name="phone_advanced_settings_summary">"Manual Bluetooth address and pairing identity reset"</string>
+    <string name="phone_advanced_settings_summary">"Startup updates, manual Bluetooth address and pairing reset"</string>
     <string name="phone_theme_mode">"Theme"</string>
     <string name="phone_theme_takes_effect">"Follow the phone’s theme or choose a theme to apply immediately."</string>
     <string name="phone_phone_theme_hint">"This setting applies to the app. Change the head unit theme on the head unit."</string>

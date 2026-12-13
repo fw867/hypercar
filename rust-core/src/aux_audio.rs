@@ -93,11 +93,35 @@ struct Pending {
     route_ended: bool,
     retired_navigation_format: Option<(u32, u8)>,
     last_navigation_signal: Option<tokio::time::Instant>,
+    navigation_quiet: bool,
 }
 
 const CARWITH_NAVIGATION_HOLD: Duration = Duration::from_millis(150);
 const NAVIGATION_RELEASE_DELAY: Duration = Duration::from_millis(300);
+// Match the map-UID capture gate. A stalled source without evidence of silence
+// still gets the longer missing-STOP timeout.
+const NAVIGATION_QUIET_TAIL: Duration = Duration::from_millis(400);
 const NAVIGATION_SILENCE_RELEASE: Duration = Duration::from_secs(2);
+
+// A delayed SETUP can leave the first word and a short pause queued when
+// the second word arrives. Reclaim silent stereo frames before clipping speech.
+fn trim_navigation_queue(samples: &mut VecDeque<i16>, cap: usize) {
+    let mut excess = samples.len().saturating_sub(cap);
+    if excess == 0 { return; }
+    let pcm = samples.make_contiguous();
+    let mut write = 0;
+    for read in (0..pcm.len()).step_by(2) {
+        if excess > 0 && pcm[read] == 0 && pcm[read + 1] == 0 {
+            excess -= 2;
+        } else {
+            pcm[write] = pcm[read];
+            pcm[write + 1] = pcm[read + 1];
+            write += 2;
+        }
+    }
+    samples.truncate(write);
+    samples.drain(..excess);
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct NavigationPlayback {
@@ -182,7 +206,10 @@ impl Input {
                 phase.epoch == navigation.epoch && phase.released && (navigation.ended || phase.silence_released)
             };
         let active = |lane: &Pending| lane.format.is_some() && (!lane.ended || !lane.samples.is_empty());
-        let input_active = active(&speech) || active(&navigation) && !idle_navigation;
+        // INIT followed only by zero fill has no pending prompt or overlay.
+        let awaiting_sound = self.retain_navigation && self.route(Kind::Navigation, &navigation) == Route::Independent
+            && navigation.samples.is_empty() && navigation.last_navigation_signal.is_none();
+        let input_active = active(&speech) || active(&navigation) && !idle_navigation && !awaiting_sound;
         if input_active || allocated[index(Kind::Speech)].load(Ordering::Acquire)
             || allocated[index(Kind::Navigation)].load(Ordering::Acquire) && !idle_navigation { return None; }
         Some(run())
@@ -243,9 +270,17 @@ impl Input {
             self.replace_input(kind, &mut pending, format);
         }
         if pending.format != format { return Route::Drop; }
-        if retained_navigation && !navigation_signal && (pending.ended || pending.last_navigation_signal.is_none_or(|at|
-            at.elapsed() >= NAVIGATION_SILENCE_RELEASE)) {
-            return Route::Drop;
+        if retained_navigation && !navigation_signal {
+            let Some(last) = pending.last_navigation_signal else { return Route::Drop; };
+            if pending.ended || data.is_empty() { return Route::Drop; }
+            let already_quiet = std::mem::replace(&mut pending.navigation_quiet, true);
+            // Empty output advances its own RTP clock. Keep intra-utterance gaps
+            // behind queued speech, but never let zero fill evict a pending word.
+            // Let the first quiet block flush any fractional resampler tail.
+            if (already_quiet && pending.samples.is_empty()) || last.elapsed() >= NAVIGATION_QUIET_TAIL {
+                pending.remain.clear();
+                return Route::Drop;
+            }
         }
         if pending.ended {
             if pending.route_ended { return Route::Drop; }
@@ -267,7 +302,9 @@ impl Input {
             Route::Mix if pending.duplex_tail => Route::Independent,
             route => route,
         };
-        if route!=Route::Drop {
+        // Mixed navigation already goes to the main pump. Its duplicate must not
+        // become an independent prompt when capabilities arrive after INIT.
+        if route!=Route::Drop && !(kind == Kind::Navigation && route == Route::Mix) {
             let pending_duplex = pending.duplex;
             let Pending{remain,samples,..}=&mut *pending;
             let reply_is_waiting = kind == Kind::Speech && route == Route::Independent &&
@@ -275,11 +312,16 @@ impl Input {
             let cap = if reply_is_waiting { 480000 } else { 48000 };
             remain.push(data,rate,channels,48000,samples);
             let overflow=samples.len().saturating_sub(cap);
-            if overflow>0 {samples.drain(..overflow);}
+            if overflow>0 {
+                if retained_navigation && !navigation_signal { samples.truncate(cap); }
+                else if retained_navigation { trim_navigation_queue(samples, cap); }
+                else { samples.drain(..overflow); }
+            }
             if kind == Kind::Navigation && route == Route::Independent && !samples.is_empty() {
                 let epoch = pending.epoch;
                 if navigation_signal {
                     pending.last_navigation_signal = Some(tokio::time::Instant::now());
+                    pending.navigation_quiet = false;
                     self.navigation_playback.send_if_modified(|phase| {
                         if phase.release_at.is_none() { return false; }
                         *phase = NavigationPlayback { epoch, revision: phase.revision.wrapping_add(1), ..Default::default() };
@@ -312,7 +354,10 @@ impl Input {
                 if retain {
                     self.navigation_playback.send_modify(|phase| {
                         if phase.release_at.is_none() {
-                            phase.release_at = Some(tokio::time::Instant::now() + NAVIGATION_RELEASE_DELAY);
+                            let normal = tokio::time::Instant::now() + NAVIGATION_RELEASE_DELAY;
+                            // The self-drawn source already waited for its quiet tail before STOP.
+                            phase.release_at = Some(pending.last_navigation_signal.filter(|_| pending.navigation_quiet)
+                                .map_or(normal, |at| normal.min(at + NAVIGATION_QUIET_TAIL)));
                         }
                     });
                 }
@@ -1159,7 +1204,9 @@ impl NavigationGain {
                     true
                 });
                 let duck = prompt_active && !phone_owned;
-                can_send_pcm.store(call_idle && !phase.gain_failed && (!duck || ducked), Ordering::Release);
+                // After unduck, an idle retained stream must wait for the next
+                // gain decision before draining the first packet of a new phrase.
+                can_send_pcm.store(prompt_active && call_idle && !phase.gain_failed && (!duck || ducked), Ordering::Release);
                 if !prompt_active && !restore_owed && !phase.released {
                     playback.send_if_modified(|current| {
                         if *current != phase { return false; }
@@ -2463,8 +2510,9 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                     && last_data.elapsed() > Duration::from_secs(5);
                 let mut silence_prompt = None;
                 let waiting = if retain_navigation {
+                    let timeout = if lane.navigation_quiet { NAVIGATION_QUIET_TAIL } else { NAVIGATION_SILENCE_RELEASE };
                     let silence_expired = !lane.ended && tail_empty && lane.last_navigation_signal
-                        .is_some_and(|at| at.elapsed() >= NAVIGATION_SILENCE_RELEASE);
+                        .is_some_and(|at| at.elapsed() >= timeout);
                     if (drained || silence_expired) && !stale {
                         input.navigation_playback.send_if_modified(|phase| {
                             if phase.drained { return false; }
@@ -2654,6 +2702,66 @@ fn fallback_to_mix(input: &Input, kind: Kind, epoch: u64, fallback: &mpsc::Unbou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn navigation_pause_under_setup_backpressure_preserves_both_words() {
+        let input = Input::for_session(false, false);
+        let kind = Kind::Navigation;
+        input.configure(&capabilities(), &[kind]);
+        input.init(kind, 48_000, 2);
+        let word = |frame: [u8; 4]| frame.repeat(960);
+        for _ in 0..10 {
+            input.push(kind, 48_000, 2, &word([1, 0, 0, 0]));
+        }
+        for _ in 0..12 {
+            tokio::time::advance(Duration::from_millis(20)).await;
+            input.push(kind, 48_000, 2, &word([0; 4]));
+        }
+        for _ in 0..10 {
+            input.push(kind, 48_000, 2, &word([0, 0, 2, 0]));
+        }
+        let mut lane = input.lanes[index(kind)].lock();
+        let pcm = lane.samples.make_contiguous();
+        assert_eq!(pcm.len(), 48_000);
+        assert!(pcm[..19_200].chunks_exact(2).all(|frame| frame == [1, 0]));
+        assert!(pcm[19_200..28_800].iter().all(|&sample| sample == 0));
+        assert!(pcm[28_800..].chunks_exact(2).all(|frame| frame == [0, 2]));
+        assert!(input.navigation_playback.borrow().release_at.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn independent_navigation_zero_fill_cannot_hold_flush_evict_speech_or_extend_stop() {
+        for (carwith, bmw) in [(false, false), (true, true)] {
+            let input = Input::for_session(carwith, bmw);
+            let kind = Kind::Navigation;
+            let allocated = [AtomicBool::new(false), AtomicBool::new(false)];
+            let quiet = [0; 3840];
+            input.init(kind, 48_000, 2);
+            assert_eq!(input.push(kind, 48_000, 2, &quiet), Route::Mix);
+            input.configure(&capabilities(), &[kind]);
+            assert_eq!(input.push(kind, 48_000, 2, &quiet), Route::Drop);
+            assert_eq!(input.without_aux_audio(&allocated, || 42), Some(42));
+            let at = tokio::time::Instant::now();
+            let sound = 1i16.to_le_bytes().repeat(1920);
+            assert_eq!(input.push(kind, 48_000, 2, &sound), Route::Independent);
+            for _ in 0..32 { input.push(kind, 48_000, 2, &quiet); }
+            assert!(input.without_aux_audio(&allocated, || ()).is_none());
+            {
+                let mut lane = input.lanes[index(kind)].lock();
+                assert_eq!(lane.samples.front(), Some(&1));
+                lane.samples.clear();
+            }
+            tokio::time::advance(NAVIGATION_QUIET_TAIL).await;
+            assert_eq!(input.push(kind, 48_000, 2, &quiet), Route::Drop);
+            input.stop(kind);
+            assert_eq!(input.navigation_playback.borrow().release_at, Some(at + NAVIGATION_QUIET_TAIL));
+            input.init(kind, 48_000, 2);
+            assert_eq!(input.push(kind, 48_000, 2, &quiet), Route::Drop);
+            assert_eq!(input.push(kind, 48_000, 2, &sound), Route::Independent);
+            assert!(input.navigation_playback.borrow().release_at.is_none());
+            assert!(!input.lanes[index(kind)].lock().navigation_quiet);
+        }
+    }
 
     #[test]
     fn flush_waits_for_navigation_stream_teardown_after_the_input_drains() {

@@ -7,6 +7,36 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MusicTrackTextTest {
+    @Test fun artworkCannotCrossSessionTrackOrEmbeddedImageChanges() {
+        val requests = ArtworkRequests()
+        val song = ArtworkOwner(1, 10, listOf("content://cover"), false)
+        assertTrue(requests.bind(song))
+        val initial = requests.revision
+        assertFalse(requests.bind(song.copy()))
+        assertTrue(requests.accepts(initial))
+        for (next in listOf(song.copy(session = 2), song.copy(track = 11), song.copy(embedded = true),
+            song.copy(uris = emptyList()), null)) {
+            val pending = requests.revision
+            assertTrue(requests.bind(next))
+            assertFalse(requests.accepts(pending))
+            if (next == null || next.embedded) assertFalse(requests.accepts(requests.revision))
+            assertTrue(requests.bind(song))
+            assertFalse(requests.accepts(pending))
+            assertTrue(requests.accepts(requests.revision))
+        }
+    }
+
+    @Test fun notificationArtRequiresMatchingTitleArtistAndAnyPublishedToken() {
+        val track = MusicTrackText("同名歌", "歌手")
+        assertTrue(track.matchesArtwork(" 同名歌 ", "歌手 - 专辑", 1, 1))
+        assertTrue(track.matchesArtwork("同名歌", "歌手", 1, null))
+        assertFalse(track.matchesArtwork("", "歌手", 1, 1))
+        assertFalse(track.matchesArtwork("同名歌", "歌手甲", 1, 1))
+        assertFalse(track.matchesArtwork("同名歌", "歌手", 1, 2))
+        assertFalse(track.matchesArtwork("上一首", "歌手", 1, 1))
+        assertFalse(track.copy(title = "").matchesArtwork("", "歌手", 1, 1))
+    }
+
     @Test fun positionDiscontinuityNeedsFreshTimestampAndSkipsOrdinaryProgress() {
         val prior = MediaPlaybackPositionAnchor(10_000, 1_000, 2f)
         assertFalse(prior.hasDiscontinuity(MediaPlaybackPositionAnchor(12_050, 2_000, 2f)))

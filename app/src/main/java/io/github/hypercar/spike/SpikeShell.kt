@@ -399,7 +399,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 38)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 39)
         }
         synchronized(bindingState) { binding = attempt }
         SpikeReport.add("SHELL", "调用 bindUserService → ${context.packageName}:spike")
@@ -458,6 +458,13 @@ object SpikeShell {
                     }
             }.getOrDefault(false)
         }, onWaiting = { SpikeReport.add("CALL-AUDIO", "output recovery journal waiting for shell acknowledgement") })
+    }
+
+    internal fun restoreProjectionDisplayPower(expected: IBinder, id: Int): String {
+        val shell = currentBinding()?.service?.takeIf { id > 0 && it.asBinder() === expected }
+            ?: return "stale"
+        return runCatching { shell.restoreProjectionDisplayPower(displayOwner, id) }
+            .getOrElse { "failed=${it.javaClass.simpleName}" }
     }
 
     fun createDisplay(

@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -14,9 +16,11 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -56,6 +60,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LifecycleStartEffect
 import io.github.hypercar.R
 import io.github.hypercar.navigation.AmapLinkNavigation
 import io.github.hypercar.navigation.AmapNavigation
@@ -815,6 +820,88 @@ private fun mapLaneSymbol(action: Int): String = when (action) {
     else -> "·"
 }
 
+@Composable
+private fun MusicCardLyrics(lyric: MusicLyric?, playing: Boolean, ink: Color) {
+    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.Center) {
+        if (lyric == null) {
+            Text(carString(if (playing) R.string.car_no_lyrics else R.string.car_music_paused),
+                color = ink.copy(alpha = .76f), fontSize = 16.sp, maxLines = 1)
+            return@BoxWithConstraints
+        }
+        val density = LocalDensity.current
+        val heightSp = with(density) { maxHeight.toSp().value }
+        val base = (heightSp / 7.6f).coerceIn(1f, 16f)
+        val large = base * 1.42f
+        val style = LocalTextStyle.current
+        val measurer = androidx.compose.ui.text.rememberTextMeasurer(cacheSize = 12)
+        fun fittedSize(text: String, preferred: Float, minimum: Float, weight: FontWeight): Float {
+            if (text.isEmpty()) return preferred
+            val width = measurer.measure(text, style.copy(fontSize = preferred.sp, fontWeight = weight),
+                softWrap = false, maxLines = 1).size.width
+            return (preferred * constraints.maxWidth * .985f / width.coerceAtLeast(1)).coerceIn(minimum, preferred)
+        }
+        val highlight = fittedSize(lyric.text, large, base * 1.04f, FontWeight.Bold)
+        val normal = minOf(base, highlight * .86f)
+        val dark = CarDark
+        val inkBrush = remember(dark) {
+            Brush.horizontalGradient(if (dark) listOf(Color(0xFFBCF4FF), White, Color(0xFFD9E7FF))
+                else listOf(Color(0xFF094456), Color(0xFF101B35), Color(0xFF223967)))
+        }
+        // Only scroll consecutive cues. A seek, new player or changed track
+        // replaces the window immediately, without drawing the outgoing text.
+        var previous by remember { mutableStateOf<MusicLyric>(lyric) }
+        val fromBreak = remember(lyric) { previous.interlude }
+        val remaining = remember(lyric) { Animatable(if (lyric.follows(previous)) 1f else 0f) }
+        LaunchedEffect(lyric) {
+            previous = lyric
+            if (remaining.value > 0f) remaining.animateTo(0f, tween(260))
+        }
+        Column(Modifier.fillMaxSize()) {
+            lyric.lines.forEachIndexed { index, line ->
+                val current = index == 2
+                val size = if (current) highlight else fittedSize(line, normal, base * .82f, FontWeight.Medium)
+                val alpha = when (index) {
+                    2 -> if (lyric.interlude) .80f else 1f
+                    1, 3 -> .88f
+                    else -> .74f
+                }
+                val rowWeight = if (current) 1.4f else 1f
+                val initialAlpha = when (index) {
+                    0, 2 -> .88f
+                    1 -> if (fromBreak) .80f else 1f
+                    3 -> .74f
+                    else -> 0f
+                }
+                val tinted = current && !lyric.interlude
+                Box(Modifier.fillMaxWidth().weight(rowWeight).graphicsLayer {
+                    val t = remaining.value
+                    // Neighbouring row centres are 1.2 ordinary rows apart at the highlight.
+                    translationY = this.size.height / rowWeight * (if (index in 1..2) 1.2f else 1f) * t
+                    this.alpha = alpha + (initialAlpha - alpha) * t
+                    val scale = when (index) {
+                        2 -> 1f - .22f * t
+                        1 -> 1f + .12f * t
+                        else -> 1f
+                    }
+                    scaleX = scale
+                    scaleY = scale
+                }, contentAlignment = Alignment.Center) {
+                    if (tinted) {
+                        Spacer(Modifier.matchParentSize().graphicsLayer {
+                            scaleX = 1f - remaining.value * .48f
+                        }.lyricWash(dark))
+                    }
+                    val lineStyle = style.copy(color = ink, fontSize = size.sp, lineHeight = (size * 1.2f).sp,
+                        fontWeight = if (current) FontWeight.Bold else FontWeight.Medium,
+                        textAlign = TextAlign.Center)
+                    BasicText(line, style = if (tinted) lineStyle.copy(brush = inkBrush) else lineStyle,
+                        maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun MusicCard(
@@ -846,10 +933,13 @@ private fun MusicCard(
     androidx.activity.compose.BackHandler(enabled = picker && !limits.musicLists, onBack = closePicker)
     val dark = CarDark
     val ink = if (dark) White else Color(0xFF1B1730)
-    val sub = if (dark) White.copy(alpha = .65f) else Color(0xFF5F5870)
+    val sub = if (dark) White.copy(alpha = .90f) else Color(0xFF39344B)
+    val projecting = projectedApp != null && projection != null
+    var expanded by remember(displayedPackage, limits.musicLists, projecting) { mutableStateOf(false) }
+    val showLyrics = expanded && music.available && !limits.musicLists && !projecting
+    val cover = music.albumArt?.takeUnless { it.isRecycled }
     val frame = when {
-        projectedApp != null && projection != null -> modifier.clip(CardShape)
-        music.albumArt != null -> modifier.carGlassFrame(22.dp)
+        projecting || cover != null -> modifier.clip(CardShape)
         else -> modifier.carGlass(22.dp, CarGlass.Page)
     }
     Box(frame) {
@@ -888,22 +978,9 @@ private fun MusicCard(
             }
         }
       } else {
-        music.albumArt?.let {
-            Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        }
-        Box(Modifier.fillMaxSize().background(if (dark) {
-            // 标题以上的区域尽量透（2026-10-31 第二轮）：顶部几乎不压暗，封面原色可见；
-            // 到标题附近才迅速收紧，保证文字/进度条对比度不受影响。
-            Brush.verticalGradient(listOf(
-                Color.Black.copy(alpha = .02f), Color.Black.copy(alpha = .12f),
-                Color.Black.copy(alpha = .72f), Color.Black.copy(alpha = .85f)))
-        } else {
-            // CarLife 白天卡：标题以上只留极淡的雾（原来 .22/.50 仍然偏白），
-            // 下方文字区保持高不透明度以维持深色文字可读。
-            Brush.verticalGradient(listOf(
-                Color(0xFFF2F7FD).copy(alpha = .10f), Color(0xFFF2F7FD).copy(alpha = .32f),
-                Color(0xFFF2F7FD).copy(alpha = .86f), Color(0xFFF2F7FD).copy(alpha = .95f)))
-        }))
+        // Players can update a mutable bitmap in place. Rebind both the sharp
+        // image and the sampled glass together, but keep them across lyric toggles.
+        if (cover != null) key(music.artworkGeneration) { MusicCardGlass(cover, showLyrics) }
         Column(Modifier.fillMaxSize().padding(18.dp)) {
             Row(
                 Modifier
@@ -925,37 +1002,77 @@ private fun MusicCard(
                     }
                 }
                 Spacer(Modifier.width(8.dp))
-                Text(appLabel, color = ink.copy(alpha = .85f), fontSize = 12.sp,
+                Text(appLabel, color = ink, fontSize = 12.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 if (!limits.musicLists) Icon(Icons.Rounded.ExpandMore, null, tint = ink.copy(alpha = .85f), modifier = Modifier.size(18.dp))
                 if (music.playing) Icon(Icons.Rounded.GraphicEq, carString(R.string.car_playing), tint = ink, modifier = Modifier.size(22.dp))
             }
-            Spacer(Modifier.weight(1f))
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(music.title.ifBlank { carString(R.string.car_music_idle) }, color = ink, fontSize = 21.sp,
-                        fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.height(4.dp))
-                    Text(music.artist.ifBlank { if (music.available) carString(R.string.car_select_track) else carString(R.string.car_connect_music) },
-                        color = sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val toggle = if (music.available && !picker && !limits.musicLists) {
+                val interaction = remember { MutableInteractionSource() }
+                val focused by interaction.collectIsFocusedAsState()
+                val outline = if (focused && inputMode.inputMode == InputMode.Keyboard)
+                    Modifier.border(1.dp, ink.copy(alpha = .55f), RoundedCornerShape(14.dp)) else Modifier
+                outline.clickable(interactionSource = interaction, indication = null,
+                    onClickLabel = carString(if (showLyrics) R.string.car_show_track else R.string.car_show_lyrics)
+                ) { expanded = !expanded }
+            } else Modifier
+            Box(Modifier.fillMaxWidth().weight(1f).then(toggle), contentAlignment = Alignment.BottomStart) {
+                if (showLyrics) {
+                    if (music.packageName == QISHUI_PACKAGE) {
+                        LifecycleStartEffect(Unit) {
+                            val stop = MusicBridge.watchQishuiLyrics()
+                            onStopOrDispose { stop() }
+                        }
+                    } else if (music.packageName == NETEASE_PACKAGE) {
+                        LifecycleStartEffect(music.mediaDetails.sessionRevision) {
+                            val stop = MusicBridge.watchNeteaseLyrics(music.mediaDetails.sessionRevision)
+                            onStopOrDispose { stop() }
+                        }
+                    }
+                    val lyric by MusicBridge.lyric.collectAsStateWithLifecycle()
+                    val active = lyric?.takeIf { it.forPlayer(music) != null }
+                    MusicCardLyrics(active, music.playing, ink)
+                } else {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(music.title.ifBlank { carString(R.string.car_music_idle) }, color = ink, fontSize = 21.sp,
+                                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.height(4.dp))
+                            Text(music.artist.ifBlank { if (music.available) carString(R.string.car_select_track) else carString(R.string.car_connect_music) },
+                                color = sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        PlayerButton(if (music.liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                            if (music.liked) carString(R.string.car_unlike) else carString(R.string.car_like), 26,
+                            if (music.liked) Color(0xFFE65E79) else ink,
+                            enabled = music.canLike, touchSize = 44) { MusicBridge.toggleFavorite() }
+                    }
                 }
-                PlayerButton(if (music.liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                    if (music.liked) carString(R.string.car_unlike) else carString(R.string.car_like), 26,
-                    if (music.liked) Color(0xFFE65E79) else ink,
-                    enabled = music.canLike, touchSize = 44) { MusicBridge.toggleFavorite() }
             }
-            Spacer(Modifier.height(16.dp))
             if (music.available) {
-                val progress = if (music.durationMs > 0) (music.positionMs.toFloat() / music.durationMs).coerceIn(0f, 1f) else 0f
-                Canvas(Modifier.fillMaxWidth().height(4.dp)) {
+                val session = music.mediaDetails.sessionRevision
+                val track = music.mediaDetails.trackRevision
+                val seekable = showLyrics && !picker && music.mediaDetails.canSeek && music.durationMs > 0
+                var drag by remember(session, track, seekable) { mutableStateOf<Float?>(null) }
+                val seek = if (seekable) Modifier.pointerInput(session, track) {
+                    detectHorizontalDragGestures(
+                        onDragEnd = {
+                            drag?.let { MusicBridge.seekFromLyrics(session, track, it) }
+                            drag = null
+                        },
+                        onDragCancel = { drag = null },
+                    ) { change, _ -> drag = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f) }
+                } else Modifier
+                val position = drag?.let { music.lyricSeekPosition(session, track, it) } ?: music.positionMs
+                val progress = if (music.durationMs > 0) (position.toFloat() / music.durationMs).coerceIn(0f, 1f) else 0f
+                Canvas(Modifier.fillMaxWidth().then(seek).padding(top = 16.dp, bottom = 7.dp).height(4.dp)) {
                     drawRoundRect(ink.copy(alpha = .18f), cornerRadius = androidx.compose.ui.geometry.CornerRadius(5f))
                     if (progress > 0) drawRoundRect(ink.copy(alpha = .85f),
                         size = androidx.compose.ui.geometry.Size(size.width * progress, size.height),
                         cornerRadius = androidx.compose.ui.geometry.CornerRadius(5f))
                 }
-                Row(Modifier.fillMaxWidth().padding(top = 7.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(formatTime(music.positionMs), color = sub.copy(alpha = .7f), fontSize = 10.sp)
-                    Text(formatTime(music.durationMs), color = sub.copy(alpha = .7f), fontSize = 10.sp)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(formatTime(position), color = sub, fontSize = 10.sp)
+                    Text(formatTime(music.durationMs), color = sub, fontSize = 10.sp)
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,

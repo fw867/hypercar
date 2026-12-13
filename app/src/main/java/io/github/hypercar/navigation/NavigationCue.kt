@@ -25,6 +25,7 @@ data class NavigationCue(
     /** Set only when HyperCar composed the instruction from a structured map maneuver. */
     @androidx.annotation.StringRes val generatedTurnLabel: Int? = null,
     val upcomingManeuver: UpcomingNavigationManeuver? = null,
+    val hudSignal: HudSignal? = null,
 ) {
     init {
         require(state in 0..6)
@@ -35,6 +36,9 @@ data class NavigationCue(
         require('\u0000' !in instruction && instruction.encodeToByteArray().size <= 512)
     }
 }
+
+/** Short-lived annotation for the current HUD maneuver only. */
+data class HudSignal(val text: String, val observedAt: Long, @androidx.annotation.StringRes val color: Int)
 
 data class UpcomingNavigationManeuver(
     val segmentIndex: Int,

@@ -2,6 +2,12 @@ package io.github.hypercar.headunit
 
 /** Actual receiver identity overrides the manually selected vehicle profile for desktop testing. */
 internal object ReceiverCompatibility {
+    private val nbtEvo = Regex("""\bnbt[-_ ]?evo\b""", RegexOption.IGNORE_CASE)
+
+    fun suggestBmwId6(profileId: String?, model: String?): Boolean =
+        (profileId == HeadUnitProfiles.BMW_ID85.id || profileId == HeadUnitProfiles.BMW_ID9.id) &&
+            model != null && nbtEvo.containsMatchIn(model)
+
     private val m2ProBluetoothName = Regex("M2PRO(?:-[0-9A-F]{4})?", RegexOption.IGNORE_CASE)
 
     fun useM2ProHandoff(profileId: String, bondedPeerName: String?): Boolean =

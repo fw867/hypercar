@@ -70,6 +70,7 @@ internal class CarWithHudTrip {
         return source.copy(estimatedArrivalEpochSeconds = link.estimatedArrivalEpochSeconds,
             remainingDistanceMeters = remaining, remainingTimeSeconds = link.remainingTimeSeconds,
             currentRoad = if (matchingTurn) link.currentRoad else source.currentRoad,
+            hudSignal = link.hudSignal?.takeIf { matchingTurn && it.observedAt >= routeStartedAt },
             lanes = if (carPlus && matchingTurn) link.lanes else source.lanes,
             upcomingManeuver = link.upcomingManeuver?.takeIf { upcoming ->
                 matchingTurn && source.distanceMeters?.let { it + upcoming.distanceFromPreviousMeters <= remaining } == true

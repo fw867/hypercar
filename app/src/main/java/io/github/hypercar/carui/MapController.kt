@@ -232,7 +232,7 @@ object MapController {
         }
 
     internal suspend fun updateLockFallback(blocked: Boolean, current: () -> Boolean, evidenceCurrent: () -> Boolean,
-                                            locked: () -> Boolean, unlocked: () -> Boolean,
+                                            locked: () -> Boolean, canRestore: () -> Boolean,
                                             expectedRecovery: MapRecoveryTarget?) =
         transitions.withLock {
             if (!current() || !evidenceCurrent() || homeCaster == null || mapPausedForLock == blocked) return@withLock
@@ -255,27 +255,27 @@ object MapController {
                 return@withLock
             }
             val now = SystemClock.uptimeMillis()
-            if (!unlocked() || expectedRecovery == null || recoveryTarget() != expectedRecovery ||
+            if (!canRestore() || expectedRecovery == null || recoveryTarget() != expectedRecovery ||
                 now < nextLockRestoreAt) return@withLock
             nextLockRestoreAt = now + 2_000
             val request = pageRequest.get()
-            fun mayRestoreFullscreen() = current() && unlocked() && pageRequest.get() === request &&
+            fun mayRestoreFullscreen() = current() && canRestore() && pageRequest.get() === request &&
                 CarReceiverUi.state.value.let { !it.limits.blockMapApp && it.route == null }
             if (request.wasShown && !mapActive && mayRestoreFullscreen()) {
-                HyperCarRepo.log("CARUI-MAP: 解锁后恢复全屏 ${enter { mayRestoreFullscreen() && recoveryTarget() == expectedRecovery }}")
+                HyperCarRepo.log("CARUI-MAP: 恢复全屏 ${enter { mayRestoreFullscreen() && recoveryTarget() == expectedRecovery }}")
                 if (!mapActive && mayRestoreFullscreen()) pageRequest.compareAndSet(request, PageRequest(false))
             }
             if (!current()) return@withLock
             if (mapActive && !mayRestoreFullscreen()) exit()
-            if (!unlocked()) return@withLock
+            if (!canRestore()) return@withLock
             if (!mapActive && !MapPreview.restoreCardAfterUnlock {
-                    current() && unlocked() && recoveryTarget() == expectedRecovery
+                    current() && canRestore() && recoveryTarget() == expectedRecovery
                 }) return@withLock
-            if (!current() || !unlocked() || (!mapActive && recoveryTarget() != expectedRecovery)) return@withLock
+            if (!current() || !canRestore() || (!mapActive && recoveryTarget() != expectedRecovery)) return@withLock
             CarUiCaster.cancelHomeLayoutTouches()
             lockState.value = LockState.NORMAL
             MapPreview.pauseInstrumentMapForLock(false)
-            HyperCarRepo.log("CARUI-MAP: 解锁后地图窗口和帧已恢复")
+            HyperCarRepo.log("CARUI-MAP: 地图窗口和帧已恢复 locked=${locked()}")
         }
 
     private suspend fun enter(current: () -> Boolean): String {

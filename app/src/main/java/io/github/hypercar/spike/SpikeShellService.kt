@@ -13,6 +13,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.os.UserHandle
 import android.util.Log
+import android.view.Display
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.MotionEvent
@@ -491,6 +492,29 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             runCatching { setPhysicalScreenPower(true) }
         }
         "OK released=$had"
+    }
+
+    override fun restoreProjectionDisplayPower(owner: IBinder, displayId: Int): String = synchronized(lock) {
+        // Keep release and surface detachment serialized with the per-display request.
+        if (displayId <= 0 || !owner.isBinderAlive || !displayLease.owns(owner)) return@synchronized "stale"
+        val vd = displays[displayId] ?: return@synchronized "missing"
+        runCatching {
+            val target = vd.display
+            if (!target.isValid || target.displayId != displayId || vd.surface?.isValid != true ||
+                (target.name != "hypercar-d1" && !target.name.startsWith("hypercar-map-"))) return@synchronized "inactive"
+            if (target.state != Display.STATE_OFF) return@synchronized "already_changed"
+            // This is deliberately display-scoped. Never use a device wake or a global power fallback.
+            val api = Class.forName("android.hardware.display.DisplayManagerGlobal")
+            val instance = api.getMethod("getInstance").invoke(null)
+            val identity = android.os.Binder.clearCallingIdentity()
+            val result = try {
+                api.getMethod("requestDisplayPower", Integer.TYPE, Integer.TYPE)
+                    .invoke(instance, displayId, Display.STATE_ON)
+            } finally {
+                android.os.Binder.restoreCallingIdentity(identity)
+            }
+            "accepted=$result"
+        }.getOrElse { "failed=${(it.cause ?: it).javaClass.simpleName}" }
     }
 
     override fun updateDisplaySurface(displayId: Int, surface: Surface?, width: Int, height: Int, dpi: Int): String = synchronized(lock) {

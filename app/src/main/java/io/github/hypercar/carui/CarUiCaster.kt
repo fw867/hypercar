@@ -241,8 +241,11 @@ object CarUiCaster {
         }
         var previousActivityState: String? = null
         var observedOutput: MapPreview.ProjectionOutput? = null
+        var observedMap: MapPreview.ProjectionDisplay? = null
         var observedScreenCycle = 0L
         val lockRecovery = MapLockRecovery(MapController.mapPausedForLock)
+        val homePower = ProjectionPowerRecovery()
+        val mapPower = ProjectionPowerRecovery()
         val unlockRecovery = MapUnlockRecovery()
         var retryRequest = MapController.mapUnlockRetryRequest
         fun phoneUnlocked() = keyguard?.isKeyguardLocked == false && !keyguard.isDeviceLocked
@@ -311,7 +314,8 @@ object CarUiCaster {
                     null -> "unknown"
                 }
                 val keyguardShowing = keyguard?.isKeyguardLocked == true
-                val lockState = "interactive=${power?.isInteractive} locked=${keyguard?.isDeviceLocked} keyguard=$keyguardShowing"
+                val interactive = power?.isInteractive
+                val lockState = "interactive=$interactive locked=${keyguard?.isDeviceLocked} keyguard=$keyguardShowing"
                 val state = "$lockState shizukuMain=$mainAlive shizukuUser=${userService != null} " +
                     "displayId=$id $homeState screenOwner=$screenOwner video=${pipeline.videoStream}"
                 if (event != null || state != previous) {
@@ -337,10 +341,11 @@ object CarUiCaster {
                 previousUnlocked = unlocked
                 val screenCycleChanged = observedCycle != observedScreenCycle
                 val outputChanged = output !== observedOutput || screenCycleChanged
-                if (outputChanged) {
+                if (outputChanged || map !== observedMap) {
+                    lockRecovery.invalidateEvidence(sameDisplayAndCycle = !screenCycleChanged && map === observedMap)
+                    observedMap = map
                     observedOutput = output
                     observedScreenCycle = observedCycle
-                    lockRecovery.invalidateEvidence()
                     nextMapWindowProbe = 0L
                     if (keyguardShowing) lockProbeUntil = uptime + 3_000
                 }
@@ -350,12 +355,33 @@ object CarUiCaster {
                     previousKeyguard = keyguardShowing
                 }
                 MapController.updateMapPhoneLock(!unlocked, screenCycleChanged)
+                // Try the actual attached outputs before latching the lock fallback. Never power
+                // a parked display, private Presentation, or a different UserService's display.
+                if ((keyguardShowing || interactive == false) && running && mainAlive && userService != null &&
+                    displayService === userService && displays != null && recovery == null) {
+                    fun stillCurrent() = active() && running && displayId == id && displayService === userService &&
+                        MapController.screenCycle == observedCycle && ShizukuTools.isReady &&
+                        SpikeShell.userServiceBinder === userService &&
+                        (keyguard?.isKeyguardLocked == true || power?.isInteractive == false)
+                    fun requestPower(target: Int) = SpikeShell.restoreProjectionDisplayPower(userService, target)
+                    val homeResult = if (privateHome == null) homePower.restoreIfOff(id, observedCycle,
+                        { display?.state }, { privateHome == null && stillCurrent() }, ::requestPower) else null
+                    val mapResult = if (map != null && output?.display === map) mapPower.restoreIfOff(map.id, observedCycle,
+                        { displays.getDisplay(map.id)?.state },
+                        { MapPreview.currentProjectionOutput() === output && stillCurrent() }, ::requestPower) else null
+                    if (homeResult != null) log("event=projection_power role=home $homeResult")
+                    if (mapResult != null) log("event=projection_power role=map $mapResult")
+                    // Re-sample state and window evidence after a power transition.
+                    if (homeResult != null || mapResult != null || MapController.screenCycle != observedCycle) continue
+                }
                 val mapRecoveryTarget = MapController.recoveryTarget()
                 var readyToRestore = false
                 if (map != null && output != null && output.display === map) {
                     val displayOn = displays?.getDisplay(map.id)?.let { it.state == Display.STATE_ON }
-                    val window = mapWindow.get()?.takeIf { it.output === output && it.screenCycle == observedCycle }?.sample
-                    val frameAt = mapFrameTime(output.mode)?.takeIf { it >= output.attachedAt }
+                    fun currentWindow() = mapWindow.get()?.takeIf { it.output === output && it.screenCycle == observedCycle }?.sample
+                    fun currentFrame() = mapFrameTime(output.mode)?.takeIf { it >= output.attachedAt }
+                    val window = currentWindow()
+                    val frameAt = currentFrame()
                     val blocked = lockRecovery.observe(uptime, keyguardShowing, displayOn, frameAt, window,
                         checkFrameStall = !output.alwaysUnlocked)
                     readyToRestore = !blocked && MapController.mapPausedForLock
@@ -365,9 +391,16 @@ object CarUiCaster {
                         MapController.updateLockFallback(blocked,
                             current = { active() && displayId == id && MapPreview.diagnosticDisplay() === map },
                             evidenceCurrent = { output === MapPreview.currentProjectionOutput() &&
-                                MapController.screenCycle == observedCycle && SystemClock.uptimeMillis() - uptime <= 1_000 },
+                                MapController.screenCycle == observedCycle && SystemClock.uptimeMillis() - uptime <= 1_000 &&
+                                (blocked || !keyguardShowing ||
+                                    lockRecovery.powerRestored(SystemClock.uptimeMillis(), currentFrame(), currentWindow())) },
                             locked = { keyguard?.isKeyguardLocked == true },
-                            unlocked = { MapController.screenCycle == observedCycle && phoneUnlocked() },
+                            canRestore = {
+                                MapController.screenCycle == observedCycle && if (!keyguardShowing) phoneUnlocked()
+                                else keyguard?.isKeyguardLocked == true && ShizukuTools.isReady &&
+                                    MapPreview.diagnosticDisplay() === map && displays?.getDisplay(map.id)?.state == Display.STATE_ON &&
+                                    lockRecovery.waitingForPower && currentWindow()?.window == MapLockRecovery.Window.MAP
+                            },
                             expectedRecovery = mapRecoveryTarget)
                     }
                     if (!blocked && !MapController.mapPausedForLock) {
@@ -395,7 +428,8 @@ object CarUiCaster {
                 }
                 val changed = activityKey != previousActivityState
                 val probeMap = output != null && uptime >= nextMapWindowProbe &&
-                    (outputChanged || keyguardShowing != MapController.mapPausedForLock)
+                    (outputChanged || keyguardShowing != MapController.mapPausedForLock ||
+                        (lockRecovery.waitingForPower && displays?.getDisplay(output.display.id)?.state == Display.STATE_ON))
                 if (mainAlive && id > 0 && (changed || probeMap)) {
                     previousActivityState = activityKey
                     val quickly = MapController.mapLockState.value != MapController.LockState.RETRY &&

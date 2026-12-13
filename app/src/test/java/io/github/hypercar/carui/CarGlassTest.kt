@@ -6,6 +6,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarGlassTest {
+    @Test fun coverKeepsClearPixelsBetweenHeaderAndControlsOnlyWhenSpaceAllows() {
+        for (height in listOf(260f, 320f, 420f, 720f)) {
+            for (scale in listOf(1f, 1.3f, 2f)) {
+                val band = coverBand(height, scale)
+                if (height < 189f + 66f * scale) {
+                    assertEquals(null, band)
+                    continue
+                }
+                requireNotNull(band)
+                assertTrue(band.headerEnd < band.clearStart && band.clearStart < band.clearEnd)
+                assertTrue(band.clearEnd < band.titleStart && band.titleStart < 1f)
+                assertTrue(height * band.headerEnd >= 49.9f)
+                assertTrue(height * (1f - band.titleStart) >= 114.9f + 66f * scale)
+            }
+        }
+    }
+
     @Test fun dockLightCoalescesFastFramesAndLimitsIdleMovement() {
         val clock = DockLightClock()
         assertEquals(0f, clock.advance(1000, true), 0f)

@@ -7,6 +7,8 @@ import io.github.hypercar.net.BluetoothHotspot
 import java.security.KeyPairGenerator
 import java.security.PublicKey
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -19,6 +21,47 @@ class ReceiverKeyRecoveryTest {
         bluetoothHotspot = BluetoothHotspot.fromPeer(peer, "Car"), sourceGeneration = source,
         wifiSecurityType = 2, legacyWifiConfiguration = true)
     private val recovery = ReceiverKeyRecovery(peer, endpoint)
+
+    @Test fun ctrlFirstWaitsForCredentialsOnlyOnTheOriginalBluetoothRegistration() {
+        val pending = PairingRecoveryAttempt(peer, null, 42)
+        assertTrue(pending.pending(42, peer, null))
+        assertFalse(pending.pending(43, peer, null))
+        assertFalse(pending.pending(42, "AA:BB:CC:DD:EE:02", null))
+        assertFalse(pending.pending(null, null, null))
+        assertFalse(pending.pending(42, peer, endpoint))
+        assertNull(pending.gate(false, 42, peer, endpoint))
+        assertNull(pending.gate(true, 43, peer, endpoint))
+        assertNull(pending.gate(true, 42, peer, endpoint.copy(sourceGeneration = Iap2EndpointGeneration(43))))
+        assertNull(PairingRecoveryAttempt(peer, null, null).gate(true, 42, peer, endpoint))
+        source.confirmMfi(key)
+        val gate = checkNotNull(pending.gate(true, 42, peer, endpoint))
+        assertTrue(allow(gate))
+        assertSame(gate, pending.gate(false, 42, peer, endpoint))
+        assertFalse(allow(gate))
+        assertFalse(allow(gate, begin = false, current = endpoint.copy(passphrase = "changed!")))
+        assertFalse(allow(gate, begin = false, wifiId = 2, wifiKey = keys.generateKeyPair().public))
+    }
+
+    @Test fun videoInstallationKeepsLiveCredentialsUntilFinalWifiProofAndPinCommit() {
+        source.confirmMfi(key)
+        val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.canRequestHotspot(endpoint.bluetoothHotspot) })
+        val activation = ProactiveActivation()
+        assertTrue(inbox.offer(endpoint))
+        val attempt = PairingRecoveryAttempt(peer, inbox.latestFreshCredentials(), 42)
+        val gate = checkNotNull(attempt.gate(true, 42, peer, endpoint))
+        assertTrue(allow(gate))
+        assertTrue(activation.awaitPairingCommit())
+        activation.result.invokeOnCompletion { inbox.close() }
+        fun verify() = allow(gate, begin = false, current = inbox.latestFreshCredentials(), wifiId = 2, wifiKey = key)
+        assertTrue(verify())
+        activation.videoReady()
+        activation.videoReady()
+        assertFalse(activation.result.isCompleted)
+        assertTrue(verify())
+        activation.connected()
+        assertTrue(activation.result.isCompleted)
+        assertFalse(verify())
+    }
 
     private fun allow(
         gate: ReceiverKeyRecovery = recovery, begin: Boolean = true, current: CarPlayEndpoint? = endpoint,

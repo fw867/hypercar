@@ -86,6 +86,8 @@ iAP2 累计 ACK 有时由后续业务包携带。MGU-55 样本分别出现 `0x50
 
 HyperCar 的[主线恢复流程](../rust-core/src/airplay.rs)只对已配对实车、结构完整且解密成功的 M2 签名不匹配启用。经[本轮蓝牙和热点校验](../app/src/main/java/io/github/hypercar/session/ReceiverKeyRecovery.kt)后，同一条 RFCOMM 最多允许一次换钥重配。新连接直接执行 Pair-Setup，以签名有效的 M6 标识和公钥验证本轮 Pair-Verify。车机可在重配时再次换钥。加密会话的 `/info` 若带 `pk`，须与新钥一致，早期已声明的 `pk` 也不能消失。待蓝牙和 Wi-Fi 的 MFi 身份一致且会话仍有效后才替换原凭证。日志 `pin pending` 表示仍在核对，`stage=pin_recovered` 表示本地凭证已更新。
 
+如果 ctrl 邀请早于蓝牙认证，M2 签名不匹配后最多等 1.5 秒，让移交时已存在的同车 RFCOMM 收到本轮热点凭据。等待期间不拨号，超时或链路失效就保留旧凭证。恢复过程中即使主屏先报 `VIDEO_CHANNEL_READY`，也要等新公钥写入后再发布 `connected`。Android 收齐这两个事件后才结束激活并清理本轮凭据。正常验签通过的连接沿用原时序。
+
 ## RTSP、资源与视频
 
 - `0x2c8c4` 在 pair-verify 后调用 SAP，`0x257a0` 进入会话 SETUP。能力构造 `0x25b38–0x25bcc` 声明 uiContext、viewAreas、cornerMasks、focusTransfer、altScreen、enhancedSiri、hevc。启用 HEVC 由 SETUP 回执 `enabledFeatures` 决定（`0x2d830 → 0x39e28`）。

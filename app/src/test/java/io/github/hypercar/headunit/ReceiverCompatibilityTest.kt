@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReceiverCompatibilityTest {
+    @Test fun nbtEvoSuggestionOnlyAppliesToMismatchedBmwProfiles() {
+        for (id in listOf("bmw_id85", "bmw_id9")) {
+            assertTrue(ReceiverCompatibility.suggestBmwId6(id, "F34-NBTEvo-0716"))
+            assertTrue(ReceiverCompatibility.suggestBmwId6(id, "BMW NBT-EVO"))
+            for (model in listOf(null, "NBT", "MGU-55", "IDC23", "BMW"))
+                assertFalse(ReceiverCompatibility.suggestBmwId6(id, model))
+        }
+        for (id in listOf(null, "bmw_id6", "winplay", "generic", HeadUnitProfiles.MOTORCYCLE_ID))
+            assertFalse(ReceiverCompatibility.suggestBmwId6(id, "F34-NBTEvo-0716"))
+    }
+
     @Test fun motorcycleKeepsTheMguProtocolAndSkipsBluetoothHandoff() {
         val bmw = HeadUnitProfiles.BMW_ID85
         val motorcycle = HeadUnitProfiles.builtin.single { it.label == "通用摩托车" }

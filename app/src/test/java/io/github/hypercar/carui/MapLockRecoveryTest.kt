@@ -8,6 +8,39 @@ class MapLockRecoveryTest {
     private val map = MapLockRecovery.Window.MAP
     private val keyguard = MapLockRecovery.Window.KEYGUARD
 
+    @Test fun delayedPowerRecoveryNeedsFreshWindowAndFrameAfterTheLastOff() {
+        val recovery = MapLockRecovery()
+        assertTrue(recovery.observe(360, true, false, 350, null, checkFrameStall = false))
+        assertTrue(recovery.observe(600, true, false, 550, MapLockRecovery.Sample(500, map)))
+        assertTrue(recovery.observe(700, true, true, 650, MapLockRecovery.Sample(500, map)))
+        assertTrue(recovery.observe(800, true, true, 550, MapLockRecovery.Sample(750, map)))
+        assertTrue(recovery.observe(850, true, true, 820, MapLockRecovery.Sample(750, MapLockRecovery.Window.OTHER)))
+        assertFalse(recovery.observe(900, true, true, 880, MapLockRecovery.Sample(840, map)))
+        assertTrue(recovery.observe(4_000, true, true, 3_900, MapLockRecovery.Sample(840, map)))
+        assertFalse(recovery.observe(4_100, true, true, 4_050, MapLockRecovery.Sample(4_000, map)))
+        recovery.restored()
+        assertFalse(recovery.waitingForPower)
+    }
+
+    @Test fun powerRecoverySurvivesCardReattachmentButCannotReuseItsPreviousEvidence() {
+        val recovery = MapLockRecovery()
+        assertTrue(recovery.observe(360, true, false, 350, null))
+        recovery.invalidateEvidence(sameDisplayAndCycle = true)
+        assertTrue(recovery.observe(900, true, true, 880, MapLockRecovery.Sample(840, map)))
+        assertFalse(recovery.observe(1_300, true, true, 1_250, MapLockRecovery.Sample(1_100, map)))
+        recovery.invalidateEvidence()
+        assertTrue(recovery.observe(1_500, true, true, 1_490, null))
+        assertTrue(recovery.observe(1_800, true, true, 1_750, MapLockRecovery.Sample(1_600, map)))
+    }
+
+    @Test fun keyguardDuringOutageCannotBeClearedByPowerOrNewFrames() {
+        val recovery = MapLockRecovery()
+        assertTrue(recovery.observe(360, true, false, null, null))
+        assertTrue(recovery.observe(900, true, false, null, MapLockRecovery.Sample(800, keyguard)))
+        assertFalse(recovery.waitingForPower)
+        assertTrue(recovery.observe(1_500, true, true, 1_400, MapLockRecovery.Sample(1_300, map)))
+    }
+
     @Test fun keyguardBlocksEvenWhileTheSurfaceContinuesToProduceFrames() {
         val recovery = MapLockRecovery()
         assertFalse(recovery.observe(1_000, locked = true, displayOn = true, frameAt = 990, null))

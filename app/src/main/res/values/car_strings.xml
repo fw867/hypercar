@@ -29,6 +29,10 @@
     <string name="car_open_in_music_card">Open in music card</string>
     <string name="car_expand_projected_app">Expand projected app</string>
     <string name="car_playing">Playing</string>
+    <string name="car_show_lyrics">Show lyrics</string>
+    <string name="car_show_track">Show track info</string>
+    <string name="car_no_lyrics">No synced lyrics</string>
+    <string name="car_music_paused">Paused</string>
     <string name="car_music_idle">Play something you like</string>
     <string name="car_select_track">Choose a track</string>
     <string name="car_connect_music">Connect your music</string>
@@ -170,5 +174,9 @@
     <string name="car_turn_roundabout_uturn">Make a U-turn at the roundabout</string>
     <string name="car_turn_roundabout_exit">Exit the roundabout</string>
     <string name="car_turn_continue">Continue ahead</string>
+    <string name="hud_signal_red">Red %1$ds</string>
+    <string name="hud_signal_green">Green %1$ds</string>
+    <string name="hud_signal_yellow">Yellow %1$ds</string>
+    <string name="hud_signal_straight">Straight %1$s</string>
     <string name="car_turn_and_road">%1$s %2$s</string>
 </resources>

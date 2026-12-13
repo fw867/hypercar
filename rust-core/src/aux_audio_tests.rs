@@ -2897,11 +2897,20 @@ async fn missing_navigation_stop_releases_gain_while_carwith_sends_zero_pcm() {
     assert!(tokio::time::timeout(Duration::from_millis(100), f.peer.read_u8()).await.is_err(),
         "continued zero PCM must not reacquire gain or close type 101");
     silence.abort();
+    let _ = silence.await;
+    let control = f.controller.session.control.clone();
+    let writer = control.hold_writer_for_test().await;
+    let mut packet = [0; 2048];
+    while f.data.try_recv(&mut packet).is_ok() {}
     assert_eq!(f.input.push(Kind::Navigation, 48_000, 1, &4000i16.to_le_bytes().repeat(960)), super::Route::Independent);
     assert!(f.input.without_aux_audio(&f.controller.allocated, || ()).is_none());
+    assert!(tokio::time::timeout(Duration::from_millis(65), f.data.recv(&mut packet)).await.is_err(),
+        "an idle type 101 must not consume the next word before its replacement duck");
+    drop(writer);
     let (duck, _) = f.request("duckAudio").await;
     assert_eq!(f.input.navigation_gain_scope().map(|scope| scope.stream), Some(id));
     f.ack(&duck, None).await;
+    f.opus_packet(101).await;
     f.input.stop(Kind::Navigation);
     let (restore, _) = f.request("unduckAudio").await;
     f.ack(&restore, None).await;
@@ -3037,6 +3046,54 @@ async fn start_retained_navigation(f: &mut Fixture, rate: u32) -> i64 {
     f.ack(&duck, None).await;
     f.opus_packet(101).await;
     id
+}
+
+#[tokio::test]
+async fn self_drawn_navigation_zero_tail_restores_phone_music_and_reuses_type101() {
+    let mut f = Fixture::with_input(AudioCodec::Pcm, generic_receiver, Input::for_session(false, false)).await;
+    let session = &f.controller.session;
+    {
+        let mut modes = session.resource.modes.lock();
+        let (generation, requested) = modes.audio_claim(true).unwrap();
+        assert!(modes.commit_audio_claim(generation, &requested));
+    }
+    session.control.buffered_ownership.publish_with_gate(&session.resource.owned, true);
+    let kind = Kind::Navigation;
+    let sound = 800i16.to_le_bytes().repeat(1920);
+    let silence = [0; 3840];
+    f.input.init(kind, 48_000, 2);
+    assert_eq!(f.input.push(kind, 48_000, 2, &silence), super::Route::Drop);
+    assert!(f.input.navigation_gain_scope().is_none());
+    f.input.push(kind, 48_000, 2, &sound);
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let scope = f.input.navigation_gain_scope().unwrap();
+    assert!(scope.local_duck);
+    // No STOP yet. The source may continue writing digital silence indefinitely.
+    for _ in 0..25 {
+        f.input.push(kind, 48_000, 2, &silence);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::timeout(Duration::from_millis(500), wait_for_retained_navigation_restore(&f)).await.unwrap();
+    assert!(f.input.navigation_gain_scope().is_none());
+    f.input.stop(kind);
+    f.input.init(kind, 48_000, 2);
+    assert_eq!(f.input.push(kind, 48_000, 2, &silence), super::Route::Drop);
+    assert!(f.input.navigation_gain_scope().is_none());
+    f.input.push(kind, 48_000, 2, &sound);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while f.input.navigation_gain_scope().is_none() { tokio::task::yield_now().await; }
+    }).await.unwrap();
+    let next = f.input.navigation_gain_scope().unwrap();
+    assert!(next.local_duck);
+    assert_eq!(next.stream, scope.stream);
+    f.input.stop(kind);
+    wait_for_retained_navigation_restore(&f).await;
+    f.input.end_navigation_route();
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    f.stopped().await;
 }
 
 #[tokio::test]

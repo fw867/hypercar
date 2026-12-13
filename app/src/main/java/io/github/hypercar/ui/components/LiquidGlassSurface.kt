@@ -127,10 +127,11 @@ internal fun Modifier.liquidSurface(
     stroke: Dp = 1.dp,
     frosted: Boolean = false,
     refract: Boolean = true,
+    localLight: Boolean = false,
 ): Modifier {
     val lens = if (refract) LocalRefraction.current else null
     val frost = if (frosted) LocalFrost.current else null
-    val origin = remember { mutableStateOf(Offset.Unspecified) }
+    val origin = remember(localLight) { mutableStateOf(if (localLight) Offset.Zero else Offset.Unspecified) }
     val sampleStep = with(LocalDensity.current) { 12.dp.toPx() }
     val dark = LocalAppPalette.current.dark
     val shape = RoundedCornerShape(radius)
@@ -139,7 +140,7 @@ internal fun Modifier.liquidSurface(
         Brush.verticalGradient(listOf(highlight, rim, rim.copy(alpha = rim.alpha * 0.6f), highlight))
     }
     return clip(shape)
-        .then(if (lens == null && frost == null) Modifier else Modifier.onGloballyPositioned {
+        .then(if (localLight || (lens == null && frost == null)) Modifier else Modifier.onGloballyPositioned {
             // Only the soft, screen-sized light field needs an origin. Small scroll
             // deltas should not invalidate every nested control on every frame.
             val position = it.positionInRoot()

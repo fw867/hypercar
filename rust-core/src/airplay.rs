@@ -27,6 +27,7 @@ use crate::{emit_auth_log, emit_log, emit_state};
 
 /// Rust 需要新 socket 时回调 Kotlin（必须绑定车机网络，否则流量走手机）。
 pub trait SocketProvider: Send + Sync {
+    fn pairing_recovery_pending(&self) -> bool { false }
     fn pairing_recovery_allowed(&self, _begin: bool, _wifi_id: u64) -> bool { false }
     fn open_tcp(&self, host: &str, port: u16, timeout_ms: u32) -> Option<TcpStream>;
     // Port zero binds an ephemeral local port without connecting to a remote port.
@@ -371,7 +372,7 @@ async fn negotiate_connection(
                 // xiap2 schedules state 0x20 on a new control socket, without a pre-setup GET.
                 if !can_recover_pairing(p, early_info_available.then_some(&info),
                     saved_pin.as_ref(), paired_bluetooth) || shutdown.requested() ||
-                    !factory.pairing_recovery_allowed(true, 0) {
+                    !begin_pairing_recovery(factory.as_ref(), &shutdown).await {
                     return Err(e);
                 }
                 emit_auth_log("PAIR: authenticated Bluetooth hotspot confirmed; retrying pair-setup once after 100ms");
@@ -1013,7 +1014,7 @@ async fn negotiate_connection(
         if !crate::wifi_iap2::is_active(wifi_iap_id) { return Err("MGU handoff session expired".into()); }
         Ok(())
     });
-    let retry_screen = activate_screen_before_handoff(&screen_session, &modes, handoff, mbux_media_compat).await?;
+    let retry_screen = activate_screen_before_handoff(&screen_session, &modes, handoff, mbux_media_compat, recovering).await?;
     // ---- 9. 音频流 SETUP（会话已激活后再试；失败只记录）----
     // The phone is the resource arbiter. CatPlay marks changeModes FromAccessory;
     // sending it to BMW returned 422. Initial local ownership was already published via
@@ -1113,6 +1114,8 @@ async fn negotiate_connection(
             Some(&pin), saved_pin.as_ref())).ok_or(crate::pairing::RECEIVER_PROOF_REJECTED)??;
         emit_auth_log(&format!("PAIR: receiver key RTSP#{} stage=pin_recovered key_fp={}", channel.trace_id(),
             receiver_key_fingerprint(&pin.key)));
+        // Only a committed replacement may release Android's credential inbox.
+        report_connected(p.screen_resource_lifecycle);
     }
     let speech_resource=Arc::new(crate::speech_resource::SpeechResource::new(channel.clone(),modes.clone(),audio_owned.clone()));
     let route_resource = speech_resource.clone();
@@ -1166,11 +1169,17 @@ async fn negotiate_connection(
     }
 }
 
+fn report_connected(resource_managed: bool) {
+    emit_state("connected", if resource_managed { "控制会话就绪；视频通道随主屏使用权建立" }
+        else { "控制会话与视频通道就绪；车机显示尚未确认" });
+}
+
 pub(crate) async fn activate_screen_before_handoff(
     screen_session: &crate::screen_session::ScreenSession,
     modes: &Arc<Mutex<crate::modes::Modes>>,
     handoff: Option<impl std::future::Future<Output = Result<(), String>>>,
     retry_on_readiness: bool,
+    recovering: bool,
 ) -> Result<bool, String> {
     let mut retry_screen = false;
     // ---- 6. 屏幕流 SETUP ----
@@ -1186,12 +1195,11 @@ pub(crate) async fn activate_screen_before_handoff(
             screen_session.params.pipeline.lock().video_stream="FAILED".into();
             emit_log(&format!("SCREEN-LIFECYCLE: initial video failed: {error}; preserve audio/control"));
         }
-        emit_state("connected", "控制会话就绪；视频通道随主屏使用权建立");
     } else {
         let screen = screen_session.open().await?;
         screen_session.install(screen).await?;
-        emit_state("connected", "控制会话与视频通道就绪；车机显示尚未确认");
     }
+    if !recovering { report_connected(screen_session.params.screen_resource_lifecycle); }
     if let Some(request) = handoff { request.await?; }
     Ok(retry_screen)
 }
@@ -3898,6 +3906,42 @@ mod display_size_tests {
         assert_eq!(retry.await.unwrap(), (true, true, true));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn early_ctrl_waits_only_for_pending_proof_and_claims_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::time::Instant;
+        struct Proof {
+            ready_at: Instant,
+            claims: AtomicUsize,
+        }
+        impl SocketProvider for Proof {
+            fn pairing_recovery_pending(&self) -> bool { Instant::now() < self.ready_at }
+            fn pairing_recovery_allowed(&self, begin: bool, wifi_id: u64) -> bool {
+                assert!(begin && wifi_id == 0 && !self.pairing_recovery_pending());
+                self.claims.fetch_add(1, Ordering::Relaxed) == 0
+            }
+            fn open_tcp(&self, _: &str, _: u16, _: u32) -> Option<TcpStream> { panic!("unexpected dial") }
+            fn open_udp(&self, _: &str, _: u16) -> Option<UdpSocket> { panic!("unexpected UDP") }
+        }
+        for ms in [0, 275, 1500, 1501] {
+            let now = Instant::now();
+            let proof = Proof { ready_at: now + Duration::from_millis(ms), claims: AtomicUsize::new(0) };
+            let shutdown = crate::shutdown::EngineShutdown::new();
+            assert_eq!(begin_pairing_recovery(&proof, &shutdown).await, ms <= 1500);
+            assert_eq!(proof.claims.load(Ordering::Relaxed), usize::from(ms <= 1500));
+            assert!(now.elapsed() <= Duration::from_millis(1500));
+            if ms == 0 { assert!(now.elapsed().is_zero()); }
+        }
+        let proof = Proof { ready_at: Instant::now() + Duration::from_millis(300), claims: AtomicUsize::new(0) };
+        let shutdown = crate::shutdown::EngineShutdown::new();
+        let (allowed, ()) = tokio::join!(begin_pairing_recovery(&proof, &shutdown), async {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            shutdown.request(false);
+        });
+        assert!(!allowed);
+        assert_eq!(proof.claims.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn recovery_requires_a_pinned_physical_receiver_independent_of_early_key_discovery() {
         let mut p = buffered_profile_params_for_test();
@@ -4507,6 +4551,18 @@ fn legacy_pairing_migration(allow: bool, paired_before: bool, has_pin: bool) -> 
 
 fn receiver_key_tag(key: &[u8; 32]) -> String {
     format!("{:02x}{:02x}{:02x}{:02x}", key[0], key[1], key[2], key[3])
+}
+
+// An early ctrl invitation can beat the current RFCOMM link's MFi exchange and
+// 0x5703. Poll only readiness. The admission call consumes the single retry.
+async fn begin_pairing_recovery(factory: &dyn SocketProvider, shutdown: &crate::shutdown::EngineShutdown) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while !shutdown.requested() && factory.pairing_recovery_pending() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline { return false; }
+        tokio::time::sleep_until(deadline.min(now + Duration::from_millis(50))).await;
+    }
+    !shutdown.requested() && factory.pairing_recovery_allowed(true, 0)
 }
 
 fn can_recover_pairing(p: &AirplayParams, info: Option<&Value>, saved: Option<&PairingPin>, paired_bluetooth: bool) -> bool {
