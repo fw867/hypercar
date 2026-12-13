@@ -25,8 +25,10 @@ import io.github.hypercar.navigation.CarWithNavigation
 import io.github.hypercar.navigation.NavigationCue
 import io.github.hypercar.navigation.clusterBannerText
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.spike.InstrumentMapCapture
 import io.github.hypercar.spike.SpikeCaster
+import io.github.hypercar.spike.SpikeShell
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -61,6 +63,8 @@ class ClusterMapEncoder private constructor(
     }
 
     private class CarWithMap(private val binding: CarWithInstrumentMap.Binding) : MapInput {
+        fun forEncoder() = CarWithInstrumentMap.forEncoder(binding)?.let(::CarWithMap)
+        fun verifyWrite() = CarWithInstrumentMap.verifyWrite(binding)
         override val generation get() = binding.generation
         override val width get() = binding.ticket.source.width
         override val height get() = binding.ticket.source.height
@@ -81,15 +85,19 @@ class ClusterMapEncoder private constructor(
         private fun observeMap(bound: Boolean) = synchronized(videoState) {
             val routes = videoState.routesFor(HyperCarRepo.projectionOwner.value)
             val now = SystemClock.elapsedRealtime()
-            val route = if (HyperCarRepo.carWithInstrumentMapAllowed)
+            val gateway = HyperCarRepo.carWithInstrumentMapAllowed
+            val route = if (gateway)
                 routes.carWith.update(CarWithNavigation.snapshot())
             else routes.self.update(now, AmapLinkNavigation.clusterRoute(now), AmapNavigation.clusterRoute(now))
-            videoState.observe(route, HyperCarRepo.instrumentMapAllowed, bound, CarReceiverUi.state.value.limits.blockMapApp)
+            val allowed = HyperCarRepo.instrumentMapAllowed && (!gateway || SpikeShell.isConnected())
+            videoState.observe(route, allowed, bound, CarReceiverUi.state.value.limits.blockMapApp, gateway)
         }
 
-        private fun currentMap(): MapInput? = if (HyperCarRepo.carWithInstrumentMapAllowed)
-            CarWithInstrumentMap.current()?.let(::CarWithMap)
-        else MapPreview.currentInstrumentMap()?.let(::SelfMap)
+        private fun currentMap(): MapInput? = when {
+            HyperCarRepo.mapNavigationAllowed -> MapPreview.currentInstrumentMap()?.let(::SelfMap)
+            HyperCarRepo.carWithInstrumentMapAllowed -> CarWithInstrumentMap.current()?.let(::CarWithMap)
+            else -> null
+        }
 
         internal fun foregroundEntry(): Long {
             if (CarReceiverUi.state.value.limits.blockMapApp) return 0
@@ -104,8 +112,9 @@ class ClusterMapEncoder private constructor(
 
         internal fun mapObservation(): LongArray {
             val card = currentMap()
-            val map = observeMap(card != null)
-            return longArrayOf(map.packedStatus, card?.generation ?: 0L, map.revision, map.sceneRevision)
+            val map = observeMap(card?.isCurrent() == true)
+            val revision = if (HyperCarRepo.carWithInstrumentMapAllowed) ShizukuTools.currentGrant?.revision else null
+            return map.nativeFields(card?.generation ?: 0L, revision)
         }
 
         internal fun hasMapImage(cardGeneration: Long, w: Int, h: Int): Boolean {
@@ -122,27 +131,34 @@ class ClusterMapEncoder private constructor(
                 map.ready == requireReady
         }
 
-        internal fun capable(): Boolean = HyperCarRepo.instrumentMapAllowed &&
-            (!HyperCarRepo.carWithInstrumentMapAllowed || CarWithInstrumentMap.canOffer()) && runCatching {
-            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
-                codec.isEncoder && codec.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) } &&
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface in codec.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).colorFormats
-            }
-        }.getOrDefault(false)
+        // Codec enumeration can block. Do not advertise an offer from a retired grant.
+        private inline fun canOfferMap(checkCodec: () -> Boolean): Boolean {
+            if (HyperCarRepo.mapNavigationAllowed) return checkCodec()
+            val access = HyperCarRepo.verifyInstrumentMapAccess() ?: return false
+            return checkCodec() && HyperCarRepo.verifyInstrumentMapAccess() === access
+        }
 
-        internal fun available(width: Int, height: Int): Boolean {
-            if (!HyperCarRepo.instrumentMapAllowed ||
-                HyperCarRepo.carWithInstrumentMapAllowed && !CarWithInstrumentMap.canOffer()) return false
+        internal fun capable(): Boolean = canOfferMap {
+            runCatching {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
+                    codec.isEncoder && codec.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) } &&
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface in codec.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).colorFormats
+                }
+            }.getOrDefault(false)
+        }
+
+        internal fun available(width: Int, height: Int): Boolean = canOfferMap {
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             }
-            return runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format) != null }.getOrDefault(false)
+            runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format) != null }.getOrDefault(false)
         }
 
         internal fun open(w: Int, h: Int, x: Int, y: Int, sw: Int, sh: Int, fps: Int, round: Long, cardGeneration: Long): ClusterMapEncoder? {
             if (round != ClusterMapVideoState.MAP_ROUND || fps !in 1..2 || !available(w, h) ||
                 sw < 64 || sh < 48 || x < 0 || y < 0 || x + sw > w || y + sh > h) return null
-            val card = currentMap()?.takeIf { it.generation == cardGeneration } ?: return null
+            val source = currentMap()?.takeIf { it.generation == cardGeneration } ?: return null
+            val card = if (source is CarWithMap) source.forEncoder() ?: return null else source
             val safe = DisplayRect(x, y, sw, sh)
             val encoder = ClusterMapEncoder(w, h, safe, fps, card)
             return try {
@@ -206,6 +222,14 @@ class ClusterMapEncoder private constructor(
     }
 
     fun isCardCurrent(): Boolean = card.isCurrent()
+
+    // rebindCard only accepts the same source class for this encoder's lifetime.
+    fun needsCardVerification(): Boolean = card is CarWithMap
+
+    fun verifyCardWrite(): Boolean {
+        val source = card as? CarWithMap ?: return false
+        return source.verifyWrite() && card === source
+    }
 
     fun acquireCardWrite(): Long = card.acquireWrite()
 

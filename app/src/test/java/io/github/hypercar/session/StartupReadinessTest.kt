@@ -4,6 +4,38 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class StartupReadinessTest {
+    @Test fun coldAclWakeWaitsOnlyForShizukuWithoutAllowingAnUnverifiedSession() {
+        val cold = ready.copy(shizukuReady = false)
+        assertTrue(cold.waitingOnlyForShizuku)
+        assertTrue(cold.canForwardWake)
+        assertFalse(cold.automaticReady)
+        assertFalse(cold.manualReady)
+        for (blocked in listOf(cold.copy(overlayAllowed = false), cold.copy(wifiEnabled = false),
+            cold.copy(bluetoothEnabled = false), cold.copy(locationEnabled = false),
+            cold.copy(missingPermissions = listOf("permission")))) {
+            assertFalse(blocked.canForwardWake)
+        }
+        assertTrue(ready.canForwardWake)
+        assertTrue(cold.copy(source = "system_carlife").automaticReady)
+        assertTrue(cold.copy(source = "carwith", carWithInstalled = true).automaticReady)
+    }
+
+    @Test fun grantLossAloneRetainsStandbyButNeverAllowsAConnection() {
+        val pending = ready.copy(shizukuReady = false)
+        for (radio in listOf(true, false)) {
+            val snapshot = pending.copy(bluetoothEnabled = radio)
+            assertTrue(snapshot.waitingForStandbyGrant)
+            assertFalse(snapshot.automaticReady)
+            assertFalse(snapshot.manualReady)
+            assertEquals(radio, snapshot.canForwardWake)
+            assertFalse(snapshot.copy(overlayAllowed = false).waitingForStandbyGrant)
+            assertFalse(snapshot.copy(missingPermissions = listOf("nearby")).waitingForStandbyGrant)
+            assertFalse(snapshot.copy(wifiEnabled = false).waitingForStandbyGrant)
+            assertFalse(snapshot.copy(source = "carwith").waitingForStandbyGrant)
+        }
+        assertFalse(ready.waitingForStandbyGrant)
+    }
+
     private val ready = StartupReadiness(source = "car_ui", shizukuReady = true, overlayAllowed = true)
 
     @Test fun firstInstallMustChooseSourceEvenWithPermissionsAndShizuku() {

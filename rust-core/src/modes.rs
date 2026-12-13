@@ -105,6 +105,17 @@ pub struct ModeReply {
     pub audio_returned: bool,
 }
 
+// #320: a verified M2PRO asks for video without releasing its initial screen.
+// This exception is local to type 110. Never publish it as a resource or HID grant.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum M2ProVideo {
+    #[default]
+    Disabled,
+    PendingSetup,
+    Waiting(std::time::Instant),
+    Streaming,
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Modes {
     resources: [Resource; 2],
@@ -114,6 +125,7 @@ pub struct Modes {
     receiver_audio_taken: bool,
     revision: u64,
     screen_grant_generation: u64,
+    m2pro_video: M2ProVideo,
     audio_epoch: u64,
     audio_change_epoch: u64,
     speech_epoch: u64,
@@ -369,6 +381,33 @@ impl Modes {
         true
     }
     pub fn screen_owned(&self) -> bool { self.resources[0].current == 1 }
+    pub(crate) fn prepare_m2pro_video(&mut self, verified: bool) {
+        if verified && self.resources[0] == Resource::owned(2, NEVER, NEVER) {
+            self.m2pro_video = M2ProVideo::PendingSetup;
+        }
+    }
+    pub(crate) fn begin_main_setup(&mut self, revision: u64) -> bool {
+        if self.screen_grant_generation != revision { return false; }
+        if self.m2pro_video != M2ProVideo::Disabled {
+            self.m2pro_video = M2ProVideo::Waiting(std::time::Instant::now());
+            crate::emit_log("M2PRO: opening type 110 with receiver ownership, waiting for main forceKeyFrame");
+        }
+        self.can_open_main(revision)
+    }
+    pub(crate) fn accept_m2pro_keyframe_request(&mut self, received: std::time::Instant) -> bool {
+        if !matches!(self.m2pro_video, M2ProVideo::Waiting(start) if received >= start) { return false; }
+        self.m2pro_video = M2ProVideo::Streaming;
+        true
+    }
+    pub(crate) fn can_open_main(&self, revision: u64) -> bool {
+        self.screen_grant_generation == revision && (self.screen_owned() || self.m2pro_video != M2ProVideo::Disabled)
+    }
+    pub(crate) fn main_video_allowed(&self) -> bool {
+        self.screen_owned() || self.m2pro_video == M2ProVideo::Streaming
+    }
+    pub(crate) fn can_write_main(&self, revision: u64) -> bool {
+        self.screen_grant_generation == revision && self.main_video_allowed()
+    }
     pub fn screen_generation(&self) -> u64 { self.revision }
     pub fn screen_grant_generation(&self) -> u64 { self.screen_grant_generation }
     fn track_screen_change(&mut self, before: Resource) {
@@ -517,7 +556,17 @@ impl Modes {
                 }
                 resource_request = true;
                 audio_request |= id == 1;
-                if id == 0 { next.track_screen_change(before); }
+                if id == 0 {
+                    // Even a repeated Take with identical constraints supersedes the
+                    // startup exception. Commit only if the entire request succeeds.
+                    if next.m2pro_video != M2ProVideo::Disabled {
+                        next.m2pro_video = M2ProVideo::Disabled;
+                        if before.current == next.resources[0].current {
+                            next.screen_grant_generation = next.screen_grant_generation.wrapping_add(1);
+                        }
+                    }
+                    next.track_screen_change(before);
+                }
                 if id == 1 {
                     match integer(v, "transferType") {
                         Some(1) => next.receiver_audio_taken = true,

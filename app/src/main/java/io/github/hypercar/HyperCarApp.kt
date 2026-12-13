@@ -18,6 +18,7 @@ class HyperCarApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        io.github.hypercar.shizuku.ShizukuTools.init(this)
         updateDeviceLanguage()
         io.github.hypercar.iap2.Iap2PowerSource.init(this)
         io.github.hypercar.iap2.Iap2CommunicationsSource.init(this)

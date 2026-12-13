@@ -2,7 +2,11 @@ package io.github.hypercar.shizuku
 
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.os.IBinder
+import rikka.shizuku.Shizuku
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import android.os.Looper
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
@@ -54,28 +58,78 @@ fun shellQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
  * cardeck 两次真机 ANR 的共同根因就是主线程 Shell.exec。这里检测到主线程调用时先记日志、
  * 再断言抛 [IllegalStateException]——调用方必须切到后台（如 Dispatchers.IO / Bg.run）。
  *
- * 注：cardeck 用 addLifecycleObserver 自动感知 binder；本类简化为**手动 API**
- * （[isReady] / [requestPermissionIfNeeded]），由会话层在合适时机查询与请求授权。
+ * 全局授权由服务生命周期、前台刷新和敏感操作前的实时校验共同维护。
  */
 object ShizukuTools {
     private const val TAG = "ShizukuTools"
-
-    /** Shizuku 授权请求码（授权结果回调按它过滤）。 */
-    const val PERMISSION_REQUEST_CODE = 201
 
     /** 主线程调用 exec 的累计次数（诊断用；出现即说明有新代码走了 UI 线程）。 */
     @Volatile
     var mainThreadViolations: Int = 0
         private set
 
-    /** Shizuku 服务在运行且本应用已获授权。 */
-    val isReady: Boolean
-        get() = try {
-            rikka.shizuku.Shizuku.pingBinder() &&
-                rikka.shizuku.Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        } catch (_: Throwable) {
-            false
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val authorization = ShizukuAuthorization(
+        // A replaced broker can recover even if the previous process is stuck in IPC.
+        java.util.concurrent.ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS,
+            java.util.concurrent.ArrayBlockingQueue(1), java.util.concurrent.ThreadFactory { Thread(it, "Shizuku-grant") }
+        ).apply { allowCoreThreadTimeOut(true) },
+        { Shizuku.getBinder()?.takeIf { it.isBinderAlive } },
+        { IShizukuService.Stub.asInterface(it as IBinder).checkSelfPermission() },
+    )
+    val status = authorization.state
+    val isReady get() = authorization.grantedBroker != null
+    internal val currentGrant get() = authorization.currentGrant
+
+    fun init(app: android.app.Application) {
+        // A single process listener never retains a screen or delivers an old
+        // dialog result to another request. The broker, not grantResult, decides.
+        Shizuku.addRequestPermissionResultListener { code, _ ->
+            if (authorization.finishRequest(code)) refresh(app)
         }
+        Shizuku.addBinderReceivedListenerSticky { refresh(app) }
+        Shizuku.addBinderDeadListener {
+            if (authorization.syncBroker()) refresh(app)
+        }
+        refresh(app)
+    }
+
+    fun refresh(context: Context) {
+        val app = context.applicationContext
+        scope.launch {
+            if (Shizuku.getBinder()?.isBinderAlive != true) {
+                authorization.recordInstallation(isInstalled(app))
+                return@launch
+            }
+            // A foreground refresh must observe a change made while a previous
+            // transaction was running, even when the broker itself is unchanged.
+            authorization.refresh()
+            scheduleRetry()
+        }
+    }
+
+    private fun scheduleRetry() {
+        val owner = authorization.claimRetry() ?: return
+        scope.launch {
+            try {
+                for (wait in listOf(350L, 750L, 1500L)) {
+                    kotlinx.coroutines.delay(wait)
+                    if (!authorization.retry(owner)) break
+                }
+            } finally { authorization.releaseRetry(owner) }
+        }
+    }
+
+    internal suspend fun awaitWakeGrant() = authorization.awaitWakeGrant()
+
+    suspend fun verifyReady(): Boolean {
+        val verified = withContext(Dispatchers.IO) { verifyGrant() }
+        return verified != null && verified === currentGrant
+    }
+
+    // JNI admission, capture and write checks run on workers, never in Compose.
+    internal fun verifyGrant(): ShizukuAuthorization.Grant? =
+        authorization.verifyGrant().also { if (it == null) scheduleRetry() }
 
     private const val SHIZUKU_PKG = "moe.shizuku.privileged.api"
 
@@ -85,22 +139,6 @@ object ShizukuTools {
         context.packageManager.getPackageInfo(SHIZUKU_PKG, 0)
         true
     }.getOrDefault(false)
-
-    /**
-     * 当前状态。UI 用它决定给"安装 / 打开 / 授权 / 已就绪"哪个动作。
-     *
-     * 判定顺序：先看 binder 是否活着（`pingBinder`），再看本应用是否被授权。
-     */
-    fun state(context: Context): ShizukuState {
-        val alive = runCatching { rikka.shizuku.Shizuku.pingBinder() }.getOrDefault(false)
-        if (!alive) {
-            return if (isInstalled(context)) ShizukuState.NotRunning else ShizukuState.NotInstalled
-        }
-        val granted = runCatching {
-            rikka.shizuku.Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        }.getOrDefault(false)
-        return if (granted) ShizukuState.Ready else ShizukuState.NotGranted
-    }
 
     /** 打开 Shizuku app 主界面（未运行/未安装时引导用户去处理）。 */
     fun openShizukuApp(context: Context): Boolean = runCatching {
@@ -120,31 +158,16 @@ object ShizukuTools {
         }
     }
 
-    /**
-     * 需要时请求 Shizuku 授权，结果经 [onResult] 回调（true=已授权）。
-     * 已授权 / 未安装 / 未运行时立即回调 false 或 true，不弹窗。
-     */
-    fun requestPermissionIfNeeded(onResult: (Boolean) -> Unit) {
-        try {
-            if (!rikka.shizuku.Shizuku.pingBinder()) {
-                onResult(false)
-                return
+    fun requestPermissionIfNeeded() {
+        val revision = authorization.revision
+        scope.launch {
+            if (verifyGrant() != null) return@launch
+            val code = authorization.beginRequest(revision) ?: return@launch
+            try {
+                Shizuku.requestPermission(code)
+            } catch (_: Throwable) {
+                if (authorization.finishRequest(code)) verifyGrant()
             }
-            if (rikka.shizuku.Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                onResult(true)
-                return
-            }
-            val listener = object : rikka.shizuku.Shizuku.OnRequestPermissionResultListener {
-                override fun onRequestPermissionResult(requestCode: Int, grantResult: Int) {
-                    if (requestCode != PERMISSION_REQUEST_CODE) return
-                    runCatching { rikka.shizuku.Shizuku.removeRequestPermissionResultListener(this) }
-                    onResult(grantResult == PackageManager.PERMISSION_GRANTED)
-                }
-            }
-            rikka.shizuku.Shizuku.addRequestPermissionResultListener(listener)
-            rikka.shizuku.Shizuku.requestPermission(PERMISSION_REQUEST_CODE)
-        } catch (t: Throwable) {
-            onResult(false)
         }
     }
 

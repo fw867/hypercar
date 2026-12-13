@@ -14,7 +14,7 @@
 | bmw_id6 | false | 定向兜底一次 | 等待入站；仅对已选中且已蓝牙配对、当前 SDP 声明 iAP2 的车机主动拨号。音频和屏幕就绪后激活会话 |
 | bmw_id9 | false | true | true | 支持 IPv6，主屏、HID、视频 TCP 在 RECORD 前就绪 |
 | generic | true | true | false | 优先通过 mDNS 找端点，找不到时尝试 7000 端口 |
-| motorcycle_generic | false | false | true | 沿用 BMW 连接流程，跳过 `disableBluetooth` |
+| motorcycle_generic | false | false | true | 沿用 BMW 连接流程，默认跳过 `disableBluetooth`。已核实的 M2PRO 在主屏首帧写入后尝试一次蓝牙交接 |
 | winplay | false | true | false | 校验 deviceID，优先使用 mDNS 公告端口 |
 | audi_mib3 | true | true | false | mDNS 优先，兼容晚到的端点 |
 | volkswagen_mib | false | true | true | 在当前目标 Wi-Fi 广播，等待本轮 ctrl 邀请 |

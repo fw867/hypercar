@@ -94,7 +94,8 @@ internal class WifiIap2Protocol(
         else -> null
     }
     private val engine = Iap2LinkEngine(reliableTransport = true, declaredWindow = 32, socketWriteFeedback = socketWriteFeedback,
-        acceptWifiSynAckConfirmation = synAckConfirmationLabel != null)
+        acceptWifiSynAckConfirmation = synAckConfirmationLabel != null,
+        id9Wifi = deviceUuidProfileId.ifEmpty { profileId } == HeadUnitProfiles.BMW_ID9.id)
     private var parser = Iap2Csm.Parser()
     private val media = Iap2MediaSession(log, keyWithRegistration = ::forwardMediaKey)
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, initializeArtworkWithEmptyFile = true,
@@ -313,7 +314,8 @@ internal class WifiIap2Protocol(
             subscriptions.reset()
             navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
             phase = "LINK"
-            awaitingFreshSyn = true
+            // Replacing an unconfirmed offer must not extend the initial handshake indefinitely.
+            awaitingFreshSyn = trigger != Iap2LinkEngine.SYN_REPLACEMENT
             nextWaitLog = 0
             retriedCertificate = false
             seen.clear()

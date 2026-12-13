@@ -304,7 +304,8 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     // 从系统设置页返回（用户手动开权限/自启动/电池）后刷新清单
     val lifecycleOwner = LocalLifecycleOwner.current
     var startup by remember { mutableStateOf(StartupRequirements.read(context)) }
-    LaunchedEffect(lifecycleOwner, permVersion, SettingsRevision.value) {
+    val shizukuState by io.github.hypercar.shizuku.ShizukuTools.status.collectAsStateWithLifecycle()
+    LaunchedEffect(lifecycleOwner, permVersion, SettingsRevision.value, shizukuState) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
                 startup = withContext(Dispatchers.IO) { StartupRequirements.read(context) }
@@ -323,6 +324,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                io.github.hypercar.shizuku.ShizukuTools.refresh(context)
                 permVersion++
                 resumedOnce = true
             }

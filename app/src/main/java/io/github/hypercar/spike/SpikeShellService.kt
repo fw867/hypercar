@@ -327,6 +327,24 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         } finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 
+    private fun wechatWindow(caller: String, answer: Boolean, guard: IWechatClickGuard?): Boolean {
+        val context = appContext ?: return false
+        val uid = android.os.Binder.getCallingUid()
+        if (uid != context.applicationInfo.uid || uid !in 10000..99999 ||
+            Process.myUid() != 2000 || !acceptsCallAudio()) return false
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            WechatVoiceWindow.inspect(caller, answer, guard)
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    override fun findWechatVoiceWindow(caller: String) = wechatWindow(caller, false, null)
+
+    override fun clickWechatVoiceButton(caller: String, answer: Boolean, guard: IWechatClickGuard) =
+        wechatWindow(caller, answer, guard)
+
     override fun setWechatIncoming(owner: IBinder, incoming: Boolean) {
         if (acceptsCallAudio() && android.os.Binder.getCallingUid() == appContext?.applicationInfo?.uid)
             splitPlaybackAudio.setWechatIncoming(owner, incoming)
@@ -667,15 +685,18 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
 
     override fun readDisplayImePolicy(displayId: Int): String = ShellDisplayWindow.readIme(displayId)
 
-    override fun observeCarWithMap() = observeNativeMap(io.github.hypercar.session.CarWithSourceProvider.Xiaomi)
-    override fun observeCarPlusMap() = observeNativeMap(io.github.hypercar.session.CarWithSourceProvider.Oppo)
+    override fun observeCarWithMap() = observeNativeMap(io.github.hypercar.session.CarWithSourceProvider.Xiaomi.packageName)
+    override fun observeCarPlusMap() = observeNativeMap(io.github.hypercar.session.CarWithSourceProvider.Oppo.packageName)
 
-    private fun observeNativeMap(provider: io.github.hypercar.session.CarWithSourceProvider): Array<String>? {
+    override fun observeSystemCarLifeMap(ownerPackage: String): Array<String>? =
+        if (ownerPackage in io.github.hypercar.session.StartupRequirements.SYSTEM_MAP_PACKAGES) observeNativeMap(ownerPackage) else null
+
+    private fun observeNativeMap(owner: String): Array<String>? {
         val ctx = appContext ?: return null
         if (android.os.Binder.getCallingUid() != ctx.applicationInfo.uid ||
             android.os.Process.myUid() !in listOf(0, 2000)) return null
         val token = android.os.Binder.clearCallingIdentity()
-        return try { ShellCarWithMap.observe(ctx, provider) } catch (_: Exception) { null }
+        return try { ShellCarWithMap.observe(ctx, owner) } catch (_: Exception) { null }
         catch (_: LinkageError) { null }
         finally { android.os.Binder.restoreCallingIdentity(token) }
     }
@@ -693,7 +714,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             try {
                 ShellInstrumentMap.capture(ctx, source.id, source.width, source.height, areaWidth, areaHeight,
                     fillBackground, cropLeft, memory,
-                    allowUnfocusedMap = true) {
+                    source = source) {
                     owner.isBinderAlive && ShellCarWithMap.matches(ctx, source)
                 }
             } catch (_: Exception) { null }

@@ -1,6 +1,7 @@
 package io.github.hypercar.core
 
 import io.github.hypercar.session.CarWithSourceProvider
+import io.github.hypercar.session.StartupRequirements
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.StampedLock
 
@@ -8,28 +9,41 @@ import java.util.concurrent.locks.StampedLock
 internal data class CarWithMapIdentity(
     val id: Int, val uniqueId: String, val name: String, val ownerUid: Int,
     val ownerPackage: String, val type: Int, val width: Int, val height: Int,
+    val windowToken: String? = null,
 ) {
     val xiaomiParent get() = ownerPackage == CarWithSourceProvider.Xiaomi.packageName && name == ownerPackage
+    val carPlusOwner get() = isCarPlusOwner(ownerPackage)
     fun wire() = arrayOf(id.toString(), uniqueId, name, ownerUid.toString(), ownerPackage,
-        type.toString(), width.toString(), height.toString())
+        type.toString(), width.toString(), height.toString()).let { fields ->
+            if (windowToken == null) fields else fields + windowToken
+        }
     companion object {
-        fun parse(fields: Array<String>?): CarWithMapIdentity? {
-            if (fields == null || fields.size != 8) return null
+        private val token = Regex("[0-9a-fA-F]{1,16}")
+        private fun isCarPlusOwner(pkg: String) = pkg == "android" || pkg == "com.autonavi.minimap" ||
+            pkg.startsWith("com.oplus.") || pkg.startsWith("com.coloros.")
+
+        fun parse(fields: Array<String>?, discoveringCarPlus: Boolean = false): CarWithMapIdentity? {
+            if (fields == null || fields.size !in 8..9) return null
+            val window = fields.getOrNull(8)
+            // A delegated Car+ display is only a candidate until the shell binds a visible UCar window.
+            val carPlus = isCarPlusOwner(fields[4]) && (discoveringCarPlus || window != null)
+            if (window != null && (!carPlus && fields[4] !in StartupRequirements.SYSTEM_MAP_PACKAGES || !token.matches(window))) return null
             val id = fields[0].toIntOrNull() ?: return null
             val uid = fields[3].toIntOrNull() ?: return null
             val type = fields[5].toIntOrNull() ?: return null
             val w = fields[6].toIntOrNull() ?: return null
             val h = fields[7].toIntOrNull() ?: return null
-            // Do not assume a fixed Car+ display name. The shell also verifies the unique
+            // Car+ and system CarLife+ display names vary. The shell also verifies the unique
             // owner UID and the AMap UCar window before and after each filtered read.
             val validName = when (fields[4]) {
                 CarWithSourceProvider.Xiaomi.packageName -> fields[2] == "com.xiaomi.ucar.minimap" || fields[2] == fields[4]
-                CarWithSourceProvider.Oppo.packageName -> fields[2].isNotBlank()
-                else -> false
+                CarWithSourceProvider.Oppo.packageName, in StartupRequirements.SYSTEM_MAP_PACKAGES -> fields[2].isNotBlank()
+                else -> carPlus && fields[2].isNotBlank()
             }
-            if (id <= 0 || fields[1].isBlank() || !validName || uid < 10000 || type != 5 ||
+            if (id <= 0 || fields[1].isBlank() || !validName || uid < 0 ||
+                uid < 10000 && !(carPlus && uid == 1000) || type != 5 ||
                 w !in 1..16384 || h !in 1..16384) return null
-            return CarWithMapIdentity(id, fields[1], fields[2], uid, fields[4], type, w, h)
+            return CarWithMapIdentity(id, fields[1], fields[2], uid, fields[4], type, w, h, window)
         }
     }
 }
@@ -38,15 +52,23 @@ internal data class CarWithMapObservation(
     val source: CarWithMapIdentity?, val focused: Boolean?, val parentId: String?,
 ) {
     companion object {
-        fun parse(fields: Array<String>?, provider: CarWithSourceProvider = CarWithSourceProvider.Xiaomi): CarWithMapObservation {
-            if (provider == CarWithSourceProvider.Xiaomi && fields?.size == 2 && fields[0] == "focused" && fields[1].isNotBlank())
+        fun parse(fields: Array<String>?, owner: String = CarWithSourceProvider.Xiaomi.packageName): CarWithMapObservation {
+            if (owner == CarWithSourceProvider.Xiaomi.packageName && fields?.size == 2 && fields[0] == "focused" && fields[1].isNotBlank())
                 return CarWithMapObservation(null, true, fields[1])
             if (fields?.size == 2 && fields[0] == "away") return CarWithMapObservation(null, false, null)
-            // Older shell services return just the capture identity.
-            val source = CarWithMapIdentity.parse(if (fields?.size == 9) fields.copyOfRange(0, 8) else fields)
-                ?.takeIf { it.ownerPackage == provider.packageName }
-            val parent = source?.takeIf { it.xiaomiParent || provider == CarWithSourceProvider.Oppo }?.uniqueId
-            val focused = when (fields?.takeIf { it.size == 1 || it.size == 9 }?.last()) {
+            // Both Car+ ownership modes and system CarLife+ bind to a specific UCar window.
+            val system = owner in StartupRequirements.SYSTEM_MAP_PACKAGES
+            val trackedCarPlus = owner == CarWithSourceProvider.Oppo.packageName
+            val identitySize = if (system || trackedCarPlus) 9 else 8
+            val hasFocus = fields?.size == identitySize + 1
+            val identity = if (hasFocus) fields?.copyOfRange(0, identitySize) else fields
+            val source = CarWithMapIdentity.parse(identity)
+                ?.takeIf {
+                    if (trackedCarPlus) hasFocus && it.carPlusOwner && it.windowToken != null
+                    else it.ownerPackage == owner && (!system || hasFocus && it.windowToken != null)
+                }
+            val parent = source?.takeIf { it.xiaomiParent || owner != CarWithSourceProvider.Xiaomi.packageName }?.uniqueId
+            val focused = when (fields?.takeIf { it.size == 1 || hasFocus }?.last()) {
                 "focused" -> true.takeIf { parent != null }
                 "away" -> false
                 else -> null
@@ -77,24 +99,59 @@ internal class CarWithForegroundEntry {
     }
 }
 
-internal class CarWithMapBindingState<T : Any> {
-    class Binding<T : Any>(val source: CarWithMapIdentity, val service: T) {
-        val generation = generations.incrementAndGet()
+/** Only one current observation. A retired Binder call may still occupy the other worker. */
+internal class CarWithMapProbes {
+    private val outstanding = mutableSetOf<Long>()
+    private var current: Long? = null
+
+    @Synchronized fun available() = current == null && outstanding.size < 2
+    @Synchronized fun start(id: Long): Boolean {
+        if (!available() || !outstanding.add(id)) return false
+        current = id
+        return true
     }
+    @Synchronized fun retire(id: Long? = null) {
+        if (id == null || current == id) current = null
+    }
+    @Synchronized fun finish(id: Long) {
+        outstanding.remove(id)
+        retire(id)
+    }
+}
+
+internal class CarWithMapBindingState<T : Any> {
+    class Binding<T : Any>(val source: CarWithMapIdentity, val service: T, val access: Any,
+                           val generation: Long = generations.incrementAndGet())
     private val lock = StampedLock()
     @Volatile var current: Binding<T>? = null
         private set
-    fun update(source: CarWithMapIdentity, service: T): Binding<T> {
+    fun update(source: CarWithMapIdentity, service: T, access: Any = service): Binding<T> {
         val stamp = lock.writeLock()
         try {
-            return current?.takeIf { it.source == source && it.service === service }
-                ?: Binding(source, service).also { current = it }
+            return current?.takeIf { it.source == source && it.service === service && it.access === access }
+                ?: Binding(source, service, access).also { current = it }
         } finally { lock.unlockWrite(stamp) }
     }
-    fun clear() {
+    // A new encoder can open the same display after stopUI. Keep the advertised
+    // card number but fence late capture failures and write permits from its predecessor.
+    fun forEncoder(expected: Binding<T>): Binding<T>? {
         val stamp = lock.writeLock()
-        try { current = null } finally { lock.unlockWrite(stamp) }
+        try {
+            if (current !== expected) return null
+            return Binding(expected.source, expected.service, expected.access, expected.generation).also { current = it }
+        } finally { lock.unlockWrite(stamp) }
     }
+
+    fun clearIfCurrent(expected: Binding<T>? = null): Boolean {
+        val stamp = lock.writeLock()
+        try {
+            if (expected != null && current !== expected) return false
+            current = null
+            return true
+        } finally { lock.unlockWrite(stamp) }
+    }
+
+    fun clear() { clearIfCurrent() }
     fun isCurrent(binding: Binding<T>) = current === binding
     fun acquireWrite(binding: Binding<T>): Long {
         val stamp = lock.tryReadLock()

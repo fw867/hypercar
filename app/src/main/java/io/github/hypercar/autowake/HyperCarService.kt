@@ -138,18 +138,21 @@ class HyperCarService : Service() {
         identityOnly = requestedIdentity && paused
         if (automatic && autoEnabled && !identityOnly && !io.github.hypercar.session.HyperCarRepo.hasCurrentSession) {
             val readiness = io.github.hypercar.session.StartupRequirements.read(this)
-            if (readiness.automaticStandbyIssues.isNotEmpty()) {
+            val pendingWake = readiness.waitingOnlyForShizuku && serviceStart?.source != null
+            val keepListener = readiness.waitingForStandbyGrant && HyperCarRepo.hasStandbyListener &&
+                (intent == null || intent.action == ACTION_LISTEN)
+            if (!pendingWake && !keepListener && readiness.automaticStandbyIssues.isNotEmpty()) {
                 // A sticky restart may restore standby, but it has no original request to authorize a preference write.
                 if (serviceStart != null && !HyperCarRepo.isCarPlayServiceStartCurrent(serviceStart, automatic)) {
                     return ignoreServiceStart(startId)
                 }
-                if (readiness.bluetoothEnabled && serviceStart != null) {
+                if (readiness.bluetoothEnabled && !readiness.waitingForStandbyGrant && serviceStart != null) {
                     HyperCarRepo.disableAutoConnectAfterServiceCheck(this, serviceStart)
                 }
                 leaveForeground()
                 releaseLocks()
                 isRunning = false
-                stopSelf()
+                stopSelfResult(startId)
                 return START_NOT_STICKY
             }
         }
@@ -285,8 +288,11 @@ class HyperCarService : Service() {
 
     private suspend fun watchHeartbeat(owner: Long, generation: Any, scheduler: String) = ProjectionHeartbeat.monitor { gap ->
         serviceScope.launch(Dispatchers.IO) {
+            if (!projectionCurrent(owner, generation)) return@launch
+            val state = if (HyperCarRepo.logRecording)
+                io.github.hypercar.session.AudioScheduling.backgroundState(this@HyperCarService) else ""
             if (projectionCurrent(owner, generation))
-                HyperCarRepo.log("FREEZE: engine=$owner scheduler=$scheduler elapsed_gap_ms=${gap.elapsedMs} uptime_gap_ms=${gap.uptimeMs} suspend_ms=${gap.suspendMs}")
+                HyperCarRepo.log("FREEZE: engine=$owner scheduler=$scheduler elapsed_gap_ms=${gap.elapsedMs} uptime_gap_ms=${gap.uptimeMs} suspend_ms=${gap.suspendMs} $state")
         }
     }
 

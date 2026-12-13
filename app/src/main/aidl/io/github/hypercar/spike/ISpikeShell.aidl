@@ -11,6 +11,7 @@ import io.github.hypercar.spike.IMapCardTouchAdmission;
 import io.github.hypercar.spike.IPlaybackMediaRefreshAdmission;
 
 import io.github.hypercar.spike.IWechatAudioOffer;
+import io.github.hypercar.spike.IWechatClickGuard;
 
 interface ISpikeShell {
     /** 返回 "OK id=<n> flags=0x<hex>" 或 "ERR ..."。 */
@@ -91,6 +92,7 @@ interface ISpikeShell {
     boolean attachHost(IBinder host);
     /** Capture identity plus main-page status, status alone, or ["focused", parentUniqueId] for focus without pixels. */
     String[] observeCarWithMap();
+    /** [width, height] on success, null for a missed sample, [] for a retired CarLife+ window. */
     int[] captureCarWithMap(IBinder owner, in String[] identity,
                            int areaWidth, int areaHeight, boolean fillBackground, int cropLeft, in SharedMemory pixels);
     /** Media pipe includes a byte count and CLOCK_MONOTONIC sample timestamp per block. */
@@ -115,4 +117,7 @@ interface ISpikeShell {
     String[] observeCarPlusMap();
     ParcelFileDescriptor[] startWechatSplitCapture(IBinder owner, int navigationUid, int wechatUid, IWechatAudioOffer offer);
     void setWechatIncoming(IBinder owner, boolean incoming);
+    boolean findWechatVoiceWindow(String caller);
+    boolean clickWechatVoiceButton(String caller, boolean answer, IWechatClickGuard guard);
+    String[] observeSystemCarLifeMap(String ownerPackage);
 }

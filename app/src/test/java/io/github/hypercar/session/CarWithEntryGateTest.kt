@@ -7,6 +7,160 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWithEntryGateTest {
+    @Test fun instrumentMapIsBoundToTheAuthorizedAttemptAndNotItsSuccessor() {
+        val gate = CarWithEntryGate {}
+        val owner = "com.baidu.carlife.vivo"
+        gate.begin(10, mapOwner = owner)
+        assertEquals(owner, gate.mapOwner(10, enabled = true))
+        assertNull(gate.mapOwner(10, enabled = false))
+        gate.begin(11, CarWithSourceProvider.Xiaomi)
+        assertNull(gate.mapOwner(10, enabled = true))
+        assertNull(gate.mapOwner(11, enabled = true))
+        gate.begin(12, CarWithSourceProvider.Xiaomi, "com.miui.carlink")
+        gate.retire(11)
+        assertEquals("com.miui.carlink", gate.mapOwner(12, enabled = true))
+        assertNull(gate.mapOwner(12, enabled = false))
+        gate.retire(12)
+        assertNull(gate.mapOwner(12, enabled = true))
+    }
+
+    @Test fun lossDuringNegotiationCannotRestoreAnEarlierMapGrant() {
+        val gate = CarWithEntryGate {}
+        val broker = Any()
+        val owner = "com.baidu.carlife.vivo"
+        gate.begin(1, mapOwner = owner)
+        val first = requireNotNull(gate.mapAccess(1, true) { broker })
+        assertSame(first, gate.mapAccess(1, true) { broker })
+        assertNull(gate.mapAccess(1, true) { null })
+        val restored = requireNotNull(gate.mapAccess(1, true) { broker })
+        assertNotSame(first, restored)
+        assertNotSame(restored, gate.mapAccess(1, true) { Any() })
+        assertNull(gate.mapAccess(1, false) { broker })
+        gate.begin(2, mapOwner = owner)
+        val next = requireNotNull(gate.mapAccess(2, true) { broker })
+        assertNull(gate.mapAccess(1, false) { null })
+        assertSame(next, gate.mapAccess(2, true) { broker })
+        gate.begin(3)
+        assertNull(gate.mapAccess(3, true) { broker })
+    }
+
+    @Test fun timeoutRegrantAndBrokerRestartRecoverTheSameAttemptWithFreshAccess() {
+        var broker = Any()
+        var now = 0L
+        var slow = true
+        val auth = io.github.hypercar.shizuku.ShizukuAuthorization(java.util.concurrent.Executor { it.run() },
+            { broker }, { if (slow) now += 500_000_000L; true }, nanoTime = { now })
+        val gate = CarWithEntryGate {}
+        gate.begin(1, mapOwner = CarLifeSourcePolicy.instrumentMapCandidate("carwith", CarWithSourceProvider.Xiaomi, null, true))
+        fun verify() = auth.verifyGrant()?.let { grant ->
+            gate.mapAccess(1, true, grant.revision) { grant.binder.takeIf { grant === auth.currentGrant } }
+        }
+        assertNull(verify())
+        now += 500_000_000L
+        slow = false
+        val first = requireNotNull(verify())
+        assertSame(first, verify())
+        slow = true
+        assertNull(verify())
+        assertNull(auth.currentGrant)
+        now += 500_000_000L
+        slow = false
+        val restored = requireNotNull(verify())
+        assertNotSame(first, restored)
+        broker = Any()
+        assertNull(auth.currentGrant)
+        val restarted = requireNotNull(verify())
+        assertNotSame(restored, restarted)
+        assertSame(broker, restarted.broker)
+        assertNull(gate.mapAccess(1, true, restored.permissionRevision) { restored.broker })
+        assertSame(restarted, verify())
+    }
+
+    @Test fun lateArrivalWithOldRevisionCannotClearTheReboundMap() {
+        val gate = CarWithEntryGate {}
+        val broker = Any()
+        gate.begin(1, mapOwner = "com.miui.carlink")
+        val old = requireNotNull(gate.mapAccess(1, true, 3) { broker })
+        val live = requireNotNull(gate.mapAccess(1, true, 4) { broker })
+        assertNotSame(old, live)
+        assertNull(gate.mapAccess(1, true, 3) { null })
+        assertNull(gate.mapAccess(1, true, 3) { broker })
+        assertSame(live, gate.cachedMapAccess(1, true, 4, broker))
+        assertSame(live, gate.mapAccess(1, true, 4) { broker })
+    }
+
+    @Test fun latePermissionChecksCannotChangeTheRestoredGrant() {
+        val gate = CarWithEntryGate {}
+        val broker = Any()
+        gate.begin(1, mapOwner = "com.baidu.carlife.vivo")
+        val first = requireNotNull(gate.mapAccess(1, true) { broker })
+        lateinit var restored: CarWithEntryGate.MapAccess
+        fun delayedResult(): Any? {
+            assertNull(gate.mapAccess(1, true) { null })
+            restored = requireNotNull(gate.mapAccess(1, true) { broker })
+            return null
+        }
+        assertNull(gate.mapAccess(1, true) { delayedResult() })
+        assertNotSame(first, restored)
+        assertSame(restored, gate.mapAccess(1, true) { broker })
+    }
+
+    @Test fun initialOfferAndObserverMayConfirmTheSameGrantInEitherOrder() {
+        val gate = CarWithEntryGate {}
+        val broker = Any()
+        gate.begin(1, mapOwner = "com.miui.carlink")
+        lateinit var observed: CarWithEntryGate.MapAccess
+        val offer = gate.mapAccess(1, true) {
+            observed = requireNotNull(gate.mapAccess(1, true) { broker })
+            broker
+        }
+        assertSame(observed, offer)
+        gate.begin(2, mapOwner = "com.miui.carlink")
+        assertNull(gate.mapAccess(2, true) {
+            gate.mapAccess(2, true) { null }
+            observed = requireNotNull(gate.mapAccess(2, true) { broker })
+            broker
+        })
+        assertSame(observed, gate.cachedMapAccess(2, true, 0, broker))
+    }
+
+    @Test fun overlappingSuccessfulChecksKeepTheSameGrantButNeverBridgeARevocation() {
+        val gate = CarWithEntryGate {}
+        val broker = Any()
+        gate.begin(1, mapOwner = "com.miui.carlink")
+        val current = requireNotNull(gate.mapAccess(1, true) { broker })
+        assertSame(current, gate.mapAccess(1, true) {
+            assertSame(current, gate.mapAccess(1, true) { broker })
+            broker
+        })
+        assertNull(gate.mapAccess(1, true) {
+            gate.mapAccess(1, true) { null }
+            assertNotSame(current, gate.mapAccess(1, true) { broker })
+            broker
+        })
+        assertNotSame(current, gate.cachedMapAccess(1, true, 0, broker))
+    }
+
+    @Test fun localReadsNeverPollShizukuOrReviveGrantsAfterAPermissionRequest() {
+        val gate = CarWithEntryGate {}
+        val broker = Any()
+        gate.begin(1, mapOwner = "com.miui.carlink")
+        var calls = 0
+        val first = requireNotNull(gate.mapAccess(1, true, 1) { calls++; broker })
+        repeat(10000) { assertSame(first, gate.cachedMapAccess(1, true, 1, broker)) }
+        assertEquals(1, calls)
+        assertNull(gate.cachedMapAccess(1, true, 1, Any()))
+        assertNull(gate.cachedMapAccess(1, true, 2, broker))
+        val fresh = requireNotNull(gate.mapAccess(1, true, 2) { broker })
+        assertNotSame(first, fresh)
+        assertNull(gate.mapAccess(1, true, 2) {
+            gate.mapAccess(1, true, 2) { null }
+            broker
+        })
+        assertNull(gate.cachedMapAccess(1, true, 2, broker))
+        assertNull(gate.mapAccess(1, false) { error("disabled map must not call Shizuku") })
+    }
+
     @Test fun fallbackRechecksAdmissionAfterTheSourceRecovers() = runBlocking {
         val gate = CarWithEntryGate {}
         gate.begin(41)

@@ -451,9 +451,9 @@ impl ScreenSender {
 
     fn observe_owner(&mut self) -> bool {
         let owned = self.ownership.as_ref().map(|v| v.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(true)
-            && self.resource_grant.as_ref().map(|(modes,revision)|modes.lock().can_restore_screen(*revision)).unwrap_or(true);
+            && self.resource_grant.as_ref().map(|(modes,revision)|modes.lock().can_write_main(*revision)).unwrap_or(true);
         if self.last_owner != Some(owned) {
-            self.video_log(format_args!("screen gate phone_owned={owned} written_frames={} source_units={} (local arbitration; not receiver display confirmation)", self.frames, self.source_frames));
+            self.video_log(format_args!("screen gate video_allowed={owned} written_frames={} source_units={} (local arbitration; not receiver display confirmation)", self.frames, self.source_frames));
             self.last_owner = Some(owned);
             if !owned {
                 self.publish_main_video_ready(false);
@@ -466,7 +466,7 @@ impl ScreenSender {
     pub fn diagnostics(&self) -> String {
         self.sample_tcp();
         let age = |t: Option<tokio::time::Instant>| t.map(|v| v.elapsed().as_millis() as i64).unwrap_or(-1);
-        format!("source_units={} skipped_owner={} skipped_sync={} tcp_written_frames={} tcp_written_bytes={} payload_bytes={} written_idrs={} config={} waiting_idr={} phone_owned={:?} source_age_ms={} write_age_ms={} {} receiver_display=unknown",
+        format!("source_units={} skipped_owner={} skipped_sync={} tcp_written_frames={} tcp_written_bytes={} payload_bytes={} written_idrs={} config={} waiting_idr={} video_allowed={:?} source_age_ms={} write_age_ms={} {} receiver_display=unknown",
             self.source_frames, self.ownership_skips, self.sync_skips, self.frames, self.wire_bytes,
             self.bytes, self.written_idrs, self.config_sent, self.waiting_idr, self.last_owner,
             age(self.last_source), age(self.last_write), self.keepalive_summary())
@@ -636,7 +636,7 @@ impl ScreenSender {
             .zip(self.connection_id()).and_then(|(signal, connection_id)| {
                 let modes = signal.modes.lock();
                 let revision = self.resource_grant.as_ref().map_or_else(|| modes.screen_grant_generation(), |(_, rev)| *rev);
-                modes.can_restore_screen(revision).then_some(crate::screen_session::GrantedTransport { revision, connection_id })
+                modes.can_write_main(revision).then_some(crate::screen_session::GrantedTransport { revision, connection_id })
             });
         let cutoff = self.keyframe_trace.as_ref().map_or(0, |t| t.watermark());
         let nals = if owned || cutoff != 0 { annexb_nals(annexb) } else { Vec::new() };

@@ -441,6 +441,15 @@ object SettingsStore {
         get() = p().getBoolean("car_ringtone", true)
         set(value) = p().edit().putBoolean("car_ringtone", value).apply()
 
+    // Existing CarWith/Car+ users keep automatic map output. System CarLife+ is opt-in.
+    var carWithInstrumentMap: Boolean
+        get() = p().getBoolean("carwith_instrument_map", true)
+        set(value) = p().edit().putBoolean("carwith_instrument_map", value).apply()
+
+    var systemCarLifeInstrumentMap: Boolean
+        get() = p().getBoolean("system_carlife_instrument_map", false)
+        set(value) = p().edit().putBoolean("system_carlife_instrument_map", value).apply()
+
     var systemCarLifeCallAudio: Boolean
         get() = p().getBoolean("system_carlife_call_audio", false)
         set(value) = p().edit().putBoolean("system_carlife_call_audio", value).apply()

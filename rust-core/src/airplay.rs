@@ -718,11 +718,12 @@ async fn negotiate_connection(
         .open_tcp(&p.car_ip, event_port, 5_000)
         .ok_or_else(|| format!("事件通道连接失败 {}:{event_port}", p.car_ip))?;
     let (ev_r, ev_w) = event_stream.into_split();
-    let initial_modes = if let Some(initial) = id9_modes {
+    let mut initial_modes = if let Some(initial) = id9_modes {
         initial
     } else if p.mbux_screen_bootstrap {
         crate::modes::Modes::from_info_with_audio_policy(&info, p.enable_audio, false, true)
     } else { crate::modes::Modes::from_info(&info, p.enable_audio, box_bootstrap) };
+    initial_modes.prepare_m2pro_video(m2pro_handoff && p.screen_resource_lifecycle);
     let modes = Arc::new(Mutex::new(initial_modes));
     channel.bind_modes(modes.clone());
     if local_focus && disp_w > 0 && disp_h > 0 && root.get("enabledFeatures").and_then(Value::as_array)
@@ -785,7 +786,7 @@ async fn negotiate_connection(
             crate::emit_receiver_audio_take(taken);
         }
         let screen_owned = modes.screen_owned();
-        reply_owner.store(screen_owned, std::sync::atomic::Ordering::Release);
+        reply_owner.store(modes.main_video_allowed(), std::sync::atomic::Ordering::Release);
         reply_buffered.publish_with_gate(&reply_audio, modes.audio_can_send());
         if let (true, Some(reply)) = (observe_audio_return, response.as_ref()) {
             stage_receiver_audio_return(message, &modes, reply);
@@ -6558,6 +6559,9 @@ fn spawn_event_dispatcher(
                         continue;
                     }
                     emit_log("EVENT: 车机请求关键帧 forceKeyFrame → requestSyncFrame");
+                    if let Some(session) = &screen_lifecycle {
+                        session.on_main_keyframe_request(&modes, msg.received_at);
+                    }
                     crate::screen::observe_receiver_keyframe_request(&pipeline, control.trace_id(), "forceKeyFrame");
                     crate::emit_force_keyframe();
                 }

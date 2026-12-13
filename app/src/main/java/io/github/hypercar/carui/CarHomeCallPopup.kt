@@ -67,7 +67,7 @@ internal fun CarHomeCallPopup(home: CarHomeWindow, modifier: Modifier = Modifier
                                 ),
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(action.color),
                                     contentColor = Color.White),
-                            ) { Text(carString(action.labelRes)) }
+                            ) { Text(carString(popup.actionLabel(action))) }
                         }
                     }
                 }

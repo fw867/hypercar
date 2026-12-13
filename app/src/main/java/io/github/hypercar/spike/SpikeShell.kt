@@ -106,6 +106,12 @@ object SpikeShell {
         service?.startTimedAudioCapture(owner, navigationUid)
     internal fun startWechatSplitCapture(owner: IBinder, navUid: Int, wxUid: Int, offer: IWechatAudioOffer) =
         requestOutputJournal()?.startWechatSplitCapture(owner, navUid, wxUid, offer)
+    internal fun findWechatVoiceWindow(caller: String): Boolean =
+        currentBinding()?.service?.findWechatVoiceWindow(caller) == true
+
+    internal fun clickWechatVoiceButton(caller: String, answer: Boolean, guard: IWechatClickGuard) =
+        currentBinding()?.service?.clickWechatVoiceButton(caller, answer, guard) == true
+
     internal fun setWechatIncoming(owner: IBinder, incoming: Boolean) {
         service?.setWechatIncoming(owner, incoming)
     }
@@ -233,17 +239,25 @@ object SpikeShell {
         }
     }
 
-    internal fun observeCarWithMap(expected: IBinder, carPlus: Boolean): Array<String>? {
+    internal fun observeCarWithMap(expected: IBinder, owner: String): Array<String>? {
         val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
-        return runCatching { if (carPlus) bound.observeCarPlusMap() else bound.observeCarWithMap() }.getOrNull()
-            .takeIf { userServiceBinder === expected }
+        return runCatching {
+            when (owner) {
+                io.github.hypercar.session.CarWithSourceProvider.Xiaomi.packageName -> bound.observeCarWithMap()
+                io.github.hypercar.session.CarWithSourceProvider.Oppo.packageName -> bound.observeCarPlusMap()
+                else -> bound.observeSystemCarLifeMap(owner)
+            }
+        }.getOrNull().takeIf { userServiceBinder === expected }
     }
 
-    internal fun captureCarWithMap(expected: IBinder, source: CarWithMapIdentity, plan: InstrumentMapCapture): android.graphics.Bitmap? {
+    internal fun captureCarWithMap(expected: IBinder, source: CarWithMapIdentity, plan: InstrumentMapCapture,
+        onWindowLost: () -> Unit): android.graphics.Bitmap? {
         val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
         val image = readMapPixels(plan) { memory ->
             bound.captureCarWithMap(processHost, source.wire(), plan.areaWidth, plan.areaHeight,
-                plan.fillBackground, plan.left, memory)
+                plan.fillBackground, plan.left, memory).also { size ->
+                if (source.windowToken != null && size?.isEmpty() == true && userServiceBinder === expected) onWindowLost()
+            }
         } ?: return null
         if (userServiceBinder === expected) return image
         image.recycle()
@@ -270,12 +284,14 @@ object SpikeShell {
     }
 
     /** 绑定（幂等）。返回人话结果，写进 spike 报告。 */
-    suspend fun connect(context: Context): String {
+    suspend fun connect(context: Context, current: () -> Boolean = { true }): String {
         return bindMutex.withLock {
+            if (!current()) return@withLock "expired"
             if (confirmCurrentHost(::currentBinding) { confirmHost(it.service, 750) }) {
                 requestOutputJournal()
                 return@withLock "已连接"
             }
+            if (!current()) return@withLock "expired"
             disconnect()
             isBinding = true
             try {
@@ -284,6 +300,7 @@ object SpikeShell {
                 // The idle process can reject transactions just before Shizuku sees its death.
                 disconnect()
                 delay(800)
+                if (!current()) return@withLock "expired"
                 connectUnlocked(context)
             } catch (cancelled: CancellationException) {
                 disconnect()

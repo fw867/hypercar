@@ -80,6 +80,7 @@
         <package android:name="com.vivo.carlauncher" />
         <package android:name="com.vivo.car.networking" />
         <package android:name="com.baidu.carlife.vivo" />
+        <package android:name="com.baidu.carlife.xiaomi" />
         <package android:name="com.android.incallui" />
         <package android:name="com.samsung.android.carlink" />
         <package android:name="com.samsung.android.smartcarlink" />

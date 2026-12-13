@@ -4,6 +4,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWithNavigationTest {
+    @Test fun lateResetCannotInvalidateTheNextEnginesInstrumentBinding() {
+        val state = CarWithNavigationState()
+        val old = state.begin()
+        assertTrue(state.accepts(old))
+        val current = state.begin()
+        var cleared = 0
+        assertFalse(state.reset(old) { cleared++ })
+        assertEquals(0, cleared)
+        // A reset also retires a cruise map when there was no active guidance.
+        assertFalse(state.reset(current) { cleared++ })
+        assertEquals(1, cleared)
+    }
+
     @Test fun replayKeepsItsOriginalDeadlineWhileLiveGuidanceRemainsEventDriven() {
         val state = CarWithNavigationState()
         val cue = CarWithCueMapper.map(2, 7, 35, "测试路")!!

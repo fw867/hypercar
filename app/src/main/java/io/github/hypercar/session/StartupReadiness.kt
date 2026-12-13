@@ -32,6 +32,17 @@ data class StartupReadiness(
         if (overlayAllowed) emptyList() else listOf("允许悬浮窗权限，以便上车自动唤醒")
     val manualReady: Boolean get() = manualIssues.isEmpty()
     val automaticReady: Boolean get() = automaticIssues.isEmpty()
+    // A short ACL/companion wake can precede delivery of the Shizuku Binder.
+    // Only forward the wake; requestConnect still requires full readiness before starting.
+    val waitingOnlyForShizuku: Boolean get() = source == "car_ui" && !shizukuReady &&
+        copy(shizukuReady = true).automaticReady
+    val canForwardWake: Boolean get() = automaticReady || waitingOnlyForShizuku
+
+    // Keep a paired receiver's existing listener and endpoint through a permission
+    // refresh. This never grants a new connection or enables the setting.
+    val waitingForStandbyGrant: Boolean get() =
+        if (bluetoothEnabled) waitingOnlyForShizuku else copy(bluetoothEnabled = true).waitingOnlyForShizuku
+
     /** The standby listener can wait for the Bluetooth adapter to turn on. */
     val automaticStandbyIssues: List<String> get() =
         if (bluetoothEnabled) automaticIssues else copy(bluetoothEnabled = true).automaticIssues

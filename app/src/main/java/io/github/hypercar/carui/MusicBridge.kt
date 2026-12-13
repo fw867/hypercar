@@ -1,4 +1,4 @@
-﻿package io.github.hypercar.carui
+package io.github.hypercar.carui
 
 import android.content.ComponentName
 import android.content.Context
@@ -161,7 +161,12 @@ class MusicNotificationListener : NotificationListenerService() {
         if (connected !== this || !shouldListen()) return
         ensureAttached()
         notification?.let {
-            if (it.packageName == WechatCalls.PACKAGE) refreshWechatCall()
+            if (it.packageName == WechatCalls.PACKAGE) {
+                // Invalidate the displayed posting even if the replacement reused its key and timestamp.
+                val old = WechatCalls.notice.value?.popup
+                if (old?.id == it.key && old.notificationTime == it.postTime) WechatCalls.publish(null)
+                refreshWechatCall()
+            }
             if (it.key == dialerCall.value?.popup?.id) refreshDialerCall()
             MusicBridge.onNotificationChanged(it.packageName)
             io.github.hypercar.navigation.AmapNavigation.removed(it)
@@ -249,11 +254,25 @@ class MusicNotificationListener : NotificationListenerService() {
 
         internal fun dispatchCall(popup: CarCallPopup, action: CarCallAction, current: () -> Boolean) {
             val listener = connected ?: return
-            val expected = (if (popup.wechat) WechatCalls.notice.value else dialerCall.value)
-                ?.takeIf { it.popup == popup } ?: return
+            if (popup.wechat) {
+                val expected = WechatCalls.notice.value?.takeIf { it.matches(popup) } ?: return
+                fun selected() = connected === listener && shouldListen() && current() &&
+                    WechatCalls.notice.value === expected && listener.readWechatCall() == expected.raw && current()
+                main.post {
+                    if (!selected()) return@post
+                    if (popup.wechatWindowReady) WechatCalls.click(listener, popup, action, ::selected)
+                    else expected.dispatchOnce {
+                        val intent = expected.raw.intent(listener, action) ?: return@dispatchOnce false
+                        intent.send()
+                        true
+                    }
+                }
+                return
+            }
+            val expected = dialerCall.value?.takeIf { it.popup == popup } ?: return
             main.post {
                 if (connected !== listener || !shouldListen() || !current()) return@post
-                val latest = if (popup.wechat) listener.readWechatCall() else listener.readDialerCall()
+                val latest = listener.readDialerCall()
                 if (latest != null && latest == expected && current()) runCatching { latest.intent(listener, action)?.send() }
             }
         }

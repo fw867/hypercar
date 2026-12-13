@@ -13,15 +13,25 @@ internal object CarLifeSourcePolicy {
     fun allowsInstrumentMap(source: String, provider: CarWithSourceProvider?) =
         source == "carwith" && (provider == CarWithSourceProvider.Xiaomi || provider == CarWithSourceProvider.Oppo)
 
+    // Pin the provider at connection start. This alone never permits capture or a type-111 offer.
+    fun instrumentMapCandidate(source: String, provider: CarWithSourceProvider?, systemPackage: String?,
+                               enabled: Boolean): String? = when {
+        !enabled -> null
+        allowsInstrumentMap(source, provider) -> provider?.packageName
+        source == "system_carlife" -> systemPackage?.takeIf { it in StartupRequirements.SYSTEM_MAP_PACKAGES }
+        else -> null
+    }
+
     fun allowsLinkTrip(source: String) = isGateway(source)
     fun canPrepareBmwInbound(source: String, profile: HeadUnitProfile, peer: String?): Boolean =
         if (isGateway(source)) profile.id == HeadUnitProfiles.BMW_ID85.id && mac(peer) != null
         else profile.protocolProfileId.startsWith("bmw_")
 
-    fun allowsCallAudio(source: String, systemCallAudio: Boolean) =
-        source == "carwith" || source == "system_carlife" && systemCallAudio
+    fun allowsCallAudio(source: String, systemCallAudio: Boolean, shizukuReady: Boolean) =
+        source == "carwith" || source == "system_carlife" && systemCallAudio && shizukuReady
 
-    fun allowsSelfCallAudio(source: String, enabled: Boolean) = enabled && source == "car_ui"
+    fun allowsSelfCallAudio(source: String, enabled: Boolean, shizukuReady: Boolean) =
+        enabled && shizukuReady && source == "car_ui"
 
     fun shouldReopen(source: String, startup: Boolean) =
         source == "carwith" || source == "system_carlife" && startup

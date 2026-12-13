@@ -12,18 +12,23 @@ internal object CarWithNavigation {
     private var nextLogAt = 0L
 
     fun prepareConfig(json: String): String {
-        CarWithInstrumentMap.invalidate()
-        return JSONObject(json).put("carwith_navigation_token", HudSourceWrites.publish(state::begin))
+        val token = HudSourceWrites.publish {
+            CarWithInstrumentMap.invalidate()
+            state.begin()
+        }
+        return JSONObject(json).put("carwith_navigation_token", token)
             .put("carwith_navigation_enabled", HyperCarRepo.carWithHudNavigationAllowed).toString()
     }
 
-    fun clear() { CarWithInstrumentMap.invalidate(); HudSourceWrites.publish(state::clear) }
+    fun clear() = HudSourceWrites.publish {
+        CarWithInstrumentMap.invalidate()
+        state.clear()
+    }
 
     fun receive(sourceToken: Long, json: String) {
         if (!state.accepts(sourceToken)) return
         if (json == "{\"reset\":true}") {
-            CarWithInstrumentMap.invalidate()
-            if (HudSourceWrites.publish { state.reset(sourceToken) }) HyperCarRepo.log("HUD: CarWith route=source_reset")
+            if (HudSourceWrites.publish { state.reset(sourceToken, CarWithInstrumentMap::invalidate) }) HyperCarRepo.log("HUD: CarWith route=source_reset")
             return
         }
         val update = if (HyperCarRepo.carWithHudNavigationAllowed && json != "null") runCatching {

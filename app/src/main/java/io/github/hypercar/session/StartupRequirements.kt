@@ -16,6 +16,14 @@ object StartupRequirements {
         "com.samsung.android.smartcarlink", "com.baidu.carlife.samsung", "com.baidu.carlife.honor",
         "com.baidu.carlife", JoviCarLifeShortcut.ENGINE_PACKAGE)
 
+    // Capture discovery is independent of which package provides the settings shortcut.
+    internal val SYSTEM_MAP_PACKAGES = SYSTEM_CARLIFE_PACKAGES + "com.baidu.carlife.xiaomi"
+
+    @Suppress("DEPRECATION")
+    internal fun systemMapPackage(context: Context): String? = SYSTEM_MAP_PACKAGES.singleOrNull {
+        runCatching { context.packageManager.getApplicationInfo(it, 0).enabled }.getOrDefault(false)
+    }
+
     @Suppress("DEPRECATION")
     fun systemCarLifePackage(context: Context): String? = SYSTEM_CARLIFE_PACKAGES.firstOrNull {
         runCatching { context.packageManager.getApplicationInfo(it,0).enabled }.getOrDefault(false)

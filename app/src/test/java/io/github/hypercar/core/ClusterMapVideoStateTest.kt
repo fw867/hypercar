@@ -10,6 +10,43 @@ class ClusterMapVideoStateTest {
     private val idle = ClusterNavigationRoute.Status(0, false, null)
     private val turn = NavigationCue("右转", maneuver = 2, distanceMeters = 230)
 
+    @Test fun serviceRecoveryKeepsTheRoundButNeverAdvertisesOldPixelsAsReady() {
+        val state = ClusterMapVideoState()
+        val live = state.observe(idle, allowed = true, bound = true, blocked = false)
+        val first = live.nativeFields(11, 7L)
+        for (bound in listOf(true, false)) {
+            val snapshot = state.observe(idle, allowed = false, bound = bound, blocked = false,
+                gatewaySelected = true)
+            val waiting = snapshot.nativeFields(11, null)
+            assertEquals(first[0] shr 2, waiting[0] shr 2)
+            assertEquals(2L, waiting[0] and 3L)
+            assertEquals(0L, waiting[1])
+            assertEquals(1L, waiting[4])
+            assertEquals(0L, waiting[5])
+            val binding = snapshot.nativeFields(11, 8L)
+            assertEquals(8L, binding[5])
+            assertEquals(2L, binding[4])
+            assertArrayEquals(waiting.copyOf(4), binding.copyOf(4))
+            assertEquals(1L, snapshot.nativeFields(11, null)[4])
+            val replacement = snapshot.nativeFields(11, 9L)
+            assertEquals(9L, replacement[5])
+            assertEquals(0L, replacement[1])
+        }
+        val disabled = state.observe(idle, allowed = false, bound = false, blocked = false).nativeFields(0, null)
+        val blocked = state.observe(idle, allowed = false, bound = true, blocked = true, gatewaySelected = true)
+        assertFalse(blocked.ready || blocked.recoveringService)
+        val missing = state.observe(idle, allowed = true, bound = false, blocked = false, gatewaySelected = true)
+        assertFalse(missing.ready || missing.recoveringService)
+        assertEquals(0L, disabled[0] and 3L)
+        assertEquals(0L, disabled[4])
+        val restored = state.observe(idle, allowed = true, bound = true, blocked = false).nativeFields(12, 9L)
+        assertEquals(9L, restored[5])
+        assertEquals(first[0], restored[0])
+        assertEquals(3L, restored[0] and 3L)
+        assertEquals(12L, restored[1])
+        assertEquals(0L, restored[4])
+    }
+
     @Test fun reconnectWithoutAnEndEventDropsGuidanceButChangingPagesDoesNot() {
         val state = ClusterMapVideoState()
         val absent = ClusterRouteObservation(null, null, null)

@@ -2,31 +2,39 @@
 
 [简体中文](README.md) · **English**
 
-HyperCar connects an Android phone to a wireless CarPlay head unit or a Yadea instrument cluster. It sends maps, audio, and app screens to the vehicle and relays touch input. Wireless CarPlay supports three projection sources: the **HyperCar interface**, **Xiaomi CarWith**, and **system CarLife+**. All three sources can also project navigation to a Yadea cluster, with touch controls in the phone preview.
+HyperCar connects an Android phone to a wireless CarPlay head unit or a Yadea instrument cluster. Use the HyperCar interface or project your phone’s built-in car interface, including Xiaomi CarWith, OPPO or realme Car+, and system CarLife+.
 
 [Download APK](https://github.com/fw867/hypercar/releases/latest) · [Wiki guide (Chinese)](https://github.com/fw867/hypercar/wiki) · [User and developer docs (Chinese)](docs/README.md) · [Validation results](docs/VALIDATION.md) · [Report an issue](https://github.com/fw867/hypercar/issues)
 
+[Choose a source](#phone-requirements-and-projection-sources) · [Connect to CarPlay](#first-carplay-connection) · [Yadea setup](#yadea-instrument-cluster-projection) · [Cluster maps and HUD](#cluster-maps-and-hud) · [Calls and voice](#calls-and-voice)
+
+## Recent changes
+
+- [0.1.0.689](https://github.com/fw867/hypercar/releases/tag/v0.1.0.689) introduced the Liquid Glass design and experimental WeChat calls in the HyperCar interface. Recent releases also restored app projection in the music card and added Car+ cluster maps and a built-in ringtone.
+- **Dynamic frame rate** reduces repeated encoding when the HyperCar interface is idle and prioritizes fresh frames as you drag the map. [How frame rates work](#display-and-sound)
+- **Development build 0.1.0.690** adds a cluster map switch and Shizuku permission guidance. It improves Car+ turn updates after intersections, virtual display selection, and audio stutter diagnostics. The AlienRider M2PRO video workaround still needs an in-vehicle test. This guide covers the current source tree. Check the [release history](https://github.com/fw867/hypercar/releases) for features in a particular APK.
+
 ## Before you start
 
-**Performance varies by phone.** Projection captures and transmits audio and video in real time while the app runs in the background. Some sources also require real-time transcoding. Chipsets, hardware codecs, and manufacturer changes to background operation, Bluetooth, Wi-Fi, and audio processing can affect connection stability, frame rate, and sound even when the head unit is the same.
+**Performance varies by phone and head unit.** Hardware codecs, background limits, Bluetooth, Wi-Fi, and audio policies affect projection. Pair while parked and check video, touch, and sound separately.
 
-**Check your phone's streaming assessment.** On Home, open **Streaming assessment and connection guide**. HyperCar compares the hardware codec capabilities reported by Android `MediaCodec` with the head unit's resolution and frame-rate limits for the selected projection source. Once the HyperCar interface starts streaming, it also considers the encoder configuration actually in use. It evaluates the target head unit first, or the last successfully connected head unit if no target is selected. When head unit data is missing, it shows **Awaiting assessment**. The results range from smooth playback to stuttering during interaction, severe stuttering, or failure to start. Confirm performance in the vehicle.
+**Check your phone’s streaming assessment** under **Streaming assessment and connection guide** on Home. HyperCar compares the selected source and hardware codecs with the head unit’s resolution and frame-rate limits. It checks the target head unit first, then the last one connected successfully if no target is set. **Awaiting assessment** means capability data is missing. Confirm actual performance in the vehicle.
 
-**Attach a log when reporting a problem.** Include the app version, head unit model and profile, projection source, steps to reproduce, and exact error. Export a TXT log from **Diagnostics** as soon as the problem occurs and attach it to the issue. Issues without a complete log may be closed if the problem cannot be diagnosed. Chinese-language videos from owners may also be available on Douyin. [GitHub Issues](https://github.com/fw867/hypercar/issues)
+**Attach a complete, redacted log when reporting a problem.** Export a TXT file from **Diagnostics** immediately after the problem occurs and follow the [reporting instructions](#documentation-and-feedback). Issues that cannot be diagnosed without a complete log may be closed. Owners also share Chinese-language tutorials on Douyin.
 
 ## Features
 
-- **Three projection sources.** The HyperCar interface provides maps, a music card, and a Dock. CarWith projects Xiaomi's interface. System CarLife+ uses the phone's built-in wireless CarLife+ connection. [System CarLife+ setup and validation](docs/SYSTEM-CARLIFE-SOURCE.md)
-- **Yadea instrument cluster projection.** Discover a cluster through Wi-Fi Direct or connect by IP. [Yadea setup](#yadea-instrument-cluster-projection)
-- **Maps and navigation.** The HyperCar interface supports installed copies of Amap, Baidu Maps, and Google Maps. Select a default under **Settings → Navigation → Default map** on the head unit. Drag the map card directly or open the map full-screen from the Dock. Both views use the same map task, which stays running across brief disconnects. Structured Amap data can supply turn prompts on the map card.
-- **Music controls.** Play, pause, skip tracks, and add favorites if the player allows it. Choose a default music app, start playback on connection, or open the player. After the head unit subscribes to iAP2 media updates and requests progress, progress updates once per second during playback. Seeking while paused and changing tracks trigger immediate updates. Progress-only updates reuse the current artwork.
-- **Audio.** Choose **Automatic**, **PCM**, or **Prefer AAC**. Navigation prompts mix with music by default, with an option to use a separate channel. AAC and buffered audio are negotiated according to head unit capabilities.
-- **Automatic connection and wake-up.** Select a target head unit, enable enhanced discovery, use standby notifications and the Home auto-connect switch, and recover from disconnects with bounded retries.
-- **Appearance and diagnostics.** The phone app supports dark, HyperOS-style light, and system themes. Diagnostics show connection stages and streaming parameters and can export logs.
+- The **HyperCar interface** has an interactive map, music card, and Dock. The phone app and the projected interface both use Liquid Glass. Choose light, dark, or the system theme on the phone. The projected interface has its own colors and wallpaper and can follow the vehicle’s day/night mode.
+- **Yadea instrument cluster projection** supports hotspot scanning, Wi-Fi Direct, and manual IP entry. Use the navigation preview on your phone to control the map. [Yadea setup](#yadea-instrument-cluster-projection)
+- **Maps and navigation** support Amap, Baidu Maps, and Google Maps. Choose an installed app under **Settings → Navigation → Default map** on the head unit. The card and full-screen views share the same map task. Compatible vehicles can also show [cluster maps or HUD directions](#cluster-maps-and-hud).
+- **Music controls** include play, pause, track changes, favorites where supported, and autoplay on connection. When the head unit subscribes to iAP2 media updates and requests progress, HyperCar updates playback progress every second during playback.
+- **Music card projection** lets you continue using an app when you return Home. Select apps under **Settings → Projection apps** on the phone. Open an app from **More apps** on the head unit to start playback. Use the expand button in the card header to return to the larger window. Closing a projected music player restores the music card and lets playback continue.
+- **Audio and calls** support automatic selection, PCM, or preferred AAC, with an optional separate navigation channel. Compatible receivers can play a built-in ringtone and use the vehicle’s speakers and microphone for calls. [Calls and voice](#calls-and-voice)
+- **Auto-connect and diagnostics** include target selection, enhanced discovery, standby notifications, and reconnection. Diagnostics show connection stages and streaming parameters and can export logs.
 
 ## Head unit profiles
 
-Choose a profile and target device under **Settings → My head unit**. Built-in profiles work offline. The app can also fetch remote profile updates to adjust compatibility settings. New native features require an app update.
+Choose a profile and target device under **Settings → My head unit**. The 14 built-in profiles work offline. You can also update remote profiles in the app. The models below are reference platforms. Check the [validation results](docs/VALIDATION.md) for tested combinations.
 
 | Profile | Head unit | Connection behavior |
 | --- | --- | --- |
@@ -39,8 +47,10 @@ Choose a profile and target device under **Settings → My head unit**. Built-in
 | **Citroën (generic)** | Based on the Versailles C5 X (Marelli) | Keeps Bluetooth active while waiting for the head unit to initiate CarPlay. |
 | **Toyota** | Wildlander (Hangsheng T1-5500) | Waits for the head unit to send the current CarPlay endpoint or connection invitation. |
 | **Lincoln (generic)** | Based on the Nautilus with Yanfeng Visteon SYNC4 | The head unit initiates the Bluetooth connection and supplies the current CarPlay endpoint or invitation. |
+| **Honda (generic)** | Alpine HFT1 (8A250-30A) | Follow the head unit’s pairing prompts. In-vehicle compatibility still needs confirmation. |
+| **Cadillac (generic)** | 2024 CT4 (GM / Cinemo) | Keeps Bluetooth calling and media connected. The phone initiates iAP2. Start the connection in HyperCar before adding a device on the head unit. |
 | **Generic (0.27)** | Receivers without a dedicated profile | Uses mDNS first and tries port 7000 if discovery finds no endpoint. |
-| **Generic motorcycle** | AlienRider M2PRO | Used to validate connection and the main screen. The dedicated M2PRO path currently has no audio transport. |
+| **Generic motorcycle** | AlienRider M2PRO | Uses H.264 without audio. The development build can open a video connection early on a verified M2PRO and waits for a keyframe request before sending video. [Test status](https://github.com/fw867/hypercar/issues/320) |
 | **WinPlay** | WinPlay and DiPlay | Negotiates video, touch, and secondary screens from the receiver's capabilities. |
 
 Choose by hardware platform. Use **BMW ID9** for IDC23 and **BMW ID6** for NBT Evo. For an unknown head unit, start with **Generic (0.27)**. [Profile details](docs/HEADUNIT-PROFILES.md) · [Validation results](docs/VALIDATION.md)
@@ -49,15 +59,18 @@ Choose by hardware platform. Use **BMW ID9** for IDC23 and **BMW ID6** for NBT E
 
 - An **arm64-v8a** phone running **Android 12 or later**.
 - For CarPlay, a head unit that supports wireless Apple CarPlay. Keep Bluetooth and Wi-Fi enabled on the phone.
-- Grant the permissions requested on Home. Background operation, joining Wi-Fi without a prompt, and system audio capture depend on the Android build and app restrictions.
+- Choose a source under **Settings → Display and sound → Projection source**. CarWith and Car+ share an entry that shows the service available on your phone. For Yadea, follow the [separate setup instructions](#yadea-instrument-cluster-projection).
 
 | Projection source | Requirements | Setup and behavior |
 | --- | --- | --- |
 | **HyperCar interface** | Install and start Shizuku, then authorize HyperCar. Install the map and music apps you want to use. | On the head unit, choose the default map and music apps, autoplay, day/night theme, and wallpaper. Music artwork and controls require notification access. |
 | **Xiaomi CarWith** | A compatible Xiaomi phone with system CarWith (`com.miui.carlink`) enabled and the CarLife+ plug-in installed. | The CarWith interface adapts to the head unit display. Basic projection works without Shizuku. Android may prompt on first Wi-Fi join or when entering Bluetooth discoverable mode. |
+| **OPPO / realme Car+** | A phone with a compatible built-in Car+ service enabled. | Select Car+ and start the connection. HyperCar opens the system car interface. Basic projection works without Shizuku. |
 | **System CarLife+** | A phone with built-in wireless CarLife+ that can connect. | Open the phone's car connectivity settings, start a wireless CarLife+ connection, and leave it waiting. Basic projection works without Shizuku and uses the phone microphone by default. |
 
 On Xiaomi, download the CarLife+ plug-in under **Settings → More connectivity options → CarWith → CarLife connection**. Some automatic Wi-Fi joins and Bluetooth reconnection features need Shizuku or system permissions. Menus for system CarLife+ vary by phone. [System CarLife+ setup](docs/SYSTEM-CARLIFE-SOURCE.md#使用)
+
+**Shizuku is required** for the HyperCar interface, capturing Amap for the instrument cluster from a phone’s car interface, and experimental vehicle calls. Start Shizuku, authorize HyperCar under **Authorized applications**, and check the status under **Settings → Permissions and background**.
 
 ## First CarPlay connection
 
@@ -73,7 +86,7 @@ When connected locally to a head unit hotspot without internet access, HyperCar 
 ## Yadea instrument cluster projection
 
 1. Under **Settings → My head unit → Head unit profile → Electric vehicles**, open **Yadea instrument cluster**, select the cluster as the projection target, and choose hotspot scan, Wi-Fi Direct scan, or manual IP. Manual IP defaults to `192.168.7.1`. Connect the phone to the cluster's network first and change the address if needed.
-2. Under **Display and sound → Projection source**, choose the HyperCar interface, CarWith, or CarLife+. Return to Home and tap **Start connection**. The HyperCar interface requires Shizuku. In hotspot mode, scan for a `YD…ICM` hotspot or select a paired Bluetooth device to derive the hotspot from its MAC address. In Wi-Fi Direct mode, enable projection Wi-Fi Direct on the cluster first, then select it from the scan results.
+2. Under **Display and sound → Projection source**, choose the HyperCar interface, CarWith, Car+, or CarLife+. Return to Home and tap **Start connection**. The HyperCar interface requires Shizuku. In hotspot mode, scan for a `YD…ICM` hotspot or select a paired Bluetooth device to derive the hotspot from its MAC address. In Wi-Fi Direct mode, enable projection Wi-Fi Direct on the cluster first, then select it from the scan results.
 3. For CarLife+, follow the Home prompt to open the phone's car connectivity page, start the wireless CarLife+ connection, and return to HyperCar. When the picture appears in **Phone navigation preview**, tap or drag on it directly. Stop projection from Home or the foreground notification.
 
 In manual IP mode, you can ping the cluster from its settings. If the cluster does not respond or Android prevents the app from sending a ping, HyperCar still attempts to reach the projection service on `TCP 8888` and reports the two results separately.
@@ -95,8 +108,9 @@ Test Wi-Fi Direct, phone preview touch, vehicle Bluetooth audio, and projection 
 | Section | What you can configure |
 | --- | --- |
 | **My head unit** | CarPlay auto-connect, head unit profile, and target device. Find Yadea under the electric vehicle category in head unit profiles. |
-| **Display and sound** | Projection source, CarWith shortcut, display parameters, audio format, and screen resource management. |
-| **Appearance** | Dark, light, or system theme for the phone app. Set the head unit theme from its own interface. |
+| **Display and sound** | Projection source, instrument cluster map, display settings, audio format, calls, ringtone, and screen resource management. |
+| **Projection apps** | Apps available through **More apps** in the HyperCar interface. |
+| **Appearance** | App language and Liquid Glass Light, Dark, or system theme. Choose the head unit theme separately. |
 | **Permissions and background** | System permissions, notification access, background operation, and Shizuku authorization. |
 | **Advanced settings** | Manual Bluetooth address and clearing pairing identities. |
 
@@ -104,21 +118,38 @@ Test Wi-Fi Direct, phone preview touch, vehicle Bluetooth audio, and projection 
 
 ### Display and sound
 
-- **Video format and frame rate.** HyperCar prefers HEVC when the phone supports hardware encoding and the head unit accepts it for the session. Otherwise it uses H.264. The actual frame rate depends on the head unit limit, encoder performance, and how often the content changes.
-- **HyperCar interface fallback.** Encoding starts with the head unit's reported resolution, or the fallback resolution in settings when unavailable (default **1920 × 1080**). If the phone cannot keep up, the app tries a lower frame rate or a proportionally smaller canvas. It tries supported hardware encoding options before software encoding.
-- **CarWith and CarLife+ transcoding.** Scaling, frame-rate limits, and codec conversion depend on source output and head unit requirements. CarWith also selects the source dimensions and frame rate using the head unit canvas and phone hardware capabilities, with a maximum of **2,560 pixels** on the longest edge. Compatible streams pass through, and touch coordinates are mapped using the source's actual size.
+- **Video format and frame rate** are configurable. HyperCar prefers HEVC when the phone supports hardware encoding and the receiver accepts it for the session. Otherwise it uses H.264. Some profiles require H.264.
+- **Dynamic frame rate** follows changes on screen. When the interface or map is still, HyperCar reduces redundant rendering and encoding while repeating occasional frames. Dragging a map, playing animations, or updating navigation can raise the frame rate. The full-screen map prioritizes new frames after touch input. [One full-screen map test](docs/MAP-PROVIDERS.md) measured about 12 fps at rest and 60 fps while dragging. Results depend on content, phone performance, and the negotiated frame rate.
+- **Encoder fallback** applies when the phone cannot encode in real time. HyperCar starts with the head unit’s resolution or the configured fallback (default **1920 × 1080**). It can lower the target frame rate or scale down the canvas before trying software encoding. A lower frame rate only at rest is usually no reason to reduce resolution.
+- **CarWith passthrough** preserves the source stream when its canvas, crop, and codec match the receiver. The requested frame rate can differ from the source output. For example, if you select 30 fps and CarWith sends 60 fps, HyperCar keeps the stream running without restarting the source or transcoding solely to cap the frame rate. It still scales, crops, or converts codecs when needed.
+- **Source sizing** for CarWith depends on the head unit’s canvas and the phone’s hardware, with a maximum of 2,560 pixels on the longest edge. CarWith and system CarLife+ use the actual output dimensions to map touch coordinates.
 - **Separate navigation audio channel.** Off by default. Navigation prompts mix into the media channel and temporarily lower music volume. If the head unit supports a separate channel, enable it under **Display and sound** and reconnect. If music goes silent after enabling it, turn it off and reconnect.
 
 ### Auto-connect and vehicle integration
 
-- **Connection and reconnection.** The head unit profile determines the connection sequence. BMW and other profiles that require receiver activation wait for the invitation or iAP2 endpoint for that session. With auto-connect enabled, manually disconnecting pauses it for 10 minutes. Tap **Start connection** to resume immediately.
+- **Connection and reconnection** prioritize the current invitation or iAP2 endpoint. Once HyperCar receives the current hotspot details and binds to that network, it can try a verified mDNS endpoint on the same network once if neither arrives within five seconds. With auto-connect enabled, manual disconnection pauses it for 10 minutes. Tap **Start connection** to resume immediately.
 - **Screen resource management.** Supported profiles can open or release the video channel based on the state of the head unit's main screen while keeping audio and controls active.
-- **Instrument cluster maps and HUD.** Cluster maps require a secondary display from the head unit, and HUD guidance requires a turn-data subscription. The HyperCar interface has displayed Amap on the cluster and sent HUD guidance on BMW ID8.5 in vehicle tests. Some sessions still stop at **Enable Apple CarPlay navigation**. DiPlay has been tested with a secondary display and turn-data subscription. CarWith and compatible system CarLife+ sources can send structured turn data. Display on the vehicle depends on the head unit and navigation source. Google Maps has been tested in both card and full-screen views on a phone secondary display. In-vehicle guidance and prompts still need testing. [Navigation, cluster maps, and HUD](docs/NAVIGATION.md)
-- **Steering wheel buttons, voice, and calls.** Routing depends on the head unit and projection source. The incoming-call dialog in the HyperCar interface requires the **Phone state** permission. Answering, hanging up, and using the vehicle microphone and speakers also depend on system permissions and negotiation with the head unit. [Input and voice](docs/INPUT-AND-VOICE.md) · [Calls and audio](docs/AUDIO.md)
+
+### Cluster maps and HUD
+
+| What you want to see | Requirements and setup |
+|---|---|
+| **Amap on the cluster** | The receiver must offer a CarPlay map display. The map fills the declared viewing area. Turn prompts and ETA stay in the safe area. Select Amap when using the HyperCar interface. |
+| **Cluster maps from CarWith, Car+, or system CarLife+** | Disconnect, start Shizuku, and authorize HyperCar. Enable **Instrument cluster map** under **Settings → Display and sound → Projection source**, then reconnect. The switch defaults to on for CarWith and Car+ and off for system CarLife+. System CarLife+ needs a separate Amap window. |
+| **Turn instructions on the HUD or cluster** | The head unit must subscribe to navigation data. The source must supply the current maneuver, remaining trip distance, and ETA. Turn guidance and the full map can work independently. |
+
+If HyperCar cannot verify the Amap window, it skips capture to avoid using the phone’s main display. BMW ID8.5 owners have reported both cluster maps and HUD directions in the vehicle. DiPlay has been tested with a secondary display and turn data subscriptions. Car+ updates at intersections and system CarLife+ display support still need testing on individual phones. [Navigation and cluster details](docs/NAVIGATION.md)
+
+### Calls and voice
+
+- **Cellular call alerts and ringing** require phone state permission. **Display and sound → Car ringtone** is on by default. Compatible head units can play the built-in ringtone even when the phone is silent or vibrating. Changes take effect on the next connection.
+- **Cellular calls** require Shizuku authorization, phone support, and two-way audio on the receiver. For the HyperCar interface or system CarLife+, enable the experimental calls switch under the selected source and reconnect.
+- **WeChat voice calls (experimental)** are available in the HyperCar interface. Notification access allows the incoming call dialog to display the caller’s name when available. On Android 17 or later, enable **Calls in the HyperCar interface (experimental)** to try two-way audio. Answer, decline, and steering wheel phone controls depend on the actions exposed by WeChat and system permissions. Lock-screen behavior still needs testing.
+- **Voice assistants** prefer a dedicated microphone channel. Compatible receivers can also carry microphone input and replies on one audio stream. [Input and voice](docs/INPUT-AND-VOICE.md) · [Calls and audio](docs/AUDIO.md)
 
 ## Interface examples
 
-These screenshots show the HyperCar interface. The home map area uses a placeholder with no real locations, place names, or routes. The other interface elements are from the original screenshots.
+These examples show the HyperCar interface. Styling varies by version. A placeholder hides real locations, place names, and routes on the home map.
 
 ![HyperCar interface home screen](docs/images/carui-home-redacted.png)
 
@@ -160,6 +191,6 @@ See the build guide for signing, versioning, testing, and installation. For CarW
 
 Start with the documentation index. For connection problems, use the connection diagnostics guide. Check the validation results for the combinations tested. [Documentation index](docs/README.md) · [Connection diagnostics](docs/HANDSHAKE-DIAGNOSTICS.md) · [Validation results](docs/VALIDATION.md) · [References](docs/REFERENCE-REVIEW.md)
 
-When reporting a problem, include the app version, head unit model and profile, projection source, whether it happened during first pairing or reconnection, what you observed, and the relevant logs. Remove device identifiers, Wi-Fi details, routes, and authentication data before sharing.
+[Report an issue](https://github.com/fw867/hypercar/issues) with the app version, phone model and OS version, head unit model and profile, projection source, first connection or reconnection, steps to reproduce, and time of the incident. Attach the complete TXT log exported from **Diagnostics**. Remove device identifiers, Wi-Fi details, routes, and authentication data before sharing.
 
 HyperCar is an open-source protocol research and interoperability project licensed under the GPL-3.0. It is unaffiliated with Apple, vehicle manufacturers, or map and music providers. CarPlay, AirPlay, and other trademarks belong to their respective owners. [GPL-3.0 license](LICENSE)

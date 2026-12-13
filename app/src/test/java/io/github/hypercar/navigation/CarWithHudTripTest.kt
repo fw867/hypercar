@@ -5,6 +5,278 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWithHudTripTest {
+    @Test fun announcedRerouteCanArriveBeforeOrAfterRepeatedStart() {
+        for (offset in listOf(-10L, 0L, 10L)) {
+            val car = CarWithNavigationState()
+            val token = car.begin()
+            val amap = AmapLinkNavigationState { 2_000_000 }
+            val binding = amap.begin()
+            car.update(token, source.copy(distanceMeters = 723), 1000)
+            amap.accept(binding, 4, linkTurn(3), 1100, true)
+            assertEquals(3200L, car.carPlusSnapshot(1100, amap.carPlusTrip(1100), true)?.remainingDistanceMeters)
+            amap.accept(binding, 1, JSONObject().put("highlightPathID", 2), 1150, true)
+            val next = source.copy(nextRoad = "新路", distanceMeters = 420)
+            if (offset < 0) car.update(token, next, 1300 + offset, startsRoute = true)
+            val turn = linkTurn(3, "新路", 420, 2).put("routeRemainDist", 4200)
+            amap.accept(binding, 4, turn, 1300, true)
+            if (offset >= 0) car.update(token, next, 1300 + offset, startsRoute = true)
+            for (i in 1..10) {
+                val now = 1320L + (i - 1) * 1000
+                amap.accept(binding, 4, turn.put("routeRemainDist", 4200 - i), now, true)
+                car.update(token, next, now + 5)
+                val joined = car.carPlusSnapshot(now + 10, amap.carPlusTrip(now + 10), true)!!
+                assertEquals(4200L - i, joined.remainingDistanceMeters)
+                assertNotNull(joined.estimatedArrivalEpochSeconds)
+            }
+            car.update(token, next.copy(state = 0), 11000)
+            car.update(token, next, 11010, startsRoute = true)
+            amap.accept(binding, 4, turn, 11020, true)
+            assertNull(car.carPlusSnapshot(11030, amap.carPlusTrip(11030), true)?.remainingDistanceMeters)
+        }
+    }
+
+    @Test fun supersededSelectionsAndAnonymousPacketsCannotOverrideActivePath() {
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val b = amap.begin()
+        fun select(path: Int, at: Long) = amap.accept(b, 1, JSONObject().put("highlightPathID", path), at, true)
+        select(1, 990)
+        assertFalse(amap.accept(b, 4, linkTurn(3, path = 9), 995, true))
+        assertTrue(amap.accept(b, 4, linkTurn(3), 1000, true))
+        select(3, 1100)
+        select(2, 1150)
+        assertTrue(amap.accept(b, 4, linkTurn(3, path = 2).put("routeRemainDist", 4200), 1200, true))
+        val live = amap.carPlusTrip(1200)!!
+        for (path in listOf(3, 1, 0, null)) {
+            val old = linkTurn(3).put("routeRemainDist", 3194).put("pathID", path)
+            assertFalse(amap.accept(b, 4, old, 1300, true))
+            assertEquals(live, amap.carPlusTrip(1300))
+        }
+        assertTrue(amap.accept(b, 4, linkTurn(3, path = 2), 1400, true))
+        select(3, 1500)
+        assertTrue(amap.accept(b, 4, linkTurn(3, path = 3), 1600, true))
+        val anonymous = linkTurn(3).apply { remove("pathID") }
+        assertTrue(amap.accept(amap.begin(), 4, anonymous, 1700, true))
+    }
+
+    @Test fun lateOldPathCannotReplaceAnAlreadyMatchedRerouteOnASharedRoad() {
+        for (announced in listOf(false, true)) {
+            val car = CarWithNavigationState()
+            val token = car.begin()
+            val amap = AmapLinkNavigationState { 2_000_000 }
+            val binding = amap.begin()
+            fun guidance(path: Int, at: Long, meters: Int, total: Int) =
+                amap.accept(binding, 4, linkTurn(3, meters = meters, path = path)
+                    .put("routeRemainDist", total).put("routeRemainTime", total / 10), at, carPlus = true)
+            car.update(token, source.copy(distanceMeters = 725), 1000)
+            guidance(1, 1100, 725, 3200)
+            assertEquals(3200L, car.carPlusSnapshot(1100, amap.carPlusTrip(1100), true)?.remainingDistanceMeters)
+            if (announced) amap.accept(binding, 1, JSONObject().put("highlightPathID", 2), 1150)
+            car.update(token, source.copy(distanceMeters = 721), 1200, startsRoute = true)
+            guidance(2, 1300, 721, 4200)
+            car.update(token, source.copy(distanceMeters = 721), 1310)
+            val current = amap.carPlusTrip(1320)!!
+            assertEquals(4200L, car.carPlusSnapshot(1320, current, true)?.remainingDistanceMeters)
+            assertFalse(guidance(1, 1350, 719, 3194))
+            car.update(token, source.copy(distanceMeters = 719), 1360)
+            val joined = car.carPlusSnapshot(1370, amap.carPlusTrip(1370), true)!!
+            assertEquals(4200L, joined.remainingDistanceMeters)
+            assertEquals(2420L, joined.estimatedArrivalEpochSeconds)
+            assertEquals(current, amap.carPlusTrip(1370))
+            amap.accept(binding, 1, JSONObject().put("highlightPathID", 1), 1400)
+            assertTrue(guidance(1, 1450, 710, 3100))
+            assertEquals(3100L, amap.carPlusTrip(1450)?.cue?.remainingDistanceMeters)
+        }
+    }
+
+    @Test fun retiredPathsBelongOnlyToOneCarPlusBinding() {
+        for (carPlus in listOf(false, true)) {
+            val amap = AmapLinkNavigationState { 2_000_000 }
+            val binding = amap.begin()
+            for (path in 1..3) assertTrue(amap.accept(binding, 4, linkTurn(3, path = path), 1000L + path, carPlus))
+            assertEquals(!carPlus, amap.accept(binding, 4, linkTurn(3, path = 1), 1100, carPlus))
+            assertTrue(amap.accept(amap.begin(), 4, linkTurn(3, path = 1), 1200, carPlus))
+        }
+    }
+
+    @Test fun directionOnlyEvidenceExpiresAndCannotConfirmAnotherPathOrManeuver() {
+        for (change in listOf("stale", "differentPath", "differentAction", "sameSegment", "longerTrip")) {
+            val amap = AmapLinkNavigationState { 2_000_000 }
+            val binding = amap.begin()
+            amap.accept(binding, 4, linkTurn(3, meters = 0), 1100, carPlus = true)
+            amap.accept(binding, 5, JSONObject().put("maneuverID", 2), 1140, carPlus = true)
+            val turn = linkTurn(2, "下一路", 715).put("curSegIdx", 3)
+            when (change) {
+                "differentPath" -> turn.put("pathID", 2)
+                "differentAction" -> turn.put("curManeuverID", 7)
+                "sameSegment" -> turn.put("curSegIdx", 2)
+                "longerTrip" -> turn.put("routeRemainDist", 3300)
+            }
+            val now = if (change == "stale") 6200L else 1180L
+            assertTrue(amap.accept(binding, 4, turn, now, carPlus = true))
+            assertNull(change, amap.carPlusTrip(now)?.crossedAt)
+        }
+    }
+
+    @Test fun directionBeforeSegmentStillConfirmsCrossingWithoutReusingOldTurn() {
+        for (linkFirst in listOf(false, true)) {
+            val car = CarWithNavigationState()
+            val token = car.begin()
+            val amap = AmapLinkNavigationState { 2_000_000 }
+            val binding = amap.begin()
+            car.update(token, source.copy(distanceMeters = 0), 1000)
+            amap.accept(binding, 4, linkTurn(3, meters = 0), 1100)
+            amap.accept(binding, 14, laneEvent, 1101)
+            assertEquals(lanes, car.carPlusSnapshot(1101, amap.carPlusTrip(1101), false)?.lanes)
+            amap.accept(binding, 5, JSONObject().put("maneuverID", 2), 1140)
+            assertNull(amap.carPlusTrip(1140))
+            val next = CarWithCueMapper.map(1, 7, 715, "下一路")!!
+            if (!linkFirst) car.update(token, next, 1150, startsRoute = true)
+            val turn = linkTurn(2, "下一路", 715).put("curSegIdx", 3).put("routeRemainDist", 3199)
+            amap.accept(binding, 4, turn, 1180)
+            if (linkFirst) car.update(token, next, 1200, startsRoute = true)
+            val joined = car.carPlusSnapshot(1210, amap.carPlusTrip(1210), false)!!
+            assertEquals(3199L, joined.remainingDistanceMeters)
+            assertTrue(joined.lanes.isEmpty())
+            assertEquals("下一路", joined.nextRoad)
+            assertEquals(2500L, joined.estimatedArrivalEpochSeconds)
+        }
+    }
+
+    @Test fun rerouteBeforeTheCrossingCannotBeConfirmedByLateOldPathUpdates() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val binding = amap.begin()
+        car.update(token, source.copy(distanceMeters = 0), 1000)
+        amap.accept(binding, 4, linkTurn(3, meters = 0), 1100)
+        val previous = amap.carPlusTrip(1100)!!
+        assertNotNull(car.carPlusSnapshot(1100, previous, true)?.remainingDistanceMeters)
+        amap.accept(binding, 1, JSONObject().put("highlightPathID", 2), 1150)
+        assertNull(amap.carPlusTrip(1150))
+        val next = source.copy(distanceMeters = 715)
+        car.update(token, next, 1200, startsRoute = true)
+        val turn = linkTurn(3, meters = 715).put("curSegIdx", 3)
+        amap.accept(binding, 4, turn, 1210)
+        assertNull(car.carPlusSnapshot(1210, amap.carPlusTrip(1210), true)?.remainingDistanceMeters)
+        amap.accept(binding, 4, turn.put("pathID", 2).put("routeRemainDist", 4200), 1300)
+        val current = amap.carPlusTrip(1300)!!
+        assertTrue(current.epoch > previous.epoch)
+        // The old and new paths have identical turn, distance and road. Only a
+        // new Car+ sample after the path change can identify the correct one.
+        assertNull(car.carPlusSnapshot(1300, current, true)?.remainingDistanceMeters)
+        car.update(token, next, 1305)
+        assertEquals(4200L, car.carPlusSnapshot(1305, current, true)?.remainingDistanceMeters)
+        assertNull(car.carPlusSnapshot(1310, previous, true)?.remainingDistanceMeters)
+    }
+
+    @Test fun lateReplayCannotChangeLiveRouteOrReopenAfterCancel() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        car.update(token, source, 1000)
+        val trip = CarPlusLinkTrip(link, 1, 1100, 1100, null, null)
+        val live = car.carPlusSnapshot(1100, trip, true)!!
+        assertNotNull(live.remainingDistanceMeters)
+        assertFalse(car.update(token, source.copy(nextRoad = "旧路"), 1200, startsRoute = true, replaySampledAt = 900))
+        assertEquals(live.routeGeneration, car.ownedRouteGeneration(1200))
+        assertEquals(live, car.carPlusSnapshot(1200, trip, true))
+        car.update(token, source.copy(state = 0), 1300)
+        assertFalse(car.update(token, source, 1350, startsRoute = true, replaySampledAt = 1250))
+        assertNull(car.ownedRouteGeneration(1350))
+    }
+
+    @Test fun oldCrossingIsRetiredOnConflictingLinkEvidenceEvenBeforeTheNextPoll() {
+        for (change in listOf("path", "distance", "road", "plan", "direction", "missingSegment")) {
+            val car = CarWithNavigationState()
+            val token = car.begin()
+            val amap = AmapLinkNavigationState { 2_000_000 }
+            val binding = amap.begin()
+            car.update(token, source.copy(distanceMeters = 0), 1000)
+            amap.accept(binding, 4, linkTurn(3, meters = 0), 1100)
+            assertNotNull(car.carPlusSnapshot(1100, amap.carPlusTrip(1100), true)?.remainingDistanceMeters)
+            val next = linkTurn(3, "下一路", 715).put("curSegIdx", 3).put("routeRemainDist", 3100)
+            amap.accept(binding, 4, next, 1190)
+            assertNotNull(amap.carPlusTrip(1190)?.crossedAt)
+            when (change) {
+                "path" -> next.put("pathID", 2)
+                "distance" -> next.put("routeRemainDist", 4200)
+                "road" -> next.put("nextRouteName", "其它路")
+                "plan" -> amap.accept(binding, 1, JSONObject().put("highlightPathID", 2), 1200)
+                "direction" -> amap.accept(binding, 5, JSONObject().put("maneuverID", 2), 1200)
+                "missingSegment" -> next.remove("curSegIdx")
+            }
+            amap.accept(binding, 4, next, 1210)
+            car.update(token, source.copy(distanceMeters = 715, nextRoad = next.getString("nextRouteName")), 1230, startsRoute = true)
+            assertNull(change, car.carPlusSnapshot(1230, amap.carPlusTrip(1230), true)?.remainingDistanceMeters)
+        }
+    }
+
+    @Test fun carPlusRepeatedStartAtJunctionRejoinsOnlyTheNewTurnOnTheSamePath() {
+        for (linkFirst in listOf(true, false)) {
+            val car = CarWithNavigationState()
+            val token = car.begin()
+            val amap = AmapLinkNavigationState { 2_000_000 }
+            val binding = amap.begin()
+            car.update(token, source.copy(distanceMeters = 0), 1000)
+            amap.accept(binding, 4, linkTurn(3, meters = 0).put("routeRemainDist", 1178), 1100)
+            amap.accept(binding, 14, laneEvent, 1120)
+            val old = amap.carPlusTrip(1120)!!
+            assertEquals(lanes, car.carPlusSnapshot(1120, old, true)!!.lanes)
+            val next = source.copy(distanceMeters = 715, nextRoad = "下一路")
+            val guidance = linkTurn(3, "下一路", 715).put("curSegIdx", 3).put("routeRemainDist", 1177)
+            if (linkFirst) amap.accept(binding, 4, guidance, 1190)
+            car.update(token, next, 1200, startsRoute = true)
+            assertNull(car.carPlusSnapshot(1201, old, true)?.remainingDistanceMeters)
+            if (!linkFirst) amap.accept(binding, 4, guidance, 1210)
+            val current = amap.carPlusTrip(1220)!!
+            assertNull(car.carPlusSnapshot(1220, current.copy(cue = current.cue.copy(nextRoad = "其它路")), true)?.remainingDistanceMeters)
+            val joined = car.carPlusSnapshot(1230, current, true)!!
+            assertEquals(1177L, joined.remainingDistanceMeters)
+            assertTrue(joined.lanes.isEmpty())
+            assertNull(car.carPlusSnapshot(1231, old, true)?.remainingDistanceMeters)
+            assertEquals(1177L, car.carPlusSnapshot(1250, current, true)?.remainingDistanceMeters)
+            amap.accept(binding, 4, guidance.put("routeRemainDist", 1170), 2200)
+            assertEquals(1170L, car.carPlusSnapshot(2200, amap.carPlusTrip(2200), true)?.remainingDistanceMeters)
+            car.update(token, source.copy(state = 0), 2250)
+            car.update(token, next, 2300, startsRoute = true)
+            assertNull(car.carPlusSnapshot(2300, amap.carPlusTrip(2300), true)?.remainingDistanceMeters)
+        }
+    }
+
+    @Test fun repeatedStartCannotReuseTheSameCrossingOrAnOldEpochOnTheNextRoute() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val binding = amap.begin()
+        car.update(token, source.copy(distanceMeters = 0), 1000)
+        amap.accept(binding, 4, linkTurn(3, meters = 0), 1100)
+        assertNotNull(car.carPlusSnapshot(1100, amap.carPlusTrip(1100), true)?.remainingDistanceMeters)
+        val next = source.copy(distanceMeters = 715, nextRoad = "下一路")
+        car.update(token, next, 1150)
+        amap.accept(binding, 4, linkTurn(3, "下一路", 715).put("curSegIdx", 3), 1180)
+        val current = amap.carPlusTrip(1180)
+        car.update(token, next, 1200, startsRoute = true)
+        assertEquals(3200L, car.carPlusSnapshot(1210, current, true)?.remainingDistanceMeters)
+        car.update(token, next, 1250, startsRoute = true)
+        assertNull(car.carPlusSnapshot(1260, current, true)?.remainingDistanceMeters)
+        assertNull(car.carPlusSnapshot(1300, current!!.copy(guidanceAt = 1290), true)?.remainingDistanceMeters)
+    }
+
+    @Test fun carPlusRepeatedStartDoesNotReviveUnchangedOrReplannedJunction() {
+        for ((path, segment, remaining) in listOf(Triple(1, 2, 3199), Triple(2, 3, 3199), Triple(1, 3, 4000))) {
+            val car = CarWithNavigationState()
+            val token = car.begin()
+            val amap = AmapLinkNavigationState { 2_000_000 }
+            val binding = amap.begin()
+            car.update(token, source.copy(distanceMeters = 0), 1000)
+            amap.accept(binding, 4, linkTurn(3, meters = 0), 1100)
+            assertEquals(3200L, car.carPlusSnapshot(1100, amap.carPlusTrip(1100), true)?.remainingDistanceMeters)
+            amap.accept(binding, 4, linkTurn(3, meters = 715, path = path).put("curSegIdx", segment)
+                .put("routeRemainDist", remaining), 1190)
+            car.update(token, source.copy(distanceMeters = 715), 1200, startsRoute = true)
+            assertNull(car.carPlusSnapshot(1200, amap.carPlusTrip(1200), true)?.remainingDistanceMeters)
+        }
+    }
+
     private val lanes = listOf(NavigationLane(0, false), NavigationLane(1, true, 1))
     private val laneEvent get() = JSONObject("""{"laneCount":2,"backLane":[0,1],"frontLane":[255,1]}""")
 

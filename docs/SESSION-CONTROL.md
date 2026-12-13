@@ -45,6 +45,10 @@ BMW默认不主动拨iAP2、不主动断HFP/A2DP。其它档案依赖自身策�
 
 ## iAP2 交接与订阅
 
+[ID9 #319](https://github.com/fw867/hypercar/issues/319) 的 Wi-Fi SYN 声明 175/0/2、191/1/2、234/2/1。旧版只回显固定 ID 3 的 EA 兼容描述符，导致本轮表项从 3 降为 2。iAP2 Sample Source R1 的 `iAP2Link.c` 在处理 SYN|ACK 时比较 `numSessionInfo`，`iAP2LinkAccessoryIdleStateEvents` 收到 `RecvSYNACKNEW` 会回 SYN|ACK 并留在 Idle。盒子 xiap2 的 `iAP2LinkDeviceActionSendSYNACK`（0xa69b4–0xa69d0）按校验后的数量复制会话表。
+
+ID9 在整帧长度允许时保留车机唯一提供的 EA v1 会话 ID。仅做链路兼容，不启用 EA 业务。ID9 在同一批次合并相同 SYN 的待发回复，已发后的重试沿用原序号和写入凭据。协商期间若对端更换序号或参数，撤销旧队列和跨通道残帧，保留原握手截止时间。只有本轮响应完成写入且收到匹配的确认后才开始识别。复测检查 19 字节 SYN 载荷是否收到 19 字节 SYN|ACK 载荷，再确认 `0x1D01`、认证和 READY。单有 POST 写出或 `0x1D00` 不代表识别成功。
+
 蓝牙入网前按车机声明交换热点凭据和端点。Wi-Fi iAP2 在 AirPlay 通道上独立进行 Detect、SYN、识别和认证，媒体可并行推进。认证后保留 `0x4E0C` 及 READY 顺序。Wi-Fi 首次认证和重认证均省略 `0x5702`。
 
 宝马 MGU 兼容路径在本轮初始主屏决策后写出 `disableBluetooth`，事件与控制两路都可接收 `iAPSendMessage`。实际写出、Wi-Fi READY 和蓝牙 profile 退场有独立日志。媒体是否就绪还需看相应流与反馈。

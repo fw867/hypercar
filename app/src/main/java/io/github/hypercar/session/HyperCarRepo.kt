@@ -69,6 +69,7 @@ import io.github.hypercar.settings.VideoSourceStatus
 import io.github.hypercar.yadea.YadeaP2p
 import io.github.hypercar.yadea.YadeaProjectionService
 import io.github.hypercar.yadea.YadeaScanHandoff
+import io.github.hypercar.spike.SpikeShell
 import io.github.hypercar.shizuku.ShizukuTools
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
@@ -137,7 +138,11 @@ object HyperCarRepo {
     val snapshots: StateFlow<SessionSnapshot> = _snapshots.asStateFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val mediaLog = MediaDiagnosticLog(eventClock = System::currentTimeMillis, write = ::writeLog)
+    private val audioScheduling = AudioScheduling()
+    private val mediaLog = MediaDiagnosticLog(eventClock = System::currentTimeMillis) { line, wallMs ->
+        writeLog(line, wallMs)
+        if (logRecording) audioScheduling.offer(line)
+    }
     private val hfpLog = MediaDiagnosticLog(overflowLabel = "HFP-TIMELINE coverage=unknown", write = ::writeLog)
     private val authenticationLog = MediaDiagnosticLog(overflowLabel = "AUTH-LOG", eventClock = System::currentTimeMillis, write = ::writeLog)
     private val hfpTimeline = io.github.hypercar.bluetooth.CarHfpTimeline(scope, hfpLog::offer, mediaLog::tryOffer)
@@ -161,6 +166,7 @@ object HyperCarRepo {
 
     @Volatile
     private var iap2: Iap2Coordinator? = null
+    internal val hasStandbyListener: Boolean get() = iap2?.isRunning == true
 
     @Volatile private var wifiJoiner: WifiJoiner? = null
     private val hotspotHandoff = CarHotspotReconnect.Handoff<WifiJoiner, Network>()
@@ -752,6 +758,13 @@ object HyperCarRepo {
             val app = context.applicationContext
             appCtx = app
             scope.launch {
+                ShizukuTools.status.collect { state ->
+                    refreshSystemState()
+                    if (state == io.github.hypercar.shizuku.ShizukuState.Ready && SettingsStore.autoConnect &&
+                        SettingsStore.carSource == "car_ui" && !hasCurrentSession) startAutomaticListening(app)
+                }
+            }
+            scope.launch {
                 projectionOwner.collectLatest { owner ->
                     if (owner != null && SettingsStore.carRingtone) {
                         observeCarRingtone(app) { state ->
@@ -774,6 +787,14 @@ object HyperCarRepo {
             val summaries = MediaSummaryStore(java.io.File(app.filesDir, "hypercar-media-summaries.txt"))
             mediaSummaryStore = summaries
             scope.launch { mediaLog.run() }
+            scope.launch {
+                audioScheduling.run { line ->
+                    if (logRecording) audioScheduling.observe(line, System.nanoTime())?.let {
+                        val state = AudioScheduling.backgroundState(appContext())
+                        if (logRecording) mediaLog.offer("$it $state")
+                    }
+                }
+            }
             scope.launch { hfpLog.run() }
             scope.launch { authenticationLog.run() }
             scope.launch {
@@ -826,7 +847,7 @@ object HyperCarRepo {
                 if (!connected && !hasCurrentSession && !automaticConnectionAllowed) return@handler
                 if (connected) {
                     if (forwarded && !isCarPlayServiceStartCurrent(serviceStart, automatic = true)) return@handler
-                    if (!StartupRequirements.read(app).automaticReady) {
+                    if (!StartupRequirements.read(app).canForwardWake) {
                         startAutomaticListening(app)
                         return@handler
                     }
@@ -1010,18 +1031,52 @@ object HyperCarRepo {
     internal val carWithHudNavigationAllowed: Boolean get() = hudNavigationAllowed && sessionCarLifeMode
     internal val mapNavigationAllowed: Boolean get() = hasCurrentSession && !sessionCarLifeMode &&
         !SettingsStore.carLifeMode && selfAmapOutputsAvailable
-    internal val instrumentMapProvider: CarWithSourceProvider? get() =
-        carWithEntries.provider(connectionAttemptId)?.takeIf {
-            carWithHudNavigationAllowed && CarLifeSourcePolicy.allowsInstrumentMap(sessionCarSource, it)
+    private val sessionInstrumentMapEnabled: Boolean get() = when (sessionCarSource) {
+        "carwith" -> SettingsStore.carWithInstrumentMap
+        "system_carlife" -> SettingsStore.systemCarLifeInstrumentMap
+        else -> false
+    }
+    internal val carWithInstrumentMapAllowed: Boolean get() = carWithHudNavigationAllowed &&
+        carWithEntries.mapOwner(connectionAttemptId, sessionInstrumentMapEnabled) != null
+
+    // A single grant snapshot ties the broker to its revision, even on a rapid same-Binder regrant.
+    internal val instrumentMapAccess: CarWithEntryGate.MapAccess? get() {
+        val attempt = connectionAttemptId
+        if (!carWithInstrumentMapAllowed) return null
+        val grant = ShizukuTools.currentGrant ?: return null
+        return carWithEntries.cachedMapAccess(attempt, true, grant.revision, grant.binder)
+            ?.takeIf { grant === ShizukuTools.currentGrant }
+    }
+
+    internal fun verifyInstrumentMapAccess(): CarWithEntryGate.MapAccess? {
+        val attempt = connectionAttemptId
+        if (!carWithInstrumentMapAllowed) return null
+        val grant = ShizukuTools.verifyGrant() ?: return null
+        val access = carWithEntries.mapAccess(attempt, carWithInstrumentMapAllowed, grant.revision) {
+            grant.binder.takeIf { grant === ShizukuTools.currentGrant }
         }
-    internal val carWithInstrumentMapAllowed: Boolean get() = instrumentMapProvider != null
+        return access?.takeIf { it === instrumentMapAccess }
+    }
+
+    private val mapBinding = java.util.concurrent.atomic.AtomicBoolean()
+    internal fun restoreMapService(access: CarWithEntryGate.MapAccess) {
+        val app = appContext() ?: return
+        if (!mapBinding.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                if (access !== instrumentMapAccess || SpikeShell.isConnected()) return@launch
+                val result = SpikeShell.connect(app) { access === instrumentMapAccess }
+                if (access === instrumentMapAccess) log("CARWITH-MAP: shell=$result")
+            } finally { mapBinding.set(false) }
+        }
+    }
     internal val carWithBmwHudTripContinuityAllowed: Boolean get() = carWithHudNavigationAllowed && sessionCarSource == "carwith" &&
         headUnitProfile.protocolProfileId == HeadUnitProfiles.BMW_ID85.id
     internal val carPlusLinkTripAllowed: Boolean get() = carLifeLinkTripAllowed && sessionCarSource == "carwith" &&
         carWithEntries.provider(connectionAttemptId) == CarWithSourceProvider.Oppo
     internal val carLifeLinkTripAllowed: Boolean get() = carWithHudNavigationAllowed &&
         CarLifeSourcePolicy.allowsLinkTrip(sessionCarSource)
-    internal val instrumentMapAllowed: Boolean get() = mapNavigationAllowed || carWithInstrumentMapAllowed
+    internal val instrumentMapAllowed: Boolean get() = mapNavigationAllowed || instrumentMapAccess != null
 
     internal fun connect(context: Context, systemPrompt: SystemDiscoverabilityPrompt? = null) =
         requestConnect(context, manual = true, source = "manual", systemPrompt = systemPrompt,
@@ -1188,6 +1243,7 @@ object HyperCarRepo {
         init(context)
         val projectionTicket = projectionTargetEpoch.capture()
         val carSelection = projectionTargetEpoch.captureCarSelection()
+        val wakeRequest = automaticModeRequest.get()
         val clickedAttempt = connectionAttemptId
         val retry = if (WaitingInvitationRetryPolicy.shouldSoftRestart(manual, awaitingCarInvitation,
                 hasCurrentSession, streaming)) {
@@ -1195,12 +1251,18 @@ object HyperCarRepo {
         } else null
         val confirmationDeadline = SystemClock.elapsedRealtime() + CtrlInvitationInbox.CONFIRMATION_WAIT_MILLIS
         scope.launch {
+            if (!hasCurrentSession && !ShizukuTools.verifyReady() && !manual && SettingsStore.carSource == "car_ui") {
+                // Wait outside autoConnectChanges. Keep the original peer, timestamp and service ticket.
+                ShizukuTools.awaitWakeGrant()
+            }
             var pendingConfirmation = false
             while (true) {
                 if (pendingConfirmation) delay(50)
                 autoConnectChanges.lock()
                 try {
                     if (!projectionTargetEpoch.allowsCarPlay(projectionTicket, SettingsStore.projectionTarget)) return@launch
+                    if (!manual && (wakeRequest != automaticModeRequest.get() ||
+                            carSelection != projectionTargetEpoch.captureCarSelection())) return@launch
                     if (serviceStart != null && !isCarPlayServiceStartCurrent(serviceStart, automatic = true)) return@launch
                     if (wifiRetry != null && (wifiRetry.originAttempt != connectionAttemptId || hasCurrentSession ||
                             !canRetryWifi(wifiRetry.target))) return@launch
@@ -1214,6 +1276,17 @@ object HyperCarRepo {
                         val readiness = StartupRequirements.read(context)
                         val issues = if (manual) readiness.manualIssues else readiness.automaticIssues
                         if (issues.isNotEmpty()) {
+                            if (!manual && readiness.waitingForStandbyGrant) {
+                                // An automatic foreground wake may already hold session locks.
+                                // Return it to standby without clearing the paired iAP2 endpoint.
+                                if (serviceStart?.source != null && clickedAttempt == connectionAttemptId &&
+                                    HyperCarService.isRunning && !hasCurrentSession) {
+                                    runCatching { context.startForegroundService(HyperCarService.listenIntent(context)) }
+                                        .onFailure { log("AUTO: standby notification failed: ${it.message}") }
+                                }
+                                log("STARTUP: 等待 Shizuku 授权恢复，保留自动连接设置")
+                                return@launch
+                            }
                             log("STARTUP: 阻止连接：${issues.joinToString("；")}")
                             push(link = LinkState.Failed("请先完成使用引导：${issues.joinToString("；")}"))
                             return@launch
@@ -1375,9 +1448,9 @@ object HyperCarRepo {
         sessionCarSource = SettingsStore.carSource
         val carWithProvider = if (sessionCarSource == "carwith") StartupRequirements.carWithSourceProvider(context) else null
         clearVideoAssessment()
-        sessionSelfCallAudio = CarLifeSourcePolicy.allowsSelfCallAudio(sessionCarSource, SettingsStore.selfCallAudio)
+        sessionSelfCallAudio = CarLifeSourcePolicy.allowsSelfCallAudio(sessionCarSource, SettingsStore.selfCallAudio, ShizukuTools.isReady)
         sessionCallAudioEnabled = sessionSelfCallAudio ||
-            CarLifeSourcePolicy.allowsCallAudio(sessionCarSource, SettingsStore.systemCarLifeCallAudio)
+            CarLifeSourcePolicy.allowsCallAudio(sessionCarSource, SettingsStore.systemCarLifeCallAudio, ShizukuTools.isReady)
         hudSessionEnabled = true
         io.github.hypercar.navigation.NavigationSources.clear()
         sessionIdentity = null
@@ -1402,7 +1475,20 @@ object HyperCarRepo {
         pendingExtraWifiWake = latestExtraWifiWake
         val moving = discoveryHandoff?.takeIf { source == "manual-retry" && it.successor == null }
         aclEdge?.ticket?.assign(connectionAttemptId)
-        if (sessionCarLifeMode) carWithEntries.begin(connectionAttemptId, carWithProvider)
+        if (sessionCarLifeMode) {
+            val enabled = sessionInstrumentMapEnabled
+            val ready = enabled && ShizukuTools.isReady
+            val systemPackage = if (sessionSystemCarLife && enabled) StartupRequirements.systemMapPackage(context) else null
+            val owner = CarLifeSourcePolicy.instrumentMapCandidate(sessionCarSource, carWithProvider, systemPackage, enabled)
+            carWithEntries.begin(connectionAttemptId, carWithProvider, owner)
+            val reason = when {
+                !enabled -> "disabled"
+                !ready -> "shizuku_not_ready"
+                owner == null -> "no_unique_map_provider"
+                else -> "eligible"
+            }
+            log("CARWITH-MAP: attempt=$connectionAttemptId source=$sessionCarSource eligibility=$reason")
+        }
         manualAclAttempt = if (manual) ManualAclAttempt(connectionAttemptId, SystemClock.elapsedRealtime()) else null
         sessionLive.set(true)
         val inboundPeer = sessionTargetCar() ?: wakePeer ?:
@@ -1749,7 +1835,8 @@ object HyperCarRepo {
                     if (!isCarPlayServiceStartCurrent(serviceCheck, automatic = true) ||
                         hasCurrentSession || !SettingsStore.autoConnect) return@launch
                     val readiness = StartupRequirements.read(app)
-                    if (!readiness.bluetoothEnabled || readiness.automaticStandbyIssues.isEmpty()) return@launch
+                    if (!readiness.bluetoothEnabled || readiness.waitingOnlyForShizuku ||
+                        readiness.automaticStandbyIssues.isEmpty()) return@launch
                 }
                 if (enabled) {
                     val issues = StartupRequirements.read(app).automaticIssues
@@ -1781,6 +1868,8 @@ object HyperCarRepo {
     fun startAutomaticListening(context: Context): Job {
         init(context)
         return scope.launch {
+            if (!hasCurrentSession && automaticConnectionAllowed && SettingsStore.carSource == "car_ui" &&
+                !ShizukuTools.isReady) ShizukuTools.awaitWakeGrant()
             autoConnectChanges.lock()
             try {
                 if (SettingsStore.projectionTarget == ProjectionTarget.Yadea) {
@@ -1793,7 +1882,9 @@ object HyperCarRepo {
                     return@launch
                 }
                 if (SettingsStore.autoConnect) {
-                    val issues = StartupRequirements.read(context).automaticStandbyIssues
+                    val readiness = StartupRequirements.read(context)
+                    if (readiness.waitingForStandbyGrant) return@launch
+                    val issues = readiness.automaticStandbyIssues
                     if (issues.isNotEmpty()) {
                         stopStandbyListening(standbyReady = false)
                         log("STARTUP: 自动上车连接等待启动条件：${issues.joinToString("；")}")
@@ -3306,7 +3397,13 @@ object HyperCarRepo {
             if (loss != null) HyperCarRepo.fail(reason, diagnosticId, endOldRfcomm = loss.rfcommClose)
             else HyperCarRepo.fail(reason, diagnosticId)
         }
-        val startupIssues = StartupRequirements.read(context).manualIssues
+        var startup = StartupRequirements.read(context)
+        if (!manual && startup.waitingOnlyForShizuku) {
+            ShizukuTools.awaitWakeGrant()
+            if (!sessionLive.get() || connectionAttemptId != diagnosticId) return
+            startup = StartupRequirements.read(context)
+        }
+        val startupIssues = startup.manualIssues
         if (startupIssues.isNotEmpty()) {
             fail("启动条件已变化：${startupIssues.joinToString("；")}")
             return
@@ -6969,7 +7066,8 @@ object HyperCarRepo {
             val engine = RustCoreBridge.nativeVoiceKeyToken()
             val context = appContext()
             val track = io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack()
-            val callEpoch = io.github.hypercar.carui.CarCallPopup.epoch()
+            val cellularEpoch = io.github.hypercar.carui.CarCallPopup.epoch(includeWechat = false)
+            val wechatEpoch = io.github.hypercar.carui.WechatCalls.epoch
             val phone = usage == 0xb0020 || usage == 0xb0026
             val scan = usage == 0xb3 || usage == 0xb4
             val call = if (phone && context != null) io.github.hypercar.carui.CarCallPopup.current(context) else null
@@ -6979,7 +7077,8 @@ object HyperCarRepo {
                 engine != 0L && sessionLive.get() && connectionAttemptId == attempt &&
                     RustCoreBridge.nativeVoiceKeyToken() == engine &&
                     (!phone || android.os.SystemClock.elapsedRealtime() <= deadline) &&
-                    (!(phone || scan) || io.github.hypercar.carui.CarCallPopup.epoch() == callEpoch) &&
+                    (!(phone || scan) || io.github.hypercar.carui.CarCallPopup.epoch(includeWechat = false) == cellularEpoch) &&
+                    (!(scan || call?.wechat == true) || io.github.hypercar.carui.WechatCalls.epoch === wechatEpoch) &&
                     (!scan || io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack() == track)
             }
             return action@{
@@ -8487,14 +8586,8 @@ object HyperCarRepo {
         val profile = headUnitProfile.protocolProfileId
         val systemCarLife = sessionSystemCarLife
         val provider = carWithEntries.provider(diagnosticId)
-        if (provider == CarWithSourceProvider.Oppo && !ShizukuTools.isReady)
-            log("CARWITH-MAP: Car+ 仪表地图需要 Shizuku 授权，结构化导航仍可用")
-        if (CarLifeSourcePolicy.allowsInstrumentMap(sessionCarSource, provider) && ShizukuTools.isReady) scope.launch {
-            val result = io.github.hypercar.spike.SpikeShell.connect(context)
-            if (current()) {
-                io.github.hypercar.core.CarWithInstrumentMap.refresh()
-                log("CARWITH-MAP: shell=$result; native map display discovery prepared")
-            }
+        if (carWithEntries.mapOwner(diagnosticId, sessionInstrumentMapEnabled) != null) {
+            io.github.hypercar.core.CarWithInstrumentMap.refresh()
         }
         val config = org.json.JSONObject(SettingsStore.engineConfigJson("127.0.0.1", 0, deviceMac, "",
             receiverBluetoothMac = if (systemCarLife) wakePeer ?: SettingsStore.targetCarMac else null,

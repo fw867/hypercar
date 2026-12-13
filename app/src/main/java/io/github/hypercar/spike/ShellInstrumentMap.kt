@@ -10,6 +10,8 @@ import android.os.SharedMemory
 import android.os.UserHandle
 import android.view.SurfaceControl
 import io.github.hypercar.carui.MapProvider
+import io.github.hypercar.core.CarWithMapIdentity
+import io.github.hypercar.session.StartupRequirements
 import io.github.hypercar.carui.instrumentMapWindow
 import io.github.hypercar.carui.readInstrumentMap
 import io.github.hypercar.carui.visibleInstrumentMapWindow
@@ -18,18 +20,28 @@ import io.github.hypercar.carui.visibleInstrumentMapWindow
 internal object ShellInstrumentMap {
     fun capture(
         context: Context, id: Int, width: Int, height: Int, areaWidth: Int, areaHeight: Int,
-        fillBackground: Boolean, cropLeft: Int, pixels: SharedMemory, allowUnfocusedMap: Boolean = false, bound: () -> Boolean,
+        fillBackground: Boolean, cropLeft: Int, pixels: SharedMemory, source: CarWithMapIdentity? = null, bound: () -> Boolean,
     ): IntArray? {
+        if (id <= 0 || source != null && (source.id != id || source.type != 5)) return null
         val plan = InstrumentMapCapture.plan(width, height, areaWidth, areaHeight, fillBackground) { cropLeft } ?: return null
-        if (!bound() || pixels.size != plan.byteCount) return null
+        // A zero-length reply explicitly retires the requested CarLife+ window. A null
+        // reply is just a missed frame (e.g. no pixels yet) and keeps the binding.
+        val trackedWindow = source?.windowToken != null
+        if (!bound()) return if (trackedWindow) intArrayOf() else null
+        if (pixels.size != plan.byteCount) return null
         val pkg = MapProvider.AMAP.packageName
         val pm = context.packageManager
         val uid = pm.getApplicationInfo(pkg, 0).uid
         // Shared UIDs cannot distinguish other packages' layers.
         if (uid < android.os.Process.FIRST_APPLICATION_UID || pm.getPackagesForUid(uid)?.singleOrNull() != pkg) return null
         val user = UserHandle::class.java.getMethod("getUserId", Int::class.javaPrimitiveType).invoke(null, uid) as Int
-        return readInstrumentMap(uid, user,
-            window = { mapWindow(id, allowUnfocusedMap)?.takeIf { bound() } },
+        var lostWindow = false
+        val result = readInstrumentMap(uid, user,
+            window = {
+                mapWindow(context, id, source) { lostWindow = true }?.takeIf {
+                    bound().also { current -> if (trackedWindow && !current) lostWindow = true }
+                }
+            },
             captureUid = { ownerUid -> captureLayers(id, plan, ownerUid) },
             publish = publish@{ image ->
                 if (image.rowBytes != image.width * 4) return@publish null
@@ -41,12 +53,18 @@ internal object ShellInstrumentMap {
                 } finally { SharedMemory.unmap(buffer) }
                 intArrayOf(image.width, image.height)
             }, release = Bitmap::recycle)
+        return if (lostWindow) intArrayOf() else result
     }
 
-    private fun mapWindow(id: Int, allowUnfocusedMap: Boolean): io.github.hypercar.carui.InstrumentMapWindow? {
+    private fun mapWindow(context: Context, id: Int, source: CarWithMapIdentity?,
+        onWindowLost: () -> Unit): io.github.hypercar.carui.InstrumentMapWindow? {
         val displays = windowDump("displays") ?: return null
+        if (source != null && (source.windowToken != null || source.ownerPackage in StartupRequirements.SYSTEM_MAP_PACKAGES)) {
+            if (source.id != id) return null
+            return ShellCarWithMap.currentSystemWindow(context, source, displays, onWindowLost)
+        }
         return instrumentMapWindow(displays.asSequence(), id) {
-            if (allowUnfocusedMap) windowDump("windows")?.let { visibleInstrumentMapWindow(it, id) } else null
+            if (source != null) windowDump("windows")?.let { visibleInstrumentMapWindow(it, id) } else null
         }
     }
 

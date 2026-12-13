@@ -53,6 +53,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -374,6 +375,7 @@ fun LiquidGlassNavBar(
                 ) {
                     items.forEachIndexed { index, item ->
                         val isHighlighted = index == activeTabIndex
+                        var focused by remember { mutableStateOf(false) }
                         val tint by animateColorAsState(
                             targetValue = if (isHighlighted) accent else inactive,
                             animationSpec = tween(durationMillis = 150),
@@ -389,8 +391,13 @@ fun LiquidGlassNavBar(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
+                                .onFocusChanged { focused = it.isFocused }
+                                .then(if (focused) Modifier.border(1.dp, accent, CircleShape) else Modifier)
                                 .selectable(
                                     selected = index == clampedSelected,
+                                    // 触摸反馈由玻璃胶囊绘制，避免整格矩形波纹被透镜一起采样。
+                                    interactionSource = null,
+                                    indication = null,
                                     role = Role.Tab,
                                     onClick = {
                                         if (index != clampedSelected) {

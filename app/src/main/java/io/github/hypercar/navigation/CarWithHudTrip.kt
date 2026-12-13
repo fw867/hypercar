@@ -8,6 +8,7 @@ internal class CarWithHudTrip {
                         val binding: Long?, val linkDistance: Long, val confirmedAt: Long,
                         var lastRemainingMeters: Long)
     private var matched: Match? = null
+    val confirmedAt: Long get() = matched?.confirmedAt ?: Long.MIN_VALUE
 
     private companion object {
         const val JUNCTION_SAMPLE_MAX_AGE_MS = 5_000L

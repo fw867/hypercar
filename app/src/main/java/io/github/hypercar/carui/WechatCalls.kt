@@ -13,6 +13,13 @@ import android.widget.TextView
 import io.github.hypercar.iap2.Iap2CallState
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.WechatCallOffers
+import io.github.hypercar.shizuku.ShizukuTools
+import io.github.hypercar.spike.IWechatClickGuard
+import io.github.hypercar.spike.SpikeShell
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -67,9 +74,65 @@ internal fun wechatCallerName(person: CharSequence?, title: CharSequence?, body:
     return views.filterNot { invitation.matches(it) }.mapNotNull(::callerName).distinct().singleOrNull()
 }
 
+/** Keep the UI bound to one posting even when WeChat reuses the same notification key. */
+internal class WechatNotice(val raw: DialerCallNotification) {
+    val popup = raw.popup.copy(wechatInvite = Any())
+
+    fun matches(shown: CarCallPopup) = popup == shown.copy(wechatWindowReady = false)
+
+    private val claimed = java.util.concurrent.atomic.AtomicBoolean()
+    fun dispatchOnce(send: () -> Boolean): Boolean {
+        if (!claimed.compareAndSet(false, true)) return false
+        val sent = runCatching(send).getOrDefault(false)
+        if (!sent) claimed.set(false)
+        return sent
+    }
+
+    companion object {
+        fun next(old: WechatNotice?, raw: DialerCallNotification?): WechatNotice? = when {
+            raw == null -> null
+            old?.raw == raw -> old
+            else -> WechatNotice(raw)
+        }
+    }
+}
+
+/** 150 ms ticks. Wake and unlock may happen separately; probe at most twice for each. */
+internal class WechatWindowScan {
+    private var wasInteractive = true
+    private var wakeTick = -1
+
+    private var wasLocked = false
+    private var unlockTick = -1
+
+    fun due(tick: Int, interactive: Boolean, locked: Boolean = false): Boolean {
+        if (wasLocked && !locked && tick >= 10 && unlockTick < 0) unlockTick = tick
+        wasLocked = locked
+        if (interactive && !wasInteractive && tick >= 10 && wakeTick < 0) wakeTick = tick
+        wasInteractive = interactive
+        return tick == 3 || tick == 10 || tick == 26 ||
+            (unlockTick >= 0 && (tick == unlockTick || tick == unlockTick + 7)) ||
+            (wakeTick >= 0 && (tick == wakeTick || tick == wakeTick + 7))
+    }
+}
+
+// A previous call can leave MODE_IN_COMMUNICATION set after its route is gone.
+// collectLatest cancels this wait on notification removal or a new connected route.
+internal suspend fun awaitWechatRingWindow(deadline: Long, mode: () -> Int, current: () -> Boolean,
+                                          now: () -> Long = android.os.SystemClock::elapsedRealtime): Boolean {
+    while (now() < deadline && current()) {
+        when (mode()) {
+            AudioManager.MODE_IN_COMMUNICATION -> delay(150)
+            AudioManager.MODE_NORMAL, AudioManager.MODE_RINGTONE -> return true
+            else -> return false
+        }
+    }
+    return false
+}
+
 internal object WechatCalls {
     const val PACKAGE = "com.tencent.mm"
-    private val current = MutableStateFlow<DialerCallNotification?>(null)
+    private val current = MutableStateFlow<WechatNotice?>(null)
     val notice = current.asStateFlow()
     private val visible = MutableStateFlow<CarCallPopup?>(null)
     val popup = visible.asStateFlow()
@@ -77,8 +140,9 @@ internal object WechatCalls {
         private set
 
     fun publish(value: DialerCallNotification?) {
-        if (value != current.value) epoch = Any()
-        current.value = value
+        val next = WechatNotice.next(current.value, value)
+        if (next !== current.value) epoch = Any()
+        current.value = next
     }
 
     fun select(context: Context, entries: Array<out StatusBarNotification>): DialerCallNotification? =
@@ -148,29 +212,89 @@ internal object WechatCalls {
         HyperCarRepo.log("CARUI-CALL: wechat=${call?.state ?: "none"} actions=${call?.actions.orEmpty()} named=${call?.wechatCaller != null}")
     }
 
+    private val windowScope = CoroutineScope(Dispatchers.IO + kotlinx.coroutines.SupervisorJob())
+
+    private fun available(context: Context): Boolean = HyperCarRepo.selfCallsEnabled() &&
+        CarCellularCall.readPhoneState(context) == android.telephony.TelephonyManager.CALL_STATE_IDLE &&
+        context.getSystemService(AudioManager::class.java)?.mode in listOf(AudioManager.MODE_NORMAL, AudioManager.MODE_RINGTONE) &&
+        ShizukuTools.isReady && SpikeShell.isConnected()
+
+    fun click(context: Context, popup: CarCallPopup, action: CarCallAction, current: () -> Boolean) {
+        if (!popup.wechatWindowReady) return
+        val caller = popup.wechatCaller ?: return
+        if (!popup.canFindWechatButtons || action !in popup.actions) return
+        val invitation = notice.value?.takeIf { it.matches(popup) } ?: return
+        windowScope.launch {
+            val ok = invitation.dispatchOnce {
+                val guard = object : IWechatClickGuard.Stub() {
+                    override fun isCurrent(): Boolean {
+                        if (android.os.Binder.getCallingUid() != 2000) return false
+                        // View ownership and notification selection are checked on the app main thread.
+                        val check = java.util.concurrent.FutureTask { available(context) && current() }
+                        if (!android.os.Handler(android.os.Looper.getMainLooper()).post(check)) return false
+                        return try { check.get(350, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                        catch (_: Exception) { check.cancel(false); false }
+                    }
+                }
+                notice.value === invitation && available(context) &&
+                    SpikeShell.clickWechatVoiceButton(caller, action == CarCallAction.ANSWER, guard)
+            }
+            HyperCarRepo.log("CARUI-CALL: WeChat window action=$action dispatched=$ok")
+        }
+    }
+
     suspend fun observe(context: Context) {
         val audio = context.getSystemService(AudioManager::class.java) ?: return
-        var answered: String? = null
+        val power = context.getSystemService(android.os.PowerManager::class.java)
+        val keyguard = context.getSystemService(android.app.KeyguardManager::class.java)
+        var answered: Any? = null
+        var currentRoute: io.github.hypercar.session.WechatRoute? = null
         try {
             combine(notice, WechatCallOffers.connected) { n, route -> n?.popup to route }
                 .collectLatest { (call, route) ->
-                    if (call?.id != answered) answered = null
+                    if (route != null && route != currentRoute) answered = call?.wechatInvite
+                    currentRoute = route
                     if (route != null) {
-                        answered = call?.id
-                        show(call?.takeIf { it.state == Iap2CallState.ACTIVE }
-                            ?: CarCallPopup(null, Iap2CallState.ACTIVE, null, controlsAvailable = false,
-                                wechat = true, wechatCaller = call?.wechatCaller))
+                        val active = call?.takeIf { it.state == Iap2CallState.ACTIVE }
+                        show(active ?: CarCallPopup(null, Iap2CallState.ACTIVE, null, controlsAvailable = false,
+                            wechat = true, wechatCaller = call?.takeIf { it.wechatInvite === answered }?.wechatCaller))
                         while (audio.mode == AudioManager.MODE_IN_COMMUNICATION) delay(250)
                         show(null)
                     } else if (call?.state == Iap2CallState.RINGING) {
-                        if (answered != null) return@collectLatest show(null)
+                        if (call.wechatInvite === answered) return@collectLatest show(null)
                         val deadline = android.os.SystemClock.elapsedRealtime() + 90_000
-                        while (android.os.SystemClock.elapsedRealtime() < deadline &&
+                        if (audio.mode == AudioManager.MODE_IN_COMMUNICATION) show(null)
+                        fun currentInvite() = notice.value?.popup == call && WechatCallOffers.connected.value == null
+                        if (!awaitWechatRingWindow(deadline, { audio.mode }, ::currentInvite))
+                            return@collectLatest show(null)
+                        val schedule = WechatWindowScan()
+                        var tick = 0
+                        var displayed: CarCallPopup = call
+                        var scan: kotlinx.coroutines.Deferred<Boolean>? = null
+                        while (android.os.SystemClock.elapsedRealtime() < deadline && currentInvite() &&
                             audio.mode in listOf(AudioManager.MODE_NORMAL, AudioManager.MODE_RINGTONE)) {
-                            show(call)
+                            // Never block notification removal or ringtone shutdown on a shell Binder call.
+                            if (scan?.isCompleted == true) {
+                                val matched = scan.await()
+                                scan = null
+                                if (matched && notice.value?.popup == call && CarCallPopup.current(context) == call) {
+                                    displayed = call.copy(wechatWindowReady = true)
+                                }
+                            }
+                            show(displayed)
+                            if (!displayed.wechatWindowReady && call.canFindWechatButtons && call.wechatCaller != null &&
+                                scan == null && schedule.due(tick, power?.isInteractive == true, keyguard?.isKeyguardLocked == true)) {
+                                scan = windowScope.async {
+                                    runCatching {
+                                        notice.value?.popup == call && available(context) && CarCallPopup.current(context) == call &&
+                                            SpikeShell.findWechatVoiceWindow(call.wechatCaller)
+                                    }.getOrDefault(false)
+                                }
+                            }
+                            tick++
                             delay(150)
                         }
-                        answered = call.id
+                        if (tick > 0 && audio.mode == AudioManager.MODE_IN_COMMUNICATION) answered = call.wechatInvite
                         show(null)
                     } else show(call)
                 }

@@ -14,6 +14,15 @@ pub(crate) struct ResourceStream {
 }
 
 impl ScreenSession {
+    pub(crate) fn on_main_keyframe_request(&self, modes: &Mutex<Modes>, received: std::time::Instant) {
+        if !self.params.m2pro_bluetooth_handoff || !self.session_is_live() { return; }
+        let mut m = modes.lock();
+        if m.accept_m2pro_keyframe_request(received) {
+            self.owned.store(true, Ordering::Release);
+            crate::emit_log("M2PRO: main forceKeyFrame enabled type 110 video only, receiver still owns screen");
+        }
+    }
+
     pub(crate) async fn monitor_transport_failures(&self, modes: &Arc<Mutex<Modes>>) {
         let mut failures = self.transport_failures.subscribe();
         loop {
@@ -23,7 +32,7 @@ impl ScreenSession {
                 let revision = transport.revision;
                 if self.activated.load(Ordering::Acquire) && self.session_is_live()
                     && state.installed == Some(transport) && state.auto_retry_revision != Some(revision)
-                    && modes.lock().can_restore_screen(revision)
+                    && modes.lock().can_open_main(revision)
                 {
                     // A replacement that immediately fails must not create an autonomous loop.
                     // Explicit receiver/UI reconciliation stays available after this attempt.
@@ -31,7 +40,7 @@ impl ScreenSession {
                     crate::emit_log(&format!("SCREEN-LIFECYCLE: main TCP failed; one screen-only retry revision={revision} connId={}", transport.connection_id));
                     let result = async {
                         self.release_resource_stream(&mut state).await?;
-                        if self.session_is_live() && modes.lock().can_restore_screen(revision) {
+                        if self.session_is_live() && modes.lock().can_open_main(revision) {
                             self.establish_resource_stream(&mut state, modes, revision, true).await?;
                         }
                         Ok::<(),String>(())
@@ -198,9 +207,10 @@ impl ScreenSession {
         let mut state = self.resource_state.lock().await;
         loop {
             if !self.session_is_live() { return Err("屏幕控制会话已结束".into()); }
-            let (revision, owned, declaration, note) = {
+            let (revision, can_open, declaration, note) = {
                 let m = modes.lock();
-                (m.screen_grant_generation(), m.screen_owned(), m.declaration(), m.diagnostics())
+                let revision = m.screen_grant_generation();
+                (revision, m.can_open_main(revision), m.declaration(), m.diagnostics())
             };
             crate::emit_log(&format!("SCREEN-LIFECYCLE: reconcile {note} negotiated={} installed={:?}", state.negotiated, state.installed));
             // This also publishes audio/app updates while video is awaiting screen ownership.
@@ -215,18 +225,17 @@ impl ScreenSession {
             }
             if modes.lock().screen_grant_generation() != revision { continue; }
             let failed = self.params.pipeline.lock().video_stream == "FAILED";
-            if state.negotiated && (!owned || state.installed.map(|s|s.revision) != Some(revision) || failed) {
+            if state.negotiated && (!can_open || state.installed.map(|s|s.revision) != Some(revision) || failed) {
                 self.release_resource_stream(&mut state).await?;
                 // A grant arriving during TEARDOWN needs its own current declaration before SETUP.
                 if modes.lock().screen_grant_generation() != revision { continue; }
             }
-            if !owned {
+            if !can_open {
                 self.params.pipeline.lock().video_stream = "WAIT_OWNERSHIP".into();
                 crate::emit_log("SCREEN-LIFECYCLE: no screen grant; no video socket; audio/control remain active");
                 return Ok(());
             }
             if state.negotiated { return Ok(()); }
-            if !modes.lock().can_restore_screen(revision) { continue; }
             crate::emit_log(&format!("SCREEN-LIFECYCLE: SETUP after modes feedback revision={revision}"));
             if !self.establish_resource_stream(&mut state, modes, revision, false).await? { continue; }
             // A change concurrent with installation must be reconciled even on the initial call.
@@ -237,8 +246,8 @@ impl ScreenSession {
 
     async fn establish_resource_stream(&self, state: &mut ResourceStream, modes: &Arc<Mutex<Modes>>,
         revision: u64, transport_retry: bool) -> Result<bool,String> {
-        let current = || self.session_is_live() && modes.lock().can_restore_screen(revision);
-        if !current() { return Ok(false); }
+        let current = || self.session_is_live() && modes.lock().can_open_main(revision);
+        if !self.session_is_live() || !modes.lock().begin_main_setup(revision) { return Ok(false); }
         self.params.pipeline.lock().video_stream = "REBUILDING".into();
         // SETUP may have allocated a stream even if its response or the local TCP dial failed.
         state.negotiated = true;
@@ -1210,6 +1219,113 @@ pub(crate) mod tests {
             assert!(control.session_is_live());
             set_handoff_session(0);
         }
+    }
+
+    fn m2pro_take() -> Value {
+        Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
+            ("resourceID", Value::int(1)), ("transferType", Value::int(1)),
+            ("transferPriority", Value::int(500)), ("takeConstraint", Value::int(1000)),
+            ("borrowConstraint", Value::int(1000)),
+        ])]))])
+    }
+
+    fn m2pro_modes(verified: bool) -> Modes {
+        let mut m = Modes::from_info(&Value::dict(vec![("modes", m2pro_take())]), false, true);
+        m.prepare_m2pro_video(verified);
+        m
+    }
+
+    #[test]
+    fn m2pro_video_needs_verified_endpoint_and_initial_never_take_and_borrow() {
+        let mut ordinary = startup_screen_modes(1000); // borrow still permitted
+        ordinary.prepare_m2pro_video(true);
+        let mut camera = m2pro_modes(false);
+        borrow(&mut camera, 1000);
+        camera.prepare_m2pro_video(true);
+        for mut m in [m2pro_modes(false), ordinary, camera] {
+            assert!(!m.begin_main_setup(m.screen_grant_generation()));
+            assert!(!m.accept_m2pro_keyframe_request(std::time::Instant::now()));
+            assert!(!m.main_video_allowed());
+        }
+        let mut m = m2pro_modes(true);
+        assert!(!m.accept_m2pro_keyframe_request(std::time::Instant::now()));
+        assert!(m.begin_main_setup(0));
+        assert!(m.accept_m2pro_keyframe_request(std::time::Instant::now()));
+        assert!(m.can_write_main(0));
+        assert!(m.begin_main_setup(0)); // a replacement transport needs a new request
+        assert!(!m.can_write_main(0));
+        borrow(&mut m, 1000);
+        assert!(!m.can_open_main(m.screen_grant_generation()));
+        assert!(!m.accept_m2pro_keyframe_request(std::time::Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn m2pro_take_during_setup_cancels_probe_and_late_force_cannot_restore_it() {
+        let mut f = Fixture::new(m2pro_modes(true)).await;
+        Arc::get_mut(&mut f.session).unwrap().params.m2pro_bluetooth_handoff = true;
+        let task = f.reconcile();
+        f.modes_reply(2).await;
+        let setup = read(&mut f.car).await;
+        let queued_request = std::time::Instant::now();
+        f.update(|m| assert!(m.change(&m2pro_take())));
+        f.session.on_main_keyframe_request(&f.modes, queued_request);
+        let (mut peer, _) = f.setup_reply(&setup).await;
+        f.teardown_reply().await;
+        f.modes_reply(2).await;
+        task.await.unwrap().unwrap();
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        f.session.on_main_keyframe_request(&f.modes, std::time::Instant::now());
+        assert!(!f.session.owned.load(Ordering::Acquire));
+        assert_eq!(f.session.params.pipeline.lock().video_stream, "WAIT_OWNERSHIP");
+    }
+
+    #[tokio::test]
+    async fn m2pro_waits_for_main_keyframe_then_writes_idr_until_identical_receiver_take() {
+        let mut f = Fixture::new(m2pro_modes(true)).await;
+        let (written, mut frames) = tokio::sync::watch::channel(None);
+        let session = Arc::get_mut(&mut f.session).unwrap();
+        session.params.m2pro_bluetooth_handoff = true;
+        session.first_frame_written = Some(crate::screen_session::MainFrameSignal {
+            modes: f.modes.clone(), written,
+        });
+        let task = f.reconcile();
+        f.modes_reply(2).await;
+        let setup = read(&mut f.car).await;
+        let (mut video, id) = f.setup_reply(&setup).await;
+        task.await.unwrap().unwrap();
+        f.session.on_main_keyframe_request(&f.modes, std::time::Instant::now() - Duration::from_secs(60));
+        assert!(!f.session.owned.load(Ordering::Acquire));
+        assert!(!f.modes.lock().can_write_main(0));
+        // The producer may already be running. Its early IDR must not become the
+        // handoff frame, even if a keepalive is written on this socket.
+        f.source.send(SourceEvent::VideoFrame { pts_us: 1000,
+            data: vec![0,0,0,1,0x67,0x42,0,0x1f,0,0,0,1,0x68,1,0,0,0,1,0x65,99] }).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), frames.changed()).await.is_err());
+        assert!(frames.borrow().is_none());
+        f.session.on_main_keyframe_request(&f.modes, std::time::Instant::now());
+        f.session.on_main_keyframe_request(&f.modes, std::time::Instant::now());
+        assert!(!f.modes.lock().can_restore_screen(0)); // no implicit HID or auxiliary display grant
+        let task = f.reconcile();
+        f.modes_reply(2).await;
+        task.await.unwrap().unwrap();
+        f.video_frame(&mut video, id).await;
+        tokio::time::timeout(Duration::from_secs(2), frames.changed()).await.unwrap().unwrap();
+        let frame = frames.borrow().unwrap();
+        assert_eq!(frame.connection_id, id);
+        assert_eq!(f.session.with_current_main_frame(frame, || true), Some(true));
+        verify_followup_frame(&f, &mut video, id, 42).await;
+        f.update(|m| assert!(m.change(&m2pro_take())));
+        f.session.on_main_keyframe_request(&f.modes, std::time::Instant::now());
+        assert!(!f.session.owned.load(Ordering::Acquire));
+        assert_eq!(f.session.with_current_main_frame(frame, || true), None);
+        let task = f.reconcile();
+        f.modes_reply(2).await;
+        f.teardown_reply().await;
+        task.await.unwrap().unwrap();
+        let pipeline = f.session.params.pipeline.lock();
+        assert_eq!(pipeline.screen_rebuilds, 0);
+        assert_eq!(pipeline.video_stream, "WAIT_OWNERSHIP");
+        assert!(pipeline.video_tcp.is_none());
     }
 
     #[tokio::test]

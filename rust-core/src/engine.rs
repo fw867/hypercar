@@ -1854,7 +1854,7 @@ pub(crate) async fn video_pump(
                 Some(crate::screen_session::ScreenCommand::InstallIfOwned { sender: mut next, modes, revision, reply }) => {
                     let accepted = {
                         let state = modes.lock();
-                        if state.can_restore_screen(revision) && next.session_is_live() {
+                        if state.can_open_main(revision) && next.session_is_live() {
                             diagnostic_phase.set_streaming(false);
                             video_pipeline.lock().withdraw_viewport();
                             converter.set_target(next.receiver_size(), video_pipeline.lock().display_max_fps);

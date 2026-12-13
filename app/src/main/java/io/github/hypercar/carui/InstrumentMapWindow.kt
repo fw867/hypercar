@@ -45,19 +45,25 @@ internal fun instrumentMapWindow(lines: Sequence<String>, displayId: Int,
 }
 
 /** A CarWith map can keep drawing on its virtual display while the launcher owns input focus. */
-internal fun visibleInstrumentMapWindow(lines: List<String>, displayId: Int): InstrumentMapWindow? {
-    if (displayId <= 0 || lines.any { "DUMP TIMEOUT" in it }) return null
+internal fun visibleInstrumentMapWindow(lines: List<String>, displayId: Int): InstrumentMapWindow? =
+    visibleInstrumentMapWindows(lines, setOf(displayId)).singleOrNull()?.second
+
+/** Count windows across all candidate displays before resolving ambiguity. */
+internal fun visibleInstrumentMapWindows(lines: List<String>, displayIds: Set<Int>): List<Pair<Int, InstrumentMapWindow>> {
+    if (lines.any { "DUMP TIMEOUT" in it }) return emptyList()
     val headers = lines.indices.filter { windowHeader.containsMatchIn(lines[it]) }
     return headers.mapIndexedNotNull { index, start ->
         val match = mapWindowHeader.find(lines[start]) ?: return@mapIndexedNotNull null
         val fields = lines.subList(start + 1, headers.getOrElse(index + 1) { lines.size })
-        val onDisplay = fields.any { windowDisplay.find(it)?.groupValues?.get(1)?.toIntOrNull() == displayId }
+        val displayId = fields.firstNotNullOfOrNull { windowDisplay.find(it)?.groupValues?.get(1)?.toIntOrNull() }
+            ?: return@mapIndexedNotNull null
+        if (displayId <= 0 || displayId !in displayIds) return@mapIndexedNotNull null
         val surfaceReady = fields.any { it.trim().substringBefore(" mWindowRemovalAllowed=") == "mHasSurface=true isReadyForDisplay()=true" }
         val visible = fields.any { it.trim() == "isVisible=true" } && fields.any { it.trim() == "isOnScreen=true" }
-        if (!onDisplay || !surfaceReady || !visible || fields.any { "mObscured=true" in it }) return@mapIndexedNotNull null
+        if (!surfaceReady || !visible || fields.any { "mObscured=true" in it }) return@mapIndexedNotNull null
         val userId = match.groupValues[2].toIntOrNull() ?: return@mapIndexedNotNull null
-        InstrumentMapWindow(match.groupValues[1], userId)
-    }.singleOrNull()
+        displayId to InstrumentMapWindow(match.groupValues[1], userId)
+    }
 }
 
 /** The reader must use the requested UID as a compositor layer filter. */

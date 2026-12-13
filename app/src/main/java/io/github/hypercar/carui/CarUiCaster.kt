@@ -39,7 +39,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import rikka.shizuku.Shizuku
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -292,7 +291,7 @@ object CarUiCaster {
                     }
                     recovery = null
                 }
-                val mainAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+                val mainAlive = ShizukuTools.isReady
                 val userService = SpikeShell.userServiceBinder
                 val id = displayId
                 val display = displays?.getDisplay(id)

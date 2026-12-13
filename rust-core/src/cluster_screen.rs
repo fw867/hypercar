@@ -26,6 +26,9 @@ const BMW_FIRST_IDR_RECOVERY_WAIT: Duration = Duration::from_secs(15);
 const GENERIC_FIRST_IDR_WINDOW: Duration = Duration::from_secs(3);
 const GUIDANCE_POLL: Duration = Duration::from_millis(125);
 const MAP_REBIND_WINDOW: Duration = Duration::from_secs(2);
+// Existing allocations only: bounded permission retries, a 12s UserService bind
+// and a fresh window observation. Ordinary display changes keep the short window.
+const MAP_SERVICE_RECOVERY: Duration = Duration::from_secs(20);
 const BMW_STAGE_UUID: &str = "513c7fee-d270-4ee2-8c85-514d425899e4";
 // DiPlay's AirPlayInfoPlist declares these as a pair, even with an OEM model/name.
 const DIPLAY_MAIN_UUID: &str = "b7e6c5a0-1111-4000-8000-000000000001";
@@ -401,7 +404,7 @@ impl Offer {
     }
 }
 
-struct Encoder(GlobalRef);
+struct Encoder(GlobalRef, Option<Arc<tokio::sync::Semaphore>>);
 enum Sample { First(u8), Next(bool, u8), Clear(bool) }
 
 struct MapFrame {
@@ -418,11 +421,42 @@ impl MapFrame {
         self.options_revision == options_revision && self.guidance == guidance && !self.expired()
     }
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum MapRecovery {
+    #[default]
+    None,
+    Permission,
+    Binding,
+}
+
 #[derive(Clone, Copy, Default)]
-struct MapStatus { round: u64, active: bool, ready: bool, card: u64, guidance: u64, scene: u64 }
+struct MapStatus { round: u64, active: bool, ready: bool, card: u64, guidance: u64, scene: u64, recovery: MapRecovery, permission_revision: u64 }
 impl MapStatus {
     fn ready_round(self) -> Option<u64> { (self.active && self.ready).then_some(self.round) }
 }
+// A grant can arrive at the deadline before the observer publishes its verified
+// window. Allow only the normal binding interval after that, anchored to the
+// original loss. Losing permission again cannot extend either deadline.
+#[derive(Default)]
+struct MapRebindWait {
+    since: Option<tokio::time::Instant>,
+    service: bool,
+    grace_grant: Option<u64>,
+}
+
+impl MapRebindWait {
+    fn expired(&mut self, observed_at: tokio::time::Instant, map: MapStatus) -> bool {
+        let elapsed = observed_at.duration_since(*self.since.get_or_insert(observed_at));
+        self.service |= map.recovery != MapRecovery::None;
+        if !self.service { return elapsed >= MAP_REBIND_WINDOW; }
+        if elapsed < MAP_SERVICE_RECOVERY { return false; }
+        // Even a revoke and regrant between two polls must end the old grace period.
+        if map.recovery == MapRecovery::Permission || map.permission_revision == 0 ||
+            elapsed >= MAP_SERVICE_RECOVERY + MAP_REBIND_WINDOW { return true; }
+        *self.grace_grant.get_or_insert(map.permission_revision) != map.permission_revision
+    }
+}
+
 trait MapSource: Send + Sync + 'static {
     fn sample(&self, request: Sample) -> Option<Vec<u8>>;
     fn set_presentation(&self, _presentation: Presentation) -> bool { true }
@@ -434,6 +468,8 @@ trait MapSource: Send + Sync + 'static {
     }
     fn sampled_guidance(&self) -> Option<u64> { None }
     fn is_current(&self) -> bool { true }
+    fn verification_gate(&self) -> Option<&Arc<tokio::sync::Semaphore>> { None }
+    fn verify_write(&self) -> bool { true }
     fn supports_card_rebind(&self) -> bool { false }
     fn rebind_card(&self, _card: u64) -> bool { false }
     fn with_current_card<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
@@ -452,13 +488,18 @@ impl Drop for Encoder {
 impl Encoder {
     fn map_status() -> MapStatus {
         let Some(bridge) = crate::TRANSCODER_BRIDGE.read().clone() else { return MapStatus::default(); };
-        let [packed, card, guidance, scene] = crate::with_env(|env| env.with_local_frame(4, |env| {
+        let [packed, card, guidance, scene, recovery, permission_revision] = crate::with_env(|env| env.with_local_frame(4, |env| {
             let observation = env.call_method(bridge.as_obj(), "clusterMapObservation", "()[J", &[])?.l()?;
-            let mut fields = [0_i64; 4];
+            let mut fields = [0_i64; 6];
             env.get_long_array_region(&JLongArray::from(observation), 0, &mut fields)?;
             Ok(fields.map(|value| value as u64))
         })).unwrap_or_default();
-        MapStatus { round: packed >> 2, active: packed & 2 != 0, ready: packed & 1 != 0, card, guidance, scene }
+        MapStatus { round: packed >> 2, active: packed & 2 != 0, ready: packed & 1 != 0, card, guidance, scene, permission_revision,
+            recovery: match recovery {
+                0 => MapRecovery::None,
+                2 => MapRecovery::Binding,
+                _ => MapRecovery::Permission,
+            } }
     }
 
     fn open(d: &Display, round: u64, card: u64) -> Option<Self> {
@@ -469,11 +510,16 @@ impl Encoder {
                 &[d.width.into(),d.height.into(),x.into(),y.into(),w.into(),h.into(),d.encoder_fps.into(),
                     (round as i64).into(), (card as i64).into()])?.l()?;
             if object.is_null() { return Ok(None); }
-            Ok(Some(Self(env.new_global_ref(object)?)))
+            let verify = env.call_method(&object, "needsCardVerification", "()Z", &[])?.z()?;
+            Ok(Some(Self(env.new_global_ref(object)?, verify.then(|| Arc::new(tokio::sync::Semaphore::new(1))))))
         })).flatten()
     }
 }
 impl MapSource for Encoder {
+    fn verification_gate(&self) -> Option<&Arc<tokio::sync::Semaphore>> { self.1.as_ref() }
+    fn verify_write(&self) -> bool {
+        crate::with_env(|env| env.call_method(self.0.as_obj(), "verifyCardWrite", "()Z", &[])?.z()) == Some(true)
+    }
     fn set_presentation(&self, presentation: Presentation) -> bool {
         let [x, y, w, h] = presentation.safe;
         let [bx, by, bw, bh] = presentation.background;
@@ -2096,6 +2142,9 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
     }
     let (source, initial_sample) = sample_result.map_err(|e| e.to_string())??;
     let source = Arc::new(source);
+    if !map_write_allowed(&source, rx, VERIFY_LIMIT, selection_changed).await {
+        return Ok("probe source withdrawn before SETUP");
+    }
     let conn = airplay::random_positive_i64();
     let stale_presentation = AtomicBool::new(false);
     let check = |write: &mut dyn FnMut() -> io::Result<usize>, sample: &ProbeSample| {
@@ -2231,7 +2280,7 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
                 if selection_changed(&rx.borrow()) || tokio::time::Instant::now() >= refresh_until { break; }
                 if let Some(sample) = fresh.filter(|sample| first_idr(&sample.frame, display)) {
                     let check_idr = |write: &mut dyn FnMut() -> io::Result<usize>| check(write, &sample);
-                    let written = send_map_frame(sender, &sample.frame, &check_idr, Duration::from_millis(500),
+                    let written = send_map_frame(&source, sender, &sample.frame, &check_idr, Duration::from_millis(500),
                         rx, selection_invalidates_allocation).await;
                     retirement.wrote_idr = match written {
                         Err(error) if error.get_ref().is_some_and(|cause| cause.is::<InstrumentFirstWriteTimeout>()) &&
@@ -2331,8 +2380,37 @@ enum StreamStart {
     Probe { card: u64, overlap: Option<WrittenProbeFrame> },
 }
 
-async fn send_map_frame(sender: &mut ScreenSender, frame: &[u8], check: crate::rtsp::CheckedWrite<'_>,
+// A Shizuku transaction may stall. Run it before reserving the RTSP writer, main
+// modes/pipeline or HUD read permit. The prefix guards still validate the exact
+// binding and permission generation locally on every try_write, including retries.
+const VERIFY_LIMIT: Duration = Duration::from_millis(300);
+async fn map_write_allowed(source: &Arc<impl MapSource>, rx: &watch::Receiver<Request>,
+    budget: Duration, withdrawn: impl Fn(&Request) -> bool) -> bool {
+    let Some(gate) = source.verification_gate() else { return true; };
+    let mut selection = rx.clone();
+    // Dropping a JoinHandle cannot cancel JNI. The worker keeps the single permit
+    // until it actually returns. No queued workers or authorizations shared across retries.
+    let verify = async {
+        let Ok(permit) = gate.clone().acquire_owned().await else { return false; };
+        let source = source.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            source.verify_write()
+        }).await.unwrap_or(false)
+    };
+    tokio::select! {
+        biased;
+        _ = selection.wait_for(withdrawn) => false,
+        result = tokio::time::timeout(budget.min(VERIFY_LIMIT), verify) => result.unwrap_or(false),
+    }
+}
+
+async fn send_map_frame(source: &Arc<impl MapSource>, sender: &mut ScreenSender, frame: &[u8], check: crate::rtsp::CheckedWrite<'_>,
     budget: Duration, rx: &watch::Receiver<Request>, withdrawn: impl Fn(&Request) -> bool) -> io::Result<bool> {
+    let started = Instant::now();
+    if !map_write_allowed(source, rx, budget, &withdrawn).await { return Ok(false); }
+    let budget = budget.saturating_sub(started.elapsed());
+    if budget.is_zero() { return Ok(false); }
     let mut selection = rx.clone();
     let send = sender.send_instrument_map_while(frame, crate::timing::monotonic_nanos()/1000, check, budget);
     tokio::pin!(send);
@@ -2421,6 +2499,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 (sender, None, allocation.connection)
             }
             StreamStart::Setup { first, .. } => {
+                if !map_write_allowed(&encoder, rx, VERIFY_LIMIT, withdrawn).await { return Ok(()); }
                 let shared = session.shared.as_ref().ok_or("pair-verify unavailable")?;
                 let conn = airplay::random_positive_i64();
                 crate::emit_log(&format!("CLUSTER: RTSP#{} active map and IDR ready, SETUP type111 connection={conn} canvas={}x{} fps={} safe={:?}",
@@ -2517,7 +2596,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
         let mut idr_revision = None;
         let mut last_written_options = None;
         let mut last_written_scene = None;
-        let mut source_missing_since = None;
+        let mut rebind = MapRebindWait::default();
         let write_limit = Duration::from_millis(750);
         let mut write_wait = Duration::ZERO;
         let mut keyframe_requests = rx.clone();
@@ -2561,33 +2640,49 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 if !bmw_instrument { return Err(StreamError::FirstIdrDeadline); }
                 break;
             }
+            // Start the poll before reading JNI. A pre-deadline observation cannot
+            // retire the stream merely because its return crossed the deadline.
+            let observed_at = tokio::time::Instant::now();
             let map = map_status();
             if let Some(card) = &source_card {
                 if !map.active || map.round != round { break; }
                 let ready = map.ready_round() == Some(round) && map.card != 0;
-                if !ready || card.load(Ordering::Acquire) != map.card || !encoder.is_current() {
-                    let missing = source_missing_since.get_or_insert(Instant::now());
-                    if missing.elapsed() >= MAP_REBIND_WINDOW {
-                        crate::emit_log(&format!("{log_tag}: map source rebind timed out; retiring type111 allocation"));
-                        break;
-                    }
+                let missing = !ready || card.load(Ordering::Acquire) != map.card || !encoder.is_current();
+                if (missing || rebind.service) && rebind.expired(observed_at, map) {
+                    crate::emit_log(&format!("{log_tag}: map source rebind timed out; retiring type111 allocation"));
+                    break;
+                }
+                if missing {
+                    if !grant_current() { break; }
                     needs_idr = true;
                     sample = None;
                     if ready && encoder.rebind_card(map.card) {
+                        if !grant_current() { break; }
                         card.store(map.card, Ordering::Release);
                         crate::emit_log(&format!("{log_tag}: RTSP#{} reusing type111 connection={connection} rebound card={} awaiting IDR",
                             session.control.trace_id(), map.card));
                     } else {
                         tokio::select! {
+                            _ = wait_for_instrument_session_end(session) => break,
                             _ = tokio::time::sleep(Duration::from_millis(40)) => {},
                             change = keyframe_requests.changed() => if change.is_err() { break; },
                         }
                         continue;
                     }
                 }
-                if source_missing_since.take().is_some() {
-                    capture_failed_since = None;
-                    idr_attempts = 0;
+                if rebind.since.is_some() {
+                    if !grant_current() { break; }
+                    let live = map_status();
+                    if !live.active || live.round != round { break; }
+                    if rebind.service && rebind.expired(tokio::time::Instant::now(), live) { break; }
+                    if !encoder.is_current() || !live.ready || live.card != map.card { continue; }
+                    // Binding alone is not progress. A revoke before the first live
+                    // frame must not buy another 20 seconds on this allocation.
+                    if !rebind.service { rebind = MapRebindWait::default(); }
+                    if missing || !rebind.service {
+                        capture_failed_since = None;
+                        idr_attempts = 0;
+                    }
                 }
             } else if !authorized() || !map_ready() {
                 break;
@@ -2611,7 +2706,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 if let Some(bytes) = clear.filter(|frame| first_idr(frame, display)) {
                     let blank = MapFrame { bytes, options_revision, guidance, sampled_at, keyframe: next_key };
                     let check = |write: &mut dyn FnMut() -> io::Result<usize>| check_frame(write, &blank, true, None, frame_source);
-                    blank_written = send_map_frame(sender, &blank.bytes, &check, Duration::from_millis(500),
+                    blank_written = send_map_frame(&encoder, sender, &blank.bytes, &check, Duration::from_millis(500),
                         rx, withdrawn).await.map_err(StreamError::VideoWrite)?;
                 }
             }
@@ -2652,6 +2747,20 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                         Err(_) if authorized() && map_ready() => return Err(StreamError::FirstIdrDeadline),
                         Err(_) => break,
                     },
+                    None if rebind.service => {
+                        // Binder cannot be cancelled. Retire this encoder if a new show
+                        // supersedes it. A window verified just before the cutoff may
+                        // finish its already-started sample within its normal 1s lifetime.
+                        let cutoff = rebind.since.unwrap() + MAP_SERVICE_RECOVERY + MAP_REBIND_WINDOW;
+                        let finish = cutoff.max(tokio::time::Instant::now() + Duration::from_secs(1));
+                        tokio::select! {
+                            biased;
+                            _ = keyframe_requests.wait_for(withdrawn) => break,
+                            _ = wait_for_instrument_session_end(session) => break,
+                            _ = tokio::time::sleep_until(finish) => break,
+                            result = drawing => result,
+                        }
+                    }
                     None => drawing.await,
                 };
                 sample = drawn.map_err(|e|e.to_string())?;
@@ -2687,7 +2796,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     if let Some(bytes) = clear.filter(|frame| first_idr(frame, display)) {
                         let blank = MapFrame { bytes, options_revision, guidance: missing.guidance, sampled_at, keyframe: next_key };
                         let check_clear_frame = |write: &mut dyn FnMut() -> io::Result<usize>| check_frame(write, &blank, false, None, frame_source);
-                        if let Err(error) = send_map_frame(sender, &blank.bytes, &check_clear_frame,
+                        if let Err(error) = send_map_frame(&encoder, sender, &blank.bytes, &check_clear_frame,
                             Duration::from_millis(500), rx, withdrawn).await {
                             let failure = StreamError::VideoWrite(error);
                             if failure.is_first_write_timeout() { return Err(failure); }
@@ -2709,7 +2818,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 return Err(StreamError::VideoWrite(io::Error::new(io::ErrorKind::TimedOut, InstrumentFirstWriteTimeout)));
             }
             let budget = deadline.map_or(remaining, |at| remaining.min(at.saturating_duration_since(Instant::now())));
-            let written = send_map_frame(sender, &frame.bytes, &check_live_frame, budget, rx, withdrawn).await;
+            let written = send_map_frame(&encoder, sender, &frame.bytes, &check_live_frame, budget, rx, withdrawn).await;
             write_wait += write_started.elapsed();
             let written = match written {
                 Err(error) if error.get_ref().is_some_and(|cause| cause.is::<InstrumentFirstWriteTimeout>()) &&
@@ -2750,6 +2859,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 crate::emit_log(&format!("{log_tag}: RTSP#{} refreshed type111 IDR connection={connection} canvas={}x{} card={} scene={scene} safe={:?} background={:?}",
                     session.control.trace_id(), display.width, display.height, map.card, presentation.safe, presentation.background));
             }
+            rebind = MapRebindWait::default();
             needs_idr = false;
             capture_failed_since = None;
             blank_written = false;
@@ -2820,7 +2930,7 @@ mod tests {
     const AUX: &str = "acabed80-3883-435c-9260-19128a4c1a79";
     const BMW_MAP_URL: &str = "maps:/car/instrumentcluster/map?showCompass=user&showETA=yes&showSpeedLimit=no";
 
-    fn ready_map() -> MapStatus { MapStatus { round: 0, active: true, ready: true, card: 1, guidance: 1, scene: 0 } }
+    fn ready_map() -> MapStatus { MapStatus { round: 0, active: true, ready: true, card: 1, guidance: 1, scene: 0, recovery: MapRecovery::None, permission_revision: 1 } }
 
     fn declared(d: Vec<Value>) -> Option<Display> {
         Display::declared(&Value::dict(vec![("displays",Value::array(d))]))
@@ -2955,6 +3065,43 @@ mod tests {
     struct FixtureMap;
     impl MapSource for FixtureMap {
         fn sample(&self, _: Sample) -> Option<Vec<u8>> { Some(SAMPLE.to_vec()) }
+    }
+
+    #[tokio::test]
+    async fn slow_card_permission_does_not_block_stop_or_authorize_a_new_selection() {
+        struct SlowPermission(tokio::sync::Notify, std::sync::Mutex<std::sync::mpsc::Receiver<bool>>, Arc<tokio::sync::Semaphore>);
+        impl MapSource for SlowPermission {
+            fn sample(&self, _: Sample) -> Option<Vec<u8>> { None }
+            fn verification_gate(&self) -> Option<&Arc<tokio::sync::Semaphore>> { Some(&self.2) }
+            fn verify_write(&self) -> bool {
+                self.0.notify_one();
+                self.1.lock().unwrap().recv_timeout(Duration::from_secs(3)).unwrap_or(false)
+            }
+        }
+        let (reply, response) = std::sync::mpsc::channel();
+        let source = Arc::new(SlowPermission(tokio::sync::Notify::new(), std::sync::Mutex::new(response), Arc::new(tokio::sync::Semaphore::new(1))));
+        let (tx, rx) = watch::channel(Request::default());
+        let old = source.clone();
+        let old_rx = rx.clone();
+        let task = tokio::spawn(async move { map_write_allowed(&old, &old_rx, VERIFY_LIMIT, |r| r.show_revision != 0).await });
+        tokio::time::timeout(Duration::from_secs(1), source.0.notified()).await.unwrap();
+        tx.send_modify(|state| state.show_revision += 1);
+        assert!(!tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap());
+        // No change in selection: a hung check must not stall the next frame or start another worker.
+        assert!(!map_write_allowed(&source, &rx, Duration::from_millis(25), |_| false).await);
+        assert_eq!(source.2.available_permits(), 0);
+        reply.send(true).unwrap(); // stale successful result
+        reply.send(false).unwrap();
+        assert!(!map_write_allowed(&source, &rx, VERIFY_LIMIT, |r| r.show_revision != 1).await);
+        reply.send(true).unwrap();
+        assert!(map_write_allowed(&source, &rx, VERIFY_LIMIT, |r| r.show_revision != 1).await);
+        assert!(!map_write_allowed(&source, &rx, Duration::from_millis(80), |_| false).await);
+        assert_eq!(source.2.available_permits(), 0);
+        reply.send(true).unwrap();
+        reply.send(false).unwrap();
+        assert!(!map_write_allowed(&source, &rx, VERIFY_LIMIT, |_| false).await);
+        reply.send(true).unwrap();
+        assert!(map_write_allowed(&source, &rx, VERIFY_LIMIT, |_| false).await);
     }
 
     fn startup_info(url: Option<&str>) -> Value {
@@ -3818,7 +3965,7 @@ mod tests {
             0,0,0,1,101,136,132,4,188,152,160,0,56,163,39,39,39,39,39,93,117,215,
             93,117,215,93,117,215,93,117,215,93,117,215,128,
         ];
-        // 1920×900 AVC SPS/PPS with a synthetic IDR NAL for transport assertions.
+        // 1920脳900 AVC SPS/PPS with a synthetic IDR NAL for transport assertions.
         const BMW_SAMPLE: &[u8] = &[
             0,0,0,1,103,66,192,40,217,0,120,7,63,159,1,16,0,0,3,0,16,0,0,3,0,64,241,131,36,128,
             0,0,0,1,104,203,131,203,32,0,0,0,1,101,128,
@@ -5032,6 +5179,156 @@ mod tests {
         (header, body)
     }
 
+    #[test]
+    fn service_recovery_deadlines_do_not_slide_or_extend_an_ordinary_rebind() {
+        let start = tokio::time::Instant::now();
+        let deadline = start + MAP_SERVICE_RECOVERY;
+        let waiting = MapStatus { recovery: MapRecovery::Permission, permission_revision: 0,
+            ready: false, card: 0, ..ready_map() };
+        let binding = MapStatus { recovery: MapRecovery::Binding, permission_revision: 1, ..waiting };
+        let mut ordinary = MapRebindWait::default();
+        assert!(!ordinary.expired(start, ready_map()));
+        assert!(ordinary.expired(start + MAP_REBIND_WINDOW, ready_map()));
+        let mut denied = MapRebindWait::default();
+        assert!(!denied.expired(start, waiting));
+        assert!(!denied.expired(deadline - Duration::from_millis(1), waiting));
+        assert!(denied.expired(deadline, waiting));
+        let mut granted = MapRebindWait::default();
+        assert!(!granted.expired(start, waiting));
+        assert!(!granted.expired(deadline, binding));
+        assert!(!granted.expired(deadline + Duration::from_secs(1), ready_map()));
+        assert!(granted.expired(deadline + MAP_REBIND_WINDOW, binding));
+        let mut revoked = MapRebindWait::default();
+        assert!(!revoked.expired(start, waiting));
+        assert!(!revoked.expired(deadline, binding));
+        assert!(revoked.expired(deadline + Duration::from_millis(1), waiting));
+        let mut changed = MapRebindWait::default();
+        assert!(!changed.expired(start, waiting));
+        assert!(!changed.expired(deadline, binding));
+        assert!(changed.expired(deadline + Duration::from_millis(40),
+            MapStatus { permission_revision: 2, ..ready_map() }));
+    }
+
+    #[tokio::test]
+    async fn service_recovery_stop_and_disconnect_ignore_the_late_window() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+        static CARD: AtomicU64 = AtomicU64::new(1);
+        static WAITING: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        static REBINDS: AtomicUsize = AtomicUsize::new(0);
+        static GRANTED: AtomicBool = AtomicBool::new(false);
+        static BINDING: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        static DRAWING: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        static RELEASE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> = std::sync::Mutex::new(None);
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Exit { Stop, Disconnect, Revoke, RevokeAfterBind, Reselect }
+        struct PausedMap { initial: u64, bound: AtomicU64 }
+        impl MapSource for PausedMap {
+            fn sample(&self, _: Sample) -> Option<Vec<u8>> {
+                if self.initial == 1 && self.bound.load(Ordering::Acquire) == 2 {
+                    let rx = RELEASE.lock().unwrap().take().unwrap();
+                    DRAWING.notify_one();
+                    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Some(SAMPLE.to_vec())
+            }
+            fn supports_card_rebind(&self) -> bool { true }
+            fn is_current(&self) -> bool { CARD.load(Ordering::Acquire) == self.bound.load(Ordering::Acquire) }
+            fn rebind_card(&self, card: u64) -> bool {
+                self.bound.store(card, Ordering::Release);
+                REBINDS.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+        }
+        for exit in [Exit::Stop, Exit::Disconnect, Exit::Revoke, Exit::RevokeAfterBind, Exit::Reselect] {
+            REBINDS.store(0, Ordering::Release);
+            GRANTED.store(false, Ordering::Release);
+            CARD.store(1, Ordering::Release);
+            let (mut f, info, _main, _main_peer) = fixture_with_live_main(false).await;
+            let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let allocated = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+                ("type", Value::int(111)), ("uuid", Value::str(AUX)),
+                ("dataPort", Value::int(video.local_addr().unwrap().port().into())),
+            ])]))]));
+            let mut workers = Vec::new();
+            let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers, |_| true,
+                |_, _, card| Some(PausedMap { initial: card, bound: AtomicU64::new(card) }), || {
+                    let card = CARD.load(Ordering::Acquire);
+                    if card == 0 {
+                        if GRANTED.load(Ordering::Acquire) {
+                            BINDING.notify_waiters();
+                            MapStatus { card, ready: false, recovery: MapRecovery::Binding, ..ready_map() }
+                        } else {
+                            WAITING.notify_waiters();
+                            MapStatus { card, ready: false, recovery: MapRecovery::Permission, permission_revision: 0, ..ready_map() }
+                        }
+                    } else { MapStatus { card, ..ready_map() } }
+                });
+            assert!(commands.handle("showUI", &command(AUX, MAP_URL)));
+            let setup = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
+            reply(&mut f.car, &setup, 200, &allocated).await;
+            let (mut peer, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
+            assert_eq!(read_instrument_packet(&mut peer).await.0[4], 1);
+            assert_eq!(read_instrument_packet(&mut peer).await.0[4], 0);
+            tokio::time::pause();
+            CARD.store(0, Ordering::Release);
+            timeout(Duration::from_secs(2), WAITING.notified()).await.unwrap();
+            let binding = BINDING.notified();
+            GRANTED.store(true, Ordering::Release);
+            tokio::time::advance(MAP_SERVICE_RECOVERY).await;
+            timeout(Duration::from_millis(200), binding).await.unwrap();
+            tokio::time::resume();
+            let drawing = matches!(exit, Exit::Reselect | Exit::RevokeAfterBind);
+            let (tx, rx) = std::sync::mpsc::channel();
+            if drawing {
+                *RELEASE.lock().unwrap() = Some(rx);
+                CARD.store(2, Ordering::Release);
+                timeout(Duration::from_secs(1), DRAWING.notified()).await.unwrap();
+            }
+            match exit {
+                Exit::Disconnect => f.session.control.close(),
+                Exit::Stop | Exit::Reselect => {
+                    assert!(commands.handle("stopUI", &command(AUX, "")));
+                    if exit == Exit::Reselect {
+                        assert!(commands.handle("showUI", &command(AUX, MAP_URL)));
+                    }
+                }
+                Exit::Revoke | Exit::RevokeAfterBind => {
+                    GRANTED.store(false, Ordering::Release);
+                    CARD.store(0, Ordering::Release);
+                    if drawing { tx.send(()).unwrap(); }
+                }
+            }
+            if matches!(exit, Exit::Stop | Exit::Disconnect) { CARD.store(2, Ordering::Release); }
+            if exit != Exit::Disconnect {
+                let teardown = timeout(Duration::from_secs(1), read(&mut f.car)).await.unwrap();
+                assert!(teardown.first_line.starts_with("TEARDOWN "));
+                reply(&mut f.car, &teardown, 200, &[]).await;
+                let mut replacement = None;
+                if exit == Exit::Reselect {
+                    let next = timeout(Duration::from_secs(1), read(&mut f.car)).await.unwrap();
+                    assert!(next.first_line.starts_with("SETUP "));
+                    assert_ne!(instrument_connection(&setup), instrument_connection(&next));
+                    reply(&mut f.car, &next, 200, &allocated).await;
+                    let (mut fresh, _) = timeout(Duration::from_secs(1), video.accept()).await.unwrap().unwrap();
+                    assert_eq!(read_instrument_packet(&mut fresh).await.0[4], 1);
+                    assert_eq!(read_instrument_packet(&mut fresh).await.0[4], 0);
+                    tx.send(()).unwrap();
+                    replacement = Some(fresh);
+                }
+                assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err());
+                if let Some(mut fresh) = replacement {
+                    assert_eq!(read_instrument_packet(&mut fresh).await.0[4], 0);
+                    f.session.control.close();
+                }
+            }
+            assert_eq!(timeout(Duration::from_secs(1), peer.read(&mut [0])).await.unwrap().unwrap(), 0);
+            assert_eq!(REBINDS.load(Ordering::Acquire), usize::from(drawing));
+            drop(commands);
+            timeout(Duration::from_secs(1), workers.pop().unwrap()).await.unwrap().unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn generic_instrument_reuses_allocation_for_a_rebind_and_refreshes_the_scene_with_an_idr() {
         use crate::screen_resource::tests::{read, reply};
@@ -5040,6 +5337,8 @@ mod tests {
         static CARD: AtomicU64 = AtomicU64::new(1);
         static SCENE: AtomicU64 = AtomicU64::new(1);
         static ENCODERS: AtomicUsize = AtomicUsize::new(0);
+        static WAITING: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        static AUTHORIZED: AtomicBool = AtomicBool::new(true);
         struct ReusableMap(AtomicU64);
         impl MapSource for ReusableMap {
             fn sample(&self, request: Sample) -> Option<Vec<u8>> {
@@ -5066,7 +5365,13 @@ mod tests {
             |_, _, card| {
                 ENCODERS.fetch_add(1, Ordering::AcqRel);
                 Some(ReusableMap(AtomicU64::new(card)))
-            }, || MapStatus { card: CARD.load(Ordering::Acquire), scene: SCENE.load(Ordering::Acquire), ..ready_map() });
+            }, || {
+                let card = CARD.load(Ordering::Acquire);
+                let recovery = if card != 0 { MapRecovery::None }
+                    else if AUTHORIZED.load(Ordering::Acquire) { MapRecovery::Binding }
+                    else { WAITING.notify_one(); MapRecovery::Permission };
+                MapStatus { card, ready: card != 0, recovery, scene: SCENE.load(Ordering::Acquire), ..ready_map() }
+            });
         assert!(commands.handle("showUI", &command(AUX, MAP_URL)));
         let setup = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
         assert!(setup.first_line.starts_with("SETUP "));
@@ -5078,7 +5383,29 @@ mod tests {
         let (mut peer, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
         let (header, _) = read_instrument_packet(&mut peer).await;
         assert_eq!(header[4], 1);
-        for (nonce, (card, scene)) in [(1, 1), (2, 1), (2, 2)].into_iter().enumerate() {
+        for (nonce, (card, scene)) in [(1, 1), (2, 1), (2, 2), (3, 2), (4, 2)].into_iter().enumerate() {
+            if card == 4 {
+                // Start the 20s clock on the missing-source poll. Only the grant is
+                // ready at the boundary. The verified window arrives a tick later.
+                tokio::time::pause();
+                AUTHORIZED.store(false, Ordering::Release);
+                CARD.store(0, Ordering::Release);
+                timeout(Duration::from_secs(2), WAITING.notified()).await.unwrap();
+                AUTHORIZED.store(true, Ordering::Release);
+                tokio::time::advance(MAP_SERVICE_RECOVERY).await;
+                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_millis(500)).await;
+                tokio::time::resume();
+            }
+            if card == 3 {
+                // No TEARDOWN, new SETUP or old video while permission and shell recover.
+                CARD.store(0, Ordering::Release);
+                tokio::select! {
+                    _ = tokio::time::sleep(MAP_REBIND_WINDOW + Duration::from_millis(800)) => (),
+                    _ = f.car.read_u8() => panic!("control activity while recovering"),
+                    _ = peer.read_u8() => panic!("video activity while recovering"),
+                }
+            }
             CARD.store(card, Ordering::Release);
             SCENE.store(scene, Ordering::Release);
             let (header, body) = read_instrument_packet(&mut peer).await;

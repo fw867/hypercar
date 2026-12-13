@@ -2634,8 +2634,9 @@ class WifiIap2ProtocolTest {
                 val reply = car.feed(packet(0x80, car.sequence, 0, body = syn.encode())).single()
                 assertEquals(0xc0, reply.control)
                 assertEquals(car.sequence, reply.ack)
-                assertEquals(profile, expected, Iap2LinkEngine.SynchronizationPayload.decode(reply.body)?.sessions)
-                assertEquals(profile, bodySize, reply.body.size)
+                val id9Offer = profile == "bmw_id9" && otherEa in offered
+                assertEquals(profile, if (id9Offer) offered else expected, Iap2LinkEngine.SynchronizationPayload.decode(reply.body)?.sessions)
+                assertEquals(profile, if (id9Offer) 19 else bodySize, reply.body.size)
                 val afterAck = car.feed(packet(0x40, car.sequence, reply.seq))
                 assertEquals(0x1d00, messages(afterAck).single().messageId)
             }
@@ -2763,6 +2764,141 @@ class WifiIap2ProtocolTest {
         assertEquals(listOf(0x1d00), messages(car.feed(packet(0x40, 23, echo.seq))).map { it.messageId })
     }
 
+    @Test fun id9Issue319KeepsThreeSessionsAndAcceptsTheAccessoryPlainAck() {
+        val sessions = listOf(Iap2LinkEngine.SessionDescriptor(175, 0, 2),
+            Iap2LinkEngine.SessionDescriptor(191, 1, 2), Iap2LinkEngine.SessionDescriptor(234, 2, 1))
+        val offer = Iap2LinkEngine.SynchronizationPayload(5, 65535, 0, 0, 0, 0, sessions)
+        val car = Car(profileId = "bmw_id9", controlSession = 175, managedWrites = true)
+        car.protocol.feed(Iap2LinkEngine.MARKER, car.time++)
+        val echo = car.feed(packet(0x80, 156, 0, body = offer.encode())).single()
+        assertEquals(offer.copy(maxOutgoing = 32), Iap2LinkEngine.SynchronizationPayload.decode(echo.body))
+        val ticket = car.protocol.takeSocketWrites().single().ticket
+        fun receive(seq: Int, session: Int = 0, body: ByteArray = byteArrayOf(), written: Long = ticket) =
+            split(car.protocol.feed(packet(0x40, seq, echo.seq, session, body), car.time++, written, eventChannel = true))
+        assertTrue(receive(156, written = 0).isEmpty())
+        assertTrue(receive(157, 3, byteArrayOf(1)).isEmpty())
+        val first = receive(156)
+        assertEquals(listOf(0x1d00), messages(first).map { it.messageId })
+        assertEquals(175, first.last().session)
+        assertEquals(156, first.last().ack)
+        assertTrue(messages(receive(156)).isEmpty())
+    }
+
+    @Test fun id9ReplacesUnconfirmedSynAndOnlyIdentifiesOnTheCurrentWrittenEcho() {
+        val car = Car(profileId = "bmw_id9", controlSession = 175, managedWrites = true)
+        val protocol = car.protocol
+        val sessions = listOf(Iap2LinkEngine.SessionDescriptor(175, 0, 2),
+            Iap2LinkEngine.SessionDescriptor(191, 1, 2), Iap2LinkEngine.SessionDescriptor(234, 2, 1))
+        val offer = Iap2LinkEngine.SynchronizationPayload(5, 65535, 0, 0, 0, 0, sessions)
+        fun syn(seq: Int) = packet(0x80, seq, 0, body = offer.encode())
+        protocol.feed(Iap2LinkEngine.MARKER, car.time++)
+        val old = car.feed(syn(156)).single()
+        val oldTicket = protocol.takeSocketWrites().single().ticket
+        val generation = protocol.outputGeneration
+        val oldAck = packet(0x40, 156, old.seq)
+        protocol.ingest(oldAck.copyOf(5), car.time++, oldTicket, eventChannel = false)
+        protocol.ingest(syn(156), car.time++, eventChannel = true)
+        protocol.ingest(syn(157), car.time++, eventChannel = true)
+        protocol.ingest(syn(157), car.time++, eventChannel = true)
+        val echo = split(protocol.advance(car.time++)).single()
+        val ticket = protocol.takeSocketWrites().single().ticket
+        assertEquals(157, echo.ack)
+        assertEquals(generation + 1, protocol.outputGeneration)
+        assertNotEquals(oldTicket, ticket)
+        fun receive(bytes: ByteArray, write: Long, event: Boolean = true) =
+            split(protocol.feed(bytes, car.time++, write, eventChannel = event))
+        assertTrue(receive(oldAck.copyOfRange(5, oldAck.size), ticket, false).isEmpty())
+        assertTrue(receive(oldAck, ticket).isEmpty())
+        assertTrue(receive(packet(0xc0, 157, old.seq, body = old.body), ticket).isEmpty())
+        val ack = packet(0x40, 157, echo.seq)
+        assertTrue(receive(ack, oldTicket).isEmpty())
+        assertTrue(receive(packet(0xc0, 158, echo.seq, body = echo.body), oldTicket).isEmpty())
+        assertEquals("LINK", protocol.diagnosticPhase)
+        val retry = receive(syn(157), ticket).single()
+        assertEquals(echo.seq, retry.seq)
+        assertEquals(ticket, protocol.takeSocketWrites().single().ticket)
+        assertEquals(listOf(0x1d00), messages(receive(ack, ticket)).map { it.messageId })
+        assertTrue(receive(syn(157), ticket).isEmpty())
+        assertTrue(messages(receive(ack, ticket)).isEmpty())
+        assertEquals(generation + 1, protocol.outputGeneration)
+    }
+
+    @Test fun id9ReplacementWithSameSequenceAndDifferentEaDoesNotRenewTheDeadline() {
+        val car = Car(profileId = "bmw_id9", controlSession = 175, managedWrites = true)
+        fun syn(ea: Int) = packet(0x80, 156, 0, body = Iap2LinkEngine.SynchronizationPayload(
+            5, 65535, 0, 0, 0, 0, listOf(Iap2LinkEngine.SessionDescriptor(175, 0, 2),
+                Iap2LinkEngine.SessionDescriptor(ea, 2, 1))).encode())
+        val started = car.time
+        val old = car.feed(syn(234)).single()
+        val oldTicket = car.protocol.takeSocketWrites().single().ticket
+        car.time += 10_000
+        val echo = car.feed(syn(235)).single()
+        val ticket = car.protocol.takeSocketWrites().single().ticket
+        assertNotEquals(oldTicket, ticket)
+        assertNotEquals(old.seq, echo.seq)
+        assertEquals(235, Iap2LinkEngine.SynchronizationPayload.decode(echo.body)?.sessions?.last()?.id)
+        assertTrue(car.protocol.feed(packet(0x40, 156, old.seq), car.time++, ticket).isEmpty())
+        assertTrue(car.protocol.handshakeDeadlineReached(started + 15_001))
+    }
+
+    @Test fun id9SameSequenceNewSessionTableRejectsBothKindsOfLateConfirmation() {
+        for (finalSynAck in listOf(false, true)) {
+            val car = Car(profileId = "bmw_id9", controlSession = 176, managedWrites = true)
+            val protocol = car.protocol
+            fun syn(control: Int) = packet(0x80, 156, 0, body = Iap2LinkEngine.SynchronizationPayload(
+                5, 65535, 0, 0, 0, 0, listOf(Iap2LinkEngine.SessionDescriptor(control, 0, 2),
+                    Iap2LinkEngine.SessionDescriptor(191, 1, 2), Iap2LinkEngine.SessionDescriptor(234, 2, 1))).encode())
+            val first = car.feed(syn(175)).single()
+            val retired = protocol.takeSocketWrites().single().ticket
+            val late = packet(0xc0, 157, first.seq, body = first.body)
+            protocol.ingest(late.copyOf(12), car.time++, retired, eventChannel = false)
+            val current = car.feed(syn(176), eventChannel = true).single()
+            val written = protocol.takeSocketWrites().single().ticket
+            fun receive(data: ByteArray, ticket: Long = written, event: Boolean = true) =
+                split(protocol.feed(data, car.time++, ticket, eventChannel = event))
+            assertTrue(receive(late.copyOfRange(12, late.size), event = false).isEmpty())
+            assertTrue(receive(packet(0x40, 156, first.seq)).isEmpty())
+            assertTrue(receive(packet(0xc0, 157, current.seq, body = first.body)).isEmpty())
+            assertTrue(receive(packet(0x40, 157, current.seq, 175, Iap2Csm.encode(0x1d01))).isEmpty())
+            val ack = if (finalSynAck) packet(0xc0, 157, current.seq, body = current.body)
+                else packet(0x40, 156, current.seq)
+            assertTrue(receive(ack, retired).isEmpty())
+            assertEquals("LINK", protocol.diagnosticPhase)
+            val result = receive(ack, event = false)
+            assertEquals(listOf(0x1d00), messages(result).map { it.messageId })
+            assertEquals(176, result.last().session)
+            assertTrue(messages(receive(ack)).isEmpty())
+        }
+    }
+
+    @Test fun id9EaFirstFrameMustMatchTheActualEchoAndCannotActAsControl() {
+        val control = Iap2LinkEngine.SessionDescriptor(175, 0, 2)
+        val file = Iap2LinkEngine.SessionDescriptor(191, 1, 2)
+        val ea = Iap2LinkEngine.SessionDescriptor(234, 2, 1)
+        for ((sessions, size, accepted) in listOf(
+            Triple(listOf(control, file, ea), 29, true),
+            Triple(listOf(control, file, ea), 28, false),
+            Triple(listOf(control, file, ea.copy(version = 2)), 65535, false),
+            Triple(listOf(control, file, ea, ea.copy(id = 4)), 65535, false),
+        )) {
+            val car = Car(profileId = "bmw_id9", controlSession = 175)
+            val offer = Iap2LinkEngine.SynchronizationPayload(5, size, 0, 0, 0, 0, sessions)
+            val echo = car.feed(packet(0x80, car.sequence, 0, body = offer.encode())).single()
+            assertEquals(if (accepted) sessions else listOf(control, file),
+                Iap2LinkEngine.SynchronizationPayload.decode(echo.body)?.sessions)
+            val data = packet(0x40, car.sequence + 1, echo.seq, ea.id, Iap2Csm.encode(0x1d01))
+            val first = messages(car.feed(data))
+            if (accepted) {
+                assertEquals(listOf(0x1d00), first.map { it.messageId })
+                car.sequence++
+                assertEquals(listOf(0x1d02, 0xaa00), car.message(0x1d01).map { it.messageId })
+            } else {
+                assertTrue(first.isEmpty())
+                assertEquals("LINK", car.protocol.diagnosticPhase)
+            }
+        }
+    }
+
     @Test fun bmwId9CompletesTheIssue294WifiExchangeOnlyForTheCurrentWrittenEcho() {
         val car = Car(profileId = "bmw_id9", deviceUuidProfileId = "bmw_id9", managedWrites = true)
         val offer = Iap2LinkEngine.SynchronizationPayload(5, 65535, 0, 0, 0, 0,
@@ -2775,14 +2911,14 @@ class WifiIap2ProtocolTest {
         car.protocol.feed(Iap2LinkEngine.MARKER, car.time++)
         val echo = car.feed(syn).single()
         val ticket = car.protocol.takeSocketWrites().single().ticket
-        assertEquals(16, echo.body.size)
+        assertEquals(offer.sessions, Iap2LinkEngine.SynchronizationPayload.decode(echo.body)?.sessions)
         assertNotEquals(oldEcho.seq, echo.seq)
         fun ingest(seq: Int, ack: Int, body: ByteArray, written: Long) =
             split(car.protocol.feed(packet(0xc0, seq, ack, body = body), car.time++, written, eventChannel = true))
         assertTrue(ingest(129, oldEcho.seq, oldEcho.body, oldTicket).isEmpty())
         assertTrue(ingest(129, echo.seq, echo.body, oldTicket).isEmpty())
         assertTrue(ingest(128, echo.seq, echo.body, ticket).isEmpty())
-        assertTrue(ingest(129, echo.seq, offer.encode(), ticket).isEmpty())
+        assertTrue(ingest(129, echo.seq, offer.copy(sessions = offer.sessions.take(2)).encode(), ticket).isEmpty())
         assertEquals("LINK", car.protocol.diagnosticPhase)
 
         val out = ingest(129, echo.seq, echo.body, ticket)

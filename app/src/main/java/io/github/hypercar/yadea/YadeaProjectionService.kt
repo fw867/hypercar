@@ -271,6 +271,8 @@ class YadeaProjectionService : Service() {
                     StartupRequirements.carWithSourceProvider(this@YadeaProjectionService)
                         ?: error(getString(R.string.phone_carwith_unavailable))
                 } else {
+                    if (source == YadeaSource.SelfDraw && !io.github.hypercar.shizuku.ShizukuTools.verifyReady())
+                        error(getString(R.string.phone_yadea_require_shizuku))
                     if (!source.installed(this@YadeaProjectionService)) error("本机未安装或未启用 ${source.title}")
                     null
                 }

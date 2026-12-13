@@ -43,6 +43,7 @@ class Iap2LinkEngine(
     rfcommReceivePacketLimit: Int = MAX_PACKET_BYTES,
     private val acceptWifiSynAckConfirmation: Boolean = false,
     private val lincolnBootstrapAckDelay: Boolean = false,
+    private val id9Wifi: Boolean = false,
 ) {
     private val receivePacketLimit = if (reliableTransport) MAX_PACKET_BYTES else rfcommReceivePacketLimit
 
@@ -987,10 +988,18 @@ class Iap2LinkEngine(
                 }
                 return
             }
-            if (control == CONTROL_SYNCHRONIZE && state == State.NORMAL) {
+            if (control == CONTROL_SYNCHRONIZE) {
                 val previous = synchronizationEcho
-                if (previous?.peerSequence == sequence && previous.peerOffer == sync) return
-                restartFromPeer(nowMillis, "SYN", eventChannel)
+                val repeated = previous?.peerSequence == sequence && previous.peerOffer == sync
+                if (state == State.NORMAL) {
+                    if (repeated) return
+                    restartFromPeer(nowMillis, "SYN", eventChannel)
+                } else if (id9Wifi && state == State.NEGOTIATING && previous != null) {
+                    // A replacement offer retires both queued output and partial ACKs on the other
+                    // reader. An identical retry keeps the original ticket, even across readers.
+                    if (!repeated) restartFromPeer(nowMillis, SYN_REPLACEMENT, eventChannel)
+                    else if (output.size() > 0 && pendingSynchronizationWrite() != 0L) return
+                }
             }
             if (isPureSyn && state == State.NEGOTIATING) {
                 val firstAdoption = adoptPeerSynchronization(sync)
@@ -1025,8 +1034,9 @@ class Iap2LinkEngine(
                 if (ack != echo.ownSequence || !echoWasWritten) return
                 if (control != CONTROL_ACKNOWLEDGEMENT) return
                 val linkAck = payload == null && sessionId == 0 && sequence == echo.peerSequence
-                val negotiatedEa = reliableTransport && sessionId == EA_COMPATIBILITY_SESSION.id &&
-                    EA_COMPATIBILITY_SESSION in echo.reply.sessions
+                val negotiatedEa = reliableTransport && echo.reply.sessions.any {
+                    it.id == sessionId && it.kind == EA_COMPATIBILITY_SESSION.kind && it.version == EA_COMPATIBILITY_SESSION.version
+                }
                 val firstSessionData = payload != null && (sessionId == controlSessionId() || negotiatedEa) &&
                     sequence == nextSequence(echo.peerSequence)
                 if (!linkAck && !firstSessionData) return
@@ -1096,6 +1106,11 @@ class Iap2LinkEngine(
         includeEaCompatibility: Boolean = false,
     ): List<SessionDescriptor> {
         val file = fileTransferDescriptor(sessions)
+        // ID9 assigns all three IDs (e.g. AF/BF/EA). Dropping EA changes numSessionInfo
+        // and leaves the accessory negotiating even after it sends a counter-offer.
+        // Echo only the unambiguous v1 descriptor, without registering an EA service.
+        val ea = if (id9Wifi) sessions.singleOrNull { it.kind == EA_COMPATIBILITY_SESSION.kind }
+            ?.takeIf { it.version == EA_COMPATIBILITY_SESSION.version } else EA_COMPATIBILITY_SESSION
         return sessions.mapNotNull { session ->
             when {
                 session.kind == CONTROL_KIND -> {
@@ -1104,7 +1119,7 @@ class Iap2LinkEngine(
                     if (session.version in 0..3) session else session.copy(version = DEFAULT_CONTROL_VERSION)
                 }
                 session == file -> session
-                includeEaCompatibility && session == EA_COMPATIBILITY_SESSION -> session
+                includeEaCompatibility && session == ea -> session
                 else -> null
             }
         }
@@ -1145,7 +1160,7 @@ class Iap2LinkEngine(
             syncEchoRetries = 0
             val ticket = if (trackPacketWrites) ++nextWriteTicket else 0L
             val reply = ownSyncOf(checkNotNull(peerSynchronization))
-            // Only advertise 3/2/1 if the complete Wi-Fi frame fits the peer's limit.
+            // Only advertise the compatibility session if the complete Wi-Fi frame fits the peer's limit.
             val wifiReply = if (reliableTransport) {
                 reply.copy(sessions = wifiSessions(sync.sessions, includeEaCompatibility = true))
                     .takeIf { it.encode().size + HEADER_BYTES + 1 <= it.maxLength }
@@ -1738,6 +1753,7 @@ class Iap2LinkEngine(
         private const val DEFAULT_CONTROL_VERSION = 2
         private const val FILE_TRANSFER_VERSION = 2
 
+        internal const val SYN_REPLACEMENT = "SYN replacement"
         val MARKER = byteArrayOf(0xFF.toByte(), 0x55, 0x02, 0x00, 0xEE.toByte(), 0x10)
         const val HEADER_BYTES = 9
         private const val MIN_SYNC_PACKET_BYTES = 24

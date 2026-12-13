@@ -1,7 +1,8 @@
 package io.github.hypercar.navigation
 
 internal data class CarPlusLinkTrip(val cue: NavigationCue, val epoch: Long, val startedAt: Long,
-    val guidanceAt: Long, val lanesAt: Long?, val sameRoadJunctionChangedAt: Long?)
+    val guidanceAt: Long, val lanesAt: Long?, val sameRoadJunctionChangedAt: Long?, val crossedAt: Long? = null,
+    val selectedFromEpoch: Long? = null)
 
 /** Native engine token and cue lifetime are updated under one lock. */
 internal class CarWithNavigationState {
@@ -19,6 +20,10 @@ internal class CarWithNavigationState {
     private var joinedLinkEpoch: Long? = null
     private var joinedCarRoute: Long? = null
     private var latestLinkEpoch = 0L
+    private var latestLinkAt = Long.MIN_VALUE
+    private var joinedAt = Long.MIN_VALUE
+    private var restartEpoch: Long? = null
+    private var consumedCrossing = Long.MIN_VALUE
     private var lastCarStopAt = Long.MIN_VALUE
     private var afterSourceReset = false
     private companion object { const val REPLAY_MAX_AGE_MS = 90_000L }
@@ -29,7 +34,10 @@ internal class CarWithNavigationState {
         replaySampledAt: Long? = null,
         transition: (Transition) -> Unit = {}): Boolean {
         if (!accepts(sourceToken)) return false
-        if (replaySampledAt != null && (cue == null || replaySampledAt !in (now - REPLAY_MAX_AGE_MS)..now)) return false
+        // Replays seed an empty transport only. Reject them before changing the route
+        // generation or the store's timestamp check could leave the two out of sync.
+        if (replaySampledAt != null && (cue == null || routeGeneration != null ||
+                replaySampledAt <= lastCarStopAt || replaySampledAt !in (now - REPLAY_MAX_AGE_MS)..now)) return false
         when {
             cue == null -> {
                 if (routeGeneration != null && !guidanceMissing) {
@@ -45,7 +53,10 @@ internal class CarWithNavigationState {
             }
             else -> {
                 if (startsRoute || routeGeneration == null) {
+                    restartEpoch = null
                     if (startsRoute && routeGeneration != null && replaySampledAt == null && this.replaySampledAt == null) {
+                        if (!guidanceMissing && joinedCarRoute == routeGeneration && now - joinedAt in 0..5_000)
+                            restartEpoch = joinedLinkEpoch
                         lastCarStopAt = now
                         afterSourceReset = false
                     }
@@ -63,8 +74,9 @@ internal class CarWithNavigationState {
         }
         return true
     }
-    @Synchronized fun reset(sourceToken: Long): Boolean {
+    @Synchronized fun reset(sourceToken: Long, invalidateMap: () -> Unit = {}): Boolean {
         if (!accepts(sourceToken)) return false
+        invalidateMap()
         val hadRoute = routeGeneration != null
         clearRoute(sourceReset = true)
         return hadRoute
@@ -85,6 +97,7 @@ internal class CarWithNavigationState {
             joinedCarRoute = null
         }
         routeGeneration = null
+        restartEpoch = null
         guidanceMissing = false
         replaySampledAt = null
         trip.clear()
@@ -98,13 +111,27 @@ internal class CarWithNavigationState {
         // A caller can have captured a Link snapshot just before a path/binding switch.
         // Ignore it without revoking the new junction's continuity.
         if (link != null) {
-            if (link.epoch < latestLinkEpoch) return cue
+            if (link.epoch < latestLinkEpoch || link.epoch == latestLinkEpoch && link.guidanceAt < latestLinkAt) return cue
             latestLinkEpoch = link.epoch
+            latestLinkAt = link.guidanceAt
         }
         val sameLink = link != null && joinedLinkEpoch == link.epoch
-        if (cue == null || link == null || replaySampledAt != null || link.startedAt <= lastCarStopAt ||
+        // Only a previously joined Link path can prove a repeated start was a junction.
+        // The old match was cleared on start, so enrich must independently match the new turn.
+        val crossing = link?.crossedAt?.takeIf {
+            restartEpoch == link.epoch && it > consumedCrossing && now - routeStartedAt in 0..2_000 &&
+                it - routeStartedAt in -CAR_PLUS_EARLY_MS..CAR_PLUS_EARLY_MS && link.guidanceAt >= it
+        }
+        // AMap may switch paths just ahead of the repeated Car+ start. Require an
+        // explicit selection from our joined trip and fresh guidance after that start.
+        val previousEpoch = restartEpoch
+        val rerouted = link != null && previousEpoch != null && link.selectedFromEpoch == previousEpoch &&
+            link.epoch > previousEpoch && routeStartedAt - link.startedAt in 0..CAR_PLUS_EARLY_MS &&
+            link.guidanceAt > routeStartedAt && sourceAt >= routeStartedAt
+        val continuing = sameLink && joinedCarRoute == routeGeneration
+        if (cue == null || link == null || replaySampledAt != null ||
+            !continuing && crossing == null && !rerouted && (link.startedAt <= lastCarStopAt || sameLink) ||
             afterSourceReset && link.guidanceAt <= routeStartedAt ||
-            sameLink && joinedCarRoute != routeGeneration ||
             !sameLink && joinedCarRoute == routeGeneration && sourceAt < link.startedAt) {
             trip.clear()
             return cue
@@ -113,10 +140,17 @@ internal class CarWithNavigationState {
             link.startedAt else routeStartedAt
         val turn = link.cue.copy(routeGeneration = link.epoch,
             lanes = link.cue.lanes.takeIf { link.lanesAt != null && link.lanesAt >= laneFloor }.orEmpty())
-        val joined = trip.enrich(cue, sourceAt, routeStartedAt, turn, link.guidanceAt, now, link.startedAt,
+        val matchStart = crossing?.let { minOf(routeStartedAt, it) } ?: routeStartedAt
+        val joined = trip.enrich(cue, sourceAt, matchStart, turn, link.guidanceAt, now, link.startedAt,
             allowRouteContinuity, canMatchJunction = link.sameRoadJunctionChangedAt?.let { sourceAt > it } != false,
             carPlus = true)
         if (joined.remainingDistanceMeters != null) {
+            if (crossing != null) {
+                consumedCrossing = crossing
+                routeStartedAt = matchStart
+            }
+            restartEpoch = null
+            joinedAt = trip.confirmedAt
             joinedLinkEpoch = link.epoch
             joinedCarRoute = routeGeneration
         }

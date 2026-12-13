@@ -48,7 +48,7 @@ internal data class MapCallPopup(val call: CarCallPopup, val bounds: DisplayRect
             }
             paint.textSize = height * .14f
             val baseline = (buttonTop + bottom - paint.ascent() - paint.descent()) / 2
-            val label = context.getString(action.labelRes)
+            val label = context.getString(call.actionLabel(action))
             canvas.drawText(label, left + (buttonWidth - paint.measureText(label)) / 2, baseline, paint)
         }
     }
