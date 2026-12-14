@@ -664,6 +664,15 @@ object Iap2Messages {
     fun deviceTransportIdentifier(bluetoothMac: String): ByteArray =
         Iap2Csm.string(0, bluetoothMac) + Iap2Csm.string(1, wiredTransportIdentifier(bluetoothMac))
 
+    /** Compatibility encodings only. Never change the native ID9/Lincoln identifier. */
+    internal fun alternateAvailability(mac: String, dual: Boolean): ByteArray? {
+        if (!mac.matches(Regex("(?i)[0-9a-f]{2}(:[0-9a-f]{2}){5}")) ||
+            mac == "02:00:00:00:00:00" || mac == "00:00:00:00:00:00") return null
+        val identifier = "00008110" + mac.replace(":", "").uppercase(Locale.ROOT) + "0000"
+        val flat = Iap2Csm.u8(0, 1) + Iap2Csm.string(1, identifier)
+        return if (dual) Iap2Csm.group(0, flat) + carPlayAvailability(mac.lowercase(Locale.ROOT)) else flat
+    }
+
     // The projected device's logical wired identifier is shared by 0x4300 and 0x4E0E.
     private fun wiredTransportIdentifier(bluetoothMac: String): String {
         val source = "HyperCar:iAP2:4300:group0:" + bluetoothMac.trim().uppercase(java.util.Locale.ROOT)

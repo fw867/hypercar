@@ -1,5 +1,17 @@
 package io.github.hypercar.bluetooth
 
+/** Serialize only the final profile disconnect with publication of a protected RFCOMM.
+ * Profile discovery, proxy acquisition and waiting for DISCONNECTED stay outside this gate. */
+internal class ProfileDropGate {
+    @Synchronized fun admit(publish: () -> Unit) = publish()
+
+    @Synchronized fun dropIfCurrent(allowed: () -> Boolean, disconnect: () -> Unit): Boolean {
+        if (!allowed()) return false
+        disconnect()
+        return true
+    }
+}
+
 /**
  * 车机 HFP/A2DP 拦截的**纯规则**（可单测；不碰 Looper/蓝牙栈）。
  *

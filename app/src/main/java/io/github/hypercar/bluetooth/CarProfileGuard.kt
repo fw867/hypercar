@@ -57,6 +57,7 @@ object CarProfileGuard {
     private var receiver: BroadcastReceiver? = null
     private var appContext: Context? = null
     private var logSink: ((String) -> Unit)? = null
+    @Volatile private var preserveAudio: () -> Boolean = { false }
 
     /** 记住本轮车机地址（ACL 广播/目标设置里来）。 */
     fun noteCar(address: String?) {
@@ -70,8 +71,14 @@ object CarProfileGuard {
 
     fun knownCar(): String? = SettingsStore.targetCarMac ?: carAddress
 
+    /** Retire queued ACL checks even if the protected RFCOMM closes before they run. */
+    internal fun cancelPendingDrops() {
+        generation.incrementAndGet()
+    }
+
     /** 开始监听车机的 HFP/A2DP 连接事件（幂等）。 */
-    @Synchronized fun start(context: Context, log: (String) -> Unit) {
+    @Synchronized fun start(context: Context, log: (String) -> Unit, preserve: () -> Boolean = { false }) {
+        preserveAudio = preserve
         logSink = log
         if (receiver != null) return
         val app = context.applicationContext
@@ -122,6 +129,7 @@ object CarProfileGuard {
 
     @Synchronized fun stop() {
         enabled = false
+        preserveAudio = { false }
         generation.incrementAndGet()
         mainHandler.removeCallbacksAndMessages(null)
         lastEnforceAt.clear()
@@ -134,8 +142,8 @@ object CarProfileGuard {
 
     /** 独立于自动唤醒入口：手动连接关闭 autoConnect 时也接收 ACL。 */
     fun onCarConnected(context: Context, device: BluetoothDevice, address: String) {
-        if (!enabled || !address.equals(knownCar(), ignoreCase = true)) return
         val epoch = generation.get()
+        if (!enabled || preserveAudio() || !address.equals(knownCar(), ignoreCase = true)) return
         enforce(context, device, address, "ACL 连上（立即）")
         mainHandler.postDelayed({
             if (epoch == generation.get()) enforce(context, device, address, "ACL 连上 +4s 复查")
@@ -159,16 +167,19 @@ object CarProfileGuard {
             // 目标不匹配 / 节流中：静默（节流命中时最多记一行，避免刷屏）
             return false
         }
-        if (!enabled) return false
         val epoch = generation.get()
+        if (!enabled || preserveAudio()) return false
         lastEnforceAt[address.uppercase()] = now
         worker.execute {
-            if (!enabled || epoch != generation.get() || !address.equals(knownCar(), ignoreCase = true)) return@execute
+            fun allowed() = enabled && epoch == generation.get() &&
+                address.equals(knownCar(), ignoreCase = true) && !preserveAudio()
+            if (!allowed()) return@execute
             val before = BtProfiles.connectedNames(context, address)
             // 获取 profile 代理可能等待系统回调；期间停止/换车也要取消。
-            if (!enabled || epoch != generation.get() || !address.equals(knownCar(), ignoreCase = true)) return@execute
+            if (!allowed()) return@execute
             // disconnect 只在确有音频 profile 时标记 self-drop，空操作不吞掉真正的下车事件。
-            val dropped = BtProfiles.disconnect(context, device)
+            val dropped = BtProfiles.disconnect(context, device, ::allowed)
+            if (!allowed()) return@execute
             val left = BtProfiles.stillConnected(context, address)
             logSink?.invoke(
                 "BT-GUARD: $reason → 断开 ${dropped.ifEmpty { before }.joinToString("/").ifEmpty { "无" }}" +

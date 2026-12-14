@@ -43,6 +43,7 @@ HyperCar 让 Android 手机连接无线 CarPlay 车机或雅迪仪表。你可�
 | **BMW ID6** | NBT Evo | 音频与主屏就绪后激活会话。已配对的目标车机声明 iAP2 时可尝试一次主动连接 |
 | **大众 Volkswagen** | VW4131 / VW4211，参考 ID.7、帕萨特 2025 | 保持蓝牙与车机 Wi-Fi，等待本轮 CarPlay 邀请 |
 | **Audi MIB3** | MMI 6318 / 9310 / 3315 | 支持 mDNS 发现和晚到的 `0x4301` 端点 |
+| **Audi HCP3** | A5L / E3 1.2 | 待实车验证。默认关闭主动 EA 会话，控制连接建立后保留蓝牙音频，支持三档对照。 |
 | **奔驰 Mercedes-Benz** | MBUX（MB_D-PP / MB_E-P） | 保留蓝牙，画面和音频按车机声明协商 |
 | **雪铁龙 Citroën 通用** | 参考凡尔赛 C5 X（Marelli） | 保留蓝牙，等待车机发起 CarPlay |
 | **雪铁龙 Citroën Visteon** | Crony 1.2（`CITROEN_CAR`） | 由车机发起蓝牙连接，iAP2 v1 先完成 MFi 认证再识别 |

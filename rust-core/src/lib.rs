@@ -812,6 +812,12 @@ impl SocketProvider for JniSocketProvider {
             .and_then(|value| value.z()).unwrap_or(false)
     }
 
+    fn pairing_recovery_bluetooth(&self) -> bool {
+        let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else { return false };
+        env.call_method(self.obj.as_obj(), "pairingRecoveryBluetooth", "()Z", &[])
+            .and_then(|value| value.z()).unwrap_or(false)
+    }
+
     fn pairing_recovery_allowed(&self, begin: bool, wifi_id: u64) -> bool {
         let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else { return false };
         env.call_method(self.obj.as_obj(), "pairingRecoveryAllowed", "(ZJ)Z", &[jni::objects::JValue::Bool(begin as u8), (wifi_id as i64).into()])

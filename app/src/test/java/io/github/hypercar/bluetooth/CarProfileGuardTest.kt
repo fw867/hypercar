@@ -12,6 +12,23 @@ import org.junit.Test
  */
 class CarProfileGuardTest {
 
+    @Test fun protectedAdmissionCancelsPendingDropsIncludingTheSecondProfile() {
+        val gate = ProfileDropGate()
+        var generation = 0
+        var active = false
+        val before = generation
+        var drops = 0
+        fun drop(epoch: Int) = gate.dropIfCurrent({ !active && epoch == generation }) { drops++ }
+        assertTrue(drop(before))
+        gate.admit { active = true; generation++ }
+        assertFalse(drop(before))
+        assertFalse(drop(generation))
+        active = false
+        assertFalse(drop(before))
+        assertTrue(drop(generation))
+        org.junit.Assert.assertEquals(2, drops)
+    }
+
     @Test fun manualSessionKeepsGuardWhenAutoConnectIsOff() {
         assertTrue(CarProfilePolicy.shouldGuard(true, false, true))
         assertFalse(CarProfilePolicy.shouldGuard(true, false, false))

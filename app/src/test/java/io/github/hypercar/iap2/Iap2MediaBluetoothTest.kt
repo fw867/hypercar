@@ -96,6 +96,7 @@ class Iap2MediaBluetoothTest {
         assertEquals(0, endpoints.last().airPlayPort)
         assertTrue(endpoints.last().ipAddresses.isEmpty())
         assertFalse(endpoints.last().legacyWifiConfiguration)
+        assertFalse(endpoints.last().matchesLive5703)
         assertTrue(endpoints.none { it.passphrase == "wrong-password" })
     }
     private val descriptor=byteArrayOf(5,12,9,1,0xa1.toByte(),1,0x15,0,0x25,2,9,0,9,0xb5.toByte(),9,0xb6.toByte(),0x75,8,0x95.toByte(),1,0x81.toByte(),0,0xc0.toByte())
@@ -1022,6 +1023,42 @@ class Iap2MediaBluetoothTest {
                 start = Iap2Csm.encode(0x4157, Iap2Csm.param(17, byteArrayOf())), stopId = 0x4159,
                 identity = identity(manufacturer = "BMW Group") + start() + report(1))
         }
+    }
+
+    @Test fun lateActivationCancelsBlockedAvailabilityAtFirstWriteWithoutSpendingSequence() {
+        val link = Iap2LinkEngine(rfcommWriteFeedback = true, declaredWindow = 1)
+        val transport = RfcommTransport(java.io.Closeable {})
+        fun takeWire(): List<ByteArray> = buildList {
+            transport.writeOutput(link) { addAll(WifiIap2Framing.split(it)) }
+        }
+        fun sequence(packet: ByteArray) = packet[5].toInt() and 255
+        link.start(0, passive = true)
+        val offer = Iap2LinkEngine.SynchronizationPayload(1, 256, 4000, 1000, 4, 1,
+            listOf(Iap2LinkEngine.SessionDescriptor(10, 0, 2))).encode()
+        link.feed(rfcommPacket(0x80, 40, 0, body = offer), 1)
+        val initial = sequence(takeWire().single())
+        link.feed(rfcommPacket(0x40, 40, initial), 2,
+            writtenSynAck = transport.confirmedSynchronizationAtRead(transport.synchronizationAtRead()))
+        takeWire()
+        val first = Iap2Csm.encode(0x4300, Iap2Messages.carPlayAvailability("A2:B3:C4:D5:E6:F7"))
+        assertTrue(link.sendControl(first, 3, awaitAck = false))
+        val seq = sequence(takeWire().single())
+        var active = false
+        var discarded = 0
+        val retry = Iap2Csm.encode(0x4300, checkNotNull(Iap2Messages.alternateAvailability("A2:B3:C4:D5:E6:F7", false)))
+        assertTrue(link.queueBulkControl(retry, false, 0, { !active }, ordered = true,
+            onDiscarded = { discarded++ }, onWritten = { fail("retired 4300 was written") }))
+        link.flushBulkControl(4, 8)
+        assertTrue(takeWire().isEmpty())
+        link.feed(rfcommPacket(0x40, 40, seq), 5)
+        link.flushBulkControl(6, 8)
+        assertEquals(0, transport.writeOutputFrom(link) {
+            active = true
+            java.io.ByteArrayOutputStream()
+        })
+        assertEquals(1, discarded)
+        assertTrue(link.sendControl(Iap2Csm.encode(0x4c01), 7, awaitAck = false))
+        assertEquals((seq + 1) and 255, sequence(takeWire().single()))
     }
 
     @Test fun bluetoothCallStopFinishesAStartedStatusBeforeSendingTheNextMessage() {

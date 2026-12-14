@@ -55,6 +55,12 @@ pub struct TcpSnapshot {
     pub acked_bytes:Option<u64>,
     pub notsent_bytes:Option<u32>,
     pub outq_bytes:Option<u32>,
+    pub snd_cwnd_segments:Option<u32>,
+    pub snd_wnd_bytes:Option<u32>,
+    pub delivery_bytes_per_sec:Option<u64>,
+    pub busy_us:Option<u64>,
+    pub rwnd_limited_us:Option<u64>,
+    pub sndbuf_limited_us:Option<u64>,
 }
 impl TcpSnapshot {
     pub fn capture(fd:RawFd,connection_id:u64)->Self {
@@ -72,14 +78,30 @@ impl TcpSnapshot {
     }
     fn read_info(&mut self,b:&[u8]) {
         let u32_at=|i:usize|b.get(i..i+4).map(|v|u32::from_ne_bytes(v.try_into().unwrap()));
+        let u64_at=|i:usize|b.get(i..i+8).map(|v|u64::from_ne_bytes(v.try_into().unwrap()));
         self.state=b.first().copied();self.unacked_segments=u32_at(24);self.rtt_us=u32_at(68);
+        self.snd_cwnd_segments=u32_at(80);
         self.total_retrans=u32_at(100);
-        self.acked_bytes=b.get(120..128).map(|v|u64::from_ne_bytes(v.try_into().unwrap()));
+        self.acked_bytes=u64_at(120);
         self.notsent_bytes=u32_at(144);
+        // Linux tcp_info: delivery estimate in bytes/s, cumulative times in us.
+        // snd_wnd is the peer's scaled receive window, not our rcv_space.
+        self.delivery_bytes_per_sec=u64_at(160);
+        self.busy_us=u64_at(168);
+        self.rwnd_limited_us=u64_at(176);
+        self.sndbuf_limited_us=u64_at(184);
+        self.snd_wnd_bytes=u32_at(228);
+    }
+    pub(crate) fn limits(&self) -> String {
+        let show = |v: Option<u64>| v.map_or_else(|| "na".into(), |n| n.to_string());
+        format!("cwndSeg={} sndWndB={} deliveryBps={} busyUs={} rwndUs={} sndbufUs={}",
+            show(self.snd_cwnd_segments.map(u64::from)), show(self.snd_wnd_bytes.map(u64::from)),
+            show(self.delivery_bytes_per_sec), show(self.busy_us), show(self.rwnd_limited_us),
+            show(self.sndbuf_limited_us))
     }
     pub fn summary(&self)->String {
-        format!("conn={} state={:?} rtt_us={:?} unacked_segments={:?} retrans_total={:?} acked_bytes={:?} notsent_bytes={:?} outq_bytes={:?} info_errno={:?}; peer_kernel_ACK_is_not_display_confirmation",
-            self.connection_id,self.state,self.rtt_us,self.unacked_segments,self.total_retrans,self.acked_bytes,self.notsent_bytes,self.outq_bytes,self.info_errno)
+        format!("conn={} state={:?} rtt_us={:?} unacked_segments={:?} retrans_total={:?} acked_bytes={:?} notsent_bytes={:?} outq_bytes={:?} info_errno={:?} {}; peer_kernel_ACK_is_not_display_confirmation",
+            self.connection_id,self.state,self.rtt_us,self.unacked_segments,self.total_retrans,self.acked_bytes,self.notsent_bytes,self.outq_bytes,self.info_errno,self.limits())
     }
 }
 
@@ -93,7 +115,25 @@ mod tests {
         b[24..28].copy_from_slice(&3u32.to_ne_bytes());b[68..72].copy_from_slice(&123u32.to_ne_bytes());
         s.read_info(&b);assert_eq!(s.unacked_segments,Some(3));assert_eq!(s.rtt_us,Some(123));
         assert_eq!(s.acked_bytes,None);assert_eq!(s.notsent_bytes,None);
+        assert_eq!(s.delivery_bytes_per_sec, None);
+        assert!(s.limits().contains("sndWndB=na"));
         assert!(TcpSnapshot::capture(-1,9).state.is_none());
+    }
+    #[test]
+    fn window_and_delivery_fields_require_complete_kernel_values() {
+        let mut info = [0u8; 232];
+        info[80..84].copy_from_slice(&12u32.to_ne_bytes());
+        for (offset, value) in [(160, 1u64 << 34), (168, 987), (176, 765), (184, 543)] {
+            info[offset..offset+8].copy_from_slice(&value.to_ne_bytes());
+        }
+        info[228..232].copy_from_slice(&65536u32.to_ne_bytes());
+        let mut s = TcpSnapshot::default();
+        s.read_info(&info[..191]);
+        assert_eq!(s.sndbuf_limited_us, None);
+        s.read_info(&info[..231]);
+        assert_eq!(s.snd_wnd_bytes, None);
+        s.read_info(&info);
+        assert_eq!(s.limits(), "cwndSeg=12 sndWndB=65536 deliveryBps=17179869184 busyUs=987 rwndUs=765 sndbufUs=543");
     }
     #[tokio::test]
     async fn kernel_ack_counter_advances_after_loopback_transfer() {

@@ -25,12 +25,14 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
     class Epoch<N>(val network: N) {
         @Volatile var isCurrent = true
             internal set
+        @Volatile internal var acknowledgingCount = 0
+        @Volatile internal var proofDeadline = Long.MIN_VALUE
     }
     class Receipt<N>(val epoch: Epoch<N>, val sequence: Long)
     private class Candidate<V>(val sequence: Long, val value: V, val expiresAt: Long)
 
     val latest = PendingInvitation<V>()
-    var current: Epoch<N>? = null
+    @Volatile var current: Epoch<N>? = null
         private set
     private var advertised = false
     private var localAddresses = emptySet<A>()
@@ -70,10 +72,15 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
 
     fun beginAcknowledgement(receipt: Receipt<N>): Boolean =
         !connectRequestsRetired && clockMillis() < retryConfirmationDeadline &&
-            current === receipt.epoch && acknowledging.add(receipt).also { if (it) awaitingAcknowledgement = true }
+            current === receipt.epoch && acknowledging.add(receipt).also {
+                if (it) {
+                    receipt.epoch.acknowledgingCount++
+                    awaitingAcknowledgement = true
+                }
+            }
 
     fun finishAcknowledgement(receipt: Receipt<N>) {
-        acknowledging.remove(receipt)
+        if (acknowledging.remove(receipt)) receipt.epoch.acknowledgingCount--
         awaitingAcknowledgement = acknowledging.isNotEmpty()
     }
 
@@ -83,8 +90,19 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
         try {
             offer(receipt, local, value)
         } finally {
+            receipt.epoch.acknowledgingCount--
             awaitingAcknowledgement = acknowledging.isNotEmpty()
         }
+    }
+
+    /** Called from the RFCOMM writer without acquiring the advertiser monitor.
+     * A pending ACK can defer a probe, but cannot supply an AirPlay endpoint. */
+    fun blocksAvailabilityOn(network: N): Boolean {
+        val epoch = current?.takeIf { it.network == network } ?: return false
+        val blocked = epoch.acknowledgingCount > 0 ||
+            (awaitingConfirmation && clockMillis() < epoch.proofDeadline) ||
+            latest.get()?.let(valueIsCurrent) == true
+        return blocked && epoch.isCurrent
     }
 
     fun canAcknowledge(receipt: Receipt<N>): Boolean =
@@ -123,8 +141,10 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
         if (connectRequestsRetired || current !== receipt.epoch || receipt.sequence <= published || !valueIsCurrent(value)) return
         val previous = waiting[local]
         if (previous != null && previous.sequence >= receipt.sequence) return
+        val deadline = clockMillis() + CONFIRMATION_WAIT_MILLIS
+        receipt.epoch.proofDeadline = deadline
         awaitingConfirmation = true
-        waiting[local] = Candidate(receipt.sequence, value, clockMillis() + CONFIRMATION_WAIT_MILLIS)
+        waiting[local] = Candidate(receipt.sequence, value, deadline)
         flush(receipt.epoch)
     }
 

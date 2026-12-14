@@ -1085,6 +1085,7 @@ class Iap2Bluetooth internal constructor(
             }
             var connected: RfcommTransport<BluetoothSocket>? = null
             for (device in candidates) {
+                val beforeAdmission = sessionStartCount
                 if (!running || generation.get() != myGeneration) return
                 if (!sessions.allowsOutbound(ticket) || isSessionActive) break
                 // SDP 等待期间目标可能由 ACL 广播锁定；旧候选不能继续拨号。
@@ -1103,7 +1104,12 @@ class Iap2Bluetooth internal constructor(
                     // 注意：BtProfiles.disconnect 内部会打「自己断开」归因标记——断开
                     // 配置文件（个别 ROM 退到设备级断开）会让系统广播 ACL 断开，接收器
                     // 靠那个标记认出「这是我们干的」，不按「下车」拆会话。
-                    val dropped = BtProfiles.disconnect(appContext, device)
+                    val dropped = BtProfiles.disconnect(appContext, device) {
+                        !profile.preserveAudioAfterRfcomm || (running && generation.get() == myGeneration &&
+                            !isSessionActive && sessionStartCount == beforeAdmission &&
+                            !io.github.hypercar.session.HyperCarRepo.preserveHcp3Audio() &&
+                            selection.isCurrent(outboundCarSelection()))
+                    }
                     if (dropped.isNotEmpty()) {
                         val now = SystemClock.uptimeMillis()
                         if (now - lastProfileLogAt > PROFILE_LOG_THROTTLE_MILLIS) {
@@ -1362,7 +1368,12 @@ class Iap2Bluetooth internal constructor(
             }
             previousSession?.revokeEndpointPublication()
             previousSession = transport
-            sessionOwner.set(transport)
+            if (profile.preserveAudioAfterRfcomm) {
+                BtProfiles.dropGate.admit {
+                    sessionOwner.set(transport)
+                    io.github.hypercar.bluetooth.CarProfileGuard.cancelPendingDrops()
+                }
+            } else sessionOwner.set(transport)
             socketWorker?.lastWorkerAt = SystemClock.elapsedRealtime()
             activeCaffSocket = if (probeAdmission != null) transport else null
             activeCaffAttempt = caffAttempt
@@ -1410,6 +1421,10 @@ class Iap2Bluetooth internal constructor(
             val detectGuard = initialDetectAllowed?.takeIf { firstPairTarget != null }
                 ?.let { stillSelected -> { ownsSession() && stillSelected() } }
             sessionLog(handshakeBeginLine(tag, targetProvider() ?: "自动", evidence.identityPresent, evidence.receiverCredentialPresent))
+            if (profile.id == HeadUnitProfiles.AUDI_HCP3_ID) {
+                sessionLog("HCP3: trial=${profile.hcp3Trial} EA=${profile.openEaSessions} " +
+                    "keepAudio=${profile.preserveAudioAfterRfcomm} auto4300=${profile.allowAvailabilityFallback}")
+            }
             val deviceName = io.github.hypercar.bluetooth.LocalDeviceName.snapshot()
             val service = if (probeAdmission != null || tag == "BT-C") "…caff" else "…cafe"
             sessionLog("ROLE: iAP2 Device/iPhone，SDP=$service，deviceName=$deviceName，保留无线可用性/传输身份声明")
@@ -1467,6 +1482,10 @@ class Iap2Bluetooth internal constructor(
                     context = appContext,
                     receiverAddress = receiverAddress,
                     receiverBluetoothName = receiverName,
+                    activationObserved = {
+                        sessionOwner.get() !== transport || transport.localStopRequested || workerEndpoints.hasCurrentEndpoint ||
+                            io.github.hypercar.session.HyperCarRepo.hasCarPlayActivation()
+                    },
                     wifiHistory = wifiHistory.forReceiver(receiverAddress),
                     pairedReceiver = evidence.identityPresent && evidence.receiverCredentialPresent,
                     bondedBmwInbound = inboundAt != null &&
@@ -1591,6 +1610,8 @@ private class RfcommLinkChannel(
 
     @Volatile override var linkGeneration = 0L
         private set
+    @Volatile override var peerDataFrames = 0L
+        private set
 
     @Volatile
     private var terminated = false
@@ -1644,6 +1665,7 @@ private class RfcommLinkChannel(
             )
         }
         engine.onFrameReceived = { control, sequence, ack, sessionId, size ->
+            if (sessionId != 0 && size > 0) peerDataFrames++
             if (rxFrameLogs < FRAME_LOG_LIMIT) {
                 rxFrameLogs++
                 log("LINK rx: ctl=0x${"%02x".format(control)} seq=$sequence ack=$ack session=$sessionId len=$size")

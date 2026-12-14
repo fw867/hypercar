@@ -48,8 +48,9 @@ impl SlowWriteTrace {
             };
             let now = crate::timing::monotonic_nanos() / 1_000_000;
             let connection = connection.map(|id| id.to_string()).unwrap_or_else(|| "unknown".into());
-            let detail = sample.map(|s| format!("ack={:?} outq={:?} retrans={:?} sampleAgeMs={}",
-                s.acked_bytes, s.outq_bytes, s.total_retrans, now.saturating_sub(s.sampled_ms)))
+            let detail = sample.map(|s| format!("ack={:?} outq={:?} retrans={:?} sampleAgeMs={} {} notsent={:?} rttUs={:?}",
+                s.acked_bytes, s.outq_bytes, s.total_retrans, now.saturating_sub(s.sampled_ms),
+                s.limits(), s.notsent_bytes, s.rtt_us))
                 .unwrap_or_else(|| "tcp_sample=unavailable".into());
             crate::emit_media_trace(now, event, &format!("conn={connection} op={operation} elapsedMs={} result={outcome} {detail}", elapsed.as_millis()));
         }).await

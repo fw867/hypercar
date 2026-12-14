@@ -3,6 +3,7 @@
 import android.content.Context
 import android.content.SharedPreferences
 import io.github.hypercar.bluetooth.CarTargetPolicy
+import io.github.hypercar.headunit.Hcp3Trial
 import io.github.hypercar.net.PhoneIdentitySnapshot
 import io.github.hypercar.yadea.YadeaSettings
 
@@ -172,6 +173,13 @@ object SettingsStore {
     var headUnitProfileId: String
         get() = p().getString(KEY_HEAD_UNIT, "bmw_id85") ?: "bmw_id85"
         set(v) = p().edit().putString(KEY_HEAD_UNIT, v).apply()
+
+    var hcp3Trial: Hcp3Trial
+        get() {
+            val key = p().getString("audi_hcp3_trial", null)
+            return Hcp3Trial.entries.firstOrNull { it.name == key } ?: Hcp3Trial.AUTO
+        }
+        set(v) = p().edit().putString("audi_hcp3_trial", v.name).apply()
 
     /**
      * 远程车机档案（GitHub 下发的 JSON 原文）。空 = 只用内置档案。

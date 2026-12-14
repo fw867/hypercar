@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Compact LANTONDA badge. The adjacent profile label carries the Chinese name. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="60dp"
+    android:height="21dp"
+    android:viewportWidth="600"
+    android:viewportHeight="210">
+    <path
+        android:fillColor="#294F76"
+        android:fillType="evenOdd"
+        android:pathData="M38,109 C76,49 141,55 217,52 C228,52 232,50 241,44 C277,19 315,4 366,4 C449,4 509,46 562,109 L502,109 C404,78 315,64 212,64 C148,64 101,68 75,87 C119,73 163,84 205,109 L153,109 C121,92 87,91 63,109 Z M268,51 C367,50 447,78 499,105 C469,61 417,24 358,24 C323,24 290,33 268,51 Z" />
+    <path android:fillColor="#3276A8" android:pathData="M4,120 H596 V130 H4 Z" />
+    <path
+        android:fillColor="#1554A3"
+        android:fillType="evenOdd"
+        android:pathData="M8,143 H25 V191 H57 L52,205 H8 Z
+            M60,205 L92,143 H113 L145,205 H125 L119,193 H85 L79,205 Z M91,180 H113 L102,157 Z
+            M150,205 V143 H170 L198,181 V143 H215 V205 H195 L167,167 V201 Z
+            M224,143 H286 L280,158 H262 V201 L245,205 V158 H224 Z
+            M311,143 H339 Q358,143 358,162 V186 Q358,205 339,205 H311 Q292,205 292,186 V162 Q292,143 311,143 Z
+            M317,158 Q309,158 309,166 V182 Q309,190 317,190 H333 Q341,190 341,182 V166 Q341,158 333,158 Z
+            M368,205 V143 H388 L416,181 V143 H433 V205 H413 L385,167 V201 Z
+            M443,143 H486 Q509,143 509,165 V183 Q509,205 486,205 H443 Z M460,158 V190 H482 Q492,190 492,180 V168 Q492,158 482,158 Z
+            M513,205 L545,143 H566 L598,205 H578 L572,193 H538 L532,205 Z M544,180 H566 L555,157 Z" />
+</vector>

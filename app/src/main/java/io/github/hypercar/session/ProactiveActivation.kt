@@ -19,6 +19,8 @@ internal class ProactiveActivation {
         private set
     @Volatile var rejected = false
         private set
+    @Volatile var pairingInterrupted = false
+        private set
 
     // During re-pairing the last proof check can follow video installation.
     // Keep the attempt's endpoint inbox live until Rust reports the saved pin.
@@ -50,6 +52,7 @@ internal class ProactiveActivation {
 
     @Synchronized fun interceptTerminal(detail: String): Boolean {
         if (ready) return false
+        if (!rejected && awaitingPin && wifiLoss == null) pairingInterrupted = true
         // A reachable/verified receiver can still have no active CarPlay window.
         // Replaying RECORD on that same network is not an activation mechanism.
         requiresFreshInvitation = true

@@ -45,7 +45,8 @@ data class AudioStats(
 data class ReceiverPairingRecovery(val attempt: Long, val receiver: String?, val name: String?) {
     companion object {
         internal fun isIdentityFailure(reason: String) =
-            reason == "invalid receiver identity proof" || reason == "pair-setup: saved receiver public key mismatch"
+            reason == "pair-verify M2 receiver signature mismatch" ||
+                reason == "invalid receiver identity proof" || reason == "pair-setup: saved receiver public key mismatch"
     }
 }
 
@@ -84,6 +85,11 @@ data class SessionSnapshot(
         recentLogs = (recentLogs + lines).takeLast(LOG_KEEP_LINES),
         lastLogId = lastLogId + lines.size,
     )
+
+    internal val homeLink: LinkState get() =
+        if (link is LinkState.Negotiating && link.step == "等待车机开启 CarPlay" &&
+            receiverPairingRecovery?.attempt == connectionAttemptId) LinkState.Negotiating("车机身份校验失败")
+        else link
 
     internal fun canResetPairing(recovery: ReceiverPairingRecovery): Boolean =
         (link is LinkState.Idle || link is LinkState.Failed) && recovery.receiver != null &&

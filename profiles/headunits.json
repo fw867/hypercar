@@ -1,5 +1,5 @@
 {
-  "version": 17,
+  "version": 18,
   "_schema": 13,
   "updated": "2026-12-14",
   "_comment": "HyperCar 车机档案下发文件。新增车型改这里 + push 即可，App 端「从 GitHub 更新车型列表」后立即出现。字段含义见 docs/HEADUNIT-PROFILES.md；除 id/label 外都可省略（省略 = 用同 id 内置档案的值）。覆盖内置档案须达到各自要求的 schema：MGU 为12，ID6 为11，奔驰为10，ID9 为9，其余内置档案为8（旧缓存不能把内置修复顶回去）。",
@@ -253,6 +253,25 @@
     }
   ],
   "versionedProfiles": [
+    {
+      "id": "audi_hcp3",
+      "category": "car",
+      "brandId": "audi",
+      "brandName": "奥迪 Audi",
+      "platformName": "HCP3",
+      "vehicleModels": ["A5L"],
+      "aliases": ["CARIAD", "hcp3_e3_1_2"],
+      "label": "Audi HCP3",
+      "model": "A5L / HCP3 (E3 1.2)",
+      "notes": "新款奥迪大联屏。由车机启动无线 CarPlay，不主动打开 EA 私有会话。",
+      "verified": false,
+      "minVersionCode": 10790,
+      "pairingHint": "在 MMI 中选择 Apple CarPlay 并确认手机；接受蓝牙与 Wi-Fi 提示，等待车机完成邀请",
+      "sendCarPlayAvailability": true,
+      "openEaSessions": false,
+      "sendTransportIdentifier": true,
+      "dropProfilesBeforeIap2": true
+    },
     {
       "id": "wireless_carplay_box",
       "minVersionCode": 10788,

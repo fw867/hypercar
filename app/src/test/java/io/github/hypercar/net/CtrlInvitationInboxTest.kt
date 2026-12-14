@@ -9,6 +9,38 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class CtrlInvitationInboxTest {
+    @Test fun availabilityWaitsForThisNetworksAckAndBoundedProofOnly() {
+        var now = 0L
+        val inbox = CtrlInvitationInbox<String, String, String>({ now }) { _, _ -> }
+        val epoch = checkNotNull(inbox.select("car"))
+        val first = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(first))
+        assertTrue(inbox.blocksAvailabilityOn("car"))
+        assertFalse(inbox.blocksAvailabilityOn("other"))
+        inbox.finishAcknowledgement(first)
+        assertFalse(inbox.blocksAvailabilityOn("car"))
+        val second = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(second))
+        inbox.acknowledge(second, "local", "invite")
+        inbox.finishAcknowledgement(second)
+        assertTrue(inbox.blocksAvailabilityOn("car"))
+        now += CtrlInvitationInbox.CONFIRMATION_WAIT_MILLIS
+        assertFalse(inbox.blocksAvailabilityOn("car"))
+        inbox.addresses(epoch, setOf("local"))
+        inbox.advertise(epoch)
+        assertTrue(inbox.blocksAvailabilityOn("car"))
+        val old = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(old))
+        val next = checkNotNull(inbox.select("car", replace = true))
+        assertFalse(inbox.blocksAvailabilityOn("car"))
+        val fresh = checkNotNull(inbox.accept(next))
+        assertTrue(inbox.beginAcknowledgement(fresh))
+        inbox.finishAcknowledgement(old)
+        assertTrue(inbox.blocksAvailabilityOn("car"))
+        inbox.finishAcknowledgement(fresh)
+        assertFalse(inbox.blocksAvailabilityOn("car"))
+    }
+
     @Test fun acknowledgementStaysVisibleUntilTheInviteIsPublished() {
         lateinit var inbox: CtrlInvitationInbox<String, String, String>
         inbox = CtrlInvitationInbox { _, _ -> assertTrue(inbox.awaitingAcknowledgement) }

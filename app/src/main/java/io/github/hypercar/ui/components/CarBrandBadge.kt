@@ -59,6 +59,7 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
         "lincoln" in identity || "林肯" in identity -> "Lincoln"
         "honda" in identity || "本田" in identity -> "Honda"
         "cadillac" in identity || "凯迪拉克" in identity -> "Cadillac"
+        "lantonda" in identity || "联安通达" in identity -> "Lantonda"
         "winplay" in identity || "diplay" in identity -> "desktop"
         else -> "generic"
     }
@@ -72,7 +73,8 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
     val dark = LocalAppPalette.current.dark
     val frame = if (framed) Modifier.background(
         if (icon != null) SurfaceInset else Color(0xFF17202C), RoundedCornerShape(12.dp))
-        .border(1.dp, StrokeGlass.copy(alpha = 0.65f), RoundedCornerShape(12.dp)).padding(6.dp) else Modifier
+        .border(1.dp, StrokeGlass.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+        .padding(if (brand == "Lantonda") 3.dp else 6.dp) else Modifier
     val description = if (icon != null) label else stringResource(
         R.string.phone_brand_logo, if (brand == "Yadea") stringResource(R.string.phone_brand_yadea) else brand,
     )
@@ -95,6 +97,10 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
             Image(painterResource(R.drawable.ic_brand_cadillac), contentDescription = null,
                 modifier = Modifier.size(size * 0.78f),
                 colorFilter = ColorFilter.tint(if (framed || dark) Color.White else Color.Black))
+        } else if (brand == "Lantonda") {
+            Image(painterResource(R.drawable.ic_brand_lantonda), contentDescription = null,
+                modifier = Modifier.size(size),
+                colorFilter = if (framed || dark) ColorFilter.tint(Color(0xFF9FCFFF)) else null)
         } else {
             Canvas(Modifier.size(size)) {
                 val chrome = if (framed || dark) listOf(Color(0xFFF9FAFC), Color(0xFF8E9AA9), Color(0xFFE6EBF2))

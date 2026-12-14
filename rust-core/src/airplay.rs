@@ -28,6 +28,7 @@ use crate::{emit_auth_log, emit_log, emit_state};
 /// Rust 需要新 socket 时回调 Kotlin（必须绑定车机网络，否则流量走手机）。
 pub trait SocketProvider: Send + Sync {
     fn pairing_recovery_pending(&self) -> bool { false }
+    fn pairing_recovery_bluetooth(&self) -> bool { false }
     fn pairing_recovery_allowed(&self, _begin: bool, _wifi_id: u64) -> bool { false }
     fn open_tcp(&self, host: &str, port: u16, timeout_ms: u32) -> Option<TcpStream>;
     // Port zero binds an ephemeral local port without connecting to a remote port.
@@ -273,6 +274,7 @@ async fn negotiate_connection(
     }
     };
     let early_info_available = early_info.is_some();
+    let early_pk_missing = missing_receiver_pk(early_info.as_ref());
     let mut info = early_info.unwrap_or_else(|| Value::dict(vec![]));
     // Keep this connection's early display declaration as a fallback after session SETUP.
     let early_connection = channel.trace_id();
@@ -337,6 +339,8 @@ async fn negotiate_connection(
         receiver_info_key_diagnostics(early_info_available.then_some(&info), verification_key.as_ref())));
     let mut migration_proof = None;
     let mut recovering = false;
+    let mut rejected_m2 = None;
+    let mut replacement_matches_m2 = false;
     emit_auth_log(&format!("PAIR-EVIDENCE: 本机身份=存在 本车凭证={} 曾成功会话={} 来源={}；凭证仅是本地历史，仍须 verify 通过", paired_before, p.receiver_previously_connected,
         if p.receiver_id.is_some() { "蓝牙车机身份" } else { "公钥/IP兼容键" }));
     emit_auth_log(&format!(
@@ -353,7 +357,9 @@ async fn negotiate_connection(
         let verified = if migrate && verification_key.is_none() {
             PairVerifyClient::begin_legacy_migration(&identity, &mut transport, &pair_log)
         } else {
-            PairVerifyClient::run(&identity, &mut transport, verification_key.as_ref(), &pair_log)
+            PairVerifyClient::verify_pin(&identity, &mut transport,
+                verification_key.as_ref().ok_or(crate::pairing::RECEIVER_PROOF_REJECTED)?,
+                &pair_log, &mut rejected_m2)
         };
         match verified {
             Ok(keys) => {
@@ -370,6 +376,10 @@ async fn negotiate_connection(
             }
             Err(e) if e == crate::pairing::RECEIVER_PROOF_REJECTED => return Err(e),
             Err(e) if e == crate::pairing::M2_SIGNATURE_MISMATCH => {
+                let id_fp = rejected_m2.as_ref().map(|proof| proof.identifier_fingerprint()).unwrap_or_default();
+                emit_auth_log(&format!("PAIR: M2 mismatch id_fp={id_fp} previously_connected={} paired_bluetooth={paired_bluetooth} saved_pin={} {}",
+                    p.receiver_previously_connected, saved_pin.is_some(),
+                    receiver_info_key_diagnostics(early_info_available.then_some(&info), verification_key.as_ref())));
                 // xiap2 schedules state 0x20 on a new control socket, without a pre-setup GET.
                 if !can_recover_pairing(p, early_info_available.then_some(&info),
                     saved_pin.as_ref(), paired_bluetooth) || shutdown.requested() ||
@@ -411,6 +421,10 @@ async fn negotiate_connection(
         transport.guard = Some(&recovery_current);
         let replacement = PairSetupClient::run(&identity, &mut transport, &pair_log)?;
         let keys = replacement.verify(&identity, &mut transport, &pair_log)?;
+        replacement_matches_m2 = rejected_m2.take().is_some_and(|proof|
+            proof.identifier == keys.receiver.identifier && proof.verifies(&replacement.key));
+        emit_auth_log(&format!("PAIR: replacement key_fp={} verifies_prior_m2={replacement_matches_m2}",
+            receiver_key_fingerprint(&replacement.key)));
         if !recovery_current() { return Err(crate::pairing::RECEIVER_PROOF_REJECTED.into()); }
         channel.set_cipher(ControlCipher::new(keys.read_key, keys.write_key));
         verified_receiver_key = Some(replacement.key);
@@ -504,9 +518,7 @@ async fn negotiate_connection(
             pin.mfi && Some(pin.key) == verified_receiver_key);
         crate::auth_setup::run_with_policy(&channel, previously_authenticated).await?;
     }
-    if p.id9_screen_bootstrap && shared_secret.is_none() {
-        return Err("ID9 requires successful pair-verify; no plaintext media fallback".into());
-    }
+    p.verify_screen_bootstrap(&channel, shared_secret.is_some()).await?;
 
     let recovery_shutdown = shutdown.clone();
     let cleanup = pending_cleanup.insert(crate::negotiation_cleanup::NegotiationCleanup::new(channel.clone(), p.id9_screen_bootstrap));
@@ -960,9 +972,13 @@ async fn negotiate_connection(
         activate_session(&channel, &declaration, &p.pipeline).await?;
     }
     emit_log(&format!("TIMING: after RECORD/resource response {}",p.pipeline.lock().timing.summary()));
-    // Only a provisional replacement waits here. A local write barrier alone does
-    // not prove identity: require matching live Bluetooth and Wi-Fi MFi proofs.
-    if recovering && (!crate::wifi_iap2::wait_transport_ready(wifi_iap_id, stop.clone(), Duration::from_secs(5)).await ||
+    // #346: Some receivers keep Wi-Fi iAP2 silent even during playback.
+    // Require continuity across both control sockets and a live, authenticated BT route.
+    let bt_recovery = recovering && can_recover_over_bluetooth(early_pk_missing, &info,
+        replacement_matches_m2, wifi_iap_id, || factory.pairing_recovery_bluetooth());
+    if bt_recovery {
+        emit_auth_log("PAIR: confirmed 0x4301 Bluetooth route and both M2 proofs; Wi-Fi iAP2 silent");
+    } else if recovering && (!crate::wifi_iap2::wait_transport_ready(wifi_iap_id, stop.clone(), PAIRING_WIFI_WAIT).await ||
         !factory.pairing_recovery_allowed(false, wifi_iap_id)) {
         emit_auth_log("PAIR: no matching Wi-Fi MFi proof; keeping previous receiver pin");
         return Err(crate::pairing::RECEIVER_PROOF_REJECTED.into());
@@ -1119,12 +1135,8 @@ async fn negotiate_connection(
             key: verified_receiver_key.ok_or(crate::pairing::RECEIVER_PROOF_REJECTED)?,
             mfi: box_bootstrap || p.mbux_screen_bootstrap,
         };
-        if !channel.session_is_live() || !factory.pairing_recovery_allowed(false, wifi_iap_id) ||
-            !crate::wifi_iap2::transport_ready(wifi_iap_id) {
-            return Err(crate::pairing::RECEIVER_PROOF_REJECTED.into());
-        }
-        recovery_shutdown.while_running(|| write_pairing_marker(std::path::Path::new(&paired_marker),
-            Some(&pin), saved_pin.as_ref())).ok_or(crate::pairing::RECEIVER_PROOF_REJECTED)??;
+        finish_pairing_recovery(bt_recovery, wifi_iap_id, factory.as_ref(), &channel, &recovery_shutdown,
+            || write_pairing_marker(std::path::Path::new(&paired_marker), Some(&pin), saved_pin.as_ref())).await?;
         emit_auth_log(&format!("PAIR: receiver key RTSP#{} stage=pin_recovered key_fp={}", channel.trace_id(),
             receiver_key_fingerprint(&pin.key)));
         // Only a committed replacement may release Android's credential inbox.
@@ -1605,6 +1617,65 @@ mod shutdown_tests {
                 }
                 assert_eq!(&bytes, expected, "{tag}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn wireless_box_requires_fresh_sap_on_the_verified_control_connection() {
+        let mut p = buffered_profile_params_for_test();
+        p.head_unit_profile = "wireless_carplay_box".into();
+        let (control, _peer) = pair().await;
+        assert!(p.verify_screen_bootstrap(&control, false).await.unwrap_err().contains("pair-verify"));
+        let mut previous_key = None;
+        for status in [403, 404, 200] {
+            // Each attempt starts on its own pair-verified socket, even with a saved pairing.
+            let (channel, mut socket) = pair().await;
+            channel.set_cipher(ControlCipher::new([1; 32], [2; 32]));
+            let receiver = async {
+                let mut cipher = ControlCipher::new([2; 32], [1; 32]);
+                let mut wire = Vec::new();
+                let mut plain = Vec::new();
+                let request = loop {
+                    assert!(socket.read_buf(&mut wire).await.unwrap() > 0);
+                    let (decoded, used) = cipher.decrypt(&wire).unwrap();
+                    wire.drain(..used);
+                    plain.extend(decoded);
+                    if let Some(msg) = crate::rtsp::parse_rtsp_messages(&mut plain).unwrap().pop() {
+                        break msg;
+                    }
+                };
+                assert_eq!(request.first_line, "POST /auth-setup RTSP/1.0");
+                assert_eq!(request.body.len(), 33);
+                assert_eq!(request.body[0], 1);
+                assert_ne!(previous_key.as_ref(), Some(&request.body));
+                let reply = format!("RTSP/1.0 {status} Reply\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
+                    request.cseq().unwrap());
+                previous_key = Some(request.body);
+                socket.write_all(&cipher.encrypt(reply.as_bytes())).await.unwrap();
+            };
+            let result = p.verify_screen_bootstrap(&channel, true);
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(result, receiver)
+            }).await.unwrap();
+            let error = result.unwrap_err();
+            if status == 200 {
+                assert!(error.contains("invalid SAP response size"));
+            } else {
+                assert!(error.contains(&format!("rejected status={status}")));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wireless_box_sap_does_not_run_for_id9_or_other_profiles() {
+        let mut p = buffered_profile_params_for_test();
+        for profile in ["bmw_id9", "bmw_id85", "generic"] {
+            p.head_unit_profile = profile.into();
+            p.id9_screen_bootstrap = profile == "bmw_id9";
+            let (control, peer) = pair().await;
+            assert_eq!(p.verify_screen_bootstrap(&control, false).await.is_err(), p.id9_screen_bootstrap);
+            p.verify_screen_bootstrap(&control, true).await.unwrap();
+            assert_eq!(peer.try_read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         }
     }
 
@@ -4038,6 +4109,78 @@ mod display_size_tests {
         assert_eq!(proof.claims.load(Ordering::Relaxed), 0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn late_wifi_pairing_recovery_waits_once_and_rechecks_proof_before_commit() {
+        use super::shutdown_tests::pair;
+        use crate::wifi_iap2::tests::{OUTPUT_TEST_LOCK, set_handoff_session, receive_first_byte, reach_handoff_barrier};
+        const ID: u64 = 120;
+        struct Proof(&'static str);
+        impl SocketProvider for Proof {
+            fn pairing_recovery_bluetooth(&self) -> bool {
+                if self.0 == "race" { receive_first_byte(ID); }
+                true
+            }
+            fn pairing_recovery_allowed(&self, begin: bool, id: u64) -> bool {
+                assert!(!begin && id == ID && crate::wifi_iap2::transport_ready(id));
+                if self.0 == "reset" { crate::wifi_iap2::mark_ready(id, false); }
+                self.0 != "wrong_key"
+            }
+            fn open_tcp(&self, _: &str, _: u16, _: u32) -> Option<TcpStream> { unreachable!() }
+            fn open_udp(&self, _: &str, _: u16) -> Option<UdpSocket> { unreachable!() }
+        }
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        for case in ["silent", "late", "race", "wrong_key", "reset", "timeout", "stop", "replaced", "normal"] {
+            let (control, _peer) = pair().await;
+            let shutdown = crate::shutdown::EngineShutdown::new();
+            set_handoff_session(ID);
+            if !matches!(case, "silent" | "race") { receive_first_byte(ID); }
+            if case == "normal" { reach_handoff_barrier(ID); }
+            let writes = std::cell::Cell::new(0);
+            let start = tokio::time::Instant::now();
+            let proof = Proof(case);
+            let (result, ()) = tokio::join!(
+                finish_pairing_recovery(case != "normal", ID, &proof, &control, &shutdown, || {
+                    writes.set(writes.get() + 1);
+                    Ok(())
+                }),
+                async {
+                    if matches!(case, "silent" | "timeout" | "normal") { return; }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    match case {
+                        "stop" => { shutdown.request(false); }
+                        "replaced" => set_handoff_session(ID + 1),
+                        _ => reach_handoff_barrier(ID),
+                    }
+                }
+            );
+            let success = matches!(case, "silent" | "late" | "race" | "normal");
+            assert_eq!(result.is_ok(), success, "{case}: {result:?}");
+            assert_eq!(writes.get(), usize::from(success), "{case}");
+            if case == "timeout" { assert_eq!(start.elapsed(), PAIRING_WIFI_WAIT); }
+            else { assert!(start.elapsed() < Duration::from_secs(1), "{case}"); }
+        }
+        set_handoff_session(0);
+    }
+
+    #[test]
+    fn bluetooth_recovery_needs_both_missing_keys_matching_proofs_and_a_silent_peer() {
+        use crate::wifi_iap2::tests::{OUTPUT_TEST_LOCK, set_handoff_session};
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        set_handoff_session(119);
+        let info = Value::dict(vec![("name", Value::str("receiver"))]);
+        let with_key = Value::dict(vec![("pk", Value::Data(vec![1; 32]))]);
+        let malformed = Value::dict(vec![("pk", Value::Data(vec![]))]);
+        assert!(can_recover_over_bluetooth(true, &info, true, 119, || true));
+        assert!(!can_recover_over_bluetooth(true, &info, true, 119, || false));
+        assert!(!can_recover_over_bluetooth(false, &info, true, 119, || true));
+        for invalid in [&with_key, &malformed, &Value::dict(vec![])] {
+            assert!(!can_recover_over_bluetooth(true, invalid, true, 119, || true));
+        }
+        assert!(!can_recover_over_bluetooth(true, &info, false, 119, || true));
+        assert!(!can_recover_over_bluetooth(true, &info, true, 118, || true));
+        set_handoff_session(0);
+    }
+
     #[test]
     fn recovery_requires_a_pinned_physical_receiver_independent_of_early_key_discovery() {
         let mut p = buffered_profile_params_for_test();
@@ -4668,6 +4811,46 @@ fn can_recover_pairing(p: &AirplayParams, info: Option<&Value>, saved: Option<&P
         info.is_none_or(|v| missing_receiver_pk(Some(v)) || v.get("pk").and_then(parse_receiver_info_key).is_some())
 }
 
+const PAIRING_WIFI_WAIT: Duration = Duration::from_secs(5);
+
+async fn finish_pairing_recovery(
+    bluetooth: bool, id: u64, factory: &dyn SocketProvider, channel: &RtspChannel,
+    shutdown: &crate::shutdown::EngineShutdown, commit: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    use crate::{pairing::RECEIVER_PROOF_REJECTED, wifi_iap2};
+    // Keep Android proof queries outside the session locks. Serialize the actual
+    // replacement with stop, RTSP retirement and first ingress / link reset.
+    let guarded = |proof| shutdown.while_running(|| channel.while_session_live(|| {
+        match proof {
+            None => wifi_iap2::while_peer_silent(id, &commit),
+            Some(view) => wifi_iap2::while_same_ready(id, view, &commit),
+        }
+    })).flatten().flatten();
+    if bluetooth {
+        if wifi_iap2::silent_peer(id) {
+            if factory.pairing_recovery_bluetooth() {
+                if let Some(result) = guarded(None) { return result; }
+            }
+            if wifi_iap2::silent_peer(id) { return Err(RECEIVER_PROOF_REJECTED.into()); }
+        }
+        // A first packet can even race the final Bluetooth check. Only this
+        // branch skipped the normal post-RECORD wait and still has its budget.
+        if shutdown.requested() || !channel.session_is_live() ||
+            !wifi_iap2::wait_transport_ready(id, shutdown.signal.clone(), PAIRING_WIFI_WAIT).await {
+            return Err(RECEIVER_PROOF_REJECTED.into());
+        }
+    }
+    let view = wifi_iap2::transport_readiness(id).ok_or(RECEIVER_PROOF_REJECTED)?;
+    if !factory.pairing_recovery_allowed(false, id) { return Err(RECEIVER_PROOF_REJECTED.into()); }
+    guarded(Some(view)).ok_or_else(|| RECEIVER_PROOF_REJECTED.to_owned())?
+}
+
+fn can_recover_over_bluetooth(early_pk_missing: bool, info: &Value, replacement_matches_m2: bool,
+    wifi_id: u64, authenticated_route: impl FnOnce() -> bool) -> bool {
+    early_pk_missing && missing_receiver_pk(Some(info)) && replacement_matches_m2 &&
+        crate::wifi_iap2::silent_peer(wifi_id) && authenticated_route()
+}
+
 fn missing_receiver_pk(info: Option<&Value>) -> bool {
     info.is_some_and(|info| info.as_dict().is_some_and(|entries| !entries.is_empty()) && info.get("pk").is_none())
 }
@@ -5274,6 +5457,20 @@ pub(crate) fn effective_desktop(p: &AirplayParams, info: &Value) -> bool {
 impl AirplayParams {
     pub(crate) fn is_wireless_box(&self) -> bool {
         self.head_unit_profile == "wireless_carplay_box"
+    }
+
+    async fn verify_screen_bootstrap(&self, channel: &Arc<RtspChannel>, encrypted: bool) -> Result<(), String> {
+        if !self.id9_screen_bootstrap { return Ok(()); }
+        if !encrypted {
+            return Err("ID9 requires successful pair-verify; no plaintext media fallback".into());
+        }
+        // #340 shares ID9's screen ordering only. Run SAP on the final verified socket
+        // every time, without enabling BMW resource, handoff or pairing migration policy.
+        if self.is_wireless_box() {
+            emit_auth_log(&format!("WIRELESS-BOX: RTSP#{} /auth-setup before session SETUP", channel.trace_id()));
+            crate::auth_setup::run(channel).await?;
+        }
+        Ok(())
     }
 
     fn projection_area(&self, outback_carwith: bool) -> Option<crate::display_layout::ProjectionArea> {
@@ -6624,14 +6821,17 @@ fn spawn_event_dispatcher(
                 "requestUI" => {
                     log_ui_command(&command);
                     if !crate::receiver_ui::main_target(&command, main_uuid.as_deref()) { continue; }
-                    let (owned, lincoln) = { let m = modes.lock(); (m.screen_owned(), m.lincoln) };
+                    let (owned, lincoln, promoted) = {
+                        let m = modes.lock();
+                        (m.screen_owned(), m.lincoln, m.screen_owned() && m.m2pro_transport())
+                    };
                     if owned {
                         if let Some(url) = crate::receiver_ui::destination(&command) {
                             crate::emit_receiver_ui(cmd_type, serde_json::json!({"url": url}));
                         }
                     }
                     mode_feedback.schedule(ModeFeedback::Snapshot);
-                    if crate::screen::observe_request_ui(&pipeline, control.trace_id(), lincoln) {
+                    if crate::screen::observe_request_ui(&pipeline, control.trace_id(), lincoln, promoted) {
                         crate::emit_force_keyframe();
                     }
                 }

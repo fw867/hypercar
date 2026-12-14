@@ -1505,6 +1505,128 @@ pub(crate) mod tests {
         assert_ne!(new_id, id);
     }
 
+    async fn m2pro_preview_fixture() -> (Fixture, TcpStream, u64) {
+        let mut f = Fixture::new(m2pro_modes(true)).await;
+        let session = Arc::get_mut(&mut f.session).unwrap();
+        session.params.m2pro_bluetooth_handoff = true;
+        {
+            let mut p = session.params.pipeline.lock();
+            p.m2pro_verified = true;
+            p.control_trace_id = Some(session.control.trace_id());
+        }
+        let task = f.reconcile();
+        f.modes_reply(2).await;
+        let setup = read(&mut f.car).await;
+        let (mut video, id) = f.setup_reply(&setup).await;
+        task.await.unwrap().unwrap();
+        f.session.on_main_keyframe_request(&f.modes, std::time::Instant::now());
+        f.video_frame(&mut video, id).await;
+        (f, video, id)
+    }
+
+    async fn next_m2pro_record(video: &mut TcpStream, opcode: u8, id: u64, nonce: u64) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                let mut header = [0;128];
+                video.read_exact(&mut header).await.unwrap();
+                let mut body = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
+                video.read_exact(&mut body).await.unwrap();
+                if matches!(header[4], 2 | 5) { continue; }
+                assert_eq!(header[4], opcode);
+                if opcode == 1 {
+                    assert_eq!(header[6], 4);
+                    return body;
+                }
+                return crate::crypto::chacha_open(&crate::airplay::stream_key(&[9;32], id),
+                    &crate::crypto::nonce64(nonce), &body, &header).unwrap();
+            }
+        }).await.expect("requestUI recovery must not depend on another source frame")
+    }
+
+    #[tokio::test]
+    async fn m2pro_promoted_request_replays_once_on_idle_socket_then_waits_for_live_sync() {
+        let (f, mut video, id) = m2pro_preview_fixture().await;
+        let pipeline = &f.session.params.pipeline;
+        let request = |promoted| crate::screen::observe_request_ui(pipeline, f.session.control.trace_id(), false, promoted);
+        verify_followup_frame(&f, &mut video, id, 42).await;
+        assert!(request(false));
+        f.update(|m| m2pro_release(m, &[1]));
+        assert!(f.modes.lock().owns_main_transport(0));
+        assert!(request(true));
+        assert!(!request(true));
+        assert_eq!(next_m2pro_record(&mut video, 1, id, 0).await,
+            crate::screen::build_avcc(&[0x67,0x42,0,0x1f], &[0x68,1]));
+        assert_eq!(next_m2pro_record(&mut video, 0, id, 2).await, [0,0,0,2,0x65,2]);
+        assert!(!request(true));
+        for (pts_us, kind, marker) in [(40_000,0x41,3), (50_000,0x65,4), (60_000,0x41,5)] {
+            f.source.send(SourceEvent::VideoFrame { pts_us, data: vec![0,0,0,1,kind,marker] }).unwrap();
+        }
+        assert_eq!(next_m2pro_record(&mut video, 0, id, 3).await, [0,0,0,2,0x65,4]);
+        assert_eq!(next_m2pro_record(&mut video, 0, id, 4).await, [0,0,0,2,0x41,5]);
+        let p = pipeline.lock();
+        assert_eq!(p.video_frames_written, 5);
+        assert_eq!(p.screen_rebuilds, 0);
+        assert_eq!(p.main_video_connection.as_ref().unwrap().id, id);
+    }
+
+    #[tokio::test]
+    async fn m2pro_live_delta_after_untake_retires_the_temporary_preview() {
+        let (f, mut video, id) = m2pro_preview_fixture().await;
+        f.update(|m| m2pro_release(m, &[1]));
+        // Observe the newer picture on the same socket before requesting UI.
+        verify_followup_frame(&f, &mut video, id, 42).await;
+        let pipeline = &f.session.params.pipeline;
+        let request = || crate::screen::observe_request_ui(pipeline, f.session.control.trace_id(), false, true);
+        assert!(request());
+        assert!(!request());
+        let mut byte = [0];
+        assert!(tokio::time::timeout(Duration::from_millis(80), video.peek(&mut byte)).await.is_err());
+        for (pts_us, kind, marker) in [(40_000,0x41,3), (50_000,0x65,4), (60_000,0x41,5)] {
+            f.source.send(SourceEvent::VideoFrame { pts_us, data: vec![0,0,0,1,kind,marker] }).unwrap();
+        }
+        assert_eq!(next_m2pro_record(&mut video, 1, id, 0).await,
+            crate::screen::build_avcc(&[0x67,0x42,0,0x1f], &[0x68,1]));
+        assert_eq!(next_m2pro_record(&mut video, 0, id, 2).await, [0,0,0,2,0x65,4]);
+        assert_eq!(next_m2pro_record(&mut video, 0, id, 3).await, [0,0,0,2,0x41,5]);
+        assert_eq!(pipeline.lock().screen_rebuilds, 0);
+    }
+
+    #[tokio::test]
+    async fn m2pro_expired_preview_falls_back_to_fresh_config_and_idr() {
+        let (f, mut video, id) = m2pro_preview_fixture().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::time::resume();
+        f.update(|m| m2pro_release(m, &[1]));
+        let pipeline = &f.session.params.pipeline;
+        assert!(crate::screen::observe_request_ui(pipeline, f.session.control.trace_id(), false, true));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        f.source.send(SourceEvent::VideoFrame { pts_us: 100_000, data: vec![0,0,0,1,0x65,7] }).unwrap();
+        next_m2pro_record(&mut video, 1, id, 0).await;
+        assert_eq!(next_m2pro_record(&mut video, 0, id, 1).await, [0,0,0,2,0x65,7]);
+    }
+
+    #[tokio::test]
+    async fn m2pro_request_does_not_replay_across_source_reset_or_screen_take() {
+        for take in [false, true] {
+            let (f, mut video, id) = m2pro_preview_fixture().await;
+            f.update(|m| m2pro_release(m, &[1]));
+            let pipeline = &f.session.params.pipeline;
+            if !take { f.source.send(SourceEvent::ResetVideoSource(1)).unwrap(); }
+            assert!(crate::screen::observe_request_ui(pipeline, f.session.control.trace_id(), false, true));
+            if take { f.update(|m| assert!(m.change(&m2pro_take()))); }
+            let mut byte = [0];
+            assert!(tokio::time::timeout(Duration::from_millis(80), video.read(&mut byte)).await.is_err());
+            if !take {
+                pipeline.lock().external_video_epoch = 1;
+                f.source.send(SourceEvent::VideoFrame { pts_us: 90_000,
+                    data: vec![0,0,0,1,0x67,0x42,0,0x1f,0,0,0,1,0x68,1,0,0,0,1,0x65,9] }).unwrap();
+                next_m2pro_record(&mut video, 1, id, 0).await;
+                assert_eq!(next_m2pro_record(&mut video, 0, id, 1).await, [0,0,0,2,0x65,9]);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn m2pro_untake_before_keyframe_keeps_the_inflight_or_installed_setup() {
         for early in [true, false] {

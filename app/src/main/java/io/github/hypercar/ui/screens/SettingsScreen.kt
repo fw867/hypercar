@@ -91,6 +91,7 @@ import io.github.hypercar.session.JoviCarLifeShortcut
 import io.github.hypercar.session.StartupRequirements
 import io.github.hypercar.session.honorCarLifePage
 import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.headunit.Hcp3Trial
 import io.github.hypercar.headunit.profileLanguage
 import io.github.hypercar.settings.PairedReceiver
 import io.github.hypercar.settings.PhoneMacSource
@@ -1432,6 +1433,26 @@ private fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpen
                 Text("›", color = if (connected) TextSecondary else ElectricCyan,
                     style = MaterialTheme.typography.titleLarge)
             }
+        }
+        if (!yadeaSelected && selection.profile?.id == HeadUnitProfiles.AUDI_HCP3_ID) {
+            val trial = SettingsStore.hcp3Trial
+            AdaptiveChoiceGroup(
+                options = listOf(
+                    Hcp3Trial.NO_EA to stringResource(R.string.profile_hcp3_no_ea),
+                    Hcp3Trial.KEEP_AUDIO to stringResource(R.string.profile_hcp3_keep_audio),
+                    Hcp3Trial.AUTO to stringResource(R.string.profile_hcp3_auto),
+                ),
+                selected = trial, enabled = { !connected },
+                onSelect = {
+                    if (it != trial && !HyperCarRepo.hasCurrentSession) {
+                        SettingsStore.hcp3Trial = it
+                        SettingsRevision.bump()
+                        HyperCarRepo.startAutomaticListening(context)
+                    }
+                },
+                labelStyle = MaterialTheme.typography.labelMedium,
+            )
+            Text(stringResource(R.string.profile_hcp3_trials), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
         }
         if (connected) {
             Text(stringResource(R.string.phone_disconnect_to_change_profile), color = TextSecondary, style = MaterialTheme.typography.bodySmall)

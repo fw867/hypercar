@@ -113,6 +113,7 @@ private val catalogStrings: Map<String, Int> by lazy {
             WINPLAY.pairingHint!! to R.string.profile_winplay_pairing_hint,
             AUDI_MIB3.listing.brandName to R.string.profile_audi_mib3_brand_name,
             AUDI_MIB3.notes to R.string.profile_audi_mib3_notes,
+            AUDI_HCP3.notes to R.string.profile_audi_hcp3_notes,
             AUDI_MIB3.pairingHint!! to R.string.profile_audi_mib3_pairing_hint,
             VOLKSWAGEN.label to R.string.profile_volkswagen_label,
             VOLKSWAGEN.model to R.string.profile_volkswagen_model,

@@ -2,12 +2,13 @@ package io.github.hypercar.session
 
 import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.net.CarWifiJoinPolicy
+import io.github.hypercar.net.EndpointScope
 import java.security.PublicKey
 
 /** Bind a ctrl-first invitation to the RFCOMM registration already present at handoff. */
 internal class PairingRecoveryAttempt(
     private val receiver: String,
-    initial: CarPlayEndpoint?,
+    private val initial: CarPlayEndpoint?,
     private val registration: Long?,
 ) {
     private var recovery = initial?.let { ReceiverKeyRecovery(receiver, it) }
@@ -15,8 +16,17 @@ internal class PairingRecoveryAttempt(
     private fun sameLink(active: Long?, peer: String?) =
         registration != null && registration > 0 && registration == active && receiver.equals(peer, true)
 
-    fun pending(active: Long?, peer: String?, current: CarPlayEndpoint?) =
-        recovery == null && current == null && sameLink(active, peer)
+    fun pending(active: Long?, peer: String?, current: CarPlayEndpoint?): Boolean {
+        if (!sameLink(active, peer)) return false
+        if (current == null) return recovery == null
+        // An authenticated 0x4301 may beat 0x5703 to socket handoff. Use only
+        // the existing short proof window, and never follow a different source.
+        return !current.legacyWifiConfiguration && !current.matchesLive5703 &&
+            current.sourceGeneration?.rfcommRegistration == registration &&
+            current.canRequestHotspot(current.bluetoothHotspot) && current.replayedWifiConfiguration == null &&
+            current.airPlayPort > 0 && current.ipAddresses.isNotEmpty() &&
+            (initial == null || initial.sourceGeneration === current.sourceGeneration && initial.matchesHotspotRequest(current))
+    }
 
     fun gate(begin: Boolean, active: Long?, peer: String?, current: CarPlayEndpoint): ReceiverKeyRecovery? {
         recovery?.let { return it }
@@ -31,6 +41,24 @@ internal class ReceiverKeyRecovery(
     private val original: CarPlayEndpoint,
 ) {
     private var initialMfiKey: ByteArray? = null
+
+    // A receiver may advertise an IPv6 link-local address instead of its DHCP gateway.
+    // Bind the connected socket to the address, port and Bluetooth ID in this link's 0x4301.
+    fun matchesBluetoothRoute(current: CarPlayEndpoint, target: AirplayTarget,
+        networkHandle: Long, ownsHotspot: Boolean): Boolean {
+        val source = original.sourceGeneration ?: return false
+        if (!ownsHotspot || !target.allowsNetwork(networkHandle) || !source.canPublish ||
+            !current.matchesLive5703 || current.replayedWifiConfiguration != null ||
+            current.sourceGeneration !== source || target.sourceGeneration != null && target.sourceGeneration !== source ||
+            current.airPlayPort != target.port || current.ipAddresses.none { EndpointScope.sameAddressOnNetwork(it, target.host) }) return false
+        val parts = current.deviceIdentifier?.split(':') ?: return false
+        val mac = receiver.split(':')
+        return parts.size == 6 && mac.size == 6 && parts.indices.all { i ->
+            val part = parts[i]
+            part.length in 1..2 && part.all { it.digitToIntOrNull(16) != null } &&
+                part.toInt(16) == mac[i].toIntOrNull(16)
+        }
+    }
 
     @Synchronized
     fun allow(
@@ -56,9 +84,12 @@ internal class ReceiverKeyRecovery(
             endedRegistration == source.rfcommRegistration
         if ((!live && !handoff) || source.rfcommRegistration <= 0 || !bonded || !routeVerified ||
             !receiver.equals(knownPeer, true) ||
-            !receiver.equals(hotspot.peer, true) || !original.legacyWifiConfiguration ||
+            !receiver.equals(hotspot.peer, true) ||
             !original.canRequestHotspot(hotspot) || current?.sourceGeneration !== source ||
             !current.canRequestHotspot(hotspot) || !original.matchesHotspotRequest(current)) return false
+        val confirmedLate = current.matchesLive5703 && current.replayedWifiConfiguration == null &&
+            original.replayedWifiConfiguration == null
+        if (!original.legacyWifiConfiguration && !original.matchesLive5703 && !confirmedLate) return false
         val security = CarWifiJoinPolicy.security(original.wifiSecurityType, original.passphrase.orEmpty())
         if (security == null || security == CarWifiJoinPolicy.Security.OPEN) return false
         if (begin) {

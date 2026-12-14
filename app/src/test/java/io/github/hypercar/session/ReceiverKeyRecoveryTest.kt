@@ -2,6 +2,7 @@ package io.github.hypercar.session
 
 import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.iap2.Iap2EndpointGeneration
+import io.github.hypercar.iap2.Iap2Messages
 import io.github.hypercar.iap2.RfcommTransport
 import io.github.hypercar.net.BluetoothHotspot
 import java.security.KeyPairGenerator
@@ -21,6 +22,61 @@ class ReceiverKeyRecoveryTest {
         bluetoothHotspot = BluetoothHotspot.fromPeer(peer, "Car"), sourceGeneration = source,
         wifiSecurityType = 2, legacyWifiConfiguration = true)
     private val recovery = ReceiverKeyRecovery(peer, endpoint)
+
+    @Test fun bluetoothRecoveryRequiresExactLiveRouteAndFreshAuthenticationForCommit() {
+        val route = endpoint.copy(legacyWifiConfiguration = false, matchesLive5703 = true,
+            deviceIdentifier = "aa:bb:cc:dd:ee:1",
+            ipAddresses = listOf("fe80::1"), airPlayPort = 7000)
+        val target = AirplayTarget("fe80:0:0:0:0:0:0:1%wlan0", 7000)
+        val gate = ReceiverKeyRecovery(peer, route)
+        fun matches(current: CarPlayEndpoint = route, socket: AirplayTarget = target, owns: Boolean = true) =
+            gate.matchesBluetoothRoute(current, socket, 12L, owns)
+        assertTrue(matches())
+        assertTrue(matches(route.copy(deviceIdentifier = peer, ipAddresses = listOf("192.168.1.1")),
+            target.copy(host = "192.168.1.1", verifiedNetworkHandle = 12L, sourceGeneration = source)))
+        assertFalse(matches(owns = false))
+        assertFalse(matches(socket = target.copy(verifiedNetworkHandle = 13L)))
+        assertFalse(matches(socket = target.copy(port = 7001)))
+        assertFalse(matches(socket = target.copy(sourceGeneration = Iap2EndpointGeneration(42L))))
+        assertFalse(matches(socket = target.copy(host = "fe80::2")))
+        for (wrong in listOf(route.copy(deviceIdentifier = "AA:BB:CC:DD:EE:02"),
+            route.copy(deviceIdentifier = null), route.copy(deviceIdentifier = "AA:BB:CC:DD:EE:001"),
+            route.copy(matchesLive5703 = false), route.copy(ipAddresses = emptyList()),
+            route.copy(replayedWifiConfiguration = Iap2Messages.WifiConfiguration("Car", "old-password", 0, 2)),
+            route.copy(sourceGeneration = Iap2EndpointGeneration(42L)))) {
+            assertFalse(matches(wrong))
+        }
+        assertFalse(allow(gate, current = route))
+        source.confirmMfi(key)
+        assertTrue(allow(gate, current = route))
+        assertFalse(allow(ReceiverKeyRecovery(peer, route), current = route))
+        assertTrue(allow(gate, begin = false, current = route))
+        assertFalse(allow(gate, begin = false, current = route, registration = null))
+        assertFalse(allow(gate, begin = false, current = route.copy(passphrase = "changed-pass")))
+        source.retire()
+        assertFalse(matches())
+        assertFalse(allow(gate, begin = false, current = route))
+    }
+
+    @Test fun lateMatching5703CanConfirmTheRouteAlreadyHeldAtSocketHandoff() {
+        source.confirmMfi(key)
+        val early = endpoint.copy(legacyWifiConfiguration = false, deviceIdentifier = peer,
+            ipAddresses = listOf("fe80::1"), airPlayPort = 7000)
+        val current = early.copy(legacyWifiConfiguration = true, matchesLive5703 = true)
+        val attempt = PairingRecoveryAttempt(peer, early, 42)
+        assertTrue(attempt.pending(42, peer, early))
+        assertFalse(attempt.pending(43, peer, early))
+        assertFalse(attempt.pending(42, peer, current))
+        val gate = checkNotNull(attempt.gate(true, 42, peer, current))
+        assertFalse(allow(gate, current = early))
+        assertFalse(allow(gate, current = current.copy(passphrase = "replacement")))
+        assertFalse(allow(gate, current = current.copy(sourceGeneration = Iap2EndpointGeneration(42))))
+        assertFalse(allow(gate, current = current.copy(replayedWifiConfiguration =
+            Iap2Messages.WifiConfiguration("Car", "old-password", 0, 2))))
+        assertTrue(allow(gate, current = current))
+        assertTrue(allow(gate, begin = false, current = current))
+        assertFalse(allow(gate, current = current))
+    }
 
     @Test fun ctrlFirstWaitsForCredentialsOnlyOnTheOriginalBluetoothRegistration() {
         val pending = PairingRecoveryAttempt(peer, null, 42)

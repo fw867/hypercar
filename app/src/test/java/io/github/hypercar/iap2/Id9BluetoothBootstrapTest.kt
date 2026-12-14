@@ -2,6 +2,7 @@ package io.github.hypercar.iap2
 
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.headunit.HeadUnitProfile
+import io.github.hypercar.headunit.Hcp3Trial
 import java.io.IOException
 import org.junit.Assert.*
 import org.junit.Test
@@ -114,7 +115,36 @@ class Id9BluetoothBootstrapTest {
         val extraReceiveIds: ByteArray = byteArrayOf(),
         val extraSendIds: ByteArray = byteArrayOf(),
         val boxLegacy: Boolean = false,
+        val extraIdentity: ByteArray = byteArrayOf(),
     ) : Iap2LinkChannel {
+        override var peerDataFrames = 0L
+        var atFallback: () -> Unit = {}
+        var releaseWritesAt = 0L
+        var retriesQueued = 0
+        private var retry: (() -> Unit)? = null
+        override fun queueGuardedControl(
+            bytes: ByteArray, canStart: () -> Boolean, hudMessageId: Int, ordered: Boolean,
+            commitStart: (() -> Boolean)?, onDiscarded: (() -> Unit)?, stopMessageId: Int, onWritten: (() -> Unit)?,
+        ): Boolean {
+            if (Iap2Csm.Parser().offer(bytes).singleOrNull()?.messageId != 0x4300) {
+                return super.queueGuardedControl(bytes, canStart, hudMessageId, ordered, commitStart,
+                    onDiscarded, stopMessageId, onWritten)
+            }
+            assertTrue(ordered)
+            assertNull(retry)
+            retriesQueued++
+            retry = {
+                atFallback()
+                if (canStart()) {
+                    sendControl(bytes, false)
+                    onWritten?.invoke()
+                } else onDiscarded?.invoke()
+            }
+            return true
+        }
+        override fun flushGuardedControl(allowHudStart: Boolean, discardUnstartedHud: Boolean, isStatusStopPending: (Int) -> Boolean) {
+            if (time >= releaseWritesAt) retry?.let { retry = null; it() }
+        }
         override var isCancelled = false
             private set
         var stopping = false
@@ -122,6 +152,7 @@ class Id9BluetoothBootstrapTest {
         val sent = mutableListOf<Iap2Csm.Frame>()
         val availabilityAckPolicy = mutableListOf<Boolean>()
         val queue = ArrayDeque<ByteArray>()
+        var onIdle: () -> Unit = {}
         var onSend: (Iap2Csm.Frame) -> Unit = {}
         var onRead: (Iap2Csm.Frame) -> Unit = {}
         var time = 1_000_000L
@@ -134,9 +165,11 @@ class Id9BluetoothBootstrapTest {
         override fun close() {}
         override fun recvControl(timeoutMillis: Long): ByteArray? {
             if (queue.isNotEmpty()) return queue.removeFirst().also { bytes ->
+                peerDataFrames++
                 Iap2Csm.Parser().offer(bytes).forEach(onRead)
             }
             time += timeoutMillis * 1_000_000
+            onIdle()
             return null
         }
         override fun sendControl(bytes: ByteArray, awaitAck: Boolean): Boolean {
@@ -153,7 +186,7 @@ class Id9BluetoothBootstrapTest {
                         Iap2Csm.param(7,byteArrayOf(0xaa.toByte(),0,0xaa.toByte(),2) +
                             (if(boxLegacy) byteArrayOf(0xea.toByte(),0) else byteArrayOf(0x43,0)) + extraReceiveIds +
                             (if(legacy) byteArrayOf(0x57,2) else byteArrayOf())) +
-                        if(boxLegacy) Iap2Csm.group(10, Iap2Csm.u8(0, 8), Iap2Csm.string(1, "com.bmw.carplay")) else byteArrayOf())
+                        extraIdentity + if(boxLegacy) Iap2Csm.group(10, Iap2Csm.u8(0, 8), Iap2Csm.string(1, "com.bmw.carplay")) else byteArrayOf())
                     0xaa00 -> queue += if(serial!=null && frame.body.isNotEmpty())
                         Iap2Csm.encode(0xaa06,serialOverride ?: Iap2Csm.param(0,serial))
                         else Iap2Csm.encode(0xaa01,certificate)
@@ -171,6 +204,229 @@ class Id9BluetoothBootstrapTest {
             return true
         }
     }
+    private val testMac = "A2:B3:C4:D5:E6:F7"
+    private val wireless get() = Iap2Messages.carPlayAvailability(testMac)
+    private val flat get() = Iap2Csm.u8(0, 1) + Iap2Csm.string(1, "00008110A2B3C4D5E6F70000")
+    private val dual get() = Iap2Csm.group(0, flat) + Iap2Messages.carPlayAvailability(testMac.lowercase())
+    private fun Channel.availability() = sent.filter { it.messageId == 0x4300 }.map { it.body }
+    private fun availabilitySession(channel: Channel, profile: HeadUnitProfile, active: () -> Boolean = { false }) =
+        Iap2SenderSession(channel, {}, bluetoothMac = testMac, profile = profile, nanoTime = { channel.time },
+            activationObserved = active, verifyAccessory = ::fixtureProof)
+
+    @Test fun bluetoothRouteKeepsOnlyMatchingLive5703RegardlessOfManufacturer() {
+        checkLiveRoute("ZLink3", "zjinnova")
+        checkLiveRoute("Generic receiver", "Other vendor")
+    }
+
+    private fun checkLiveRoute(model: String, manufacturer: String) {
+        val channel = Channel(legacy = true, replyWithEndpoint = false, replyWithWifi = false,
+            model = model, manufacturer = manufacturer)
+        val endpoints = mutableListOf<CarPlayEndpoint>()
+        fun route(password: String) = Iap2Csm.encode(0x4301, Iap2Csm.group(1,
+            Iap2Csm.string(0, "fixture-ap"), Iap2Csm.string(1, password),
+            Iap2Csm.string(3, "fe80::1"), Iap2Csm.u8(4, 2)) +
+            Iap2Csm.u32(2, 7000) + Iap2Csm.string(3, "2:0:0:0:11:22"))
+        channel.onSend = {
+            if (it.messageId == 0x5702) channel.queue += Iap2Csm.encode(0x5703,
+                Iap2Csm.string(1, "fixture-ap") + Iap2Csm.string(2, "fixture-pass") + Iap2Csm.u8(3, 2))
+            if (it.messageId == 0x4300) channel.queue += route("fixture-pass")
+        }
+        val sender = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add, profile = HeadUnitProfiles.GENERIC,
+            receiverAddress = "02:00:00:00:11:22", nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
+        val start = sender.run(30_000)
+        assertTrue(start.matchesLive5703)
+        assertEquals("2:0:0:0:11:22", start.deviceIdentifier)
+        assertEquals(7000, start.airPlayPort)
+        assertEquals(listOf("fe80::1"), start.ipAddresses)
+        assertTrue(endpoints.first().legacyWifiConfiguration)
+        assertTrue(endpoints.last().matchesLive5703)
+        assertFalse(endpoints.last().legacyWifiConfiguration)
+        channel.queue += route("replacement-password")
+        channel.closeAtNanos = channel.time + 2_000_000_000L
+        sender.pumpIncomingForever()
+        assertEquals("replacement-password", endpoints.last().passphrase)
+        assertFalse(endpoints.last().matchesLive5703)
+    }
+
+    @Test fun late5703ConfirmsOnlyTheMatchingEarlierRoute() {
+        for (password in listOf("fixture-pass", "replacement-password")) {
+            val channel = Channel(replyWithEndpoint = false, replyWithWifi = false)
+            val reports = mutableListOf<CarPlayEndpoint>()
+            val sender = Iap2SenderSession(channel, {}, onEndpoint = reports::add, profile = HeadUnitProfiles.GENERIC,
+                receiverAddress = "02:00:00:00:11:22", nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
+            sender.run(30_000)
+            channel.queue += Iap2Csm.encode(0x4301, Iap2Csm.group(1,
+                Iap2Csm.string(0, "fixture-ap") + Iap2Csm.string(1, "fixture-pass") +
+                    Iap2Csm.string(3, "fe80::1") + Iap2Csm.u8(4, 2)) +
+                Iap2Csm.u32(2, 7000) + Iap2Csm.string(3, "2:0:0:0:11:22"))
+            channel.queue += Iap2Csm.encode(0x5703, Iap2Csm.string(1, "fixture-ap") +
+                Iap2Csm.string(2, password) + Iap2Csm.u8(3, 2))
+            channel.closeAtNanos = channel.time + 3_000_000_000L
+            sender.pumpIncomingForever()
+            assertFalse(reports[reports.lastIndex - 1].matchesLive5703)
+            val current = reports.last()
+            val same = password == "fixture-pass"
+            assertTrue(current.legacyWifiConfiguration)
+            assertEquals(same, current.matchesLive5703)
+            assertEquals(if (same) 7000 else 0, current.airPlayPort)
+            assertEquals(if (same) listOf("fe80::1") else emptyList<String>(), current.ipAddresses)
+            assertEquals(if (same) "2:0:0:0:11:22" else null, current.deviceIdentifier)
+        }
+    }
+
+    @Test fun portAloneKeepsOriginalAvailabilityUntilAnEndpointOrCtrlArrives() {
+        for (profile in listOf(HeadUnitProfiles.VOLKSWAGEN, HeadUnitProfiles.AUDI_HCP3)) {
+            for (ctrl in listOf(false, true)) {
+                val channel = Channel(replyWithEndpoint = false)
+                var activated = false
+                val sender = availabilitySession(channel, profile) { activated }
+                sender.run(30_000)
+                channel.queue += Iap2Csm.encode(0x4301, Iap2Csm.u32(2, 7000))
+                channel.onSend = {
+                    if (it.messageId == 0x4300 && channel.availability().size == 3) {
+                        if (ctrl) activated = true else channel.queue += startSession()
+                    }
+                }
+                channel.closeAtNanos = channel.time + 22_000_000_000L
+                sender.pumpIncomingForever()
+                assertEquals(profile.id, 3, channel.availability().size)
+                assertTrue(channel.availability().all { it.contentEquals(wireless) })
+            }
+        }
+    }
+
+    @Test fun newProtocolSilenceReplacesOnlyTwoScheduledProbesAndKeepsTheFirstPacket() {
+        for (profile in listOf(HeadUnitProfiles.AUDI_HCP3, HeadUnitProfiles.VOLKSWAGEN)) {
+            val channel = Channel(replyWithEndpoint = false)
+            val times = mutableListOf<Long>()
+            channel.onSend = { if (it.messageId == 0x4300) times += channel.time }
+            val sender = availabilitySession(channel, profile)
+            sender.run(30_000)
+            channel.closeAtNanos = channel.time + 22_000_000_000L
+            sender.pumpIncomingForever()
+            val frames = channel.availability()
+            assertTrue(profile.id, frames.size >= 4)
+            assertArrayEquals(wireless, frames[0])
+            assertArrayEquals(flat, frames[1])
+            assertArrayEquals(dual, frames[2])
+            assertTrue(frames.drop(3).all { it.contentEquals(wireless) })
+            assertTrue(times[1] - times[0] >= 8_000_000_000L)
+            assertTrue(times.zipWithNext().all { (a, b) -> b - a >= 5_000_000_000L })
+            assertEquals(1, channel.sent.count { it.messageId == 0xaa05 })
+            assertFalse(channel.sent.any { it.messageId == 0x5702 })
+        }
+    }
+
+    @Test fun hcp3ControlsDoNotOpenEaEvenDuringKeepalive() {
+        for (trial in Hcp3Trial.entries) {
+            val profile = HeadUnitProfiles.AUDI_HCP3.copy(hcp3Trial = trial, openEaSessions = true).connectionPolicy()
+            val channel = Channel(replyWithEndpoint = false, model = "hcp3_e3_1_2", manufacturer = "Harman",
+                extraSendIds = byteArrayOf(0xea.toByte(), 3), extraReceiveIds = byteArrayOf(0xea.toByte(), 0),
+                extraIdentity = Iap2Csm.group(10, Iap2Csm.u8(0, 10), Iap2Csm.string(1, "technology.cariad.car2phone")))
+            val sender = availabilitySession(channel, profile)
+            sender.run(30_000)
+            channel.closeAtNanos = channel.time + 15_000_000_000L
+            sender.pumpIncomingForever()
+            assertTrue(channel.sent.none { it.messageId == 0xea00 })
+            assertEquals(trial != Hcp3Trial.NO_EA, profile.preserveAudioAfterRfcomm)
+            assertEquals(trial == Hcp3Trial.AUTO, channel.availability().any { it.contentEquals(dual) })
+        }
+    }
+
+    @Test fun activityAndLateEndpointsCancelFormatChangesIncludingAtTheWriteBoundary() {
+        for (scenario in listOf("data", "endpoint", "wifi", "ctrl", "ctrl-write", "ctrl-dual", "boundary", "after-flat")) {
+            val channel = Channel(replyWithEndpoint = false)
+            var activated = scenario == "ctrl"
+            val sender = availabilitySession(channel, HeadUnitProfiles.AUDI_HCP3) { activated }
+            sender.run(30_000)
+            when (scenario) {
+                "data" -> channel.peerDataFrames++
+                "endpoint" -> channel.queue += startSession()
+                "wifi" -> channel.queue += wifiConfiguration()
+                "boundary" -> channel.atFallback = { channel.peerDataFrames++; channel.queue += startSession() }
+                "ctrl-write" -> channel.atFallback = { activated = true }
+                "ctrl-dual" -> channel.atFallback = { activated = channel.retriesQueued == 2 }
+                "after-flat" -> channel.onSend = { if (it.body.contentEquals(flat)) channel.queue += startSession() }
+            }
+            channel.closeAtNanos = channel.time + 16_000_000_000L
+            sender.pumpIncomingForever()
+            val frames = channel.availability()
+            assertFalse(scenario, frames.any { it.contentEquals(dual) })
+            val afterFlat = scenario in setOf("after-flat", "ctrl-dual")
+            assertEquals(scenario, afterFlat, frames.any { it.contentEquals(flat) })
+            if (scenario != "data") assertEquals(scenario, if (afterFlat) 2 else 1, frames.size)
+        }
+    }
+
+    @Test fun fragmentedLateStartSessionPreventsOriginalAndAlternateRetries() {
+        for (split in listOf(1, 5, 6, startSession().size - 1)) {
+            val channel = Channel(replyWithEndpoint = false)
+            val sender = availabilitySession(channel, HeadUnitProfiles.AUDI_HCP3)
+            sender.run(30_000)
+            val reply = startSession()
+            channel.queue += reply.copyOf(split)
+            val resume = channel.time + 6_000_000_000L
+            channel.onIdle = {
+                if (channel.time >= resume) {
+                    channel.onIdle = {}
+                    channel.queue += reply.copyOfRange(split, reply.size)
+                }
+            }
+            channel.closeAtNanos = resume + 7_000_000_000L
+            sender.pumpIncomingForever()
+            assertEquals("split=$split", 0, channel.retriesQueued)
+            assertArrayEquals(wireless, channel.availability().single())
+        }
+    }
+
+    @Test fun blockedWriteDoesNotConsumeTheSecondFormatAndFailedInviteCanResume() {
+        for (failedAck in listOf(false, true)) {
+            val channel = Channel(replyWithEndpoint = false)
+            val sender = availabilitySession(channel, HeadUnitProfiles.AUDI_HCP3) {
+                failedAck && channel.retriesQueued == 1 && channel.time <= channel.releaseWritesAt
+            }
+            sender.run(30_000)
+            val writes = mutableListOf<Long>()
+            channel.onSend = { if (it.messageId == 0x4300) writes += channel.time }
+            channel.releaseWritesAt = channel.time + 12_000_000_000L
+            channel.closeAtNanos = channel.time + 26_000_000_000L
+            sender.pumpIncomingForever()
+            val frames = channel.availability()
+            assertArrayEquals(flat, frames[1])
+            assertArrayEquals(dual, frames[2])
+            assertTrue(writes[1] - writes[0] >= 5_000_000_000L)
+            assertEquals(writes.size + if (failedAck) 1 else 0, channel.retriesQueued)
+        }
+    }
+
+    @Test fun resetAfterFlatRestartsWithWirelessAndFreshSilenceBudget() {
+        val channel = Channel(replyWithEndpoint = false)
+        val sender = availabilitySession(channel, HeadUnitProfiles.AUDI_HCP3)
+        sender.run(30_000)
+        channel.onSend = {
+            if (it.body.contentEquals(flat) && channel.linkGeneration == 0L) channel.linkGeneration++
+        }
+        channel.closeAtNanos = channel.time + 26_000_000_000L
+        sender.pumpIncomingForever()
+        assertEquals(2, channel.sent.count { it.messageId == 0x1d00 })
+        val frames = channel.availability()
+        listOf(wireless, flat, wireless, flat, dual).forEachIndexed { i, bytes -> assertArrayEquals(bytes, frames[i]) }
+    }
+
+    @Test fun legacyAndNativeDualProfilesNeverRotateFormats() {
+        for (profile in listOf(HeadUnitProfiles.AUDI_MIB3, HeadUnitProfiles.BMW_ID9, HeadUnitProfiles.LINCOLN)) {
+            val legacy = profile == HeadUnitProfiles.AUDI_MIB3
+            val channel = Channel(legacy = legacy, replyWithEndpoint = false, replyWithWifi = false)
+            val sender = availabilitySession(channel, profile)
+            sender.run(30_000)
+            channel.closeAtNanos = channel.time + 16_000_000_000L
+            sender.pumpIncomingForever()
+            val frames = channel.availability()
+            assertTrue(profile.id, frames.isNotEmpty())
+            assertTrue(profile.id, frames.all { it.contentEquals(Iap2Messages.carPlayAvailability(testMac, !legacy)) })
+        }
+    }
+
     @Test fun id9SendsAvailabilityImmediatelyAfterAuthWithoutUnrequestedGreetings() {
         val channel = Channel()
         Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.BMW_ID9,nanoTime={channel.time}, verifyAccessory = ::fixtureProof).run(10_000)

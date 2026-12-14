@@ -246,6 +246,12 @@ pub(crate) struct TransportReadiness {
 }
 
 impl Handoff {
+    fn silent_peer(&self, id: u64) -> bool {
+        id != 0 && self.id == id && self.rtsp_owner == Some(id) && self.next_ingress == 0 &&
+            !self.ready && !self.rejected && !self.link_previously_established &&
+            matches!(self.phase.as_str(), "" | "WAIT_PEER" | "WAIT_PEER_LONG")
+    }
+
     fn new_session(id: u64) -> Self {
         Self { id, rtsp_owner: Some(id), ..Self::default() }
     }
@@ -305,6 +311,17 @@ pub fn take_rtsp_end(id: u64) -> bool {
     ended
 }
 pub fn is_active(id: u64) -> bool { HANDOFF.lock().id == id }
+pub(crate) fn silent_peer(id: u64) -> bool { HANDOFF.lock().silent_peer(id) }
+/// Serialize replacement of the pin with first ingress and retirement of this RTSP owner.
+pub(crate) fn while_peer_silent<T>(id: u64, commit: impl FnOnce() -> T) -> Option<T> {
+    let state = HANDOFF.lock();
+    state.silent_peer(id).then(commit)
+}
+pub(crate) fn while_same_ready<T>(id: u64, proof: TransportReadiness, commit: impl FnOnce() -> T) -> Option<T> {
+    let state = HANDOFF.lock();
+    let current = state.readiness(id)?;
+    (proof.ready && current.ready && proof.generation == current.generation).then(commit)
+}
 pub(crate) fn while_rtsp_live<T>(id: u64, run: impl FnOnce() -> T) -> Option<T> {
     let state = HANDOFF.lock();
     (state.id == id && state.rtsp_owner == Some(id)).then(run)
@@ -1358,10 +1375,44 @@ pub(crate) mod tests {
     pub(crate) fn reach_handoff_barrier(id: u64) {
         assert!(ready_written(id, 0));
     }
+    pub(crate) fn receive_first_byte(id: u64) {
+        let mut state = HANDOFF.lock();
+        assert!(state.silent_peer(id));
+        state.register_ingress(false, &[0xff]);
+    }
     impl WriteStart {
         fn try_first_write(&self, remaining: usize, write: impl FnOnce() -> std::io::Result<usize>) -> Option<std::io::Result<usize>> {
             self.try_first_write_while(remaining, write, None)
         }
+    }
+
+    #[test]
+    fn late_peer_or_replaced_owner_blocks_silent_pin_commit() {
+        let _lock = OUTPUT_TEST_LOCK.lock();
+        set_handoff_session(117);
+        assert!(silent_peer(117));
+        assert_eq!(while_peer_silent(117, || 1), Some(1));
+        HANDOFF.lock().register_ingress(false, &[0xff]);
+        assert_eq!(while_peer_silent(117, || panic!("late peer")), None::<()>);
+        set_handoff_session(118);
+        assert_eq!(while_peer_silent(117, || panic!("old owner")), None::<()>);
+        set_handoff_session(0);
+    }
+
+    #[test]
+    fn silent_peer_is_fenced_by_owner_first_ingress_and_failure() {
+        let mut s = Handoff::new_session(17);
+        assert!(s.silent_peer(17));
+        assert!(!s.silent_peer(18));
+        s.phase = "FAILED".into();
+        assert!(!s.silent_peer(17));
+        s.phase = "WAIT_PEER_LONG".into();
+        assert!(s.silent_peer(17));
+        s.register_ingress(true, &[0xff]);
+        assert!(!s.silent_peer(17));
+        let mut next = Handoff::new_session(18);
+        next.take_rtsp_end(18);
+        assert!(!next.silent_peer(18));
     }
 
     #[test]

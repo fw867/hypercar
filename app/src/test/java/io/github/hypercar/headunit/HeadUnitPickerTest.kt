@@ -10,9 +10,9 @@ class HeadUnitPickerTest {
         val profiles = HeadUnitProfiles.builtin
         val groups = HeadUnitPicker.groups(profiles)
         val motorcycle = groups.indexOfFirst { it.id == HeadUnitCategory.MOTORCYCLE.key }
-        assertEquals(listOf("brand:toyota", "brand:lincoln", "brand:honda", "brand:cadillac"),
-            groups.subList(motorcycle - 4, motorcycle).map { it.id })
-        val lincoln = groups[motorcycle - 3].profiles.single()
+        val order = listOf("brand:toyota", "brand:lincoln", "brand:honda", "brand:cadillac", "brand:lantonda")
+        assertEquals(order, groups.subList(motorcycle - order.size, motorcycle).map { it.id })
+        val lincoln = groups.single { it.id == "brand:lincoln" }.profiles.single()
         assertEquals("lincoln_generic", lincoln.id)
         assertEquals(listOf(lincoln), HeadUnitPicker.search(profiles, "Lincoln Nautilus SYNC4"))
         assertEquals(listOf(lincoln), HeadUnitPicker.search(profiles, "林肯 航海家"))
@@ -23,7 +23,7 @@ class HeadUnitPickerTest {
         assertFalse(lincoln.requireFreshCtrlInvite)
         assertTrue(lincoln.sendCarPlayAvailability)
         assertTrue(lincoln.sendTransportIdentifier)
-        val toyota = groups[motorcycle - 4].profiles.single()
+        val toyota = groups.single { it.id == "brand:toyota" }.profiles.single()
         assertEquals(listOf(toyota), HeadUnitPicker.search(profiles, "丰田 威兰达 航盛"))
         assertTrue(toyota.connectionPolicy().requireAirplayActivation)
         val generic = HeadUnitProfiles.GENERIC
@@ -34,7 +34,10 @@ class HeadUnitPickerTest {
 
     @Test fun lantondaUsesBluetoothActivationWithoutDroppingAudioProfiles() {
         val profiles = HeadUnitProfiles.builtin
-        val t113 = HeadUnitPicker.groups(profiles).single { it.id == "brand:lantonda" }.profiles.single()
+        val groups = HeadUnitPicker.groups(profiles.reversed())
+        val t113 = groups.single { it.id == "brand:lantonda" }.profiles.single()
+        assertEquals("lantonda", t113.badgeKey)
+        assertEquals("brand:cadillac", groups[groups.indexOfFirst { it.id == "brand:lantonda" } - 1].id)
         for (name in listOf("联安通达", "NFCK", "LATDSRM", "T113_CP", "T113i_DA")) {
             assertEquals(name, listOf(t113), HeadUnitPicker.search(profiles, name))
         }
@@ -109,6 +112,11 @@ class HeadUnitPickerTest {
 
     @Test fun searchUsesModelAliasesAndPlatformWithoutDuplicatingProfiles() {
         val profiles = HeadUnitProfiles.builtin
+        assertEquals(listOf(HeadUnitProfiles.AUDI_HCP3), HeadUnitPicker.search(profiles, "奥迪 A5L"))
+        assertEquals(listOf(HeadUnitProfiles.AUDI_HCP3), HeadUnitPicker.search(profiles, "CARIAD"))
+        assertFalse(HeadUnitProfiles.AUDI_HCP3.verified)
+        assertTrue(HeadUnitProfiles.AUDI_MIB3.openEaSessions)
+        assertFalse(HeadUnitProfiles.AUDI_MIB3.preserveAudioAfterRfcomm)
         assertEquals(listOf(HeadUnitProfiles.VOLKSWAGEN), HeadUnitPicker.search(profiles, "大众 帕萨特2025"))
         assertEquals(listOf(HeadUnitProfiles.VOLKSWAGEN), HeadUnitPicker.search(profiles, "ID.7"))
         assertEquals(listOf(HeadUnitProfiles.BMW_ID85), HeadUnitPicker.search(profiles, "ID7"))

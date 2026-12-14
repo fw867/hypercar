@@ -8,9 +8,10 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::engine::SourceEvent;
+use crate::video_format::FrameOrigin;
 
 const MAX_AGE: Duration = Duration::from_millis(300);
-const MAX_FRAMES: usize = 32;
+pub(crate) const MAX_FRAMES: usize = 32;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -72,8 +73,14 @@ impl Sender {
     pub fn send(&self, event: SourceEvent) -> Result<(), mpsc::error::SendError<SourceEvent>> {
         let mut state = self.observer.0.lock();
         if state.closed { return Err(mpsc::error::SendError(event)); }
+        // Replay resets both the converter and sender. Superseded pictures
+        // must not crowd the replacement GOP or trigger live backlog recovery.
+        if matches!(event, SourceEvent::ReplayVideoSource) && !state.queued_at.is_empty() {
+            state.clear_video();
+        }
         if let Some(bytes) = frame_bytes(&event) {
             let now = Instant::now();
+            state.prefer_live_sync(&event, now);
             state.expire_video(now);
             if state.queued_at.len() >= MAX_FRAMES || state.queued_bytes + bytes > MAX_BYTES {
                 state.discard_video(now);
@@ -95,6 +102,12 @@ impl Sender {
 }
 
 impl Receiver {
+    // A queued reset, format change or real frame takes priority over a preview.
+    pub(crate) fn idle_for_preview(&self) -> bool {
+        let state = self.observer.0.lock();
+        state.events.is_empty() && state.dropped_frames == 0 && !self.wake.is_closed()
+    }
+
     pub fn last_dequeue_age_ms(&self) -> Option<u64> {
         self.last_dequeue_age_ms
     }
@@ -155,6 +168,49 @@ impl Drop for Receiver {
 }
 
 impl State {
+    // A replay burst and the source's response can reach us in the same
+    // scheduler turn. Reclaim the old GOP at a live random access point,
+    // before the following delta can evict that sync frame as backlog.
+    fn prefer_live_sync(&mut self, incoming: &SourceEvent, now: Instant) {
+        let SourceEvent::VideoFrameTagged { origin: FrameOrigin::Live, codec, data, .. } = incoming else { return; };
+        if self.queued_at.is_empty() || !matches!(
+            self.events.iter().find(|ev| frame_bytes(ev).is_some()),
+            Some(SourceEvent::VideoFrameTagged { origin: FrameOrigin::Cached, .. })
+        ) { return; }
+        use crate::screen::{recovery_access_unit, RecoveryAccessUnit};
+        use crate::video_format::VideoCodec;
+        let nals = crate::screen::annexb_nals(data);
+        if crate::screen::keyframe::sync_frame(*codec, &nals).is_none() { return; }
+        // The normal CarWith path includes parameters on every sync. Don't
+        // rescan cached pictures or let an old parameter timestamp expire it.
+        let configured = match codec {
+            VideoCodec::H264 => [7, 8].iter().all(|&kind| nals.iter().any(|nal| crate::screen::nal_type(nal) == kind)),
+            VideoCodec::Hevc => (32..=34).all(|kind| nals.iter().any(|nal| crate::hevc::nal_type(nal) == Some(kind))),
+        };
+        if configured {
+            self.clear_video();
+            return;
+        }
+        // Keep controls and standalone parameter sets for bare IDRs. Remove
+        // dependent pictures too, including live deltas from the old GOP.
+        let mut kept = 0;
+        self.events.retain(|ev| {
+            let Some(bytes) = frame_bytes(ev) else { return true; };
+            if let SourceEvent::VideoFrameTagged { data, codec: prior, origin, .. } = ev {
+                if prior == codec && matches!(recovery_access_unit(*prior, data, *origin), RecoveryAccessUnit::Parameters) {
+                    // Only decoder configuration carries over to the new GOP.
+                    // Its old replay deadline must not expire a fresh bare IDR.
+                    self.queued_at[kept] = now;
+                    kept += 1;
+                    return true;
+                }
+            }
+            self.queued_bytes -= bytes;
+            self.queued_at.remove(kept);
+            false
+        });
+    }
+
     fn expire_video(&mut self, now: Instant) {
         if self.queued_at.front().is_some_and(|at| now - *at >= MAX_AGE) {
             self.discard_video(now);
@@ -167,6 +223,10 @@ impl State {
         }
         self.dropped_frames += self.queued_at.len();
         self.dropped_bytes += self.queued_bytes;
+        self.clear_video();
+    }
+
+    fn clear_video(&mut self) {
         self.queued_at.clear();
         self.queued_bytes = 0;
         self.events.retain(|event| frame_bytes(event).is_none());
@@ -227,6 +287,64 @@ mod tests {
     use super::*;
     use crate::video_format::{FrameOrigin, VideoCodec};
     use tokio::time::advance;
+
+    #[tokio::test(start_paused = true)]
+    async fn live_sync_preserves_control_order_and_only_needs_standalone_parameters_when_bare() {
+        for (codec, config, sync, delta) in [
+            (VideoCodec::H264, vec![0x67, 0x68], 0x65, 0x41),
+            (VideoCodec::Hevc, vec![64, 66, 68], 38, 2),
+        ] {
+            for bare in [true, false] {
+                let (tx, mut rx) = channel();
+                let frame = |pts_us, origin, kinds: &[u8]| SourceEvent::VideoFrameTagged {
+                    pts_us, origin, codec, projection_trace: 0,
+                    data: kinds.iter().flat_map(|&k| [0, 0, 0, 1, k, 1, 8]).collect(),
+                };
+                tx.send(SourceEvent::ReplayVideoSource).unwrap();
+                for &kind in &config { tx.send(frame(1, FrameOrigin::Cached, &[kind])).unwrap(); }
+                tx.send(frame(2, FrameOrigin::Cached, &[sync])).unwrap();
+                tx.send(SourceEvent::EncoderFrameRate(30)).unwrap();
+                tx.send(frame(3, FrameOrigin::Live, &[delta])).unwrap();
+                advance(MAX_AGE - Duration::from_millis(1)).await;
+                let mut kinds = if bare { vec![] } else { config.clone() };
+                kinds.push(sync);
+                tx.send(frame(4, FrameOrigin::Live, &kinds)).unwrap();
+                advance(Duration::from_millis(2)).await;
+                tx.send(frame(5, FrameOrigin::Live, &[delta])).unwrap();
+                drop(tx);
+                let params = if bare { config.len() } else { 0 };
+                let report = rx.observer().report(Some(1)).unwrap();
+                assert_eq!(report.queued_frames, params + 2);
+                assert_eq!(report.queued_bytes, (config.len() + 2) * 7);
+                assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::ReplayVideoSource)));
+                for _ in 0..params {
+                    assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrameTagged { pts_us: 1, .. })));
+                }
+                assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::EncoderFrameRate(30))));
+                for pts in [4, 5] {
+                    assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrameTagged { pts_us, .. }) if pts_us == pts));
+                }
+                assert!(rx.recv(Some(1)).await.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_replaces_pending_pictures_without_discarding_controls_or_signalling_congestion() {
+        let (tx, mut rx) = channel();
+        tx.send(SourceEvent::ResetVideoSource(7)).unwrap();
+        for n in 0..MAX_FRAMES {
+            tx.send(SourceEvent::VideoFrame { pts_us: n as u64, data: vec![0; 8] }).unwrap();
+        }
+        tx.send(SourceEvent::ReplayVideoSource).unwrap();
+        tx.send(SourceEvent::VideoFrame { pts_us: 100, data: vec![1; 9] }).unwrap();
+        let report = rx.observer().report(Some(1)).unwrap();
+        assert_eq!((report.queued_frames, report.queued_bytes), (1, 9));
+        assert!(rx.take_discontinuity().is_none());
+        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::ResetVideoSource(7))));
+        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::ReplayVideoSource)));
+        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrame { pts_us: 100, .. })));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stale_backlog_drops_video_preserves_controls_and_accepts_fresh_frames() {

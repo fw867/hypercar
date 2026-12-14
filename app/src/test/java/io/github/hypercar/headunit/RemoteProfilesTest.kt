@@ -300,6 +300,16 @@ class RemoteProfilesTest {
         assertEquals(10789, remote.getValue(HeadUnitProfiles.LANTONDA_T113_ID).minVersionCode)
         assertEquals(10788, remote.getValue("citroen_visteon").minVersionCode)
         assertEquals(10788, remote.getValue("wireless_carplay_box").minVersionCode)
+        assertEquals(10790, remote.getValue(HeadUnitProfiles.AUDI_HCP3_ID).minVersionCode)
+        val old = HeadUnitProfiles.builtin.filterNot { it.id == HeadUnitProfiles.AUDI_HCP3_ID }
+        val snapshot = RemoteProfiles.parseSnapshot(config)
+        for (version in listOf(10788, 10789)) {
+            val oldCatalog = RemoteProfiles.mergeCatalog(old, snapshot, version)
+            assertNull(oldCatalog.select(HeadUnitProfiles.AUDI_HCP3_ID).profile)
+            assertEquals(HeadUnitProfiles.AUDI_MIB3, oldCatalog.select("audi_mib3").profile)
+        }
+        val current = RemoteProfiles.mergeCatalog(HeadUnitProfiles.builtin, snapshot, 10790)
+        assertTrue(current.select(HeadUnitProfiles.AUDI_HCP3_ID).profile?.preserveAudioAfterRfcomm == true)
         for (builtin in HeadUnitProfiles.builtin) {
             // Display copy may differ, transport and lifecycle policies must not drift.
             val actual = remote.getValue(builtin.id)

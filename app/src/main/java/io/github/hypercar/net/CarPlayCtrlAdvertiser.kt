@@ -238,6 +238,8 @@ class CarPlayCtrlAdvertiser internal constructor(
     private var addressEvidenceVersion = 0L
     internal val lastInvitation: CtrlInvitation<Network>? @Synchronized get() = observedInvitation()
     internal fun observedInvitation(): CtrlInvitation<Network>? = invites.latest.get()?.takeIf { it.isOn(it.network) }
+    internal fun blocksAvailabilityOn(network: Network): Boolean =
+        listenerCredentialsCurrent() && hasNetworkProof(network) && invites.blocksAvailabilityOn(network)
     @Synchronized internal fun pendingInvitationRoute(network: Network): CtrlInvitation<Network>? =
         invites.pendingRoute()?.takeIf { it.isOn(network) }
     @Synchronized internal fun awaitingPublicationOn(network: Network, receiver: String): Boolean =

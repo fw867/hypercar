@@ -339,6 +339,7 @@ pub async fn run_engine(
     // The connection attempt owns the source; a media retry only replaces its subscriber.
     let prepared = if cfg.carlife_source {Some(crate::carwith_source::attach(cfg.carwith_source_owner)?)} else {None};
     let carwith_media_rate = prepared.as_ref().map(|source|source.media_rate.clone());
+    pipeline.lock().source_cadence = prepared.as_ref().and_then(|source| source.cadence.clone());
     let carwith_display = prepared.as_ref().map(|source|source.display.clone());
     let carlife_theme = prepared.as_ref().and_then(|source| source.theme.clone());
     let microphone_probe = if cfg.carlife_source {
@@ -626,6 +627,13 @@ pub async fn run_engine(
                 snapshot.wifi_iap2=crate::wifi_iap2::phase(snapshot.wifi_id);
                 let now_ms=crate::timing::monotonic_nanos()/1_000_000;
                 if let Some(report) = queue_report { report.log(snapshot.generation, now_ms); }
+                if let Some(stats) = &snapshot.source_cadence {
+                    let connection = snapshot.video_tcp.as_ref().map(|tcp| tcp.connection_id);
+                    let report = stats.lock().report(connection, std::time::Instant::now());
+                    if let Some(report) = report {
+                        emit_log(&format!("CARWITH-CADENCE: gen={} monoMs={now_ms} {report}", snapshot.generation));
+                    }
+                }
                 snapshot.timing.refresh_age(now_ms);
                 if let Some(tcp)=snapshot.video_tcp.as_mut() {tcp.age_ms=now_ms.saturating_sub(tcp.sampled_ms);}
                 if let Ok(json)=serde_json::to_string(&snapshot) { crate::emit_pipeline(&json); }
@@ -1796,7 +1804,7 @@ pub(crate) async fn video_pump(
     let mut last_backlog_request = None;
     let mut observed_viewport_revision = 0;
     let mut applied_source_epoch = 0;
-    // 16ms tick：仅用于 keepAlive 节拍（真帧由视频泵推送）
+    // The existing 16ms tick also wakes an idle pump for M2PRO requestUI.
     let mut tick = tokio::time::interval(Duration::from_millis(16));
     loop {
         let (viewport_revision, viewport_projection) = {
@@ -1843,6 +1851,7 @@ pub(crate) async fn video_pump(
                 else { crate::emit_force_keyframe(); }
             }
         }
+        let mut preview = false;
         tokio::select! {
             _ = stop_v.notified() => return,
             command = screen_ready_rx.recv(), if commands_open => match command {
@@ -1917,6 +1926,14 @@ pub(crate) async fn video_pump(
                         let mode = if transcoded { VideoOutputMode::Transcoded } else { VideoOutputMode::Passthrough };
                         (Some((mode, viewport_content)), Some(SourceEvent::VideoFrameTagged { pts_us: pts, data, codec, origin, projection_trace: 0 }))
                     } else { (None, None) }
+                } else if let Some((pts_us, data)) = sender.as_mut().and_then(|s| s.take_m2pro_preview(&video_rx)) {
+                    // Already encoded for this sender. Bypass both the source queue and converter.
+                    preview = true;
+                    let p = video_pipeline.lock();
+                    let mode = p.video_output_mode.unwrap_or(VideoOutputMode::SelfDrawn);
+                    (Some((mode, p.viewport_presented)), Some(SourceEvent::VideoFrameTagged {
+                        pts_us, data, codec: crate::video_format::VideoCodec::H264, origin: FrameOrigin::Cached, projection_trace: 0,
+                    }))
                 } else {
                     let connection = sender.as_ref().and_then(ScreenSender::connection_id);
                     (None,video_rx.recv(connection).await)
@@ -2062,7 +2079,9 @@ pub(crate) async fn video_pump(
                                 .then(write)
                         };
                         let written = slow_writes.write(connection, "frame", &video_pipeline, resource_lifecycle, async {
-                            if transcode {
+                            if preview {
+                                s.send_m2pro_preview(&data, pts, &check).await.map(|_| ())
+                            } else if transcode {
                                 s.send_external_video_while(&data, pts, origin, &check).await.map(|_| ())
                             } else {
                                 s.send_video_annexb_from(&data, pts, origin).await
@@ -2090,6 +2109,8 @@ pub(crate) async fn video_pump(
                                 if let Some(conn) = s.connection_id() {
                                     if pipeline.video_frame_is_current(conn, viewport_revision, applied_source_epoch) &&
                                         pipeline.main_video_connection.as_ref().is_some_and(|current| current.id == conn) {
+                                        // Event-close diagnostics read the shared pipeline, not the periodic stats clone.
+                                        if pipeline.m2pro_verified { pipeline.video_frames_written += written_frames; }
                                         pipeline.main_video_clock = Some((conn, pts, crate::timing::monotonic_nanos()));
                                         pipeline.video_output_mode = Some(output_mode.map_or(VideoOutputMode::SelfDrawn, |(mode, _)| mode));
                                         let target_confirmed = !transcode ||

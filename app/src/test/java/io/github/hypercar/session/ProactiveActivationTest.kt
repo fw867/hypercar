@@ -32,7 +32,20 @@ class ProactiveActivationTest {
         activation.interceptTerminal("control EOF")
         activation.interceptTerminal("event closed")
         assertTrue(activation.requiresFreshInvitation)
+        assertFalse(activation.pairingInterrupted)
         assertEquals("control EOF", activation.result.await())
+    }
+
+    @Test fun rejectedReplacementKeepsPairingHelpUntilTheNextActivation() {
+        val failed = ProactiveActivation()
+        assertTrue(failed.awaitPairingCommit())
+        assertTrue(failed.interceptTerminal("pair-setup failed"))
+        failed.connected()
+        assertTrue(failed.pairingInterrupted)
+        val lost = ProactiveActivation()
+        assertTrue(lost.awaitPairingCommit())
+        lost.interceptWifiLoss(null, 1)
+        assertFalse(lost.pairingInterrupted)
     }
 
     @Test fun transportFailureBeforeRecordAndMediaFailureAfterResourcesRequireNewInvitation() {

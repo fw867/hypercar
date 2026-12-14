@@ -108,7 +108,7 @@ impl SetupReceiver {
     /// never to the rejected transcript from the retired connection.
     pub(crate) fn verify<T: TlvTransport>(&self, identity: &ControllerIdentity, transport: &mut T,
         log: &dyn Fn(&str)) -> Result<ControlKeys, String> {
-        PairVerifyClient::exchange(identity, transport, Some(&self.key), Some(&self.identifier), log)
+        PairVerifyClient::exchange(identity, transport, Some(&self.key), Some(&self.identifier), log, |_| {})
     }
 }
 
@@ -317,6 +317,10 @@ pub struct ReceiverProof {
 }
 
 impl ReceiverProof {
+    pub(crate) fn identifier_fingerprint(&self) -> String {
+        bytes_to_hex(&crypto::sha512(&[&self.identifier])[..8])
+    }
+
     pub(crate) fn new(identifier: Vec<u8>, signed: Vec<u8>, signature: Vec<u8>) -> Self {
         Self { identifier, signed, signature }
     }
@@ -337,7 +341,16 @@ impl PairVerifyClient {
         log: &dyn Fn(&str),
     ) -> Result<ControlKeys, String> {
         let key = receiver_static_public.ok_or("pair-verify: no authenticated receiver key")?;
-        Self::exchange(identity, transport, Some(key), None, log)
+        Self::verify_pin(identity, transport, key, log, &mut None)
+    }
+
+    /// Keep the rejected transcript only in this connection attempt. Never send M3 on mismatch.
+    pub(crate) fn verify_pin<T: TlvTransport>(
+        identity: &ControllerIdentity, transport: &mut T, key: &[u8; 32], log: &dyn Fn(&str),
+        rejected: &mut Option<ReceiverProof>,
+    ) -> Result<ControlKeys, String> {
+        *rejected = None;
+        Self::exchange(identity, transport, Some(key), None, log, |proof| *rejected = Some(proof))
     }
 
     /// An old pairing record can defer M2 verification until encrypted session /info.
@@ -345,12 +358,12 @@ impl PairVerifyClient {
     pub(crate) fn begin_legacy_migration<T: TlvTransport>(
         identity: &ControllerIdentity, transport: &mut T, log: &dyn Fn(&str),
     ) -> Result<ControlKeys, String> {
-        Self::exchange(identity, transport, None, None, log)
+        Self::exchange(identity, transport, None, None, log, |_| {})
     }
 
     fn exchange<T: TlvTransport>(
         identity: &ControllerIdentity, transport: &mut T, receiver_static_public: Option<&[u8; 32]>,
-        setup_identifier: Option<&[u8]>, log: &dyn Fn(&str),
+        setup_identifier: Option<&[u8]>, log: &dyn Fn(&str), on_mismatch: impl FnOnce(ReceiverProof),
     ) -> Result<ControlKeys, String> {
         // M1: 临时 X25519 公钥
         let ephemeral = X25519KeyPair::generate();
@@ -418,6 +431,7 @@ impl PairVerifyClient {
         if let Some(static_public) = receiver_static_public {
             if !receiver.verifies(static_public) {
                 log("pair-verify M2: receiver proof rejected category=signature_invalid reason=receiver_signature_mismatch");
+                on_mismatch(receiver);
                 return Err(M2_SIGNATURE_MISMATCH.into());
             }
             if setup_identifier.is_some_and(|id| id != receiver.identifier.as_slice()) {
@@ -609,6 +623,21 @@ mod verify_tests {
         let mut receiver = Receiver::new();
         assert!(PairVerifyClient::run(&identity, &mut receiver, None, &|_| {}).is_err());
         assert!(receiver.shared.is_none());
+    }
+
+    #[test]
+    fn rejected_m2_only_binds_the_same_key_and_does_not_send_m3() {
+        let pair = Ed25519KeyPair::generate();
+        let identity = ControllerIdentity { pairing_id: "controller".into(), private_key: pair.private, public_key: pair.public };
+        let mut receiver = Receiver::new();
+        let mut rejected = None;
+        let result = PairVerifyClient::verify_pin(&identity, &mut receiver, &pair.public, &|_| {}, &mut rejected);
+        assert_eq!(result.unwrap_err(), M2_SIGNATURE_MISMATCH);
+        assert!(!receiver.saw_m3);
+        let proof = rejected.unwrap();
+        assert!(proof.verifies(&receiver.signing.public));
+        assert!(!proof.verifies(&pair.public));
+        assert_eq!(proof.identifier_fingerprint().len(), 16);
     }
 
     #[test]

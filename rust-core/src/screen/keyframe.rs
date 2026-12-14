@@ -20,6 +20,7 @@ enum Stage { Source { queue_age_ms: Option<u64> }, Sender, Written }
 struct Requests {
     sequence: u64, pending: VecDeque<Request>, released: bool,
     m2pro_recovery: Option<M2ProRecovery>,
+    m2pro_promoted: bool,
 }
 
 #[derive(Debug)]
@@ -88,10 +89,15 @@ impl Trace {
 
     // Keep one recovery on this TCP connection until the picture, not just avcC,
     // has actually been written. Match the producer's one-second sync retry.
-    pub(super) fn request_m2pro_config(&self) -> bool {
+    pub(super) fn request_m2pro_config(&self, promoted: bool) -> bool {
         use M2ProRecovery::*;
         let mut requests = self.requests.lock();
         if requests.released { return false; }
+        // A pre-Untake request must not debounce the first request after promotion.
+        if promoted && !requests.m2pro_promoted {
+            requests.m2pro_promoted = true;
+            requests.m2pro_recovery = None;
+        }
         match requests.m2pro_recovery {
             Some(Pending(at) | Written(at)) if at.elapsed() < std::time::Duration::from_secs(1) => return false,
             Some(Pending(_)) => {} // Retry a silent producer without re-arming avcC.
@@ -99,6 +105,12 @@ impl Trace {
         }
         requests.m2pro_recovery = Some(Pending(tokio::time::Instant::now()));
         true
+    }
+
+    pub(super) fn wants_m2pro_preview(&self) -> bool {
+        let requests = self.requests.lock();
+        !requests.released && requests.m2pro_promoted &&
+            matches!(requests.m2pro_recovery, Some(M2ProRecovery::Pending(_)))
     }
 
     pub(super) fn recovery_written(&self) {
@@ -196,19 +208,19 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn m2pro_retry_while_waiting_requests_only_a_picture_and_new_socket_starts_clean() {
         let trace = Trace::new(1, Some(2), 3);
-        assert!(trace.request_m2pro_config());
+        assert!(trace.request_m2pro_config(false));
         trace.recovery_written(); // earlier IDR was already being written
         assert!(trace.take_config_request());
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        assert!(trace.request_m2pro_config());
+        assert!(trace.request_m2pro_config(false));
         assert!(!trace.take_config_request());
         trace.recovery_written();
-        assert!(!trace.request_m2pro_config());
+        assert!(!trace.request_m2pro_config(false));
         let next = Trace::new(1, Some(2), 4);
-        assert!(next.request_m2pro_config());
+        assert!(next.request_m2pro_config(false));
         assert!(next.take_config_request());
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        assert!(trace.request_m2pro_config());
+        assert!(trace.request_m2pro_config(false));
         assert!(trace.take_config_request());
     }
 

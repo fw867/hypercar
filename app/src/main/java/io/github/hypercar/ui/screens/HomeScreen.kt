@@ -161,7 +161,7 @@ fun HomeScreen(
                     StatusHeroCard(
                         startEnabled = startup.manualReady && selection.profile != null,
                         startBlockReason = startBlockReason,
-                        link = snapshot.link,
+                        link = snapshot.homeLink,
                         connectionAttemptId = snapshot.connectionAttemptId,
                         autoConnectEnabled = autoConnect,
                         onStartClick = onStart,
@@ -209,7 +209,7 @@ fun HomeScreen(
                 StatusHeroCard(
                     startEnabled = startup.manualReady && selection.profile != null,
                     startBlockReason = startBlockReason,
-                    link = snapshot.link,
+                    link = snapshot.homeLink,
                     connectionAttemptId = snapshot.connectionAttemptId,
                     autoConnectEnabled = autoConnect,
                     onStartClick = onStart,

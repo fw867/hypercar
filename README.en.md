@@ -43,6 +43,7 @@ Choose a profile and target device under **Settings → My head unit**. The 16 b
 | **BMW ID6** | NBT Evo | Activates the session once audio and the main screen are ready. Can attempt one outbound connection if the paired target advertises iAP2. |
 | **Volkswagen** | VW4131 / VW4211, including reference units from the ID.7 and 2025 Passat | Keeps Bluetooth and head unit Wi-Fi active while waiting for the current CarPlay invitation. |
 | **Audi MIB3** | MMI 6318 / 9310 / 3315 | Supports mDNS discovery and late-arriving `0x4301` endpoints. |
+| **Audi HCP3** | A5L / E3 1.2 | Awaiting vehicle verification. By default, skips EA session requests and keeps Bluetooth audio after RFCOMM connects. Includes three test modes. |
 | **Mercedes-Benz** | MBUX (MB_D-PP / MB_E-P) | Keeps Bluetooth active and negotiates video and audio from the head unit's declared capabilities. |
 | **Citroën (generic)** | Based on the Versailles C5 X (Marelli) | Keeps Bluetooth active while waiting for the head unit to initiate CarPlay. |
 | **Citroën Visteon** | Crony 1.2 (`CITROEN_CAR`) | Waits for the head unit to initiate Bluetooth. On iAP2 v1, MFi authentication precedes identification. |

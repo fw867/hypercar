@@ -62,6 +62,11 @@
     <string name="profile_winplay_notes">Uses the control port advertised via mDNS when available. The receiver checks the phone’s Bluetooth MAC address.</string>
     <string name="profile_winplay_pairing_hint">Select Start Receiving in WinPlay before connecting your phone.</string>
     <string name="profile_audi_mib3_brand_name">Audi</string>
+    <string name="profile_audi_hcp3_notes">For newer Audi panoramic displays. The head unit starts wireless CarPlay. Private EA sessions stay off.</string>
+    <string name="profile_hcp3_no_ea">1 Disable EA</string>
+    <string name="profile_hcp3_keep_audio">2 Keep BT audio</string>
+    <string name="profile_hcp3_auto">3 Auto</string>
+    <string name="profile_hcp3_trials">All modes disable EA. Modes 2 and 3 keep Bluetooth audio after the control link opens. Mode 3 also tries alternate message formats if the head unit stays silent. Applies on the next connection.</string>
     <string name="profile_audi_mib3_notes">Keeps the Bluetooth control connection open. Supports mDNS endpoint discovery and late 0x4301 messages.</string>
     <string name="profile_audi_mib3_pairing_hint">Select Apple CarPlay in MMI and confirm your phone. Accept the Bluetooth and Wi-Fi prompts, then wait for the head unit’s invitation.</string>
     <string name="profile_volkswagen_label">Volkswagen</string>

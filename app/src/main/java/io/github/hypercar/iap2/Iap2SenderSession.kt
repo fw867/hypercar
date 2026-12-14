@@ -17,6 +17,8 @@ interface Iap2LinkChannel {
     fun awaitReady(timeoutMillis: Long): Boolean
 
     val linkGeneration: Long get() = 0L
+    /** Counts peer application payloads on all sessions, excluding pure ACKs. */
+    val peerDataFrames: Long? get() = null
     fun awaitReadyGeneration(timeoutMillis: Long): Long? =
         if (awaitReady(timeoutMillis)) linkGeneration else null
 
@@ -160,6 +162,7 @@ class Iap2SenderSession internal constructor(
         } == true
     },
     private val receiverBluetoothName: String? = null,
+    private val activationObserved: () -> Boolean = { false },
     private val verifyAccessory: (ByteArray) -> MfiAccessoryProof = Mfi3AccessoryVerifier::proof,
     private val wifiSecuritySupported: (Int, String) -> Boolean = { security, password ->
         if (context == null) io.github.hypercar.net.CarWifiJoinPolicy.security(security, password) != null
@@ -263,6 +266,7 @@ class Iap2SenderSession internal constructor(
     /** 0x5703 解析结果（保活期车机重发 0x5703 时需重新应答/回调）。 */
     @Volatile
     private var wifi: Iap2Messages.WifiConfiguration? = null
+    private var live5703: Iap2Messages.WifiConfiguration? = null
     private var densoOutback = false
 
     /** 0x4301 是否已产出过端点（区分「首达」与「重发」日志）。 */
@@ -284,6 +288,12 @@ class Iap2SenderSession internal constructor(
 
     /** 保活期「等不到热点凭据」时的重探节奏（见 [pokeWhileWaiting]）。 */
     private var lastPokeNanos = 0L
+    private var availabilityProbe: AvailabilityProbe? = null
+    private enum class AvailabilityFormat { FLAT, DUAL, ORIGINAL }
+    private class AvailabilityProbe(val frames: Long, var due: Long) {
+        var next = AvailabilityFormat.FLAT
+        var queued = false
+    }
     private var pokeCount = 0
 
     /** 已 dump 过原始体的消息 id（每个 id 一次，未知消息的报文结构只能靠它定谳）。 */
@@ -691,7 +701,15 @@ class Iap2SenderSession internal constructor(
             if (peerIdentification?.declaresReceive(Iap2MessageIds.CARPLAY_AVAILABILITY) == false) {
                 log("iap2 车机清单未声明可收 0x4300，但档案 ${profile.id} 要求发——照发（清单可能不完整）")
             }
+            val baseline = channel.peerDataFrames
             sendCarPlayAvailability()
+            val peer = peerIdentification
+            if (baseline != null && profile.allowAvailabilityFallback && !usesDualAvailability &&
+                peer?.declaresReceive(Iap2MessageIds.CARPLAY_AVAILABILITY) == true &&
+                ReceiverProfile.classifyWifiGen(peer.sendIds, peer.receiveIds) == ReceiverProfile.WifiGen.NEW &&
+                wifiFromExchange == null && wifi == null && lastStartSession == null) {
+                availabilityProbe = AvailabilityProbe(baseline, nanoTime() + START_SESSION_WAIT_NEW_PROTOCOL_NANOS)
+            }
             log("iap2 tx=0x4300 CarPlayAvailability（档案 ${profile.id}；mac=$bluetoothMac）")
             if (profile.id == HeadUnitProfiles.LINCOLN_ID && profile.sendTransportIdentifier &&
                 peerIdentification?.requestsTransportIdentifier == true) {
@@ -949,6 +967,9 @@ class Iap2SenderSession internal constructor(
         if (recovery == null && hasAccessoryEndpoint()) return
         if (bmwWifiSwitchAwaitingDeclaration()) return
         val now = nanoTime()
+        val probe = availabilityProbe.takeIf { recovery == null && phaseName == "MAINTAIN_LINK" }
+        if (probe != null && (probe.queued || now < probe.due ||
+                parser.pendingMayBe(Iap2MessageIds.CARPLAY_START_SESSION) || activationObserved())) return
         // 前 12 次每 5s（覆盖上车点屏幕的一分钟），之后退到 30s（长等不刷屏）
         val interval = if (pokeCount < 12) POKE_INTERVAL_NANOS else POKE_INTERVAL_SLOW_NANOS
         if (lastPokeNanos != 0L && now - lastPokeNanos < interval) return
@@ -965,7 +986,11 @@ class Iap2SenderSession internal constructor(
             val availabilityAlreadySent = phaseName == "WIFI_CREDENTIALS" && id85AvailabilitySentWhileWaitingForWifi
             if (!availabilityAlreadySent && (recovery == Iap2MessageIds.CARPLAY_AVAILABILITY ||
                 recovery == null && peer?.declaresReceive(Iap2MessageIds.CARPLAY_AVAILABILITY) == true)) {
-                sendCarPlayAvailability()
+                if (probe != null) {
+                    retryAvailability(probe)
+                } else {
+                    sendCarPlayAvailability()
+                }
             }
             if (profile.openEaSessions && eaProtocols.isNotEmpty() && !eaSessions.allConfirmed && pokeCount <= EA_REOPEN_ATTEMPTS) {
                 for (protocol in eaProtocols) {
@@ -1242,13 +1267,17 @@ class Iap2SenderSession internal constructor(
                     configuration.bssid == it.bssid &&
                     !wifiHistory.isRetiredRecoveryCredential(it.ssid, it.passphrase, it.securityType, it.bssid)
             } == true
-            val endpoint = endpointOf(start.takeIf { sameHotspot }, configuration).copy(
+            // The 0x4301 route can precede this 0x5703. Build both from the same
+            // proposed update; mutate live5703 only after publication succeeds.
+            val endpoint = endpointOf(start.takeIf { sameHotspot }, configuration,
+                proof = configuration.takeIf { sameHotspot && start != null }).copy(
                 densoOutbackWifi = densoOutback, legacyWifiConfiguration = true,
             )
             val remember = { wifiHistory.remember(configuration) }
             Iap2EndpointUpdate(endpoint, { remember() }) {
                 remember()
                 wifi = configuration
+                live5703 = configuration
                 if (!configuration.ssid.isNullOrEmpty() &&
                     bmwCredentialRecovery == Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION) {
                     bmwCredentialRecovery = null
@@ -1317,6 +1346,7 @@ class Iap2SenderSession internal constructor(
             }) {
                 remember()
                 wifi = resolved.credential
+                if (!endpoint.matchesLive5703) live5703 = null
                 lastStartSession = resolved.start
                 // A fresh session report with usable transport data satisfies the re-probe.
                 val hasHotspot = !parsed.wirelessAp?.ssid.isNullOrEmpty()
@@ -1372,6 +1402,7 @@ class Iap2SenderSession internal constructor(
     private fun endpointOf(
         startSession: Iap2Messages.StartSession?,
         wifi: Iap2Messages.WifiConfiguration?,
+        proof: Iap2Messages.WifiConfiguration? = live5703,
     ): CarPlayEndpoint {
         val credentials = wifi ?: startSession?.wirelessAp
         return CarPlayEndpoint(
@@ -1391,6 +1422,9 @@ class Iap2SenderSession internal constructor(
             sourceGeneration = endpointGeneration,
             wifiSecurityType = credentials?.securityType,
             wifiChannel = credentials?.channel,
+            matchesLive5703 = proof != null && credentials != null &&
+                startSession?.replayedWifiConfiguration == null && proof.matchesCredentials(credentials) &&
+                (proof.bssid == null || proof.bssid == credentials.bssid),
         )
     }
 
@@ -1595,23 +1629,49 @@ class Iap2SenderSession internal constructor(
         }
     }
 
-    // ---- 设备状态问候 ----
+    private val usesDualAvailability: Boolean get() =
+        profile.id == HeadUnitProfiles.BMW_ID9.id || profile.id == HeadUnitProfiles.LINCOLN_ID
 
-    /**
-     * 设备状态问候：无线可用性、无线会话标识、语言、设备时间、设备名。
-     * 一轮一次（[force]=true 才重发，§9j 处置 3）；仅 ID8.5 按盒子次序发送。
-     *
-     * **0x4E0D（WirelessCarPlayUpdate，u8=1）不能省**（2026-10-24 对照 cardeck 定谳）：
-     * 真 iPhone 在 0xAA05 之后会发这条「本机支持无线 CarPlay」的可用性通知；
-     * Apple《CarPlay Accessory Interface Specification》§23.2.5.1 明确「配件可用
-     * WirelessCarPlayUpdate 得知设备是否具备无线 CarPlay」。hypercar 旧实现漏了这条，
-     * 而 BMW MGU-55 的 iAP2 可收清单里恰恰有 0x4E0D——车机可能就是靠它判断
-     * 「这台设备是不是 CarPlay 设备」，没有就只给 iPod/BMW Apps 档案（不放 0x5703）。
-     */
+    /** Count a format only after its first write. A full peer window can delay it past the next tick. */
+    private fun retryAvailability(probe: AvailabilityProbe) {
+        if (receivedFrames.isNotEmpty() || pendingFrames.isNotEmpty()) return
+        val frames = channel.peerDataFrames ?: return
+        val generation = linkGeneration
+        // A port alone proves the dialect but doesn't supply a usable endpoint.
+        if (frames != probe.frames || lastStartSession != null) probe.next = AvailabilityFormat.ORIGINAL
+        val alternate = when (probe.next) {
+            AvailabilityFormat.ORIGINAL -> null
+            else -> Iap2Messages.alternateAvailability(bluetoothMac, probe.next == AvailabilityFormat.DUAL)
+        }
+        if (alternate == null) probe.next = AvailabilityFormat.ORIGINAL
+        val format = probe.next
+        val body = alternate ?: carPlayAvailabilityBody()
+        val frame = Iap2Csm.encode(Iap2MessageIds.CARPLAY_AVAILABILITY, body)
+        ensureActive("0x4300 retry")
+        probe.queued = true
+        // The RFCOMM writer checks canStart once more after preparing the socket stream.
+        // Cancelling here also releases the provisional sequence without a gap.
+        val accepted = channel.queueGuardedControl(frame, ordered = true, canStart = {
+            channel.linkGeneration == generation && channel.peerDataFrames == frames &&
+                !hasAccessoryEndpoint() && (lastStartSession == null || format == AvailabilityFormat.ORIGINAL) &&
+                !activationObserved()
+        }, onDiscarded = { probe.queued = false }, onWritten = {
+            probe.queued = false
+            probe.due = nanoTime() + POKE_INTERVAL_NANOS
+            probe.next = if (format == AvailabilityFormat.FLAT) AvailabilityFormat.DUAL else AvailabilityFormat.ORIGINAL
+            if (format != AvailabilityFormat.ORIGINAL) {
+                log("iap2 tx=0x4300 fallback=${format.name.lowercase()} bytes=${frame.size} profile=${profile.id}")
+            }
+        })
+        if (!accepted) {
+            probe.queued = false
+            ensureCurrentLink()
+        }
+    }
+
     private fun carPlayAvailabilityBody(): ByteArray {
         val id9 = profile.id == HeadUnitProfiles.BMW_ID9.id
-        val withGroupZero = id9 || profile.id == HeadUnitProfiles.LINCOLN_ID
-        val body = Iap2Messages.carPlayAvailability(bluetoothMac, includeWiredGroup = withGroupZero)
+        val body = Iap2Messages.carPlayAvailability(bluetoothMac, includeWiredGroup = usesDualAvailability)
         if (id9) log("ID9-4300: groups=0,1 csmBytes=${body.size + Iap2Csm.HEADER_BYTES} " +
             "group0Available=true identifierChars=24 identifierSource=local-bt-sha256; " +
             "single-variable experiment, not confirmed SETUP-400 fix")
@@ -1639,6 +1699,19 @@ class Iap2SenderSession internal constructor(
     private fun sendBmwTransportIdentifier() =
         sendFireAndForget(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER, Iap2Messages.deviceTransportIdentifier(bluetoothMac))
 
+    // ---- 设备状态问候 ----
+
+    /**
+     * 设备状态问候：无线可用性、无线会话标识、语言、设备时间、设备名。
+     * 一轮一次（[force]=true 才重发，§9j 处置 3）；仅 ID8.5 按盒子次序发送。
+     *
+     * **0x4E0D（WirelessCarPlayUpdate，u8=1）不能省**（2026-10-24 对照 cardeck 定谳）：
+     * 真 iPhone 在 0xAA05 之后会发这条「本机支持无线 CarPlay」的可用性通知；
+     * Apple《CarPlay Accessory Interface Specification》§23.2.5.1 明确「配件可用
+     * WirelessCarPlayUpdate 得知设备是否具备无线 CarPlay」。hypercar 旧实现漏了这条，
+     * 而 BMW MGU-55 的 iAP2 可收清单里恰恰有 0x4E0D——车机可能就是靠它判断
+     * 「这台设备是不是 CarPlay 设备」，没有就只给 iPod/BMW Apps 档案（不放 0x5703）。
+     */
     private fun sendDeviceStateGreetings(
         force: Boolean = false,
         includeWirelessUpdate: Boolean = true,
@@ -1973,8 +2046,10 @@ class Iap2SenderSession internal constructor(
         boxLegacyWifiSuperseded = false
         pendingOverflowLogged = false
         peerIdentification = null
+        availabilityProbe = null
         authenticatedAppsV1Early = false
         wifi = null
+        live5703 = null
         lastStartSession = null
         densoOutback = false
         endpointEmitted = false

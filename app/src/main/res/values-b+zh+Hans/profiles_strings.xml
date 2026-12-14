@@ -62,6 +62,11 @@
     <string name="profile_winplay_notes">控制端口优先采用 mDNS 公告，接收端校验手机真实蓝牙 MAC。</string>
     <string name="profile_winplay_pairing_hint">先在 WinPlay 点「开始接收」，再让手机连（它不监听时连不上）</string>
     <string name="profile_audi_mib3_brand_name">奥迪 Audi</string>
+    <string name="profile_audi_hcp3_notes">新款奥迪大联屏。由车机启动无线 CarPlay，不主动打开 EA 私有会话。</string>
+    <string name="profile_hcp3_no_ea">1 关闭 EA</string>
+    <string name="profile_hcp3_keep_audio">2 保留蓝牙音频</string>
+    <string name="profile_hcp3_auto">3 自动兼容</string>
+    <string name="profile_hcp3_trials">三档都关闭 EA。第 2 档起，控制连接建立后保留蓝牙音频。第 3 档还会在车机无响应时尝试其他报文格式。下次连接生效。</string>
     <string name="profile_audi_mib3_notes">保留蓝牙控制链路，支持通过 mDNS 发现端点和处理晚到的 0x4301。</string>
     <string name="profile_audi_mib3_pairing_hint">在 MMI 中选择 Apple CarPlay 并确认手机；接受蓝牙与 Wi-Fi 提示，等待车机完成邀请</string>
     <string name="profile_volkswagen_label">大众 Volkswagen</string>
