@@ -19,6 +19,8 @@ interface Iap2LinkChannel {
     val linkGeneration: Long get() = 0L
     /** Counts peer application payloads on all sessions, excluding pure ACKs. */
     val peerDataFrames: Long? get() = null
+    /** Snapshot only after the worker has drained already received control bytes. */
+    val idlePeerDataFrames: Long? get() = peerDataFrames
     fun awaitReadyGeneration(timeoutMillis: Long): Long? =
         if (awaitReady(timeoutMillis)) linkGeneration else null
 
@@ -279,6 +281,9 @@ class Iap2SenderSession internal constructor(
 
     /** 设备状态问候是否已发过（一轮一次；force=true 才重发，§9j 救急重发用）。 */
     private var greetingsSent = false
+    // Scoped to one iAP2 link, including identification updates received during authentication.
+    private enum class EaWirelessUpdate { STANDARD, WAITING, READY, SENT }
+    private var eaWirelessUpdate = EaWirelessUpdate.STANDARD
 
     /** 本轮识别出的 EA 协议（保活期重新识别/重开 EA 会话时要用，故留档）。 */
     private var eaProtocols: List<Iap2Messages.EaProtocol> = emptyList()
@@ -446,6 +451,7 @@ class Iap2SenderSession internal constructor(
         authenticatedAppsV1Early = authFirst && !visteon
         if (authenticatedAppsV1Early) log("MGU-AUTH: v1 identification ordinaryApps=${isBmwAppsOnly(initialIdentity)} wirelessCarPlay=${isCarPlayProfileB(initialIdentity)}")
         applyIdentification(initialIdentity)
+        observeEaWirelessSupport(initialIdentity)
         logIdentification(initialIdentity, identFrame)
         logWirelessCarPlayProfile(initialIdentity)
         send(Iap2MessageIds.IDENTIFICATION_ACCEPTED)
@@ -480,12 +486,16 @@ class Iap2SenderSession internal constructor(
         nowPlaying.authenticated()
         subscriptions.authenticated()
 
-        // ID8.5 按盒子在设备问候中声明无线可用性；其它档案保留原有 0x5702/0x4E0D 顺序。
+        // #344: xiap2 0x5bf0c checks Identification parameter 7 before 0x5c154.
+        // An EA protocol alone is not a wireless transport. Keep the existing transport-specific sequences.
         val ident = checkNotNull(peerIdentification)
         val initialWifiGen = ReceiverProfile.classifyWifiGen(ident.sendIds, ident.receiveIds)
         val initialLegacyExchange = initialWifiGen != ReceiverProfile.WifiGen.NEW
         val boxOrderedGreetings = profile.protocolProfileId == "bmw_id85"
         val lincolnLegacyBootstrap = profile.id == HeadUnitProfiles.LINCOLN_ID && initialLegacyExchange
+        if (usesId9MinimalBootstrap()) eaWirelessUpdate = EaWirelessUpdate.STANDARD
+        val eaOnlyBootstrap = eaWirelessUpdate != EaWirelessUpdate.STANDARD
+        if (eaWirelessUpdate == EaWirelessUpdate.WAITING) log("iap2 EA 未声明 0x4e0d，跳过无线可用性通知，保留 Wi-Fi 探测")
         val id85 = profile.id == HeadUnitProfiles.BMW_ID85.id
 
         // ---- MGU／旧路径设备问候；IDC23新式路径已直接发送4300并跳过问候 ----
@@ -494,7 +504,12 @@ class Iap2SenderSession internal constructor(
         // 订阅/请求。旧实现排在 0x5703 等待之后：BMW 等问候、我们等 0x5703，
         // 两轮实测稳定 5.37~5.45s 后车机拆 RFCOMM（另一台 MGU-86 五轮全败同签名）。
         sendDeviceStateGreetings(
-            includeWirelessUpdate = boxOrderedGreetings || !initialLegacyExchange,
+            wireless = when {
+                eaWirelessUpdate == EaWirelessUpdate.READY -> WirelessGreeting.AFTER_UUID
+                eaOnlyBootstrap -> WirelessGreeting.OMIT
+                !initialLegacyExchange -> WirelessGreeting.FIRST
+                else -> WirelessGreeting.OMIT
+            },
             lincolnLegacyBootstrap = lincolnLegacyBootstrap,
         )
         enterPhase("EA_AND_HID")
@@ -606,7 +621,7 @@ class Iap2SenderSession internal constructor(
                 null
             } else {
                 send(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
-                if (!boxOrderedGreetings) sendWirelessCarPlayUpdate()
+                if (!boxOrderedGreetings && !eaOnlyBootstrap) sendWirelessCarPlayUpdate()
                 // 只占用本阶段预算，为 0x4300/0x4301 留出时间。
                 val wifiDeadline = rescueDeadline(deadline, WIFI_EXCHANGE_BUDGET_MILLIS)
                 val credentialMessages = setOf(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION, Iap2MessageIds.CARPLAY_START_SESSION)
@@ -639,7 +654,11 @@ class Iap2SenderSession internal constructor(
                 }
                 var parsed = awaitCredentials(rescueDeadline(wifiDeadline, WIFI_RESCUE_GREETING_MILLIS))
                 if (parsed == null && stillExpectsLegacyWifi()) {
-                    sendDeviceStateGreetings(force = true, lincolnLegacyBootstrap = lincolnLegacyBootstrap)
+                    sendDeviceStateGreetings(
+                        force = true,
+                        wireless = if (eaOnlyBootstrap) WirelessGreeting.OMIT else WirelessGreeting.FIRST,
+                        lincolnLegacyBootstrap = lincolnLegacyBootstrap,
+                    )
                     log("iap2 0x5703 1.5s 未到——强制重发设备状态问候，继续等待")
                     parsed = awaitCredentials(rescueDeadline(wifiDeadline, WIFI_RESCUE_RETRY_MILLIS))
                 }
@@ -793,6 +812,24 @@ class Iap2SenderSession internal constructor(
         return endpoint
     }
 
+    private fun Iap2Messages.Identification.hasEaWithoutWirelessTransport(): Boolean =
+        validMessageLists && sendIds != null && receiveIds != null && eaProtocols.isNotEmpty() &&
+            Iap2MessageIds.EA_OPEN_SESSION in receiveIds && !hasWirelessCarPlayComponent &&
+            Iap2MessageIds.CARPLAY_AVAILABILITY !in receiveIds &&
+            ReceiverProfile.classifyWifiGen(sendIds, receiveIds) == ReceiverProfile.WifiGen.UNKNOWN
+
+    // Observe each declaration in wire order, not when a generic wait later replays its pending frames.
+    // A new Wi-Fi dialect may arrive with the grant. It must not re-enable the legacy 4E0D retry.
+    private fun observeEaWirelessSupport(ident: Iap2Messages.Identification) {
+        if (eaWirelessUpdate == EaWirelessUpdate.SENT || !ident.validMessageLists) return
+        if (eaWirelessUpdate == EaWirelessUpdate.STANDARD &&
+            (greetingsSent || profile.protocolProfileId == "bmw_id85" || profile.id == HeadUnitProfiles.LINCOLN_ID ||
+                !ident.hasEaWithoutWirelessTransport())) return
+        eaWirelessUpdate = if (ident.declaresReceive(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE) == true)
+            EaWirelessUpdate.READY else EaWirelessUpdate.WAITING
+        if (greetingsSent && eaWirelessUpdate == EaWirelessUpdate.READY) sendWirelessCarPlayUpdate()
+    }
+
     /**
      * 车机「无线 CarPlay 档案」判定（BMW iD8.5 的 A/B 两套清单，见 docs/NEGOTIATION-GAPS §8.5
      * 与 cardeck PROTOCOL-NOTES §9j）：
@@ -844,7 +881,9 @@ class Iap2SenderSession internal constructor(
         val declaresStart = ident.declaresSend(Iap2MessageIds.CARPLAY_START_SESSION) == true
         val eaNames = ident.eaProtocols.map { it.name }
         val bmwCarplay = eaNames.any { it.contains("com.bmw.carplay", ignoreCase = true) }
-        if (isCarPlayProfileB(ident)) {
+        if (ident.hasEaWithoutWirelessTransport()) {
+            log("iap2 已声明 EA 协议，未确认无线 CarPlay 窗口（com.bmw.carplay=$bmwCarplay 0x4e0d=${ident.declaresReceive(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE)}）")
+        } else if (isCarPlayProfileB(ident)) {
             log(
                 "iap2 无线 CarPlay 档案=B（车机已开放 CarPlay 窗口：0x5703=$declaresWifi " +
                     "0x4301=$declaresStart com.bmw.carplay=$bmwCarplay " +
@@ -969,7 +1008,8 @@ class Iap2SenderSession internal constructor(
         val now = nanoTime()
         val probe = availabilityProbe.takeIf { recovery == null && phaseName == "MAINTAIN_LINK" }
         if (probe != null && (probe.queued || now < probe.due ||
-                parser.pendingMayBe(Iap2MessageIds.CARPLAY_START_SESSION) || activationObserved())) return
+                parser.pendingMayBe(Iap2MessageIds.CARPLAY_START_SESSION) ||
+                parser.pendingMayBe(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION) || activationObserved())) return
         // 前 12 次每 5s（覆盖上车点屏幕的一分钟），之后退到 30s（长等不刷屏）
         val interval = if (pokeCount < 12) POKE_INTERVAL_NANOS else POKE_INTERVAL_SLOW_NANOS
         if (lastPokeNanos != 0L && now - lastPokeNanos < interval) return
@@ -1037,6 +1077,7 @@ class Iap2SenderSession internal constructor(
         if (acknowledgeBeforeApply) send(Iap2MessageIds.IDENTIFICATION_ACCEPTED)
         rememberAppsAuthenticationPolicy(ident)
         applyIdentification(ident)
+        if (confirmsCredentialIdentification) observeEaWirelessSupport(ident)
         if (greetingsSent && previous?.requestsTransportIdentifier != true && bmwTransportIdentifierRequested()) {
             sendBmwTransportIdentifier()
         }
@@ -1635,7 +1676,7 @@ class Iap2SenderSession internal constructor(
     /** Count a format only after its first write. A full peer window can delay it past the next tick. */
     private fun retryAvailability(probe: AvailabilityProbe) {
         if (receivedFrames.isNotEmpty() || pendingFrames.isNotEmpty()) return
-        val frames = channel.peerDataFrames ?: return
+        val frames = channel.idlePeerDataFrames ?: return
         val generation = linkGeneration
         // A port alone proves the dialect but doesn't supply a usable endpoint.
         if (frames != probe.frames || lastStartSession != null) probe.next = AvailabilityFormat.ORIGINAL
@@ -1691,6 +1732,7 @@ class Iap2SenderSession internal constructor(
             Iap2MessageIds.WIRELESS_CARPLAY_UPDATE,
             Iap2Csm.u8(0, 1),
         )
+        if (eaWirelessUpdate == EaWirelessUpdate.READY) eaWirelessUpdate = EaWirelessUpdate.SENT
     }
 
     private fun bmwTransportIdentifierRequested() = profile.id == HeadUnitProfiles.BMW_ID85.id &&
@@ -1701,11 +1743,13 @@ class Iap2SenderSession internal constructor(
 
     // ---- 设备状态问候 ----
 
+    private enum class WirelessGreeting { OMIT, FIRST, AFTER_UUID }
+
     /**
      * 设备状态问候：无线可用性、无线会话标识、语言、设备时间、设备名。
      * 一轮一次（[force]=true 才重发，§9j 处置 3）；仅 ID8.5 按盒子次序发送。
      *
-     * **0x4E0D（WirelessCarPlayUpdate，u8=1）不能省**（2026-10-24 对照 cardeck 定谳）：
+     * **MGU 的 0x4E0D（WirelessCarPlayUpdate，u8=1）不能省**（2026-10-24 对照 cardeck 定谳）：
      * 真 iPhone 在 0xAA05 之后会发这条「本机支持无线 CarPlay」的可用性通知；
      * Apple《CarPlay Accessory Interface Specification》§23.2.5.1 明确「配件可用
      * WirelessCarPlayUpdate 得知设备是否具备无线 CarPlay」。hypercar 旧实现漏了这条，
@@ -1714,7 +1758,7 @@ class Iap2SenderSession internal constructor(
      */
     private fun sendDeviceStateGreetings(
         force: Boolean = false,
-        includeWirelessUpdate: Boolean = true,
+        wireless: WirelessGreeting,
         lincolnLegacyBootstrap: Boolean = false,
     ) {
         if (usesId9MinimalBootstrap()) return
@@ -1734,8 +1778,9 @@ class Iap2SenderSession internal constructor(
                 add(Iap2MessageIds.DEVICE_TIME_UPDATE)
             }
             else -> buildList {
-                if (includeWirelessUpdate) add(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE)
+                if (wireless == WirelessGreeting.FIRST) add(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE)
                 add(Iap2MessageIds.DEVICE_UUID_UPDATE)
+                if (wireless == WirelessGreeting.AFTER_UUID) add(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE)
                 add(Iap2MessageIds.DEVICE_LANGUAGE_UPDATE)
                 add(Iap2MessageIds.DEVICE_TIME_UPDATE)
                 add(Iap2MessageIds.DEVICE_INFORMATION_UPDATE)
@@ -1990,6 +2035,7 @@ class Iap2SenderSession internal constructor(
                     // Late identity can be queued by a Wi-Fi/credential wait. Its capability
                     // boundary must precede the following StartHID, not wait for the keepalive pump.
                     val ident = Iap2Messages.parseIdentification(frame.body)
+                    observeEaWirelessSupport(ident)
                     navigation.declareReceiveSupport(ident)
                     subscriptions.identify(ident.model, ident.manufacturer)
                     media.identify(ident.hidComponents)
@@ -2056,6 +2102,7 @@ class Iap2SenderSession internal constructor(
         startSessionFieldsLogged = false
         lastLateStartSessionSignature = null
         greetingsSent = false
+        eaWirelessUpdate = EaWirelessUpdate.STANDARD
         eaProtocols = emptyList()
         eaSessions = Iap2EaSessions()
         lastPokeNanos = 0

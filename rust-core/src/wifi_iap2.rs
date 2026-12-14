@@ -312,15 +312,37 @@ pub fn take_rtsp_end(id: u64) -> bool {
 }
 pub fn is_active(id: u64) -> bool { HANDOFF.lock().id == id }
 pub(crate) fn silent_peer(id: u64) -> bool { HANDOFF.lock().silent_peer(id) }
-/// Serialize replacement of the pin with first ingress and retirement of this RTSP owner.
-pub(crate) fn while_peer_silent<T>(id: u64, commit: impl FnOnce() -> T) -> Option<T> {
-    let state = HANDOFF.lock();
-    state.silent_peer(id).then(commit)
+/// A DETECT restart can keep the same RTSP owner. Bind both the initial proof
+/// and the later pin write to the logical link seen after RECORD.
+#[derive(Clone, Copy)]
+pub(crate) struct PairingLink {
+    pub(crate) id: u64,
+    generation: u64,
 }
-pub(crate) fn while_same_ready<T>(id: u64, proof: TransportReadiness, commit: impl FnOnce() -> T) -> Option<T> {
-    let state = HANDOFF.lock();
-    let current = state.readiness(id)?;
-    (proof.ready && current.ready && proof.generation == current.generation).then(commit)
+
+impl PairingLink {
+    pub(crate) fn capture(id: u64) -> Option<Self> {
+        let view = transport_readiness(id)?;
+        Some(Self { id, generation: view.generation })
+    }
+
+    pub(crate) fn ready(self) -> bool { barrier_reached(self.id, self.generation) }
+
+    pub(crate) async fn wait_ready(self, stop: Arc<Notify>, budget: Duration) -> bool {
+        wait_ready_barrier(
+            || transport_readiness(self.id).is_some_and(|view| view.generation == self.generation),
+            || self.ready(), stop, budget,
+        ).await
+    }
+
+    // Called under the RTSP session lock, after Android proof verification.
+    pub(crate) fn commit<T>(self, silent: bool, write: impl FnOnce() -> T) -> Option<T> {
+        let state = HANDOFF.lock();
+        let view = state.readiness(self.id)?;
+        if view.generation != self.generation || state.rejected || state.tunnel_recovering { return None; }
+        let valid = if silent { state.silent_peer(self.id) } else { view.ready };
+        valid.then(write)
+    }
 }
 pub(crate) fn while_rtsp_live<T>(id: u64, run: impl FnOnce() -> T) -> Option<T> {
     let state = HANDOFF.lock();
@@ -1375,6 +1397,12 @@ pub(crate) mod tests {
     pub(crate) fn reach_handoff_barrier(id: u64) {
         assert!(ready_written(id, 0));
     }
+    pub(crate) fn restart_ready_link(id: u64) {
+        assert!(mark_ready_generation(id, Some(0), false));
+        assert!(!ready_written(id, 0));
+        assert!(ready_written(id, 1));
+        assert!(transport_ready(id));
+    }
     pub(crate) fn receive_first_byte(id: u64) {
         let mut state = HANDOFF.lock();
         assert!(state.silent_peer(id));
@@ -1391,11 +1419,12 @@ pub(crate) mod tests {
         let _lock = OUTPUT_TEST_LOCK.lock();
         set_handoff_session(117);
         assert!(silent_peer(117));
-        assert_eq!(while_peer_silent(117, || 1), Some(1));
+        let link = PairingLink::capture(117).unwrap();
+        assert_eq!(link.commit(true, || 1), Some(1));
         HANDOFF.lock().register_ingress(false, &[0xff]);
-        assert_eq!(while_peer_silent(117, || panic!("late peer")), None::<()>);
+        assert_eq!(link.commit(true, || panic!("late peer")), None::<()>);
         set_handoff_session(118);
-        assert_eq!(while_peer_silent(117, || panic!("old owner")), None::<()>);
+        assert_eq!(link.commit(true, || panic!("old owner")), None::<()>);
         set_handoff_session(0);
     }
 

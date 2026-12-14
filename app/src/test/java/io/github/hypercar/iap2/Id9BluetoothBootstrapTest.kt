@@ -118,6 +118,7 @@ class Id9BluetoothBootstrapTest {
         val extraIdentity: ByteArray = byteArrayOf(),
     ) : Iap2LinkChannel {
         override var peerDataFrames = 0L
+        override val idlePeerDataFrames get() = peerDataFrames.takeIf { queue.isEmpty() }
         var atFallback: () -> Unit = {}
         var releaseWritesAt = 0L
         var retriesQueued = 0
@@ -293,6 +294,49 @@ class Id9BluetoothBootstrapTest {
                 assertTrue(channel.availability().all { it.contentEquals(wireless) })
             }
         }
+    }
+
+    @Test fun portOnlyRetryIsCancelledByEndpointOrCtrlAtFirstWrite() {
+        for (ctrl in listOf(false, true)) {
+            val channel = Channel(replyWithEndpoint = false)
+            var activated = false
+            val sender = availabilitySession(channel, HeadUnitProfiles.AUDI_HCP3) { activated }
+            sender.run(30_000)
+            channel.queue += Iap2Csm.encode(0x4301, Iap2Csm.u32(2, 7000))
+            channel.releaseWritesAt = channel.time + 8_000_000_000L
+            channel.atFallback = {
+                if (ctrl) activated = true else {
+                    channel.peerDataFrames++
+                    channel.queue += startSession()
+                }
+            }
+            channel.closeAtNanos = channel.time + 20_000_000_000L
+            sender.pumpIncomingForever()
+            assertEquals(1, channel.retriesQueued)
+            assertArrayEquals(wireless, channel.availability().single())
+        }
+    }
+
+    @Test fun portOnlyDoesNotRetryWhileLateWifiConfigurationIsQueuedOrFragmented() {
+        val channel = Channel(replyWithEndpoint = false)
+        val sender = availabilitySession(channel, HeadUnitProfiles.VOLKSWAGEN)
+        sender.run(30_000)
+        channel.queue += Iap2Csm.encode(0x4301, Iap2Csm.u32(2, 7000))
+        val wifi = wifiConfiguration()
+        val resume = channel.time + 10_000_000_000L
+        channel.onIdle = {
+            channel.queue += wifi.copyOf(6)
+            channel.onIdle = {
+                if (channel.time >= resume) {
+                    channel.onIdle = {}
+                    channel.queue += wifi.copyOfRange(6, wifi.size)
+                }
+            }
+        }
+        channel.closeAtNanos = resume + 8_000_000_000L
+        sender.pumpIncomingForever()
+        assertEquals(0, channel.retriesQueued)
+        assertArrayEquals(wireless, channel.availability().single())
     }
 
     @Test fun newProtocolSilenceReplacesOnlyTwoScheduledProbesAndKeepsTheFirstPacket() {
@@ -1185,6 +1229,166 @@ class Id9BluetoothBootstrapTest {
         assertEquals(0xaa04, channel.sent.last().messageId)
         assertFalse(channel.sent.any { it.messageId in setOf(0xaa05, 0x4e0d, 0x5702, 0x4300) })
     }
+    // #344, without vehicle identifiers. Protocol numbers are local to the declaration.
+    private fun eaIdentification(
+        wirelessUpdate: Boolean = false,
+        model: String = "Entry Evo",
+        protocol: String = "com.bmw.carplay",
+        legacyWifi: Boolean = false,
+    ): ByteArray {
+        fun ids(vararg values: Int) = values.flatMap { listOf((it ushr 8).toByte(), it.toByte()) }.toByteArray()
+        val sends = ids(0x4c00, 0x4c02, 0x4c03, 0x4c05, 0x4c07, 0x4c08, 0x4c09,
+            0x5000, 0x5002, 0x5003, 0x6800, 0x6802, 0x6803, 0xea02) + if (legacyWifi) ids(0x5703) else ids()
+        val receives = ids(0x4c01, 0x4c04, 0x4e09, 0x4e0a, 0x4e0c, 0x5001, 0x6801, 0xea00, 0xea01) +
+            (if (wirelessUpdate) ids(0x4e0d) else ids()) + if (legacyWifi) ids(0x5702) else ids()
+        return Iap2Csm.encode(0x1d01, Iap2Csm.string(1, model) +
+            Iap2Csm.string(2, if (model == "Entry Evo") "ALPINE Electronics,Inc." else "fixture") +
+            Iap2Csm.param(6, sends) + Iap2Csm.param(7, receives) +
+            Iap2Csm.group(10, Iap2Csm.u8(0, 17), Iap2Csm.string(1, protocol), Iap2Csm.u8(2, 1)))
+    }
+
+    @Test fun eaOnlyDoesNotImplyWirelessSupportEvenDuringWifiRescue() {
+        val keys = java.security.KeyPairGenerator.getInstance("EC").apply { initialize(256) }.generateKeyPair()
+        for (paired in listOf(false, true)) {
+            val channel = Channel(replyWithWifi = false, replyWithEndpoint = false)
+            channel.peerControlVersion = 1
+            channel.onSend = { frame ->
+                when (frame.messageId) {
+                    0x1d00 -> {
+                        channel.queue.clear()
+                        channel.queue += eaIdentification()
+                    }
+                    // Bonded v1 inbound verifies a signed challenge before requesting identification.
+                    0xaa02 -> if (paired) {
+                        val signature = java.security.Signature.getInstance("NONEwithECDSAinP1363Format").run {
+                            initSign(keys.private)
+                            update(Iap2Csm.parseParams(frame.body).single().value)
+                            sign()
+                        }
+                        channel.queue.removeLast()
+                        channel.queue += Iap2Csm.encode(0xaa03, Iap2Csm.param(0, signature))
+                    }
+                }
+            }
+            val logs = mutableListOf<String>()
+            val sender = Iap2SenderSession(channel, { logs += it }, profile = HeadUnitProfiles.BMW_ID6, onEndpoint = {},
+                pairedReceiver = paired, bondedBmwInbound = paired, nanoTime = { channel.time },
+                verifyHardwareCertificate = { keys.public }, verifyAccessory = ::fixtureProof)
+            sender.run(15_000)
+            val ids = channel.sent.map { it.messageId }
+            assertEquals(paired, ids.indexOf(0xaa05) < ids.indexOf(0x1d00))
+            assertTrue(0xaa05 in ids && ids.count { it == 0x4e0c } == 2)
+            assertTrue(ids.none { it == 0xea00 || it == 0x4e0d })
+            assertTrue(0x5702 in ids && 0x4300 in ids)
+            assertTrue(logs.any { "未确认无线 CarPlay 窗口" in it })
+            channel.queue += eaIdentification(true) + eaIdentification(true)
+            channel.closeAtNanos = channel.time + 1_000_000_000L
+            sender.pumpIncomingForever()
+            assertEquals(listOf(0x1d02, 0x4e0d, 0x1d02), channel.sent.drop(ids.size).map { it.messageId })
+        }
+    }
+
+    @Test fun eaGrantWithWifiDuringAuthenticationOrRescueIsSentOnceBeforeKeepalive() {
+        for (profile in listOf(HeadUnitProfiles.BMW_ID6, HeadUnitProfiles.GENERIC)) {
+            for (stage in listOf(0xaa02, 0x5702, 0x4e0c)) {
+                val label = "${profile.id} phase=${stage.toString(16)}"
+                val channel = Channel(replyWithWifi = false, replyWithEndpoint = false)
+                val grant = eaIdentification(wirelessUpdate = true, legacyWifi = true)
+                val malformed = Iap2Csm.encode(0x1d01, Iap2Csm.param(7, byteArrayOf(0x4e, 0x0d, 0)))
+                channel.onSend = { frame ->
+                    if (frame.messageId == 0x1d00) {
+                        channel.queue.clear()
+                        channel.queue += eaIdentification()
+                    }
+                    // The second UUID is the first message of Wi-Fi rescue.
+                    if (frame.messageId == stage && channel.sent.count { it.messageId == stage } ==
+                        (if (stage == 0x4e0c) 2 else 1)) {
+                        channel.queue.addFirst(malformed + grant + grant)
+                    }
+                }
+                val sender = bmwSession(channel, profile)
+                sender.run(15_000)
+                val ids = channel.sent.map { it.messageId }
+                assertEquals(label, 2, ids.count { it == 0x5702 })
+                assertEquals(label, 1, ids.count { it == 0x4e0d })
+                val update = ids.indexOf(0x4e0d)
+                assertTrue(label, update > ids.indexOf(0xaa05) && update < ids.lastIndexOf(0x5702))
+                if (stage == 0xaa02) assertEquals(label, ids.indexOf(0x4e0c) + 1, update)
+                if (stage == 0x4e0c) assertTrue(label, update > ids.lastIndexOf(0x4e0c))
+                channel.closeAtNanos = channel.time + 1_000_000_000L
+                sender.pumpIncomingForever()
+                assertEquals(label, 1, channel.sent.count { it.messageId == 0x4e0d })
+            }
+        }
+    }
+
+    @Test fun eaGrantDoesNotCarryAcrossLinkResetAndNewLinkCanReportAgain() {
+        val channel = Channel(replyWithWifi = false, replyWithEndpoint = false)
+        val grant = eaIdentification(true)
+        channel.onSend = { frame ->
+            when (frame.messageId) {
+                0x1d00 -> {
+                    channel.queue.clear()
+                    channel.queue += eaIdentification()
+                }
+                0x5702 -> if (channel.linkGeneration == 0L) channel.queue += grant + grant
+                0x4e0d -> if (channel.linkGeneration == 0L) channel.linkGeneration++
+            }
+        }
+        val sender = bmwSession(channel, HeadUnitProfiles.BMW_ID6)
+        sender.run(30_000)
+        val ids = channel.sent.map { it.messageId }
+        assertEquals(2, ids.count { it == 0x1d00 })
+        assertEquals(1, ids.count { it == 0x4e0d })
+        assertTrue(ids.indexOf(0x4e0d) < ids.lastIndexOf(0x1d00))
+        channel.queue += grant + grant
+        channel.closeAtNanos = channel.time + 1_000_000_000L
+        sender.pumpIncomingForever()
+        assertEquals(2, channel.sent.count { it.messageId == 0x4e0d })
+    }
+
+    @Test fun eaOnlyUsesCurrentDeclarationOnceRegardlessOfModelOrProtocolName() {
+        for (late in listOf(false, true)) {
+            val channel = Channel(replyWithWifi = false)
+            val supported = eaIdentification(true, "Other", "example.accessory")
+            channel.onSend = {
+                when (it.messageId) {
+                    0x1d00 -> {
+                        channel.queue.clear()
+                        channel.queue += if (late) eaIdentification(false, "Other", "example.accessory") else supported
+                    }
+                    0x5702 -> channel.queue += supported + supported
+                }
+            }
+            bmwSession(channel, if (late) HeadUnitProfiles.BMW_ID6 else HeadUnitProfiles.GENERIC).run(15_000)
+            val ids = channel.sent.map { it.messageId }
+            val update = ids.indexOf(0x4e0d)
+            assertArrayEquals(Iap2Csm.u8(0, 1), channel.sent.single { it.messageId == 0x4e0d }.body)
+            if (late) {
+                assertTrue(update > ids.indexOf(0x5702))
+                assertEquals(0x1d02, ids[update - 1])
+            } else {
+                assertEquals(listOf(0xaa05, 0x4e0c, 0x4e0d), ids.subList(update - 2, update + 1))
+                assertTrue(update < ids.indexOf(0x5702))
+            }
+        }
+    }
+
+    @Test fun nbtEvoWithLegacyWifiStillSendsWirelessUpdateAfterWifiRequest() {
+        val channel = Channel()
+        channel.onSend = {
+            if (it.messageId == 0x1d00) {
+                channel.queue.clear()
+                channel.queue += eaIdentification(model = "NBT Evo", legacyWifi = true)
+            }
+        }
+        assertBluetoothHotspot(channel, HeadUnitProfiles.BMW_ID6)
+        val ids = channel.sent.map { it.messageId }
+        assertEquals(0x4e0d, ids[ids.indexOf(0x5702) + 1])
+        assertEquals(1, ids.count { it == 0x4e0d })
+        assertFalse(0xea00 in ids)
+    }
+
     @Test fun mguAndMotorcycleLegacyWifiUseTheSameBoxGreetings() {
         for (profile in listOf(HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.MOTORCYCLE)) {
             val channel = Channel(legacy = true)

@@ -241,7 +241,7 @@ object HyperCarRepo {
     ): Boolean {
         var confirmedTarget = target
         val transferLosses = wifiLosses
-        val initialRegistration = iap2?.activeRegistration
+        val initialSource = iap2?.activeEndpointSource
         val initialCredentials = freshCredentials()
         return handOffControlSocket(autoConnectChanges, iap2EndpointChanges,
             closeUnclaimed = { runCatching { ParcelFileDescriptor.adoptFd(fd).close() } },
@@ -275,7 +275,7 @@ object HyperCarRepo {
                 val videoGeneration = videoCapabilityGeneration.incrementAndGet()
                 SettingsStore.videoCapabilities.begin(videoGeneration)
                 val receiver = sessionReceiverMac
-                val recovery = receiver?.let { PairingRecoveryAttempt(it, initialCredentials, initialRegistration) }
+                val recovery = receiver?.let { PairingRecoveryAttempt(it, initialCredentials, initialSource) }
                 val bmwId85 = iap2Profile?.id == HeadUnitProfiles.BMW_ID85.id
                 val bluetoothProfileReceiver = if (bmwId85) {
                     receiver?.takeIf { PairingEvidence.receiverKey(it) != null }

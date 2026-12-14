@@ -374,6 +374,7 @@ class Iap2Bluetooth internal constructor(
 
     /** 当前是否有会话在跑（上层诊断用）。 */
     internal val activeRegistration: Long? get() = rfcomm.session.get()?.registration
+    internal val activeEndpointSource get() = rfcomm.session.get()?.endpointSource
     internal val endedRegistration: Long? get() = synchronized(this) {
         previousSession?.takeIf { it.endedByIo && rfcomm.session.get() == null }?.registration
     }
@@ -1606,12 +1607,15 @@ private class RfcommLinkChannel(
     @Volatile private var workerGeneration: Long? = null
     // Endpoint commits can hold the application inbox lock. Keep that lock order
     // independent of the RFCOMM engine lock used by Android socket I/O.
-    private var endpointSource = transport.endpointGeneration()
+    private val endpointSource get() = transport.endpointSource
 
     @Volatile override var linkGeneration = 0L
         private set
     @Volatile override var peerDataFrames = 0L
         private set
+    override val idlePeerDataFrames: Long? get() = synchronized(lock) {
+        peerDataFrames.takeIf { controls.isEmpty() }
+    }
 
     @Volatile
     private var terminated = false
@@ -1636,10 +1640,9 @@ private class RfcommLinkChannel(
         engine.mfiLog = log
         if (lincolnBootstrap) engine.rfcommBootstrapLog = { line -> log("$line link_generation=$linkGeneration") }
         engine.onLinkRestart = { trigger ->
-            endpointSource.retire()
+            transport.restartEndpointSource()
             linkGeneration++
             transport.discardPendingMfiFailure()
-            endpointSource = transport.endpointGeneration()
             log("LINK: $trigger restart; retain RFCOMM, clear old control queue and sequence/window state")
             readyLatch.countDown()
             readyLatch = CountDownLatch(1)

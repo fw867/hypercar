@@ -203,6 +203,7 @@ class Iap2Coordinator(
 
     val isRunning: Boolean get() = bluetooth?.isRunning == true
     internal val activeRegistration: Long? get() = bluetooth?.activeRegistration
+    internal val activeEndpointSource get() = bluetooth?.activeEndpointSource
     internal val endedRegistration: Long? get() = bluetooth?.endedRegistration
     val activePeerAddress: String? get() = bluetooth?.activePeerAddress
     val isSessionActive: Boolean get() = bluetooth?.isSessionActive == true

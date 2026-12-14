@@ -1,36 +1,40 @@
 package io.github.hypercar.session
 
 import io.github.hypercar.iap2.CarPlayEndpoint
+import io.github.hypercar.iap2.Iap2EndpointGeneration
 import io.github.hypercar.net.CarWifiJoinPolicy
 import io.github.hypercar.net.EndpointScope
 import java.security.PublicKey
 
-/** Bind a ctrl-first invitation to the RFCOMM registration already present at handoff. */
+/** A ctrl-first invitation cannot adopt credentials from a later DETECT on the same socket. */
 internal class PairingRecoveryAttempt(
     private val receiver: String,
     private val initial: CarPlayEndpoint?,
-    private val registration: Long?,
+    private val source: Iap2EndpointGeneration?,
 ) {
+    private val registration = source?.rfcommRegistration
     private var recovery = initial?.let { ReceiverKeyRecovery(receiver, it) }
 
     private fun sameLink(active: Long?, peer: String?) =
         registration != null && registration > 0 && registration == active && receiver.equals(peer, true)
 
     fun pending(active: Long?, peer: String?, current: CarPlayEndpoint?): Boolean {
-        if (!sameLink(active, peer)) return false
+        if (!sameLink(active, peer) || source?.canPublish != true) return false
         if (current == null) return recovery == null
         // An authenticated 0x4301 may beat 0x5703 to socket handoff. Use only
         // the existing short proof window, and never follow a different source.
         return !current.legacyWifiConfiguration && !current.matchesLive5703 &&
-            current.sourceGeneration?.rfcommRegistration == registration &&
+            current.sourceGeneration === source &&
             current.canRequestHotspot(current.bluetoothHotspot) && current.replayedWifiConfiguration == null &&
             current.airPlayPort > 0 && current.ipAddresses.isNotEmpty() &&
             (initial == null || initial.sourceGeneration === current.sourceGeneration && initial.matchesHotspotRequest(current))
     }
 
     fun gate(begin: Boolean, active: Long?, peer: String?, current: CarPlayEndpoint): ReceiverKeyRecovery? {
+        if (source?.canPublish != true || current.sourceGeneration !== source ||
+            (initial != null && initial.sourceGeneration !== source)) return null
         recovery?.let { return it }
-        if (!begin || !sameLink(active, peer) || current.sourceGeneration?.rfcommRegistration != registration) return null
+        if (!begin || !sameLink(active, peer)) return null
         return ReceiverKeyRecovery(receiver, current).also { recovery = it }
     }
 }

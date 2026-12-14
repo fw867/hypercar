@@ -36,6 +36,14 @@ internal class RfcommTransport<S : Closeable>(
     fun endpointGeneration() = Iap2EndpointGeneration(registration, pairingRecovery = pairingRecovery,
         publisher = { !endpointPublicationRevoked }, current = { !localStopRequested && firstPairTargetIsCurrent },
         firstPairCurrent = { firstPairTargetIsCurrent })
+    // ctrl may arrive before any endpoint is published. Snapshot the same
+    // logical link as the control reader, even across DETECT on this socket.
+    @Volatile var endpointSource = endpointGeneration()
+        private set
+    fun restartEndpointSource() {
+        endpointSource.retire()
+        endpointSource = endpointGeneration()
+    }
     @Volatile private var firstPairTarget: (() -> Boolean)? = null
     fun bindFirstPairTarget(isCurrent: () -> Boolean) { firstPairTarget = isCurrent }
     val firstPairTargetIsCurrent: Boolean get() = firstPairTarget?.invoke() != false

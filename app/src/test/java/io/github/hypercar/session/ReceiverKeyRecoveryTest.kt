@@ -63,7 +63,7 @@ class ReceiverKeyRecoveryTest {
         val early = endpoint.copy(legacyWifiConfiguration = false, deviceIdentifier = peer,
             ipAddresses = listOf("fe80::1"), airPlayPort = 7000)
         val current = early.copy(legacyWifiConfiguration = true, matchesLive5703 = true)
-        val attempt = PairingRecoveryAttempt(peer, early, 42)
+        val attempt = PairingRecoveryAttempt(peer, early, source)
         assertTrue(attempt.pending(42, peer, early))
         assertFalse(attempt.pending(43, peer, early))
         assertFalse(attempt.pending(42, peer, current))
@@ -79,7 +79,7 @@ class ReceiverKeyRecoveryTest {
     }
 
     @Test fun ctrlFirstWaitsForCredentialsOnlyOnTheOriginalBluetoothRegistration() {
-        val pending = PairingRecoveryAttempt(peer, null, 42)
+        val pending = PairingRecoveryAttempt(peer, null, source)
         assertTrue(pending.pending(42, peer, null))
         assertFalse(pending.pending(43, peer, null))
         assertFalse(pending.pending(42, "AA:BB:CC:DD:EE:02", null))
@@ -103,7 +103,7 @@ class ReceiverKeyRecoveryTest {
         val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.canRequestHotspot(endpoint.bluetoothHotspot) })
         val activation = ProactiveActivation()
         assertTrue(inbox.offer(endpoint))
-        val attempt = PairingRecoveryAttempt(peer, inbox.latestFreshCredentials(), 42)
+        val attempt = PairingRecoveryAttempt(peer, inbox.latestFreshCredentials(), source)
         val gate = checkNotNull(attempt.gate(true, 42, peer, endpoint))
         assertTrue(allow(gate))
         assertTrue(activation.awaitPairingCommit())
@@ -135,6 +135,24 @@ class ReceiverKeyRecoveryTest {
         assertFalse(allow(ReceiverKeyRecovery(peer, endpoint.copy())))
         val deferred = endpoint.copy(sourceGeneration = source.unpublishedRoute())
         assertFalse(allow(ReceiverKeyRecovery(peer, deferred), current = deferred))
+    }
+
+    @Test fun ctrlBeforeCredentialsCannotAdoptLate5703AfterDetectOnTheSameSocket() {
+        val link = RfcommTransport(java.io.Closeable {})
+        val id = link.registration
+        val old = PairingRecoveryAttempt(peer, null, link.endpointSource)
+        val stale = endpoint.copy(sourceGeneration = link.endpointSource.apply { confirmMfi(key) })
+        assertTrue(old.pending(id, peer, null))
+        link.restartEndpointSource()
+        val current = endpoint.copy(sourceGeneration = link.endpointSource.apply { confirmMfi(key) })
+        val next = PairingRecoveryAttempt(peer, null, link.endpointSource)
+        assertFalse(old.pending(id, peer, null))
+        assertNull(old.gate(true, id, peer, current))
+        assertNull(next.gate(true, id, peer, stale))
+        val gate = checkNotNull(next.gate(true, id, peer, current))
+        assertTrue(allow(gate, current = current, registration = id))
+        assertNull(next.gate(false, id, peer, stale))
+        assertTrue(allow(gate, begin = false, current = current, registration = id, wifiId = 2, wifiKey = key))
     }
 
     @Test fun detectionRestartOnSameRfcommCannotStartASecondSetup() {
