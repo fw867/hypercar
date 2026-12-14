@@ -32,6 +32,21 @@ class HeadUnitPickerTest {
             requireAirplayActivation = generic.requireAirplayActivation, pairingHint = generic.pairingHint))
     }
 
+    @Test fun lantondaUsesBluetoothActivationWithoutDroppingAudioProfiles() {
+        val profiles = HeadUnitProfiles.builtin
+        val t113 = HeadUnitPicker.groups(profiles).single { it.id == "brand:lantonda" }.profiles.single()
+        for (name in listOf("联安通达", "NFCK", "LATDSRM", "T113_CP", "T113i_DA")) {
+            assertEquals(name, listOf(t113), HeadUnitPicker.search(profiles, name))
+        }
+        val policy = t113.connectionPolicy()
+        assertTrue(policy.allowOutboundIap2)
+        assertFalse(policy.dropProfilesBeforeIap2)
+        assertTrue(policy.requireAirplayActivation)
+        assertFalse(policy.openEaSessions)
+        assertFalse(policy.sendTransportIdentifier)
+        assertEquals("1280x720", policy.touchDisplay)
+    }
+
     @Test fun cadillacUsesItsOwnBrandAndDialsWithBluetoothProfilesIntact() {
         val profiles = HeadUnitProfiles.builtin
         val cadillac = HeadUnitPicker.groups(profiles).single { it.id == "brand:cadillac" }.profiles.single()

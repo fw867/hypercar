@@ -1,5 +1,7 @@
 package io.github.hypercar.session
 
+import io.github.hypercar.core.LinkState
+import io.github.hypercar.headunit.HeadUnitProfiles
 import org.junit.Assert.*
 import org.junit.Test
 import io.github.hypercar.iap2.RfcommClose
@@ -20,6 +22,21 @@ class WaitingInvitationRetryPolicyTest {
             close!!.close()
         }
         assertEquals(listOf("mark", "restart", "close"), events)
+    }
+
+    @Test fun failedOrIdleT113OnlyRestartsAfterTheJobEndsAndBeforeAnyInvitation() {
+        val id = HeadUnitProfiles.LANTONDA_T113_ID
+        val request = WaitingInvitationRetryPolicy.Request(9, null)
+        for (link in listOf(LinkState.Failed("failed"), LinkState.Idle)) {
+            val stalled = WaitingInvitationRetryPolicy.stalled(id, link, true, false)
+            assertTrue(stalled)
+            assertTrue(request.mayCommit(9, stalled, true, false, false))
+            assertFalse(request.mayCommit(9, stalled, true, false, true))
+            assertFalse(WaitingInvitationRetryPolicy.stalled(id, link, false, false))
+            assertFalse(WaitingInvitationRetryPolicy.stalled(id, link, true, true))
+            assertFalse(WaitingInvitationRetryPolicy.stalled(HeadUnitProfiles.BMW_ID85.id, link, true, false))
+        }
+        assertFalse(WaitingInvitationRetryPolicy.stalled(id, LinkState.Negotiating("wait"), true, false))
     }
 
     @Test fun onlyManualInviteWaitRestarts() {

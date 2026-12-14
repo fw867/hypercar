@@ -187,6 +187,7 @@ object HeadUnitProfiles {
     internal const val TOYOTA_WILDLANDER_ID = "toyota_wildlander"
     internal const val LINCOLN_ID = "lincoln_generic"
     internal const val HONDA_HFT1_ID = "honda_hft1"
+    internal const val LANTONDA_T113_ID = "lantonda_t113"
     internal const val GM_CADILLAC_ID = "gm_cadillac"
     internal const val TOYOTA_WILDLANDER_PAIRING_HINT =
         "车机首次弹出互联选择时，请在 8 秒内点「Apple CarPlay」。超时后可从车机「更多应用 → 手机互联」重新开启。"
@@ -509,10 +510,31 @@ object HeadUnitProfiles {
         ),
     )
 
+    val LANTONDA_T113 = GENERIC.copy(
+        id = LANTONDA_T113_ID,
+        label = "联安通达 T113",
+        model = "NFCK 后装",
+        notes = "通过蓝牙获取热点凭据后等待车机邀请。支持 ColorOS Car+ 画面源。",
+        verified = true,
+        sendCarPlayAvailability = true,
+        openEaSessions = false,
+        sendTransportIdentifier = false,
+        dropProfilesBeforeIap2 = false,
+        allowOutboundIap2 = true,
+        requireAirplayActivation = true,
+        fallbackAirplayPorts = listOf(7000),
+        touchDisplay = "1280x720",
+        pairingHint = "先在系统蓝牙中配对车机，再选择对应的目标设备。使用 ColorOS 手机时可选 Car+ 画面源。断开后点「连接」重新获取热点凭据。",
+        listing = HeadUnitListing(
+            brandId = "lantonda", brandName = "联安通达 Lantonda", platformName = "T113 / NFCK",
+            aliases = listOf("LATDSRM", "T113_CP", "NFCK", "T113i_DA", "联安通达"),
+        ),
+    )
+
     /** 内置档案（出厂就有的，断网也一定在）。宝马排第一：它是默认档案。 */
     val builtin: List<HeadUnitProfile> =
         listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, WIRELESS_BOX, MOTORCYCLE, WINPLAY, AUDI_MIB3, VOLKSWAGEN,
-            CITROEN, CITROEN_VISTEON, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1, GM_CADILLAC)
+            CITROEN, CITROEN_VISTEON, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1, GM_CADILLAC, LANTONDA_T113)
 
     /**
      * 全部可用档案 = 内置 + 远程（GitHub 下发的 `profiles/headunits.json`）。

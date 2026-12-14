@@ -1,9 +1,16 @@
 package io.github.hypercar.session
 
+import io.github.hypercar.core.LinkState
+import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.iap2.RfcommClose
 
 /** Manual retry may restart an invite-wait round; ACL flaps only rediscover, never pause. */
 internal object WaitingInvitationRetryPolicy {
+    // Idle and Failed can still describe the previous round while a new job starts.
+    fun stalled(profileId: String?, link: LinkState, jobFinished: Boolean, hasTransport: Boolean): Boolean =
+        profileId == HeadUnitProfiles.LANTONDA_T113_ID && jobFinished && !hasTransport &&
+            (link is LinkState.Failed || link is LinkState.Idle)
+
     fun shouldSoftRestart(
         manual: Boolean,
         awaitingInvitation: Boolean,
