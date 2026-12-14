@@ -52,6 +52,12 @@ internal object SpecifierJoinFailure {
 
     fun reported(stage: String?): String? = frameworkFailure(stage)?.message
 
+    // Only a submitted request can reach this path. An opaque onUnavailable is not proof of refusal.
+    fun waitStage(frameworkStage: String?, wifiEnabled: Boolean, unavailable: Boolean): String? = when {
+        !wifiEnabled || frameworkStage == "user_reject" -> null
+        else -> frameworkFailure(frameworkStage)?.code ?: if (unavailable) "unavailable" else "timeout"
+    }
+
     fun describeDirected(frameworkStage: String?, hintSuperseded: Boolean, hintExpired: Boolean): String = when {
         hintSuperseded -> "现场热点信道已更新"
         else -> frameworkFailure(frameworkStage)?.message

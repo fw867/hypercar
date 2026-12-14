@@ -33,6 +33,12 @@ interface Iap2LinkChannel {
         awaitAck: Boolean = true,
     ): Boolean
 
+    /** Unread control bytes immediately before request admission, or null if rejected. */
+    fun sendRequestAtBoundary(bytes: ByteArray, awaitAck: Boolean, mfi: Boolean): Long? {
+        val sent = if (mfi) sendMfiControl(bytes, awaitAck) else sendControl(bytes, awaitAck)
+        return if (sent) 0L else null
+    }
+
     fun sendHudControl(bytes: ByteArray, awaitAck: Boolean, messageId: Int): Boolean =
         sendControl(bytes, awaitAck)
 
@@ -162,6 +168,36 @@ class Iap2SenderSession internal constructor(
 ) {
     internal val deviceUuidLink = Iap2DeviceUuid.link()
     private var parser = Iap2Csm.Parser()
+    private inner class VisteonV1Replies {
+        // Before a request is sent no frame can be its reply. Offsets count from this link's first byte.
+        private var challengeStart = Long.MAX_VALUE
+        private var identificationStart = Long.MAX_VALUE
+
+        fun sendRequest(part: ByteArray, awaitAck: Boolean, challenge: Boolean): Boolean {
+            // Include unread RFCOMM payloads but never a reply queued by the send itself.
+            val pending = channel.sendRequestAtBoundary(part, awaitAck, challenge) ?: return false
+            val boundary = parser.receivedBytes + pending
+            if (challenge) challengeStart = boundary else identificationStart = boundary
+            return true
+        }
+
+        fun arrivedEarly(id: Int, offset: Long) = when (id) {
+            Iap2MessageIds.MFI_RESPONSE -> offset < challengeStart
+            Iap2MessageIds.IDENTIFICATION_INFORMATION -> offset < identificationStart
+            else -> false
+        }
+    }
+    private var visteonReplies: VisteonV1Replies? = null
+    // Retain only the last submitted challenge on this RFCOMM socket, solely to discard late proofs.
+    private class VisteonChallenge(private val key: PublicKey, private val challenge: ByteArray) {
+        fun matches(body: ByteArray): Boolean = try {
+            Mfi3AccessoryVerifier.verifyResponse(key, challenge, body)
+            true
+        } catch (_: IOException) {
+            false
+        }
+    }
+    private var lastVisteonChallenge: VisteonChallenge? = null
     private var pendingHudStopOffset: Long? = null
     private var pendingHudStopDeadline = 0L
     private var pendingStatusStopOffset: Long? = null
@@ -347,11 +383,27 @@ class Iap2SenderSession internal constructor(
             bondedBmwInbound && pairedReceiver && profile.protocolProfileId.startsWith("bmw_")
         // Keep the previous fallback for profiles that only borrow the MGU protocol.
         val needsIdentification = pairedReceiver && profile.protocolProfileId == "bmw_id85"
-        val authFirst = channel.peerControlVersion == 1 && (verifyEarly || restarting && !needsIdentification)
+        // #332 Crony v1 waits for verified MFi before it will answer StartIdentification.
+        val visteon = profile.id == HeadUnitProfiles.CITROEN_VISTEON_ID
+        val authFirst = channel.peerControlVersion == 1 && (visteon || verifyEarly || restarting && !needsIdentification)
+        if (!restarting || !visteon || !authFirst) lastVisteonChallenge = null
         if (authFirst) {
             enterPhase("MFI_EXCHANGE")
-            if (verifyEarly) authenticateBmwV1(null, deadline)
-            else authenticateCompatibility(null, receiverAddress.orEmpty(), deadline)
+            when {
+                visteon -> {
+                    log("VISTEON-AUTH: control v1 order=authentication-first")
+                    visteonReplies = VisteonV1Replies()
+                    try {
+                        authenticateVerifiedAccessory(null, deadline, "VISTEON-AUTH")
+                    } catch (error: IOException) {
+                        // A peer rejection belongs to the link that supplied it, even if DETECT raced it.
+                        if (error !is InterruptedIOException) ensureCurrentLink()
+                        throw error
+                    }
+                }
+                verifyEarly -> authenticateBmwV1(null, deadline)
+                else -> authenticateCompatibility(null, receiverAddress.orEmpty(), deadline)
+            }
             if (confirmsCredentialIdentification || profile.id == HeadUnitProfiles.BMW_ID85.id) {
                 drainReadBmwFrames(::deferBmwIdentification)
                 // These updates arrived before START_IDENTIFICATION. Acknowledge them after
@@ -366,7 +418,7 @@ class Iap2SenderSession internal constructor(
         enterPhase("IDENTIFICATION")
         send(Iap2MessageIds.START_IDENTIFICATION)
         val id85Identification = profile.id == HeadUnitProfiles.BMW_ID85.id
-        val requireWellFormedIdentification = id85Identification || confirmsCredentialIdentification
+        val requireWellFormedIdentification = id85Identification || confirmsCredentialIdentification || (visteon && authFirst)
         var identFrame: Iap2Csm.Frame
         var initialIdentity: Iap2Messages.Identification
         while (true) {
@@ -376,9 +428,13 @@ class Iap2SenderSession internal constructor(
             val label = if (id85Identification) "MGU-REENTRY:" else "iap2 ${profile.id}:"
             log("$label ignored invalid initial identification bytes=${identFrame.body.size}")
         }
+        if (visteonReplies != null) {
+            ensureCurrentLink()
+            visteonReplies = null
+        }
         rememberAppsAuthenticationPolicy(initialIdentity)
-        if (authFirst) log("MGU-AUTH: v1 identification ordinaryApps=${isBmwAppsOnly(initialIdentity)} wirelessCarPlay=${isCarPlayProfileB(initialIdentity)}")
-        authenticatedAppsV1Early = authFirst
+        authenticatedAppsV1Early = authFirst && !visteon
+        if (authenticatedAppsV1Early) log("MGU-AUTH: v1 identification ordinaryApps=${isBmwAppsOnly(initialIdentity)} wirelessCarPlay=${isCarPlayProfileB(initialIdentity)}")
         applyIdentification(initialIdentity)
         logIdentification(initialIdentity, identFrame)
         logWirelessCarPlayProfile(initialIdentity)
@@ -393,7 +449,7 @@ class Iap2SenderSession internal constructor(
                     authenticateBmwV1(initialIdentity, deadline)
                 usesVerifiedBmwClassicV2(initialIdentity) -> {
                     log("MGU-AUTH: BMW Classic CarPlay v2 order=identification-first")
-                    authenticateVerifiedBmwAccessory(initialIdentity, deadline)
+                    authenticateVerifiedAccessory(initialIdentity, deadline)
                 }
                 else -> authenticateCompatibility(initialIdentity, identityText, deadline)
             }
@@ -435,7 +491,7 @@ class Iap2SenderSession internal constructor(
         val declaresReceiveWifi = ident.declaresReceive(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
         val declaresSendWifi = ident.declaresSend(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION)
         val returningMgu = usesMguReentry(ident)
-        if (isBmwAppsOnly(ident) && (authFirst || returningMgu) && !profile.abortWhenCarPlayWindowClosed) {
+        if (isBmwAppsOnly(ident) && (authenticatedAppsV1Early || returningMgu) && !profile.abortWhenCarPlayWindowClosed) {
             enterPhase("WAIT_CARPLAY_WINDOW")
             log("MGU-REENTRY: BMW Apps window; keep RFCOMM for subscriptions, new identification or invitation")
             return endpointOf(null, null)
@@ -507,7 +563,7 @@ class Iap2SenderSession internal constructor(
 
         val wifiIdentity = checkNotNull(peerIdentification)
         fun waitsForCarPlayWindow() = peerIdentification?.let {
-            isBmwAppsOnly(it) && (authFirst || usesMguReentry(it)) && !profile.abortWhenCarPlayWindowClosed
+            isBmwAppsOnly(it) && (authenticatedAppsV1Early || usesMguReentry(it)) && !profile.abortWhenCarPlayWindowClosed
         } == true
         if (wifiIdentity !== ident && waitsForCarPlayWindow()) {
             enterPhase("WAIT_CARPLAY_WINDOW")
@@ -1359,44 +1415,62 @@ class Iap2SenderSession internal constructor(
 
     private fun authenticateBmwV1(ident: Iap2Messages.Identification?, deadline: Long) {
         log("MGU-AUTH: BMW control v1 order=${if (ident == null) "authentication-first" else "identification-first"}")
-        authenticateVerifiedBmwAccessory(ident, deadline)
+        authenticateVerifiedAccessory(ident, deadline)
     }
 
-    private fun authenticateVerifiedBmwAccessory(ident: Iap2Messages.Identification?, deadline: Long) {
+    private fun authenticateVerifiedAccessory(ident: Iap2Messages.Identification?, deadline: Long, tag: String = "MGU-AUTH") {
         val certificate = requestCertificate(ident, deadline)
         val certificateFields = certificateDiagnostic(certificate)
         val key = try {
             verifyHardwareCertificate(certificate.frame.body)
         } catch (error: IOException) {
-            log("MGU-AUTH: AA01 ${Mfi3AccessoryVerifier.failureFields(error, "certificate_parameter")} result=rejected $certificateFields")
+            log("$tag: AA01 ${Mfi3AccessoryVerifier.failureFields(error, "certificate_parameter")} result=rejected $certificateFields")
             rejectMfi(error)
         }
         val challenge = ByteArray(Mfi3AccessoryVerifier.challengeSize(key)).also(random::nextBytes)
         val algorithm = Mfi3AccessoryVerifier.signatureAlgorithm(key)
-        log("MGU-AUTH: certificate-chain=verified key=${key.algorithm} algorithm=$algorithm challengeBytes=${challenge.size} $certificateFields")
+        log("$tag: certificate-chain=verified key=${key.algorithm} algorithm=$algorithm challengeBytes=${challenge.size} $certificateFields")
         val started = System.nanoTime()
         send(Iap2MessageIds.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge))
-        val response = expectAnyOrNull(setOf(Iap2MessageIds.MFI_RESPONSE, Iap2MessageIds.MFI_AUTHENTICATION_FAILED),
-            rescueDeadline(deadline, if (key is RSAPublicKey) 6_000L else 3_000L))
-        val elapsed = (System.nanoTime() - started) / 1_000_000L
-        if (response == null) {
-            log("MGU-AUTH: AA03 result=timeout elapsedSinceSubmitMs=$elapsed")
-            rejectMfi(IOException("MFi 挑战应答超时"))
+        val previous = lastVisteonChallenge
+        if (visteonReplies != null) lastVisteonChallenge = VisteonChallenge(key, challenge)
+        val replyDeadline = rescueDeadline(deadline, if (key is RSAPublicKey) 6_000L else 3_000L)
+        val replyIds = setOf(Iap2MessageIds.MFI_RESPONSE, Iap2MessageIds.MFI_AUTHENTICATION_FAILED)
+        var deferredRejection = false
+        while (true) {
+            val response = expectAnyOrNull(replyIds, replyDeadline)
+            val elapsed = (System.nanoTime() - started) / 1_000_000L
+            if (response == null && !deferredRejection) {
+                log("$tag: AA03 result=timeout elapsedSinceSubmitMs=$elapsed")
+                rejectMfi(IOException("MFi 挑战应答超时"))
+            }
+            if (response == null || response.messageId == Iap2MessageIds.MFI_AUTHENTICATION_FAILED) {
+                // An empty AA04 cannot identify its challenge. Only a fresh proof may supersede it.
+                if (previous != null && response != null && response.body.isEmpty()) {
+                    if (!deferredRejection) log("$tag: AA04 after restart, waiting for current proof")
+                    deferredRejection = true
+                    continue
+                }
+                log("$tag: AA04 peer_rejected elapsedSinceSubmitMs=$elapsed")
+                throw IOException("$tag: 对端报告认证失败")
+            }
+            val signatureFields = Mfi3AccessoryVerifier.responseFields(response.body, Mfi3AccessoryVerifier.signatureSize(key))
+            try {
+                Mfi3AccessoryVerifier.verifyResponse(key, challenge, response.body)
+            } catch (error: IOException) {
+                if (previous?.matches(response.body) == true) {
+                    log("$tag: ignored AA03 verified against the previous challenge")
+                    continue
+                }
+                log("$tag: AA03 ${Mfi3AccessoryVerifier.failureFields(error, "challenge_signature")} result=rejected $signatureFields elapsedSinceSubmitMs=$elapsed")
+                rejectMfi(error)
+            }
+            ensureCurrentLink()
+            endpointGeneration.confirmMfi(key)
+            log("$tag: AA03 signature=verified $signatureFields elapsedSinceSubmitMs=$elapsed")
+            send(Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED)
+            return
         }
-        if (response.messageId == Iap2MessageIds.MFI_AUTHENTICATION_FAILED) {
-            log("MGU-AUTH: AA04 peer_rejected elapsedSinceSubmitMs=$elapsed")
-            throw IOException("MGU-AUTH: 对端报告认证失败")
-        }
-        val signatureFields = Mfi3AccessoryVerifier.responseFields(response.body, Mfi3AccessoryVerifier.signatureSize(key))
-        try {
-            Mfi3AccessoryVerifier.verifyResponse(key, challenge, response.body)
-        } catch (error: IOException) {
-            log("MGU-AUTH: AA03 ${Mfi3AccessoryVerifier.failureFields(error, "challenge_signature")} result=rejected $signatureFields elapsedSinceSubmitMs=$elapsed")
-            rejectMfi(error)
-        }
-        endpointGeneration.confirmMfi(key)
-        log("MGU-AUTH: AA03 signature=verified $signatureFields elapsedSinceSubmitMs=$elapsed")
-        send(Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED)
     }
 
     private fun authenticateCompatibility(ident: Iap2Messages.Identification?, identityText: String, deadline: Long) {
@@ -1483,13 +1557,22 @@ class Iap2SenderSession internal constructor(
         else send(Iap2MessageIds.MFI_REQUEST_CERTIFICATE)
         var followedSerial = false
         var serial: ByteArray? = null
+        var deferredRejection = false
         while (true) {
             val frame = expectAnyOrNull(setOf(Iap2MessageIds.MFI_CERTIFICATE,
                 Iap2MessageIds.ACCESSORY_AUTHENTICATION_SERIAL_NUMBER,
                 Iap2MessageIds.MFI_AUTHENTICATION_FAILED, Iap2MessageIds.IDENTIFICATION_REJECTED), deadline)
-                ?: throw IOException("等待 MFi 证书超时")
+                ?: throw IOException(if (deferredRejection) "MFi 证书阶段被拒 id=0xaa04" else "等待 MFi 证书超时")
             when (frame.messageId) {
                 Iap2MessageIds.MFI_CERTIFICATE -> return CertificateExchange(frame, serial)
+                Iap2MessageIds.MFI_AUTHENTICATION_FAILED -> {
+                    // A reset can deliver the previous challenge's empty AA04 before AA01.
+                    // Keep the original deadline and still require a new certificate and proof.
+                    if (visteonReplies == null || lastVisteonChallenge == null || frame.body.isNotEmpty())
+                        throw IOException("MFi 证书阶段被拒 id=0xaa04")
+                    if (!deferredRejection) log("VISTEON-AUTH: AA04 after restart, waiting for current certificate")
+                    deferredRejection = true
+                }
                 Iap2MessageIds.ACCESSORY_AUTHENTICATION_SERIAL_NUMBER -> {
                     val received=MfiCertificateCache.serial(frame.body) ?: throw IOException("MFi 序列号缺少完整参数")
                     if (serial!=null && !serial.contentEquals(received)) throw IOException("MFi 证书交换期间序列号改变")
@@ -1643,9 +1726,12 @@ class Iap2SenderSession internal constructor(
         while (offset < frame.size) {
             val end = minOf(offset + limit, frame.size)
             val part = frame.copyOfRange(offset, end)
+            val replies = if (end == frame.size) visteonReplies else null
             val sent = when (messageId) {
                 Iap2MessageIds.MFI_REQUEST_CHALLENGE ->
-                    channel.sendMfiControl(part, awaitAck)
+                    replies?.sendRequest(part, awaitAck, challenge = true) ?: channel.sendMfiControl(part, awaitAck)
+                Iap2MessageIds.START_IDENTIFICATION ->
+                    replies?.sendRequest(part, awaitAck, challenge = false) ?: channel.sendControl(part, awaitAck)
                 Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED -> channel.sendMfiResult(part, awaitAck)
                 0x5201, 0x5202, 0x5204 -> channel.sendHudControl(part, awaitAck, messageId)
                 else -> channel.sendControl(part, awaitAck)
@@ -1856,8 +1942,11 @@ class Iap2SenderSession internal constructor(
                 continue
             }
             if (bytes.isEmpty()) throw LinkRestart()
-            val frames = parser.offer(bytes)
-            for (frame in frames) {
+            parser.offerWithOffsets(bytes) { frame, offset ->
+                if (visteonReplies?.arrivedEarly(frame.messageId, offset) == true) {
+                    log("VISTEON-AUTH: ignored 0x${frame.messageId.toString(16)} started before request")
+                    return@offerWithOffsets
+                }
                 if (tracedReceivedFrames++ < 192) {
                     log("RX phase=$phaseName id=0x${frame.messageId.toString(16)} bytes=${frame.body.size}（不记录凭据/签名内容）")
                 } else if (tracedReceivedFrames == 193) {
@@ -1870,6 +1959,7 @@ class Iap2SenderSession internal constructor(
 
     private fun resetBusinessLink() {
         parser = Iap2Csm.Parser()
+        visteonReplies = null
         pendingHudStopOffset = null
         pendingHudStopDeadline = 0L
         pendingStatusStopOffset = null

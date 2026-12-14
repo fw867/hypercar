@@ -3,6 +3,7 @@ package io.github.hypercar.net
 /** Atomic request ownership and association delivery, independent of mutable network capabilities. */
 internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Long = 0) {
     private var callback: O? = null
+    private var unavailableSignal: java.util.concurrent.atomic.AtomicBoolean? = null
     private var association: N? = null
     private var finished = false
     private var delivery = 0L
@@ -36,16 +37,24 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
         return true
     }
     @Synchronized fun owner(): O? = callback
+    /** Register before requestNetwork. A later registration never resets this callback's signal. */
+    @Synchronized fun watchUnavailable(): () -> Boolean {
+        check(callback != null && unavailableSignal == null)
+        val signal = java.util.concurrent.atomic.AtomicBoolean()
+        unavailableSignal = signal
+        return signal::get
+    }
     @Synchronized fun network(): N? = association
     @Synchronized fun owns(network: N): Boolean = callback != null && association == network
     @Synchronized fun available(owner: O, network: N): Boolean {
-        if (callback !== owner) return false
+        if (callback !== owner || unavailableSignal?.get() == true) return false
         delivery++
         association = network
         return true
     }
     @Synchronized fun unavailable(owner: O): Boolean {
-        return callback === owner && association == null
+        if (callback !== owner || association != null) return false
+        return unavailableSignal?.compareAndSet(false, true) ?: true
     }
     @Synchronized fun adopt(network: N, nextAttempt: Long, claimLease: () -> Boolean): Boolean {
         if (!owns(network) || !claimLease()) return false
@@ -79,6 +88,7 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
     @Synchronized fun release(): O? {
         val previous = callback
         callback = null
+        unavailableSignal = null
         association = null
         monitoredLosses.clear()
         return previous

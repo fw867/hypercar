@@ -6,6 +6,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
+    @Test fun receiverThemeOnlyTargetsXiaomiAndTheSystemCarLifeEngine() {
+        assertTrue(CarLifeSourcePolicy.receiverTheme("carwith", CarWithSourceProvider.Xiaomi))
+        assertTrue(CarLifeSourcePolicy.receiverTheme("system_carlife", null))
+        assertFalse(CarLifeSourcePolicy.receiverTheme("carwith", CarWithSourceProvider.Oppo))
+        assertFalse(CarLifeSourcePolicy.receiverTheme("carwith", null))
+        assertFalse(CarLifeSourcePolicy.receiverTheme("car_ui", CarWithSourceProvider.Xiaomi))
+    }
+
     @Test fun mapNeedsTheSelectedSourceItsOwnSettingAndShizuku() {
         val vendor = CarWithSourceProvider.Xiaomi
         val pkg = "com.baidu.carlife.vivo"

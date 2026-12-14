@@ -872,6 +872,9 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
     log::info!(target: "carwith_probe", "CMD TX written id=0x{CMD_HU_PROTOCOL_VERSION:x}");
     let mut buf=Vec::new(); let mut chunk=[0;4096];
     let mut display_updates = requested.subscribe();
+    // Each new CMD socket needs the current value once, even if the source survived the dial.
+    let mut theme = cfg.theme.as_ref().map(super::theme::ThemeSource::subscribe);
+    let mut sent_theme = None;
     let mut next_reset = tokio::time::Instant::now();
     #[cfg(test)]
     { state.lock().probe_reset = Some(reset_request.clone()); }
@@ -956,7 +959,22 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
         let gps = cfg.vehicle_gps.as_ref().filter(|_| state.lock().vehicle_gps_ready());
         let feature_deadline = state.lock().feature_timeout();
         let voice_deadline = state.lock().voice_lease;
+        let theme_ready = started && theme.is_some() && state.lock().navigation_ready();
         let read = tokio::select! {
+            _ = async { theme.as_mut().unwrap().changed().await }, if theme_ready => {
+                // The config holds the sender. Coalesce changes while START or a previous write was pending.
+                let mode = *theme.as_mut().unwrap().borrow_and_update();
+                let Some(night) = mode.night else { continue };
+                if sent_theme == Some((mode.epoch, night)) { continue; }
+                // CarlifeThemeChange.themeModes is a required int32, including explicit LIGHT=0.
+                let wire = state.lock().encrypt(&[8, u8::from(night)])?;
+                if !send_cmd(&mut wr, super::theme::HU_THEME_CHANGE, &wire).await {
+                    return Err("CarLife theme write failed".into());
+                }
+                sent_theme = Some((mode.epoch, night));
+                emit_log(&format!("CARLIFE-THEME: TX 0x18078 night={night} dialect={:?}", cfg.dialect));
+                continue;
+            }
             _ = reconfigure_request.notified(), if system_plain => {
                 let display=*requested.borrow();
                 let mut epoch_cfg=cfg.clone();epoch_cfg.fps=display.effective_fps(cfg.fps);
@@ -1472,7 +1490,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1),writer).await.unwrap().unwrap();
     }
     use tokio::net::TcpListener;
-    fn cfg()->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:60,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,bt_address:"00:11:22:33:44:55".into(),bt_name:"HyperCar".into()}}
+    fn cfg()->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:60,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,theme:None,bt_address:"00:11:22:33:44:55".into(),bt_name:"HyperCar".into()}}
 
     #[test]
     fn vehicle_gps_requires_this_command_sessions_gps_subscription_and_encryption() {
@@ -1709,6 +1727,19 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(2), test).await;
         stop.cancel();
         assert!(matches!(result, Ok(true)), "the dead CarWith round did not close navigation audio");
+    }
+
+    #[tokio::test]
+    async fn independent_test_listeners_do_not_wait_for_another_port_group() {
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (hub, events) = CarLifeHub::connect_to_ports(cfg(), "127.0.0.1".into(), [port; 7],
+                Arc::new(DialStop::default()), None, |_| {}).unwrap();
+            let connection = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
+            sessions.push((hub, events, listener, connection));
+        }
     }
 
     #[tokio::test]
@@ -2459,6 +2490,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn receiver_theme_cmd_waits_for_start_deduplicates_and_replays_on_reconnect() {
+        use crate::carlife::theme::ThemeSource;
+        for dialect in [CarLifeDialect::CarWithEncrypted41, CarLifeDialect::SystemPlain30, CarLifeDialect::SystemPlain32] {
+            let source = ThemeSource::default();
+            let panel = source.attach();
+            panel.legacy(false);
+            for round in 0..2 {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                let (mut phone, _) = listener.accept().await.unwrap();
+                let mut config = cfg();
+                config.dialect = dialect;
+                config.theme = Some(source.clone());
+                let state = microphone_test_session();
+                {
+                    let mut s = state.lock();
+                    s.dialect = dialect;
+                    s.started = false;
+                    s.matched = true;
+                    s.features_sent = true;
+                    s.info = Some(Default::default());
+                    s.init_sent = true;
+                    if dialect.is_system_plain() { s.seed = None; }
+                }
+                let (events, _rx) = mpsc::unbounded_channel();
+                let task = tokio::spawn(run(stream, events, Arc::new(Mutex::new((1280,720))),
+                    DisplayRequest::new(Default::default()), config, state.clone(), Arc::new(Notify::new()), true));
+                assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
+                if round == 0 { panel.ui(true); }
+                let init = state.lock().encrypt(&proto_encoder_info_payload(1280, 720, 30)).unwrap();
+                phone.write_all(&build_cmd_frame(CMD_VIDEO_ENCODER_INIT_DONE, &init)).await.unwrap();
+                assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_VIDEO_ENCODER_START);
+                for (index, night) in [true, false, true].into_iter().enumerate() {
+                    if index > 0 { panel.ui(night); }
+                    let (id, wire) = tokio::time::timeout(Duration::from_secs(1), late_display_frame(&mut phone))
+                        .await.expect("missing theme command").unwrap();
+                    assert_eq!(id, 0x18078);
+                    assert_eq!(wire.len(), if dialect.is_system_plain() { 2 } else { 16 });
+                    assert_eq!(state.lock().decrypt(&wire).unwrap(), [8, u8::from(night)]);
+                    panel.ui(night);
+                    panel.legacy(!night);
+                }
+                assert!(tokio::time::timeout(Duration::from_millis(40), late_display_frame(&mut phone)).await.is_err());
+                drop(phone);
+                assert!(task.await.unwrap().is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn desktop_click_reaches_live_source_and_preserves_cmd_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
@@ -2769,7 +2850,7 @@ mod navigation_tests {
 #[cfg(test)]
 mod navigation_subscription_tests {
     use super::*;
-    fn config(enabled:bool)->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:enabled,microphone:None,vehicle_gps:None,bt_address:String::new(),bt_name:String::new()}}
+    fn config(enabled:bool)->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:enabled,microphone:None,vehicle_gps:None,theme:None,bt_address:String::new(),bt_name:String::new()}}
     fn ready()->Session {let mut s=Session::default();s.proof_ok=true;s.admitted=true;s.ready=true;s.init_sent=true;s}
     #[test] fn capability_query_ack_then_start_only_once() {
         let mut s=ready();let c=config(true);
@@ -2797,7 +2878,7 @@ mod system_plain_tests {
     use super::*;
     fn cfg() -> CarLifeConfig {
         CarLifeConfig { dialect: CarLifeDialect::SystemPlain30, manufacturer: "BMW".into(), model: "ID8.5".into(),
-            width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:true,microphone:None,vehicle_gps:None,
+            width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:true,microphone:None,vehicle_gps:None,theme:None,
             bt_address:"00:11:22:33:44:55".into(),bt_name:"Actual receiver".into() }
     }
 

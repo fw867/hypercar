@@ -13,6 +13,11 @@ pub(crate) struct ResourceStream {
     auto_retry_revision: Option<u64>,
 }
 
+fn hid_input_mode(id: &Value) -> Vec<u8> {
+    bplist::encode(&Value::dict(vec![("type", Value::str("hidSetInputMode")),
+        ("params", Value::dict(vec![("hidInputMode", Value::int(0)), ("uuid", id.clone())]))]))
+}
+
 impl ScreenSession {
     pub(crate) fn on_main_keyframe_request(&self, modes: &Mutex<Modes>, received: std::time::Instant) {
         if !self.params.m2pro_bluetooth_handoff || !self.session_is_live() { return; }
@@ -88,7 +93,8 @@ impl ScreenSession {
     pub async fn bootstrap_before_record_with<T,F>(&self, modes: &Arc<Mutex<Modes>>, prepare: F) -> Result<T,String>
         where F: std::future::Future<Output=Result<T,String>> {
         let mut state = self.resource_state.lock().await;
-        let label = if self.params.nbt_audio_first { "NBT" } else if self.params.id9_screen_bootstrap { "ID9" } else { "MBUX" };
+        let label = if self.params.is_wireless_box() { "WIRELESS-BOX" } else if self.params.nbt_audio_first { "NBT" }
+            else if self.params.id9_screen_bootstrap { "ID9" } else { "MBUX" };
         let (screen_revision, mut revision, mut owned, declaration) = {
             let m = modes.lock();
             (m.screen_generation(), m.screen_grant_generation(), m.screen_owned(), m.declaration())
@@ -108,13 +114,12 @@ impl ScreenSession {
             };
             let response = self.control.request("POST", "/command", &claim,
                 "application/x-apple-binary-plist", &[], Duration::from_secs(5)).await?;
-            crate::resource_trace::validate_ack("ID9 SCREEN_CLAIM", &response)?;
+            crate::resource_trace::validate_ack(&format!("{label} SCREEN_CLAIM"), &response)?;
             if let Some(event) = &self.bootstrap_event {
                 for id in &self.bootstrap_hids {
-                    let body = bplist::encode(&Value::dict(vec![("type",Value::str("hidSetInputMode")),
-                        ("params",Value::dict(vec![("hidInputMode",Value::int(0)),("uuid",id.clone())]))]));
+                    let body = hid_input_mode(id);
                     event.post_fire_and_forget("/command", &body, "application/x-apple-binary-plist").await?;
-                    crate::emit_log("ID9: HID input mode initialized on event channel");
+                    crate::emit_log(&format!("{label}: HID input mode initialized on event channel"));
                 }
             }
         }
@@ -130,6 +135,38 @@ impl ScreenSession {
                 }
             }
         } else { None };
+        // #340 also arms the advertised HID devices over control after video TCP opens.
+        // Keep one shared deadline so an event-only adapter cannot stall RECORD per device.
+        if sender.is_some() && self.params.is_wireless_box() {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+            let mut replies = Vec::new();
+            for id in &self.bootstrap_hids {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() { break; }
+                match self.control.post_box_hid(&hid_input_mode(id), remaining, &|write| {
+                    let grant = modes.lock();
+                    (grant.can_restore_screen(revision) && tokio::time::Instant::now() < deadline).then(write)
+                }).await {
+                    Ok(Some(reply)) => replies.push((id, reply)),
+                    Ok(None) => crate::emit_log(&format!("WIRELESS-BOX: control HID id={id:?} skipped before write")),
+                    Err(error) => {
+                        // A partial encrypted write retires the channel. Never put RECORD on it.
+                        if self.control.is_closed() {
+                            drop(sender);
+                            let _ = self.release_resource_stream(&mut state).await;
+                            return Err(error.to_string());
+                        }
+                        crate::emit_log(&format!("WIRELESS-BOX: control HID unavailable ({error}), keeping event initialization"));
+                        break;
+                    }
+                }
+            }
+            for (id, reply) in replies {
+                let status = tokio::time::timeout_at(deadline, reply.wait_for_reply()).await
+                    .ok().flatten().map(|response| response.status());
+                crate::emit_log(&format!("WIRELESS-BOX: hidSetInputMode control id={id:?} status={status:?}"));
+            }
+        }
         let prepared = match prepare.await {
             Ok(value) => value,
             Err(error) => {
@@ -380,7 +417,7 @@ pub(crate) mod tests {
                 head_unit_profile:if mbux { "mercedes_mbux" } else { "bmw_id85" }.into(),
                 bmw_box_bootstrap:!mbux,skip_bluetooth_handoff:false,cadillac_bluetooth_handoff:false,m2pro_bluetooth_handoff:false,m2pro_can_learn:false,denso_outback_hint:false,mbux_screen_bootstrap:mbux,id9_screen_bootstrap:false,nbt_audio_first:false,mbux_media_compat:false,desktop_receiver:false,width:1920,height:720,touch_display:None,touch_rect:None,
                 encoder_size:Arc::new(Mutex::new((1920,720))),touch_size:Arc::new(Mutex::new((1920,720))),
-                carwith_display:None,carwith_media_rate:None,carwith_stretch:false,system_carlife_source:false,screen_resource_lifecycle:true,pipeline:pipeline.clone(),
+                carwith_display:None,carlife_theme:None,carwith_media_rate:None,carwith_stretch:false,system_carlife_source:false,screen_resource_lifecycle:true,pipeline:pipeline.clone(),
             };
             let (commands,rx)=mpsc::channel(2);let (source,video_rx)=crate::video_queue::channel();
             let pump=tokio::spawn(video_pump(Arc::new(Notify::new()),Arc::new(Mutex::new(PumpStat::default())),true,pipeline,rx,video_rx,None,30,None,None));
@@ -931,6 +968,63 @@ pub(crate) mod tests {
             assert!(media.borrow().idle());
             assert!(tokio::time::timeout(Duration::from_millis(60),f.video.accept()).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn wireless_box_arms_hids_before_record_and_keeps_one_screen() {
+        exercise_wireless_box_hids(false).await;
+    }
+
+    #[tokio::test]
+    async fn wireless_box_silent_first_hid_cannot_starve_touch_or_consume_record_reply() {
+        exercise_wireless_box_hids(true).await;
+    }
+
+    async fn exercise_wireless_box_hids(silent_first: bool) {
+        let mut f = Fixture::new(Modes::id9_initial(&Value::dict(vec![]), true, "box")).await;
+        enable_id9(&mut f);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut event_peer, _) = listener.accept().await.unwrap();
+        let (r, w) = socket.into_split();
+        let (event, _) = RtspChannel::spawn(r, w, None);
+        let s = Arc::get_mut(&mut f.session).unwrap();
+        s.params.head_unit_profile = "wireless_carplay_box".into();
+        s.params.bmw_capabilities = false;
+        s.bootstrap_event = Some(event);
+        let ids = ["0", "1", "2", "3"];
+        s.bootstrap_hids = ids.iter().map(|id| Value::str(id)).collect();
+        let (session, modes) = (f.session.clone(), f.modes.clone());
+        let task = tokio::spawn(async move {
+            session.bootstrap_before_record(&modes).await?;
+            session.reconcile_resource(&modes, None).await
+        });
+        f.modes_reply(2).await;
+        f.modes_reply(1).await;
+        for id in ids {
+            let event = read(&mut event_peer).await;
+            assert_eq!(event.body, hid_input_mode(&Value::str(id)));
+        }
+        let setup = read(&mut f.car).await;
+        let (_video, _) = f.setup_reply(&setup).await;
+        let mut late = None;
+        for id in ids {
+            let command = read(&mut f.car).await;
+            assert!(command.first_line.starts_with("POST "), "missing control HID {id}");
+            assert_eq!(command.body, hid_input_mode(&Value::str(id)));
+            if silent_first && id == "0" {
+                late = Some(command);
+                continue;
+            }
+            reply(&mut f.car, &command, if id == "3" { 405 } else { 200 }, &[]).await;
+        }
+        let record = read(&mut f.car).await;
+        assert!(record.first_line.starts_with("RECORD "));
+        if let Some(hid) = late { reply(&mut f.car, &hid, 500, &[]).await; }
+        reply(&mut f.car, &record, 200, &[]).await;
+        f.modes_reply(1).await;
+        task.await.unwrap().unwrap();
+        assert!(f.session.resource_state.lock().await.installed.is_some());
     }
 
     #[tokio::test]

@@ -18,6 +18,7 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
     private val clockMillis: () -> Long = { System.nanoTime() / 1_000_000 },
     private val valueIsCurrent: (V) -> Boolean = { true },
     private val publishWhileCurrent: (V, () -> Unit) -> Unit = { _, commit -> commit() },
+    private val expireUnconfirmed: Boolean = false,
     private val publish: (Epoch<N>, V) -> Unit,
 ) {
     companion object { const val CONFIRMATION_WAIT_MILLIS = 2_000L }
@@ -89,6 +90,13 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
     fun canAcknowledge(receipt: Receipt<N>): Boolean =
         !connectRequestsRetired && current === receipt.epoch && receipt in acknowledging
 
+    /** Called under the advertiser monitor, even when no more address callbacks arrive. */
+    fun awaitingPublication(network: N): Boolean {
+        val epoch = current?.takeIf { it.network == network } ?: return false
+        if (expireUnconfirmed && awaitingConfirmation) expireConfirmation()
+        return awaitingConfirmation || acknowledging.any { it.epoch === epoch && it.sequence > published }
+    }
+
     /** Only a completed ACK with an address proved for this epoch can influence socket reuse. */
     fun pendingRoute(): V? {
         val now = clockMillis()
@@ -133,8 +141,8 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
     }
 
     private fun flush(epoch: Epoch<N>) {
-        if (retryConfirmationDeadline != Long.MAX_VALUE) expireConfirmation()
-        waiting.entries.removeAll { !valueIsCurrent(it.value.value) }
+        if (expireUnconfirmed || retryConfirmationDeadline != Long.MAX_VALUE) expireConfirmation()
+        else waiting.entries.removeAll { !valueIsCurrent(it.value.value) }
         awaitingConfirmation = waiting.isNotEmpty()
         if (!advertised) return
         val next = localAddresses.mapNotNull(waiting::get).maxByOrNull { it.sequence } ?: return

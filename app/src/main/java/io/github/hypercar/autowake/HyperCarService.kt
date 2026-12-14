@@ -16,6 +16,7 @@ import androidx.core.app.ServiceCompat
 import io.github.hypercar.HyperCarApp
 import io.github.hypercar.R
 import io.github.hypercar.bluetooth.ReconnectDiscoverability
+import io.github.hypercar.session.AutomaticConnectionPolicy.Standby
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.ProjectionTargetEpoch
 import io.github.hypercar.settings.ProjectionTarget
@@ -110,16 +111,34 @@ class HyperCarService : Service() {
     private fun startCurrentCommand(intent: Intent?, startId: Int, automatic: Boolean, device: BluetoothDevice?,
                                     serviceStart: ProjectionTargetEpoch.ServiceStart?): Int {
         val autoEnabled = SettingsStore.autoConnect
+        if (intent?.action == ACTION_STANDBY) {
+            val shown = Standby.entries.firstOrNull { it.name == intent.getStringExtra(EXTRA_STANDBY) }
+            if (serviceStart != null && shown != null && listeningOnly && isRunning)
+                HyperCarRepo.standbyNotificationAction(applicationContext, serviceStart, shown)
+            return ignoreServiceStart(startId)
+        }
         if (intent?.action == ACTION_COMPANION && !CompanionWakePolicy.accepts(
                 autoEnabled, SettingsStore.targetCarMac, intent.getStringExtra(EXTRA_ADDRESS),
             )) {
             return ignoreServiceStart(startId)
         }
         val paused = autoEnabled && io.github.hypercar.session.HyperCarRepo.automaticPauseRemaining > 0
+        val suspended = autoEnabled && automatic && SettingsStore.standbyPaused
         val requestedIdentity = intent?.action == ACTION_IDENTITY || (intent == null && paused)
         if (automatic && io.github.hypercar.session.HyperCarRepo.hasCurrentSession &&
             (requestedIdentity || intent == null || intent.action == ACTION_LISTEN)) {
             return if (isRunning) START_STICKY else ignoreServiceStart(startId)
+        }
+        if (suspended && intent?.action != ACTION_STOP) {
+            if (HyperCarRepo.hasCurrentSession) return ignoreServiceStart(startId)
+            // Keep the notification only. Do not forward ACL wakes, acquire locks or keep SDP.
+            projectionAllowed.value = false
+            listeningOnly = true
+            identityOnly = false
+            releaseLocks()
+            startForegroundSafe()
+            isRunning = true
+            return START_STICKY
         }
         if (automatic && paused) {
             if (io.github.hypercar.session.HyperCarRepo.hasCurrentSession) {
@@ -337,7 +356,10 @@ class HyperCarService : Service() {
 
     private fun buildNotification(starting: Boolean = false): Notification {
         notificationLocales = resources.configuration.locales
-        val aclDiscovery = !starting && ReconnectDiscoverability.bmwInvitationOffer.value?.urgent == true
+        val standby = if (!starting && listeningOnly && SettingsStore.autoConnect && !HyperCarRepo.hasCurrentSession)
+            HyperCarRepo.standbyMode else null
+        val aclDiscovery = !starting && standby != Standby.MANUAL_PAUSE &&
+            ReconnectDiscoverability.bmwInvitationOffer.value?.urgent == true
         // **点通知回 App 首页**（2026-10-31）：之前这条例行通知点了没反应。
         // 用 MainActivity 的 launcher intent，FLAG_ACTIVITY_SINGLE_TOP+RESET_TASK_IF_NEEDED
         // 保证不叠任务栈、回到已存在的实例（不会重建界面丢状态）。
@@ -355,17 +377,37 @@ class HyperCarService : Service() {
             open,
             android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
         )
+        val status = when {
+            starting -> getString(R.string.notification_start)
+            aclDiscovery -> getString(R.string.notification_allow_discoverability)
+            standby == Standby.MANUAL_PAUSE -> getString(R.string.notification_standby_paused)
+            identityOnly -> getString(R.string.notification_identity)
+            listeningOnly -> getString(R.string.notification_listen)
+            else -> getString(R.string.notification_connected)
+        }
         return NotificationCompat.Builder(this, HyperCarApp.CHANNEL_LINK)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle(getString(R.string.notification_link_title))
-            .setContentText(when {
-                starting -> getString(R.string.notification_start)
-                aclDiscovery -> getString(R.string.notification_allow_discoverability)
-                identityOnly -> getString(R.string.notification_identity)
-                listeningOnly -> getString(R.string.notification_listen)
-                else -> getString(R.string.notification_connected)
-            })
+            .setContentText(status)
             .setContentIntent(pending)
+            .apply {
+                if (standby != null && !aclDiscovery) {
+                    val pause = standby == Standby.LISTENING
+                    val command = serviceIntent(this@HyperCarService, ACTION_STANDBY)
+                        .putExtra(EXTRA_STANDBY, standby.name)
+                    val action = android.app.PendingIntent.getForegroundService(this@HyperCarService, 810 + standby.ordinal,
+                        command, android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE)
+                    val label = getString(if (pause) R.string.notification_pause else R.string.notification_resume)
+                    // Some system shades hide action rows. Expose the same command when collapsed.
+                    setCustomContentView(android.widget.RemoteViews(packageName, R.layout.notification_standby).apply {
+                        setTextViewText(R.id.standby_status, status)
+                        setTextViewText(R.id.standby_action, label)
+                        setOnClickPendingIntent(R.id.standby_action, action)
+                    })
+                    setStyle(NotificationCompat.BigTextStyle().bigText(status))
+                    addAction(if (pause) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play, label, action)
+                }
+            }
             .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setAutoCancel(false)
@@ -390,6 +432,8 @@ class HyperCarService : Service() {
         /** 上车：车机 ACL 连上时（经 AutoStart.handler）拉起本服务。 */
         const val ACTION_START = "io.github.hypercar.action.AUTO_START"
         private const val ACTION_IDENTITY = "io.github.hypercar.action.IDENTITY_ONLY"
+        private const val ACTION_STANDBY = "io.github.hypercar.action.STANDBY"
+        private const val EXTRA_STANDBY = "io.github.hypercar.extra.STANDBY"
         private const val ACTION_LISTEN = "io.github.hypercar.action.LISTEN"
         private const val ACTION_SESSION = "io.github.hypercar.action.SESSION"
         private const val ACTION_COMPANION = "io.github.hypercar.action.COMPANION"

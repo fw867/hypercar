@@ -10,6 +10,42 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EngineEventListenerTest {
+    @Test fun m2ProOldAudioAndStopCannotReachANewProjection() {
+        val gate = EngineCallbackGate()
+        val packets = mutableListOf<Int>()
+        var closes = 0
+        val target = object : RustCoreBridge.EventListener {
+            override fun onState(state: String, detail: String) {}
+            override fun onLog(line: String) {}
+            override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
+            override fun onNightMode(night: Boolean) {}
+            override fun onM2ProAudio(tts: Boolean, rate: Int, channels: Int, pcm: ByteArray) {
+                packets.add(pcm.size)
+            }
+        }
+        val first = gate.begin()
+        val old = EngineEventListener(gate, first, target)
+        old.onM2ProAudio(false, 48000, 2, ByteArray(4))
+        gate.setProjection(first, true)
+        assertTrue(gate.bindHeadset(first) { closes++ })
+        old.onM2ProAudio(false, 48000, 2, ByteArray(4))
+        val second = gate.begin()
+        assertEquals(1, closes)
+        gate.setProjection(second, true)
+        assertFalse(gate.bindHeadset(first) { fail() })
+        assertTrue(gate.bindHeadset(second) { closes++ })
+        val current = EngineEventListener(gate, second, target)
+        old.onM2ProAudio(false, 0, 0, byteArrayOf())
+        old.onM2ProAudio(false, 48000, 2, ByteArray(4))
+        old.onState("ended", "")
+        current.onM2ProAudio(true, 16000, 1, ByteArray(2))
+        gate.endConnection { true }
+        current.onM2ProAudio(true, 16000, 1, ByteArray(2))
+        gate.retire()
+        assertEquals(listOf(4, 2), packets)
+        assertEquals(2, closes)
+    }
+
     @Test fun nativeReceiptCanPrepareWithoutWaitingForAnEarlierCallback() {
         val gate = EngineCallbackGate()
         val owner = gate.begin()

@@ -156,6 +156,8 @@ pub struct EngineConfig {
     #[serde(default)]
     pub carwith_source_owner: u64,
     #[serde(default)]
+    pub carlife_receiver_theme: bool,
+    #[serde(default)]
     pub carwith_cached_canvas: bool,
     #[serde(default)]
     pub carwith_cached_max_fps: Option<u32>,
@@ -200,6 +202,10 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
+    fn m2pro_headset_candidate(&self) -> bool {
+        self.m2pro_bluetooth_handoff && self.carlife_source && !self.system_carlife_source && !self.enable_audio
+    }
+
     pub(crate) fn carwith_fps(&self) -> u32 {
         self.fps.clamp(1, 60)
     }
@@ -334,6 +340,7 @@ pub async fn run_engine(
     let prepared = if cfg.carlife_source {Some(crate::carwith_source::attach(cfg.carwith_source_owner)?)} else {None};
     let carwith_media_rate = prepared.as_ref().map(|source|source.media_rate.clone());
     let carwith_display = prepared.as_ref().map(|source|source.display.clone());
+    let carlife_theme = prepared.as_ref().and_then(|source| source.theme.clone());
     let microphone_probe = if cfg.carlife_source {
         prepared.as_ref().and_then(|source|source.microphone.clone())
     } else if cfg.self_microphone_asr {
@@ -352,11 +359,16 @@ pub async fn run_engine(
                 let carwith_ui = host_ui_tx.clone();
                 let navigation_token = cfg.carwith_navigation_token;
                 let carwith = !cfg.system_carlife_source;
+                let headset = cfg.m2pro_headset_candidate();
                 let source_pipeline = pipeline.clone();
                 tasks.spawn(async move {
                     // Keep channel senders and the hub alive for the entire source task.
                     let _input = crate::carwith_source::InputLease(hub);
                     while let Some((ev, origin)) = life_events.recv().await {
+                        if headset {
+                            let verified = source_pipeline.lock().m2pro_verified;
+                            forward_headset_audio(&ev, verified, crate::emit_m2pro_audio);
+                        }
                         match ev {
                             CarLifeEvent::GoToDesktop => {
                                 let queued = carwith_ui.try_send(()).is_ok();
@@ -678,6 +690,7 @@ pub async fn run_engine(
         encoder_size: encoder_size.clone(),
         touch_size: touch_size.clone(),
         carwith_display,
+        carlife_theme,
         carwith_media_rate,
         carwith_stretch: cfg.carlife_source && cfg.carwith_stretch,
         system_carlife_source: system_voice_enabled,
@@ -2198,6 +2211,48 @@ mod video_pump_tests {
     }
 
     #[test]
+    fn m2pro_headset_only_for_verified_carwith_without_airplay_audio() {
+        let mut cfg: EngineConfig = serde_json::from_value(serde_json::json!({
+            "device_id":"test","car_ip":"127.0.0.1","airplay_port":7000,
+            "width":1024,"height":512,"fps":30,"identity_path":"unused",
+            "m2pro_bluetooth_handoff":true,"carlife_source":true,"enable_audio":false
+        })).unwrap();
+        assert!(cfg.m2pro_headset_candidate());
+        cfg.system_carlife_source = true;
+        assert!(!cfg.m2pro_headset_candidate());
+        cfg.system_carlife_source = false;
+        cfg.enable_audio = true;
+        assert!(!cfg.m2pro_headset_candidate());
+        cfg.enable_audio = false;
+        cfg.carlife_source = false;
+        assert!(!cfg.m2pro_headset_candidate());
+        cfg.carlife_source = true;
+        cfg.m2pro_bluetooth_handoff = false;
+        assert!(!cfg.m2pro_headset_candidate());
+
+        let now = std::time::Instant::now();
+        let data = |received_at, tts| CarLifeEvent::AudioData {
+            tts, rate:48000, channels:2, data:vec![1,2,3,4], received_at, media_lane:None,
+        };
+        let mut sent = Vec::new();
+        let mut send = |event: &CarLifeEvent, verified| {
+            forward_headset_audio(event, verified, |tts, rate, channels, pcm| {
+                sent.push((tts,rate,channels,pcm.to_vec()));
+            });
+        };
+        send(&data(now,false), false);
+        send(&data(now - std::time::Duration::from_secs(1),false), true);
+        send(&CarLifeEvent::VoiceAudioData {rate:16000,channels:1,data:vec![1,0]}, true);
+        send(&data(now,false), true);
+        send(&data(now,true), true);
+        send(&CarLifeEvent::VideoReplay, true);
+        send(&CarLifeEvent::NavigationAudioReset, true);
+        send(&CarLifeEvent::SourceReset {cache_cleared:None}, true);
+        assert_eq!(sent, vec![(false,48000,2,vec![1,2,3,4]),(true,48000,2,vec![1,2,3,4]),
+            (true,0,0,vec![]),(false,0,0,vec![]),(true,0,0,vec![])]);
+    }
+
+    #[test]
     fn native_configs_without_navigation_audio_preference_use_mixing() {
         let mut json = serde_json::json!({
             "device_id":"test","car_ip":"127.0.0.1","airplay_port":7000,
@@ -2783,6 +2838,30 @@ pub enum CarLifeEvent {
 pub struct MediaArrival {
     pub lane: u64,
     pub at: std::time::Instant,
+    pub paused: bool,
+}
+
+// Empty PCM drops a lane immediately. A normal TTS stop drains the final syllable.
+pub(crate) fn forward_headset_audio(event: &CarLifeEvent, verified: bool, mut send: impl FnMut(bool, u32, u8, &[u8])) {
+    if !verified { return; }
+    match event {
+        CarLifeEvent::AudioData {tts, rate, channels, data, received_at, media_lane}
+            if (*tts || !media_lane.is_some_and(|arrival| arrival.paused))
+                && received_at.elapsed() <= std::time::Duration::from_millis(250)
+                && (4_000..=192_000).contains(rate) && (1..=2).contains(channels)
+                && !data.is_empty() && data.len() % (2 * *channels as usize) == 0
+                && data.len() <= (*rate as usize / 4) * 2 * *channels as usize =>
+            send(*tts, *rate, *channels, data),
+        CarLifeEvent::AudioInit {tts, ..} => send(*tts, 0, 0, &[]),
+        CarLifeEvent::AudioStop {tts} => send(*tts, 0, u8::from(*tts), &[]),
+        CarLifeEvent::NavigationAudioReset => send(true, 0, 0, &[]),
+        CarLifeEvent::MediaTransportState {active:false, ..} => send(false, 0, 0, &[]),
+        CarLifeEvent::SourceReset {..} => {
+            send(false, 0, 0, &[]);
+            send(true, 0, 0, &[]);
+        }
+        _ => (),
+    }
 }
 
 fn fresh_audio_claim(

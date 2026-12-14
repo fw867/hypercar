@@ -128,7 +128,8 @@ class Iap2MediaBluetoothTest {
         var controlVersion: Int? = null, val silentChallenge: Boolean = false,
         val wifiReply:ByteArray=wifiCredentials("fixture-ap"),
         val signChallenge: ((ByteArray) -> ByteArray)? = null,
-        val duringChallenge: ByteArray = byteArrayOf()) : Iap2LinkChannel {
+        val duringChallenge: ByteArray = byteArrayOf(),
+        val afterChallenge: ByteArray = byteArrayOf()) : Iap2LinkChannel {
         val queue=ArrayDeque<ByteArray>()
         val sent=mutableListOf<Int>()
         val updates=mutableListOf<Iap2Csm.Frame>()
@@ -137,6 +138,7 @@ class Iap2MediaBluetoothTest {
         val maneuverInstructions = mutableListOf<String>()
         var time=1_000_000L
         var onIdleRead: (() -> Unit)? = null
+        var onControlSent: ((Int) -> Unit)? = null
         var open=true
         var endWhenEmpty=false
         override var linkGeneration = 0L
@@ -150,6 +152,10 @@ class Iap2MediaBluetoothTest {
         override fun peerMaxControlPayload()=65525
         override val peerControlVersion get() = controlVersion
         override fun close(){closeCount++;open=false}
+        override fun sendRequestAtBoundary(bytes: ByteArray, awaitAck: Boolean, mfi: Boolean): Long? {
+            val pending = queue.sumOf { it.size.toLong() }
+            return super.sendRequestAtBoundary(bytes, awaitAck, mfi)?.let { pending }
+        }
         override fun recvControl(timeoutMillis:Long):ByteArray? {
             if(queue.isNotEmpty())return queue.removeFirst()
             time+=timeoutMillis*1_000_000
@@ -185,11 +191,12 @@ class Iap2MediaBluetoothTest {
                         else Iap2Csm.encode(0xaa01,certificateBody)
                     0xaa02->if (!silentChallenge) {
                         val signature = signChallenge?.invoke(Iap2Csm.parseParams(frame.body).single().value)
-                        queue += duringChallenge + Iap2Csm.encode(0xaa03, signature?.let { Iap2Csm.param(0, it) } ?: signatureBody)
+                        queue += duringChallenge + Iap2Csm.encode(0xaa03, signature?.let { Iap2Csm.param(0, it) } ?: signatureBody) + afterChallenge
                     }
                     0x4e0b -> afterGreetings?.let { queue += it }
                     0x5702 -> if (wifiReply.isNotEmpty()) queue += wifiReply
                 }
+                onControlSent?.invoke(frame.messageId)
             }
             return open
         }
@@ -377,6 +384,306 @@ class Iap2MediaBluetoothTest {
         channel.endWhenEmpty = true
         assertThrows(java.io.IOException::class.java) { session.pumpIncomingForever() }
         assertEquals(listOf(0xaa00, 0xaa02, 0xaa04), channel.sent.drop(originalMessages))
+    }
+
+    private fun cronyIdentification() = Iap2Csm.encode(0x1d01,
+        Iap2Csm.string(0, "CITROEN_CAR") + Iap2Csm.string(1, "Crony 1.2") +
+            Iap2Csm.string(2, "Visteon Electronics India Private Limited") +
+            Iap2Csm.u16(6, 0x5703) +
+            Iap2Csm.param(7, byteArrayOf(0x4e, 9, 0x4e, 12, 0x4e, 13, 0x4e, 14, 0x57, 2)))
+
+    private class CronyAccessory {
+        val keys = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
+        fun sign(challenge: ByteArray): ByteArray = Signature.getInstance("NONEwithECDSAinP1363Format").run {
+            initSign(keys.private)
+            update(challenge)
+            sign()
+        }
+    }
+
+    @Test fun cronyV1VerifiesBeforeIdentificationOnFirstPairAndReconnectThenAcceptsWifiWithout4301() {
+        val profile = HeadUnitProfiles.builtin.single { it.id == "citroen_visteon" }
+        val accessory = CronyAccessory()
+        for (paired in listOf(false, true)) {
+            val channel = Channel(identificationExchange = cronyIdentification(), controlVersion = 1, signChallenge = accessory::sign)
+            val sender = Iap2SenderSession(channel, {}, profile = profile, pairedReceiver = paired,
+                nanoTime = { channel.time }, verifyHardwareCertificate = { accessory.keys.public },
+                verifyAccessory = { error("unexpected compatibility authentication") })
+            val endpoint = sender.run(10_000)
+            assertEquals(listOf(0xaa00, 0xaa02, 0xaa05, 0x1d00, 0x1d02), channel.sent.take(5))
+            for (id in listOf(0xaa00, 0xaa05, 0x5702, 0x4300, 0x4e0e)) {
+                assertEquals(channel.sent.toString(), 1, channel.sent.count { it == id })
+            }
+            assertEquals("fixture-ap", endpoint.ssid)
+        }
+    }
+
+    @Test fun cronyV1UsesOnlyTheRequestedIdentityEvenAcrossAFragmentedChallengeRead() {
+        val accessory = CronyAccessory()
+        val early = Iap2Csm.encode(0x1d01, Iap2Csm.string(1, "pre-auth") + Iap2Csm.u16(6, 0x5703) + Iap2Csm.u16(7, 0x5702))
+        fun checkIdentity(before: ByteArray = byteArrayOf(), after: ByteArray = byteArrayOf(), tail: ByteArray = byteArrayOf()) {
+            val models = mutableListOf<String?>()
+            val channel = Channel(controlVersion = 1, signChallenge = accessory::sign,
+                duringChallenge = before, afterChallenge = after, identificationExchange = tail + cronyIdentification())
+            val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.CITROEN_VISTEON,
+                nanoTime = { channel.time }, verifyHardwareCertificate = { accessory.keys.public },
+                onIdentification = { models += it.model })
+            assertEquals("fixture-ap", sender.run(10_000).ssid)
+            assertEquals(listOf("Crony 1.2"), models)
+            assertEquals(listOf(0xaa00, 0xaa02, 0xaa05, 0x1d00, 0x1d02), channel.sent.take(5))
+        }
+        checkIdentity(before = early)
+        checkIdentity(after = early)
+        for (split in 1 until early.size) {
+            checkIdentity(after = early.copyOf(split), tail = early.copyOfRange(split, early.size))
+        }
+        checkIdentity(tail = Iap2Csm.encode(0x1d01))
+    }
+
+    @Test fun cronyV1KeepsTheFirstSolicitedFrameAfterQueuedPreAuthFragments() {
+        val accessory = CronyAccessory()
+        val early = Iap2Csm.encode(0x1d01, Iap2Csm.string(1, "queued") + Iap2Csm.u16(6, 0x5703) + Iap2Csm.u16(7, 0x5702))
+        val actual = cronyIdentification()
+        for (split in listOf(0, 1, 5, 6, early.lastIndex, early.size)) {
+            val channel = Channel(controlVersion = 1, signChallenge = accessory::sign,
+                afterChallenge = early.copyOf(2),
+                identificationExchange = (if (split == 0) byteArrayOf() else early.copyOfRange(split, early.size)) + actual.copyOf(1))
+            channel.onControlSent = { id ->
+                when (id) {
+                    0xaa02 -> channel.queue += early.copyOfRange(2, early.size)
+                    0xaa05 -> if (split > 0) channel.queue += early.copyOf(split)
+                    0x1d00 -> channel.queue += actual.copyOfRange(1, actual.size)
+                }
+            }
+            val models = mutableListOf<String?>()
+            val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.CITROEN_VISTEON,
+                nanoTime = { channel.time }, verifyHardwareCertificate = { accessory.keys.public },
+                onIdentification = { models += it.model })
+            assertEquals("fixture-ap", sender.run(10_000).ssid)
+            assertEquals("split=$split", listOf("Crony 1.2"), models)
+            assertEquals(1, channel.sent.count { it == 0x1d02 })
+        }
+    }
+
+    @Test fun cronyV1IgnoresOldChallengeResponseBeforeNewChallengeAfterRestart() {
+        val first = CronyAccessory()
+        val second = CronyAccessory()
+        var checks = 0
+        lateinit var oldResponse: ByteArray
+        val channel = Channel(controlVersion = 1, identificationExchange = cronyIdentification(),
+            signChallenge = { challenge ->
+                if (checks == 1) first.sign(challenge).also {
+                    oldResponse = Iap2Csm.encode(0xaa03, Iap2Csm.param(0, it))
+                } else second.sign(challenge)
+            })
+        channel.onControlSent = { id ->
+            if (id == 0xaa05 && checks == 1) {
+                channel.linkGeneration++
+            } else if (id == 0xaa00 && checks == 1) {
+                channel.queue += oldResponse
+            }
+        }
+        val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.CITROEN_VISTEON,
+            pairedReceiver = true, nanoTime = { channel.time }, verifyHardwareCertificate = {
+                if (++checks == 1) first.keys.public else second.keys.public
+            })
+        val endpoint = sender.run(10_000)
+        assertEquals(second.keys.public, endpoint.sourceGeneration?.mfiKey())
+        assertEquals(listOf(0xaa00, 0xaa02, 0xaa05, 0xaa00, 0xaa02, 0xaa05, 0x1d00, 0x1d02), channel.sent.take(8))
+    }
+
+    private fun restartedCrony(
+        accessory: CronyAccessory,
+        first: CronyAccessory = accessory,
+        replies: (old: ByteArray, current: ByteArray) -> List<ByteArray>,
+    ): Pair<Channel, Iap2SenderSession> {
+        var checks = 0
+        lateinit var old: ByteArray
+        val channel = Channel(controlVersion = 1, identificationExchange = cronyIdentification(),
+            signChallenge = { (if (checks == 1) first else accessory).sign(it) })
+        channel.onControlSent = { id ->
+            if (id == 0xaa02) {
+                val reply = channel.queue.removeFirst()
+                if (checks == 1) {
+                    old = reply
+                    channel.linkGeneration++
+                } else {
+                    channel.queue.addAll(replies(old, reply))
+                }
+            }
+        }
+        return channel to Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.CITROEN_VISTEON,
+            pairedReceiver = true, nanoTime = { channel.time }, verifyHardwareCertificate = {
+                if (++checks == 1) first.keys.public else accessory.keys.public
+            })
+    }
+
+    @Test fun cronyV1LateRejectionBeforeNewCertificateCannotEndOrAuthenticateTheNewLink() {
+        val accessory = CronyAccessory()
+        for (mode in listOf("valid", "silence", "bad_signature", "explicit_rejection", "first_link")) {
+            val channel = Channel(controlVersion = 1, identificationExchange = cronyIdentification(),
+                signChallenge = accessory::sign)
+            channel.onControlSent = { id ->
+                if (id == 0xaa02 && channel.linkGeneration == 0L) {
+                    channel.queue.clear()
+                    channel.linkGeneration++
+                } else if (id == 0xaa00 && (channel.linkGeneration > 0 || mode == "first_link")) {
+                    val cert = channel.queue.removeFirst()
+                    val body = if (mode == "explicit_rejection") Iap2Csm.u8(0, 1) else byteArrayOf()
+                    val failure = Iap2Csm.encode(0xaa04, body)
+                    channel.queue += failure.copyOfRange(0, 3)
+                    channel.queue += failure.copyOfRange(3, failure.size) +
+                        if (mode == "silence") byteArrayOf() else cert
+                } else if (id == 0xaa02 && mode == "bad_signature") {
+                    val reply = channel.queue.removeFirst()
+                    reply[reply.lastIndex] = (reply.last().toInt() xor 1).toByte()
+                    channel.queue += reply
+                }
+            }
+            val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.CITROEN_VISTEON,
+                nanoTime = { channel.time }, verifyHardwareCertificate = { accessory.keys.public })
+            if (mode == "valid") {
+                assertEquals("fixture-ap", sender.run(10_000).ssid)
+                assertEquals(listOf(0xaa00, 0xaa02, 0xaa00, 0xaa02, 0xaa05, 0x1d00), channel.sent.take(6))
+            } else {
+                assertThrows(java.io.IOException::class.java) { sender.run(10_000) }
+                assertFalse(0xaa05 in channel.sent || 0x1d00 in channel.sent)
+                assertEquals(when (mode) {
+                    "first_link" -> listOf(0xaa00)
+                    "bad_signature" -> listOf(0xaa00, 0xaa02, 0xaa00, 0xaa02, 0xaa04)
+                    else -> listOf(0xaa00, 0xaa02, 0xaa00)
+                }, channel.sent)
+            }
+        }
+    }
+
+    @Test fun cronyV1LateSignedReplyAfterRestartCannotConsumeTheNewChallenge() {
+        val accessory = CronyAccessory()
+        for (first in listOf(accessory, CronyAccessory())) {
+            val (channel, sender) = restartedCrony(accessory, first) { old, current ->
+                listOf(old.copyOf(5), old.copyOfRange(5, old.size) + current)
+            }
+            assertEquals(accessory.keys.public, sender.run(10_000).sourceGeneration?.mfiKey())
+            assertEquals(listOf(0xaa00, 0xaa02, 0xaa00, 0xaa02, 0xaa05, 0x1d00, 0x1d02), channel.sent.take(7))
+        }
+    }
+
+    @Test fun cronyV1LateRejectionAfterRestartStillRequiresFreshProofWithinOriginalDeadline() {
+        val accessory = CronyAccessory()
+        val rejected = Iap2Csm.encode(0xaa04)
+        val (channel, sender) = restartedCrony(accessory) { old, current -> listOf(rejected, old + current) }
+        assertEquals(accessory.keys.public, sender.run(10_000).sourceGeneration?.mfiKey())
+        assertEquals(1, channel.sent.count { it == 0xaa05 })
+        assertFalse(0xaa04 in channel.sent)
+
+        val (silent, waiting) = restartedCrony(accessory) { _, _ -> listOf(rejected) }
+        val start = silent.time
+        var repeated = false
+        silent.onIdleRead = {
+            if (!repeated && silent.time - start >= 1_000_000_000L) {
+                repeated = true
+                silent.queue += rejected
+            }
+        }
+        assertThrows(java.io.IOException::class.java) { waiting.run(10_000) }
+        assertTrue(repeated)
+        assertTrue(silent.time - start <= 3_000_000_000L)
+        assertEquals(listOf(0xaa00, 0xaa02, 0xaa00, 0xaa02), silent.sent)
+    }
+
+    @Test fun peerRejectionIsFinalWithoutAnEarlierVisteonChallengeOnThisSocket() {
+        val accessory = CronyAccessory()
+        for (profile in listOf(HeadUnitProfiles.CITROEN_VISTEON, HeadUnitProfiles.BMW_ID85)) {
+            val channel = Channel(controlVersion = 1, signChallenge = accessory::sign,
+                duringChallenge = Iap2Csm.encode(0xaa04), identificationExchange = cronyIdentification())
+            if (profile == HeadUnitProfiles.BMW_ID85) {
+                channel.onControlSent = { id ->
+                    if (id == 0xaa02 && channel.linkGeneration == 0L) {
+                        channel.queue.clear()
+                        channel.linkGeneration++
+                    }
+                }
+            }
+            val start = channel.time
+            val sender = Iap2SenderSession(channel, {}, profile = profile, pairedReceiver = true,
+                nanoTime = { channel.time }, verifyHardwareCertificate = { accessory.keys.public })
+            assertThrows(java.io.IOException::class.java) { sender.run(10_000) }
+            assertEquals(start, channel.time)
+            assertEquals(if (profile == HeadUnitProfiles.BMW_ID85) 2 else 1, channel.sent.count { it == 0xaa02 })
+            assertFalse(0xaa05 in channel.sent || 0x1d00 in channel.sent)
+        }
+    }
+
+    @Test fun cronyV1BadProofAfterRestartIsFatalEvenWhenGoodProofFollows() {
+        val accessory = CronyAccessory()
+        for (invalid in listOf(ByteArray(64), accessory.sign(ByteArray(32)))) {
+            val bad = Iap2Csm.encode(0xaa03, Iap2Csm.param(0, invalid))
+            val (channel, sender) = restartedCrony(accessory) { old, current ->
+                listOf(Iap2Csm.encode(0xaa04) + old + bad + current)
+            }
+            val start = channel.time
+            assertThrows(java.io.IOException::class.java) { sender.run(10_000) }
+            assertEquals(start, channel.time)
+            assertEquals(listOf(0xaa00, 0xaa02, 0xaa00, 0xaa02, 0xaa04), channel.sent)
+        }
+        val (channel, sender) = restartedCrony(accessory) { old, _ -> listOf(old) }
+        assertThrows(java.io.IOException::class.java) { sender.run(10_000) }
+        assertEquals(listOf(0xaa00, 0xaa02, 0xaa00, 0xaa02, 0xaa04), channel.sent)
+    }
+
+    @Test fun cronyV1RestartRetiresMatchedRepliesBeforeTheyCanEndOrIdentifyTheNewLink() {
+        val accessory = CronyAccessory()
+        for (resetAt in listOf("AA04 peer_rejected", "AA03 signature=verified", "MATCH phase=IDENTIFICATION id=0x1d01")) {
+            val channel = Channel(controlVersion = 1, signChallenge = accessory::sign, identificationExchange = cronyIdentification())
+            channel.onControlSent = { id ->
+                if (id == 0xaa02 && channel.linkGeneration == 0L && resetAt.startsWith("AA04")) {
+                    channel.queue.clear()
+                    channel.queue += Iap2Csm.encode(0xaa04)
+                }
+            }
+            val identified = mutableListOf<Long>()
+            val sender = Iap2SenderSession(channel, { line ->
+                if (channel.linkGeneration == 0L && resetAt in line) channel.linkGeneration++
+            }, profile = HeadUnitProfiles.CITROEN_VISTEON, nanoTime = { channel.time },
+                verifyHardwareCertificate = { accessory.keys.public }, onIdentification = { identified += channel.linkGeneration })
+            assertEquals("fixture-ap", sender.run(10_000).ssid)
+            assertEquals(resetAt, listOf(1L), identified)
+            assertEquals(2, channel.sent.count { it == 0xaa00 })
+            assertEquals(1, channel.sent.count { it == 0x1d02 })
+            assertEquals(if (resetAt.startsWith("MATCH")) 2 else 1, channel.sent.count { it == 0xaa05 })
+        }
+    }
+
+    @Test fun cronyV1RestartsAuthenticationIfLinkResetsDuringCertificateVerification() {
+        val accessory = CronyAccessory()
+        val channel = Channel(controlVersion = 1, signChallenge = accessory::sign, identificationExchange = cronyIdentification())
+        var checks = 0
+        val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.CITROEN_VISTEON,
+            pairedReceiver = true, nanoTime = { channel.time }, verifyHardwareCertificate = {
+                if (++checks == 1) channel.linkGeneration++
+                accessory.keys.public
+            })
+        assertEquals("fixture-ap", sender.run(10_000).ssid)
+        assertEquals(2, checks)
+        assertEquals(listOf(0xaa00, 0xaa00, 0xaa02, 0xaa05, 0x1d00, 0x1d02), channel.sent.take(6))
+    }
+
+    @Test fun cronyV1RejectsBadSignatureAndOtherControlVersionsAndMarelliKeepIdentificationFirst() {
+        val crony = HeadUnitProfiles.builtin.single { it.id == "citroen_visteon" }
+        val bad = Channel(controlVersion = 1, certificateBody = Iap2Csm.param(0,
+            javaClass.getResourceAsStream("/io/github/hypercar/iap2/mfi3-leaf.der")!!.use { it.readBytes() }),
+            signatureBody = Iap2Csm.param(0, ByteArray(64)))
+        assertThrows(java.io.IOException::class.java) {
+            Iap2SenderSession(bad, {}, profile = crony, nanoTime = { bad.time }).run(10_000)
+        }
+        assertEquals(listOf(0xaa00, 0xaa02, 0xaa04), bad.sent)
+        for ((profile, version) in listOf(crony to 2, crony to null, HeadUnitProfiles.CITROEN to 1)) {
+            val probe = Channel(controlVersion = version, rejectIdentification = true)
+            assertThrows(java.io.IOException::class.java) {
+                Iap2SenderSession(probe, {}, profile = profile, nanoTime = { probe.time }).run(10_000)
+            }
+            assertEquals(listOf(0x1d00), probe.sent)
+        }
     }
 
     @Test fun earlyAuthenticatedWirelessV1ContinuesWifiAndOrdinaryAppsWaits() {

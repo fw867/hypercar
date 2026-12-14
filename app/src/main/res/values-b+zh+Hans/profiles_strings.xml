@@ -44,6 +44,10 @@
     <string name="profile_bmw_id9_model">IDC23（ID9）</string>
     <string name="profile_bmw_id9_notes">支持 IPv6 端点，主屏与 HID 就绪后激活会话。</string>
     <string name="profile_bmw_id9_pairing_hint">先在车机确认 Apple CarPlay 授权，等待车机发起连接。</string>
+    <string name="profile_wireless_box_label">无线 CarPlay Box</string>
+    <string name="profile_wireless_box_model">无线转接盒</string>
+    <string name="profile_wireless_box_notes">适用于连接后黑屏或触摸无响应的无线转接盒。使用 H.264 和实时音频，按盒子上报的屏幕尺寸适配。</string>
+    <string name="profile_wireless_box_pairing_hint">将盒子接入车机的 CarPlay 接口，再选择盒子的蓝牙设备进行配对。</string>
     <string name="profile_generic_label">通用（0.27）</string>
     <string name="profile_remote_generic_label">通用配置</string>
     <string name="profile_generic_model">任意车机 / 未知车型</string>
@@ -52,7 +56,7 @@
     <string name="profile_motorcycle_label">通用摩托车</string>
     <string name="profile_motorcycle_model">突破者 M2PRO</string>
     <string name="profile_motorcycle_brand_name">突破者 AlienRider</string>
-    <string name="profile_motorcycle_notes">沿用 BMW 连接流程，保留蓝牙并跳过车机蓝牙交接命令。当前测试版不传输声音，用于验证 M2PRO 连接稳定性。</string>
+    <string name="profile_motorcycle_notes">沿用 BMW 连接流程。确认是 M2PRO 后，在主屏首帧后尝试蓝牙交接。CarWith 优先使用手机蓝牙耳机，音频被重定向时可通过耳机本地回放，不向车机发送音频。</string>
     <string name="profile_motorcycle_pairing_hint">在车机上选择 Apple CarPlay，使用已有的手机配对连接。</string>
     <string name="profile_winplay_model">PC AirPlay 接收端</string>
     <string name="profile_winplay_notes">控制端口优先采用 mDNS 公告，接收端校验手机真实蓝牙 MAC。</string>
@@ -71,6 +75,9 @@
     <string name="profile_citroen_c5x">凡尔赛 C5 X</string>
     <string name="profile_citroen_notes">参考凡尔赛 C5 X 连接日志。保留蓝牙，等待车机激活；未提供控制端口时尝试 7000。</string>
     <string name="profile_citroen_pairing_hint">先完成手机蓝牙配对并在 HyperCar 启动连接，再从车机的 Apple CarPlay 或 Mirror Screen 中选择这台手机。</string>
+    <string name="profile_citroen_visteon_label">雪铁龙 Citroën Visteon</string>
+    <string name="profile_citroen_visteon_notes">适用于 Visteon Crony 1.2。由车机发起蓝牙连接，iAP2 v1 先认证再识别。</string>
+    <string name="profile_citroen_visteon_pairing_hint">完成蓝牙配对，在 HyperCar 启动连接后，从车机的 Apple CarPlay 菜单选择这台手机。</string>
     <string name="profile_mercedes_mbux_label">奔驰 Mercedes-Benz</string>
     <string name="profile_mercedes_mbux_model">MBUX（MB_D-PP / MB_E-P）</string>
     <string name="profile_mercedes_mbux_notes">保留蓝牙，画面和音频按车机声明协商，整轮会话只发送一次 RECORD。</string>

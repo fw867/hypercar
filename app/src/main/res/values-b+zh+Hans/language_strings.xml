@@ -4,6 +4,10 @@
     <string name="notification_channel_description">车联会话前台服务通知</string>
     <string name="notification_start">正在启动车机连接</string>
     <string name="notification_identity">iPhone 身份已保留，自动连接暂停中</string>
+    <string name="notification_pause">暂停监听</string>
+    <string name="notification_resume">恢复监听</string>
+    <string name="notification_standby_paused">监听已暂停，可从通知恢复或手动连接</string>
+    <string name="notification_resume_blocked">请先开启蓝牙、Wi-Fi 并检查自动连接所需权限</string>
     <string name="notification_listen">正在监听车机，等待自动连接</string>
     <string name="notification_allow_discoverability">打开 HyperCar 允许蓝牙可发现</string>
     <string name="notification_connected">正在保持与车机的连接</string>

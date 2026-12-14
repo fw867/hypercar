@@ -136,10 +136,13 @@ object SettingsStore {
             SettingsRevision.bump()
         }
 
-    /** Manual-stop cooldown; one atomic preference retains the deadline across process restarts. */
+    /** Either the manual-stop deadline or an explicit notification pause, persisted across restarts. */
     var automaticPause: String
         get() = p().getString("automatic_connection_pause", "").orEmpty()
         set(value) = p().edit().putString("automatic_connection_pause", value).apply()
+
+    val standbyPaused: Boolean
+        get() = automaticPause == io.github.hypercar.session.AutomaticConnectionPause.UNTIL_RESUMED
 
     /** 默认开启，启动条件满足后开始监听。 */
     var autoConnect: Boolean

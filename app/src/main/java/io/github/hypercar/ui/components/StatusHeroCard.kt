@@ -233,7 +233,10 @@ private fun HeroHeadlineText(
 ) {
     val context = LocalContext.current
     val pauseRemaining = io.github.hypercar.session.HyperCarRepo.automaticPauseRemaining
-    val paused = autoConnectEnabled && pauseRemaining > 0
+    val manuallyPaused = autoConnectEnabled && remember(io.github.hypercar.settings.SettingsRevision.value) {
+        io.github.hypercar.settings.SettingsStore.standbyPaused
+    }
+    val paused = manuallyPaused || (autoConnectEnabled && pauseRemaining > 0)
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         when (link) {
             is LinkState.Idle -> {
@@ -243,7 +246,8 @@ private fun HeroHeadlineText(
                     color = TextPrimary,
                 )
                 Text(
-                    text = idleHint ?: if (paused) stringResource(R.string.phone_auto_connect_pause_remaining, (pauseRemaining + 59_999) / 60_000)
+                    text = idleHint ?: if (manuallyPaused) stringResource(R.string.notification_standby_paused)
+                        else if (paused) stringResource(R.string.phone_auto_connect_pause_remaining, (pauseRemaining + 59_999) / 60_000)
                         else if (autoConnectEnabled) stringResource(R.string.phone_automatic_listening_hint) else stringResource(R.string.phone_manual_connection_hint),
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary,

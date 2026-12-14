@@ -22,7 +22,7 @@ class RemoteProfilesTest {
             assertTrue(id, selection.remote)
             assertEquals(id, brand, selection.profile?.listing?.brandId)
         }
-        assertEquals(setOf("bmw_id6", "bmw_id85", "bmw_id9"),
+        assertEquals(setOf("bmw_id6", "bmw_id85", "bmw_id9", "wireless_carplay_box"),
             effective.profiles.filter { it.usesBmwCtrlRecovery }.map { it.id }.toSet())
     }
 
@@ -297,6 +297,8 @@ class RemoteProfilesTest {
         assertEquals(10759, remote.getValue(HeadUnitProfiles.LINCOLN_ID).minVersionCode)
         assertEquals(10764, remote.getValue(HeadUnitProfiles.HONDA_HFT1_ID).minVersionCode)
         assertEquals(10773, remote.getValue(HeadUnitProfiles.GM_CADILLAC_ID).minVersionCode)
+        assertEquals(10788, remote.getValue("citroen_visteon").minVersionCode)
+        assertEquals(10788, remote.getValue("wireless_carplay_box").minVersionCode)
         for (builtin in HeadUnitProfiles.builtin) {
             // Display copy may differ, transport and lifecycle policies must not drift.
             val actual = remote.getValue(builtin.id)

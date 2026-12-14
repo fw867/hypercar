@@ -4,11 +4,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HeadUnitActivationPolicyTest {
-    @Test fun pairedWifiCtrlRecoveryUsesTheBuiltInBmwProfilesAndKeepsEachActivationPath() {
-        val bmwProfiles = listOf(HeadUnitProfiles.BMW_ID6, HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.BMW_ID9)
+    @Test fun pairedWifiCtrlRecoveryKeepsEachActivationPath() {
+        val profiles = listOf(HeadUnitProfiles.BMW_ID6, HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.BMW_ID9,
+            HeadUnitProfiles.WIRELESS_BOX)
         val enabled = HeadUnitProfiles.builtin.filter { it.usesBmwCtrlRecovery }
-        assertEquals(bmwProfiles.map { it.id }.toSet(), enabled.map { it.id }.toSet())
-        for (profile in bmwProfiles.map { it.connectionPolicy() }) {
+        assertEquals(profiles.map { it.id }.toSet(), enabled.map { it.id }.toSet())
+        for (profile in profiles.map { it.connectionPolicy() }) {
             assertTrue(profile.id, profile.requireAirplayActivation)
             assertFalse(profile.id, profile.requireFreshCtrlInvite)
             assertFalse(profile.id, profile.advertiseOnCurrentWifi)
@@ -16,6 +17,19 @@ class HeadUnitActivationPolicyTest {
         assertFalse(HeadUnitProfiles.MOTORCYCLE.usesBmwCtrlRecovery)
         assertTrue(HeadUnitProfiles.BMW_ID6.connectionPolicy().nbtAudioFirst)
         assertTrue(HeadUnitProfiles.BMW_ID9.connectionPolicy().id9ScreenBootstrap)
+    }
+
+    @Test fun wirelessBoxKeepsItsOwnIdentityAndScreenPolicyAcrossCatalogUpdates() {
+        val box = HeadUnitProfiles.WIRELESS_BOX
+        assertEquals("wireless_carplay_box", box.protocolProfileId)
+        assertFalse(box.verified)
+        assertFalse(ReceiverCompatibility.useBmwBootstrap(box.id, "CarPlayBox"))
+        assertTrue(box.allowOutboundIap2 && box.openEaSessions && box.sendCarPlayAvailability && box.sendTransportIdentifier)
+        assertFalse(box.dropProfilesBeforeIap2)
+        assertTrue(box.id9ScreenBootstrap && box.useScreenResourceLifecycle && box.airplayAudioEnabled)
+        assertNull(box.touchDisplay)
+        assertEquals(box, box.copy(id9ScreenBootstrap = false, mbuxScreenBootstrap = true, nbtAudioFirst = true,
+            useScreenResourceLifecycle = false, requireAirplayActivation = false).connectionPolicy())
     }
 
     @Test fun motorcycleAudioExperimentUsesTheSelectedProfileNotItsBmwProtocolAlias() {
@@ -62,8 +76,32 @@ class HeadUnitActivationPolicyTest {
         assertFalse(citroen.advertiseOnCurrentWifi)
         assertFalse(citroen.dropProfilesBeforeIap2)
         assertFalse(citroen.openEaSessions)
+        assertTrue(citroen.allowOutboundIap2)
+        assertFalse(citroen.useScreenResourceLifecycle)
         assertEquals(listOf(7000), citroen.fallbackAirplayPorts)
         assertFalse(ReceiverCompatibility.isDesktopReceiver(citroen.id, "Marelli CARLINE_1"))
+    }
+
+    @Test fun cronyKeepsInboundOnlyAndItsOwnActivationPolicyAfterCatalogUpdates() {
+        val builtin = HeadUnitProfiles.builtin.single { it.id == "citroen_visteon" }
+        val stale = RemoteProfiles.parse("""[{"id":"citroen_visteon","allowOutboundIap2":true,
+            "dropProfilesBeforeIap2":true,"openEaSessions":false,"useScreenResourceLifecycle":false}]""").single()
+        for (profile in listOf(builtin, stale)) {
+            assertEquals("citroen_visteon", profile.protocolProfileId)
+            assertFalse(profile.allowOutboundIap2)
+            assertFalse(profile.dropProfilesBeforeIap2)
+            assertFalse(profile.offersCompatibilityCaff)
+            assertNull(profile.withCompatibilityCaff("11:22:33:44:55:66").compatibilityCaffTarget)
+            assertFalse(profile.matchesCoordinatorProfile(HeadUnitProfiles.CITROEN))
+            assertFalse(profile.usesBmwCtrlRecovery)
+            assertTrue(profile.sendCarPlayAvailability)
+            assertTrue(profile.openEaSessions)
+            assertTrue(profile.sendTransportIdentifier)
+            assertTrue(profile.replyPowerUpdates)
+            assertTrue(profile.requireAirplayActivation)
+            assertTrue(profile.screenResourceLifecycleEnabled(false))
+            assertEquals(listOf(7000), profile.fallbackAirplayPorts)
+        }
     }
 
     @Test fun wildlanderRequiresCurrentActivationEvenWithAnOlderRemoteProfile() {

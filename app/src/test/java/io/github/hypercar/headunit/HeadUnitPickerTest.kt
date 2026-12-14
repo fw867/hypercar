@@ -88,7 +88,7 @@ class HeadUnitPickerTest {
         assertEquals(setOf("bmw_id85", "bmw_id6", "bmw_id9"),
             groups.getValue("宝马 BMW").profiles.map { it.id }.toSet())
         assertEquals(listOf(HeadUnitProfiles.MOTORCYCLE), groups.getValue("摩托车").profiles)
-        assertEquals(listOf(HeadUnitProfiles.GENERIC), groups.getValue("通用").profiles)
+        assertEquals(listOf(HeadUnitProfiles.GENERIC, HeadUnitProfiles.WIRELESS_BOX), groups.getValue("通用").profiles)
         assertEquals(listOf(HeadUnitProfiles.WINPLAY), groups.getValue("桌面接收端").profiles)
     }
 
@@ -100,15 +100,21 @@ class HeadUnitPickerTest {
         assertEquals(listOf(HeadUnitProfiles.BMW_ID85), HeadUnitPicker.search(profiles, "MGU55"))
         assertEquals(listOf(HeadUnitProfiles.BMW_ID6), HeadUnitPicker.search(profiles, "宝马 nbt evo"))
         assertEquals(listOf(HeadUnitProfiles.BMW_ID9), HeadUnitPicker.search(profiles, "IDC23"))
+        for (term in listOf("无线盒子", "CarPlayBox", "无线 CarPlay Box")) {
+            assertEquals(term, listOf(HeadUnitProfiles.WIRELESS_BOX), HeadUnitPicker.search(profiles, term))
+        }
         assertEquals(listOf(HeadUnitProfiles.MOTORCYCLE), HeadUnitPicker.search(profiles, "突破者 m2pro"))
     }
 
     @Test fun citroenIsListedUnderItsBrandAndSearchableByTheC5XSample() {
         val profiles = HeadUnitProfiles.builtin
         val group = HeadUnitPicker.groups(profiles).single { it.id == "brand:citroen" }
-        val profile = group.profiles.single()
+        val profile = group.profiles.single { it.id == "citroen_generic" }
+        val visteon = group.profiles.single { it.id == "citroen_visteon" }
         assertEquals("雪铁龙 Citroën", group.label)
-        assertEquals("citroen_generic", profile.id)
+        for (query in listOf("Crony 1.2", "Citroen Visteon", "CITROEN_CAR")) {
+            assertEquals(query, listOf(visteon), HeadUnitPicker.search(profiles, query))
+        }
         for (query in listOf("凡尔赛 C5 X", "Citroen C5X", "Marelli", "CARLINE_1")) {
             assertEquals(query, listOf(profile), HeadUnitPicker.search(profiles, query))
         }

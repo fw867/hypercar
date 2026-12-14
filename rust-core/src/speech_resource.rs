@@ -320,7 +320,7 @@ impl SpeechResource {
             let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
                 // Match the cluster sender's modes -> shutdown -> RTSP lock order.
                 let mut modes = self.modes.lock();
-                if !modes.aux_transition_current(&proposal) { return None; }
+                if !modes.navigation_write_current(&proposal) { return None; }
                 let mut changed = false;
                 let result = shutdown.while_running(|| self.control.while_session_live(|| {
                     self.control.without_pending_native_navigation(|| with_route_write(source_route, &mut || {
@@ -866,6 +866,76 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), async {
             while resource.modes.lock().navigation_begin().is_some() { tokio::task::yield_now().await; }
         }).await.unwrap();
+        shutdown.request(false);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_lincoln_announces_full_modes_on_route_start_and_end() {
+        for profile in ["bmw_id85", "lincoln_generic"] {
+            let (resource, mut peer) = route_fixture().await;
+            resource.modes.lock().set_receiver_profile(profile);
+            let active = Arc::new(AtomicBool::new(true));
+            let shutdown = Arc::new(crate::shutdown::EngineShutdown::new());
+            let worker = tokio::spawn({
+                let (resource, active, shutdown) = (resource.clone(), active.clone(), shutdown.clone());
+                async move { resource.follow_test_navigation_route(shutdown, || Some(active.load(Ordering::Acquire).then_some(1))).await }
+            });
+            for entity in [1, 0] {
+                let msg = request(&mut peer).await;
+                assert_eq!(navigation_entity(&msg), entity);
+                let mode = bplist::parse(&msg.body).unwrap();
+                let params = mode.get("params").unwrap();
+                let apps = params.get("appStates").unwrap().as_array().unwrap();
+                if profile == "lincoln_generic" {
+                    assert_eq!(apps.len(), 3);
+                    assert_eq!(apps[0].get("speechMode").and_then(Value::as_int), Some(-1));
+                    assert_eq!(apps[1].get("entity").and_then(Value::as_int), Some(if entity == 1 { 0 } else { 2 }));
+                    let snapshot = resource.modes.lock().snapshot();
+                    assert_eq!(bplist::encode(params.get("resources").unwrap()), bplist::encode(snapshot.get("resources").unwrap()));
+                } else {
+                    assert_eq!(apps.len(), 1);
+                    assert!(params.get("resources").is_none());
+                }
+                ack(&mut peer, &msg, 200).await;
+                if entity == 1 {
+                    tokio::time::timeout(Duration::from_secs(1), async {
+                        while !resource.control.confirmed_navigation(1) { tokio::task::yield_now().await; }
+                    }).await.unwrap();
+                    assert!(resource.control.with_hud_lane_grant(1, None, |_| ()).is_some());
+                    resource.modes.lock().set_phone_entity(2);
+                    active.store(false, Ordering::Release);
+                }
+            }
+            shutdown.request(false);
+            worker.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn lincoln_rebuilds_queued_navigation_snapshot_but_ack_preserves_later_changes() {
+        let (resource, mut peer) = route_fixture().await;
+        resource.modes.lock().set_receiver_profile("lincoln_generic");
+        let shutdown = Arc::new(crate::shutdown::EngineShutdown::new());
+        let writer = resource.control.hold_writer_for_test().await;
+        let worker = tokio::spawn({
+            let (resource, shutdown) = (resource.clone(), shutdown.clone());
+            async move { resource.follow_test_navigation_route(shutdown, || Some(Some(5))).await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while resource.control.last_cseq_for_test() == 0 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        resource.modes.lock().set_phone_entity(2);
+        drop(writer);
+        let msg = request(&mut peer).await;
+        let expected = resource.modes.lock().navigation_begin().unwrap().0.declaration();
+        assert_eq!(msg.body, expected);
+        resource.modes.lock().set_phone_entity(0);
+        ack(&mut peer, &msg, 200).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !resource.control.confirmed_navigation(5) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(resource.modes.lock().phone_entity(), 0);
         shutdown.request(false);
         worker.await.unwrap();
     }

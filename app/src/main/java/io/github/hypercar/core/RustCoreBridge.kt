@@ -64,6 +64,8 @@ object RustCoreBridge {
         /** Called at native receipt, before the input queue; running the result delivers it later. */
         fun prepareMediaKeyInput(usage: Int): Runnable = prepareMediaKey(usage).let { action -> Runnable { action() } }
         fun onReceiverAudioTake(taken: Boolean) {}
+        /** CarWith PCM16. An empty buffer clears the lane, except channels=1 drains TTS. */
+        fun onM2ProAudio(tts: Boolean, rate: Int, channels: Int, pcm: ByteArray) {}
         /** Voice button routed to the phone assistant only for the self-rendered source. */
         fun onVoiceAssistant() {}
         /** Authenticated type107 PCM16 mono, scoped to one capture; empty/end closes its pipe. */

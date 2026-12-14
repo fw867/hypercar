@@ -64,6 +64,22 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     private val hostContext = ShellHostContext(context?.takeIf { it.packageName == BuildConfig.APPLICATION_ID },
         { it.applicationInfo.uid }, ::packageContextForCaller)
     private val appContext: Context? get() = hostContext.context
+
+    override fun divertedPlaybackCounts(): IntArray {
+        val context = appContext ?: return intArrayOf()
+        val uid = context.applicationInfo.uid
+        if (android.os.Binder.getCallingUid() != uid) return intArrayOf()
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            val audio = checkNotNull(context.getSystemService(android.media.AudioManager::class.java))
+            io.github.hypercar.yadea.HeadsetPlayback.divertedCounts(audio, uid)
+        } catch (_: Exception) {
+            intArrayOf()
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity)
+        }
+    }
+
     private val callAudioLifetime = CallAudioServiceLifetime()
     private val idle = ShellServiceIdle(SystemClock.elapsedRealtime(), IDLE_TIMEOUT_MS)
     private val idleExecutor = Executors.newSingleThreadScheduledExecutor { task ->

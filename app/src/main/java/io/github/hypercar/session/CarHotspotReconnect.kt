@@ -195,16 +195,19 @@ internal object CarHotspotReconnect {
 
     /** A live report can reuse a compatible Android request only after it was submitted. */
     class CachedJoin(val receiver: String, val credentials: Credentials) {
-        private class SubmittedAp(val bssid: String?, val frequency: Int?)
+        private class SubmittedAp(val bssid: String?, val frequency: Int?, val unavailable: (() -> Boolean)?)
         @Volatile private var submittedAp: SubmittedAp? = null
         val submitted: Boolean get() = submittedAp != null
 
-        fun markSubmitted(bssid: String?, frequency: Int?) {
-            submittedAp = SubmittedAp(CarWifiApMemory.normalize(bssid), frequency)
+        fun markSubmitted(bssid: String?, frequency: Int?, unavailable: (() -> Boolean)? = null) {
+            submittedAp = SubmittedAp(CarWifiApMemory.normalize(bssid), frequency, unavailable)
         }
 
-        fun canReuse(report: CarPlayEndpoint): Boolean {
+        // Compatibility remains useful to identify a report received before onUnavailable.
+        // A report received afterwards must never share the failed Android request.
+        fun canReuse(report: CarPlayEndpoint, requireLive: Boolean = false): Boolean {
             val ap = submittedAp ?: return false
+            if (requireLive && ap.unavailable?.invoke() == true) return false
             val reportedAp = report.bluetoothHotspot?.bssid
             val frequency = CarWifiJoinPolicy.frequency(report.wifiChannel)
             return report.sourceIsCurrent && credentials.matchesLiveReport(receiver, report) &&
@@ -382,6 +385,10 @@ internal object CarHotspotReconnect {
             endpoint.sourceIsCurrent && !isRetired(endpoint) && wifiRecovery?.replacesLost(endpoint) != false
 
         fun accepts(endpoint: CarPlayEndpoint): Boolean = synchronized(lock) { !closed && canQueue(endpoint) }
+
+        fun canResumeCredentials(endpoint: CarPlayEndpoint): Boolean = synchronized(lock) {
+            !closed && canQueue(endpoint) && eligibleCredentials(endpoint) && !credentialsPending()
+        }
 
         fun classifyHintTransition(previous: CarPlayEndpoint?, next: CarPlayEndpoint): HintTransition = synchronized(lock) {
             val ssidChanged = previous?.ssid != null && next.ssid != null && previous.ssid != next.ssid

@@ -12,10 +12,23 @@ internal class EngineCallbackGate {
     private val activeProjection = MutableStateFlow<Long?>(null)
     val projectionOwner = activeProjection.asStateFlow()
     private var projectionPermitted = false
+    private var headset: java.io.Closeable? = null
+
+    fun bindHeadset(expected: Long, player: java.io.Closeable): Boolean = synchronized(audioLock) {
+        if (activeProjection.value != expected || headset != null) return false
+        headset = player
+        true
+    }
+
+    private fun clearProjection() {
+        activeProjection.value = null
+        headset?.close()
+        headset = null
+    }
     @Volatile private var take: AudioTake? = null
     @Synchronized fun begin(): Long = synchronized(audioLock) {
         take = null
-        activeProjection.value = null
+        clearProjection()
         projectionPermitted = true
         (++serial).also { owner = it }
     }
@@ -24,7 +37,7 @@ internal class EngineCallbackGate {
     @Synchronized fun retire() = synchronized(audioLock) {
         take = null
         projectionPermitted = false
-        activeProjection.value = null
+        clearProjection()
         owner = 0
     }
     // A posted music-thread action can check its generation while deliver() is awaiting that thread.
@@ -51,13 +64,15 @@ internal class EngineCallbackGate {
             if (ended) {
                 take = null
                 projectionPermitted = false
-                activeProjection.value = null
+                clearProjection()
             }
         }
     }
 
     fun setProjection(expected: Long, active: Boolean) = synchronized(audioLock) {
-        if (projectionPermitted && isCurrent(expected)) activeProjection.value = expected.takeIf { active }
+        if (projectionPermitted && isCurrent(expected)) {
+            if (active) activeProjection.value = expected else clearProjection()
+        }
     }
 
     inner class AudioTake internal constructor() {

@@ -587,7 +587,7 @@ pub(crate) enum InstrumentSetupKind { Probe, Selected, SelectedWithGrace }
 enum RequestPurpose<'a> {
     Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure), BluetoothHandoff,
     InstrumentSetup(InstrumentSetupKind, &'a DeferredReply, ReplyCancellation<'a>), NavigationDuck(&'a DeferredReply),
-    Metrics, RealtimeFlush, CheckedModes(ModeWriteCondition<'a>),
+    Metrics, RealtimeFlush, BoxHid(&'a DeferredReply), CheckedModes(ModeWriteCondition<'a>),
 }
 
 type ModeWriteCondition<'a> = &'a (dyn Fn(&crate::modes::Modes) -> bool + Sync);
@@ -1145,6 +1145,21 @@ impl RtspChannel {
             None, RequestPurpose::Metrics, None).await
     }
 
+    /// Issue the whole HID list before waiting on any one device. Keep the normal
+    /// CSeq waiter only for commands that made it onto the wire.
+    pub(crate) async fn post_box_hid(&self, body: &[u8], timeout: Duration, check: CheckedWrite<'_>)
+        -> Result<Option<DeferredReply>, RequestError> {
+        let path = self.session_uri.get().map_or_else(|| "/command".into(), |uri| uri.resolve("POST", "/command"));
+        let reply = self.deferred_reply();
+        match self.request_resolved("POST", path, body, "application/x-apple-binary-plist", &[],
+            timeout, None, RequestPurpose::BoxHid(&reply), Some(check)).await {
+            Err(RequestError::ReplyDeferred) => Ok(Some(reply)),
+            Err(RequestError::Withdrawn) => Ok(None),
+            Err(error) => Err(error),
+            Ok(_) => unreachable!("box HID always defers replies"),
+        }
+    }
+
     pub(crate) async fn flush_realtime_audio(&self, cut: crate::realtime_flush::Cut,
         check: CheckedWrite<'_>) -> Result<RtspMessage, RequestError> {
         let path = self.session_uri.get().map_or("/", |uri| uri.as_str());
@@ -1379,7 +1394,7 @@ impl RtspChannel {
         };
 
         // Snapshot after taking the writer so queued requests can use the latest SETUP reply.
-        let optional_write = matches!(purpose, RequestPurpose::Metrics | RequestPurpose::RealtimeFlush);
+        let optional_write = matches!(purpose, RequestPurpose::Metrics | RequestPurpose::RealtimeFlush | RequestPurpose::BoxHid(_));
         let mut w = if optional_write {
             self.write.try_lock().map_err(|_| RequestError::Withdrawn)?
         } else {
@@ -1532,6 +1547,11 @@ impl RtspChannel {
         } else { deadline };
         let feedback_retry = match &purpose { RequestPurpose::FeedbackRetry(previous) => Some(*previous), _ => None };
         let reply = match purpose {
+            RequestPurpose::BoxHid(late) => {
+                *late.reply.lock() = Some((cseq, rx));
+                transaction.retain_reply = true;
+                return Err(RequestError::ReplyDeferred);
+            }
             RequestPurpose::InstrumentSetup(kind, late, cancel) => {
                 let retire_at = deadline + Self::INSTRUMENT_LATE_REPLY_GRACE;
                 let wait = async {
@@ -3823,6 +3843,39 @@ mod cancellation_tests {
         });
         assert_eq!(channel.request("RECORD", "/", &[], "application/octet-stream", &[], Duration::from_secs(1)).await.unwrap().status(), 200);
         car.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wireless_box_hid_skips_before_first_byte_and_drops_unanswered_cseq() {
+        let (channel, mut peer) = pair().await;
+        let budget = Duration::from_millis(600);
+        let held = channel.hold_writer_for_test().await;
+        assert!(channel.post_box_hid(b"busy", budget, &|_| panic!("writer is busy")).await.unwrap().is_none());
+        drop(held);
+        assert!(channel.post_box_hid(b"revoked", budget, &|_| None).await.unwrap().is_none());
+        assert!(channel.post_box_hid(b"blocked", budget,
+            &|_| Some(Err(io::ErrorKind::WouldBlock.into()))).await.unwrap().is_none());
+        assert!(channel.pending.lock().is_empty());
+        assert!(!channel.is_closed());
+        channel.write.lock().await.writable().await.unwrap();
+        let handle = channel.post_box_hid(b"touch", budget, &|write| Some(write())).await.unwrap().unwrap();
+        assert_eq!(read_request(&mut peer).await.body, b"touch");
+        assert_eq!(channel.pending.lock().len(), 1);
+        drop(handle);
+        assert!(channel.pending.lock().is_empty());
+        assert!(!channel.is_closed());
+    }
+
+    #[tokio::test]
+    async fn wireless_box_hid_partial_write_must_retire_control() {
+        let (channel, _peer) = pair().await;
+        channel.write.lock().await.writable().await.unwrap();
+        // Force a real partial TCP write by withholding reads, as in the ordinary-request test below.
+        let body = vec![7; 16 * 1024 * 1024];
+        let result = channel.post_box_hid(&body, Duration::from_millis(100), &|write| Some(write())).await;
+        assert!(result.is_err());
+        assert!(channel.is_closed());
+        assert!(channel.pending.lock().is_empty());
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-//! Receiver-reported frame rate and local transport counters for one main screen socket.
+//! Receiver feedback is scoped to the socket alive at both request and reply.
 use crate::{bplist::{self, Value}, pipeline::Pipeline};
 use parking_lot::Mutex;
 use std::sync::{Weak, atomic::{AtomicU64, Ordering}};
@@ -13,6 +13,10 @@ struct ReceiverStats {
 }
 
 fn receiver_stats(body: &[u8], stream_id: u64) -> ReceiverStats {
+    stats_for(body, stream_id, 110, None)
+}
+
+fn stats_for(body: &[u8], stream_id: u64, expected_type: i64, display: Option<uuid::Uuid>) -> ReceiverStats {
     let unavailable = |state| ReceiverStats { state, ..Default::default() };
     if body.is_empty() { return unavailable("empty_body"); }
     if body.len() > 65536 { return unavailable("body_over_64KiB"); }
@@ -32,8 +36,12 @@ fn receiver_stats(body: &[u8], stream_id: u64) -> ReceiverStats {
     if row.as_dict().is_none() { return unavailable("invalid_stream"); }
     let stty = row.get("stty");
     let stream_type = row.get("type");
-    if [stty, stream_type].into_iter().flatten().any(|value| value.as_int() != Some(110)) {
+    if [stty, stream_type].into_iter().flatten().any(|value| value.as_int() != Some(expected_type)) {
         return unavailable("stream_type_mismatch");
+    }
+    let uuid = row.get("uuid").and_then(Value::as_str).and_then(|s| uuid::Uuid::parse_str(s).ok());
+    if display.is_some() && row.get("uuid").is_some() && uuid != display {
+        return unavailable("display_mismatch");
     }
     let number = |field| match row.get(field) {
         Some(Value::Int(n)) => Some(*n as f64),
@@ -43,7 +51,7 @@ fn receiver_stats(body: &[u8], stream_id: u64) -> ReceiverStats {
     ReceiverStats {
         state: "matched", stty: stty.and_then(Value::as_int),
         rfps: number("rfps").filter(|n| *n >= 0.0), latency: number("ltnc"),
-        uuid: row.get("uuid").and_then(Value::as_str).and_then(|s| uuid::Uuid::parse_str(s).ok()),
+        uuid,
     }
 }
 
@@ -62,12 +70,46 @@ impl FeedbackTarget {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct InstrumentTarget {
+    pub stream_id: u64,
+    display: Option<uuid::Uuid>,
+}
+
+impl InstrumentTarget {
+    pub fn attach(p: &mut Pipeline, stream_id: u64, display: &str) -> std::sync::Arc<Self> {
+        let target = std::sync::Arc::new(Self { stream_id, display: uuid::Uuid::parse_str(display).ok() });
+        p.instrument_video = std::sync::Arc::downgrade(&target);
+        target
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FeedbackTrace {
     last: Option<(Weak<AtomicU64>, u64, u64, Option<u64>)>,
+    last_instrument: Option<(Weak<InstrumentTarget>, u64)>,
 }
 
 impl FeedbackTrace {
+    pub(crate) fn instrument(&mut self, pipeline: &Mutex<Pipeline>, requested: &Weak<InstrumentTarget>,
+        rtsp: u64, cseq: i32, body: &[u8], now_ms: u64) -> Option<String> {
+        if self.last_instrument.as_ref().is_some_and(|(last, at)|
+            last.ptr_eq(requested) && now_ms.saturating_sub(*at) < 10_000) { return None; }
+        let target = requested.upgrade()?;
+        let stats = stats_for(body, target.stream_id, 111, target.display);
+        let id = target.stream_id;
+        drop(target);
+        {
+            let p = pipeline.lock();
+            if p.control_trace_id != Some(rtsp) || !p.instrument_video.ptr_eq(requested) ||
+                requested.strong_count() == 0 { return None; }
+        }
+        self.last_instrument = Some((requested.clone(), now_ms));
+        let field = |v: Option<f64>| v.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into());
+        Some(format!("CLUSTER-FEEDBACK: RTSP#{rtsp} CSeq={cseq} type=111 streamConnectionID={id} stats={} rfps={} ltnc={} receiver_display=unknown",
+            stats.state, field(stats.rfps), field(stats.latency)))
+    }
+
     pub(crate) fn observe(&mut self, pipeline: &Mutex<Pipeline>, requested: &FeedbackTarget,
         rtsp: u64, cseq: i32, body: &[u8], now_ms: u64) -> Option<String> {
         let last = self.last.as_ref().filter(|(writes, _, _, _)| writes.ptr_eq(&requested.writes));
@@ -105,6 +147,37 @@ mod tests {
 
     fn feedback(rows: Vec<(Value, Value)>) -> Vec<u8> {
         bplist::encode(&Value::dict(vec![("statsDictionary", Value::Dict(rows))]))
+    }
+
+    #[test]
+    fn instrument_336_feedback_requires_live_matching_socket_type_and_display() {
+        let mut p = Pipeline::new();
+        p.control_trace_id = Some(9);
+        let uuid = "dd44b566-fa53-4893-b573-b6344b262958";
+        let attach = |p: &mut Pipeline| InstrumentTarget::attach(p, 7, uuid);
+        let old = attach(&mut p);
+        let previous = p.instrument_video.clone();
+        let current = attach(&mut p);
+        let requested = p.instrument_video.clone();
+        let pipeline = Mutex::new(p);
+        let mut trace = FeedbackTrace::default();
+        let reply = |ty, id: &str| feedback(vec![
+            (Value::int(99), Value::dict(vec![("rfps", Value::int(60))])),
+            (Value::str("7"), Value::dict(vec![("stty", Value::int(ty)), ("rfps", Value::int(0)),
+                ("uuid", Value::str(id)), ("ltnc", Value::int(31))]))]);
+        let body = reply(111, uuid);
+        assert!(trace.instrument(&pipeline, &previous, 9, 1, &body, 1).is_none());
+        drop(old);
+        assert!(trace.instrument(&pipeline, &requested, 8, 2, &body, 1).is_none());
+        let line = trace.instrument(&pipeline, &requested, 9, 3, &body, 1).unwrap();
+        assert!(line.contains("rfps=0 ltnc=31") && line.contains("streamConnectionID=7"));
+        assert!(trace.instrument(&pipeline, &requested, 9, 4, &body, 200).is_none());
+        for (n, other) in [reply(110, uuid), reply(111, "00000000-0000-0000-0000-000000000000"), feedback(vec![])].iter().enumerate() {
+            let line = trace.instrument(&pipeline, &requested, 9, 5, other, 10_001 + n as u64 * 10_000).unwrap();
+            assert!(line.contains("rfps=unknown ltnc=unknown"));
+        }
+        drop(current);
+        assert!(trace.instrument(&pipeline, &requested, 9, 6, &body, 99_999).is_none());
     }
 
     #[test]

@@ -127,6 +127,7 @@ pub struct Modes {
     screen_grant_generation: u64,
     screen_permanent_generation: u64,
     m2pro_video: M2ProVideo,
+    pub(crate) lincoln: bool,
     // M2PRO can give us the screen in response to the first frame on an
     // already open type 110. Only the transport survives that ownership change.
     m2pro_retained_transport: Option<u64>,
@@ -164,6 +165,7 @@ impl AuxTransition {
     pub fn declaration(&self)->Vec<u8> { self.next.declaration() }
 
     pub(crate) fn navigation_declaration(&self) -> Vec<u8> {
+        if self.next.lincoln { return self.declaration(); }
         let app = Value::dict(vec![("appStateID", Value::int(3)), ("entity", Value::int(self.next.apps[2]))]);
         bplist::encode(&Value::dict(vec![("type", Value::str("modesChanged")),
             ("params", Value::dict(vec![("appStates", Value::array(vec![app]))]))]))
@@ -329,6 +331,13 @@ impl Modes {
         (self.apps[2] != 2).then_some(NavigationAudioLease(self.navigation_receiver_epoch))
     }
     fn aux_generations(&self)->(u64,u64,u64) {(self.speech_epoch,self.audio_borrow_epoch,self.navigation_epoch)}
+    pub(crate) fn navigation_write_current(&self, proposal: &AuxTransition) -> bool {
+        // A full declaration queued behind another command must not undo its changes.
+        // After the write, the ACK still commits only appStateID 3.
+        let next = &proposal.next;
+        self.aux_transition_current(proposal) && (!self.lincoln ||
+            (self.resources == next.resources && self.apps[..2] == next.apps[..2] && self.speech == next.speech))
+    }
     pub(crate) fn aux_transition_current(&self, proposal: &AuxTransition) -> bool {
         let base = self.aux_generations();
         if proposal.speech {
@@ -385,6 +394,9 @@ impl Modes {
         true
     }
     pub fn screen_owned(&self) -> bool { self.resources[0].current == 1 }
+    pub(crate) fn set_receiver_profile(&mut self, profile: &str) {
+        self.lincoln = profile == "lincoln_generic";
+    }
     pub(crate) fn prepare_m2pro_video(&mut self, verified: bool) {
         if verified && self.resources[0] == Resource::owned(2, NEVER, NEVER) {
             self.m2pro_video = M2ProVideo::PendingSetup;

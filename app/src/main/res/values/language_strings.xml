@@ -4,6 +4,10 @@
     <string name="notification_channel_description">Foreground service for vehicle connections</string>
     <string name="notification_start">Starting the vehicle connection</string>
     <string name="notification_identity">iPhone identity retained. Auto-connect is paused.</string>
+    <string name="notification_pause">Pause listening</string>
+    <string name="notification_resume">Resume listening</string>
+    <string name="notification_standby_paused">Listening paused. Resume here or connect manually.</string>
+    <string name="notification_resume_blocked">Check Bluetooth, Wi-Fi and auto-connect permissions first.</string>
     <string name="notification_listen">Listening for a vehicle to connect</string>
     <string name="notification_allow_discoverability">Open HyperCar to allow Bluetooth discovery</string>
     <string name="notification_connected">Keeping the vehicle connected</string>

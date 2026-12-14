@@ -10,6 +10,9 @@ internal class EngineEventListener(
 ) : RustCoreBridge.EventListener {
     private val ignoredStates = java.util.concurrent.atomic.AtomicInteger()
     private fun deliver(action: () -> Unit) { gate.deliver(owner, action) }
+    override fun onM2ProAudio(tts: Boolean, rate: Int, channels: Int, pcm: ByteArray) {
+        if (gate.projectionOwner.value == owner) target.onM2ProAudio(tts, rate, channels, pcm)
+    }
     override fun onState(state: String, detail: String) {
         if (state == "call_audio_stopping") {
             target.onState(state, detail) // Read-only endpoint diagnostics carry their own token and offer.

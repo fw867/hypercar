@@ -706,7 +706,7 @@ fn call_listener(method: &str, f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::err
         return;
     }
     // Engine state without an owner must never terminate whichever session happens to be current.
-    if matches!(method, "onState" | "onReceiverAudioTake") { return; }
+    if matches!(method, "onState" | "onReceiverAudioTake" | "onM2ProAudio") { return; }
     let guard = LISTENER.read();
     let Some(global) = guard.as_ref() else { return };
     let _ = with_env(|env| f(env, global.as_obj()));
@@ -1514,6 +1514,17 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendVoi
         h.voice_input.send(token as u64, action, wifi_iap2 != JNI_FALSE)) {
         JNI_TRUE
     } else { JNI_FALSE }
+}
+
+pub(crate) fn emit_m2pro_audio(tts: bool, rate: u32, channels: u8, pcm: &[u8]) {
+    use jni::objects::JValue;
+    call_listener("onM2ProAudio", |env, obj| env.with_local_frame(2, |env| {
+        let data = env.byte_array_from_slice(pcm)?;
+        env.call_method(obj, "onM2ProAudio", "(ZII[B)V", &[
+            JValue::Bool(tts.into()), JValue::Int(rate as i32), JValue::Int(channels.into()),
+            JValue::Object(&data),
+        ]).map(|_| ())
+    }));
 }
 
 /// Authenticated, decoded self-rendered microphone PCM; never written to logs or disk.

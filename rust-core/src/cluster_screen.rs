@@ -248,6 +248,8 @@ fn candidate_diagnostic(index: usize, display: &Value, candidate: Result<&Displa
     };
     let mut line = format!("type111[{index}] uuid_field={uuid_field} widthPixels={} heightPixels={} initialViewArea={} viewAreas={view_count}",
         number(display.get("widthPixels")), number(display.get("heightPixels")), number(initial));
+    line.push_str(&format!(" maxFPS={}", airplay::display_max_fps(display)
+        .map_or_else(|| number(display.get("maxFPS")), |fps| fps.to_string())));
     // Use the selected view when supplied. Bound output and never dump raw plist strings.
     let view_index = initial.and_then(Value::as_int).and_then(|index| usize::try_from(index).ok()).unwrap_or(0);
     if let Some(view) = areas.and_then(|areas| areas.get(view_index)) {
@@ -2081,11 +2083,12 @@ impl From<&str> for StreamError {
 }
 
 async fn wait_for_next_map_frame(requests: &mut watch::Receiver<Request>, selected: impl Fn(&Request) -> bool,
-    (options_revision, guidance): (u64, u64), round: u64, written_keyframe: u64, fps: i32, map_status: fn() -> MapStatus,
+    (options_revision, guidance): (u64, u64), round: u64, written_keyframe: u64, display: &Display, map_status: fn() -> MapStatus,
     expected_source: Option<(u64, u64)>) {
     let written = tokio::time::Instant::now();
-    let next_refresh = written + Duration::from_secs(1);
-    let next_update = written + Duration::from_millis(1000 / fps as u64);
+    let next_update = written + Duration::from_millis(1000 / display.encoder_fps as u64);
+    // The IC's moving base map does not require a new maneuver or scene revision.
+    let next_refresh = if display.bmw_instrument { next_update } else { written + Duration::from_secs(1) };
     loop {
         let layout_changed = {
             let current = requests.borrow_and_update();
@@ -2276,6 +2279,7 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
     let mut sender = ScreenSender::new(socket.into_split().1, ScreenCipher::ChaCha(airplay::stream_key(shared, conn as u64)),
         display.width as u32, display.height as u32, false);
     sender.mark_instrument_probe(trace, conn);
+    sender.attach_instrument_diagnostics(&session.params.pipeline, conn, &display.uuid);
     let sender = retirement.stream.sender_until_teardown.insert(Box::new(sender));
     let mut selection = rx.clone();
     let selected = match tokio::time::timeout_at(show_deadline, selection.wait_for(selection_changed)).await {
@@ -2609,6 +2613,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     let mut sender = ScreenSender::new(write, ScreenCipher::ChaCha(airplay::stream_key(shared, conn as u64)),
                         display.width as u32, display.height as u32, false);
                     sender.mark_instrument_map();
+                    sender.attach_instrument_diagnostics(&session.params.pipeline, conn, &display.uuid);
                     sender.set_ownership(grant.clone());
                     Box::new(sender)
                 });
@@ -2661,7 +2666,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 // Compass and ETA can be redrawn on the already configured decoder.
                 if !overlay_changed {
                     wait_for_next_map_frame(&mut keyframe_requests, selected, (options_revision, frame.guidance), round,
-                        written_keyframe, display.encoder_fps, map_status, Some((map.card, frame.scene))).await;
+                        written_keyframe, display, map_status, Some((map.card, frame.scene))).await;
                 }
             }
         }
@@ -2934,7 +2939,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
             last_written_options = Some(frame.options_revision);
             last_written_scene = Some(scene);
             wait_for_next_map_frame(&mut keyframe_requests, selected, (frame.options_revision, frame.guidance), round, written_keyframe,
-                display.encoder_fps, map_status, frame_source).await;
+                display, map_status, frame_source).await;
             sample = None;
         }
         Ok(())
@@ -3097,6 +3102,17 @@ mod tests {
         assert_eq!(Offer::Declared(aux()).resolve(&info, &reply).unwrap()[0].encoder_fps, 1);
         let other = Display { uuid: "ba0f617b-aa63-4f5a-97ee-fdb1d85a7170".into(), ..aux() };
         assert!(Offer::Declared(other).resolve(&info, &reply).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn instrument_336_bmw_refreshes_unchanged_guidance_at_bounded_rate() {
+        for (bmw, fps, ms) in [(true, 2, 500), (true, 1, 1000), (false, 2, 1000)] {
+            let (_tx, mut rx) = watch::channel(Request::default());
+            let display = Display { bmw_instrument: bmw, encoder_fps: fps, ..aux() };
+            let start = tokio::time::Instant::now();
+            wait_for_next_map_frame(&mut rx, |_| true, (0, 1), 0, 0, &display, ready_map, Some((1, 0))).await;
+            assert_eq!(start.elapsed(), Duration::from_millis(ms));
+        }
     }
     fn command(id: &str, url: &str) -> Value {
         Value::dict(vec![("params",Value::dict(vec![("uuid",Value::str(id)),("url",Value::str(url))]))])

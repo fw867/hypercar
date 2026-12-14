@@ -1720,6 +1720,12 @@ private class RfcommLinkChannel(
         awaitAck: Boolean,
     ): Boolean = sendHudControl(bytes, awaitAck, 0)
 
+    override fun sendRequestAtBoundary(bytes: ByteArray, awaitAck: Boolean, mfi: Boolean): Long? = synchronized(lock) {
+        // The session is the sole consumer. processEventsLocked cannot enqueue between snapshot and send.
+        val pending = controls.sumOf { it?.size?.toLong() ?: 0L }
+        super.sendRequestAtBoundary(bytes, awaitAck, mfi)?.let { pending }
+    }
+
     override fun sendHudControl(bytes: ByteArray, awaitAck: Boolean, messageId: Int): Boolean {
         synchronized(lock) {
             if (!workerCanSendLocked()) return false

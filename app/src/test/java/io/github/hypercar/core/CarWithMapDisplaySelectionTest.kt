@@ -9,6 +9,163 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWithMapDisplaySelectionTest {
+    private val colorOsMap = CarWithMapIdentity(10248, "virtual:map", "Map", 1000, "", 5, 1510, 754)
+    private val colorOsMain = colorOsMap.copy(id = 10247, uniqueId = "virtual:car", name = "Car", width = 2662, height = 812)
+
+    @Test fun colorOsSystemScreensAreCandidatesOnlyForCarPlusAndNeedAWindowToCrossBinder() {
+        val inventory = mutableListOf<String>()
+        for (screen in listOf(colorOsMain, colorOsMap)) {
+            val info = DisplayInfo(null, screen)
+            assertEquals(screen, carWithMapIdentity(screen.id, info, true, inventory))
+            assertEquals(screen, carWithMapIdentity(screen.id, DisplayInfo("", screen), true))
+            assertNull(carWithMapIdentity(screen.id, info))
+            assertNull(CarWithMapIdentity.parse(screen.wire()))
+            val bound = screen.copy(windowToken = "abc123", carPlusHostToken = "abcd")
+            assertEquals(bound, CarWithMapIdentity.parse(bound.wire()))
+            assertEquals(screen, bound.displayOnly())
+            assertNull(CarWithMapIdentity.parse(bound.wire().copyOfRange(0, 9)))
+            assertNull(CarWithMapIdentity.parse(bound.copy(carPlusHostToken = "abc123").wire()))
+            assertNull(CarWithMapIdentity.parse(bound.copy(carPlusHostToken = "bad-token").wire()))
+            assertNull(CarWithMapIdentity.parse(bound.copy(ownerPackage = "android").wire()))
+            val reply = bound.wire() + "focused"
+            assertEquals(bound, CarWithMapObservation.parse(reply, CarWithSourceProvider.Oppo.packageName).source)
+            assertNull(CarWithMapObservation.parse(reply, CarWithSourceProvider.Xiaomi.packageName).source)
+            assertNull(CarWithMapObservation.parse(reply, "com.baidu.carlife.vivo").source)
+            assertNotEquals(screen, carWithMapIdentity(screen.id, DisplayInfo("android", screen), true))
+        }
+        assertEquals(listOf("10247/none/system/t5/2662x812", "10248/none/system/t5/1510x754"), inventory)
+    }
+
+    @Test fun missingOwnerNeverAdmitsThePhonePhysicalDisplaysOrOtherUids() {
+        for (invalid in listOf(colorOsMap.copy(id = 0), colorOsMap.copy(type = 1),
+            colorOsMap.copy(ownerUid = 10001), colorOsMap.copy(ownerUid = 0),
+            colorOsMap.copy(uniqueId = ""), colorOsMap.copy(width = 0))) {
+            assertNull(carWithMapIdentity(invalid.id, DisplayInfo(null, invalid), true))
+            assertNull(CarWithMapIdentity.parse(invalid.copy(windowToken = "abc123", carPlusHostToken = "abcd").wire()))
+        }
+    }
+
+    private val colorOsCarWindow = """
+        Window #1 Window{1234 u0 com.oplus.ocar/.Launcher}:
+          mDisplayId=10248 mSession=Session{a}
+          mOwnerUid=10124 showForAllUsers=false package=com.oplus.ocar appop=NONE
+          mHasSurface=true isReadyForDisplay()=true
+          isOnScreen=true
+          isVisible=true
+    """.trimIndent()
+    private fun colorOsUcar(id: Int) = visibleMapWindow(id).replace("a123", "abc$id")
+        .replace("mHasSurface=", "mOwnerUid=10314 package=com.autonavi.minimap appop=NONE\n  mHasSurface=")
+
+    private fun colorOsSelect(car: String = colorOsCarWindow, map: String = colorOsUcar(10248),
+        focus: String = display(10248, true), main: String = display(10247, false), reject: (String) -> Unit = {}) =
+        carPlusMapWindow(listOf(colorOsMain, colorOsMap),
+            listOf(display(0, true), main, focus).joinToString("\n").lines(),
+            listOf(car, map).joinToString("\n").lines(), 10124, { 10314 }, reject)?.first
+
+    private val cardFocus = display(10248, false).replace("abc10248 u0 com.miui.carlink/com.carwith.launcher.MainActivity",
+        "1234 u0 com.oplus.ocar/.Launcher")
+
+    @Test fun colorOsSkipsTheOldCardWhenFocusMovesBeforeVisibleWindows() {
+        assertEquals(10248, colorOsSelect(focus = cardFocus)?.id)
+        var reason = ""
+        assertNull(colorOsSelect(focus = cardFocus, main = display(10247, true)) { reason = it })
+        assertEquals("competing_amap_focus", reason)
+        assertNull(colorOsSelect(focus = cardFocus.replace("1234", "bbbb")))
+        assertNull(colorOsSelect(focus = cardFocus.replace("com.oplus.ocar", "other.app")))
+        assertNull(colorOsSelect(focus = display(10248, false)))
+        assertNull(colorOsSelect(focus = cardFocus.replace("u0 ", "u1 ")))
+    }
+
+    @Test fun colorOsUnfocusedCardIgnoresPhoneFocusAndKeepsTheSameHostAcrossWindowReordering() {
+        val unfocused = "Display: mDisplayId=10248\nmCurrentFocus=null\nmImeWindow=null"
+        val overlay = colorOsCarWindow.replace("1234", "abcd").replace(".Launcher", ".Overlay")
+        val first = requireNotNull(colorOsSelect(car = colorOsCarWindow + "\n" + overlay, focus = unfocused))
+        assertEquals(first, colorOsSelect(car = overlay + "\n" + colorOsCarWindow, focus = unfocused))
+        assertEquals(first, colorOsSelect(car = overlay + "\n" + colorOsCarWindow, focus = cardFocus))
+        assertNull(colorOsSelect(focus = unfocused, main = display(10247, true)))
+    }
+
+    @Test fun colorOsChangingOnlyTheCarPlusHostRetiresTheOldSample() {
+        val before = requireNotNull(colorOsSelect())
+        val after = requireNotNull(colorOsSelect(car = colorOsCarWindow.replace("1234", "5678")))
+        assertNotEquals(before, after)
+        assertEquals(before.displayOnly(), after.displayOnly())
+        assertEquals(before.windowToken, after.windowToken)
+        assertEquals("5678", after.carPlusHostToken)
+        val service = Any()
+        val state = CarWithMapBindingState<Any>()
+        val old = state.update(before, service)
+        val current = state.update(after, service)
+        assertFalse(state.isCurrent(old))
+        assertEquals(0L, state.acquireWrite(old))
+        assertFalse(state.clearIfCurrent(old))
+        assertTrue(state.isCurrent(current))
+    }
+
+    @Test fun colorOsCardToFullAndBackCannotReuseAnOldSampleOrClearTheNewBinding() {
+        val service = Any()
+        val state = CarWithMapBindingState<Any>()
+        val car = colorOsCarWindow + "\n" + colorOsCarWindow.replace("10248", "10247").replace("1234", "abcd")
+        val phone = colorOsUcar(0) + "\n"
+        val card = requireNotNull(colorOsSelect(car, phone + colorOsUcar(10248), cardFocus))
+        val old = state.update(card, service)
+        val both = phone + colorOsUcar(10248) + "\n" + colorOsUcar(10247)
+        assertNull(colorOsSelect(car, both, cardFocus, display(10247, true)))
+        val full = requireNotNull(colorOsSelect(car, phone + colorOsUcar(10247), cardFocus, display(10247, true)))
+        assertEquals(10247, full.id)
+        val middle = state.update(full, service)
+        val back = state.update(requireNotNull(colorOsSelect(car, phone + colorOsUcar(10248), cardFocus)), service)
+        assertEquals(10248, back.source.id)
+        for (previous in listOf(old, middle)) {
+            assertNotEquals(previous.generation, back.generation)
+            assertEquals(0L, state.acquireWrite(previous))
+            assertFalse(state.clearIfCurrent(previous))
+        }
+        assertTrue(state.isCurrent(back))
+    }
+
+    @Test fun colorOsRequiresACarPlusWindowOnTheExactDisplayAndTheOwnerOfTheExactMapToken() {
+        val bound = colorOsMap.copy(windowToken = "abc10248", carPlusHostToken = "1234")
+        assertEquals(bound, colorOsSelect())
+        assertEquals(bound, colorOsSelect(map = colorOsUcar(0) + "\n" + colorOsUcar(10248)))
+        assertNull(colorOsSelect(map = colorOsUcar(0)))
+        assertNull(colorOsSelect(map = colorOsUcar(10247) + "\n" + colorOsUcar(10248)))
+        for (car in listOf("", colorOsCarWindow.replace("10248", "0"), colorOsCarWindow.replace("10248", "10247"),
+            colorOsCarWindow.replace("10124", "10125"), colorOsCarWindow.replace("u0 ", "u1 "),
+            colorOsCarWindow.replace("com.oplus.ocar", "com.oplus.ocar.other"),
+            colorOsCarWindow.replace("isVisible=true", "isVisible=false"), colorOsCarWindow + "\n  mObscured=true")) {
+            var reason = ""
+            assertNull(colorOsSelect(car = car) { reason = it })
+            assertEquals("no_same_display_carplus_window", reason)
+        }
+        val ucar = colorOsUcar(10248)
+        for (map in listOf(ucar.replace("10314", "10124"), ucar.replace("package=com.autonavi.minimap", "package=other"),
+            ucar.replace("mOwnerUid=", "unknown=") + "\n" + ucar.replace("abc10248", "bb").replace("isVisible=true", "isVisible=false"))) {
+            var reason = ""
+            assertNull(colorOsSelect(map = map) { reason = it })
+            assertEquals("unverified_amap_owner", reason)
+        }
+        assertNull(colorOsSelect(focus = display(10248, true, ime = true)))
+        assertNull(colorOsSelect(map = ucar.replace("abc10248", "def")))
+        assertNull(colorOsSelect(map = ucar + "\nDUMP TIMEOUT"))
+    }
+
+    @Test fun colorOsLosingCarPlusOrChangingTheWindowDuringCaptureDiscardsTheFrame() {
+        for (changed in listOf(colorOsSelect(car = ""), colorOsSelect(
+            map = colorOsUcar(10248).replace("abc10248", "def"), focus = display(10248, true).replace("abc10248", "def")))) {
+            val bound = requireNotNull(colorOsSelect())
+            var captured = false
+            var released = false
+            val result = io.github.hypercar.carui.readInstrumentMap(10314, 0, window = {
+                val current = if (captured) changed else bound
+                current?.windowToken?.let { io.github.hypercar.carui.InstrumentMapWindow(it, 0) }
+            }, captureUid = { uid -> assertEquals(10314, uid); captured = true; "frame" },
+                publish = { error("stale frame") }, release = { released = true })
+            assertNull(result)
+            assertTrue(released)
+        }
+    }
+
     @Test fun carPlusInventorySkipsPhoneAndDoesNotLogRawNamesOrUniqueIds() {
         val inventory = mutableListOf<String>()
         val screen = full.copy(ownerPackage = "com.oplus.test", name = "private name", uniqueId = "secret")

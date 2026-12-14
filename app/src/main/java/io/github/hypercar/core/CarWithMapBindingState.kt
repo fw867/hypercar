@@ -10,26 +10,40 @@ internal data class CarWithMapIdentity(
     val id: Int, val uniqueId: String, val name: String, val ownerUid: Int,
     val ownerPackage: String, val type: Int, val width: Int, val height: Int,
     val windowToken: String? = null,
+    val carPlusHostToken: String? = null,
 ) {
     val xiaomiParent get() = ownerPackage == CarWithSourceProvider.Xiaomi.packageName && name == ownerPackage
-    val carPlusOwner get() = isCarPlusOwner(ownerPackage)
+    val carPlusOwner get() = isCarPlusOwner(ownerPackage, ownerUid)
+    fun displayOnly() = copy(windowToken = null, carPlusHostToken = null)
     fun wire() = arrayOf(id.toString(), uniqueId, name, ownerUid.toString(), ownerPackage,
         type.toString(), width.toString(), height.toString()).let { fields ->
-            if (windowToken == null) fields else fields + windowToken
+            when {
+                carPlusHostToken != null -> fields + arrayOf(requireNotNull(windowToken), carPlusHostToken)
+                windowToken != null -> fields + windowToken
+                else -> fields
+            }
         }
     companion object {
         private val token = Regex("[0-9a-fA-F]{1,16}")
-        private fun isCarPlusOwner(pkg: String) = pkg == "android" || pkg == "com.autonavi.minimap" ||
+        // ColorOS can omit the package on a system virtual display. Preserve that
+        // distinction from "android" when comparing identities across captures.
+        private fun isCarPlusOwner(pkg: String, uid: Int) = (pkg.isEmpty() && uid == 1000) ||
+            pkg == "android" || pkg == "com.autonavi.minimap" ||
             pkg.startsWith("com.oplus.") || pkg.startsWith("com.coloros.")
 
         fun parse(fields: Array<String>?, discoveringCarPlus: Boolean = false): CarWithMapIdentity? {
-            if (fields == null || fields.size !in 8..9) return null
+            if (fields == null || fields.size !in 8..10) return null
             val window = fields.getOrNull(8)
+            // Anonymous displays have no package binding. Carry both verified
+            // window identities through Binder, even if UCar survives a host switch.
+            val host = fields.getOrNull(9)
+            if ((fields[4].isEmpty() && window != null) != (host != null)) return null
+            if (host != null && (!token.matches(host) || host == window)) return null
+            val uid = fields[3].toIntOrNull() ?: return null
             // A delegated Car+ display is only a candidate until the shell binds a visible UCar window.
-            val carPlus = isCarPlusOwner(fields[4]) && (discoveringCarPlus || window != null)
+            val carPlus = isCarPlusOwner(fields[4], uid) && (discoveringCarPlus || window != null)
             if (window != null && (!carPlus && fields[4] !in StartupRequirements.SYSTEM_MAP_PACKAGES || !token.matches(window))) return null
             val id = fields[0].toIntOrNull() ?: return null
-            val uid = fields[3].toIntOrNull() ?: return null
             val type = fields[5].toIntOrNull() ?: return null
             val w = fields[6].toIntOrNull() ?: return null
             val h = fields[7].toIntOrNull() ?: return null
@@ -43,7 +57,7 @@ internal data class CarWithMapIdentity(
             if (id <= 0 || fields[1].isBlank() || !validName || uid < 0 ||
                 uid < 10000 && !(carPlus && uid == 1000) || type != 5 ||
                 w !in 1..16384 || h !in 1..16384) return null
-            return CarWithMapIdentity(id, fields[1], fields[2], uid, fields[4], type, w, h, window)
+            return CarWithMapIdentity(id, fields[1], fields[2], uid, fields[4], type, w, h, window, host)
         }
     }
 }
@@ -59,7 +73,11 @@ internal data class CarWithMapObservation(
             // Both Car+ ownership modes and system CarLife+ bind to a specific UCar window.
             val system = owner in StartupRequirements.SYSTEM_MAP_PACKAGES
             val trackedCarPlus = owner == CarWithSourceProvider.Oppo.packageName
-            val identitySize = if (system || trackedCarPlus) 9 else 8
+            val identitySize = when {
+                trackedCarPlus && fields?.getOrNull(4) == "" -> 10
+                system || trackedCarPlus -> 9
+                else -> 8
+            }
             val hasFocus = fields?.size == identitySize + 1
             val identity = if (hasFocus) fields?.copyOfRange(0, identitySize) else fields
             val source = CarWithMapIdentity.parse(identity)

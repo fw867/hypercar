@@ -58,6 +58,7 @@ class CarPlayCtrlAdvertiser internal constructor(
     /** Diagnostic-only callback under the advertiser monitor; must not do I/O. */
     private val onCtrlEpochChanged: () -> Unit = {},
     requireNetworkProof: Boolean = false,
+    expireUnconfirmed: Boolean = false,
     private val verifiedBluetoothMacProvider: ((String?) -> String)? = null,
     private val invitationNetworkCurrent: ((Network) -> Boolean)? = null,
     private val activeProjectionEngine: (() -> Long?)? = null,
@@ -222,6 +223,7 @@ class CarPlayCtrlAdvertiser internal constructor(
     private val invites = CtrlInvitationInbox<Network, InetAddress, CtrlInvitation<Network>>(
         SystemClock::elapsedRealtime, valueIsCurrent = { it.isOn(it.network) },
         publishWhileCurrent = { invite, commit -> invite.receiverTicket?.let { receiverEpoch.runIfCurrent(it, commit) } },
+        expireUnconfirmed = expireUnconfirmed,
     ) { epoch, invite ->
         val count = ++inviteCount
         val listenerPort = port
@@ -238,6 +240,10 @@ class CarPlayCtrlAdvertiser internal constructor(
     internal fun observedInvitation(): CtrlInvitation<Network>? = invites.latest.get()?.takeIf { it.isOn(it.network) }
     @Synchronized internal fun pendingInvitationRoute(network: Network): CtrlInvitation<Network>? =
         invites.pendingRoute()?.takeIf { it.isOn(network) }
+    @Synchronized internal fun awaitingPublicationOn(network: Network, receiver: String): Boolean =
+        registeredNetwork == network && listenerCredentialsCurrent() && proofIsCurrent(registrationProof) &&
+            verifiedReceiverOn(network).equals(receiver, true) && invitationNetworkCurrent?.invoke(network) != false &&
+            invites.awaitingPublication(network)
     @Synchronized internal fun retireConnectRequests(deadline: Long): Boolean = invites.retireConnectRequests(deadline)
     @Synchronized internal fun keepConnectRequests() = invites.keepConnectRequests()
     // Read without taking the advertiser monitor: the Bluetooth probe may hold its own lock.

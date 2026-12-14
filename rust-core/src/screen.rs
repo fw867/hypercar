@@ -100,18 +100,35 @@ const KEEPALIVE_INTERVAL_MS: u64 = 1_000;
 // Diagnostic threshold only. Scheduling is based exclusively on KEEPALIVE_INTERVAL_MS.
 const KEEPALIVE_GAP_MS: u128 = 1_500;
 
+pub(crate) fn observe_request_ui(
+    pipeline: &parking_lot::Mutex<crate::pipeline::Pipeline>, control: u64, lincoln: bool,
+) -> bool {
+    if let Some(trace) = receiver_trace(pipeline, control, "requestUI") {
+        if lincoln { trace.request_config(); }
+        else if pipeline.lock().m2pro_verified && !trace.request_m2pro_config() { return false; }
+        trace.request("requestUI");
+    }
+    true
+}
+
 pub(crate) fn observe_receiver_keyframe_request(
     pipeline: &parking_lot::Mutex<crate::pipeline::Pipeline>, control: u64, reason: &'static str,
 ) {
+    if let Some(trace) = receiver_trace(pipeline, control, reason) { trace.request(reason); }
+}
+
+fn receiver_trace(
+    pipeline: &parking_lot::Mutex<crate::pipeline::Pipeline>, control: u64, reason: &'static str,
+) -> Option<Arc<keyframe::Trace>> {
     let (engine, trace) = {
         let p = pipeline.lock();
         let trace = p.keyframe_trace.upgrade().filter(|t| p.control_trace_id == Some(control)
             && t.control == Some(control) && p.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == t.connection));
         (p.generation, trace)
     };
-    if let Some(trace) = trace { trace.request(reason); }
-    else { crate::emit_media_trace(keyframe::now_ms(), "keyframe_request",
+    if trace.is_none() { crate::emit_media_trace(keyframe::now_ms(), "keyframe_request",
         &format!("engine={engine} RTSP#{control} conn=none reason={reason} status=no_current_screen")); }
+    trace
 }
 
 /** VideoConfig / keepAlive 的 params[0] 恒为零（只有 VideoFrame 才写 PTS）。 */
@@ -128,6 +145,9 @@ pub enum ScreenCipher {
 /// 屏幕流发送器：持有 TCP 写半部（由调用方 `split_owned` 后传入）与加密形态。
 pub struct ScreenSender {
     instrument_map: bool,
+    instrument_target: Option<Arc<crate::video_feedback::InstrumentTarget>>,
+    last_instrument_idr: Option<tokio::time::Instant>,
+    instrument_idr_gap_ms: Option<u128>,
     instrument_probe: Option<(u64, i64)>,
     w: OwnedWriteHalf,
     cipher: ScreenCipher,
@@ -160,6 +180,7 @@ pub struct ScreenSender {
     keyframe_trace: Option<Arc<keyframe::Trace>>,
     /** 是否已发过 VideoConfig（未发前丢弃视频帧，对齐参考实现）。 */
     config_sent: bool,
+    replay_config: bool,
     written_header_size: Option<(u32, u32)>,
     viewport_revision: u64,
     /** 当前源参数集（配置变化和分包缓存；codec切换时清空）。 */
@@ -207,6 +228,7 @@ impl ScreenSender {
             cipher,
             frame_counter: 0,
             instrument_map: false,
+            instrument_target: None, last_instrument_idr: None, instrument_idr_gap_ms: None,
             instrument_probe: None,
             width: even_width as f32,
             height: even_height as f32,
@@ -221,7 +243,7 @@ impl ScreenSender {
             frames_since_keep_alive: 0,
             bytes_since_keep_alive: 0,
             keep_alive_count: 0,
-            config_sent: false,
+            config_sent: false, replay_config: false,
             written_header_size: None,
             viewport_revision: 0,
             last_sps: None,
@@ -252,6 +274,11 @@ impl ScreenSender {
     }
 
     pub(crate) fn mark_instrument_map(&mut self) { self.instrument_map = true; }
+
+    pub(crate) fn attach_instrument_diagnostics(&mut self, pipeline: &parking_lot::Mutex<crate::pipeline::Pipeline>,
+        connection: i64, display: &str) {
+        self.instrument_target = Some(crate::video_feedback::InstrumentTarget::attach(&mut pipeline.lock(), connection as u64, display));
+    }
 
     pub(crate) fn mark_instrument_probe(&mut self, trace: u64, connection: i64) {
         self.mark_instrument_map();
@@ -396,6 +423,7 @@ impl ScreenSender {
         self.video_log(format_args!("reset source {}", self.diagnostics()));
         self.publish_format(None, None);
         self.config_sent = false;
+        self.replay_config = false;
         self.last_vps = None; self.last_sps = None; self.last_pps = None;
         self.waiting_idr = true; self.last_sync_request = None;
         self.logged_first_frame = false;
@@ -472,7 +500,15 @@ impl ScreenSender {
         format!("source_units={} skipped_owner={} skipped_sync={} tcp_written_frames={} tcp_written_bytes={} payload_bytes={} written_idrs={} config={} waiting_idr={} video_allowed={:?} source_age_ms={} write_age_ms={} {} receiver_display=unknown",
             self.source_frames, self.ownership_skips, self.sync_skips, self.frames, self.wire_bytes,
             self.bytes, self.written_idrs, self.config_sent, self.waiting_idr, self.last_owner,
-            age(self.last_source), age(self.last_write), self.keepalive_summary())
+            age(self.last_source), age(self.last_write), self.instrument_target.as_ref().map_or_else(
+                || self.keepalive_summary(), |target| {
+                    // Sample the owned type 111 socket only at progress/release, never via the main monitor.
+                    let tcp = crate::tcp_diagnostics::TcpSnapshot::capture(self.w.as_ref().as_raw_fd(), target.stream_id);
+                    let elapsed = self.opened.elapsed();
+                    format!("{} sender_age_ms={} avg_write_fps={:.2} idr_gap_ms={} idr_age_ms={}",
+                        tcp.summary(), elapsed.as_millis(), self.frames as f64 / elapsed.as_secs_f64().max(0.001),
+                        self.instrument_idr_gap_ms.map_or(-1, |n| n as i128), age(self.last_instrument_idr))
+                }))
     }
 
     fn keepalive_summary(&self) -> String {
@@ -496,6 +532,7 @@ impl ScreenSender {
                 self.width as u32, self.height as u32, self.display_target
             ));
             self.config_sent = false;
+            self.replay_config = false;
             self.waiting_idr = true;
             self.last_sync_request = None;
             self.width = w as f32;
@@ -598,6 +635,7 @@ impl ScreenSender {
         if !self.write_video_record(&wire, scope).await? { return Ok(false); }
         self.publish_format(sps_size, Some((display_w, display_h)));
         self.config_sent = true;
+        self.replay_config = false;
         self.waiting_idr = true;
         self.video_log(format_args!("config TCP written {}B codec={} header={}x{} encoder_report={}x{} sps={sps_size:?} report_matches_sps={:?} flags=0x{:02x} header_stretch=false requested_target={:?}; receiver decode/display unconfirmed",
             avcc.len(), self.codec.as_str(), display_w, display_h, self.width, self.height, sps_size.map(|s| s == self.size()), header[6], self.display_target));
@@ -690,6 +728,15 @@ impl ScreenSender {
         if nals.is_empty() {
             return Ok(true);
         }
+        // The receiver may have lost decoder state while the original socket stayed live.
+        // Hold deltas and let fresh in-band parameter sets supersede the cached ones.
+        let is_idr = sync_frame.is_some();
+        if self.keyframe_trace.as_ref().is_some_and(|trace| trace.take_config_request()) {
+            self.replay_config = self.config_sent;
+            self.waiting_idr = true;
+            self.last_sync_request = Some(tokio::time::Instant::now());
+            self.video_log(format_args!("requestUI awaiting VideoConfig + IDR on current connection"));
+        }
         if !self.logged_first_frame {
             self.logged_first_frame = true;
             let types: Vec<_> = nals.iter().take(6).map(|n| self.source_nal_type(n)).collect();
@@ -699,6 +746,7 @@ impl ScreenSender {
             if nals.iter().any(|n|crate::hevc::nal_type(n).is_none()) {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid HEVC NAL header"));
             }
+            if self.replay_config && is_idr { self.config_sent = false; }
             if !self.update_hevc_config(&nals, scope).await? { return Ok(false); }
         }
         if self.codec == VideoCodec::H264 {
@@ -719,6 +767,13 @@ impl ScreenSender {
                 _ => {}
             }
         }
+        // A replacement SPS or PPS invalidates the entire saved pair. Wait for a
+        // complete valid pair instead of replaying stale avcC on a partial update.
+        if self.replay_config && (sps.is_some_and(|s| self.last_sps.as_deref() != Some(s))
+            || pps.is_some_and(|p| self.last_pps.as_deref() != Some(p))) {
+            self.config_sent = false;
+            self.replay_config = false;
+        }
         if let (Some(s), Some(p)) = (sps, pps) {
             let changed = self.last_sps.as_deref() != Some(s) || self.last_pps.as_deref() != Some(p);
             if changed || !self.config_sent {
@@ -731,8 +786,13 @@ impl ScreenSender {
                 }
             }
         }
+        if self.replay_config && is_idr {
+            if let (Some(s), Some(p)) = (&self.last_sps, &self.last_pps) {
+                let avcc = build_avcc(s, p);
+                if !self.write_config(&avcc, crate::h264::avcc_dimensions(&avcc), scope).await? { return Ok(false); }
+            }
         }
-        let is_idr = sync_frame.is_some();
+        }
         if !self.config_sent || (self.waiting_idr && !is_idr) {
             self.sync_skips += 1;
             if self.last_sync_request.map(|t| t.elapsed() >= Duration::from_secs(1)).unwrap_or(true) {
@@ -797,6 +857,9 @@ impl ScreenSender {
         if let Some(next) = next_aes { self.cipher = ScreenCipher::AesCtr(next); }
         self.frame_counter = self.frame_counter.wrapping_add(1);
         self.waiting_idr = false;
+        if resuming && is_idr {
+            if let Some(trace) = &self.keyframe_trace { trace.recovery_written(); }
+        }
 
         if cutoff != 0 {
             if let (Some(frame), Some(trace)) = (sync_frame, self.current_keyframe_trace()) {
@@ -814,6 +877,10 @@ impl ScreenSender {
         self.last_write = Some(tokio::time::Instant::now());
         if is_idr {
             self.written_idrs += 1;
+            if self.instrument_map {
+                let now = self.last_write.unwrap();
+                self.instrument_idr_gap_ms = self.last_instrument_idr.replace(now).map(|last| (now - last).as_millis());
+            }
             if self.written_idrs == 1 || resuming {
                 self.video_log(format_args!("IDR TCP written pts={pts_us}us frame={} wire={}B origin={}; receiver decode/display unconfirmed", self.frames, wire.len(), origin.as_str()));
             }
@@ -1024,6 +1091,98 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     #[tokio::test]
+    async fn lincoln_and_m2pro_request_ui_replay_config_before_bare_idr_on_same_encrypted_stream() {
+        async fn record(peer: &mut tokio::net::TcpStream, op: u8) -> ([u8; HEADER_LEN], Vec<u8>) {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let mut header = [0; HEADER_LEN];
+                peer.read_exact(&mut header).await.unwrap();
+                assert_eq!(header[4], op);
+                let mut data = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
+                peer.read_exact(&mut data).await.unwrap();
+                (header, data)
+            }).await.unwrap()
+        }
+        for (lincoln, m2pro) in [(false, false), (true, false), (false, true)] {
+            let replay = lincoln || m2pro;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let pipeline = Arc::new(parking_lot::Mutex::new(crate::pipeline::Pipeline::new()));
+            pipeline.lock().control_trace_id = Some(72);
+            pipeline.lock().m2pro_verified = m2pro;
+            let mut sender = ScreenSender::new(client.into_split().1, ScreenCipher::ChaCha([7; 32]), 1848, 672, true);
+            sender.attach_diagnostics(pipeline.clone(), 47);
+            sender.activate_keyframe_trace();
+            let first = [0,0,1,0x67,0x42,0,0x1f, 0,0,1,0x68,1, 0,0,1,0x65,2];
+            sender.send_video_annexb(&first, 1000).await.unwrap();
+            let config = record(&mut peer, OP_CONFIG).await;
+            record(&mut peer, OP_FRAME).await;
+            if m2pro {
+                // A request between a separate VideoConfig and its IDR belongs to
+                // the same recovery, even after the sender consumed the request.
+                assert!(observe_request_ui(&pipeline, 72, false));
+                let newer = [0,0,1,0x67,0x42,0,0x20, 0,0,1,0x68,2];
+                sender.send_video_annexb(&newer, 1100).await.unwrap();
+                record(&mut peer, OP_CONFIG).await;
+                assert!(!observe_request_ui(&pipeline, 72, false));
+                sender.send_video_annexb(&[0x65, 1], 1200).await.unwrap();
+                record(&mut peer, OP_FRAME).await;
+                assert!(!observe_request_ui(&pipeline, 72, false));
+                sender.send_video_annexb(&[0x65, 2], 1300).await.unwrap();
+                record(&mut peer, OP_FRAME).await;
+                assert_eq!(sender.connection_id(), Some(47));
+                assert_eq!(sender.frame_counter, 3);
+                // Allow a later independent recovery on this same transport.
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(2)).await;
+                tokio::time::resume();
+                sender.send_video_annexb(&first, 1400).await.unwrap();
+                assert_eq!(record(&mut peer, OP_CONFIG).await, config);
+                record(&mut peer, OP_FRAME).await;
+            }
+            observe_request_ui(&pipeline, 71, lincoln);
+            observe_receiver_keyframe_request(&pipeline, 72, "forceKeyFrame");
+            sender.send_video_annexb(&first, 2000).await.unwrap();
+            record(&mut peer, OP_FRAME).await;
+            observe_request_ui(&pipeline, 72, lincoln);
+            observe_request_ui(&pipeline, 72, lincoln);
+            sender.send_video_annexb(&[0x41, 9], 3000).await.unwrap();
+            sender.send_video_annexb(&[0x65, 3], 4000).await.unwrap();
+            if replay {
+                assert_eq!(record(&mut peer, OP_CONFIG).await, config);
+            } else {
+                record(&mut peer, OP_FRAME).await;
+            }
+            let (header, cipher) = record(&mut peer, OP_FRAME).await;
+            let nonce = if m2pro { 5 } else if lincoln { 2 } else { 3 };
+            let plain = crate::crypto::chacha_open(&[7;32], &nonce64(nonce), &cipher, &header).unwrap();
+            assert_eq!(plain, [0,0,0,2,0x65,3]);
+            assert_eq!(sender.connection_id(), Some(47));
+            sender.send_video_annexb(&first, 5000).await.unwrap();
+            record(&mut peer, OP_FRAME).await;
+            // An in-band format change must replace, not follow, the saved config.
+            observe_request_ui(&pipeline, 72, lincoln);
+            let changed = [0,0,1,0x67,0x42,0,0x20, 0,0,1,0x68,2, 0,0,1,0x65,4];
+            sender.send_video_annexb(&changed, 6000).await.unwrap();
+            assert_eq!(record(&mut peer, OP_CONFIG).await.1, build_avcc(&[0x67,0x42,0,0x20], &[0x68,2]));
+            record(&mut peer, OP_FRAME).await;
+            if replay {
+                if m2pro {
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(2)).await;
+                    tokio::time::resume();
+                }
+                observe_request_ui(&pipeline, 72, lincoln);
+                sender.send_video_annexb(&[0,0,1,0x67,0x42,0,0x21, 0,0,1,0x65,5], 7000).await.unwrap();
+                assert_eq!(sender.frames_sent(), if m2pro { 8 } else { 5 }, "new SPS alone cannot reuse the previous parameter sets");
+                sender.send_video_annexb(&first, 8000).await.unwrap();
+                assert_eq!(record(&mut peer, OP_CONFIG).await, config);
+                record(&mut peer, OP_FRAME).await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn screen_config_alone_cannot_enable_touch_before_the_new_picture() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
@@ -1068,6 +1227,8 @@ mod tests {
         let key = [7; 32];
         let mut sender = ScreenSender::new(client.into_split().1, ScreenCipher::ChaCha(key), 64, 48, false);
         sender.mark_instrument_map();
+        let pipeline = parking_lot::Mutex::new(crate::pipeline::Pipeline::new());
+        sender.attach_instrument_diagnostics(&pipeline, 336, "dd44b566-fa53-4893-b573-b6344b262958");
         let idr = [0,0,1,0x67,0x42,0,0x1e,0xf4,0,0,1,0x68,0xce,0x3c,0x80,0,0,1,0x65,0x88,0x84];
         assert!(!sender.send_instrument_map_while(&idr, 1_000, &|_| None, Duration::from_millis(750)).await.unwrap());
         assert!(!sender.config_sent);
@@ -1092,6 +1253,13 @@ mod tests {
         body.resize(u32::from_le_bytes(header[..4].try_into().unwrap()) as usize, 0);
         peer.read_exact(&mut body).await.unwrap();
         assert!(crate::crypto::chacha_open(&key, &nonce64(0), &body, &header).is_ok());
+        let report = sender.diagnostics();
+        assert!(report.contains("conn=336 ") && report.contains("acked_bytes=") && report.contains("outq_bytes="));
+        assert!(report.contains("idr_gap_ms=-1 ") && pipeline.lock().video_tcp.is_none());
+        assert!(sender.send_instrument_map_while(&idr, 4_000, &|write| Some(write()), Duration::from_millis(750)).await.unwrap());
+        assert!(sender.instrument_idr_gap_ms.is_some());
+        drop(sender);
+        assert!(pipeline.lock().instrument_video.upgrade().is_none());
     }
 
     #[tokio::test]

@@ -1,6 +1,10 @@
 package io.github.hypercar.yadea
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import androidx.annotation.StringRes
 import io.github.hypercar.R
 import io.github.hypercar.core.StatusStrings
@@ -9,9 +13,11 @@ import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.media.AudioRouting
 import android.media.AudioTrack
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
@@ -25,12 +31,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import io.github.hypercar.shizuku.ShizukuTools
+import io.github.hypercar.spike.SpikeShell
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Keep app-owned route labels separate from the exact device name reported by Android. */
@@ -45,28 +54,59 @@ internal data class YadeaRouteText(@StringRes val resource: Int, val arguments: 
     }
 }
 
-internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) : Closeable {
+internal class YadeaAudio(
+    context: Context,
+    private val headset: M2ProHeadset? = null,
+    onRoute: (YadeaRouteText) -> Unit,
+) : Closeable {
+    private val app = context.applicationContext
     private val manager = checkNotNull(context.getSystemService(AudioManager::class.java))
-    private val mainHandler = Handler(Looper.getMainLooper())
+    // Serialize headset callbacks, writes and flushes without waiting for the UI thread.
+    private val thread = headset?.let { HandlerThread("M2ProHeadset").apply { start() } }
+    private val handler = Handler(thread?.looper ?: Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val closed = AtomicBoolean()
     private val wake = Channel<Unit>(Channel.CONFLATED)
+    @Volatile private var recheckAt = Long.MAX_VALUE
+    private var bindRetryAt = 0L
     private val routeStatus = MutableStateFlow<YadeaRouteText?>(null)
     private val routeRequest = AtomicReference(RouteRequest(null, 0))
 
     private val media = Lane(AudioAttributes.CONTENT_TYPE_MUSIC)
     private val speech = Lane(AudioAttributes.CONTENT_TYPE_SPEECH)
-    private val routingListener = AudioRouting.OnRoutingChangedListener { wake.trySend(Unit) }
-    private val deviceCallback = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = refreshDevices()
-        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = refreshDevices()
+    private val routingListener = AudioRouting.OnRoutingChangedListener { output ->
+        if (headset == null) wake.trySend(Unit)
+        else if (media.checkRoute(output) || speech.checkRoute(output)) refreshDevices()
+    }
+    private fun deviceCallback(watch: M2ProHeadset.DeviceWatch?) = object : AudioDeviceCallback() {
+        // The first added list is the registration snapshot, not a reconnect.
+        private var initial = true
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            if (headset != null && watch != null) {
+                if (closed.get() || !headset.watching(watch)) return
+                addedDevices.forEach { if (it.isSink) headset.added(it.id, watch, initial) }
+                initial = false
+            }
+            refreshDevices()
+        }
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            if (headset != null && watch != null) {
+                if (closed.get() || removedDevices.none { it.isSink && headset.removed(it.id, watch) }) return
+                initial = false
+                // Flush a real route loss immediately, even with no more PCM queued.
+                media.checkCurrentRoute()
+                speech.checkCurrentRoute()
+            }
+            refreshDevices()
+        }
     }
 
     init {
-        scope.launch(Dispatchers.Main) {
+        if (headset == null) scope.launch(Dispatchers.Main) {
             routeStatus.filterNotNull().collect { if (!closed.get()) onRoute(it) }
         }
-        scope.launch { play() }
+        val dispatcher = if (thread == null) Dispatchers.IO else handler.asCoroutineDispatcher()
+        scope.launch(dispatcher) { play() }.invokeOnCompletion { thread?.quitSafely() }
     }
 
     fun configure(tts: Boolean, rate: Int, channels: Int) {
@@ -76,7 +116,10 @@ internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) :
 
     /** Rust hands off a fresh PCM16 little-endian array on each JNI callback. */
     fun offer(tts: Boolean, rate: Int, channels: Int, pcm: ByteArray) {
-        if (lane(tts).offer(rate, channels, pcm)) wake.trySend(Unit)
+        // A blocked lane drops PCM. Let fresh packets trigger a bounded route recheck
+        // even if Android never reports that the native player changed devices.
+        if (lane(tts).offer(rate, channels, pcm) || headset != null && SystemClock.elapsedRealtime() >= recheckAt)
+            wake.trySend(Unit)
     }
 
     fun stop(tts: Boolean) {
@@ -105,36 +148,147 @@ internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) :
         wake.trySend(Unit)
     }
 
+    private fun applyHeadset(binding: M2ProHeadset.Binding) {
+        media.bind(binding)
+        speech.bind(binding)
+    }
+
+    private val proof = HeadsetProof()
+    private var proofService: android.os.IBinder? = null
+    private var proofDeadline = Long.MAX_VALUE
+
+    private fun divertedCounts(revision: Int): HeadsetProof.Sample {
+        val now = SystemClock.elapsedRealtime()
+        val service = if (ShizukuTools.isReady) SpikeShell.userServiceBinder else null
+        if (service !== proofService) {
+            proofService = service
+            proof.invalidate()
+        }
+        if (service == null) {
+            if (!ShizukuTools.isReady) return HeadsetProof.Sample(null)
+            if (now >= bindRetryAt) {
+                bindRetryAt = now + 10_000L
+                scope.launch {
+                    runCatching { SpikeShell.connect(app) { !closed.get() && ShizukuTools.isReady } }
+                    if (!closed.get() && SpikeShell.isConnected()) refreshDevices()
+                }
+            }
+            return HeadsetProof.Sample(null)
+        }
+        return proof.sample(revision, now) { request ->
+            // A sibling on IO, never a child awaited by the playback loop or its cleanup.
+            scope.launch {
+                val counts = runCatching { SpikeShell.divertedPlaybackCounts() }.getOrNull()
+                if (!isActive) return@launch
+                handler.post {
+                    if (closed.get()) return@post
+                    val current = routeRequest.get().revision
+                    val valid = ShizukuTools.isReady && SpikeShell.userServiceBinder === service
+                    val accepted = proof.complete(request, current, SystemClock.elapsedRealtime(), counts.takeIf { valid })
+                    if (accepted || request.retired || current != request.revision) {
+                        recheckAt = 0
+                        wake.trySend(Unit)
+                    }
+                }
+            }
+        }.also { proofDeadline = it.deadline }
+    }
+
     private suspend fun play() {
         var devices = emptyArray<AudioDeviceInfo>()
         var lastRevision: Int? = null
-        val registered = runCatching { manager.registerAudioDeviceCallback(deviceCallback, mainHandler) }
-            .onFailure { Log.w(TAG, "Unable to monitor audio outputs", it) }.isSuccess
+        val playback = if (headset == null) null else object : AudioManager.AudioPlaybackCallback() {
+            override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) = refreshDevices()
+        }
+        var noisy: BroadcastReceiver? = null
+        var devicesListener: AudioDeviceCallback? = null
+        fun observeDevices(watch: M2ProHeadset.DeviceWatch?) {
+            val next = deviceCallback(watch)
+            manager.registerAudioDeviceCallback(next, handler)
+            devicesListener?.let { runCatching { manager.unregisterAudioDeviceCallback(it) } }
+            devicesListener = next
+        }
+        fun monitor(policy: M2ProHeadset, binding: M2ProHeadset.Binding) {
+            val next = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    if (intent.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY || closed.get()) return
+                    if (!policy.disconnecting(binding)) return
+                    applyHeadset(policy.bind(M2ProHeadset.Routes()))
+                    refreshDevices()
+                }
+            }
+            ContextCompat.registerReceiver(app, next, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                null, handler, ContextCompat.RECEIVER_NOT_EXPORTED)
+            noisy?.let { runCatching { app.unregisterReceiver(it) } }
+            noisy = next
+        }
         try {
+            if (playback != null && headset != null) {
+                val monitored = runCatching {
+                    manager.registerAudioPlaybackCallback(playback, handler)
+                }.onFailure { Log.w(TAG, "Unable to monitor headset playback", it) }.isSuccess
+                if (!monitored) {
+                    applyHeadset(headset.bind(M2ProHeadset.Routes()))
+                    return
+                }
+            } else {
+                runCatching { observeDevices(null) }.onFailure { Log.w(TAG, "Unable to monitor audio outputs", it) }
+            }
+            var routes: M2ProHeadset.Routes? = null
             while (scope.isActive && !closed.get()) {
                 val (requested, revision) = routeRequest.get()
-                if (lastRevision != revision) {
-                    devices = runCatching { manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }
-                        .getOrDefault(emptyArray())
+                // During local replay, also catch a native route change whose playback
+                // callback was missed. No timer or device polling while the worker is idle.
+                if (lastRevision != revision || (headset != null && SystemClock.elapsedRealtime() >= recheckAt)) {
+                    val snapshot = runCatching { manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull()
+                    devices = snapshot ?: emptyArray()
+                    val policy = headset
+                    if (policy != null) {
+                        recheckAt = Long.MAX_VALUE
+                        proofDeadline = Long.MAX_VALUE
+                        val next = if (snapshot == null) M2ProHeadset.Routes() else runCatching {
+                            policy.routes(manager, devices) { divertedCounts(revision) }
+                        }.getOrElse {
+                            if (it is kotlinx.coroutines.CancellationException) throw it
+                            Log.w(TAG, "Headset route unavailable", it)
+                            M2ProHeadset.Routes()
+                        }
+                        if (closed.get() || routeRequest.get().revision != revision) continue
+                        val old = policy.binding
+                        val binding = policy.bind(next)
+                        if (binding !== old) {
+                            applyHeadset(binding)
+                            runCatching {
+                                monitor(policy, binding)
+                                if (old?.watch !== binding.watch) {
+                                    observeDevices(binding.watch)
+                                    // Cover device changes between the snapshot and registration.
+                                    refreshDevices()
+                                }
+                            }.onFailure {
+                                Log.w(TAG, "Unable to monitor headset disconnects", it)
+                                applyHeadset(policy.bind(M2ProHeadset.Routes()))
+                                return
+                            }
+                        }
+                        if (routes != next || binding !== old) policy.report(next)
+                        routes = next
+                        recheckAt = minOf(proofDeadline, SystemClock.elapsedRealtime() + HeadsetProof.REFRESH_MS)
+                    }
                     lastRevision = revision
                 }
-                val target = devices.firstOrNull { it.id == requested }
                 val now = SystemClock.elapsedRealtime()
-                val mediaDelay = media.pump(requested, target, revision, now)
-                val speechDelay = speech.pump(requested, target, revision, now)
-                val mediaRoute = media.describeRoute(requested, target)
-                val speechRoute = speech.describeRoute(requested, target)
-                routeStatus.value = when {
-                    mediaRoute != null && speechRoute != null && mediaRoute != speechRoute ->
-                        YadeaRouteText(R.string.status_audio_lanes, mediaRoute, speechRoute)
-                    else -> mediaRoute ?: speechRoute ?: when {
-                        requested == null -> YadeaRouteText(R.string.status_audio_wait, YadeaRouteText(R.string.status_audio_default))
-                        target == null -> YadeaRouteText(R.string.status_audio_pref, requested)
-                        else -> YadeaRouteText(R.string.status_audio_wait, target.label())
-                    }
-                }
+                val mediaId = routes?.media ?: requested
+                val speechId = routes?.tts ?: requested
+                val target = devices.firstOrNull { it.id == mediaId }
+                val speechTarget = if (speechId == mediaId) target else devices.firstOrNull { it.id == speechId }
+                if (now >= proofDeadline) continue
+                val mediaDelay = if (routes?.holdMedia == true) Long.MAX_VALUE else media.pump(mediaId, target, revision, now)
+                val speechDelay = if (routes?.holdTts == true) Long.MAX_VALUE else speech.pump(speechId, speechTarget, revision, now)
+                if (headset == null) reportRoute(requested, target)
 
-                val delay = minOf(mediaDelay, speechDelay)
+                val delay = minOf(mediaDelay, speechDelay,
+                    if (proofDeadline == Long.MAX_VALUE) Long.MAX_VALUE else proofDeadline - now)
                 if (delay == Long.MAX_VALUE) {
                     if (wake.receiveCatching().isClosed) break
                 } else {
@@ -144,7 +298,23 @@ internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) :
         } finally {
             media.releaseTrack()
             speech.releaseTrack()
-            if (registered) runCatching { manager.unregisterAudioDeviceCallback(deviceCallback) }
+            noisy?.let { runCatching { app.unregisterReceiver(it) } }
+            if (playback != null) runCatching { manager.unregisterAudioPlaybackCallback(playback) }
+            devicesListener?.let { runCatching { manager.unregisterAudioDeviceCallback(it) } }
+        }
+    }
+
+    private fun reportRoute(requested: Int?, target: AudioDeviceInfo?) {
+        val mediaRoute = media.describeRoute(requested, target)
+        val speechRoute = speech.describeRoute(requested, target)
+        routeStatus.value = when {
+            mediaRoute != null && speechRoute != null && mediaRoute != speechRoute ->
+                YadeaRouteText(R.string.status_audio_lanes, mediaRoute, speechRoute)
+            else -> mediaRoute ?: speechRoute ?: when {
+                requested == null -> YadeaRouteText(R.string.status_audio_wait, YadeaRouteText(R.string.status_audio_default))
+                target == null -> YadeaRouteText(R.string.status_audio_pref, requested)
+                else -> YadeaRouteText(R.string.status_audio_wait, target.label())
+            }
         }
     }
 
@@ -171,12 +341,30 @@ internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) :
         // The lock covers only ingress state. Android audio calls run on the playback coroutine.
         private val lock = ReentrantLock()
         @Volatile private var input: Input? = null
+        @Volatile private var binding: M2ProHeadset.Binding? = null
+        private val isSpeech = contentType == AudioAttributes.CONTENT_TYPE_SPEECH
+
+        fun bind(next: M2ProHeadset.Binding) {
+            val destination = next.lane(isSpeech)
+            lock.withLock {
+                val previous = binding
+                binding = next
+                // Keep the first packet while the initial device lookup is running.
+                if (destination != null && (previous == null || destination === previous.lane(isSpeech))) return
+                input?.clearQueue()
+                input = null
+            }
+            releaseTrack()
+            playing = null
+            confirmedHeadset = null
+        }
 
         private var playing: Input? = null
         private var track: AudioTrack? = null
         private var pending: ByteBuffer? = null
         private var appliedRevision: Int? = null
         private var routeAccepted = false
+        private var confirmedHeadset: Boolean? = null
         private var writtenFrames = 0
         private var lastWriteAt = 0L
         private var retryAt = 0L
@@ -187,10 +375,15 @@ internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) :
         }
 
         fun offer(rate: Int, channels: Int, pcm: ByteArray): Boolean {
+            val before = binding
+            if (before != null && before.lane(isSpeech) == null) return false
             if (closed.get() || !lock.tryLock()) return false
             try {
                 if (closed.get()) return false
+                if (before?.lane(isSpeech) !== binding?.lane(isSpeech)) return false
                 val current = input
+                if (headset != null && (current == null || current.finishAt != Long.MAX_VALUE) &&
+                    pcm.all { it == 0.toByte() }) return false
                 val stream = if (current != null && current.finishAt == Long.MAX_VALUE &&
                     current.format.rate == rate && current.format.channels == channels
                 ) {
@@ -225,7 +418,34 @@ internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) :
             }
         }
 
+        private fun discardPlaying() {
+            lock.withLock {
+                // Ingress may already have replaced this stream after a format change or stop.
+                if (playing === input) {
+                    input?.clearQueue()
+                    input = null
+                }
+            }
+            releaseTrack()
+            playing = null
+        }
+
+        fun checkCurrentRoute() { track?.let { checkRoute(it) } }
+
+        fun checkRoute(output: AudioRouting): Boolean {
+            if (output !== track || headset == null) return false
+            if (writtenFrames <= 1) return true
+            val requested = binding?.lane(isSpeech)?.id
+            val actual = runCatching { output.routedDevice }.getOrNull()
+            if (requested == null || !headset.canWrite(requested, routeAccepted, actual?.id, actual?.type)) discardPlaying()
+            return true
+        }
+
         fun pump(requested: Int?, target: AudioDeviceInfo?, revision: Int, now: Long): Long {
+            if (headset != null && (target == null || binding?.lane(isSpeech)?.id != target.id)) {
+                discardPlaying()
+                return Long.MAX_VALUE
+            }
             val stream = input
             if (playing !== stream) {
                 releaseTrack()
@@ -248,6 +468,10 @@ internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) :
                     }?.let { ByteBuffer.wrap(it).also { buffer -> pending = buffer } }
                     if (chunk == null) {
                         val output = track ?: return Long.MAX_VALUE
+                        if (headset != null) {
+                            checkRoute(output)
+                            if (track == null) return Long.MAX_VALUE
+                        }
                         applyRoute(output, requested, target, revision)
                         val drained = stream.finishAt != Long.MAX_VALUE &&
                             output.playbackHeadPosition - writtenFrames >= 0
@@ -262,10 +486,36 @@ internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) :
                         track = it
                         applyRoute(it, requested, target, revision)
                         it.play()
+                        if (headset != null) {
+                            // Start with one silent frame. A preferred device is only a request.
+                            val silence = ByteArray(stream.format.frameBytes)
+                            check(it.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING) == silence.size)
+                            writtenFrames++
+                            lastWriteAt = now
+                            // Recheck native routes after starting our track, before any real PCM.
+                            refreshDevices()
+                            return WRITE_RETRY_MS
+                        }
                         lastWriteAt = now
                     }
                     applyRoute(output, requested, target, revision)
                     if (closed.get() || input !== stream) return Long.MAX_VALUE
+                    if (headset != null) {
+                        if (revision != routeRequest.get().revision) return WRITE_RETRY_MS
+                        val routed = output.routedDevice
+                        if (headset.awaitingRoute(routeAccepted, routed?.id, writtenFrames > 1, now - lastWriteAt)) return WRITE_RETRY_MS
+                        val confirmed = headset.canWrite(checkNotNull(requested), routeAccepted, routed?.id, routed?.type)
+                        if (confirmedHeadset != confirmed) {
+                            confirmedHeadset = confirmed
+                            headset.reportTrack(contentType == AudioAttributes.CONTENT_TYPE_SPEECH, confirmed)
+                        }
+                        if (!confirmed) {
+                            releaseTrack()
+                            lock.withLock { stream.clearQueue() }
+                            retryAt = now + ERROR_RETRY_MS
+                            return ERROR_RETRY_MS
+                        }
+                    }
                     val count = output.write(chunk, chunk.remaining(), AudioTrack.WRITE_NON_BLOCKING)
                     check(count >= 0) { "AudioTrack.write=$count" }
                     if (count == 0) {
@@ -287,9 +537,12 @@ internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) :
 
         private fun applyRoute(output: AudioTrack, requested: Int?, target: AudioDeviceInfo?, revision: Int) {
             if (appliedRevision == revision) return
+            // A new headset always gets a fresh track. Re-applying the preference on
+            // every playback callback can generate yet another routing callback.
+            if (headset != null && appliedRevision != null) return
             appliedRevision = revision
             routeAccepted = runCatching { output.setPreferredDevice(target) }.getOrDefault(false)
-            if (requested != null && target != null && !routeAccepted) {
+            if (headset == null && requested != null && target != null && !routeAccepted) {
                 runCatching { output.setPreferredDevice(null) }
             }
         }
@@ -314,6 +567,7 @@ internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) :
             appliedRevision = null
             writtenFrames = 0
             if (output != null) {
+                if (headset != null) runCatching { output.setVolume(0f) }
                 runCatching { output.removeOnRoutingChangedListener(routingListener) }
                 runCatching { output.pause() }
                 runCatching { output.flush() }
@@ -333,7 +587,13 @@ internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) :
         )
         val output = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(contentType).build())
+                .apply {
+                    if (headset == null) setContentType(contentType)
+                    else {
+                        setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN)
+                        setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE)
+                    }
+                }.build())
             .setAudioFormat(AudioFormat.Builder().setSampleRate(format.rate).setChannelMask(mask)
                 .setEncoding(encoding).build())
             .setTransferMode(AudioTrack.MODE_STREAM)
@@ -342,7 +602,7 @@ internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) :
         try {
             check(output.state == AudioTrack.STATE_INITIALIZED) { "AudioTrack initialization failed" }
             output.setStartThresholdInFrames(1)
-            output.addOnRoutingChangedListener(routingListener, mainHandler)
+            output.addOnRoutingChangedListener(routingListener, handler)
             return output
         } catch (error: RuntimeException) {
             runCatching { output.release() }

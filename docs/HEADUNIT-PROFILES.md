@@ -2,7 +2,7 @@
 
 远程档案由 [profiles/headunits.json](../profiles/headunits.json) 下发。
 
-所有档案默认优先 HEVC。手机需要支持硬件 HEVC Main / Surface 编码，车机也需要在本轮会话中明确启用 HEVC。可手动选择 H.264。协商和回退规则见[视频策略](VIDEO-STREAM-REVIEW.md)。
+多数档案默认优先 HEVC。手机需要支持硬件 HEVC Main / Surface 编码，车机也需要在本轮会话中明确启用 HEVC。可手动选择 H.264。协商和回退规则见[视频策略](VIDEO-STREAM-REVIEW.md)。
 
 会话 SETUP、屏幕 SETUP、RECORD 和 TEARDOWN 复用配对后最终控制会话生成的绝对 URI。音频 SETUP 使用音频端点 URI。详见[视频策略](VIDEO-STREAM-REVIEW.md)。
 
@@ -14,11 +14,13 @@
 | bmw_id6 | false | 定向兜底一次 | 等待入站；仅对已选中且已蓝牙配对、当前 SDP 声明 iAP2 的车机主动拨号。音频和屏幕就绪后激活会话 |
 | bmw_id9 | false | true | true | 支持 IPv6，主屏、HID、视频 TCP 在 RECORD 前就绪 |
 | generic | true | true | false | 优先通过 mDNS 找端点，找不到时尝试 7000 端口 |
-| motorcycle_generic | false | false | true | 沿用 BMW 连接流程，默认跳过 `disableBluetooth`。已核实的 M2PRO 在主屏首帧写入后尝试一次蓝牙交接 |
+| wireless_carplay_box | false | true | true | [#340](https://github.com/fw867/hypercar/issues/340) 无线转接盒，待实测。精简会话 SETUP，使用 H.264 和实时音频。按本轮主屏和 HID 声明初始化触摸，视频 TCP 建立后再发 RECORD。 |
+| motorcycle_generic | false | false | true | 沿用 BMW 连接流程，默认跳过 `disableBluetooth`。已核实的 M2PRO 在主屏首帧写入后尝试一次蓝牙交接，收到主屏 `requestUI` 时在原 type 110 上补发 VideoConfig 和 IDR。CarWith 关闭 AirPlay 音频时优先保留手机蓝牙耳机原生播放，回放 PCM 前检查 AudioTrack 实际输出设备。 |
 | winplay | false | true | false | 校验 deviceID，优先使用 mDNS 公告端口 |
 | audi_mib3 | true | true | false | mDNS 优先，兼容晚到的端点 |
 | volkswagen_mib | false | true | true | 在当前目标 Wi-Fi 广播，等待本轮 ctrl 邀请 |
 | citroen_generic | false | true | true | 等待车机邀请或当前 iAP2 端点，未声明端口时用 7000 |
+| citroen_visteon | false | false | true | 由 Crony 1.2 发起蓝牙连接。iAP2 v1 先完成 MFi 认证再识别 |
 | mercedes_mbux | false | true | true | 使用本轮 iAP2 端点，单次 RECORD 后协商屏幕与音频 |
 | lincoln_generic | false | false | true | 车机主动拨入，接收本轮热点和 AirPlay 端点 |
 | gm_cadillac | false | true | true | 以 2024 款 CT4（GM / Cinemo）为蓝本，手机主动连车机的 iAP2 服务。未声明控制端口时用 7000。#306 对照保留建链前的 HFP/A2DP，主屏首帧写出、Wi-Fi iAP2 就绪且近期 feedback 成功后，向已验证的凯迪拉克请求一次 `disableBluetooth`。 |
@@ -67,6 +69,8 @@ useScreenResourceLifecycle 默认false；有效值为档案值 OR 用户开关�
 CarLetter 接收端的音频处理见[音频](AUDIO.md)。
 
 ## 雪铁龙
+
+「雪铁龙 Citroën Visteon」适用于 [#332 反馈的 Visteon Crony 1.2](https://github.com/fw867/hypercar/issues/332)。可搜索 `CITROEN_CAR` 或 `Crony 1.2`。先在 HyperCar 启动连接，再从车机的 Apple CarPlay 菜单选择手机。手机仅监听蓝牙入站，保留 HFP/A2DP。协商到 iAP2 Control v1 时，首配和重连都在验证证书与挑战签名、发送 `0xAA05` 后才发送 `0x1D00`。未声明 `0x4301` 时仍可通过 `0x5703` 获取热点凭据，等待本轮 AirPlay 激活。端口未声明时回退到 7000。
 
 「雪铁龙 Citroën 通用」参考[凡尔赛 C5 X 的连接日志](https://github.com/fw867/hypercar/issues/122)。该样本的 Marelli CARLINE_1 车机通过 `0x5703` 提供热点凭据，随后发送控制邀请，并在 TCP 7000 上成功投屏。档案在同一轮连接中发送 CarPlay 可用性和传输标识，保留蓝牙配置文件。端口和音视频优先采用车机的有效声明，缺少控制端口时使用 7000。新档案标记为未实测，待验证冷启动能否一次连上，以及蓝牙通话后的媒体恢复。
 

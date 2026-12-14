@@ -147,6 +147,7 @@ impl Feed {
 }
 
 struct Prepared {
+    theme: Option<crate::carlife::theme::ThemeSource>,
     owner: u64, hub: Arc<CarLifeHub>, feed: Arc<Mutex<Feed>>,
     display: crate::carlife::DisplayRequest, microphone: Option<Arc<crate::mic_probe::ProbeControl>>,
     vehicle_gps: Arc<crate::carlife::vehicle_gps::PendingLocation>,
@@ -233,6 +234,7 @@ fn prepare_source(
     let display = crate::carlife::DisplayRequest::new(receiver.unwrap_or(cached));
     let microphone=cfg.carwith_microphone.then(||Arc::new(crate::mic_probe::ProbeControl::for_carwith()));
     let vehicle_gps = Arc::new(crate::carlife::vehicle_gps::PendingLocation::default());
+    let theme = cfg.carlife_receiver_theme.then(crate::carlife::theme::ThemeSource::default);
     let config=CarLifeConfig{
         dialect:if system {crate::carlife::CarLifeDialect::SystemAuto} else {crate::carlife::CarLifeDialect::CarWithEncrypted41},
         manufacturer:if system {cfg.hu_manufacturer.clone()} else {String::new()},
@@ -245,17 +247,18 @@ fn prepare_source(
         bt_address:if system && !cfg.hu_bt_address.is_empty() {cfg.hu_bt_address.clone()} else {cfg.device_id.clone()},
         bt_name:if system && !cfg.hu_bt_name.is_empty() {cfg.hu_bt_name.clone()} else {"HyperCar".into()},
         navigation_updates:cfg.carwith_navigation_enabled || cfg.enable_audio && cfg.independent_navigation_audio,
-        microphone:microphone.clone(),vehicle_gps:Some(vehicle_gps.clone())};
+        microphone:microphone.clone(),vehicle_gps:Some(vehicle_gps.clone()),theme:theme.clone()};
     let (hub,mut events)=CarLifeHub::connect(config,"127.0.0.1".into(),stop.clone(),Some(display.clone()),
         reopen)?;
     let feed=Arc::new(Mutex::new(Feed::default()));let sink=feed.clone();
     let task=tokio::spawn(async move {while let Some(event)=events.recv().await {sink.lock().receive(event);}});
-    slot.current=Some(Prepared{owner,hub:Arc::new(hub),feed,display,microphone,vehicle_gps,source_budget,stop,task});
+    slot.current=Some(Prepared{owner,hub:Arc::new(hub),feed,display,microphone,vehicle_gps,theme,source_budget,stop,task});
     drop(slot);
     crate::emit_log(&format!("CARWITH-SOURCE: owner={owner} seven-channel service prepared independently of AirPlay"));
     Ok(())
 }
 pub(crate) struct Attachment {
+    pub theme: Option<Arc<crate::carlife::theme::ThemeLink>>,
     pub media_rate:tokio::sync::watch::Receiver<Option<u32>>,
     pub hub:Arc<CarLifeHub>, pub events:mpsc::UnboundedReceiver<(CarLifeEvent, FrameOrigin)>,
     pub display:crate::carlife::DisplayRequest, pub microphone:Option<Arc<crate::mic_probe::ProbeControl>>,
@@ -267,7 +270,8 @@ pub(crate) fn attach(owner:u64)->Result<Attachment,String> {
     let media_rate=source.feed.lock().media_rate.subscribe();
     let events=source.feed.lock().attach(); source.hub.request_keyframe();
     crate::emit_log(&format!("CARWITH-SOURCE: owner={owner} media attached; cached GOP then live events"));
-    Ok(Attachment{media_rate,hub:source.hub.clone(),events,display:source.display.clone(),microphone:source.microphone.clone()})
+    let theme = source.theme.as_ref().map(|source| source.attach());
+    Ok(Attachment{media_rate,hub:source.hub.clone(),events,display:source.display.clone(),theme,microphone:source.microphone.clone()})
 }
 pub(crate) fn stop(owner:u64) {
     let mut slot=SOURCE.lock();

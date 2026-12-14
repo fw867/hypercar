@@ -1244,7 +1244,8 @@ private fun AutoConnectSection(startup: io.github.hypercar.session.StartupReadin
     GlassPanel(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
             SwitchRow(
                 title = stringResource(R.string.phone_auto_connect_setting),
-                subtitle = if (startup.automaticReady) stringResource(R.string.phone_auto_connect_ready)
+                subtitle = if (autoConnect && SettingsStore.standbyPaused) stringResource(R.string.notification_standby_paused)
+                    else if (startup.automaticReady) stringResource(R.string.phone_auto_connect_ready)
                     else stringResource(R.string.phone_complete_first,
                         startup.automaticIssues.joinToString(stringResource(R.string.phone_issue_separator)) { it.localizedStatus(context) }),
                 checked = autoConnect,

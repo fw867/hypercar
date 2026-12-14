@@ -184,7 +184,10 @@ object CarCompanionWake {
             val target = SettingsStore.targetCarMac
             val presence = HyperCarRepo.companionPresence()
             val associations = cdm.myAssociations
-            if (presence != null && (!presence.address.equals(target, ignoreCase = true) || !SettingsStore.autoConnect ||
+            val suspended = SettingsStore.autoConnect && !HyperCarRepo.hasCurrentSession &&
+                SettingsStore.standbyPaused
+            val observe = SettingsStore.autoConnect && !suspended
+            if (presence != null && (!presence.address.equals(target, ignoreCase = true) || !observe ||
                     associations.none { info -> info.deviceMacAddress?.toString()?.let { presence.matches(info.id, it) } == true })) {
                 HyperCarRepo.retireCompanionPresence(presence)
             }
@@ -192,8 +195,8 @@ object CarCompanionWake {
                 val address = info.deviceMacAddress?.toString() ?: continue
                 if (!address.equals(target, ignoreCase = true)) {
                     runCatching { cdm.stopObservingDevicePresence(address) }
-                    disassociate(cdm, info)
-                } else if (SettingsStore.autoConnect) {
+                    if (!suspended) disassociate(cdm, info)
+                } else if (observe) {
                     cdm.startObservingDevicePresence(address)
                 } else {
                     cdm.stopObservingDevicePresence(address)

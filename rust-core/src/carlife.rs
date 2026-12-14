@@ -9,6 +9,7 @@ mod session;
 mod protocol_selection;
 use protocol_selection::RoundEnd;
 pub(crate) mod vehicle_gps;
+pub(crate) mod theme;
 mod log_sampling;
 mod video;
 pub(crate) mod microphone;
@@ -178,6 +179,7 @@ pub struct CarLifeConfig {
     pub navigation_updates: bool,
     pub microphone: Option<Arc<crate::mic_probe::ProbeControl>>,
     pub(crate) vehicle_gps: Option<Arc<vehicle_gps::PendingLocation>>,
+    pub(crate) theme: Option<theme::ThemeSource>,
     /// `HU_INFO` 里 required 的 `btaddress`（车机蓝牙 MAC）。
     pub bt_address: String,
     /// `HU_INFO` 里 required 的 `btname`（车机蓝牙名）。
@@ -564,7 +566,19 @@ fn carwith_preflight_logs_only_first_access_unit_until_streaming() {
 
 // All CarWith entries share the same local ports. Each task joins its predecessor, including
 // a predecessor cancelled before it got a turn, so a third attempt cannot overtake the first.
+#[cfg(not(test))]
 static LAST_DIALER: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+
+// Parallel loopback fixtures have independent listeners. Still serialize successive
+// owners of the same seven ports, just as the fixed production ports are serialized.
+#[cfg(test)]
+fn test_dialer(ports: [u16; 7]) -> parking_lot::MappedMutexGuard<'static, Option<tokio::task::JoinHandle<()>>> {
+    use std::collections::BTreeMap;
+    static DIALERS: Mutex<BTreeMap<[u16; 7], Option<tokio::task::JoinHandle<()>>>> = Mutex::new(BTreeMap::new());
+    let mut dialers = DIALERS.lock();
+    dialers.retain(|_, task| task.as_ref().is_some_and(|t| !t.is_finished()));
+    parking_lot::MutexGuard::map(dialers, |map| map.entry(ports).or_default())
+}
 
 pub struct CarLifeHub {
     stop: Arc<DialStop>,
@@ -610,7 +624,10 @@ impl CarLifeHub {
         let input_queue=queue.clone();
         let events_task=events.clone(); let size=encoder_size.clone(); let config=cfg.clone();
         let hub_stop = stop.clone();
+        #[cfg(not(test))]
         let mut last_dialer = LAST_DIALER.lock();
+        #[cfg(test)]
+        let mut last_dialer = test_dialer(ports);
         let previous = last_dialer.take();
         *last_dialer = Some(tokio::spawn(async move {
             if let Some(previous) = previous { let _ = previous.await; }
@@ -1366,6 +1383,9 @@ async fn handle_media_client(
     static NEXT_AUDIO_LANE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let audio_lane = (!is_video).then(|| NEXT_AUDIO_LANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let media_lane = audio_lane.filter(|_| matches!(kind, MediaKind::Media));
+    // Keep the pause on this socket, including while a new engine attaches to the source.
+    // Only M2PRO headset replay consumes this flag. Other audio paths still receive the PCM.
+    let mut media_paused = false;
     if let Some(lane) = audio_lane {
         channel_stats.begin_media(diagnostic_phase.source_attempt, lane, rate, channels,
             crate::timing::elapsed_realtime_millis());
@@ -1414,7 +1434,7 @@ async fn handle_media_client(
         };
         // All complete frames from this read share a receive timestamp. Keep the
         // original PCM enqueue timestamp separate for playback and expiry.
-        let media_arrival = media_lane.map(|lane| crate::engine::MediaArrival { lane, at: std::time::Instant::now() });
+        let read_at = std::time::Instant::now();
         match read {
             Ok(0) => {
                 media_lane_state(false);
@@ -1558,6 +1578,7 @@ async fn handle_media_client(
                     let tts = matches!(kind, MediaKind::Tts);
                     match service_type {
                         MEDIA_INIT | TTS_INIT => {
+                            media_paused = false;
                             media_lane_state(true);
                             let (r, c) = parse_audio_init(&payload);
                             if (8_000..=96_000).contains(&r) {
@@ -1591,6 +1612,7 @@ async fn handle_media_client(
                             ));
                         }
                         MEDIA_STOP | TTS_STOP => {
+                            media_paused = true;
                             if channel_stats.has_pcm_window() {
                                 emit_log(&channel_stats.report(label, "beforeStop", buf.len()));
                             }
@@ -1609,6 +1631,7 @@ async fn handle_media_client(
                         }
                         MEDIA_PAUSE | MEDIA_RESUME if !tts => {
                             let resumed = service_type == MEDIA_RESUME;
+                            media_paused = !resumed;
                             let marker = if resumed { "resume" } else { "pause" };
                             if channel_stats.has_pcm_window() {
                                 emit_log(&channel_stats.report(label, marker, buf.len()));
@@ -1643,7 +1666,9 @@ async fn handle_media_client(
                                 {
                                     if events.send(CarLifeEvent::AudioData {
                                         received_at: std::time::Instant::now(),
-                                        media_lane: media_arrival,
+                                        media_lane: media_lane.map(|lane| crate::engine::MediaArrival {
+                                            lane, at: read_at, paused: media_paused,
+                                        }),
                                         tts,
                                         rate,
                                         channels,
@@ -2014,6 +2039,38 @@ mod media_tts_downlink_tests {
     async fn media_decrypts_init_but_preserves_raw_pcm_after_exactly_one_outer_header() {
         exercise_audio(MediaKind::Media, false, 48000, 2,
             &[8,128,247,2,16,2,24,16], 0x30001, 0x30006, 0x30002).await;
+    }
+
+    #[tokio::test]
+    async fn m2pro_headset_suppresses_late_media_in_same_read_until_resume_or_init() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let state = session::microphone_test_session();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(handle_media_client(client, tx, MediaKind::Media, "MEDIA",
+            Some(state.clone()), Arc::default(), None, None));
+        let init = state.lock().encrypt(&[8,128,247,2,16,2,24,16]).unwrap();
+        let empty = state.lock().encrypt(&[]).unwrap();
+        let mut wire = Vec::new();
+        for (index, marker) in [MEDIA_INIT, MEDIA_PAUSE, MEDIA_RESUME, MEDIA_STOP, MEDIA_INIT].into_iter().enumerate() {
+            let payload: &[u8] = match marker { MEDIA_INIT => &init, MEDIA_STOP => &[], _ => &empty };
+            wire.extend(build_media_frame(marker, 0, payload));
+            wire.extend(build_media_frame(MEDIA_DATA, 0, &[index as u8 + 1; 4]));
+        }
+        peer.write_all(&wire).await.unwrap();
+        let mut forwarded = Vec::new();
+        let mut received = 0;
+        while received < 5 {
+            let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+            if matches!(event, CarLifeEvent::AudioData {..}) { received += 1; }
+            crate::engine::forward_headset_audio(&event, true, |tts, _, _, pcm| {
+                assert!(!tts);
+                forwarded.push(pcm.first().copied().unwrap_or(0));
+            });
+        }
+        worker.abort();
+        assert_eq!(forwarded, [0, 1, 0, 3, 0, 0, 5]);
     }
 
     #[tokio::test]

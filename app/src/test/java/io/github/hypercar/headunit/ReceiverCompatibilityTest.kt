@@ -38,7 +38,7 @@ class ReceiverCompatibilityTest {
         assertTrue(id9.screenResourceLifecycleEnabled(false))
         assertFalse(id9.mbuxScreenBootstrap)
         assertTrue(id9.id9ScreenBootstrap)
-        HeadUnitProfiles.builtin.filter { it.id != id9.id }.forEach { assertFalse(it.id9ScreenBootstrap) }
+        assertEquals(setOf(id9, HeadUnitProfiles.WIRELESS_BOX), HeadUnitProfiles.builtin.filter { it.id9ScreenBootstrap }.toSet())
         assertFalse(ReceiverCompatibility.useBmwBootstrap(id9.id, "BMW IDC23"))
         assertTrue(ReceiverCompatibility.useBmwBootstrap(HeadUnitProfiles.BMW_ID85.id, "BMW MGU"))
         assertFalse(id9.dropProfilesBeforeIap2)

@@ -9,6 +9,8 @@ data class AutomaticConnectionPause(val boot: Int, val elapsedDeadline: Long, va
     fun encode() = "$boot|$elapsedDeadline|$wallDeadline"
 
     companion object {
+        // Mutually exclusive with the timed cooldown. No deadline or wake alarm for this pause.
+        const val UNTIL_RESUMED = "until_resumed"
         const val DURATION_MILLIS = 10 * 60 * 1000L
         fun start(boot: Int, elapsed: Long, wall: Long) =
             AutomaticConnectionPause(boot, elapsed + DURATION_MILLIS, wall + DURATION_MILLIS)

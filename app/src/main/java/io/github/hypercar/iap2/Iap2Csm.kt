@@ -44,7 +44,8 @@ object Iap2Csm {
     /** 增量解析器：喂入任意分片的 CSM 字节流，弹出完整帧。 */
     class Parser {
         private var buffer = ByteArray(0)
-        private var receivedBytes = 0L
+        internal var receivedBytes = 0L
+            private set
 
         internal val pendingFrameOffset: Long? get() =
             (receivedBytes - buffer.size).takeIf { buffer.firstOrNull() == 0x40.toByte() }

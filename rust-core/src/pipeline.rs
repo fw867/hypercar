@@ -70,6 +70,8 @@ pub struct Pipeline {
     pub control_ready: bool,
     #[serde(skip)]
     pub control_trace_id: Option<u64>,
+    #[serde(skip)]
+    pub(crate) m2pro_verified: bool,
     pub record_accepted: bool,
     pub resources_accepted: bool,
     pub screen_setup_accepted: bool,
@@ -108,6 +110,9 @@ pub struct Pipeline {
     // The sender owns the counter. An outstanding feedback request must not keep it alive.
     #[serde(skip)]
     pub(crate) main_video_writes: std::sync::Weak<AtomicU64>,
+    // The instrument may remain active while the receiver borrows the main screen.
+    #[serde(skip)]
+    pub(crate) instrument_video: std::sync::Weak<crate::video_feedback::InstrumentTarget>,
     #[serde(skip)]
     retired_video_tcp: Option<crate::tcp_diagnostics::TcpSnapshot>,
 }
@@ -200,11 +205,12 @@ impl Pipeline {
 
     pub fn new() -> Self {
         Self { keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, video_output_mode:None, video_projection_failed:false, screen_config_size:None, viewport_projection:None, viewport_revision:0, external_video_epoch:0, viewport_presented:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
-            screen_setup_accepted:false,video_channel_ready:false,wifi_id:0,
+            m2pro_verified:false,screen_setup_accepted:false,video_channel_ready:false,wifi_id:0,
             wifi_iap2:"WAIT_SESSION".into(),screen_owned:None,video_stream:"WAIT_SETUP".into(),
             video_source_units:0,video_frames_written:0,main_video_connection:None,main_video_clock:None,main_video_projection_trace:None,audio_ready:false,audio_codec:String::new(),main_audio_stream_type:None,
             main_audio_feedback:None,rejected_audio_recovery:None,pending_aac_replacement:None,audio_kbps:0,audio_packets_written:0,
-            audio_signal_packets:0,ui_requests:0,screen_rebuilds:0,timing:Default::default(),video_tcp:None,main_video_writes:Default::default(),retired_video_tcp:None }
+            audio_signal_packets:0,ui_requests:0,screen_rebuilds:0,timing:Default::default(),video_tcp:None,main_video_writes:Default::default(),
+            instrument_video:Default::default(),retired_video_tcp:None }
     }
     pub fn effective_fps(&self) -> u32 {
         self.display_max_fps.unwrap_or(self.video_requested_fps).min(self.video_requested_fps)

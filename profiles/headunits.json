@@ -1,7 +1,7 @@
 {
-  "version": 15,
+  "version": 16,
   "_schema": 13,
-  "updated": "2026-12-05",
+  "updated": "2026-12-14",
   "_comment": "HyperCar 车机档案下发文件。新增车型改这里 + push 即可，App 端「从 GitHub 更新车型列表」后立即出现。字段含义见 docs/HEADUNIT-PROFILES.md；除 id/label 外都可省略（省略 = 用同 id 内置档案的值）。覆盖内置档案须达到各自要求的 schema：MGU 为12，ID6 为11，奔驰为10，ID9 为9，其余内置档案为8（旧缓存不能把内置修复顶回去）。",
   "profiles": [
     {
@@ -254,6 +254,26 @@
   ],
   "versionedProfiles": [
     {
+      "id": "wireless_carplay_box",
+      "minVersionCode": 10788,
+      "category": "general",
+      "aliases": ["无线盒子", "CarPlayBox", "Wireless CarPlay Box"],
+      "label": "无线 CarPlay Box",
+      "model": "无线转接盒",
+      "notes": "适用于连接后黑屏或触摸无响应的无线转接盒。使用 H.264 和实时音频，按盒子上报的屏幕尺寸适配。",
+      "verified": false,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": true,
+      "sendTransportIdentifier": true,
+      "dropProfilesBeforeIap2": false,
+      "allowOutboundIap2": true,
+      "requireAirplayActivation": true,
+      "useScreenResourceLifecycle": true,
+      "id9ScreenBootstrap": true,
+      "fallbackAirplayPorts": [7000],
+      "pairingHint": "将盒子接入车机的 CarPlay 接口，再选择盒子的蓝牙设备进行配对。"
+    },
+    {
       "id": "motorcycle_generic",
       "category": "motorcycle",
       "brandId": "alienrider",
@@ -350,6 +370,29 @@
       "fallbackAirplayPorts": [7000],
       "touchDisplay": "1280x720",
       "minVersionCode": 10773
+    },
+    {
+      "id": "citroen_visteon",
+      "category": "car",
+      "brandId": "citroen",
+      "brandName": "雪铁龙 Citroën",
+      "platformName": "Visteon / Crony 1.2",
+      "aliases": ["Citroen", "CITROEN_CAR", "Visteon Electronics India"],
+      "label": "雪铁龙 Citroën Visteon",
+      "model": "Crony 1.2",
+      "notes": "适用于 Visteon Crony 1.2。由车机发起蓝牙连接，iAP2 v1 先认证再识别。",
+      "pairingHint": "完成蓝牙配对，在 HyperCar 启动连接后，从车机的 Apple CarPlay 菜单选择这台手机。",
+      "verified": true,
+      "allowOutboundIap2": false,
+      "dropProfilesBeforeIap2": false,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": true,
+      "sendTransportIdentifier": true,
+      "replyPowerUpdates": true,
+      "requireAirplayActivation": true,
+      "useScreenResourceLifecycle": true,
+      "fallbackAirplayPorts": [7000],
+      "minVersionCode": 10788
     }
   ]
 }

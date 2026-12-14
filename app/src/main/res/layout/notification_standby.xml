@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:gravity="center_vertical"
+    android:orientation="horizontal">
+
+    <TextView
+        android:id="@+id/standby_status"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:ellipsize="end"
+        android:maxLines="2"
+        android:textAppearance="@style/TextAppearance.Compat.Notification" />
+
+    <Button
+        android:id="@+id/standby_action"
+        android:layout_width="wrap_content"
+        android:layout_height="44dp"
+        android:layout_marginStart="6dp"
+        android:background="@drawable/standby_action_background"
+        android:gravity="center"
+        android:maxLines="2"
+        android:maxWidth="124dp"
+        android:paddingHorizontal="10dp"
+        android:paddingVertical="0dp"
+        android:textAllCaps="false"
+        android:textAppearance="@style/TextAppearance.Compat.Notification.Title"
+        android:textSize="13sp" />
+</LinearLayout>

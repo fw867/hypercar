@@ -134,12 +134,13 @@ internal object WifiApRetry {
     }
 
     /** All network requests in this join share the same automatic ACL admission. */
-    class Admission(private val current: () -> Boolean, private val claim: (() -> Unit) -> Boolean) {
+    class Admission(private val current: () -> Boolean, private val recheck: Boolean = false,
+                    private val claim: (() -> Unit) -> Boolean) {
         private var admitted = false
         fun isCurrent(): Boolean = admitted && current()
         fun submit(request: () -> Unit): Boolean {
             if (!current()) return false
-            if (!admitted) return claim(request).also { if (it) admitted = true }
+            if (!admitted || recheck) return claim(request).also { if (it) admitted = true }
             request()
             return true
         }

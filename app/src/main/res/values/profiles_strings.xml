@@ -44,6 +44,10 @@
     <string name="profile_bmw_id9_model">IDC23 (ID9)</string>
     <string name="profile_bmw_id9_notes">Supports IPv6 endpoints and activates the session once the main display and HID are ready.</string>
     <string name="profile_bmw_id9_pairing_hint">Approve Apple CarPlay on the head unit, then wait for it to connect.</string>
+    <string name="profile_wireless_box_label">Wireless CarPlay Box</string>
+    <string name="profile_wireless_box_model">Wireless adapter</string>
+    <string name="profile_wireless_box_notes">For wireless adapters with a black screen or unresponsive touch. Uses H.264, real-time audio and the display size reported by the adapter.</string>
+    <string name="profile_wireless_box_pairing_hint">Plug the adapter into the CarPlay port, then select the adapter in the Bluetooth device list to pair.</string>
     <string name="profile_generic_label">Generic (0.27)</string>
     <string name="profile_remote_generic_label">Generic profile</string>
     <string name="profile_generic_model">Any head unit / unknown vehicle</string>
@@ -52,7 +56,7 @@
     <string name="profile_motorcycle_label">Generic motorcycle</string>
     <string name="profile_motorcycle_model">AlienRider M2PRO</string>
     <string name="profile_motorcycle_brand_name">AlienRider</string>
-    <string name="profile_motorcycle_notes">Uses the BMW connection sequence, keeps Bluetooth connected and skips the Bluetooth handoff command. Audio is disabled in this test profile to evaluate M2PRO connection stability.</string>
+    <string name="profile_motorcycle_notes">Uses the BMW connection sequence. On a verified M2PRO, Bluetooth handoff follows the first video frame. CarWith prefers native Bluetooth headset playback and can replay diverted audio through the headset. No audio is sent to the head unit.</string>
     <string name="profile_motorcycle_pairing_hint">Select Apple CarPlay on the head unit and connect with the phone you already paired.</string>
     <string name="profile_winplay_model">PC AirPlay receiver</string>
     <string name="profile_winplay_notes">Uses the control port advertised via mDNS when available. The receiver checks the phone’s Bluetooth MAC address.</string>
@@ -71,6 +75,9 @@
     <string name="profile_citroen_c5x">C5 X</string>
     <string name="profile_citroen_notes">Based on connection logs from the C5 X. Keeps Bluetooth connected and waits for head unit activation. Tries port 7000 if the head unit supplies no control port.</string>
     <string name="profile_citroen_pairing_hint">Pair your phone over Bluetooth and start the connection in HyperCar. Then select your phone under Apple CarPlay or Mirror Screen on the head unit.</string>
+    <string name="profile_citroen_visteon_label">Citroën Visteon</string>
+    <string name="profile_citroen_visteon_notes">For Visteon Crony 1.2. The head unit initiates Bluetooth. On iAP2 v1, authentication precedes identification.</string>
+    <string name="profile_citroen_visteon_pairing_hint">Pair over Bluetooth, start the connection in HyperCar, then select this phone in the Apple CarPlay menu on the head unit.</string>
     <string name="profile_mercedes_mbux_label">Mercedes-Benz</string>
     <string name="profile_mercedes_mbux_model">MBUX (MB_D-PP / MB_E-P)</string>
     <string name="profile_mercedes_mbux_notes">Keeps Bluetooth connected, negotiates video and audio using the head unit’s advertised capabilities, and sends RECORD once per session.</string>

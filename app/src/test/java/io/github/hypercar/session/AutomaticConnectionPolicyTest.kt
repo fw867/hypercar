@@ -5,6 +5,24 @@ import org.junit.Test
 import io.github.hypercar.session.AutomaticConnectionPolicy.IdleAction.*
 
 class AutomaticConnectionPolicyTest {
+    @Test fun notificationPauseSurvivesRestartWithoutAnAlarmAndCannotOverrideLaterChanges() {
+        val policy = AutomaticConnectionPolicy
+        val manual = policy.standby(true, false)
+        val listening = policy.standby(false, false)
+        val timed = policy.standby(false, true)
+        assertNull(AutomaticConnectionPause.decode(AutomaticConnectionPause.UNTIL_RESUMED))
+        assertEquals(AutomaticConnectionPolicy.Standby.MANUAL_PAUSE, manual)
+        assertEquals(AutomaticConnectionPolicy.Standby.COOLDOWN, timed)
+        assertEquals(AutomaticConnectionPolicy.Standby.LISTENING, listening)
+        for (shown in listOf(manual, listening, timed)) {
+            for (current in listOf(manual, listening, timed)) {
+                assertEquals(shown == current, policy.acceptsStandbyAction(true, false, shown, current))
+                assertFalse(policy.acceptsStandbyAction(false, false, shown, current))
+                assertFalse(policy.acceptsStandbyAction(true, true, shown, current))
+            }
+        }
+    }
+
     @Test fun pauseBlocksAllAutomaticStartsButNeverManualStarts() {
         for (enabled in listOf(false, true)) {
             assertTrue(AutomaticConnectionPolicy.mayStart(true, enabled, paused = true))
