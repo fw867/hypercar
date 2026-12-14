@@ -24,6 +24,13 @@ class CaffCompatibilityTest {
         }
     }
 
+    @Test fun lantondaCatalogKeepsOutboundEvenWithCompatibilityOptIn() {
+        val t113 = HeadUnitProfiles.LANTONDA_T113
+        assertFalse(t113.offersCompatibilityCaff)
+        assertEquals(t113, t113.withCompatibilityCaff(mac))
+        assertTrue(t113.withCompatibilityCaff(mac).allowOutboundIap2)
+    }
+
     @Test fun unknownProfilesAndMotorcycleCanOptIn() {
         val custom = HeadUnitProfiles.GENERIC.copy(id = "unknown-receiver")
         assertEquals(mac, custom.withCompatibilityCaff(mac).compatibilityCaffTarget)

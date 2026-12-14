@@ -73,6 +73,22 @@ object RemoteProfiles {
         return parsed
     }
 
+    /**
+     * Debug 包启动时用 assets 内嵌的 `profiles/headunits.json` 覆盖远程缓存，
+     * 便于本地改档案后直接装 APK 实车，无需先 push GitHub。
+     */
+    fun seedBundledProfilesForDebug(context: Context) {
+        if (!BuildConfig.DEBUG) return
+        val body = runCatching {
+            context.assets.open("profiles/headunits.json").bufferedReader().use { it.readText() }
+        }.getOrElse { return }
+        val parsed = runCatching { parseSnapshot(body) }.getOrNull()?.takeIf { it.profiles.isNotEmpty() }
+            ?: return
+        SettingsStore.remoteHeadUnitProfilesJson = body
+        SettingsStore.remoteProfilesFetchedAt = System.currentTimeMillis()
+        memo = body to parsed
+    }
+
     private fun HeadUnitProfile.supportsAppVersion(appVersionCode: Int): Boolean =
         minVersionCode?.let { appVersionCode >= it } ?: true
 

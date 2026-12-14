@@ -100,8 +100,12 @@ data class HeadUnitProfile(
     internal val compatibilityCaffTarget: String? = null,
 ) {
     internal val offersCompatibilityCaff: Boolean get() =
-        id == HeadUnitProfiles.GENERIC.id || id == HeadUnitProfiles.MOTORCYCLE_ID ||
-            HeadUnitProfiles.builtin.none { it.id == id }
+        when (id) {
+            // 已验证的远程档案保留档案 JSON 的出站/断 HFP 策略，不能被「兼容 cafe」降级成纯被动。
+            HeadUnitProfiles.LANTONDA_T113_ID -> false
+            else -> id == HeadUnitProfiles.GENERIC.id || id == HeadUnitProfiles.MOTORCYCLE_ID ||
+                HeadUnitProfiles.builtin.none { it.id == id }
+        }
 
     internal fun withCompatibilityCaff(target: String?): HeadUnitProfile =
         if (target == null || !offersCompatibilityCaff) this
@@ -159,6 +163,13 @@ data class HeadUnitProfile(
         else -> false
     }
 
+    /**
+     * 首页「断开」（app_stop）时释放保留的车机热点；下轮须再走蓝牙 5702/5703。
+     * T113 等后装不能像宝马那样仅凭已知 Wi-Fi 蹲 ctrl 邀请。
+     */
+    internal val releaseHotspotOnUserDisconnect: Boolean get() =
+        requireAirplayActivation && !usesBmwCtrlRecovery && !advertiseOnCurrentWifi
+
     /** Issue #115: isolate the M2PRO audio SETUP rejection without changing screen arbitration. */
     val airplayAudioEnabled: Boolean get() = id != HeadUnitProfiles.MOTORCYCLE_ID
 
@@ -175,6 +186,7 @@ object HeadUnitProfiles {
     internal const val LINCOLN_ID = "lincoln_generic"
     internal const val HONDA_HFT1_ID = "honda_hft1"
     internal const val GM_CADILLAC_ID = "gm_cadillac"
+    internal const val LANTONDA_T113_ID = "lantonda_t113"
     internal const val TOYOTA_WILDLANDER_PAIRING_HINT =
         "车机首次弹出互联选择时，请在 8 秒内点「Apple CarPlay」。超时后可从车机「更多应用 → 手机互联」重新开启。"
 
@@ -464,10 +476,31 @@ object HeadUnitProfiles {
         ),
     )
 
+    val LANTONDA_T113 = GENERIC.copy(
+        id = LANTONDA_T113_ID,
+        label = "联安通达 T113",
+        model = "NFCK 后装",
+        notes = "车型档案已验证，可正常使用。5702/5703/CTRL 实车；画面来源 Car+ 无需 Shizuku。断开后释放热点再连，无需车机额外开关。",
+        verified = true,
+        sendCarPlayAvailability = true,
+        openEaSessions = false,
+        sendTransportIdentifier = false,
+        dropProfilesBeforeIap2 = false,
+        allowOutboundIap2 = true,
+        requireAirplayActivation = true,
+        fallbackAirplayPorts = listOf(7000),
+        touchDisplay = "1280x720",
+        pairingHint = "系统蓝牙配对车机；画面来源选 Car+；选定目标 02:0d 与本档案后连接。断开后仅再点「连接」即可，无需在车机找断开键。",
+        listing = HeadUnitListing(
+            brandId = "lantonda", brandName = "联安通达 Lantonda", platformName = "T113 / NFCK",
+            aliases = listOf("LATDSRM", "T113_CP", "NFCK", "T113i_DA", "联安通达"),
+        ),
+    )
+
     /** 内置档案（出厂就有的，断网也一定在）。宝马排第一：它是默认档案。 */
     val builtin: List<HeadUnitProfile> =
         listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, MOTORCYCLE, WINPLAY, AUDI_MIB3, VOLKSWAGEN,
-            CITROEN, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1, GM_CADILLAC)
+            CITROEN, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1, GM_CADILLAC, LANTONDA_T113)
 
     /**
      * 全部可用档案 = 内置 + 远程（GitHub 下发的 `profiles/headunits.json`）。

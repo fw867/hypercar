@@ -1,7 +1,7 @@
 {
   "version": 15,
   "_schema": 13,
-  "updated": "2026-12-05",
+  "updated": "2026-12-13",
   "_comment": "HyperCar 车机档案下发文件。新增车型改这里 + push 即可，App 端「从 GitHub 更新车型列表」后立即出现。字段含义见 docs/HEADUNIT-PROFILES.md；除 id/label 外都可省略（省略 = 用同 id 内置档案的值）。覆盖内置档案须达到各自要求的 schema：MGU 为12，ID6 为11，奔驰为10，ID9 为9，其余内置档案为8（旧缓存不能把内置修复顶回去）。",
   "profiles": [
     {
@@ -349,6 +349,34 @@
       "nbtAudioFirst": false,
       "fallbackAirplayPorts": [7000],
       "touchDisplay": "1280x720",
+      "minVersionCode": 10773
+    },
+    {
+      "id": "lantonda_t113",
+      "category": "car",
+      "brandId": "lantonda",
+      "brandName": "联安通达 Lantonda",
+      "platformName": "T113 / NFCK",
+      "aliases": ["LATDSRM", "T113_CP", "NFCK", "T113i_DA", "联安通达"],
+      "label": "联安通达 T113",
+      "model": "NFCK 后装",
+      "notes": "车型档案已验证，可正常使用。5702/5703/CTRL 实车；画面来源 Car+ 无需 Shizuku。断开后释放热点再连，无需车机额外开关。",
+      "verified": true,
+      "validatesDeviceId": false,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": false,
+      "sendTransportIdentifier": false,
+      "replyPowerUpdates": true,
+      "dropProfilesBeforeIap2": false,
+      "allowOutboundIap2": true,
+      "abortWhenCarPlayWindowClosed": false,
+      "preferMdnsAirplay": true,
+      "requireAirplayActivation": true,
+      "advertiseOnCurrentWifi": false,
+      "requireFreshCtrlInvite": false,
+      "fallbackAirplayPorts": [7000],
+      "touchDisplay": "1280x720",
+      "pairingHint": "系统蓝牙配对车机；画面来源选 Car+；选定目标 02:0d 与本档案后连接。断开后仅再点「连接」即可，无需在车机找断开键。",
       "minVersionCode": 10773
     }
   ]

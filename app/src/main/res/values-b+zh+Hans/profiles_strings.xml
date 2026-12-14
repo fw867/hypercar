@@ -94,6 +94,12 @@
     <string name="profile_cadillac_brand_name">凯迪拉克 Cadillac</string>
     <string name="profile_gm_cadillac_notes">以 2024 款凯迪拉克 CT4（GM / Cinemo）为蓝本。保留 HFP/A2DP，由手机主动建立 iAP2。</string>
     <string name="profile_gm_cadillac_hint">在 HyperCar 启动连接，再在凯迪拉克车机的移动设备菜单中选择连接新设备。</string>
+    <string name="profile_lantonda_t113_label">联安通达 T113</string>
+    <string name="profile_lantonda_t113_model">NFCK 后装</string>
+    <string name="profile_lantonda_brand_name">联安通达 Lantonda</string>
+    <string name="profile_lantonda_platform_name">T113 / NFCK</string>
+    <string name="profile_lantonda_t113_notes">车型档案已验证，可正常使用。5702/5703/CTRL 实车；画面来源 Car+ 无需 Shizuku。断开后释放热点再连，无需车机额外开关。</string>
+    <string name="profile_lantonda_t113_hint">系统蓝牙配对车机；画面来源选 Car+；选定目标 02:0d 与本档案后连接。断开后仅再点「连接」即可，无需在车机找断开键。</string>
     <string name="profile_legacy_idrive_hint">首次要在 iDrive 里把这个设备选成 CarPlay 手机（车机会弹确认）</string>
     <string name="profile_legacy_carplay_hint">首次要在车机里把本机选成 CarPlay 手机（部分车机会弹确认）</string>
     <string name="profile_legacy_wildlander_notes">适用于 2023 款威兰达航盛车机。保留通用连接流程，暂停空媒体库更新以验证掉线问题。</string>

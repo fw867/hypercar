@@ -10,6 +10,7 @@ import io.github.hypercar.yadea.YadeaProjectionService
 import io.github.hypercar.carui.CarUiSettings
 import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.headunit.RemoteProfiles
 import io.github.hypercar.settings.SettingsStore
 
 class HyperCarApp : Application() {
@@ -25,6 +26,7 @@ class HyperCarApp : Application() {
         io.github.hypercar.iap2.WifiIap2Bridge.init(this)
         io.github.hypercar.iap2.Iap2MediaLibrary.init(this)
         SettingsStore.init(this)
+        RemoteProfiles.seedBundledProfilesForDebug(this)
         // 兼容已安装的临时排查版：恢复被禁用的组件，将旧停用状态迁移至自动连接开关。
         SettingsStore.migrateLegacyListeningMode(this)
         CarUiSettings.init(this)

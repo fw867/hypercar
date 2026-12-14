@@ -94,6 +94,12 @@
     <string name="profile_cadillac_brand_name">Cadillac</string>
     <string name="profile_gm_cadillac_notes">Based on the 2024 Cadillac CT4 (GM / Cinemo). The phone starts iAP2 with HFP/A2DP retained.</string>
     <string name="profile_gm_cadillac_hint">Start the connection in HyperCar, then choose to connect a new device in the Cadillac mobile devices menu.</string>
+    <string name="profile_lantonda_t113_label">Lantonda T113</string>
+    <string name="profile_lantonda_t113_model">NFCK aftermarket</string>
+    <string name="profile_lantonda_brand_name">Lantonda</string>
+    <string name="profile_lantonda_platform_name">T113 / NFCK</string>
+    <string name="profile_lantonda_t113_notes">Profile verified and ready for daily use. CarPlay over 5702/5703/CTRL verified on real hardware; Car+ display source needs no Shizuku. Disconnect releases the hotspot so the next session can reconnect without extra head-unit steps.</string>
+    <string name="profile_lantonda_t113_hint">Pair over system Bluetooth, choose Car+ as the display source, select your receiver MAC and this profile, then connect. After disconnect, tap Connect again—no separate disconnect control on the head unit.</string>
     <string name="profile_legacy_idrive_hint">For the first connection, select this device as your CarPlay phone in iDrive and confirm on the head unit.</string>
     <string name="profile_legacy_carplay_hint">For the first connection, select this phone as the CarPlay device on the head unit and confirm if prompted.</string>
     <string name="profile_legacy_wildlander_notes">For the 2023 Wildlander with a Hangsheng head unit. Uses the generic connection sequence and pauses empty media library updates to investigate disconnections.</string>
