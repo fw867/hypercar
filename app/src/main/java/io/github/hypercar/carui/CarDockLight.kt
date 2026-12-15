@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.view.ViewTreeObserver
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.FloatState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -41,10 +42,9 @@ internal class DockLightClock {
 }
 
 @Composable
-internal fun Modifier.dockLight(horizontal: Boolean): Modifier {
+internal fun rememberCarLightPhase(): FloatState {
     val view = LocalView.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val dark = CarDark
     val phase = remember { mutableFloatStateOf(0f) }
     // Sample existing projection draws instead of starting an infinite frame loop.
     DisposableEffect(view, lifecycle) {
@@ -63,6 +63,12 @@ internal fun Modifier.dockLight(horizontal: Boolean): Modifier {
         }
     }
 
+    return phase
+}
+
+@Composable
+internal fun Modifier.dockLight(horizontal: Boolean, phase: FloatState): Modifier {
+    val dark = CarDark
     // The enclosing glass clips the light. Keep the wallpaper and icons in separate
     // display lists so that only the changing edge lighting has to be recorded.
     return graphicsLayer().drawWithCache {

@@ -59,7 +59,7 @@ internal fun CarGlassTheme(bounds: DisplayRect, content: @Composable (Bitmap?) -
     val context = LocalContext.current
     val selection = CarUiSettings.wallpaper
     val wallpaper = remember(context, selection, dark) { CarWallpapers.load(context, selection, dark) }
-    val lights = rememberFrost(wallpaper, bounds, 64)
+    val lights = rememberFrost(wallpaper, bounds, rememberGlassSample(wallpaper, 64))
     HyperCarTheme(if (dark) AppThemeMode.Dark else AppThemeMode.Light) {
         GlassLightSource(lights, frosted = true) { content(wallpaper) }
     }
@@ -67,8 +67,8 @@ internal fun CarGlassTheme(bounds: DisplayRect, content: @Composable (Bitmap?) -
 
 // Sample a static bitmap once, never a live projection or the text drawn on top.
 @Composable
-private fun rememberFrost(source: Bitmap?, bounds: DisplayRect, maxSide: Int): Shader? {
-    val frost = remember(source, maxSide) {
+internal fun rememberGlassSample(source: Bitmap?, maxSide: Int): Bitmap? =
+    remember(source, maxSide) {
         source?.takeUnless { it.isRecycled }?.let {
             val scale = minOf(1f, maxSide.toFloat() / maxOf(it.width, it.height))
             glassOrNull {
@@ -77,6 +77,8 @@ private fun rememberFrost(source: Bitmap?, bounds: DisplayRect, maxSide: Int): S
             }
         }
     }
+@Composable
+private fun rememberFrost(source: Bitmap?, bounds: DisplayRect, frost: Bitmap?): Shader? {
     return remember(source, frost, bounds) {
         if (source == null || frost == null || bounds.width <= 0 || bounds.height <= 0) null else glassOrNull {
             val crop = wallpaperCrop(source.width, source.height, bounds)
@@ -92,40 +94,81 @@ private fun rememberFrost(source: Bitmap?, bounds: DisplayRect, maxSide: Int): S
     }
 }
 
-internal data class CoverBand(val headerEnd: Float, val titleStart: Float) {
-    val clearStart = headerEnd + (titleStart - headerEnd) * .30f
-    val clearEnd = headerEnd + (titleStart - headerEnd) * .55f
+internal data class CoverContrast(val headerDark: Boolean, val detailsDark: Boolean)
+
+// Only read the cached 14px sample. Ignore transparent areas and fall back to the
+// car theme when no usable pixels are available.
+internal fun coverContrast(pixels: IntArray, width: Int, height: Int, dark: Boolean): CoverContrast {
+    fun regionDark(rows: IntRange, columns: IntRange): Boolean {
+        var brightness = 0
+        var count = 0
+        for (y in rows) for (x in columns) {
+            val pixel = pixels[y * width + x]
+            if (pixel ushr 24 < 128) continue
+            brightness += 54 * (pixel ushr 16 and 255) + 183 * (pixel ushr 8 and 255) + 19 * (pixel and 255)
+            count++
+        }
+        return if (count == 0) dark else brightness < count * 256 * 128
+    }
+    return CoverContrast(
+        regionDark(0..height / 6, 0..width / 2),
+        regionDark(height / 2 until height, 0 until width),
+    )
 }
 
-/** Protect the fixed controls and the text rows, even on a short card or with larger fonts. */
+@Composable
+internal fun rememberCoverContrast(sample: Bitmap?, dark: Boolean): CoverContrast = remember(sample, dark) {
+    sample?.let {
+        glassOrNull {
+            val w = it.width
+            val h = it.height
+            val pixels = IntArray(w * h)
+            val readable = if (it.config == Bitmap.Config.HARDWARE) it.copy(Bitmap.Config.ARGB_8888, false) else it
+            readable.getPixels(pixels, 0, w, 0, 0, w, h)
+            coverContrast(pixels, w, h, dark)
+        }
+    } ?: CoverContrast(dark, dark)
+}
+
+internal data class CoverBand(val clearEnd: Float, val titleStart: Float) {
+    // Sample the same smoothstep curve for both shaders, once per layout.
+    val stops = List(17) { i ->
+        val t = i / 16f
+        (clearEnd + (titleStart - clearEnd) * t) to (t * t * (3f - 2f * t))
+    }
+}
+
+/** Keep the cover clear from the top edge. Short cards compress only the fade. */
 internal fun coverBand(heightDp: Float, fontScale: Float): CoverBand? {
-    val header = 50f
     // Padding, scrubber, gaps and buttons, then the title, artist and time rows.
     val title = heightDp - 115f - 66f * fontScale.coerceAtLeast(1f)
-    if (title <= header + 24f) return null
-    return CoverBand(header / heightDp, title / heightDp)
+    if (title <= 0f) return null
+    val fade = ((title - 50f) * .65f).coerceIn(title * .30f, title * .60f)
+    return CoverBand((title - fade) / heightDp, title / heightDp)
 }
 
 /** Fade in the cover's frost without a full-size bitmap or an offscreen mask layer. */
 private fun coverFrost(frost: Shader, height: Int, band: CoverBand) = ComposeShader(
     frost,
-    LinearGradient(0f, height * band.clearEnd, 0f, height * band.titleStart,
-        android.graphics.Color.TRANSPARENT, android.graphics.Color.BLACK, Shader.TileMode.CLAMP),
+    LinearGradient(0f, 0f, 0f, height.toFloat(),
+        IntArray(band.stops.size) { (96f * band.stops[it].second).toInt() shl 24 },
+        FloatArray(band.stops.size) { band.stops[it].first }, Shader.TileMode.CLAMP),
     PorterDuff.Mode.DST_IN,
 )
 
 /** Keep a single cover sample and lens across lyric toggles. */
 @Composable
-internal fun MusicCardGlass(cover: Bitmap, lyrics: Boolean) {
-    val dark = CarDark
+internal fun MusicCardGlass(cover: Bitmap, sample: Bitmap?, lyrics: Boolean, dark: Boolean) {
     BoxWithConstraints(Modifier.fillMaxSize().graphicsLayer()) {
         val bounds = DisplayRect(0, 0, constraints.maxWidth, constraints.maxHeight)
-        val lights = rememberFrost(cover, bounds, 14)
+        val lights = rememberFrost(cover, bounds, sample)
         if (lights == null && lyrics) {
             Box(Modifier.fillMaxSize().carGlass(22.dp, CarGlass.Page))
             return@BoxWithConstraints
         }
-        val band = if (lyrics) null else coverBand(maxHeight.value, LocalDensity.current.fontScale)
+        val height = maxHeight.value
+        val scale = LocalDensity.current.fontScale
+        val band = if (lyrics) null else remember(height, scale) { coverBand(height, scale) }
         val frost = remember(lights, bounds.height, band) {
             lights?.let { glassOrNull { ShaderBrush(if (band == null) it else coverFrost(it, bounds.height, band)) } }
         }
@@ -140,17 +183,19 @@ internal fun MusicCardGlass(cover: Bitmap, lyrics: Boolean) {
                 .drawWithCache {
                     val tone = if (dark) Color(0xFF081424) else Color(0xFFF0F7FF)
                     val veil = if (band == null) null else Brush.verticalGradient(
-                        0f to tone.copy(alpha = .74f),
-                        band.headerEnd to tone.copy(alpha = .69f),
-                        band.clearStart to tone.copy(alpha = .04f),
-                        band.clearEnd to tone.copy(alpha = .02f),
-                        band.titleStart to tone.copy(alpha = .72f),
-                        1f to tone.copy(alpha = .78f),
+                        *band.stops.map { (position, amount) ->
+                            position to tone.copy(alpha = .34f * amount)
+                        }.toTypedArray(),
+                        1f to tone.copy(alpha = .44f),
                     )
                     val light = Brush.linearGradient(
-                        0f to Color.White.copy(alpha = if (dark) .09f else if (lyrics) .28f else .14f),
+                        0f to Color.White.copy(alpha = if (band != null) 0f else if (dark) .09f else .28f),
                         .38f to Color.Transparent, .74f to Color.Transparent,
-                        1f to if (dark) Color(0x50091429) else Color(0x70E8F6FF),
+                        1f to when {
+                            band != null -> if (dark) Color(0x20091429) else Color(0x28E8F6FF)
+                            dark -> Color(0x50091429)
+                            else -> Color(0x70E8F6FF)
+                        },
                     )
                     onDrawBehind {
                         if (veil != null) drawRect(veil)
