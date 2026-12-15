@@ -992,6 +992,31 @@ class WifiIap2ProtocolTest {
         assertFalse(car.transportReadiness.contains(true))
     }
 
+    @Test fun legacyEcLeafStillRequiresTheCurrentWifiChallenge() {
+        val car = Car(profileId = "generic", managedWrites = true, verifyAccessory = Mfi3AccessoryVerifier::proof)
+        car.start()
+        car.message(0x1d01)
+        val request = car.message(0xaa01, Iap2Csm.param(0, mfi3SignedDataFixture(legacy = true))).single()
+        assertEquals(0xaa02, request.messageId)
+        assertEquals(32, Iap2Csm.parseParams(request.body).single().value.size)
+        car.protocol.takeSocketWrites().forEach { car.protocol.socketWriteFinished(it.ticket, car.time) }
+        val reply = car.message(0xaa03, Iap2Csm.param(0, ByteArray(64) { 1 }))
+        assertEquals(listOf(0xaa04), reply.map { it.messageId })
+        assertFalse(car.protocol.ready)
+        assertFalse(car.transportReadiness.contains(true))
+    }
+
+    @Test fun wifiRejectsTrailingDataEvenWhenThePkcs7LeafIsReadable() {
+        val car = Car(profileId = "bmw_id85", managedWrites = true, verifyAccessory = Mfi3AccessoryVerifier::proof)
+        car.start()
+        car.message(0x1d01)
+        val messages = car.message(0xaa01, Iap2Csm.param(0, mfi3SignedDataFixture() + ByteArray(4)))
+        assertEquals(listOf(0xaa04), messages.map { it.messageId })
+        assertTrue(car.logs.any { "AUTH AA01 stage=certificate_parse" in it && "innerX509=parsed" in it &&
+            "derTailBytes=4" in it && "derTail=zero" in it })
+        assertFalse(car.protocol.ready)
+    }
+
     @Test fun untrustedCertificateOrWrongSignatureSendsAa04BeforeClosingWifi() {
         val leaf = javaClass.getResourceAsStream("/io/github/hypercar/iap2/mfi3-leaf.der")!!.use { it.readBytes() }
         for (profile in listOf("bmw_id85", "generic")) {

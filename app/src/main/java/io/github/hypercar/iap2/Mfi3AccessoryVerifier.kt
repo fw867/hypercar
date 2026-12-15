@@ -6,7 +6,10 @@ import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.PublicKey
 import java.security.Signature
+import java.security.SignatureException
 import java.security.cert.CertPathValidator
+import java.security.cert.CertPathValidatorException
+import java.security.cert.CertPathValidatorException.BasicReason
 import java.security.cert.Certificate
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
@@ -20,11 +23,14 @@ import java.security.interfaces.RSAPublicKey
 internal object Mfi3AccessoryVerifier {
     private const val CAPABILITIES = "1.2.840.113635.100.6.36"
 
-    private class CertificateFailure(val stage: String, message: String, cause: Exception) : IOException(message, cause)
+    private class CertificateFailure(val stage: String, message: String, cause: Exception, bytes: ByteArray) :
+        IOException(message, cause) {
+        val detail = if (stage == "certificate_parse") MfiCertificateDiagnostics(bytes).innerParseFields() else ""
+    }
     private class SignatureFailure(val reason: String, message: String, cause: Exception? = null) : IOException(message, cause)
 
     fun failureFields(error: IOException, fallbackStage: String): String = when (error) {
-        is CertificateFailure -> "stage=${error.stage} reason=${error.cause?.javaClass?.simpleName ?: "unknown"}"
+        is CertificateFailure -> "stage=${error.stage} reason=${error.cause?.javaClass?.simpleName ?: "unknown"}${error.detail}"
         is SignatureFailure -> "stage=$fallbackStage reason=${error.reason}"
         else -> "stage=$fallbackStage reason=${error.javaClass.simpleName}"
     }
@@ -33,7 +39,7 @@ internal object Mfi3AccessoryVerifier {
         if (bytes == null) return "certificateBytes=unknown certificateFp=unknown"
         val fingerprint = MessageDigest.getInstance("SHA-256").digest(bytes).take(8)
             .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
-        return "certificateBytes=${bytes.size} certificateFp=$fingerprint"
+        return "certificateBytes=${bytes.size} certificateFp=$fingerprint ${MfiCertificateDiagnostics(bytes).fields()}"
     }
 
     // Public production CAs _v3ca and _root_AACA2 from apple-oss-distributions/Security,
@@ -149,31 +155,80 @@ internal object Mfi3AccessoryVerifier {
             if (issuers.isEmpty()) throw CertificateException("未收录的配件 CA: ${leaf.issuerX500Principal.name}")
             val params = PKIXParameters(issuers).apply {
                 isRevocationEnabled = false // Offline accessory link, no online revocation service.
-                if (key is ECPublicKey) addCertPathChecker(CapabilitiesChecker())
                 // Apple's hardware iAP policy checks the issuance cutoff but not the phone clock.
                 // Use the issuance date for a legacy RSA leaf under a pinned iAP issuer.
                 // PKIX still verifies the certificate signature and other constraints.
                 if (key is RSAPublicKey) date = leaf.notBefore
             }
-            CertPathValidator.getInstance("PKIX").validate(factory.generateCertPath(listOf(leaf)), params)
+            validatePath(factory, leaf, params)
             return key
         } catch (error: GeneralSecurityException) {
-            throw CertificateFailure(stage, "MFi 证书链校验失败: ${error.message}", error)
+            throw CertificateFailure(stage, "MFi 证书链校验失败: ${error.message}", error, bytes)
         } catch (error: IOException) {
-            throw CertificateFailure(stage, error.message ?: "MFi 证书校验失败", error)
+            throw CertificateFailure(stage, error.message ?: "MFi 证书校验失败", error, bytes)
         }
     }
 
-    // The critical Apple extension is an ASN.1 OCTET STRING containing a 32-byte capability mask.
+    internal fun validatePath(factory: CertificateFactory, leaf: X509Certificate, params: PKIXParameters) {
+        if (leaf.publicKey is ECPublicKey) params.addCertPathChecker(CapabilitiesChecker())
+        fun validate(candidate: X509Certificate) {
+            CertPathValidator.getInstance("PKIX").validate(factory.generateCertPath(listOf(candidate)), params)
+        }
+        try {
+            validate(leaf)
+        } catch (failure: CertPathValidatorException) {
+            if (failure.reason != BasicReason.INVALID_SIGNATURE && failure.reason != BasicReason.UNSPECIFIED)
+                throw failure
+            val issuer = params.trustAnchors.singleOrNull()?.trustedCert?.publicKey as? ECPublicKey ?: throw failure
+            if (Mfi3CertificateEncoding.capabilities(leaf.getExtensionValue(CAPABILITIES)) == null) throw failure
+            val corrected = Mfi3CertificateEncoding.correctedLeaf(leaf, issuer, factory) ?: throw failure
+            if (failure.reason == BasicReason.UNSPECIFIED) {
+                val retry = isSignatureFailure(failure.cause,
+                    verifyOriginal = { leaf.verify(issuer) },
+                    verifyCorrected = { corrected.verify(issuer) })
+                if (!retry) throw failure
+            }
+            validate(corrected) // exactly one more full path with the same trust anchor and policy
+        }
+    }
+
+    internal inline fun isSignatureFailure(
+        cause: Throwable?,
+        verifyOriginal: () -> Unit,
+        verifyCorrected: () -> Unit,
+    ): Boolean {
+        // Do not look through policy errors or interpret a nested rejection as a signature error.
+        if (cause == null || cause.cause != null) return false
+        if (cause is SignatureException) return true
+        if (cause is CertPathValidatorException) return cause.reason == BasicReason.INVALID_SIGNATURE
+
+        // BC can wrap Conscrypt X509_verify in a plain CertificateException. Require
+        // the same failure type on the original and success after changing only the
+        // sign padding. Provider error text is diagnostic and may be absent.
+        if (cause.javaClass != CertificateException::class.java) return false
+        try {
+            verifyOriginal()
+            return false
+        } catch (error: GeneralSecurityException) {
+            if (error.javaClass != CertificateException::class.java || error.cause != null) return false
+        }
+        return try {
+            verifyCorrected()
+            true
+        } catch (_: GeneralSecurityException) {
+            false
+        }
+    }
+
+    // Check the critical Apple extension inside PKIX, including the original hardware encoding.
     private class CapabilitiesChecker : PKIXCertPathChecker() {
         override fun init(forward: Boolean) = Unit
         override fun isForwardCheckingSupported() = false
         override fun getSupportedExtensions() = setOf(CAPABILITIES)
         override fun check(cert: Certificate, unresolved: MutableCollection<String>) {
             val value = (cert as X509Certificate).getExtensionValue(CAPABILITIES)
-            if (value == null || value.size != 36 || value[0] != 4.toByte() || value[1] != 34.toByte() ||
-                value[2] != 4.toByte() || value[3] != 32.toByte())
-                throw java.security.cert.CertPathValidatorException("MFi 3 能力扩展缺失或格式错误")
+            if (Mfi3CertificateEncoding.capabilities(value) == null)
+                throw CertPathValidatorException("MFi 3 能力扩展缺失或格式错误")
             unresolved.remove(CAPABILITIES)
         }
     }

@@ -1,5 +1,6 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.net.BluetoothHotspot
 import java.io.Closeable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -7,6 +8,89 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Iap2SessionGateTest {
+    @Test fun hcp3StandbyRfcommCountsEvenWhenItEndsBeforeTheFirstRetry() {
+        val gate = Iap2SessionGate()
+        val ticket = gate.ticket()!!
+        var drops = 0
+        val peer = "12:34:56:78:9A:BC"
+        val other = "12:34:56:78:9A:DE"
+        val selection = RfcommCarSelection(3, peer)
+        fun retry(round: Hcp3AudioHandoff, receiver: String = peer, attempt: Long = 7, car: Long = 3) {
+            assertTrue(gate.prepareOutboundProfiles(ticket, { true }, { round.protects(attempt, car, receiver, 2) }) {
+                if (it()) drops++
+            })
+        }
+        // The standby connection already contributed to the counter at beginConnect.
+        val inherited = Hcp3AudioHandoff(7, selection, activePeer = peer, standby = null, baseline = 2)
+        retry(inherited)
+        assertEquals(0, drops)
+        // A current 0x5703 can trigger the same handoff immediately after EOF.
+        val source = Iap2EndpointGeneration(42)
+        val report = CarPlayEndpoint("Audi", "test-password", 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = BluetoothHotspot.fromPeer(peer, "Audi"), sourceGeneration = source)
+        retry(Hcp3AudioHandoff(7, selection, activePeer = null, standby = report, baseline = 2))
+        assertEquals(0, drops)
+        retry(inherited, receiver = other)
+        retry(inherited, attempt = 8)
+        retry(inherited, car = 4)
+        retry(Hcp3AudioHandoff(7, selection, activePeer = other, standby = report, baseline = 2), receiver = other)
+        source.retire()
+        val fresh = Hcp3AudioHandoff(7, selection, activePeer = null, standby = report, baseline = 2)
+        retry(fresh)
+        assertEquals(5, drops)
+        assertTrue(fresh.protects(7, 3, peer, 3))
+    }
+
+    @Test fun hcp3RetriesRfcommWithoutDroppingAudioAgainAfterAnEarlyHandshakeFailure() {
+        val gate = Iap2SessionGate()
+        val ticket = gate.ticket()!!
+        var drops = 0
+        fun prepare(protectAudio: Boolean) = gate.prepareOutboundProfiles(ticket,
+            current = { true }, preserveAudio = { protectAudio }) { allowed ->
+            if (allowed()) drops++
+        }
+
+        assertTrue(prepare(false))
+        assertEquals(1, drops)
+        // RFCOMM was admitted and then closed. The same round still protects HFP/A2DP.
+        assertTrue(prepare(true))
+        assertEquals(1, drops)
+        gate.outboundPausedForWifi = true
+        assertFalse(prepare(true))
+    }
+
+    @Test fun lateProfileCallbackRechecksAudioProtectionAndOutboundOwnershipIndependently() {
+        val gate = Iap2SessionGate()
+        val ticket = gate.ticket()!!
+        var current = true
+        var protectAudio = false
+        val mayDial = gate.prepareOutboundProfiles(ticket, { current }, { protectAudio }) { allowed ->
+            assertTrue(allowed())
+            protectAudio = true
+            assertFalse(allowed())
+        }
+        assertTrue(mayDial)
+
+        protectAudio = false
+        val superseded = gate.prepareOutboundProfiles(ticket, { current }, { protectAudio }) { allowed ->
+            current = false // another RFCOMM session won while the proxy was being acquired
+            assertFalse(allowed())
+        }
+        assertFalse(superseded)
+    }
+
+    @Test fun replacingTheTicketDuringProfileLookupCancelsBothTheDropAndDial() {
+        val gate = Iap2SessionGate()
+        val ticket = gate.ticket()!!
+        val mayDial = gate.prepareOutboundProfiles(ticket, { true }, { false }) { allowed ->
+            assertTrue(allowed())
+            gate.setEnabled(false)
+            gate.setEnabled(true)
+            assertFalse(allowed())
+        }
+        assertFalse(mayDial)
+    }
+
     @Test fun preparedInboundTicketSurvivesOpeningForHandshakeWithoutEnablingOutboundEarly() {
         val gate = Iap2SessionGate()
         val old = gate.ticket()!!

@@ -1,5 +1,83 @@
-//! Content-free, bounded observation of the audio/VR transport boundaries.
+//! Content-free, bounded observation of CarLife transport boundaries.
 use super::{MEDIA_DATA, TTS_DATA};
+use super::RoundEnd;
+use std::sync::{Arc, OnceLock};
+
+/// Keep the operation and OS error, never payloads or application-supplied error text.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ChannelEnd {
+    channel: &'static str,
+    reason: &'static str,
+    io: Option<(std::io::ErrorKind, Option<i32>)>,
+}
+
+impl ChannelEnd {
+    pub fn new(channel: &'static str, reason: &'static str) -> Self {
+        Self { channel, reason, io: None }
+    }
+
+    pub fn io(channel: &'static str, operation: &'static str, error: std::io::Error) -> Self {
+        Self { channel, reason: operation, io: Some((error.kind(), error.raw_os_error())) }
+    }
+
+    pub fn write_error(
+        channel: &'static str, operation: &'static str,
+        result: Result<std::io::Result<()>, tokio::time::error::Elapsed>,
+    ) -> Option<Self> {
+        match result {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(Self::io(channel, operation, error)),
+            Err(_) => Some(Self::io(channel, operation, std::io::ErrorKind::TimedOut.into())),
+        }
+    }
+}
+
+impl std::fmt::Display for ChannelEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "channel={} reason={}", self.channel, self.reason)?;
+        if let Some((kind, code)) = self.io {
+            write!(f, " ioKind={kind:?}")?;
+            if let Some(code) = code { write!(f, " errno={code}")?; }
+        }
+        Ok(())
+    }
+}
+
+/// CMD is polled before join_next. Record the first worker to finish even if CMD also
+/// becomes ready before the supervisor runs. Only round-ending exits are recorded.
+#[derive(Clone, Default)]
+pub(super) struct RoundChannels {
+    pub number: u64,
+    terminal: Arc<OnceLock<ChannelEnd>>,
+    // Plain CarLife can reconnect individual lanes without ending CMD.
+    first_lane: Arc<OnceLock<(std::time::Instant, ChannelEnd)>>,
+}
+
+impl RoundChannels {
+    pub fn spawn(&self, children: &mut tokio::task::JoinSet<()>,
+                 task: impl std::future::Future<Output = ChannelEnd> + Send + 'static) {
+        let first = self.terminal.clone();
+        children.spawn(async move { let _ = first.set(task.await); });
+    }
+
+    pub fn first(&self, cause: RoundEnd) -> ChannelEnd {
+        *self.terminal.get_or_init(|| match cause {
+            RoundEnd::Command => ChannelEnd::new("CMD", "commandEnded"),
+            RoundEnd::Transport => ChannelEnd::new("unknown", "workerFailed"),
+            RoundEnd::VideoStartup => ChannelEnd::new("VIDEO", "startupFailed"),
+        })
+    }
+
+    pub fn lane_ended(&self, end: ChannelEnd) {
+        let _ = self.first_lane.set((std::time::Instant::now(), end));
+    }
+
+    pub fn first_lane_detail(&self) -> String {
+        self.first_lane.get().map_or_else(String::new, |(at, end)| {
+            format!(" firstLane=[{end} ageMs={}]", at.elapsed().as_millis())
+        })
+    }
+}
 
 struct MediaScope {
     attempt: u64,
@@ -117,6 +195,52 @@ impl Observer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn first_channel_survives_simultaneous_cmd_end_and_sibling_cleanup_is_round_local() {
+        let round = RoundChannels::default();
+        let mut children = tokio::task::JoinSet::new();
+        round.spawn(&mut children, async {
+            ChannelEnd::io("VR/noCapture", "read", std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset, "sensitive detail",
+            ))
+        });
+        children.join_next().await.unwrap().unwrap();
+        round.spawn(&mut children, async { ChannelEnd::new("TTS", "eof") });
+        children.join_next().await.unwrap().unwrap();
+        assert_eq!(round.first(RoundEnd::Command).to_string(),
+            "channel=VR/noCapture reason=read ioKind=ConnectionReset");
+
+        let next = RoundChannels::default();
+        let first = next.first(RoundEnd::Command);
+        next.spawn(&mut children, async { ChannelEnd::new("DATA", "eof") });
+        children.join_next().await.unwrap().unwrap();
+        assert_eq!(first.channel, "CMD");
+        assert_eq!(next.first(RoundEnd::Transport).channel, "CMD");
+    }
+
+    #[test]
+    fn a_reconnecting_plain_lane_does_not_mask_the_terminal_channel() {
+        let round = RoundChannels::default();
+        round.clone().lane_ended(ChannelEnd::new("VIDEO", "eof"));
+        round.lane_ended(ChannelEnd::new("MEDIA", "read"));
+        assert!(round.first_lane_detail().contains("channel=VIDEO reason=eof"));
+        assert_eq!(round.first(RoundEnd::Command).channel, "CMD");
+        assert!(RoundChannels::default().first_lane_detail().is_empty());
+    }
+
+    #[tokio::test]
+    async fn timed_write_is_distinct_from_peer_reset_and_eof() {
+        let result = tokio::time::timeout(std::time::Duration::ZERO, std::future::pending()).await;
+        assert_eq!(ChannelEnd::write_error("CTRL", "cancelWrite", result).unwrap().to_string(),
+            "channel=CTRL reason=cancelWrite ioKind=TimedOut");
+        let reset = std::io::Error::from_raw_os_error(104);
+        let expected_kind = reset.kind();
+        let end = ChannelEnd::write_error("VR", "dataWrite", Ok(Err(reset))).unwrap();
+        assert_eq!(end.io, Some((expected_kind, Some(104))));
+        assert!(ChannelEnd::write_error("VR", "doneWrite", Ok(Ok(()))).is_none());
+    }
+
     #[test]
     fn media_stop_clears_first_signal_marker_and_next_resume_replaces_it() {
         let mut stats = Stats::default();

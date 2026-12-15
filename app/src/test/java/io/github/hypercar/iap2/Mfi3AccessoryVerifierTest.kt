@@ -1,5 +1,6 @@
 package io.github.hypercar.iap2
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -11,6 +12,65 @@ import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 
 class Mfi3AccessoryVerifierTest {
+    @Test fun singleCertificateSignedDataUsesTheSameVerifiedKeyAndRejectsATamperedLeaf() {
+        val envelope = mfi3SignedDataFixture()
+        val leaf = javaClass.getResourceAsStream("/io/github/hypercar/iap2/mfi3-leaf.der")!!.use { it.readBytes() }
+        val rawKey = Mfi3AccessoryVerifier.verifyHardwareCertificate(Iap2Csm.param(0, leaf))
+        assertEquals(rawKey, Mfi3AccessoryVerifier.verifyHardwareCertificate(Iap2Csm.param(0, envelope)))
+        assertEquals(32, Mfi3AccessoryVerifier.proof(Iap2Csm.param(0, envelope)).challengeSize)
+        val changed = envelope.copyOf().apply { this[lastIndex - 4] = (this[lastIndex - 4].toInt() xor 1).toByte() }
+        val error = assertThrows(IOException::class.java) { Mfi3AccessoryVerifier.proof(Iap2Csm.param(0, changed)) }
+        assertTrue(Mfi3AccessoryVerifier.failureFields(error, "certificate_parameter").contains("stage=certificate_chain"))
+        val raw = Mfi3AccessoryVerifier.certificateFields(leaf)
+        assertTrue(raw, "certificateFormat=x509" in raw && "derBytes=558" in raw && "derBoundary=exact" in raw)
+        val wrapped = Mfi3AccessoryVerifier.certificateFields(envelope)
+        assertTrue(wrapped, "certificateFormat=pkcs7_signed_data" in wrapped && "derBytes=607" in wrapped)
+        assertTrue(wrapped, "derBoundary=exact" in wrapped && "innerCertBytes=558" in wrapped)
+    }
+
+    @Test fun diagnosticDistinguishesTruncationFromTrailingDataWithoutLoggingTheBytes() {
+        val envelope = mfi3SignedDataFixture()
+        val short = Mfi3AccessoryVerifier.certificateFields(envelope.copyOf(606))
+        assertTrue(short, "certificateBytes=606" in short && "derBytes=607" in short && "derBoundary=truncated" in short)
+        for ((extra, kind) in listOf(ByteArray(4) to "zero", ByteArray(4) { -1 } to "ff",
+            byteArrayOf(0x45, 0x67, 0x12, 0x22) to "other")) {
+            val fields = Mfi3AccessoryVerifier.certificateFields(envelope + extra)
+            assertTrue(fields, "derBoundary=trailing" in fields && "derTailBytes=4" in fields && "derTail=$kind" in fields)
+            assertFalse("45671222" in fields || "2a864886f70d" in fields)
+        }
+    }
+
+    @Test fun diagnosticDoesNotConfuseAMalformedCertificateSetWithAnIntactEnvelope() {
+        val broken = mfi3SignedDataFixture().apply { this[44] = 0x2f } // set extends into the next field
+        val fields = Mfi3AccessoryVerifier.certificateFields(broken)
+        assertTrue(fields, "certificateFormat=pkcs7_signed_data" in fields && "derBoundary=exact" in fields)
+        assertTrue(fields, "innerCertBytes=unknown" in fields)
+        for (bad in listOf(byteArrayOf(), byteArrayOf(0x30), byteArrayOf(0x30, 0x82.toByte(), 1),
+                byteArrayOf(0x30, 0x84.toByte(), -1, -1, -1, -1), byteArrayOf(0x30, 0x80.toByte()),
+                byteArrayOf(0x30, 0x81.toByte(), 1, 0))) {
+            val summary = Mfi3AccessoryVerifier.certificateFields(bad)
+            assertTrue(summary, "derBoundary=invalid" in summary)
+            assertFalse("innerCertBytes=558" in summary)
+        }
+    }
+
+    @Test fun unrelatedSequenceIsNotReportedAsAnX509Certificate() {
+        val fields = Mfi3AccessoryVerifier.certificateFields(byteArrayOf(0x30, 2, 0x30, 0))
+        assertTrue(fields, "certificateFormat=unknown" in fields && "derBoundary=exact" in fields)
+    }
+
+    @Test fun sapReportsInnerParseSeparatelyButNeverUsesItToAcceptTheContainer() {
+        val envelope = mfi3SignedDataFixture()
+        val brokenLeaf = envelope.copyOf().apply { this[49] = 0 } // invalid TBSCertificate tag
+        for ((input, result) in listOf((envelope + ByteArray(4)) to "parsed", brokenLeaf to "rejected")) {
+            val logs = mutableListOf<String>()
+            assertFalse(Mfi3AccessoryVerifier.verifySap(input, ByteArray(64), ByteArray(64), logs::add))
+            val failure = logs.single()
+            assertTrue(failure, "stage=certificate_parse" in failure && "result=rejected" in failure)
+            assertTrue(failure, "innerX509=$result" in failure && "innerCertBytes=558" in failure)
+        }
+    }
+
     @Test fun legacyHardwareProofStillValidatesTheSignatureOfAnExpiredLeaf() {
         // Apple's public Security iAPTests_data.h, _leaf0, expires in 2015.
         val leaf = javaClass.getResourceAsStream("/io/github/hypercar/iap2/mfi2-leaf.der")!!.use { it.readBytes() }
@@ -94,6 +154,17 @@ class Mfi3AccessoryVerifierTest {
         challenge[0] = (challenge[0].toInt() xor 1).toByte()
         assertThrows(IOException::class.java) { Mfi3AccessoryVerifier.verifyResponse(pub, challenge, signature) }
     }
+}
+
+// Public test leaf in the observed certificates-only PKCS#7 layout, including the empty CRL set.
+internal fun mfi3SignedDataFixture(legacy: Boolean = false): ByteArray {
+    val header = if (legacy) "3082025c06092a864886f70d010702a082024d308202490201013100300b06092a864886f70d010701a082022f"
+        else "3082025b06092a864886f70d010702a082024c308202480201013100300b06092a864886f70d010701a082022e"
+    val prefix = header.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    val file = if (legacy) "mfi3-legacy-leaf.der" else "mfi3-leaf.der"
+    val leaf = Mfi3AccessoryVerifierTest::class.java.getResourceAsStream("/io/github/hypercar/iap2/$file")!!
+        .use { it.readBytes() }
+    return prefix + leaf + byteArrayOf(0xa1.toByte(), 0, 0x31, 0)
 }
 
 // Transport-only tests supply their own accessory at the certificate verification boundary.

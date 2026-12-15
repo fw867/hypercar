@@ -153,7 +153,7 @@ impl Drop for CaptureLease {
     }
 }
 
-pub(super) async fn run(stream:TcpStream,state:session::Shared,control:Arc<crate::mic_probe::ProbeControl>,stop:Arc<Notify>,events:mpsc::UnboundedSender<CarLifeEvent>, diagnostic_phase:Arc<DiagnosticPhase>) {
+pub(super) async fn run(stream:TcpStream,state:session::Shared,control:Arc<crate::mic_probe::ProbeControl>,stop:Arc<Notify>,events:mpsc::UnboundedSender<CarLifeEvent>, diagnostic_phase:Arc<DiagnosticPhase>) -> ChannelEnd {
     let _lease=CaptureLease(control.clone());
     let (mut rd,mut wr)=stream.into_split();let mut discard=[0;4096];
     let mut tick=tokio::time::interval(Duration::from_millis(8));
@@ -165,7 +165,7 @@ pub(super) async fn run(stream:TcpStream,state:session::Shared,control:Arc<crate
     let mut trace_tick = tokio::time::interval(Duration::from_millis(500));
     diagnostics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {tokio::select! {biased;
-        _=stop.notified()=>{emit_log(&stats.report("VR","stopped",receiver.pending()));control.request(false);return;},
+        _=stop.notified()=>{emit_log(&stats.report("VR","stopped",receiver.pending()));control.request(false);return ChannelEnd::new("VR", "stopped");},
         _=trace_tick.tick()=>{
             let report = control.carwith.as_ref().and_then(|sink| sink.trace.lock().expire(Instant::now()));
             if let Some(line) = report { emit_log(&line); }
@@ -173,25 +173,39 @@ pub(super) async fn run(stream:TcpStream,state:session::Shared,control:Arc<crate
         _=diagnostics.tick()=>{if diagnostic_phase.streaming() {periodic.periodic(stats.report("VR","periodic",receiver.pending()), |line| emit_log(line));}},
         received=rd.read(&mut discard)=>{match received {
             Ok(n) if n>0=>receiver.push(&discard[..n],&mut stats,&state,&events),
-            result=>{emit_log(&stats.report("VR",if matches!(result,Ok(0)){"eof"}else{"ioError"},receiver.pending()));control.request(false);return;}
+            result=>{
+                emit_log(&stats.report("VR",if result.is_ok() {"eof"} else {"ioError"},receiver.pending()));
+                control.request(false);
+                return match result {
+                    Ok(_) => ChannelEnd::new("VR", "eof"),
+                    Err(error) => ChannelEnd::io("VR", "read", error),
+                };
+            }
         }},
         _=tick.tick()=>{
             let generation=control.generation();
             if previous!=0 && previous!=generation {
-                if !matches!(tokio::time::timeout(Duration::from_secs(1),wr.write_all(&build_media_frame(0x58009,now_ms(),&[]))).await,Ok(Ok(()))) {control.request(false);return;}
+                let result = tokio::time::timeout(Duration::from_secs(1),wr.write_all(&build_media_frame(0x58009,now_ms(),&[]))).await;
+                if let Some(end) = ChannelEnd::write_error("VR", "doneWrite", result) {
+                    control.request(false);
+                    return end;
+                }
                 emit_log(&format!("CARWITH-MIC: VR_AUDIO_DONE packets={packets} generation={previous}; input epoch closed"));
                 previous=0;packets=0;
                 if control.generation() != generation { continue; }
             }
             if generation&1==0 {continue;}
             if previous==0 { previous=generation; }
-            let Some(sink)=control.carwith.as_ref() else {return;};
+            let Some(sink)=control.carwith.as_ref() else {return ChannelEnd::new("VR", "missingSink");};
             let Some(pcm)=sink.pop(generation) else {continue;};
-            let body={let s=state.lock();if !s.started || !s.navigation_ready(){continue;}match s.encrypt(&pcm){Ok(v)=>v,Err(_)=>return}};
+            let body={let s=state.lock();if !s.started || !s.navigation_ready(){continue;}match s.encrypt(&pcm){Ok(v)=>v,Err(_)=>return ChannelEnd::new("VR", "encryptFailed")}};
             if control.generation()!=generation {continue;}
             let wire=build_media_frame(0x58001,now_ms(),&body);
-            match tokio::time::timeout(Duration::from_millis(500),wr.write_all(&wire)).await {
-                Ok(Ok(()))=>{},_=>{control.request(false);emit_log("CARWITH-MIC: VR write failed/timed out; stop capture");return;}
+            let result = tokio::time::timeout(Duration::from_millis(500),wr.write_all(&wire)).await;
+            if let Some(end) = ChannelEnd::write_error("VR", "dataWrite", result) {
+                control.request(false);
+                emit_log("CARWITH-MIC: VR write failed/timed out; stop capture");
+                return end;
             }
             previous=generation;packets+=1;
             if packets==1 || packets%50==0 {emit_log(&format!("CARWITH-MIC: encrypted VR_DATA packets={packets} pcmBytes={} format=16000/mono/PCM16; not recognition confirmation",packets*1024));}

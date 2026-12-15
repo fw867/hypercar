@@ -583,7 +583,7 @@ mod tests {
             let ev = match event {
                 CarLifeEvent::VideoReplay => SourceEvent::ReplayVideoSource,
                 CarLifeEvent::VideoFrameTagged { pts_us, data, .. } | CarLifeEvent::VideoFrame { pts_us, data } =>
-                    SourceEvent::VideoFrameTagged { pts_us, data, codec: VideoCodec::H264, origin, projection_trace: 0 },
+                    SourceEvent::VideoFrameTagged { pts_us, data, codec: VideoCodec::H264, origin, projection_trace: 0, source_at: None },
                 _ => continue,
             };
             tx.send(ev).unwrap();
@@ -760,7 +760,7 @@ mod tests {
                         if crate::screen::annexb_nals(&data).iter().any(|n| n[0] & 31 == 5) {
                             assert_eq!(origin, expected);
                         }
-                        crate::engine::SourceEvent::VideoFrameTagged { pts_us, data, origin, codec: VideoCodec::H264, projection_trace: 0 }
+                        crate::engine::SourceEvent::VideoFrameTagged { pts_us, data, origin, codec: VideoCodec::H264, projection_trace: 0, source_at: None }
                     }
                     other => panic!("unexpected replay event {other:?}"),
                 };

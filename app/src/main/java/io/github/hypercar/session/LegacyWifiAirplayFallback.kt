@@ -25,22 +25,45 @@ internal class LegacyWifiAirplayFallback<N : Any> {
         }
     }
 
-    class PortRedial<N : Any>(val binding: Binding<N>, val route: AirplayTarget, val invitation: CtrlInvitation<N>?) {
+    class PortRedial<N : Any>(
+        val network: N, val carSelection: Long, val binding: Binding<N>?,
+        val route: AirplayTarget, invitation: CtrlInvitation<N>?,
+    ) {
+        @Volatile var invitation = invitation
+            private set
+        @Volatile var cacheReport: CarPlayEndpoint? = null
+            private set
+        @Volatile var cacheAcks: List<CtrlInvitation<N>> = emptyList()
+            private set
         @Volatile var attempted = false
             private set
 
-        fun begin(): Boolean {
-            if (attempted) return false
+        // Both activation sources are serialized by the caller at the actual connect boundary.
+        fun begin(currentInvite: CtrlInvitation<N>? = invitation, report: CarPlayEndpoint? = null,
+                  acknowledged: List<CtrlInvitation<N>> = emptyList()): Boolean {
+            if (attempted || !route.sourceIsCurrent) return false
+            if (binding == null) {
+                if (report?.sourceGeneration !== route.sourceGeneration ||
+                    report?.hostMatchingAirplayRoute(route) == null) return false
+                cacheReport = report
+                cacheAcks = acknowledged
+            }
+            invitation = currentInvite
             attempted = true
             return true
         }
 
-        fun matches(endpoint: CarPlayEndpoint): Boolean = endpoint.airPlayPort == route.port &&
+        fun confirms(latest: AirplayTarget?): Boolean = route.sourceIsCurrent && latest != null &&
+            latest.sourceGeneration === route.sourceGeneration && route.sameRoute(latest)
+
+        // Cache handoffs consume their exact FIFO batch. A later 0x4301 on
+        // the same link can legitimately retry a receiver that was not ready.
+        fun matches(endpoint: CarPlayEndpoint): Boolean = binding != null && endpoint.airPlayPort == route.port &&
             endpoint.sourceGeneration === route.sourceGeneration &&
             endpoint.hostMatchingAirplayRoute(route) != null
 
         fun matches(target: AirplayTarget, invite: CtrlInvitation<N>?): Boolean =
-            (invite == null || invite === invitation) &&
+            binding != null && (invite == null || invite === invitation) &&
                 (target.sourceGeneration == null || target.sourceGeneration === route.sourceGeneration) &&
                 route.sameRoute(target)
     }
@@ -76,14 +99,19 @@ internal class LegacyWifiAirplayFallback<N : Any> {
         isCurrent(expected) && expected.carSelection == carSelection
 
     fun reservePortRedial(network: N, carSelection: Long, route: AirplayTarget,
-                          invitation: CtrlInvitation<N>?): PortRedial<N>? {
-        val owner = binding?.takeIf { it.network == network && isCurrent(it, carSelection) } ?: return null
-        if (portRedial != null || route.sourceGeneration == null || !route.sourceIsCurrent) return null
-        return PortRedial(owner, route, invitation).also { portRedial = it }
+                          invitation: CtrlInvitation<N>?, fromCache: Boolean = false): PortRedial<N>? {
+        // A remembered socket has a verified live 0x4301 but need not have a legacy 0x5703.
+        val owner = if (fromCache) null else
+            binding?.takeIf { it.network == network && isCurrent(it, carSelection) } ?: return null
+        if (route.sourceGeneration == null || !route.sourceIsCurrent ||
+            (!fromCache && portRedial?.binding != null) || attemptedPortRedial(network, carSelection) != null)
+            return null
+        return PortRedial(network, carSelection, owner, route, invitation).also { portRedial = it }
     }
 
     fun attemptedPortRedial(network: N?, carSelection: Long): PortRedial<N>? = portRedial?.takeIf {
-        it.attempted && it.binding.network == network && isCurrent(it.binding, carSelection) && it.route.sourceIsCurrent
+        it.attempted && it.network == network && it.carSelection == carSelection &&
+            (it.binding == null || isCurrent(it.binding, carSelection)) && it.route.sourceIsCurrent
     }
 
     fun observeListener(expected: Binding<N>, generation: Long?, now: Long) {
@@ -127,21 +155,3 @@ internal class LegacyWifiAirplayFallback<N : Any> {
 
 internal fun CarPlayEndpoint.singlePreferredHost(): CarPlayEndpoint? =
     preferredAirplayHost()?.let { copy(ipAddresses = listOf(it)) }
-
-internal class LegacyWifiPortChanged(val route: AirplayTarget) : AirplayEndpointChanged()
-
-/** Ctrl identifies the peer by address. Only a verified 0x4301 can replace its connected port. */
-internal fun AirplayTarget.confirmLegacyWifiHandoff(invitedHost: String?, report: AirplayTarget?): AirplayTarget {
-    fun matchesInvite(address: String): Boolean = invitedHost == null || address == invitedHost ||
-        EndpointScope.sameAddressOnNetwork(address, invitedHost)
-
-    if (!matchesInvite(host)) throw AirplayEndpointChanged()
-    val reportedRoute = report?.takeIf { matchesInvite(it.host) }
-    if (reportedRoute != null) {
-        if (!reportedRoute.sourceIsCurrent) throw AirplayEndpointChanged()
-        if (port != reportedRoute.port && sameRoute(reportedRoute.copy(port = port))) throw LegacyWifiPortChanged(reportedRoute)
-        if (!sameRoute(reportedRoute)) throw AirplayEndpointChanged()
-        return withRouteEvidence(reportedRoute)
-    }
-    return this
-}

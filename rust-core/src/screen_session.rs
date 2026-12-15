@@ -13,6 +13,14 @@ pub(crate) struct GrantedTransport {
     pub connection_id: u64,
 }
 
+// Either SETUP or forceKeyFrame may arrive first. The handoff worker must not
+// queue behind unrelated modesChanged round trips once the pump is installed.
+#[derive(Default)]
+pub(crate) struct M2ProStart {
+    pub received: Option<std::time::Instant>,
+    pub installed: Option<GrantedTransport>,
+}
+
 #[derive(Clone)]
 pub(crate) struct MainFrameSignal {
     pub modes: Arc<Mutex<crate::modes::Modes>>,
@@ -52,6 +60,7 @@ pub struct ScreenSession {
     pub(crate) transport_failures: tokio::sync::watch::Sender<Option<GrantedTransport>>,
     pub(crate) resource_state: tokio::sync::Mutex<crate::screen_resource::ResourceStream>,
     pub(crate) first_frame_written: Option<MainFrameSignal>,
+    pub(crate) m2pro_first_request: Option<watch::Sender<M2ProStart>>,
 }
 
 impl ScreenSession {
@@ -114,6 +123,8 @@ impl ScreenSession {
         let (_,write)=socket.into_split();
         let (w,h)=*self.params.encoder_size.lock();
         let mut sender=ScreenSender::new(write,cipher,w,h,self.keep_stats);
+        // #340: the Box shares ID9 bootstrap, but only its type 110 repeats SPS/PPS.
+        sender.repeat_h264_parameter_sets = self.params.is_wireless_box();
         sender.set_receiver_size(self.display);
         sender.set_hevc_allowed(self.hevc_allowed);
         sender.attach_diagnostics(self.params.pipeline.clone(),conn_id as u64);

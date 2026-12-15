@@ -772,6 +772,7 @@ async fn negotiate_connection(
     let main_screen_id = display_uuid.clone().unwrap_or_else(|| "6E4E3B31-0E5B-4A8F-9F1B-2C5D7E9A0C11".into());
     let reply_display = main_screen_id.clone();
     let reply_owner = screen_owned.clone();
+    let retained_screen = !p.screen_resource_lifecycle;
     // Startup claims also update the pump gate. Track the last UI notification separately
     // so a local regrant is published before the next incoming focus or page request.
     let last_ui_owner = std::sync::atomic::AtomicBool::new(screen_owned.load(std::sync::atomic::Ordering::Acquire));
@@ -803,21 +804,48 @@ async fn negotiate_connection(
         let command = bplist::parse(&message.body).ok()?;
         let mut modes = reply_modes.lock();
         capture_hid_screen_grant(message, &command, &modes, &reply_pipeline);
-        if command.get("type").and_then(Value::as_str) == Some("requestUI")
-            && crate::receiver_ui::main_target(&command, Some(&reply_display)) { modes.request_ui(); }
+        let main_ui = command.get("type").and_then(Value::as_str) == Some("requestUI")
+            && crate::receiver_ui::main_target(&command, Some(&reply_display));
+        let previous_m2pro = modes.m2pro_transport().then(|| modes.main_transport_generation());
+        // Untake can outrun the forceKeyFrame dispatcher, or arrive just as the
+        // compatibility timer opens the gate but before any picture is written.
+        let awaiting_m2pro_grant = previous_m2pro.is_some() && !modes.screen_owned();
+        if main_ui { modes.request_ui(); }
         let response = modes.response(&command, &reply_audio_generation);
+        let m2pro_return = awaiting_m2pro_grant && crate::screen::m2pro_screen_returned(&reply_pipeline, &mut modes);
         // Publish the Take/return to the pause gate before another task can observe the new modes.
         if let Some(taken) = response.as_ref().and_then(|reply| reply.receiver_audio_take) {
             crate::emit_receiver_audio_take(taken);
         }
         let screen_owned = modes.screen_owned();
-        reply_owner.store(modes.main_video_allowed(), std::sync::atomic::Ordering::Release);
+        let allowed = modes.main_video_allowed();
+        // Record even a Take/Untake pair that falls entirely between two video frames.
+        // Close the gate first on Take, arm configuration replay before reopening it.
+        let retained_change = retained_screen && reply_owner.load(std::sync::atomic::Ordering::Acquire) != allowed;
+        if retained_change {
+            if !allowed { reply_owner.store(false, std::sync::atomic::Ordering::Release); }
+            crate::screen::retained_screen_changed(&reply_pipeline, rtsp_id, allowed, modes.screen_grant_generation());
+        }
+        reply_owner.store(allowed, std::sync::atomic::Ordering::Release);
         reply_buffered.publish_with_gate(&reply_audio, modes.audio_can_send());
         if let (true, Some(reply)) = (observe_audio_return, response.as_ref()) {
             stage_receiver_audio_return(message, &modes, reply);
         }
         let mut health=reply_pipeline.lock();
         health.screen_owned=Some(modes.screen_owned());
+        if previous_m2pro.is_some_and(|revision| !modes.can_open_main(revision)) {
+            if let Some(trace) = crate::screen::installed_trace(&health, rtsp_id) {
+                trace.reset_token().cancel();
+            }
+        }
+        if m2pro_return || (retained_screen && ((retained_change && allowed) ||
+            matches!(command.get("type").and_then(Value::as_str), Some("requestUI" | "forceKeyFrame")))) {
+            message.screen_reset = crate::screen::installed_trace(&health, rtsp_id).map(|trace| {
+                if m2pro_return { trace.m2pro_start_token() }
+                else if main_ui && modes.lincoln { trace.lincoln_ui_token() }
+                else { trace.reset_token() }
+            });
+        }
         if command.get("type").and_then(Value::as_str)==Some("requestUI") { health.ui_requests+=1; }
         drop(health);
         let command_type = command.get("type").and_then(Value::as_str).unwrap_or("?");
@@ -886,6 +914,7 @@ async fn negotiate_connection(
         bootstrap_hids: if p.id9_screen_bootstrap { id9_hid_ids(&info, display_uuid.as_deref()) } else { Vec::new() },
         activated:std::sync::atomic::AtomicBool::new(false), resource_state:tokio::sync::Mutex::new(Default::default()),
         first_frame_written,
+        m2pro_first_request: m2pro_handoff.then(|| watch::channel(Default::default()).0),
     });
     let cluster = crate::cluster_screen::Commands::new(&info, &root, screen_session.clone(), session_info.setup_accepted_at,
         session_info.bmw_map_context && !desktop, &mut keepalive.0);
@@ -1026,7 +1055,7 @@ async fn negotiate_connection(
                 cadillac_handoff_after_screen(&session, first_frame, stop_handoff, &event).await;
                 return;
             }
-            emit_log(&format!("M2PRO: RTSP#{rtsp_id} disableBluetooth waiting for first screen frame"));
+            emit_log(&format!("M2PRO: RTSP#{rtsp_id} disableBluetooth waiting for main forceKeyFrame or first screen frame"));
             let handoff_current = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
                 event.while_event_open(|| crate::wifi_iap2::while_rtsp_live(wifi_iap_id, write)).flatten()
             };
@@ -1371,24 +1400,99 @@ pub(crate) async fn m2pro_handoff_after_screen(
     current: crate::rtsp::CheckedWrite<'_>,
 ) {
     let control = &session.control;
+    if let Some(signal) = &session.m2pro_first_request {
+        let mut request = signal.subscribe();
+        // A normal grant can win before forceKeyFrame. Do not consume its frame
+        // notification here: the checked first-frame path below still owns it.
+        let mut frames = first_frame.clone();
+        let ready = tokio::select! {
+            biased;
+            _ = wait_for_main_frame(control, &session.shutdown, &mut frames) => None,
+            token = request.wait_for(|s| s.received.is_some() && s.installed.is_some()) =>
+                token.ok().and_then(|v| v.received.zip(v.installed)),
+        };
+        if let Some((received, transport)) = ready {
+            if m2pro_before_video(session, device, received, transport, current).await { return; }
+        }
+    }
     while let Some(frame) = wait_for_main_frame(control, &session.shutdown, &mut first_frame).await {
         emit_log(&format!("M2PRO: RTSP#{} first screen frame written connId={} grant={}; requesting Bluetooth handoff",
             control.trace_id(), frame.connection_id, frame.revision));
         let checked = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
             session.with_current_main_frame(frame, || current(write)).flatten()
         };
-        if request_m2pro_handoff(control, device, &checked).await { return; }
+        if request_m2pro_handoff(control, device, &checked, None).await { return; }
     }
 }
 
-async fn request_m2pro_handoff(control: &RtspChannel, device: &str, check: crate::rtsp::CheckedWrite<'_>) -> bool {
+// #326: only the verified receiver's initial never/never screen. Wait for
+// installation, never for an IDR that would start playback before the grant.
+async fn m2pro_before_video(session: &ScreenSession, device: &str, received: std::time::Instant,
+    transport: GrantedTransport, current: crate::rtsp::CheckedWrite<'_>) -> bool {
+    let Some(signal) = &session.first_frame_written else { return false; };
+    let control = &session.control;
+    const WAIT_MS: u64 = 300;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(WAIT_MS);
+    // The timer and the first byte must refer to the very same session, grant
+    // and installed TCP sender. Neither path may authorize a replacement.
+    let guarded = |sending: bool, run: &mut dyn FnMut(&mut crate::modes::Modes, &crate::pipeline::Pipeline,
+        &crate::screen::keyframe::Trace) -> std::io::Result<usize>| {
+        let mut m = signal.modes.lock();
+        if m.pending_m2pro_handoff() != Some(received) || !m.can_open_main(transport.revision) { return None; }
+        let p = session.params.pipeline.lock();
+        if !p.m2pro_verified || p.video_stream == "FAILED"
+            || p.video_tcp.as_ref()?.connection_id != transport.connection_id { return None; }
+        let trace = crate::screen::installed_trace(&p, control.trace_id())?;
+        session.shutdown.while_running(|| control.while_session_live(|| {
+            if sending && tokio::time::Instant::now() >= deadline { return None; }
+            current(&mut || run(&mut m, &p, &trace))
+        })).flatten().flatten()
+    };
+    let checked = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+        if tokio::time::Instant::now() >= deadline { return None; }
+        guarded(true, &mut |_, _, _| write())
+    };
+    emit_log(&format!("M2PRO: RTSP#{} pre-video handoff connId={} wait_untake_ms={WAIT_MS}", control.trace_id(), transport.connection_id));
+    // Untake opens video synchronously in the modes handler, even before the
+    // RTSP reply. A slow ACK must not postpone the compatibility fallback.
+    let (started, ()) = tokio::join!(request_m2pro_handoff(control, device, &checked, Some(deadline)), async {
+        tokio::time::sleep_until(deadline).await;
+        let mut reset = None;
+        let _ = guarded(false, &mut |m, pipeline, trace| {
+            if m.resume_m2pro_video(received) {
+                crate::screen::start_m2pro_window(pipeline, m);
+                reset = Some(trace.m2pro_start_token());
+                session.owned.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(0) // Local gate only, no RTSP bytes.
+        });
+        let Some(token) = reset else { return; };
+        emit_log(&format!("M2PRO: no screen Untake within {WAIT_MS}ms; resume temporary video connId={}", transport.connection_id));
+        if !crate::screen::request_return_sync(&session.params.pipeline, control.trace_id(), "forceKeyFrame", Some(&token)) {
+            crate::emit_local_keyframe();
+        }
+    });
+    started
+}
+
+async fn request_m2pro_handoff(control: &RtspChannel, device: &str, check: crate::rtsp::CheckedWrite<'_>,
+    deadline: Option<tokio::time::Instant>) -> bool {
     let id = control.trace_id();
     let started = std::time::Instant::now();
     emit_log(&format!("M2PRO: RTSP#{id} disableBluetooth starting"));
     let (written, flushed) = tokio::sync::oneshot::channel();
     let body = disable_bluetooth_body(device);
-    let (reply, ()) = tokio::join!(
-        control.checked_command_with_write_signal(&body, Duration::from_secs(3), check, written),
+    let ((reply, sent), ()) = tokio::join!(
+        async {
+            if let Some(end) = deadline {
+                control.request_plist_until("POST", "/command", &body, Duration::from_secs(3), check,
+                    tokio::time::sleep_until(end), Some(written)).await
+            } else {
+                let result = control.checked_command_with_write_signal(&body, Duration::from_secs(3), check, written).await;
+                let active = !matches!(result, Err(crate::rtsp::RequestError::Withdrawn));
+                (result, active)
+            }
+        },
         async {
             if flushed.await.is_ok() {
                 emit_log(&format!("M2PRO: RTSP#{id} disableBluetooth written elapsed_ms={}", started.elapsed().as_millis()));
@@ -1396,16 +1500,15 @@ async fn request_m2pro_handoff(control: &RtspChannel, device: &str, check: crate
         },
     );
     let elapsed = started.elapsed().as_millis();
-    let active = !matches!(reply, Err(crate::rtsp::RequestError::Withdrawn));
     match reply {
         Ok(reply) => {
             let business = bplist::parse(&reply.body).ok().and_then(|value| value.get("status").and_then(Value::as_int));
             emit_log(&format!("M2PRO: RTSP#{id} disableBluetooth reply rtsp_status={} business_status={business:?} elapsed_ms={elapsed}", reply.status()));
         }
-        Err(crate::rtsp::RequestError::Withdrawn) => emit_log(&format!("M2PRO: RTSP#{id} disableBluetooth cancelled elapsed_ms={elapsed}")),
+        Err(crate::rtsp::RequestError::Withdrawn) => emit_log(&format!("M2PRO: RTSP#{id} disableBluetooth wait ended sent={sent} elapsed_ms={elapsed}")),
         Err(error) => emit_log(&format!("M2PRO: RTSP#{id} disableBluetooth failed elapsed_ms={elapsed}: {error}")),
     }
-    active
+    sent
 }
 
 /// Request the receiver's CarPlay Bluetooth retirement once. Never disable Android Bluetooth.
@@ -2601,7 +2704,7 @@ mod shutdown_tests {
         let request = tokio::spawn(async move {
             let _ = waiting.send(());
             request_m2pro_handoff(&next, "current-phone",
-                &|write| next.while_session_live(write)).await
+                &|write| next.while_session_live(write), None).await
         });
         started.await.unwrap();
         tokio::task::yield_now().await;
@@ -3325,7 +3428,7 @@ mod display_size_tests {
         let (mut car,_)=listener.accept().await.unwrap();let (r,w)=phone.into_split();
         let (control,_)=RtspChannel::spawn(r,w,None);let weak=Arc::downgrade(&control);
         let worker=spawn_mode_feedback(control,Arc::new(Notify::new()),Arc::new(Mutex::new(crate::modes::Modes::initial())),None);
-        worker.schedule(ModeFeedback::Snapshot);
+        worker.schedule(ModeFeedback::Snapshot(std::time::Instant::now()));
         let mut bytes=[0;4096];assert!(car.read(&mut bytes).await.unwrap()>0);
         drop(worker);
         tokio::time::timeout(Duration::from_secs(1),async {
@@ -3625,7 +3728,7 @@ mod display_size_tests {
                 ("nightMode", Value::bool(mode == 1))]);
             events.send(crate::rtsp::RtspMessage {
                 first_line: "POST /command RTSP/1.0".into(), headers: Default::default(),
-                received_at: start + Duration::from_millis(ms), response_order: 0, hid_screen_grant: None,
+                received_at: start + Duration::from_millis(ms), response_order: 0, hid_screen_grant: None, screen_reset: None,
                 main_audio_return: None, body: bplist::encode(&Value::dict(vec![("type", Value::str(kind)), ("params", params)])),
             }).unwrap();
         }
@@ -4445,7 +4548,7 @@ mod display_size_tests {
         let modes = Arc::new(Mutex::new(crate::modes::Modes::initial()));
         let feedback = spawn_mode_feedback(control.clone(), stop.clone(), modes.clone(), None);
         let snapshot = modes.lock().declaration();
-        feedback.schedule(ModeFeedback::Snapshot);
+        feedback.schedule(ModeFeedback::Snapshot(std::time::Instant::now()));
         let read_request = |mut car: tokio::net::TcpStream| async move {
             let mut buffer=Vec::new(); let mut chunk=[0;4096];
             loop { let n=car.read(&mut chunk).await.unwrap(); assert!(n>0); buffer.extend_from_slice(&chunk[..n]);
@@ -4455,7 +4558,8 @@ mod display_size_tests {
         };
         let (socket,first)=tokio::time::timeout(Duration::from_secs(1),read_request(car)).await.unwrap(); car=socket;
         // Keep the first mode reply pending while subsequent state updates and iAP output arrive.
-        feedback.schedule(ModeFeedback::Snapshot); feedback.schedule(ModeFeedback::Snapshot);
+        feedback.schedule(ModeFeedback::Snapshot(std::time::Instant::now()));
+        feedback.schedule(ModeFeedback::Snapshot(std::time::Instant::now()));
         let cseq=control.post_fire_and_forget("/command",b"iap-probe","application/octet-stream").await.unwrap();
         let (socket,iap)=tokio::time::timeout(Duration::from_secs(1),read_request(car)).await.unwrap(); car=socket;
         assert_eq!(iap.cseq(),Some(cseq)); assert_eq!(iap.body,b"iap-probe");
@@ -4464,6 +4568,80 @@ mod display_size_tests {
         let (socket,latest)=tokio::time::timeout(Duration::from_secs(1),read_request(car)).await.unwrap(); car=socket;
         assert_eq!(latest.body,snapshot);
         drop(feedback); stop.notify_waiters(); drop(car);
+    }
+
+    #[test]
+    fn ui_feedback_only_coalesces_the_same_return_grant_and_snapshot() {
+        let at = std::time::Instant::now();
+        let accepted = AcceptedScreenReturn { at, grant: 7, declaration: vec![1] };
+        let mut pending = PendingModeFeedback::default();
+        pending.update(ModeFeedback::Snapshot(at));
+        assert!(!accepted.covers(pending, Some(7), &[1]));
+        pending.update(ModeFeedback::RequestUi(at + Duration::from_millis(15)));
+        assert!(accepted.covers(pending, Some(7), &[1]));
+        assert!(!accepted.covers(pending, Some(8), &[1]));
+        assert!(!accepted.covers(pending, None, &[1]));
+        assert!(!accepted.covers(pending, Some(7), &[2]));
+        pending.update(ModeFeedback::RequestUi(at + Duration::from_millis(101)));
+        assert!(!accepted.covers(pending, Some(7), &[1]));
+        pending.update(ModeFeedback::ReclaimAudio(5));
+        pending.update(ModeFeedback::RequestUi(at + Duration::from_millis(20)));
+        assert!(!accepted.covers(pending, Some(7), &[1]));
+        assert_eq!(pending.audio_return, Some(5));
+    }
+
+    #[tokio::test]
+    async fn request_ui_queued_during_screen_return_retries_only_after_rejection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn read(car: &mut TcpStream) -> crate::rtsp::RtspMessage {
+            let mut data = Vec::new();
+            let mut buf = [0; 1024];
+            loop {
+                let n = car.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                data.extend_from_slice(&buf[..n]);
+                if let Some(msg) = crate::rtsp::parse_rtsp_messages(&mut data).unwrap().pop() { return msg; }
+            }
+        }
+        for rejected in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (r, w) = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap().into_split();
+            let (mut car, _) = listener.accept().await.unwrap();
+            let (control, _) = RtspChannel::spawn(r, w, None);
+            let modes = Arc::new(Mutex::new(crate::modes::Modes::initial()));
+            assert!(modes.lock().change(&Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
+                ("resourceID", Value::int(1)), ("transferType", Value::int(1)),
+                ("transferPriority", Value::int(500)), ("takeConstraint", Value::int(100)),
+                ("borrowConstraint", Value::int(100)),
+            ])]))])));
+            let command = Value::dict(vec![("type", Value::str("changeModes")), ("params", Value::dict(vec![
+                ("resources", Value::array(vec![Value::dict(vec![
+                    ("resourceID", Value::int(1)), ("transferType", Value::int(2)),
+                ])])),
+            ]))]);
+            modes.lock().response(&command, &Default::default()).unwrap();
+            assert!(modes.lock().returned_screen_grant().is_some());
+            let worker = spawn_mode_feedback(control, Arc::default(), modes.clone(), None);
+            let at = std::time::Instant::now();
+            worker.schedule(ModeFeedback::Snapshot(at));
+            let first = tokio::time::timeout(Duration::from_secs(1), read(&mut car)).await.unwrap();
+            assert_eq!(first.body, modes.lock().declaration());
+            modes.lock().request_ui();
+            worker.schedule(ModeFeedback::RequestUi(at + Duration::from_millis(15)));
+            let body = bplist::encode(&if rejected {
+                Value::dict(vec![("status", Value::int(1))])
+            } else { Value::dict(vec![]) }); // ZLink3 acknowledges with an empty dictionary.
+            let mut reply = format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",
+                first.cseq().unwrap(), body.len()).into_bytes();
+            reply.extend_from_slice(&body);
+            car.write_all(&reply).await.unwrap();
+            if rejected {
+                let retry = tokio::time::timeout(Duration::from_secs(1), read(&mut car)).await.unwrap();
+                assert_eq!(retry.body, first.body);
+            } else {
+                assert!(tokio::time::timeout(Duration::from_millis(100), read(&mut car)).await.is_err());
+            }
+        }
     }
 
     #[tokio::test]
@@ -6814,6 +6992,14 @@ fn spawn_event_dispatcher(
                 }
                 "changeModes" => {
                     // The event reader dispatches the return only after writing its business ACK.
+                    if let Some(token) = msg.screen_reset.as_ref() {
+                        if screen_lifecycle.is_none() {
+                            crate::screen::request_return_sync(&pipeline, control.trace_id(), "screen_return", Some(token));
+                        } else if modes.lock().m2pro_return.is_some() &&
+                            !crate::screen::request_return_sync(&pipeline, control.trace_id(), "forceKeyFrame", Some(token)) {
+                            crate::emit_local_keyframe();
+                        }
+                    }
                     if let Some(release) = msg.main_audio_return {
                         if release.requires_claim {
                             mode_feedback.schedule(ModeFeedback::ReclaimAudio(release.epoch));
@@ -6821,7 +7007,7 @@ fn spawn_event_dispatcher(
                         }
                         control.confirm_receiver_audio_return(&modes, release.epoch);
                     }
-                    mode_feedback.schedule(ModeFeedback::Snapshot);
+                    mode_feedback.schedule(ModeFeedback::Snapshot(msg.received_at));
                 }
                 "requestUI" => {
                     log_ui_command(&command);
@@ -6835,8 +7021,8 @@ fn spawn_event_dispatcher(
                             crate::emit_receiver_ui(cmd_type, serde_json::json!({"url": url}));
                         }
                     }
-                    mode_feedback.schedule(ModeFeedback::Snapshot);
-                    if crate::screen::observe_request_ui(&pipeline, control.trace_id(), lincoln, promoted) {
+                    mode_feedback.schedule(ModeFeedback::RequestUi(msg.received_at));
+                    if crate::screen::observe_request_ui(&pipeline, control.trace_id(), lincoln, promoted, msg.screen_reset.as_ref()) {
                         crate::emit_force_keyframe();
                     }
                 }
@@ -6963,12 +7149,14 @@ fn spawn_event_dispatcher(
                         emit_log("EVENT: ignored forceKeyFrame for an unknown display");
                         continue;
                     }
-                    emit_log("EVENT: 车机请求关键帧 forceKeyFrame → requestSyncFrame");
                     if let Some(session) = &screen_lifecycle {
-                        session.on_main_keyframe_request(&modes, msg.received_at);
+                        if session.on_main_keyframe_request(&modes, msg.received_at) { continue; }
                     }
-                    crate::screen::observe_receiver_keyframe_request(&pipeline, control.trace_id(), "forceKeyFrame");
-                    crate::emit_force_keyframe();
+                    emit_log("EVENT: 车机请求关键帧 forceKeyFrame → requestSyncFrame");
+                    if !crate::screen::request_return_sync(&pipeline, control.trace_id(), "forceKeyFrame", msg.screen_reset.as_ref()) {
+                        crate::screen::observe_receiver_keyframe_request(&pipeline, control.trace_id(), "forceKeyFrame");
+                        crate::emit_force_keyframe();
+                    }
                 }
                 "hidSetInputMode" | "ping" | "fps" => {}
                 other => {
@@ -6986,22 +7174,57 @@ fn spawn_event_dispatcher(
 /// stop event dispatch (Wi-Fi iAP2 certificate exchange, touch and forceKeyFrame).
 /// A watch channel keeps only the latest snapshot while a previous response is pending.
 #[derive(Clone, Copy)]
-enum ModeFeedback { Snapshot, ReclaimAudio(u64) }
+enum ModeFeedback { Snapshot(std::time::Instant), RequestUi(std::time::Instant), ReclaimAudio(u64) }
+
+#[derive(Clone, Copy, Default)]
+struct PendingModeFeedback {
+    audio_return: Option<u64>,
+    snapshot_at: Option<std::time::Instant>,
+    request_ui_at: Option<std::time::Instant>,
+}
+
+impl PendingModeFeedback {
+    fn update(&mut self, feedback: ModeFeedback) {
+        // A UI or app-state update must not supersede a main-audio claim.
+        match feedback {
+            ModeFeedback::RequestUi(at) => self.request_ui_at = Some(at),
+            ModeFeedback::Snapshot(at) => {
+                self.snapshot_at = Some(at);
+                self.request_ui_at = None;
+            }
+            ModeFeedback::ReclaimAudio(epoch) => {
+                *self = Self { audio_return: Some(epoch), ..Default::default() };
+            }
+        }
+    }
+}
+
+struct AcceptedScreenReturn {
+    grant: u64,
+    at: std::time::Instant,
+    declaration: Vec<u8>,
+}
+
+impl AcceptedScreenReturn {
+    fn covers(&self, feedback: PendingModeFeedback, grant: Option<u64>, declaration: &[u8]) -> bool {
+        // #346: the receiver follows Untake with requestUI within 32 ms. Use ingress
+        // timestamps so a slow RTSP reply cannot widen this window or delay a fresh UI request.
+        grant == Some(self.grant) && feedback.snapshot_at == Some(self.at)
+            && feedback.request_ui_at.and_then(|at| at.checked_duration_since(self.at))
+                .is_some_and(|gap| gap <= Duration::from_millis(100))
+            && declaration == self.declaration
+    }
+}
 
 struct ModeFeedbackWorker {
-    tx:tokio::sync::watch::Sender<ModeFeedback>,
+    tx:tokio::sync::watch::Sender<PendingModeFeedback>,
     task:tokio::task::JoinHandle<()>,
 }
 impl Drop for ModeFeedbackWorker {fn drop(&mut self) {self.task.abort();}}
 
 impl ModeFeedbackWorker {
     fn schedule(&self, feedback: ModeFeedback) {
-        self.tx.send_modify(|pending| {
-            // A UI or app-state update may coalesce with a main-audio claim.
-            if matches!(feedback, ModeFeedback::ReclaimAudio(_)) {
-                *pending = feedback;
-            }
-        });
+        self.tx.send_modify(|pending| pending.update(feedback));
     }
 }
 
@@ -7009,17 +7232,16 @@ fn spawn_mode_feedback(
     control: Arc<RtspChannel>, stop: Arc<Notify>, modes: Arc<Mutex<crate::modes::Modes>>,
     screen_lifecycle: Option<Arc<crate::screen_session::ScreenSession>>,
 ) -> ModeFeedbackWorker {
-    let (tx, mut rx) = tokio::sync::watch::channel(ModeFeedback::Snapshot);
+    let (tx, mut rx) = tokio::sync::watch::channel(PendingModeFeedback::default());
     let task=crate::callback_context::spawn(async move {
+        let mut accepted_return: Option<AcceptedScreenReturn> = None;
         loop {
             tokio::select! {
                 _ = stop.notified() => return,
                 changed = rx.changed() => if changed.is_err() { return; },
             }
-            let audio_return = match *rx.borrow_and_update() {
-                ModeFeedback::Snapshot => None,
-                ModeFeedback::ReclaimAudio(epoch) => Some(epoch),
-            };
+            let feedback = *rx.borrow_and_update();
+            let audio_return = feedback.audio_return;
             if let Some(session) = screen_lifecycle.as_ref() {
                 let result = tokio::select! {
                     _ = stop.notified() => return,
@@ -7031,7 +7253,14 @@ fn spawn_mode_feedback(
                 }
                 continue;
             }
-            let body = modes.lock().declaration();
+            let (body, grant) = {
+                let modes = modes.lock();
+                (modes.declaration(), modes.returned_screen_grant())
+            };
+            if accepted_return.as_ref().is_some_and(|prior| prior.covers(feedback, grant, &body)) {
+                continue; // The event ACK, UI routing and video recovery run independently.
+            }
+            accepted_return = None;
             let response = tokio::select! {
                 _ = stop.notified() => return,
                 reply = control.request("POST", "/command", &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3)) => reply,
@@ -7040,8 +7269,14 @@ fn spawn_mode_feedback(
                 Ok(reply) => {
                     let business_status = bplist::parse(&reply.body).ok().and_then(|v| v.get("status").and_then(Value::as_int));
                     emit_log(&format!("MODES: modesChanged feedback RTSP_status={} business_status={business_status:?} body={}B; receiver display unconfirmed", reply.status(), reply.body.len()));
-                    if let Some(epoch) = audio_return.filter(|_| crate::audio_resource::response_accepted(reply.status(), &reply.body)) {
-                        control.confirm_receiver_audio_return(&modes, epoch);
+                    if (grant.is_some() || audio_return.is_some())
+                        && crate::audio_resource::response_accepted(reply.status(), &reply.body) {
+                        if let Some(epoch) = audio_return {
+                            control.confirm_receiver_audio_return(&modes, epoch);
+                        }
+                        if let (Some(grant), Some(at)) = (grant, feedback.snapshot_at) {
+                            accepted_return = Some(AcceptedScreenReturn { grant, at, declaration: body });
+                        }
                     }
                 }
                 Err(error) => emit_log(&format!("MODES: modesChanged feedback failed {error}")),

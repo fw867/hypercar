@@ -227,7 +227,7 @@ class LegacyWifiAirplayFallbackTest {
             var confirmed = opened
             val result = runCatching {
                 handOffControlSocket(Mutex(), Any(), closeUnclaimed = { closed++ }, checkCurrent = {
-                    if (++checks == 2) confirmed = opened.confirmLegacyWifiHandoff(invite, report)
+                    if (++checks == 2) confirmed = opened.confirmAirplayHandoff(invite, report)
                 }, prepare = { originalFd }, sourceGeneration = { confirmed.sourceGeneration }) { fd, transfer ->
                     transfer { adopted += fd }
                 }
@@ -264,7 +264,7 @@ class LegacyWifiAirplayFallbackTest {
             val handoff = runCatching {
                 handOffControlSocket(Mutex(), Any(), closeUnclaimed = { closed += 41 }, checkCurrent = {
                     val pending = inbox.pendingRoute() ?: inbox.latest.get()
-                    opened.confirmLegacyWifiHandoff(pending?.host, report.takeIf { pending != null })
+                    opened.confirmAirplayHandoff(pending?.host, report.takeIf { pending != null })
                 }, prepare = { 41 }) { fd, transfer ->
                     assertTrue(inbox.beginAcknowledgement(receipt))
                     inbox.acknowledge(receipt, "local", invite)
@@ -279,7 +279,7 @@ class LegacyWifiAirplayFallbackTest {
                 assertTrue(closed.isEmpty())
                 continue
             }
-            val changed = handoff.exceptionOrNull() as LegacyWifiPortChanged
+            val changed = handoff.exceptionOrNull() as AirplayPortChanged
             assertTrue(adopted.isEmpty())
             assertEquals(listOf(41), closed)
             val single = checkNotNull(fallback.reservePortRedial(21, 1, changed.route, inbox.pendingRoute()))

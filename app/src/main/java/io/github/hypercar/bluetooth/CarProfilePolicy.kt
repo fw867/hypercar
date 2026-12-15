@@ -1,12 +1,55 @@
 package io.github.hypercar.bluetooth
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/** Android delivers profile callbacks on the main thread, possibly after the worker stopped.
+ * Publish only one proxy per profile and let only its own listener remove it. */
+internal class ProfileProxyRequest<T : Any>(private val cache: MutableMap<Int, T>, private val id: Int) {
+    private val ready = CountDownLatch(1)
+    private var abandoned = false
+    private var published: T? = null
+
+    /** False means this extra proxy must be closed. */
+    fun connected(service: T): Boolean = synchronized(cache) {
+        val current = cache[id]
+        if (!abandoned && current == null) {
+            cache[id] = service
+            published = service
+        }
+        ready.countDown()
+        cache[id] === service
+    }
+
+    fun disconnected() = synchronized(cache) {
+        if (published != null && cache[id] === published) cache.remove(id)
+        published = null
+        ready.countDown()
+    }
+
+    fun await(timeoutMillis: Long): T? {
+        val arrived = try {
+            ready.await(timeoutMillis, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        return synchronized(cache) {
+            if (!arrived || Thread.currentThread().isInterrupted) {
+                abandoned = true
+                null
+            } else cache[id]
+        }
+    }
+}
+
 /** Serialize only the final profile disconnect with publication of a protected RFCOMM.
  * Profile discovery, proxy acquisition and waiting for DISCONNECTED stay outside this gate. */
 internal class ProfileDropGate {
     @Synchronized fun admit(publish: () -> Unit) = publish()
 
     @Synchronized fun dropIfCurrent(allowed: () -> Boolean, disconnect: () -> Unit): Boolean {
-        if (!allowed()) return false
+        if (Thread.currentThread().isInterrupted || !allowed()) return false
         disconnect()
         return true
     }

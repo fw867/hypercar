@@ -4,11 +4,93 @@ import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.headunit.HeadUnitProfile
 import io.github.hypercar.headunit.Hcp3Trial
 import java.io.IOException
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.Before
 
 class Id9BluetoothBootstrapTest {
+    @Test fun pairedId9RevalidatesTheLegacyCacheAndNeverReusesAChallengeAfterCancellation() {
+        val peer = "00:11:22:33:44:55"
+        val bytes = mfi3SignedDataFixture(legacy = true)
+        val leaf = CertificateFactory.getInstance("X.509").generateCertificates(bytes.inputStream()).single() as X509Certificate
+        val serial = leaf.serialNumber.toByteArray()
+        val body = Iap2Csm.param(0, bytes)
+        fun reconnect(cancel: Boolean = false): Channel {
+            val channel = Channel(serial = serial, cancelOnChallenge = cancel,
+                signature = Iap2Csm.param(0, ByteArray(64) { 1 })).apply { peerControlVersion = 2 }
+            // Use the production verifier. The normal transport fixture accepts any nonempty AA03.
+            val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID9,
+                pairedReceiver = true, bondedBmwInbound = true, receiverAddress = peer, nanoTime = { channel.time })
+            assertThrows(IOException::class.java) { session.run(10_000) }
+            assertTrue(channel.sent.single { it.messageId == 0xaa00 }.body.isNotEmpty())
+            assertFalse(channel.sent.any { it.messageId == 0xaa05 || it.messageId == 0x4300 })
+            assertEquals(if (cancel) 0 else 1, channel.sent.count { it.messageId == 0xaa04 })
+            return channel
+        }
+        fun challenge(channel: Channel) = Iap2Csm.parseParams(channel.sent.single { it.messageId == 0xaa02 }.body)
+            .single().value.also { assertEquals(32, it.size) }
+
+        assertTrue(MfiCertificateCache.remember(null, peer, serial, body))
+        val first = challenge(reconnect(cancel = true))
+        assertArrayEquals(body, MfiCertificateCache.load(null, peer, serial))
+        assertFalse(first.contentEquals(challenge(reconnect())))
+        assertNull(MfiCertificateCache.load(null, peer, serial))
+
+        // Same serial and validity, damaged certificate signature. Reject before sending AA02.
+        val tampered = body.copyOf()
+        val lastSignatureByte = tampered.lastIndex - 4 // empty CRL and signerInfos follow the leaf
+        tampered[lastSignatureByte] = (tampered[lastSignatureByte].toInt() xor 1).toByte()
+        assertTrue(MfiCertificateCache.remember(null, peer, serial, tampered))
+        assertTrue(challengeLengths(reconnect()).isEmpty())
+        assertNull(MfiCertificateCache.load(null, peer, serial))
+    }
+
+    @Test fun pairedId85InboundV1VerifiesLegacyProofBeforeIdentification() {
+        val channel = Channel(certificate = Iap2Csm.param(0, mfi3SignedDataFixture(legacy = true)),
+            signature = Iap2Csm.param(0, ByteArray(64) { 1 })).apply { peerControlVersion = 1 }
+        val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.BMW_ID85,
+            pairedReceiver = true, bondedBmwInbound = true, nanoTime = { channel.time })
+        assertThrows(IOException::class.java) { session.run(10_000) }
+        assertEquals(listOf(32), challengeLengths(channel))
+        assertEquals(listOf(0xaa00, 0xaa02, 0xaa04), channel.sent.map { it.messageId })
+    }
+
+    @Test fun legacyEcLeafStillRequiresTheCurrentBluetoothChallenge() {
+        for (profile in listOf(HeadUnitProfiles.AUDI_HCP3, HeadUnitProfiles.BMW_ID85)) {
+            val channel = Channel(certificate = Iap2Csm.param(0, mfi3SignedDataFixture(legacy = true)),
+                signature = Iap2Csm.param(0, ByteArray(64) { 1 }))
+            val sender = Iap2SenderSession(channel, {}, profile = profile, nanoTime = { channel.time })
+            assertThrows(IOException::class.java) { sender.run(10_000) }
+            val challenge = channel.sent.single { it.messageId == 0xaa02 }
+            assertEquals(32, Iap2Csm.parseParams(challenge.body).single().value.size)
+            assertEquals(1, channel.sent.count { it.messageId == 0xaa04 })
+            assertFalse(channel.sent.any { it.messageId == 0xaa05 || it.messageId == 0x4300 })
+        }
+    }
+
+    @Test fun hcp3ClassifiesAa01BeforeRejectingAndNeverActivatesOnFailedProof() {
+        val envelope = mfi3SignedDataFixture()
+        for (truncated in listOf(true, false)) {
+            val certificate = if (truncated) envelope.copyOf(606) else envelope
+            val channel = Channel(serial = ByteArray(16) { 3 }, certificate = Iap2Csm.param(0, certificate),
+                model = "MMI", manufacturer = "Harman", signature = Iap2Csm.param(0, ByteArray(64)))
+            val lines = mutableListOf<String>()
+            val sender = Iap2SenderSession(channel, lines::add, profile = HeadUnitProfiles.AUDI_HCP3,
+                nanoTime = { channel.time })
+            assertThrows(IOException::class.java) { sender.run(10_000) }
+            val messages = channel.sent.map { it.messageId }
+            assertEquals(2, messages.count { it == 0xaa00 })
+            assertEquals(if (truncated) 0 else 1, messages.count { it == 0xaa02 })
+            assertEquals(1, messages.count { it == 0xaa04 })
+            assertFalse(0xaa05 in messages || 0x4300 in messages)
+            val boundary = if (truncated) "truncated" else "exact"
+            assertTrue(lines.any { "certificateSource=aa01" in it && "certificateFormat=pkcs7_signed_data" in it &&
+                "derBoundary=$boundary" in it })
+        }
+    }
+
     @Test fun compatibilityRejectsUntrustedCertificateAndSilence() {
         for (signature in listOf(null, Iap2Csm.param(0, byteArrayOf(1)))) {
             val channel = Channel(signature = signature)

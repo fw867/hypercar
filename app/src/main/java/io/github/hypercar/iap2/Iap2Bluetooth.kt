@@ -1021,6 +1021,9 @@ class Iap2Bluetooth internal constructor(
         }.onFailure { log("BT-C: 配对状态监听不可用，继续定时检查 ${bluetoothError(it)}") }.isSuccess
         try {
             dialOutbound(worker)
+        } catch (_: InterruptedException) {
+            // stop() interrupts this dedicated thread, including waits in the Bluetooth stack.
+            Thread.currentThread().interrupt()
         } finally {
             if (registered) runCatching { appContext.unregisterReceiver(bondReceiver) }
         }
@@ -1102,27 +1105,18 @@ class Iap2Bluetooth internal constructor(
                 val evidence = io.github.hypercar.session.PairingEvidence.read(appContext.filesDir, device.address)
                 if (!selection.isCurrent(outboundCarSelection())) break
                 if (profile.dropProfilesBeforeIap2 && evidence.mayDropProfiles) {
-                    // 注意：BtProfiles.disconnect 内部会打「自己断开」归因标记——断开
-                    // 配置文件（个别 ROM 退到设备级断开）会让系统广播 ACL 断开，接收器
-                    // 靠那个标记认出「这是我们干的」，不按「下车」拆会话。
-                    val dropped = BtProfiles.disconnect(appContext, device) {
-                        !profile.preserveAudioAfterRfcomm || (running && generation.get() == myGeneration &&
-                            !isSessionActive && sessionStartCount == beforeAdmission &&
-                            !io.github.hypercar.session.HyperCarRepo.preserveHcp3Audio() &&
-                            selection.isCurrent(outboundCarSelection()))
-                    }
-                    if (dropped.isNotEmpty()) {
-                        val now = SystemClock.uptimeMillis()
-                        if (now - lastProfileLogAt > PROFILE_LOG_THROTTLE_MILLIS) {
-                            lastProfileLogAt = now
-                            val left = BtProfiles.stillConnected(appContext, device.address)
-                            val name = safeName(device) ?: device.address
-                            log(
-                                "BT-C: $name 蓝牙已连接（${dropped.joinToString("/")}）——已断开" +
-                                    if (left.isEmpty()) "" else "（仍有 ${left.joinToString("/")} 在线）",
-                            )
-                        }
-                    }
+                    val mayDial = sessions.prepareOutboundProfiles(
+                        ticket,
+                        current = {
+                            running && acceptWorker === worker && !isSessionActive &&
+                                sessionStartCount == beforeAdmission && selection.isCurrent(outboundCarSelection())
+                        },
+                        preserveAudio = {
+                            profile.preserveAudioAfterRfcomm && io.github.hypercar.session.HyperCarRepo.preserveHcp3Audio(device.address)
+                        },
+                    ) { allowed -> disconnectAudioBeforeDial(device, allowed) }
+                    if (Thread.currentThread().isInterrupted) return
+                    if (!mayDial) break
                 } else if (!profileDropSkippedLogged) {
                     profileDropSkippedLogged = true
                     log("BT-C: 保留 HFP/A2DP：档案允许断开=${profile.dropProfilesBeforeIap2} 身份=${evidence.identityPresent} 本车凭证=${evidence.receiverCredentialPresent}；首配/未知状态不主动断配置文件")
@@ -1136,6 +1130,23 @@ class Iap2Bluetooth internal constructor(
             if (connected != null) runSession(connected, "BT-C", ticket, socketWorker = worker, outboundSelection = selection)
             if (!worker.awaitOutboundRetry(RETRY_DELAY_MILLIS)) return
         }
+    }
+
+    // BtProfiles marks self-induced ACL losses and rechecks ownership before each profile drop.
+    @SuppressLint("MissingPermission")
+    private fun disconnectAudioBeforeDial(device: BluetoothDevice, allowed: () -> Boolean) {
+        val dropped = BtProfiles.disconnect(appContext, device, allowed)
+        if (dropped.isEmpty() || !allowed()) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastProfileLogAt <= PROFILE_LOG_THROTTLE_MILLIS) return
+        val left = BtProfiles.stillConnected(appContext, device.address)
+        if (!allowed()) return
+        lastProfileLogAt = now
+        val name = safeName(device) ?: device.address
+        log(
+            "BT-C: $name 蓝牙已连接（${dropped.joinToString("/")}）——已断开" +
+                if (left.isEmpty()) "" else "（仍有 ${left.joinToString("/")} 在线）",
+        )
     }
 
     /**
@@ -1254,7 +1265,8 @@ class Iap2Bluetooth internal constructor(
     @SuppressLint("MissingPermission")
     private fun tryConnect(device: BluetoothDevice, ticket: Long, worker: AcceptWorker,
                            selection: RfcommCarSelection): RfcommTransport<BluetoothSocket>? {
-        fun current() = running && acceptWorker === worker && selection.isCurrent(outboundCarSelection())
+        fun current() = !Thread.currentThread().isInterrupted && running && acceptWorker === worker &&
+            selection.isCurrent(outboundCarSelection())
         fun mayDial() = current() && sessions.allowsOutbound(ticket) && !isSessionActive && canStartSession()
         if (!mayDial()) return null
         val socket =

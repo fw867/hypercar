@@ -113,6 +113,7 @@ enum M2ProVideo {
     Disabled,
     PendingSetup,
     Waiting(std::time::Instant),
+    Handoff(std::time::Instant),
     Streaming,
 }
 
@@ -125,12 +126,14 @@ pub struct Modes {
     receiver_audio_taken: bool,
     revision: u64,
     screen_grant_generation: u64,
+    // Only the most recent changeModes can pair with an immediately following requestUI.
+    returned_screen_grant: Option<u64>,
     screen_permanent_generation: u64,
     m2pro_video: M2ProVideo,
     pub(crate) lincoln: bool,
-    // M2PRO can give us the screen in response to the first frame on an
-    // already open type 110. Only the transport survives that ownership change.
+    // Only the transport survives the first formal M2PRO screen grant.
     m2pro_retained_transport: Option<u64>,
+    pub(crate) m2pro_return: Option<crate::screen::keyframe::ReturnWindow>,
     audio_epoch: u64,
     audio_change_epoch: u64,
     speech_epoch: u64,
@@ -415,6 +418,19 @@ impl Modes {
         self.m2pro_video = M2ProVideo::Streaming;
         true
     }
+    pub(crate) fn defer_m2pro_video(&mut self, received: std::time::Instant) -> bool {
+        if !matches!(self.m2pro_video, M2ProVideo::Waiting(start) if received >= start) { return false; }
+        self.m2pro_video = M2ProVideo::Handoff(received);
+        true
+    }
+    pub(crate) fn pending_m2pro_handoff(&self) -> Option<std::time::Instant> {
+        if let M2ProVideo::Handoff(received) = self.m2pro_video { Some(received) } else { None }
+    }
+    pub(crate) fn resume_m2pro_video(&mut self, received: std::time::Instant) -> bool {
+        if self.pending_m2pro_handoff() != Some(received) { return false; }
+        self.m2pro_video = M2ProVideo::Streaming;
+        true
+    }
     pub(crate) fn main_transport_generation(&self) -> u64 {
         self.m2pro_retained_transport.unwrap_or(self.screen_grant_generation)
     }
@@ -435,6 +451,9 @@ impl Modes {
     }
     pub fn screen_generation(&self) -> u64 { self.revision }
     pub fn screen_grant_generation(&self) -> u64 { self.screen_grant_generation }
+    pub(crate) fn returned_screen_grant(&self) -> Option<u64> {
+        self.returned_screen_grant.filter(|&grant| self.can_restore_screen(grant))
+    }
     // A temporary receiver borrow replaces the main transport but leaves the
     // phone's permanent grant intact. Take/Untake must break this continuity.
     pub(crate) fn phone_screen_lease(&self) -> Option<u64> {
@@ -454,6 +473,7 @@ impl Modes {
         // of holder invalidates the grant attached to a pending or installed video stream.
         if before.current != after.current {
             self.m2pro_retained_transport = None;
+            self.m2pro_return = None;
             self.screen_grant_generation = self.screen_grant_generation.wrapping_add(1);
         }
     }
@@ -665,12 +685,13 @@ impl Modes {
                     integer(r,"takeConstraint"), integer(r,"borrowConstraint"), integer(r,"unborrowConstraint")));
             }
         }
+        let previous_screen_owned = self.screen_owned();
         let previous_audio = self.resources[1];
         let previous_audio_request = self.audio_borrow_epoch;
         // #326: a formal Untake authorizes an already requested type 110 even
         // if it beats forceKeyFrame or the SETUP reply. Never infer a grant
         // from a pending setup alone or carry one across an intervening Take.
-        let promote = matches!(self.m2pro_video, M2ProVideo::Waiting(_) | M2ProVideo::Streaming)
+        let promote = matches!(self.m2pro_video, M2ProVideo::Waiting(_) | M2ProVideo::Handoff(_) | M2ProVideo::Streaming)
             && resources.is_some_and(|entries| {
             let mut screen = entries.iter().filter(|r| resource_id(r) == Some(0));
             screen.next().and_then(|r| integer(r, "transferType")) == Some(2) && screen.next().is_none()
@@ -703,6 +724,9 @@ impl Modes {
                     self.screen_grant_generation));
             }
         }
+        self.returned_screen_grant = (accepted && !previous_screen_owned && self.screen_owned()
+            && self.audio_borrow_epoch == previous_audio_request && !self.lincoln && !self.m2pro_transport())
+            .then_some(self.screen_grant_generation);
         let receiver_audio_take = if accepted && self.playback_enabled {
             match (previous_audio.permanent, self.resources[1].permanent) {
                 (1, 2) => Some(true),
@@ -804,6 +828,35 @@ mod tests {
         Value::dict(fields)
     }
     fn change(id: i64, transfer: i64) -> Value { Value::dict(vec![("resources", Value::array(vec![resource(id, transfer)]))]) }
+
+    #[test]
+    fn only_real_screen_returns_can_coalesce_the_following_ui_snapshot() {
+        let apply = |m: &mut Modes, resources| {
+            let command = Value::dict(vec![("type", Value::str("changeModes")),
+                ("params", Value::dict(vec![("resources", Value::array(resources))]))]);
+            m.response(&command, &Default::default()).unwrap()
+        };
+        let mut modes = Modes::initial();
+        for (take, release) in [(1, 2), (3, 4)] {
+            apply(&mut modes, vec![resource(1, take)]);
+            assert_eq!(modes.returned_screen_grant(), None);
+            apply(&mut modes, vec![resource(1, release)]);
+            let grant = modes.screen_grant_generation();
+            modes.request_ui();
+            assert_eq!(modes.returned_screen_grant(), Some(grant));
+            apply(&mut modes, vec![resource(1, release)]); // Idle release
+            assert_eq!(modes.returned_screen_grant(), None);
+        }
+        apply(&mut modes, vec![resource(1, 1), resource(2, 1)]);
+        let reply = apply(&mut modes, vec![resource(1, 2), resource(2, 2)]);
+        assert!(reply.audio_returned);
+        assert_eq!(modes.returned_screen_grant(), None);
+        modes.set_receiver_profile("lincoln_generic");
+        apply(&mut modes, vec![resource(1, 1)]);
+        apply(&mut modes, vec![resource(1, 2)]);
+        assert_eq!(modes.returned_screen_grant(), None);
+    }
+
     #[test]
     fn only_effective_main_audio_release_marks_a_resume() {
         let mut modes = Modes::initial();

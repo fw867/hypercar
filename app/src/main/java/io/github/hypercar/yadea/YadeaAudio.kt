@@ -29,6 +29,7 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.android.asCoroutineDispatcher
@@ -153,6 +154,30 @@ internal class YadeaAudio(
         speech.bind(binding)
     }
 
+    private var nextHeadsetAudioCheck = 0L
+    private var headsetAudioRead: Job? = null
+
+    // Piggyback on existing route checks. Never poll while idle or block playback on Binder.
+    private fun sampleHeadsetAudio(policy: M2ProHeadset, binding: M2ProHeadset.Binding) {
+        val now = SystemClock.elapsedRealtime()
+        if (now < nextHeadsetAudioCheck || headsetAudioRead?.isActive == true) return
+        nextHeadsetAudioCheck = now + 5_000L
+        headsetAudioRead = scope.launch {
+            val stream = AudioManager.STREAM_MUSIC
+            val state = M2ProHeadset.SystemAudio(
+                runCatching { manager.getStreamVolume(stream) }.getOrNull(),
+                runCatching { manager.getStreamMaxVolume(stream) }.getOrNull(),
+                runCatching { manager.isStreamMute(stream) }.getOrNull(),
+                runCatching { manager.isMusicActive }.getOrNull(),
+                runCatching { manager.mode }.getOrNull(),
+            )
+            if (!isActive) return@launch
+            handler.post {
+                if (!closed.get()) policy.reportSystem(binding, SystemClock.elapsedRealtime() - now, state)
+            }
+        }
+    }
+
     private val proof = HeadsetProof()
     private var proofService: android.os.IBinder? = null
     private var proofDeadline = Long.MAX_VALUE
@@ -272,6 +297,7 @@ internal class YadeaAudio(
                             }
                         }
                         if (routes != next || binding !== old) policy.report(next)
+                        sampleHeadsetAudio(policy, binding)
                         routes = next
                         recheckAt = minOf(proofDeadline, SystemClock.elapsedRealtime() + HeadsetProof.REFRESH_MS)
                     }
@@ -343,6 +369,7 @@ internal class YadeaAudio(
         @Volatile private var input: Input? = null
         @Volatile private var binding: M2ProHeadset.Binding? = null
         private val isSpeech = contentType == AudioAttributes.CONTENT_TYPE_SPEECH
+        private val levels = headset?.let { M2ProHeadsetLevels() }
 
         fun bind(next: M2ProHeadset.Binding) {
             val destination = next.lane(isSpeech)
@@ -465,7 +492,10 @@ internal class YadeaAudio(
                     if (closed.get() || input !== stream) return Long.MAX_VALUE
                     val chunk = pending ?: lock.withLock {
                         stream.packets.removeFirstOrNull()?.also { stream.bytes -= it.size }
-                    }?.let { ByteBuffer.wrap(it).also { buffer -> pending = buffer } }
+                    }?.let {
+                        levels?.dequeued(it, now)
+                        ByteBuffer.wrap(it).also { buffer -> pending = buffer }
+                    }
                     if (chunk == null) {
                         val output = track ?: return Long.MAX_VALUE
                         if (headset != null) {
@@ -500,7 +530,7 @@ internal class YadeaAudio(
                     }
                     applyRoute(output, requested, target, revision)
                     if (closed.get() || input !== stream) return Long.MAX_VALUE
-                    if (headset != null) {
+                    val routeType = if (headset != null) {
                         if (revision != routeRequest.get().revision) return WRITE_RETRY_MS
                         val routed = output.routedDevice
                         if (headset.awaitingRoute(routeAccepted, routed?.id, writtenFrames > 1, now - lastWriteAt)) return WRITE_RETRY_MS
@@ -515,9 +545,16 @@ internal class YadeaAudio(
                             retryAt = now + ERROR_RETRY_MS
                             return ERROR_RETRY_MS
                         }
-                    }
+                        routed?.type
+                    } else null
                     val count = output.write(chunk, chunk.remaining(), AudioTrack.WRITE_NON_BLOCKING)
                     check(count >= 0) { "AudioTrack.write=$count" }
+                    levels?.let { meter ->
+                        meter.written(chunk, count)
+                        meter.sample(now)?.let { window ->
+                            headset?.reportLevels(isSpeech, routeType, runCatching { output.playState }.getOrNull(), window)
+                        }
+                    }
                     if (count == 0) {
                         check(now - lastWriteAt < IDLE_RELEASE_MS) { "AudioTrack stopped accepting PCM" }
                         return WRITE_RETRY_MS
@@ -561,6 +598,7 @@ internal class YadeaAudio(
         }
 
         fun releaseTrack() {
+            levels?.reset()
             val output = track
             track = null
             pending = null

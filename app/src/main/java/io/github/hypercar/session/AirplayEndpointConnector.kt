@@ -9,6 +9,21 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+internal class AirplayHandoff(private val fromCache: Boolean, private val discoveryNetwork: Long?) {
+    val requiresLiveWifi: Boolean get() = fromCache || discoveryNetwork != null
+
+    // A cached port redial also carries the Network it must reuse. Only a fresh
+    // discovery can supply this route proof for the one-shot pairing retry.
+    fun confirmsDiscovery(target: AirplayTarget, network: Long): Boolean =
+        !fromCache && discoveryNetwork == network && target.allowsNetwork(network)
+}
+
+internal enum class EndpointWait {
+    INITIAL, CACHE_MISS, INVITATION_ONLY;
+
+    val allowProbes: Boolean get() = this == INITIAL
+}
+
 /** Android owns the connected socket until the native start commits under the session lock. */
 internal suspend fun <P, T> handOffControlSocket(
     lock: Mutex,
@@ -50,6 +65,24 @@ internal suspend fun <P, T> handOffControlSocket(
 }
 
 internal open class AirplayEndpointChanged : CancellationException()
+
+internal class AirplayPortChanged(val route: AirplayTarget) : AirplayEndpointChanged()
+
+/** Ctrl identifies the peer by address. Only a verified 0x4301 can replace its connected port. */
+internal fun AirplayTarget.confirmAirplayHandoff(invitedHost: String?, report: AirplayTarget?): AirplayTarget {
+    fun matchesInvite(address: String): Boolean = invitedHost == null || address == invitedHost ||
+        EndpointScope.sameAddressOnNetwork(address, invitedHost)
+
+    if (!matchesInvite(host)) throw AirplayEndpointChanged()
+    val reportedRoute = report?.takeIf { matchesInvite(it.host) }
+    if (reportedRoute != null) {
+        if (!reportedRoute.sourceIsCurrent) throw AirplayEndpointChanged()
+        if (port != reportedRoute.port && sameRoute(reportedRoute.copy(port = port))) throw AirplayPortChanged(reportedRoute)
+        if (!sameRoute(reportedRoute)) throw AirplayEndpointChanged()
+        return withRouteEvidence(reportedRoute)
+    }
+    return this
+}
 
 internal data class AirplayTarget(val host: String, val port: Int, val verifiedNetworkHandle: Long? = null,
     val sourceGeneration: Iap2EndpointGeneration? = null) {
@@ -124,6 +157,12 @@ internal class AirplayEndpointHints(private val defaultPort: Int = 7000) {
         ?.takeIf { it.sourceIsCurrent } ?: AirplayTarget(host, defaultPort)
 }
 
+// The inbox is FIFO. A cache probe must leave its latest 0x4301 override for
+// the actual activation, even if the probe reads it just as its window expires.
+internal fun java.util.concurrent.atomic.AtomicReference<CarPlayEndpoint?>.reportForAirplayDial(
+    fromCache: Boolean,
+): CarPlayEndpoint? = if (fromCache) get() else getAndSet(null)
+
 /** Transport-only recovery. Does not pair, stop iAP2, or treat discovery as activation. */
 internal class AirplayEndpointConnector<T>(
     private val current: () -> Boolean,
@@ -131,7 +170,7 @@ internal class AirplayEndpointConnector<T>(
     private val open: suspend (AirplayTarget) -> T?,
     private val close: (T) -> Unit,
     private val invalidate: (AirplayTarget) -> Unit,
-    private val updates: () -> List<AirplayTarget>,
+    private val updates: (connectedCache: AirplayTarget?) -> List<AirplayTarget>,
     private val discover: suspend (remainingMillis: Long) -> List<AirplayTarget>,
     private val pause: suspend () -> Unit,
     private val networkHandle: Long? = null,
@@ -163,16 +202,32 @@ internal class AirplayEndpointConnector<T>(
         }
     }
 
-    suspend fun connect(initial: List<AirplayTarget>, windowMillis: Long): Connected<T>? {
+    suspend fun connect(initial: List<AirplayTarget>, windowMillis: Long, fromCache: Boolean = false): Connected<T>? {
         val deadline = now() + windowMillis
         var candidates = availableTargets(initial)
+        var discovered = emptyList<AirplayTarget>()
         var nextDiscoveryAt = now()
         var attempted = false
         val invalidated = mutableSetOf<AirplayTarget>()
+        // A live activation owns its own invitation, validation and dial window. Only
+        // reuse a cache dial if it already connected to the route just confirmed.
+        // A verified SRV answer on this network already superseded the cache.
+        fun freshTargets(connected: AirplayTarget? = null): List<AirplayTarget>? {
+            val fresh = availableTargets(updates(connected.takeIf { fromCache }))
+            if (fromCache && connected != null && fresh.none(connected::sameRoute)) {
+                // The socket is already open. A verified same-host port change
+                // must use the same single redial as a change during native prepare.
+                fresh.firstOrNull { it.sourceGeneration != null && connected.sameRoute(it.copy(port = connected.port)) }
+                    ?.let { throw AirplayPortChanged(it) }
+            }
+            if (fromCache && fresh.isNotEmpty() &&
+                fresh.none { connected?.sameRoute(it) == true || it in discovered }) return null
+            return fresh
+        }
         retry@ while (candidates.isNotEmpty()) {
             checkCurrent()
             if (attempted && now() >= deadline) return null
-            val fresh = availableTargets(updates())
+            val fresh = freshTargets() ?: return null
             if (fresh.isNotEmpty()) candidates = fresh
             for (target in candidates) {
                 checkCurrent()
@@ -184,10 +239,12 @@ internal class AirplayEndpointConnector<T>(
                     var accepted = false
                     try {
                         checkCurrent()
-                        val arrived = availableTargets(updates())
+                        val arrived = freshTargets(target) ?: return null
                         checkCurrent()
-                        if (now() >= deadline) return null
                         val report = arrived.firstOrNull(target::sameRoute)
+                        // The cache retry window limits dialing. A live confirmation of this
+                        // already-connected FD at the deadline must not trigger another dial.
+                        if (now() >= deadline && !(fromCache && report != null)) return null
                         if (arrived.isNotEmpty() && (report == null || !target.sourceIsCurrent)) {
                             candidates = arrived
                             continue@retry
@@ -203,19 +260,20 @@ internal class AirplayEndpointConnector<T>(
                 checkCurrent()
                 if (target.sourceIsCurrent && invalidated.add(target)) invalidate(target)
                 // Fresh invitation/iAP2 parameters take precedence over old fallback ports.
-                val arrived = availableTargets(updates())
+                val arrived = freshTargets() ?: return null
                 if (arrived.isNotEmpty() && arrived != candidates) { candidates = arrived; continue@retry }
             }
             checkCurrent()
-            val arrived = availableTargets(updates())
+            val arrived = freshTargets() ?: return null
             if (arrived.isNotEmpty() && arrived != candidates) { candidates = arrived; continue }
             val beforeDiscovery = now()
             if (beforeDiscovery >= deadline) return null
             if (beforeDiscovery >= nextDiscoveryAt) {
                 val resolved = availableTargets(discover(deadline - beforeDiscovery))
                 checkCurrent()
+                if (resolved.isNotEmpty()) discovered = resolved
                 nextDiscoveryAt = now() + DISCOVERY_RETRY_INTERVAL_MILLIS
-                val newest = availableTargets(updates())
+                val newest = freshTargets() ?: return null
                 if (newest.isNotEmpty() && newest != candidates) { candidates = newest; continue }
                 if (newest.isEmpty() && resolved.isNotEmpty() && resolved != candidates) { candidates = resolved; continue }
             }

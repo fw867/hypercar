@@ -8,6 +8,26 @@ use crate::video_format::VideoCodec;
 pub(super) struct AccessUnit {
     pub data: Vec<u8>,
     pub codec: VideoCodec,
+    pub picture_revision: Option<u64>,
+}
+
+// Only the first media packet may straddle TCP reads. All subsequent
+// packets, including a partial header at the end, start in the latest read.
+#[derive(Default)]
+pub(super) struct PacketRevisions {
+    head: u64,
+    read: u64,
+}
+
+impl PacketRevisions {
+    pub fn on_read(&mut self, empty: bool, revision: u64) {
+        if empty { self.head = revision; }
+        self.read = revision;
+    }
+
+    pub fn next_packet(&mut self) -> u64 {
+        std::mem::replace(&mut self.head, self.read)
+    }
 }
 
 /// A picture that can start the screen sender after a source reset.
@@ -43,6 +63,9 @@ pub(super) fn source_dimensions(codec: VideoCodec, data: &[u8]) -> Option<(u32, 
 #[derive(Default)]
 pub(super) struct VideoParser {
     buffer: Vec<u8>,
+    screen_revision: u64,
+    stale_bytes: usize,
+    stale_picture: bool,
     nals: Vec<Vec<u8>>,
     bytes: usize,
     vcl: bool,
@@ -61,21 +84,34 @@ impl VideoParser {
     pub(super) fn probe_parameters(&self) -> (bool, bool, bool) {
         (self.vps.is_some(), self.sps.is_some(), self.pps.is_some())
     }
+    #[cfg(test)]
     pub fn push(&mut self, payload: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
         self.push_tagged(payload).map(|units| units.into_iter().map(|unit| unit.data).collect())
     }
 
+    #[cfg(test)]
     pub fn push_tagged(&mut self, payload: &[u8]) -> Result<Vec<AccessUnit>, &'static str> {
+        self.push_for_screen(payload, self.screen_revision)
+    }
+
+    pub fn push_for_screen(&mut self, payload: &[u8], revision: u64) -> Result<Vec<AccessUnit>, &'static str> {
         if self.buffer.len().saturating_add(payload.len()).saturating_add(self.bytes) > LIMIT {
             *self = Self::default();
             return Err("CarWith video access unit exceeds limit");
+        }
+        if self.screen_revision != revision {
+            // Keep parsing old bytes to retain valid parameter sets and codec
+            // detection. Only a picture containing pre-return slices is stale.
+            self.screen_revision = revision;
+            self.stale_bytes = self.buffer.len();
+            self.stale_picture = self.vcl;
         }
         self.buffer.extend_from_slice(payload);
         let starts = start_codes(&self.buffer);
         let mut output = Vec::new();
         for pair in starts.windows(2) {
             let nal = self.buffer[pair[0].0 + pair[0].1..pair[1].0].to_vec();
-            self.consume(nal, &mut output);
+            self.consume(nal, pair[0].0 < self.stale_bytes, &mut output);
             let cached = [&self.vps,&self.sps,&self.pps,&self.probe_vps,&self.probe_sps,&self.probe_avc_sps]
                 .iter().filter_map(|value| value.as_ref()).map(|nal| nal.len()+PREFIX.len()).sum::<usize>();
             if self.bytes.saturating_add(cached) > LIMIT || output.iter().any(|unit| unit.data.len()>LIMIT) {
@@ -88,6 +124,7 @@ impl VideoParser {
             // across the next CarLife packet. Flush only the preceding picture.
             if self.boundary(trailing) { self.flush(&mut output); }
             self.buffer.drain(..offset);
+            self.stale_bytes = self.stale_bytes.saturating_sub(offset);
         }
         Ok(output)
     }
@@ -103,7 +140,7 @@ impl VideoParser {
             matches!(kind, 1 | 5) && first_mb(nal) == Some(0))
     }
 
-    fn consume(&mut self, nal: Vec<u8>, output: &mut Vec<AccessUnit>) {
+    fn consume(&mut self, nal: Vec<u8>, stale: bool, output: &mut Vec<AccessUnit>) {
         if nal.is_empty() { return; }
         if self.hevc {
             // A producer may fall back without reconnecting its CarLife socket.
@@ -117,7 +154,7 @@ impl VideoParser {
                     if let Some(sps)=self.probe_avc_sps.take() {
                         self.hevc=false; self.vps=None; self.sps=Some(sps.clone()); self.pps=None;
                         self.nals=vec![sps]; self.bytes=self.nals[0].len()+PREFIX.len();
-                        self.vcl=false; self.idr=false;
+                        self.vcl=false; self.idr=false; self.stale_picture=false;
                         self.probe_vps=None; self.probe_sps=None;
                     }
                 }
@@ -165,7 +202,7 @@ impl VideoParser {
                     self.sps=Some(nal.clone());
                 }
                 34 => { self.nals.retain(|n| crate::hevc::nal_type(n)!=Some(34)); self.pps=Some(nal.clone()); }
-                0..=31 => { self.vcl=true; self.idr |= matches!(kind,19..=21); }
+                0..=31 => { self.vcl=true; self.stale_picture |= stale; self.idr |= matches!(kind,19..=21); }
                 _ => {}
             }
             self.bytes = self.nals.iter().map(|n|n.len()+PREFIX.len()).sum::<usize>() + nal.len()+PREFIX.len();
@@ -186,8 +223,7 @@ impl VideoParser {
                 self.bytes = self.nals.iter().map(|n| n.len() + PREFIX.len()).sum();
                 self.pps = Some(nal.clone());
             }
-            1 => self.vcl = true,
-            5 => { self.vcl = true; self.idr = true; }
+            kind @ (1 | 5) => { self.vcl = true; self.stale_picture |= stale; self.idr |= kind == 5; }
             _ => {}
         }
         self.bytes += nal.len() + PREFIX.len();
@@ -209,9 +245,10 @@ impl VideoParser {
                 }
             }
             for nal in &self.nals { data.extend_from_slice(PREFIX); data.extend_from_slice(nal); }
-            output.push(AccessUnit { data, codec: if self.hevc { VideoCodec::Hevc } else { VideoCodec::H264 } });
+            output.push(AccessUnit { data, codec: if self.hevc { VideoCodec::Hevc } else { VideoCodec::H264 },
+                picture_revision: (!self.stale_picture).then_some(self.screen_revision) });
         }
-        self.nals.clear(); self.bytes = 0; self.vcl = false; self.idr = false;
+        self.nals.clear(); self.bytes = 0; self.vcl = false; self.idr = false; self.stale_picture = false;
     }
 }
 
@@ -248,6 +285,72 @@ mod tests {
 
     fn hevc_config() -> Vec<u8> {
         [nal(&[0x40,1,12]), nal(&crate::hevc::tests::fixture_sps()), nal(&[0x44,1,0xc0])].concat()
+    }
+
+    #[test]
+    fn return_rejects_a_partial_or_complete_trailing_idr_but_reuses_its_parameter_sets() {
+        let old = nal(&[0x65, 0x80, 7]);
+        let fresh = nal(&[0x65, 0x80, 8]);
+        for split in 1..=old.len() {
+            let mut parser = VideoParser::default();
+            let start = [config().as_slice(), &old[..split]].concat();
+            assert!(parser.push_for_screen(&start, 4).unwrap().is_empty());
+            // The fresh prefix can itself be split while the previous NAL is buffered.
+            let fragment = [&old[split..], &fresh[..2]].concat();
+            assert!(parser.push_for_screen(&fragment, 5).unwrap().is_empty());
+            let end = [&fresh[2..], &nal(&[0x41, 0x80])].concat();
+            let out = parser.push_for_screen(&end, 5).unwrap();
+            assert_eq!(out.len(), 2);
+            assert_ne!(out[0].picture_revision, Some(5));
+            assert_eq!(out[1].picture_revision, Some(5));
+            assert_eq!(types(&out[1].data), vec![7, 8, 5]);
+            assert!(out[1].data.ends_with(&fresh));
+        }
+    }
+
+    #[test]
+    fn repeated_returns_retire_an_already_assembled_hevc_slice_and_the_next_partial_picture() {
+        let mut parser = VideoParser::default();
+        let first = [hevc_config(), nal(&[38,1,0x80]), nal(&[38,1,0x40])].concat();
+        assert!(parser.push_for_screen(&first, 0).unwrap().is_empty());
+        let second = parser.push_for_screen(&nal(&[38,1,0x80]), 1).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_ne!(second[0].picture_revision, Some(1));
+        let last = [nal(&[38,1,0x80]), nal(&[2,1,0x80])].concat();
+        let out = parser.push_for_screen(&last, 2).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_ne!(out[0].picture_revision, Some(2));
+        assert_eq!(out[1].picture_revision, Some(2));
+        assert!(is_configured_sync(VideoCodec::Hevc, &out[1].data));
+    }
+
+    #[test]
+    fn split_media_header_or_payload_keeps_first_read_revision_only_for_that_packet() {
+        use crate::carlife::{build_media_frame, read_media_frame, VIDEO_DATA};
+        let old = build_media_frame(VIDEO_DATA, 0,
+            &[config(), nal(&[0x65, 0x80, 7]), nal(&[0x41, 0x80])].concat());
+        let fresh = build_media_frame(VIDEO_DATA, 0,
+            &[nal(&[0x65, 0x80, 8]), nal(&[0x41, 0x80])].concat());
+        for split in 1..old.len() {
+            let mut parser = VideoParser::default();
+            let mut revisions = PacketRevisions::default();
+            let mut buf = Vec::new();
+            let mut pictures = Vec::new();
+            let end = [&old[split..], fresh.as_slice()].concat();
+            for (revision, bytes) in [(3, &old[..split]), (4, end.as_slice())] {
+                revisions.on_read(buf.is_empty(), revision);
+                buf.extend_from_slice(bytes);
+                while let Some((_, _, payload, n)) = read_media_frame(&buf) {
+                    buf.drain(..n);
+                    let units = parser.push_for_screen(&payload, revisions.next_packet()).unwrap();
+                    pictures.extend(units.into_iter().filter(|au| is_configured_sync(au.codec, &au.data)));
+                }
+            }
+            assert_eq!(pictures.len(), 2);
+            assert_eq!(pictures[0].picture_revision, Some(3));
+            assert_eq!(pictures[1].picture_revision, Some(4));
+            assert!(pictures[1].data.ends_with(&[0x65, 0x80, 8]));
+        }
     }
 
     #[test]

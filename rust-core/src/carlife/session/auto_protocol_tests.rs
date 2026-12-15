@@ -385,7 +385,7 @@ fn queued_authentication_is_observed_before_the_blocking_worker_runs() {
         cfg.dialect = CarLifeDialect::CarWithEncrypted41;
         let state = Arc::new(Mutex::new(Session::new(cfg.dialect)));
         let cmd = tokio::spawn(run(stream, events, Arc::new(Mutex::new((1280,720))),
-            DisplayRequest::new(ReceiverDisplay::default()), cfg, state.clone(), Arc::new(Notify::new()), false));
+            DisplayRequest::new(ReceiverDisplay::default()), cfg, state.clone(), Arc::default(), false));
         assert_eq!(frame(&mut peer).await.0, CMD_HU_PROTOCOL_VERSION);
         send(&mut peer, CMD_VERSION_MATCH_STATUS, &[8,1]).await;
         assert_eq!(frame(&mut peer).await.0, CMD_HU_STATISTIC_INFO);

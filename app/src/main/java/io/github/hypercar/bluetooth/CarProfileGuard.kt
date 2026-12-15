@@ -181,6 +181,7 @@ object CarProfileGuard {
             val dropped = BtProfiles.disconnect(context, device, ::allowed)
             if (!allowed()) return@execute
             val left = BtProfiles.stillConnected(context, address)
+            if (!allowed()) return@execute
             logSink?.invoke(
                 "BT-GUARD: $reason → 断开 ${dropped.ifEmpty { before }.joinToString("/").ifEmpty { "无" }}" +
                     if (left.isEmpty()) "（已全部断开）" else "（仍有 ${left.joinToString("/")} 在线）",

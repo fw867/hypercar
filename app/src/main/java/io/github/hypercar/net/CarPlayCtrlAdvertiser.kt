@@ -23,7 +23,6 @@ import java.util.concurrent.Executor
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -254,6 +253,13 @@ class CarPlayCtrlAdvertiser internal constructor(
             (invites.awaitingAcknowledgement || invites.awaitingConfirmation || observedInvitation() != null)
     val lastInvitePeerIp: String? get() = lastInvitation?.host
     internal fun discardInvitation(expected: CtrlInvitation<Network>): Boolean = invites.latest.discard(expected)
+    @Synchronized internal fun acknowledgedForRedial(network: Network, host: String): List<CtrlInvitation<Network>> =
+        invites.acknowledgedForCleanup(network) { it.network == network && EndpointScope.sameAddressOnNetwork(host, it.host) }
+
+    @Synchronized internal fun discardRedialAcks(used: List<CtrlInvitation<Network>>) =
+        used.forEach(invites::discardUsedRoute)
+
+    @Synchronized internal fun discardUsedRoute(expected: CtrlInvitation<Network>) = invites.discardUsedRoute(expected)
 
     /** A client accepted on A always carries A's listener epoch, even if B reuses both IPs. */
     @Synchronized internal fun selectNetwork(network: Network?) {
@@ -604,7 +610,7 @@ class CarPlayCtrlAdvertiser internal constructor(
     }
 
     /** Acknowledge only a complete connect; hand it off after the ACK and network/address checks. */
-    private fun handleClient(client: Socket, listener: ServerSocket, receipt: CtrlInvitationInbox.Receipt<Network>,
+    private fun handleClient(client: Socket, listener: ServerSocket, receipt: CtrlInvitationInbox.Receipt<Network, CtrlInvitation<Network>>,
                              connection: Long, proof: CtrlNetworkProof.Ticket<Network>?, attachment: CtrlNetworkProof.Connection?,
                              acceptedCredentials: Long, receiverTicket: Long) {
         val peer = runCatching { client.inetAddress?.hostAddress }.getOrNull() ?: "?"
@@ -679,9 +685,8 @@ class CarPlayCtrlAdvertiser internal constructor(
                 reply = CtrlHttpHead.Reply.STALE_NETWORK
                 invite = null
             }
-            val writingAck = AtomicBoolean(invite != null)
             val deadline = if (invite != null) ackTimer.schedule({
-                if (writingAck.compareAndSet(true, false)) runCatching { client.close() }
+                if (receipt.finishWrite(null)) runCatching { client.close() }
             }, ACK_WRITE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS) else null
             try {
                 var response = reply.encode()
@@ -712,14 +717,14 @@ class CarPlayCtrlAdvertiser internal constructor(
                 }
                 if (written < response.size) output.write(response, written, response.size - written)
                 output.flush()
-                if (invite != null && !writingAck.compareAndSet(true, false)) invite = null
+                if (invite != null && !receipt.finishWrite(invite)) invite = null
             } finally {
-                writingAck.set(false)
+                receipt.finishWrite(null)
                 deadline?.cancel(false)
             }
             val candidate = invite
             val accepted = synchronized(this) {
-                val current = candidate != null && invites.current === receipt.epoch && serverSocket === listener && invitationCurrent()
+                val current = candidate != null && invites.canAcknowledge(receipt) && serverSocket === listener && invitationCurrent()
                 if (current) {
                     invitationDiagnostics.execute {
                         if (invitationCurrent()) runCatching { onDiagnostic(Event.INVITE_ACK, listener.localPort) }

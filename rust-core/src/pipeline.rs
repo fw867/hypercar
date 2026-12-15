@@ -90,6 +90,8 @@ pub struct Pipeline {
     #[serde(skip)]
     pub(crate) main_video_projection_trace: Option<u64>,
     #[serde(skip)]
+    pub(crate) screen_source: Option<std::sync::Weak<crate::carlife::CarLifeHub>>,
+    #[serde(skip)]
     pub(crate) keyframe_trace: std::sync::Weak<crate::screen::keyframe::Trace>,
     pub audio_ready: bool,
     pub audio_codec: String,
@@ -119,9 +121,15 @@ pub struct Pipeline {
     retired_video_tcp: Option<crate::tcp_diagnostics::TcpSnapshot>,
 }
 impl Pipeline {
+    pub(crate) fn retire_keyframe_trace(&mut self) {
+        if let Some(trace) = std::mem::take(&mut self.keyframe_trace).upgrade() {
+            trace.reset_token().cancel();
+        }
+    }
+
     pub(crate) fn retire_video_tcp(&mut self) {
         if let Some(stats) = &self.source_cadence { stats.lock().bind(None); }
-        self.keyframe_trace = std::sync::Weak::new();
+        self.retire_keyframe_trace();
         self.main_video_connection = None;
         self.main_video_clock = None;
         self.main_video_projection_trace = None;
@@ -195,6 +203,7 @@ impl Pipeline {
     }
 
     pub(crate) fn invalidate_external_video(&mut self) -> u64 {
+        if let Some(trace) = self.keyframe_trace.upgrade() { trace.source_changed(); }
         self.external_video_epoch = self.external_video_epoch.wrapping_add(1);
         self.withdraw_viewport();
         self.set_screen_config_size(None);
@@ -207,7 +216,7 @@ impl Pipeline {
     }
 
     pub fn new() -> Self {
-        Self { keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, video_output_mode:None, video_projection_failed:false, screen_config_size:None, viewport_projection:None, viewport_revision:0, external_video_epoch:0, viewport_presented:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
+        Self { screen_source:None, keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, video_output_mode:None, video_projection_failed:false, screen_config_size:None, viewport_projection:None, viewport_revision:0, external_video_epoch:0, viewport_presented:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
             m2pro_verified:false,screen_setup_accepted:false,video_channel_ready:false,wifi_id:0,
             wifi_iap2:"WAIT_SESSION".into(),screen_owned:None,video_stream:"WAIT_SETUP".into(),
             video_source_units:0,video_frames_written:0,main_video_connection:None,main_video_clock:None,main_video_projection_trace:None,audio_ready:false,audio_codec:String::new(),main_audio_stream_type:None,

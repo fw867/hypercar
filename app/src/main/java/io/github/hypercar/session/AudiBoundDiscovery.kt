@@ -32,6 +32,22 @@ internal class AudiBoundDiscovery<N> {
     fun isCurrent(expected: Binding<N>): Boolean =
         binding === expected && expected.credentials.sourceIsCurrent
 
+    private fun CarPlayEndpoint.live5703() = legacyWifiConfiguration && sourceGeneration != null && sourceIsCurrent
+
+    fun needsRebind(network: N?, credentials: CarPlayEndpoint, wait: EndpointWait): Boolean =
+        binding?.let {
+            it.network != network || !isCurrent(it) ||
+                // A preceding AP-only 0x4301 may have already advertised the same SSID.
+                wait == EndpointWait.CACHE_MISS && !it.credentials.live5703() && credentials.live5703() &&
+                    credentials.ipAddresses.isEmpty() && credentials.airPlayPort <= 0
+        } == true
+
+    fun bindingFor(network: N?, wait: EndpointWait, profileRequiresActivation: Boolean): Binding<N>? =
+        binding?.takeIf {
+            !profileRequiresActivation && it.network == network && isCurrent(it) &&
+                (wait.allowProbes || wait == EndpointWait.CACHE_MISS && it.credentials.live5703())
+        }
+
     fun mayProbe(expected: Binding<N>): Boolean =
         isCurrent(expected) && remaining > 0 && setupFailed !== expected
 

@@ -1,6 +1,13 @@
 package io.github.hypercar.bluetooth
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -11,6 +18,49 @@ import org.junit.Test
  * `Remote Terminated`，iAP2 从未打开；成功那次没有 HFP 先行。
  */
 class CarProfileGuardTest {
+
+    @Test fun stoppingDuringProfileLookupCancelsDropsAndIgnoresLateCallbacks() {
+        val cache = mutableMapOf<Int, Any>()
+        val old = ProfileProxyRequest(cache, 1)
+        val started = CountDownLatch(1)
+        val result = AtomicReference<Boolean>()
+        val worker = thread {
+            started.countDown()
+            val service = old.await(10_000)
+            val dropped = ProfileDropGate().dropIfCurrent({ true }) { error("cancelled profile drop") }
+            result.set(service == null && Thread.currentThread().isInterrupted && !dropped)
+        }
+        assertTrue(started.await(2, TimeUnit.SECONDS))
+        worker.interrupt()
+        worker.join(2_000)
+        assertFalse(worker.isAlive)
+        assertEquals(true, result.get())
+        assertFalse(old.connected(Any()))
+        assertTrue(cache.isEmpty())
+
+        val next = ProfileProxyRequest(cache, 1)
+        val headset = Any()
+        assertTrue(next.connected(headset))
+        old.disconnected()
+        assertSame(headset, next.await(0))
+        next.disconnected()
+        assertTrue(cache.isEmpty())
+    }
+
+    @Test fun profileTimeoutAndConcurrentRequestsCannotReplaceTheLiveProxy() {
+        val cache = mutableMapOf<Int, Any>()
+        val expired = ProfileProxyRequest(cache, 1)
+        assertNull(expired.await(0))
+        assertFalse(expired.connected(Any()))
+        val first = ProfileProxyRequest(cache, 1)
+        val second = ProfileProxyRequest(cache, 1)
+        val headset = Any()
+        assertTrue(first.connected(headset))
+        assertFalse(second.connected(Any()))
+        second.disconnected()
+        assertSame(headset, second.await(0))
+        assertSame(headset, first.await(0))
+    }
 
     @Test fun protectedAdmissionCancelsPendingDropsIncludingTheSecondProfile() {
         val gate = ProfileDropGate()

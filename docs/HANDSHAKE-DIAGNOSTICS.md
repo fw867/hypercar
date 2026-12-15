@@ -26,6 +26,26 @@ ACTIVATION-GAP按引擎代次最多记录16次状态变化，附ATTEMPT中的经
 
 11月13日BMW iD8.5：CarWith两轮已有H264源但无主屏使用权、无视频TCP；自绘一轮已写出4187帧，仍不能从发送端确认桌面打开。全程Wi-Fi iAP2等待首包，HCI只有普通蓝牙连接，没有完整经典iAP2。已刷NFC；CarWith轮没有播放音乐，因此全零音源不能直接归为采集故障。缺口位于车机激活/交接，尚无证据确定车机为何没有推进iAP2；麦克风失败发生在已有视频TCP之后，不构成此前激活失败的证明。
 
+## MFi 证书结构
+
+蓝牙和 Wi-Fi iAP2 的 `0xAA01`、AirPlay 的 `/auth-setup` 共用结构诊断。先按会话和 `certificateSource` 区分实时回复与缓存，再对照 `certificateFp` 和 `certificateBytes`。指纹是输入数据的 SHA-256 前 8 字节。长度相同的两次回复也可能内容不同。
+
+| 字段 | 含义 |
+|---|---|
+| `certificateFormat` | 按外层结构识别 `x509`、`pkcs7_signed_data` 或 `unknown`。仅提示封装类型。 |
+| `derBytes`、`derBoundary` | DER 外层声明的总字节数（含头）与输入的关系。`exact` 等长，`truncated` 缺数据，`trailing` 有后续字节，`invalid` 无法读取有效 DER 序列头。 |
+| `derTailBytes`、`derTail` | 首个 DER 序列之后的字节数和类别（全零、全 FF 或其它）。不据此裁剪原文。 |
+| `innerCertBytes` | PKCS#7 证书集合中单个证书的长度，无法定位或含多份证书时为 `unknown`。 |
+| `innerX509` | 仅当整包在 `certificate_parse` 阶段被拒绝且可定位单证书时单独试读。`parsed` 只说明系统能解析内层对象，整包仍被拒绝。`rejected` 表示内层解析也失败。 |
+
+以 [#345](https://github.com/fw867/hypercar/issues/345) 为例，`certificate_parse` 后写出 `0xAA04` 时尚未发出挑战。只有证书策略、受信链和本轮挑战签名都通过才会发送 `0xAA05`。诊断不记录证书原文、序列号、挑战或签名。
+
+MFi 3 的两项兼容处理都在成功解析证书之后生效。按 [Apple 的能力扩展规则](https://github.com/apple-oss-distributions/Security/blob/db15acbe6a7f257a859ad9a3bb86097bfe0679d9/OSX/sec/Security/SecCertificate.c#L6701-L6722) 读取标准格式或旧芯片的 32 字节掩码加两个零字节。能力扩展无效或验链明确报告有效期、策略等非签名错误时直接拒绝。
+
+验链报告 `INVALID_SIGNATURE` 时可检查签名编码。`UNSPECIFIED` 还须有明确的验签失败依据。无下层异常的 `SignatureException` 或标明 `INVALID_SIGNATURE` 的直接原因符合条件。若直接原因仅为普通 `CertificateException`，则用同一把内置签发者公钥分别验证原证书和补零后的证书。原证书必须复现无嵌套的同类异常，补零后的证书必须验签成功。错误文案不参与判断。原因缺失、嵌套其他错误或两次验签不满足上述条件时保留首次拒绝结果。
+
+只有叶证书的 P-256 签名整数缺少符号位前导零时，才参照 [Apple 的签名处理](https://github.com/apple-oss-distributions/Security/blob/db15acbe6a7f257a859ad9a3bb86097bfe0679d9/OSX/sec/Security/SecSignatureVerificationSupport.c#L142-L169) 修正外层签名编码。随后必须用原信任锚和策略重新完整验链一次，失败即终止。证书签名覆盖的内容、缓存原文和本轮挑战校验均保持不变。
+
 ## 蓝牙和邀请
 
 BT-ACCEPT在门控前记录；BT-REJECT附旧代次、暂停、handoff、非目标、重复及worker未退出等原因。BT-GATE/HANDOFF记录前后状态，BT-WORKER记录真正执行资格，RFCOMM-IO记录字节数与本地取消，BT-HEALTH约15秒显示监听、线程和接入状态。

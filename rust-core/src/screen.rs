@@ -101,14 +101,98 @@ const KEEPALIVE_INTERVAL_MS: u64 = 1_000;
 // Diagnostic threshold only. Scheduling is based exclusively on KEEPALIVE_INTERVAL_MS.
 const KEEPALIVE_GAP_MS: u128 = 1_500;
 
+type SharedPipeline = parking_lot::Mutex<crate::pipeline::Pipeline>;
+
+// Called with the modes lock held, before the gate reopens. Retire partial
+// CarWith pictures first, then fence completed AUs queued before this grant.
+pub(crate) fn m2pro_screen_returned(pipeline: &SharedPipeline, modes: &mut crate::modes::Modes) -> bool {
+    if !modes.screen_owned() || !modes.m2pro_transport() { return false; }
+    let p = pipeline.lock();
+    // The first picture byte commits this transport, even if the TCP tail
+    // is still blocked and the complete-frame counter hasn't advanced yet.
+    if p.keyframe_trace.upgrade().is_some_and(|trace| trace.picture_started()) ||
+        p.main_video_writes.upgrade().is_some_and(|writes| writes.load(std::sync::atomic::Ordering::Relaxed) != 0) {
+        return false;
+    }
+    start_m2pro_window(&p, modes);
+    true
+}
+
+// Both a temporary timeout grant and a formal Untake start at fresh input.
+// The caller holds modes and pipeline through the gate and permit changes.
+pub(crate) fn start_m2pro_window(p: &crate::pipeline::Pipeline, modes: &mut crate::modes::Modes) {
+    if let Some(hub) = p.screen_source.as_ref().and_then(|hub| hub.upgrade()) {
+        hub.mark_screen_returned();
+    }
+    modes.m2pro_return = Some(keyframe::ReturnWindow::new(modes.screen_grant_generation(), p.screen_source.is_some()));
+}
+
+pub(crate) fn retained_screen_changed(pipeline: &SharedPipeline, control: u64, allowed: bool, grant: u64) {
+    let mut p = pipeline.lock();
+    if let Some(trace) = installed_trace(&p, control) {
+        if allowed {
+            if let Some(hub) = p.screen_source.as_ref().and_then(|hub| hub.upgrade()) {
+                hub.mark_screen_returned();
+            }
+        }
+        trace.ownership_changed(allowed, grant, p.screen_source.is_some());
+        if !allowed {
+            p.main_video_connection = None;
+            p.video_output_mode = None;
+        }
+    }
+}
+
+// Keep requests from the event reader bound to the same source, sender and
+// grant through ACK dispatch and the CarLife CMD cooldown.
+pub(crate) fn request_return_sync(pipeline: &SharedPipeline, control: u64, reason: &'static str,
+    received: Option<&keyframe::ScreenReset>) -> bool {
+    request_screen_sync(pipeline, control, reason, received, None)
+}
+
+fn request_screen_sync(pipeline: &SharedPipeline, control: u64, reason: &'static str,
+    received: Option<&keyframe::ScreenReset>, ui: Option<(bool, bool)>) -> bool {
+    let (trace, source, permit) = {
+        let p = pipeline.lock();
+        let Some(trace) = installed_trace(&p, control) else {
+            return received.is_some() || p.control_trace_id.is_some_and(|id| id != control);
+        };
+        let config = match ui {
+            Some((true, _)) => Some(keyframe::ConfigRequest::Lincoln),
+            Some((false, promoted)) if p.m2pro_verified => Some(keyframe::ConfigRequest::M2Pro { promoted }),
+            _ => None,
+        };
+        match trace.screen_sync(reason, received, config) {
+            keyframe::SyncAction::Ordinary(permit) => {
+                // Local producers keep their original sync callback. External
+                // screen requests must never enter the unconditional source queue.
+                if p.screen_source.is_none() { return !permit.claim_local_request(); }
+                (trace, p.screen_source.clone(), permit)
+            }
+            keyframe::SyncAction::Suppress => return true,
+            keyframe::SyncAction::Request(permit) => (trace, p.screen_source.clone(), permit),
+        }
+    };
+    trace.request(reason);
+    if let Some(source) = source {
+        if let Some(hub) = source.upgrade() { hub.request_screen_keyframe(permit); }
+    } else if permit.valid() {
+        crate::emit_local_keyframe();
+    }
+    true
+}
+
+pub(crate) fn installed_trace(p: &crate::pipeline::Pipeline, control: u64) -> Option<Arc<keyframe::Trace>> {
+    p.keyframe_trace.upgrade().filter(|t| p.control_trace_id == Some(control)
+        && t.control == Some(control) && p.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == t.connection))
+}
+
 pub(crate) fn observe_request_ui(
     pipeline: &parking_lot::Mutex<crate::pipeline::Pipeline>, control: u64, lincoln: bool, promoted: bool,
+    received: Option<&keyframe::ScreenReset>,
 ) -> bool {
-    if let Some(trace) = receiver_trace(pipeline, control, "requestUI") {
-        if lincoln { trace.request_config(); }
-        else if pipeline.lock().m2pro_verified && !trace.request_m2pro_config(promoted) { return false; }
-        trace.request("requestUI");
-    }
+    if request_screen_sync(pipeline, control, "requestUI", received, Some((lincoln, promoted))) { return false; }
+    observe_receiver_keyframe_request(pipeline, control, "requestUI");
     true
 }
 
@@ -123,8 +207,7 @@ fn receiver_trace(
 ) -> Option<Arc<keyframe::Trace>> {
     let (engine, trace) = {
         let p = pipeline.lock();
-        let trace = p.keyframe_trace.upgrade().filter(|t| p.control_trace_id == Some(control)
-            && t.control == Some(control) && p.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == t.connection));
+        let trace = installed_trace(&p, control);
         (p.generation, trace)
     };
     if trace.is_none() { crate::emit_media_trace(keyframe::now_ms(), "keyframe_request",
@@ -186,6 +269,9 @@ pub struct ScreenSender {
     last_interval_ms: Option<u128>,
     max_interval_ms: Option<u128>,
     keyframe_trace: Option<Arc<keyframe::Trace>>,
+    // Retain the lower bound even after the first IDR. A delayed encoder
+    // callback must never resurrect a picture from before the latest grant.
+    return_window: Option<keyframe::ReturnWindow>,
     /** 是否已发过 VideoConfig（未发前丢弃视频帧，对齐参考实现）。 */
     config_sent: bool,
     replay_config: bool,
@@ -194,6 +280,7 @@ pub struct ScreenSender {
     /** 当前源参数集（配置变化和分包缓存；codec切换时清空）。 */
     last_sps: Option<Vec<u8>>,
     last_pps: Option<Vec<u8>>,
+    pub(crate) repeat_h264_parameter_sets: bool,
     /** 首帧 NAL 类型只打印一次（诊断 H.264/H.265）。 */
     logged_first_frame: bool,
     codec: VideoCodec,
@@ -246,7 +333,7 @@ impl ScreenSender {
             keep_alive_with_stats,
             last_keep_alive: opened,
             opened, first_keep_alive_ms: None, last_keep_alive_write: None,
-            last_interval_ms: None, max_interval_ms: None, keyframe_trace: None,
+            last_interval_ms: None, max_interval_ms: None, keyframe_trace: None, return_window: None,
             frames: 0,
             bytes: 0,
             frames_since_keep_alive: 0,
@@ -257,6 +344,7 @@ impl ScreenSender {
             viewport_revision: 0,
             last_sps: None,
             last_pps: None,
+            repeat_h264_parameter_sets: false,
             logged_first_frame: false,
             codec: VideoCodec::H264,
             hevc_allowed: false,
@@ -321,6 +409,51 @@ impl ScreenSender {
         if let Some(trace) = self.current_keyframe_trace() { trace.request(reason); }
     }
 
+    // Check before parsing an input's parameter sets or switching the output
+    // codec. The final write still checks again if ownership changes meanwhile.
+    pub(crate) fn stale_for_return(&self, at: Option<tokio::time::Instant>, pts_us: u64,
+        origin: FrameOrigin, codec: VideoCodec, data: &[u8]) -> bool {
+        let pending = self.keyframe_trace.as_ref().and_then(|trace| trace.pending_return());
+        let Some(window) = pending.or(self.return_window).or_else(|| self.m2pro_start_window()) else { return false; };
+        if window.accepts(at, pts_us, origin) { return false; }
+        // Standalone cached parameters can be required to decode a new bare IDR.
+        // Never feed a stale picture or its bundled parameters to the converter.
+        origin != FrameOrigin::Cached ||
+            !matches!(recovery_access_unit(codec, data, origin), RecoveryAccessUnit::Parameters)
+    }
+
+    fn m2pro_start_window(&self) -> Option<keyframe::ReturnWindow> {
+        if !self.m2pro_transport || self.written_idrs != 0 { return None; }
+        let (modes, revision) = self.resource_grant.as_ref()?;
+        let m = modes.lock();
+        m.m2pro_return.filter(|_| m.can_write_main(*revision))
+    }
+
+    pub(crate) fn fresh_return_grant(&self, queued_at: Option<tokio::time::Instant>, pts_us: u64, origin: FrameOrigin) -> Option<u64> {
+        self.keyframe_trace.as_ref()?.pending_return().or_else(|| self.m2pro_start_window())
+            .filter(|window| window.accepts(queued_at, pts_us, origin)).map(|window| window.grant)
+    }
+
+    pub(crate) fn retry_return_sync(&self, grant: u64, at: Option<tokio::time::Instant>, pts_us: u64, origin: FrameOrigin) {
+        let Some(trace) = self.current_keyframe_trace() else { return; };
+        let (Some(control), Some((pipeline, _))) = (trace.control, &self.tcp_diagnostics) else { return; };
+        let token = trace.reset_token();
+        if self.fresh_return_grant(at, pts_us, origin) == Some(grant) {
+            request_return_sync(pipeline, control, "await_config_idr", Some(&token));
+        }
+    }
+
+    // Run on the existing one-second heartbeat. No timer can outlive this sender.
+    fn retry_idle_m2pro_start(&self) {
+        if self.written_idrs != 0 || !self.session_is_live() { return; }
+        let Some(trace) = self.current_keyframe_trace() else { return; };
+        let (Some(control), Some((pipeline, _))) = (trace.control, &self.tcp_diagnostics) else { return; };
+        let Some(token) = trace.m2pro_idle_retry() else { return; };
+        if !request_return_sync(pipeline, control, "await_config_idr", Some(&token)) {
+            crate::emit_local_keyframe();
+        }
+    }
+
     pub(crate) fn observe_source_sync(&self, data: &[u8], pts_us: u64, codec: VideoCodec, origin: FrameOrigin, queue_age_ms: Option<u64>) {
         let cutoff = self.keyframe_trace.as_ref().map_or(0, |t| t.watermark());
         if cutoff == 0 { return; }
@@ -341,7 +474,7 @@ impl ScreenSender {
         {
             let mut p = pipeline.lock();
             let trace = Arc::new(keyframe::Trace::new(p.generation, p.control_trace_id, connection_id));
-            p.keyframe_trace = Default::default();
+            p.retire_keyframe_trace();
             self.keyframe_trace = Some(trace);
             if let Some(stats) = &p.source_cadence { stats.lock().bind(Some(connection_id)); }
             p.video_tcp = Some(snapshot);
@@ -391,6 +524,9 @@ impl ScreenSender {
         if let Some((pipeline, id)) = &self.tcp_diagnostics {
             let mut p = pipeline.lock();
             if p.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == *id) {
+                // A record already started on TCP has to finish. Its completion cannot
+                // publish readiness for a newer grant or undo a receiver Take.
+                if ready && self.keyframe_trace.as_ref().is_some_and(|t| !t.can_publish_picture()) { return; }
                 p.main_video_connection = ready.then(|| crate::pipeline::MainVideoConnection {
                     id: *id, resource_grant: self.resource_grant.clone(),
                 });
@@ -432,6 +568,7 @@ impl ScreenSender {
 
     pub fn reset_source(&mut self) {
         self.m2pro_preview = None;
+        if self.m2pro_transport { self.return_window = None; }
         self.video_log(format_args!("reset source {}", self.diagnostics()));
         self.publish_format(None, None);
         self.config_sent = false;
@@ -567,7 +704,8 @@ impl ScreenSender {
 
     // The car can take back the screen while TCP is blocked, including between
     // config and IDR. Only hold the modes lock for the nonblocking write.
-    async fn write_m2pro_record(&self, bytes: &[u8], keepalive: bool, source: Option<CheckedWrite<'_>>)
+    async fn write_m2pro_record(&self, bytes: &[u8], keepalive: bool, source: Option<CheckedWrite<'_>>,
+        picture: Option<&keyframe::ScreenReset>)
         -> std::io::Result<bool> {
         let Some((modes, revision)) = &self.resource_grant else { return Ok(false); };
         let mut offset = 0;
@@ -576,7 +714,12 @@ impl ScreenSender {
                 let Some(m) = modes.try_lock() else { return Some(Err(std::io::ErrorKind::ResourceBusy.into())); };
                 let allowed = if keepalive { m.can_open_main(*revision) } else { m.can_write_main(*revision) };
                 if !allowed || !self.session_is_live() { return None; }
-                if let Some(current) = source.filter(|_| offset == 0) { return current(write); }
+                if offset == 0 {
+                    if let Some(trace) = self.keyframe_trace.as_ref().filter(|_| picture.is_some()) {
+                        return self.write_picture_prefix(trace, picture, source, write);
+                    }
+                    if let Some(current) = source { return current(write); }
+                }
                 Some(write())
             };
             match checked_prefix(&self.w, &bytes[offset..], &check).await? {
@@ -590,15 +733,35 @@ impl ScreenSender {
         Ok(true)
     }
 
-    async fn write_video_record(&mut self, bytes: &[u8], scope: Option<VideoWrite<'_>>) -> std::io::Result<bool> {
+    fn write_picture_prefix(&self, trace: &keyframe::Trace, picture: Option<&keyframe::ScreenReset>,
+        source: Option<CheckedWrite<'_>>, write: &mut dyn FnMut() -> std::io::Result<usize>)
+        -> Option<std::io::Result<usize>> {
+        // Source/viewport lock precedes the trace lock, as in the event reader.
+        let grant = self.return_window.map(|w| w.grant);
+        let Some(check) = source else { return trace.try_prefix(grant, picture, write); };
+        let mut revoked = false;
+        let result = check(&mut || trace.try_prefix(grant, picture, write).unwrap_or_else(|| {
+            revoked = true;
+            Err(std::io::ErrorKind::Interrupted.into())
+        }));
+        if revoked { None } else { result }
+    }
+
+    async fn write_video_record(&mut self, bytes: &[u8], scope: Option<VideoWrite<'_>>,
+        picture: Option<&keyframe::ScreenReset>) -> std::io::Result<bool> {
         if self.m2pro_transport {
             let check = match scope {
                 Some(VideoWrite::External { check } | VideoWrite::M2ProPreview { check }) => Some(check),
                 _ => None,
             };
-            return self.write_m2pro_record(bytes, false, check).await;
+            return self.write_m2pro_record(bytes, false, check, picture).await;
         }
-        let offset = match scope {
+        let retained = self.keyframe_trace.as_ref().filter(|_| self.resource_grant.is_none());
+        let offset = if let Some(trace) = retained {
+            let source = if let Some(VideoWrite::External { check }) = scope { Some(check) } else { None };
+            let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| self.write_picture_prefix(trace, picture, source, write);
+            checked_prefix(&self.w, bytes, &check).await?
+        } else { match scope {
             None => {
                 self.w.write_all(bytes).await?;
                 return Ok(true);
@@ -609,7 +772,7 @@ impl ScreenSender {
             }
             Some(VideoWrite::External { check }) => checked_prefix(&self.w, bytes, check).await?,
             Some(VideoWrite::M2ProPreview { .. }) => return Ok(false),
-        };
+        }};
         let Some(offset) = offset else { return Ok(false); };
         if offset < bytes.len() {
             // A started record must be completed even after its source is retired.
@@ -646,7 +809,7 @@ impl ScreenSender {
         wire.extend_from_slice(&header);
         wire.extend_from_slice(avcc);
         self.invalidate_touch_config();
-        if !self.write_video_record(&wire, scope).await? { return Ok(false); }
+        if !self.write_video_record(&wire, scope, None).await? { return Ok(false); }
         self.publish_format(sps_size, Some((display_w, display_h)));
         self.config_sent = true;
         self.replay_config = false;
@@ -689,7 +852,8 @@ impl ScreenSender {
 
     /// 发送一帧视频。输入 AnnexB（可能粘连 SPS/PPS/IDR/P 多 NAL）：
     ///  - 检测到 SPS/PPS 且与上次不同时，先发 VideoConfig(avcC)；
-    ///  - 其余 NAL（SPS/PPS 除外）打成一帧（4 字节 BE 长度前缀序列）按加密形态密封后
+    ///  - 通常帧内省略 SPS/PPS，无线盒子的 IDR 额外带一组与 avcC 一致的参数；
+    ///  - 将 NAL 打成一帧（4 字节 BE 长度前缀序列）按加密形态密封后
     ///    作 VideoFrame；`pts_us` 为毫秒时间戳 * 1000，换算 NTP 32.32 写进 params[0]。
     ///
     /// config 尚未发出时丢帧（对齐参考实现：车机没有 avcC 就无从解码）。
@@ -700,12 +864,18 @@ impl ScreenSender {
 
     pub(crate) async fn send_instrument_map_while(&mut self, annexb: &[u8], pts_us: u64,
         check: CheckedWrite<'_>, first_write_budget: Duration) -> std::io::Result<bool> {
-        self.send_video_access_unit(annexb, pts_us, FrameOrigin::Live, Some(VideoWrite::Instrument { check, first_write_budget })).await
+        self.send_video_access_unit(annexb, pts_us, FrameOrigin::Live, None, Some(VideoWrite::Instrument { check, first_write_budget })).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn send_external_video_while(&mut self, annexb: &[u8], pts_us: u64, origin: FrameOrigin,
         check: CheckedWrite<'_>) -> std::io::Result<bool> {
-        self.send_video_access_unit(annexb, pts_us, origin, Some(VideoWrite::External { check })).await
+        self.send_video_access_unit(annexb, pts_us, origin, Some(tokio::time::Instant::now()), Some(VideoWrite::External { check })).await
+    }
+
+    pub(crate) async fn send_main_video(&mut self, annexb: &[u8], pts_us: u64, origin: FrameOrigin,
+        queued_at: Option<tokio::time::Instant>, check: Option<CheckedWrite<'_>>) -> std::io::Result<()> {
+        self.send_video_access_unit(annexb, pts_us, origin, queued_at, check.map(|check| VideoWrite::External { check })).await.map(|_| ())
     }
 
     pub(crate) fn take_m2pro_preview(&mut self, queue: &crate::video_queue::Receiver)
@@ -728,21 +898,34 @@ impl ScreenSender {
 
     pub(crate) async fn send_m2pro_preview(&mut self, annexb: &[u8], pts_us: u64, check: CheckedWrite<'_>)
         -> std::io::Result<bool> {
-        self.send_video_access_unit(annexb, pts_us, FrameOrigin::Cached, Some(VideoWrite::M2ProPreview { check })).await
+        self.send_video_access_unit(annexb, pts_us, FrameOrigin::Cached, None, Some(VideoWrite::M2ProPreview { check })).await
     }
 
+    #[cfg(test)]
     pub async fn send_video_annexb_from(&mut self, annexb: &[u8], pts_us: u64, origin: crate::video_format::FrameOrigin) -> std::io::Result<()> {
-        self.send_video_access_unit(annexb, pts_us, origin, None).await.map(|_| ())
+        self.send_main_video(annexb, pts_us, origin, Some(tokio::time::Instant::now()), None).await
     }
 
     async fn send_video_access_unit(&mut self, annexb: &[u8], pts_us: u64, origin: FrameOrigin,
-        scope: Option<VideoWrite<'_>>) -> std::io::Result<bool> {
+        queued_at: Option<tokio::time::Instant>, scope: Option<VideoWrite<'_>>) -> std::io::Result<bool> {
         let preview = matches!(scope, Some(VideoWrite::M2ProPreview { .. }));
         if !preview {
             self.source_frames += 1;
             self.last_source = Some(tokio::time::Instant::now());
         }
         let owned = self.observe_owner();
+        // Capture before checking freshness. If Untake wins during a config
+        // write, the new gate retires this token before the first picture byte.
+        let first_m2pro = if owned && self.m2pro_transport && self.written_idrs == 0 && origin == FrameOrigin::Live {
+            self.keyframe_trace.as_ref().map(|t| t.reset_token())
+        } else { None };
+        let first_window = first_m2pro.as_ref().and_then(|_| self.m2pro_start_window());
+        // Untake can arrive between dequeue and this final ownership check.
+        if owned && self.m2pro_transport && self.written_idrs == 0
+            && self.stale_for_return(queued_at, pts_us, origin, self.codec, annexb) {
+            self.sync_skips += 1;
+            return Ok(false);
+        }
         // Capture the grant before config/frame writes can yield. A later grant cannot
         // authorize the completion of this frame on the old stream.
         let handoff_frame = self.first_frame_written.as_ref().filter(|signal| owned && !signal.written.is_closed())
@@ -769,6 +952,23 @@ impl ScreenSender {
         if nals.is_empty() {
             return Ok(true);
         }
+        let returning = self.keyframe_trace.as_ref().and_then(|trace| trace.pending_return());
+        if let Some(window) = returning {
+            let grant = window.grant;
+            if self.return_window != Some(window) {
+                self.return_window = Some(window);
+                self.replay_config = self.config_sent;
+                self.waiting_idr = true;
+                self.last_sync_request = None;
+                self.video_log(format_args!("screen returned grant={grant}; awaiting VideoConfig + live IDR on current connection"));
+            }
+        }
+        if let Some(window) = self.return_window.filter(|_| !preview) {
+            if (returning.is_some() || sync_frame.is_some()) && !window.accepts(queued_at, pts_us, origin) {
+                self.sync_skips += 1;
+                return Ok(false);
+            }
+        }
         // The receiver may have lost decoder state while the original socket stayed live.
         // Hold deltas and let fresh in-band parameter sets supersede the cached ones.
         let is_idr = sync_frame.is_some();
@@ -778,6 +978,14 @@ impl ScreenSender {
             self.last_sync_request = Some(tokio::time::Instant::now());
             self.video_log(format_args!("requestUI awaiting VideoConfig + IDR on current connection"));
         }
+        // Snapshot after consuming config. A request arriving later keeps its
+        // replay flag set, so this IDR cannot consume it at the first byte.
+        let picture = if is_idr && !preview {
+            first_m2pro.or_else(|| self.keyframe_trace.as_ref()
+                .filter(|_| origin == FrameOrigin::Live && (self.resource_grant.is_none() || self.m2pro_transport)
+                    && (returning.is_some() || matches!(scope, Some(VideoWrite::External { .. }))))
+                .and_then(|trace| trace.picture_token()))
+        } else { None };
         if !self.logged_first_frame {
             self.logged_first_frame = true;
             let types: Vec<_> = nals.iter().take(6).map(|n| self.source_nal_type(n)).collect();
@@ -810,7 +1018,7 @@ impl ScreenSender {
         }
         // A replacement SPS or PPS invalidates the entire saved pair. Wait for a
         // complete valid pair instead of replaying stale avcC on a partial update.
-        if (self.replay_config || self.m2pro_preview.is_some()) &&
+        if (self.replay_config || self.m2pro_preview.is_some() || self.repeat_h264_parameter_sets) &&
             (sps.is_some_and(|s| self.last_sps.as_deref() != Some(s))
             || pps.is_some_and(|p| self.last_pps.as_deref() != Some(p))) {
             self.m2pro_preview = None;
@@ -843,26 +1051,51 @@ impl ScreenSender {
                 if self.instrument_map {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cluster encoder lost config/IDR"));
                 }
-                self.note_keyframe_request("await_config_idr");
-                crate::emit_force_keyframe();
+                let handled = self.tcp_diagnostics.as_ref().zip(self.keyframe_trace.as_ref().and_then(|t| t.control))
+                    .is_some_and(|((pipeline, _), control)| request_return_sync(pipeline, control, "await_config_idr", None));
+                if !handled {
+                    self.note_keyframe_request("await_config_idr");
+                    crate::emit_force_keyframe();
+                }
                 self.video_log(format_args!("awaiting config/IDR config={} idr={is_idr}; requested sync frame", self.config_sent));
             }
             return Ok(true);
+        }
+        // A Take or a second return during the configuration write invalidates this picture.
+        if self.resource_grant.is_none() && self.keyframe_trace.is_some() {
+            if self.keyframe_trace.as_ref().and_then(|t| t.pending_return()) != returning ||
+                self.ownership.as_ref().is_some_and(|gate| !gate.load(std::sync::atomic::Ordering::Acquire)) {
+                return Ok(false);
+            }
         }
         let resuming = self.waiting_idr;
         if self.waiting_idr {
             self.video_log(format_args!("first IDR ready pts={pts_us}us clock={}us", crate::timing::monotonic_nanos() / 1000));
         }
 
-        // 打包「4 字节 BE 长度前缀 NAL 序列」（SPS/PPS 已经走 VideoConfig，不进帧体）
-        let mut plain = Vec::with_capacity(annexb.len());
+        // #340: repeat only the pair sent in VideoConfig, including on a bare IDR.
+        // Skip source copies below and keep any leading access unit delimiter first.
+        let mut pair = if self.repeat_h264_parameter_sets && self.codec == VideoCodec::H264 && is_idr {
+            self.last_sps.as_deref().zip(self.last_pps.as_deref())
+        } else { None };
+        let pair_bytes = pair.map_or(0, |(s, p)| 8 + s.len() + p.len());
+        let mut plain = Vec::with_capacity(annexb.len() + pair_bytes);
+        let mut append_nal = |nal: &[u8]| {
+            plain.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            plain.extend_from_slice(nal);
+        };
         for &nal in &nals {
             let kind = self.source_nal_type(nal);
             if match self.codec {VideoCodec::H264=>matches!(kind,7|8),VideoCodec::Hevc=>matches!(kind,32..=34|39|40)} {
                 continue;
             }
-            plain.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-            plain.extend_from_slice(nal);
+            if kind != 9 {
+                if let Some((sps, pps)) = pair.take() {
+                    append_nal(sps);
+                    append_nal(pps);
+                }
+            }
+            append_nal(nal);
         }
         if plain.is_empty() {
             return Ok(true);
@@ -883,7 +1116,7 @@ impl ScreenSender {
                 let mut header = build_header(OP_FRAME, plain.len(), &ntp);
                 if self.codec==VideoCodec::Hevc {header[5]=0x10;}
                 let mut encrypted = plain.clone();
-                if scope.is_some() || self.m2pro_transport {
+                if scope.is_some() || self.m2pro_transport || self.keyframe_trace.is_some() && self.resource_grant.is_none() {
                     let mut next = stream.clone();
                     next.apply_keystream(&mut encrypted);
                     next_aes = Some(next);
@@ -896,7 +1129,18 @@ impl ScreenSender {
         let mut wire = Vec::with_capacity(HEADER_LEN + body.len());
         wire.extend_from_slice(&header);
         wire.extend_from_slice(&body);
-        if !self.write_video_record(&wire, scope).await? { return Ok(false); }
+        if !self.write_video_record(&wire, scope, picture.as_ref()).await? {
+            // A newer request may supersede this IDR before its first byte.
+            // Its dependent deltas cannot be sent while waiting for that ACK.
+            if picture.is_some() { self.waiting_idr = true; }
+            return Ok(false);
+        }
+        if let (Some(trace), Some(token)) = (&self.keyframe_trace, picture.as_ref()) {
+            trace.finish_picture(token);
+            // Late encoder output still has to pass the original capture
+            // floor after the gate opens. Do not rearm the encoder on it.
+            if let Some(window) = first_window { self.return_window = Some(window); }
+        }
         if let Some(next) = next_aes { self.cipher = ScreenCipher::AesCtr(next); }
         self.frame_counter = self.frame_counter.wrapping_add(1);
         // A delta after a repeated IDR may depend on pictures omitted by the replay.
@@ -923,7 +1167,9 @@ impl ScreenSender {
             }
         }
         if resuming && is_idr {
-            if let Some(trace) = &self.keyframe_trace { trace.recovery_written(); }
+            if let Some(trace) = &self.keyframe_trace {
+                trace.recovery_written();
+            }
         }
 
         if cutoff != 0 {
@@ -947,6 +1193,9 @@ impl ScreenSender {
                 self.instrument_idr_gap_ms = self.last_instrument_idr.replace(now).map(|last| (now - last).as_millis());
             }
             if self.written_idrs == 1 || resuming {
+                if pair_bytes != 0 {
+                    self.video_log(format_args!("WIRELESS-BOX: type=110 H264 IDR in_band_sps_pps={pair_bytes}B pts=monotonic"));
+                }
                 self.video_log(format_args!("IDR TCP written pts={pts_us}us frame={} wire={}B origin={}; receiver decode/display unconfirmed", self.frames, wire.len(), origin.as_str()));
             }
         }
@@ -1009,7 +1258,8 @@ impl ScreenSender {
         wire.extend_from_slice(&header);
         wire.extend_from_slice(&body);
         if self.m2pro_transport {
-            if !self.write_m2pro_record(&wire, true, None).await? { return Ok(()); }
+            if !self.write_m2pro_record(&wire, true, None, None).await? { return Ok(()); }
+            self.retry_idle_m2pro_start();
         } else {
             self.w.write_all(&wire).await?;
         }
@@ -1155,18 +1405,268 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
 
+    async fn record(peer: &mut tokio::net::TcpStream, op: u8) -> ([u8; HEADER_LEN], Vec<u8>) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let mut header = [0; HEADER_LEN];
+            peer.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[4], op);
+            let mut data = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
+            peer.read_exact(&mut data).await.unwrap();
+            (header, data)
+        }).await.unwrap()
+    }
+
+    async fn open_main_screen(f: &mut crate::screen_resource::tests::Fixture, profile: &str)
+        -> (ScreenSender, tokio::net::TcpStream, [u8; 32])
+    {
+        let session = Arc::get_mut(&mut f.session).unwrap();
+        session.params.head_unit_profile = profile.into();
+        session.params.id9_screen_bootstrap = true;
+        session.params.bmw_box_bootstrap = false;
+        session.owned.store(true, std::sync::atomic::Ordering::Release);
+        let session = f.session.clone();
+        let open = tokio::spawn(async move { session.open().await });
+        let setup = crate::screen_resource::tests::read(&mut f.car).await;
+        let (peer, id) = f.setup_reply(&setup).await;
+        (open.await.unwrap().unwrap(), peer, crate::airplay::stream_key(&[9;32], id))
+    }
+
+    #[tokio::test]
+    async fn wireless_box_only_repeats_avcc_pair_inside_main_h264_idrs() {
+        // #340: same 8241-byte source AU, 32-byte avcC and 29 bytes of framed SPS/PPS.
+        let sps = [0x67,0x42,0x80,0x1f,0xda,1,0,0x13,0x68,0x40,0,0,0xfa,0x40,0,0x3a,0x98,0x21];
+        let pps = [0x68,0xce,0x3c];
+        let pair = [&[0,0,0,18][..], &sps, &[0,0,0,3], &pps].concat();
+        let mut source = [&[0,0,0,1][..], &sps, &[0,0,0,1], &pps, &[0,0,0,1,0x65]].concat();
+        source.resize(8241, 0xaa);
+        for (profile, wire_len) in [("bmw_id9", 8356), ("wireless_carplay_box", 8385)] {
+            let mut f = crate::screen_resource::tests::Fixture::new(crate::modes::Modes::initial()).await;
+            let (mut sender, mut peer, key) = open_main_screen(&mut f, profile).await;
+            sender.send_video_annexb(&source, 1_500_000).await.unwrap();
+            let (header, config) = record(&mut peer, OP_CONFIG).await;
+            assert_eq!(header[6], 4);
+            assert_eq!(config, [&[1,0x42,0x80,0x1f,255,225,0,18][..], &sps, &[1,0,3], &pps].concat());
+            let (header, body) = record(&mut peer, OP_FRAME).await;
+            assert_eq!(u64::from_le_bytes(header[8..16].try_into().unwrap()), 0x1_8000_0000);
+            assert_eq!(header.len() + body.len(), wire_len, "{profile}");
+            let plain = crate::crypto::chacha_open(&key, &nonce64(0), &body, &header).unwrap();
+            let prefix = if profile == "wireless_carplay_box" { pair.as_slice() } else { &[] };
+            assert_eq!(&plain[..prefix.len()], prefix);
+            assert_eq!(&plain[prefix.len()..prefix.len()+5], &[0,0,0x20,0x10,0x65]);
+
+            // No extra VideoConfig, no parameter sets on deltas. A bare IDR reuses this stream's pair.
+            for (nonce, kind, expected) in [(1, 0x41, &[][..]), (2, 0x65, prefix)] {
+                sender.send_video_annexb(&[0,0,1,kind,9], 1_500_000 + nonce * 33_333).await.unwrap();
+                let (header, body) = record(&mut peer, OP_FRAME).await;
+                assert_eq!(crate::crypto::chacha_open(&key, &nonce64(nonce), &body, &header).unwrap(),
+                    [expected, &[0,0,0,2,kind,9]].concat());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wireless_box_idr_never_mixes_old_parameters_with_a_changed_source() {
+        let mut f = crate::screen_resource::tests::Fixture::new(crate::modes::Modes::initial()).await;
+        let (mut sender, mut peer, key) = open_main_screen(&mut f, "wireless_carplay_box").await;
+        sender.send_video_annexb(&[0,0,1,0x67,0x42,0,31, 0,0,1,0x68,1, 0,0,1,0x65,2], 1000).await.unwrap();
+        record(&mut peer, OP_CONFIG).await;
+        record(&mut peer, OP_FRAME).await;
+        sender.send_video_annexb(&[0,0,1,0x67,0x42,0,32, 0,0,1,0x65,3], 2000).await.unwrap();
+        sender.send_video_annexb(&[0,0,1,0x65,4], 3000).await.unwrap();
+        assert_eq!(sender.frames_sent(), 1);
+
+        // Keep the access unit delimiter first, one pair before SEI, and both slices in order.
+        sender.send_video_annexb(&[0,0,1,9,16, 0,0,1,0x67,0x42,0,32, 0,0,1,0x68,5,
+            0,0,1,6,6, 0,0,1,0x65,7, 0,0,1,0x65,8], 4000).await.unwrap();
+        let (_, config) = record(&mut peer, OP_CONFIG).await;
+        assert_eq!(config, [1,0x42,0,32,255,225,0,4,0x67,0x42,0,32,1,0,2,0x68,5]);
+        let (header, body) = record(&mut peer, OP_FRAME).await;
+        assert_eq!(crate::crypto::chacha_open(&key, &nonce64(1), &body, &header).unwrap(),
+            [0,0,0,2,9,16, 0,0,0,4,0x67,0x42,0,32, 0,0,0,2,0x68,5,
+             0,0,0,2,6,6, 0,0,0,2,0x65,7, 0,0,0,2,0x65,8]);
+        sender.reset_source();
+        sender.send_video_annexb(&[0,0,1,0x65,9], 5000).await.unwrap();
+        assert_eq!(sender.frames_sent(), 2);
+    }
+
+    #[tokio::test]
+    async fn m2pro_initial_idle_return_retries_only_the_unanswered_inherited_reset_once() {
+        use crate::screen_resource::tests::{m2pro_modes, m2pro_release};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        let pipeline = Arc::new(parking_lot::Mutex::new(crate::pipeline::Pipeline::new()));
+        pipeline.lock().control_trace_id = Some(72);
+        pipeline.lock().screen_source = Some(std::sync::Weak::new());
+        let mut sender = ScreenSender::new(client.into_split().1, ScreenCipher::ChaCha([7; 32]), 1024, 522, false);
+        sender.attach_diagnostics(pipeline.clone(), 47);
+        sender.activate_keyframe_trace();
+        let modes = Arc::new(parking_lot::Mutex::new(m2pro_modes(true)));
+        sender.set_resource_grant(modes.clone(), 0, true);
+        let trace = pipeline.lock().keyframe_trace.upgrade().unwrap();
+        let grant = {
+            let mut m = modes.lock();
+            assert!(m.begin_main_setup(0));
+            assert!(m.accept_m2pro_keyframe_request(std::time::Instant::now()));
+            let fallback = trace.m2pro_start_token();
+            assert_eq!(fallback.try_prefix(&mut || Ok(1)).unwrap().unwrap(), 1);
+            m2pro_release(&mut m, &[1]);
+            assert!(m2pro_screen_returned(&pipeline, &mut m));
+            trace.m2pro_start_token()
+        };
+        assert!(request_return_sync(&pipeline, 72, "forceKeyFrame", Some(&grant)));
+        assert!(!grant.valid());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        sender.maybe_send_keep_alive().await.unwrap();
+        assert_eq!(grant.try_prefix(&mut || Ok(1)).unwrap().unwrap(), 1);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        sender.maybe_send_keep_alive().await.unwrap();
+        assert!(request_return_sync(&pipeline, 72, "forceKeyFrame", Some(&grant)));
+        assert!(grant.try_prefix(&mut || panic!("repeating idle retry or late ACK")).is_none());
+    }
+
+    #[tokio::test]
+    async fn m2pro_initial_untake_between_idr_prefix_and_completion_does_not_restart_sync() {
+        use crate::screen_resource::tests::{m2pro_modes, m2pro_release};
+        for started in [false, true] {
+            let mut modes = m2pro_modes(true);
+            assert!(modes.begin_main_setup(0));
+            let now = std::time::Instant::now();
+            assert!(modes.defer_m2pro_video(now));
+            assert!(modes.resume_m2pro_video(now));
+            let pipeline = parking_lot::Mutex::new(crate::pipeline::Pipeline::new());
+            let trace = Arc::new(keyframe::Trace::new(1, Some(2), 3));
+            pipeline.lock().keyframe_trace = Arc::downgrade(&trace);
+            let token = trace.m2pro_start_token();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (_reader, _) = listener.accept().await.unwrap();
+            socket.writable().await.unwrap();
+            let result = trace.try_prefix(None, Some(&token), &mut || {
+                if started { socket.try_write(&[0]) } else { Err(std::io::ErrorKind::WouldBlock.into()) }
+            }).unwrap();
+            assert_eq!(result.ok(), started.then_some(1));
+            m2pro_release(&mut modes, &[1]);
+            assert_eq!(m2pro_screen_returned(&pipeline, &mut modes), !started);
+            assert_eq!(modes.m2pro_return.is_some(), !started);
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_screen_reset_expires_at_live_picture_prefix_not_config_or_replay() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let pipeline = Arc::new(parking_lot::Mutex::new(crate::pipeline::Pipeline::new()));
+        pipeline.lock().control_trace_id = Some(72);
+        let mut sender = ScreenSender::new(client.into_split().1, ScreenCipher::ChaCha([7; 32]), 1024, 522, false);
+        sender.attach_diagnostics(pipeline.clone(), 47);
+        sender.activate_keyframe_trace();
+        let trace = pipeline.lock().keyframe_trace.upgrade().unwrap();
+        let keyframe::SyncAction::Ordinary(reset) = trace.return_sync("forceKeyFrame", None) else { panic!() };
+        let idr = [0,0,1,0x67,0x42,0,0x1f, 0,0,1,0x68,1, 0,0,1,0x65,2];
+        let writes = AtomicUsize::new(0);
+        let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+            let result = write();
+            if matches!(result, Ok(n) if n > 0) {
+                // Observe immediately after try_write, before the sender runs its completion.
+                match writes.fetch_add(1, Ordering::Relaxed) {
+                    0 | 1 => assert!(reset.valid()),
+                    2 => {
+                        assert!(reset.try_prefix(&mut || panic!("late RESET")).is_none());
+                        assert!(matches!(trace.return_sync("forceKeyFrame", None), keyframe::SyncAction::Suppress));
+                    }
+                    _ => panic!("unexpected extra record"),
+                }
+            }
+            Some(result)
+        };
+        assert!(sender.send_external_video_while(&idr, 1000, FrameOrigin::Cached, &check).await.unwrap());
+        assert!(sender.send_external_video_while(&[0x65, 3], 2000, FrameOrigin::Live, &check).await.unwrap());
+        assert_eq!(writes.load(Ordering::Relaxed), 3);
+        record(&mut peer, OP_CONFIG).await;
+        record(&mut peer, OP_FRAME).await;
+        record(&mut peer, OP_FRAME).await;
+        assert_eq!(sender.connection_id(), Some(47));
+        assert!(matches!(trace.return_sync("forceKeyFrame", None), keyframe::SyncAction::Ordinary(_)));
+    }
+
+    #[tokio::test]
+    async fn retained_main_return_replays_config_once_then_only_a_new_live_picture() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let pipeline = Arc::new(parking_lot::Mutex::new(crate::pipeline::Pipeline::new()));
+        pipeline.lock().control_trace_id = Some(72);
+        let mut sender = ScreenSender::new(client.into_split().1, ScreenCipher::ChaCha([7; 32]), 1024, 522, false);
+        sender.attach_diagnostics(pipeline.clone(), 47);
+        sender.activate_keyframe_trace();
+        let first = [0,0,1,0x67,0x42,0,0x1f, 0,0,1,0x68,1, 0,0,1,0x65,2];
+        sender.send_video_annexb(&first, 1000).await.unwrap();
+        let config = record(&mut peer, OP_CONFIG).await;
+        record(&mut peer, OP_FRAME).await;
+        let trace = pipeline.lock().keyframe_trace.upgrade().unwrap();
+        // A complete Take/Untake between frames, followed by repeated requestUI.
+        assert!(pipeline.lock().main_video_connection.is_some());
+        retained_screen_changed(&pipeline, 72, false, 1);
+        assert!(pipeline.lock().main_video_connection.is_none());
+        assert!(!observe_request_ui(&pipeline, 72, false, false, None));
+        retained_screen_changed(&pipeline, 72, true, 2);
+        let old_ack = trace.reset_token();
+        sender.publish_main_video_ready(true); // earlier write completed late
+        assert!(pipeline.lock().main_video_connection.is_none());
+        let since = trace.pending_return().unwrap().since;
+        assert!(request_return_sync(&pipeline, 72, "screen_return", None));
+        assert!(!observe_request_ui(&pipeline, 72, false, false, None));
+        sender.send_main_video(&first, 1100, FrameOrigin::Live, Some(since - Duration::from_millis(1)), None).await.unwrap();
+        sender.send_video_annexb_from(&first, 1200, FrameOrigin::Cached).await.unwrap();
+        sender.send_video_annexb(&[0x41, 9], 2000).await.unwrap();
+        assert_eq!(sender.frames_sent(), 1);
+        assert_eq!(trace.pending_with_reason("screen_return"), 1);
+        assert_eq!(trace.pending_with_reason("requestUI"), 0);
+        assert_eq!(trace.pending_with_reason("await_config_idr"), 0);
+        sender.observe_source_sync(&[0x65, 3], 3000, VideoCodec::H264, FrameOrigin::Live, None);
+        sender.send_video_annexb(&[0x65, 3], 3000).await.unwrap();
+        assert_eq!(record(&mut peer, OP_CONFIG).await, config);
+        let (header, cipher) = record(&mut peer, OP_FRAME).await;
+        let plain = crate::crypto::chacha_open(&[7;32], &nonce64(1), &cipher, &header).unwrap();
+        assert_eq!(plain, [0,0,0,2,0x65,3]);
+        assert!(trace.pending_return().is_none());
+        assert_eq!(pipeline.lock().main_video_connection.as_ref().unwrap().id, 47);
+        assert!(!observe_request_ui(&pipeline, 72, false, false, None));
+        sender.send_video_annexb(&[0x41, 4], 4000).await.unwrap();
+        record(&mut peer, OP_FRAME).await;
+        // A new grant supersedes the debounce even before the next requestUI.
+        retained_screen_changed(&pipeline, 72, false, 3);
+        retained_screen_changed(&pipeline, 72, true, 4);
+        let next = trace.pending_return().unwrap();
+        assert!(request_return_sync(&pipeline, 72, "screen_return", Some(&old_ack)));
+        assert!(!observe_request_ui(&pipeline, 72, false, false, Some(&old_ack)));
+        assert_eq!(trace.pending_with_reason("screen_return"), 0);
+        let current = trace.reset_token();
+        assert!(request_return_sync(&pipeline, 72, "screen_return", Some(&current)));
+        assert_eq!(trace.pending_with_reason("screen_return"), 1);
+        sender.send_main_video(&first, 4500, FrameOrigin::Live, Some(since), None).await.unwrap();
+        assert_eq!(sender.frames_sent(), 3);
+        let changed = [0,0,1,0x67,0x42,0,0x20, 0,0,1,0x68,2, 0,0,1,0x65,5];
+        sender.send_video_annexb(&changed, 5000).await.unwrap();
+        assert_eq!(record(&mut peer, OP_CONFIG).await.1, build_avcc(&[0x67,0x42,0,0x20], &[0x68,2]));
+        record(&mut peer, OP_FRAME).await;
+        assert!(!current.valid());
+        // A previous encoder output can be delayed even past the first new IDR.
+        sender.send_main_video(&first, 4600, FrameOrigin::Live, Some(next.since - Duration::from_millis(1)), None).await.unwrap();
+        sender.send_video_annexb_from(&first, 4700, FrameOrigin::Cached).await.unwrap();
+        assert_eq!(sender.connection_id(), Some(47));
+        assert_eq!(sender.frame_counter, 4);
+        sender.send_video_annexb(&[0x41, 6], 6000).await.unwrap();
+        record(&mut peer, OP_FRAME).await;
+        assert_eq!(sender.frame_counter, 5);
+    }
+
     #[tokio::test]
     async fn lincoln_and_m2pro_request_ui_replay_config_before_bare_idr_on_same_encrypted_stream() {
-        async fn record(peer: &mut tokio::net::TcpStream, op: u8) -> ([u8; HEADER_LEN], Vec<u8>) {
-            tokio::time::timeout(Duration::from_secs(1), async {
-                let mut header = [0; HEADER_LEN];
-                peer.read_exact(&mut header).await.unwrap();
-                assert_eq!(header[4], op);
-                let mut data = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
-                peer.read_exact(&mut data).await.unwrap();
-                (header, data)
-            }).await.unwrap()
-        }
         for (lincoln, m2pro) in [(false, false), (true, false), (false, true)] {
             let replay = lincoln || m2pro;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1185,14 +1685,14 @@ mod tests {
             if m2pro {
                 // A request between a separate VideoConfig and its IDR belongs to
                 // the same recovery, even after the sender consumed the request.
-                assert!(observe_request_ui(&pipeline, 72, false, false));
+                assert!(observe_request_ui(&pipeline, 72, false, false, None));
                 let newer = [0,0,1,0x67,0x42,0,0x20, 0,0,1,0x68,2];
                 sender.send_video_annexb(&newer, 1100).await.unwrap();
                 record(&mut peer, OP_CONFIG).await;
-                assert!(!observe_request_ui(&pipeline, 72, false, false));
+                assert!(!observe_request_ui(&pipeline, 72, false, false, None));
                 sender.send_video_annexb(&[0x65, 1], 1200).await.unwrap();
                 record(&mut peer, OP_FRAME).await;
-                assert!(!observe_request_ui(&pipeline, 72, false, false));
+                assert!(!observe_request_ui(&pipeline, 72, false, false, None));
                 sender.send_video_annexb(&[0x65, 2], 1300).await.unwrap();
                 record(&mut peer, OP_FRAME).await;
                 assert_eq!(sender.connection_id(), Some(47));
@@ -1205,12 +1705,12 @@ mod tests {
                 assert_eq!(record(&mut peer, OP_CONFIG).await, config);
                 record(&mut peer, OP_FRAME).await;
             }
-            observe_request_ui(&pipeline, 71, lincoln, false);
+            observe_request_ui(&pipeline, 71, lincoln, false, None);
             observe_receiver_keyframe_request(&pipeline, 72, "forceKeyFrame");
             sender.send_video_annexb(&first, 2000).await.unwrap();
             record(&mut peer, OP_FRAME).await;
-            observe_request_ui(&pipeline, 72, lincoln, false);
-            observe_request_ui(&pipeline, 72, lincoln, false);
+            observe_request_ui(&pipeline, 72, lincoln, false, None);
+            observe_request_ui(&pipeline, 72, lincoln, false, None);
             sender.send_video_annexb(&[0x41, 9], 3000).await.unwrap();
             sender.send_video_annexb(&[0x65, 3], 4000).await.unwrap();
             if replay {
@@ -1226,7 +1726,7 @@ mod tests {
             sender.send_video_annexb(&first, 5000).await.unwrap();
             record(&mut peer, OP_FRAME).await;
             // An in-band format change must replace, not follow, the saved config.
-            observe_request_ui(&pipeline, 72, lincoln, false);
+            observe_request_ui(&pipeline, 72, lincoln, false, None);
             let changed = [0,0,1,0x67,0x42,0,0x20, 0,0,1,0x68,2, 0,0,1,0x65,4];
             sender.send_video_annexb(&changed, 6000).await.unwrap();
             assert_eq!(record(&mut peer, OP_CONFIG).await.1, build_avcc(&[0x67,0x42,0,0x20], &[0x68,2]));
@@ -1237,7 +1737,7 @@ mod tests {
                     tokio::time::advance(Duration::from_secs(2)).await;
                     tokio::time::resume();
                 }
-                observe_request_ui(&pipeline, 72, lincoln, false);
+                observe_request_ui(&pipeline, 72, lincoln, false, None);
                 sender.send_video_annexb(&[0,0,1,0x67,0x42,0,0x21, 0,0,1,0x65,5], 7000).await.unwrap();
                 assert_eq!(sender.frames_sent(), if m2pro { 8 } else { 5 }, "new SPS alone cannot reuse the previous parameter sets");
                 sender.send_video_annexb(&first, 8000).await.unwrap();
@@ -1325,6 +1825,40 @@ mod tests {
         assert!(sender.instrument_idr_gap_ms.is_some());
         drop(sender);
         assert!(pipeline.lock().instrument_video.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn take_during_tcp_backpressure_rejects_previous_grant_before_first_byte() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let pipeline = Arc::new(parking_lot::Mutex::new(crate::pipeline::Pipeline::new()));
+        pipeline.lock().control_trace_id = Some(72);
+        let mut sender = ScreenSender::new(client.into_split().1,
+            ScreenCipher::AesCtr(Aes128CtrStream::new(&[7;16], &[0;16])), 1024, 522, false);
+        sender.attach_diagnostics(pipeline.clone(), 47);
+        sender.activate_keyframe_trace();
+        let idr = [0,0,1,0x67,0x42,0,0x1f, 0,0,1,0x68,1, 0,0,1,0x65,2];
+        retained_screen_changed(&pipeline, 72, false, 1);
+        retained_screen_changed(&pipeline, 72, true, 2);
+        let calls = AtomicUsize::new(0);
+        let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                retained_screen_changed(&pipeline, 72, false, 3);
+                retained_screen_changed(&pipeline, 72, true, 4);
+                Some(Err(std::io::ErrorKind::WouldBlock.into()))
+            } else { Some(write()) }
+        };
+        assert!(!sender.send_external_video_while(&idr, 1000, FrameOrigin::Live, &check).await.unwrap());
+        let first_config = record(&mut peer, OP_CONFIG).await;
+        assert_eq!(sender.frame_counter, 0);
+        sender.send_video_annexb(&[0x65, 3], 2000).await.unwrap();
+        assert_eq!(record(&mut peer, OP_CONFIG).await, first_config);
+        let (_, mut picture) = record(&mut peer, OP_FRAME).await;
+        Aes128CtrStream::new(&[7;16], &[0;16]).apply_keystream(&mut picture);
+        assert_eq!(picture, [0,0,0,2,0x65,3]);
+        assert_eq!(sender.connection_id(), Some(47));
     }
 
     #[tokio::test]

@@ -14,8 +14,8 @@
 | bmw_id6 | false | 定向兜底一次 | 等待入站；仅对已选中且已蓝牙配对、当前 SDP 声明 iAP2 的车机主动拨号。音频和屏幕就绪后激活会话 |
 | bmw_id9 | false | true | true | 支持 IPv6，主屏、HID、视频 TCP 在 RECORD 前就绪 |
 | generic | true | true | false | 优先通过 mDNS 找端点，找不到时尝试 7000 端口 |
-| wireless_carplay_box | false | true | true | [#340](https://github.com/fw867/hypercar/issues/340) 无线转接盒，待实测。精简会话 SETUP，使用 H.264 和实时音频。按本轮主屏和 HID 声明初始化触摸，视频 TCP 建立后再发 RECORD。 |
-| motorcycle_generic | false | false | true | 沿用 BMW 连接流程，默认跳过 `disableBluetooth`。已核实的 M2PRO 在主屏首帧写入后尝试一次蓝牙交接，收到主屏 `requestUI` 时在原 type 110 上补发 VideoConfig 和 IDR。CarWith 关闭 AirPlay 音频时优先保留手机蓝牙耳机原生播放，回放 PCM 前检查 AudioTrack 实际输出设备。 |
+| wireless_carplay_box | false | true | true | [#340](https://github.com/fw867/hypercar/issues/340) 无线转接盒。精简会话 SETUP，使用 H.264 和实时音频。按本轮主屏和 HID 声明初始化触摸，视频 TCP 建立后再发 RECORD。黑屏对照仅在主屏 H.264 IDR 内附加一组与 VideoConfig 一致的 SPS/PPS，保留单调时间戳，待实车验证。 |
+| motorcycle_generic | false | false | true | 沿用 BMW 连接流程，默认跳过 `disableBluetooth`。仅已核实的 M2PRO 在车机初始独占主屏、禁止接管和借用时，等主屏 `forceKeyFrame` 和 type 110 连接都就绪后先交接蓝牙。最多等 300 ms 归还，超时放行临时视频。其它初始授权顺序保留首帧后交接，每轮最多发送一次。CarWith 关闭 AirPlay 音频时优先保留手机蓝牙耳机原生播放，回放 PCM 前检查 AudioTrack 实际输出设备。 |
 | winplay | false | true | false | 校验 deviceID，优先使用 mDNS 公告端口 |
 | audi_mib3 | true | true | false | mDNS 优先，兼容晚到的端点 |
 | volkswagen_mib | false | true | true | 在当前目标 Wi-Fi 广播，等待本轮 ctrl 邀请 |

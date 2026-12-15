@@ -23,6 +23,29 @@ class ReceiverKeyRecoveryTest {
         wifiSecurityType = 2, legacyWifiConfiguration = true)
     private val recovery = ReceiverKeyRecovery(peer, endpoint)
 
+    @Test fun liveWifiAloneCannotSpendThePairingRetryOnACachedSocket() {
+        source.confirmMfi(key)
+        val attempt = PairingRecoveryAttempt(peer, null, source)
+        val gate = checkNotNull(attempt.gate(true, 42, peer, endpoint))
+        val socket = AirplayTarget("192.168.1.20", 7000)
+        val cached = AirplayHandoff(fromCache = true, discoveryNetwork = null)
+        assertTrue(cached.requiresLiveWifi)
+        assertFalse(allow(gate, route = cached.confirmsDiscovery(socket, 12L)))
+
+        // The redirected cache dial reuses the WLAN, but the new port came from iAP2.
+        val redial = AirplayHandoff(fromCache = true, discoveryNetwork = 12L)
+        val bound = socket.copy(port = 7100, verifiedNetworkHandle = 12L)
+        assertTrue(redial.requiresLiveWifi)
+        assertFalse(allow(gate, route = redial.confirmsDiscovery(bound, 12L)))
+
+        val discovered = AirplayHandoff(fromCache = false, discoveryNetwork = 12L)
+        assertTrue(discovered.requiresLiveWifi)
+        assertFalse(allow(gate, route = discovered.confirmsDiscovery(socket, 13L)))
+        assertFalse(allow(gate, route = discovered.confirmsDiscovery(bound.copy(verifiedNetworkHandle = 13L), 12L)))
+        assertTrue(allow(gate, route = discovered.confirmsDiscovery(bound, 12L)))
+        assertFalse(allow(gate))
+    }
+
     @Test fun bluetoothRecoveryRequiresExactLiveRouteAndFreshAuthenticationForCommit() {
         val route = endpoint.copy(legacyWifiConfiguration = false, matchesLive5703 = true,
             deviceIdentifier = "aa:bb:cc:dd:ee:1",

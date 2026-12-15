@@ -12,6 +12,7 @@ pub struct Unit {
     pub data: Vec<u8>,
     pub codec: VideoCodec,
     pub origin: FrameOrigin,
+    pub queued_at: Option<tokio::time::Instant>,
     pub transcoded: bool,
     pub viewport_content: Option<Rect>,
 }
@@ -33,6 +34,18 @@ enum HevcFallback {
     Unavailable,
     AfterAvcStartupFailure,
     Selected,
+}
+
+struct ScreenReturn {
+    connection: u64,
+    grant: u64,
+    phase: ReturnPhase,
+}
+
+enum ReturnPhase {
+    AwaitSource { requested: tokio::time::Instant },
+    AwaitEncoder { first_pts: u64, queued_at: tokio::time::Instant, retry: Option<tokio::time::Instant> },
+    Ready,
 }
 
 pub struct Router {
@@ -57,7 +70,8 @@ pub struct Router {
     sps:Vec<u8>,pps:Vec<u8>,waiting:bool, submitted:u64,produced:u64,
     // The hardware codec drains asynchronously, may skip pictures, and preserves PTS via EGL.
     // Keep this diagnostic history bounded even if the encoder stops producing output.
-    origins: VecDeque<(u64, FrameOrigin)>,
+    origins: VecDeque<(u64, FrameOrigin, Option<tokio::time::Instant>)>,
+    return_sync: Option<ScreenReturn>,
     progress:std::time::Instant,
     last_input:std::time::Instant,
 }
@@ -72,7 +86,7 @@ impl Router {
             viewport_content: None, composed_output_pts: None, composed_output_needs_sync: false,
             source_canvas: None, fit_oversize_display: false,
             input_codec: None, output_size: None, target: None,
-            vps: Vec::new(), sps: Vec::new(), pps: Vec::new(), origins: VecDeque::new(),
+            vps: Vec::new(), sps: Vec::new(), pps: Vec::new(), origins: VecDeque::new(), return_sync: None,
             active: None, failed: false,
             hevc_fallback: HevcFallback::Unavailable,
             submitted: 0, produced: 0,
@@ -190,6 +204,7 @@ impl Router {
     }
     pub fn pause(&mut self) {
         self.active = None;
+        self.return_sync = None;
         self.output_size = None;
         self.viewport_content = None;
         self.composed_output_pts = None;
@@ -242,6 +257,26 @@ impl Router {
         false
     }
 
+    fn sync_on_return(&mut self, connection: u64, grant: u64) {
+        // An established passthrough sends deltas to ScreenSender, which retries
+        // itself. Both a cold route and a running decoder can withhold them here.
+        if self.active.is_none() && (!self.waiting || self.viewport_failed()) { return; }
+        if self.return_sync.as_ref().is_some_and(|r| r.connection == connection && r.grant == grant) { return; }
+        self.return_sync = Some(ScreenReturn {
+            connection, grant, phase: ReturnPhase::AwaitSource { requested: tokio::time::Instant::now() },
+        });
+    }
+
+    // The return event requests the first source IDR. While we withhold deltas
+    // from the decoder, ScreenSender can't see them to run its usual retry.
+    pub fn take_return_retry(&mut self) -> Option<u64> {
+        let recovery = self.return_sync.as_mut()?;
+        let ReturnPhase::AwaitSource { requested } = &mut recovery.phase else { return None; };
+        if requested.elapsed() < std::time::Duration::from_secs(1) { return None; }
+        *requested = tokio::time::Instant::now();
+        Some(recovery.grant)
+    }
+
     pub fn poll(&mut self)->Vec<Unit> {
         let Some(codec)=self.active.as_mut() else {return vec![];};
         match codec.drain() {
@@ -276,11 +311,43 @@ impl Router {
                 }
                 for unit in &mut out {
                     unit.transcoded = true;
-                    let mut origins = self.origins.iter().filter(|(pts, _)| *pts == unit.pts).map(|(_, origin)| *origin);
-                    unit.origin = match origins.next() {
-                        Some(first) if origins.all(|other| other == first) => first,
+                    // Keep the oldest match for repeated PTS. A late encoder callback
+                    // must never make a pre-return frame look newly captured.
+                    let mut origins = self.origins.iter().filter(|(pts, ..)| *pts == unit.pts);
+                    let first = origins.next();
+                    unit.queued_at = first.and_then(|entry| entry.2);
+                    unit.origin = match first {
+                        Some((_, origin, _)) if origins.all(|other| other.1 == *origin) => *origin,
                         _ => FrameOrigin::Unknown,
                     };
+                }
+                if let Some(recovery) = &mut self.return_sync {
+                    match &mut recovery.phase {
+                        ReturnPhase::AwaitSource { .. } => out.clear(),
+                        ReturnPhase::AwaitEncoder { first_pts, queued_at, retry } => {
+                            // A queued pre-return picture can consume the encoder's
+                            // one-shot sync request. Never release it or its deltas.
+                            let mut missed_sync = false;
+                            let mut ready = false;
+                            out.retain(|unit| {
+                                let current = unit.origin == FrameOrigin::Live && unit.pts >= *first_pts
+                                    && unit.queued_at.is_some_and(|at| at >= *queued_at);
+                                if ready { return current; }
+                                let sync = crate::screen::keyframe::sync_frame(unit.codec,
+                                    &crate::screen::annexb_nals(&unit.data)).is_some();
+                                ready = current && sync;
+                                missed_sync |= current || sync;
+                                ready
+                            });
+                            if ready {
+                                recovery.phase = ReturnPhase::Ready;
+                            } else if missed_sync && retry.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1)) {
+                                codec.request_output_sync();
+                                *retry = Some(tokio::time::Instant::now());
+                            }
+                        }
+                        ReturnPhase::Ready => {}
+                    }
                 }
                 if produced > 0 {self.produced+=produced;self.progress=std::time::Instant::now();}
                 // GPU pacing may intentionally omit decoded pictures. Silence after successful
@@ -291,13 +358,19 @@ impl Router {
         }
     }
 
+    #[cfg(test)]
     pub fn input(&mut self, hevc_allowed:bool, pts:u64,data:Vec<u8>,codec:VideoCodec,origin:FrameOrigin)->Vec<Unit> {
+        self.input_at(hevc_allowed, pts, data, codec, origin, Some(tokio::time::Instant::now()), None)
+    }
+
+    pub fn input_at(&mut self, hevc_allowed:bool, pts:u64,data:Vec<u8>,codec:VideoCodec,origin:FrameOrigin,
+        queued_at: Option<tokio::time::Instant>, returning: Option<(u64, u64)>)->Vec<Unit> {
         let pts = if pts == 0 { crate::timing::monotonic_nanos() / 1_000 } else { pts };
         // Keep an unsupported HEVC source tagged for ScreenSender's explicit session rejection.
         if !self.enabled || (self.viewport_projection.is_none() && !hevc_allowed &&
             (codec == VideoCodec::Hevc || (self.target.is_none() && self.display_max_fps.is_none()))) {
             if self.input_codec.is_some() { self.reset(); }
-            return vec![Unit { pts, data, codec, origin, transcoded: false, viewport_content: None }];
+            return vec![Unit { pts, data, codec, origin, queued_at, transcoded: false, viewport_content: None }];
         }
         if self.input_codec != Some(codec) {
             self.reset();
@@ -327,6 +400,8 @@ impl Router {
         }
         let target_fps = self.target_fps();
         if changed { self.pause(); }
+        // Start the retry clock even when we have no IDR to open the codec yet.
+        if let Some((connection, grant)) = returning { self.sync_on_return(connection, grant); }
         let mut configured = Vec::new();
         if self.waiting {
             if !idr || self.sps.is_empty() || self.pps.is_empty() ||
@@ -394,10 +469,18 @@ impl Router {
         }
         if self.viewport_projection.is_some() && self.viewport_content.is_none() { return vec![]; }
         if let Some(c)=self.active.as_mut() {
+            if let Some(recovery) = self.return_sync.as_mut().filter(|r| matches!(r.phase, ReturnPhase::AwaitSource { .. })) {
+                let Some(queued_at) = queued_at else { return vec![]; };
+                if !idr || !matches!(crate::screen::recovery_access_unit(codec, &data, origin),
+                    crate::screen::RecoveryAccessUnit::Sync) { return vec![]; }
+                // A source IDR can still be encoded as a delta after composition.
+                c.request_output_sync();
+                recovery.phase = ReturnPhase::AwaitEncoder { first_pts: pts, queued_at, retry: None };
+            }
             // Codec-specific data was supplied at decoder configuration time.
             match c.queue(&data,pts) {Ok(())=>{
                 if self.origins.len() == 256 { self.origins.pop_front(); }
-                self.origins.push_back((pts, origin));
+                self.origins.push_back((pts, origin, queued_at));
                 // Idle pages may resume after arbitrarily long silence. Give the asynchronous
                 // codec a fresh output deadline instead of treating the old idle time as a stall.
                 if self.produced>0 && self.last_input.elapsed()>=std::time::Duration::from_millis(500) {self.progress=std::time::Instant::now();}
@@ -408,13 +491,16 @@ impl Router {
         }
         if self.waiting {
             if !idr {return vec![];}
+            // The first decodable picture selected passthrough. Only the
+            // sender can tell whether this IDR was written on the current grant.
+            self.return_sync = None;
             self.waiting=false;
-            if has_vps && has_sps && has_pps { return vec![Unit{pts,data,codec,origin,transcoded:false,viewport_content:self.viewport_content}]; }
+            if has_vps && has_sps && has_pps { return vec![Unit{pts,data,codec,origin,queued_at,transcoded:false,viewport_content:self.viewport_content}]; }
             if configured.is_empty() { configured = self.configuration(); }
             configured.extend(data);
-            return vec![Unit{pts,data:configured,codec,origin,transcoded:false,viewport_content:self.viewport_content}];
+            return vec![Unit{pts,data:configured,codec,origin,queued_at,transcoded:false,viewport_content:self.viewport_content}];
         }
-        vec![Unit{pts,data,codec,origin,transcoded:false,viewport_content:self.viewport_content}]
+        vec![Unit{pts,data,codec,origin,queued_at,transcoded:false,viewport_content:self.viewport_content}]
     }
 }
 
@@ -448,7 +534,7 @@ impl Codec for JavaCodec {
                 let rect = Rect { x: read(8), y: read(12), w: read(16), h: read(20) };
                 units.push(Unit {
                     pts: u64::from_le_bytes(bytes[..8].try_into().unwrap()), data: bytes[HEADER..].to_vec(),
-                    codec: self.output, origin: FrameOrigin::Unknown, transcoded: true,
+                    codec: self.output, origin: FrameOrigin::Unknown, queued_at: None, transcoded: true,
                     viewport_content: (rect.w > 0 && rect.h > 0).then_some(rect),
                 });
             }Ok(units)
@@ -473,6 +559,122 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
 #[cfg(test)] mod tests {
     use super::*;
     use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+    #[tokio::test(start_paused = true)]
+    async fn main_screen_return_waits_for_source_then_encoder_sync_without_restarting_hardware() {
+        #[derive(Default)]
+        struct Hardware { inputs: Vec<u64>, outputs: Vec<Unit>, requests: usize }
+        struct Active(Arc<parking_lot::Mutex<Hardware>>);
+        impl Codec for Active {
+            fn queue(&mut self, _: &[u8], pts: u64) -> io::Result<()> {
+                self.0.lock().inputs.push(pts);
+                Ok(())
+            }
+            fn drain(&mut self) -> io::Result<Vec<Unit>> { Ok(std::mem::take(&mut self.0.lock().outputs)) }
+            fn request_output_sync(&mut self) { self.0.lock().requests += 1; }
+        }
+        let hw = Arc::new(parking_lot::Mutex::new(Hardware::default()));
+        let mut handle = Some(Active(hw.clone()));
+        let mut router = Router::new(true, 30, Box::new(move |_, _, _, _, _, _, _| {
+            Ok(Box::new(handle.take().expect("must reuse the decoder and encoder")))
+        }));
+        router.set_target(Some((1280, 800)), None);
+        let input = |router: &mut Router, grant, pts, sync, origin| router.input_at(false, pts, avc(sync),
+            VideoCodec::H264, origin, Some(tokio::time::Instant::now()), Some((41, grant)));
+        let output = |pts, sync| Unit {
+            pts, codec: VideoCodec::H264, data: avc(sync), origin: FrameOrigin::Unknown,
+            queued_at: None, transcoded: true, viewport_content: None,
+        };
+        // The first grant opens hardware. Its first real IDR must count even
+        // when another source picture is queued before any output is ready.
+        assert!(input(&mut router, 1, 1, true, FrameOrigin::Live).is_empty());
+        assert!(input(&mut router, 1, 2, false, FrameOrigin::Live).is_empty());
+        assert_eq!(hw.lock().inputs, [1, 2]);
+        assert_eq!(hw.lock().requests, 1);
+        assert!(input(&mut router, 2, 4, false, FrameOrigin::Live).is_empty());
+        assert!(input(&mut router, 2, 5, true, FrameOrigin::Cached).is_empty());
+        hw.lock().outputs.push(output(1, true));
+        assert!(router.poll().is_empty());
+        assert_eq!(hw.lock().inputs, [1, 2]);
+        assert_eq!(hw.lock().requests, 1);
+        assert_eq!(router.take_return_retry(), None);
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert!(input(&mut router, 2, 5, false, FrameOrigin::Live).is_empty());
+        assert_eq!(router.take_return_retry(), Some(2));
+        assert_eq!(router.take_return_retry(), None);
+
+        assert!(input(&mut router, 2, 6, true, FrameOrigin::Live).is_empty());
+        assert_eq!(hw.lock().requests, 2);
+        // A pre-return callback consumed the first encoder request. Even a
+        // live delta produced from the new source IDR cannot start playback.
+        hw.lock().outputs.extend([output(2, true), output(6, false)]);
+        assert!(router.poll().is_empty());
+        assert_eq!(hw.lock().requests, 3);
+        hw.lock().outputs.push(output(7, true));
+        let resumed = input(&mut router, 2, 7, false, FrameOrigin::Live);
+        assert_eq!(resumed[0].pts, 7);
+        assert_eq!(hw.lock().inputs, [1, 2, 6, 7]);
+        assert_eq!(hw.lock().requests, 3);
+        assert!(input(&mut router, 4, 8, false, FrameOrigin::Live).is_empty());
+        assert!(input(&mut router, 4, 9, true, FrameOrigin::Live).is_empty());
+        assert_eq!(hw.lock().inputs, [1, 2, 6, 7, 9]);
+        assert_eq!(hw.lock().requests, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn main_screen_return_retries_before_first_idr_then_stops_for_passthrough() {
+        let (mut router, _) = router(true, false);
+        router.set_target(Some((1920, 1080)), None);
+        let input = |router: &mut Router, pts, data| router.input_at(false, pts, data,
+            VideoCodec::H264, FrameOrigin::Live, Some(tokio::time::Instant::now()), Some((41, 2)));
+        let delta = || vec![0, 0, 0, 1, 0x41, 0x80];
+        // The first RESET produced only deltas. Neither the sender nor a codec sees them.
+        assert!(input(&mut router, 1, delta()).is_empty());
+        tokio::time::advance(std::time::Duration::from_millis(999)).await;
+        assert!(input(&mut router, 2, delta()).is_empty());
+        assert_eq!(router.take_return_retry(), None);
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        assert!(input(&mut router, 3, delta()).is_empty());
+        assert_eq!(router.take_return_retry(), Some(2));
+        assert_eq!(router.take_return_retry(), None);
+
+        let first = input(&mut router, 4, avc(true));
+        assert_eq!(first[0].pts, 4);
+        assert!(!first[0].transcoded);
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert_eq!(input(&mut router, 5, delta())[0].pts, 5);
+        assert_eq!(router.take_return_retry(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn main_screen_return_cold_retry_tracks_the_current_connection_and_grant() {
+        let (mut router, _) = router(true, false);
+        router.set_target(Some((1280, 800)), None);
+        let delta = |router: &mut Router, transport| router.input_at(false, 1, avc(false),
+            VideoCodec::H264, FrameOrigin::Live, Some(tokio::time::Instant::now()), transport);
+        for transport in [None, Some((41, 1)), Some((42, 1)), Some((42, 2))] {
+            assert!(delta(&mut router, transport).is_empty());
+            assert_eq!(router.take_return_retry(), None);
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        }
+        assert!(delta(&mut router, Some((42, 2))).is_empty());
+        assert_eq!(router.take_return_retry(), Some(2));
+        router.pause();
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert_eq!(router.take_return_retry(), None);
+    }
+
+    #[test]
+    fn main_screen_return_leaves_passthrough_to_the_sender() {
+        let (mut router, opens) = router(true, false);
+        router.set_target(Some((1920, 1080)), None);
+        assert!(!router.input(false, 1, avc(true), VideoCodec::H264, FrameOrigin::Live)[0].transcoded);
+        let delta = router.input_at(false, 2, avc(false), VideoCodec::H264, FrameOrigin::Live,
+            Some(tokio::time::Instant::now()), Some((41, 2)));
+        assert_eq!(delta[0].pts, 2);
+        assert_eq!(opens.load(Ordering::Relaxed), 0);
+        assert!(router.return_sync.is_none());
+    }
+
     #[test]
     fn outback_codec_receives_the_whole_allowed_area_for_decoder_based_fit() {
         let projection = ViewportProjection { canvas: (1080, 1920), view: Rect { x: 0, y: 308, w: 1080, h: 1172 } };
@@ -500,7 +702,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
         let old = Rect { x: 251, y: 4, w: 2377, h: 836 };
         let picture = |pts, viewport_content, sync| Unit {
             pts, codec: VideoCodec::H264, data: avc(sync), origin: FrameOrigin::Live,
-            transcoded: true, viewport_content: Some(viewport_content),
+            queued_at: None, transcoded: true, viewport_content: Some(viewport_content),
         };
         let mut router = Router::new(true, 60, Box::new(|_, _, _, _, _, _, _| unreachable!()));
         router.set_viewport_projection(Some(ViewportProjection { canvas: (2880, 960), view }));
@@ -611,7 +813,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
     fn avc_with_sps(sps:&[u8],idr:bool)->Vec<u8> {let mut v=vec![0,0,0,1];v.extend(sps);v.extend([0,0,0,1,0x68,1,0,0,0,1,if idr{0x65}else{0x41},0x80]);v}
     struct Fake {output:VideoCodec,fail:bool,pending:Vec<Unit>}
     impl Codec for Fake {
-        fn queue(&mut self,_:&[u8],pts:u64)->io::Result<()> {if self.fail {return Err(io::Error::other("hardware failed"));}self.pending.push(Unit{pts,data:vec![],codec:self.output,origin:FrameOrigin::Unknown,transcoded:true,viewport_content:None});Ok(())}
+        fn queue(&mut self,_:&[u8],pts:u64)->io::Result<()> {if self.fail {return Err(io::Error::other("hardware failed"));}self.pending.push(Unit{pts,data:vec![],codec:self.output,origin:FrameOrigin::Unknown,queued_at:None,transcoded:true,viewport_content:None});Ok(())}
         fn drain(&mut self)->io::Result<Vec<Unit>> {Ok(std::mem::take(&mut self.pending))}
     }
     struct FakeViewport(Fake, Rect);
@@ -1014,7 +1216,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
         struct DelayedCodec(Vec<Unit>);
         impl Codec for DelayedCodec {
             fn queue(&mut self, _: &[u8], pts: u64) -> io::Result<()> {
-                self.0.push(Unit { pts, data: vec![], codec: VideoCodec::Hevc, origin: FrameOrigin::Unknown, transcoded: true, viewport_content: None });
+                self.0.push(Unit { pts, data: vec![], codec: VideoCodec::Hevc, origin: FrameOrigin::Unknown, queued_at: None, transcoded: true, viewport_content: None });
                 Ok(())
             }
             fn drain(&mut self) -> io::Result<Vec<Unit>> {
@@ -1023,10 +1225,12 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
         }
         let mut router = Router::new(true, 30, Box::new(|_, _, _, _, _, _, _| Ok(Box::new(DelayedCodec(vec![])))));
         assert!(router.input(true, 10, avc(true), VideoCodec::H264, FrameOrigin::Cached).is_empty());
-        let cached = router.input(true, 20, avc(false), VideoCodec::H264, FrameOrigin::Live);
+        let before_return = tokio::time::Instant::now() - std::time::Duration::from_millis(20);
+        let cached = router.input_at(true, 20, avc(false), VideoCodec::H264, FrameOrigin::Live, Some(before_return), None);
         assert_eq!((cached[0].pts, cached[0].origin), (10, FrameOrigin::Cached));
         let live = router.input(true, 30, avc(false), VideoCodec::H264, FrameOrigin::Live);
         assert_eq!((live[0].pts, live[0].origin), (20, FrameOrigin::Live));
+        assert_eq!(live[0].queued_at, Some(before_return));
         let ambiguous = router.input(true, 30, avc(false), VideoCodec::H264, FrameOrigin::Cached);
         assert_eq!(ambiguous[0].origin, FrameOrigin::Unknown);
     }

@@ -131,6 +131,8 @@ pub struct RtspMessage {
     pub(crate) response_order: u64,
     /// Ownership and configuration observed when the event reader accepted a HID report.
     pub(crate) hid_screen_grant: Option<HidScreenGrant>,
+    /// Sender and grant captured before a main-screen command's ACK.
+    pub(crate) screen_reset: Option<crate::screen::keyframe::ScreenReset>,
     /// Local recovery token, delivered only after the release response is written.
     pub(crate) main_audio_return: Option<ReceiverAudioReturn>,
     /// 应答："RTSP/1.0 200 OK"；请求："POST /command RTSP/1.0"。
@@ -223,7 +225,7 @@ fn parse_rtsp_messages_with<T>(buf: &mut Vec<u8>, mut collect: impl FnMut(RtspMe
         let message = RtspMessage {
             received_at: std::time::Instant::now(),
             response_order: 0,
-            hid_screen_grant: None,
+            hid_screen_grant: None, screen_reset: None,
             main_audio_return: None,
             first_line,
             headers,
@@ -2329,7 +2331,7 @@ mod ingress_metadata_tests {
             let message=RtspMessage {
                 received_at: std::time::Instant::now(),
                 response_order: 0,
-                hid_screen_grant: None,
+                hid_screen_grant: None, screen_reset: None,
                 main_audio_return: None,
                 first_line:"POST /command RTSP/1.0".into(),headers:HashMap::new(),
                 body:encode(&Value::dict(vec![("type",Value::str(kind)),("params",Value::dict(vec![
@@ -2344,7 +2346,7 @@ mod ingress_metadata_tests {
             assert!(!note.contains("PRIVATE"));
             assert!(!note.contains("scheme:"));
         }
-        let message=RtspMessage {received_at: std::time::Instant::now(),response_order:0,hid_screen_grant:None,main_audio_return:None,first_line:"POST /PRIVATE_URL?secret=PRIVATE RTSP/1.0".into(),headers:HashMap::new(),body:b"PRIVATE_BODY".to_vec()};
+        let message=RtspMessage {received_at: std::time::Instant::now(),response_order:0,hid_screen_grant:None, screen_reset: None,main_audio_return:None,first_line:"POST /PRIVATE_URL?secret=PRIVATE RTSP/1.0".into(),headers:HashMap::new(),body:b"PRIVATE_BODY".to_vec()};
         let note=inbound_command_metadata(&message);
         assert!(note.contains("target=other"));
         assert!(!note.contains("PRIVATE"));
@@ -2475,7 +2477,7 @@ mod tests {
             ("safeArea", rect(20, 650))]);
         let info = Value::dict(vec![("viewAreas", Value::array(vec![rect(0, 800), cropped]))]);
         let areas = ViewAreas::new(&info, 800, 480, Some("Main"), true, false);
-        let event = |uuid, index| RtspMessage { received_at: std::time::Instant::now(), response_order: 0, hid_screen_grant: None, main_audio_return: None, first_line: "POST /command RTSP/1.0".into(),
+        let event = |uuid, index| RtspMessage { received_at: std::time::Instant::now(), response_order: 0, hid_screen_grant: None, screen_reset: None, main_audio_return: None, first_line: "POST /command RTSP/1.0".into(),
             headers: HashMap::new(), body: encode(&Value::dict(vec![("type", Value::str("updateViewArea")),
                 ("params", Value::dict(vec![("uuid", Value::str(uuid)), ("viewAreaIndex", Value::int(index))]))])) };
         let layout = validate_inbound_command(&event("main", 1), Some(&areas), None).unwrap().unwrap();
