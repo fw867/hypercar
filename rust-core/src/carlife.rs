@@ -5,6 +5,7 @@
 //! CarWith DATA is port 9440. Do not mix generic CarLife assumptions with this path.
 
 pub(crate) mod navigation;
+mod media_info;
 mod session;
 mod protocol_selection;
 use protocol_selection::RoundEnd;

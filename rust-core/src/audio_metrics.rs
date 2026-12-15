@@ -27,7 +27,7 @@ struct Trace(Option<Sample>);
 
 impl Trace {
     fn observe(&mut self, target: Target, now: u64, body: &[u8]) -> Option<String> {
-        let state = bplist::parse(body).ok()?;
+        let state = bplist::parse_rtsp(body).ok()?;
         let key = target.clock.stream_id.to_string();
         let mut rows = state.as_dict()?.iter().filter(|(name, _)| name.as_str() == Some(&key));
         let row = &rows.next()?.1;

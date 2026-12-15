@@ -20,7 +20,7 @@ fn stats_for(body: &[u8], stream_id: u64, expected_type: i64, display: Option<uu
     let unavailable = |state| ReceiverStats { state, ..Default::default() };
     if body.is_empty() { return unavailable("empty_body"); }
     if body.len() > 65536 { return unavailable("body_over_64KiB"); }
-    let Ok(plist) = bplist::parse(body) else { return unavailable("invalid_plist"); };
+    let Ok(plist) = bplist::parse_rtsp(body) else { return unavailable("invalid_plist"); };
     let Some(stats) = plist.get("statsDictionary") else { return unavailable("missing_dictionary"); };
     let Some(rows) = stats.as_dict() else { return unavailable("invalid_dictionary"); };
     let mut matches = rows.iter().filter(|(key, _)| {

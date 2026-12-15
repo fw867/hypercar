@@ -1206,6 +1206,52 @@ class Id9BluetoothBootstrapTest {
         assertEquals(2, channel.sent.count { it.messageId == 0x4300 })
     }
 
+    @Test fun modernBluetoothGreetingsRespectThisReceiversListWithoutDroppingAvailability() {
+        // GM/Cinemo lists the four device updates but neither wireless status nor a transport identifier.
+        val gm = byteArrayOf(0x68, 1, 0x4c, 1, 0x4c, 4, 0x50, 1, 0x4e, 9, 0x4e, 10, 0x4e, 11, 0x4e, 12)
+        for ((declared, expected) in listOf(
+            gm to listOf(0xaa05, 0x4e0c, 0x4e0a, 0x4e0b, 0x4e09, 0x4300),
+            byteArrayOf(0x4e, 13, 0x4e, 9, 0x4e, 14) to listOf(0xaa05, 0x4e0d, 0x4e09, 0x4300, 0x4e0e),
+            byteArrayOf() to listOf(0xaa05, 0x4300),
+        )) {
+            val channel = Channel(extraReceiveIds = declared, model = "fixture", manufacturer = "Cinemo")
+            assertEquals("fixture-ap", bmwSession(channel, HeadUnitProfiles.GENERIC).run(10_000).ssid)
+            assertEquals(expected, channel.sent.map { it.messageId }.dropWhile { it != 0xaa05 })
+        }
+    }
+
+    @Test fun modernBluetoothUsesTheLatestValidDeclarationDuringAuthenticationAndEndpointWait() {
+        val channel = Channel(extraReceiveIds = byteArrayOf(0x4e, 9))
+        channel.onSend = { frame ->
+            if (frame.messageId == 0xaa02) {
+                val update = updatedIdentity(legacy = false, extraReceiveIds = byteArrayOf(0x4e, 12, 0x4e, 14))
+                val malformed = updatedIdentity(legacy = false, extraReceiveIds = byteArrayOf(0x4e, 9, 0))
+                channel.queue.addFirst(update + malformed)
+            }
+            if (frame.messageId == 0x4300) channel.queue.addFirst(updatedIdentity(legacy = false))
+        }
+        bmwSession(channel, HeadUnitProfiles.GENERIC).run(10_000)
+        assertEquals(listOf(0x4e0c, 0x4300), channel.sent.map { it.messageId }.filter { it in 0x4e09..0x4e0e || it == 0x4300 })
+    }
+
+    @Test fun incompleteOrMalformedModernIdentityKeepsBluetoothCompatibilityGreetings() {
+        val modern = Iap2Csm.u16(6, 0x4301)
+        val receives = Iap2Csm.u16(7, 0x4300)
+        for (body in listOf(modern, modern + Iap2Csm.u16(7, 0x4e09), modern + Iap2Csm.param(7, byteArrayOf()),
+            modern + receives + receives, modern + receives + byteArrayOf(0), modern + Iap2Csm.param(7, byteArrayOf(0x43, 0, 1)))) {
+            val channel = Channel()
+            channel.onSend = { frame ->
+                if (frame.messageId == 0x1d00) {
+                    channel.queue.clear()
+                    channel.queue += Iap2Csm.encode(0x1d01, body)
+                }
+            }
+            bmwSession(channel, HeadUnitProfiles.GENERIC).run(10_000)
+            assertEquals(listOf(0xaa05, 0x4e0d, 0x4e0c, 0x4e0a, 0x4e0b, 0x4e09, 0x4300, 0x4e0e),
+                channel.sent.map { it.messageId }.dropWhile { it != 0xaa05 })
+        }
+    }
+
     @Test fun id85NewWifiAlsoUsesTheBoxGreetingsBeforeAvailability() {
         val channel = Channel()
         Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.BMW_ID85,nanoTime={channel.time}, verifyAccessory = ::fixtureProof).run(10_000)
@@ -1402,6 +1448,23 @@ class Id9BluetoothBootstrapTest {
                 assertEquals(label, 1, channel.sent.count { it.messageId == 0x4e0d })
             }
         }
+    }
+
+    @Test fun eaGrantDuringAuthenticationStillFollowsUuidWhenTheGrantAlsoAddsModernWifi() {
+        val channel = Channel()
+        channel.onSend = {
+            when (it.messageId) {
+                0x1d00 -> {
+                    channel.queue.clear()
+                    channel.queue += eaIdentification()
+                }
+                0xaa02 -> channel.queue.addFirst(updatedIdentity(legacy = false, extraReceiveIds = byteArrayOf(0x4e, 13)))
+            }
+        }
+        bmwSession(channel, HeadUnitProfiles.GENERIC).run(15_000)
+        val sent = channel.sent.map { it.messageId }
+        assertEquals(listOf(0xaa05, 0x4e0c, 0x4e0d), sent.dropWhile { it != 0xaa05 }.take(3))
+        assertEquals(1, sent.count { it == 0x4e0d })
     }
 
     @Test fun eaGrantDoesNotCarryAcrossLinkResetAndNewLinkCanReportAgain() {

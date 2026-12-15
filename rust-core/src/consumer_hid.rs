@@ -11,6 +11,7 @@ struct Device {
     has_ids: bool,
     touch_reports: BTreeSet<u8>,
     touch_fields: BTreeMap<(u8, usize), TouchFields>,
+    touch_pads: BTreeMap<u8, TouchPad>,
     report_bits: HashMap<u8, usize>,
     call_control_reports: BTreeMap<u8, CallControlReport>,
     pressed: HashMap<u8, BTreeSet<u32>>,
@@ -81,6 +82,56 @@ impl TouchFields {
     }
 }
 
+// A Touch Pad uses its own coordinate system. Only accept an unambiguous
+// absolute contact and measure motion relative to the declared axis ranges.
+#[derive(Default)]
+struct TouchPad {
+    fields: TouchFields,
+    grant: (u64, u64),
+    origin: Option<(i64, i64)>,
+    dispatched: bool,
+}
+
+impl TouchPad {
+    fn contact(&self, body: &[u8]) -> Option<(bool, i64, i64)> {
+        if self.fields.ambiguous { return None; }
+        let down = self.fields.tip.or(self.fields.touch)?.read(body);
+        if !matches!(down, 0 | 1) { return None; }
+        let axis = |field: TouchField| {
+            let max = field.max?;
+            let v = field.read(body);
+            if max <= field.min || !(field.min..=max).contains(&v) { return None; }
+            // Normalize to the MBUX pad's 0..340 range, independent of video geometry.
+            Some((v - field.min) * 340 / (max - field.min))
+        };
+        Some((down == 1, axis(self.fields.x?)?, axis(self.fields.y?)?))
+    }
+
+    fn swipe(&mut self, body: Option<&[u8]>, grant: (u64, u64)) -> Option<u32> {
+        if self.grant != grant {
+            self.origin = None;
+            self.grant = grant;
+        }
+        let Some((down, x, y)) = body.and_then(|b| self.contact(b)) else {
+            self.origin = None;
+            return None;
+        };
+        let Some((x0, y0)) = self.origin else {
+            self.origin = down.then_some((x, y));
+            self.dispatched = false;
+            return None;
+        };
+        // Some receivers only send the origin and the final position on lift.
+        if !down { self.origin = None; }
+        let (dx, dy) = (x - x0, y - y0);
+        if self.dispatched || dx.abs().max(dy.abs()) < 40 { return None; }
+        self.dispatched = true;
+        Some(if dx.abs() > dy.abs() {
+            if dx < 0 { CONSOLE_LEFT } else { CONSOLE_RIGHT }
+        } else if dy < 0 { CONSOLE_UP } else { CONSOLE_DOWN })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TouchSample { pub pressed: bool, pub x: u32, pub y: u32 }
 
@@ -123,6 +174,7 @@ pub const PHONE_DROP: u32 = 0x000b_0026;
 pub fn is_phone_key(key: u32) -> bool { matches!(key, PHONE_HOOK | PHONE_DROP) }
 
 const MULTI_AXIS_CONTROLLER: u32 = 0x0001_0008;
+const TOUCH_PAD: u32 = 0x000d_0005;
 const MAX_ROTATION_STEPS: usize = 16;
 
 fn supported(u: u32) -> bool { matches!(u, 0xb0|0xb1|0xb3|0xb4|0xb5|0xb6|0xb7|0xb9|0xcd|0xcf) }
@@ -141,7 +193,20 @@ fn scan_hold_aggregates_devices_and_emits_release_only_after_last_source() {
     assert_eq!(hid.report(Some(&first), &[0xb4]), Some(vec![0xb4]));
     assert_eq!(hid.report(Some(&first), &[0xb5]), Some(vec![0xb5, 0x100b4]));
 }
-fn identity(v: &Value) -> Option<String> {
+pub(crate) const MAX_HID_DEVICES: usize = 32;
+
+pub(crate) fn device_lists(info: &Value) -> impl Iterator<Item = &[Value]> {
+    ["hidDevices", "hids", "hid"].into_iter()
+        .filter_map(move |key| info.get(key)?.as_array())
+        .map(|devices| &devices[..devices.len().min(MAX_HID_DEVICES)])
+}
+
+pub(crate) fn display_bindings(entry: &Value) -> impl Iterator<Item = &Value> {
+    entry.as_dict().into_iter().flatten()
+        .filter_map(|(key, value)| (key.as_str() == Some("displayUUID")).then_some(value))
+}
+
+pub(crate) fn identity(v: &Value) -> Option<String> {
     v.as_str().map(|s| s.trim().to_ascii_lowercase().trim_start_matches("0x").to_string())
         .or_else(|| v.as_int().filter(|n| *n>=0).map(|n| format!("{n:x}")))
 }
@@ -269,6 +334,135 @@ mod tests {
         0x30,0x15,0,0x26,0x66,0x0a,0x75,0x10,0x95,1,0x81,2,0x09,0x31,0x15,0,0x26,
         0x2c,3,0x75,0x10,0x95,1,0x81,2,0xc0,0xc0,
     ];
+
+    // MBUX steering wheel Touch Pad. The contact payload also looks like a legacy touch screen.
+    const MBUX_PAD: &[u8] = &[
+        5,13,9,5,0xa1,1,5,13,9,0x22,0xa1,2,5,13,9,0x33,0x15,0,0x25,1,0x75,1,0x95,1,0x81,2,
+        0x75,7,0x95,1,0x81,1,5,1,9,0x30,0x15,0,0x26,0x54,1,0x35,0,0x46,0x34,0,0x55,15,0x65,17,
+        0x75,16,0x95,1,0x81,2,9,0x31,0x15,0,0x26,0x54,1,0x35,0,0x46,0x34,0,0x55,15,0x65,17,
+        0x75,16,0x95,1,0x81,2,0xc0,0xc0,
+    ];
+
+    #[test]
+    fn touch_pad_swipe_emits_one_dominant_console_key_and_never_a_screen_contact() {
+        let pad = Value::int(1);
+        let screen = Value::int(2);
+        let mut descriptor = MBUX_PAD.to_vec();
+        descriptor[3] = 4;
+        let info = Value::dict(vec![("hidDevices", Value::array(vec![
+            Value::dict(vec![("uuid", pad.clone()), ("hidDescriptor", Value::Data(MBUX_PAD.to_vec()))]),
+            Value::dict(vec![("uuid", screen.clone()), ("hidDescriptor", Value::Data(descriptor))]),
+        ]))]);
+        let mut hid = ConsumerHid::for_session(1, &info, "main");
+        let start = [1, 206, 0, 6, 1];
+        let end = [0, 9, 1, 84, 1];
+        assert_eq!(hid.report(Some(&pad), &end), Some(vec![]));
+        assert_eq!(hid.report(Some(&pad), &start), Some(vec![]));
+        assert_eq!(hid.touch_sample(Some(&pad), &start, (1920,720)), None);
+        assert_eq!(hid.report(Some(&screen), &start), None);
+        assert_eq!(hid.touch_sample(Some(&screen), &start, (1920,720)),
+            Some(TouchSample { pressed: true, x: 1163, y: 554 }));
+        assert_eq!(hid.report(Some(&pad), &end), Some(vec![CONSOLE_DOWN]));
+        for (x, y, expected) in [(130, 170, CONSOLE_LEFT), (210, 165, CONSOLE_RIGHT), (166, 130, CONSOLE_UP)] {
+            assert_eq!(hid.report(Some(&pad), &[1,170,0,170,0]), Some(vec![]));
+            assert_eq!(hid.report(Some(&pad), &[1,131,0,180,0]), Some(vec![]));
+            assert_eq!(hid.report(Some(&pad), &[1,x,0,y,0]), Some(vec![expected]));
+            assert_eq!(hid.report(Some(&pad), &[1,80,0,5,0]), Some(vec![]));
+            assert_eq!(hid.report(Some(&pad), &[0,80,0,5,0]), Some(vec![]));
+        }
+        assert_eq!(hid.report(Some(&pad), &start), Some(vec![]));
+        assert_eq!(hid.report(Some(&pad), &[0,208,0,5,1]), Some(vec![]));
+        assert_eq!(hid.report(Some(&pad), &start), Some(vec![]));
+        let mut next = ConsumerHid::for_session(2, &info, "main");
+        assert_eq!(next.report(Some(&pad), &end), Some(vec![]));
+    }
+
+    #[test]
+    fn touch_pad_gestures_are_isolated_by_uuid_report_id_and_display() {
+        let mut descriptor = Vec::new();
+        for (id, fields) in [(1, MBUX_PAD), (2, MBUX_PAD), (3, MGU_TOUCH), (4, TELEPHONY)] {
+            descriptor.extend_from_slice(&fields[..6]);
+            descriptor.extend([0x85, id]);
+            descriptor.extend_from_slice(&fields[6..]);
+        }
+        let info = Value::dict(vec![("hidDevices", Value::array((1..=3).map(|id|
+            Value::dict(vec![("uuid", Value::int(id)), ("hidDescriptor", Value::Data(descriptor.clone())),
+                ("displayUUID", Value::str(if id == 3 { "cluster" } else { "main" }))])
+        ).collect()))]);
+        let mut hid = ConsumerHid::for_session(1, &info, "main");
+        let first = Value::int(1);
+        let second = Value::int(2);
+        let start = [1,1,170,0,170,0];
+        let end = [1,0,0,0,170,0];
+        for uuid in [None, Some(&Value::int(3)), Some(&Value::int(99))] {
+            assert_eq!(hid.report(uuid, &start), Some(vec![]));
+            assert_eq!(hid.report(uuid, &end), Some(vec![]));
+            assert_eq!(hid.touch_sample(uuid, &start, (1920,720)), None);
+        }
+        assert_eq!(hid.report(Some(&first), &start), Some(vec![]));
+        assert_eq!(hid.report(Some(&second), &end), Some(vec![]));
+        assert_eq!(hid.report(Some(&first), &[2,0,0,0,170,0]), Some(vec![]));
+        assert_eq!(hid.report(Some(&first), &[3,1,170,0,170,0]), None);
+        assert_eq!(hid.report(Some(&first), &[4,1]), Some(vec![PHONE_HOOK]));
+        assert_eq!(hid.report(Some(&first), &end), Some(vec![CONSOLE_LEFT]));
+        assert_eq!(hid.report(Some(&first), &[4,1]), Some(vec![]));
+        assert_eq!(hid.report(Some(&first), &[4,0]), Some(vec![]));
+        assert_eq!(hid.report(Some(&first), &[4,3]), Some(vec![PHONE_DROP]));
+    }
+
+    #[test]
+    fn anonymous_touch_pad_blocks_only_ambiguous_contacts_not_declared_legacy_screens() {
+        let screen = Value::int(7);
+        let info = Value::dict(vec![("hidDevices", Value::array(vec![
+            Value::dict(vec![("hidDescriptor", Value::Data(MBUX_PAD.to_vec()))]),
+            Value::dict(vec![("uuid", screen.clone())]),
+        ]))]);
+        let mut hid = ConsumerHid::for_session(1, &info, "main");
+        let single = [1,170,0,170,0];
+        let fingers = [1,1,170,0,170,0,2,0,0,0,0,0];
+        let expected = Some(TouchSample { pressed: true, x: 170, y: 170 });
+        assert_eq!(hid.report(None, &single), Some(vec![]));
+        assert_eq!(hid.touch_sample(None, &single, (1920,720)), None);
+        assert_eq!(hid.report(Some(&screen), &single), None);
+        assert_eq!(hid.touch_sample(Some(&screen), &single, (1920,720)), expected);
+        assert_eq!(hid.report(None, &fingers), None);
+        assert_eq!(hid.touch_sample(None, &fingers, (1920,720)), expected);
+    }
+
+    #[test]
+    fn touch_pad_does_not_cross_screen_grants_or_viewports_and_phone_keys_remain_independent() {
+        let pad = Value::int(1);
+        let phone = Value::int(2);
+        let info = Value::dict(vec![("hidDevices", Value::array(vec![
+            Value::dict(vec![("uuid", pad.clone()), ("hidDescriptor", Value::Data(MBUX_PAD.to_vec()))]),
+            Value::dict(vec![("uuid", phone.clone()), ("hidDescriptor", Value::Data(TELEPHONY.to_vec()))]),
+        ]))]);
+        let mut hid = ConsumerHid::for_session(1, &info, "main");
+        let start = [1,170,0,170,0];
+        let end = [0,0,0,170,0];
+        for next in [(2,1), (1,2)] {
+            assert_eq!(hid.report_with_pad_grant(Some(&pad), &start, || Some((1,1))), Some(vec![]));
+            assert_eq!(hid.report_with_pad_grant(Some(&pad), &end, || Some(next)), Some(vec![]));
+            assert_eq!(hid.report_with_pad_grant(Some(&pad), &start, || Some(next)), Some(vec![]));
+            assert_eq!(hid.report_with_pad_grant(Some(&pad), &end, || None), Some(vec![]));
+            assert_eq!(hid.report_with_pad_grant(Some(&pad), &end, || Some(next)), Some(vec![CONSOLE_LEFT]));
+        }
+        assert_eq!(hid.report_with_pad_grant(Some(&phone), &[1], || panic!("phone key requires no screen grant")),
+            Some(vec![PHONE_HOOK]));
+    }
+
+    #[test]
+    fn touch_pad_truncated_oversize_and_out_of_range_samples_cannot_complete_a_gesture() {
+        let id = Value::int(1);
+        let mut hid = ConsumerHid::from_info(&Value::dict(vec![("hidDevices", Value::array(vec![
+            Value::dict(vec![("uuid", id.clone()), ("hidDescriptor", Value::Data(MBUX_PAD.to_vec()))]),
+        ]))]));
+        for bad in [&[1,0,0,0][..], &[1,0,0,0,0,0], &[1,255,255,0,0]] {
+            assert_eq!(hid.report(Some(&id), &[1,170,0,170,0]), Some(vec![]));
+            assert_eq!(hid.report(Some(&id), bad), Some(vec![]));
+            assert_eq!(hid.report(Some(&id), &[0,10,0,170,0]), Some(vec![]));
+        }
+    }
     #[test]
     fn bmw_absolute_buttons_and_axes_emit_once_until_release_or_reversal() {
         let mut d = Device::parse(MGU_KNOB).unwrap();
@@ -666,11 +860,17 @@ impl Device {
                     }
                     let digitizer = application >> 16 == 0x0d;
                     if digitizer { device.touch_reports.insert(g.id); }
-                    if (application == 0xd0004 || outback && (digitizer || application >> 16 == 1))
+                    if application == TOUCH_PAD { device.touch_pads.entry(g.id).or_default(); }
+                    if (matches!(application, 0xd0004 | TOUCH_PAD) || outback && (digitizer || application >> 16 == 1))
                         && value & 7 == 2 {
                         for (index, &usage) in usages.iter().take(g.count).enumerate() {
                             if matches!(usage, 0xd0042 | 0xd0033 | 0xd0038 | 0xd0051 | 0x10030 | 0x10031) {
-                                device.touch_fields.entry((g.id, finger)).or_default().set(usage, TouchField {
+                                let fields = if application == TOUCH_PAD {
+                                    &mut device.touch_pads.entry(g.id).or_default().fields
+                                } else {
+                                    device.touch_fields.entry((g.id, finger)).or_default()
+                                };
+                                fields.set(usage, TouchField {
                                     offset: offset + index*g.size, size: g.size, min: i64::from(g.min), max: g.max,
                                 });
                             }
@@ -807,6 +1007,8 @@ struct ReportCounts {
 #[derive(Default)]
 pub struct ConsumerHid {
     devices: HashMap<String, Device>,
+    // Unattributed reports that could be from a pad must not become legacy taps.
+    pad_layouts: BTreeSet<(u8, usize)>,
     advertised: BTreeSet<Option<String>>,
     display_targets: BTreeMap<Option<String>, BTreeSet<Option<String>>>,
     raw: HashMap<String, BTreeSet<u32>>,
@@ -864,18 +1066,23 @@ impl ConsumerHid {
         let mut result=Self::default();
         result.outback = outback;
         let mut outback_descriptors = 0;
-        for key in ["hidDevices","hids","hid"] {
-            for entry in info.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]).iter().take(32) {
+        for devices in device_lists(info) {
+            for entry in devices {
                 let id = entry.get("uuid").and_then(identity);
                 result.advertised.insert(id.clone());
-                if let Some(target) = entry.get("displayUUID") {
+                for target in display_bindings(entry) {
                     let display = crate::airplay::uuid_text(Some(target)).map(|id| display_identity(&id));
                     result.display_targets.entry(id.clone()).or_default().insert(display);
                 }
-                let Some(id) = id else { continue; };
-                result.counts.entry(id.clone()).or_default();
                 let descriptor=entry.get("hidDescriptor").or_else(||entry.get("reportDescriptor")).and_then(Value::as_bytes);
                 let device = descriptor.and_then(|bytes| Device::parse_with_outback(bytes, outback));
+                if let Some(device) = &device {
+                    for &id in device.touch_pads.keys() {
+                        result.pad_layouts.insert((id, device.report_bits[&id].div_ceil(8) + usize::from(device.has_ids)));
+                    }
+                }
+                let Some(id) = id else { continue; };
+                result.counts.entry(id.clone()).or_default();
                 if outback && outback_descriptors < 4 &&
                     device.as_ref().is_none_or(|device| !device.touch_reports.is_empty()) {
                     outback_descriptors += 1;
@@ -889,7 +1096,7 @@ impl ConsumerHid {
                         bytes.len(), &bytes[..bytes.len().min(128)]));
                 }
                 if let Some(device)=device {
-                    crate::emit_hid_log(&format!("HID-KEY: device={id} descriptor={}B control_fields={} report_ids={} touch_reports={:?}",descriptor.unwrap().len(),device.fields.len(),device.has_ids,device.touch_reports));
+                    crate::emit_hid_log(&format!("HID-KEY: device={id} descriptor={}B control_fields={} report_ids={} touch_reports={:?} pad_ids={:?}",descriptor.unwrap().len(),device.fields.len(),device.has_ids,device.touch_reports,device.touch_pads.keys()));
                     crate::emit_hid_log(&format!("HID-LAYOUT: device={id} {}",device.diagnostic_layout()));
                     result.devices.insert(id,device);
                 } else {
@@ -943,8 +1150,22 @@ impl ConsumerHid {
         })
     }
 
+    fn touch_pad_id(&self, layout: Option<&String>, bytes: &[u8]) -> Option<u8> {
+        if self.pad_layouts.is_empty() { return None; }
+        if let Some(key) = layout.filter(|id| self.counts.contains_key(*id)) {
+            let device = self.devices.get(key)?;
+            let id = if device.has_ids { *bytes.first()? } else { 0 };
+            return device.touch_pads.contains_key(&id).then_some(id);
+        }
+        // A missing or unknown UUID is ambiguous. Consume the report without
+        // updating any pad's gesture state, even if no UUID was advertised.
+        if self.pad_layouts.contains(&(0, bytes.len())) { return Some(0); }
+        bytes.first().copied().filter(|&id| self.pad_layouts.contains(&(id, bytes.len())))
+    }
+
     pub(crate) fn touch_sample(&self, uuid: Option<&Value>, bytes: &[u8], display: (u32, u32)) -> Option<TouchSample> {
         let layout = self.layout_id(uuid, bytes);
+        if self.touch_pad_id(layout.as_ref(), bytes).is_some() { return None; }
         if !self.touch_targets_main_display(layout.as_ref()) { return None; }
         let Some(device) = layout.as_ref().and_then(|id| self.devices.get(id)) else {
             return (!self.outback).then(|| TouchSample::legacy(bytes)).flatten();
@@ -977,6 +1198,7 @@ impl ConsumerHid {
     pub(crate) fn multi_touch_samples(&self, uuid: Option<&Value>, bytes: &[u8], display: (u32, u32))
         -> Result<Option<MultiTouchReport>, ()> {
         let layout = self.layout_id(uuid, bytes);
+        if self.touch_pad_id(layout.as_ref(), bytes).is_some() { return Err(()); }
         if !self.touch_targets_main_display(layout.as_ref()) {
             let device = layout.as_ref().and_then(|id| self.devices.get(id));
             if device.map_or(bytes.len() >= 5, |device| device.is_touch_report(bytes)) { return Err(()); }
@@ -1009,8 +1231,15 @@ impl ConsumerHid {
         Ok(Some(MultiTouchReport { source: (key, id), contacts }))
     }
 
-    /// Some = control report consumed (including releases). None = forward to the touch decoder.
+    #[cfg(test)]
     pub fn report(&mut self,uuid:Option<&Value>,bytes:&[u8])->Option<Vec<u32>> {
+        self.report_with_pad_grant(uuid, bytes, || Some((0,0)))
+    }
+
+    /// Some = control report consumed (including releases). None = forward to the touch decoder.
+    /// Only pad gestures need a live (ownership, viewport) grant. Other controls are independent.
+    pub fn report_with_pad_grant(&mut self, uuid: Option<&Value>, bytes: &[u8],
+        pad_grant: impl FnOnce() -> Option<(u64, u64)>) -> Option<Vec<u32>> {
         let id=self.layout_id(uuid,bytes);
         if let (Some(trace), Some(id)) = (&mut self.call_control_trace, &id) {
             if let Some((report_id, telephony, raw)) = self.devices.get(id).and_then(|d| d.call_control_sample(bytes)) {
@@ -1029,7 +1258,7 @@ impl ConsumerHid {
         }
         let previous_scan = self.held_scan();
         let previous_phone = self.local_phone_dedup.then(|| self.held_phone());
-        let mut keys = self.decode_report(id.as_ref(), bytes);
+        let mut keys = self.decode_report(id.as_ref(), bytes, pad_grant);
         if let Some(edges) = &mut keys {
             if let Some(previous) = previous_phone {
                 edges.retain(|key| !is_phone_key(*key) || !previous.contains(key));
@@ -1062,7 +1291,8 @@ impl ConsumerHid {
             .flat_map(|keys| keys.iter().copied()).filter(|key| is_phone_key(*key)).collect()
     }
 
-    fn decode_report(&mut self, id: Option<&String>, bytes: &[u8]) -> Option<Vec<u32>> {
+    fn decode_report(&mut self, id: Option<&String>, bytes: &[u8],
+        pad_grant: impl FnOnce() -> Option<(u64, u64)>) -> Option<Vec<u32>> {
         let budget=if bytes.len()<5 { &mut self.short_logs } else { &mut self.long_logs };
         let limit=if bytes.len()<5 {64} else {8};
         if *budget<limit {
@@ -1072,6 +1302,14 @@ impl ConsumerHid {
             // Never dump touch coordinates; short control reports alone get a hex sample.
             let sample=if bytes.len()<5 && !device.is_some_and(|d|d.is_touch_report(bytes)) {format!("{:02x?}",bytes)} else {"omitted-touch-or-long-report".into()};
             crate::emit_hid_log(&format!("HID-INPUT: device={id:?} bytes={} {layout} sample={sample} short_budget={}/64 long_budget={}/8",bytes.len(),self.short_logs,self.long_logs));
+        }
+        if let Some(report_id) = self.touch_pad_id(id, bytes) {
+            if !self.touch_targets_main_display(id) { return Some(vec![]); }
+            let Some(device) = id.and_then(|id| self.devices.get_mut(id)) else { return Some(vec![]); };
+            let Some(grant) = pad_grant() else { return Some(vec![]); };
+            let body = device.matches_report_length(bytes).then(|| &bytes[usize::from(device.has_ids)..]);
+            let key = device.touch_pads.get_mut(&report_id).and_then(|pad| pad.swipe(body, grant));
+            return Some(key.into_iter().collect());
         }
         if let Some(device)=id.and_then(|id|self.devices.get_mut(id)) {
             if device.is_touch_report(bytes) { return None; }

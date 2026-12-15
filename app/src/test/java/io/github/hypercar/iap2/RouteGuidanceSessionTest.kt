@@ -697,6 +697,46 @@ class RouteGuidanceSessionTest {
         assertEquals(listOf(0x5202, 0x5201), session.updates(12_000, true, cue).map { it.messageId })
     }
 
+    @Test fun emptyStopRevokesOnlyThisLinkIncludingQueuedFramesAndRetainedTripFields() {
+        val cache = RouteGuidanceSession.ReceiverTripCache()
+        RouteGuidanceSession(receiverTripCache = cache) {}.apply {
+            handle(start(41))
+            updates(0, true, cue)
+        }
+        val session = RouteGuidanceSession(receiverTripCache = cache) {}
+        val other = RouteGuidanceSession {}
+        other.handle(start(42))
+        session.handle(Iap2Csm.Frame(0x5200, byteArrayOf()))
+        assertTrue(session.updates(1, true, cue).isEmpty())
+        session.handle(start(42))
+        session.handle(start(43))
+        val queued = session.queuedUpdates(2, true, cue)
+        assertEquals(4, queued.size)
+        for (invalid in listOf(byteArrayOf(0), Iap2Csm.param(1, byteArrayOf()), Iap2Csm.u16(0, 42) + 0)) {
+            session.handle(Iap2Csm.Frame(0x5203, invalid)) { fail("Malformed STOP must not revoke") }
+            assertTrue(queued.all { it.canStart() })
+        }
+        var revoked = 0
+        val stop = Iap2Csm.Frame(0x5203, byteArrayOf())
+        session.handle(stop) {
+            revoked++
+            assertTrue(queued.none { it.canStart() })
+        }
+        assertEquals(1, revoked)
+        assertTrue(cache.components.isEmpty())
+        session.handle(stop)
+        assertTrue(session.updates(3, true, cue).isEmpty())
+        assertEquals(2, other.updates(3, true, cue).size)
+
+        session.handle(start(42))
+        val fresh = session.queuedUpdates(4, true, cue.copy(instruction = "左转"))
+        queued.forEach { it.onDiscarded?.invoke(); it.onWritten?.invoke(); it.retainHudFieldsOnRetirement?.invoke() }
+        assertTrue(queued.none { it.canStart() })
+        assertEquals(listOf(0x5202, 0x5201), fresh.map { it.frame.messageId })
+        assertTrue(fresh.all { it.canStart() })
+        assertFalse(cache.components.getValue(42).active)
+    }
+
     @Test fun groupedStartAndStopUseAllValidComponentIds() {
         val session = RouteGuidanceSession {}
         val cue = NavigationCue("右转", 2, 100, remainingDistanceMeters = 3500, estimatedArrivalEpochSeconds = 2_000_000)

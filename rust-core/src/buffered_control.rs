@@ -87,7 +87,7 @@ impl Stream {
             return Err(io::Error::other(RtspStatus { method, code: status }));
         }
         if response.body.is_empty() { return Ok(None); }
-        let plist = bplist::parse(&response.body).map_err(io::Error::other)?;
+        let plist = bplist::parse_rtsp(&response.body).map_err(io::Error::other)?;
         if plist.as_dict().is_none() { return Err(io::Error::other(format!("{method} response is not a dictionary"))); }
         if let Some(value) = plist.get("status") {
             let business = value.as_int().ok_or_else(|| io::Error::other(format!("type103 {method} invalid status")))?;

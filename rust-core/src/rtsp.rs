@@ -277,6 +277,7 @@ pub struct RtspChannel {
     pub(crate) buffered_cleanup_pending: AtomicBool,
     pub(crate) realtime_aac_cleanup_pending: AtomicBool,
     pub(crate) realtime_pcm_cleanup_pending: AtomicBool,
+    pub(crate) media_allocations: Mutex<crate::airplay::MediaAllocations>,
     pub(crate) main_media_latency_source: std::sync::OnceLock<u64>,
     pub(crate) buffered_commands: tokio::sync::Mutex<()>,
     session_uri: Arc<std::sync::OnceLock<crate::rtsp_uri::SessionUri>>,
@@ -1035,6 +1036,7 @@ impl RtspChannel {
             buffered_cleanup_pending: AtomicBool::new(false),
             realtime_aac_cleanup_pending: AtomicBool::new(false),
             realtime_pcm_cleanup_pending: AtomicBool::new(false),
+            media_allocations: Default::default(),
             main_media_latency_source: std::sync::OnceLock::new(),
             buffered_commands: Default::default(),
             session_uri,
@@ -2051,7 +2053,7 @@ async fn read_messages<'a>(
             });
             let mut request = message.first_line.split_whitespace();
             let command = (request.next() == Some("POST") && request.next() == Some("/command"))
-                .then(|| crate::bplist::parse(&message.body).ok()).flatten();
+                .then(|| crate::bplist::parse_rtsp(&message.body).ok()).flatten();
             // Event changeModes applies in dispatch order. Fence cross-socket claims now,
             // including while a previous event response is waiting for the writer.
             let native_navigation = event_trace.and(command.as_ref())
@@ -2086,9 +2088,10 @@ async fn read_messages<'a>(
                     if let Some(reply) = reply {
                         responses.push((reply, msg, raw_head));
                     } else {
-                        // iAP output intentionally does not await RTSP replies; still expose rejection.
+                        // iAP writes don't await replies. Only a matching final reply
+                        // can reject the write or carry standalone link bytes.
                         unsolicited_responses += 1;
-                        let body = crate::bplist::parse(&msg.body).ok();
+                        let body = crate::bplist::parse_rtsp(&msg.body).ok();
                         let business_status = body.as_ref().and_then(|v| v.get("status").and_then(crate::bplist::Value::as_int));
                         if msg.status() >= 200 {
                             let post = {
@@ -2097,10 +2100,14 @@ async fn read_messages<'a>(
                                     .and_then(|index| posts.remove(index))
                             };
                             if let Some(post) = post {
-                                if (msg.status() >= 300 || business_status.is_some_and(|value| value != 0))
-                                    && crate::wifi_iap2::reject_command(post.link, post.generation) {
-                                    crate::emit_log(&format!("WIFI-IAP#{}: current command rejected generation={} RTSP#{trace_id} CSeq={c} status={} business_status={business_status:?}",
-                                        post.link, post.generation, msg.status()));
+                                if msg.status() >= 300 || business_status.is_some_and(|value| value != 0) {
+                                    if crate::wifi_iap2::reject_command(post.link, post.generation) {
+                                        crate::emit_log(&format!("WIFI-IAP#{}: current command rejected generation={} RTSP#{trace_id} CSeq={c} status={} business_status={business_status:?}",
+                                            post.link, post.generation, msg.status()));
+                                    }
+                                } else if msg.status() == 200 && !*retired.borrow() && msg.body.starts_with(&[0xff]) {
+                                    session_end.iap_ingress.queue_link_payload(post.link, post.generation,
+                                        event_trace.is_some(), &msg.body);
                                 }
                             }
                         }
@@ -2313,7 +2320,7 @@ fn inbound_command_metadata(message: &RtspMessage) -> String {
     let mut line=message.first_line.split_whitespace();
     let method=match line.next() {Some("POST")=>"POST",Some("GET")=>"GET",Some("OPTIONS")=>"OPTIONS",_=>"other"};
     let target=if line.next()==Some("/command") {"command"}else{"other"};
-    let value=crate::bplist::parse(&message.body).ok();
+    let value=crate::bplist::parse_rtsp(&message.body).ok();
     let kind=value.as_ref().and_then(|v|v.get("type")).and_then(crate::bplist::Value::as_str)
         .filter(|s|!s.is_empty() && s.len()<=48 && s.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'_' || b==b'-')).unwrap_or("unparsed_or_nonstandard");
     let iap_bytes=value.as_ref().and_then(crate::wifi_iap2::command_data).map(|data|data.len());
@@ -2324,6 +2331,24 @@ fn inbound_command_metadata(message: &RtspMessage) -> String {
 mod ingress_metadata_tests {
     use super::*;
     use crate::bplist::{encode,Value};
+
+    #[test]
+    fn receiver_compat_control_padding_stays_inside_content_length() {
+        let mut bytes = Vec::new();
+        for (seq, suffix) in [(1, &b"\r\n\0"[..]), (2, b"xyz"), (3, b"")] {
+            let mut body = encode(&Value::dict(vec![("type", Value::str("requestUI"))]));
+            body.extend_from_slice(suffix);
+            bytes.extend_from_slice(format!("POST /command RTSP/1.0\r\nCSeq: {seq}\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
+            bytes.extend_from_slice(&body);
+        }
+        let commands = parse_rtsp_messages(&mut bytes).unwrap();
+        assert_eq!(commands.len(), 3);
+        for (msg, seq, result) in [(&commands[0],1,None), (&commands[1],2,Some(400)), (&commands[2],3,None)] {
+            assert_eq!(msg.cseq(), Some(seq));
+            assert_eq!(validate_inbound_command(msg, None, None).err().map(|e| e.0), result);
+        }
+        assert!(bytes.is_empty());
+    }
 
     #[test]
     fn rejected_and_accepted_commands_have_metadata_without_private_bodies_or_urls() {
@@ -2369,7 +2394,7 @@ fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::
     let mut line = message.first_line.split_whitespace();
     if line.next() != Some("POST") || line.next() != Some("/command") { return Ok(None); }
     let bad = (400, "Bad Request");
-    let command = crate::bplist::parse(&message.body).map_err(|_| bad)?;
+    let command = crate::bplist::parse_rtsp(&message.body).map_err(|_| bad)?;
     let kind = command.get("type").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or(bad)?;
     let field = |name: &str| command.get(name).or_else(|| command.get("params").and_then(|p| p.get(name)));
     let valid = match kind {
@@ -2389,16 +2414,10 @@ fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::
                 .or_else(|| command.get("params").and_then(|p| p.get("report")).and_then(Value::as_bytes));
             report.is_some_and(|r| !r.is_empty()) && field("uuid").is_none_or(|id| id.as_str().is_some() || id.as_int().is_some_and(|n| n >= 0))
         }
-        "requestSiri" => matches!(command.get("params").and_then(|p| p.get("siriAction")).or_else(|| command.get("siriAction")).and_then(Value::as_int), Some(1..=3)),
+        "requestSiri" => crate::voice_key::siri_action(&command).is_some(),
         "uiAppearanceUpdate" | "mapAppearanceUpdate" => crate::receiver_ui::appearance(&command).is_some(),
         "accessoryAcquireFocus" => command.get("params").is_none_or(|v| matches!(v, Value::Dict(_))),
-        "setNightMode" => {
-            // The consumer tries the decoded top-level value, then params; an invalid
-            // top-level type must not mask a valid nested night mode.
-            let boolean = |v: &Value| v.as_bool().or_else(|| v.as_int().map(|n| n != 0));
-            command.get("nightMode").and_then(boolean)
-                .or_else(|| command.get("params").and_then(|p| p.get("nightMode")).and_then(boolean)).is_some()
-        }
+        "setNightMode" => crate::receiver_ui::night_command(&command).is_some(),
         "requestUI" | "changeUIContext" | "changeModes" | "forceKeyFrame" |
         "hidSetInputMode" | "ping" | "fps" => true,
         _ => return Err((501, "Not Implemented")),
@@ -2848,9 +2867,13 @@ mod tests {
             ("hidSendReport", Value::dict(vec![])),
             ("hidSendReport", Value::dict(vec![("report",Value::str("invalid"))])),
             ("requestSiri", Value::dict(vec![("siriAction",Value::int(99))])),
+            ("requestSiri", Value::dict(vec![("siriAction",Value::str("2.0"))])),
+            ("requestSiri", Value::dict(vec![("siriAction",Value::str("4"))])),
             ("mapAppearanceUpdate", Value::dict(vec![("appearanceMode", Value::int(1))])),
             ("uiAppearanceUpdate", Value::dict(vec![("uuid", Value::str("panel")), ("appearanceMode", Value::int(2))])),
+            ("uiAppearanceUpdate", Value::dict(vec![("uuid", Value::str("panel")), ("appearanceMode", Value::str("1"))])),
             ("setNightMode", Value::dict(vec![])),
+            ("setNightMode", Value::dict(vec![("nightMode", Value::str("unknown"))])),
             ("updateVehicleInformation", Value::dict(vec![])),
             ("updateVehicleInformation", Value::dict(vec![("vehicleInformation", Value::str("invalid"))])),
         ] {
@@ -2863,7 +2886,14 @@ mod tests {
             (vec![("type",Value::str("hidSendReport")),("hidReport",Value::Data(vec![1])),("uuid",Value::str("touch"))],200),
             (vec![("type",Value::str("hidSendReport")),("hidReport",Value::Data(vec![1])),("uuid",Value::int(1))],200),
             (vec![("type",Value::str("requestSiri")),("siriAction",Value::int(3))],200),
+            (vec![("type",Value::str("requestSiri")),("siriAction",Value::str("3"))],200),
+            (vec![("type",Value::str("requestSiri")),("params",Value::dict(vec![("siriAction",Value::str(" 2 "))]))],200),
+            (vec![("type",Value::str("requestSiri")),("siriAction",Value::int(2)),
+                ("params",Value::dict(vec![("siriAction",Value::str("invalid"))]))],400),
             (vec![("type",Value::str("setNightMode")),("nightMode",Value::int(0))],200),
+            (vec![("type",Value::str("setNightMode")),("nightMode",Value::str(" DAY "))],200),
+            (vec![("type",Value::str("setNightMode")),("nightMode",Value::str("invalid")),
+                ("params",Value::dict(vec![("nightMode",Value::str("true"))]))],200),
         ] { cases.push(("POST /command RTSP/1.0",encode(&Value::dict(fields)),status)); }
         for (id, status) in [(Value::str("touch"),200),(Value::int(0),200),(Value::int(1),200),
             (Value::int(-1),400),(Value::Data(vec![1]),400),(Value::bool(true),400)] {

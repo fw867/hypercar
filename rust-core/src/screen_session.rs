@@ -102,7 +102,7 @@ impl ScreenSession {
         let response=self.control.screen_setup(&body).await?;
         if response.status()!=200 { return Err(format!("屏幕 SETUP 被拒 {}",response.first_line)); }
         crate::resource_trace::validate_ack("SCREEN_SETUP", &response)?;
-        let root=bplist::parse(&response.body).map_err(|e|format!("屏幕 SETUP 解析失败 {e}"))?;
+        let root=bplist::parse_rtsp(&response.body).map_err(|e|format!("屏幕 SETUP 解析失败 {e}"))?;
         let stream=setup_stream::select(&root,110,self.software_receiver)
             .map_err(|error|format!("屏幕 {error}"))?;
         let port=airplay::port_of(stream.get("dataPort"));

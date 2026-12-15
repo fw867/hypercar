@@ -112,6 +112,33 @@ impl SetupReceiver {
     }
 }
 
+// R14G17 PairingUtils sends Error, RetryDelay, State in that order. Parse
+// only a complete error response; decode() deliberately tolerates truncated
+// tails and duplicate tags and cannot safely authorize another setup attempt.
+pub(crate) fn setup_retry_delay(mut reply: &[u8]) -> Option<(u8, std::time::Duration)> {
+    let (mut state, mut code, mut seconds) = (false, None, None);
+    while !reply.is_empty() {
+        let &[tag, len, ref rest @ ..] = reply else { return None };
+        let (value, tail) = rest.split_at_checked(usize::from(len))?;
+        match (tag, value) {
+            (tlv8::TYPE_STATE, [2]) if !state => state = true,
+            (tlv8::TYPE_ERROR, [error @ (3 | 6 | 7)]) if code.is_none() => code = Some(*error),
+            (tlv8::TYPE_RETRY_DELAY, bytes) if seconds.is_none() && matches!(len, 1 | 2 | 4 | 8) => {
+                let mut le = [0; 8];
+                le[..bytes.len()].copy_from_slice(bytes);
+                seconds = Some(u64::from_le_bytes(le));
+            }
+            _ => return None,
+        }
+        reply = tail;
+    }
+    // Bound the extra wait to one pairing transaction timeout. A longer
+    // receiver delay must never be clamped into an early retry.
+    let delay = seconds.unwrap_or(5);
+    if !state || !(1..=10).contains(&delay) { return None; }
+    Some((code?, std::time::Duration::from_secs(delay)))
+}
+
 impl PairSetupClient {
     /// 完整 M1..M6，返回经签名验证的接收端标识和长期公钥。
     pub(crate) fn run<T: TlvTransport>(
@@ -119,8 +146,13 @@ impl PairSetupClient {
         transport: &mut T,
         log: &dyn Fn(&str),
     ) -> Result<SetupReceiver, String> {
+        let reply = transport.exchange("/pair-setup", &Self::initial_request())?;
+        Self::finish(identity, transport, log, &reply)
+    }
+
+    pub(crate) fn initial_request() -> Vec<u8> {
         // M1: 请求 SRP 参数（Method=None + State=1，对照 catplay PairSetup::start）
-        let request = tlv8::encode(&[
+        tlv8::encode(&[
             Item {
                 t: tlv8::TYPE_METHOD,
                 v: vec![0],
@@ -129,8 +161,16 @@ impl PairSetupClient {
                 t: tlv8::TYPE_STATE,
                 v: vec![1],
             },
-        ]);
-        let m2 = tlv8::decode(&transport.exchange("/pair-setup", &request)?);
+        ])
+    }
+
+    pub(crate) fn finish<T: TlvTransport>(
+        identity: &ControllerIdentity,
+        transport: &mut T,
+        log: &dyn Fn(&str),
+        reply: &[u8],
+    ) -> Result<SetupReceiver, String> {
+        let m2 = tlv8::decode(reply);
         validate_pair_reply("pair-setup", &m2, 2)?;
         let salt = m2
             .get(&tlv8::TYPE_SALT)
@@ -543,6 +583,40 @@ fn validate_pair_reply(operation: &str, reply: &std::collections::HashMap<u8, Ve
         return Err(format!("{operation} M{expected} 状态无效"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod setup_retry_tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_unambiguous_temporary_m2_can_request_backoff() {
+        for code in 0..=255 {
+            let delay = setup_retry_delay(&[6, 1, 2, 7, 1, code]);
+            assert_eq!(delay, matches!(code, 3 | 6 | 7).then_some((code, std::time::Duration::from_secs(5))));
+        }
+        for malformed in [
+            &[7, 1, 7][..], &[6, 1, 4, 7, 1, 3], &[6, 2, 2, 0, 7, 1, 7], &[6, 1, 2, 7, 2, 3, 0],
+            &[6, 1, 2, 7, 1, 2, 7, 1, 3], &[6, 1, 2, 7, 1, 3, 6, 1, 2],
+            &[6, 1, 2, 7, 1, 3, 2, 1, 1], &[6, 1, 2, 7, 1, 3, 8], &[6, 1, 2, 7, 1, 3, 8, 2, 1],
+            &[6, 1, 2, 7, 1, 3, 8, 1, 3, 8, 1, 7],
+        ] {
+            assert_eq!(setup_retry_delay(malformed), None, "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn retry_delay_is_little_endian_seconds_and_never_shortened() {
+        for size in [1, 2, 4, 8] {
+            let mut reply = vec![7, 1, 3, 8, size, 7];
+            reply.resize(5 + size as usize, 0);
+            reply.extend([6, 1, 2]);
+            assert_eq!(setup_retry_delay(&reply), Some((3, std::time::Duration::from_secs(7))));
+        }
+        for delay in [&[0][..], &[1, 0], &[1, 11], &[2, 0, 1], &[3, 1, 0, 0], &[8, 1, 0, 0, 0, 0, 0, 0, 1]] {
+            assert_eq!(setup_retry_delay(&[&[6, 1, 2, 7, 1, 3, 8], delay].concat()), None);
+        }
+    }
 }
 
 #[cfg(test)]

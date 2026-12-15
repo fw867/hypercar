@@ -111,7 +111,7 @@ impl Event {
 fn feedback_fields(body: &[u8], stream_id: i64) -> String {
     if body.is_empty() { return "empty_body".into(); }
     if body.len() > 65_536 { return "body_over_64KiB".into(); }
-    let Ok(value) = bplist::parse(body) else { return "invalid_plist".into(); };
+    let Ok(value) = bplist::parse_rtsp(body) else { return "invalid_plist".into(); };
     let Some(streams) = value.get("streams").and_then(Value::as_array) else { return "streams_missing".into(); };
     let mut matches = streams.iter().filter(|row| row.get("type").and_then(Value::as_int) == Some(101)
         && row.get("streamConnectionID").and_then(Value::as_int) == Some(stream_id));

@@ -157,7 +157,7 @@ impl SpeechResource {
         };
         match &reply {
             Ok(reply) => {
-                let business = bplist::parse(&reply.body).ok().and_then(|value| value.get("status").and_then(bplist::Value::as_int));
+                let business = bplist::parse_rtsp(&reply.body).ok().and_then(|value| value.get("status").and_then(bplist::Value::as_int));
                 trace.log(format_args!("phase={phase} phoneEntity={entity} cseq={:?} rtspStatus={} businessStatus={business:?} bodyBytes={} ack={}",
                     reply.cseq(), reply.status(), reply.body.len(), ack.1));
             }
@@ -396,13 +396,13 @@ impl SpeechResource {
     }
 }
 fn response_rejected(status: u16, body: &[u8]) -> bool {
-    (400..500).contains(&status) || (status == 200 && bplist::parse(body).ok()
+    (400..500).contains(&status) || (status == 200 && bplist::parse_rtsp(body).ok()
         .and_then(|body| body.get("status").and_then(bplist::Value::as_int)).is_some_and(|status| status != 0))
 }
 fn response_accepted(status:u16,body:&[u8])->bool {
     if status!=200 {return false;}
     if body.is_empty() {return true;}
-    let Ok(value)=bplist::parse(body) else {return false;};
+    let Ok(value)=bplist::parse_rtsp(body) else {return false;};
     value.as_dict().is_some() && match value.get("status") {None=>true,Some(status)=>status.as_int()==Some(0)}
 }
 

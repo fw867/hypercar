@@ -152,6 +152,12 @@ class Iap2MediaBluetoothTest {
         }
         override fun peerMaxControlPayload()=65525
         override val peerControlVersion get() = controlVersion
+        override var fileTransferVersion: Int? = null
+        val files = mutableListOf<ByteArray>()
+        override fun sendFileTransfer(bytes: ByteArray): Boolean {
+            assertTrue("Artwork must follow metadata after authentication", updates.isNotEmpty())
+            return files.add(bytes)
+        }
         override fun close(){closeCount++;open=false}
         override fun sendRequestAtBoundary(bytes: ByteArray, awaitAck: Boolean, mfi: Boolean): Long? {
             val pending = queue.sumOf { it.size.toLong() }
@@ -208,6 +214,14 @@ class Iap2MediaBluetoothTest {
             Iap2Csm.group(10, Iap2Csm.u8(0, 1), Iap2Csm.string(1, "de.bmw.a4a.pairing")))
 
     @Test fun aFragmentedRouteStopBlocksHudBeforeDispatchAndAResubscribeRestoresIt() {
+        checkFragmentedRouteStop(Iap2Csm.encode(0x5203, Iap2Csm.u16(0, 42)))
+    }
+
+    @Test fun aFragmentedEmptyRouteStopAlsoBlocksBluetoothHudUntilResubscribed() {
+        checkFragmentedRouteStop(Iap2Csm.encode(0x5203))
+    }
+
+    private fun checkFragmentedRouteStop(stop: ByteArray) {
         for (splitAt in 1..Iap2Csm.HEADER_BYTES) {
             val identity = Iap2Csm.encode(0x1d01,
                 Iap2Csm.string(1, "MGU-fixture") +
@@ -215,7 +229,6 @@ class Iap2MediaBluetoothTest {
                     Iap2Csm.param(7, byteArrayOf(0x57, 2, 0x52, 1, 0x52, 2)))
             val channel = Channel(identificationExchange = identity)
             val subscribe = Iap2Csm.encode(0x5200, Iap2Csm.u16(0, 42))
-            val stop = Iap2Csm.encode(0x5203, Iap2Csm.u16(0, 42))
             val prefix = stop.copyOf(splitAt)
             val resume = stop.copyOfRange(splitAt, stop.size) + Iap2Csm.encode(0x4154)
             var cue = NavigationCue("first maneuver", 2, 100, remainingDistanceMeters = 3500, estimatedArrivalEpochSeconds = 2_000_000)
@@ -1001,6 +1014,16 @@ class Iap2MediaBluetoothTest {
         channel.endWhenEmpty = true
         session.pumpIncomingForever()
         assertEquals(listOf(0x4c01, 0x4c04, 0x4c04, 0x4c04), channel.sent.filter { it in 0x4c00..0x4c05 })
+    }
+
+    @Test fun bluetoothPowerStopRevokesQueuedUpdateBeforeTheAckReopensTheWindow() {
+        for (split in 0 until Iap2Csm.HEADER_BYTES) {
+            stopCancelsUnwrittenStatus(stopCarriesAck = true, csmSplit = split,
+                start = Iap2Csm.encode(0xae00), stopId = 0xae02)
+        }
+        stopCancelsUnwrittenStatus(stopCarriesAck = false, start = Iap2Csm.encode(0xae00), stopId = 0xae02)
+        stopCancelsUnwrittenStatus(stopCarriesAck = true, linkSplit = 8,
+            start = Iap2Csm.encode(0xae00), stopId = 0xae02)
     }
 
     @Test fun bluetoothCallStopCancelsUnwrittenStatusInAFullLinkWindow() {
@@ -1884,6 +1907,96 @@ class Iap2MediaBluetoothTest {
         channel.endWhenEmpty=true;session.pumpIncomingForever()
         assertEquals("new-ap",endpoints.last().ssid);assertEquals("new-password",endpoints.last().passphrase)
         assertEquals("new-ap", endpoints.last().bluetoothHotspot?.ssid)
+    }
+
+    @Test fun bluetoothWithdrawnNowPlayingOnReidentificationCancelsEvenWithAnAckOpeningTheWindow() {
+        fun declaration(advertise: Boolean) = Iap2Csm.encode(0x1d01,
+            Iap2Csm.string(1, "MGU-fixture") + Iap2Csm.param(6, byteArrayOf(0x57, 3)) +
+                Iap2Csm.param(7, if (advertise) byteArrayOf(0x57, 2, 0x50, 1) else byteArrayOf(0x57, 2)))
+        val subscribe = Iap2Csm.encode(0x5000)
+        val state = Iap2NowPlaying(title = "track", artwork = byteArrayOf(7, 8, 9))
+        for (profile in listOf(HeadUnitProfiles.WINPLAY, HeadUnitProfiles.BMW_ID85)) {
+            val peer = Channel(identificationExchange = declaration(true) + subscribe).apply { fileTransferVersion = 2 }
+            val link = Iap2LinkEngine(rfcommWriteFeedback = true)
+            val transport = RfcommTransport(java.io.Closeable {})
+            val data = mutableListOf<ByteArray>()
+            fun take() {
+                transport.writeOutput(link) { data += WifiIap2Framing.split(it).filter { frame -> frame.size > 9 } }
+            }
+            link.start(0, passive = true)
+            val proposal = Iap2LinkEngine.SynchronizationPayload(1, 256, 4000, 1000, 4, 1,
+                listOf(Iap2LinkEngine.SessionDescriptor(10, 0, 2), Iap2LinkEngine.SessionDescriptor(37, 1, 2)))
+            link.feed(rfcommPacket(0x80, 40, 0, body = proposal.encode()), 1)
+            take()
+            val ack = data.single()[5].toInt() and 255
+            data.clear()
+            link.feed(rfcommPacket(0x40, 40, ack), 2, transport.confirmedSynchronizationAtRead(transport.synchronizationAtRead()))
+            assertTrue(link.sendControl(Iap2Csm.encode(0x4e09), 3, awaitAck = false))
+            take()
+            val last = data.single()[5].toInt() and 255
+            data.clear()
+            val incoming = object : Iap2LinkChannel by peer {
+                override fun flushGuardedControl(allowHudStart: Boolean, discardUnstartedHud: Boolean,
+                    isStatusStopPending: (Int) -> Boolean) {
+                    link.discardUnstartedBulkControl()
+                    link.flushBulkControl(peer.time / 1_000_000L, 8, allowBulkStart = peer.queue.isEmpty(),
+                        isRfcommStopPending = isStatusStopPending)
+                    take()
+                }
+            }
+            val sender = Iap2SenderSession(incoming, {}, profile = profile, nanoTime = { peer.time },
+                nowPlayingProvider = { state }, verifyAccessory = ::fixtureProof,
+                mediaOutput = RfcommMediaOutput(link, Any(), { true }, { state.track() }, { state.status }))
+            sender.run(10_000)
+            assertEquals(2, link.queuedControlPackets)
+            val withdrawal = declaration(false)
+            val split = if (profile == HeadUnitProfiles.BMW_ID85) withdrawal.size - 1 else withdrawal.size
+            link.feed(rfcommPacket(0x40, 41, last, 10, withdrawal.copyOf(split)), 4)
+            take()
+            peer.queue += (link.pollEvent() as Iap2LinkEngine.Event.Control).bytes
+            var step = if (split < withdrawal.size) 0 else 1
+            peer.onIdleRead = {
+                when (step++) {
+                    0 -> {
+                        assertTrue(data.isEmpty())
+                        assertEquals(2, link.queuedControlPackets)
+                        peer.queue += withdrawal.copyOfRange(split, withdrawal.size)
+                    }
+                    1 -> {
+                        assertTrue(data.isEmpty())
+                        assertEquals(0, link.queuedControlPackets)
+                        peer.queue += subscribe + declaration(true)
+                    }
+                    2 -> {
+                        assertTrue(data.isEmpty())
+                        peer.queue += subscribe
+                    }
+                    else -> peer.open = false
+                }
+            }
+            sender.pumpIncomingForever()
+            assertEquals((last + 1) and 255, data.single()[5].toInt() and 255)
+        }
+    }
+
+    @Test fun bluetoothUsesTheFileSessionVersionIndependentlyOfTheControlVersion() {
+        for (version in listOf(1, 2, null)) {
+            val channel = Channel(subscribeEarly = true, controlVersion = 2).apply { fileTransferVersion = version }
+            val state = Iap2NowPlaying(title = "track", artwork = byteArrayOf(7, 8, 9))
+            val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.WINPLAY,
+                nanoTime = { channel.time }, nowPlayingProvider = { state }, verifyAccessory = ::fixtureProof)
+            sender.run(10_000)
+            val item = Iap2Csm.parseParams(channel.updates.single().body).single { it.id == 0 }
+            val id = Iap2Csm.parseParams(item.value).singleOrNull { it.id == 26 }?.value?.single()
+            if (version == null) {
+                assertNull(id)
+                assertTrue(channel.files.isEmpty())
+            } else {
+                assertNotNull(id)
+                val base = byteArrayOf(id!!, 4, 0, 0, 0, 0, 0, 0, 0, 3)
+                assertArrayEquals(if (version == 1) base else base + byteArrayOf(0, 2), channel.files.single())
+            }
+        }
     }
 
     @Test fun bluetoothEarlySubscriptionPublishesRealMetadataAfterAuthAndHonoursStop() {

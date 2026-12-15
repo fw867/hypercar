@@ -29,8 +29,32 @@ fn flag(value: &Value) -> Option<bool> {
     })
 }
 
+// Text aliases belong only to the vehicle-wide nightMode field. Per-display
+// appearance enums and vehicle capability flags retain their numeric schema.
+fn night_flag(value: &Value) -> Option<bool> {
+    let Value::String(text) = value else { return flag(value); };
+    let text = text.trim();
+    if text == "1" || text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("night") {
+        Some(true)
+    } else if text == "0" || text.eq_ignore_ascii_case("false") || text.eq_ignore_ascii_case("day") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn initial_night(info: &Value) -> Option<bool> {
-    flag(info.get("nightMode")?)
+    night_flag(info.get("nightMode")?)
+}
+
+pub(crate) fn night_command(command: &Value) -> Option<bool> {
+    // Legacy events use nonzero integers for true. Decode before falling back
+    // to params so an invalid top-level field cannot hide a valid nested value.
+    let decode = |fields: &Value| match fields.get("nightMode")? {
+        Value::Int(n) => Some(*n != 0),
+        value => night_flag(value),
+    };
+    decode(command).or_else(|| command.get("params").and_then(decode))
 }
 
 const VEHICLE_FIELDS: [&str; 2] = ["ElectronicTollCollection", "NavigationAidedDriving"];
@@ -359,9 +383,21 @@ mod tests {
     fn initial_night_preserves_unknown_and_explicit_day() {
         assert_eq!(initial_night(&Value::dict(vec![])), None);
         for (value, expected) in [(Value::bool(true), Some(true)), (Value::int(0), Some(false)),
-            (Value::int(2), None), (Value::str("1"), None)] {
+            (Value::int(2), None), (Value::str("unknown"), None)] {
             assert_eq!(initial_night(&Value::dict(vec![("nightMode", value)])), expected);
         }
+    }
+
+    #[test]
+    fn receiver_string_commands_initial_night_only_accepts_explicit_literals() {
+        for (text, expected) in [
+            (" 1 ", Some(true)), ("TrUe", Some(true)), (" NIGHT ", Some(true)),
+            ("0", Some(false)), (" FALSE ", Some(false)), ("day", Some(false)),
+            ("2", None), ("1.0", None), ("yes", None), ("", None),
+        ] {
+            assert_eq!(initial_night(&Value::dict(vec![("nightMode", Value::str(text))])), expected, "{text}");
+        }
+        assert_eq!(flag(&Value::str("1")), None);
     }
 
     #[test]

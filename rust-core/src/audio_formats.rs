@@ -5,6 +5,7 @@ use crate::bplist::Value;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Priority {
     Exact,
+    CaseInsensitive,
     Default,
     Compatibility,
 }
@@ -19,8 +20,9 @@ fn priority(row: &Value, stream: i64, role: &str) -> Option<Priority> {
         None => Some(Priority::Compatibility),
         Some(value) => match value.as_str()? {
             name if name == role => Some(Priority::Exact),
-            "default" => Some(Priority::Default),
-            "compatibility" => Some(Priority::Compatibility),
+            name if name.eq_ignore_ascii_case(role) => Some(Priority::CaseInsensitive),
+            name if name.eq_ignore_ascii_case("default") => Some(Priority::Default),
+            name if name.eq_ignore_ascii_case("compatibility") => Some(Priority::Compatibility),
             _ => None,
         },
     }

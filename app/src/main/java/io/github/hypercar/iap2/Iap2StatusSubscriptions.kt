@@ -19,6 +19,7 @@ internal class Iap2StatusSubscriptions(
     requireConfirmedBluetoothProfiles: Boolean = false,
     private val phoneLists: Iap2PhoneListSubscription = Iap2PhoneListSubscription(),
     communicationsSampler: Iap2CommunicationsSampler? = null,
+    private val observePower: () -> Iap2PowerObservation? = Iap2PowerSource::observe,
 ) {
     private class CallReply(val frame: Iap2Csm.Frame, val sample: Iap2CallSample.Known,
         val report: Iap2CallReport, val previouslySent: Map<String?, Iap2CallReport>, val initial: Boolean)
@@ -39,7 +40,8 @@ internal class Iap2StatusSubscriptions(
     val bluetoothProfileSamplingGeneration get() = bluetoothUpdates.samplingGeneration
     private var powerFields = emptySet<Int>()
     private var powerRequest: Set<Int>? = null
-    private var powerGeneration = 0L
+    @Volatile private var powerGeneration = 0L
+    private var powerObservation: Iap2PowerObservation? = null
     private var sourcePower = emptyMap<Int, Int>()
     private val reportedSourcePower = mutableMapOf<Int, Int>()
     private var lastPower: Iap2Power? = null
@@ -270,7 +272,8 @@ internal class Iap2StatusSubscriptions(
         } else sample == Iap2CallSample.Pending
         val reportedCall = when {
             currentCalls != null -> nextIap2CallReport(currentCalls, sentCalls, initialCallReply)
-            !wifi && !mgu && initialCallReply && !awaitingFirstSample -> Iap2CallReport(Iap2CallState.DISCONNECTED)
+            !wifi && !mgu && callStatusRequested && initialCallReply && !awaitingFirstSample ->
+                Iap2CallReport(Iap2CallState.DISCONNECTED)
             else -> null
         }
         val callReply = reportedCall?.let {
@@ -304,7 +307,7 @@ internal class Iap2StatusSubscriptions(
             if (!initialCallReply) callReply?.let(::add)
             if (0x4170 !in pending) listReply?.let(::add)
             if (bluetoothReady && bluetoothStart !in pending) addAll(bluetoothUpdates.drain())
-            if (!initialPowerReply && mgu && powerFields.isNotEmpty() && nowMillis >= nextPowerSampleAt) {
+            if (!initialPowerReply && (wifi || mgu) && powerFields.isNotEmpty() && nowMillis >= nextPowerSampleAt) {
                 addAll(powerUpdates(nowMillis, initial = false))
             }
             val requested = communicationsRequested
@@ -324,6 +327,11 @@ internal class Iap2StatusSubscriptions(
     fun rfcommCallWriteGuard(): () -> Boolean {
         val generation = callSubscriptionGeneration
         return { callSubscriptionGeneration == generation }
+    }
+
+    fun powerWriteGuard(): () -> Boolean {
+        val generation = powerGeneration
+        return { powerGeneration == generation }
     }
 
     fun guardPhoneListReply(frame: Iap2Csm.Frame): Iap2QueuedControl? =
@@ -381,8 +389,8 @@ internal class Iap2StatusSubscriptions(
             )
         }
         Iap2MessageIds.POWER_UPDATE -> {
-            val generation = powerGeneration
-            Iap2QueuedControl(frame, canStart = { generation == powerGeneration })
+            val current = powerWriteGuard()
+            Iap2QueuedControl(frame, canStart = current, liveSourceAllowsFirstWrite = current)
         }
         Iap2MessageIds.BLUETOOTH_CONNECTION_UPDATE -> bluetoothUpdates.guard(frame)
         0x4171 -> guardPhoneListReply(frame)
@@ -412,7 +420,10 @@ internal class Iap2StatusSubscriptions(
     }
 
     private fun powerUpdates(nowMillis: Long, initial: Boolean): List<Iap2Csm.Frame> {
-        val snapshot = if (powerFields.isEmpty()) Iap2Power() else power()
+        // Generic Wi-Fi peers can repeat Start indefinitely. Keep one observation per
+        // subscription and check its latest value without polling Binder on each tick.
+        if (initial && wifi && !mgu && powerFields.isNotEmpty()) powerObservation = observePower()
+        val snapshot = if (powerFields.isEmpty()) Iap2Power() else powerObservation?.read?.invoke() ?: power()
         val previous = lastPower
         val values = (if (initial) sourcePowerUpdates() else emptyList()) + snapshot.fields(powerFields, previous)
         lastPower = Iap2Power(
@@ -420,7 +431,7 @@ internal class Iap2StatusSubscriptions(
             snapshot.chargingState ?: previous?.chargingState,
             snapshot.level ?: previous?.level,
         )
-        nextPowerSampleAt = nowMillis + POWER_SAMPLE_INTERVAL_MILLIS
+        nextPowerSampleAt = nowMillis + if (mgu) MGU_POWER_INTERVAL_MILLIS else WIFI_POWER_INTERVAL_MILLIS
         val emptyInitialReply = initial && (!wifi || powerRequest.orEmpty().none { it in 0..1 } ||
             powerFields.isNotEmpty())
         return powerReplies(values, emptyInitialReply)
@@ -433,6 +444,8 @@ internal class Iap2StatusSubscriptions(
 
     private fun clearPowerSubscription() {
         powerGeneration++
+        powerObservation?.close?.invoke()
+        powerObservation = null
         powerRequest = null
         powerFields = emptySet()
         lastPower = null
@@ -543,7 +556,8 @@ internal class Iap2StatusSubscriptions(
     }
 
     private companion object {
-        const val POWER_SAMPLE_INTERVAL_MILLIS = 1_000L
+        const val MGU_POWER_INTERVAL_MILLIS = 1_000L
+        const val WIFI_POWER_INTERVAL_MILLIS = 5_000L
         const val COMMUNICATIONS_SAMPLE_INTERVAL_MILLIS = 2_000L
         const val COMMUNICATIONS_FIRST_SAMPLE_MILLIS = 400L
         const val CALL_FIRST_SAMPLE_MILLIS = 2_500L

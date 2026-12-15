@@ -232,7 +232,11 @@ fn setup(format: Format, id: i64, data: u16, shape: SetupFields, info: &Value) -
 
 fn setup_response(reply: &RtspMessage) -> Result<Value, String> {
     crate::resource_trace::validate_ack("TELEPHONY_SETUP", reply)?;
-    bplist::parse(&reply.body).map_err(|_| "invalid telephony SETUP plist".into())
+    bplist::parse_rtsp(&reply.body).map_err(|_| "invalid telephony SETUP plist".into())
+}
+
+pub(crate) async fn close(control: &crate::rtsp::RtspChannel, id: i64) -> Result<(), String> {
+    mic_probe::close_audio(control, TYPE, id, TELEPHONY).await
 }
 
 fn accept(format: Format, id: i64, row: &Value) -> Result<(u16, Option<u16>), String> {
@@ -248,11 +252,8 @@ fn accept(format: Format, id: i64, row: &Value) -> Result<(u16, Option<u16>), St
         || row.get("input").is_some_and(|v| v.as_bool() != Some(true)) {
         return Err("telephony SETUP response disagrees with the requested stream".into());
     }
-    let port = |key| row.get(key).and_then(Value::as_int).and_then(|n| u16::try_from(n).ok());
-    let data = port("dataPort").filter(|p| *p != 0).ok_or("telephony SETUP missing receiver dataPort")?;
-    let control = if row.get("controlPort").is_some() {
-        Some(port("controlPort").ok_or("telephony SETUP invalid controlPort")?).filter(|p| *p != 0)
-    } else { None };
+    let data = row.get("dataPort").and_then(crate::airplay::valid_port).ok_or("telephony SETUP missing receiver dataPort")?;
+    let control = crate::airplay::optional_control_port(row).map_err(|error| format!("telephony {error}"))?;
     Ok((data, control))
 }
 
@@ -325,7 +326,10 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
             continue;
         }
         let root = setup_response(&reply)?;
-        let conflicting_id = root.get("streams").and_then(Value::as_array).into_iter().flatten()
+        let selected = crate::screen_session::setup_stream::select_audio(&root, TYPE, id, false);
+        // Only a unique echo of this call's ID lets us ignore sibling media streams.
+        let confirmed = selected.as_ref().is_ok_and(|row| row.get("streamConnectionID").and_then(Value::as_int) == Some(id));
+        let conflicting_id = !confirmed && root.get("streams").and_then(Value::as_array).into_iter().flatten()
             .filter(|row| row.get("type").and_then(Value::as_int) == Some(TYPE))
             .filter_map(|row| row.get("streamConnectionID").and_then(Value::as_int))
             .any(|other| other != id);
@@ -335,7 +339,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
             session.control.close();
             return Err("telephony SETUP stream ID mismatch".into());
         }
-        let row = crate::screen_session::setup_stream::select(&root, TYPE, false)?;
+        let row = selected?;
         let (data, sync) = accept(format, id, row)?;
         break (id, data, sync);
     };
@@ -1185,6 +1189,17 @@ mod tests {
         let mut state = libc::pollfd { fd: shell.as_raw_fd(), events: 0, revents: 0 };
         assert_eq!(unsafe { libc::poll(&mut state, 1, 0) }, 1);
         assert_ne!(state.revents & libc::POLLHUP, 0);
+    }
+
+    #[test]
+    fn setup_port_telephony_keeps_optional_control_and_strict_id() {
+        let format = Format { rate: 16_000, channels: 1, mask: 1 << 4, codec: Codec::Pcm };
+        let row = |id, data, control| Value::dict(vec![("streamConnectionID", id), ("dataPort", data), ("controlPort", control)]);
+        assert_eq!(accept(format, 1, &row(Value::int(1), Value::real(7001.0), Value::str("7002"))), Ok((7001, Some(7002))));
+        assert_eq!(accept(format, 1, &row(Value::int(1), Value::str("7001"), Value::int(0))), Ok((7001, None)));
+        assert!(accept(format, 1, &row(Value::str("1"), Value::int(7001), Value::int(0))).is_err());
+        assert!(accept(format, 1, &row(Value::int(1), Value::str("0"), Value::int(0))).is_err());
+        assert!(accept(format, 1, &row(Value::int(1), Value::int(7001), Value::real(7002.5))).is_err());
     }
 
     #[test]

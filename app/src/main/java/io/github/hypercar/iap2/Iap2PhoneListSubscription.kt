@@ -34,7 +34,7 @@ internal class Iap2PhoneListSubscription(
 
     private var request: Request? = null
     private var generation = 0L
-    private var reading = false
+    private var readingGeneration: Long? = null
     private var sample: Sample? = null
     private var nextReadAt = 0L
     private var nextCheckAt = 0L
@@ -54,15 +54,21 @@ internal class Iap2PhoneListSubscription(
             if (selectors.any { it.value.isNotEmpty() } || selectors.size * Iap2Csm.PARAM_HEADER_BYTES != group.size)
                 null else id to selectors.mapTo(mutableSetOf()) { it.id }
         }.toMap()
-        fun count(id: Int): Int {
-            val limit = byId[id]?.singleOrNull()?.value?.takeIf { it.size == 2 }?.let {
-                ((it[0].toInt() and 255) shl 8) or (it[1].toInt() and 255)
-            }
-            return limit?.takeIf { it > 0 }?.coerceAtMost(IAP2_PHONE_LIST_LIMIT) ?: IAP2_PHONE_LIST_LIMIT
+        fun count(id: Int): Int? {
+            val bytes = byId[id]?.singleOrNull()?.value?.takeIf { it.size == 2 } ?: return null
+            val limit = ((bytes[0].toInt() and 255) shl 8) or (bytes[1].toInt() and 255)
+            return if (limit == 0) IAP2_PHONE_LIST_LIMIT else limit.coerceAtMost(IAP2_PHONE_LIST_LIMIT)
         }
+        val recentLimit = count(3)
+        val combine = byId[4]?.singleOrNull()?.value?.singleOrNull()
+        val favoriteLimit = count(8)
+        // Limits and Combine select the availability flags only. Reads still require
+        // an explicit, well-formed properties group (1 or 6) parsed above.
+        if (recentLimit != null || combine == 0.toByte() || combine == 1.toByte()) flags.add(IAP2_RECENTS)
+        if (favoriteLimit != null) flags.add(IAP2_FAVORITES)
         stop()
-        request = Request(flags, groups, mapOf(IAP2_RECENTS to count(3), IAP2_FAVORITES to count(8)),
-            combine = byId[4]?.singleOrNull()?.value?.singleOrNull() != 0.toByte())
+        request = Request(flags, groups, mapOf(IAP2_RECENTS to (recentLimit ?: IAP2_PHONE_LIST_LIMIT),
+            IAP2_FAVORITES to (favoriteLimit ?: IAP2_PHONE_LIST_LIMIT)), combine = combine != 0.toByte())
         return true
     }
 
@@ -91,21 +97,24 @@ internal class Iap2PhoneListSubscription(
         val reader = read
         val began = firstPollAt ?: now.also { firstPollAt = it }
         if (reader != null && allowed.isNotEmpty()) {
-            if (!reading && now >= nextReadAt) {
+            if (readingGeneration != generation && now >= nextReadAt) {
                 val expected = generation
-                reading = true
+                readingGeneration = expected
                 nextReadAt = now + REFRESH_MILLIS
                 try {
                     submit(Runnable {
+                        synchronized(this) {
+                            if (generation != expected || refreshAccess() != granted) return@Runnable
+                        }
                         val lists = runCatching { reader(allowed) }.getOrElse { Iap2PhoneLists() }
                         synchronized(this) {
-                            refreshAccess()
-                            reading = false
-                            if (generation == expected) sample = Sample(granted, lists)
+                            if (generation != expected || refreshAccess() != granted) return@Runnable
+                            readingGeneration = null
+                            sample = Sample(granted, lists)
                         }
                     })
                 } catch (_: RejectedExecutionException) {
-                    reading = false
+                    readingGeneration = null
                     nextReadAt = now + CHECK_MILLIS
                 }
             }

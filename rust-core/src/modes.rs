@@ -5,23 +5,69 @@ const ANYTIME: i64 = 100;
 const USER_INITIATED: i64 = 500;
 const NEVER: i64 = 1000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Resource {
-    permanent: i64,
-    current: i64,
-    borrows: u32,
-    take: i64,
-    borrow: i64,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BorrowId {
+    Anonymous,
+    Number(i64),
+    Text(String),
+    // Keep /info ownership intact on malformed input. Only a formal release can clear it.
+    UnknownInitial,
+}
+impl BorrowId {
+    fn parse(value: &Value) -> Option<Self> {
+        match value.get("borrowID") {
+            None => Some(Self::Anonymous),
+            Some(Value::Int(n)) => Some(Self::Number(*n)),
+            Some(Value::String(s)) if s.len() <= 256 => Some(Self::Text(s.clone())),
+            _ => None, // A malformed release must never pop an anonymous borrow.
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Borrow {
+    id: BorrowId,
     unborrow: i64,
 }
 
-// Track which effective screen fields came from /info. A valid dictionary can
-// omit the screen entirely or provide only some constraints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Resource {
+    permanent: i64,
+    current: i64,
+    borrows: Vec<Borrow>,
+    take: i64,
+    borrow: i64,
+}
+
+// Track which resource fields came from /info. Two declarations can supply
+// complementary constraints without letting a default overwrite an explicit one.
 #[derive(Default)]
-struct ScreenFields {
+struct ResourceFields {
     current: bool, permanent: bool, take: bool, borrow: bool, unborrow: bool,
 }
-impl ScreenFields {
+impl ResourceFields {
+    fn merge_owner(&mut self, resource: &mut Resource, entry: &Value) -> Option<()> {
+        let fields = entry.as_dict()?;
+        for key in ["resourceID", "permanentEntity", "entity", "takeConstraint", "borrowConstraint"] {
+            if fields.iter().filter(|(k, _)| k.as_str() == Some(key)).nth(1).is_some() { return None; }
+        }
+        let owner = integer(entry, "permanentEntity")?;
+        if !(1..=2).contains(&owner) || self.permanent && resource.permanent != owner { return None; }
+        resource.permanent = owner;
+        resource.current = owner;
+        self.current = true;
+        self.permanent = true;
+        for (key, seen, field) in [("takeConstraint", &mut self.take, &mut resource.take),
+            ("borrowConstraint", &mut self.borrow, &mut resource.borrow)] {
+            if entry.get(key).is_none() { continue; }
+            let value = constraint(entry, key)?;
+            if *seen && *field != value { return None; }
+            *field = value;
+            *seen = true;
+        }
+        Some(())
+    }
+
     fn ownership(entry: &Value) -> Self {
         Self { current: true, permanent: true, take: entry.get("takeConstraint").is_some(),
             borrow: entry.get("borrowConstraint").is_some(), unborrow: false }
@@ -38,14 +84,31 @@ impl Default for Resource {
 }
 impl Resource {
     fn owned(entity: i64, take: i64, borrow: i64) -> Self {
-        Self { permanent: entity, current: entity, borrows: 0, take, borrow, unborrow: ANYTIME }
+        Self { permanent: entity, current: entity, borrows: Vec::new(), take, borrow }
+    }
+    fn unborrow_constraint(&self) -> i64 {
+        self.borrows.iter().map(|b| b.unborrow).max().unwrap_or(ANYTIME)
+    }
+    fn record_borrow(&mut self, id: BorrowId, unborrow: i64) -> bool {
+        // Preserve the single anonymous camera borrow on a receiver-owned screen.
+        // Otherwise only named borrows are idempotent; anonymous borrows nest.
+        if id != BorrowId::Anonymous || self.permanent == self.current {
+            if let Some(existing) = self.borrows.iter_mut().find(|b| b.id == id) {
+                // A retransmitted ID can tighten the constraint, never silently relax it.
+                existing.unborrow = if id == BorrowId::Anonymous { unborrow } else { existing.unborrow.max(unborrow) };
+                return true;
+            }
+        }
+        if self.borrows.len() >= 64 { return false; }
+        self.borrows.push(Borrow { id, unborrow });
+        true
     }
     fn allowed(priority: i64, constraint: i64) -> bool {
         match constraint { ANYTIME => true, USER_INITIATED => priority == USER_INITIATED, _ => false }
     }
     fn take_by(&mut self, actor: i64, priority: i64, take: i64, borrow: i64) -> bool {
         let other = 3 - actor;
-        if self.current == other && self.borrows > 0 && !Self::allowed(priority, self.unborrow) { return false; }
+        if self.current == other && !Self::allowed(priority, self.unborrow_constraint()) { return false; }
         if self.permanent != actor && !Self::allowed(priority, self.take) { return false; }
         *self = Self::owned(actor, take, borrow);
         true
@@ -62,34 +125,34 @@ impl Resource {
             Some(2) => {
                 if !release_fields_empty(value) { return false; }
                 if self.permanent == actor { *self = Self::owned(0, ANYTIME, ANYTIME); }
+                else if self.current == actor && self.permanent == other {
+                    // Untake releases all temporary holds without changing the permanent grant.
+                    self.borrows.clear();
+                    self.current = self.permanent;
+                }
                 true
             }
             Some(3) => {
                 if value.get("takeConstraint").is_some() || value.get("borrowConstraint").is_some() { return false; }
                 let (Some(priority), Some(unborrow)) = (priority(value), constraint(value, "unborrowConstraint")) else { return false; };
-                // The box records one temporary screen borrow even after the car has taken
-                // permanent ownership. A repeated request replaces its return constraint.
-                if self.permanent == actor && self.current == actor && resource_id(value) == Some(0) {
-                    self.borrows = 1;
-                    self.unborrow = unborrow;
-                    return true;
+                let Some(id) = BorrowId::parse(value) else { return false; };
+                if self.permanent == actor {
+                    if self.current != actor || resource_id(value) != Some(0) { return false; }
+                } else if self.current != actor {
+                    if !Self::allowed(priority, self.borrow) { return false; }
+                    self.permanent = other;
+                    self.current = actor;
                 }
-                if self.current == actor && self.permanent == other {
-                    self.borrows = self.borrows.saturating_add(1);
-                    return true;
-                }
-                if self.permanent == actor || !Self::allowed(priority, self.borrow) { return false; }
-                self.permanent = other;
-                self.current = actor;
-                self.borrows = 1;
-                self.unborrow = unborrow;
-                true
+                self.record_borrow(id, unborrow)
             }
             Some(4) => {
                 if !release_fields_empty(value) { return false; }
-                if self.current == actor && self.borrows > 0 {
-                    self.borrows = self.borrows.saturating_sub(1);
-                    if self.borrows == 0 { self.current = self.permanent; self.unborrow = ANYTIME; }
+                let Some(id) = BorrowId::parse(value) else { return false; };
+                if self.current == actor {
+                    if let Some(index) = self.borrows.iter().rposition(|b| b.id == id) {
+                        self.borrows.remove(index);
+                        if self.borrows.is_empty() { self.current = self.permanent; }
+                    }
                 } else if self.current == other && self.permanent == actor { return false; }
                 true
             }
@@ -103,6 +166,7 @@ pub struct ModeReply {
     /// A committed permanent Take (true) or its release (false). Borrows are transient.
     pub receiver_audio_take: Option<bool>,
     pub audio_returned: bool,
+    pub audio_requires_claim: bool,
 }
 
 // #320: a verified M2PRO asks for video without releasing its initial screen.
@@ -237,7 +301,7 @@ impl Modes {
             return false;
         }
         if proposal.transfer_audio {
-            self.resources[1] = proposal.next.resources[1];
+            self.resources[1] = proposal.next.resources[1].clone();
             self.audio_borrow_epoch = proposal.next.audio_borrow_epoch;
             self.audio_epoch = self.audio_epoch.wrapping_add(1);
         }
@@ -354,7 +418,7 @@ impl Modes {
         // touched fields so a receiver screen/other-app update is never reverted.
         if !self.aux_transition_current(proposal) { return false; }
         if proposal.speech {
-            self.resources[1]=proposal.next.resources[1]; self.apps[0]=proposal.next.apps[0];
+            self.resources[1]=proposal.next.resources[1].clone(); self.apps[0]=proposal.next.apps[0];
             self.speech=proposal.next.speech; self.speech_epoch=proposal.next.speech_epoch;
             self.audio_borrow_epoch=proposal.next.audio_borrow_epoch;
             self.audio_epoch=self.audio_epoch.wrapping_add(1);
@@ -390,7 +454,7 @@ impl Modes {
     }
     pub fn commit_audio_claim(&mut self, epoch: u64, claim: &Self) -> bool {
         if self.audio_epoch != epoch { return false; }
-        self.resources[1] = claim.resources[1];
+        self.resources[1] = claim.resources[1].clone();
         self.receiver_audio_taken = false;
         self.audio_epoch = self.audio_epoch.wrapping_add(1);
         self.audio_borrow_epoch = self.audio_borrow_epoch.wrapping_add(1);
@@ -457,12 +521,12 @@ impl Modes {
     // A temporary receiver borrow replaces the main transport but leaves the
     // phone's permanent grant intact. Take/Untake must break this continuity.
     pub(crate) fn phone_screen_lease(&self) -> Option<u64> {
-        let screen = self.resources[0];
-        (screen.permanent == 1 && (screen.current == 1 || (screen.current == 2 && screen.borrows > 0)))
+        let screen = &self.resources[0];
+        (screen.permanent == 1 && (screen.current == 1 || (screen.current == 2 && !screen.borrows.is_empty())))
             .then_some(self.screen_permanent_generation)
     }
-    fn track_screen_change(&mut self, before: Resource) {
-        let after = self.resources[0];
+    fn track_screen_change(&mut self, before: &Resource) {
+        let after = &self.resources[0];
         if before.permanent != after.permanent {
             self.screen_permanent_generation = self.screen_permanent_generation.wrapping_add(1);
         }
@@ -478,14 +542,14 @@ impl Modes {
         }
     }
     pub fn diagnostics(&self) -> String {
-        let r = self.resources[0];
+        let r = &self.resources[0];
         format!("screen={}/{} revision={} take={} borrow={} unborrow={} borrows={} audio={}/{} grant={}",
-            r.current,r.permanent,self.revision,r.take,r.borrow,r.unborrow,r.borrows,
+            r.current,r.permanent,self.revision,r.take,r.borrow,r.unborrow_constraint(),r.borrows.len(),
             self.resources[1].current,self.resources[1].permanent,self.screen_grant_generation)
     }
 
-    /// /info.modes is a ChangeModes declaration, not an incoming modesChanged snapshot.
-    /// Initial Take/Borrow have CatPlay's bootstrap semantics; do not replay them as live requests.
+    /// /info.modes can mix permanent ownership snapshots and initial Take/Borrow
+    /// declarations. Only live changeModes requests require every row to be a transfer.
     pub fn from_info(info: &Value, enable_audio: bool, box_bootstrap: bool) -> Self {
         Self::from_info_with_audio_policy(info, enable_audio, box_bootstrap, false)
     }
@@ -524,7 +588,7 @@ impl Modes {
                 let mut value = Self::initial();
                 value.resources[0] = Resource::owned(2, ANYTIME, ANYTIME);
                 value.resources[1] = Resource::owned(2, ANYTIME, ANYTIME);
-                (value, ScreenFields::default(), if raw.is_none() { "default_missing" } else { "default_invalid" })
+                (value, ResourceFields::default(), if raw.is_none() { "default_missing" } else { "default_invalid" })
             }
         };
         crate::emit_log(&format!("{trace} INITIAL_MODES source={source} screen_defaults={} {}",
@@ -534,34 +598,44 @@ impl Modes {
         value
     }
 
-    fn read_initial(params: &Value) -> Option<(Self, ScreenFields)> {
+    fn read_initial(params: &Value) -> Option<(Self, ResourceFields)> {
         params.as_dict()?;
         let mut next = Self::initial();
-        let mut screen = ScreenFields::default();
+        let mut fields: [ResourceFields; 2] = Default::default();
         if let Some(values) = params.get("initialPermanentEntity") {
-            for v in values.as_array()?.iter().take(3) {
+            let entries = values.as_array()?;
+            if entries.len() > 2 { return None; }
+            for v in entries {
                 let id = resource_id(v)?;
-                let entity = integer(v, "permanentEntity")?;
-                if !(1..=2).contains(&entity) { return None; }
-                next.resources[id] = Resource::owned(entity,
-                    optional_constraint(v, "takeConstraint")?, optional_constraint(v, "borrowConstraint")?);
-                if id == 0 { screen = ScreenFields::ownership(v); }
+                fields[id].merge_owner(&mut next.resources[id], v)?;
             }
-            if values.as_array()?.len() > 2 { return None; }
         }
         if let Some(values) = params.get("resources") {
-            if values.as_array()?.len() > 8 { return None; }
-            for v in values.as_array()? {
+            let entries = values.as_array()?;
+            if entries.len() > 8 { return None; }
+            // /info can put permanent owners beside transfers. Establish all
+            // bases first so a later snapshot cannot clear an earlier Borrow.
+            for v in entries.iter().filter(|v| v.get("transferType").is_none()) {
+                let id = resource_id(v)?;
+                if ["transferPriority", "unborrowConstraint", "borrowID"].iter().any(|key| v.get(key).is_some()) ||
+                    v.get("entity").is_some_and(|current| current.as_int() != integer(v, "permanentEntity")) {
+                    return None;
+                }
+                fields[id].merge_owner(&mut next.resources[id], v)?;
+            }
+            for v in entries.iter().filter(|v| v.get("transferType").is_some()) {
                 let id = resource_id(v)?;
                 let r = &mut next.resources[id];
                 match integer(v, "transferType")? {
                     1 => {
                         *r = Resource::owned(2, optional_constraint(v, "takeConstraint")?, optional_constraint(v, "borrowConstraint")?);
-                        if id == 0 { screen = ScreenFields::ownership(v); }
+                        if id == 0 { fields[0] = ResourceFields::ownership(v); }
                     }
                     3 => if id == 0 || r.permanent != 2 {
-                        r.current = 2; r.borrows = 1; r.unborrow = optional_constraint(v, "unborrowConstraint")?;
-                        if id == 0 { screen.current = true; screen.unborrow = v.get("unborrowConstraint").is_some(); }
+                        r.current = 2;
+                        let borrow_id = BorrowId::parse(v).unwrap_or(BorrowId::UnknownInitial);
+                        r.record_borrow(borrow_id, optional_constraint(v, "unborrowConstraint")?);
+                        if id == 0 { fields[0].current = true; fields[0].unborrow = v.get("unborrowConstraint").is_some(); }
                     },
                     2 | 4 => {}, // Initial releases do not erase initialPermanentEntity.
                     _ => return None,
@@ -569,6 +643,7 @@ impl Modes {
             }
         }
         if !next.apply_apps(params) { return None; }
+        let [screen, _] = fields;
         Some((next, screen))
     }
 
@@ -605,10 +680,11 @@ impl Modes {
             if values.len() > 8 { return false; }
             for v in values {
                 let Some(id) = resource_id(v) else { return false; };
-                let before = next.resources[id];
+                let before = next.resources[id].clone();
                 if !next.resources[id].request(v, 2) { return false; }
-                if id == 1 && matches!(integer(v, "transferType"), Some(2 | 4)) && next.resources[id] == before {
-                    continue; // An idle Untake or Unborrow must not invalidate a pending recovery.
+                if next.resources[id] == before && (matches!(integer(v, "transferType"), Some(3 | 4))
+                    || (id == 1 && integer(v, "transferType") == Some(2))) {
+                    continue; // Retransmissions and unrelated returns cannot invalidate a pending recovery.
                 }
                 resource_request = true;
                 audio_request |= id == 1;
@@ -621,7 +697,7 @@ impl Modes {
                             next.screen_grant_generation = next.screen_grant_generation.wrapping_add(1);
                         }
                     }
-                    next.track_screen_change(before);
+                    next.track_screen_change(&before);
                 }
                 if id == 1 {
                     match integer(v, "transferType") {
@@ -686,7 +762,8 @@ impl Modes {
             }
         }
         let previous_screen_owned = self.screen_owned();
-        let previous_audio = self.resources[1];
+        let previous_audio_holder = self.resources[1].current;
+        let previous_audio_owner = self.resources[1].permanent;
         let previous_audio_request = self.audio_borrow_epoch;
         // #326: a formal Untake authorizes an already requested type 110 even
         // if it beats forceKeyFrame or the SETUP reply. Never infer a grant
@@ -707,17 +784,18 @@ impl Modes {
         let mut response = vec![("status", Value::int(if accepted { 0 } else { 1 }))];
         if accepted { response.push(("params", self.snapshot())); }
         let body = bplist::encode(&Value::dict(response));
+        let audio_requires_claim = accepted && self.resources[1].current == 0;
         if accepted {
             // First acknowledge the release as requested, then publish a new local claim. A car
             // Untake must not leave playback permanently muted after the resource is available.
-            let before = self.resources[0];
+            let before = self.resources[0].clone();
             for (i,r) in self.resources.iter_mut().enumerate() {
                 if r.current == 0 && (i == 0 || self.playback_enabled) {
                     r.take_by(1, ANYTIME, ANYTIME, ANYTIME);
                     crate::emit_log(&format!("MODES: reclaimed released local resource={}",i+1));
                 }
             }
-            self.track_screen_change(before);
+            self.track_screen_change(&before);
             if promote && before.current == 0 && self.screen_owned() {
                 self.m2pro_retained_transport = Some(previous_transport);
                 crate::emit_log(&format!("M2PRO: screen Untake promoted type 110 transport={previous_transport} grant={}",
@@ -728,24 +806,23 @@ impl Modes {
             && self.audio_borrow_epoch == previous_audio_request && !self.lincoln && !self.m2pro_transport())
             .then_some(self.screen_grant_generation);
         let receiver_audio_take = if accepted && self.playback_enabled {
-            match (previous_audio.permanent, self.resources[1].permanent) {
+            match (previous_audio_owner, self.resources[1].permanent) {
                 (1, 2) => Some(true),
                 (2, 0 | 1) => Some(false),
                 _ => None,
             }
         } else { None };
-        let audio_returned = accepted && self.playback_enabled && previous_audio.current == 2 && self.audio_can_send()
+        let audio_returned = accepted && self.playback_enabled && previous_audio_holder == 2 && self.audio_can_send()
             && resources.is_some_and(|entries| entries.iter().any(|entry| {
-                resource_id(entry) == Some(1) && matches!((previous_audio.permanent, integer(entry, "transferType")),
-                    (1, Some(4)) | (2, Some(2)))
+                resource_id(entry) == Some(1) && matches!(integer(entry, "transferType"), Some(2 | 4))
             }));
-        Some(ModeReply { body, receiver_audio_take, audio_returned })
+        Some(ModeReply { body, receiver_audio_take, audio_returned, audio_requires_claim })
     }
     pub fn request_ui(&mut self) {
-        let before=self.resources[0];
+        let before=self.resources[0].clone();
         crate::emit_log(&format!("MODES: requestUI before {}", self.diagnostics()));
         let accepted = self.resources[0].take_by(1, USER_INITIATED, ANYTIME, ANYTIME);
-        self.track_screen_change(before);
+        self.track_screen_change(&before);
         crate::emit_log(&format!("MODES: requestUI local screen claim accepted={accepted} screen={}/{} audio={}/{}; receiver display unconfirmed",
             self.resources[0].current, self.resources[0].permanent, self.resources[1].current, self.resources[1].permanent));
     }
@@ -754,19 +831,19 @@ impl Modes {
     /// A 100-only bootstrap cannot acquire BMW's user-initiated initial screen constraint.
     pub(crate) fn claim_startup_screen(&mut self) -> bool {
         if self.screen_owned() { return false; }
-        let before = self.resources[0];
+        let before = self.resources[0].clone();
         let accepted = self.resources[0].take_by(1, USER_INITIATED, USER_INITIATED, ANYTIME);
         let changed = self.resources[0] != before;
-        self.track_screen_change(before);
+        self.track_screen_change(&before);
         crate::emit_log(&format!("MODES: box startup screen claim accepted={accepted} changed={changed} {}; receiver display unconfirmed",self.diagnostics()));
         changed
     }
 
     pub(crate) fn restore_startup_screen(&mut self, previous: &Self, revision: u64) {
         if self.revision == revision {
-            let before = self.resources[0];
-            self.resources[0] = previous.resources[0];
-            self.track_screen_change(before);
+            let before = self.resources[0].clone();
+            self.resources[0] = previous.resources[0].clone();
+            self.track_screen_change(&before);
         }
     }
 
@@ -800,7 +877,7 @@ mod tests {
         let mut m = Modes::initial();
         m.resources[1] = Resource::owned(2, USER_INITIATED, ANYTIME);
         assert!(m.audio_claim(false).is_none());
-        let screen = m.resources[0];
+        let screen = m.resources[0].clone();
         let (epoch, claim) = m.audio_claim(true).unwrap();
         assert!(!m.audio_owned()); // Preparing a request must not enable RTP.
         assert!(m.commit_audio_claim(epoch, &claim));
@@ -828,6 +905,138 @@ mod tests {
         Value::dict(fields)
     }
     fn change(id: i64, transfer: i64) -> Value { Value::dict(vec![("resources", Value::array(vec![resource(id, transfer)]))]) }
+
+    fn named(id: i64, transfer: i64, name: Value) -> Value {
+        let mut v = resource(id, transfer);
+        if let Value::Dict(fields) = &mut v { fields.push((Value::str("borrowID"), name)); }
+        v
+    }
+    fn held(id: i64, name: Value) -> Value {
+        Value::dict(vec![("resourceID", Value::int(id)), ("transferType", Value::int(3)),
+            ("transferPriority", Value::int(USER_INITIATED)), ("unborrowConstraint", Value::int(NEVER)),
+            ("borrowID", name)])
+    }
+    fn resources(entries: Vec<Value>) -> Value { Value::dict(vec![("resources", Value::array(entries))]) }
+
+    #[test]
+    fn borrow_id_retransmission_and_unmatched_return_preserve_both_grants() {
+        let mut m = Modes::initial();
+        let generation = Default::default();
+        let apply = |m: &mut Modes, entries| {
+            let command = Value::dict(vec![("type", Value::str("changeModes")), ("params", resources(entries))]);
+            let reply = m.response(&command, &generation).unwrap();
+            let body = bplist::parse(&reply.body).unwrap();
+            assert_eq!(integer(&body, "status"), Some(0));
+            assert_eq!(body.get("params"), Some(&m.snapshot()));
+            assert_eq!(reply.receiver_audio_take, None);
+            reply.audio_returned
+        };
+        let both = |transfer, id| vec![named(1, transfer, Value::int(id)), named(2, transfer, Value::int(id))];
+        assert!(!apply(&mut m, both(3, 10)));
+        let stamp = |m: &Modes| (m.screen_generation(), m.screen_grant_generation(), m.call_audio_epochs(),
+            generation.load(std::sync::atomic::Ordering::Acquire));
+        let before = stamp(&m);
+        assert!(!apply(&mut m, both(3, 10)));
+        assert!(!apply(&mut m, both(4, 11)));
+        assert!(!apply(&mut m, vec![resource(1, 4), resource(2, 4)]));
+        assert_eq!(stamp(&m), before);
+        assert!(!m.audio_owned() && !m.screen_owned());
+        assert!(!apply(&mut m, vec![named(1, 4, Value::int(10))]));
+        assert!(m.screen_owned() && !m.audio_owned());
+        assert!(apply(&mut m, vec![named(2, 4, Value::int(10))]));
+        assert!(!apply(&mut m, both(4, 10)));
+        assert!(m.audio_owned());
+    }
+
+    #[test]
+    fn borrow_id_initial_and_live_constraints_follow_remaining_borrowers() {
+        let camera = held(1, Value::str("camera"));
+        let info = Value::dict(vec![("modes", resources(vec![camera.clone()]))]);
+        let mut m = Modes::from_info(&info, true, false);
+        let notice = |transfer| named(1, transfer, Value::str("notice"));
+        // A replay with the default constraint cannot loosen the original camera grant.
+        assert!(m.change(&resources(vec![named(1, 3, Value::str("camera"))])));
+        m.request_ui();
+        assert!(!m.screen_owned());
+        assert!(m.change(&resources(vec![camera.clone(), notice(3), resource(1, 3)])));
+        assert!(m.change(&resources(vec![notice(4), resource(1, 4)])));
+        m.request_ui();
+        assert!(!m.screen_owned());
+        assert!(m.change(&resources(vec![named(1, 4, Value::str("camera"))])));
+        assert!(m.screen_owned());
+
+        assert!(m.change(&resources(vec![notice(3), camera])));
+        m.request_ui();
+        assert!(!m.screen_owned(), "the second borrow forbids a local claim");
+        assert!(m.change(&resources(vec![named(1, 4, Value::str("camera"))])));
+        assert!(!m.screen_owned(), "notice still owns the temporary screen");
+        m.request_ui();
+        assert!(m.screen_owned(), "notice allows a user-initiated claim");
+    }
+
+    #[test]
+    fn borrow_id_reassertion_can_tighten_without_adding_a_second_hold() {
+        let mut m = Modes::initial();
+        assert!(m.change(&change(1, 1)));
+        let both = |transfer| resources((1..=2).map(|id| named(id, transfer, Value::str("parking"))).collect());
+        assert!(m.change(&both(3)));
+        let claim = m.audio_claim(true).unwrap();
+        assert!(m.change(&resources(vec![held(1, Value::str("parking")), held(2, Value::str("parking"))])));
+        m.request_ui();
+        assert!(!m.screen_owned());
+        assert!(!m.commit_audio_claim(claim.0, &claim.1));
+        assert!(m.audio_claim(true).is_none());
+        assert!(m.change(&both(4)));
+        m.request_ui();
+        assert!(m.screen_owned() && m.audio_owned());
+    }
+
+    #[test]
+    fn borrow_id_untake_releases_temporary_holders_without_permanent_take() {
+        let mut m = Modes::initial();
+        let generation = Default::default();
+        let lease = m.phone_screen_lease();
+        assert!(m.change(&resources(vec![named(1, 3, Value::str("nav")), named(2, 3, Value::str("nav"))])));
+        let release = Value::dict(vec![("type", Value::str("changeModes")),
+            ("params", resources(vec![resource(1, 2), resource(2, 2)]))]);
+        let reply = m.response(&release, &generation).unwrap();
+        assert!(m.screen_owned() && m.audio_owned());
+        assert_eq!(m.phone_screen_lease(), lease);
+        assert!(reply.audio_returned);
+        assert!(!reply.audio_requires_claim);
+        assert_eq!(reply.receiver_audio_take, None);
+        assert_eq!(bplist::parse(&reply.body).unwrap().get("params"), Some(&m.snapshot()));
+        assert!(!m.response(&release, &generation).unwrap().audio_returned);
+        assert!(m.change(&resources(vec![named(2, 3, Value::str("nav"))])));
+        let take_release = Value::dict(vec![("type", Value::str("changeModes")),
+            ("params", resources(vec![resource(2, 1), resource(2, 2)]))]);
+        let reply = m.response(&take_release, &generation).unwrap();
+        assert!(reply.audio_returned && reply.audio_requires_claim);
+        assert!(m.change(&resources(vec![named(1, 3, Value::str("new")), named(1, 4, Value::str("nav"))])));
+        assert!(!m.screen_owned());
+    }
+
+    #[test]
+    fn borrow_id_empty_string_in_initial_modes_is_distinct_from_absence() {
+        let info = Value::dict(vec![("modes", resources(vec![
+            held(1, Value::str("")), held(2, Value::bool(false)),
+        ]))]);
+        let mut m = Modes::from_info(&info, true, false);
+        assert!(m.change(&resources(vec![resource(1, 4), resource(2, 4)])));
+        assert!(!m.screen_owned() && !m.audio_owned());
+        assert!(m.change(&resources(vec![named(1, 4, Value::str("")), resource(2, 2)])));
+        assert!(m.screen_owned() && m.audio_owned());
+    }
+
+    #[test]
+    fn borrow_id_invalid_release_does_not_pop_anonymous_or_partially_commit() {
+        let mut m = Modes::initial();
+        assert!(m.change(&change(1, 3)));
+        assert!(!m.change(&resources(vec![resource(2, 1), named(1, 4, Value::bool(false))])));
+        assert!(!m.screen_owned() && m.audio_owned());
+        assert!(m.change(&change(1, 4)));
+        assert!(m.screen_owned());
+    }
 
     #[test]
     fn only_real_screen_returns_can_coalesce_the_following_ui_snapshot() {
@@ -962,6 +1171,63 @@ mod tests {
             ])] } else { vec![] })),
         ]))])
     }
+    #[test]
+    fn initial_resource_snapshot_preserves_constraints_and_app_states_on_both_bootstraps() {
+        let owner = |id, take| Value::dict(vec![("resourceID", Value::int(id)), ("permanentEntity", Value::int(2)),
+            ("entity", Value::int(2)), ("takeConstraint", Value::int(take)), ("borrowConstraint", Value::int(NEVER))]);
+        let params = Value::dict(vec![
+            ("resources", Value::array(vec![owner(1, USER_INITIATED), owner(2, NEVER)])),
+            ("appStates", Value::array(vec![Value::dict(vec![("appStateID", Value::int(3)), ("state", Value::bool(true))])])),
+        ]);
+        let info = Value::dict(vec![("modes", params.clone())]);
+        for mut modes in [Modes::from_info(&info, true, false), Modes::id9_initial(&info, true, "test")] {
+            assert_eq!(modes.resources[0], Resource::owned(2, USER_INITIATED, NEVER));
+            assert_eq!(modes.resources[1], Resource::owned(2, NEVER, NEVER));
+            assert_eq!(modes.apps[2], 2);
+            modes.request_ui();
+            assert!(modes.screen_owned());
+            assert!(!modes.audio_owned());
+            let before = modes.snapshot();
+            assert!(!modes.change(&params), "live changeModes must require transferType");
+            assert_eq!(modes.snapshot(), before);
+        }
+    }
+
+    #[test]
+    fn initial_resource_snapshot_merges_only_consistent_bases_before_temporary_borrows() {
+        let base = Value::dict(vec![("resourceID", Value::int(1)), ("permanentEntity", Value::int(2)),
+            ("takeConstraint", Value::int(NEVER))]);
+        let snapshot = Value::dict(vec![("resourceID", Value::int(1)), ("permanentEntity", Value::int(2)),
+            ("borrowConstraint", Value::int(USER_INITIATED))]);
+        for rows in [vec![snapshot.clone(), camera_borrow(NEVER)], vec![camera_borrow(NEVER), snapshot]] {
+            let params = Value::dict(vec![("initialPermanentEntity", Value::array(vec![base.clone()])),
+                ("resources", Value::array(rows))]);
+            let (modes, fields) = Modes::read_initial(&params).unwrap();
+            assert_eq!(fields.defaults(), "none");
+            assert_eq!(modes.resources[0].take, NEVER);
+            assert_eq!(modes.resources[0].borrow, USER_INITIATED);
+            assert_eq!(modes.resources[0].borrows.len(), 1);
+        }
+    }
+
+    #[test]
+    fn initial_resource_snapshot_rejects_conflicts_and_malformed_transfers() {
+        let base = Value::dict(vec![("resourceID", Value::int(1)), ("permanentEntity", Value::int(2)),
+            ("takeConstraint", Value::int(NEVER))]);
+        for extra in [
+            ("entity", Value::int(1)), ("permanentEntity", Value::int(1)), ("takeConstraint", Value::int(ANYTIME)),
+            ("transferType", Value::str("1")), ("transferType", Value::Null), ("unborrowConstraint", Value::int(100)),
+            ("borrowID", Value::str("old")), ("borrowConstraint", Value::int(999)),
+        ] {
+            let mut fields = vec![("resourceID", Value::int(1))];
+            if extra.0 != "permanentEntity" { fields.push(("permanentEntity", Value::int(2))); }
+            fields.push(extra);
+            let params = Value::dict(vec![("initialPermanentEntity", Value::array(vec![base.clone()])),
+                ("resources", Value::array(vec![Value::dict(fields)]))]);
+            assert!(Modes::read_initial(&params).is_none(), "{params:?}");
+        }
+    }
+
     #[test] fn screen_grant_revision_survives_audio_updates_and_repeated_ui() {
         let mut modes=Modes::initial();modes.request_ui();let revision=modes.screen_grant_generation();
         assert!(modes.change(&change(2,3)));assert!(!modes.audio_owned());
@@ -1037,15 +1303,15 @@ mod tests {
             let body = bplist::parse(&reply.body).unwrap();
             assert_eq!(integer(&body, "status"), Some(0));
             assert_eq!(body.get("params"), Some(&snapshot));
-            assert_eq!(modes.resources[0].borrows, 1);
-            assert_eq!(modes.resources[0].unborrow, constraint);
+            assert_eq!(modes.resources[0].borrows.len(), 1);
+            assert_eq!(modes.resources[0].unborrow_constraint(), constraint);
         }
         modes.request_ui();
         assert!(!modes.claim_startup_screen());
         assert_eq!(modes.snapshot(), snapshot);
         assert!(modes.change(&change(1, 4)));
-        assert_eq!(modes.resources[0].borrows, 0);
-        assert_eq!(modes.resources[0].unborrow, ANYTIME);
+        assert_eq!(modes.resources[0].borrows.len(), 0);
+        assert_eq!(modes.resources[0].unborrow_constraint(), ANYTIME);
         assert_eq!(modes.snapshot(), snapshot);
         assert_eq!(modes.screen_grant_generation(), grant);
         modes.request_ui();
@@ -1062,7 +1328,7 @@ mod tests {
                 ("resources", Value::array(vec![camera_borrow(unborrow)])),
             ]))]);
             let mut modes = Modes::from_info(&info, true, true);
-            assert_eq!(modes.resources[0].borrows, 1);
+            assert_eq!(modes.resources[0].borrows.len(), 1);
             modes.request_ui();
             assert!(!modes.screen_owned());
             assert!(modes.change(&change(1, 4)));
@@ -1169,7 +1435,7 @@ mod speech_resource_tests {
     }
     #[test] fn navigation_changes_only_its_app_state_and_does_not_invalidate_speech() {
         let mut m=Modes::initial(); let (speech,lease)=m.speech_begin(false).unwrap(); assert!(m.commit_aux(&speech));
-        let resource=m.resources; let (nav,nav_lease)=m.navigation_begin().unwrap(); assert!(m.commit_aux(&nav));
+        let resource=m.resources.clone(); let (nav,nav_lease)=m.navigation_begin().unwrap(); assert!(m.commit_aux(&nav));
         assert_eq!(m.resources,resource); assert!(lease.valid(&m)); assert!(nav_lease.valid(&m)); assert_eq!(m.apps[2],1);
         let end=m.navigation_end(&nav_lease).unwrap(); assert!(m.commit_aux(&end));
         assert_eq!(m.resources,resource); assert!(lease.valid(&m)); assert_eq!(m.apps[2],0);
@@ -1183,7 +1449,7 @@ mod speech_resource_tests {
                 ("resourceID",Value::int(1)),("transferType",Value::int(1)),("transferPriority",Value::int(500)),
                 ("takeConstraint",Value::int(1000)),("borrowConstraint",Value::int(1000)),
             ])]))])));
-            let screen=m.resources[0];
+            let screen=m.resources[0].clone();
             assert!(m.commit_aux(&proposal),"ACK must not orphan an accepted app because only screen changed");
             assert_eq!(m.resources[0],screen);
             assert_eq!(m.apps[if speech{0}else{2}],1);

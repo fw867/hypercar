@@ -313,10 +313,6 @@ fn observe_buffered_authentication(progress: &Progress, dialect: CarLifeDialect,
     }
 }
 
-fn navigation_subscription()->Vec<u8> {
-    let mut module=Vec::new();proto::varint(&mut module,1,0);
-    let mut list=Vec::new();proto::varint(&mut list,1,1);proto::bytes(&mut list,2,&module);list
-}
 impl Session {
     pub(super) fn new(dialect: CarLifeDialect) -> Self {
         static NEXT_VOICE_EPOCH: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
@@ -561,19 +557,22 @@ impl Session {
                 self.encoder_actual=Some((w,h));
                 self.encoder_fps = first_int(body, 3).and_then(|rate| u32::try_from(rate).ok()).filter(|&rate| rate > 0);
                 out.push((CMD_VIDEO_ENCODER_START, vec![]));
-                if cfg.navigation_updates {
-                    self.navigation_requested=true;
-                    out.push((0x18043, navigation_subscription()));
+                // A confirmed subscription belongs to CMD and survives a VIDEO reconfiguration.
+                if cfg.navigation_updates && !self.navigation_started {
+                    self.navigation_requested = true;
+                    out.push((0x18043, navigation::subscription(navigation::MODULES)));
                 }
             }
             0x10044 if self.navigation_requested && !self.navigation_started && self.navigation_ready() => {
-                if super::navigation::supports_turn_updates(body)==Some(true) {
-                    self.navigation_started=true;
-                    out.push((0x18045,navigation_subscription()));
-                    emit_log("CARWITH-NAV: peer supports module=0; START turn-by-turn subscription");
-                } else {
-                    self.navigation_requested=false;
-                    emit_log("CARWITH-NAV: module=0 unsupported or invalid capability response; do not subscribe");
+                self.navigation_requested = false;
+                match navigation::confirmed_modules(body) {
+                    Some(ids) if !ids.is_empty() => {
+                        self.navigation_started = true;
+                        out.push((0x18045, navigation::subscription(&ids)));
+                        emit_log(&format!("CARWITH-NAV: START confirmed modules={ids:?}"));
+                    }
+                    Some(_) => emit_log("CARWITH-NAV: no requested module supported; skip START"),
+                    None => emit_log("CARWITH-NAV: invalid subscription response; skip START"),
                 }
             }
             CMD_FOREGROUND | CMD_SCREEN_ON => {
@@ -1100,6 +1099,14 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                 dispatch_navigation(kind,&payload,&state,&events,trace);
             } else if rx_log.due(kind, payload.len(), status == (true,true,true), std::time::Instant::now()) {
                 emit_log(&format!("CARWITH-HS: RX 0x{kind:x} {}B proof={} admitted={} encrypted={}",payload.len(),status.0,status.1,status.2));
+            }
+            if kind == super::media_info::MEDIA_INFO {
+                let ready = { let s = state.lock(); s.started && s.navigation_ready() };
+                if ready {
+                    if let Some(info) = super::media_info::decode(&payload) {
+                        let _ = events.send(CarLifeEvent::MediaInfo(info));
+                    }
+                }
             }
             if kind==CMD_VIDEO_ENCODER_INIT_DONE {
                 let (w,h)=parse_encoder_info(&payload); *size.lock()=(w,h);
@@ -2904,17 +2911,36 @@ mod navigation_tests {
 #[cfg(test)]
 mod navigation_subscription_tests {
     use super::*;
+    const BOTH: &[u8] = &[8,2,18,4,8,0,16,1,18,4,8,1,16,1];
+    const ZERO: &[u8] = &[8,1,18,4,8,0,16,1];
+    const ONE: &[u8] = &[8,1,18,4,8,1,16,1];
     fn config(enabled:bool)->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:enabled,microphone:None,vehicle_gps:None,theme:None,bt_address:String::new(),bt_name:String::new()}}
     fn ready()->Session {let mut s=Session::default();s.proof_ok=true;s.admitted=true;s.ready=true;s.init_sent=true;s}
     #[test] fn capability_query_ack_then_start_only_once() {
         let mut s=ready();let c=config(true);
+        assert!(s.receive(0x10044,BOTH,&c).unwrap().is_empty());
         let actions=s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1280,720,30),&c).unwrap();
         assert_eq!(actions.iter().map(|a|a.0).collect::<Vec<_>>(),vec![CMD_VIDEO_ENCODER_START,0x18043]);
-        assert_eq!(actions[1].1,vec![8,1,18,2,8,0]);
-        let response=[8,1,18,4,8,0,16,1];
-        let start=s.receive(0x10044,&response,&c).unwrap();
-        assert_eq!(start,vec![(0x18045,vec![8,1,18,2,8,0])]);
-        assert!(s.receive(0x10044,&response,&c).unwrap().is_empty());
+        assert_eq!(actions[1].1,BOTH);
+        assert!(s.receive(u32::MAX,&[],&c).unwrap().is_empty());
+        s.admitted=false;
+        assert!(s.receive(0x10044,BOTH,&c).unwrap().is_empty());
+        s.admitted=true;
+        assert_eq!(s.receive(0x10044,BOTH,&c).unwrap(),vec![(0x18045,BOTH.to_vec())]);
+        assert!(s.receive(0x10044,ZERO,&c).unwrap().is_empty());
+    }
+    #[test] fn start_contains_only_requested_and_confirmed_modules() {
+        for (response, expected) in [
+            (ZERO, ZERO), (ONE, ONE),
+            (&[8,2,18,4,8,0,16,1,18,4,8,1,16,0], ZERO),
+            (&[8,2,18,4,8,1,16,1,18,4,8,0,16,0], ONE),
+            (&[8,2,18,4,8,2,16,1,18,4,8,1,16,1], ONE),
+        ] {
+            let mut s=ready();let c=config(true);
+            s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1280,720,30),&c).unwrap();
+            assert_eq!(s.receive(0x10044,response,&c).unwrap(),vec![(0x18045,expected.to_vec())]);
+            assert!(s.receive(0x10044,BOTH,&c).unwrap().is_empty());
+        }
     }
     #[test] fn disabled_unsupported_and_unsolicited_responses_do_not_start_subscription() {
         let mut s=ready();let c=config(false);
@@ -2923,7 +2949,23 @@ mod navigation_subscription_tests {
         let mut s=ready();let c=config(true);
         s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1280,720,30),&c).unwrap();
         assert!(s.receive(0x10044,&[8,1,18,4,8,0,16,0],&c).unwrap().is_empty());
-        assert!(super::super::navigation::supports_turn_updates(&[8,2,18,4,8,0,16,1]).is_none());
+        assert!(s.receive(0x10044,BOTH,&c).unwrap().is_empty());
+    }
+    #[test] fn malformed_or_unrelated_response_cannot_start_a_partial_subscription() {
+        for response in [
+            &[][..], &[8,0], &[8,1,18,4,8,8,16,1], &[8,2,18,4,8,0,16,1],
+            &[8,2,18,4,8,0,16,1,18,4,8,0,16,0], // duplicate module
+            &[8,2,18,4,8,0,16,1,18,2,8,1],      // missing supportFlag
+            &[8,2,18,4,8,0,16,1,18,4,8,1,16,2], // invalid supportFlag
+            &[8,2,18,4,8,0,16,1,18,4,8,1,16],   // truncated
+            &[8,1,18,6,8,0,16,1,16,1],          // duplicate supportFlag
+            &[8,1,18,6,8,0,8,1,16,1],           // duplicate ID field
+        ] {
+            let mut s=ready();let c=config(true);
+            s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1280,720,30),&c).unwrap();
+            assert!(s.receive(0x10044,response,&c).unwrap().is_empty(),"{response:?}");
+            assert!(s.receive(0x10044,BOTH,&c).unwrap().is_empty());
+        }
     }
 }
 
@@ -3118,6 +3160,23 @@ mod system_plain_tests {
         assert!(s.feature_timeout().is_none());
         assert!(s.receive(0x10022,&[],&cfg).unwrap().is_empty());
     }
+    #[test]
+    fn system_plain_confirmed_navigation_survives_video_reconfiguration() {
+        let cfg=cfg();let mut s=Session::new(cfg.dialect);
+        s.receive(CMD_MD_INFO,&[],&cfg).unwrap();
+        s.receive(CMD_VERSION_MATCH_STATUS,&[8,1],&cfg).unwrap();
+        s.receive(0x10022,&[],&cfg).unwrap();
+        s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1280,720,30),&cfg).unwrap();
+        let accepted=vec![8,1,18,4,8,1,16,1];
+        assert_eq!(s.receive(0x10044,&accepted,&cfg).unwrap(),vec![(0x18045,accepted.clone())]);
+        s.reconfigure(ReceiverDisplay{size:(1600,600),confirmed:true,max_fps:None,preserve_source_canvas:false},&cfg).unwrap();
+        s.receive(0x10022,&[],&cfg).unwrap();
+        let actions=s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1600,600,30),&cfg).unwrap();
+        assert_eq!(actions,vec![(CMD_VIDEO_ENCODER_START,vec![])]);
+        assert!(s.receive(0x10044,&accepted,&cfg).unwrap().is_empty());
+        assert!(Session::new(cfg.dialect).receive(0x10044,&accepted,&cfg).unwrap().is_empty());
+    }
+
     #[test]
     fn system_plain_gps_without_subscription_survives_video_reconfiguration() {
         let cfg=cfg();let mut s=Session::new(cfg.dialect);

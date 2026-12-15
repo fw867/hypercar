@@ -94,9 +94,9 @@ interface Iap2LinkChannel {
 
     fun sendMfiFailure(bytes: ByteArray, timeoutMillis: Long): Boolean = sendMfiControl(bytes, awaitAck = false)
 
-    val supportsFileTransfer: Boolean get() = false
+    val fileTransferVersion: Int? get() = null
     val canQueueMedia: Boolean get() = true
-    fun recvFileTransfer(): ByteArray? = null
+    fun recvFileTransfer(): Iap2LinkEngine.Event.FileTransfer? = null
     fun sendFileTransfer(bytes: ByteArray): Boolean = false
     fun close()
 }
@@ -170,6 +170,7 @@ class Iap2SenderSession internal constructor(
         if (context == null) io.github.hypercar.net.CarWifiJoinPolicy.security(security, password) != null
         else io.github.hypercar.net.WifiJoiner.supportedSecurity(context, security, password) != null
     },
+    private val mediaOutput: Iap2NowPlayingSession.QueuedOutput? = null,
 ) {
     internal val deviceUuidLink = Iap2DeviceUuid.link()
     private var parser = Iap2Csm.Parser()
@@ -217,6 +218,8 @@ class Iap2SenderSession internal constructor(
         val generation = linkGeneration
         onSeek(position, track) { channel.isAlive && channel.linkGeneration == generation && current() }
     }, artworkSnapshot = nowPlayingArtworkProvider)
+    // null keeps RFCOMM's legacy Start behavior until the peer explicitly advertises 0x5001.
+    private var nowPlayingAdvertised: Boolean? = null
     private fun newNavigationSession() = RouteGuidanceSession(log = log,
         receiverTripCache = if (profile.protocolProfileId.startsWith("bmw_"))
             RouteGuidanceSession.ReceiverTripCache() else null)
@@ -281,6 +284,7 @@ class Iap2SenderSession internal constructor(
 
     /** 设备状态问候是否已发过（一轮一次；force=true 才重发，§9j 救急重发用）。 */
     private var greetingsSent = false
+    private var greetingReceiveIds: Set<Int>? = null
     // Scoped to one iAP2 link, including identification updates received during authentication.
     private enum class EaWirelessUpdate { STANDARD, WAITING, READY, SENT }
     private var eaWirelessUpdate = EaWirelessUpdate.STANDARD
@@ -451,7 +455,8 @@ class Iap2SenderSession internal constructor(
         authenticatedAppsV1Early = authFirst && !visteon
         if (authenticatedAppsV1Early) log("MGU-AUTH: v1 identification ordinaryApps=${isBmwAppsOnly(initialIdentity)} wirelessCarPlay=${isCarPlayProfileB(initialIdentity)}")
         applyIdentification(initialIdentity)
-        observeEaWirelessSupport(initialIdentity)
+        observeNowPlayingSupport(initialIdentity)
+        observeGreetingSupport(initialIdentity)
         logIdentification(initialIdentity, identFrame)
         logWirelessCarPlayProfile(initialIdentity)
         send(Iap2MessageIds.IDENTIFICATION_ACCEPTED)
@@ -621,7 +626,9 @@ class Iap2SenderSession internal constructor(
                 null
             } else {
                 send(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
-                if (!boxOrderedGreetings && !eaOnlyBootstrap) sendWirelessCarPlayUpdate()
+                if (!boxOrderedGreetings && !eaOnlyBootstrap && allowsGreeting(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE)) {
+                    sendWirelessCarPlayUpdate()
+                }
                 // 只占用本阶段预算，为 0x4300/0x4301 留出时间。
                 val wifiDeadline = rescueDeadline(deadline, WIFI_EXCHANGE_BUDGET_MILLIS)
                 val credentialMessages = setOf(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION, Iap2MessageIds.CARPLAY_START_SESSION)
@@ -798,7 +805,8 @@ class Iap2SenderSession internal constructor(
                 endpointOf(null, wifiOnly).copy(legacyWifiConfiguration = wifiFromExchange != null && wifiOnly == wifiFromExchange)
             }
         // ID8.5 reports both transport identifiers during the declared greetings.
-        if (!id85 && profile.id != HeadUnitProfiles.LINCOLN_ID && profile.sendTransportIdentifier) {
+        if (!id85 && profile.id != HeadUnitProfiles.LINCOLN_ID && profile.sendTransportIdentifier &&
+            allowsGreeting(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER)) {
             sendFireAndForget(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER, Iap2Csm.string(0, bluetoothMac))
             log("iap2 tx=0x4e0e 设备传输标识（mac=$bluetoothMac）")
         }
@@ -820,8 +828,10 @@ class Iap2SenderSession internal constructor(
 
     // Observe each declaration in wire order, not when a generic wait later replays its pending frames.
     // A new Wi-Fi dialect may arrive with the grant. It must not re-enable the legacy 4E0D retry.
-    private fun observeEaWirelessSupport(ident: Iap2Messages.Identification) {
-        if (eaWirelessUpdate == EaWirelessUpdate.SENT || !ident.validMessageLists) return
+    private fun observeGreetingSupport(ident: Iap2Messages.Identification) {
+        if (!ident.validMessageLists) return
+        greetingReceiveIds = ReceiverProfile.greetingReceiveIds(ident, profile.protocolProfileId)
+        if (eaWirelessUpdate == EaWirelessUpdate.SENT) return
         if (eaWirelessUpdate == EaWirelessUpdate.STANDARD &&
             (greetingsSent || profile.protocolProfileId == "bmw_id85" || profile.id == HeadUnitProfiles.LINCOLN_ID ||
                 !ident.hasEaWithoutWirelessTransport())) return
@@ -1074,10 +1084,12 @@ class Iap2SenderSession internal constructor(
         }
         val previous = peerIdentification
         val returningMgu = usesMguReentry(ident)
+        // Generic waits already observed this frame in wire order before stashing it.
+        if (acknowledgeBeforeApply) observeNowPlayingSupport(ident)
         if (acknowledgeBeforeApply) send(Iap2MessageIds.IDENTIFICATION_ACCEPTED)
         rememberAppsAuthenticationPolicy(ident)
         applyIdentification(ident)
-        if (confirmsCredentialIdentification) observeEaWirelessSupport(ident)
+        if (confirmsCredentialIdentification) observeGreetingSupport(ident)
         if (greetingsSent && previous?.requestsTransportIdentifier != true && bmwTransportIdentifierRequested()) {
             sendBmwTransportIdentifier()
         }
@@ -1745,6 +1757,8 @@ class Iap2SenderSession internal constructor(
 
     private enum class WirelessGreeting { OMIT, FIRST, AFTER_UUID }
 
+    private fun allowsGreeting(messageId: Int): Boolean = greetingReceiveIds?.contains(messageId) != false
+
     /**
      * 设备状态问候：无线可用性、无线会话标识、语言、设备时间、设备名。
      * 一轮一次（[force]=true 才重发，§9j 处置 3）；仅 ID8.5 按盒子次序发送。
@@ -1765,7 +1779,7 @@ class Iap2SenderSession internal constructor(
         if (greetingsSent && !force) return
         greetingsSent = true
         // 盒子 MGU-55 抓包：AA05 -> 4E0C/4E0D/4E0A/4E09/4E0B -> 5702。
-        // ID9 最小引导仍在上面直接返回；其它档案的问候及正文保持原样。
+        // ID9 最小引导仍在上面直接返回。通用新协议只筛选已有问候，保持各档案的顺序。
         val ids = when {
             // SYNC4 iPhone pairing and reconnect both send AA05, 4E0C and 5702 in that order.
             lincolnLegacyBootstrap -> listOf(Iap2MessageIds.DEVICE_UUID_UPDATE)
@@ -1785,6 +1799,13 @@ class Iap2SenderSession internal constructor(
                 add(Iap2MessageIds.DEVICE_TIME_UPDATE)
                 add(Iap2MessageIds.DEVICE_INFORMATION_UPDATE)
             }
+        }.filter { id ->
+            // A wireless grant during EA authentication still follows the UUID (#344).
+            allowsGreeting(id) || (wireless == WirelessGreeting.AFTER_UUID && id == Iap2MessageIds.DEVICE_UUID_UPDATE)
+        }
+        if (ids.isEmpty()) {
+            log("iap2 车机未声明可接收本轮设备状态问候，跳过")
+            return
         }
         for (id in ids) when (id) {
             Iap2MessageIds.WIRELESS_CARPLAY_UPDATE -> sendWirelessCarPlayUpdate()
@@ -1980,8 +2001,21 @@ class Iap2SenderSession internal constructor(
         }
     }
 
-    private fun handleBusinessFrame(frame: Iap2Csm.Frame) =
-        media.handle(frame) || nowPlaying.handle(frame) || subscriptions.handle(frame) || navigation.handle(frame)
+    private fun observeNowPlayingSupport(ident: Iap2Messages.Identification) {
+        if (!ident.validMessageLists) return
+        val ids = ident.declaredReceiveIds ?: return
+        if (Iap2MessageIds.NOW_PLAYING_UPDATE in ids) {
+            nowPlayingAdvertised = true
+        } else if (nowPlayingAdvertised == true) {
+            nowPlayingAdvertised = false
+            nowPlaying.stopUpdates()
+        }
+    }
+
+    private fun handleBusinessFrame(frame: Iap2Csm.Frame): Boolean {
+        if (nowPlayingAdvertised == false && frame.messageId == Iap2MessageIds.START_NOW_PLAYING_UPDATES) return true
+        return media.handle(frame) || nowPlaying.handle(frame) || subscriptions.handle(frame) || navigation.handle(frame)
+    }
 
     /**
      * 通用取帧（MFi 挑战 / 保活泵）：优先消费暂存的非预期帧
@@ -2035,7 +2069,8 @@ class Iap2SenderSession internal constructor(
                     // Late identity can be queued by a Wi-Fi/credential wait. Its capability
                     // boundary must precede the following StartHID, not wait for the keepalive pump.
                     val ident = Iap2Messages.parseIdentification(frame.body)
-                    observeEaWirelessSupport(ident)
+                    observeNowPlayingSupport(ident)
+                    observeGreetingSupport(ident)
                     navigation.declareReceiveSupport(ident)
                     subscriptions.identify(ident.model, ident.manufacturer)
                     media.identify(ident.hidComponents)
@@ -2102,6 +2137,7 @@ class Iap2SenderSession internal constructor(
         startSessionFieldsLogged = false
         lastLateStartSessionSignature = null
         greetingsSent = false
+        greetingReceiveIds = null
         eaWirelessUpdate = EaWirelessUpdate.STANDARD
         eaProtocols = emptyList()
         eaSessions = Iap2EaSessions()
@@ -2109,6 +2145,7 @@ class Iap2SenderSession internal constructor(
         pokeCount = 0
         media.reset()
         nowPlaying.reset()
+        nowPlayingAdvertised = null
         subscriptions.reset()
         navigation = newNavigationSession()
         log("iap2 LINK DETECT restart: 清除旧控制会话及订阅，等待同一 RFCOMM 上重新协商")
@@ -2119,14 +2156,16 @@ class Iap2SenderSession internal constructor(
         subscriptions.drain(now).forEach { frame ->
             val phoneList = subscriptions.guardPhoneListReply(frame)
             val communications = subscriptions.guardCommunicationsReply(frame)
-            if (frame.messageId == Iap2MessageIds.CALL_STATE_UPDATE) {
-                ensureActive("发送 0x4155 前")
-                // Only the control worker may start 0x4155, after dispatching pending STOP messages.
+            if (frame.messageId == Iap2MessageIds.CALL_STATE_UPDATE || frame.messageId == Iap2MessageIds.POWER_UPDATE) {
+                val power = frame.messageId == Iap2MessageIds.POWER_UPDATE
+                val id = frame.messageId.toString(16)
+                ensureActive("发送 0x$id 前")
+                // An ACK on STOP itself can open the window before the worker dispatches STOP.
                 if (!channel.queueGuardedControl(Iap2Csm.encode(frame.messageId, frame.body),
-                        canStart = subscriptions.rfcommCallWriteGuard(), ordered = true,
-                        stopMessageId = Iap2MessageIds.STOP_CALL_STATE_UPDATES)) {
+                        canStart = if (power) subscriptions.powerWriteGuard() else subscriptions.rfcommCallWriteGuard(),
+                        ordered = true, stopMessageId = if (power) 0xae02 else Iap2MessageIds.STOP_CALL_STATE_UPDATES)) {
                     ensureCurrentLink()
-                    throw IOException("iAP2 链路在排队 0x4155 时关闭")
+                    throw IOException("iAP2 链路在排队 0x$id 时关闭")
                 }
             } else if (communications != null) {
                 ensureActive("发送 0x4158 前")
@@ -2184,16 +2223,26 @@ class Iap2SenderSession internal constructor(
                 pendingStatusStopOffset = statusPrefixOffset
                 pendingStatusStopDeadline = now + Iap2LinkEngine.RFCOMM_CONTROL_FRAGMENT_GRACE_MILLIS
             }
+            // A file reply can also acknowledge the preceding packet. Dispatch the
+            // CANCEL/PAUSE before spending that newly available send window.
+            serviceNowPlaying(now)
             channel.flushGuardedControl(allowHudStart, discardUnstartedHud = stopIdentified && fragmentExpired) { stopId ->
-                statusPrefixOffset != null && now < pendingStatusStopDeadline && parser.pendingMayBeEmpty(stopId)
+                statusPrefixOffset != null && now < pendingStatusStopDeadline &&
+                    if (stopId == Iap2MessageIds.STOP_NOW_PLAYING_UPDATES)
+                        parser.pendingMayBe(stopId) || parser.pendingMayBe(Iap2MessageIds.START_NOW_PLAYING_UPDATES) ||
+                            nowPlayingAdvertised == true && parser.pendingMayBe(Iap2MessageIds.IDENTIFICATION_INFORMATION)
+                    else parser.pendingMayBeEmpty(stopId)
             }
         }
+    }
+
+    private fun serviceNowPlaying(now: Long) {
         for (index in 0 until 64) {
-            val bytes = channel.recvFileTransfer() ?: break
-            nowPlaying.fileResponse(bytes, now)
+            val event = channel.recvFileTransfer() ?: break
+            nowPlaying.fileResponse(event.bytes, now, event.receivedAtMillis)
         }
         if (!channel.canQueueMedia) return
-        nowPlaying.poll(now, channel.peerMaxControlPayload() ?: 2_000, channel.supportsFileTransfer).forEach {
+        nowPlaying.poll(now, channel.peerMaxControlPayload() ?: 0, channel.fileTransferVersion, mediaOutput).forEach {
             when (it) {
                 is Iap2NowPlayingSession.Output.Control -> sendFireAndForget(Iap2MessageIds.NOW_PLAYING_UPDATE, it.body)
                 is Iap2NowPlayingSession.Output.File -> if (!channel.sendFileTransfer(it.bytes))

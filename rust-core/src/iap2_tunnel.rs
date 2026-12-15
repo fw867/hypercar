@@ -1,7 +1,8 @@
-//! DiPlay reads iAP2 from the AirPlay DataStream and replies on the event RTSP channel.
+//! DiPlay iAP2 DataStream. Receivers can reply here or on the RTSP channel.
+use bytes::{Buf, Bytes, BytesMut};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
@@ -25,6 +26,66 @@ pub(crate) struct Tunnel {
     socket: TcpStream,
     cipher: ControlCipher,
     allocation: Allocation,
+    sequence: u64,
+    incoming: Incoming,
+}
+
+pub(crate) enum Packet {
+    Sync([u8; 8]),
+    Comm(u64, Bytes),
+    Ignored,
+}
+
+// A select! can cancel the read at any await. Both levels of partial data
+// and the generation of their first byte belong to this allocation.
+#[derive(Default)]
+struct Incoming {
+    wire: BytesMut,
+    wire_generation: u64,
+    last_read: u64,
+    plain: BytesMut,
+    plain_generation: u64,
+    last_record: u64,
+}
+
+impl Incoming {
+    fn append(&mut self, bytes: &[u8], generation: u64) {
+        self.last_read = generation;
+        if self.wire.is_empty() { self.wire_generation = generation; }
+        self.wire.extend_from_slice(bytes);
+    }
+
+    fn next(&mut self, cipher: &mut ControlCipher) -> Result<Option<Packet>, String> {
+        loop {
+            if self.plain.len() >= 4 {
+                let len = (&self.plain[..]).get_u32() as usize;
+                if !(HEADER_BYTES..=HEADER_BYTES + u16::MAX as usize).contains(&len) {
+                    return Err(format!("type 130 invalid package size {len}"));
+                }
+                if self.plain.len() >= len {
+                    let package = self.plain.split_to(len).freeze();
+                    let generation = self.plain_generation;
+                    self.plain_generation = self.last_record;
+                    return Ok(Some(match &package[4..8] {
+                        b"sync" if len == HEADER_BYTES && package[16..20] == [0; 4] =>
+                            Packet::Sync(package[20..28].try_into().unwrap()),
+                        b"sync" | b"rply" => Packet::Ignored,
+                        _ if &package[16..20] == b"comm" && len > HEADER_BYTES =>
+                            Packet::Comm(generation, package.slice(HEADER_BYTES..)),
+                        _ => Packet::Ignored,
+                    }));
+                }
+            }
+            if self.wire.len() < 2 { return Ok(None); }
+            let size = 2 + (&self.wire[..]).get_u16_le() as usize + 16;
+            if self.wire.len() < size { return Ok(None); }
+            let (bytes, _) = cipher.decrypt(&self.wire.split_to(size))?;
+            if self.plain.is_empty() { self.plain_generation = self.wire_generation; }
+            self.last_record = self.wire_generation;
+            self.wire_generation = self.last_read;
+            self.plain.extend_from_slice(&bytes);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -94,7 +155,7 @@ impl Target {
             Ok(data)
         }.await;
         match connected {
-            Ok((socket, cipher)) => Ok(Tunnel { socket, cipher, allocation }),
+            Ok((socket, cipher)) => Ok(Tunnel { socket, cipher, allocation, sequence: 1, incoming: Incoming::default() }),
             Err(error) => {
                 allocation.armed = false;
                 let cleanup = retire(&control, id, false).await;
@@ -106,18 +167,18 @@ impl Target {
     }
 
     async fn connect(self, control: &RtspChannel, seed: i64, port: u16) -> Result<(TcpStream, ControlCipher), String> {
-        let key: [u8; 32] = crate::crypto::hkdf_sha512(&self.shared, format!("DataStream-Salt{seed}").as_bytes(),
-            b"DataStream-Output-Encryption-Key", 32).try_into().unwrap();
+        let read_key = crate::mic_probe::input_key(&self.shared, seed as u64);
+        let write_key = crate::airplay::stream_key(&self.shared, seed as u64);
         let socket = tokio::task::spawn_blocking(move || self.factory.open_tcp(&self.host, port, 2500)).await
             .map_err(|error| format!("type 130 connect task: {error}"))?.ok_or("type 130 TCP connect failed")?;
         crate::emit_log(&format!("IAP-TUNNEL: type 130 connected RTSP#{} dataPort={port}", control.trace_id()));
-        Ok((socket, ControlCipher::new(key, key)))
+        Ok((socket, ControlCipher::new(read_key, write_key)))
     }
 }
 
 fn setup_port(reply: &RtspMessage, id: i64, conflicting_id: &mut bool) -> Result<u16, String> {
     if reply.status() != 200 { return Err(format!("SETUP status={}", reply.status())); }
-    let response = bplist::parse(&reply.body).map_err(|error| format!("SETUP plist: {error}"))?;
+    let response = bplist::parse_rtsp(&reply.body).map_err(|error| format!("SETUP plist: {error}"))?;
     let streams = response.get("streams").and_then(Value::as_array).ok_or("SETUP missing streams")?;
     *conflicting_id = streams.iter().any(|stream| {
         stream.get("type").and_then(Value::as_int) == Some(STREAM_TYPE) &&
@@ -133,8 +194,8 @@ fn setup_port(reply: &RtspMessage, id: i64, conflicting_id: &mut bool) -> Result
     if stream.get("status").is_some_and(|status| status.as_int() != Some(0)) {
         return Err("SETUP rejected type 130 stream".into());
     }
-    stream.get("dataPort").and_then(Value::as_int).and_then(|port| u16::try_from(port).ok())
-        .filter(|&port| port != 0).ok_or_else(|| "SETUP missing valid dataPort".into())
+    stream.get("dataPort").and_then(crate::airplay::valid_port)
+        .ok_or_else(|| "SETUP missing valid dataPort".into())
 }
 
 async fn retire(control: &RtspChannel, id: i64, established: bool) -> Result<(), String> {
@@ -152,7 +213,7 @@ async fn retire(control: &RtspChannel, id: i64, established: bool) -> Result<(),
         crate::emit_log(&format!("IAP-TUNNEL: RTSP#{} DiPlay type 130 TEARDOWN accepted streamConnectionID={id}", control.trace_id()));
         return Ok(());
     }
-    let root = bplist::parse(&reply.body).map_err(|_| "type 130 retirement lacks a scoped reply")?;
+    let root = bplist::parse_rtsp(&reply.body).map_err(|_| "type 130 retirement lacks a scoped reply")?;
     let matches_stream = |row: &Value| row.get("type").and_then(Value::as_int) == Some(STREAM_TYPE) &&
         row.get("streamConnectionID").and_then(Value::as_int) == Some(id);
     let confirmed = match root.get("streams") {
@@ -198,20 +259,22 @@ impl Tunnel {
             .map_err(|error| format!("type 130 retirement task: {error}"))?
     }
 
-    pub(crate) async fn wait_for_failure(&self) -> String {
-        let mut unused = [0; 256];
+    pub(crate) async fn read_packet(&mut self, generation: impl Fn() -> u64) -> Result<Packet, String> {
+        let mut chunk = [0; 4096];
         loop {
-            if let Err(error) = self.socket.readable().await {
-                return format!("type 130 TCP: {error}");
-            }
-            // iAP2 replies arrive over RTSP. Read here only to observe FIN/reset.
-            match self.socket.try_read(&mut unused) {
-                Ok(0) => return "type 130 peer closed TCP".into(),
-                Ok(_) => tokio::task::yield_now().await,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
-                Err(error) => return format!("type 130 TCP: {error}"),
-            }
+            if let Some(packet) = self.incoming.next(&mut self.cipher)? { return Ok(packet); }
+            let n = self.socket.read(&mut chunk).await.map_err(|e| format!("type 130 TCP: {e}"))?;
+            if n == 0 { return Err("type 130 peer closed TCP".into()); }
+            self.incoming.append(&chunk[..n], generation());
         }
+    }
+
+    pub(crate) async fn reply_sync(&mut self, sequence: [u8; 8]) -> Result<(), String> {
+        let mut package = [0; HEADER_BYTES];
+        package[..4].copy_from_slice(&(HEADER_BYTES as u32).to_be_bytes());
+        package[4..8].copy_from_slice(b"rply");
+        package[20..28].copy_from_slice(&sequence);
+        self.write_package(&package, None).await.map(|_| ())
     }
 
     #[cfg(test)]
@@ -226,8 +289,15 @@ impl Tunnel {
         let length = (HEADER_BYTES + bytes.len()) as u32;
         package[..4].copy_from_slice(&length.to_be_bytes());
         package[16..20].copy_from_slice(b"comm");
+        package[20..28].copy_from_slice(&self.sequence.to_be_bytes());
         package.extend_from_slice(bytes);
-        let (wire, counter) = self.cipher.preview_encrypt(&package);
+        let written = self.write_package(&package, start).await?;
+        if written { self.sequence = self.sequence.wrapping_add(1); }
+        Ok(written)
+    }
+
+    async fn write_package(&mut self, package: &[u8], start: Option<&crate::wifi_iap2::WriteStart>) -> Result<bool, String> {
+        let (wire, counter) = self.cipher.preview_encrypt(package);
         tokio::time::timeout(Duration::from_secs(3), async {
             let offset = if let Some(start) = start {
                 match start.prefix(wire.len(), || self.socket.writable(), || self.socket.try_write(&wire), Some(&self.allocation.control)).await? {
@@ -368,6 +438,88 @@ mod tests {
             ("type", Value::int(130)), ("streamConnectionID", Value::int(id)),
         ]));
         reply(&mut car, &teardown, 200, &ack).await;
+        assert!(channel.session_is_live());
+    }
+
+    #[test]
+    fn type_130_interleaved_records_keep_first_byte_generation_and_reject_bad_sizes() {
+        let mut sender = ControlCipher::new([0; 32], [1; 32]);
+        let mut reader = ControlCipher::new([1; 32], [2; 32]);
+        let mut input = Incoming::default();
+        let mut comm = [0u8; 38];
+        comm[3] = 38;
+        comm[16..20].copy_from_slice(b"comm");
+        comm[32..].copy_from_slice(&[0xff, 0x55, 2, 0, 0xee, 0x10]);
+        let first = sender.encrypt(&comm[..18]);
+        input.append(&first[..1], 2);
+        assert!(input.next(&mut reader).unwrap().is_none());
+        input.append(&first[1..], 3);
+        assert!(input.next(&mut reader).unwrap().is_none());
+        input.append(&sender.encrypt(&[&comm[18..], &comm].concat()), 4);
+        for expected in [2, 4] {
+            let Some(Packet::Comm(generation, payload)) = input.next(&mut reader).unwrap() else { panic!() };
+            assert_eq!(generation, expected);
+            assert_eq!(payload, &comm[32..]);
+        }
+        for size in [0u32, 31, 65568, u32::MAX] {
+            let mut input = Incoming::default();
+            input.append(&sender.encrypt(&size.to_be_bytes()), 4);
+            assert!(input.next(&mut reader).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn type_130_duplex_echoes_only_sync_and_delivers_comm_across_records() {
+        use crate::wifi_iap2::{ingress_summary, send, WifiIap2};
+        let _guard = crate::wifi_iap2::tests::OUTPUT_TEST_LOCK.lock();
+        let (channel, mut car) = control_pair().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target { host: "127.0.0.1".into(), factory: Arc::new(Loopback), shared: [7; 32] };
+        let link = WifiIap2::start(channel.clone(), "synthetic", "synthetic", "diplay",
+            Arc::new(EngineShutdown::new()), Some(target));
+        let setup = read_request(&mut car).await;
+        let offer = bplist::parse(&setup.body).unwrap();
+        let seed = offer.get("streams").unwrap().as_array().unwrap()[0].get("seed").unwrap().as_int().unwrap();
+        let mut data = accept_setup(&mut car, &setup, &listener).await;
+        let key = |info: &[u8]| crate::crypto::hkdf_sha512(&[7; 32], format!("DataStream-Salt{seed}").as_bytes(),
+            info, 32).try_into().unwrap();
+        let mut peer = ControlCipher::new(key(b"DataStream-Output-Encryption-Key"), key(b"DataStream-Input-Encryption-Key"));
+        let package = |tag: &[u8; 4], seq: u64, body: &[u8]| {
+            let mut bytes = vec![0; 32];
+            bytes[..4].copy_from_slice(&(32 + body.len() as u32).to_be_bytes());
+            let pos = if tag == b"comm" { 16 } else { 4 };
+            bytes[pos..pos+4].copy_from_slice(tag);
+            bytes[20..28].copy_from_slice(&seq.to_be_bytes());
+            bytes.extend_from_slice(body);
+            bytes
+        };
+        let marker = [0xff, 0x55, 2, 0, 0xee, 0x10];
+        let seq = 0xff02_0304_0506_0780;
+        let sync = package(b"sync", seq, &[]);
+        let first = peer.encrypt(&sync[..13]);
+        data.write_all(&first[..1]).await.unwrap();
+        // Force an outbound packet while a read is incomplete.
+        assert!(send(link.id, 0, marker.to_vec(), 0, 0));
+        let mut wire = vec![0; 38+18];
+        tokio::time::timeout(Duration::from_secs(2), data.read_exact(&mut wire)).await.unwrap().unwrap();
+        assert_eq!(peer.decrypt(&wire).unwrap().0, package(b"comm", 1, &marker));
+
+        data.write_all(&first[1..]).await.unwrap();
+        let rest = [&sync[13..], &package(b"rply", 9, &[]), &package(b"comm", 10, &[0xff, 0x55]),
+            &package(b"comm", 11, &marker), &package(b"sync", 0, &[])].concat();
+        data.write_all(&peer.encrypt(&rest)).await.unwrap();
+        wire.resize(2 * (32+18), 0);
+        tokio::time::timeout(Duration::from_secs(2), data.read_exact(&mut wire)).await.unwrap().unwrap();
+        assert_eq!(peer.decrypt(&wire).unwrap().0, [package(b"rply", seq, &[]), package(b"rply", 0, &[])].concat());
+        assert!(ingress_summary(link.id).contains("ingress_control=1/6B"));
+        assert!(send(link.id, 0, marker.to_vec(), 0, 0));
+        wire.resize(38+18, 0);
+        tokio::time::timeout(Duration::from_secs(2), data.read_exact(&mut wire)).await.unwrap().unwrap();
+        assert_eq!(peer.decrypt(&wire).unwrap().0, package(b"comm", 2, &marker));
+        // A reflected outbound record fails authentication. Retire only this tunnel.
+        data.write_all(&wire).await.unwrap();
+        let teardown = read_request(&mut car).await;
+        assert_scoped_teardown(&teardown, "/", requested_connection(&setup));
         assert!(channel.session_is_live());
     }
 
@@ -539,7 +691,7 @@ mod tests {
             let response = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
                 ("type", Value::int(130)), ("streamID", Value::int(1)),
                 ("streamConnectionID", Value::int(connection)),
-                ("dataPort", Value::int(car_data.local_addr().unwrap().port().into())),
+                ("dataPort", Value::str(&car_data.local_addr().unwrap().port().to_string())),
             ])]))]));
             car.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",
                 request.cseq().unwrap(), response.len()).as_bytes()).await.unwrap();

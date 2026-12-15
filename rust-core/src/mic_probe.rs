@@ -158,10 +158,7 @@ fn setup_summary(root:&Value,id:i64)->String {
 fn accepted_stream(root:&Value,id:i64,input:InputStream)->Result<&Value,String> {
     if !matches!(root,Value::Dict(_)){return Err("SETUP root is not a dictionary".into());}
     if root.get("status").is_some_and(|s|s.as_int()!=Some(0)){return Err("SETUP root business rejection/invalid status".into());}
-    let streams=root.get("streams").and_then(Value::as_array).ok_or("SETUP streams absent/not array")?;
-    let mut matches=streams.iter().filter(|s|s.get("type").and_then(Value::as_int)==Some(input.kind()));
-    let stream=matches.next().ok_or_else(|| format!("SETUP omitted type{} stream", input.kind()))?;
-    if matches.next().is_some(){return Err("SETUP contains duplicate input streams".into());}
+    let stream=crate::screen_session::setup_stream::select_audio(root,input.kind(),id,false)?;
     if stream.get("status").is_some_and(|s|s.as_int()!=Some(0)){return Err("SETUP stream business rejection/invalid status".into());}
     if stream.get("streamConnectionID").is_some_and(|s|s.as_int()!=Some(id)){return Err("SETUP connection ID mismatch/invalid type".into());}
     if stream.get("input").is_some_and(|v|v.as_bool()!=Some(true)){return Err("SETUP input direction mismatch".into());}
@@ -371,7 +368,7 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
         if matches!(input, InputStream::Independent(_)) && !generation_valid() {
             return Err("capture cancelled during SETUP".into());
         }
-        let parsed=bplist::parse(&reply.body);
+        let parsed=bplist::parse_rtsp(&reply.body);
         crate::emit_log(&format!("MIC-PROBE: RTSP#{} CSeq={:?} SETUP response status={} bytes={} {}; RTSP success alone is not input acceptance",
             control.trace_id(),reply.cseq(),reply.status(),reply.body.len(),parsed.as_ref().map(|root|setup_summary(root,id)).unwrap_or_else(|_|"body=empty-or-invalid-bplist".into())));
         if reply.status()!=200{return Err(format!("input SETUP rejected status={}",reply.status()));}
@@ -383,8 +380,8 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                 if stream.get("streamConnectionID").and_then(Value::as_int) != Some(id) {
                     return Err("shared input SETUP did not confirm streamConnectionID".into());
                 }
-                Some(stream.get("dataPort").and_then(Value::as_int).and_then(|value| u16::try_from(value).ok())
-                    .filter(|&port| port != 0).ok_or("shared input SETUP missing peer dataPort")?)
+                Some(stream.get("dataPort").and_then(crate::airplay::valid_port)
+                    .ok_or("shared input SETUP missing peer dataPort")?)
             }
         };
         // A valid late SETUP still occupies main audio until its scoped cleanup ACK.
@@ -403,8 +400,7 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                 }
                 _ => {}
             }
-            let sync = stream.get("controlPort").and_then(Value::as_int)
-                .and_then(|port| u16::try_from(port).ok()).filter(|&p| p != 0);
+            let sync = stream.get("controlPort").and_then(crate::airplay::valid_port);
             if stream.get("spf").is_some_and(|v| v.as_int() != Some(i64::from(input.format().rate()/50))) {
                 crate::emit_log("CARWITH-VR: shared type100 unexpected spf, defer reply");
                 None
@@ -477,13 +473,13 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
 }
 
 pub(crate) async fn close(control: &RtspChannel, input: InputStream, id: i64) -> Result<(), String> {
-    if control.is_closed() { return Err("control closed".into()); }
-    let reply = control.request("TEARDOWN", "/", &teardown(input.kind(), id), "application/x-apple-binary-plist", &[], Duration::from_secs(1)).await?;
-    close_ack(&reply, input, id)
+    close_audio(control, input.kind(), id, "speechRecognition").await
 }
 
-fn close_ack(reply: &RtspMessage, input: InputStream, id: i64) -> Result<(), String> {
-    speech_teardown_ack(reply, input.kind(), id)
+pub(crate) async fn close_audio(control: &RtspChannel, kind: i64, id: i64, role: &str) -> Result<(), String> {
+    if control.is_closed() { return Err("control closed".into()); }
+    let reply = control.request("TEARDOWN", "/", &teardown(kind, id), "application/x-apple-binary-plist", &[], Duration::from_secs(1)).await?;
+    audio_teardown_ack(&reply, kind, id, role)
 }
 
 pub(crate) fn speech_teardown_ack(reply: &RtspMessage, kind: i64, id: i64) -> Result<(), String> {
@@ -491,40 +487,47 @@ pub(crate) fn speech_teardown_ack(reply: &RtspMessage, kind: i64, id: i64) -> Re
 }
 
 pub(crate) fn audio_teardown_ack(reply: &RtspMessage, kind: i64, id: i64, role: &str) -> Result<(), String> {
+    validate_audio_teardown(reply, kind, id, role, true)
+}
+
+pub(crate) fn validate_audio_teardown(reply: &RtspMessage, kind: i64, id: i64, role: &str, require_row_id: bool) -> Result<(), String> {
     const AIRPLAY_NOT_FOUND: i64 = -6727; // R14G17 CommonServices kNotFoundErr.
-    if !reply.first_line.starts_with("RTSP/") { return Err("MICROPHONE_TEARDOWN missing RTSP confirmation".into()); }
+    if !reply.first_line.starts_with("RTSP/") { return Err("AUDIO_TEARDOWN missing RTSP confirmation".into()); }
     let validate_scope = |row: &Value| {
         if row.get("dataPort").is_some() || row.get("controlPort").is_some()
             || row.get("type").is_some_and(|value| value.as_int() != Some(kind))
             || row.get("streamConnectionID").is_some_and(|value| value.as_int() != Some(id))
             || row.get("audioType").is_some_and(|value| value.as_str() != Some(role)) {
-            return Err("MICROPHONE_TEARDOWN result does not describe the requested input");
+            return Err("AUDIO_TEARDOWN result does not describe the requested stream");
         }
         Ok(())
     };
-    if let Ok(root) = bplist::parse(&reply.body) {
+    if let Ok(root) = bplist::parse_rtsp(&reply.body) {
         validate_scope(&root)?;
         if root.get("streams").is_some() {
             let [row] = root.get("streams").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) else {
-                return Err("MICROPHONE_TEARDOWN unscoped stream results".into());
+                return Err("AUDIO_TEARDOWN unscoped stream results".into());
             };
             validate_scope(row)?;
-            if row.get("type").and_then(Value::as_int) != Some(kind) ||
-                row.get("streamConnectionID").and_then(Value::as_int) != Some(id) {
-                return Err("MICROPHONE_TEARDOWN stream result does not identify the requested input".into());
-            }
             let status = row.get("status");
+            // Some media receivers omit an ID in a successful type result. An
+            // explicit mismatch was rejected above. Not-found must name our ID.
+            if row.get("type").and_then(Value::as_int) != Some(kind) ||
+                (require_row_id || status.and_then(Value::as_int) == Some(AIRPLAY_NOT_FOUND))
+                    && row.get("streamConnectionID").is_none() {
+                return Err("AUDIO_TEARDOWN stream result does not identify the requested stream".into());
+            }
             if status.and_then(Value::as_int) == Some(AIRPLAY_NOT_FOUND) && matches!(reply.status(), 200 | 404) &&
                 root.get("status").is_none_or(|value| matches!(value.as_int(), Some(0 | AIRPLAY_NOT_FOUND))) {
-                crate::emit_log("MIC-PROBE: shared microphone stream already absent by connection ID");
+                crate::emit_log(&format!("AUDIO_TEARDOWN: type={kind} role={role} stream already absent by connection ID"));
                 return Ok(());
             }
             if status.is_some_and(|value| value.as_int() != Some(0)) {
-                return Err("MICROPHONE_TEARDOWN rejected the requested input stream".into());
+                return Err("AUDIO_TEARDOWN rejected the requested stream".into());
             }
         }
     }
-    crate::resource_trace::validate_ack("MICROPHONE_TEARDOWN", reply)
+    crate::resource_trace::validate_ack("AUDIO_TEARDOWN", reply)
 }
 
 #[cfg(test)]
@@ -588,6 +591,17 @@ mod tests {
             assert!(accepted_stream(&root,42,InputStream::Independent(InputFormat::Opus16)).is_err());
             let summary=setup_summary(&root,42);
             assert!(summary.contains("streams="));assert!(!summary.contains("id=match"));
+        }
+    }
+    #[test] fn audio_setup_multistream_input_checks_direction_on_the_current_id() {
+        for input in [InputStream::Independent(InputFormat::Opus16), InputStream::Shared(InputFormat::Opus16)] {
+            let row = |id, direction| Value::dict(vec![
+                ("type", Value::int(input.kind())), ("streamConnectionID", Value::int(id)),
+                ("input", Value::bool(direction)),
+            ]);
+            let reply = |direction| Value::dict(vec![("streams", Value::array(vec![row(41, true), row(42, direction)]))]);
+            assert_eq!(accepted_stream(&reply(true), 42, input).unwrap().get("streamConnectionID").and_then(Value::as_int), Some(42));
+            assert!(accepted_stream(&reply(false), 42, input).is_err());
         }
     }
     #[test] fn input_reply_checks_business_direction_format_and_id() {

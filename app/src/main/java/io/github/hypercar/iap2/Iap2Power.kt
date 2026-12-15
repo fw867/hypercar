@@ -1,5 +1,12 @@
 package io.github.hypercar.iap2
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
+import java.util.concurrent.atomic.AtomicReference
+
 /** Null fields are unavailable; connection transport cannot imply charging. */
 internal data class Iap2Power(val externalCharger: Boolean? = null, val chargingState: Int? = null, val level: Int? = null) {
     fun fields(requested: Set<Int>, previous: Iap2Power? = null): List<ByteArray> = buildList {
@@ -12,14 +19,42 @@ internal data class Iap2Power(val externalCharger: Boolean? = null, val charging
     }
 }
 
+internal class Iap2PowerObservation(val read: () -> Iap2Power, val close: () -> Unit)
+
 /** Both transports sample the Android sticky battery broadcast. */
 internal object Iap2PowerSource {
-    @Volatile private var context: android.content.Context? = null
-    fun init(context: android.content.Context) { this.context = context.applicationContext }
+    @Volatile private var context: Context? = null
+    fun init(context: Context) { this.context = context.applicationContext }
+
+    fun observe(): Iap2PowerObservation? {
+        val app = context ?: return null
+        // Each registration owns its cache. Even a delivered-after-stop broadcast
+        // can only update that retired cache, never a later subscription.
+        val latest = AtomicReference<Iap2Power?>()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == Intent.ACTION_BATTERY_CHANGED) latest.set(parse(intent))
+            }
+        }
+        val sticky = try {
+            ContextCompat.registerReceiver(app, receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED)
+        } catch (_: RuntimeException) {
+            return null // Retain the sticky-only read on ROMs that refuse a receiver.
+        }
+        if (sticky != null) latest.compareAndSet(null, parse(sticky))
+        return Iap2PowerObservation(read = { latest.get() ?: Iap2Power() },
+            close = { runCatching { app.unregisterReceiver(receiver) } })
+    }
+
     fun snapshot(): Iap2Power {
         val intent = runCatching {
-            context?.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+            context?.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         }.getOrNull() ?: return Iap2Power()
+        return parse(intent)
+    }
+
+    private fun parse(intent: Intent): Iap2Power {
         val level = intent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL,-1)
         val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE,-1)
         val plugged = intent.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED,-1)

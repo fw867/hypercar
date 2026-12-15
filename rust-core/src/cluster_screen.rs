@@ -1,6 +1,6 @@
 //! Receiver-requested instrument map. The source, socket, cipher and cancellation belong to type 111.
 use crate::{
-    airplay::{self, uuid_text},
+    airplay::{self, display_kind, display_uuid, uuid_text},
     bplist::{self, Value},
     screen::{InstrumentFirstWriteTimeout, ScreenCipher, ScreenSender},
     screen_session::{setup_stream, ScreenSession},
@@ -76,11 +76,9 @@ pub(crate) struct Display {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewSafeArea { safe: [i32; 4], background: [i32; 4] }
 
-fn kind(d: &Value) -> Option<i64> { d.get("type")?.as_int() }
-
 fn declares_display(info: &Value, stream_type: i64, id: &str) -> bool {
     info.get("displays").and_then(Value::as_array).is_some_and(|entries| entries.iter().any(|d|
-        kind(d) == Some(stream_type) && uuid_text(d.get("uuid")).is_some_and(|uuid| same_uuid(&uuid, id))))
+        display_kind(d) == Some(stream_type) && display_uuid(d).is_some_and(|uuid| same_uuid(&uuid, id))))
 }
 
 pub(crate) fn declares_diplay_displays(info: &Value) -> bool {
@@ -103,8 +101,8 @@ pub(crate) fn bmw_suggestion_list(info: &Value) -> String {
 pub(crate) fn bmw_initial_urls(info: &Value) -> String {
     fn initial(info: &Value, uuid: &str) -> String {
         let Some(displays) = info.get("displays").and_then(Value::as_array) else { return "displays_unavailable".into(); };
-        let mut panels = displays.iter().filter(|d| kind(d) == Some(111) &&
-            uuid_text(d.get("uuid")).is_some_and(|id| same_uuid(&id, uuid)));
+        let mut panels = displays.iter().filter(|d| display_kind(d) == Some(111) &&
+            display_uuid(d).is_some_and(|id| same_uuid(&id, uuid)));
         let Some(panel) = panels.next() else { return "display_absent".into(); };
         if panels.next().is_some() { return "duplicate_display".into(); }
         let mut urls = panel.as_dict().into_iter().flatten().filter(|(key, _)| key.as_str() == Some("initialURL"));
@@ -134,8 +132,8 @@ impl Display {
 
     fn inspect_candidates(info: &Value, mut inspect: impl FnMut(usize, &Value, Result<&Self, &str>)) -> Vec<Self> {
         let Some(displays) = info.get("displays").and_then(Value::as_array) else { return Vec::new(); };
-        let has_main = displays.iter().any(|d| matches!(kind(d), Some(110 | 0)) && uuid_text(d.get("uuid")).is_some());
-        displays.iter().filter(|d| kind(d) == Some(111)).enumerate().filter_map(|(index, d)| {
+        let has_main = displays.iter().any(|d| matches!(display_kind(d), Some(110 | 0)) && display_uuid(d).is_some());
+        displays.iter().filter(|d| display_kind(d) == Some(111)).enumerate().filter_map(|(index, d)| {
             let candidate = if has_main { Self::parse(info, displays, d) } else { Err("main_display_uuid_unavailable") };
             inspect(index, d, candidate.as_ref().map_err(|reason| *reason));
             candidate.ok()
@@ -143,21 +141,22 @@ impl Display {
     }
 
     fn parse(info: &Value, displays: &[Value], d: &Value) -> Result<Self, &'static str> {
-        let uuid = uuid_text(d.get("uuid")).ok_or("uuid_unavailable")?;
+        let uuid = display_uuid(d).ok_or("uuid_unavailable")?;
         if same_uuid(&uuid, BMW_STAGE_UUID) { return Err("bmw_stage"); }
         if uuid::Uuid::parse_str(&uuid).map_err(|_| "uuid_invalid")?.is_nil() { return Err("uuid_nil"); }
-        if displays.iter().filter(|d| uuid_text(d.get("uuid")).is_some_and(|s| same_uuid(&s, &uuid))).count() != 1 {
+        if displays.iter().filter(|d| display_uuid(d).is_some_and(|s| same_uuid(&s, &uuid))).count() != 1 {
             return Err("uuid_duplicate");
         }
-        let w = d.get("widthPixels").and_then(Value::as_int).ok_or("width_pixels_unavailable")?;
-        let h = d.get("heightPixels").and_then(Value::as_int).ok_or("height_pixels_unavailable")?;
+        let w = airplay::pixel_dimension(d, "widthPixels", "pixelWidth").ok_or("width_pixels_unavailable")?;
+        let h = airplay::pixel_dimension(d, "heightPixels", "pixelHeight").ok_or("height_pixels_unavailable")?;
         if !(64..=16384).contains(&w) || !(48..=16384).contains(&h) { return Err("dimensions_out_of_range"); }
         // The canvas stays constant while the receiver selects another declared viewport.
         let (width, height) = (w as i32, h as i32);
         let rect = |r: &Value| -> Option<[i64; 4]> {
-            let coordinate = |field| match r.get(field) { None => Some(0), Some(v) => v.as_int() };
+            let coordinate = |field| match r.get(field) { None => Some(0), Some(v) => airplay::pixel_value(v) };
             let box_ = [coordinate("originXPixels")?, coordinate("originYPixels")?,
-                r.get("widthPixels")?.as_int()?, r.get("heightPixels")?.as_int()?];
+                airplay::pixel_dimension(r, "widthPixels", "pixelWidth")?,
+                airplay::pixel_dimension(r, "heightPixels", "pixelHeight")?];
             let [x,y,rw,rh] = box_;
             (x >= 0 && y >= 0 && rw > 0 && rh > 0 && rw <= w && rh <= h && x <= w-rw && y <= h-rh).then_some(box_)
         };
@@ -220,21 +219,24 @@ impl Display {
 fn candidate_diagnostic(index: usize, display: &Value, candidate: Result<&Display, &str>) -> String {
     fn number(value: Option<&Value>) -> String {
         match value {
-            Some(value) => value.as_int().map_or_else(|| "invalid".into(), |number| number.to_string()),
+            Some(value) => airplay::pixel_value(value).map_or_else(|| "invalid".into(), |number| number.to_string()),
             None => "absent".into(),
         }
     }
     fn rectangle(value: &Value) -> String {
         if value.as_dict().is_none() { return "invalid".into(); }
         let [x, y, w, h] = ["originXPixels", "originYPixels", "widthPixels", "heightPixels"]
-            .map(|key| number(value.get(key)));
+            .map(|key| number(value.get(key).or_else(|| match key {
+                "widthPixels" => value.get("pixelWidth"), "heightPixels" => value.get("pixelHeight"), _ => None,
+            })));
         format!("({x},{y},{w},{h})")
     }
-    let uuid_field = match display.get("uuid") {
+    let uuid_field = match airplay::DISPLAY_UUID_KEYS.into_iter().find_map(|key| display.get(key)) {
         Some(Value::String(_)) => "string",
         Some(Value::Data(bytes)) if bytes.len() == 16 => "bytes16",
         Some(Value::Data(_)) => "invalid_bytes",
         Some(Value::Int(_)) => "integer",
+        Some(Value::Uid(_)) => "uid",
         Some(_) => "invalid",
         None => "absent",
     };
@@ -247,7 +249,8 @@ fn candidate_diagnostic(index: usize, display: &Value, candidate: Result<&Displa
         None => "absent".into(),
     };
     let mut line = format!("type111[{index}] uuid_field={uuid_field} widthPixels={} heightPixels={} initialViewArea={} viewAreas={view_count}",
-        number(display.get("widthPixels")), number(display.get("heightPixels")), number(initial));
+        number(display.get("widthPixels").or_else(|| display.get("pixelWidth"))),
+        number(display.get("heightPixels").or_else(|| display.get("pixelHeight"))), number(initial));
     line.push_str(&format!(" maxFPS={}", airplay::display_max_fps(display)
         .map_or_else(|| number(display.get("maxFPS")), |fps| fps.to_string())));
     // Use the selected view when supplied. Bound output and never dump raw plist strings.
@@ -301,14 +304,14 @@ impl Offer {
             let announced_map = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
                 .is_some_and(|urls| urls.iter().filter_map(Value::as_str).any(|url| instrument_url_options(url, true).is_some()));
             let invalid_auxiliary = info.get("displays").is_some_and(|value|
-                value.as_array().is_none_or(|displays| displays.iter().any(|display| kind(display) == Some(111))));
+                value.as_array().is_none_or(|displays| displays.iter().any(|display| display_kind(display) == Some(111))));
             return (announced_map && !invalid_auxiliary && source_capable()).then_some(Self::AwaitingDisplays);
         }
         if bmw_mgu { return source_capable().then_some(Self::BmwInstrument); }
         // Some receivers return 455 or omit the complete display list at this stage.
         // A malformed or ambiguous explicit auxiliary declaration is never an invitation.
         if let Some(value) = info.get("displays") {
-            if value.as_array()?.iter().any(|d| kind(d) == Some(111)) { return None; }
+            if value.as_array()?.iter().any(|d| display_kind(d) == Some(111)) { return None; }
         }
         source_capable().then_some(Self::AwaitingDisplays)
     }
@@ -382,7 +385,7 @@ impl Offer {
         // Multiple declared targets must wait for the receiver's UUID, even if only one
         // encoder is available or the early offer identified a single candidate.
         let multiple = info.get("displays").and_then(Value::as_array).is_some_and(|entries|
-            entries.iter().filter(|d| kind(d) == Some(111)).count() > 1);
+            entries.iter().filter(|d| display_kind(d) == Some(111)).count() > 1);
         if multiple {
             for display in &mut displays { display.initial_map = None; }
         } else if let Self::Declared(early) = self {
@@ -1005,8 +1008,8 @@ impl Commands {
         open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus, foreground: Option<fn() -> i64>,
     ) -> Self {
         let auxiliary = info.get("displays").and_then(Value::as_array).into_iter().flatten()
-            .filter(|d| kind(d)==Some(111));
-        let ids: Vec<_> = auxiliary.clone().filter_map(|d| uuid_text(d.get("uuid")))
+            .filter(|d| display_kind(d) == Some(111));
+        let ids: Vec<_> = auxiliary.clone().filter_map(display_uuid)
             .filter(|id| !same_uuid(id, &session.uuid)).collect();
         let enabled = alt_screen_enabled(reply);
         let mut matched_displays = 0;
@@ -1106,7 +1109,7 @@ fn response_port(body: &Value, display: &Display, conn: i64) -> Result<u16,Strin
         || reply.get("uuid").is_some() && !uuid_text(reply.get("uuid")).is_some_and(|u|same_uuid(&u,&display.uuid)) {
         return Err("mismatched type111 stream identity".into());
     }
-    reply.get("dataPort").and_then(Value::as_int).and_then(|p|u16::try_from(p).ok()).filter(|p|*p>0)
+    reply.get("dataPort").and_then(crate::airplay::valid_port)
         .ok_or_else(||"invalid type111 dataPort".into())
 }
 
@@ -1529,7 +1532,7 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                     let confirmed = reply.as_ref().is_some_and(|setup| {
                         setup.status() == 200 && setup.response_order < ack.response_order &&
                             crate::resource_trace::validate_ack("CLUSTER_SETUP", setup).is_ok() &&
-                            bplist::parse(&setup.body).is_ok_and(|body| response_port(&body, display, connection).is_ok())
+                            bplist::parse_rtsp(&setup.body).is_ok_and(|body| response_port(&body, display, connection).is_ok())
                     });
                     validate_teardown(&ack, display, connection, cleanup.stream.late_setup.is_some() && !confirmed)
                 });
@@ -2251,7 +2254,7 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
     let retirement = retired.insert(ProbeRetirement { stream: RetiredStream { connection: conn, late_setup: None,
         recover_after_timeout: false, sender_until_teardown: None }, wrote_idr: false });
     crate::resource_trace::validate_ack("CLUSTER_PROBE_SETUP", &response)?;
-    let body = bplist::parse(&response.body).map_err(|e| e.to_string())?;
+    let body = bplist::parse_rtsp(&response.body).map_err(|e| e.to_string())?;
     let port = response_port(&body, display, conn)?;
     {
         let current = rx.borrow();
@@ -2597,7 +2600,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 if setup_late {
                     return Err("late type111 SETUP allocation".into());
                 }
-                let body = bplist::parse(&response.body).map_err(|e|e.to_string())?;
+                let body = bplist::parse_rtsp(&response.body).map_err(|e|e.to_string())?;
                 crate::resource_trace::validate_ack("CLUSTER_SETUP",&response)?;
                 let port = response_port(&body, display, conn)?;
                 if !allocation_current() { return Ok(()); }
@@ -2953,7 +2956,7 @@ fn validate_teardown(reply: &crate::rtsp::RtspMessage, display: &Display, connec
     const NOT_FOUND: i64 = -6727;
     let mut identified = false;
     if !reply.body.is_empty() {
-        let body = bplist::parse(&reply.body).map_err(|_| "invalid type111 TEARDOWN body")?;
+        let body = bplist::parse_rtsp(&reply.body).map_err(|_| "invalid type111 TEARDOWN body")?;
         let matches_identity = |value: &Value| {
             value.get("type").is_none_or(|v| v.as_int() == Some(111)) &&
                 value.get("uuid").is_none_or(|v| uuid_text(Some(v)).is_some_and(|id| same_uuid(&id, &display.uuid))) &&
@@ -2965,7 +2968,7 @@ fn validate_teardown(reply: &crate::rtsp::RtspMessage, display: &Display, connec
             let [entry] = streams.as_array().ok_or("invalid type111 TEARDOWN stream list")?.as_slice() else {
                 return Err("ambiguous type111 TEARDOWN stream list".into());
             };
-            if kind(entry) != Some(111) || !matches_identity(entry) {
+            if entry.get("type").and_then(Value::as_int) != Some(111) || !matches_identity(entry) {
                 return Err("type111 TEARDOWN result identifies another stream".into());
             }
             identified |= entry.get("streamConnectionID").is_some();
@@ -3012,6 +3015,38 @@ mod tests {
             ("widthPixels",Value::int(1280)),("heightPixels",Value::int(720))])
     }
     fn aux() -> Display { declared(vec![display(111,AUX),display(110,MAIN)]).unwrap() }
+
+    #[test]
+    fn pixel_aliases_preserve_instrument_view_and_safe_area_limits() {
+        let instrument = |x| Value::dict(vec![("type", Value::int(111)), ("uuid", Value::str(AUX)),
+            ("pixelWidth", Value::str("1920")), ("pixelHeight", Value::real(900.0)),
+            ("maxFPS", Value::str("1")),
+            ("viewAreas", Value::array(vec![Value::dict(vec![
+                ("widthPixels", Value::str("1920")), ("heightPixels", Value::int(900)),
+                ("safeArea", Value::dict(vec![("originXPixels", Value::str(x)), ("originYPixels", Value::real(100.0)),
+                    ("pixelWidth", Value::str("480")), ("pixelHeight", Value::int(500))])),
+            ])]))]);
+        let parsed = declared(vec![display(110, MAIN), instrument("720")]).unwrap();
+        assert_eq!(parsed.background, [0, 0, 1920, 900]);
+        assert_eq!(parsed.safe, [720, 100, 480, 500]);
+        assert_eq!(parsed.encoder_fps, 1);
+        for x in ["1441", "-1", "0.3", "abc"] {
+            assert!(declared(vec![display(110, MAIN), instrument(x)]).is_none());
+        }
+    }
+
+    #[test]
+    fn display_declaration_instrument_uses_same_aliases_and_exact_types_as_main() {
+        let main = Value::dict(vec![("type", Value::str("110")), ("UUID", Value::Uid(77))]);
+        let instrument = |kind| Value::dict(vec![("type", kind), ("displayUUID", Value::str(AUX)),
+            ("widthPixels", Value::int(1280)), ("heightPixels", Value::int(720))]);
+        for kind in [Value::str("111"), Value::real(111.0)] {
+            let aux = instrument(kind);
+            assert_eq!(declared(vec![aux.clone(), main.clone()]).unwrap().uuid, AUX);
+            assert!(declared(vec![aux, display(110, AUX)]).is_none());
+        }
+        assert!(declared(vec![main, instrument(Value::real(111.5))]).is_none());
+    }
 
     #[test]
     fn session_info_diagnostic_identifies_an_invalid_selected_view_and_redacts_uuid() {
@@ -7812,12 +7847,23 @@ mod tests {
         let body=|fields| Value::dict(vec![("streams",Value::array(vec![Value::dict(fields)]))]);
         let decode=|fields| response_port(&body(fields),&d,123);
         assert_eq!(decode(vec![("type",Value::int(111)),("dataPort",Value::int(4400))]),Ok(4400));
-        for extra in [("uuid",Value::str(MAIN)),("streamConnectionID",Value::int(124))] {
+        for port in [Value::str("4400"), Value::real(4400.0)] {
+            assert_eq!(decode(vec![("type",Value::int(111)),("dataPort",port),("streamConnectionID",Value::int(123))]),Ok(4400));
+        }
+        for extra in [("uuid",Value::str(MAIN)),("streamConnectionID",Value::int(124)),("streamConnectionID",Value::str("123"))] {
             assert!(decode(vec![("type",Value::int(111)),("dataPort",Value::int(4400)),extra]).is_err());
         }
         for port in [-1,0,65536] { assert!(decode(vec![("type",Value::int(111)),("dataPort",Value::int(port))]).is_err()); }
         assert!(decode(vec![("type",Value::int(110)),("dataPort",Value::int(4400))]).is_err());
         assert!(decode(vec![("dataPort",Value::int(4400))]).is_err());
+        // Alternate type encodings apply to /info declarations only.
+        for kind in [Value::str("111"), Value::real(111.0)] {
+            let data = body(vec![("type", kind), ("dataPort", Value::int(4400))]);
+            assert!(response_port(&data, &d, 123).is_err());
+            let mut ack = crate::rtsp::parse_rtsp_messages(&mut b"RTSP/1.0 200 OK\r\n\r\n".to_vec()).unwrap().remove(0);
+            ack.body = bplist::encode(&data);
+            assert!(validate_teardown(&ack, &d, 123, false).is_err());
+        }
         for connection in [None,Some(123)] {
             let wire=bplist::parse(&stream_body(AUX,connection)).unwrap();
             let streams=wire.get("streams").unwrap().as_array().unwrap();

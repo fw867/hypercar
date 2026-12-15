@@ -2,6 +2,20 @@
 pub mod system;
 pub const HID_UP: u32 = 0x100cf;
 pub const RESET: u32 = 0x20000;
+
+pub(crate) fn siri_action(command: &crate::bplist::Value) -> Option<i64> {
+    // A present params.siriAction is authoritative even if malformed. Never
+    // turn an invalid nested release into a top-level button press.
+    let value = command.get("params").and_then(|p| p.get("siriAction"))
+        .or_else(|| command.get("siriAction"))?;
+    match value.as_str().map(str::trim) {
+        Some("1") => Some(1),
+        Some("2") => Some(2),
+        Some("3") => Some(3),
+        _ => value.as_int().filter(|action| (1..=3).contains(action)),
+    }
+}
+
 pub fn message(action: i64) -> Option<u32> { match action {1..=3=>Some(0x20000+action as u32),_=>None} }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source { RequestSiri, AirPlayHid, BluetoothIap2, WifiIap2 }

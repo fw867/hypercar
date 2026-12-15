@@ -11,6 +11,29 @@ class Iap2PhoneListTest {
         Iap2Csm.group(1, Iap2Csm.param(7, byteArrayOf()) + Iap2Csm.param(8, byteArrayOf())) +
             Iap2Csm.u16(3, 1) + Iap2Csm.group(6, Iap2Csm.param(2, byteArrayOf())))
 
+    @Test fun resubscriptionReadsImmediatelyEvenWhenPreviousQueryHasNotReturned() {
+        for (stop in listOf(true, false)) {
+            var access = setOf(1)
+            val tasks = mutableListOf<Runnable>()
+            val lists = Iap2PhoneListSubscription(
+                read = { ids -> if (1 in ids) Iap2PhoneLists(listOf(incoming), null) else Iap2PhoneLists(null, listOf(favorite)) },
+                access = { access }, submit = tasks::add)
+            assertTrue(lists.start(request.body))
+            assertNull(lists.drain(0))
+            if (stop) lists.stop()
+            access = setOf(6)
+            if (stop) assertTrue(lists.start(request.body))
+            assertNull(lists.drain(1))
+            assertEquals(2, tasks.size)
+            tasks[1].run()
+            tasks[0].run()
+            val fields = Iap2Csm.parseParams(checkNotNull(lists.drain(2)).body)
+            assertEquals(1, fields.single { it.id == 5 }.value.single().toInt())
+            assertFalse(fields.any { it.id == 1 })
+            assertEquals(2, tasks.size)
+        }
+    }
+
     @Test fun aRevokedReplyCannotBecomeValidAgainWhenPermissionsReturn() {
         var granted = true
         val lists = Iap2PhoneListSubscription(
@@ -31,12 +54,35 @@ class Iap2PhoneListTest {
         assertTrue(checkNotNull(status.guardPhoneListReply(fresh)).canStart())
     }
 
+    @Test fun lateQueryCompletionDoesNotClearTheReplacementReadOrPublishOldRows() {
+        val tasks = mutableListOf<Runnable>()
+        lateinit var lists: Iap2PhoneListSubscription
+        var first = true
+        lists = Iap2PhoneListSubscription(read = {
+            if (first) {
+                first = false
+                lists.stop()
+                lists.start(request.body)
+                lists.drain(1)
+                Iap2PhoneLists(listOf(incoming), null)
+            } else Iap2PhoneLists(listOf(outgoing), null)
+        }, access = { setOf(1) }, submit = tasks::add)
+        lists.start(request.body)
+        assertNull(lists.drain(0))
+        tasks.removeAt(0).run()
+        assertEquals(1, tasks.size)
+        assertNull(lists.drain(2))
+        tasks.removeAt(0).run()
+        val fresh = Iap2Csm.parseParams(checkNotNull(lists.drain(3)).body).single { it.id == 1 }
+        assertEquals(outgoing.number, Iap2Csm.parseParams(fresh.value).single { it.id == 1 }.asStringOrNull())
+    }
+
     @Test fun anOldReadCannotReturnAfterAnObservedPermissionRevocationAndGrant() {
         var granted = true
         val tasks = mutableListOf<Runnable>()
         var reads = 0
         val lists = Iap2PhoneListSubscription(
-            read = { Iap2PhoneLists(listOf(if (++reads == 1) incoming else outgoing), null) },
+            read = { reads++; Iap2PhoneLists(listOf(outgoing), null) },
             access = { if (granted) setOf(1) else emptySet() }, submit = tasks::add)
         val status = Iap2StatusSubscriptions(phoneLists = lists)
         status.authenticated(); status.handle(request)
@@ -46,6 +92,7 @@ class Iap2PhoneListTest {
         checkNotNull(status.guardPhoneListReply(unavailable)).onWritten?.invoke()
         granted = true
         tasks.removeAt(0).run()
+        assertEquals("A revoked task must not begin a contact query", 0, reads)
         assertTrue(status.drain(2).isEmpty())
         assertEquals(1, tasks.size)
         tasks.removeAt(0).run()

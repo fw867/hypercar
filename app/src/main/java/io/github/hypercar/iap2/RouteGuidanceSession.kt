@@ -38,7 +38,7 @@ internal class RouteGuidanceSession(
     private val log: (String) -> Unit,
 ) {
     private class Subscription(val source: Boolean, val support: Boolean) {
-        var active = true
+        @Volatile var active = true
         var lanePending: LanePublication? = null
         var laneWritten: LanePublication? = null
         @Volatile var maneuverWritten: WrittenManeuver? = null
@@ -109,13 +109,18 @@ internal class RouteGuidanceSession(
     fun handle(frame: Iap2Csm.Frame, onRevoked: (() -> Unit)? = null): Boolean {
         if (frame.messageId != 0x5200 && frame.messageId != 0x5203) return false
         val params = Iap2Csm.parseParams(frame.body)
-        val componentFields = params.filter { it.id == 0 }
-        if (params.sumOf { it.value.size + Iap2Csm.PARAM_HEADER_BYTES } != frame.body.size ||
-            componentFields.isEmpty() || componentFields.any { it.value.size != 2 }) {
-            log("HUD: invalid subscription id=0x${frame.messageId.toString(16)} bytes=${frame.body.size}")
-            return true
+        val components = if (frame.messageId == 0x5203 && frame.body.isEmpty()) {
+            // A receiver-wide STOP also retires fields kept across reauthentication on this link.
+            subscribers.keys + publishedTrip.components.keys
+        } else {
+            val componentFields = params.filter { it.id == 0 }
+            if (params.sumOf { it.value.size + Iap2Csm.PARAM_HEADER_BYTES } != frame.body.size ||
+                componentFields.isEmpty() || componentFields.any { it.value.size != 2 }) {
+                log("HUD: invalid subscription id=0x${frame.messageId.toString(16)} bytes=${frame.body.size}")
+                return true
+            }
+            componentFields.mapTo(linkedSetOf()) { it.asU16List().single() }
         }
-        val components = componentFields.map { it.asU16List().single() }.distinct()
         if (frame.messageId == 0x5203) {
             for (component in components) {
                 subscribers.remove(component)?.active = false
@@ -424,7 +429,9 @@ internal class RouteGuidanceSession(
                             canReplay() &&
                             (!referencesLanes || source == laneGuidance(live)) &&
                             (reset == null || reset.hasFieldsMissingFrom(liveTrip)) &&
-                            (requiredTrip == null || requiredTrip.matchesCurrent(liveTrip))
+                            (requiredTrip == null || requiredTrip.matchesCurrent(liveTrip)) &&
+                            // The native writer can still hold a ticket after STOP + START with the same cue.
+                            subscription.active
                     }
                 }
                 frames += Iap2QueuedControl(Iap2Csm.Frame(id, body), canStart = {

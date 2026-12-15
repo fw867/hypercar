@@ -91,6 +91,41 @@ class FirstNowPlayingDefaultsTest {
         assertTrue(fields(firstBody(replacement)).containsKey(1 to 5))
     }
 
+    @Test fun changedMasksInitializeOnlyFieldsNeverReportedOnThisLink() {
+        var state = Iap2NowPlaying(title = "title", details = MediaPlaybackDetails(trackNumber = 4))
+        val session = Iap2NowPlayingSession({ state })
+        session.authenticated()
+        start(session, request(0, 1, 7))
+        assertEquals(setOf(0 to 1, 0 to 7), fields(firstBody(session)).keys)
+        state = state.copy(details = MediaPlaybackDetails())
+        val next = request(0, 7, 9) + request(1, 5, 6, 99)
+        start(session, next)
+        val expected = setOf(0 to 9, 1 to 5, 1 to 6)
+        assertEquals(fields(iphone).filterKeys { it in expected }, fields(firstBody(session, 1)))
+        start(session, next)
+        assertTrue(session.poll(2, 2048, true).isEmpty())
+        session.handle(Iap2Csm.Frame(0x5002, byteArrayOf()))
+        start(session, next + request(2, 0))
+        assertTrue(session.poll(3, 2048, true).isEmpty())
+        start(session, request(0, 9, 10) + request(1, 5))
+        assertEquals(setOf(0 to 10), fields(firstBody(session, 4)).keys)
+        session.restartLink()
+        start(session, next)
+        assertEquals(expected + (0 to 7), fields(firstBody(session, 5)).keys)
+    }
+
+    @Test fun laterDefaultFieldsCannotBypassTheOneSnapshotReceivePolicy() {
+        val session = Iap2NowPlayingSession()
+        session.declareReceiveSupport(setOf(0x4158))
+        session.authenticated()
+        start(session, byteArrayOf())
+        assertArrayEquals(Iap2NowPlaying().body(null), firstBody(session))
+        start(session, request(1, 5, 6))
+        assertTrue(session.poll(1, 2048, true).isEmpty())
+        session.declareReceiveSupport(setOf(0x5001))
+        assertEquals(setOf(1 to 5, 1 to 6), fields(firstBody(session, 2)).keys)
+    }
+
     @Test fun onlyRequestedKnownDefaultsAreAddedWithoutInventingQueueTransfersOrArtwork() {
         val session = Iap2NowPlayingSession()
         session.authenticated()

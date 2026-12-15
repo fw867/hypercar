@@ -1,7 +1,9 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.headunit.HeadUnitProfiles
+
 /**
- * 车机画像（目前只收口「WiFi 凭据交换代际」wifiGen）。
+ * 从车机本轮能力声明判定 Wi-Fi 凭据交换代际和设备问候范围。
  *
  * 来源与依据：cardeck 0.1.14（commit cbaffc4，2026-10-22 奥迪 MMI 3315 真车定谳）——
  *
@@ -16,6 +18,20 @@ package io.github.hypercar.iap2
 object ReceiverProfile {
     /** WiFi 凭据交换协议代际。 */
     enum class WifiGen { LEGACY, NEW, UNKNOWN }
+
+    /**
+     * Only a bidirectional 4300/4301 declaration can restrict optional device greetings.
+     * Legacy and partial lists may omit working messages. BMW and SYNC4 have their own
+     * bootstrap sequences, including UUID handoff between Bluetooth and Wi-Fi.
+     */
+    internal fun greetingReceiveIds(peer: Iap2Messages.Identification, protocolProfileId: String): Set<Int>? {
+        if (protocolProfileId == HeadUnitProfiles.BMW_ID85.id || protocolProfileId == HeadUnitProfiles.BMW_ID9.id ||
+            protocolProfileId == HeadUnitProfiles.BMW_ID6.id || protocolProfileId == HeadUnitProfiles.LINCOLN_ID) return null
+        return peer.declaredReceiveIds?.takeIf { receives ->
+            peer.validMessageLists && Iap2MessageIds.CARPLAY_AVAILABILITY in receives &&
+                classifyWifiGen(peer.sendIds, receives) == WifiGen.NEW
+        }
+    }
 
     /**
      * 纯函数：按 0x1D01 的收/发消息清单判定凭据交换代际。

@@ -23,6 +23,8 @@ pub const TYPE_ENCRYPTED_DATA: u8 = 0x05;
 pub const TYPE_STATE: u8 = 0x06;
 /// 条目类型：Error（错误码）。
 pub const TYPE_ERROR: u8 = 0x07;
+/// RetryDelay（Pair Setup 退避秒数，小端无符号整数）。
+pub const TYPE_RETRY_DELAY: u8 = 0x08;
 /// 条目类型：Signature（ed25519 签名）。
 pub const TYPE_SIGNATURE: u8 = 0x0A;
 

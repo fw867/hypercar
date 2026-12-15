@@ -383,6 +383,13 @@ pub(crate) fn emit_local_keyframe() {
     });
 }
 
+pub(crate) fn emit_carlife_media(json: &str) {
+    call_listener("onCarLifeMedia", |env, obj| {
+        let data = env.new_string(json)?;
+        env.call_method(obj, "onCarLifeMedia", "(Ljava/lang/String;)V", &[(&data).into()]).map(|_| ())
+    });
+}
+
 pub(crate) fn emit_carwith_navigation(token:u64, update:Option<&carlife::navigation::NavigationUpdate>, source_reset:bool,
     replay_sampled_at: Option<u64>) {
     if token==0 {return;}
@@ -410,13 +417,15 @@ pub(crate) fn emit_iap2_start(id: u64, device: &str, device_name: &str, profile_
     });
 }
 
-pub(crate) fn emit_iap2_ingress(id: u64, ticket: u64, written_syn_ack: u64, received_at_ms: u64, bytes: &[u8], event: bool) -> bool {
+pub(crate) fn emit_iap2_ingress(id: u64, ticket: u64, written_syn_ack: u64, received_at_ms: u64, bytes: &[u8],
+                               event: bool, standalone: bool, reply_generation: Option<u64>) -> bool {
     let mut accepted = false;
     call_listener("onIap2Ingress", |env, obj| {
         let data = env.byte_array_from_slice(bytes)?;
-        accepted = env.call_method(obj, "onIap2Ingress", "(JJ[BJJZ)Z",
+        accepted = env.call_method(obj, "onIap2Ingress", "(JJ[BJJZZJ)Z",
             &[(id as jlong).into(), (ticket as jlong).into(), (&data).into(), (written_syn_ack as jlong).into(),
-              (received_at_ms as jlong).into(), (event as jboolean).into()])?.z()?;
+              (received_at_ms as jlong).into(), (event as jboolean).into(), (standalone as jboolean).into(),
+              reply_generation.map_or(-1, |generation| generation as jlong).into()])?.z()?;
         Ok(())
     });
     accepted
@@ -710,7 +719,7 @@ fn call_listener(method: &str, f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::err
         return;
     }
     // Engine state without an owner must never terminate whichever session happens to be current.
-    if matches!(method, "onState" | "onReceiverAudioTake" | "onM2ProAudio") { return; }
+    if matches!(method, "onState" | "onReceiverAudioTake" | "onM2ProAudio" | "onCarLifeMedia") { return; }
     let guard = LISTENER.read();
     let Some(global) = guard.as_ref() else { return };
     let _ = with_env(|env| f(env, global.as_obj()));

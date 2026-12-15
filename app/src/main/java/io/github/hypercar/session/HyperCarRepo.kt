@@ -333,6 +333,10 @@ object HyperCarRepo {
                     }
                 }
                 RustCoreBridge.setListener(EngineEventListener(engineCallbacks, callbackOwner, object : RustCoreBridge.EventListener by rustListener {
+                    override fun onCarLifeMedia(json: String) {
+                        io.github.hypercar.iap2.Iap2NowPlayingSource.carLife.receive(callbackOwner, json, MusicBridge.state.value)
+                    }
+
                     override fun onM2ProAudio(tts: Boolean, rate: Int, channels: Int, pcm: ByteArray) {
                         if (pcm.isEmpty() && !headsetDelegate.isInitialized()) return
                         val player = headsetDelegate.value ?: return
@@ -363,8 +367,9 @@ object HyperCarRepo {
                     }
 
                     override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
-                        receivedAtMillis: Long, eventChannel: Boolean): Boolean =
-                        io.github.hypercar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck, receivedAtMillis, eventChannel)
+                        receivedAtMillis: Long, eventChannel: Boolean, standalone: Boolean, replyGeneration: Long): Boolean =
+                        io.github.hypercar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck, receivedAtMillis,
+                            eventChannel, standalone, replyGeneration)
 
                     override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) {
                         hfpTrace?.bindIap2(id)

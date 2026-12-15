@@ -610,7 +610,7 @@ struct SampleClock {
 
 impl SampleClock {
     fn estimate(&mut self, stream: &Value, nominal_rate: u32) -> Option<(f64, i128)> {
-        let sample = u32::try_from(stream.get("sampleTime")?.as_int()?).ok()?;
+        let sample = feedback_sample_time(stream)?;
         let raw_ns = u64::try_from(stream.get("timestampRawNs")?.as_int()?).ok().filter(|n| *n != 0)?;
         let Some((previous_sample, previous_ns)) = self.previous else {
             self.reset(sample, raw_ns);
@@ -695,7 +695,7 @@ impl FeedbackTrace {
         if feedback_rate(stream).is_some_and(|reported| !(0.95 * rate..=1.05 * rate).contains(&reported)) {
             return None;
         }
-        let sample_time = u32::try_from(stream.get("sampleTime")?.as_int()?).ok()?;
+        let sample_time = feedback_sample_time(stream)?;
         let after = BufferedFeedbackSample { window, cseq, sample_time };
         let before = self.buffered_previous.replace(after)?;
         let after = self.buffered_previous.as_ref()?;
@@ -733,7 +733,7 @@ impl FeedbackTrace {
         let mut buffered_return = None;
         if body.is_empty() { layout.push_str("empty_body"); }
         else if body.len() > 65536 { layout.push_str("body_over_64KiB"); }
-        else if let Ok(plist) = bplist::parse(body) {
+        else if let Ok(plist) = bplist::parse_rtsp(body) {
             if let Some(streams) = plist.get("streams").and_then(Value::as_array) {
                 buffered_return = self.observe_buffered_return(rtsp, cseq, streams);
                 if let Some((target,generation,position,request_ns))=&self.feedback_sink {
@@ -741,7 +741,7 @@ impl FeedbackTrace {
                         if let Some(stream)=unique_stream(streams,*target) {
                             let rate=feedback_rate(stream);
                             if rate.is_none_or(|rate| (0.95*f64::from(target.rate)..=1.05*f64::from(target.rate)).contains(&rate)) {
-                                if let (Some(position),Some(sample))=(position.upgrade(),stream.get("sampleTime").and_then(Value::as_int).and_then(|v|u32::try_from(v).ok())) {
+                                if let (Some(position),Some(sample))=(position.upgrade(),feedback_sample_time(stream)) {
                                     // Feedback processing runs on the control worker, never the media pump.
                                     let mut latest=position.receiver.lock();
                                     if latest.as_ref().is_none_or(|(old_generation,old_request,_)| *old_generation<*generation || *old_generation==*generation && *old_request<*request_ns) {
@@ -764,7 +764,7 @@ impl FeedbackTrace {
                     if feedback_rate(stream).is_some_and(|rate_field| !(0.95 * rate..=1.05 * rate).contains(&rate_field)) {
                         return None;
                     }
-                    let received = u32::try_from(stream.get("sampleTime")?.as_int()?).ok()?;
+                    let received = feedback_sample_time(stream)?;
                     let before_delta = sent_before.written.wrapping_sub(received) as i32;
                     let after_delta = sent_after.written.wrapping_sub(received) as i32;
                     if [before_delta, after_delta].contains(&i32::MIN) { return None; }
@@ -795,7 +795,7 @@ impl FeedbackTrace {
                         layout.push(if number.is_some() { '+' } else { '-' });
                         row.push_str(&format!(" {field}={}", number.as_deref().unwrap_or("NA")));
                     }
-                    let sample = stream.get("sampleTime").and_then(Value::as_int).and_then(|n| u32::try_from(n).ok());
+                    let sample = feedback_sample_time(stream);
                     let (progress, delta) = match (id, sample) {
                         // Use the sender- and grant-bound comparison for the ID9 experiment.
                         // The wire ID in a raw feedback row can be reused by a replacement.
@@ -877,6 +877,10 @@ fn feedback_rate_value(stream: &Value) -> Option<&Value> {
     ["sr", "sampleRate"].into_iter().filter_map(|key| stream.get(key)).find(|value| rate_number(value).is_some())
 }
 
+fn feedback_sample_time(stream: &Value) -> Option<u32> {
+    u32::try_from(stream.get("sampleTime")?.as_exact_int()?).ok()
+}
+
 fn feedback_rate(stream: &Value) -> Option<f64> {
     feedback_rate_value(stream).and_then(rate_number)
 }
@@ -884,6 +888,26 @@ fn feedback_rate(stream: &Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receiver_compat_sample_time_accepts_integral_real_only_in_rtp_range() {
+        let position = Arc::new(RtpPosition::default());
+        let source = FeedbackSource {target:ClockTarget {rtsp:7,stream_id:42,stream_type:100,rate:48_000},
+            high_accuracy:false,position:Arc::downgrade(&position),port_refusal:None};
+        let mut trace = FeedbackTrace::default();
+        for (n, value) in [48000.0, 1.5, -1.0, 4294967296.0, f64::INFINITY, f64::NAN].into_iter().enumerate() {
+            let mut before = source.snapshot(0);
+            before.mono_ns = 10 + n as u64;
+            let mut after = source.snapshot(0);
+            after.mono_ns = before.mono_ns + 1;
+            trace.set_observation_snapshots(Some(before), Some(after));
+            let row = Value::dict(vec![("type",Value::int(100)), ("streamConnectionID",Value::int(42)),
+                ("sampleTime",Value::Real(value)), ("sr",Value::int(48000))]);
+            let body = bplist::encode(&Value::dict(vec![("streams",Value::array(vec![row]))]));
+            trace.observe(7, Some(n as i32), &body);
+            assert_eq!(position.receiver_reading(0).map(|r|r.sample), Some(48000), "{value}");
+        }
+    }
 
     #[test]
     fn receiver_clock_only_accepts_unique_scoped_feedback_in_request_order() {

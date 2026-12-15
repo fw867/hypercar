@@ -1462,6 +1462,7 @@ class Iap2Bluetooth internal constructor(
                     bluetoothMac = phoneIdentity.address,
                     nowPlayingProvider = Iap2NowPlayingSource::metadataSnapshot,
                     nowPlayingArtworkProvider = Iap2NowPlayingSource::snapshot,
+                    mediaOutput = openedChannel.mediaOutput,
                     onSeek = { position, track, current ->
                         io.github.hypercar.session.HyperCarRepo.onCarMediaSeek(position, track) { ownsSession() && current() }
                     },
@@ -1613,7 +1614,9 @@ private class RfcommLinkChannel(
     private val openedAt = SystemClock.elapsedRealtime()
     private var socketReadBytes = 0L
     private var socketWriteBytes = 0L
-    private val files = java.util.concurrent.ArrayBlockingQueue<ByteArray>(64)
+    private val files = java.util.concurrent.ArrayBlockingQueue<Iap2LinkEngine.Event.FileTransfer>(64)
+    val mediaOutput = RfcommMediaOutput(engine, lock, ::workerCanSendLocked,
+        Iap2NowPlayingSource::liveTrack, Iap2NowPlayingSource::liveStatus)
     private val controls = LinkedBlockingQueue<ByteArray?>()
     private var readyLatch = CountDownLatch(1)
     @Volatile private var workerGeneration: Long? = null
@@ -1740,16 +1743,12 @@ private class RfcommLinkChannel(
         engine.peerSynchronization?.sessions?.firstOrNull { it.kind == 0 }?.version
     }
 
-    override val supportsFileTransfer: Boolean get() = synchronized(lock) { engine.fileTransferSession != null }
+    override val fileTransferVersion: Int? get() = synchronized(lock) { engine.fileTransferVersion }
     override val canQueueMedia: Boolean get() = synchronized(lock) {
         workerCanSendLocked() && engine.queuedControlPackets < 4 && engine.outstandingPackets < 8
     }
-    override fun recvFileTransfer(): ByteArray? = synchronized(lock) {
+    override fun recvFileTransfer(): Iap2LinkEngine.Event.FileTransfer? = synchronized(lock) {
         if (workerCanSendLocked()) files.poll() else null
-    }
-    override fun sendFileTransfer(bytes: ByteArray): Boolean = synchronized(lock) {
-        if (!workerCanSendLocked()) return@synchronized false
-        engine.sendFileTransfer(bytes, nowMillis()).also { drainOutputLocked() }
     }
 
     override fun sendControl(
@@ -1789,7 +1788,8 @@ private class RfcommLinkChannel(
         if (!workerCanSendLocked()) return@synchronized
         engine.discardUnstartedBulkControl(discardHud = discardUnstartedHud)
         engine.flushBulkControl(nowMillis(), 8, allowBulkStart = controls.isEmpty(), allowHudStart = allowHudStart,
-            isRfcommStopPending = isStatusStopPending)
+            isRfcommStopPending = { id -> isStatusStopPending(id) ||
+                id == Iap2MessageIds.STOP_NOW_PLAYING_UPDATES && files.isNotEmpty() })
         drainOutputLocked()
     }
 
@@ -1917,7 +1917,7 @@ private class RfcommLinkChannel(
 
                 is Iap2LinkEngine.Event.FileTransfer -> {
                     // Optional artwork cannot occupy the control queue or block the reader.
-                    files.offer(event.bytes)
+                    files.offer(event)
                 }
                 is Iap2LinkEngine.Event.Dead -> {
                     finishLocked(IOException(event.reason ?: "link died"))

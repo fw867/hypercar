@@ -751,10 +751,9 @@ impl Controller {
                     result.is_err(), borrow.is_some()));
                 if let Some(id) = call_id {
                     session.control.udp_media.set(100, false);
-                    let input = InputStream::Shared(InputFormat::Pcm16);
                     let mut closed = false;
                     for _ in 0..2 {
-                        if mic_probe::close(&session.control, input, id).await.is_ok() { closed = true; break; }
+                        if crate::call_audio::close(&session.control, id).await.is_ok() { closed = true; break; }
                     }
                     if !closed {
                         crate::emit_log("CALL-AUDIO: telephony cleanup unconfirmed; close session before restoring media");
@@ -1813,10 +1812,7 @@ impl Session {
         }
         let Some(codec)=codec else {return Ok(());};
         if codec.stream_type() == 102 { return self.teardown_paused_aac(None).await; }
-        let body=crate::bplist::encode(&Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![("type",Value::int(codec.stream_type()))])]))]));
-        self.control.udp_media.set(codec.stream_type(), false);
-        let reply=self.control.request("TEARDOWN","/",&body,"application/x-apple-binary-plist",&[],Duration::from_secs(2)).await?;
-        crate::resource_trace::validate_ack("AUX_MEDIA_PAUSE",&reply)
+        crate::airplay::retire_buffered_audio(&self.control).await
     }
     async fn pause_main(&self, commands: &mpsc::UnboundedSender<MainCommand>, cleanup: &mut Cleanup,
         hold_mixed_voice: bool) -> Result<(), String> {
@@ -2338,8 +2334,8 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
         .with_retained_navigation(retained_navigation)
         .with_phone_gain(cleanup.phone_handles_gain);
     match crate::aux_setup::open(&session.control,&session.factory,&session.params,&session.shared,&session.info,kind,checks,restore,cancel).await {
-        Ok((mut output, stream_id, pending_duck))=>{
-            cleanup.close_state.speech_id = tail.map(|_| stream_id);
+        Ok(crate::aux_setup::OpenedStream { mut output, stream_id, pending_duck, close_state }) => {
+            cleanup.close_state = close_state;
             if !lease.valid(session) {
                 drop(output);cleanup.close=true;
                 cleanup.run(kind,session,commands,allocated,false).await;
@@ -2437,12 +2433,12 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
             _=sync.tick()=>{if let Some(a)=active.as_mut() {let _=a.output.send_sync_now(crate::timing::monotonic_nanos()).await;} false},
             scheduled=tick.tick()=>{
                 if let Some(a)=active.as_mut() {
-                    let period_ms = tick.period().as_millis();
-                    let missed = (tokio::time::Instant::now().saturating_duration_since(scheduled).as_millis() /
-                        period_ms * period_ms * 48) as u64;
-                    if missed>0 && !awaiting_native_take() {
+                    let late = tokio::time::Instant::now().saturating_duration_since(scheduled);
+                    let missed_packets = (late.as_nanos() / tick.period().as_nanos()) as u64;
+                    if missed_packets > 0 && !awaiting_native_take() {
+                        let missed = a.output.aux_source_frames(missed_packets);
                         if !a.navigation_pcm_ready() || input.retire_late(kind,handled,missed) {
-                            if !keep_opus_clock(a) { a.output.skip_source_frames(missed); }
+                            if !keep_opus_clock(a) { a.output.skip_aux_packets(missed_packets); }
                             skipped += missed;
                         }
                     }
@@ -2597,7 +2593,7 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                     let samples = output.output.samples_per_packet();
                     let rate = output.output.sample_rate();
                     let codec = output.output.codec_name();
-                    tick = tokio::time::interval(Duration::from_micros(samples as u64 * 1_000_000 / u64::from(rate)));
+                    tick = tokio::time::interval(Duration::from_nanos(samples as u64 * 1_000_000_000 / u64::from(rate)));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     active=Some(output);tick.reset();sync.reset();last_data=tokio::time::Instant::now();
                     input.set_navigation_output_installed(kind, epoch, navigation);
@@ -2627,13 +2623,12 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                 let mut frame={let mut p=input.lanes[index(kind)].lock();
                     if p.epoch!=handled || (kind == Kind::Speech && input.route(kind, &p) != Route::Independent) {continue;}
                     if a.navigation_pcm_ready() {
-                        let count=p.samples.len().min(tick.period().as_millis() as usize * 48 * 2);
-                        p.samples.drain(..count).collect::<Vec<_>>()
+                        a.output.take_aux_frame(&mut p.samples)
                     } else if keep_clock {
                         // Carry only silence while the replacement duck is still queued.
                         Vec::new()
                     } else {
-                        a.output.skip_source_frames(a.output.samples_per_packet() as u64);
+                        a.output.skip_aux_packets(1);
                         continue;
                     }
                 };
@@ -2641,7 +2636,7 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                     && !a.output.navigation_eld.as_ref().is_some_and(|eld| eld.overlap_pending()) {
                     // Keep the receiver's RTP clock moving between prompts with
                     // no silent audio packets or encoder work.
-                    a.output.skip_source_frames(a.output.samples_per_packet() as u64);
+                    a.output.skip_aux_packets(1);
                     continue;
                 }
                 if !frame.is_empty() {last_data=tokio::time::Instant::now();}

@@ -10,6 +10,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EngineEventListenerTest {
+    @Test fun retiredCarLifeMetadataAndResetCannotReachANewEngine() {
+        val gate = EngineCallbackGate()
+        val updates = mutableListOf<String>()
+        val target = object : RustCoreBridge.EventListener {
+            override fun onState(state: String, detail: String) {}
+            override fun onLog(line: String) {}
+            override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
+            override fun onNightMode(night: Boolean) {}
+            override fun onCarLifeMedia(json: String) { updates.add(json) }
+        }
+        val old = EngineEventListener(gate, gate.begin(), target)
+        val current = EngineEventListener(gate, gate.begin(), target)
+        current.onCarLifeMedia("current")
+        old.onCarLifeMedia("late")
+        old.onCarLifeMedia("")
+        gate.retire()
+        current.onCarLifeMedia("retired")
+        assertEquals(listOf("current"), updates)
+    }
+
     @Test fun m2ProOldAudioAndStopCannotReachANewProjection() {
         val gate = EngineCallbackGate()
         val packets = mutableListOf<Int>()
@@ -250,7 +270,8 @@ class EngineEventListenerTest {
                 session = Iap2NowPlayingSession({ state }).also { it.authenticated() }
             }
             // Model the bridge's ID gates. The protocol tests separately exercise actual link framing.
-            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long, receivedAtMillis: Long, eventChannel: Boolean): Boolean {
+            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
+                receivedAtMillis: Long, eventChannel: Boolean, standalone: Boolean, replyGeneration: Long): Boolean {
                 if (id != linkId) return false
                 Iap2Csm.Parser().offer(bytes).forEach { session?.handle(it) }
                 return true
@@ -259,7 +280,7 @@ class EngineEventListenerTest {
         }
         val start = Iap2Csm.encode(0x5000,Iap2Csm.group(0,
             Iap2Csm.param(0,byteArrayOf()),Iap2Csm.param(1,byteArrayOf())))
-        fun updates(now: Long) = session!!.poll(now,2048,false)
+        fun updates(now: Long) = session!!.poll(now, 2048, fileTransferVersion = null)
             .filterIsInstance<Iap2NowPlayingSession.Output.Control>()
         fun fields(now: Long) = Iap2Csm.parseParams(Iap2Csm.parseParams(updates(now).single().body).single().value)
             .associateBy { it.id }
@@ -301,14 +322,15 @@ class EngineEventListenerTest {
                 }
             }
             // Model the bridge's ID gate; transport framing is tested in WifiIap2ProtocolTest.
-            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long, receivedAtMillis: Long, eventChannel: Boolean): Boolean {
+            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
+                receivedAtMillis: Long, eventChannel: Boolean, standalone: Boolean, replyGeneration: Long): Boolean {
                 if (id != linkId) return false
                 session?.fileResponse(bytes, receivedAtMillis)
                 return true
             }
             override fun onIap2Stop(id: Long) { if(id==linkId) session=null }
         }
-        fun files(now: Long)=session!!.poll(now,2048,true)
+        fun files(now: Long)=session!!.poll(now, 2048, fileTransferVersion = 2)
             .filterIsInstance<io.github.hypercar.iap2.Iap2NowPlayingSession.Output.File>().map { it.bytes }
         val old=EngineEventListener(gate,gate.begin(),target)
         old.onIap2Start(11,"same-device","phone", "audi_mib3")
@@ -337,6 +359,7 @@ class EngineEventListenerTest {
         var wifiId = 0L
         var starts = 0
         val received = mutableListOf<Long>()
+        val ingressKinds = mutableListOf<Triple<Boolean, Boolean, Long>>()
         val screenSetupAccepted = mutableListOf<Long>()
         var stopped = false
         val audioTakes = mutableListOf<Boolean>()
@@ -362,9 +385,11 @@ class EngineEventListenerTest {
             override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
             override fun onNightMode(night: Boolean) {}
             override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) { wifiId = id; starts++ }
-            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long, receivedAtMillis: Long, eventChannel: Boolean): Boolean {
+            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
+                receivedAtMillis: Long, eventChannel: Boolean, standalone: Boolean, replyGeneration: Long): Boolean {
                 if (wifiId != id) return false
                 received += id
+                ingressKinds += Triple(eventChannel, standalone, replyGeneration)
                 return true
             }
             override fun onIap2ScreenSetupAccepted(id: Long) { if (wifiId == id) screenSetupAccepted += id }
@@ -415,6 +440,9 @@ class EngineEventListenerTest {
         assertTrue(received.isEmpty())
         assertTrue(current.onIap2Ingress(12, 4, lateConfiguration))
         assertEquals(listOf(12L), received)
+        assertFalse(old.onIap2Ingress(12, 5, lateConfiguration, eventChannel = false, standalone = true))
+        assertTrue(current.onIap2Ingress(12, 6, lateConfiguration, eventChannel = false, standalone = true, replyGeneration = 3))
+        assertEquals(listOf(Triple(true, false, -1L), Triple(false, true, 3L)), ingressKinds)
         old.onIap2ScreenSetupAccepted(11)
         old.onIap2ScreenSetupAccepted(12)
         current.onIap2ScreenSetupAccepted(11)

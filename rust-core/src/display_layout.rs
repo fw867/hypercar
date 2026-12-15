@@ -16,9 +16,11 @@ impl Rect {
         (right > x && bottom > y).then_some(Self { x, y, w: right-x, h: bottom-y })
     }
     fn read(value: &Value) -> Option<Self> {
-        let n = |key| value.get(key).and_then(Value::as_int).and_then(|v| i32::try_from(v).ok());
-        let w = n("widthPixels")?; let h = n("heightPixels")?;
-        let x = n("originXPixels").unwrap_or(0); let y = n("originYPixels").unwrap_or(0);
+        let origin = |key| value.get(key).map_or(Some(0), crate::airplay::pixel_value)
+            .and_then(|v| i32::try_from(v).ok());
+        let w = i32::try_from(crate::airplay::pixel_dimension(value, "widthPixels", "pixelWidth")?).ok()?;
+        let h = i32::try_from(crate::airplay::pixel_dimension(value, "heightPixels", "pixelHeight")?).ok()?;
+        let x = origin("originXPixels")?; let y = origin("originYPixels")?;
         if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) || x.abs_diff(0)>16384 || y.abs_diff(0)>16384 { return None; }
         Some(Self { x, y, w, h })
     }
@@ -341,7 +343,7 @@ pub(crate) async fn send_requests(
                 let result = control.request("POST", "/command", &body, "application/x-apple-binary-plist", &[], timeout).await;
                 let accepted = match result {
                     Ok(reply) => {
-                        let business = crate::bplist::parse(&reply.body).ok().and_then(|v|v.get("status").and_then(Value::as_int));
+                        let business = crate::bplist::parse_rtsp(&reply.body).ok().and_then(|v|v.get("status").and_then(Value::as_int));
                         crate::emit_log(&format!("VIEW-AREA: requestViewArea target={} RTSP={} business={business:?}",
                             request.target, reply.status()));
                         reply.status() == 200 && business.unwrap_or(0) == 0

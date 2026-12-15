@@ -3,7 +3,33 @@ package io.github.hypercar.iap2
 import org.junit.Assert.*
 import org.junit.Test
 
+// Existing subscription and timing fixtures model either a v2 file session or no file session.
+internal fun Iap2NowPlayingSession.poll(now: Long, maxPayload: Int, filesSupported: Boolean,
+    wifi: Iap2NowPlayingSession.QueuedOutput? = null, allowFileData: Boolean = true) =
+    poll(now, maxPayload, if (filesSupported) 2 else null, wifi, allowFileData = allowFileData)
+
 class Iap2NowPlayingTest {
+    @Test fun artworkSetupRequiresEnoughPayloadForTheNegotiatedFileVersion() {
+        val cover = ByteArray(258) { it.toByte() }
+        for ((version, limit) in listOf(1 to 9, 2 to 11, 0 to 12, 3 to 12, null to 12)) {
+            val session = subscribed { Iap2NowPlaying(artwork = cover) }
+            val output = session.poll(0, limit, version)
+            assertNull(artId(controls(output).single().body))
+            assertTrue(files(output).isEmpty())
+        }
+        val session = subscribed { Iap2NowPlaying(artwork = cover) }
+        val setup = session.poll(0, 10, fileTransferVersion = 1)
+        val id = artId(controls(setup).single().body)!!.toByte()
+        assertArrayEquals(byteArrayOf(id, 4, 0, 0, 0, 0, 0, 0, 1, 2), files(setup).single())
+        assertTrue(files(session.poll(1, 10, 1)).isEmpty())
+        session.fileResponse(byteArrayOf(id, 1), 2)
+        val chunks = (3L..20L).flatMap { files(session.poll(it, 10, 1)) }
+        assertTrue(chunks.all { it.size <= 10 })
+        assertEquals(0x80, chunks.first()[1].toInt() and 255)
+        assertEquals(0x40, chunks.last()[1].toInt() and 255)
+        assertArrayEquals(cover, chunks.fold(byteArrayOf()) { bytes, chunk -> bytes + chunk.copyOfRange(2, chunk.size) })
+    }
+
     @Test fun artworkIsOnlySampledAfterARequestedFieldAndNegotiatedFileSession() {
         var artworkReads = 0
         val metadata = Iap2NowPlaying(title = "track", status = 1)
@@ -89,10 +115,11 @@ class Iap2NowPlayingTest {
         assertTrue(session.handle(seek))
         assertEquals(1, reads)
     }
-    private class WifiFiles : Iap2NowPlayingSession.WifiFiles {
+    private class WifiFiles : Iap2NowPlayingSession.QueuedOutput {
         val setups = mutableListOf<Pair<ByteArray, (Long) -> Unit>>()
         val setupGuards = mutableListOf<() -> Boolean>()
         val setupMetadata = mutableListOf<ByteArray>()
+        val setupDiscarded = mutableListOf<() -> Unit>()
         val cancellations = mutableListOf<Pair<ByteArray, ((Long) -> Unit)?>>()
         val data = mutableListOf<ByteArray>()
         val dataGuards = mutableListOf<() -> Boolean>()
@@ -111,10 +138,11 @@ class Iap2NowPlayingTest {
         }
 
         override fun queueSetup(metadata: ByteArray, setup: ByteArray, canStart: () -> Boolean,
-            onDiscarded: () -> Unit, onWritten: (Long) -> Unit): Boolean {
+            onDiscarded: () -> Unit, onWritten: (Long) -> Unit, onReferenceWritten: (Long) -> Unit): Boolean {
             setups += setup to onWritten
             setupGuards += canStart
             setupMetadata += metadata
+            setupDiscarded += onDiscarded
             return true
         }
 
@@ -135,6 +163,44 @@ class Iap2NowPlayingTest {
         }
 
         override fun isCurrentTrack(track: Iap2NowPlayingTrack) = true
+    }
+
+    @Test fun wifiLateMetadataAndArtworkCallbacksCannotConsumeNewlyRequestedDefaults() {
+        for (cover in listOf(false, true)) for (written in listOf(false, true)) {
+            val wifi = WifiFiles()
+            val snapshot = Iap2NowPlaying(artwork = byteArrayOf(1))
+            val session = Iap2NowPlayingSession({ snapshot })
+            session.authenticated()
+            val artwork = if (cover) Iap2Csm.group(0, Iap2Csm.param(26, byteArrayOf())) else byteArrayOf()
+            fun start(vararg ids: Int) = session.handle(Iap2Csm.Frame(0x5000, artwork +
+                Iap2Csm.group(1, *ids.map { Iap2Csm.param(it, byteArrayOf()) }.toTypedArray())))
+            fun playback(body: ByteArray) = Iap2Csm.parseParams(
+                Iap2Csm.parseParams(body).single { it.id == 1 }.value).map { it.id }
+            start(5)
+            session.poll(0, 2048, true, wifi)
+            assertEquals(listOf(5), playback(if (cover) wifi.setupMetadata.single() else wifi.metadata.single().body))
+            start(5, 6)
+            if (cover) {
+                assertFalse(wifi.setupGuards.single()())
+                if (written) wifi.setups.single().second(1) else wifi.setupDiscarded.single()()
+            } else {
+                val old = wifi.metadata.single()
+                assertFalse(old.canStart())
+                if (written) old.written(1) else old.discard()
+            }
+            session.poll(2, 2048, true, wifi)
+            if (cover && !written) {
+                assertEquals(listOf(5, 6), playback(wifi.setupMetadata[1]))
+                wifi.setups[1].second(3)
+            } else {
+                val fresh = wifi.metadata.last()
+                assertEquals(listOf(5, 6), playback(fresh.body))
+                fresh.written(3)
+            }
+            start(5, 6, 8)
+            session.poll(4, 2048, true, wifi)
+            assertEquals(listOf(8), playback(wifi.metadata.last().body))
+        }
     }
 
     @Test fun wifiTextRetriesAdmissionAndQueuedTextCannotOutliveItsSubscription() {

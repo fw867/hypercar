@@ -86,7 +86,7 @@ impl AudioResource {
 pub(crate) fn response_accepted(status: u16, body: &[u8]) -> bool {
     if status != 200 { return false; }
     if body.is_empty() { return true; }
-    let Ok(value) = bplist::parse(body) else { return false; };
+    let Ok(value) = bplist::parse_rtsp(body) else { return false; };
     value.as_dict().is_some() && match value.get("status") {
         None => true,
         Some(status) => status.as_int() == Some(0),

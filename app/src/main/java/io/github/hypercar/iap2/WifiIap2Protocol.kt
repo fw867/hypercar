@@ -24,7 +24,7 @@ internal class WifiIap2Protocol(
     private val nowPlayingTrack: () -> Iap2NowPlayingTrack = { nowPlayingProvider().track() },
     private val nowPlayingStatus: () -> Int = { nowPlayingProvider().status },
     onVehicleStatus: (Iap2VehicleStatus) -> Unit = {},
-    profileId: String = "",
+    private val profileId: String = "",
     private val onPeerSynAccepted: () -> Unit = {},
     onVehicleLocation: (Iap2VehicleLocation?) -> Unit = {},
     onWheelSpeed: (Iap2WheelSpeed?) -> Unit = {},
@@ -105,7 +105,7 @@ internal class WifiIap2Protocol(
                 destinationTransportCurrent(generation) && current() }
         }, artworkSnapshot = nowPlayingArtworkProvider)
     @Volatile private var mediaControlPending = false
-    private val artworkOutput = object : Iap2NowPlayingSession.WifiFiles {
+    private val artworkOutput = object : Iap2NowPlayingSession.QueuedOutput {
         override fun queueMetadata(metadata: ByteArray, progressOnly: Boolean, canStart: () -> Boolean,
             onDiscarded: () -> Unit, onWritten: (Long) -> Unit): Boolean {
             if (!readyReported || mediaControlPending) return false
@@ -125,7 +125,7 @@ internal class WifiIap2Protocol(
         }
 
         override fun queueSetup(metadata: ByteArray, setup: ByteArray, canStart: () -> Boolean,
-            onDiscarded: () -> Unit, onWritten: (Long) -> Unit): Boolean {
+            onDiscarded: () -> Unit, onWritten: (Long) -> Unit, onReferenceWritten: (Long) -> Unit): Boolean {
             if (!readyReported || mediaControlPending) return false
             val generation = outputGeneration
             val current = { !mediaControlPending && canStart() }
@@ -427,13 +427,18 @@ internal class WifiIap2Protocol(
         }
     }
 
-    fun feed(bytes: ByteArray, nowMillis: Long, writtenSynAck: Long = 0, eventChannel: Boolean? = null): ByteArray {
-        ingest(bytes, nowMillis, writtenSynAck, eventChannel = eventChannel)
+    fun feed(bytes: ByteArray, nowMillis: Long, writtenSynAck: Long = 0, eventChannel: Boolean? = null,
+        standalone: Boolean = false, replyGeneration: Long = -1L): ByteArray {
+        ingest(bytes, nowMillis, writtenSynAck, eventChannel = eventChannel, standalone = standalone,
+            replyGeneration = replyGeneration)
         return advance(nowMillis)
     }
 
     fun ingest(bytes: ByteArray, nowMillis: Long, writtenSynAck: Long = 0, receivedAtMillis: Long = nowMillis,
-        eventChannel: Boolean? = null) {
+        eventChannel: Boolean? = null, standalone: Boolean = false, replyGeneration: Long = -1L) {
+        // The worker may have applied a rejection or peer reset after this RTSP
+        // reply was queued. Ordinary requests and type 130 packets carry no generation.
+        if (replyGeneration != -1L && replyGeneration != outputGeneration) return
         if (failed || bytes.isEmpty()) return
         now = nowMillis
         if (!started) {
@@ -443,7 +448,7 @@ internal class WifiIap2Protocol(
             log("LINK peer bytes=${bytes.size}; " +
                 if (audiMib3) "parse immediately; startup DETECT gated on screen SETUP" else "reply DETECT, await peer SYN")
         }
-        engine.feed(bytes, now, writtenSynAck, receivedAtMillis, eventChannel)
+        engine.feed(bytes, now, writtenSynAck, receivedAtMillis, eventChannel, standalone)
         if (engine.awaitingOrderedControl && !mediaControlPending) {
             mediaControlPending = true
             nowPlaying.holdQueuedFileData()
@@ -514,7 +519,7 @@ internal class WifiIap2Protocol(
                 else send(it.messageId, it.body)
             }
             val limit = (engine.peerSynchronization?.maxLength ?: 0xffff) - Iap2LinkEngine.HEADER_BYTES - 1
-            nowPlaying.poll(now, limit, engine.fileTransferSession != null, wifi = artworkOutput,
+            nowPlaying.poll(now, limit, engine.fileTransferVersion, output = artworkOutput,
                 allowResponseExpiry = allowArtworkResponseExpiry, allowFileData = !mediaControlPending)
         }
         if (readyReported && !failed) {
@@ -949,14 +954,21 @@ internal class WifiIap2Protocol(
     }
 
     private fun greetings() {
-        send(Iap2MessageIds.DEVICE_UUID_UPDATE, Iap2DeviceUuid.greetingParameters(deviceUuidLink, "wifi", log))
+        val peer = checkNotNull(identification)
+        val receives = ReceiverProfile.greetingReceiveIds(peer, profileId)
+        fun greeting(id: Int, parameters: () -> ByteArray) {
+            if (receives == null || id in receives) send(id, parameters())
+        }
+        greeting(Iap2MessageIds.DEVICE_UUID_UPDATE) { Iap2DeviceUuid.greetingParameters(deviceUuidLink, "wifi", log) }
         // The hotspot is already connected when Wi-Fi iAP2 starts. Credential requests use Bluetooth.
-        identification?.let(::subscribeVehicle)
-        send(0x4e0a, Iap2Messages.deviceLanguage())
-        identification?.let(::sendDeclaredTransportIdentifier)
-        send(0x4e09, Iap2Csm.string(0, deviceName))
-        log("device name=$deviceName")
-        send(0x4e0b, Iap2Messages.deviceTime())
+        subscribeVehicle(peer)
+        greeting(Iap2MessageIds.DEVICE_LANGUAGE_UPDATE) { Iap2Messages.deviceLanguage() }
+        sendDeclaredTransportIdentifier(peer)
+        greeting(Iap2MessageIds.DEVICE_INFORMATION_UPDATE) {
+            log("device name=$deviceName")
+            Iap2Csm.string(0, deviceName)
+        }
+        greeting(Iap2MessageIds.DEVICE_TIME_UPDATE) { Iap2Messages.deviceTime() }
     }
 
     private fun sendDeclaredTransportIdentifier(peer: Iap2Messages.Identification) {

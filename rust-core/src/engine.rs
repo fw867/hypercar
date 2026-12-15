@@ -392,6 +392,7 @@ pub async fn run_engine(
                             CarLifeEvent::SourceReset { .. } => {
                                 let epoch = source_pipeline.lock().invalidate_external_video();
                                 *carwith_touch_size.lock() = (0, 0);
+                                crate::emit_carlife_media("");
                                 crate::emit_carwith_navigation(navigation_token, None, true, None);
                                 let _ = voice_keys.send(crate::voice_key::RESET.into());
                                 let _ = vtx.send(SourceEvent::ResetVideoSource(epoch));
@@ -405,7 +406,12 @@ pub async fn run_engine(
                                 let _ = vtx.send(SourceEvent::ResetVideoSource(epoch));
                             }
                             CarLifeEvent::VideoReplay => {let _=vtx.send(SourceEvent::ReplayVideoSource);}
-                            CarLifeEvent::NavigationReset => crate::emit_carwith_navigation(navigation_token, None, true, None),
+                            CarLifeEvent::MediaInfo(json) => crate::emit_carlife_media(&json),
+                            CarLifeEvent::NavigationReset => {
+                                // The command connection closed, including retries of the same source.
+                                crate::emit_carlife_media("");
+                                crate::emit_carwith_navigation(navigation_token, None, true, None);
+                            }
                             CarLifeEvent::NavigationAudioReset => { let _ = atx.send(SourceEvent::ResetNavigationAudio); }
                             CarLifeEvent::NavigationReplay(replay) => {
                                 replay.with_current(|update, sampled_at| crate::emit_carwith_navigation(navigation_token, Some(update), false, Some(sampled_at)));
@@ -2908,6 +2914,7 @@ struct AudioPumpStat {
 #[derive(Debug, Clone)]
 pub enum CarLifeEvent {
     GoToDesktop,
+    MediaInfo(String),
     Navigation(Option<crate::carlife::navigation::NavigationUpdate>),
     NavigationReplay(crate::carwith_source::NavigationReplay),
     NavigationReset,

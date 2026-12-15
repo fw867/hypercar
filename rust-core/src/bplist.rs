@@ -23,6 +23,7 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Real(f64),
+    Date(f64),
     String(String),
     Data(Vec<u8>),
     Uid(u64),
@@ -67,6 +68,15 @@ impl Value {
             Some(*v)
         } else {
             None
+        }
+    }
+
+    /// Only for fields whose protocol accepts integral numbers in either representation.
+    /// Keep IDs, flags and other integer-only fields on as_int().
+    pub(crate) fn as_exact_int(&self) -> Option<i64> {
+        match self {
+            Self::Real(n) if n.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(n) => Some(*n as i64),
+            _ => self.as_int(),
         }
     }
 
@@ -293,8 +303,8 @@ fn encode_object(value: &Value, objects: &mut Vec<Vec<u8>>, total: usize) -> usi
         Value::Null => vec![0x00],
         Value::Bool(flag) => vec![if *flag { 0x09 } else { 0x08 }],
         Value::Int(number) => encode_int(*number),
-        Value::Real(number) => {
-            let mut out = vec![0x23];
+        Value::Real(number) | Value::Date(number) => {
+            let mut out = vec![if matches!(value, Value::Date(_)) { 0x33 } else { 0x23 }];
             out.extend_from_slice(&number.to_bits().to_be_bytes());
             out
         }
@@ -498,6 +508,44 @@ fn hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
+/// Decode a receiver control body *after* RTSP framing. Never trim the wire
+/// buffer, opaque iAP payloads, pairing messages or signed data.
+pub(crate) fn parse_rtsp(bytes: &[u8]) -> Result<Value, String> {
+    let mut root = parse(bytes).or_else(|original| {
+        if bytes.starts_with(MAGIC) {
+            let mut candidate = bytes;
+            for _ in 0..8 {
+                let Some((0 | b'\r' | b'\n', prefix)) = candidate.split_last() else { break };
+                candidate = prefix;
+                if let Ok(value) = parse(candidate) { return Ok(value); }
+            }
+        }
+        Err(original)
+    })?;
+    normalize_status(&mut root)?;
+    if let Value::Dict(fields) = &mut root {
+        for (key, value) in fields {
+            if key.as_str() != Some("streams") { continue; }
+            if let Value::Array(streams) = value {
+                for row in streams { normalize_status(row)?; }
+            }
+        }
+    }
+    Ok(root)
+}
+
+// A receiver may encode an integral status as CFNumber floating point.
+// Keep missing and malformed values distinct. No coercion of stream IDs,
+// type, audio format, timestamps or arbitrary nested application fields.
+fn normalize_status(value: &mut Value) -> Result<(), String> {
+    let Value::Dict(fields) = value else { return Ok(()) };
+    let mut statuses = fields.iter_mut().filter(|(key, _)| key.as_str() == Some("status"));
+    let Some((_, status)) = statuses.next() else { return Ok(()) };
+    if statuses.next().is_some() { return Err("duplicate RTSP status".into()); }
+    if let Some(code) = status.as_exact_int() { *status = Value::Int(code); }
+    Ok(())
+}
+
 /// 解析 bplist00。trailer 从**末尾倒数 32 字节**定位，故不接受尾部填充；
 /// 报文带尾随字节时由调用方先裁剪。错误信息含 trailer 摘要便于排查。
 pub fn parse(bytes: &[u8]) -> Result<Value, String> {
@@ -584,8 +632,8 @@ fn parse_object(
             _ => Ok(Value::Null),
         },
 
-        // 日期：CFAbsoluteTime（2001-01-01 起算秒数），按 f64 原样返回
-        0x3 => Ok(Value::Real(f64::from_bits(read_uint(bytes, offset + 1, 8)?))),
+        // 日期也用浮点秒表示，不能将 2001 年元旦误认作业务状态 0。
+        0x3 => Ok(Value::Date(f64::from_bits(read_uint(bytes, offset + 1, 8)?))),
 
         0x4 => {
             let (count, start) = element_count(bytes, offset, info)?;

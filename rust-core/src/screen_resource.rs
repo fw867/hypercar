@@ -269,7 +269,7 @@ impl ScreenSession {
             // This also publishes audio/app updates while video is awaiting screen ownership.
             let feedback = self.control.request("POST", "/command", &declaration, "application/x-apple-binary-plist", &[], Duration::from_secs(3)).await
                 .and_then(|response| {
-                    let business = bplist::parse(&response.body).ok().and_then(|v| v.get("status").and_then(Value::as_int));
+                    let business = bplist::parse_rtsp(&response.body).ok().and_then(|v| v.get("status").and_then(Value::as_int));
                     crate::emit_log(&format!("SCREEN-LIFECYCLE: modes feedback revision={revision} RTSP_status={} business_status={business:?}; receiver display unconfirmed", response.status()));
                     if response.status() != 200 || business.is_some_and(|s| s != 0) {
                         return Err("画面资源声明未被接受".into());
@@ -365,7 +365,7 @@ fn validate_screen_teardown(reply: &crate::rtsp::RtspMessage, uuid: &str) -> Res
     const STAGE: &str = "SCREEN_TEARDOWN";
     crate::resource_trace::validate_ack(STAGE, reply)?;
     if reply.body.is_empty() { return Ok(()); }
-    let body = bplist::parse(&reply.body).map_err(|_| format!("{STAGE} malformed response"))?;
+    let body = bplist::parse_rtsp(&reply.body).map_err(|_| format!("{STAGE} malformed response"))?;
     if let Some(streams) = body.get("streams") {
         let streams = streams.as_array().ok_or_else(|| format!("{STAGE} invalid streams"))?;
         for stream in streams {

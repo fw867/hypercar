@@ -200,6 +200,21 @@ class Iap2SynchronizationTest {
         assertEquals(proposal.sessions, classicReply.sessions)
     }
 
+    @Test fun wifiNegotiatesArtworkOnlyWhenItsDescriptorFitsInTheSyncReply() {
+        val control = Iap2LinkEngine.SessionDescriptor(1, 0, 2)
+        for (version in 1..2) for (limit in 24..26) {
+            val file = Iap2LinkEngine.SessionDescriptor(37, 1, version)
+            val peer = offer(control, file).copy(maxLength = limit)
+            val engine = Iap2LinkEngine(reliableTransport = true)
+            val echo = establishPassiveLink(engine, peer)
+            assertTrue("limit=$limit actual=${echo.size}", echo.size <= limit)
+            val reply = Iap2LinkEngine.SynchronizationPayload.decode(echo.copyOfRange(9, echo.lastIndex))!!
+            assertEquals(if (limit == 26) peer.sessions else listOf(control), reply.sessions)
+            assertEquals(if (limit == 26) version else null, engine.fileTransferVersion)
+            assertEquals(limit == 26, engine.sendFileTransfer(byteArrayOf(0x80.toByte(), 2), 3))
+        }
+    }
+
     @Test fun wifiEchoOnlyAddsEaWhenTheFullFrameFitsThePeerLimit() {
         val control = Iap2LinkEngine.SessionDescriptor(1, 0, 2)
         val file = Iap2LinkEngine.SessionDescriptor(2, 1, 2)

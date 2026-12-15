@@ -51,6 +51,7 @@ struct Feed {
     codec: Option<VideoCodec>, size: Option<(u32,u32)>, source_fps: Option<u32>,
     formats: [Option<CarLifeEvent>;3], handshake: bool,
     navigation: Arc<Mutex<NavigationCache>>,
+    pending_media: Option<(Instant, String)>,
     media_rate: tokio::sync::watch::Sender<Option<u32>>,
 }
 impl Feed {
@@ -70,6 +71,7 @@ impl Feed {
                 self.reset_video();
                 self.formats=[None,None,None];
                 self.navigation.lock().replace(None);
+                self.pending_media = None;
                 self.media_rate.send_replace(None);
                 if let Some(cleared) = cache_cleared { cleared.notify_one(); }
             }
@@ -78,7 +80,16 @@ impl Feed {
             CarLifeEvent::Navigation(Some(update)) if matches!(update.action, 1 | 2) =>
                 self.navigation.lock().replace(Some((update.clone(), crate::timing::elapsed_realtime_millis()))),
             CarLifeEvent::Navigation(Some(update)) if update.action == 3 => self.navigation.lock().replace(None),
-            CarLifeEvent::NavigationReset => self.navigation.lock().replace(None),
+            CarLifeEvent::NavigationReset => {
+                self.navigation.lock().replace(None);
+                self.pending_media = None;
+            }
+            // The projection source can start before the first AirPlay subscriber. Never
+            // replay already-delivered metadata when a later engine replaces it.
+            CarLifeEvent::MediaInfo(json) if self.target.is_none() => {
+                self.pending_media = Some((Instant::now(), json.clone()));
+                return;
+            }
             CarLifeEvent::EncoderFrameRate(rate) => self.source_fps = Some(*rate),
             CarLifeEvent::EncoderResolution{width,height} => {
                 if self.size.is_some_and(|old|old!=(*width,*height)) {
@@ -153,6 +164,11 @@ impl Feed {
         let (tx,rx)=mpsc::unbounded_channel();
         let _=tx.send((CarLifeEvent::SourceReset { cache_cleared: None }, FrameOrigin::Live));
         if self.handshake {let _=tx.send((CarLifeEvent::Handshake, FrameOrigin::Live));}
+        if let Some((at, json)) = self.pending_media.take() {
+            if at.elapsed() <= Duration::from_secs(5) {
+                let _ = tx.send((CarLifeEvent::MediaInfo(json), FrameOrigin::Cached));
+            }
+        }
         {
             let mut cache = self.navigation.lock();
             cache.revision = cache.revision.wrapping_add(1);
@@ -389,6 +405,27 @@ mod tests {
     use tokio::sync::Notify;
     fn video(kind: u8) -> CarLifeEvent {
         CarLifeEvent::VideoFrame { pts_us: 1, data: vec![0,0,0,1,kind,8] }
+    }
+
+    #[test]
+    fn media_during_initial_attach_is_consumed_once_and_never_reused_after_reset() {
+        let attach = |feed: &mut Feed| {
+            let mut stream = feed.attach();
+            std::iter::from_fn(|| stream.try_recv().ok()).filter_map(|(event, _)| match event {
+                CarLifeEvent::MediaInfo(text) => Some(text), _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let mut feed = Feed::default();
+        feed.receive(CarLifeEvent::MediaInfo("a".into()));
+        feed.receive(CarLifeEvent::MediaInfo("b".into()));
+        assert_eq!(attach(&mut feed), vec!["b"]);
+        assert!(attach(&mut feed).is_empty());
+        for reset in [CarLifeEvent::NavigationReset, CarLifeEvent::SourceReset { cache_cleared: None }] {
+            let mut feed = Feed::default();
+            feed.receive(CarLifeEvent::MediaInfo("a".into()));
+            feed.receive(reset);
+            assert!(attach(&mut feed).is_empty());
+        }
     }
 
     #[test]

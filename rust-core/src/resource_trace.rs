@@ -32,7 +32,7 @@ impl AudioModeRequest {
     }
 
     pub(crate) fn describe(&self, reply: &[u8]) -> String {
-        let response = (!reply.is_empty()).then(|| bplist::parse(reply).ok()).flatten();
+        let response = (!reply.is_empty()).then(|| bplist::parse_rtsp(reply).ok()).flatten();
         let business_status = response.as_ref().and_then(|reply| reply.get("status")?.as_int());
         let main_entity = response.as_ref()
             .and_then(|reply| Self::entry(reply.get("params")?, "resources", "resourceID", 2))
@@ -50,7 +50,11 @@ pub(crate) fn validate_ack(stage:&str, reply:&RtspMessage)->Result<(),String> {
         crate::emit_log(&format!("ACTIVATION: {stage} RTSP=200 business_status=absent_empty_body; receiver activation unconfirmed"));
         return Ok(());
     }
-    let value=bplist::parse(&reply.body).map_err(|_|format!("{stage} malformed response body"))?;
+    let value=bplist::parse_rtsp(&reply.body).map_err(|_|format!("{stage} malformed response body"))?;
+    validate_status(stage, &value)
+}
+
+pub(crate) fn validate_status(stage: &str, value: &Value) -> Result<(), String> {
     if value.as_dict().is_none(){return Err(format!("{stage} response is not a dictionary"));}
     match value.get("status") {
         Some(Value::Int(0))=>crate::emit_log(&format!("ACTIVATION: {stage} RTSP=200 business_status=0; receiver activation unconfirmed")),
@@ -102,7 +106,7 @@ pub(crate) fn bytes_lines(prefix: &str, bytes: &[u8]) -> Vec<String> {
 }
 
 fn plist_lines(prefix: &str, bytes: &[u8]) -> Vec<String> {
-    let text = match bplist::parse(bytes) {
+    let text = match bplist::parse_rtsp(bytes) {
         Ok(value) => format!("{value:?}"),
         Err(error) => format!("parse_error={error:?}"),
     };
@@ -187,7 +191,7 @@ pub(crate) fn media_setup_written_latency(id: u64, cseq: i32, body: &[u8]) -> Ve
 }
 
 pub(crate) fn response(kind: &str, id: u64, cseq: i32, reply: &RtspMessage) -> Vec<String> {
-    let parsed = if reply.body.is_empty() { None } else { Some(bplist::parse(&reply.body)) };
+    let parsed = if reply.body.is_empty() { None } else { Some(bplist::parse_rtsp(&reply.body)) };
     let business = match parsed.as_ref() {
         None => "absent_empty_body".to_string(),
         Some(Err(_)) => "unparseable_body".to_string(),
@@ -284,6 +288,40 @@ mod tests {
         ] { assert_eq!(trace_kind("SETUP", "/", &body), None); }
         let resource = crate::modes::Modes::initial().declaration();
         assert_eq!(trace_kind("SETUP", "/", &resource), None);
+    }
+
+    #[test]
+    fn receiver_compat_integral_real_status_is_checked_for_both_resource_acks() {
+        let status = |v| bplist::encode(&Value::dict(vec![("status", v)]));
+        let check = |body: Vec<u8>, expected: bool| {
+            assert_eq!(crate::audio_resource::response_accepted(200, &body), expected);
+            assert_eq!(validate_ack("RESOURCE", &reply(200, body)).is_ok(), expected);
+        };
+        check(status(Value::real(0.0)), true);
+        for v in [Value::real(-1.0), Value::real(0.1), Value::real(f64::NAN), Value::real(f64::INFINITY),
+                  Value::str("0"), Value::bool(false), Value::Uid(0)] {
+            check(status(v), false);
+        }
+        let mut date = status(Value::real(0.0));
+        let marker = date.iter().position(|&b| b == 0x23).unwrap();
+        date[marker] = 0x33;
+        check(date, false);
+        check(bplist::encode(&Value::dict(vec![("status", Value::int(0)), ("status", Value::real(1.0))])), false);
+        let denied = reply(200, status(Value::real(-6722.0)));
+        assert!(validate_ack("RESOURCE", &denied).unwrap_err().contains("-6722"));
+    }
+
+    #[test]
+    fn receiver_compat_only_bounded_control_padding_is_recoverable() {
+        let payload = bplist::encode(&Value::dict(vec![("status", Value::int(0))]));
+        for suffix in [&b"\r\n"[..], b"\0", b"\0\r\n\0", b"\0\0\0\0\0\0\0\0"] {
+            let body = [payload.as_slice(), suffix].concat();
+            assert!(bplist::parse(&body).is_err());
+            assert!(validate_ack("RESOURCE", &reply(200, body)).is_ok());
+        }
+        for suffix in [&b"\0\0\0\0\0\0\0\0\0"[..], b"xyz", b"x\r\n", b"\0 \0"] {
+            assert!(validate_ack("RESOURCE", &reply(200, [payload.as_slice(), suffix].concat())).is_err());
+        }
     }
 
     #[test]

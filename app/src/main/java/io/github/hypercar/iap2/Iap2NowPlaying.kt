@@ -3,6 +3,7 @@ package io.github.hypercar.iap2
 import io.github.hypercar.carui.MediaPlaybackDetails
 import io.github.hypercar.carui.MediaPlaybackPositionAnchor
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import kotlin.math.roundToInt
 
 internal data class Iap2NowPlayingTrack(val app: String, val item: Long?, val title: String, val artist: String, val album: String, val sessionRevision: Long = 0, val trackRevision: Long = 0)
@@ -17,6 +18,8 @@ data class Iap2NowPlaying(
     val artworkPending: Boolean = false,
     val positionAnchor: MediaPlaybackPositionAnchor? = null,
     val canSeek: Boolean = false,
+    // Wire-only fallback. A late CarLife identifier must not invalidate seek or artwork callbacks.
+    val carLifeItemId: Long? = null,
 ) {
     internal fun track() = Iap2NowPlayingTrack(appBundleId, details.itemId, title, artist, album, details.sessionRevision, details.trackRevision)
     internal fun elapsedParameter() = Iap2Csm.u32(1, elapsedMs.coerceIn(0, 0xffff_ffffL))
@@ -28,7 +31,7 @@ data class Iap2NowPlaying(
         fun text(id: Int, value: String) = Iap2Csm.string(id, value.replace("\u0000", "").take(192))
         fun millis(value: Long) = value.coerceIn(0, 0xffff_ffffL)
         val item = ByteArrayOutputStream().apply {
-            if (explicitPlayback) details.itemId?.let { write(Iap2Csm.u64(0, it)) }
+            if (explicitPlayback) (details.itemId ?: carLifeItemId)?.let { write(Iap2Csm.u64(0, it)) }
             write(text(1, title))
             write(Iap2Csm.u32(4, millis(durationMs)))
             write(text(6, album))
@@ -76,11 +79,12 @@ internal class Iap2NowPlayingSession(
     private val requestSeek: (Long, Iap2NowPlayingTrack, () -> Boolean) -> Unit = { _, _, _ -> },
     private val artworkSnapshot: () -> Iap2NowPlaying = snapshot,
 ) {
-    interface WifiFiles {
+    interface QueuedOutput {
+        val recoverArtwork: Boolean get() = true
         fun queueMetadata(metadata: ByteArray, progressOnly: Boolean, canStart: () -> Boolean,
             onDiscarded: () -> Unit, onWritten: (Long) -> Unit): Boolean
         fun queueSetup(metadata: ByteArray, setup: ByteArray, canStart: () -> Boolean,
-            onDiscarded: () -> Unit, onWritten: (Long) -> Unit): Boolean
+            onDiscarded: () -> Unit, onWritten: (Long) -> Unit, onReferenceWritten: (Long) -> Unit): Boolean
         fun queueFile(bytes: ByteArray, onWritten: ((Long) -> Unit)? = null): Boolean
         fun queueData(bytes: ByteArray, canStart: () -> Boolean, onDiscarded: () -> Unit,
             onWritten: ((Long) -> Unit)?): Boolean
@@ -102,8 +106,10 @@ internal class Iap2NowPlayingSession(
     private var nextPoll = 0L
     private var lastSample: Iap2NowPlaying? = null
     private var lastBody: ByteArray? = null
-    // One initial snapshot per authenticated link, not per repeated Start/STOP.
+    // The incomplete-declaration exception is link-wide. A later explicit mask can
+    // still introduce fields that have never appeared on this authenticated link.
     private var firstUpdateSent = false
+    private val unreportedDefaults = initialDefaults.toMutableMap()
     private var lastProgressAt = 0L
     // Device -> accessory uses the high half; xiap2 starts at 0x80 and wraps after 0xff.
     private var nextArtworkId = 0x80
@@ -113,17 +119,20 @@ internal class Iap2NowPlayingSession(
     private var cancelId: Int? = null
     private var cancellationWriting: Any? = null
     private var metadataWriting: Any? = null
-    private var wifiTrack: Iap2NowPlayingTrack? = null
+    private var queuedTrack: Iap2NowPlayingTrack? = null
     private var retriedArtwork: ByteArray? = null
     private var diagnostics = 0
     private var artworkInitializationAttempted = false
     private var publishedRealArtwork = false
     private var artworkClearAttempted = false
-    private class Transfer(val id: Int, val bytes: ByteArray, var deadline: Long?, val wifi: Boolean) {
+    private class Transfer(val id: Int, val bytes: ByteArray, var deadline: Long?, val queued: Boolean,
+        val recovery: Boolean) {
         @Volatile var stopped = false
         @Volatile var dataGeneration = 0L
+        var referenceWrittenAt: Long? = null
         var setupWrittenAt: Long? = null
-        val setupWritten get() = !wifi || setupWrittenAt != null
+        val setupWritten get() = !queued || setupWrittenAt != null
+        val writeWaitMs get() = if (recovery) FILE_WRITE_WAIT_MS else FILE_REPLY_WAIT_MS
         var writeDeadline: Long? = null
         var started = false
         var paused = false
@@ -142,7 +151,7 @@ internal class Iap2NowPlayingSession(
         receivePolicy != ReceivePolicy.WITHDRAWN &&
         (receivePolicy != ReceivePolicy.FIRST_SNAPSHOT_ONLY || !firstUpdateSent)
     val awaitingSetupWrite: Boolean get() = pending?.setupWritten == false
-    val awaitingFileWrite: Boolean get() = pending?.let { it.wifi && !it.finalWritten } == true
+    val awaitingFileWrite: Boolean get() = pending?.let { it.queued && !it.finalWritten } == true
     fun authenticated() { authenticated = true }
     fun declareReceiveSupport(ids: Set<Int>?) {
         if (ids == null) return
@@ -165,9 +174,10 @@ internal class Iap2NowPlayingSession(
         authenticated = false; subscribed = false; requested = null; force = false; nextPoll = 0
         receivePolicy = ReceivePolicy.UNDECLARED
         lastBody = null; lastSample = null; pending = null; cancelId = null; artwork = null; artworkId = null
-        cancellationWriting = null; wifiTrack = null; retriedArtwork = null
+        cancellationWriting = null; queuedTrack = null; retriedArtwork = null
         subscriptionGeneration++; metadataWriting = null
         firstUpdateSent = false; lastProgressAt = 0L
+        unreportedDefaults.putAll(initialDefaults)
         artworkInitializationAttempted = false
         publishedRealArtwork = false; artworkClearAttempted = false
         // Preserve the allocation cursor across link resynchronization on the same transport.
@@ -212,24 +222,27 @@ internal class Iap2NowPlayingSession(
             true
         }
         Iap2MessageIds.STOP_NOW_PLAYING_UPDATES -> {
-            subscriptionGeneration++
-            subscribed = false; lastBody = null; lastSample = null
-            withdrawArtwork()
+            stopUpdates()
             true
         }
         else -> false
+    }
+    fun stopUpdates() {
+        subscriptionGeneration++
+        subscribed = false; lastBody = null; lastSample = null
+        withdrawArtwork()
     }
     private fun cancelPending() { pending?.let { cancelId = it.id }; pending = null }
     private fun withdrawArtwork() {
         if (awaitingSetupWrite) pending?.stopped = true else cancelPending()
         artwork = null; artworkId = null; artworkClearAttempted = false
     }
-    private fun queueWifiCancellation(wifi: WifiFiles): Boolean {
+    private fun queueCancellation(output: QueuedOutput): Boolean {
         if (cancellationWriting != null) return true
         val id = cancelId ?: return false
         val ticket = Any()
         cancellationWriting = ticket
-        if (wifi.queueFile(byteArrayOf(id.toByte(), 2)) {
+        if (output.queueFile(byteArrayOf(id.toByte(), 2)) {
                 if (cancellationWriting === ticket) cancellationWriting = null
             }) {
             cancelId = null
@@ -246,7 +259,7 @@ internal class Iap2NowPlayingSession(
         if (now < deadline) return false
         note("artwork ${if (transfer.writeDeadline != null) "socket write" else "response"} timeout; retain media metadata")
         cancelPending(); artworkId = null; force = subscribed
-        if (transfer.wifi && transfer.bytes.isNotEmpty() && retriedArtwork !== transfer.bytes) {
+        if (transfer.recovery && transfer.bytes.isNotEmpty() && retriedArtwork !== transfer.bytes) {
             retriedArtwork = transfer.bytes
             artwork = null
         }
@@ -255,29 +268,35 @@ internal class Iap2NowPlayingSession(
     fun fileResponse(bytes: ByteArray, now: Long, arrivedAt: Long = now): Boolean {
         if (!authenticated || bytes.size != 2) return false
         val transfer = pending ?: return false
-        if (!transfer.setupWritten || transfer.setupWrittenAt?.let { arrivedAt < it } == true ||
-            (bytes[0].toInt() and 255) != transfer.id) return false
+        if ((bytes[0].toInt() and 255) != transfer.id) return false
+        val command = bytes[1].toInt() and 255
+        // RFCOMM can reject the ID announced in the preceding NowPlayingUpdate
+        // while the separate SETUP is still waiting for an ACK window.
+        val rejectedReference = (command == 2 || command == 6) &&
+            transfer.referenceWrittenAt?.let { arrivedAt >= it } == true
+        if (!rejectedReference && (!transfer.setupWritten || transfer.setupWrittenAt?.let { arrivedAt < it } == true))
+            return false
         // Judge peer responses on receipt, then give local writes their own deadline.
         if (expirePending(arrivedAt)) return true
-        when (bytes[1].toInt() and 255) {
+        when (command) {
             1 -> if ((!transfer.started || transfer.paused) && !transfer.finalWritten) {
                 transfer.started = true
                 transfer.paused = false
-                transfer.deadline = (now + FILE_REPLY_WAIT_MS).takeUnless { transfer.wifi }
-                if (transfer.wifi) transfer.writeDeadline = now + FILE_WRITE_WAIT_MS
+                transfer.deadline = (now + FILE_REPLY_WAIT_MS).takeUnless { transfer.queued }
+                if (transfer.queued) transfer.writeDeadline = now + transfer.writeWaitMs
                 note("artwork START id=0x${transfer.id.toString(16)} bytes=${transfer.bytes.size}")
             }
             3 -> if (transfer.started && !transfer.paused && !transfer.finalWritten &&
-                (transfer.wifi || !transfer.endSent)) {
+                (transfer.queued || !transfer.endSent)) {
                 transfer.paused = true
                 transfer.pauseReplyPending = true
-                transfer.rewindUnwrittenData = transfer.wifi
+                transfer.rewindUnwrittenData = transfer.queued
                 transfer.dataGeneration++
-                transfer.writeDeadline = (now + FILE_WRITE_WAIT_MS).takeIf { transfer.wifi }
-                transfer.deadline = (now + FILE_REPLY_WAIT_MS).takeUnless { transfer.wifi }
+                transfer.writeDeadline = (now + transfer.writeWaitMs).takeIf { transfer.queued }
+                transfer.deadline = (now + FILE_REPLY_WAIT_MS).takeUnless { transfer.queued }
                 return true
             }
-            5 -> if (!transfer.wifi || transfer.finalWrittenAt?.let { arrivedAt >= it } == true) {
+            5 -> if (!transfer.queued || transfer.finalWrittenAt?.let { arrivedAt >= it } == true) {
                 note("artwork accepted id=${transfer.id}"); pending = null
             }
             2, 6 -> {
@@ -288,35 +307,40 @@ internal class Iap2NowPlayingSession(
         }
         return false
     }
-    fun poll(now: Long, maxPayload: Int, filesSupported: Boolean, wifi: WifiFiles? = null,
+    fun poll(now: Long, maxPayload: Int, fileTransferVersion: Int?, output: QueuedOutput? = null,
         allowResponseExpiry: Boolean = true, allowFileData: Boolean = true): List<Output> {
         if (!authenticated) return emptyList()
         val out = mutableListOf<Output>()
         expirePending(now, allowResponseExpiry)
-        if (wifi != null && (queueWifiCancellation(wifi) || awaitingSetupWrite || metadataWriting != null)) return out
+        if (output != null && (queueCancellation(output) || awaitingSetupWrite || metadataWriting != null)) return out
         if (metadataUpdatesActive && (force || now >= nextPoll)) {
             // Observe track changes, paused seeks and completed JPEG work promptly.
             // Playing progress has a separate one-second send interval.
             nextPoll = now + POLL_INTERVAL_MS
-            val canTransfer = receivePolicy != ReceivePolicy.FIRST_SNAPSHOT_ONLY && wants(0,26) && filesSupported && maxPayload >= 12
+            val setupSize = when (fileTransferVersion) {
+                1 -> 10
+                2 -> 12
+                else -> 0
+            }
+            val canTransfer = receivePolicy != ReceivePolicy.FIRST_SNAPSHOT_ONLY && wants(0,26) && setupSize in 1..maxPayload
             val np = try { if (canTransfer) artworkSnapshot() else snapshot() } catch (error: Exception) {
                 note("snapshot unavailable: ${error.javaClass.simpleName}"); return out
             }
             val track = np.track()
             val subscription = subscriptionGeneration
-            if (wifi != null && wifiTrack != track) {
-                wifiTrack = track
+            if (output != null && queuedTrack != track) {
+                queuedTrack = track
                 retriedArtwork = null
                 artwork = null
                 artworkId = null
                 artworkClearAttempted = false
                 cancelPending()
                 force = true
-                if (queueWifiCancellation(wifi)) return out
+                if (queueCancellation(output)) return out
             }
             val realArt = np.artwork?.takeIf { canTransfer && it.isNotEmpty() && it.size <= MAX_ARTWORK }
             val initialize = initializeArtworkWithEmptyFile && !artworkInitializationAttempted && canTransfer
-            val clear = wifi != null && canTransfer && realArt == null && !np.artworkPending &&
+            val clear = output?.recoverArtwork == true && canTransfer && realArt == null && !np.artworkPending &&
                 publishedRealArtwork && !artworkClearAttempted
             // Finish the one-time empty handshake before publishing the latest JPEG. Metadata
             // remains live; STOP, timeout and rejection still release the pending transfer.
@@ -325,45 +349,60 @@ internal class Iap2NowPlayingSession(
             val nextArt = if (initialize || keepEmpty || clear) EMPTY_ARTWORK else realArt
             var setup: Output.File? = null
             var queuedSetup = false
+            val initializeFields = force && requested != null
             val previousArtwork = artwork
             if (nextArt !== previousArtwork) {
                 cancelPending()
                 artwork = null
                 artworkId = null
-                if (wifi != null && queueWifiCancellation(wifi)) {
+                if (output != null && queueCancellation(output)) {
                     force = true
                     return out
                 }
                 if (nextArt != null) {
                     val id = nextArtworkId
-                    // SETUP: transfer ID, command, u64 size, u16 artwork type (big endian).
-                    val bytes = byteArrayOf(id.toByte(), 4) + ByteArray(8) { i ->
-                        (nextArt.size.toLong() ushr (56 - 8 * i)).toByte()
-                    } + byteArrayOf(0, 2)
-                    val transfer = Transfer(id, nextArt, (now + FILE_REPLY_WAIT_MS).takeIf { wifi == null }, wifi != null)
-                    if (wifi != null) {
-                        val first = firstUpdateSent
+                    // SETUP uses a big-endian u64 size. Only v2 appends the u16 artwork type.
+                    val bytes = ByteBuffer.allocate(setupSize).apply {
+                        put(id.toByte())
+                        put(4)
+                        putLong(nextArt.size.toLong())
+                        if (fileTransferVersion == 2) putShort(2)
+                    }.array()
+                    val transfer = Transfer(id, nextArt, (now + FILE_REPLY_WAIT_MS).takeIf { output == null },
+                        output != null, output?.recoverArtwork == true)
+                    if (output != null) {
                         val body = select(np.atPollTime(now).body(id, explicitPlayback = requested != null),
-                            includeInitialDefaults = !first)
+                            includeInitialDefaults = initializeFields)
                         pending = transfer
-                        queuedSetup = wifi.queueSetup(body, bytes,
+                        queuedSetup = output.queueSetup(body, bytes,
                             canStart = { pending === transfer && !transfer.stopped &&
-                                subscriptionGeneration == subscription && wifi.isCurrentTrack(track) },
-                            onDiscarded = {
+                                subscriptionGeneration == subscription && output.isCurrentTrack(track) },
+                            onReferenceWritten = {
                                 if (pending === transfer) {
+                                    transfer.referenceWrittenAt = it
+                                    // RFCOMM may receive CANCEL with the ACK for the reference,
+                                    // before the separate file SETUP gets a send window.
+                                    snapshotWritten(subscription, initializeFields)
+                                    if (subscriptionGeneration == subscription) lastProgressAt = it
+                                }
+                            },
+                            onDiscarded = {
+                                if (pending === transfer && !transfer.setupWritten) {
                                     pending = null; artwork = null; artworkId = null
                                     if (initialize) artworkInitializationAttempted = false
                                     if (clear) artworkClearAttempted = false
-                                    firstUpdateSent = first
                                     force = subscribed
                                 }
                             },
                             onWritten = {
-                                if (pending === transfer) {
+                                if (pending === transfer && !transfer.setupWritten) {
                                     transfer.setupWrittenAt = it
                                     transfer.deadline = it + FILE_REPLY_WAIT_MS
-                                    // The setup follows its metadata on the same write queue.
-                                    if (subscriptionGeneration == subscription) lastProgressAt = it
+                                    // Wi-Fi commits the reference and SETUP as a single group.
+                                    if (transfer.referenceWrittenAt == null) {
+                                        snapshotWritten(subscription, initializeFields)
+                                        if (subscriptionGeneration == subscription) lastProgressAt = it
+                                    }
                                     if (nextArt.isNotEmpty()) {
                                         publishedRealArtwork = true
                                         artworkClearAttempted = false
@@ -374,14 +413,14 @@ internal class Iap2NowPlayingSession(
                         )
                         if (!queuedSetup) pending = null
                     }
-                    if (wifi == null || queuedSetup) {
+                    if (output == null || queuedSetup) {
                         if (initialize) artworkInitializationAttempted = true
                         if (clear) artworkClearAttempted = true
                         nextArtworkId = if (id == 0xff) 0x80 else id + 1
                         artwork = nextArt
                         artworkId = id
                         pending = transfer
-                        if (wifi == null) setup = Output.File(bytes)
+                        if (output == null) setup = Output.File(bytes)
                     }
                 }
             }
@@ -404,10 +443,10 @@ internal class Iap2NowPlayingSession(
                         Iap2Csm.group(1, current.elapsedParameter())
                     } else {
                         select(current.body(referencedArtwork, explicitPlayback = requested != null),
-                            includeInitialDefaults = !firstUpdateSent)
+                            includeInitialDefaults = initializeFields)
                     }
                     fun commitUpdate(writtenAt: Long) {
-                        if (body.isNotEmpty()) firstUpdateSent = true
+                        if (!queuedSetup && !progressOnly && body.isNotEmpty()) snapshotWritten(subscription, initializeFields)
                         if (subscriptionGeneration == subscription) {
                             lastSample = np
                             // Excluding first-only defaults keeps ordinary polling deduplication stable.
@@ -417,15 +456,15 @@ internal class Iap2NowPlayingSession(
                         }
                         note("update status=${np.status} artwork=${referencedArtwork != null}; text omitted")
                     }
-                    if (wifi == null || queuedSetup || body.isEmpty()) {
-                        if (wifi == null && body.isNotEmpty()) out += Output.Control(body)
+                    if (output == null || queuedSetup || body.isEmpty()) {
+                        if (output == null && body.isNotEmpty()) out += Output.Control(body)
                         commitUpdate(now)
                     } else {
                         val ticket = Any()
                         metadataWriting = ticket
-                        if (!wifi.queueMetadata(body, progressOnly,
+                        if (!output.queueMetadata(body, progressOnly,
                                 canStart = { subscriptionGeneration == subscription &&
-                                    artworkId == referencedArtwork && wifi.isCurrentTrack(track) },
+                                    artworkId == referencedArtwork && output.isCurrentTrack(track) },
                                 onDiscarded = {
                                     if (metadataWriting === ticket) {
                                         metadataWriting = null
@@ -445,25 +484,25 @@ internal class Iap2NowPlayingSession(
                     }
                 } else lastSample = np
             }
-            if (wifi == null) cancelId?.let { out += Output.File(byteArrayOf(it.toByte(), 2)); cancelId = null }
+            if (output == null) cancelId?.let { out += Output.File(byteArrayOf(it.toByte(), 2)); cancelId = null }
             setup?.let {
                 out += it
-                note("artwork SETUP id=0x${artworkId!!.toString(16)} bytes=${nextArt!!.size} type=0x0002; awaiting START")
+                note("artwork SETUP id=0x${artworkId!!.toString(16)} bytes=${nextArt!!.size} version=$fileTransferVersion; awaiting START")
             }
         }
-        if (wifi == null) cancelId?.let { out += Output.File(byteArrayOf(it.toByte(), 2)); cancelId = null }
+        if (output == null) cancelId?.let { out += Output.File(byteArrayOf(it.toByte(), 2)); cancelId = null }
         val transfer = pending
         if (transfer?.pauseReplyPending == true && !transfer.pauseReplyWriting && transfer.queuedChunks == 0) {
             val pause = byteArrayOf(transfer.id.toByte(), 3)
             transfer.pauseReplyPending = false
-            if (wifi == null) {
+            if (output == null) {
                 out += Output.File(pause)
             } else {
                 val generation = transfer.dataGeneration
-                val track = checkNotNull(wifiTrack)
+                val track = checkNotNull(queuedTrack)
                 transfer.pauseReplyWriting = true
-                val accepted = wifi.queueData(pause,
-                    canStart = { pending === transfer && !transfer.stopped && wifi.isCurrentTrack(track) },
+                val accepted = output.queueData(pause,
+                    canStart = { pending === transfer && !transfer.stopped && output.isCurrentTrack(track) },
                     onDiscarded = {
                         transfer.pauseReplyWriting = false
                         if (pending === transfer) transfer.pauseReplyPending = true
@@ -491,15 +530,15 @@ internal class Iap2NowPlayingSession(
         if (allowFileData && transfer != null && transfer.started && !transfer.paused && !transfer.pauseReplyPending &&
             !transfer.pauseReplyWriting && !transfer.rewindUnwrittenData && !transfer.endSent) {
             fun sendFile(bytes: ByteArray, end: Int, final: Boolean): Boolean {
-                if (wifi == null) {
+                if (output == null) {
                     out += Output.File(bytes)
                     return true
                 }
-                val track = checkNotNull(wifiTrack)
+                val track = checkNotNull(queuedTrack)
                 val generation = transfer.dataGeneration
                 transfer.queuedChunks++
-                val accepted = wifi.queueData(bytes, canStart = { pending === transfer && !transfer.stopped &&
-                    transfer.dataGeneration == generation && wifi.isCurrentTrack(track) },
+                val accepted = output.queueData(bytes, canStart = { pending === transfer && !transfer.stopped &&
+                    transfer.dataGeneration == generation && output.isCurrentTrack(track) },
                     onDiscarded = {
                         transfer.queuedChunks--
                         if (pending === transfer && transfer.dataGeneration == generation) {
@@ -515,7 +554,7 @@ internal class Iap2NowPlayingSession(
                                 transfer.writeDeadline = null
                                 transfer.deadline = writtenAt + FILE_REPLY_WAIT_MS
                                 if (transfer.bytes.isEmpty()) publishedRealArtwork = false
-                            } else if (!transfer.paused) transfer.writeDeadline = writtenAt + FILE_WRITE_WAIT_MS
+                            } else if (!transfer.paused) transfer.writeDeadline = writtenAt + transfer.writeWaitMs
                         }
                     })
                 if (!accepted) transfer.queuedChunks--
@@ -524,7 +563,7 @@ internal class Iap2NowPlayingSession(
             if (transfer.bytes.isEmpty()) {
                 if (!sendFile(byteArrayOf(transfer.id.toByte(), 0xc0.toByte()), end = 0, final = true)) return out
                 transfer.endSent = true
-                if (wifi == null) transfer.deadline = now + FILE_REPLY_WAIT_MS
+                if (output == null) transfer.deadline = now + FILE_REPLY_WAIT_MS
                 note("artwork empty END id=0x${transfer.id.toString(16)}; awaiting completion")
                 return out
             }
@@ -540,7 +579,7 @@ internal class Iap2NowPlayingSession(
                         transfer.bytes.copyOfRange(start, end), end, final = end == transfer.bytes.size)) return out
                 transfer.offset = end
                 transfer.endSent = end == transfer.bytes.size
-                if (wifi == null) transfer.deadline = now + FILE_REPLY_WAIT_MS
+                if (output == null) transfer.deadline = now + FILE_REPLY_WAIT_MS
             }
         }
         return out
@@ -553,13 +592,24 @@ internal class Iap2NowPlayingSession(
         transfer.dataGeneration++
         transfer.rewindUnwrittenData = true
     }
+    private fun snapshotWritten(subscription: Long, initializeFields: Boolean) {
+        // A real write consumes the link-wide exception even when the mask changed
+        // in flight. Only the current mask may mark its individual fields delivered.
+        firstUpdateSent = true
+        if (!initializeFields || subscriptionGeneration != subscription) return
+        for ((group, fields) in unreportedDefaults) {
+            val selected = requested?.get(group) ?: continue
+            // A real value also initializes the field. Never replace it later with zero.
+            if (fields.any { it.id in selected }) unreportedDefaults[group] = fields.filterNot { it.id in selected }
+        }
+    }
     private fun wants(group: Int, field: Int): Boolean = requested?.let { field in it[group].orEmpty() } ?: true
     private fun select(body: ByteArray, includeInitialDefaults: Boolean = false): ByteArray {
         if (requested == null) return body
         return Iap2Csm.parseParams(body).fold(byteArrayOf()) { selected, group ->
             val actual = Iap2Csm.parseParams(group.value)
             val present = actual.map { it.id }.toSet()
-            val defaults = if (includeInitialDefaults) initialDefaults[group.id].orEmpty()
+            val defaults = if (includeInitialDefaults) unreportedDefaults[group.id].orEmpty()
                 .filter { it.id !in present } else emptyList()
             val fields = (actual + defaults).filter { wants(group.id, it.id) }
             if (fields.isEmpty()) selected else selected + Iap2Csm.param(group.id,

@@ -49,6 +49,7 @@ object RustCoreBridge {
         fun onCarWithReopen(attempt: Long, startup: Boolean, ticket: Long) {}
         fun onPipeline(json: String) {}
         fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) {}
+        fun onCarLifeMedia(json: String) {}
         fun onCarWithNavigation(token: Long, json: String) {
             io.github.hypercar.navigation.CarWithNavigation.receive(token, json)
         }
@@ -86,8 +87,10 @@ object RustCoreBridge {
             io.github.hypercar.iap2.WifiIap2Bridge.start(id, deviceId, deviceName, profileId)
         }
         fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long = 0,
-            receivedAtMillis: Long = System.nanoTime() / 1_000_000, eventChannel: Boolean = true): Boolean =
-            io.github.hypercar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck, receivedAtMillis, eventChannel)
+            receivedAtMillis: Long = System.nanoTime() / 1_000_000, eventChannel: Boolean = true,
+            standalone: Boolean = false, replyGeneration: Long = -1L): Boolean =
+            io.github.hypercar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck, receivedAtMillis,
+                eventChannel, standalone, replyGeneration)
         fun acquireHudIap2Write(id: Long, generation: Long, ticket: Long): Long =
             io.github.hypercar.navigation.HudSourceWrites.acquireIfCurrent {
                 io.github.hypercar.iap2.WifiIap2Bridge.canStartHudWrite(id, generation, ticket)

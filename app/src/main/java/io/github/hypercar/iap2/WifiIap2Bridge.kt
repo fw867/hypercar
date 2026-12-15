@@ -47,10 +47,11 @@ object WifiIap2Bridge {
     }
 
     @Synchronized fun receive(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
-        receivedAtMillis: Long, eventChannel: Boolean): Boolean {
+        receivedAtMillis: Long, eventChannel: Boolean, standalone: Boolean = false, replyGeneration: Long = -1L): Boolean {
         val worker = active?.takeIf { it.id == id && !it.closed } ?: return false
         if (bytes.size > 65535 || worker.input.remainingCapacity() <= 1 ||
-            !worker.input.offer(Input.Bytes(ticket, bytes, writtenSynAck, receivedAtMillis, eventChannel))) {
+            !worker.input.offer(Input.Bytes(ticket, bytes, writtenSynAck, receivedAtMillis,
+                eventChannel, standalone, replyGeneration))) {
             HyperCarRepo.log("WIFI-IAP#$id: inbound queue overflow; stopping this link")
             worker.close()
             return false
@@ -128,7 +129,7 @@ object WifiIap2Bridge {
 
     private sealed interface Input {
         class Bytes(val ticket: Long, val data: ByteArray, val writtenSynAck: Long, val receivedAtMillis: Long,
-            val eventChannel: Boolean) : Input
+            val eventChannel: Boolean, val standalone: Boolean, val replyGeneration: Long) : Input
         data object ScreenSetupAccepted : Input
     }
 
@@ -306,7 +307,8 @@ object WifiIap2Bridge {
                                 if (event.ticket > tunnelCutoff) {
                                     if (protocol.awaitingTrackedWrite) collectSocketWrites(protocol.outputGeneration)
                                     protocol.ingest(event.data, System.nanoTime() / 1_000_000,
-                                        event.writtenSynAck, event.receivedAtMillis, event.eventChannel)
+                                        event.writtenSynAck, event.receivedAtMillis, event.eventChannel, event.standalone,
+                                        event.replyGeneration)
                                 }
                                 RustCoreBridge.nativeFinishWifiIap2Ingress(id, event.ticket)
                             }

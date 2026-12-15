@@ -213,6 +213,21 @@ class Iap2StatusSubscriptionsTest {
         assertArrayEquals(hex("0005000200"), session.drain().single().body)
     }
 
+    @Test fun bluetoothWithoutCallStatusSelectorNeverInventsADisconnect() {
+        var reads = 0
+        val session = Iap2StatusSubscriptions(callState = { reads++; Iap2CallSample.Known(Iap2CallState.ACTIVE) })
+        session.authenticated()
+        session.handle(Iap2Csm.Frame(0x4154, hex("000400000004000100040004")))
+        assertTrue(session.drain().isEmpty())
+        assertEquals(0, reads)
+        session.handle(frame(0x4154))
+        assertArrayEquals(hex("0005000204"), session.drain().single().body)
+        session.handle(Iap2Csm.Frame(0x4154, hex("00040004")))
+        assertTrue(session.drain().isEmpty())
+        session.handle(Iap2Csm.Frame(0x4154, hex("00040002")))
+        assertArrayEquals(hex("0005000204"), session.drain().single().body)
+    }
+
     @Test fun callStatusFollowsOnlyActualChangesAfterStartAndBeforeStop() {
         var call: Iap2CallState? = Iap2CallState.RINGING
         val observation = mutableListOf<Boolean>()
@@ -645,6 +660,38 @@ class Iap2StatusSubscriptionsTest {
             assertEquals(0x4171, reply.messageId)
             assertArrayEquals("request=$request", hex(expected), reply.body)
             assertTrue(Iap2Csm.parseParams(reply.body).none { it.id == 2 || it.id == 7 })
+        }
+    }
+
+    @Test fun listLimitsAndCombineAloneRequestOnlyUnavailableFlagsEvenWithPermission() {
+        for (wifi in listOf(false, true)) {
+            val reads = mutableListOf<Set<Int>>()
+            val lists = Iap2PhoneListSubscription(read = {
+                reads.add(it)
+                Iap2PhoneLists(emptyList(), emptyList())
+            }, submit = Runnable::run)
+            val session = Iap2StatusSubscriptions(wifi = wifi, phoneLists = lists)
+            session.authenticated()
+            fun checkReply(request: String, expected: String) {
+                assertTrue(session.handle(Iap2Csm.Frame(0x4170, hex(request))))
+                val reply = session.drain(0).single()
+                assertEquals(0x4171, reply.messageId)
+                assertArrayEquals("request=$request", hex(expected), reply.body)
+                val guard = checkNotNull(session.guardPhoneListReply(reply))
+                assertTrue(guard.canStart())
+                guard.onWritten?.invoke()
+                assertTrue(session.drain(500).isEmpty())
+            }
+            checkReply("00060003000a", "0005000000")
+            checkReply("0005000400", "0005000000")
+            checkReply("000600080000", "0005000500")
+            checkReply("0006000800010005000401000600030000", "00050000000005000500")
+            checkReply("0005000301000400040005000801", "") // malformed control widths
+            assertTrue(reads.isEmpty())
+            // Only the explicit properties group may cause a read, even with both grants.
+            checkReply("00040001000600080001", "00050000010006000200000005000500")
+            checkReply("000500040100040006", "00050000000005000501000600070000")
+            assertEquals(listOf(setOf(1), setOf(6)), reads)
         }
     }
 

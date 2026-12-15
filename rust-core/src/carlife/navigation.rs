@@ -117,42 +117,66 @@ mod tests {
     }
 }
 
-/// Capability response to our single module-0 (turn-by-turn) query, not vehicle sensor data.
-pub fn supports_turn_updates(bytes:&[u8]) -> Option<bool> {
-    fn fields(bytes:&[u8]) -> Option<Vec<(u64,Option<u64>,&[u8])>> {
-        let mut out=Vec::new();let mut pos=0;
-        while pos<bytes.len() {
-            if out.len()>=16 {return None;}
-            let tag=varint(bytes,&mut pos)?;
-            if tag>>3==0 {return None;}
-            match tag&7 {
-                0=>out.push((tag>>3,Some(varint(bytes,&mut pos)?),&[][..])),
-                2=>{let len=usize::try_from(varint(bytes,&mut pos)?).ok()?;let end=pos.checked_add(len)?;
-                    out.push((tag>>3,None,bytes.get(pos..end)?));pos=end;},
-                _=>return None,
+// Data subscription IDs are independent of vehicle sensor and module status IDs.
+pub(super) const MODULES: &[u64] = &[0, 1];
+
+/// Both SUBSCRIBE and START explicitly encode ID zero and supportFlag.
+pub(super) fn subscription(modules: &[u64]) -> Vec<u8> {
+    use super::proto;
+    let mut list = Vec::new();
+    proto::varint(&mut list, 1, modules.len() as u64);
+    for &id in modules {
+        let mut module = Vec::new();
+        proto::varint(&mut module, 1, id);
+        proto::boolean(&mut module, 2, true);
+        proto::bytes(&mut list, 2, &module);
+    }
+    list
+}
+
+/// Validate the complete 0x10044 before accepting any supported module.
+pub(super) fn confirmed_modules(bytes: &[u8]) -> Option<Vec<u64>> {
+    type Field<'a> = (u64, Option<u64>, &'a [u8]);
+    fn fields(bytes: &[u8]) -> Option<Vec<Field<'_>>> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            if out.len() >= 16 { return None; }
+            let tag = varint(bytes, &mut pos)?;
+            let number = tag >> 3;
+            if !(1..=0x1fffffff).contains(&number) { return None; }
+            match tag & 7 {
+                0 => out.push((number, Some(varint(bytes, &mut pos)?), &[][..])),
+                2 => {
+                    let len = usize::try_from(varint(bytes, &mut pos)?).ok()?;
+                    let end = pos.checked_add(len)?;
+                    out.push((number, None, bytes.get(pos..end)?));
+                    pos = end;
+                }
+                _ => return None,
             }
         }
         Some(out)
     }
-    if bytes.len()>1024 {return None;}
-    let list=fields(bytes)?;
-    let counts:Vec<_>=list.iter().filter(|f|f.0==1).collect();
-    if counts.len()!=1 {return None;}
-    let count=counts[0].1?;
-    let items:Vec<_>=list.iter().filter(|f|f.0==2).collect();
-    if count!=items.len() as u64 || count>8 {return None;}
-    let mut supported=None;
-    for item in items {
-        if item.1.is_some() {return None;}
-        let parts=fields(item.2)?;
-        let ids:Vec<_>=parts.iter().filter(|f|f.0==1).collect();
-        if ids.len()!=1 {return None;}
-        if ids[0].1?==0 {
-            if supported.is_some() {return None;}
-            let flags:Vec<_>=parts.iter().filter(|f|f.0==2).collect();
-            if flags.len()!=1 {return Some(false);}
-            supported=Some(flags[0].1?==1);
-        }
+    fn scalar(fields: &[Field<'_>], number: u64) -> Option<u64> {
+        let mut values = fields.iter().filter(|f| f.0 == number);
+        let value = values.next()?.1?;
+        values.next().is_none().then_some(value)
     }
-    Some(supported.unwrap_or(false))
+    if bytes.len() > 1024 { return None; }
+    let list = fields(bytes)?;
+    let count = scalar(&list, 1)?;
+    if count > 8 { return None; }
+    let mut seen = Vec::new();
+    let mut supported = Vec::new();
+    for item in list.iter().filter(|f| f.0 == 2) {
+        if item.1.is_some() { return None; }
+        let parts = fields(item.2)?;
+        let id = scalar(&parts, 1)?;
+        let flag = scalar(&parts, 2)?;
+        if seen.contains(&id) || flag > 1 { return None; }
+        seen.push(id);
+        if flag == 1 && MODULES.contains(&id) { supported.push(id); }
+    }
+    (count == seen.len() as u64).then_some(supported)
 }
