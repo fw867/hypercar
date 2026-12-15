@@ -17,7 +17,7 @@ sealed interface LinkState {
     data object Idle : LinkState
 
     /** 协商进行中，[step] 为当前步骤的人话描述（秒连链路的可视化）。 */
-    data class Negotiating(val step: String) : LinkState
+    data class Negotiating(val step: String, val mfiRejected: Boolean = false) : LinkState
 
     /** 控制会话已激活；媒体通道需独立检查，不表示车机已显示或喇叭已出声。 */
     data class Connected(val carName: String, val sinceMillis: Long, val fallbackProfileId: String? = null) : LinkState
@@ -86,8 +86,14 @@ data class SessionSnapshot(
         lastLogId = lastLogId + lines.size,
     )
 
+    internal fun withMfiResult(attempt: Long, verified: Boolean): SessionSnapshot {
+        if (attempt == 0L || connectionAttemptId != attempt || link !is LinkState.Negotiating ||
+            link.mfiRejected == !verified) return this
+        return copy(link = link.copy(mfiRejected = !verified))
+    }
+
     internal val homeLink: LinkState get() =
-        if (link is LinkState.Negotiating && link.step == "等待车机开启 CarPlay" &&
+        if (link is LinkState.Negotiating && !link.mfiRejected && link.step == "等待车机开启 CarPlay" &&
             receiverPairingRecovery?.attempt == connectionAttemptId) LinkState.Negotiating("车机身份校验失败")
         else link
 

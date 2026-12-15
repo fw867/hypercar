@@ -44,6 +44,46 @@ class M2ProHeadsetLevelsTest {
         assertFalse(line.contains("receiver-name"))
     }
 
+    @Test fun repeatedNonSilentBlocksSurviveReportBoundariesAndPartialWritesButNotReconnect() {
+        val levels = M2ProHeadsetLevels()
+        val block = ByteArray(3840) { (it % 101).toByte() }
+        fun feed(bytes: ByteArray, now: Long) {
+            levels.dequeued(bytes, now)
+            val buf = ByteBuffer.wrap(bytes)
+            buf.position(1200)
+            levels.written(buf, 1200)
+            buf.position(bytes.size)
+            levels.written(buf, bytes.size - 1200)
+        }
+        feed(block, 0)
+        assertEquals(0, levels.sample(0)!!.input.matchedBlocks)
+        feed(block, 20)
+        feed(block, 40)
+        repeat(2) { feed(ByteArray(3840), 60L + it * 20) }
+        val repeated = levels.sample(5000)!!
+        for (lane in listOf(repeated.input, repeated.written)) {
+            assertEquals(2, lane.activeBlocks)
+            assertEquals(2, lane.matchedBlocks)
+            assertEquals(2, lane.longestRun)
+            assertEquals(1, lane.lagBlocks)
+        }
+        levels.reset()
+        feed(block, 5100)
+        assertEquals(0, levels.sample(10000)!!.written.matchedBlocks)
+    }
+
+    @Test fun reportsTrackPositionAndBufferWithoutClassifyingEqualPeaksAsRepeats() {
+        val levels = M2ProHeadsetLevels()
+        for (i in 0..2) levels.dequeued(ByteArray(3840).apply { this[i * 2] = 50 }, 0)
+        val window = levels.sample(501)!!
+        assertEquals(0, window.input.matchedBlocks)
+        val lines = mutableListOf<String>()
+        M2ProHeadset(null, lines::add).reportLevels(true, null, null, window,
+            M2ProHeadset.Playback(123, 200, 480, 960, 2))
+        assertTrue(lines.single().contains("headFrames=123 submittedFrames=200 pendingFrames=77"))
+        assertTrue(lines.single().contains("bufferFrames=480 capacityFrames=960 underruns=2"))
+    }
+
     @Test fun retriesAndPartialWritesCountOnlyTheBytesAcceptedByAudioTrack() {
         val levels = M2ProHeadsetLevels()
         val data = byteArrayOf(0, 0x40, 0, 0x40, 0, -128, -1, 0x7f)

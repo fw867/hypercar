@@ -1,6 +1,7 @@
 package io.github.hypercar.session
 
 import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.settings.PhoneMacSource
 
 /**
  * 已知车机 Wi-Fi 已绑定、本轮还没有新的 iAP2、首扇可发现窗口已结束。
@@ -10,6 +11,20 @@ import io.github.hypercar.headunit.HeadUnitProfiles
  * 奔驰不走那两句，进度只说还在等这轮 iAP2 上的 0x4301。
  */
 internal object KnownWifiWaitCopy {
+    private const val GENERATED = "未收到车机邀请，请在高级设置填写本机蓝牙 MAC 后重连"
+    private const val UNVERIFIED = "未收到车机邀请，请核对高级设置中的手动蓝牙 MAC 与本机地址是否一致"
+    private const val MISMATCH = "手动蓝牙 MAC 与本机地址不一致，请在高级设置核对后重连"
+
+    fun identityHint(source: PhoneMacSource, check: String): String? = when {
+        source == PhoneMacSource.GENERATED -> GENERATED
+        source != PhoneMacSource.EXPLICIT -> null
+        check == "mismatch" -> MISMATCH
+        check == "unavailable" -> UNVERIFIED
+        else -> null
+    }
+
+    fun isIdentityHint(step: String) = step == GENERATED || step == UNVERIFIED || step == MISMATCH
+
     const val HERO = "车机尚未发起 iAP2，ctrl 邀请要等这次蓝牙连入"
 
     /** Negotiating step while Mercedes is still waiting for this round's 0x4301. */

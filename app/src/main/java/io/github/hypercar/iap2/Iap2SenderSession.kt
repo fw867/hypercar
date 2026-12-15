@@ -171,6 +171,7 @@ class Iap2SenderSession internal constructor(
         else io.github.hypercar.net.WifiJoiner.supportedSecurity(context, security, password) != null
     },
     private val mediaOutput: Iap2NowPlayingSession.QueuedOutput? = null,
+    private val onMfiResult: (Boolean) -> Unit = {},
 ) {
     internal val deviceUuidLink = Iap2DeviceUuid.link()
     private var parser = Iap2Csm.Parser()
@@ -1493,6 +1494,7 @@ class Iap2SenderSession internal constructor(
         ensureNotCancelled("MFi 校验失败")
         log("MGU-AUTH: failed: ${error.message}")
         ensureActive("MFi 校验失败")
+        onMfiResult(false)
         val written = channel.sendMfiFailure(Iap2Csm.encode(Iap2MessageIds.MFI_AUTHENTICATION_FAILED), 750L)
         log("MGU-AUTH: AA04 write confirmed=$written")
         ensureNotCancelled("MFi 失败通知")
@@ -1539,6 +1541,7 @@ class Iap2SenderSession internal constructor(
                     continue
                 }
                 log("$tag: AA04 peer_rejected elapsedSinceSubmitMs=$elapsed")
+                onMfiResult(false)
                 throw IOException("$tag: 对端报告认证失败")
             }
             val signatureFields = Mfi3AccessoryVerifier.responseFields(response.body, Mfi3AccessoryVerifier.signatureSize(key))
@@ -1553,6 +1556,7 @@ class Iap2SenderSession internal constructor(
                 rejectMfi(error)
             }
             ensureCurrentLink()
+            onMfiResult(true)
             endpointGeneration.confirmMfi(key)
             log("$tag: AA03 signature=verified $signatureFields elapsedSinceSubmitMs=$elapsed")
             send(Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED)
@@ -1592,6 +1596,7 @@ class Iap2SenderSession internal constructor(
             }
             if (response.messageId == Iap2MessageIds.MFI_AUTHENTICATION_FAILED) {
                 log("iap2 rx=0xaa04 peer_rejected elapsedSinceSubmitMs=$elapsed")
+                onMfiResult(false)
                 throw IOException("对端报告 MFi 认证失败")
             }
             val signatureFields = Mfi3AccessoryVerifier.responseFields(response.body, verifier.signatureSize)
@@ -1605,6 +1610,7 @@ class Iap2SenderSession internal constructor(
                 log("iap2 rx=0xaa03 ${Mfi3AccessoryVerifier.failureFields(error, "challenge_signature")} result=rejected $signatureFields elapsedSinceSubmitMs=$elapsed")
                 rejectMfi(error)
             }
+            onMfiResult(true)
             verifier.publicKey?.let(endpointGeneration::confirmMfi)
             log("iap2 rx=0xaa03 signature=verified $signatureFields elapsedSinceSubmitMs=$elapsed")
             ensureActive("MFi 响应接收后")
@@ -1649,14 +1655,19 @@ class Iap2SenderSession internal constructor(
             val frame = expectAnyOrNull(setOf(Iap2MessageIds.MFI_CERTIFICATE,
                 Iap2MessageIds.ACCESSORY_AUTHENTICATION_SERIAL_NUMBER,
                 Iap2MessageIds.MFI_AUTHENTICATION_FAILED, Iap2MessageIds.IDENTIFICATION_REJECTED), deadline)
-                ?: throw IOException(if (deferredRejection) "MFi 证书阶段被拒 id=0xaa04" else "等待 MFi 证书超时")
+                ?: run {
+                    if (deferredRejection) onMfiResult(false)
+                    throw IOException(if (deferredRejection) "MFi 证书阶段被拒 id=0xaa04" else "等待 MFi 证书超时")
+                }
             when (frame.messageId) {
                 Iap2MessageIds.MFI_CERTIFICATE -> return CertificateExchange(frame, serial)
                 Iap2MessageIds.MFI_AUTHENTICATION_FAILED -> {
                     // A reset can deliver the previous challenge's empty AA04 before AA01.
                     // Keep the original deadline and still require a new certificate and proof.
-                    if (visteonReplies == null || lastVisteonChallenge == null || frame.body.isNotEmpty())
+                    if (visteonReplies == null || lastVisteonChallenge == null || frame.body.isNotEmpty()) {
+                        onMfiResult(false)
                         throw IOException("MFi 证书阶段被拒 id=0xaa04")
+                    }
                     if (!deferredRejection) log("VISTEON-AUTH: AA04 after restart, waiting for current certificate")
                     deferredRejection = true
                 }

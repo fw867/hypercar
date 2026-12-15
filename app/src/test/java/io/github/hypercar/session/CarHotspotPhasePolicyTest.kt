@@ -5,6 +5,148 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarHotspotPhasePolicyTest {
+    private val t113 = HeadUnitProfiles.LANTONDA_T113_ID
+    private val peer = "AA:BB:CC:DD:EE:FF"
+
+    @Test fun onlyManualRestartOfSameBondedT113GetsShortWait() {
+        val gate = T113Reconnect()
+        gate.begin(t113, true, 1, 10)
+        assertNull(gate.outbound(peer))
+        for (id in HeadUnitProfiles.builtin.map { it.id }) {
+            for (origin in listOf("app_stop", "app_retry", "failure", "target_change")) {
+                gate.stopped(id, origin, peer)
+                gate.begin(id, true, 2, 20)
+                assertEquals("$id $origin", id == t113 && origin in setOf("app_stop", "app_retry"),
+                    gate.outbound(peer.lowercase()) != null)
+                assertNull(gate.outbound("01:02:03:04:05:06"))
+            }
+        }
+        gate.stopped(t113, "app_stop", null)
+        gate.begin(t113, true, 3, 30)
+        assertNull(gate.outbound(peer))
+        gate.stopped(t113, "app_stop", peer)
+        gate.begin(t113, false, 4, 40)
+        assertNull(gate.outbound(peer))
+        gate.begin(t113, true, 5, 50)
+        assertNull(gate.outbound(peer))
+    }
+
+    @Test fun firstReadOrWritePreventsSilentExitEvenAtDeadline() {
+        val round = T113Reconnect.Round(1, peer, 0)
+        val silent = T113Reconnect.FirstByte(round)
+        assertFalse(silent.expire(3999, 0))
+        assertFalse(silent.expire(4000, 0))
+        assertFalse(silent.expire(4019, 0))
+        assertTrue(silent.expire(4020, 0))
+        assertFalse(silent.expire(4021, 0))
+        val reading = T113Reconnect.FirstByte(round)
+        assertFalse(reading.expire(4000, 0))
+        reading.received()
+        assertFalse(reading.expire(4020, 0))
+        assertFalse(reading.expire(90000, 0))
+        val writing = T113Reconnect.FirstByte(round)
+        assertFalse(writing.expire(4000, 0))
+        assertFalse(writing.expire(4020, 1))
+    }
+
+    @Test fun silentOrFailedDialsYieldUntilNewAclOrNewAttempt() {
+        val gate = T113Reconnect()
+        gate.stopped(t113, "app_stop", peer)
+        gate.begin(t113, true, 1, 100)
+        val old = gate.outbound(peer)!!
+        assertTrue(old.claimOutbound(1))
+        assertTrue(old.silent(1))
+        gate.acl(peer, false, 99) { 1 }
+        gate.acl("other", false, 101) { 1 }
+        assertTrue(gate.outbound(peer)!!.waitingInbound)
+        gate.acl(peer, false, 110) { 1 }
+        val next = gate.outbound(peer)!!
+        assertFalse(old.silent(1))
+        next.connectFailed()
+        assertFalse(next.waitingInbound)
+        next.connectFailed()
+        assertTrue(next.waitingInbound)
+        gate.stopped(t113, "app_retry", peer)
+        gate.begin(t113, true, 2, 200)
+        assertFalse(next.silent(2))
+        assertTrue(gate.outbound(peer)!!.claimOutbound(3))
+        gate.credentials(1, peer, 3)
+        gate.credentials(2, "other", 3)
+        assertFalse(gate.outbound(peer)!!.waitingInbound)
+        gate.credentials(2, peer, 3)
+        assertNull(gate.outbound(peer))
+    }
+
+    @Test fun oldAclCannotClaimOrFinishSameManualAttempt() {
+        val gate = T113Reconnect()
+        gate.stopped(t113, "app_retry", peer)
+        gate.begin(t113, true, 5, 100)
+        val old = gate.outbound(peer)!!
+        assertTrue(old.claimOutbound(10))
+        gate.acl(peer, false, 110) { 11 }
+        gate.acl(peer, true, 120) { 11 }
+        val next = gate.outbound(peer)!!
+        assertFalse(old.owns(10))
+        assertFalse(old.claimOutbound(12))
+        assertFalse(next.reserveInbound(11, 10))
+        assertTrue(next.reserveInbound(12, 10))
+        gate.acl(peer, false, 115) { fail("late disconnect"); 12 }
+        gate.credentials(5, peer, 10)
+        assertSame(next, gate.outbound(peer))
+        assertTrue(next.owns(12))
+        gate.credentials(5, peer, 12)
+        assertNull(gate.outbound(peer))
+        assertFalse(next.reserveInbound(13, 12))
+        assertTrue(next.owns(12))
+    }
+
+    @Test fun inboundWinsRegardlessOfTimeoutOrderOrLateOutgoingConnect() {
+        for (timeoutFirst in listOf(true, false)) {
+            val round = T113Reconnect.Round(1, peer, 0)
+            assertTrue(round.claimOutbound(1))
+            val guard = T113Reconnect.FirstByte(round)
+            assertFalse(guard.expire(4000, 0))
+            if (timeoutFirst) assertTrue(round.silent(1))
+            assertTrue(round.reserveInbound(2, 1))
+            if (!timeoutFirst) assertFalse(round.silent(1))
+            assertFalse(round.owns(1))
+            assertFalse(round.claimOutbound(3))
+            assertTrue(round.owns(2))
+        }
+    }
+
+    @Test fun failedInboundOnlyReleasesItsOwnReservationAndKeepsEarlierDialFailures() {
+        val round = T113Reconnect.Round(1, peer, 0)
+        round.connectFailed()
+        assertTrue(round.reserveInbound(10, null))
+        assertTrue(round.reserveInbound(11, 10))
+        assertFalse(round.inboundEnded(10))
+        assertTrue(round.waitingInbound)
+        assertTrue(round.inboundEnded(11))
+        assertFalse(round.owns(11))
+        assertFalse(round.reserveInbound(11, null))
+        assertTrue(round.claimOutbound(12))
+        assertFalse(round.inboundEnded(11))
+        round.connectFailed()
+        assertTrue(round.waitingInbound)
+        assertTrue(round.reserveInbound(13, null))
+        assertFalse(round.inboundEnded(13))
+        assertFalse(round.claimOutbound(14))
+    }
+
+    @Test fun inboundExitCannotUndoSilenceStopOrSuccessfulCredentials() {
+        val round = T113Reconnect.Round(1, peer, 0)
+        assertTrue(round.claimOutbound(1))
+        assertTrue(round.silent(1))
+        assertTrue(round.reserveInbound(2, null))
+        assertFalse(round.inboundEnded(2))
+        assertTrue(round.waitingInbound)
+        assertTrue(round.reserveInbound(3, null))
+        assertTrue(round.complete(3))
+        assertFalse(round.inboundEnded(3))
+        assertTrue(round.owns(3))
+    }
+
     @Test fun t113ReacquiresCredentialsAfterManualDisconnectAndRetry() {
         val id = HeadUnitProfiles.LANTONDA_T113_ID
         assertTrue(CarHotspotPhasePolicy.releaseLease(id, "app_stop"))

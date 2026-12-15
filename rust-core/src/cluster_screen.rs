@@ -25,6 +25,7 @@ const PROBE_HANDOFF_GRACE: Duration = Duration::from_millis(50);
 const BMW_FIRST_IDR_RECOVERY_WAIT: Duration = Duration::from_secs(15);
 const GENERIC_FIRST_IDR_WINDOW: Duration = Duration::from_secs(3);
 const GUIDANCE_POLL: Duration = Duration::from_millis(125);
+const CARWITH_REBIND_WINDOW: Duration = Duration::from_secs(20);
 const MAP_REBIND_WINDOW: Duration = Duration::from_secs(2);
 // Existing allocations only: bounded permission retries, a 12s UserService bind
 // and a fresh window observation. Ordinary display changes keep the short window.
@@ -200,11 +201,12 @@ impl Display {
         let suggest_url = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
             .and_then(|urls| urls.iter().filter_map(Value::as_str).find(|url| map_url_options(url).is_some()))
             .map(str::to_owned);
+        let fps_limit = if same_uuid(&uuid, BMW_IC_UUID) { 5 } else { 2 };
         Ok(Self {
             uuid, width, height, safe: area.safe, background: area.background,
             view_areas: areas.into_iter().map(Result::ok).collect(),
             initial_appearance: crate::receiver_ui::declared_appearance(d),
-            encoder_fps: airplay::display_max_fps(d).unwrap_or(2).min(2) as i32,
+            encoder_fps: airplay::display_max_fps(d).unwrap_or(fps_limit).min(fps_limit) as i32,
             initial_map, suggest_urls: suggest_url.into_iter().collect(), bmw_instrument: false,
         })
     }
@@ -432,6 +434,7 @@ enum MapRecovery {
     None,
     Permission,
     Binding,
+    CarWithDisplay,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -446,14 +449,20 @@ impl MapStatus {
 struct MapRebindWait {
     since: Option<tokio::time::Instant>,
     service: bool,
+    carwith: bool,
     grace_grant: Option<u64>,
 }
 
 impl MapRebindWait {
+    fn until_live_frame(&self) -> bool { self.service || self.carwith }
+
     fn expired(&mut self, observed_at: tokio::time::Instant, map: MapStatus) -> bool {
         let elapsed = observed_at.duration_since(*self.since.get_or_insert(observed_at));
-        self.service |= map.recovery != MapRecovery::None;
-        if !self.service { return elapsed >= MAP_REBIND_WINDOW; }
+        self.service |= matches!(map.recovery, MapRecovery::Permission | MapRecovery::Binding);
+        self.carwith |= map.recovery == MapRecovery::CarWithDisplay;
+        if !self.service {
+            return elapsed >= if self.carwith { CARWITH_REBIND_WINDOW } else { MAP_REBIND_WINDOW };
+        }
         if elapsed < MAP_SERVICE_RECOVERY { return false; }
         // Even a revoke and regrant between two polls must end the old grace period.
         if map.recovery == MapRecovery::Permission || map.permission_revision == 0 ||
@@ -503,6 +512,7 @@ impl Encoder {
             recovery: match recovery {
                 0 => MapRecovery::None,
                 2 => MapRecovery::Binding,
+                3 => MapRecovery::CarWithDisplay,
                 _ => MapRecovery::Permission,
             } }
     }
@@ -2087,9 +2097,11 @@ impl From<&str> for StreamError {
 
 async fn wait_for_next_map_frame(requests: &mut watch::Receiver<Request>, selected: impl Fn(&Request) -> bool,
     (options_revision, guidance): (u64, u64), round: u64, written_keyframe: u64, display: &Display, map_status: fn() -> MapStatus,
-    expected_source: Option<(u64, u64)>) {
+    expected_source: Option<(u64, u64)>, sampled_at: tokio::time::Instant) {
     let written = tokio::time::Instant::now();
-    let next_update = written + Duration::from_millis(1000 / display.encoder_fps as u64);
+    // Charge capture, encoding and the socket write to this IC frame. Never accumulate missed ticks.
+    let start = if display.bmw_instrument { sampled_at } else { written };
+    let next_update = start + Duration::from_nanos(1_000_000_000u64.div_ceil(display.encoder_fps as u64));
     // The IC's moving base map does not require a new maneuver or scene revision.
     let next_refresh = if display.bmw_instrument { next_update } else { written + Duration::from_secs(1) };
     loop {
@@ -2666,10 +2678,11 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
             if let Some(options_revision) = last_written_options {
                 crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{} adopted in-flight IDR connection={connection} revision={show_revision}",
                     session.control.trace_id()));
-                // Compass and ETA can be redrawn on the already configured decoder.
+                // The probe was sampled before SETUP and the showUI wait. Start the
+                // live cadence at its write, unless the grant requires new overlays.
                 if !overlay_changed {
                     wait_for_next_map_frame(&mut keyframe_requests, selected, (options_revision, frame.guidance), round,
-                        written_keyframe, display, map_status, Some((map.card, frame.scene))).await;
+                        written_keyframe, display, map_status, Some((map.card, frame.scene)), frame.completed_at.into()).await;
                 }
             }
         }
@@ -2721,7 +2734,11 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 if !map.active || map.round != round { break; }
                 let ready = map.ready_round() == Some(round) && map.card != 0;
                 let missing = !ready || card.load(Ordering::Acquire) != map.card || !encoder.is_current();
-                if (missing || rebind.service) && rebind.expired(observed_at, map) {
+                if missing && !rebind.carwith && map.recovery == MapRecovery::CarWithDisplay {
+                    crate::emit_log(&format!("{log_tag}: CarWith display missing connection={connection} holding type111 budget_ms={}",
+                        CARWITH_REBIND_WINDOW.as_millis()));
+                }
+                if (missing || rebind.until_live_frame()) && rebind.expired(observed_at, map) {
                     crate::emit_log(&format!("{log_tag}: map source rebind timed out; retiring type111 allocation"));
                     break;
                 }
@@ -2747,12 +2764,12 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     if !grant_current() { continue; }
                     let live = map_status();
                     if !live.active || live.round != round { break; }
-                    if rebind.service && rebind.expired(tokio::time::Instant::now(), live) { break; }
+                    if rebind.until_live_frame() && rebind.expired(tokio::time::Instant::now(), live) { break; }
                     if !encoder.is_current() || !live.ready || live.card != map.card { continue; }
                     // Binding alone is not progress. A revoke before the first live
                     // frame must not buy another 20 seconds on this allocation.
-                    if !rebind.service { rebind = MapRebindWait::default(); }
-                    if missing || !rebind.service {
+                    if !rebind.until_live_frame() { rebind = MapRebindWait::default(); }
+                    if missing || !rebind.until_live_frame() {
                         capture_failed_since = None;
                         idr_attempts = 0;
                     }
@@ -2821,11 +2838,13 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                         Err(_) if authorized() && map_ready() => return Err(StreamError::FirstIdrDeadline),
                         Err(_) => break,
                     },
-                    None if rebind.service => {
+                    None if rebind.until_live_frame() => {
                         // Binder cannot be cancelled. Retire this encoder if a new show
                         // supersedes it. A window verified just before the cutoff may
                         // finish its already-started sample within its normal 1s lifetime.
-                        let cutoff = rebind.since.unwrap() + MAP_SERVICE_RECOVERY + MAP_REBIND_WINDOW;
+                        let cutoff = rebind.since.unwrap() + if rebind.service {
+                            MAP_SERVICE_RECOVERY + MAP_REBIND_WINDOW
+                        } else { CARWITH_REBIND_WINDOW };
                         let finish = cutoff.max(tokio::time::Instant::now() + Duration::from_secs(1));
                         tokio::select! {
                             biased;
@@ -2934,6 +2953,10 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 crate::emit_log(&format!("{log_tag}: RTSP#{} refreshed type111 IDR connection={connection} canvas={}x{} card={} scene={scene} safe={:?} background={:?}",
                     session.control.trace_id(), display.width, display.height, map.card, presentation.safe, presentation.background));
             }
+            if rebind.carwith {
+                crate::emit_log(&format!("{log_tag}: CarWith live IDR restored connection={connection} card={} wait_ms={}",
+                    map.card, rebind.since.unwrap().elapsed().as_millis()));
+            }
             rebind = MapRebindWait::default();
             needs_idr = false;
             capture_failed_since = None;
@@ -2942,7 +2965,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
             last_written_options = Some(frame.options_revision);
             last_written_scene = Some(scene);
             wait_for_next_map_frame(&mut keyframe_requests, selected, (frame.options_revision, frame.guidance), round, written_keyframe,
-                display, map_status, frame_source).await;
+                display, map_status, frame_source, frame.sampled_at.into()).await;
             sample = None;
         }
         Ok(())
@@ -3141,11 +3164,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn instrument_336_bmw_refreshes_unchanged_guidance_at_bounded_rate() {
-        for (bmw, fps, ms) in [(true, 2, 500), (true, 1, 1000), (false, 2, 1000)] {
+        for (bmw, fps, ms) in [(true, 5, 200), (true, 2, 500), (true, 1, 1000), (false, 2, 1120)] {
             let (_tx, mut rx) = watch::channel(Request::default());
             let display = Display { bmw_instrument: bmw, encoder_fps: fps, ..aux() };
             let start = tokio::time::Instant::now();
-            wait_for_next_map_frame(&mut rx, |_| true, (0, 1), 0, 0, &display, ready_map, Some((1, 0))).await;
+            tokio::time::advance(Duration::from_millis(120)).await;
+            wait_for_next_map_frame(&mut rx, |_| true, (0, 1), 0, 0, &display, ready_map, Some((1, 0)), start).await;
             assert_eq!(start.elapsed(), Duration::from_millis(ms));
         }
     }
@@ -4252,7 +4276,7 @@ mod tests {
                 ])),
             ])]))]);
             displays = Offer::BmwInstrument.resolve(&info, &accepted_alt_screen()).unwrap();
-            assert_eq!((displays[0].width, displays[0].height, displays[0].encoder_fps), (96, 72, 2));
+            assert_eq!((displays[0].width, displays[0].height, displays[0].encoder_fps), (96, 72, 5));
             ingress.configure_views(&displays);
             let update = Value::dict(vec![("uuid", Value::str(BMW_IC_UUID)), ("viewAreaIndex", Value::int(1))]);
             assert_eq!(ingress.update_area(&update, Instant::now()), Some(true));
@@ -4292,7 +4316,7 @@ mod tests {
         } else if declared {
             |d: &Display, _, _| {
                 assert!(!DECLARED_OPENED.swap(true, Ordering::AcqRel), "showUI must retain the declared-canvas encoder");
-                assert_eq!((d.width, d.height, d.encoder_fps), (96, 72, 2));
+                assert_eq!((d.width, d.height, d.encoder_fps), (96, 72, 5));
                 assert_eq!(d.safe, [4, 2, 88, 64], "the probe must open with the current receiver view");
                 Some(ProbeMap { declared: true, bound_card: None, boundary: false })
             }
@@ -4463,7 +4487,10 @@ mod tests {
             assert!(selection.borrow().first_idr_written.load(Ordering::Acquire));
             assert!(timeout(Duration::from_millis(100), f.car.read_u8()).await.is_err());
         } else if !early_show && !new_overlays {
-            assert!(timeout(Duration::from_millis(250), socket.read_u8()).await.is_err());
+            // A live 5 fps IC can legitimately deliver its next frame after 200 ms.
+            // Before showUI, the probe must still be the only frame.
+            let quiet_ms = if boundary || prompt_show { 100 } else { 250 };
+            assert!(timeout(Duration::from_millis(quiet_ms), socket.read_u8()).await.is_err());
         }
         if boundary {
             let mut header = [0; 128];
@@ -5298,6 +5325,25 @@ mod tests {
     }
 
     #[test]
+    fn carwith_display_rebind_has_one_bounded_window_and_respects_declared_rate() {
+        let start = tokio::time::Instant::now();
+        let lost = MapStatus { ready: false, card: 0, recovery: MapRecovery::CarWithDisplay, ..ready_map() };
+        let mut wait = MapRebindWait::default();
+        assert!(!wait.expired(start, lost));
+        assert!(!wait.expired(start + Duration::from_secs(12), ready_map()));
+        assert!(wait.until_live_frame());
+        assert!(!wait.expired(start + Duration::from_millis(19999), lost));
+        assert!(wait.expired(start + Duration::from_secs(20), lost));
+        for (id, limit, expected) in [(BMW_IC_UUID, 60, 5), (BMW_IC_UUID, 3, 3), (AUX, 60, 2)] {
+            let mut panel = display(111, id);
+            if let Value::Dict(fields) = &mut panel { fields.push((Value::str("maxFPS"), Value::int(limit))); }
+            let info = Value::dict(vec![("displays", Value::array(vec![display(110, MAIN), panel]))]);
+            let displays = Offer::AwaitingDisplays.resolve(&info, &accepted_alt_screen()).unwrap();
+            assert_eq!(displays[0].encoder_fps, expected);
+        }
+    }
+
+    #[test]
     fn service_recovery_deadlines_do_not_slide_or_extend_an_ordinary_rebind() {
         let start = tokio::time::Instant::now();
         let deadline = start + MAP_SERVICE_RECOVERY;
@@ -5512,6 +5558,8 @@ mod tests {
         static SCENE: AtomicU64 = AtomicU64::new(1);
         static ENCODERS: AtomicUsize = AtomicUsize::new(0);
         static WAITING: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        static CARWITH: AtomicBool = AtomicBool::new(false);
+        static LOST: tokio::sync::Notify = tokio::sync::Notify::const_new();
         static AUTHORIZED: AtomicBool = AtomicBool::new(true);
         struct ReusableMap(AtomicU64);
         impl MapSource for ReusableMap {
@@ -5542,6 +5590,7 @@ mod tests {
             }, || {
                 let card = CARD.load(Ordering::Acquire);
                 let recovery = if card != 0 { MapRecovery::None }
+                    else if CARWITH.load(Ordering::Acquire) { LOST.notify_one(); MapRecovery::CarWithDisplay }
                     else if AUTHORIZED.load(Ordering::Acquire) { MapRecovery::Binding }
                     else { WAITING.notify_one(); MapRecovery::Permission };
                 MapStatus { card, ready: card != 0, recovery, scene: SCENE.load(Ordering::Acquire), ..ready_map() }
@@ -5557,7 +5606,16 @@ mod tests {
         let (mut peer, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
         let (header, _) = read_instrument_packet(&mut peer).await;
         assert_eq!(header[4], 1);
-        for (nonce, (card, scene)) in [(1, 1), (2, 1), (2, 2), (3, 2), (4, 2)].into_iter().enumerate() {
+        for (nonce, (card, scene)) in [(1, 1), (2, 1), (2, 2), (3, 2), (4, 2), (5, 2)].into_iter().enumerate() {
+            if card == 5 {
+                CARWITH.store(true, Ordering::Release);
+                CARD.store(0, Ordering::Release);
+                timeout(Duration::from_secs(2), LOST.notified()).await.unwrap();
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(12)).await;
+                tokio::task::yield_now().await;
+                tokio::time::resume();
+            }
             if card == 4 {
                 // Start the 20s clock on the missing-source poll. Only the grant is
                 // ready at the boundary. The verified window arrives a tick later.
@@ -5590,6 +5648,9 @@ mod tests {
         }
         assert_eq!(ENCODERS.load(Ordering::Acquire), 1);
         assert!(timeout(Duration::from_millis(40), f.car.read_u8()).await.is_err());
+        // stopUI interrupts a second display loss before its 20s deadline.
+        CARD.store(0, Ordering::Release);
+        timeout(Duration::from_secs(2), LOST.notified()).await.unwrap();
         assert!(commands.handle("stopUI", &command(AUX, "")));
         let teardown = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
         assert_eq!(teardown.body, stream_body(AUX, None));
@@ -7389,7 +7450,23 @@ mod tests {
     #[tokio::test]
     async fn requested_cluster_setup_waits_for_a_frame_on_the_current_main_connection() {
         use crate::screen_resource::tests::{Fixture, read, reply};
-        use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}, time::timeout};
+        use tokio::{net::{TcpListener, TcpStream}, time::timeout};
+        // stopUI may outrun dispatch of the 400 reply. Only a cleanup for that
+        // exact previous SETUP is allowed before the new main sender writes.
+        async fn expect_no_setup(car: &mut TcpStream, previous: &crate::rtsp::RtspMessage) {
+            if timeout(Duration::from_millis(50), car.peek(&mut [0])).await.is_err() { return; }
+            let cleanup = read(car).await;
+            assert!(cleanup.first_line.starts_with("TEARDOWN "), "{}", cleanup.first_line);
+            let id = |msg: &crate::rtsp::RtspMessage| {
+                let body = bplist::parse(&msg.body).unwrap();
+                let stream = setup_stream::select(&body, 111, false).unwrap();
+                assert_eq!(stream.get("uuid").and_then(Value::as_str), Some(AUX));
+                stream.get("streamConnectionID").and_then(Value::as_int).unwrap()
+            };
+            assert_eq!(id(&cleanup), id(previous));
+            reply(car, &cleanup, 200, &[]).await;
+            assert!(timeout(Duration::from_millis(50), car.peek(&mut [0])).await.is_err());
+        }
         let mut f = Fixture::new(crate::modes::Modes::initial()).await;
         let display = Display { width:64, height:48, safe:[0,0,64,48], background:[0,0,64,48],
             view_areas:Vec::new(), initial_appearance:(None, None), uuid:AUX.into(), encoder_fps:2, initial_map:None, suggest_urls:Vec::new(), bmw_instrument:false };
@@ -7408,8 +7485,8 @@ mod tests {
         let (mut main, _peer) = main_sender(47).await;
         commands.handle("showUI", &request);
         main.send_video_annexb(&[0,0,1,0x41,9],1000).await.unwrap();
-        let mut byte = [0];
-        assert!(timeout(Duration::from_millis(50), f.car.read(&mut byte)).await.is_err());
+
+        assert!(timeout(Duration::from_millis(50), f.car.peek(&mut [0])).await.is_err());
         main.send_video_annexb(SAMPLE,2000).await.unwrap();
         commands.handle("forceKeyFrame", &request);
         let setup = read(&mut f.car).await;
@@ -7425,7 +7502,7 @@ mod tests {
         main.send_video_annexb(SAMPLE,3000).await.unwrap();
         commands.handle("stopUI", &request);
         commands.handle("showUI", &request);
-        assert!(timeout(Duration::from_millis(50), f.car.read(&mut byte)).await.is_err());
+        expect_no_setup(&mut f.car, &setup).await;
         replacement.send_video_annexb(SAMPLE,4000).await.unwrap();
         drop(main);
         commands.handle("forceKeyFrame", &request);
@@ -7439,7 +7516,7 @@ mod tests {
         paused.await.unwrap();
         commands.handle("stopUI", &request);
         commands.handle("showUI", &request);
-        assert!(timeout(Duration::from_millis(50), f.car.read(&mut byte)).await.is_err());
+        expect_no_setup(&mut f.car, &setup).await;
         drop(commands);
         worker.await.unwrap();
     }

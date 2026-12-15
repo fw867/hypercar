@@ -237,6 +237,16 @@ object SettingsStore {
         return io.github.hypercar.net.CarWifiApMemory.decode(p().getString(key, null))
     }
 
+    internal fun fullScanChannel(receiver: String, ssid: String): Int? {
+        val key = io.github.hypercar.net.CarWifiApMemory.key(receiver, ssid) ?: return null
+        return p().getInt("$key.full_scan_channel", 0).takeIf { it > 0 }
+    }
+
+    internal fun rememberFullScanChannel(receiver: String, ssid: String, channel: Int) {
+        val key = io.github.hypercar.net.CarWifiApMemory.key(receiver, ssid) ?: return
+        p().edit().putInt("$key.full_scan_channel", channel).apply()
+    }
+
     internal fun rememberCarHotspotAp(receiver: String, ssid: String, ap: io.github.hypercar.net.CarWifiApMemory.AccessPoint) {
         val key = io.github.hypercar.net.CarWifiApMemory.key(receiver, ssid) ?: return
         val previous = carHotspotAp(receiver, ssid)

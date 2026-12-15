@@ -171,18 +171,24 @@ object UpdateCenter {
 
     internal fun parseRelease(json: JSONObject): ReleaseInfo? {
         val tag = json.optString("tag_name")
+        val expected = releaseAsset(tag, 0, null) ?: return null
+        val apk = json.optJSONArray("assets")?.let { assets ->
+            (0 until assets.length()).asSequence().mapNotNull(assets::optJSONObject)
+                .firstOrNull { it.optString("name") == expected.apkUrl?.substringAfterLast('/') &&
+                    it.optString("browser_download_url") == expected.apkUrl }
+        }
+        return expected.copy(notes = json.optString("body").trim(), publishedAt = json.optString("published_at"),
+            apkUrl = apk?.let { expected.apkUrl }, apkSize = apk?.optLong("size") ?: 0L,
+            sha256 = apk?.optString("digest")?.takeIf { it.isNotBlank() && it != "null" }?.removePrefix("sha256:"))
+    }
+
+    internal fun releaseAsset(tag: String, size: Long, hash: String?): ReleaseInfo? {
         if (!tag.matches(Regex("""[vV]?\d+(\.\d+){1,4}"""))) return null
         val version = tag.trimStart('v', 'V')
         val base = "https://github.com/fw867/hypercar/releases"
         val name = "HyperCar-$version-release.apk"
         val url = "$base/download/$tag/$name"
-        val apk = json.optJSONArray("assets")?.let { assets ->
-            (0 until assets.length()).asSequence().mapNotNull(assets::optJSONObject)
-                .firstOrNull { it.optString("name") == name && it.optString("browser_download_url") == url }
-        }
-        return ReleaseInfo(tag, version, json.optString("body").trim(), "$base/tag/$tag",
-            apk?.let { url }, apk?.optLong("size") ?: 0L, json.optString("published_at"),
-            apk?.optString("digest")?.takeIf { it.isNotBlank() && it != "null" }?.removePrefix("sha256:"))
+        return ReleaseInfo(tag, version, "", "$base/tag/$tag", url, size, "", hash)
     }
 
     /**

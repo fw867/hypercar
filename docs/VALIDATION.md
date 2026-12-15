@@ -13,8 +13,8 @@
 | 奥迪 HCP3 | [#345](https://github.com/fw867/hypercar/issues/345) 的 A5L 在 MIB3 档案下完成 MFi 后未收到 `0x4301`。新档案尚待实车验证。 | 保持同一目标、配对和网络设置，断开后依次测试 1、2、3 档。核对 `HCP3: trial`、无主动 `0xEA00`、第 2 档起 RFCOMM 建立后无主动断开 HFP/A2DP。第 3 档遇到业务静默时检查 `fallback=flat` 和 `fallback=dual`，记录首次有效 `0x4301`、入网和画面结果。 |
 | 大众 MIB | 有单车音画和方向盘切歌成功反馈。CarLetter 接收端另有音频切换问题记录。 | 复测音源切换、长按、语音和恢复，按日志里的真实接收端区分样本。 |
 | 雪铁龙凡尔赛 C5 X | Marelli CARLINE_1 的日志记录 `0x5703` 凭据、控制邀请及 TCP 7000 投屏成功。 | 用新档案复测冷启动和蓝牙通话后恢复。见 [#122](https://github.com/fw867/hypercar/issues/122)。 |
-| 通用摩托车 / M2PRO | [#320](https://github.com/fw867/hypercar/issues/320) 仅已核实的 M2PRO 在车机初始持有主屏且接管、借用均为 Never 时预建 type 110。[#326](https://github.com/fw867/hypercar/issues/326) 本轮主屏 `forceKeyFrame` 与连接就绪后先发 `disableBluetooth`，正式归还后在原连接发 VideoConfig 和新 IDR。300 ms 内未归还则放行临时视频，已写出的交接命令不重发。归还早于首个关键帧请求时仍走首帧后交接。 | 实车对照 `pre-video handoff`、`disableBluetooth written`、`screen Untake` 和首帧的顺序、连接 ID 及画面。确认正常归还无 TEARDOWN 或第二次 SETUP，实际索回能停流，预建不授予触摸或仪表权限。记录蓝牙断开后画面是否持续、是否仍有 `peer_eof`。另见 [#115](https://github.com/fw867/hypercar/issues/115) 和 [#156](https://github.com/fw867/hypercar/issues/156)。 |
-| M2PRO 耳机 | CarWith 关闭 AirPlay 音频时，`M2PRO: headset system` 记录系统媒体音量、静音和播放状态。焦点归属未知时记为 `unknown`。仅本地回放时，`headset lane` 分 MEDIA 和 TTS 记录 PCM 出队和 AudioTrack 接受的样本数、峰值与 RMS dBFS。 | 对照原生输出与本地回放的听感。以系统路由和实际耳机为准，写入电平无法证明耳机端响度。 |
+| 通用摩托车 / M2PRO | [#320](https://github.com/fw867/hypercar/issues/320) 仅已核实的 M2PRO 在车机初始持有主屏且接管、借用均为 Never 时预建 type 110。[#326](https://github.com/fw867/hypercar/issues/326) 本轮主屏 `forceKeyFrame` 与连接就绪后先发 `disableBluetooth`，首次正式归还后替换预建连接，在新 type 110 发 VideoConfig 和实时 IDR。300 ms 内未归还则放行临时视频，已写出的交接命令不重发。归还早于首个关键帧请求时仍走首帧后交接。 | 实车对照 `pre-video handoff`、`disableBluetooth written`、`screen Untake` 和首帧的顺序、连接 ID 及画面。确认首次正式归还仅一次主屏 TEARDOWN 和一次新 SETUP，连接 ID 更新，CarWith 源及编码器保留，重复 requestUI 不再拆流，实际索回能停流，预建不授予触摸或仪表权限。记录蓝牙断开后画面是否持续、是否仍有 `peer_eof`。另见 [#115](https://github.com/fw867/hypercar/issues/115) 和 [#156](https://github.com/fw867/hypercar/issues/156)。 |
+| M2PRO 耳机 | CarWith 关闭 AirPlay 音频时，`M2PRO: headset system` 记录系统媒体音量、静音和播放状态。焦点归属未知时记为 `unknown`。仅本地回放时，`headset lane` 分 MEDIA 和 TTS 记录 PCM 出队和 AudioTrack 接受的样本数、峰值与 RMS dBFS。另记录最近 10 秒内非静音 20 ms 块的匹配数、最长连续重复时长及间隔，并采样播放头、提交帧数、估算积压、缓冲区大小与容量、欠载次数。重复片段可能来自音源自身。 | 对照原生输出与本地回放的听感。以系统路由和实际耳机为准，写入电平无法证明耳机端响度。 |
 | WinPlay / DiPlay | 桌面接收端已有音视频和触摸联调。DiPlay 验证了 2400×1080 HEVC 铺满、点击滑动，以及 `type101/default/Opus48k` 导航播报时音乐降低、播报后恢复。 | 高负载和断开重连，以及不同实体车机的等效表现待验证。 |
 
 车型配置见[车机档案](HEADUNIT-PROFILES.md)。宝马固件与线上样本见[宝马固件分析](BMW-FIRMWARE-ANALYSIS.md)。
@@ -41,6 +41,9 @@
 
 ## 主屏、主音频和 iAP2 协商
 
+- 无线 CarPlay Box 分两组验证。主屏 `take=100` 时核对启动顺序为单次 `modesChanged`、视频 SETUP、视频 TCP、RECORD 200、控制通道 HID。车机持有主屏且 `take=borrow=1000` 时，确认 RECORD 后等待真实归还，未授权不发视频 SETUP。归还后确认仅建立一条视频流，重复 requestUI 不重复初始化 HID。两组均核对主屏绑定的 UUID 0、1、2 各初始化一次，跳过电话键 3，并核对实际出画、触摸、方向盘切歌和首条事件通道 HID 日志。
+- 无线 CarPlay Box 初始主音频归盒子时，核对 MEDIA_INIT、全零 PCM、导航和语音均不申请主音频。播放音乐时第一次申请被拒后，连续有效音乐应在约 2 秒、再过 4 秒时最多重试两次。核对暂停、切歌、断线和车机 Take 使旧请求失效，车机索回后持续 PCM 不抢占，明确重新播放或归还时验证声音恢复。核对 RTSP 回执、归属变化和实际可听性。
+- 对照同一 RTSP、流 ID 和音频授权代次下的 `AUDIO-FEEDBACK`。观察 `sampleTime`、已写 RTP 和最近一次同步包的 `boxSyncRtp`、`boxSyncNtpNs`、`boxSyncSent`，同时记录反馈前后的主屏归属。同步包写入成功只证明本地发送，仍需确认车内能听到音乐。
 - 首配时让车机在 M2 返回临时错误 3、6、7，检查同一连接只重试一次。未指定等待时间时等 5 秒，指定 1 至 10 秒时按原值等候。真验签错误、畸形回复、已配对重连和取消中的会话不触发这次重试。
 - 主会话 SETUP 成功后普通 GET `/info` 返回空体或空字典，核对 800 ms 后同一连接仅补查一次。配对前探测和 BMW 首个带版本头的请求各自维持原时序。主屏归还后按同一 RTSP 会话和 `screenGrant` 对照首个 `firstMapped=true` 的触摸报告。
 - 让蓝牙 ACK 打开发送窗口的同时到达封面暂停、取消、退订或电源停订 `0xAE02`。核对旧数据未写出，已发送的包仍可正常确认。电话簿退订后立即重新订阅，上一轮查询晚返回时不覆盖新结果。

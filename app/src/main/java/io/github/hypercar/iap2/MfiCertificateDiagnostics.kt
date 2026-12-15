@@ -4,7 +4,7 @@ import java.io.ByteArrayInputStream
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 
-/** Structural hints only. No decoded bytes or certificate from this reader reach authentication. */
+/** Bounded DER framing. Only an exact, single certificate may enter the fallback parser. */
 internal class MfiCertificateDiagnostics(private val bytes: ByteArray) {
     private data class Element(val content: Int, val end: Int)
 
@@ -13,6 +13,26 @@ internal class MfiCertificateDiagnostics(private val bytes: ByteArray) {
     private val signedData = outer != null && outer.end - outer.content >= SIGNED_DATA.size &&
         outer.content <= bytes.size - SIGNED_DATA.size &&
         SIGNED_DATA.indices.all { bytes[outer.content + it] == SIGNED_DATA[it] }
+
+    // Only a complete certificate envelope can be included in a manual export.
+    // Never export a truncated frame, trailing data or an arbitrary parameter.
+    fun exportFormat(): String? {
+        val root = outer ?: return null
+        if (root.end != bytes.size) return null
+        return when {
+            signedData && singleCertificate(certificatesOnly = true) != null -> "PKCS7"
+            looksLikeCertificate(root) -> "CERTIFICATE"
+            else -> null
+        }
+    }
+
+    fun fallbackLeaf(): ByteArray? {
+        val root = outer ?: return null
+        if (root.end != bytes.size || bytes.size > 65535) return null
+        if (!signedData) return bytes.takeIf { looksLikeCertificate(root) }
+        val set = singleCertificate(certificatesOnly = true) ?: return null
+        return bytes.copyOfRange(set.content, set.end)
+    }
 
     fun fields(): String {
         val root = outer ?: return "certificateFormat=unknown derBytes=unknown derBoundary=invalid"
@@ -38,6 +58,92 @@ internal class MfiCertificateDiagnostics(private val bytes: ByteArray) {
         return "certificateFormat=$format derBytes=${root.end} derBoundary=$boundary$inner"
     }
 
+    // Fixed-depth inspection only. Never log names, serial values, keys or signature bytes.
+    fun structure(): String {
+        val set = if (signedData) singleCertificate() ?: return "derField=container" else null
+        val out = StringBuilder()
+        fun bad(name: String, offset: Int) = "derField=$name derOffset=$offset$out"
+        fun size(name: String, item: Element) {
+            out.append(" ").append(name).append("Bytes=").append(item.end - item.content)
+        }
+        val offset = set?.content ?: 0
+        val cert = element(offset, 0x30, set?.end ?: bytes.size) ?: return bad("certificate", offset)
+        val tbs = element(cert.content, 0x30, cert.end) ?: return bad("tbs", cert.content)
+        size("tbs", tbs)
+        val start = element(tbs.content, 0xa0, tbs.end)?.end ?: tbs.content
+        val serial = element(start, 2, tbs.end) ?: return bad("serial", start)
+        size("serial", serial)
+        if (serial.content == serial.end) return bad("serial", start)
+        out.append(" serialNegative=").append(bytes[serial.content] < 0)
+        val alg = element(serial.end, 0x30, tbs.end) ?: return bad("tbsAlgorithm", serial.end)
+        val issuer = element(alg.end, 0x30, tbs.end) ?: return bad("issuer", alg.end)
+        val validity = element(issuer.end, 0x30, tbs.end) ?: return bad("validity", issuer.end)
+        var pos = validity.content
+        for (name in listOf("notBefore", "notAfter")) {
+            val time = element(pos, 23, validity.end) ?: element(pos, 24, validity.end) ?: return bad(name, pos)
+            size(name, time)
+            pos = time.end
+        }
+        if (pos != validity.end) return bad("validity", pos)
+        val subject = element(validity.end, 0x30, tbs.end) ?: return bad("subject", validity.end)
+        val spki = element(subject.end, 0x30, tbs.end) ?: return bad("spki", subject.end)
+        val keyAlg = element(spki.content, 0x30, spki.end) ?: return bad("keyAlgorithm", spki.content)
+        val key = element(keyAlg.end, 3, spki.end) ?: return bad("publicKey", keyAlg.end)
+        if (key.end != spki.end || key.content == key.end || bytes[key.content].toInt() != 0)
+            return bad("publicKey", keyAlg.end)
+        size("publicKey", key)
+        pos = spki.end
+        for (tag in listOf(0x81, 0x82)) pos = element(pos, tag, tbs.end)?.end ?: pos
+        if (pos < tbs.end) {
+            val wrapper = element(pos, 0xa3, tbs.end) ?: return bad("extensions", pos)
+            val list = element(wrapper.content, 0x30, wrapper.end) ?: return bad("extensions", wrapper.content)
+            if (wrapper.end != tbs.end || list.end != wrapper.end) return bad("extensions", pos)
+            pos = list.content
+            var count = 0
+            while (pos < list.end) {
+                val ext = element(pos, 0x30, list.end) ?: return bad("extension$count", pos)
+                val oid = element(ext.content, 6, ext.end) ?: return bad("extensionOid$count", ext.content)
+                val value = element(oid.end, 1, ext.end)?.end ?: oid.end
+                if (element(value, 4, ext.end)?.end != ext.end) return bad("extensionValue$count", value)
+                pos = ext.end
+                count++
+            }
+            out.append(" extensions=").append(count)
+        }
+        val outerAlg = element(tbs.end, 0x30, cert.end) ?: return bad("signatureAlgorithm", tbs.end)
+        if (!bytes.copyOfRange(serial.end, alg.end).contentEquals(bytes.copyOfRange(tbs.end, outerAlg.end)))
+            return bad("algorithmMismatch", tbs.end)
+        val signature = element(outerAlg.end, 3, cert.end) ?: return bad("signature", outerAlg.end)
+        if (signature.end != cert.end || signature.content >= signature.end || bytes[signature.content].toInt() != 0)
+            return bad("signature", outerAlg.end)
+        size("bitString", signature)
+        val oid = element(outerAlg.content, 6, outerAlg.end) ?: return bad("signatureOid", outerAlg.content)
+        if (oid.end - oid.content == ECDSA_SHA256.size &&
+            ECDSA_SHA256.indices.all { bytes[oid.content + it] == ECDSA_SHA256[it] }) {
+            val pair = element(signature.content + 1, 0x30, signature.end)
+                ?: return bad("ecdsaPair", signature.content + 1)
+            if (pair.end != signature.end) return bad("ecdsaTail", pair.end)
+            pos = pair.content
+            for (name in listOf("ecdsaR", "ecdsaS")) {
+                val integer = element(pos, 2, pair.end) ?: return bad(name, pos)
+                if (integer.content == integer.end) return bad(name, pos)
+                size(name, integer)
+                val first = bytes[integer.content].toInt()
+                val padding = when {
+                    first < 0 -> "missing"
+                    first != 0 -> "none"
+                    integer.content + 1 == integer.end -> "zero"
+                    bytes[integer.content + 1] < 0 -> "required"
+                    else -> "extra"
+                }
+                out.append(" ").append(name).append("Padding=").append(padding)
+                pos = integer.end
+            }
+            if (pos != pair.end) return bad("ecdsaTail", pos)
+        }
+        return "derField=framed$out"
+    }
+
     private fun looksLikeCertificate(root: Element): Boolean {
         val tbs = element(root.content, 0x30, root.end) ?: return false
         val algorithm = element(tbs.end, 0x30, root.end) ?: return false
@@ -60,7 +166,7 @@ internal class MfiCertificateDiagnostics(private val bytes: ByteArray) {
     }
 
     // ContentInfo -> [0] SignedData -> certificates [0] IMPLICIT. Don't scan for arbitrary embedded DER.
-    private fun singleCertificate(): Element? {
+    private fun singleCertificate(certificatesOnly: Boolean = false): Element? {
         val root = outer ?: return null
         if (!signedData || root.end > bytes.size) return null
         val wrapper = element(root.content + SIGNED_DATA.size, 0xa0, root.end) ?: return null
@@ -71,6 +177,18 @@ internal class MfiCertificateDiagnostics(private val bytes: ByteArray) {
         val content = element(digests.end, 0x30, data.end) ?: return null
         val certs = element(content.end, 0xa0, data.end) ?: return null
         val cert = element(certs.content, 0x30, certs.end) ?: return null
+        if (certificatesOnly) {
+            if (version.end != version.content + 1 || bytes[version.content].toInt() != 1 ||
+                content.end - content.content != DATA.size ||
+                !DATA.indices.all { bytes[content.content + it] == DATA[it] }) return null
+            // Do not attach encapsulated messages, CRLs or signer information.
+            val oid = element(content.content, 0x06, content.end) ?: return null
+            if (oid.end != content.end || digests.content != digests.end) return null
+            val crls = element(certs.end, 0xa1, data.end)
+            if (crls != null && crls.content != crls.end) return null
+            val signers = element(crls?.end ?: certs.end, 0x31, data.end) ?: return null
+            if (signers.content != signers.end || signers.end != data.end) return null
+        }
         return certs.takeIf { cert.end == it.end }
     }
 
@@ -91,7 +209,9 @@ internal class MfiCertificateDiagnostics(private val bytes: ByteArray) {
     }
 
     private companion object {
+        val ECDSA_SHA256 = byteArrayOf(0x2a, 0x86.toByte(), 0x48, 0xce.toByte(), 0x3d, 4, 3, 2)
         // id-signedData 1.2.840.113549.1.7.2
         val SIGNED_DATA = byteArrayOf(6, 9, 0x2a, 0x86.toByte(), 0x48, 0x86.toByte(), 0xf7.toByte(), 13, 1, 7, 2)
+        val DATA = SIGNED_DATA.copyOf().apply { this[lastIndex] = 1 }
     }
 }

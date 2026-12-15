@@ -10,6 +10,20 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WifiApRetryTest {
+    @Test fun learnedScanSkipsOnlyChannelHintAndKeepsExplicitOrSuccessfulAp() = runTest {
+        val ap = CarWifiApMemory.AccessPoint("14:61:02:00:00:01", 5785)
+        suspend fun first(bmw: Boolean = true, learned: Boolean = true,
+                          saved: CarWifiApMemory.AccessPoint? = null, advertised: String? = null) =
+            WifiApRetry.join(null, 60_000, { true }, { false }, protocolFrequency = 5785,
+                preferSuccessfulAp = bmw, successfulAp = saved, advertisedBssid = advertised,
+                preferFullScan = learned) { target, _ -> target }!!
+        assertNull(first().frequency)
+        assertEquals(5785, first(learned = false).frequency)
+        assertEquals(5785, first(bmw = false).frequency)
+        assertEquals(ap.bssid, first(saved = ap).bssid)
+        assertEquals(ap.bssid, first(advertised = ap.bssid).bssid)
+    }
+
     @Test fun volkswagenMatchingChannelLeavesTimeForAnUnrestrictedRetry() = runTest {
         val hint = WifiApHint(history.bssid, 5765, 26.738)
         val now = { testScheduler.currentTime }

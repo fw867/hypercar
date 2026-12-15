@@ -697,6 +697,12 @@ impl AudioOut {
         self.rtp_position = Some((Arc::default(), ownership.subscribe()));
     }
 
+    pub(crate) fn trace_box_sync(&self) {
+        if let Some((position, _)) = &self.rtp_position {
+            position.box_sync.get_or_init(Default::default);
+        }
+    }
+
     pub(crate) fn enable_nbt_media_resume(&mut self) {
         self.nbt_synced_generation = self.rtp_ownership().map(|state| {
             if !state.owned && state.lost_at.is_some() { state.losses.wrapping_sub(1) } else { state.losses }
@@ -1844,6 +1850,12 @@ impl AudioOut {
             result
         } else { write() };
         drop(owner);
+        if let (Some((position, _)), Some(generation)) = (&self.rtp_position, rtp_generation) {
+            if let Some(mut slot) = position.box_sync.get().and_then(|sync| sync.try_lock()) {
+                *slot = Some(crate::audio_diagnostics::BoxSync { generation, rtp: rtp_ts, ntp_ns: ntp_nanos,
+                    sent: result.as_ref().is_ok_and(|n| *n == packet.len()) });
+            }
+        }
         if let Some(d4) = &mut self.d4 { d4.written(&result, packet.len()); }
         if let (Some(trace), Some(generation)) = (&mut self.resume_trace, generation) {
             trace.observe_unborrow(generation, true);

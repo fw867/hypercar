@@ -116,7 +116,7 @@ fun StatusHeroCard(
     val accent = when (link) {
         is LinkState.Connected -> MintGreen
         is LinkState.Failed -> CoralError
-        is LinkState.Negotiating -> ElectricCyan
+        is LinkState.Negotiating -> if (link.mfiRejected) CoralError else ElectricCyan
         is LinkState.Stopping -> AmberWarning
         is LinkState.Idle -> ElectricCyan
     }
@@ -255,7 +255,10 @@ private fun HeroHeadlineText(
 
             }
 
-            is LinkState.Negotiating -> {
+            is LinkState.Negotiating -> if (link.mfiRejected) {
+                Text(stringResource(R.string.phone_mfi_failed), style = MaterialTheme.typography.titleLarge, color = CoralError)
+                Text(stringResource(R.string.phone_mfi_retry_hint), style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
+            } else {
                 Text(
                     text = stringResource(R.string.phone_negotiating_connection),
                     style = MaterialTheme.typography.titleLarge,
@@ -354,7 +357,7 @@ private fun HeroGlyph(link: LinkState, badgeKey: String, profileLabel: String) {
     ) {
         when (link) {
             is LinkState.Idle -> IdleGlyph(badgeKey, profileLabel)
-            is LinkState.Negotiating -> ArcGlyph(
+            is LinkState.Negotiating -> if (link.mfiRejected) FailedGlyph() else ArcGlyph(
                 colors = listOf(ElectricCyan, NebulaViolet, ElectricCyan),
                 centerIcon = Icons.Rounded.Bluetooth,
                 centerTint = ElectricCyan,

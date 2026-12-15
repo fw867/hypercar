@@ -42,7 +42,7 @@ class WifiJoiner(
     /** 入网结果。 */
     sealed interface JoinResult {
         /** 已连上并拿到 [network] 句柄（尚未绑进程，调用 [bindProcess] 后 socket/mDNS 才走它）。 */
-        data class Joined(val network: Network) : JoinResult
+        data class Joined(val network: Network, val recoveredByFullScan: Boolean = false) : JoinResult
 
         /** 失败（connect-network 被拒 / 轮询超时 / requestNetwork 未回调）。 */
         data object Failed : JoinResult
@@ -118,6 +118,7 @@ class WifiJoiner(
         mayStartRequest: suspend () -> Boolean = { true },
         preferSuccessfulAp: Boolean = false,
         retryMissingAp: Boolean = false,
+        preferFullScan: Boolean = false,
         successfulAp: CarWifiApMemory.AccessPoint? = null,
         joinWaitMs: Long = SPECIFIER_WAIT_MS,
         channelCurrent: () -> Boolean = { true },
@@ -202,6 +203,7 @@ class WifiJoiner(
         requestIdentity = CarWifiRequestIdentity(ssid, psk, securityType, announcedAp)
         val admission = WifiApRetry.Admission({ maySubmitRequest() && credentialsCurrent() }, guardEverySubmission, submitRequest)
         val protocolFrequency = declaredFrequency.takeIf { android.os.Build.VERSION.SDK_INT >= 34 }
+        var channelSubmitted = false
         var firstAttempt = true
         var usedHint = false
         val retryTraces = mutableListOf<WifiJoinDiagnostics>()
@@ -217,7 +219,10 @@ class WifiJoiner(
                 now = SystemClock::uptimeMillis, mayStartRequest = mayStartRequest, preferSuccessfulAp = preferSuccessfulAp,
                 successfulAp = directed, declaredFrequency = if (preferSuccessfulAp) declaredFrequency else protocolFrequency,
                 fullScanFailure = fullScanFailure, associationInProgress = associationInProgress,
-                advertisedBssid = announcedAp) { target, budget ->
+                advertisedBssid = announcedAp, preferFullScan = preferFullScan) { target, budget ->
+                var fullScanSubmitted = false
+                if (firstAttempt && preferFullScan && target.bssid == null && target.frequency == null)
+                    diagnose("full_scan_first=1 reason=previous_channel_failure")
                 val allowShellSelection = !budget.repeatedFullScan && (firstAttempt || !preferSuccessfulAp)
                 val submit: (() -> Unit) -> Boolean = when {
                     budget.repeatedFullScan -> { request ->
@@ -244,13 +249,20 @@ class WifiJoiner(
                     val unavailable = if (guardEverySubmission && onRequestSubmitted != null)
                         association.watchUnavailable() else null
                     request()
+                    if (target.bssid == null && protocolFrequency != null) {
+                        if (target.frequency == protocolFrequency) channelSubmitted = true
+                        else if (target.frequency == null) fullScanSubmitted = true
+                    }
                     onRequestSubmitted?.invoke(target.bssid, target.frequency.takeIf { android.os.Build.VERSION.SDK_INT >= 34 }, unavailable)
                 } }
-                joinViaSpecifier(ssid, psk, security, target, verifiedFallback, credentialsCurrent, submitWithAp, budget,
+                val joined = joinViaSpecifier(ssid, psk, security, target, verifiedFallback, credentialsCurrent, submitWithAp, budget,
                     preferSuccessfulAp, captureAp = preferSuccessfulAp || onRequestSubmitted != null,
                     allowShellSelection, channelCurrent, associationInProgress,
                     fallbackDecision, fullScanFailure.takeIf { !budget.repeatedFullScan && target.bssid == null && target.frequency == null },
                     { retryTraces.add(it) }) as? JoinResult.Joined
+                if (joined != null && preferSuccessfulAp && channelSubmitted && fullScanSubmitted &&
+                    ownsLiveRequest(joined.network) && channelCurrent() && credentialsCurrent())
+                    joined.copy(recoveredByFullScan = true) else joined
             } ?: run {
                 // A reason can arrive after the short diagnostic grace and still veto fallback.
                 // Only consult gates for current credentials and the current channel hint.

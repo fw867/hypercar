@@ -130,11 +130,12 @@ internal class LegacyWifiAirplayFallback<N : Any> {
     companion object {
         /** Require the actual CarPlay service and a host supplied by the verified hotspot's link properties. */
         fun endpoint(credentials: CarPlayEndpoint, service: AirplayServiceProbe.Endpoint,
-                     hotspotHosts: Set<String>): CarPlayEndpoint? {
+                     hotspotHosts: Set<String>, allowDirectResponder: Boolean = false): CarPlayEndpoint? {
             if (service.port !in 1..65535 ||
                 !service.instance.trimEnd('.').equals("carplay._airplay._tcp.local", ignoreCase = true)) return null
             val hosts = service.addresses.filter { address ->
-                hotspotHosts.any { EndpointScope.sameAddressOnNetwork(it, address) }
+                if (hotspotHosts.isEmpty()) allowDirectResponder && service.directResponder == address
+                else hotspotHosts.any { EndpointScope.sameAddressOnNetwork(it, address) }
             }.distinctBy(EndpointScope::addressKey)
             if (hosts.isEmpty()) return null
             return boundEndpoint(credentials, service.port, hosts)

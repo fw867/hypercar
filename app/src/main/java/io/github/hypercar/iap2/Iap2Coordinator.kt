@@ -183,6 +183,7 @@ class Iap2Coordinator(
     private val captureRfcommStamp: (Long) -> RfcommStamp = { RfcommStamp(0L, it) },
     private val carSelectionProvider: (() -> RfcommCarSelection?)? = null,
     private val wifiCredentialHistory: () -> Iap2WifiCredentialHistory = { Iap2WifiCredentialHistory() },
+    private val onMfiResult: (Long, Boolean, () -> Boolean) -> Unit = { _, _, _ -> },
 ) {
 
     private val appContext = context.applicationContext
@@ -293,6 +294,7 @@ class Iap2Coordinator(
                     captureRfcommStamp = captureRfcommStamp,
                     carSelectionProvider = carSelectionProvider,
                     wifiCredentialHistory = wifiCredentialHistory,
+                    onMfiResult = onMfiResult,
                     onSessionEnded = { reason -> log("IAP2: 会话结束（$reason），继续监听/出站等待重连") },
                 )
             bluetooth = bt

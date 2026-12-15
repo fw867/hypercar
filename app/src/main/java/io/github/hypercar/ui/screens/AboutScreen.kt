@@ -4,6 +4,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.R
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
@@ -56,6 +58,11 @@ import io.github.hypercar.ui.theme.TextSecondary
 import io.github.hypercar.update.UpdateCenter
 import io.github.hypercar.update.UpdateUiState
 import io.github.hypercar.update.UpdateInstaller
+import io.github.hypercar.update.InstallState
+import io.github.hypercar.update.UpdateDownloadService
+import io.github.hypercar.ui.openUpdateBrowser
+
+internal const val SUPPORT_EMAIL = "fw867@163.com"
 
 /**
  * 「关于」页（独立 Tab，位于诊断之后）：版本信息、作者、仓库、以及更新检查。
@@ -136,6 +143,15 @@ fun AboutScreen(modifier: Modifier = Modifier) {
             SectionLabel(text = stringResource(R.string.phone_about))
             GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
                 InfoRow(label = stringResource(R.string.phone_author), value = "fw867")
+                InfoRow(label = stringResource(R.string.phone_email), value = SUPPORT_EMAIL) {
+                    try {
+                        context.startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:$SUPPORT_EMAIL")))
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        context.getSystemService(ClipboardManager::class.java)
+                            .setPrimaryClip(ClipData.newPlainText("Email", SUPPORT_EMAIL))
+                        Toast.makeText(context, R.string.phone_email_copied, Toast.LENGTH_SHORT).show()
+                    }
+                }
                 InfoRow(
                     label = stringResource(R.string.phone_source_repository),
                     value = "github.com/fw867/hypercar",
@@ -149,7 +165,14 @@ fun AboutScreen(modifier: Modifier = Modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             SectionLabel(text = stringResource(R.string.phone_updates))
             GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
-                when (val s = state) {
+                val install by UpdateInstaller.state.collectAsStateWithLifecycle()
+                val downloading = install as? InstallState.Downloading
+                if (downloading != null) {
+                    Text(stringResource(if (downloading.waiting) R.string.phone_update_waiting
+                        else R.string.phone_update_progress, downloading.percent), color = TextSecondary)
+                    CapsuleButton(text = stringResource(R.string.phone_cancel),
+                        onClick = { UpdateDownloadService.cancel(context, downloading) }, filled = false)
+                } else when (val s = state) {
                     is UpdateUiState.Available -> {
                         Text(
                             text = stringResource(R.string.phone_update_available_versions, s.info.version, UpdateCenter.currentVersion),
@@ -177,6 +200,12 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                             filled = true,
                             containerColor = MintGreen,
                         )
+                        if (s.info.apkUrl != null) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            CapsuleButton(text = stringResource(R.string.phone_update_browser),
+                                onClick = { openUpdateBrowser(context, s.info) },
+                                modifier = Modifier.fillMaxWidth(), filled = false)
+                        }
                     }
 
                     is UpdateUiState.UpToDate -> Text(

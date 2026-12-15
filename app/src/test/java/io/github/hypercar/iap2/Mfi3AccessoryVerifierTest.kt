@@ -12,6 +12,45 @@ import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 
 class Mfi3AccessoryVerifierTest {
+    private fun fallback(bytes: ByteArray) = Mfi3AccessoryVerifier.verifiedKey(bytes) { _, _ ->
+        throw java.security.cert.CertificateException("platform rejected")
+    }
+
+    @Test fun fallbackStillChecksApplePathAndChallenge() {
+        val envelope = mfi3SignedDataFixture()
+        val raw = envelope.copyOfRange(45, 603)
+        for (data in listOf(envelope, raw, mfi3SignedDataFixture(true),
+                javaClass.getResourceAsStream("/io/github/hypercar/iap2/mfi2-leaf.der")!!.readBytes())) {
+            val key = fallback(data)
+            assertTrue(Mfi3AccessoryVerifier.verifiedKey(data).encoded.contentEquals(key.encoded))
+            val challenge = ByteArray(Mfi3AccessoryVerifier.challengeSize(key))
+            val mismatch = ByteArray(Mfi3AccessoryVerifier.signatureSize(key)!!) { 1 }
+            val rejection = assertThrows(IOException::class.java) {
+                Mfi3AccessoryVerifier.verifyDigest(key, challenge, mismatch)
+            }
+            val fields = Mfi3AccessoryVerifier.failureFields(rejection, "challenge_signature")
+            assertTrue(fields, "reason=mismatch" in fields)
+        }
+        val bad = envelope.copyOf().apply { this[602] = (this[602].toInt() xor 1).toByte() }
+        val failure = assertThrows(IOException::class.java) { fallback(bad) }
+        val fields = Mfi3AccessoryVerifier.failureFields(failure, "unknown")
+        assertTrue(fields, "stage=certificate_chain" in fields && "parser=bc" in fields)
+    }
+
+    @Test fun fallbackNeedsExactContainerAndDoesNotRetryPolicyFailures() {
+        val data = mfi3SignedDataFixture()
+        for (bad in listOf(data + 0, data.copyOf(606), data.copyOf().apply { this[40] = 2 },
+                data.copyOf().apply { this[49] = 0 })) {
+            assertThrows(IOException::class.java) { fallback(bad) }
+        }
+        assertThrows(IOException::class.java) { Mfi3AccessoryVerifier.verifiedKey(data) { _, _ -> emptyList() } }
+        val broken = MfiCertificateDiagnostics(data.copyOf().apply { this[49] = 0 }).structure()
+        assertEquals("derField=tbs derOffset=49", broken)
+        val summary = MfiCertificateDiagnostics(data).structure()
+        assertTrue(summary, "ecdsaRPadding=" in summary && "ecdsaSPadding=" in summary)
+        assertTrue(summary, "derField=framed" in summary && "serialBytes=" in summary && "extensions=" in summary)
+    }
+
     @Test fun singleCertificateSignedDataUsesTheSameVerifiedKeyAndRejectsATamperedLeaf() {
         val envelope = mfi3SignedDataFixture()
         val leaf = javaClass.getResourceAsStream("/io/github/hypercar/iap2/mfi3-leaf.der")!!.use { it.readBytes() }

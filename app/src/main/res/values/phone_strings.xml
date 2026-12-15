@@ -100,6 +100,8 @@
     <string name="phone_auto_connect_pause_remaining">"Resumes in about %1$s min. You can still connect manually."</string>
     <string name="phone_automatic_listening_hint">"Listening for the head unit. You can also connect manually."</string>
     <string name="phone_manual_connection_hint">"Automatic listening is off. You can still connect manually."</string>
+    <string name="phone_mfi_failed">MFi authentication failed</string>
+    <string name="phone_mfi_retry_hint">Waiting for the head unit to retry. If this persists, export a log from Diagnostics.</string>
     <string name="phone_negotiating_connection">"Negotiating connection"</string>
     <string name="phone_connection_failed">"Connection failed"</string>
     <string name="phone_recoverable_connection_hint">"HyperCar will retry automatically. You can also reconnect below."</string>
@@ -130,7 +132,9 @@
     <string name="phone_update_source">"Update source"</string>
     <string name="phone_updates">"Updates"</string>
     <string name="phone_update_available_versions">"Version %1$s available (installed: %2$s)"</string>
-    <string name="phone_download_update">"Download update"</string>
+    <string name="phone_download_update">"Download in background"</string>
+    <string name="phone_update_browser">"Download in browser"</string>
+    <string name="phone_update_no_browser">"No browser available."</string>
     <string name="phone_open_release_page">"Open release page"</string>
     <string name="phone_up_to_date">"Up to date (%1$s)"</string>
     <string name="phone_update_check_failed">"Update check failed: %1$s"</string>
@@ -138,6 +142,7 @@
     <string name="phone_update_source_hint">"Check GitHub Releases for signed updates and download them here."</string>
     <string name="phone_update_on_start">"Check for updates on startup"</string>
     <string name="phone_update_on_start_hint">"Show one reminder per version. You can always check manually in About."</string>
+    <string name="phone_update_waiting">"Download interrupted at %1$d%% · Retrying automatically"</string>
     <string name="phone_update_progress">"Downloading update %1$d%%"</string>
     <string name="phone_update_invalid">"The APK did not pass verification. Download it again."</string>
     <string name="phone_update_download_failed">"Download failed. Check your connection and available storage, then try again."</string>
@@ -162,6 +167,12 @@
     <string name="phone_pause_recording">"Pause recording"</string>
     <string name="phone_resume_recording">"Resume recording"</string>
     <string name="phone_copy">"Copy"</string>
+    <string name="phone_export_cert_title">"Include failed MFi certificates?"</string>
+    <string name="phone_email">"Email"</string>
+    <string name="phone_email_copied">"No email app found. Email address copied."</string>
+    <string name="phone_export_cert_hint">"Rejected accessory certificates in this session: %1$d. Certificates may contain unique device identifiers. Please email the exported TXT file as an attachment to %2$s instead of posting it publicly."</string>
+    <string name="phone_export_cert_include">"Include certificates"</string>
+    <string name="phone_export_cert_skip">"Logs only"</string>
     <string name="phone_export">"Export"</string>
     <string name="phone_clear_log">"Clear"</string>
     <string name="phone_feedback">"Feedback"</string>

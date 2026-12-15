@@ -8,6 +8,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class KnownWifiWaitCopyTest {
+    @Test fun manualMacUnknownIsNotAMismatchAndMatchesClearTheHint() {
+        val manual = io.github.hypercar.settings.PhoneMacSource.EXPLICIT
+        val unknown = requireNotNull(KnownWifiWaitCopy.identityHint(manual, "unavailable"))
+        val mismatch = requireNotNull(KnownWifiWaitCopy.identityHint(manual, "mismatch"))
+        assertFalse(unknown.contains("不一致"))
+        assertTrue(mismatch.contains("不一致"))
+        assertTrue(KnownWifiWaitCopy.isIdentityHint(unknown))
+        assertNull(KnownWifiWaitCopy.identityHint(manual, "match"))
+        assertNull(KnownWifiWaitCopy.identityHint(io.github.hypercar.settings.PhoneMacSource.HISTORY, "unavailable"))
+    }
+
     @Test fun id6AclAloneDoesNotClaimCarPlayReconnection() {
         val waiting = "车机已回连，等待 CarPlay 邀请"
         val id6 = HeadUnitProfiles.BMW_ID6.id

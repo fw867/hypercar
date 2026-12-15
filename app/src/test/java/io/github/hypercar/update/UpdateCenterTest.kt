@@ -3,6 +3,7 @@ package io.github.hypercar.update
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
@@ -16,6 +17,7 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.ProtocolException
 import java.net.URL
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
@@ -31,6 +33,195 @@ class UpdateCenterTest {
     private val release = JSONObject().put("tag_name", tag)
         .put("assets", JSONArray().put(JSONObject().put("name", "debug.apk")).put(asset))
     private val info = checkNotNull(UpdateCenter.parseRelease(release))
+
+    @Test fun backgroundTransferHasOneCancelActionPerAttemptAndRejectsDuplicateStarts() {
+        val first = InstallState.Downloading(info)
+        assertTrue(UpdateInstaller.canStart(null, info))
+        assertFalse(UpdateInstaller.canStart(first, info))
+        assertFalse(UpdateInstaller.canStart(null, info.copy(apkUrl = null)))
+        assertEquals(first.cancelAction, first.copy(percent = 90).cancelAction)
+        assertTrue(UpdateInstaller.canStart(InstallState.Failed(info, false), info))
+        assertFalse(first.cancelAction == InstallState.Downloading(info).cancelAction)
+    }
+
+    @Test fun coldNotificationReconstructsOfficialAssetOnly() {
+        assertEquals(info, UpdateCenter.releaseAsset(tag, 3, hash))
+        assertNull(UpdateCenter.releaseAsset("../other.apk", 3, hash))
+    }
+
+    private class Response(
+        url: String, val code: Int, val data: String,
+        val range: String? = null, val etag: String? = "\"v1\"",
+        val bodyFailure: ProtocolException? = null,
+    ) : HttpURLConnection(URL(url)) {
+        override fun connect() = Unit
+        override fun usingProxy() = false
+        override fun disconnect() = Unit
+        override fun getResponseCode() = code
+        override fun getInputStream(): InputStream = object : java.io.FilterInputStream(data.byteInputStream()) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                val count = super.read(b, off, len)
+                if (count < 0 && bodyFailure != null) throw bodyFailure
+                return count
+            }
+        }
+        override fun getHeaderField(name: String) = when (name) {
+            "ETag" -> etag
+            "Content-Range" -> range
+            else -> null
+        }
+    }
+
+    private suspend fun download(vararg responses: Response, release: ReleaseInfo = info): List<Int> {
+        val dir = Files.createTempDirectory("update-interrupted").toFile()
+        val progress = mutableListOf<Int>()
+        var attempts = 0
+        try {
+            val apk = UpdateInstaller.fetch(dir, release, { responses[attempts++] },
+                { it.readText() == "abc" }) { progress.add(it) }
+            assertEquals(responses.size, attempts)
+            assertEquals("abc", apk.readText())
+            assertEquals(listOf(apk), dir.listFiles()?.toList())
+            return progress
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun retriesResumeFromWrittenBytesAndReportCumulativeProgress() = runTest {
+        val second = Response(url, 206, "b", "bytes 1-2/3")
+        val third = Response(url, 206, "c", "bytes 2-2/3")
+        assertEquals(listOf(33, 66, 100), download(Response(url, 200, "a"), second, third))
+        assertEquals("bytes=1-", second.getRequestProperty("Range"))
+        assertEquals("bytes=2-", third.getRequestProperty("Range"))
+        assertEquals("\"v1\"", third.getRequestProperty("If-Range"))
+    }
+
+    @Test fun androidPrematureEofResumesFullAndPartialResponsesOnly() = runTest {
+        val first = Response(url, 200, "a", bodyFailure = ProtocolException("unexpected end of stream"))
+        val second = Response(url, 206, "b", "bytes 1-2/3", bodyFailure = ProtocolException("unexpected end of stream"))
+        val third = Response(url, 206, "c", "bytes 2-2/3")
+        assertEquals(listOf(33, 66, 100), download(first, second, third))
+        assertEquals("bytes=1-", second.getRequestProperty("Range"))
+        assertEquals("bytes=2-", third.getRequestProperty("Range"))
+        assertEquals("\"v1\"", third.getRequestProperty("If-Range"))
+        val invalid = ProtocolException("invalid chunk size")
+        val error = runCatching { download(Response(url, 200, "a", bodyFailure = invalid)) }.exceptionOrNull()
+        assertTrue(error is ProtocolException)
+        assertEquals(invalid.message, error?.message)
+    }
+
+    @Test fun ignoredRangeOverwritesOldBytesAndTransientErrorsPreserveThem() = runTest {
+        val full = Response(url, 200, "abc")
+        download(Response(url, 200, "xx"), Response(url, 503, ""), full)
+        assertEquals("bytes=2-", full.getRequestProperty("Range"))
+    }
+
+    @Test fun inconsistentRangesAndChangedFilesFallBackToFreshRequest() = runTest {
+        for (bad in listOf(Response(url, 416, ""), Response(url, 206, "c", "bytes 1-2/3"),
+            Response(url, 206, "c", "bytes 2-2/4"), Response(url, 206, "c", "bytes 2-2/3", "\"v2\""))) {
+            val full = Response(url, 200, "abc")
+            download(Response(url, 200, "ab"), bad, full)
+            assertNull(full.getRequestProperty("Range"))
+            assertNull(full.getRequestProperty("If-Range"))
+        }
+    }
+
+    @Test fun noStrongValidatorOrDigestForcesFullDownload() = runTest {
+        val full = Response(url, 200, "abc")
+        download(Response(url, 200, "a", etag = "W/\"weak\""), full, release = info.copy(sha256 = null))
+        assertNull(full.getRequestProperty("Range"))
+    }
+
+    @Test fun resumedFileMustPassTheWholeDigest() = runTest {
+        val failure = runCatching {
+            download(Response(url, 200, "ab"), Response(url, 206, "c", "bytes 2-2/3"),
+                release = info.copy(sha256 = "0".repeat(64)))
+        }.exceptionOrNull()
+        assertEquals("InvalidApk", failure?.javaClass?.simpleName)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun prolongedOutageRetainsOffsetAndCapsDelayWithoutCappingAttempts() = runTest {
+        val dir = Files.createTempDirectory("update-backoff").toFile()
+        val attempts = mutableListOf<Long>()
+        val waiting = mutableListOf<Int>()
+        val resumed = Response(url, 206, "bc", "bytes 1-2/3")
+        try {
+            val apk = UpdateInstaller.fetch(dir, info, open = {
+                attempts.add(testScheduler.currentTime)
+                when (attempts.size) {
+                    1 -> Response(url, 200, "a")
+                    2 -> throw java.net.UnknownHostException()
+                    in 3..7 -> Response(url, 503, "")
+                    else -> resumed
+                }
+            }, matches = { true }, waiting = { waiting.add(it) }) {}
+            assertEquals(listOf(0L, 2000L, 6000L, 14000L, 30000L, 62000L, 122000L, 182000L), attempts)
+            assertEquals(List(7) { 33 }, waiting)
+            assertEquals("bytes=1-", resumed.getRequestProperty("Range"))
+            assertEquals("abc", apk.readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun cancellationDuringBackoffStopsRequestsAndDeletesPartial() = runTest {
+        val dir = Files.createTempDirectory("update-cancel").toFile()
+        val waiting = CompletableDeferred<Unit>()
+        var attempts = 0
+        try {
+            val task = launch {
+                UpdateInstaller.fetch(dir, info, open = {
+                    attempts++
+                    Response(url, 200, "a")
+                }, matches = { true }, waiting = { waiting.complete(Unit) }) {}
+            }
+            waiting.await()
+            task.cancelAndJoin()
+            assertEquals(1, attempts)
+            assertTrue(dir.listFiles().orEmpty().isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun localWriteFailureDoesNotTriggerNetworkRetries() = runTest {
+        val dir = Files.createTempDirectory("update-storage").toFile()
+        try {
+            val failure = runCatching {
+                UpdateInstaller.fetch(dir, info, open = {
+                    val part = dir.listFiles()!!.single()
+                    check(part.delete() && part.mkdir())
+                    Response(url, 200, "abc")
+                }, matches = { true }, waiting = { throw AssertionError("unexpected retry") }) {}
+            }.exceptionOrNull()
+            assertTrue(failure is java.io.IOException)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun permanentHttpAndCertificateFailuresDoNotLoop() = runTest {
+        val dir = Files.createTempDirectory("update-terminal").toFile()
+        try {
+            for (code in listOf(403, 404, 501, null)) {
+                var attempts = 0
+                val failure = runCatching {
+                    UpdateInstaller.fetch(dir, info, open = {
+                        attempts++
+                        if (code == null) throw javax.net.ssl.SSLHandshakeException("certificate")
+                        Response(url, code, "")
+                    }, matches = { true }, waiting = { throw AssertionError("unexpected retry") }) {}
+                }.exceptionOrNull()
+                assertTrue(failure is IllegalStateException || failure is javax.net.ssl.SSLHandshakeException)
+                assertEquals(1, attempts)
+                assertTrue(dir.listFiles().orEmpty().isEmpty())
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 
     @Test fun retryCanFinishWhileTheCancelledReadIsStillBlocked() = runBlocking {
         val dir = Files.createTempDirectory("update-retry").toFile()

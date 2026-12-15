@@ -27,6 +27,14 @@ class MdnsDiscoveryTest {
         override fun close() { closed = true; closeSignal.countDown() }
     }
 
+    @Test fun directResponderBrowseKeepsIpv4ProvenanceIsolated() = runBlocking {
+        val opened = mutableListOf<Int>()
+        val transport = SilentTransport()
+        MdnsDiscovery { }.browse(150, { opened += it; transport }, directIpv4Only = true) { true }
+        assertEquals(listOf(4), opened)
+        assertTrue(transport.closed)
+    }
+
     @Test fun failingIpv4StillQueriesIpv6AndRetriesWithinBudget() = runBlocking {
         val ipv6 = SilentTransport()
         val browser = MdnsDiscovery { }

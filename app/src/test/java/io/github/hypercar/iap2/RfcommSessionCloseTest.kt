@@ -9,6 +9,65 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RfcommSessionCloseTest {
+    @Test fun t113QueuedEndpointsExpireOnAclLossEvenBeforeAnotherSocketIsAdmitted() {
+        val gate = io.github.hypercar.session.T113Reconnect()
+        val profile = io.github.hypercar.headunit.HeadUnitProfiles.LANTONDA_T113_ID
+        gate.stopped(profile, "app_stop", "peer")
+        gate.begin(profile, true, 4, 10)
+        val round = gate.outbound("peer")!!
+        val old = RfcommTransport(Closeable {})
+        assertTrue(round.claimOutbound(old.registration))
+        old.bindEndpointOwner { round.owns(old.registration) }
+        old.restartEndpointSource()
+        val queued = old.endpointSource
+        assertTrue(queued.canPublish)
+        gate.acl("peer", false, 20) { old.registration }
+        assertFalse(queued.runIfCurrent { fail("retired hotspot credentials") })
+        assertFalse(queued.canPublish)
+        val next = RfcommTransport(Closeable {})
+        val current = gate.outbound("peer")!!
+        assertTrue(current.claimOutbound(next.registration))
+        next.bindEndpointOwner { current.owns(next.registration) }
+        gate.credentials(4, "peer", old.registration)
+        assertSame(current, gate.outbound("peer"))
+        gate.credentials(4, "peer", next.registration)
+        assertTrue(next.endpointSource.canPublish)
+    }
+
+    @Test fun t113InboundCanTakeOverWhileSilentOutboundCloseIsBlocked() {
+        val connections = RfcommConnections<Closeable>()
+        val closing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val old = connections.register(Closeable { closing.countDown(); release.await() })
+        val incoming = connections.register(Closeable {})
+        val round = io.github.hypercar.session.T113Reconnect.Round(1, "peer", 0)
+        assertTrue(round.claimOutbound(old.registration))
+        connections.admit(old)
+        val guard = io.github.hypercar.session.T113Reconnect.FirstByte(round)
+        assertFalse(guard.expire(4000, 0))
+        val closer = thread(isDaemon = true) {
+            if (guard.expire(4020, 0)) old.endIo()
+            round.silent(old.registration)
+            connections.forget(old)
+        }
+        try {
+            assertTrue(closing.await(2, TimeUnit.SECONDS))
+            assertTrue(round.reserveInbound(incoming.registration, old.registration))
+            old.revokeEndpointPublication()
+            connections.forget(old)
+            connections.admit(incoming)
+            assertFalse(old.endpointSource.canPublish)
+        } finally {
+            release.countDown()
+            closer.join(2000)
+        }
+        assertFalse(closer.isAlive)
+        assertSame(incoming, connections.session.get())
+        assertTrue(round.owns(incoming.registration))
+        assertTrue(incoming.endpointSource.canPublish)
+        assertFalse(incoming.socketClosed)
+    }
+
     @Test fun aDialStaysCancellableUntilItsOwnSocketIsAdmitted() {
         val connections = RfcommConnections<Closeable>()
         val dial = connections.register(Closeable {})

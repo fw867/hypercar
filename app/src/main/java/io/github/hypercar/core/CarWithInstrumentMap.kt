@@ -36,6 +36,7 @@ internal object CarWithInstrumentMap {
     @Volatile private var published: Binding? = null
     @Volatile private var nextProbe = 0L
     private var nextMapDiagnostic = 0L
+    private var missingSince: Long? = null
 
     init { clock.scheduleWithFixedDelay({ runCatching { probe() } }, 0, 100, TimeUnit.MILLISECONDS) }
 
@@ -70,6 +71,7 @@ internal object CarWithInstrumentMap {
             state.clear()
             nextProbe = 0L
             nextMapDiagnostic = 0L
+            missingSince = null
         }
     }
 
@@ -139,6 +141,10 @@ internal object CarWithInstrumentMap {
             synchronized(lifecycle) {
                 probes.retire(request)
                 if (revisions.compareAndSet(request, request + 1)) {
+                    if (owner == CarWithSourceProvider.Xiaomi.packageName && now >= nextMapDiagnostic) {
+                        HyperCarRepo.log("CARWITH-MAP: CarWith waiting reason=observer_timeout")
+                        nextMapDiagnostic = now + 30_000
+                    }
                     published = null
                     foreground.observe(null, null)
                     state.clear()
@@ -164,19 +170,27 @@ internal object CarWithInstrumentMap {
                     foreground.observe(observation.focused, observation.parentId)
                     foregroundAccess = access
                     if (source == null) {
-                        if (owner != CarWithSourceProvider.Xiaomi.packageName && now >= nextMapDiagnostic) {
-                            val reason = fields?.takeIf { it.size == 2 && it[0] == "away" }?.get(1) ?: "observation_failed"
-                            HyperCarRepo.log("CARWITH-MAP: $label waiting reason=$reason")
+                        if (missingSince == null) missingSince = now
+                        if (now >= nextMapDiagnostic || published != null) {
+                            val reason = when {
+                                fields?.size == 2 && fields[0] == "away" -> fields[1]
+                                observation.focused == true -> "parent_focused_without_map"
+                                fields == null -> "observation_failed"
+                                else -> "no_verified_map"
+                            }
+                            HyperCarRepo.log("CARWITH-MAP: $label waiting reason=$reason previousDisplay=${published?.ticket?.source?.id} focused=${observation.focused}")
                             nextMapDiagnostic = now + 30_000
                         }
                         if (published != null) HyperCarRepo.log("CARWITH-MAP: native map display no longer available")
                         published = null
                         state.clear()
                     } else {
+                        val waitMs = missingSince?.let { now - it } ?: 0L
+                        missingSince = null
                         val ticket = state.update(source, binder, access)
                         if (published?.ticket !== ticket) {
                             published = Binding(ticket)
-                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} provider=$label size=${source.width}x${source.height} windowBound=${source.windowToken != null}")
+                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} provider=$label size=${source.width}x${source.height} windowBound=${source.windowToken != null} focused=${observation.focused} waitMs=$waitMs")
                         }
                     }
                 }

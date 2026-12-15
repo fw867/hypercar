@@ -9,6 +9,7 @@ use crate::{bplist::{self, Value}, modes::Modes, screen_session::{GrantedTranspo
 pub(crate) struct ResourceStream {
     negotiated: bool,
     ever_installed: bool,
+    box_bootstrap: Option<(u64, Vec<u8>)>,
     pub(crate) installed: Option<GrantedTransport>,
     auto_retry_revision: Option<u64>,
 }
@@ -98,6 +99,46 @@ impl ScreenSession {
         crate::emit_log(&format!("BMW-MGU: startup screen declaration accepted={} {}; latest receiver changes retained",result.is_ok(),m.diagnostics()));
         result
     }
+
+    // Both immediate and delayed grants need a live video TCP connection and RECORD 200.
+    async fn arm_box_hids(&self, modes: &Arc<Mutex<Modes>>, revision: u64) -> Result<(), String> {
+        if !self.params.is_wireless_box() || self.bootstrap_hids.is_empty() { return Ok(()); }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+        let mut replies = Vec::new();
+        for id in &self.bootstrap_hids {
+            // #340: compare only the adapter's touch, knob and media devices.
+            if !matches!(id.as_str(), Some("0" | "1" | "2")) && !matches!(id.as_int(), Some(0..=2)) {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() { break; }
+            match self.control.post_box_hid(&hid_input_mode(id), remaining, &|write| {
+                let grant = modes.lock();
+                (self.session_is_live() && grant.can_restore_screen(revision) && tokio::time::Instant::now() < deadline).then(write)
+            }).await {
+                Ok(Some(reply)) => replies.push((id.clone(), reply)),
+                Ok(None) => crate::emit_log(&format!("WIRELESS-BOX: control HID id={id:?} skipped before write")),
+                Err(error) => {
+                    if self.control.is_closed() { return Err(error.to_string()); }
+                    crate::emit_log(&format!("WIRELESS-BOX: control HID unavailable ({error}), continuing without further HID writes"));
+                    break;
+                }
+            }
+        }
+        // A silent HID must not hold the video pump or consume a later command's response.
+        // #340 replies arrived together about one second after the writes.
+        let reply_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let rtsp = self.control.trace_id();
+        crate::callback_context::spawn(async move {
+            for (id, reply) in replies {
+                let status = tokio::time::timeout_at(reply_deadline, reply.wait_for_reply()).await
+                    .ok().flatten().map(|response| response.status());
+                crate::emit_log(&format!("WIRELESS-BOX: RTSP#{rtsp} grant={revision} hidSetInputMode control id={id:?} status={status:?}"));
+            }
+        });
+        Ok(())
+    }
+
     /// MBUX opens the screen TCP endpoint before RECORD, but never exposes it to the pump
     /// until RECORD succeeds. Event callbacks may arbitrate while this serialized bootstrap runs.
     pub async fn bootstrap_before_record(&self, modes: &Arc<Mutex<Modes>>) -> Result<(), String> {
@@ -110,14 +151,23 @@ impl ScreenSession {
         let mut state = self.resource_state.lock().await;
         let label = if self.params.is_wireless_box() { "WIRELESS-BOX" } else if self.params.nbt_audio_first { "NBT" }
             else if self.params.id9_screen_bootstrap { "ID9" } else { "MBUX" };
+        let wireless_box = self.params.is_wireless_box();
         let (screen_revision, mut revision, mut owned, declaration) = {
-            let m = modes.lock();
+            let mut m = modes.lock();
+            // #361: arbitrate locally before the single announcement. Acknowledgement
+            // of modesChanged never grants a screen that the peer forbids taking.
+            if wireless_box {
+                if !m.screen_owned() && m.screen_generation() == 0 { m.request_ui(); }
+                self.owned.store(m.screen_owned(), Ordering::Release);
+                self.params.pipeline.lock().screen_owned = Some(m.screen_owned());
+                crate::emit_log(&format!("WIRELESS-BOX: initial declaration {}; wait_for_grant={}", m.diagnostics(), !m.screen_owned()));
+            }
             (m.screen_generation(), m.screen_grant_generation(), m.screen_owned(), m.declaration())
         };
         let response = self.control.request("POST", "/command", &declaration,
             "application/x-apple-binary-plist", &[], Duration::from_secs(5)).await?;
         crate::resource_trace::validate_ack(&format!("{label} RESOURCES"), &response)?;
-        if self.params.id9_screen_bootstrap {
+        if self.params.id9_screen_bootstrap && !wireless_box {
             let claim = {
                 let mut m = modes.lock();
                 if m.screen_generation() == screen_revision { m.request_ui(); }
@@ -139,7 +189,7 @@ impl ScreenSession {
             }
         }
         crate::pipeline::activation(&self.params.pipeline, "RESOURCES_ACCEPTED");
-        crate::emit_log(&format!("{label}: resource declaration accepted; preparing screen before RECORD"));
+        crate::emit_log(&format!("{label}: resource declaration accepted; local_screen_owned={owned}"));
         let sender = if owned && modes.lock().can_restore_screen(revision) {
             state.negotiated = true;
             match self.open().await {
@@ -150,38 +200,6 @@ impl ScreenSession {
                 }
             }
         } else { None };
-        // #340 also arms the advertised HID devices over control after video TCP opens.
-        // Keep one shared deadline so an event-only adapter cannot stall RECORD per device.
-        if sender.is_some() && self.params.is_wireless_box() {
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
-            let mut replies = Vec::new();
-            for id in &self.bootstrap_hids {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() { break; }
-                match self.control.post_box_hid(&hid_input_mode(id), remaining, &|write| {
-                    let grant = modes.lock();
-                    (grant.can_restore_screen(revision) && tokio::time::Instant::now() < deadline).then(write)
-                }).await {
-                    Ok(Some(reply)) => replies.push((id, reply)),
-                    Ok(None) => crate::emit_log(&format!("WIRELESS-BOX: control HID id={id:?} skipped before write")),
-                    Err(error) => {
-                        // A partial encrypted write retires the channel. Never put RECORD on it.
-                        if self.control.is_closed() {
-                            drop(sender);
-                            let _ = self.release_resource_stream(&mut state).await;
-                            return Err(error.to_string());
-                        }
-                        crate::emit_log(&format!("WIRELESS-BOX: control HID unavailable ({error}), keeping event initialization"));
-                        break;
-                    }
-                }
-            }
-            for (id, reply) in replies {
-                let status = tokio::time::timeout_at(deadline, reply.wait_for_reply()).await
-                    .ok().flatten().map(|response| response.status());
-                crate::emit_log(&format!("WIRELESS-BOX: hidSetInputMode control id={id:?} status={status:?}"));
-            }
-        }
         let prepared = match prepare.await {
             Ok(value) => value,
             Err(error) => {
@@ -201,6 +219,11 @@ impl ScreenSession {
         self.activated.store(true, Ordering::Release);
         crate::emit_log(&format!("{label}: RECORD accepted; video installation now permitted"));
         if let Some(sender) = sender {
+            if let Err(error) = self.arm_box_hids(modes, revision).await {
+                drop(sender);
+                let _ = self.release_resource_stream(&mut state).await;
+                return Err(error);
+            }
             let (done, installed) = tokio::sync::oneshot::channel();
             let transport = sender.transport_for(revision);
             // The pump verifies both the latest grant and its revision after the network awaits.
@@ -215,6 +238,7 @@ impl ScreenSession {
                 self.release_resource_stream(&mut state).await?;
             }
         }
+        if wireless_box { state.box_bootstrap = Some((revision, declaration)); }
         // A concurrent resource event can now reconcile; never keep the bootstrap lock across it.
         Ok(prepared)
     }
@@ -253,11 +277,34 @@ impl ScreenSession {
         Ok(())
     }
 
+    pub(crate) async fn reconcile_after_record(&self, modes: &Arc<Mutex<Modes>>) -> Result<(), String> {
+        // Skip only the startup echo. Live requestUI and audio returns still get feedback.
+        if self.params.is_wireless_box() {
+            let mut state = self.resource_state.lock().await;
+            if let Some((grant, sent)) = state.box_bootstrap.take() {
+                let m = modes.lock();
+                if self.session_is_live() && m.screen_grant_generation() == grant && m.declaration() == sent {
+                    let mut pipeline = self.params.pipeline.lock();
+                    if !m.screen_owned() && !state.negotiated {
+                        pipeline.video_stream = "WAIT_OWNERSHIP".into();
+                        return Ok(());
+                    }
+                    if m.screen_owned() && pipeline.video_stream != "FAILED"
+                        && state.installed.is_some_and(|stream| stream.revision == grant) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        self.reconcile_resource(modes, None).await
+    }
+
     pub async fn reconcile_resource(&self, modes: &Arc<Mutex<Modes>>, audio_return: Option<u64>) -> Result<(), String> {
         // Event dispatch is already running before the initial global RECORD. It may update
         // arbitration, but no lifecycle SETUP can precede successful session activation.
         if !self.activated.load(Ordering::Acquire) { return Ok(()); }
         let mut state = self.resource_state.lock().await;
+        state.box_bootstrap = None;
         loop {
             if !self.session_is_live() { return Err("屏幕控制会话已结束".into()); }
             let (revision, transport, can_open, declaration, note) = {
@@ -340,6 +387,13 @@ impl ScreenSession {
                 return Err(error);
             }
         };
+        if !state.ever_installed && current() {
+            if let Err(error) = self.arm_box_hids(modes, revision).await {
+                drop(sender);
+                let _ = self.release_resource_stream(state).await;
+                return Err(error);
+            }
+        }
         let transport = sender.transport_for(revision);
         let accepted = if current() {
             let (done, installed) = tokio::sync::oneshot::channel();
@@ -473,7 +527,7 @@ pub(crate) mod tests {
             let mut modes=self.modes.lock();
             let awaiting_grant = modes.m2pro_transport() && !modes.screen_owned();
             f(&mut modes);
-            if awaiting_grant { crate::screen::m2pro_screen_returned(&self.session.params.pipeline, &mut modes); }
+            if awaiting_grant { crate::screen::m2pro_screen_returned(&self.session.params.pipeline, &mut modes, self.session.m2pro_first_request.is_some()); }
             self.session.owned.store(modes.screen_owned(),Ordering::Release);
         }
         async fn modes_reply(&mut self,owner:i64) {
@@ -1013,17 +1067,23 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn wireless_box_arms_hids_before_record_and_keeps_one_screen() {
-        exercise_wireless_box_hids(false).await;
+    async fn wireless_box_arms_hids_after_record_and_keeps_one_screen() {
+        exercise_wireless_box_hids(false, false).await;
     }
 
     #[tokio::test]
-    async fn wireless_box_silent_first_hid_cannot_starve_touch_or_consume_record_reply() {
-        exercise_wireless_box_hids(true).await;
+    async fn wireless_box_silent_first_hid_cannot_starve_touch_or_consume_modes_reply() {
+        exercise_wireless_box_hids(true, false).await;
     }
 
-    async fn exercise_wireless_box_hids(silent_first: bool) {
-        let mut f = Fixture::new(Modes::id9_initial(&Value::dict(vec![]), true, "box")).await;
+    #[tokio::test]
+    async fn wireless_box_never_take_waits_for_untake_then_arms_hid_once_without_another_record() {
+        exercise_wireless_box_hids(false, true).await;
+    }
+
+    async fn exercise_wireless_box_hids(silent_first: bool, delayed: bool) {
+        let info = if delayed { Value::dict(vec![("modes", m2pro_take())]) } else { Value::dict(vec![]) };
+        let mut f = Fixture::new(Modes::screen_initial(&info, true, "box", true)).await;
         enable_id9(&mut f);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
@@ -1034,23 +1094,37 @@ pub(crate) mod tests {
         s.params.head_unit_profile = "wireless_carplay_box".into();
         s.params.bmw_capabilities = false;
         s.bootstrap_event = Some(event);
-        let ids = ["0", "1", "2", "3"];
+        let ids = ["0", "1", "2", "3", "150B"];
         s.bootstrap_hids = ids.iter().map(|id| Value::str(id)).collect();
         let (session, modes) = (f.session.clone(), f.modes.clone());
         let task = tokio::spawn(async move {
             session.bootstrap_before_record(&modes).await?;
-            session.reconcile_resource(&modes, None).await
+            session.reconcile_after_record(&modes).await
         });
-        f.modes_reply(2).await;
-        f.modes_reply(1).await;
-        for id in ids {
-            let event = read(&mut event_peer).await;
-            assert_eq!(event.body, hid_input_mode(&Value::str(id)));
+        f.modes_reply_with_audio(if delayed { 2 } else { 1 }, 2).await;
+        let mut video = None;
+        if !delayed {
+            let setup = read(&mut f.car).await;
+            video = Some(f.setup_reply(&setup).await.0);
         }
-        let setup = read(&mut f.car).await;
-        let (_video, _) = f.setup_reply(&setup).await;
+        let record = read(&mut f.car).await;
+        assert!(record.first_line.starts_with("RECORD "), "{}", record.first_line);
+        reply(&mut f.car, &record, 200, &[]).await;
+        let task = if delayed {
+            tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
+            assert_eq!(f.session.params.pipeline.lock().video_stream, "WAIT_OWNERSHIP");
+            assert!(!f.session.resource_state.lock().await.negotiated);
+            assert!(!f.modes.lock().screen_owned());
+            f.update(|m| { m2pro_release(m, &[1]); m.request_ui(); });
+            let task = f.reconcile();
+            f.modes_reply_with_audio(1, 2).await;
+            let setup = read(&mut f.car).await;
+            video = Some(f.setup_reply(&setup).await.0);
+            task
+        } else { task };
+        let _video = video.unwrap();
         let mut late = None;
-        for id in ids {
+        for id in ["0", "1", "2"] {
             let command = read(&mut f.car).await;
             assert!(command.first_line.starts_with("POST "), "missing control HID {id}");
             assert_eq!(command.body, hid_input_mode(&Value::str(id)));
@@ -1058,15 +1132,16 @@ pub(crate) mod tests {
                 late = Some(command);
                 continue;
             }
-            reply(&mut f.car, &command, if id == "3" { 405 } else { 200 }, &[]).await;
+            reply(&mut f.car, &command, 200, &[]).await;
         }
-        let record = read(&mut f.car).await;
-        assert!(record.first_line.starts_with("RECORD "));
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
         if let Some(hid) = late { reply(&mut f.car, &hid, 500, &[]).await; }
-        reply(&mut f.car, &record, 200, &[]).await;
-        f.modes_reply(1).await;
-        task.await.unwrap().unwrap();
+        let again = f.reconcile();
+        f.modes_reply_with_audio(1, 2).await;
+        again.await.unwrap().unwrap();
         assert!(f.session.resource_state.lock().await.installed.is_some());
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
+        assert!(tokio::time::timeout(Duration::from_millis(30), event_peer.read(&mut [0])).await.is_err());
     }
 
     #[tokio::test]
@@ -1513,8 +1588,21 @@ pub(crate) mod tests {
         (f, video, id, handoff)
     }
 
+    async fn replace_probe(f: &mut Fixture, old: u64) -> (TcpStream, u64) {
+        assert!(!f.modes.lock().can_write_main(0));
+        let task = f.reconcile();
+        f.modes_reply(1).await;
+        f.teardown_reply().await;
+        let setup = read(&mut f.car).await;
+        let (video, id) = f.setup_reply(&setup).await;
+        task.await.unwrap().unwrap();
+        assert_ne!(old, id);
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 1);
+        (video, id)
+    }
+
     #[tokio::test]
-    async fn m2pro_initial_untake_before_ack_opens_first_live_idr_on_original_socket() {
+    async fn m2pro_initial_untake_before_ack_replaces_only_the_probe_once() {
         let (mut f, mut video, id, handoff) = m2pro_initial_handoff(true).await;
         let cmd = read(&mut f.car).await;
         assert_eq!(bplist::parse(&cmd.body).unwrap().get("type").and_then(Value::as_str), Some("disableBluetooth"));
@@ -1522,26 +1610,29 @@ pub(crate) mod tests {
         assert!(!f.modes.lock().can_write_main(0));
         f.source.send(SourceEvent::h264(1000, vec![0,0,0,1,0x67,0x42,0,0x1f,0,0,0,1,0x68,1,0,0,0,1,0x65,99])).unwrap();
         f.update(|m| m2pro_release(m, &[1]));
-        f.video_frame(&mut video, id).await;
         reply(&mut f.car, &cmd, 200, &[]).await;
         tokio::time::timeout(Duration::from_secs(1), handoff).await.unwrap().unwrap();
-        assert!(f.modes.lock().owns_main_transport(0));
+        let (mut next, new_id) = replace_probe(&mut f, id).await;
+        assert_eq!(video.read(&mut [0;1]).await.unwrap(), 0);
+        f.video_frame(&mut next, new_id).await;
+        f.update(|m| m.request_ui());
         let task = f.reconcile();
         f.modes_reply(1).await;
         task.await.unwrap().unwrap();
-        verify_followup_frame(&f, &mut video, id, 42).await;
-        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
+        verify_followup_frame(&f, &mut next, new_id, 42).await;
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 1);
     }
 
     #[tokio::test]
     async fn m2pro_initial_untake_rejects_cached_and_delayed_carwith_idrs() {
         use crate::video_format::FrameOrigin;
-        let (mut f, mut video, id, handoff) = m2pro_initial_handoff(false).await;
+        let (mut f, _old, id, handoff) = m2pro_initial_handoff(false).await;
         f.session.params.pipeline.lock().screen_source = Some(std::sync::Weak::new());
         assert!(f.session.on_main_keyframe_request(&f.modes, std::time::Instant::now()));
         let cmd = read(&mut f.car).await;
         reply(&mut f.car, &cmd, 200, &[]).await;
         f.update(|m| m2pro_release(m, &[1]));
+        let (mut video, id) = replace_probe(&mut f, id).await;
         let fresh = crate::timing::monotonic_nanos() / 1_000;
         // All three arrive in the pump FIFO after Untake. The first is cached,
         // the next was read before the grant and the last is actually new.
@@ -1590,16 +1681,15 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn m2pro_initial_timeout_preview_uses_only_the_committed_live_picture() {
-        let (f, mut video, id, handoff) = m2pro_initial_handoff(true).await;
+    async fn m2pro_initial_timeout_preview_cannot_cross_replacement() {
+        let (mut f, mut video, id, handoff) = m2pro_initial_handoff(true).await;
+        let cmd = read(&mut f.car).await;
+        reply(&mut f.car, &cmd, 200, &[]).await;
         tokio::time::timeout(Duration::from_secs(2), handoff).await.unwrap().unwrap();
         f.video_frame(&mut video, id).await;
         f.update(|m| m2pro_release(m, &[1]));
-        let pipeline = &f.session.params.pipeline;
-        assert!(crate::screen::observe_request_ui(pipeline, f.session.control.trace_id(), false, true, None));
-        next_m2pro_record(&mut video, 1, id, 0).await;
-        assert_eq!(next_m2pro_record(&mut video, 0, id, 1).await, [0,0,0,2,0x65,2]);
-        assert_eq!(pipeline.lock().screen_rebuilds, 0);
+        let (mut next, new_id) = replace_probe(&mut f, id).await;
+        f.video_frame(&mut next, new_id).await;
     }
 
     #[tokio::test]
@@ -1624,7 +1714,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn m2pro_initial_untake_before_force_dispatch_or_first_temporary_picture_fences_old_frames() {
         for expired in [false, true] {
-            let (mut f, mut video, id, handoff) = m2pro_initial_handoff(false).await;
+            let (mut f, _old, id, handoff) = m2pro_initial_handoff(false).await;
             let received = std::time::Instant::now();
             if expired {
                 assert!(f.session.on_main_keyframe_request(&f.modes, received));
@@ -1643,6 +1733,7 @@ pub(crate) mod tests {
                 codec: crate::video_format::VideoCodec::H264, origin: crate::video_format::FrameOrigin::Cached,
                 projection_trace: 0, source_at: None,
             }).unwrap();
+            let (mut video, id) = replace_probe(&mut f, id).await;
             f.video_frame(&mut video, id).await;
         }
     }
@@ -1727,10 +1818,8 @@ pub(crate) mod tests {
         f.video_frame(&mut video, id).await;
         reply(&mut f.car, &cmd, 200, &[]).await;
         f.update(|m| m2pro_release(m, &[1]));
-        let task = f.reconcile();
-        f.modes_reply(1).await;
-        task.await.unwrap().unwrap();
-        verify_followup_frame(&f, &mut video, id, 42).await;
+        let (mut next, new_id) = replace_probe(&mut f, id).await;
+        f.video_frame(&mut next, new_id).await;
     }
 
     #[tokio::test]
@@ -1771,7 +1860,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn m2pro_first_frame_then_untake_keeps_socket_id_and_cipher_until_real_take() {
+    async fn m2pro_without_verified_handoff_keeps_socket_id_and_cipher_until_real_take() {
         // #326: initial receiver ownership of both resources, audio disabled.
         let mut modes = m2pro_modes(true);
         assert!(modes.change(&Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
@@ -1957,7 +2046,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn m2pro_untake_before_keyframe_keeps_the_inflight_or_installed_setup() {
+    async fn m2pro_verified_untake_during_setup_retires_late_reply_before_real_grant() {
+        let mut f = Fixture::new(m2pro_modes(true)).await;
+        let session = Arc::get_mut(&mut f.session).unwrap();
+        session.params.m2pro_bluetooth_handoff = true;
+        session.params.pipeline.lock().m2pro_verified = true;
+        session.m2pro_first_request = Some(tokio::sync::watch::channel(Default::default()).0);
+        let task = f.reconcile();
+        f.modes_reply(2).await;
+        let setup = read(&mut f.car).await;
+        f.update(|m| m2pro_release(m, &[1]));
+        let (_old, id) = f.setup_reply(&setup).await;
+        f.teardown_reply().await;
+        f.modes_reply(1).await;
+        let setup = read(&mut f.car).await;
+        let (mut next, new_id) = f.setup_reply(&setup).await;
+        assert_ne!(id, new_id);
+        task.await.unwrap().unwrap();
+        f.video_frame(&mut next, new_id).await;
+        f.update(|m| assert!(m.change(&m2pro_take())));
+        assert!(!f.modes.lock().m2pro_replacement());
+        let task = f.reconcile();
+        f.modes_reply(2).await;
+        f.teardown_reply().await;
+        task.await.unwrap().unwrap();
+        assert!(!f.modes.lock().main_video_allowed());
+    }
+
+    #[tokio::test]
+    async fn m2pro_without_verified_handoff_keeps_the_inflight_or_installed_setup() {
         for early in [true, false] {
             let mut f = Fixture::new(m2pro_modes(true)).await;
             Arc::get_mut(&mut f.session).unwrap().params.m2pro_bluetooth_handoff = true;

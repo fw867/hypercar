@@ -250,8 +250,7 @@ internal object ShellCarWithMap {
         val candidates = candidates(api, service, owner, diagnostic)
         val matches = if (diagnostic != null) candidates.filter { it.ownerPackage == owner }
             else candidates.filter { dedicatedOwner(context, it) }
-        fun away(reason: String) = if (owner == CarWithSourceProvider.Xiaomi.packageName) arrayOf("away")
-            else arrayOf("away", if (diagnostic == null) reason else
+        fun away(reason: String) = arrayOf("away", if (diagnostic == null) reason else
                 "$reason displays=${diagnostic.joinToString(",").ifEmpty { "none" }} candidates=${candidates.size} " +
                     "direct=${matches.size} ownerless=${candidates.count { it.ownerPackage.isEmpty() }}")
         if (candidates.isEmpty()) return away("no_virtual_display")
@@ -287,6 +286,7 @@ internal object ShellCarWithMap {
             false -> "away"
             null -> "unknown"
         }
+        if (selected == null && focus == "away") return away("no_unique_amap_window")
         return (selected?.wire() ?: emptyArray()) + focus
     }
 

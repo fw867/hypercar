@@ -19,11 +19,12 @@ class AirplayServiceProbe(
     private val log: (String) -> Unit,
 ) {
     data class Endpoint(val host: String, val port: Int, val instance: String, val model: String?,
-        val targetHost: String = "", val addresses: List<String> = listOf(host))
+        val targetHost: String = "", val addresses: List<String> = listOf(host), val directResponder: String? = null)
 
     suspend fun browse(network: Network?, timeoutMillis: Long = 3_000, strictNetwork: Boolean = false,
         startQuery: () -> Boolean = { true },
         continueQuery: () -> Boolean = { true },
+        directIpv4Only: Boolean = false,
         accept: (Endpoint) -> Boolean = { true }): Endpoint? {
         var multicastLock: WifiManager.MulticastLock? = null
         try {
@@ -43,15 +44,15 @@ class AirplayServiceProbe(
                 multicastLock = context.applicationContext.getSystemService(WifiManager::class.java)
                     ?.createMulticastLock("hypercar-mdns")?.apply { setReferenceCounted(false); acquire() }
             } catch (error: Exception) { log("MDNS: multicast lock unavailable: ${error.message}") }
-            log("MDNS: dual-stack browse _airplay._tcp.local (if=${interfaceName ?: "default"}, ${timeoutMillis}ms)")
+            log("MDNS: ${if (directIpv4Only) "direct IPv4" else "dual-stack"} browse _airplay._tcp.local (if=${interfaceName ?: "default"}, ${timeoutMillis}ms)")
             val endpoint = MdnsDiscovery(log).browse(timeoutMillis,
                 open = { family -> openTransport(family, network, nif) },
                 startQuery = startQuery,
-                continueQuery = continueQuery,
-                accept = { accept(Endpoint(it.host, it.port, it.instance, it.model, it.targetHost, it.addresses)) })
+                continueQuery = continueQuery, directIpv4Only = directIpv4Only,
+                accept = { accept(Endpoint(it.host, it.port, it.instance, it.model, it.targetHost, it.addresses, it.directResponder)) })
             return endpoint?.let {
                 log("MDNS: ✓ ${it.instance} → ${it.host}:${it.port}")
-                Endpoint(it.host, it.port, it.instance, it.model, it.targetHost, it.addresses)
+                Endpoint(it.host, it.port, it.instance, it.model, it.targetHost, it.addresses, it.directResponder)
             }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) {
@@ -86,7 +87,8 @@ class AirplayServiceProbe(
                     val packet = DatagramPacket(bytes, bytes.size)
                     return try {
                         socket.receive(packet)
-                        MdnsDiscovery.Reply(bytes.copyOf(packet.length), nif?.index ?: 0)
+                        MdnsDiscovery.Reply(bytes.copyOf(packet.length), nif?.index ?: 0,
+                            packet.address.hostAddress.takeIf { packet.port == 5353 })
                     } catch (_: SocketTimeoutException) { null }
                 }
                 override fun close() { socket.close() }

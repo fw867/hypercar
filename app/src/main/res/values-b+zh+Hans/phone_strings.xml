@@ -100,6 +100,8 @@
     <string name="phone_auto_connect_pause_remaining">"约 %1$s 分钟后恢复，仍可手动启动连接"</string>
     <string name="phone_automatic_listening_hint">"正在监听车机，也可手动启动连接"</string>
     <string name="phone_manual_connection_hint">"自动监听已关闭，仍可手动启动连接"</string>
+    <string name="phone_mfi_failed">MFi 认证失败</string>
+    <string name="phone_mfi_retry_hint">正在等待车机重试。若反复失败，请在「诊断」中导出日志。</string>
     <string name="phone_negotiating_connection">"正在协商"</string>
     <string name="phone_connection_failed">"连接失败"</string>
     <string name="phone_recoverable_connection_hint">"将自动重试，也可点击下方手动重连"</string>
@@ -130,7 +132,9 @@
     <string name="phone_update_source">"更新来源"</string>
     <string name="phone_updates">"更新"</string>
     <string name="phone_update_available_versions">"发现新版本 %1$s（当前 %2$s）"</string>
-    <string name="phone_download_update">"下载新版本"</string>
+    <string name="phone_download_update">"后台下载"</string>
+    <string name="phone_update_browser">"浏览器下载"</string>
+    <string name="phone_update_no_browser">"无法打开浏览器。"</string>
     <string name="phone_open_release_page">"打开 Release 页面"</string>
     <string name="phone_up_to_date">"已是最新版本（%1$s）"</string>
     <string name="phone_update_check_failed">"检查失败：%1$s"</string>
@@ -138,6 +142,7 @@
     <string name="phone_update_source_hint">"从 GitHub Releases 检查并下载正式签名的更新。"</string>
     <string name="phone_update_on_start">"启动时检查更新"</string>
     <string name="phone_update_on_start_hint">"每个新版本只提醒一次。关闭后仍可在「关于」中手动检查。"</string>
+    <string name="phone_update_waiting">"已下载 %1$d%%，等待自动重试"</string>
     <string name="phone_update_progress">"正在下载更新 %1$d%%"</string>
     <string name="phone_update_invalid">"安装包校验未通过，请重新下载。"</string>
     <string name="phone_update_download_failed">"下载失败，请检查网络和可用存储空间后重试。"</string>
@@ -162,6 +167,12 @@
     <string name="phone_pause_recording">"暂停记录"</string>
     <string name="phone_resume_recording">"恢复记录"</string>
     <string name="phone_copy">"复制"</string>
+    <string name="phone_export_cert_title">"附带验证失败的 MFi 证书？"</string>
+    <string name="phone_email">"电子邮箱"</string>
+    <string name="phone_email_copied">"未找到邮件应用，已复制邮箱地址。"</string>
+    <string name="phone_export_cert_hint">"本次运行记录了 %1$d 份验证失败的车机证书，可能包含设备唯一标识。建议将导出的 TXT 文件作为邮件附件发送至 %2$s，请勿公开上传。"</string>
+    <string name="phone_export_cert_include">"附带证书导出"</string>
+    <string name="phone_export_cert_skip">"仅导出日志"</string>
     <string name="phone_export">"导出"</string>
     <string name="phone_clear_log">"清空"</string>
     <string name="phone_feedback">"反馈"</string>

@@ -6,6 +6,8 @@ HyperCar 让 Android 手机连接无线 CarPlay 车机或雅迪仪表。你可�
 
 [下载 APK](https://github.com/fw867/hypercar/releases/latest) · [Wiki 使用指南](https://github.com/fw867/hypercar/wiki) · [使用与开发文档](docs/README.md) · [验证范围](docs/VALIDATION.md) · [反馈问题](https://github.com/fw867/hypercar/issues)
 
+在「关于」页或启动更新提示中，可选「后台下载」或「浏览器下载」。后台下载时可以退出页面，在通知栏或「关于」页查看进度、取消下载。下载任务运行期间，断网后会持续自动重试，间隔逐步延长至 60 秒。服务器支持且能确认文件一致时从断点继续，否则重新下载。安装包校验通过后需手动确认安装，建议先断开投屏。
+
 [选择画面来源](#手机要求与画面来源) · [首次连接 CarPlay](#首次连接-carplay) · [雅迪仪表投屏](#雅迪仪表投屏) · [仪表地图与 HUD](#仪表地图与-hud) · [通话与语音](#通话与语音)
 
 ## 近期进展
@@ -195,6 +197,8 @@ pwsh -File tools\build-local.ps1 -SkipRust
 ## 文档与反馈
 
 从[文档索引](docs/README.md)进入完整说明；排查连接看[连接诊断](docs/HANDSHAKE-DIAGNOSTICS.md)，实际通过范围看[验证记录](docs/VALIDATION.md)，参考项目见[参考资料](docs/REFERENCE-REVIEW.md)。
+
+排查 MFi 证书失败时，请开启日志记录，复现后在同一次运行中点「诊断 → 导出 → 附带证书导出」。TXT 末尾的 `MFI-CERT` 段包含原始公开证书，可能带有车机唯一标识，建议将导出的 TXT 文件作为邮件附件发送至 [fw867@163.com](mailto:fw867@163.com)，请勿公开上传。普通导出、复制和一键反馈不附带该段。清空日志或进程退出后，内存中的证书会清除。
 
 [提交问题](https://github.com/fw867/hypercar/issues)时请注明 App 版本、手机型号与系统版本、车机型号与档案、画面来源、首连或重连、复现步骤和故障时间。请附「诊断」页导出的完整 TXT 日志，分享前移除设备标识、Wi-Fi 信息、路线和认证内容。
 

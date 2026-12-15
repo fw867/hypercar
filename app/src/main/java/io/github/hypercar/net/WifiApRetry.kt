@@ -41,6 +41,7 @@ internal object WifiApRetry {
         declaredFrequency: Int? = protocolFrequency,
         fullScanFailure: FallbackDecision? = null, associationInProgress: suspend () -> Boolean = { false },
         advertisedBssid: String? = null,
+        preferFullScan: Boolean = false,
         attempt: suspend (Target, Budget) -> T?): T? {
         val started = now()
         val deadline = started + normalWaitMs
@@ -54,7 +55,8 @@ internal object WifiApRetry {
         // An exact BSSID can otherwise go straight through Android's cached approval path.
         val confirmed = if (preferSuccessfulAp) matchingSuccessfulAp(successfulAp, declaredFrequency) else null
         val scanned = hint?.takeIf { declaredFrequency == null || it.frequency == declaredFrequency }
-        val first = Target(scanned.takeIf { confirmed == null }, protocolFrequency, confirmed)
+        val first = if (preferSuccessfulAp && preferFullScan && confirmed == null && protocolFrequency != null)
+            Target(null) else Target(scanned.takeIf { confirmed == null }, protocolFrequency, confirmed)
         val fallback = when {
             preferSuccessfulAp -> Target(null).takeIf { first.bssid != null || first.frequency != null }
             protocolFrequency != null -> Target(hint?.takeUnless { it.frequency == protocolFrequency })

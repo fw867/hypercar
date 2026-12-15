@@ -9,21 +9,23 @@ import io.github.hypercar.navigation.isUsableInstrumentGuidance
 internal class ClusterMapVideoState {
     data class Observation(
         val packedStatus: Long, val revision: Long, val sceneRevision: Long, val routeActive: Boolean, val cue: NavigationCue?,
-        val recoveringService: Boolean,
+        val recoveringService: Boolean, val waitingForDisplay: Boolean,
     ) {
         val ready: Boolean get() = packedStatus and 1L != 0L
 
         // The active bit keeps an existing allocation alive. Only the ready bit can
         // admit a sample, SETUP or write. Never expose a stale card during recovery.
-        fun nativeFields(card: Long, permissionRevision: Long?): LongArray {
+        fun nativeFields(card: Long, permissionRevision: Long?, xiaomiDisplay: Boolean = false): LongArray {
             // Match MapRecovery in cluster_screen.rs. A new grant can precede
             // the observer's next check. It never authorizes a write on its own.
             val recovery = when {
+                // Only a still-enabled Xiaomi session can wait for its own projected display.
+                waitingForDisplay && xiaomiDisplay -> 3L
                 !recoveringService -> 0L
                 permissionRevision != null -> 2L
                 else -> 1L
             }
-            return longArrayOf(packedStatus, if (recoveringService) 0L else card, revision, sceneRevision, recovery,
+            return longArrayOf(packedStatus, if (ready) card else 0L, revision, sceneRevision, recovery,
                 permissionRevision ?: 0L)
         }
     }
@@ -72,7 +74,8 @@ internal class ClusterMapVideoState {
             revision++
         }
         val packedStatus = (MAP_ROUND shl 2) or (if (allowed || recoveringService) 2L else 0L) or (if (ready) 1L else 0L)
-        return Observation(packedStatus, revision, sceneRevision, nextScene != null, next?.cue?.takeIf { ready }, recoveringService)
+        return Observation(packedStatus, revision, sceneRevision, nextScene != null, next?.cue?.takeIf { ready },
+            recoveringService, gatewaySelected && allowed && !blocked && !bound)
     }
 
     companion object {

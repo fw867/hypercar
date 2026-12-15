@@ -27,6 +27,26 @@ class AirplayDnsRecordsTest {
     private fun address(ttl: Int = 120) = rr("car.local", 1, ttl, byteArrayOf(192.toByte(), 168.toByte(), 1, 2))
     private fun AirplayDnsRecords.feed(bytes: ByteArray) = accept(bytes, bytes.size)
 
+    @Test fun directResponderRequiresLiveListingServiceAndAddressFromSameHost() {
+        val records = AirplayDnsRecords()
+        fun submit(rr: ByteArray, peer: String = "192.168.1.2") {
+            val bytes = packet(listOf(rr))
+            records.accept(bytes, bytes.size, peer = peer)
+        }
+        submit(srv(7000))
+        submit(address())
+        assertNull(records.first()!!.directResponder)
+        submit(pointer(), "192.168.1.3")
+        assertNull(records.first()!!.directResponder)
+        submit(pointer())
+        assertEquals("192.168.1.2", records.first()!!.directResponder)
+        submit(srv(7010), "192.168.1.3")
+        assertNull(records.first()!!.directResponder)
+        submit(srv(7010))
+        submit(address(0))
+        assertNull(records.first()?.directResponder)
+    }
+
     @Test fun aRejectedSpeakerDoesNotHideTheNextSoftwareReceiver() {
         val records = AirplayDnsRecords()
         records.feed(packet(listOf(srv(7000)), listOf(address())))

@@ -29,6 +29,12 @@ class CarWithMapBindingTest {
         assertTrue(probes.available())
     }
 
+    @Test fun carWithHandoffDiagnosticsCannotProvideAPhoneDisplayOrParentAsMap() {
+        for (fields in listOf(arrayOf("away", "no_unique_amap_window"), arrayOf("focused", "virtual:parent"),
+                wire(id = "0") + "focused")) assertNull(CarWithMapObservation.parse(fields).source)
+        assertEquals(12, CarWithMapObservation.parse(wire() + "away").source?.id)
+    }
+
     @Test fun rejectsMainPhysicalUnknownOrMalformedDisplays() {
         assertNull(CarWithMapIdentity.parse(wire(id = "0")))
         assertNull(CarWithMapIdentity.parse(wire(type = "1")))

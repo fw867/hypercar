@@ -467,7 +467,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
 private fun StatusStrip(link: LinkState, modifier: Modifier = Modifier) {
     val dotColor = when (link) {
         is LinkState.Connected -> MintGreen
-        is LinkState.Negotiating -> ElectricCyan
+        is LinkState.Negotiating -> if (link.mfiRejected) CoralError else ElectricCyan
         is LinkState.Failed -> CoralError
         is LinkState.Stopping -> AmberWarning
         is LinkState.Idle -> TextSecondary
@@ -476,7 +476,7 @@ private fun StatusStrip(link: LinkState, modifier: Modifier = Modifier) {
         ?.uppercase()
         ?.take(4)
         ?: when (link) {
-            is LinkState.Negotiating -> stringResource(R.string.phone_negotiating)
+            is LinkState.Negotiating -> stringResource(if (link.mfiRejected) R.string.phone_mfi_failed else R.string.phone_negotiating)
             is LinkState.Failed -> stringResource(R.string.phone_connection_failed)
             is LinkState.Stopping -> stringResource(R.string.phone_disconnecting_status)
             else -> stringResource(R.string.phone_standby)

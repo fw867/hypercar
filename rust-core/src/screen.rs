@@ -105,9 +105,15 @@ type SharedPipeline = parking_lot::Mutex<crate::pipeline::Pipeline>;
 
 // Called with the modes lock held, before the gate reopens. Retire partial
 // CarWith pictures first, then fence completed AUs queued before this grant.
-pub(crate) fn m2pro_screen_returned(pipeline: &SharedPipeline, modes: &mut crate::modes::Modes) -> bool {
+pub(crate) fn m2pro_screen_returned(pipeline: &SharedPipeline, modes: &mut crate::modes::Modes, verified_handoff: bool) -> bool {
     if !modes.screen_owned() || !modes.m2pro_transport() { return false; }
     let p = pipeline.lock();
+    // Invalidate the old sender under the grant lock, including a preview already
+    // written after the 300 ms timeout. The new installation owns the sync request.
+    if verified_handoff && p.m2pro_verified && modes.replace_m2pro_probe() {
+        start_m2pro_window(&p, modes);
+        return false;
+    }
     // The first picture byte commits this transport, even if the TCP tail
     // is still blocked and the complete-frame counter hasn't advanced yet.
     if p.keyframe_trace.upgrade().is_some_and(|trace| trace.picture_started()) ||
@@ -598,6 +604,13 @@ impl ScreenSender {
     pub fn set_ownership(&mut self, owner: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         self.ownership = Some(owner);
         self.observe_owner();
+    }
+
+    pub(crate) fn replacing_m2pro_probe(&self) -> bool {
+        self.m2pro_transport && self.resource_grant.as_ref().is_some_and(|(modes, old)| {
+            let m = modes.lock();
+            m.m2pro_replacement() && m.main_transport_generation() != *old
+        })
     }
 
     pub fn set_resource_grant(&mut self, modes:Arc<parking_lot::Mutex<crate::modes::Modes>>, revision:u64, m2pro: bool) {
@@ -1511,7 +1524,7 @@ mod tests {
             let fallback = trace.m2pro_start_token();
             assert_eq!(fallback.try_prefix(&mut || Ok(1)).unwrap().unwrap(), 1);
             m2pro_release(&mut m, &[1]);
-            assert!(m2pro_screen_returned(&pipeline, &mut m));
+            assert!(m2pro_screen_returned(&pipeline, &mut m, false));
             trace.m2pro_start_token()
         };
         assert!(request_return_sync(&pipeline, 72, "forceKeyFrame", Some(&grant)));
@@ -1548,7 +1561,7 @@ mod tests {
             }).unwrap();
             assert_eq!(result.ok(), started.then_some(1));
             m2pro_release(&mut modes, &[1]);
-            assert_eq!(m2pro_screen_returned(&pipeline, &mut modes), !started);
+            assert_eq!(m2pro_screen_returned(&pipeline, &mut modes, false), !started);
             assert_eq!(modes.m2pro_return.is_some(), !started);
         }
     }

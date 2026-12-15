@@ -493,7 +493,7 @@ internal class YadeaAudio(
                     val chunk = pending ?: lock.withLock {
                         stream.packets.removeFirstOrNull()?.also { stream.bytes -= it.size }
                     }?.let {
-                        levels?.dequeued(it, now)
+                        levels?.dequeued(it, now, stream.format.rate, stream.format.channels)
                         ByteBuffer.wrap(it).also { buffer -> pending = buffer }
                     }
                     if (chunk == null) {
@@ -552,7 +552,12 @@ internal class YadeaAudio(
                     levels?.let { meter ->
                         meter.written(chunk, count)
                         meter.sample(now)?.let { window ->
-                            headset?.reportLevels(isSpeech, routeType, runCatching { output.playState }.getOrNull(), window)
+                            val playback = runCatching {
+                                M2ProHeadset.Playback(output.playbackHeadPosition.toUInt().toLong(),
+                                    writtenFrames.toUInt().toLong() + count / stream.format.frameBytes,
+                                    output.bufferSizeInFrames, output.bufferCapacityInFrames, output.underrunCount)
+                            }.getOrNull()
+                            headset?.reportLevels(isSpeech, routeType, runCatching { output.playState }.getOrNull(), window, playback)
                         }
                     }
                     if (count == 0) {

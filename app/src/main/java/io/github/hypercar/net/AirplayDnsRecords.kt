@@ -7,13 +7,13 @@ import java.net.InetAddress
 
 /** Query-local cache; a malformed datagram never publishes partial records. No DNS lookups. */
 internal class AirplayDnsRecords(private val now: () -> Long = { System.nanoTime() / 1_000_000 }) {
-    data class Endpoint(val host: String, val port: Int, val instance: String, val model: String?, val targetHost: String = "", val addresses: List<String> = listOf(host))
+    data class Endpoint(val host: String, val port: Int, val instance: String, val model: String?, val targetHost: String = "", val addresses: List<String> = listOf(host), val directResponder: String? = null)
     data class Question(val labels: List<String>, val type: Int) {
         constructor(name: String, type: Int) : this(name.trimEnd('.').split('.'), type)
     }
     private data class Record(
         val owner: List<String>, val type: Int, val value: String, val target: List<String>?,
-        val expires: Long, val flush: Boolean, val received: Long, val goodbye: Boolean,
+        val expires: Long, val flush: Boolean, val received: Long, val goodbye: Boolean, val peer: String?,
     ) {
         fun matches(other: Record): Boolean =
             owner == other.owner && type == other.type && value == other.value && target == other.target
@@ -21,7 +21,7 @@ internal class AirplayDnsRecords(private val now: () -> Long = { System.nanoTime
     private val cache = mutableListOf<Record>()
     private val browsedInstances = mutableSetOf<List<String>>()
 
-    fun accept(data: ByteArray, length: Int, scopeId: Int = 0) {
+    fun accept(data: ByteArray, length: Int, scopeId: Int = 0, peer: String? = null) {
         if (length !in 12..data.size) return
         val bytes = data.copyOf(length)
         fun u16(i: Int): Int {
@@ -105,7 +105,7 @@ internal class AirplayDnsRecords(private val now: () -> Long = { System.nanoTime
                 }
                 if (value != null) {
                     val received = now()
-                    decoded += Record(owner, type, value, target, received + ttl * 1000, rawClass and 0x8000 != 0, received, ttl == 0L)
+                    decoded += Record(owner, type, value, target, received + ttl * 1000, rawClass and 0x8000 != 0, received, ttl == 0L, peer)
                 }
             }
         }.onSuccess {
@@ -184,8 +184,16 @@ internal class AirplayDnsRecords(private val now: () -> Long = { System.nanoTime
             val model = cache.lastOrNull { it.owner == service.owner && it.type == 16 }?.value?.ifEmpty { null }
             cache.filter { it.owner == host && (it.type == 1 || it.type == 28) }.forEach { address ->
                 val candidates = cache.filter { it.owner == host && (it.type == 1 || it.type == 28) }.map { it.value }.distinct()
+                // Only a live PTR → SRV → A chain from the advertised host itself can
+                // stand in for missing hotspot metadata. Never trust additional siblings.
+                val direct = service.peer?.takeIf { peer ->
+                    !service.goodbye && !address.goodbye && address.type == 1 &&
+                        address.value == peer && address.peer == peer && cache.any {
+                            it.type == 12 && !it.goodbye && it.target == service.owner && it.peer == peer
+                        }
+                }
                 val endpoint = Endpoint(address.value, port, service.owner.joinToString("."), model, host.joinToString("."),
-                    listOf(address.value) + candidates.filter { it != address.value })
+                    listOf(address.value) + candidates.filter { it != address.value }, direct)
                 if (accept(endpoint)) return endpoint
             }
         }

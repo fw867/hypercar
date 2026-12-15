@@ -21,6 +21,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import io.github.hypercar.iap2.MfiCertificateExports
 import androidx.compose.material3.MaterialTheme
 import io.github.hypercar.ui.components.GlassSwitch
 import androidx.compose.material3.Text
@@ -131,6 +134,26 @@ private fun Header(
     onFeedback: (String) -> Unit,
     logs: List<String>,
 ) {
+    var certificates by remember { mutableStateOf(emptyList<MfiCertificateExports.Sample>()) }
+    if (certificates.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { certificates = emptyList() },
+            title = { Text(stringResource(R.string.phone_export_cert_title)) },
+            text = { Text(stringResource(R.string.phone_export_cert_hint, certificates.size, SUPPORT_EMAIL)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    HyperCarRepo.exportLogs(certificates)
+                    certificates = emptyList()
+                }) { Text(stringResource(R.string.phone_export_cert_include)) }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    certificates = emptyList()
+                    onExport()
+                }) { Text(stringResource(R.string.phone_export_cert_skip)) }
+            },
+        )
+    }
     val clipboard = LocalClipboardManager.current
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -190,7 +213,10 @@ private fun Header(
             )
             CapsuleButton(
                 text = stringResource(R.string.phone_export),
-                onClick = onExport,
+                onClick = {
+                    certificates = MfiCertificateExports.current.snapshot()
+                    if (certificates.isEmpty()) onExport()
+                },
                 modifier = Modifier
                     .weight(1f)
                     .height(44.dp),

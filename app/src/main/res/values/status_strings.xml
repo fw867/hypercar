@@ -65,6 +65,8 @@
     <string name="status_airplay">Negotiating the AirPlay session</string>
     <string name="status_wifi_credentials">Waiting for new Wi-Fi credentials</string>
     <string name="status_lan">Connecting to the receiver network. Accept the system prompt on first use.</string>
+    <string name="status_bt_manual_unverified">No invitation. Verify the manual Bluetooth MAC against this phone in Advanced settings.</string>
+    <string name="status_bt_manual_mismatch">Manual Bluetooth MAC differs from this phone. Check Advanced settings and reconnect.</string>
     <string name="status_no_invite">No invitation received. Enter the phone Bluetooth MAC in Advanced settings and reconnect.</string>
     <string name="status_handoff">Bluetooth handoff complete. Waiting for the Wi-Fi invitation.</string>
     <string name="status_reconnected">Receiver reconnected. Waiting for the CarPlay invitation.</string>

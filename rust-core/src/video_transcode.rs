@@ -121,6 +121,13 @@ impl Router {
         self.reset();
     }
 
+    // A new receiver socket alone does not change the decoder/encoder route.
+    pub fn resume_target(&mut self, target: Option<(u32,u32)>, max_fps: Option<u32>) {
+        if self.target != target || self.display_max_fps != max_fps {
+            self.set_target(target, max_fps);
+        }
+    }
+
     pub fn set_target(&mut self, target: Option<(u32,u32)>, max_fps: Option<u32>) {
         if self.target != target || self.display_max_fps != max_fps {
             self.reset();
@@ -590,6 +597,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
         assert!(input(&mut router, 1, 2, false, FrameOrigin::Live).is_empty());
         assert_eq!(hw.lock().inputs, [1, 2]);
         assert_eq!(hw.lock().requests, 1);
+        router.resume_target(router.target, router.display_max_fps);
         assert!(input(&mut router, 2, 4, false, FrameOrigin::Live).is_empty());
         assert!(input(&mut router, 2, 5, true, FrameOrigin::Cached).is_empty());
         hw.lock().outputs.push(output(1, true));

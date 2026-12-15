@@ -585,6 +585,9 @@ async fn negotiate_connection(
     }
     let desktop = effective_desktop(p, &info);
     let id9_modes = p.id9_screen_bootstrap.then(|| {
+        if p.is_wireless_box() {
+            return crate::modes::Modes::screen_initial(&info, p.enable_audio, "WIRELESS-BOX", true);
+        }
         crate::modes::Modes::id9_initial(&info, p.enable_audio,
             channel.id9_trace.get().map(String::as_str).unwrap_or("ID9"))
     });
@@ -791,6 +794,7 @@ async fn negotiate_connection(
     // so a local regrant is published before the next incoming focus or page request.
     let last_ui_owner = std::sync::atomic::AtomicBool::new(screen_owned.load(std::sync::atomic::Ordering::Acquire));
     let reply_pipeline=p.pipeline.clone();
+    let box_session = p.is_wireless_box();
     let event_trace = channel.id9_trace.get().cloned();
     let event_health = p.pipeline.clone();
     let event_owner = crate::callback_context::current();
@@ -825,8 +829,15 @@ async fn negotiate_connection(
         // compatibility timer opens the gate but before any picture is written.
         let awaiting_m2pro_grant = previous_m2pro.is_some() && !modes.screen_owned();
         if main_ui { modes.request_ui(); }
+        let previous_audio = box_session.then(|| (modes.audio_owned(), reply_audio_generation.load(std::sync::atomic::Ordering::Acquire)));
         let response = modes.response(&command, &reply_audio_generation);
-        let m2pro_return = awaiting_m2pro_grant && crate::screen::m2pro_screen_returned(&reply_pipeline, &mut modes);
+        if let Some((was_owned, before)) = previous_audio {
+            let generation = reply_audio_generation.load(std::sync::atomic::Ordering::Acquire);
+            if before != generation {
+                emit_log(&format!("WIRELESS-BOX: RTSP#{rtsp_id} receiver audio generation={generation} phone_owned={was_owned}->{} {}", modes.audio_owned(), modes.diagnostics()));
+            }
+        }
+        let m2pro_return = awaiting_m2pro_grant && crate::screen::m2pro_screen_returned(&reply_pipeline, &mut modes, m2pro_handoff);
         // Publish the Take/return to the pause gate before another task can observe the new modes.
         if let Some(taken) = response.as_ref().and_then(|reply| reply.receiver_audio_take) {
             crate::emit_receiver_audio_take(taken);
@@ -1261,7 +1272,7 @@ pub(crate) async fn activate_screen_before_handoff(
     if screen_session.params.screen_resource_lifecycle {
         let (result, crossed_readiness) = crate::wifi_iap2::watch_media_attempt(
             || retry_on_readiness.then_some(screen_session.wifi_iap_id).and_then(crate::wifi_iap2::transport_readiness),
-            screen_session.reconcile_resource(modes, None),
+            screen_session.reconcile_after_record(modes),
         ).await;
         if let Err(error) = result {
             retry_screen = crossed_readiness;
@@ -7162,6 +7173,7 @@ pub(crate) async fn negotiate_realtime_audio(
             out.track_port_refusals();
         }
         out.observe_main_stream(channel.trace_id(), conn_id, control_port, resp.received_at, &channel.buffered_ownership, listening);
+        if p.is_wireless_box() { out.trace_box_sync(); }
         out.enable_media_diagnostics(p.request_receiver_stats);
         out.high_accuracy_timestamps = high_accuracy;
         if p.head_unit_profile == "gm_cadillac" && !desktop && out.uses_realtime_pcm() {
@@ -7263,7 +7275,8 @@ pub(crate) async fn run_feedback(
     let audio_ownership = channel.buffered_ownership.subscribe();
     let audio_snapshot = || {
         let ownership = *audio_ownership.borrow();
-        let snapshot = pipeline.lock().main_audio_feedback.as_ref()
+        let p = pipeline.lock();
+        let snapshot = p.main_audio_feedback.as_ref()
             .filter(|source| source.target.rtsp == channel.trace_id())
             .and_then(|source| {
                 if trace_buffered_recovery && source.target.stream_type == 103 {
@@ -7272,6 +7285,8 @@ pub(crate) async fn run_feedback(
                     ownership.owned.then(|| source.snapshot(ownership.losses))
                 }
             });
+        let snapshot = snapshot.map(|mut sample| { sample.screen_owned = p.screen_owned; sample });
+        drop(p);
         let current = audio_ownership.borrow();
         snapshot.filter(|_| current.owned == ownership.owned && current.losses == ownership.losses)
     };
@@ -7404,6 +7419,7 @@ fn spawn_event_dispatcher(
         let mut multi_touch = TouchContacts::new(touch_tx.clone());
         let mut touch_grant = modes.lock().screen_grant_generation();
         let mut seen_commands: Vec<String> = Vec::new();
+        let mut box_first_hid = screen_lifecycle.as_ref().is_some_and(|s| s.params.is_wireless_box());
         let mut hid_reports: u64 = 0;
         let mut touch_logged: u32 = 0;
         let mut last_touch_trace = None;
@@ -7580,6 +7596,10 @@ fn spawn_event_dispatcher(
                         });
                     if let Some(report) = report {
                         let uuid = command.get("uuid").or_else(||command.get("params").and_then(|p|p.get("uuid")));
+                        if box_first_hid && !from_control && !report.is_empty() {
+                            box_first_hid = false;
+                            emit_log(&format!("WIRELESS-BOX: control=RTSP#{} first HID carrier=event uuid={uuid:?} bytes={}", control.trace_id(), report.len()));
+                        }
                         hid_reports += 1;
                         if hid_reports <= 3 || hid_reports % 20 == 0 {
                             crate::emit_hid_log(&format!(

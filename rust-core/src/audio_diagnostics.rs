@@ -499,11 +499,20 @@ impl Drop for D4Trace {
 #[derive(Debug)]
 pub(crate) struct RtpPosition {
     written:AtomicU64,
+    pub(crate) box_sync: std::sync::OnceLock<Mutex<Option<BoxSync>>>,
     receiver:Mutex<Option<(u64,u64,crate::audio_clock::ReceiverReading)>>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BoxSync {
+    pub generation: u64,
+    pub rtp: u32,
+    pub ntp_ns: u64,
+    pub sent: bool,
+}
+
 impl Default for RtpPosition {
-    fn default() -> Self { Self {written:AtomicU64::new(u64::MAX),receiver:Mutex::new(None)} }
+    fn default() -> Self { Self {written:AtomicU64::new(u64::MAX),box_sync:Default::default(),receiver:Mutex::new(None)} }
 }
 
 impl RtpPosition {
@@ -533,6 +542,8 @@ pub(crate) struct FeedbackSource {
 }
 
 pub(crate) struct FeedbackSnapshot {
+    pub(crate) screen_owned: Option<bool>,
+    box_sync: Option<BoxSync>,
     source: FeedbackSource,
     losses: u64,
     written_rtp: Option<u32>,
@@ -553,8 +564,12 @@ impl FeedbackSource {
     }
 
     fn snapshot_at(&self, losses: u64, write_generation: Option<u64>, buffered_recovery_owned: Option<bool>) -> FeedbackSnapshot {
-        let written_rtp = write_generation.and_then(|generation| self.position.upgrade()?.read(generation));
-        FeedbackSnapshot { source: self.clone(), losses, written_rtp, mono_ns: monotonic_nanos(), buffered_recovery_owned }
+        let position = self.position.upgrade();
+        let written_rtp = write_generation.and_then(|generation| position.as_ref()?.read(generation));
+        let box_sync = position.as_ref().and_then(|p| p.box_sync.get())
+            .and_then(|sync| *sync.lock()).filter(|sync| sync.generation == losses);
+        FeedbackSnapshot { source: self.clone(), losses, written_rtp, mono_ns: monotonic_nanos(), buffered_recovery_owned,
+            box_sync, screen_owned: None }
     }
 }
 
@@ -581,6 +596,7 @@ struct BufferedFeedbackSample {
 
 #[derive(Default)]
 pub(crate) struct FeedbackTrace {
+    box_sync: Option<(BoxSync, Option<bool>, Option<bool>)>,
     layout: String,
     repeats: u64,
     clock_target: Option<(ClockTarget, u64)>,
@@ -675,6 +691,8 @@ impl FeedbackTrace {
         });
         // Keep borrowed snapshots out of the generic audio clock diagnostics.
         let matching = matching.filter(|(before, _)| before.buffered_recovery_owned != Some(false));
+        self.box_sync = matching.as_ref().and_then(|(before, after)|
+            Some((after.box_sync?, before.screen_owned, after.screen_owned)));
         self.feedback_sink=matching.as_ref().map(|(before,_)| (before.source.target,before.losses,before.source.position.clone(),before.mono_ns));
         self.set_clock_target(matching.as_ref().and_then(|(before, _)| {
             before.source.high_accuracy.then_some((before.source.target, before.losses))
@@ -829,6 +847,10 @@ impl FeedbackTrace {
                     if let Some((_, before, after, ahead_before, ahead_after)) = comparison.filter(|(target, ..)|
                         kind == target.stream_type && id == Some(target.stream_id)) {
                         layout.push_str(" rtp_comparison");
+                        if let Some((sync, screen_before, screen_after)) = self.box_sync {
+                            row.push_str(&format!(" boxSyncRtp={} boxSyncNtpNs={} boxSyncSent={} audioGeneration={} screenPhoneBefore={screen_before:?} screenPhoneAfter={screen_after:?}",
+                                sync.rtp, sync.ntp_ns, sync.sent, sync.generation));
+                        }
                         row.push_str(&format!(" beforeQueueMonoNs={} afterObservationMonoNs={} writtenRtpBeforeQueue={} writtenRtpAfterObservation={} writtenAheadFramesBeforeQueue={ahead_before} writtenAheadFramesAfterObservation={ahead_after}",
                             before.mono_ns, after.mono_ns, before.written, after.written));
                     }
@@ -1265,6 +1287,38 @@ mod tests {
         };
         assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(1), observed).await.unwrap(),
             [(Some(owner_generation), 1), (Some(owner_generation), 2)]);
+    }
+
+    #[test]
+    fn box_sync_matches_only_the_same_sender_and_audio_grant() {
+        let position = Arc::new(RtpPosition::default());
+        let source = FeedbackSource { target: ClockTarget { rtsp: 9, stream_id: 42, stream_type: 102, rate: 48_000 },
+            high_accuracy: false, position: Arc::downgrade(&position), port_refusal: None };
+        let body = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(102)), ("streamConnectionID", Value::int(42)),
+            ("sr", Value::int(48_000)), ("sampleTime", Value::int(18720)),
+        ])]))]));
+        position.record(7, 48000);
+        assert!(source.snapshot(7).box_sync.is_none());
+        position.box_sync.get_or_init(|| Mutex::new(Some(BoxSync {
+            generation: 7, rtp: 47000, ntp_ns: 1234, sent: true,
+        })));
+        let mut trace = FeedbackTrace::default();
+        let mut before = source.snapshot(7);
+        before.screen_owned = Some(false);
+        let mut after = source.snapshot(7);
+        after.screen_owned = Some(true);
+        trace.set_observation_snapshots(Some(before), Some(after));
+        let line = trace.observe(9, Some(1), &body).unwrap();
+        assert!(line.contains("boxSyncRtp=47000 boxSyncNtpNs=1234 boxSyncSent=true"), "{line}");
+        assert!(line.contains("screenPhoneBefore=Some(false) screenPhoneAfter=Some(true)"));
+        let replacement = Arc::new(RtpPosition::default());
+        replacement.record(7, 96000);
+        let next = FeedbackSource { position: Arc::downgrade(&replacement), ..source.clone() };
+        trace.set_observation_snapshots(Some(source.snapshot(7)), Some(next.snapshot(7)));
+        assert!(trace.box_sync.is_none());
+        position.record(8, 120000);
+        assert!(source.snapshot(8).box_sync.is_none());
     }
 
     #[test]

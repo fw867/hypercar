@@ -31,6 +31,11 @@ pub struct AudioResource {
 
 impl AudioResource {
     pub async fn request(&self, intent: PlaybackIntent) -> bool {
+        self.request_checked(intent, |_| true, None).await
+    }
+
+    pub(crate) async fn request_checked(&self, intent: PlaybackIntent,
+        current_playback: impl Fn(&Modes) -> bool + Sync, mut box_written: Option<&mut bool>) -> bool {
         let user_initiated = matches!(intent, PlaybackIntent::Play(_));
         let _serial=self.serial.lock().await;
         let audio_epoch = self.modes.lock().audio_change_epoch();
@@ -42,7 +47,7 @@ impl AudioResource {
                     crate::emit_log("AUDIO-RESOURCE: dropped superseded play before proposal");
                     return false;
                 }
-                if current.audio_change_epoch() != audio_epoch { return false; }
+                if current.audio_change_epoch() != audio_epoch || !current_playback(&current) { return false; }
                 current.audio_claim(user_initiated)
             };
             let Some((epoch, claim)) = proposal else {
@@ -50,8 +55,18 @@ impl AudioResource {
                 return false;
             };
             let body = claim.declaration();
-            let result = self.control.request("POST", "/command", &body,
-                "application/x-apple-binary-plist", &[], std::time::Duration::from_secs(3)).await;
+            let timeout = std::time::Duration::from_secs(3);
+            let result = if let Some(sent) = box_written.as_deref_mut() {
+                let (tx, mut rx) = tokio::sync::oneshot::channel();
+                let eligible = |m: &Modes| m.audio_change_epoch() == audio_epoch &&
+                    intent.is_current(&self.receiver_audio_generation) && current_playback(m);
+                let result = self.control.request_modes_checked(&body, &eligible, timeout, Some(tx)).await;
+                *sent = rx.try_recv().is_ok();
+                result.map_err(|e| e.to_string())
+            } else {
+                self.control.request("POST", "/command", &body,
+                    "application/x-apple-binary-plist", &[], timeout).await
+            };
             let accepted = match result {
                 Ok(reply) => {
                     let accepted = response_accepted(reply.status(), &reply.body);
@@ -63,7 +78,7 @@ impl AudioResource {
             if !accepted { return false; }
             let mut current = self.modes.lock();
             let previous = *self.control.buffered_ownership.subscribe().borrow();
-            let committed = current.commit_audio_claim(epoch, &claim);
+            let committed = current_playback(&current) && current.commit_audio_claim(epoch, &claim);
             // A successful local reclaim (including a fresh MEDIA_INIT) cancels a pending car Take.
             if committed { crate::emit_receiver_audio_take(false); }
             // Event dispatch may have received another take while the RTSP request was in flight.
@@ -75,7 +90,8 @@ impl AudioResource {
             }
             self.control.buffered_ownership.publish_with_gate(&self.owned, current.audio_can_send());
             crate::emit_log(&format!("AUDIO-RESOURCE: committed={committed} {}; receiver audibility unconfirmed", current.diagnostics()));
-            if committed || current.audio_change_epoch() != audio_epoch || attempt == 1 { return committed; }
+            // Box retries are paced by fresh PCM, with one wire write per ticket.
+            if committed || box_written.is_some() || current.audio_change_epoch() != audio_epoch || attempt == 1 { return committed; }
             drop(current);
             crate::emit_log("AUDIO-RESOURCE: screen-only event superseded snapshot; retry once with latest modes");
         }
@@ -104,6 +120,44 @@ mod tests {
             ("borrowConstraint", Value::int(100)),
         ])]))])
     }
+    #[tokio::test]
+    async fn box_counts_a_written_refusal_but_not_a_local_block() {
+        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (r, w) = socket.into_split();
+        let (control, _) = RtspChannel::spawn(r, w, None);
+        let modes = Arc::new(Mutex::new(Modes::initial()));
+        assert!(modes.lock().change(&receiver_take()));
+        control.bind_modes(modes.clone());
+        let resource = AudioResource { control, modes, owned: Arc::default(),
+            serial: Arc::default(), receiver_audio_generation: Arc::default() };
+        let mut sent = false;
+        assert!(!resource.request_checked(PlaybackIntent::Play(0), |m| m.box_media_allowed(false), Some(&mut sent)).await);
+        assert!(!sent);
+        let receiver = async {
+            let mut bytes = Vec::new();
+            let mut buf = [0; 4096];
+            loop {
+                let n = peer.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                bytes.extend_from_slice(&buf[..n]);
+                if let Some(msg) = crate::rtsp::parse_rtsp_messages(&mut bytes).unwrap().into_iter().next() {
+                    assert!(msg.first_line.starts_with("POST /command "));
+                    let reply = format!("RTSP/1.0 403 Forbidden\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n", msg.cseq().unwrap());
+                    peer.write_all(reply.as_bytes()).await.unwrap();
+                    break;
+                }
+            }
+        };
+        let (granted, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(resource.request_checked(PlaybackIntent::Play(0), |m| m.box_media_allowed(true), Some(&mut sent)), receiver)
+        }).await.unwrap();
+        assert!(sent);
+        assert!(!granted);
+    }
+
     #[tokio::test]
     async fn retake_while_claim_waits_for_serial_drops_old_play_and_admits_new_play() {
         use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}};

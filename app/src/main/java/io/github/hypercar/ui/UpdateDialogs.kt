@@ -1,5 +1,7 @@
 package io.github.hypercar.ui
 
+import android.content.Context
+import android.widget.Toast
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -7,11 +9,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,6 +40,18 @@ import io.github.hypercar.update.ReleaseInfo
 import io.github.hypercar.update.UpdateCenter
 import io.github.hypercar.update.UpdateInstaller
 
+internal fun openUpdateBrowser(context: Context, info: ReleaseInfo) {
+    for (url in listOfNotNull(info.apkUrl, info.pageUrl)) {
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
+            return
+        } catch (_: RuntimeException) {
+            // Try the release page if there is no handler for a direct APK link.
+        }
+    }
+    Toast.makeText(context, R.string.phone_update_no_browser, Toast.LENGTH_SHORT).show()
+}
+
 @Composable
 internal fun UpdateDialogs() {
     val context = LocalContext.current
@@ -46,7 +59,10 @@ internal fun UpdateDialogs() {
     val pending by UpdateCenter.startupOffer.collectAsStateWithLifecycle()
     val install by UpdateInstaller.state.collectAsStateWithLifecycle()
     var offer by remember { mutableStateOf<ReleaseInfo?>(null) }
-    LaunchedEffect(Unit) { UpdateCenter.check(context, startup = true) }
+    LaunchedEffect(Unit) {
+        UpdateInstaller.restore(context.applicationContext)
+        UpdateCenter.check(context, startup = true)
+    }
     LaunchedEffect(pending, lifecycle, install == null) {
         val info = pending ?: return@LaunchedEffect
         if (lifecycle == Lifecycle.State.RESUMED && install == null && UpdateCenter.takeStartupOffer(context, info)) {
@@ -77,14 +93,20 @@ internal fun UpdateDialogs() {
             TextButton(onClick = {
                 offer = null
                 if (info.apkUrl != null) UpdateInstaller.download(context, info)
-                else runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.pageUrl))) }
+                else openUpdateBrowser(context, info)
             }) {
                 Text(stringResource(if (info.apkUrl != null) R.string.phone_download_update else R.string.phone_open_release_page),
                     color = ElectricCyan)
             }
         },
         dismissButton = {
-            TextButton(onClick = { offer = null }) { Text(stringResource(R.string.phone_later), color = TextSecondary) }
+            Row {
+                if (info.apkUrl != null) TextButton(onClick = {
+                    offer = null
+                    openUpdateBrowser(context, info)
+                }) { Text(stringResource(R.string.phone_update_browser), color = ElectricCyan) }
+                TextButton(onClick = { offer = null }) { Text(stringResource(R.string.phone_later), color = TextSecondary) }
+            }
         },
     )
 }
@@ -92,6 +114,7 @@ internal fun UpdateDialogs() {
 @Composable
 private fun InstallDialog(state: InstallState) {
     val context = LocalContext.current
+    if (state is InstallState.Downloading) return
     val ready = state as? InstallState.Ready
     var installError by remember(ready) { mutableStateOf(false) }
     var allowed by remember(ready) { mutableStateOf(ready != null && context.packageManager.canRequestPackageInstalls()) }
@@ -99,7 +122,7 @@ private fun InstallDialog(state: InstallState) {
         if (ready == null || UpdateInstaller.state.value !== ready) return
         runCatching {
             context.startActivity(UpdateInstaller.installIntent(context, ready))
-            UpdateInstaller.close()
+            UpdateInstaller.close(context)
         }.onFailure { installError = true }
     }
     val settings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -107,26 +130,21 @@ private fun InstallDialog(state: InstallState) {
         if (allowed) install()
     }
     AlertDialog(
-        onDismissRequest = UpdateInstaller::close,
+        onDismissRequest = { UpdateInstaller.close(context) },
         containerColor = SurfaceInset,
         title = { Text("HyperCar ${state.info.version}", color = TextPrimary) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                val message = when (state) {
-                    is InstallState.Downloading -> stringResource(R.string.phone_update_progress, state.percent)
-                    is InstallState.Failed -> stringResource(if (state.verification)
+                val message = when {
+                    state is InstallState.Failed -> stringResource(if (state.verification)
                         R.string.phone_update_invalid else R.string.phone_update_download_failed)
-                    is InstallState.Ready -> stringResource(when {
+                    else -> stringResource(when {
                         installError -> R.string.phone_update_install_failed
                         !allowed -> R.string.phone_update_allow_install
                         else -> R.string.phone_update_ready
                     })
                 }
                 Text(message, color = TextSecondary)
-                if (state is InstallState.Downloading) {
-                    LinearProgressIndicator(progress = { state.percent / 100f },
-                        modifier = Modifier.fillMaxWidth(), color = ElectricCyan)
-                }
             }
         },
         confirmButton = {
@@ -147,8 +165,14 @@ private fun InstallDialog(state: InstallState) {
             }
         },
         dismissButton = {
-            TextButton(onClick = UpdateInstaller::close) {
-                Text(stringResource(if (ready != null) R.string.phone_later else R.string.phone_cancel), color = TextSecondary)
+            Row {
+                if (state is InstallState.Failed) TextButton(onClick = {
+                    UpdateInstaller.close(context)
+                    openUpdateBrowser(context, state.info)
+                }) { Text(stringResource(R.string.phone_update_browser), color = ElectricCyan) }
+                TextButton(onClick = { UpdateInstaller.close(context) }) {
+                    Text(stringResource(if (ready != null) R.string.phone_later else R.string.phone_cancel), color = TextSecondary)
+                }
             }
         },
     )

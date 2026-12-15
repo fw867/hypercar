@@ -1,6 +1,7 @@
 package io.github.hypercar.iap2
 
 import java.io.IOException
+import java.io.InputStream
 import java.math.BigInteger
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
@@ -23,9 +24,15 @@ import java.security.interfaces.RSAPublicKey
 internal object Mfi3AccessoryVerifier {
     private const val CAPABILITIES = "1.2.840.113635.100.6.36"
 
-    private class CertificateFailure(val stage: String, message: String, cause: Exception, bytes: ByteArray) :
+    private class CertificateFailure(val stage: String, message: String, cause: Exception, bytes: ByteArray, parser: String) :
         IOException(message, cause) {
-        val detail = if (stage == "certificate_parse") MfiCertificateDiagnostics(bytes).innerParseFields() else ""
+        init {
+            // Diagnostics must never replace the original verification failure.
+            runCatching { MfiCertificateExports.current.record(stage, bytes) }
+        }
+        val detail = MfiCertificateDiagnostics(bytes).run {
+            " parser=$parser " + structure() + if (stage == "certificate_parse") innerParseFields() else ""
+        }
     }
     private class SignatureFailure(val reason: String, message: String, cause: Exception? = null) : IOException(message, cause)
 
@@ -125,15 +132,31 @@ internal object Mfi3AccessoryVerifier {
         verifyDigest(key, MessageDigest.getInstance(algorithm).digest(transcript), signature)
     }
 
-    private fun verifiedKey(bytes: ByteArray): PublicKey {
+    internal fun verifiedKey(
+        bytes: ByteArray,
+        parse: (CertificateFactory, InputStream) -> Collection<Certificate> = { factory, input ->
+            factory.generateCertificates(input)
+        },
+    ): PublicKey {
         var stage = "certificate_parse"
+        var parser = "system"
         try {
-            val factory = CertificateFactory.getInstance("X.509")
             val input = bytes.inputStream()
-            val certificates = factory.generateCertificates(input).filterIsInstance<X509Certificate>()
+            val system = CertificateFactory.getInstance("X.509")
+            var factory = system
+            val certificates = try {
+                parse(system, input).filterIsInstance<X509Certificate>()
+            } catch (original: CertificateException) {
+                val der = MfiCertificateDiagnostics(bytes).fallbackLeaf() ?: throw original
+                parser = "bc"
+                factory = MfiBcFactory()
+                val parsed = factory.generateCertificate(der.inputStream()) as X509Certificate
+                if (!parsed.encoded.contentEquals(der)) throw CertificateException("MFi DER changed during parsing")
+                listOf(parsed)
+            }
             val leaf = certificates.singleOrNull { it.basicConstraints < 0 }
                 ?: throw CertificateException("需要唯一配件叶证书")
-            if (input.available() != 0) throw CertificateException("证书后存在多余数据")
+            if (factory === system && input.available() != 0) throw CertificateException("证书后存在多余数据")
             stage = "certificate_policy"
             // SecPolicyCreateiAP specifies the IPA_ subject CN and this issuance cutoff.
             if (!leaf.subjectX500Principal.name.startsWith("CN=IPA_") || leaf.notBefore.time < 1_149_033_600_000L)
@@ -163,9 +186,12 @@ internal object Mfi3AccessoryVerifier {
             validatePath(factory, leaf, params)
             return key
         } catch (error: GeneralSecurityException) {
-            throw CertificateFailure(stage, "MFi 证书链校验失败: ${error.message}", error, bytes)
+            throw CertificateFailure(stage, "MFi 证书链校验失败: ${error.message}", error, bytes, parser)
         } catch (error: IOException) {
-            throw CertificateFailure(stage, error.message ?: "MFi 证书校验失败", error, bytes)
+            throw CertificateFailure(stage, "MFi 证书校验失败", error, bytes, parser)
+        } catch (error: RuntimeException) {
+            // ASN.1 and key accessors can reject malformed fields lazily.
+            throw CertificateFailure(stage, "MFi 证书字段无效", error, bytes, parser)
         }
     }
 

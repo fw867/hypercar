@@ -10,6 +10,20 @@ class ClusterMapVideoStateTest {
     private val idle = ClusterNavigationRoute.Status(0, false, null)
     private val turn = NavigationCue("右转", maneuver = 2, distanceMeters = 230)
 
+    @Test fun onlyAnActiveUnboundXiaomiMapGetsTheExtendedDisplayWait() {
+        val state = ClusterMapVideoState()
+        val missing = state.observe(idle, allowed = true, bound = false, blocked = false, gatewaySelected = true)
+        val waiting = missing.nativeFields(11, 7, xiaomiDisplay = true)
+        assertEquals(3L, waiting[4])
+        assertEquals(0L, waiting[1])
+        assertEquals(0L, missing.nativeFields(11, 7)[4])
+        val recovered = state.observe(idle, true, true, false, true).nativeFields(12, 7, true)
+        assertEquals(12L, recovered[1])
+        assertEquals(0L, recovered[4])
+        assertEquals(0L, state.observe(idle, true, false, true, true).nativeFields(0, 7, true)[4])
+        assertEquals(1L, state.observe(idle, false, false, false, true).nativeFields(0, null, true)[4])
+    }
+
     @Test fun serviceRecoveryKeepsTheRoundButNeverAdvertisesOldPixelsAsReady() {
         val state = ClusterMapVideoState()
         val live = state.observe(idle, allowed = true, bound = true, blocked = false)

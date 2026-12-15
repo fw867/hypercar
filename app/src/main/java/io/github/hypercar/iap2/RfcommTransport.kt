@@ -31,10 +31,14 @@ internal class RfcommTransport<S : Closeable>(
     }
 
     internal val registration = registrations.incrementAndGet()
+    // Optional ownership check for queued endpoints, including DETECT successors.
+    @Volatile private var endpointOwner: (() -> Boolean)? = null
+    fun bindEndpointOwner(current: () -> Boolean) { endpointOwner = current }
     // DETECT restarts authentication on the same socket, not the AirPlay re-pair budget.
     private val pairingRecovery = AtomicBoolean()
     fun endpointGeneration() = Iap2EndpointGeneration(registration, pairingRecovery = pairingRecovery,
-        publisher = { !endpointPublicationRevoked }, current = { !localStopRequested && firstPairTargetIsCurrent },
+        publisher = { !endpointPublicationRevoked },
+        current = { !localStopRequested && firstPairTargetIsCurrent && endpointOwner?.invoke() != false },
         firstPairCurrent = { firstPairTargetIsCurrent })
     // ctrl may arrive before any endpoint is published. Snapshot the same
     // logical link as the control reader, even across DETECT on this socket.

@@ -1227,10 +1227,15 @@ impl RtspChannel {
     /// Check ownership under the same mode lock that refreshes appStateID=3 on write.
     pub(crate) async fn request_call_modes(&self, body: &[u8],
         condition: ModeWriteCondition<'_>) -> Result<RtspMessage, RequestError> {
+        self.request_modes_checked(body, condition, Duration::from_secs(2), None).await
+    }
+
+    pub(crate) async fn request_modes_checked(&self, body: &[u8], condition: ModeWriteCondition<'_>,
+        timeout: Duration, written: Option<oneshot::Sender<()>>) -> Result<RtspMessage, RequestError> {
         let path = self.session_uri.get().map_or_else(|| "/command".into(), |uri| uri.resolve("POST", "/command"));
         let is_current = |modes: &crate::modes::Modes| self.session_is_live() && condition(modes);
         self.request_resolved("POST", path, body, "application/x-apple-binary-plist", &[],
-            Duration::from_secs(2), None, RequestPurpose::CheckedModes(&is_current), None).await
+            timeout, written, RequestPurpose::CheckedModes(&is_current), None).await
     }
 
     pub(crate) async fn checked_command_with_write_signal(&self, body: &[u8], timeout: Duration,

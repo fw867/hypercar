@@ -22,6 +22,21 @@ class LegacyWifiAirplayFallbackTest {
         legacyWifiConfiguration = true,
     )
 
+    @Test fun noGatewayAcceptsOnlyProvenCarPlayResponderAndOnlyWhenEnabled() {
+        val host = "172.16.222.97"
+        val service = AirplayServiceProbe.Endpoint(host, 7000, "CarPlay._airplay._tcp.local", null,
+            "car.local", listOf("172.16.222.98", host), directResponder = host)
+        fun select(candidate: AirplayServiceProbe.Endpoint, known: Set<String> = emptySet()) =
+            LegacyWifiAirplayFallback.endpoint(credentials, candidate, known, allowDirectResponder = true)
+        assertNull(LegacyWifiAirplayFallback.endpoint(credentials, service, emptySet()))
+        assertNull(select(service.copy(directResponder = null)))
+        assertNull(select(service.copy(instance = "Speaker._airplay._tcp.local")))
+        assertNull(select(service, setOf("172.16.222.99")))
+        val selected = requireNotNull(select(service))
+        assertEquals(listOf(host), selected.ipAddresses)
+        assertTrue(selected.requiresBoundAirplayRoute)
+    }
+
     @Test fun givesCtrlAnInvitationWindowAndSpendsOnlyOneBrowsePerAttempt() {
         val fallback = LegacyWifiAirplayFallback<Int>()
         fallback.bind(21, credentials, carSelection = 1)

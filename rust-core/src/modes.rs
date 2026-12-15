@@ -195,7 +195,7 @@ pub struct Modes {
     screen_permanent_generation: u64,
     m2pro_video: M2ProVideo,
     pub(crate) lincoln: bool,
-    // Only the transport survives the first formal M2PRO screen grant.
+    // The temporary transport is only valid until the authenticated handoff is committed.
     m2pro_retained_transport: Option<u64>,
     pub(crate) m2pro_return: Option<crate::screen::keyframe::ReturnWindow>,
     audio_epoch: u64,
@@ -495,6 +495,17 @@ impl Modes {
         self.m2pro_video = M2ProVideo::Streaming;
         true
     }
+    pub(crate) fn replace_m2pro_probe(&mut self) -> bool {
+        let Some(old) = self.m2pro_retained_transport else { return false; };
+        if !self.screen_owned() || old == self.screen_grant_generation { return false; }
+        self.m2pro_retained_transport = Some(self.screen_grant_generation);
+        crate::emit_log(&format!("M2PRO: first Untake replacing prebuilt type 110 transport={old} grant={}",
+            self.screen_grant_generation));
+        true
+    }
+    pub(crate) fn m2pro_replacement(&self) -> bool {
+        self.m2pro_retained_transport == Some(self.screen_grant_generation)
+    }
     pub(crate) fn main_transport_generation(&self) -> u64 {
         self.m2pro_retained_transport.unwrap_or(self.screen_grant_generation)
     }
@@ -580,6 +591,10 @@ impl Modes {
 
     /// IDC23 publishes the receiver's initial screen ownership before requesting it.
     pub fn id9_initial(info: &Value, enable_audio: bool, trace: &str) -> Self {
+        Self::screen_initial(info, enable_audio, trace, false)
+    }
+
+    pub(crate) fn screen_initial(info: &Value, enable_audio: bool, trace: &str, defer_audio: bool) -> Self {
         let raw = info.get("modes");
         crate::resource_trace::info_modes(&format!("{trace} INFO_MODES"), raw);
         let (mut value, fields, source) = match raw.and_then(Self::read_initial) {
@@ -594,8 +609,19 @@ impl Modes {
         crate::emit_log(&format!("{trace} INITIAL_MODES source={source} screen_defaults={} {}",
             fields.defaults(), value.diagnostics()));
         value.playback_enabled = enable_audio;
-        if enable_audio { value.resources[1].take_by(1, USER_INITIATED, ANYTIME, ANYTIME); }
+        // A screen-only /info must not inherit Resource::default()'s phone ownership.
+        if defer_audio && !["resources", "initialPermanentEntity"].iter().any(|key|
+            raw.and_then(|m| m.get(key)).and_then(Value::as_array)
+                .is_some_and(|rows| rows.iter().any(|row| resource_id(row) == Some(1)))) {
+            value.resources[1] = Resource::owned(2, ANYTIME, ANYTIME);
+        }
+        if enable_audio && !defer_audio { value.resources[1].take_by(1, USER_INITIATED, ANYTIME, ANYTIME); }
         value
+    }
+
+    pub(crate) fn box_media_allowed(&self, explicit: bool) -> bool {
+        (explicit || !self.receiver_audio_taken) && self.resources[1].borrows.is_empty()
+            && self.apps[0] != 1 && self.apps[1] != 1
     }
 
     fn read_initial(params: &Value) -> Option<(Self, ResourceFields)> {
@@ -798,7 +824,7 @@ impl Modes {
             self.track_screen_change(&before);
             if promote && before.current == 0 && self.screen_owned() {
                 self.m2pro_retained_transport = Some(previous_transport);
-                crate::emit_log(&format!("M2PRO: screen Untake promoted type 110 transport={previous_transport} grant={}",
+                crate::emit_log(&format!("M2PRO: screen Untake received for type 110 transport={previous_transport} grant={}",
                     self.screen_grant_generation));
             }
         }
@@ -1245,6 +1271,30 @@ mod tests {
         ])]))])));
         let revision=modes.screen_generation();modes.request_ui();
         assert!(!modes.screen_owned());assert_eq!(modes.screen_generation(),revision);
+    }
+
+    #[test]
+    fn wireless_box_preserves_receiver_audio_until_media_and_obeys_take() {
+        let info = info_audio(USER_INITIATED, false);
+        assert!(Modes::id9_initial(&info, true, "ID9").audio_owned());
+        let mut m = Modes::screen_initial(&info, true, "Box", true);
+        assert!(!m.audio_owned());
+        assert!(m.audio_claim(false).is_none());
+        assert!(m.box_media_allowed(false));
+        let (epoch, claim) = m.audio_claim(true).unwrap();
+        assert!(m.commit_audio_claim(epoch, &claim));
+        assert!(m.audio_owned());
+        let take = Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
+            ("resourceID", Value::int(2)), ("transferType", Value::int(1)),
+            ("transferPriority", Value::int(500)), ("takeConstraint", Value::int(500)),
+            ("borrowConstraint", Value::int(100))])]))]);
+        assert!(m.change(&take));
+        assert!(!m.box_media_allowed(false));
+        assert!(m.box_media_allowed(true));
+        assert!(Modes::screen_initial(&info_audio(NEVER, false), true, "Box", true).audio_claim(true).is_none());
+        assert!(!Modes::screen_initial(&info_audio(ANYTIME, true), true, "Box", true).box_media_allowed(true));
+        let missing = Value::dict(vec![("modes", Value::dict(vec![]))]);
+        assert!(!Modes::screen_initial(&missing, true, "Box", true).audio_owned());
     }
 
     #[test] fn deferred_audio_preserves_constraints_and_later_playback_claims() {
