@@ -40,6 +40,16 @@ class SpikeCaster(
     val encoderMode: VideoEncoderMode = VideoEncoderMode.PLATFORM,
     engineToken: Long = 0L,
     private val projectionTimestamps: Boolean = false,
+    /**
+     * 是否把帧率上限钉到 [fps]（KEY_MAX_FPS_TO_ENCODER）。
+     * 独立输出（雅迪/浏览器）默认不钉；浏览器投屏必须钉住，否则虚拟屏高刷会把 100fps 灌给车机。
+     */
+    private val capFpsAtEncoder: Boolean = receiverRateLimited || independentOutput == null,
+    /**
+     * 关键帧（IDR）间隔秒数。默认 1s；浏览器投屏用 2s 减少每秒大关键帧突发
+     * （缺口/切流时仍由 requestSyncFrame 立刻出 IDR）。
+     */
+    private val iFrameIntervalSec: Int = 1,
 ) {
 
     private val lock = Any()
@@ -138,6 +148,17 @@ class SpikeCaster(
         }
     }
 
+    /** 运行期调整编码码率（自适应码率用；部分编码器需重新配置才生效）。 */
+    fun setBitrate(bitrate: Int) {
+        synchronized(lock) {
+            runCatching {
+                codec?.setParameters(
+                    Bundle().apply { putInt(MediaFormat.KEY_BIT_RATE, bitrate.coerceIn(500_000, 20_000_000)) },
+                )
+            }
+        }
+    }
+
     /** 让编码器立即产出关键帧（切源后解码器需要 IDR + SPS/PPS 重新同步）。 */
     fun requestSyncFrame() {
         synchronized(lock) {
@@ -179,8 +200,8 @@ class SpikeCaster(
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            if (receiverRateLimited || independentOutput == null) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            if (capFpsAtEncoder) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameIntervalSec)
         }
         val format = surfaceFormat().apply {
             // The independent instrument sender paces output and may need to replace an

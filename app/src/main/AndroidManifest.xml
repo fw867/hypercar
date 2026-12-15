@@ -162,8 +162,14 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:resizeableActivity="true"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|locale|layoutDirection"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|fontScale|touchscreen|uiMode|locale|layoutDirection"
             android:theme="@style/Theme.HyperCar" />
+
+        <!-- 浏览器投屏的前台服务：防止熄屏/后台被 freezer 冻结 -->
+        <service
+            android:name=".webcast.BrowserCastService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
 
         <!-- P1：音乐卡片的数据源。需要用户在系统设置里授予「通知使用权」。 -->
         <service

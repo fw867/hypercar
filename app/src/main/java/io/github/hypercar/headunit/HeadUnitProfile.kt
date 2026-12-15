@@ -196,6 +196,9 @@ data class HeadUnitProfile(
 object HeadUnitProfiles {
     internal const val AUDI_HCP3_ID = "audi_hcp3"
     internal const val WIRELESS_BOX_ID = "wireless_carplay_box"
+    /** 浏览器接收端档案 id：会话层用它分流，不走 CarPlay。 */
+    const val BROWSER_CAST_ID = "browser_cast"
+
     internal const val MOTORCYCLE_ID = "motorcycle_generic"
     internal const val CITROEN_VISTEON_ID = "citroen_visteon"
     internal const val TOYOTA_WILDLANDER_ID = "toyota_wildlander"
@@ -338,6 +341,45 @@ object HeadUnitProfiles {
         preferMdnsAirplay = true,
         fallbackAirplayPorts = listOf(7000),
         pairingHint = "如果找不到「连接新设备」，请在车机的「移动设备」或「手机互联」菜单里查找。",
+    )
+
+    /**
+     * 浏览器接收端：**没有车机也能投**。
+     *
+     * 选中它之后不走 CarPlay/iAP2/蓝牙：在首页点「启动浏览器投屏」启动 HyperCar 内置的
+     * HTTP + WebSocket 服务，车机用浏览器打开卡片上的地址并输入 PIN 即可（详见
+     * `docs/WEB-CAST.md`）。画布按浏览器上报的屏幕尺寸推导（上限 1920×1080 / 30fps），
+     * 所以这个档案不带 CarPlay 侧的连接/画面参数。
+     */
+    val BROWSER_CAST = HeadUnitProfile(
+        id = BROWSER_CAST_ID,
+        label = "浏览器接收端",
+        model = "任意带浏览器的车机 / 平板",
+        listing = HeadUnitListing(
+            category = HeadUnitCategory.RECEIVER,
+            aliases = listOf("浏览器", "browser", "web", "网页"),
+        ),
+        notes = "不需要蓝牙/CarPlay：手机启动内置服务，车机浏览器打开地址即可。" +
+            "固定投送自绘车机界面，需 Shizuku 授权。",
+        verified = true,
+        // 这些开关只对 iAP2/CarPlay 有意义，浏览器这条链路完全不经过它们。
+        sendCarPlayAvailability = false,
+        openEaSessions = false,
+        sendTransportIdentifier = false,
+        replyPowerUpdates = false,
+        dropProfilesBeforeIap2 = false,
+        allowOutboundIap2 = false,
+        preferMdnsAirplay = false,
+        fallbackAirplayPorts = emptyList(),
+        pairingHint = "在「设置 → 我的车机」选中本档案后，在首页点「启动浏览器投屏」，再用车机浏览器打开卡片上的地址并输入 PIN",
+        translations = mapOf(
+            "en" to HeadUnitTranslation(
+                label = "Browser Cast",
+                model = "Any head unit or tablet with a browser",
+                notes = "No Bluetooth or CarPlay needed: the phone runs a built-in server and the head unit browser opens the address. It always streams the self-drawn in-car UI, which requires Shizuku authorization.",
+                pairingHint = "Select this profile under Settings → My head unit, tap Start browser cast on the Home screen, then open the address shown on the card in the head unit browser and enter the PIN.",
+            ),
+        ),
     )
 
     /** WinPlay（Windows 上的 AirPlay 接收端，联调/盒子用）。 */
@@ -559,7 +601,7 @@ object HeadUnitProfiles {
 
     /** 内置档案（出厂就有的，断网也一定在）。宝马排第一：它是默认档案。 */
     val builtin: List<HeadUnitProfile> =
-        listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, WIRELESS_BOX, MOTORCYCLE, WINPLAY, AUDI_MIB3, AUDI_HCP3, VOLKSWAGEN,
+        listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, WIRELESS_BOX, MOTORCYCLE, BROWSER_CAST, WINPLAY, AUDI_MIB3, AUDI_HCP3, VOLKSWAGEN,
             CITROEN, CITROEN_VISTEON, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1, GM_CADILLAC, LANTONDA_T113)
 
     /**

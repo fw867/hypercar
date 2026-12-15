@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="format-detection" content="telephone=no">
+<title>HyperCar 投屏</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- 视频画面：MSE(MediaSource) 播放 H.264 fMP4 -->
+<video id="v" muted autoplay playsinline webkit-playsinline preload="auto"></video>
+
+<!-- 透明触摸层：接收点击/拖拽，换算成归一化坐标回传 -->
+<div id="touch"></div>
+
+<!-- 初始提示层：连接中 / 重连中 / 不支持 MSE 等 -->
+<div id="hint">
+  <div class="hint-box">
+    <div class="hint-title">连接中…</div>
+    <div class="hint-sub" id="hint-sub"></div>
+  </div>
+</div>
+
+<!-- PIN 输入层：没有 ?pin= 时显示，输入后重开成带 pin 的地址 -->
+<div id="pinLayer">
+  <div class="pin-box">
+    <div class="pin-title">输入访问 PIN</div>
+    <div class="pin-sub">PIN 显示在手机 HyperCar 主界面的「浏览器接收端」卡片里</div>
+    <input id="pinInput" type="tel" inputmode="numeric" maxlength="12" autocomplete="off">
+    <div id="pinGo" class="pin-go">连接</div>
+  </div>
+</div>
+
+<!-- 悬浮工具条：收起时只是一个小圆钮（不挡画面）；点一下展开「主页 / 全屏 / 声音 / 调试」；
+     按住小圆钮可拖到任意位置（位置记在 localStorage）。8 秒无操作或点一下画面会自动收起。 -->
+<div id="float" title="工具栏">
+  <div id="floatHandle" role="button" aria-label="展开或收起工具栏"><span>⋯</span></div>
+  <div id="floatPanel">
+    <div id="back" class="fbtn" title="主页"><span>主页</span></div>
+    <div id="btnFull" class="fbtn" title="全屏">全屏</div>
+    <div id="btnMute" class="fbtn" title="静音">声音</div>
+    <div id="btnDebug" class="fbtn" title="调试信息">调试</div>
+  </div>
+</div>
+
+<!-- 右上角统计浮层：点击可立即隐藏，默认显示 5 秒后自动淡出 -->
+<div id="hud">
+  <div class="hud-row"><span class="k">状态</span><span class="val" id="st">连接中</span></div>
+  <div class="hud-row"><span class="k">分辨率</span><span class="val" id="res">--</span></div>
+  <div class="hud-row"><span class="k">帧率</span><span class="val" id="fps">--</span></div>
+  <div class="hud-row"><span class="k">码率</span><span class="val" id="rate">--</span></div>
+  <div class="hud-row"><span class="k">延迟</span><span class="val" id="ping">--</span></div>
+  <div class="hud-row"><span class="k">音频</span><span class="val" id="aud">--</span></div>
+  <div class="hud-row"><span class="k">缓冲</span><span class="val" id="buf">--</span></div>
+  <div class="hud-row"><span class="k">丢帧/帧距</span><span class="val" id="drop">--</span></div>
+  <div class="hud-row"><span class="k">卡顿</span><span class="val" id="freeze">--</span></div>
+  <div class="hud-row"><span class="k">网络</span><span class="val" id="net">--</span></div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

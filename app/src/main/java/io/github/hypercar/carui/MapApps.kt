@@ -3,6 +3,7 @@ package io.github.hypercar.carui
 import android.content.Context
 import android.os.SystemClock
 import io.github.hypercar.R
+import kotlin.math.roundToInt
 
 enum class MapPresentation(val mode: Int) { CARD(2), FULLSCREEN(1) }
 
@@ -35,8 +36,18 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
 
     internal val usesCarInterface: Boolean get() = this != GOOGLE
 
-    // AMap's activity relaunches on a density change, even when Android keeps its task ID.
-    internal fun projectionDensityDpi(defaultDpi: Int): Int = if (this == AMAP) 280 else defaultDpi
+    /**
+     * 地图副屏的密度。
+     *
+     * AMap 的 Activity 在密度变化时会重建（即使 Android 保留了 task），所以这里必须给一个
+     * **只依赖画布宽度**的稳定值（卡片/全屏切换时画布宽度不变 → 密度不变）。
+     *
+     * 280dpi 是按 1920 宽画布调出来的（逻辑宽度 ≈ 1097dp）。画布更窄时必须按比例缩小：
+     * 1280×720 仍用 280dpi 的话逻辑宽度只有 731dp，高德车机版会放大到溢屏、右侧/底部按钮被裁掉。
+     */
+    internal fun projectionDensityDpi(defaultDpi: Int, canvasWidth: Int = 1920): Int =
+        if (this != AMAP) defaultDpi
+        else (280.0 * canvasWidth / 1920.0).roundToInt().coerceIn(160, 280)
 
     fun carLaunchCommand(displayId: Int, presentation: MapPresentation, initial: Boolean): String {
         val activity = when (this) {

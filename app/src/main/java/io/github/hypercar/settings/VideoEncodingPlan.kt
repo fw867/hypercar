@@ -34,6 +34,24 @@ internal fun carWithProvisionalSourceMaxEdge(supportFor: (VideoEncodingPlan) -> 
 data class VideoEncodingPlan(val width: Int, val height: Int, val fps: Int, val densityDpi: Int) {
     val bitrate: Int get() = (width.toLong() * height * fps / 5).coerceIn(2_000_000L, 8_000_000L).toInt()
 
+    /**
+     * 浏览器投屏用的低延迟档：长边压到 1280、帧率不超过 30。
+     *
+     * 码率是从画布推出来的（长×宽×fps/5），压到 1280 之后 1920×1084 的源会从 8 Mbps
+     * 降到约 5.5 Mbps，编码器每帧的工作量也少一半——这是端到端延迟最直接的下降来源。
+     *
+     * 不做等比裁剪而只是缩小画布：DPR/布局跟画布走，缩了之后 UI 会自动重排，
+     * 不会出现画面被裁掉一半的情况。
+     */
+    fun browserCastPlan(maxEdge: Int = 1280, maxFps: Int = 30): VideoEncodingPlan {
+        val longest = maxOf(width, height)
+        if (longest <= maxEdge && fps <= maxFps) return this
+        val scale = if (longest > maxEdge) maxEdge.toFloat() / longest else 1f
+        val scaledWidth = (width * scale).toInt().and(0xFFFFFFFE.toInt()).coerceAtLeast(640)
+        val scaledHeight = (height * scale).toInt().and(0xFFFFFFFE.toInt()).coerceAtLeast(360)
+        return copy(width = scaledWidth, height = scaledHeight, fps = minOf(fps, maxFps))
+    }
+
     fun withReceiverMaxFps(limit: Int?): VideoEncodingPlan =
         if (limit != null && limit in 1 until fps) copy(fps = limit) else this
 

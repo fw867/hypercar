@@ -51,6 +51,7 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.key
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -76,7 +77,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.dp
 import io.github.hypercar.headunit.displayText
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import io.github.hypercar.webcast.BrowserCastController
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -148,6 +151,16 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
     linkConnected: Boolean = false,
 ) {
+    // 浏览器投屏运行中同样视为「已连接」：档案、投屏目标与画面源切换都置灰并提示先停止
+    // （HyperCarRepo 侧已有硬拦截；这里让 UI 与拦截行为一致）。
+    var browserCastServing by remember { mutableStateOf(BrowserCastController.serving) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            browserCastServing = BrowserCastController.serving
+            delay(500)
+        }
+    }
+    val busy = linkConnected || browserCastServing
     var pageName by rememberSaveable { mutableStateOf(SettingsPage.Main.name) }
     var electricProfile by rememberSaveable { mutableStateOf(ElectricVehicleProfile.Yadea.name) }
     val pickerState = rememberSaveableStateHolder()
@@ -163,7 +176,7 @@ fun SettingsScreen(
 
     if (page == SettingsPage.HeadUnitPicker) {
         pickerState.SaveableStateProvider(SettingsPage.HeadUnitPicker.name) {
-            HeadUnitPickerScreen(connected = linkConnected, modifier = modifier,
+            HeadUnitPickerScreen(connected = busy, modifier = modifier,
                 onOpenElectricVehicle = {
                     electricProfile = it.name
                     open(SettingsPage.ElectricVehicle)
@@ -215,16 +228,16 @@ fun SettingsScreen(
                     }
                     SettingsPage.Car -> {
                         AutoConnectSection(startup)
-                        HeadUnitSection(target = target, connected = linkConnected && target == ProjectionTarget.CarPlay,
+                        HeadUnitSection(target = target, connected = busy && target == ProjectionTarget.CarPlay,
                             onOpenPicker = { open(SettingsPage.HeadUnitPicker) })
                         TargetCarSection()
                     }
                     SettingsPage.ElectricVehicle -> when (ElectricVehicleProfile.entries.firstOrNull { it.name == electricProfile }
                         ?: ElectricVehicleProfile.Yadea) {
-                        ElectricVehicleProfile.Yadea -> ElectricVehicleSettings(target == ProjectionTarget.Yadea, linkConnected)
+                        ElectricVehicleProfile.Yadea -> ElectricVehicleSettings(target == ProjectionTarget.Yadea, busy)
                     }
                     SettingsPage.Display -> {
-                        CarSourceSection(startup, onRefreshSetup, connected = linkConnected,
+                        CarSourceSection(startup, onRefreshSetup, connected = busy,
                             title = stringResource(R.string.phone_projection_source), compact = true)
                         AudioSection()
                         ResolutionSection()
@@ -1203,7 +1216,34 @@ private fun ResolutionSection() {
             )
             Text(stringResource(R.string.phone_hevc_fallback_hint),
                 style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-
+            Spacer(modifier = Modifier.height(12.dp))
+            // 浏览器投屏音频档位：自动 / 强制无损 / 强制省流
+            Text(
+                stringResource(R.string.webcast_audio_mode_title),
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+            )
+            var audioMode by rememberSaveable { mutableStateOf(SettingsStore.webcastAudioMode) }
+            AdaptiveChoiceGroup(
+                options = listOf(
+                    "auto" to stringResource(R.string.webcast_audio_mode_auto),
+                    "lossless" to stringResource(R.string.webcast_audio_mode_lossless),
+                    "low" to stringResource(R.string.webcast_audio_mode_low),
+                ),
+                selected = audioMode,
+                onSelect = {
+                    audioMode = it
+                    SettingsStore.webcastAudioMode = it
+                    // 投屏运行中切音频档位即时生效（内部只在 serving 时套用）
+                    BrowserCastController.onAudioPreferenceChanged()
+                },
+                labelStyle = MaterialTheme.typography.labelMedium,
+            )
+            Text(
+                stringResource(R.string.webcast_audio_mode_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+            )
         }
     }
 }

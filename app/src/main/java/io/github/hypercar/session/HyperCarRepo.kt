@@ -738,6 +738,7 @@ object HyperCarRepo {
     } ?: 0L
     private val standbyEnabled: Boolean get() = SettingsStore.autoConnect && !SettingsStore.standbyPaused
     val automaticConnectionAllowed: Boolean get() = SettingsStore.projectionTarget == ProjectionTarget.CarPlay &&
+        SettingsStore.headUnitProfileId != HeadUnitProfiles.BROWSER_CAST_ID &&
         automaticPauseRemaining == 0L && standbyEnabled
 
     private fun scheduleAutomaticResume(context: Context) {
@@ -1053,6 +1054,12 @@ object HyperCarRepo {
     internal fun setProjectionTarget(context: Context, target: ProjectionTarget) {
         val app = context.applicationContext
         scope.launch {
+            // 浏览器投屏运行中不切投屏目标（与掉线/雅迪一致：先停止浏览器投屏再切）。
+            if (io.github.hypercar.carui.CarUiCaster.browserCastActive ||
+                io.github.hypercar.webcast.BrowserCastController.serving) {
+                log("WEBCAST: 浏览器投屏运行中，请先停止浏览器投屏再切换投屏目标")
+                return@launch
+            }
             val changed = autoConnectChanges.withLock {
                 if (hasCurrentSession || yadeaOwner.get() != 0L || _snapshots.value.link is LinkState.Stopping ||
                     YadeaProjectionService.sessionState.value.active || SettingsStore.projectionTarget == target) {
@@ -1073,7 +1080,10 @@ object HyperCarRepo {
             }
             if (!changed) return@launch
             SettingsRevision.bump()
-            if (target == ProjectionTarget.CarPlay) startAutomaticListening(app)
+            if (target == ProjectionTarget.CarPlay &&
+                SettingsStore.headUnitProfileId != HeadUnitProfiles.BROWSER_CAST_ID) {
+                startAutomaticListening(app)
+            }
         }
     }
 
@@ -1184,9 +1194,15 @@ object HyperCarRepo {
         CarLifeSourcePolicy.allowsLinkTrip(sessionCarSource)
     internal val instrumentMapAllowed: Boolean get() = mapNavigationAllowed || instrumentMapAccess != null
 
-    internal fun connect(context: Context, systemPrompt: SystemDiscoverabilityPrompt? = null) =
+    internal fun connect(context: Context, systemPrompt: SystemDiscoverabilityPrompt? = null) {
+        // 浏览器接收端不使用 CarPlay 链路：任何手动/自动入口都不应拉起蓝牙/会话。
+        if (SettingsStore.headUnitProfileId == HeadUnitProfiles.BROWSER_CAST_ID) {
+            log("WEBCAST: 当前档案为浏览器接收端，CarPlay 连接入口不生效")
+            return
+        }
         requestConnect(context, manual = true, source = "manual", systemPrompt = systemPrompt,
             suppressManualWindow = ReconnectDiscoverability.windowOpenAtManualClick())
+    }
 
     private val ctrlDiscoveryTrace = CtrlDiscoveryTrace(scope, ::log)
 
@@ -1707,11 +1723,15 @@ object HyperCarRepo {
 
     private val targetCarChanges = Any()
 
-    internal suspend fun selectHeadUnitProfile(context: Context, profileId: String, expectedTargetMac: String?, keepTarget: Boolean): String? =
-        autoConnectChanges.withLock {
+    internal suspend fun selectHeadUnitProfile(context: Context, profileId: String, expectedTargetMac: String?, keepTarget: Boolean): String? {
+        val result: String? = autoConnectChanges.withLock {
             synchronized(targetCarChanges) {
-                if (hasCurrentSession || yadeaOwner.get() != 0L || YadeaProjectionService.sessionState.value.active)
+                if (hasCurrentSession || yadeaOwner.get() != 0L || YadeaProjectionService.sessionState.value.active ||
+                    io.github.hypercar.carui.CarUiCaster.browserCastActive ||
+                    io.github.hypercar.webcast.BrowserCastController.serving
+                ) {
                     return@synchronized context.getString(R.string.profile_disconnect_first)
+                }
                 val selection = HeadUnitProfiles.catalog().select(profileId)
                 selection.blockReason(context)?.let { return@synchronized it }
                 if (SettingsStore.headUnitProfileId == profileId) return@synchronized null
@@ -1728,6 +1748,16 @@ object HyperCarRepo {
                 null
             }
         }
+        if (result == null) {
+            // 进入浏览器接收端：立刻撤掉 CarPlay 待机监听/通知；切回普通档案后按原设置恢复。
+            if (SettingsStore.headUnitProfileId == HeadUnitProfiles.BROWSER_CAST_ID) {
+                stopStandbyListening(standbyReady = false)
+            } else if (SettingsStore.autoConnect && SettingsStore.projectionTarget == ProjectionTarget.CarPlay) {
+                startAutomaticListening(context)
+            }
+        }
+        return result
+    }
 
     private fun cachedHotspotTarget(): String? =
         sessionTargetCar() ?: iap2?.activePeerAddress ?: cachedHotspotAcl.currentReceiver(SystemClock.elapsedRealtime())
@@ -2029,6 +2059,11 @@ object HyperCarRepo {
     fun startAutomaticListening(context: Context): Job {
         init(context)
         return scope.launch {
+            // 浏览器接收端不跑 CarPlay 待机监听（不注册 SDP、不占通知）：选了它就主动停掉。
+            if (SettingsStore.headUnitProfileId == HeadUnitProfiles.BROWSER_CAST_ID) {
+                stopStandbyListening(standbyReady = false)
+                return@launch
+            }
             if (!hasCurrentSession && automaticConnectionAllowed && SettingsStore.carSource == "car_ui" &&
                 !ShizukuTools.isReady) ShizukuTools.awaitWakeGrant()
             autoConnectChanges.lock()
@@ -2222,6 +2257,7 @@ object HyperCarRepo {
     }
 
     private val keepIdleIdentity: Boolean get() = SettingsStore.projectionTarget == ProjectionTarget.CarPlay &&
+        SettingsStore.headUnitProfileId != HeadUnitProfiles.BROWSER_CAST_ID &&
         AutomaticConnectionPolicy.keepIdentityAfterStop(standbyEnabled, automaticPauseRemaining > 0)
 
     /** Keep the same SDP/SCN, but never run a handshake or outbound probe during cooldown. */

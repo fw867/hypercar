@@ -177,7 +177,25 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
         }
     }
 
+    /**
+     * 宿主（Activity）注入的「系统返回」处理：BACK 直接走 Activity 的 onBackPressedDispatcher，
+     * 由 Compose BackHandler 关闭当前子页（应用页/设置页/音乐选择/投屏面板），首页则被根 BackHandler 吞掉。
+     * 浏览器投屏时首页在 shell 虚拟屏上，经 shell 注入的按键到不了 Activity（无焦点窗口），
+     * 所以这条 app 侧通路是「主页」按钮从子页返回的关键。
+     */
+    @Volatile var backDispatcher: (() -> Unit)? = null
+
     fun dispatchConsoleKey(key: CarConsoleKey) {
+        if (key == CarConsoleKey.BACK) {
+            val back = backDispatcher
+            if (back != null) {
+                HyperCarRepo.log("CARUI: 首页按键 BACK → onBackPressedDispatcher")
+                back()
+                refreshFrame()
+                return
+            }
+            HyperCarRepo.log("CARUI: 首页按键 BACK 无 backDispatcher，回退 superDispatchKeyEvent")
+        }
         val now = SystemClock.uptimeMillis()
         val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, key.keyCode, 0, key.metaState)
         val up = KeyEvent.changeAction(down, KeyEvent.ACTION_UP)

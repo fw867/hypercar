@@ -1,7 +1,7 @@
 {
-  "version": 18,
+  "version": 19,
   "_schema": 13,
-  "updated": "2026-12-14",
+  "updated": "2026-12-16",
   "_comment": "HyperCar 车机档案下发文件。新增车型改这里 + push 即可，App 端「从 GitHub 更新车型列表」后立即出现。字段含义见 docs/HEADUNIT-PROFILES.md；除 id/label 外都可省略（省略 = 用同 id 内置档案的值）。覆盖内置档案须达到各自要求的 schema：MGU 为12，ID6 为11，奔驰为10，ID9 为9，其余内置档案为8（旧缓存不能把内置修复顶回去）。",
   "profiles": [
     {
@@ -440,6 +440,33 @@
       "touchDisplay": "1280x720",
       "pairingHint": "先在系统蓝牙中配对车机，再选择对应的目标设备。使用 ColorOS 手机时可选 Car+ 画面源。断开后点「连接」重新获取热点凭据。",
       "minVersionCode": 10789
+    },
+    {
+      "id": "browser_cast",
+      "category": "receiver",
+      "aliases": ["浏览器", "browser", "web", "网页"],
+      "label": "浏览器接收端",
+      "model": "任意带浏览器的车机 / 平板",
+      "notes": "不需要蓝牙/CarPlay：手机启动内置服务，车机浏览器打开地址即可。固定投送自绘车机界面，需 Shizuku 授权。",
+      "pairingHint": "在「设置 → 我的车机」选中本档案后，在首页点「启动浏览器投屏」，再用车机浏览器打开卡片上的地址并输入 PIN",
+      "verified": true,
+      "sendCarPlayAvailability": false,
+      "openEaSessions": false,
+      "sendTransportIdentifier": false,
+      "replyPowerUpdates": false,
+      "dropProfilesBeforeIap2": false,
+      "allowOutboundIap2": false,
+      "preferMdnsAirplay": false,
+      "fallbackAirplayPorts": [],
+      "minVersionCode": 10796,
+      "translations": {
+        "en": {
+          "label": "Browser Cast",
+          "model": "Any head unit or tablet with a browser",
+          "notes": "No Bluetooth or CarPlay needed: the phone runs a built-in server and the head unit browser opens the address. It always streams the self-drawn in-car UI, which requires Shizuku authorization.",
+          "pairingHint": "Select this profile under Settings → My head unit, tap Start browser cast on the Home screen, then open the address shown on the card in the head unit browser and enter the PIN."
+        }
+      }
     }
   ]
 }

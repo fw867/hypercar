@@ -263,7 +263,11 @@ object RemoteProfiles {
             } else defaults.pairingHint,
             minVersionCode = minVersionCode,
             listing = readListing(o, builtin?.listing ?: HeadUnitListing()),
-            translations = readTranslations(o.optJSONObject("translations")),
+            translations = if (o.has("translations")) {
+                readTranslations(o.optJSONObject("translations"))
+            } else {
+                defaults.translations
+            },
         ).connectionPolicy()
     }
 

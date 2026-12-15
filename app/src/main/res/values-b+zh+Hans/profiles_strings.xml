@@ -115,4 +115,8 @@
     <string name="profile_legacy_idrive_hint">首次要在 iDrive 里把这个设备选成 CarPlay 手机（车机会弹确认）</string>
     <string name="profile_legacy_carplay_hint">首次要在车机里把本机选成 CarPlay 手机（部分车机会弹确认）</string>
     <string name="profile_legacy_wildlander_notes">适用于 2023 款威兰达航盛车机。保留通用连接流程，暂停空媒体库更新以验证掉线问题。</string>
+    <string name="profile_browser_cast_label">浏览器接收端</string>
+    <string name="profile_browser_cast_model">任意带浏览器的车机 / 平板</string>
+    <string name="profile_browser_cast_notes">不需要蓝牙/CarPlay：手机启动内置服务，车机浏览器打开地址即可。固定投送自绘车机界面，需 Shizuku 授权。</string>
+    <string name="profile_browser_cast_pairing_hint">在「设置 → 我的车机」选中本档案后，在首页点「启动浏览器投屏」，再用车机浏览器打开卡片上的地址并输入 PIN</string>
 </resources>

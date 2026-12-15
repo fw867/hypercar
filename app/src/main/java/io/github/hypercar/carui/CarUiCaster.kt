@@ -14,6 +14,7 @@ import android.os.SystemClock
 import android.view.Display
 import android.view.MotionEvent
 import androidx.core.content.ContextCompat
+import io.github.hypercar.R
 import io.github.hypercar.core.PipelineDiagnostics
 import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
@@ -39,6 +40,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -67,9 +70,16 @@ object CarUiCaster {
     @Volatile private var displayService: IBinder? = null
     private var cpuLock: PowerManager.WakeLock? = null
     @Volatile private var independentFrameSink: ((ByteArray, Long, Int) -> Unit)? = null
+    /** 浏览器投屏的「会话还活着」标志，等价于雅迪的 `HyperCarRepo.yadeaSourceOwned`。 */
+    @Volatile internal var browserCastActive = false
     @Volatile private var independentPageChanged: (() -> Unit)? = null
     private val yadeaTouchGesture = CarTouchGesture()
     @Volatile private var independentAudioSink: ((ShortArray, Int, Int) -> Unit)? = null
+
+    /** 浏览器投屏：视频源切换通知（首页 ↔ 全屏地图 / 首页恢复）；Controller 注入 WebCastHub.awaitKeyframe。 */
+    @Volatile internal var onVideoSourceSwitch: ((String) -> Unit)? = null
+    private val homeRestorePending = AtomicBoolean(false)
+    private val homeRestoreToken = AtomicInteger(0)
 
     @Volatile
     var running: Boolean = false
@@ -91,7 +101,17 @@ object CarUiCaster {
     private data class HomeWindow(val displayId: Int, val screenCycle: Long, val keyguard: Boolean)
     internal class EncoderFallbackExhausted(cause: Exception?) : IllegalStateException("所有主屏编码档都无法启动", cause)
 
-    suspend fun start(context: Context, attempt: Long = 0, current: () -> Boolean = { true }): String {
+    suspend fun start(
+        context: Context,
+        attempt: Long = 0,
+        current: () -> Boolean = { true },
+        fromBrowserCast: Boolean = false,
+    ): String {
+        // 浏览器投屏占用独立的编码/建屏链路：其它来源（CarPlay 会话、雅迪）不能同时启动。
+        // 档案切换与投屏目标切换在 UI 侧已有互斥拦截，这里是最后一道防线。
+        if (browserCastActive && !fromBrowserCast) {
+            return context.getString(R.string.webcast_error_browser_cast_running)
+        }
         val ticket = lifecycle.ticket()
         return lifecycle.start(ticket, current, { stopLocked() }) {
             startLocked(context.applicationContext, ticket, attempt) { lifecycle.isCurrent(ticket) && current() }
@@ -104,16 +124,21 @@ object CarUiCaster {
         onAudio: (ShortArray, Int, Int) -> Unit,
         onPageChanged: () -> Unit,
     ): String {
+        if (browserCastActive) return context.getString(R.string.webcast_error_browser_cast_running)
         independentPageChanged = onPageChanged
         independentFrameSink = onVideo
         independentAudioSink = onAudio
-        val result = start(context) { io.github.hypercar.session.HyperCarRepo.yadeaSourceOwned }
-        if (!running) {
-            independentFrameSink = null
-            independentAudioSink = null
-            independentPageChanged = null
-        }
-        return result
+        // start() 可能在全部编码候选失败时抛 EncoderFallbackExhausted：异常路径也必须清掉半初始化的
+        // sink，否则后续启动会看到残留的独立输出（browserCast 路径同理，见 startForBrowserCast）。
+        return CastSourceLaunch.run(
+            start = { start(context, current = { io.github.hypercar.session.HyperCarRepo.yadeaSourceOwned }) },
+            isRunning = { running },
+            cleanup = {
+                independentFrameSink = null
+                independentAudioSink = null
+                independentPageChanged = null
+            },
+        )
     }
 
     suspend fun stopForYadea() {
@@ -126,6 +151,78 @@ object CarUiCaster {
         independentAudioSink = null
         independentPageChanged = null
         main.post { yadeaTouchGesture.cancelIfRetired() }
+    }
+
+    /**
+     * 浏览器投屏：和雅迪仪表同一条「独立 sink」路径——**完整复用自绘 UI 的启动链**
+     * （shell 建屏、地图投影、MapController），只是把编码帧交给 WebSocket 而不是车机。
+     *
+     * 为什么不另建一套 app 自有虚拟屏（试过了，不行）：那样会跳过
+     * `SpikeShell.connect` / `MapPreview.prepareProjection` / `MapController.init`，
+     * 地图卡片永远停在「正在打开地图…」，即使 Shizuku 已授权。
+     */
+    suspend fun startForBrowserCast(
+        context: Context,
+        onVideo: (ByteArray, Long, Int) -> Unit,
+        onAudio: ((ShortArray, Int, Int) -> Unit)? = null,
+    ): String {
+        // 与 startForYadea 对称的纵深防御：雅迪自绘来源正持有会话时不能抢占（UI/Repo 已有互斥拦截）。
+        // 只认 yadeaSourceOwned：isYadeaSource 等价于「independentFrameSink != null」，浏览器投屏自己也用独立 sink，
+        // 不能拿它判断雅迪是否在跑（否则会误报「雅迪投屏仍在运行」）。
+        if (HyperCarRepo.yadeaSourceOwned) {
+            return context.getString(R.string.webcast_error_yadea_running)
+        }
+        browserCastActive = true
+        independentFrameSink = onVideo
+        independentAudioSink = onAudio
+        // 异常安全：start() 抛异常（编码候选全失败）或返回未运行时都必须清掉 browserCastActive +
+        // 独立 sink；否则互斥守卫会永久拒绝 CarPlay/雅迪，且没有任何会话可停（R3-P1-2）。
+        return CastSourceLaunch.run(
+            start = { start(context, current = { browserCastActive }, fromBrowserCast = true) },
+            isRunning = { running },
+            cleanup = ::clearBrowserCastSinks,
+        )
+    }
+
+    /** 清掉浏览器投屏的会话标志与独立 sink；失败/停止收尾共用（幂等）。 */
+    private fun clearBrowserCastSinks() {
+        browserCastActive = false
+        independentFrameSink = null
+        independentAudioSink = null
+        independentPageChanged = null
+    }
+
+    suspend fun stopForBrowserCast() {
+        // 幂等：无论当前是否 running 都清标志与 sink，确保失败/异常后的半状态可重试。
+        clearBrowserCastSinks()
+        val retired = lifecycle.retire()
+        lifecycle.stop(retired) {
+            stopLocked()
+            MapPreview.release()
+        }
+        clearBrowserCastSinks()
+    }
+
+    /** 当前编码画布尺寸；浏览器端用它把归一化坐标换算成像素。 */
+    internal fun browserCanvasSize(): Pair<Int, Int> = width to height
+
+    /** 当前编码画布宽度（地图副屏按它定密度，见 MapApps.projectionDensityDpi）。 */
+    internal val canvasWidth: Int get() = width
+
+    /**
+     * 浏览器投屏的码率上限：延迟优先，宁可降码率也不让编码/传输拖慢。
+     * 2026-12-15 从 4 Mbps 降到 2.8 Mbps：实测 960×540~1280×720 平均才 1.4–1.8 Mbps，
+     * 4M 只是给每秒 IDR 突发（峰值 5–7 Mbps）留的，反而在弱网/热点下制造拥塞。
+     */
+    internal fun browserBitrateCap(bitrate: Int): Int =
+        if (browserCastActive) minOf(bitrate, 2_800_000) else bitrate
+
+    /** 运行期调整浏览器投屏码率（自适应码率：延迟高了就降码率）。 */
+    internal fun setBrowserBitrate(bitrate: Int) {
+        if (!browserCastActive) return
+        val target = bitrate.coerceIn(800_000, 2_800_000)
+        runCatching { caster?.setBitrate(target) }
+        runCatching { MapController.setBitrate(target) }
     }
 
     internal fun yadeaVideoPageChanged() {
@@ -546,9 +643,22 @@ object CarUiCaster {
         if (!current()) return "会话已停止，取消界面启动"
         val engineToken = if (independentFrameSink == null) RustCoreBridge.nativeVoiceKeyToken() else 0L
         if (!current() || (independentFrameSink == null && engineToken == 0L)) return "会话已停止，取消界面启动"
-        val desiredCodec = SettingsStore.preferredVideoCodec
+        // 浏览器端只吃 H.264（MSE 对 HEVC 支持太差）。用户设置里偏好 HEVC 时也必须降档，
+        // 否则编出来的每一帧都会被 WebCastHub 丢掉，表现为「连上了但永远黑屏」。
+        val desiredCodec = if (browserCastActive) {
+            io.github.hypercar.settings.VideoCodec.H264
+        } else {
+            SettingsStore.preferredVideoCodec
+        }
         val configuredFps = SettingsStore.videoFps
-        val requested = SettingsStore.encodingPlan
+        val requested = if (browserCastActive) {
+            // 浏览器这条链路要的是低延迟：把画布压到 1080p 以内、帧率上限 30。
+            // 码率由 VideoEncodingPlan 从 长×宽×fps/5 推导，压完画布自然从 8 Mbps 降到 5 Mbps 左右，
+            // 编码器负载更低，端到端延迟也就更短。
+            io.github.hypercar.webcast.BrowserCastController.viewportPlan(SettingsStore.encodingPlan)
+        } else {
+            SettingsStore.encodingPlan
+        }
         val limited = SettingsStore.receiverMaxFps != null
         if (running && (caster?.preferredCodec != desiredCodec || videoEncoding?.requested != requested ||
                 caster?.receiverRateLimited != limited)) {
@@ -583,8 +693,13 @@ object CarUiCaster {
         for ((candidate, codec, mode, support) in requested.encoderAttempts(desiredCodec, VideoHardwareCapabilities::encoderSupport)) {
             if (!current()) return "会话已停止，取消编码启动"
             val next = SpikeCaster(width = candidate.width, height = candidate.height, fps = candidate.fps,
-                bitrate = candidate.bitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
+                bitrate = browserBitrateCap(candidate.bitrate), tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
                 independentOutput = if (isYadeaSource) ::offerYadeaVideo else null,
+                // 浏览器投屏也把帧率钉到 30：独立输出路径以前不设 KEY_MAX_FPS_TO_ENCODER，
+                // 虚拟屏 90~120Hz 时实测最高 100fps，车机浏览器根本解不动。
+                capFpsAtEncoder = limited || !isYadeaSource || browserCastActive,
+                // 浏览器投屏：IDR 2s 一次（从 1s 放宽），减少每秒大关键帧突发；缺口/切流时仍靠 requestKeyFrame 现出 IDR。
+                iFrameIntervalSec = if (browserCastActive) 2 else 1,
                 encoderMode = mode, engineToken = engineToken, projectionTimestamps = true)
             try {
                 encoder = if (support == null) next.startEncoder() else next.startHardwareEncoder(codec, support)
@@ -731,8 +846,95 @@ object CarUiCaster {
             else {
                 caster?.requestSyncFrame()
                 CarHomeWindow.current?.refreshFrame()
+                // 首页窗口丢失时只 requestSyncFrame 不会有新帧（浏览器会一直等首帧/重连）：顺带恢复首页。
+                if (browserCastActive) ensureHomeWindow("关键帧请求")
             }
         }
+    }
+
+    /** 通知上层视频源正在切换（随后由调用方 requestSyncFrame/refreshFrame 让新源尽快出 IDR）。 */
+    internal fun notifyVideoSourceSwitch(reason: String) {
+        HyperCarRepo.log("CARUI: 视频源切换（$reason）")
+        runCatching { onVideoSourceSwitch?.invoke(reason) }
+    }
+
+    /** 首页 Activity 被销毁（系统回收/异常 finish）时调用：投屏仍在跑就恢复首页窗口，避免画面源无帧。 */
+    internal fun onHomeActivityDestroyed(activityDisplayId: Int, finishing: Boolean) {
+        if (!browserCastActive || !running || activityDisplayId <= 0 || activityDisplayId != displayId) return
+        // 主动 finish（display 被移除/收尾）不恢复：那是正常停止路径，重拉只会在失效副屏上失败。
+        if (finishing) {
+            HyperCarRepo.log("CARUI: 首页 Activity 主动结束（display=$activityDisplayId），不自动恢复")
+            return
+        }
+        HyperCarRepo.log("CARUI: 首页窗口被销毁（display=$activityDisplayId），准备恢复首页")
+        ensureHomeWindow("首页 Activity 被销毁")
+    }
+
+    /**
+     * 确保浏览器投屏的首页窗口存在；缺失时通过 shell 重新拉起 CarHomeActivity（防抖 + 代际校验 + 有限重试）。
+     *
+     * 首页窗口在全屏应用切换/系统回收/误 BACK 等情况下丢失后，虚拟屏上不再有新帧；此时浏览器会一直等首帧
+     * 并触发重连（2026-12-16 中午实测 home=null、KEYREQ firstframe 循环）。恢复后由 CarHomeWindow 心跳 /
+     * refreshFrame + requestSyncFrame 让新首页出 IDR；若当前是全屏地图，只恢复窗口、不触发源切换（避免地图 P 帧
+     * 被当成新源 P 帧丢弃到下一个自然 IDR）。
+     */
+    internal fun ensureHomeWindow(reason: String, attempt: Int = 0) {
+        if (!browserCastActive || !running) return
+        val id = displayId
+        if (id <= 0) return
+        val window = CarHomeWindow.current
+        if (window != null && window.displayId == id && window.root.isAttachedToWindow) return
+        if (!homeRestorePending.compareAndSet(false, true)) return
+        val token = homeRestoreToken.incrementAndGet()
+        main.postDelayed({
+            if (!browserCastActive || !running || displayId != id || token != homeRestoreToken.get()) {
+                homeRestorePending.set(false)
+                return@postDelayed
+            }
+            val current = CarHomeWindow.current
+            if (current != null && current.displayId == id && current.root.isAttachedToWindow) {
+                homeRestorePending.set(false)
+                return@postDelayed
+            }
+            val component = "io.github.hypercar/" + CarHomeActivity::class.java.name
+            scope.launch {
+                val launch = runCatching { SpikeDisplay.amStartComponentOnDisplay(id, component, clearTask = false) }
+                    .getOrElse { "异常 ${it.javaClass.simpleName} ${it.message ?: ""}" }
+                homeRestorePending.set(false)
+                HyperCarRepo.log("CARUI: 恢复首页窗口（$reason，第 ${attempt + 1} 次）display=$id → $launch")
+                if (!launch.contains(" → exit=0 ")) {
+                    retryHomeRestore(reason, attempt, id, token)
+                    return@launch
+                }
+                main.postDelayed({
+                    if (!running || !browserCastActive || displayId != id || token != homeRestoreToken.get()) return@postDelayed
+                    val restored = CarHomeWindow.current
+                    if (restored == null || restored.displayId != id || !restored.root.isAttachedToWindow) {
+                        // 拉起成功但窗口尚未 attach：有限重试（系统慢/Activity 被再次回收）。
+                        retryHomeRestore(reason, attempt, id, token)
+                        return@postDelayed
+                    }
+                    // 全屏地图期间：只恢复窗口，不切换视频源（地图编码器仍在推流）。
+                    if (!MapController.mapActive) {
+                        notifyVideoSourceSwitch("首页恢复")
+                        caster?.requestSyncFrame()
+                        restored.refreshFrame()
+                    }
+                }, 700)
+            }
+        }, 250)
+    }
+
+    /** 首页恢复失败/超时：最多重试 2 次（共 3 次尝试）；token 变化（stop/新恢复）立即放弃。 */
+    private fun retryHomeRestore(reason: String, attempt: Int, id: Int, token: Int) {
+        if (attempt >= 2) {
+            HyperCarRepo.log("CARUI: 恢复首页窗口失败（$reason，已重试 ${attempt + 1} 次）display=$id")
+            return
+        }
+        main.postDelayed({
+            if (!running || !browserCastActive || displayId != id || token != homeRestoreToken.get()) return@postDelayed
+            ensureHomeWindow(reason, attempt + 1)
+        }, 500)
     }
 
     internal fun onConsoleKey(key: CarConsoleKey) {
@@ -760,6 +962,26 @@ object CarUiCaster {
                     }
                 }
                 return
+            }
+            // 浏览器投屏：首页在 shell 建的虚拟屏上，经 shell 注入的按键到不了 Activity
+            // （2026-12-14 实测：设置页里按「主页」没反应，方向键也不动）。窗口就在本进程里，
+            // 直接走 app 侧分发：BACK → Activity 的 onBackPressedDispatcher，方向/确认 → Compose 焦点。
+            if (browserCastActive) {
+                val home = CarHomeWindow.current
+                if (home != null && home.displayId == displayId && home.root.isAttachedToWindow) {
+                    HyperCarRepo.log("CARUI: 浏览器按键 $key → app 侧 home=${home.displayId} cur=$displayId")
+                    main.post {
+                        val current = CarReceiverUi.state.value
+                        if (running && home === CarHomeWindow.current && displayId == home.displayId &&
+                            !MapController.mapActive && current.screenOwned != false &&
+                            (!current.allowsFocusTransfer || current.phoneFocus != false)) {
+                            home.dispatchConsoleKey(key)
+                        }
+                    }
+                    return
+                }
+                HyperCarRepo.log("CARUI: 浏览器按键 $key 无首页窗口 home=${home?.displayId} cur=$displayId attached=${home?.root?.isAttachedToWindow}")
+                ensureHomeWindow("浏览器按键 $key")
             }
             displayId
         }
@@ -816,8 +1038,20 @@ object CarUiCaster {
     }
 
     internal fun dispatchYadeaTouch(action: Int, x: Int, y: Int, sessionCurrent: () -> Boolean): Boolean {
-        val sink = independentFrameSink ?: return false
         val frame = CarTouchFrame.fromNative(action, intArrayOf(0, x, y)) ?: return false
+        return dispatchIndependentTouch(frame, sessionCurrent)
+    }
+
+    /**
+     * 独立输出（雅迪仪表 / 浏览器投屏）的触摸分发：app 侧直接派发，不经过 shell 注入虚拟屏。
+     *
+     * 首页 → `CarHomeWindow.dispatchCarTouch`（`decorView.dispatchTouchEvent`，Compose 按钮才收得到）；
+     * 全屏地图 → `MapController.onTouch`（带 page 校验与 map 显示的 admission）。
+     * 2026-12-14 实测：浏览器投屏原来走 `SpikeShell.touchEvent` 注入虚拟屏，AMap 窗口和地图卡片能收到，
+     * 但首页 Compose 的 Dock/卡片按钮点不动（只有地图卡片能点进全屏）——所以浏览器投屏也必须走这条通路。
+     */
+    internal fun dispatchIndependentTouch(frame: CarTouchFrame, sessionCurrent: () -> Boolean): Boolean {
+        val sink = independentFrameSink ?: return false
         val ticket = lifecycle.ticket()
         val page = MapController.touchPageStamp()
         val grant = CarTouchGesture.Grant(ticket, 0, page)

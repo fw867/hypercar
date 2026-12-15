@@ -240,7 +240,19 @@ class MainActivity : ComponentActivity() {
                 }
                 MainContent(
                     projectionHomeRequest = projectionHomeRequest.intValue,
-                    onStart = { HyperCarRepo.connect(applicationContext, systemPrompt) },
+                    onStart = {
+                        // 选中「浏览器接收端」时完全不碰 CarPlay：起内置服务 + 前台保活（卡片显示地址/PIN）。
+                        if (io.github.hypercar.settings.SettingsStore.headUnitProfileId ==
+                            io.github.hypercar.headunit.HeadUnitProfiles.BROWSER_CAST_ID
+                        ) {
+                            // 与卡片按钮同一入口：端口占用等失败不抛异常，只返回可展示的错误文本；
+                            // 只有监听成功后才拉起前台保活服务。
+                            val error = io.github.hypercar.webcast.BrowserCastController.startWithService(applicationContext)
+                            if (error != null) io.github.hypercar.session.HyperCarRepo.log("WEBCAST: $error")
+                        } else {
+                            HyperCarRepo.connect(applicationContext, systemPrompt)
+                        }
+                    },
                     systemPrompt = systemPrompt,
                 )
             }

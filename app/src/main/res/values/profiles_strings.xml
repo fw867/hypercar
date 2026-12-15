@@ -115,4 +115,8 @@
     <string name="profile_legacy_idrive_hint">For the first connection, select this device as your CarPlay phone in iDrive and confirm on the head unit.</string>
     <string name="profile_legacy_carplay_hint">For the first connection, select this phone as the CarPlay device on the head unit and confirm if prompted.</string>
     <string name="profile_legacy_wildlander_notes">For the 2023 Wildlander with a Hangsheng head unit. Uses the generic connection sequence and pauses empty media library updates to investigate disconnections.</string>
+    <string name="profile_browser_cast_label">Browser Cast</string>
+    <string name="profile_browser_cast_model">Any head unit or tablet with a browser</string>
+    <string name="profile_browser_cast_notes">No Bluetooth or CarPlay needed: the phone runs a built-in server and the head unit opens the address in its browser. It always streams the self-drawn in-car UI, which requires Shizuku authorization.</string>
+    <string name="profile_browser_cast_pairing_hint">Select this profile under Settings → My head unit, tap Start browser cast on the Home screen, then open the address shown on the card in the head unit browser and enter the PIN.</string>
 </resources>

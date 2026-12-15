@@ -63,6 +63,7 @@ import io.github.hypercar.ui.components.CapsuleButton
 import io.github.hypercar.ui.components.PermissionChecklistCard
 import io.github.hypercar.ui.components.StatGrid
 import io.github.hypercar.ui.components.StatusHeroCard
+import io.github.hypercar.ui.components.BrowserCastSection
 import io.github.hypercar.ui.components.ConnectionStageCard
 import io.github.hypercar.ui.theme.TextPrimary
 import io.github.hypercar.ui.theme.TextSecondary
@@ -102,17 +103,24 @@ fun HomeScreen(
         io.github.hypercar.settings.SettingsStore.autoConnect
     }
     val selection = io.github.hypercar.headunit.HeadUnitProfiles.selection()
+    // 浏览器接收端不需要「等待上车 / 监听车机」那张卡：连接走内置 HTTP/WS 服务，由「浏览器接收端」卡自己启停。
+    val browserCastSelected = selection.profile?.id == io.github.hypercar.headunit.HeadUnitProfiles.BROWSER_CAST_ID
     LocalConfiguration.current
     val profileLabel = selection.displayLabel(context)
     val badgeKey = (selection.profile ?: selection.lockedProfile)?.badgeKey.orEmpty()
     val startBlockReason = (listOfNotNull(selection.blockReason(context)) + startup.manualIssues.map { it.localizedStatus(context) }).joinToString(stringResource(R.string.phone_issue_separator))
+    // 浏览器投屏固定投送自绘 UI：唯一前置条件是 Shizuku 授权（与当前画面来源设置无关）。
+    val browserCastBlockReason = listOfNotNull(
+        selection.blockReason(context),
+        if (!startup.shizukuReady) stringResource(R.string.webcast_need_shizuku) else null,
+    ).joinToString(stringResource(R.string.phone_issue_separator))
     // 权限检查卡在两种布局里共用
     @Composable
     fun Checklist() {
         val ctx = androidx.compose.ui.platform.LocalContext.current
         PermissionChecklistCard(
             summary = permissions,
-            selfDrawn = startup.source == "car_ui",
+            selfDrawn = startup.source == "car_ui" || browserCastSelected,
             locationServiceOn = locationServiceOn,
             onRequest = onRequestPermission,
             onRequestAll = onRequestAllPermissions,
@@ -158,20 +166,29 @@ fun HomeScreen(
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     Setup()
-                    StatusHeroCard(
-                        startEnabled = startup.manualReady && selection.profile != null,
-                        startBlockReason = startBlockReason,
-                        link = snapshot.homeLink,
-                        connectionAttemptId = snapshot.connectionAttemptId,
-                        autoConnectEnabled = autoConnect,
-                        onStartClick = onStart,
-                        onMakeDiscoverable = onMakeDiscoverable,
-                        onStopClick = onStop,
-                        onToggleAutoConnect = onToggleAutoConnect,
-                        autoConnectToggleEnabled = startup.automaticReady || autoConnect,
-                        profileLabel = profileLabel,
-                        badgeKey = badgeKey,
-                    )
+                    if (!browserCastSelected) {
+                        StatusHeroCard(
+                            startEnabled = startup.manualReady && selection.profile != null,
+                            startBlockReason = startBlockReason,
+                            link = snapshot.homeLink,
+                            connectionAttemptId = snapshot.connectionAttemptId,
+                            autoConnectEnabled = autoConnect,
+                            onStartClick = onStart,
+                            onMakeDiscoverable = onMakeDiscoverable,
+                            onStopClick = onStop,
+                            onToggleAutoConnect = onToggleAutoConnect,
+                            autoConnectToggleEnabled = startup.automaticReady || autoConnect,
+                            profileLabel = profileLabel,
+                            badgeKey = badgeKey,
+                        )
+                    }
+                    if (browserCastSelected) {
+                        BrowserCastSection(
+                            startEnabled = browserCastBlockReason.isEmpty(),
+                            blockReason = browserCastBlockReason,
+                            selfDrawnSource = startup.source == "car_ui",
+                        )
+                    }
                     ReceiverPairingRecoveryCard(snapshot, onStop)
                     StatGrid(
                         snapshot = snapshot,
@@ -206,20 +223,30 @@ fun HomeScreen(
             ) {
                 Setup()
                 // 第一张卡：实时步骤（Negotiating 时显示 link.step）
-                StatusHeroCard(
-                    startEnabled = startup.manualReady && selection.profile != null,
-                    startBlockReason = startBlockReason,
-                    link = snapshot.homeLink,
-                    connectionAttemptId = snapshot.connectionAttemptId,
-                    autoConnectEnabled = autoConnect,
-                    onStartClick = onStart,
-                    onMakeDiscoverable = onMakeDiscoverable,
-                    onStopClick = onStop,
-                    onToggleAutoConnect = onToggleAutoConnect,
-                    autoConnectToggleEnabled = startup.automaticReady || autoConnect,
-                    profileLabel = profileLabel,
-                    badgeKey = badgeKey,
-                )
+                // 浏览器接收端不走车机监听/等待上车，直接显示「浏览器接收端」卡。
+                if (!browserCastSelected) {
+                    StatusHeroCard(
+                        startEnabled = startup.manualReady && selection.profile != null,
+                        startBlockReason = startBlockReason,
+                        link = snapshot.homeLink,
+                        connectionAttemptId = snapshot.connectionAttemptId,
+                        autoConnectEnabled = autoConnect,
+                        onStartClick = onStart,
+                        onMakeDiscoverable = onMakeDiscoverable,
+                        onStopClick = onStop,
+                        onToggleAutoConnect = onToggleAutoConnect,
+                        autoConnectToggleEnabled = startup.automaticReady || autoConnect,
+                        profileLabel = profileLabel,
+                        badgeKey = badgeKey,
+                    )
+                }
+                if (browserCastSelected) {
+                    BrowserCastSection(
+                        startEnabled = browserCastBlockReason.isEmpty(),
+                        blockReason = browserCastBlockReason,
+                        selfDrawnSource = startup.source == "car_ui",
+                    )
+                }
                 ReceiverPairingRecoveryCard(snapshot, onStop)
                 // 四枚状态芯片改成 2×2：原来单行横滑，Shizuku 在窄屏上被挤出屏幕
                 StatGrid(

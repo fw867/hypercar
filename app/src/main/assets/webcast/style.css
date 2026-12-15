@@ -1,0 +1,281 @@
+/* HyperCar 浏览器投屏 —— 全屏黑底播放页
+ * 目标环境：Android 7~14 车机浏览器 / WebView（Chromium 内核）
+ * 兼容性：不使用 CSS 变量、网格布局或较新的定位简写；flex 间距用 margin，兼容老内核。
+ */
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: #000;
+  overflow: hidden;
+  -webkit-user-select: none;
+  -moz-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: rgba(0, 0, 0, 0);
+  touch-action: none;
+  -ms-touch-action: none;
+}
+
+/* 视频铺满全屏，保持原始宽高比（黑边由背景填充） */
+#v {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  background: #000;
+  border: 0;
+  outline: none;
+  object-fit: contain;
+}
+
+/* 透明触摸层，压在视频之上 */
+#touch {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 2;
+  background: transparent;
+  touch-action: none;
+  -ms-touch-action: none;
+}
+
+/* 提示层 */
+#hint {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 3;
+  display: -webkit-box;
+  display: -webkit-flex;
+  display: flex;
+  -webkit-box-align: center;
+  -webkit-align-items: center;
+  align-items: center;
+  -webkit-box-pack: center;
+  -webkit-justify-content: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.55);
+  color: #eee;
+  pointer-events: none;
+}
+
+#hint.hide {
+  display: none;
+}
+
+.hint-box {
+  max-width: 78%;
+  padding: 14px 22px;
+  text-align: center;
+  background: rgba(0, 0, 0, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 10px;
+}
+
+.hint-title {
+  font-size: 18px;
+  color: #ffffff;
+  font-weight: normal;
+  line-height: 1.4;
+}
+
+.hint-sub {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #aaaaaa;
+  line-height: 1.4;
+  word-break: break-all;
+}
+
+/* 右上角统计浮层 */
+#hud {
+  position: fixed;
+  /* 放在悬浮工具条（#float 默认在右上角）下方，避免调试常显时被手柄/面板盖住 */
+  top: 68px;
+  right: 8px;
+  z-index: 4;
+  min-width: 132px;
+  padding: 8px 10px;
+  background: rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  color: #ffffff;
+  font-size: 13px;
+  line-height: 1.55;
+  font-family: -apple-system, "Helvetica Neue", "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
+  cursor: default;
+  -webkit-transition: opacity 0.6s linear;
+  transition: opacity 0.6s linear;
+}
+
+#hud.fade {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.hud-row {
+  display: -webkit-box;
+  display: -webkit-flex;
+  display: flex;
+  -webkit-box-pack: justify;
+  -webkit-justify-content: space-between;
+  justify-content: space-between;
+  white-space: nowrap;
+}
+
+.hud-row .k {
+  color: #bbbbbb;
+  margin-right: 12px;
+}
+
+.hud-row .val {
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 悬浮工具条：常驻小圆钮（主页 / 全屏 / 声音 / 调试 收在里面，不挡界面）；
+   点一下展开，按住可拖动，8 秒无操作或点画面自动收起。触摸面积 44px，车机好按。 */
+#float {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 40;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: none;
+}
+
+#floatHandle {
+  width: 44px;
+  height: 44px;
+  border-radius: 22px;
+  background: rgba(0, 0, 0, 0.5);
+  color: #fff;
+  font-size: 24px;
+  line-height: 40px;
+  text-align: center;
+  cursor: grab;
+  opacity: 0.45;
+  transition: opacity 0.2s, background 0.2s, transform 0.15s;
+}
+
+#float.expanded #floatHandle,
+#float.dragging #floatHandle {
+  opacity: 0.95;
+  background: rgba(0, 0, 0, 0.72);
+}
+
+#float.dragging #floatHandle {
+  cursor: grabbing;
+  transform: scale(1.06);
+}
+
+#floatPanel {
+  display: none;
+  position: absolute;
+  top: 0;
+  left: calc(100% + 8px);
+  white-space: nowrap;
+}
+
+/* 兼容老 Chromium（flex gap 到 Chrome 84 才支持）：用相邻按钮外边距代替 gap */
+#floatPanel .fbtn + .fbtn {
+  margin-left: 8px;
+}
+
+/* 手柄在屏幕右半边时面板向左展开，避免溢出屏幕 */
+#float.left #floatPanel {
+  left: auto;
+  right: calc(100% + 8px);
+}
+
+#float.expanded #floatPanel {
+  display: -webkit-flex;
+  display: flex;
+}
+
+.fbtn {
+  min-width: 64px;
+  height: 44px;
+  line-height: 44px;
+  padding: 0 14px;
+  border-radius: 22px;
+  background: rgba(0, 0, 0, 0.5);
+  color: #fff;
+  font-size: 16px;
+  text-align: center;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: none;
+  opacity: 0.85;
+  transition: opacity 0.2s, background 0.2s;
+}
+
+.fbtn:active { opacity: 1; background: rgba(0, 0, 0, 0.8); }
+.fbtn.on { background: rgba(47, 111, 237, 0.88); opacity: 1; }
+
+/* PIN 输入层：盖住整页，黑底大数字，车机触屏也好按 */
+#pinLayer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 60;
+  display: none;
+  -webkit-align-items: center;
+  align-items: center;
+  -webkit-justify-content: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.92);
+  color: #fff;
+}
+
+.pin-box {
+  width: 420px;
+  max-width: 82vw;
+  text-align: center;
+}
+
+.pin-title { font-size: 26px; margin-bottom: 10px; }
+.pin-sub { font-size: 14px; opacity: 0.7; margin-bottom: 22px; }
+
+#pinInput {
+  width: 100%;
+  box-sizing: border-box;
+  height: 72px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  font-size: 40px;
+  letter-spacing: 12px;
+  text-align: center;
+  outline: none;
+}
+
+#pinInput.bad { border-color: #ff5252; }
+
+.pin-go {
+  margin-top: 20px;
+  height: 64px;
+  line-height: 64px;
+  border-radius: 12px;
+  background: #2f6fed;
+  font-size: 22px;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+

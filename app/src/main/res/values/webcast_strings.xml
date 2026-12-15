@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:locale="en">
+    <!-- Browser Cast: home card, notification and audio setting -->
+    <string name="webcast_title">Browser Cast</string>
+    <string name="webcast_card_title">Browser Cast</string>
+    <string name="webcast_card_status_running">Running · %1$d browser(s)</string>
+    <string name="webcast_card_status_stopped">Not running</string>
+    <string name="webcast_card_hint_start">Tap “Start browser cast”, then open the address shown below in the head unit browser and enter the PIN.</string>
+    <string name="webcast_card_hint_waiting">Service is running: open the address below in the head unit browser and enter the PIN.</string>
+    <string name="webcast_card_hint_connected">Connected. The head unit browser is showing the screen with touch and audio.</string>
+    <string name="webcast_card_hint_preparing">Browser connected, preparing video…</string>
+    <string name="webcast_card_mdns_note">"%1$s (local hostname; some head unit browsers cannot resolve it)"</string>
+    <string name="webcast_card_self_drawn_hint">Browser Cast always streams the self-drawn in-car UI. A different picture source setting does not apply to it.</string>
+    <string name="webcast_card_start">Start browser cast</string>
+    <string name="webcast_card_stop">Stop browser cast</string>
+    <string name="webcast_pin_label">PIN</string>
+    <string name="webcast_need_shizuku">Install, start and authorize Shizuku for HyperCar before starting Browser Cast</string>
+    <string name="webcast_notification_waiting">Waiting for a browser connection</string>
+    <string name="webcast_notification_connected">Connected: %1$d browser(s)</string>
+    <string name="webcast_notification_stop">Stop</string>
+    <string name="webcast_channel_desc">Keeps Browser Cast running in the background</string>
+    <string name="webcast_audio_mode_title">Browser Cast audio</string>
+    <string name="webcast_audio_mode_auto">Auto</string>
+    <string name="webcast_audio_mode_lossless">Lossless first</string>
+    <string name="webcast_audio_mode_low">Low bandwidth first</string>
+    <string name="webcast_audio_mode_hint">Auto: Opus 96 kbps (drops to 48 kbps if the link stalls; stays stable to avoid audio restarts); Lossless first: FLAC; Low bandwidth first: Opus 24–48 kbps only.</string>
+    <string name="webcast_error_already_running">Browser Cast is already listening on port %1$d.</string>
+    <string name="webcast_error_port_bind">Unable to start Browser Cast: port %1$d is unavailable or already in use.</string>
+    <string name="webcast_error_session_failed">Unable to start the video source: %1$s</string>
+    <string name="webcast_error_start_failed">Unable to start Browser Cast.</string>
+    <string name="webcast_error_browser_cast_running">Browser Cast is still running. Stop it first.</string>
+    <string name="webcast_error_yadea_running">Yadea projection is still running. Stop it first.</string>
+    <string name="webcast_error_source_running">The Browser Cast video source is already running.</string>
+</resources>

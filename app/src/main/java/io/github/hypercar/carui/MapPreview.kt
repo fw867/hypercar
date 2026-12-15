@@ -723,7 +723,7 @@ object MapPreview {
         val beganAt = SystemClock.uptimeMillis()
         val context = appContext ?: throw CarUiTextError(CarUiText(R.string.car_map_uninitialized), null)
         val provider = MapApps.selected(context) ?: throw CarUiTextError(CarUiText(R.string.car_map_install), context)
-        val mapDpi = provider.projectionDensityDpi(CarUiCaster.DPI)
+        val mapDpi = provider.projectionDensityDpi(CarUiCaster.DPI, CarUiCaster.canvasWidth)
         checkMap(recoveringProvider == null || recoveringProvider == provider && activeProvider == provider) { CarUiText(R.string.car_map_source_changed) }
         if (activeProvider != null && activeProvider != provider) releaseMapTask()
         activeProvider = provider

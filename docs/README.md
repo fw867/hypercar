@@ -13,6 +13,7 @@
 | [CarWith源](CARWITH-SOURCE.md) | 本机七通道、认证加密及视频入流 |
 | [系统 CarLife+ 源](SYSTEM-CARLIFE-SOURCE.md) | 第三种画面来源、公开协议与使用边界 |
 | [自绘界面](CARUI-REDESIGN.md) | 首页、音乐与应用能力 |
+| [浏览器投屏](WEB-CAST.md) | 内置 HTTP/WS 接收端、fMP4 协议、背压与自愈、输入与验收范围 |
 | [地图与键盘](MAP-PROVIDERS.md) | 地图任务、全屏、返回按钮及IME |
 | [视频与触摸](VIDEO-STREAM-REVIEW.md) | 真实尺寸、资源及端点生命周期 |
 | [HUD、仪表与导航](NAVIGATION.md) | 导航源、路线报文和仪表地图 |

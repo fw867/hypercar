@@ -301,6 +301,7 @@ class RemoteProfilesTest {
         assertEquals(10788, remote.getValue("citroen_visteon").minVersionCode)
         assertEquals(10788, remote.getValue("wireless_carplay_box").minVersionCode)
         assertEquals(10790, remote.getValue(HeadUnitProfiles.AUDI_HCP3_ID).minVersionCode)
+        assertEquals(10796, remote.getValue(HeadUnitProfiles.BROWSER_CAST_ID).minVersionCode)
         val old = HeadUnitProfiles.builtin.filterNot { it.id == HeadUnitProfiles.AUDI_HCP3_ID }
         val snapshot = RemoteProfiles.parseSnapshot(config)
         for (version in listOf(10788, 10789)) {
@@ -310,6 +311,17 @@ class RemoteProfilesTest {
         }
         val current = RemoteProfiles.mergeCatalog(HeadUnitProfiles.builtin, snapshot, 10790)
         assertTrue(current.select(HeadUnitProfiles.AUDI_HCP3_ID).profile?.preserveAudioAfterRfcomm == true)
+        // Browser Cast 必须按 minVersionCode 门控：旧版（含已发布的 0.1.0.698/10794、0.1.0.699/10795）
+        // 不能拉出无法工作的档案；0.1.0.700/10796 才放行。
+        val preBrowserCast = HeadUnitProfiles.builtin.filterNot { it.id == HeadUnitProfiles.BROWSER_CAST_ID }
+        for (olderVersion in listOf(10791, 10792, 10793, 10794, 10795)) {
+            assertNull(RemoteProfiles.mergeCatalog(preBrowserCast, snapshot, olderVersion)
+                .select(HeadUnitProfiles.BROWSER_CAST_ID).profile)
+        }
+        assertNotNull(RemoteProfiles.mergeCatalog(preBrowserCast, snapshot, 10796)
+            .select(HeadUnitProfiles.BROWSER_CAST_ID).profile)
+        assertNotNull(RemoteProfiles.mergeCatalog(HeadUnitProfiles.builtin, snapshot, 10796)
+            .select(HeadUnitProfiles.BROWSER_CAST_ID).profile)
         for (builtin in HeadUnitProfiles.builtin) {
             // Display copy may differ, transport and lifecycle policies must not drift.
             val actual = remote.getValue(builtin.id)
