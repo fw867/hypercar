@@ -53,3 +53,6 @@ sysdiagnose*
 # Python tooling cache
 __pycache__/
 *.py[cod]
+
+# website
+/website/

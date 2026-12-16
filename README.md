@@ -4,17 +4,16 @@
 
 HyperCar 让 Android 手机连接无线 CarPlay 车机或雅迪仪表。你可以使用自绘车机界面，也可以投出手机自带的车联界面，包括小米 CarWith、OPPO / 真我 Car+ 和系统 CarLife+。
 
-[下载 APK](https://github.com/fw867/hypercar/releases/latest) · [Wiki 使用指南](https://github.com/fw867/hypercar/wiki) · [使用与开发文档](docs/README.md) · [验证范围](docs/VALIDATION.md) · [反馈问题](https://github.com/fw867/hypercar/issues)
+[官网](https://hypercar.cc/) · [下载 APK](https://github.com/fw867/hypercar/releases/latest) · [Wiki 使用指南](https://github.com/fw867/hypercar/wiki) · [使用与开发文档](docs/README.md) · [验证范围](docs/VALIDATION.md) · [反馈问题](https://github.com/fw867/hypercar/issues)
+
+![HyperCar 自绘车机首页，左侧为应用栏，中间为地图，右侧为音乐播放卡片](docs/images/carui-home-redacted.png)
+
+自绘车机首页（v0.1.0.699） · 地图已替换为示意图 · [更多界面示例](#界面示例)
 
 在「关于」页或启动更新提示中，可选「后台下载」或「浏览器下载」。后台下载时可以退出页面，在通知栏或「关于」页查看进度、取消下载。下载任务运行期间，断网后会持续自动重试，间隔逐步延长至 60 秒。服务器支持且能确认文件一致时从断点继续，否则重新下载。安装包校验通过后需手动确认安装，建议先断开投屏。
 
 [选择画面来源](#手机要求与画面来源) · [首次连接 CarPlay](#首次连接-carplay) · [雅迪仪表投屏](#雅迪仪表投屏) · [仪表地图与 HUD](#仪表地图与-hud) · [通话与语音](#通话与语音)
 
-## 近期进展
-
-- [0.1.0.689](https://github.com/fw867/hypercar/releases/tag/v0.1.0.689) 已加入液态玻璃界面和自绘模式下的微信通话实验。前几个版本还恢复了音乐卡片投屏，加入 Car+ 仪表地图和固定来电铃声。
-- **自绘 UI 动态帧率**会随画面变化调整实际输出。静止时减少重复编码，拖动地图时优先显示最新画面。[了解帧率策略](#显示与声音)
-- **0.1.0.690 开发版**增加仪表地图开关和 Shizuku 授权提示，改进 Car+ 过路口后的转向更新、虚拟屏识别和音频卡顿诊断。突破者 M2PRO 的主屏兼容方案仍待实车确认。下文按当前源码说明，安装包所含功能以[发布记录](https://github.com/fw867/hypercar/releases)为准。
 
 ## 注意事项
 
@@ -156,12 +155,8 @@ P2P 组网、手机预览触控、车辆蓝牙音频和息屏续连仍需按仪�
 
 ## 界面示例
 
-以下为自绘界面示例，部分样式随版本更新。首页地图已替换为占位图，隐藏真实位置、地名和导航路线。
-
-![自绘首页示例](docs/images/carui-home-redacted.png)
-
 <details>
-<summary>更多界面示例</summary>
+<summary>查看导航与音乐设置、车机主题和更多应用</summary>
 
 ![自绘 UI 导航与音乐设置](docs/images/carui-settings.png)
 
