@@ -10,7 +10,7 @@
 | 奔驰 MBUX | MB_E-P-4 的 581 样本在 Wi-Fi iAP2 传输就绪前后均出现屏幕与 PCM/AAC SETUP 空 400。后续 588 样本达到屏幕和 PCM48 SETUP 200，并持续写出媒体。 | MB_D-PP 单次 RECORD 路径的车内显示和听感待验收。MB_E-P-4 复测首次入网、媒体开始及中断恢复。 |
 | 奥迪 MIB3 | 有档案适配、软件回归和单车音画成功反馈。 | 补录车型、档案和构建版本，复测冷启动与重连。 |
 | Wi-Fi iAP2 零收包的车机（含 NIU Play B022 / zlink3） | [#346](https://github.com/fw867/hypercar/issues/346) 首轮投屏成功，重连出现 M2 签名失配。主线按本轮蓝牙认证、0x5703 热点和 0x4301 端点识别，无厂商或型号限制。已补软件回归，待实车验证。 | 保留原配对，断电重连。两次 /info 均缺少 pk 时，核对同一 RFCOMM 最多一次重配。蓝牙恢复应见 `bluetoothRoute=true`、`verifies_prior_m2=true`、`bluetoothOnly=true allowed=true`、`stage=pin_recovered` 和首帧。若收到 Wi-Fi iAP2 数据，必须改用正常 Wi-Fi 认证。保持车机通电再连，检查能否直接验签。恢复失败时确认首页显示本车重配入口，原凭据仍在。 |
-| 奥迪 HCP3 | [#345](https://github.com/fw867/hypercar/issues/345) 的 A5L 在 MIB3 档案下完成 MFi 后未收到 `0x4301`。新档案尚待实车验证。 | 保持同一目标、配对和网络设置，断开后依次测试 1、2、3 档。核对 `HCP3: trial`、无主动 `0xEA00`、第 2 档起 RFCOMM 建立后无主动断开 HFP/A2DP。第 3 档遇到业务静默时检查 `fallback=flat` 和 `fallback=dual`，记录首次有效 `0x4301`、入网和画面结果。 |
+| 奥迪 HCP3 | [#345](https://github.com/fw867/hypercar/issues/345) 的 A5L 在 MIB3 档案下完成 MFi 后未收到 `0x4301`。另一次 A5L 实测使用 0.1.0.699 和 HCP3 档案，11 次下发的证书指纹一致，附件中偏移 256 和 384 的 128 字节块相同，证书解析失败。用户反馈同车 iPhone 有线可用，无线也失败。**另有用户反馈三星 Galaxy S24+ 搭配保时捷 Macan Electric 使用 0.1.0.699 和 HCP3 档案连接成功**，具体档位和重连情况未说明。 | 保持同一目标、配对和网络设置，断开后依次测试 1、2、3 档。核对 `HCP3: trial`、无主动 `0xEA00`、第 2 档起 RFCOMM 建立后无主动断开 HFP/A2DP。第 3 档遇到业务静默时检查 `fallback=flat` 和 `fallback=dual`，记录首次有效 `0x4301`、入网和画面结果。 |
 | 大众 MIB | 有单车音画和方向盘切歌成功反馈。CarLetter 接收端另有音频切换问题记录。 | 复测音源切换、长按、语音和恢复，按日志里的真实接收端区分样本。 |
 | 雪铁龙凡尔赛 C5 X | Marelli CARLINE_1 的日志记录 `0x5703` 凭据、控制邀请及 TCP 7000 投屏成功。 | 用新档案复测冷启动和蓝牙通话后恢复。见 [#122](https://github.com/fw867/hypercar/issues/122)。 |
 | 通用摩托车 / M2PRO | [#320](https://github.com/fw867/hypercar/issues/320) 仅已核实的 M2PRO 在车机初始持有主屏且接管、借用均为 Never 时预建 type 110。[#326](https://github.com/fw867/hypercar/issues/326) 本轮主屏 `forceKeyFrame` 与连接就绪后先发 `disableBluetooth`，首次正式归还后替换预建连接，在新 type 110 发 VideoConfig 和实时 IDR。300 ms 内未归还则放行临时视频，已写出的交接命令不重发。归还早于首个关键帧请求时仍走首帧后交接。 | 实车对照 `pre-video handoff`、`disableBluetooth written`、`screen Untake` 和首帧的顺序、连接 ID 及画面。确认首次正式归还仅一次主屏 TEARDOWN 和一次新 SETUP，连接 ID 更新，CarWith 源及编码器保留，重复 requestUI 不再拆流，实际索回能停流，预建不授予触摸或仪表权限。记录蓝牙断开后画面是否持续、是否仍有 `peer_eof`。另见 [#115](https://github.com/fw867/hypercar/issues/115) 和 [#156](https://github.com/fw867/hypercar/issues/156)。 |
@@ -57,6 +57,8 @@
 - 仅在原先启用 `type 130` 的设备上验证。用不同方向密钥交错发送分片和连包，检查 `sync` 的 8 字节序号原样回到 `rply`，保活不占用 `comm` 序号。有效完整链路帧交给原认证流程，裸 CSM 仅作结构诊断。错误密钥或断线只回收当前隧道，重开不能携带旧半包。
 - 连续两次导航播报，先回显流 ID 再省略，核对两次拆流分别带本轮 ID 和仅带类型。让 AAC 旧流和候选流同时待清理，迟到的旧应答不能确认另一条流。电话拆流检查 `telephony` 与对应 ID，确认后再恢复音乐。
 - 对照初始 `nightMode` 和 `setNightMode`，分别发送 `"night"/"day"`、`"true"/"false"`、`"1"/"0"`。用字符串 `"1"/"2"/"3"` 验证 `requestSiri` 预热、按下及释放。未知字符串不得改变主题或唤醒助手。
+- #372 BMW ID9 双副屏（待实车验证）。检查本轮 `/info` 返回 IDC23 和两块 `type 111`，仅全画布视口带内缩安全区、另一块为主屏同尺寸画布的局部视口且安全区等于视口时，预期出现 `source=idc23_layout`。交换顺序或等比改变分辨率，仪表选择应不变。两个全画布或声明不完整时等待车机指定。车机明确给出空建议列表时不主动探针。
+- 在小米 CarWith 启动后开启高德导航，核对虚拟屏归属和地图可采样状态。有有效建议地址和地图源时，先检查 `suggestUI`，仅在仪表 SETUP 200 后仍等不到 `showUI` 时允许首帧探针。确认授权后持续出图、提示留在安全区、`stopUI` 后停流，并单独确认 HUD 转向。主屏出流不代表仪表已显示。
 - 在 `/info.displays` 交错声明主屏和仪表，交叉使用 `uuid`、`UUID`、`displayUUID` 和 plist UID。核对主屏 SETUP、viewArea 和 HID 归属一致。字符串 `"111"` 与实数 `111.0` 均识别为仪表，保留普通档案和 ID9 各自的主屏优先级。流回执仍按原字段类型校验。
 - 音频 SETUP 200 同一类型有多条时，交换条目顺序，确认只有唯一匹配本轮 64 位 `streamConnectionID` 的条目可提供端口。重复匹配、无匹配和本条业务错误均应拒绝。单条回复沿用原校验。覆盖主媒体、导航、通话和收音。
 - 普通 Wi-Fi 认证后按 `0xAE00` 订阅的字段 4–6 首报，之后每 5 秒检查一次，只续报有变化的已知值。重复请求不推迟检查，MGU 保留 1 秒周期。核对 `0xAE02`、换订阅和断线均可撤销尚未起写的旧回复。

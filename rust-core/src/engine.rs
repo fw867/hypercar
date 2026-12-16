@@ -481,11 +481,10 @@ pub async fn run_engine(
     tasks.spawn(async move {
         let mut voice=crate::voice_key::VoiceKey::default();
         let mut system_voice=crate::voice_key::system::SystemVoiceKey::default();
-        let mut voice_epoch=None;
+        let mut voice_route=None;
         let system_clock=tokio::time::Instant::now();
-        let send_system_voice=|epoch:Option<u64>,keys:Vec<u64>| {
+        let send_system_voice=|epoch:u64,keys:Vec<u64>| {
             for key in keys {
-                let Some(epoch)=epoch else {return false};
                 let queued=input_hub.as_ref().is_some_and(|hub| hub.system_voice_key_for_epoch(epoch,key));
                 if !queued {return false;}
                 if key==0x21 {voice_auxiliary_input.mark_user_intent();}
@@ -499,15 +498,33 @@ pub async fn run_engine(
                 biased;
                 _=key_stop.notified()=>return,
                 key=key_rx.recv()=>match key {
-                    Some(key) if key.usage == crate::voice_key::RESET=>{voice.reset();system_voice.reset();voice_epoch=None;},
+                    Some(key) if key.usage == crate::voice_key::RESET=>{
+                        // System routes reset on epoch change. An async reset can lag the new press.
+                        if !system_voice_enabled { voice.reset(); }
+                    },
                     Some(key)=>{
                         if let Some(event)=crate::voice_key::event(key.usage) {
                             if system_voice_enabled {
-                                let epoch=input_hub.as_ref().and_then(|hub|hub.system_voice_epoch());
-                                if epoch!=voice_epoch {system_voice.reset();voice_epoch=epoch;}
-                                if epoch.is_none() {continue;}
-                                let keys=system_voice.receive(event,system_clock.elapsed().as_millis() as u64,bmw_id85_siri_prewarm);
-                                if !send_system_voice(epoch,keys) {system_voice.reset();}
+                                let route=input_hub.as_ref().and_then(|hub|hub.system_voice_route_at(key.received_at));
+                                if route.is_none() {
+                                    crate::emit_hid_log("VOICE-KEY: ignored stale or unbound system input");
+                                    continue;
+                                }
+                                if route!=voice_route {voice.reset();system_voice.reset();voice_route=route;}
+                                let now=system_clock.elapsed().as_millis() as u64;
+                                crate::emit_hid_log(&format!("VOICE-KEY: source={:?} action={} at_ms={now} route={route:?}",event.source,event.action));
+                                match route {
+                                    Some(crate::carlife::VoiceRoute::Cmd(epoch)) => {
+                                        let keys=system_voice.receive(event,now,bmw_id85_siri_prewarm);
+                                        if !send_system_voice(epoch,keys) {system_voice.reset();}
+                                    }
+                                    Some(crate::carlife::VoiceRoute::EncryptedCtrl(epoch)) => {
+                                        if voice.receive(event,now) && input_hub.as_ref().is_some_and(|hub|hub.encrypted_voice_start(epoch)) {
+                                            voice_auxiliary_input.mark_user_intent();
+                                        }
+                                    }
+                                    None => continue,
+                                }
                             } else if voice.receive(event,clock.elapsed().as_millis() as u64) {
                                 crate::emit_hid_log(&format!("VOICE-KEY: action=Start source={}",if voice_probe.is_some() {"car-microphone-probe"} else if carwith_voice {"CarWith"} else {"phone-assistant"}));
                                 if let Some(probe) = voice_probe.as_ref() {
@@ -525,8 +542,9 @@ pub async fn run_engine(
                     None=>return,
                 },
                 _=async {tokio::time::sleep_until(deadline.unwrap()).await}, if deadline.is_some()=>{
-                    let epoch=input_hub.as_ref().and_then(|hub|hub.system_voice_epoch());
-                    if epoch!=voice_epoch {system_voice.reset();voice_epoch=epoch;continue;}
+                    let route=input_hub.as_ref().and_then(|hub|hub.system_voice_route());
+                    if route!=voice_route {voice.reset();system_voice.reset();voice_route=route;continue;}
+                    let Some(crate::carlife::VoiceRoute::Cmd(epoch))=route else {system_voice.reset();continue;};
                     let keys=system_voice.advance(system_clock.elapsed().as_millis() as u64);
                     if !send_system_voice(epoch,keys) {system_voice.reset();}
                 }

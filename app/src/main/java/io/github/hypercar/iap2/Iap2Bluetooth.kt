@@ -1157,7 +1157,7 @@ class Iap2Bluetooth internal constructor(
                 }
                 val restart = if (profile.id == HeadUnitProfiles.LANTONDA_T113_ID)
                     io.github.hypercar.session.HyperCarRepo.t113Reconnect.outbound(device.address) else null
-                if (restart?.waitingInbound == true) continue
+                if (restart?.canDial(SystemClock.elapsedRealtime()) == false) continue
                 val socket = tryConnect(device, ticket, worker, selection, restart)
                 if (socket != null) {
                     connected = socket
@@ -1304,12 +1304,15 @@ class Iap2Bluetooth internal constructor(
     @SuppressLint("MissingPermission")
     private fun tryConnect(device: BluetoothDevice, ticket: Long, worker: AcceptWorker,
                            selection: RfcommCarSelection, reconnect: T113Reconnect.Round?): RfcommTransport<BluetoothSocket>? {
-        fun failed(stage: String, error: IOException) {
-            noteOutboundFailure(device, ticket, stage, error)
+        fun failed(stage: String, error: IOException, registration: Long? = null) {
             if (reconnect != null && sessions.allowsOutbound(ticket)) {
-                reconnect.connectFailed()
-                if (reconnect.waitingInbound) log("BT-PHASE1: T113 两次拨号失败，保留入站监听，等待新 ACL 或手动重试")
+                reconnect.connectFailed(registration)
+                if (reconnect.waitingInbound) {
+                    log("BT-PHASE1: T113 出站暂停 attempt=${reconnect.attempt} stage=$stage ${bluetoothError(error)}，保留入站监听")
+                    return
+                }
             }
+            noteOutboundFailure(device, ticket, stage, error)
         }
         fun current() = !Thread.currentThread().isInterrupted && running && acceptWorker === worker &&
             selection.isCurrent(outboundCarSelection())
@@ -1326,7 +1329,9 @@ class Iap2Bluetooth internal constructor(
         // 连接前就登记：connect() 是阻塞调用（SDP 查询 + 建链最长可达数十秒），
         // stop()/dropCurrentSession() 只有拿到 socket 引用才能 close() 打断它。
         synchronized(this) {
-            if (!mayDial()) {
+            if (!mayDial() || reconnect?.beginDial(transport.registration, SystemClock.elapsedRealtime()) {
+                    cancelAdmittedSocket(transport)
+                } == false) {
                 cancelAdmittedSocket(transport)
                 return null
             }
@@ -1335,16 +1340,21 @@ class Iap2Bluetooth internal constructor(
         }
         var readyForAdmission = false
         return try {
-            if (transport.localStopRequested || !mayDial()) return null
+            if (reconnect?.isRetry(transport.registration) == true) {
+                log("BT-PHASE1: T113 零收发延迟重试 1/1 attempt=${reconnect.attempt} registration=${transport.registration}")
+            }
+            if (transport.localStopRequested || !mayDial() || reconnect?.dialCurrent(transport.registration) == false) return null
             socket.connect()
             // Keep the connected socket cancellable until runSession claims it.
-            readyForAdmission = current() && sessions.allows(ticket) && !transport.localStopRequested
+            readyForAdmission = current() && sessions.allows(ticket) && !transport.localStopRequested &&
+                reconnect?.dialCurrent(transport.registration) != false
             transport.takeIf { readyForAdmission }
         } catch (error: IOException) {
-            if (current() && !transport.localStopRequested) failed("connect", error)
+            if (current() && !transport.localStopRequested) failed("connect", error, transport.registration)
             null
         } finally {
             if (!readyForAdmission) {
+                reconnect?.releaseDial(transport.registration)
                 rfcomm.forget(transport)
                 transport.endIo()
             }
@@ -1424,7 +1434,10 @@ class Iap2Bluetooth internal constructor(
             }
             if (handoff != null) cafeReservations.finish(handoff)
             if (rejected != null) {
-                if (outboundSelection != null) rfcomm.forget(transport)
+                if (outboundSelection != null) {
+                    reconnect?.releaseDial(transport.registration)
+                    rfcomm.forget(transport)
+                }
                 rejectSocket(transport, tag, rejected, socketWorker, handoff)
                 return
             }
@@ -1493,7 +1506,8 @@ class Iap2Bluetooth internal constructor(
             val service = if (probeAdmission != null || tag == "BT-C") "…caff" else "…cafe"
             sessionLog("ROLE: iAP2 Device/iPhone，SDP=$service，deviceName=$deviceName，保留无线可用性/传输身份声明")
             val restart = reconnect?.takeIf { outboundSelection != null && it.attempt == attempt && it.peer.equals(receiverAddress, true) }
-            if (restart != null) sessionLog("BT-PHASE1: T113 手动重连，出站零收发最多等待 4 秒")
+            if (restart != null) sessionLog("BT-PHASE1: T113 手动重连 retry=${restart.isRetry(transport.registration)} " +
+                "silenceTimeoutMs=${T113Reconnect.SILENCE_MS} registration=${transport.registration}")
             val openedChannel = RfcommLinkChannel(
                 transport, sessionLog, lincolnBootstrap = profile.id == HeadUnitProfiles.LINCOLN_ID,
                 initialDetectAllowed = detectGuard,
@@ -1931,7 +1945,7 @@ private class RfcommLinkChannel(
                 }
             }
         } catch (error: Throwable) {
-            transport.readFailed(error, ::finishLocked)
+            transport.readFailed(error) { finishLocked(it) }
         }
     }
 
@@ -1942,7 +1956,7 @@ private class RfcommLinkChannel(
                 if (terminated) return
                 if (firstByte != null && socketReadBytes == 0L &&
                     firstByte.expire(SystemClock.elapsedRealtime() - openedAt, socketWriteBytes)) {
-                    finishLocked(IOException("T113 出站 RFCOMM 4 秒无收发"))
+                    finishLocked(IOException("T113 出站 RFCOMM ${T113Reconnect.SILENCE_MS}ms 无收发"), silentTimeout = true)
                     return
                 }
                 val now = nowMillis()
@@ -2022,15 +2036,17 @@ private class RfcommLinkChannel(
     }
 
     /** 可重入（close 可能从任意线程调用）：置终止位、清队列、关 socket。 */
-    private fun finishLocked(reason: Throwable?) {
+    private fun finishLocked(reason: Throwable?, silentTimeout: Boolean = false) {
         synchronized(lock) {
             if (terminated) return
             transport.endIo()
             terminationReason = if (isCancelled) "本地取消" else reason?.message ?: "链路结束"
             terminated = true
             if (firstByte != null && !isCancelled && socketReadBytes == 0L && socketWriteBytes == 0L &&
-                firstByte.round.silent(transport.registration)) {
-                log("BT-PHASE1: T113 出站零收发结束，保留入站监听，等待新 ACL 或手动重试")
+                firstByte.round.silent(transport.registration, if (silentTimeout) SystemClock.elapsedRealtime() else null)) {
+                val action = if (firstByte.round.waitingInbound) "等待入站、新 ACL 或手动重试"
+                    else "入站优先，允许一次延迟重试 delayMs=${T113Reconnect.RETRY_DELAY_MS}"
+                log("BT-PHASE1: T113 出站零收发 timeout=$silentTimeout registration=${transport.registration} $action")
             }
             engine.reportDiscardedMfi(if (isCancelled) "local_cancel" else "transport_ended")
             engine.endHudTrace("transport_ended")

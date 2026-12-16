@@ -12,6 +12,21 @@ class CarWithMapDisplaySelectionTest {
     private val colorOsMap = CarWithMapIdentity(10248, "virtual:map", "Map", 1000, "", 5, 1510, 754)
     private val colorOsMain = colorOsMap.copy(id = 10247, uniqueId = "virtual:car", name = "Car", width = 2662, height = 812)
 
+    @Test fun xiaomiInventoryIsBoundedAndDoesNotAuthorizeAnonymousOrPhysicalDisplays() {
+        val inventory = mutableListOf<String>()
+        assertNull(carWithMapIdentity(0, DisplayInfo(null, colorOsMap), diagnostic = inventory))
+        assertTrue(inventory.isEmpty())
+        repeat(8) {
+            assertNull(carWithMapIdentity(colorOsMap.id, DisplayInfo(null, colorOsMap), diagnostic = inventory))
+        }
+        assertEquals(6, inventory.size)
+        assertTrue(inventory.all { it == "10248/none/system/t5/1510x754" })
+        inventory.clear()
+        carWithMapIdentity(colorOsMain.id, DisplayInfo(CarWithSourceProvider.Xiaomi.packageName, colorOsMain),
+            diagnostic = inventory)
+        assertEquals(listOf("10247/carwith/system/t5/2662x812"), inventory)
+    }
+
     @Test fun colorOsSystemScreensAreCandidatesOnlyForCarPlusAndNeedAWindowToCrossBinder() {
         val inventory = mutableListOf<String>()
         for (screen in listOf(colorOsMain, colorOsMap)) {

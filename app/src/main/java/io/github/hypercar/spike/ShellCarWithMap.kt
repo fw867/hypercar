@@ -16,11 +16,11 @@ internal fun carWithMapIdentity(id: Int, info: Any, carPlus: Boolean = false,
     fun field(name: String) = info.javaClass.getField(name).get(info)?.toString()
     if (id <= 0) return null
     val owner = field("ownerPackageName").orEmpty()
-    if (owner.isEmpty() && !carPlus) return null
     val uid = field("ownerUid")
     if (diagnostic != null && diagnostic.size < 6) {
         val role = when (owner) {
             "" -> "none"
+            CarWithSourceProvider.Xiaomi.packageName -> "carwith"
             CarWithSourceProvider.Oppo.packageName -> "ocar"
             "android" -> "system"
             "com.autonavi.minimap" -> "amap"
@@ -33,6 +33,7 @@ internal fun carWithMapIdentity(id: Int, info: Any, carPlus: Boolean = false,
         }
         diagnostic.add("$id/$role/$uidClass/t${field("type")}/${field("logicalWidth")}x${field("logicalHeight")}")
     }
+    if (owner.isEmpty() && !carPlus) return null
     return CarWithMapIdentity.parse(arrayOf(id.toString(), field("uniqueId") ?: return null,
         field("name") ?: return null, uid ?: return null, owner,
         field("type") ?: return null, field("logicalWidth") ?: return null, field("logicalHeight") ?: return null), carPlus)
@@ -246,27 +247,29 @@ internal object ShellCarWithMap {
 
     fun observe(context: Context, owner: String): Array<String>? {
         val (api, service) = manager()
-        val diagnostic = if (owner == CarWithSourceProvider.Oppo.packageName) mutableListOf<String>() else null
+        val carPlus = owner == CarWithSourceProvider.Oppo.packageName
+        val diagnostic = if (carPlus || owner == CarWithSourceProvider.Xiaomi.packageName) mutableListOf<String>() else null
         val candidates = candidates(api, service, owner, diagnostic)
-        val matches = if (diagnostic != null) candidates.filter { it.ownerPackage == owner }
+        val matches = if (carPlus) candidates.filter { it.ownerPackage == owner }
             else candidates.filter { dedicatedOwner(context, it) }
         fun away(reason: String) = arrayOf("away", if (diagnostic == null) reason else
                 "$reason displays=${diagnostic.joinToString(",").ifEmpty { "none" }} candidates=${candidates.size} " +
                     "direct=${matches.size} ownerless=${candidates.count { it.ownerPackage.isEmpty() }}")
-        if (candidates.isEmpty()) return away("no_virtual_display")
-        if (matches.isEmpty() && diagnostic == null) return away("unverified_owner")
+        if (candidates.isEmpty()) return away(if (!carPlus && !diagnostic.isNullOrEmpty())
+            "no_carwith_candidate" else "no_virtual_display")
+        if (matches.isEmpty() && !carPlus) return away("unverified_owner")
         // One bounded query for all candidates, independent of frame capture and off the UI thread.
         val windows = ShellInstrumentMap.windowDump("displays")
-            ?: return if (diagnostic != null) away("display_dump_failed") else null
+            ?: return if (carPlus) away("display_dump_failed") else null
         val details by lazy { ShellInstrumentMap.windowDump("windows").orEmpty() }
-        val selected = if (diagnostic != null) {
+        val selected = if (carPlus) {
             if (details.isEmpty() || details.any { "DUMP TIMEOUT" in it }) return away("window_dump_failed")
             var reason = "no_verified_carplus_window"
             verifiedCarPlusWindow(context, candidates, windows, details) { reason = it }?.first ?: return away(reason)
         } else activeCarWithMapDisplay(matches, windows) { details }
         if (selected != null) {
             if (read(api, service, selected.id, selected.carPlusOwner) != selected.displayOnly())
-                return if (diagnostic != null) away("display_identity_changed") else null
+                return if (carPlus) away("display_identity_changed") else null
             if (!selected.carPlusOwner && !dedicatedOwner(context, selected)) return null
         }
         if (owner != CarWithSourceProvider.Xiaomi.packageName) {

@@ -89,7 +89,7 @@ class ClusterMapEncoder private constructor(
             val route = if (gateway)
                 routes.carWith.update(CarWithNavigation.snapshot())
             else routes.self.update(now, AmapLinkNavigation.clusterRoute(now), AmapNavigation.clusterRoute(now))
-            val allowed = HyperCarRepo.instrumentMapAllowed && (!gateway || SpikeShell.isConnected())
+            val allowed = HyperCarRepo.instrumentMapAllowed && (!gateway || SpikeShell.mapServiceBinder != null)
             videoState.observe(route, allowed, bound, CarReceiverUi.state.value.limits.blockMapApp, gateway)
         }
 

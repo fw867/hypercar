@@ -440,7 +440,7 @@ object MusicBridge {
         kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
     private var permissionDenied = false
     private var resumePackage: String? = null
-    private var playbackEngine = 0L
+    @Volatile private var playbackEngine = 0L
     private val carConnected get() = playbackEngine != 0L
     private class ProjectionMediaDiagnostics(val attempt: Long, val engine: Long, val source: String) {
         val playback = MediaPlaybackDiagnostics()
@@ -555,6 +555,9 @@ object MusicBridge {
         carAudioReady = false
         autoPlayPending = CarUiSettings.autoPlayOnConnect && receiverAudioTake?.invoke() != true
         autoPlayDeadline = 0L
+        val pending = pendingResume
+        pendingResume = null
+        pending?.run()
     }
 
     private fun selectedPlayerForDiagnostics(): MediaPlaybackDiagnostics.Player? {
@@ -741,6 +744,8 @@ object MusicBridge {
     }
 
     fun onCarDisconnected() = onMusicThread {
+        toggleEdges.reset()
+        pendingResume = null
         main.removeCallbacks(lyricBoundary)
         closeNeteaseBrowser()
         qishui.clear()
@@ -1292,6 +1297,7 @@ object MusicBridge {
     }
 
     private fun cancelAutoPlay() {
+        pendingResume = null
         autoPlayPending = false
         autoPlayDeadline = 0L
         // Explicit user playback controls supersede the saved automatic-resume request.
@@ -1373,6 +1379,10 @@ object MusicBridge {
         controller?.transportControls?.skipToNext()
     }
 
+    private var pendingResume: Runnable? = null
+    private val toggleEdges = CarMediaKeys.ToggleEdges()
+
+    internal fun keyReceipt() = CarMediaKeys.Receipt(sessionGeneration, packageSwitchRevision.get(), SystemClock.elapsedRealtime(), playbackEngine)
     private var mediaDiagnosticCount = 0
     private var mediaDiagnosticId = 0L
     private val mediaHold = CarMediaKeyHold()
@@ -1403,12 +1413,24 @@ object MusicBridge {
         job.start()
     }
 
-    fun onCarMediaKey(context: Context, usage: Int, source: String = "airplay", current: () -> Boolean = { true }) {
+    internal fun onCarMediaKey(context: Context, usage: Int, source: String = "airplay",
+                               receipt: CarMediaKeys.Receipt = keyReceipt(), current: () -> Boolean = { true }) {
         val receivedTrack = io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack()
         val receivedCallEpoch = CarCallPopup.epoch()
-        val receivedAt = SystemClock.elapsedRealtime()
+        val receivedAt = receipt.timeMs
         onMusicThread(wait = false) {
             if (!current()) return@onMusicThread
+            val playbackKey = CarMediaKeys.playbackKey(usage)
+            if (playbackKey && (!receipt.acceptsOwner(playbackEngine) ||
+                    !receipt.matches(sessionGeneration, packageSwitchRevision.get()))) {
+                HyperCarRepo.log("MEDIA-KEY: drop source=$source reason=player-changed")
+                return@onMusicThread
+            }
+            if (CarMediaKeys.keyCode(usage) != 0) {
+                if (usage != 0xCD) toggleEdges.reset()
+                // A mirrored iAP2 toggle before RECORD cannot replace an eligible AirPlay resume.
+                if (usage != 0xCD || carConnected || source == "airplay") pendingResume = null
+            }
             if (usage == 0x100b3 || usage == 0x100b4) {
                 mediaHold.release(usage and 0xffff, source)
                 if (!mediaHold.active) stopMediaHold()
@@ -1473,43 +1495,97 @@ object MusicBridge {
             if (CarMediaKeys.keyCode(usage) != 0) stopMediaHold()
             val diagnosticId = ++mediaDiagnosticId
             val trace = mediaDiagnosticCount++ < 120
-            if (trace) HyperCarRepo.log("MEDIA-KEY: rx=$diagnosticId usage=0x${usage.toString(16)} connected=$carConnected audioReady=$carAudioReady listener=${service != null} denied=$permissionDenied target=${controller?.packageName ?: "none"} state=${playback?.state} actions=${playback?.actions}")
+            if (trace) HyperCarRepo.log("MEDIA-KEY: rx=$diagnosticId source=$source queueMs=${SystemClock.elapsedRealtime() - receivedAt} usage=0x${usage.toString(16)} connected=$carConnected audioReady=$carAudioReady listener=${service != null} denied=$permissionDenied target=${controller?.packageName ?: "none"} state=${playback?.state} actions=${playback?.actions}")
+            // The HID reader can beat RECORD's main-thread connection callback.
+            // Retain only a resume for this exact paused player and AirPlay engine.
+            if (receipt.engine == 0L && source == "airplay" && playbackKey && usage != 0xB1) {
+                val player = controller
+                fun matchesSelection() = CarMediaKeys.resumeTargetMatches(
+                    player?.packageName, CarUiSettings.defaultMusicPackage, preferredPackage, resumePackage)
+                if (!matchesSelection() || !CarMediaKeys.canDeferResume(usage, playback?.state, SystemClock.elapsedRealtime() - receivedAt)) {
+                    if (trace) HyperCarRepo.log("MEDIA-KEY: drop=$diagnosticId reason=no-paused-player")
+                    return@onMusicThread
+                }
+                val resume = Runnable {
+                    val age = SystemClock.elapsedRealtime() - receivedAt
+                    if (carConnected && current() && player === controller && matchesSelection() &&
+                        receipt.matches(sessionGeneration, packageSwitchRevision.get()) &&
+                        receivedCallEpoch == CarCallPopup.epoch() &&
+                        receivedTrack == io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack() &&
+                        CarMediaKeys.canDeferResume(usage, playback?.state, age)) {
+                        dispatchConnectedKey(context, usage, source, diagnosticId, trace, receipt, deferred = true)
+                    } else if (trace) HyperCarRepo.log("MEDIA-KEY: drop=$diagnosticId reason=resume-obsolete ageMs=$age")
+                }
+                // RECORD may have completed while this key was in either queue.
+                if (carConnected) {
+                    resume.run()
+                    return@onMusicThread
+                }
+                pendingResume = resume
+                if (trace) HyperCarRepo.log("MEDIA-KEY: defer=$diagnosticId reason=await-control-ready")
+                main.postDelayed({
+                    if (pendingResume === resume) {
+                        pendingResume = null
+                        if (trace) HyperCarRepo.log("MEDIA-KEY: drop=$diagnosticId reason=resume-expired")
+                    }
+                }, 1_000)
+                return@onMusicThread
+            }
             if (!carConnected || CarMediaKeys.keyCode(usage) == 0) {
                 if (trace) HyperCarRepo.log("MEDIA-KEY: drop=$diagnosticId reason=${if (!carConnected) "not-connected" else "unsupported-usage"}")
                 return@onMusicThread
             }
-            // Explicit steering-wheel playback supersedes saved automatic resume requests.
-            autoPlayPending = false
-            resumePackage = null
-            playbackPrefs?.edit()?.remove("resume_package")?.apply()
-            if (CarMediaKeys.requestsPlayback(usage, playback?.state)) requestPlaybackAudio("hid-0x${usage.toString(16)}")
-            runCatching {
-                val target = controller
-                val beforeMetadata = metadata
-                val beforeState = playback?.state
-                val generation = sessionGeneration
-                val now = SystemClock.uptimeMillis()
-                fun event(code: Int, action: Int) = android.view.KeyEvent(now, now, action, code, 0)
-                val route = CarMediaKeys.dispatch(usage, session = { code ->
-                    if (target == null) false else {
-                        val down = target.dispatchMediaButtonEvent(event(code, android.view.KeyEvent.ACTION_DOWN))
-                        val up = target.dispatchMediaButtonEvent(event(code, android.view.KeyEvent.ACTION_UP))
-                        if (trace) HyperCarRepo.log("MEDIA-KEY: dispatch=$diagnosticId downAccepted=$down upAccepted=$up")
-                        down || up
-                    }
-                }, system = { code ->
-                    val audio = context.getSystemService(android.media.AudioManager::class.java) ?: error("AudioManager unavailable")
-                    audio.dispatchMediaKeyEvent(event(code, android.view.KeyEvent.ACTION_DOWN))
-                    audio.dispatchMediaKeyEvent(event(code, android.view.KeyEvent.ACTION_UP))
-                })
-                if (trace) main.postDelayed({
-                    if (carConnected && mediaDiagnosticId == diagnosticId) {
-                        HyperCarRepo.log("MEDIA-KEY: observe=$diagnosticId after=1000ms sameSession=${sessionGeneration == generation && controller === target} metadataChanged=${metadata !== beforeMetadata} stateBefore=$beforeState stateNow=${playback?.state}; cached callbacks only, not execution confirmation")
-                    }
-                }, 1000)
-                HyperCarRepo.log("MEDIA-KEY: id=$diagnosticId usage=0x${usage.toString(16)} key=${CarMediaKeys.keyCode(usage)} route=$route target=${target?.packageName ?: "system"}（派发不代表播放器已执行）")
-            }.onFailure { HyperCarRepo.log("MEDIA-KEY: 派发失败 usage=0x${usage.toString(16)}: ${it.message}") }
+            dispatchConnectedKey(context, usage, source, diagnosticId, trace, receipt)
         }
+    }
+
+    private fun dispatchConnectedKey(context: Context, usage: Int, source: String, diagnosticId: Long,
+                                     trace: Boolean, receipt: CarMediaKeys.Receipt, deferred: Boolean = false) {
+        runCatching {
+            val target = controller
+            val beforeMetadata = metadata
+            val snapshot = if (usage == 0xCD || deferred) runCatching { target?.playbackState }.getOrNull() else playback
+            val beforeState = snapshot?.state
+            if (deferred && beforeState != PlaybackState.STATE_PAUSED) {
+                if (trace) HyperCarRepo.log("MEDIA-KEY: drop=$diagnosticId reason=resume-state-changed state=$beforeState")
+                return
+            }
+            if (usage == 0xCD && toggleEdges.duplicate(playbackEngine, receipt, source)) {
+                if (trace) HyperCarRepo.log("MEDIA-KEY: drop=$diagnosticId source=$source reason=mirrored-toggle")
+                return
+            }
+            cancelAutoPlay()
+            val resolved = CarMediaKeys.resolve(usage, beforeState, snapshot?.actions ?: 0L)
+            if (CarMediaKeys.requestsPlayback(resolved, beforeState)) requestPlaybackAudio("hid-0x${usage.toString(16)}")
+            val generation = sessionGeneration
+            val now = SystemClock.uptimeMillis()
+            fun event(code: Int, action: Int) = android.view.KeyEvent(now, now, action, code, 0)
+            val route = CarMediaKeys.dispatch(resolved, session = { code ->
+                if (target == null) false else if (resolved != usage) {
+                    val pause = resolved == 0xB1
+                    if (pause) target.transportControls.pause() else target.transportControls.play()
+                    manualPauseRequested = pause
+                    true
+                } else {
+                    val down = target.dispatchMediaButtonEvent(event(code, android.view.KeyEvent.ACTION_DOWN))
+                    val up = runCatching { target.dispatchMediaButtonEvent(event(code, android.view.KeyEvent.ACTION_UP)) }
+                        .getOrDefault(false)
+                    if (trace) HyperCarRepo.log("MEDIA-KEY: dispatch=$diagnosticId downAccepted=$down upAccepted=$up")
+                    down || up
+                }
+            }, system = { code ->
+                val audio = context.getSystemService(android.media.AudioManager::class.java) ?: error("AudioManager unavailable")
+                audio.dispatchMediaKeyEvent(event(code, android.view.KeyEvent.ACTION_DOWN))
+                audio.dispatchMediaKeyEvent(event(code, android.view.KeyEvent.ACTION_UP))
+            }, selectedOnly = deferred || (usage == 0xCD && target != null))
+            val owner = playbackEngine
+            if (trace) main.postDelayed({
+                if (carConnected && playbackEngine == owner && mediaDiagnosticId == diagnosticId) {
+                    HyperCarRepo.log("MEDIA-KEY: observe=$diagnosticId after=1000ms sameSession=${sessionGeneration == generation && controller === target} metadataChanged=${metadata !== beforeMetadata} stateBefore=$beforeState stateNow=${playback?.state}; cached callbacks only, not execution confirmation")
+                }
+            }, 1000)
+            HyperCarRepo.log("MEDIA-KEY: id=$diagnosticId source=$source usage=0x${usage.toString(16)} resolved=0x${resolved.toString(16)} before=$beforeState key=${CarMediaKeys.keyCode(resolved)} route=$route target=${target?.packageName ?: "system"}（派发不代表播放器已执行）")
+        }.onFailure { HyperCarRepo.log("MEDIA-KEY: 派发失败 usage=0x${usage.toString(16)}: ${it.message}") }
     }
 
     fun previous() {

@@ -107,9 +107,9 @@ class HostAttachmentTest {
     @Test fun coldBindHasOneDeadlineForSdkAndHostReply() = runTest {
         val request = CompletableDeferred<Boolean>()
         val callback = CompletableDeferred<String>()
-        assertEquals("绑定超时（12s）", awaitUserServiceBinding(request, callback, 12_000))
+        assertEquals("绑定超时 stage=request", awaitUserServiceBinding(request, callback, 12_000))
         request.complete(true)
-        assertEquals("绑定超时（12s）", awaitUserServiceBinding(request, callback, 12_000))
+        assertEquals(CALLBACK_TIMEOUT, awaitUserServiceBinding(request, callback, 12_000))
         callback.complete("connected")
         assertEquals("connected", awaitUserServiceBinding(request, callback, 12_000))
     }

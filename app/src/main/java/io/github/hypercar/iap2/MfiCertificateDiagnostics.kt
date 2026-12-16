@@ -62,6 +62,16 @@ internal class MfiCertificateDiagnostics(private val bytes: ByteArray) {
     fun structure(): String {
         val set = if (signedData) singleCertificate() ?: return "derField=container" else null
         val out = StringBuilder()
+        // Compare aligned blocks in the original parameter, including the PKCS#7 header.
+        // Repetition is evidence for diagnostics only, never a reason to rewrite signed data.
+        val block = 128
+        for (start in 0..(bytes.size - 2 * block) step block) {
+            if ((0 until block).all { bytes[start + it] == bytes[start + block + it] } &&
+                (1 until block).any { bytes[start + it] != bytes[start] }) {
+                out.append(" repeatedBlockBytes=$block blockOffsets=$start,${start + block}")
+                break
+            }
+        }
         fun bad(name: String, offset: Int) = "derField=$name derOffset=$offset$out"
         fun size(name: String, item: Element) {
             out.append(" ").append(name).append("Bytes=").append(item.end - item.content)
@@ -82,6 +92,13 @@ internal class MfiCertificateDiagnostics(private val bytes: ByteArray) {
         for (name in listOf("notBefore", "notAfter")) {
             val time = element(pos, 23, validity.end) ?: element(pos, 24, validity.end) ?: return bad(name, pos)
             size(name, time)
+            // Locate the first malformed octet before advancing into the subject.
+            val digits = if (bytes[pos].toInt() == 23) 12 else 14
+            if (time.end - time.content != digits + 1) return bad(name, pos)
+            for (i in time.content until time.end - 1) {
+                if (bytes[i].toInt() !in 48..57) return bad(name, i)
+            }
+            if (bytes[time.end - 1].toInt() != 'Z'.code) return bad(name, time.end - 1)
             pos = time.end
         }
         if (pos != validity.end) return bad("validity", pos)

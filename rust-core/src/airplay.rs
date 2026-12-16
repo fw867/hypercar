@@ -2194,7 +2194,7 @@ mod shutdown_tests {
             let offer = if bmw_mgu { crate::cluster_screen::Offer::BmwInstrument }
                 else { crate::cluster_screen::Offer::AwaitingDisplays };
             setup_and_read_info(&channel, "phone", "name", 1234, true, previous,
-                false, id9, false, bmw_mgu || id9, false, false, None, None, Some(offer), SessionOptions { bmw_mgu, ..Default::default() }).await.unwrap();
+                false, id9, false, bmw_mgu || id9, false, false, None, None, Some(offer), SessionOptions { bmw_mgu, id9_instrument: id9, ..Default::default() }).await.unwrap();
             let requests = server.await.unwrap();
             assert!(requests[0].first_line.starts_with("SETUP "));
             assert!(requests[1].first_line.starts_with("GET /info "));
@@ -2206,7 +2206,7 @@ mod shutdown_tests {
                 else { Value::array(vec![Value::str(crate::cluster_screen::MAP_URL)]) };
             assert_eq!(request.get("altScreenURLs"), Some(&expected_urls));
             let info_request = bplist::parse(&requests[1].body).unwrap();
-            assert_eq!(info_request.get("altScreenURLs").is_some(), bmw_mgu && !early_info);
+            assert_eq!(info_request.get("altScreenURLs").is_some(), id9 || bmw_mgu && !early_info);
             assert_eq!(channel.cluster_display.get().map(Vec::len), Some(1));
         }
     }
@@ -5857,6 +5857,7 @@ fn retired_info_cannot_supply_auxiliary_audio_formats_or_latency() {
 
 #[derive(Default)]
 struct SessionOptions {
+    id9_instrument: bool,
     request_receiver_stats: bool,
     bmw_mgu: bool,
     local_focus: bool,
@@ -5867,6 +5868,7 @@ impl SessionOptions {
     fn for_receiver(p: &AirplayParams) -> Self {
         Self {
             request_receiver_stats: p.request_receiver_stats,
+            id9_instrument: p.head_unit_profile == "bmw_id9" && p.id9_screen_bootstrap && !p.desktop_receiver,
             bmw_mgu: p.head_unit_profile == "bmw_id85" && !p.skip_bluetooth_handoff && !p.desktop_receiver,
             local_focus: !p.is_wireless_box() && p.carwith_display.is_none() && !p.mbux_screen_bootstrap && !p.desktop_receiver,
             wireless_box: p.is_wireless_box(),
@@ -5877,7 +5879,7 @@ impl SessionOptions {
 async fn setup_and_read_info(
     channel: &Arc<RtspChannel>, device_id: &str, device_name: &str, timing_port: u16, encrypted: bool, previous_info: Value, mbux: bool, id9: bool, media_compat: bool, bmw: bool, prefer_hevc: bool, propose_buffered: bool, cleanup: Option<&mut crate::negotiation_cleanup::NegotiationCleanup>, network_mac: Option<&str>, cluster: Option<crate::cluster_screen::Offer>, options: SessionOptions,
 ) -> Result<(Value, SessionInfo, bool, bool), String> {
-    let SessionOptions { request_receiver_stats, bmw_mgu, local_focus, wireless_box } = options;
+    let SessionOptions { id9_instrument, request_receiver_stats, bmw_mgu, local_focus, wireless_box } = options;
     let request_receiver_stats = request_receiver_stats && !wireless_box;
     let prefer_hevc = prefer_hevc && !wireless_box;
     let cluster = cluster.filter(|_| !wireless_box);
@@ -5965,13 +5967,14 @@ async fn setup_and_read_info(
     emit_log("AIRPLAY: 会话 SETUP 已接受——读取会话内 /info");
     // MGU22 keeps separate lists for alternate-screen and main UI contexts.
     // The IC still selects its own display URL.
-    let advertise_instrument_map = encrypted && cluster_offered && bmw_instrument_urls &&
+    let advertise_instrument_map = encrypted && cluster_offered && (bmw_instrument_urls || id9_instrument) &&
         crate::cluster_screen::alt_screen_enabled(&setup);
     let mut info_fields = Vec::new();
     if advertise_instrument_map {
         info_fields.push(("altScreenURLs", crate::cluster_screen::bmw_instrument_urls()));
     }
-    let advertise_map_context = bmw_session_info && setup.get("enabledFeatures").and_then(Value::as_array)
+    let id9_map = id9_instrument && advertise_instrument_map;
+    let advertise_map_context = (bmw_session_info || id9_map) && setup.get("enabledFeatures").and_then(Value::as_array)
         .is_some_and(|features| features.iter().any(|feature| feature.as_str() == Some("uiContext")));
     if advertise_map_context {
         info_fields.push(("uiContextURLs", Value::array(vec![
@@ -5987,7 +5990,7 @@ async fn setup_and_read_info(
             if let Some(contexts) = crate::receiver_ui::info_context_summary(&value, bmw_session_info) {
                 emit_log(&format!("RECEIVER-UI: RTSP#{} /info ui_context_advertised={advertise_map_context} {contexts}", channel.trace_id()));
             }
-            if bmw_session_info {
+            if bmw_session_info || id9_map {
                 emit_log(&format!("CLUSTER: RTSP#{} /info {}", channel.trace_id(), crate::cluster_screen::bmw_initial_urls(&value)));
                 emit_log(&format!("CLUSTER: RTSP#{} /info altScreenSuggestUIURLs={}", channel.trace_id(),
                     crate::cluster_screen::bmw_suggestion_list(&value)));
@@ -7500,7 +7503,7 @@ fn spawn_event_dispatcher(
                 "requestSiri" => {
                     let action = crate::voice_key::siri_action(&command);
                     crate::emit_hid_log(&format!("VOICE-KEY: requestSiri action={action:?}"));
-                    if let Some(key)=action.and_then(crate::voice_key::message) {let _=key_tx.send(key.into());}
+                    if let Some(key)=action.and_then(crate::voice_key::message) {let _=key_tx.send(crate::media_key::QueuedKey::from(key).at(msg.received_at));}
                 }
                 "iAPSendMessage" => {}, // Routed at RTSP enqueue on both sockets.
                 "updateVehicleInformation" => {
@@ -7617,7 +7620,7 @@ fn spawn_event_dispatcher(
                             for usage in keys {
                                 crate::emit_hid_log(&format!("HID-KEY: device={uuid:?} input=0x{usage:x} pressed={}",usage!=crate::voice_key::HID_UP));
                                 let key = crate::media_key::QueuedKey::receive(usage, local_phone, crate::prepare_media_key);
-                                let _ = key_tx.send(key);
+                                let _ = key_tx.send(key.at(msg.received_at));
                             }
                             continue;
                         }

@@ -35,6 +35,7 @@ import io.github.hypercar.bluetooth.SystemDiscoverabilityPrompt
 import io.github.hypercar.bluetooth.firstPairingDiscoverabilityReady
 import io.github.hypercar.autowake.HyperCarService
 import io.github.hypercar.carui.CarUiCaster
+import io.github.hypercar.carui.CarMediaKeys
 import io.github.hypercar.carui.MusicBridge
 import io.github.hypercar.core.AudioStats
 import io.github.hypercar.core.LinkState
@@ -72,6 +73,7 @@ import io.github.hypercar.yadea.YadeaP2p
 import io.github.hypercar.yadea.YadeaProjectionService
 import io.github.hypercar.yadea.YadeaScanHandoff
 import io.github.hypercar.spike.SpikeShell
+import io.github.hypercar.spike.MapShellRecovery
 import io.github.hypercar.shizuku.ShizukuTools
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
@@ -1140,14 +1142,36 @@ object HyperCarRepo {
     }
 
     private val mapBinding = java.util.concurrent.atomic.AtomicBoolean()
+    private val mapRecovery = MapShellRecovery()
+
+    internal fun mapShellReady(access: CarWithEntryGate.MapAccess) = mapRecovery.ready(access)
+
     internal fun restoreMapService(access: CarWithEntryGate.MapAccess) {
         val app = appContext() ?: return
-        if (!mapBinding.compareAndSet(false, true)) return
+        if (access !== instrumentMapAccess || !mapBinding.compareAndSet(false, true)) return
         scope.launch {
             try {
-                if (access !== instrumentMapAccess || SpikeShell.isConnected()) return@launch
-                val result = SpikeShell.connect(app) { access === instrumentMapAccess }
-                if (access === instrumentMapAccess) log("CARWITH-MAP: shell=$result")
+                if (access !== instrumentMapAccess || SpikeShell.mapServiceBinder != null) return@launch
+                val start = android.os.SystemClock.elapsedRealtime()
+                val lane = mapRecovery.begin(access, start) ?: return@launch
+                log("CARWITH-MAP: grant=ready shell=missing bind=$lane")
+                val result = if (lane == MapShellRecovery.Lane.MAP) {
+                    SpikeShell.bindIsolatedMap(app, access.broker) { access === instrumentMapAccess }
+                } else {
+                    // Recheck after taking the shared bind mutex. Never reprobe or detach a
+                    // host just established by a call, projection or audio capture.
+                    SpikeShell.connect(app, mapOnly = true) { access === instrumentMapAccess && !SpikeShell.isConnected() }
+                }
+                if (access !== verifyInstrumentMapAccess()) return@launch
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (SpikeShell.mapServiceBinder != null) {
+                    mapRecovery.ready(access)
+                    log("CARWITH-MAP: shell=ready bind=$lane elapsedMs=${now - start} resample=true")
+                    io.github.hypercar.core.CarWithInstrumentMap.serviceReady(access)
+                } else {
+                    val wait = mapRecovery.failed(access, now, result == io.github.hypercar.spike.CALLBACK_TIMEOUT)
+                    log("CARWITH-MAP: shell=$result bind=$lane elapsedMs=${now - start} retryMs=$wait")
+                }
             } finally { mapBinding.set(false) }
         }
     }
@@ -7502,6 +7526,8 @@ object HyperCarRepo {
         override fun onMediaKey(usage: Int) = prepareMediaKey(usage).invoke()
 
         override fun prepareMediaKey(usage: Int): () -> Unit {
+            val receipt = MusicBridge.keyReceipt()
+            val earlyResume = receipt.engine == 0L && CarMediaKeys.playbackKey(usage) && usage != 0xB1
             val attempt = connectionAttemptId
             val engine = RustCoreBridge.nativeVoiceKeyToken()
             val context = appContext()
@@ -7516,6 +7542,10 @@ object HyperCarRepo {
             val current = {
                 engine != 0L && sessionLive.get() && connectionAttemptId == attempt &&
                     RustCoreBridge.nativeVoiceKeyToken() == engine &&
+                    (!earlyResume || (android.os.SystemClock.elapsedRealtime() - receipt.timeMs in 0 until 1_000 &&
+                        io.github.hypercar.carui.CarCallPopup.epoch(includeWechat = false) == cellularEpoch &&
+                        io.github.hypercar.carui.WechatCalls.epoch === wechatEpoch &&
+                        io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack() == track)) &&
                     (!phone || android.os.SystemClock.elapsedRealtime() <= deadline) &&
                     (!(phone || scan) || io.github.hypercar.carui.CarCallPopup.epoch(includeWechat = false) == cellularEpoch) &&
                     (!(scan || call?.wechat == true) || io.github.hypercar.carui.WechatCalls.epoch === wechatEpoch) &&
@@ -7529,7 +7559,7 @@ object HyperCarRepo {
                 } else if (phone) {
                     if (call != null && callAction != null && context != null) call.dispatch(context, callAction, current)
                 } else if (context != null) {
-                    MusicBridge.onCarMediaKey(context, usage, current = current)
+                    MusicBridge.onCarMediaKey(context, usage, receipt = receipt, current = current)
                 }
             }
         }

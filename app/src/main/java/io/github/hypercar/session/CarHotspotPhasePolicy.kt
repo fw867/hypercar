@@ -17,6 +17,11 @@ internal object CarHotspotPhasePolicy {
 
 /** One manual restart of the same bonded T113. Never carry a dial budget across ACLs. */
 internal class T113Reconnect {
+    companion object {
+        const val SILENCE_MS = 8_000L
+        const val RETRY_DELAY_MS = 3_000L
+    }
+
     private var stoppedPeer: String? = null
     private var active: Round? = null
 
@@ -63,10 +68,48 @@ internal class T113Reconnect {
         private var completed = false
         private var failures = 0
         private var silentOutbound = false
+        private var retryAt: Long? = null
+        private var retryRegistration: Long? = null
+        private var pendingRegistration: Long? = null
+        private var cancelPending: (() -> Unit)? = null
         val waitingInbound: Boolean
-            @Synchronized get() = inbound || silentOutbound || failures >= 2
+            @Synchronized get() = retired || completed || inbound || silentOutbound || failures >= 2 || retryRegistration != null
 
-        @Synchronized fun retire() { retired = true }
+        // Worker wakeups can arrive early. Only a real dial consumes the single retry.
+        @Synchronized fun canDial(now: Long) = pendingRegistration == null && !waitingInbound && now >= (retryAt ?: 0L)
+
+        @Synchronized fun beginDial(registration: Long, now: Long, cancel: () -> Unit = {}): Boolean {
+            if (!canDial(now) || registration <= maxOf(retiredThrough, owner)) return false
+            pendingRegistration = registration
+            cancelPending = cancel
+            if (retryAt != null) retryRegistration = registration
+            return true
+        }
+
+        @Synchronized fun isRetry(registration: Long) = retryRegistration == registration
+
+        @Synchronized fun dialCurrent(registration: Long) = pendingRegistration == registration
+
+        @Synchronized fun releaseDial(registration: Long) {
+            if (pendingRegistration != registration) return
+            pendingRegistration = null
+            cancelPending = null
+        }
+
+        // Never block the ACL receiver or inbound admission on BluetoothSocket.close().
+        // The callback marks only this transport stopped and schedules its close.
+        private fun cancelDial() {
+            val registration = pendingRegistration ?: return
+            val cancel = cancelPending
+            releaseDial(registration)
+            retiredThrough = maxOf(retiredThrough, registration)
+            cancel?.invoke()
+        }
+
+        @Synchronized fun retire() {
+            retired = true
+            cancelDial()
+        }
 
         @Synchronized fun owns(registration: Long) = !retired && registration > 0 && owner == registration
 
@@ -77,7 +120,11 @@ internal class T113Reconnect {
         }
 
         @Synchronized fun claimOutbound(registration: Long): Boolean {
-            if (retired || completed || waitingInbound || registration <= maxOf(retiredThrough, owner)) return false
+            if (retired || completed || inbound || silentOutbound || failures >= 2 ||
+                registration <= maxOf(retiredThrough, owner) ||
+                pendingRegistration != null && pendingRegistration != registration ||
+                retryAt != null && retryRegistration != registration) return false
+            releaseDial(registration)
             owner = registration
             return true
         }
@@ -87,6 +134,8 @@ internal class T113Reconnect {
         @Synchronized fun reserveInbound(registration: Long, previous: Long?): Boolean {
             if (retired || completed || registration <= retiredThrough || inbound && registration <= owner) return false
             if (previous != null && previous > retiredThrough && previous != owner) return false
+            cancelDial()
+            if (retryRegistration != null) silentOutbound = true
             owner = registration
             inbound = true
             return true
@@ -95,19 +144,24 @@ internal class T113Reconnect {
         // An inbound reservation only borrows the dial slot until fresh credentials arrive.
         @Synchronized fun inboundEnded(registration: Long): Boolean {
             if (!inbound || completed || !owns(registration)) return false
-            retiredThrough = registration
+            retiredThrough = maxOf(retiredThrough, registration)
             owner = 0
             inbound = false
             return !waitingInbound
         }
 
-        @Synchronized fun connectFailed() {
-            if (!retired && !completed && !waitingInbound) failures++
+        @Synchronized fun connectFailed(registration: Long? = null) {
+            if (registration != null && !dialCurrent(registration)) return
+            if (!retired && !completed && !inbound) {
+                if (retryAt != null) silentOutbound = true else failures++
+            }
         }
 
-        @Synchronized fun silent(registration: Long): Boolean {
-            if (completed || inbound || !owns(registration)) return false
-            silentOutbound = true
+        @Synchronized fun silent(registration: Long, timeoutAt: Long? = null): Boolean {
+            if (completed || inbound || silentOutbound || !owns(registration)) return false
+            if (retryAt != null && retryRegistration != registration) return false
+            if (timeoutAt != null && retryAt == null) retryAt = timeoutAt + RETRY_DELAY_MS
+            else silentOutbound = true
             return true
         }
     }
@@ -117,7 +171,7 @@ internal class T113Reconnect {
         private var confirmAt: Long? = null
         fun received() { pending.set(false) }
         fun expire(elapsed: Long, written: Long): Boolean {
-            if (elapsed < 4_000 || written != 0L || !pending.get()) return false
+            if (elapsed < SILENCE_MS || written != 0L || !pending.get()) return false
             // Give a read completing at the deadline one pacer interval to publish.
             val confirm = confirmAt ?: (elapsed + 20).also { confirmAt = it }
             return elapsed >= confirm && pending.compareAndSet(true, false)

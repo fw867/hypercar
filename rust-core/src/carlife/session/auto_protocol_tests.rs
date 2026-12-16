@@ -840,7 +840,8 @@ async fn automatic_encrypted_handshake_keeps_late_canvas_and_routes_ctrl_voice()
         }
     }}).await.unwrap();
     assert!(hub.system_voice_epoch().is_none());
-    hub.voice_start();
+    let Some(VoiceRoute::EncryptedCtrl(epoch)) = hub.system_voice_route() else { panic!("expected encrypted CTRL") };
+    assert!(hub.encrypted_voice_start(epoch));
     let (id,body)=frame(&mut peers[5]).await;assert_eq!(id,CTRL_CAR_HARD_KEY_CODE);
     assert_eq!(first_int(&crypt(&body,Some(&seed),false).unwrap(),1),Some(0x21));
     display.send_replace(ReceiverDisplay {size:(1920,720),max_fps:Some(60),confirmed:true, preserve_source_canvas: false});

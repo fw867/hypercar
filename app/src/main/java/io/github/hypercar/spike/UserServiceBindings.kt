@@ -10,6 +10,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 internal class UserServiceBinding {
+    val callbackReceived = CompletableDeferred<Unit>()
+    @Volatile var hostChecked = false
+    fun stage() = when {
+        !callbackReceived.isCompleted -> "callback"
+        !hostChecked -> "host"
+        else -> "publish"
+    }
     val finished = CompletableDeferred<Boolean>()
     val closed = CompletableDeferred<Unit>()
 

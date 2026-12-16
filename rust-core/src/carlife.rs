@@ -7,6 +7,7 @@
 pub(crate) mod navigation;
 mod media_info;
 mod session;
+pub(crate) use session::VoiceRoute;
 mod protocol_selection;
 use protocol_selection::RoundEnd;
 pub(crate) mod vehicle_gps;
@@ -1001,6 +1002,23 @@ impl CarLifeHub {
         if queue.len()>=256 {queue.remove(0);}
         queue.push(value);
         true
+    }
+
+    pub(crate) fn system_voice_route(&self) -> Option<VoiceRoute> {
+        if self.stop.is_retired() { return None; }
+        self.system_voice.as_ref()?.route()
+    }
+
+    pub(crate) fn system_voice_route_at(&self, received_at: std::time::Instant) -> Option<VoiceRoute> {
+        if self.stop.is_retired() { return None; }
+        self.system_voice.as_ref()?.route_at(received_at)
+    }
+
+    pub(crate) fn encrypted_voice_start(&self, epoch: u64) -> bool {
+        let queued = self.system_voice.as_ref().is_some_and(|target|
+            target.encrypted_start(epoch, || self.queue_hard_key(0x21, Duration::from_secs(2))));
+        crate::emit_hid_log(&format!("VOICE-KEY: System encrypted CTRL epoch={epoch} key=0x21 queued={queued}"));
+        queued
     }
 
     pub fn system_voice_epoch(&self) -> Option<u64> {

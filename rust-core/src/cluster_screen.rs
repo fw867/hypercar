@@ -282,6 +282,36 @@ pub(crate) fn alt_screen_enabled(reply: &Value) -> bool {
         .is_some_and(|features| features.iter().any(|feature| feature.as_str() == Some("altScreen")))
 }
 
+// #372: infer the IDC23 instrument only alongside a complementary main-sized Stage.
+fn is_idc23(info: &Value) -> bool {
+    info.get("model").and_then(Value::as_str)
+        .is_some_and(|model| model.starts_with("IDC23-") && model.contains("-BMW-")) &&
+        info.get("manufacturer").is_none_or(|v| v.as_str() == Some("BMW"))
+}
+
+fn idc23_instrument(info: &Value, candidates: &[Display]) -> Option<String> {
+    let entries = info.get("displays")?.as_array()?;
+    let mut mains = entries.iter().filter(|d| display_kind(d) == Some(110));
+    let main = mains.next()?;
+    if mains.next().is_some() || entries.iter().filter(|d| display_kind(d) == Some(111)).any(|d|
+        d.get("initialURL").is_some_and(|url| url.as_str() != Some("")) ||
+        d.get("viewAreas").and_then(Value::as_array).is_none_or(|views|
+            views.len() != 1 || views[0].get("safeArea").is_none())) { return None; }
+    let [a, b] = candidates else { return None; };
+    let full = |d: &Display| d.background == [0, 0, d.width, d.height];
+    let (ic, stage) = match (full(a), full(b)) {
+        (true, false) => (a, b),
+        (false, true) => (b, a),
+        _ => return None,
+    };
+    let [x,y,w,h] = ic.safe;
+    let [sx,sy,sw,sh] = stage.background;
+    (x > 0 && y > 0 && x+w < ic.width && y+h < ic.height &&
+        stage.safe == stage.background && sx > 0 && sy > 0 && sw < stage.width && sh < stage.height &&
+        airplay::pixel_dimension(main, "widthPixels", "pixelWidth")? == i64::from(stage.width) &&
+        airplay::pixel_dimension(main, "heightPixels", "pixelHeight")? == i64::from(stage.height)).then(|| ic.uuid.clone())
+}
+
 impl Offer {
     pub(crate) fn prepare(info: &Value, encrypted: bool, minimal_profile: bool, bmw_mgu: bool) -> Option<Self> {
         Self::prepare_with_sources(info, encrypted, minimal_profile, bmw_mgu, Display::source_available, Self::source_capable)
@@ -357,8 +387,14 @@ impl Offer {
         // An authenticated IC declaration selects MGU firmware behavior. Other
         // receivers under the same profile use their own declared map and UUID.
         let keeps_early_target = !matches!(self, Self::Declared(early) if !same_uuid(&early.uuid, BMW_IC_UUID));
-        if keeps_early_target && declares_display(info, 111, BMW_IC_UUID) {
-            displays.retain(|display| same_uuid(&display.uuid, BMW_IC_UUID));
+        let idc23 = is_idc23(info);
+        let inferred = if idc23 && aux_count == 2 && matches!(self, Self::AwaitingDisplays) {
+            idc23_instrument(info, &displays)
+        } else { None };
+        let target = (keeps_early_target && declares_display(info, 111, BMW_IC_UUID))
+            .then_some(BMW_IC_UUID).or(inferred.as_deref());
+        if let Some(target) = target {
+            displays.retain(|display| same_uuid(&display.uuid, target));
             let use_firmware_url = info.get("altScreenSuggestUIURLs").is_none();
             for display in &mut displays {
                 // BMW's ICDisplay compares incoming suggestions with its configured URLs.
@@ -379,8 +415,8 @@ impl Offer {
                     }
                 }
             }
-            crate::emit_log(&format!("CLUSTER: authenticated IC uuid={BMW_IC_UUID} confirmed={} firmware_map_suggestion={} stage_session=unsupported",
-                !displays.is_empty(), !displays.is_empty() && use_firmware_url));
+            crate::emit_log(&format!("CLUSTER: authenticated IC uuid={target} source={} confirmed={} firmware_map_suggestion={} stage_session=unsupported",
+                if inferred.is_some() { "idc23_layout" } else { "uuid" }, !displays.is_empty(), !displays.is_empty() && use_firmware_url));
             if displays.is_empty() { trace("rejected=bmw_instrument_candidate_missing".into()); }
             return (!displays.is_empty()).then_some(displays);
         }
@@ -389,7 +425,13 @@ impl Offer {
         let multiple = info.get("displays").and_then(Value::as_array).is_some_and(|entries|
             entries.iter().filter(|d| display_kind(d) == Some(111)).count() > 1);
         if multiple {
-            for display in &mut displays { display.initial_map = None; }
+            // Global URLs cannot identify which IDC23 panel owns the map. Do not
+            // suggest the first one even if only one of the declarations parsed.
+            for display in &mut displays {
+                display.initial_map = None;
+                if idc23 { display.suggest_urls.clear(); }
+            }
+            if idc23 { trace("idc23_layout=ambiguous awaiting_receiver_uuid=true".into()); }
         } else if let Self::Declared(early) = self {
             displays.retain(|display| {
                 let rejection = if !same_uuid(&early.uuid, &display.uuid) {
@@ -675,7 +717,8 @@ struct Selection { received_at: Instant, map_options: Option<u8>, bmw_root: bool
 impl Selection {
     fn parse(command: &str, body: &Value, received_at: Instant) -> Option<(String, Self)> {
         let id = crate::receiver_ui::display_target(body).ok()??;
-        let options_for = |url| instrument_url_options(url, same_uuid(&id, BMW_IC_UUID));
+        // Queue early root URLs until for_profile checks the authenticated target.
+        let options_for = |url| instrument_url_options(url, true);
         let params = body.get("params");
         if params.is_some_and(|value| value.as_dict().is_none()) { return None; }
         let nested = params.and_then(|p| p.get("url"));
@@ -1035,7 +1078,7 @@ impl Commands {
         crate::emit_log(&format!("CLUSTER: /info type111_ids={} peer_enabled={} request_listener={} initial_map={} suggestion_url={suggestion_url} confirmed_displays={confirmed_displays} matched_displays={matched_displays} source_ready_displays={}",
             ids.len(),enabled,!displays.is_empty(),initial_map.is_some(),displays.len()));
         // The authenticated BMW IC remains unambiguous alongside the separately advertised Stage.
-        let single_bmw_ic = matches!(displays.as_slice(), [display] if display.bmw_instrument && same_uuid(&display.uuid, BMW_IC_UUID));
+        let single_bmw_ic = matches!(displays.as_slice(), [display] if display.bmw_instrument);
         let probe_reason = if !enabled {
             "alt_screen_not_enabled"
         } else if displays.is_empty() {
@@ -1614,7 +1657,7 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
         if let (Some((_, suggest_display)), Some(status)) = (suggestion_target, status) {
             // Once the BMW instrument leaves the map, its next showUI owns the return.
             let bmw_ic = suggest_display.bmw_instrument;
-            let may_suggest = !same_uuid(&suggest_display.uuid, BMW_IC_UUID) || desired.selection == 0;
+            let may_suggest = !bmw_ic || desired.selection == 0;
             if may_suggest && !desired.has_live_grant() && pending_cleanup.is_none() && status.active && status.ready {
                 let phase = bmw_ic.then(S::projected_route).flatten()
                     .and_then(|route| instrument_phase(&session.control, route));
@@ -1801,7 +1844,9 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                 .map(|connection| (connection, desired.show_revision, round, card))
                 .filter(|_| before_first_idr_deadline(first_deadline));
             let failure = failed_attempt.filter(|(failed, _)| Some(*failed) == attempt);
-            let receiver_retry = !display.bmw_instrument && failure.is_some_and(|(failed, started_at)|
+            // Dynamic IDC23 UUIDs use request_stream_retry, just like other
+            // displays without the fixed MGU first-IDR recovery deadline.
+            let receiver_retry = !same_uuid(&display.uuid, BMW_IC_UUID) && failure.is_some_and(|(failed, started_at)|
                 receiver_retried_attempt != Some(failed) && first_write_retry.is_none_or(|(retried, _)| retried != failed) &&
                     desired.stream_retry_request.is_some_and(|at| at >= started_at));
             let attempt = attempt.filter(|_| failure.is_none() || receiver_retry);
@@ -2359,7 +2404,12 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
             match tokio::time::timeout(Duration::from_secs(2), selection.wait_for(selection_changed)).await {
                 Ok(Ok(request)) => request.clone(),
                 Ok(Err(_)) => return Ok("session closed after IDR"),
-                Err(_) => return Ok("no receiver selection within 2s after IDR"),
+                Err(_) => {
+                    // The timeout and the control reader can wake in the same tick.
+                    let current = rx.borrow();
+                    if !selection_changed(&current) { return Ok("no receiver selection within 2s after IDR"); }
+                    current.clone()
+                }
             }
         } else {
             let request = rx.borrow().clone();
@@ -2663,7 +2713,12 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 let current = rx.borrow();
                 if selected(&current) &&
                     current.presentation(display) == frame.presentation &&
-                    current.keyframe == keyframe_baseline && frame.sampled_at.elapsed() < Duration::from_secs(1) &&
+                    // The probe was freshness-checked at first write. A slow TCP
+                    // drain does not invalidate the IDR just delivered to IDC23.
+                    current.keyframe == keyframe_baseline &&
+                    (if display.bmw_instrument && !same_uuid(&display.uuid, BMW_IC_UUID) {
+                        frame.completed_at
+                    } else { frame.sampled_at }).elapsed() < Duration::from_secs(1) &&
                     map.ready_round() == Some(round) && (map.guidance, map.scene) == (frame.guidance, frame.scene) &&
                     source_card.as_ref().is_some_and(|card| card.load(Ordering::Acquire) == map.card) && encoder.is_current() {
                     first_written = true;
@@ -3037,6 +3092,57 @@ mod tests {
         Value::dict(vec![("type",Value::int(kind)),("uuid",Value::str(id)),
             ("widthPixels",Value::int(1280)),("heightPixels",Value::int(720))])
     }
+    fn idc23_panel(scale: i64, id: &str, w: i64, h: i64, view: [i64;4], safe: [i64;4]) -> Value {
+        let rect = |[x,y,w,h]: [i64;4]| vec![("originXPixels",Value::int(x*scale)),("originYPixels",Value::int(y*scale)),
+            ("widthPixels",Value::int(w*scale)),("heightPixels",Value::int(h*scale))];
+        let mut area = rect(view);
+        area.push(("safeArea",Value::dict(rect(safe))));
+        Value::dict(vec![("type",Value::int(if id == MAIN {110} else {111})),("uuid",Value::str(id)),
+            ("widthPixels",Value::int(w*scale)),("heightPixels",Value::int(h*scale)),
+            ("viewAreas",Value::array(vec![Value::dict(area)]))])
+    }
+
+    #[test]
+    fn idc23_requires_complementary_views_and_respects_explicit_suggestions() {
+        let model = "IDC23-F78-BMW-26-11";
+        let stage = "fc507e30-80a7-4fa4-9ff0-de15941b6641";
+        for scale in [1,2] {
+            let panel = |id: &str, w, h, view, safe| idc23_panel(scale,id,w,h,view,safe);
+            let full = [0,0,1920,960];
+            let main = panel(MAIN,1920,960,full,full);
+            let ic = panel(AUX,1792,718,[0,0,1792,718],[650,150,492,420]);
+            let region = [890,84,970,716];
+            let other = panel(stage,1920,960,region,region);
+            let resolve = |name: &str, second: Value, urls: Option<Value>| {
+                let mut screens = vec![ic.clone(), main.clone(), second];
+                if scale == 2 { screens.reverse(); }
+                let mut fields = vec![("model",Value::str(name)),("displays",Value::array(screens))];
+                if let Some(list) = urls { fields.push(("altScreenSuggestUIURLs",list)); }
+                Offer::AwaitingDisplays.resolve(&Value::dict(fields),&accepted_alt_screen()).unwrap()
+            };
+            let chosen = resolve(model,other.clone(),None);
+            assert_eq!(chosen.len(),1);
+            assert!(chosen[0].bmw_instrument && chosen[0].initial_map.is_none());
+            assert_eq!(chosen[0].uuid,AUX);
+            assert_eq!(chosen[0].suggest_urls,[BMW_IC_URL,MAP_URL]);
+            assert_eq!(chosen[0].background,[0,0,1792,718].map(|v| v*scale as i32));
+            assert_eq!(chosen[0].safe,[650,150,492,420].map(|v| v*scale as i32));
+            assert!(resolve(model,other.clone(),Some(Value::array(vec![])))[0].suggest_urls.is_empty());
+            assert_eq!(resolve("MGU-55",other,None).len(),2);
+            let ambiguous = resolve(model,panel(stage,1920,960,full,region),
+                Some(Value::array(vec![Value::str(MAP_URL)])));
+            assert_eq!(ambiguous.len(),2);
+            assert!(ambiguous.iter().all(|d| !d.bmw_instrument && d.suggest_urls.is_empty()));
+            let wrong_size = resolve(model,panel(stage,1921,960,region,region),
+                Some(Value::array(vec![Value::str(MAP_URL)])));
+            assert_eq!(wrong_size.len(),2);
+            assert!(wrong_size.iter().all(|d| d.suggest_urls.is_empty()));
+        }
+        let (_, early) = Selection::parse("showUI",&command(AUX,BMW_IC_URL),Instant::now()).unwrap();
+        assert_eq!(early.for_profile(true).map_options,Some(0));
+        assert_eq!(early.for_profile(false).map_options,None);
+    }
+
     fn aux() -> Display { declared(vec![display(111,AUX),display(110,MAIN)]).unwrap() }
 
     #[test]
@@ -3401,11 +3507,7 @@ mod tests {
     }
 
     async fn fixture_with_live_main_display(suggest: bool, uuid: &str, offer: Offer) -> (crate::screen_resource::tests::Fixture, Value, ScreenSender, tokio::net::TcpStream) {
-        use crate::screen_resource::tests::Fixture;
-        use tokio::net::{TcpListener, TcpStream};
-        let mut f = Fixture::new(crate::modes::Modes::initial()).await;
         let main_uuid = if uuid == DIPLAY_ALT_UUID { DIPLAY_MAIN_UUID } else { MAIN };
-        Arc::get_mut(&mut f.session).unwrap().uuid = main_uuid.into();
         let mut displays = vec![display(110, main_uuid),
             Value::dict(vec![("type", Value::int(111)), ("uuid", Value::str(uuid)),
                 ("widthPixels", Value::int(64)), ("heightPixels", Value::int(48))])];
@@ -3415,7 +3517,17 @@ mod tests {
             let Value::Dict(fields) = &mut info else { unreachable!() };
             fields.push((Value::str("altScreenSuggestUIURLs"), Value::array(vec![Value::str(MAP_URL)])));
         }
-        f.session.control.cluster_display.set(offer.resolve(&info, &accepted_alt_screen()).unwrap()).unwrap();
+        fixture_with_info(info, main_uuid, offer).await
+    }
+
+    async fn fixture_with_info(info: Value, main_uuid: &str, offer: Offer)
+        -> (crate::screen_resource::tests::Fixture, Value, ScreenSender, tokio::net::TcpStream) {
+        use crate::screen_resource::tests::Fixture;
+        use tokio::net::{TcpListener, TcpStream};
+        let mut f = Fixture::new(crate::modes::Modes::initial()).await;
+        Arc::get_mut(&mut f.session).unwrap().uuid = main_uuid.into();
+        let resolved = offer.resolve(&info, &accepted_alt_screen()).unwrap();
+        f.session.control.cluster_display.set(resolved).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (peer, _) = listener.accept().await.unwrap();
@@ -3560,6 +3672,96 @@ mod tests {
             reply(&mut f.car, &setup, 503, &[]).await;
             drop(commands);
             timeout(Duration::from_secs(2), workers.pop().unwrap()).await.unwrap().unwrap();
+        }
+    }
+
+    // x264 Baseline frame whose SPS crops the coded height to 72 pixels.
+    const DECLARED_SAMPLE: &[u8] = &[
+        0,0,0,1,103,66,192,10,220,98,254,92,4,64,0,0,3,0,64,0,0,3,1,3,196,137,224,
+        0,0,0,1,104,206,15,44,128,
+        0,0,0,1,101,136,132,4,188,152,160,0,56,163,39,39,39,39,39,93,117,215,
+        93,117,215,93,117,215,93,117,215,93,117,215,128,
+    ];
+
+    #[tokio::test]
+    async fn idc23_early_and_boundary_root_show_keep_one_encoder_and_decoder() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+        const STAGE: &str = "fc507e30-80a7-4fa4-9ff0-de15941b6641";
+        static OPENS: AtomicU64 = AtomicU64::new(0);
+        struct LiveMap;
+        impl MapSource for LiveMap {
+            fn sample(&self, request: Sample) -> Option<Vec<u8>> {
+                Some(if matches!(request, Sample::Next(false, _)) {
+                    vec![0,0,0,1,0x41,0x80]
+                } else { DECLARED_SAMPLE.to_vec() })
+            }
+        }
+        #[derive(Clone, Copy, PartialEq)]
+        enum Show { BeforeAttach, DuringSetup, DuringProbeWrite }
+        for phase in [Show::BeforeAttach, Show::DuringSetup, Show::DuringProbeWrite] {
+            let region = [640,80,560,580];
+            let mut panels = vec![idc23_panel(1,STAGE,1280,720,region,region),display(110,MAIN),
+                idc23_panel(1,AUX,96,72,[0,0,96,72],[4,2,88,64])];
+            if phase == Show::DuringSetup { panels.reverse(); }
+            let info = Value::dict(vec![("model",Value::str("IDC23-F78-BMW-26-11")),("displays",Value::array(panels))]);
+            let (mut f, info, _main, _peer) = fixture_with_info(info, MAIN, Offer::AwaitingDisplays).await;
+            f.session.params.pipeline.lock().control_ready = true;
+            let since = Instant::now();
+            let ingress = f.session.control.cluster_ingress();
+            ingress.configure_views(f.session.control.cluster_display.get().unwrap());
+            if phase == Show::BeforeAttach {
+                ingress.queue("showUI",&command(AUX,BMW_IC_URL),Instant::now(),|| true);
+                ingress.queue("showUI",&command(STAGE,MAP_URL),Instant::now(),|| true);
+            }
+            let mut workers = Vec::new();
+            OPENS.store(0, Ordering::Release);
+            let commands = Commands::with_source_since(&info,&accepted_alt_screen(),f.session.clone(),since,&mut workers,
+                |_| true, |d,_,_| {
+                    assert_eq!(d.uuid,AUX);
+                    assert_eq!(d.safe,[4,2,88,64]);
+                    OPENS.fetch_add(1,Ordering::AcqRel);
+                    Some(LiveMap)
+                },ready_map,None);
+            let limit = Duration::from_secs(3);
+            if phase != Show::BeforeAttach {
+                let hint = timeout(limit,read(&mut f.car)).await.unwrap();
+                assert_eq!(bplist::parse(&hint.body).unwrap().get("type").and_then(Value::as_str), Some("suggestUI"));
+                reply(&mut f.car,&hint,200,&[]).await;
+            }
+            let setup = timeout(limit,read(&mut f.car)).await.unwrap();
+            assert!(setup.first_line.starts_with("SETUP "));
+            let body = bplist::parse(&setup.body).unwrap();
+            let stream = setup_stream::select(&body,111,false).unwrap();
+            assert_eq!(stream.get("uuid").and_then(Value::as_str),Some(AUX));
+            let conn = stream.get("streamConnectionID").and_then(Value::as_int).unwrap();
+            let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if phase == Show::DuringSetup { assert!(commands.handle("showUI",&command(AUX,BMW_IC_URL))); }
+            reply(&mut f.car,&setup,200,&instrument_allocation(AUX,conn,&video)).await;
+            let (mut socket,_) = timeout(limit,video.accept()).await.unwrap().unwrap();
+            let key = airplay::stream_key(f.session.shared.as_ref().unwrap(),conn as u64);
+            for (index, opcode) in [1,0,0].into_iter().enumerate() {
+                let mut header = [0;128];
+                timeout(limit,socket.read_exact(&mut header)).await.unwrap().unwrap();
+                if phase == Show::DuringProbeWrite && index == 0 {
+                    assert!(commands.handle("showUI",&command(AUX,BMW_IC_URL)));
+                    assert!(commands.handle("showUI",&command(AUX,BMW_IC_URL)));
+                }
+                assert_eq!(header[4],opcode);
+                let mut data = vec![0;u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
+                timeout(limit,socket.read_exact(&mut data)).await.unwrap().unwrap();
+                if opcode == 0 {
+                    let plain = crate::crypto::chacha_open(&key,&crate::crypto::nonce64((index-1) as u64),&data,&header).unwrap();
+                    assert_eq!(plain[4]&31, if index == 1 {5} else {1});
+                }
+            }
+            assert_eq!(OPENS.load(Ordering::Acquire),1);
+            assert!(commands.handle("stopUI",&command(AUX,"")));
+            let teardown = timeout(limit,read(&mut f.car)).await.unwrap();
+            assert!(teardown.first_line.starts_with("TEARDOWN "));
+            reply(&mut f.car,&teardown,200,&[]).await;
+            drop(commands);
+            timeout(limit,workers.pop().unwrap()).await.unwrap().unwrap();
         }
     }
 
@@ -4100,13 +4302,6 @@ mod tests {
         use crate::screen_resource::tests::{read, reply};
         use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
         const BMW_SAFE: [i32; 4] = [514, 192, 612, 526];
-        // x264 Baseline frame whose SPS crops the coded height to 72 pixels.
-        const DECLARED_SAMPLE: &[u8] = &[
-            0,0,0,1,103,66,192,10,220,98,254,92,4,64,0,0,3,0,64,0,0,3,1,3,196,137,224,
-            0,0,0,1,104,206,15,44,128,
-            0,0,0,1,101,136,132,4,188,152,160,0,56,163,39,39,39,39,39,93,117,215,
-            93,117,215,93,117,215,93,117,215,93,117,215,128,
-        ];
         // 1920脳900 AVC SPS/PPS with a synthetic IDR NAL for transport assertions.
         const BMW_SAMPLE: &[u8] = &[
             0,0,0,1,103,66,192,40,217,0,120,7,63,159,1,16,0,0,3,0,16,0,0,3,0,64,241,131,36,128,

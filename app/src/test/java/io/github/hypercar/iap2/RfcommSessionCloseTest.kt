@@ -34,6 +34,29 @@ class RfcommSessionCloseTest {
         assertTrue(next.endpointSource.canPublish)
     }
 
+    @Test fun t113ReadAtEightSecondsProtectsSocketBeforeReaderAcquiresChannelLock() {
+        val round = io.github.hypercar.session.T113Reconnect.Round(1, "peer", 0)
+        val guard = io.github.hypercar.session.T113Reconnect.FirstByte(round)
+        val lock = Any()
+        val published = CountDownLatch(1)
+        val processed = CountDownLatch(1)
+        val reader: Thread
+        synchronized(lock) {
+            assertFalse(guard.expire(8000, 0))
+            reader = thread(isDaemon = true) {
+                guard.received()
+                published.countDown()
+                synchronized(lock) { processed.countDown() }
+            }
+            assertTrue(published.await(2, TimeUnit.SECONDS))
+            assertFalse(guard.expire(8020, 0))
+            assertFalse(guard.expire(90000, 0))
+            assertEquals(1L, processed.count)
+        }
+        reader.join(2000)
+        assertEquals(0L, processed.count)
+    }
+
     @Test fun t113InboundCanTakeOverWhileSilentOutboundCloseIsBlocked() {
         val connections = RfcommConnections<Closeable>()
         val closing = CountDownLatch(1)
@@ -44,9 +67,9 @@ class RfcommSessionCloseTest {
         assertTrue(round.claimOutbound(old.registration))
         connections.admit(old)
         val guard = io.github.hypercar.session.T113Reconnect.FirstByte(round)
-        assertFalse(guard.expire(4000, 0))
+        assertFalse(guard.expire(8000, 0))
         val closer = thread(isDaemon = true) {
-            if (guard.expire(4020, 0)) old.endIo()
+            if (guard.expire(8020, 0)) old.endIo()
             round.silent(old.registration)
             connections.forget(old)
         }

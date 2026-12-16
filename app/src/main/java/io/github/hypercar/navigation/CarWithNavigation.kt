@@ -50,7 +50,12 @@ internal object CarWithNavigation {
             val now = SystemClock.elapsedRealtime()
             if (!state.update(sourceToken, cue, now, startsRoute = update?.first == 1,
                     replaySampledAt = update?.third) { transition = it } ||
-                cue == null || now < nextLogAt) return@publish null
+                cue == null) return@publish null
+            // A transport reset retires discovery. Only a current, live navigation event
+            // may re-arm it. The observer keeps its own cadence and verifies access off-thread.
+            if (cue.state == 1 && update.third == null && HyperCarRepo.xiaomiInstrumentMapSelected)
+                CarWithInstrumentMap.refresh()
+            if (now < nextLogAt) return@publish null
             nextLogAt = now + 10_000
             cue
         }

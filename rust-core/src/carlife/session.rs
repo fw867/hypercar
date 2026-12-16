@@ -12,13 +12,45 @@ pub(super) type Shared = Arc<Mutex<Session>>;
 /// A weak target always belongs to exactly one live CMD connection, never its retry.
 #[derive(Default)]
 pub(super) struct SystemVoiceTarget(Mutex<std::sync::Weak<Mutex<Session>>>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VoiceRoute { Cmd(u64), EncryptedCtrl(u64) }
+
 impl SystemVoiceTarget {
-    pub(super) fn bind(&self, state: &Shared) { *self.0.lock() = Arc::downgrade(state); }
+    pub(super) fn route(&self) -> Option<VoiceRoute> {
+        self.route_at(std::time::Instant::now())
+    }
+
+    pub(super) fn route_at(&self, received_at: std::time::Instant) -> Option<VoiceRoute> {
+        let state = self.0.lock().upgrade()?;
+        let session = state.lock();
+        if received_at < session.voice_bound_at? { return None; }
+        if session.is_system_plain() {
+            Some(VoiceRoute::Cmd(session.voice_epoch))
+        } else if session.dialect == CarLifeDialect::CarWithEncrypted41 && session.encrypted_ready() {
+            Some(VoiceRoute::EncryptedCtrl(session.voice_epoch))
+        } else { None }
+    }
+
+    pub(super) fn encrypted_start(&self, epoch: u64, enqueue: impl FnOnce() -> bool) -> bool {
+        // clear() precedes draining CTRL. Keep the binding pinned through enqueue.
+        let target = self.0.lock();
+        let Some(state) = target.upgrade() else { return false; };
+        {
+            let session = state.lock();
+            if session.voice_epoch != epoch || session.dialect != CarLifeDialect::CarWithEncrypted41 ||
+                !session.encrypted_ready() { return false; }
+        }
+        enqueue()
+    }
+
+    pub(super) fn bind(&self, state: &Shared) {
+        let mut target = self.0.lock();
+        state.lock().voice_bound_at = Some(std::time::Instant::now());
+        *target = Arc::downgrade(state);
+    }
     pub(super) fn clear(&self) { *self.0.lock() = std::sync::Weak::new(); }
     pub(super) fn epoch(&self) -> Option<u64> {
-        let state=self.0.lock().upgrade()?;
-        let session=state.lock();
-        session.is_system_plain().then_some(session.voice_epoch)
+        match self.route()? { VoiceRoute::Cmd(epoch) => Some(epoch), _ => None }
     }
     pub(super) fn queue(&self, key: u64) -> bool {
         let Some(epoch)=self.epoch() else { return false; };
@@ -32,6 +64,43 @@ impl SystemVoiceTarget {
         let mut session=state.lock();
         session.voice_epoch==epoch && session.queue_voice(key)
     }
+}
+
+#[test]
+fn voice_ctrl_requires_current_authenticated_encrypted_round() {
+    let target = SystemVoiceTarget::default();
+    let encrypted = || Arc::new(Mutex::new(Session::new(CarLifeDialect::CarWithEncrypted41)));
+    let old = encrypted();
+    target.bind(&old);
+    assert_eq!(target.route(), None);
+    let admit = |state: &Shared| {
+        let mut s = state.lock();
+        s.proof_ok = true;
+        s.admitted = true;
+        s.ready = true;
+    };
+    admit(&old);
+    let Some(VoiceRoute::EncryptedCtrl(epoch)) = target.route() else { panic!() };
+    assert!(target.encrypted_start(epoch, || true));
+    assert!(!target.queue_for_epoch(epoch, 0x22));
+    target.clear();
+    assert!(!target.encrypted_start(epoch, || panic!()));
+    let new = encrypted();
+    admit(&new);
+    target.bind(&new);
+    let before = new.lock().voice_bound_at.unwrap() - std::time::Duration::from_millis(1);
+    assert_eq!(target.route_at(before), None);
+    assert!(matches!(target.route(), Some(VoiceRoute::EncryptedCtrl(_))));
+    assert!(!target.encrypted_start(epoch, || panic!()));
+    let plain = Arc::new(Mutex::new(Session::new(CarLifeDialect::SystemPlain32)));
+    target.bind(&plain);
+    assert_eq!(target.route_at(before), None);
+    let cmd_epoch = target.epoch().unwrap();
+    target.bind(&new);
+    assert!(!target.queue_for_epoch(cmd_epoch, 0x22));
+    target.bind(&plain);
+    assert!(matches!(target.route(),Some(VoiceRoute::Cmd(_))));
+    assert!(!target.encrypted_start(epoch, || panic!()));
 }
 
 #[cfg(test)]
@@ -229,6 +298,7 @@ pub(super) struct Session {
     navigation_started: bool,
     vehicle_gps_subscribed: bool,
     voice_epoch: u64,
+    voice_bound_at: Option<std::time::Instant>,
     voice_request: Arc<Notify>,
     voice_lease: Option<tokio::time::Instant>,
     voice_pending: std::collections::VecDeque<(u64, std::time::Instant)>,
@@ -245,7 +315,7 @@ impl Default for Session {
             init_used_fallback: false,
             proof_ok: false, protocol_progress: Arc::new(Progress::default()), admitted: false, features_requested: false, features_sent: false, feature_ack: false, feature_deadline: None,
             init_display: ReceiverDisplay::default(),
-            rsa: None, seed: None, ready: false, init_sent: false, init_fps: None, init_canvas: None, reconfigure_request: Arc::new(Notify::new()), encoder_epoch: 0, encoder_actual: None, encoder_fps: None, declared_display: None, started: false, video_start_written:Arc::new(Notify::new()), video_sync_received:None, native_canvas:None, plain_native_feature:false, matched: false, navigation_requested: false, navigation_started: false, vehicle_gps_subscribed: false, voice_epoch: 0, voice_request: Arc::new(Notify::new()), voice_lease: None, voice_pending: std::collections::VecDeque::new() }
+            rsa: None, seed: None, ready: false, init_sent: false, init_fps: None, init_canvas: None, reconfigure_request: Arc::new(Notify::new()), encoder_epoch: 0, encoder_actual: None, encoder_fps: None, declared_display: None, started: false, video_start_written:Arc::new(Notify::new()), video_sync_received:None, native_canvas:None, plain_native_feature:false, matched: false, navigation_requested: false, navigation_started: false, vehicle_gps_subscribed: false, voice_epoch: 0, voice_bound_at: None, voice_request: Arc::new(Notify::new()), voice_lease: None, voice_pending: std::collections::VecDeque::new() }
     }
 }
 
@@ -320,9 +390,11 @@ impl Session {
         session.voice_epoch=NEXT_VOICE_EPOCH.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
         session
     }
+    fn encrypted_ready(&self) -> bool { self.proof_ok && self.admitted && self.ready }
+
     pub(super) fn navigation_ready(&self) -> bool {
         match self.dialect {
-            CarLifeDialect::CarWithEncrypted41 => self.proof_ok && self.admitted && self.ready,
+            CarLifeDialect::CarWithEncrypted41 => self.encrypted_ready(),
             CarLifeDialect::SystemPlain30 | CarLifeDialect::SystemPlain32 => self.started && self.matched && self.info.is_some() && self.init_sent,
             CarLifeDialect::SystemAuto => false,
         }

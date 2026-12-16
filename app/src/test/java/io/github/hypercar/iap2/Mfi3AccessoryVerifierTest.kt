@@ -12,6 +12,20 @@ import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 
 class Mfi3AccessoryVerifierTest {
+    @Test fun repeatedBlockIsReportedAtBrokenTimeAndNeverRepaired() {
+        val data = mfi3SignedDataFixture()
+        assertFalse("repeatedBlockBytes" in MfiCertificateDiagnostics(data).structure())
+        data.copyInto(data, 256, 384, 512)
+        val before = data.copyOf()
+        val failure = assertThrows(IOException::class.java) { fallback(data) }
+        val fields = Mfi3AccessoryVerifier.failureFields(failure, "unknown")
+        assertTrue(fields, "derField=notAfter derOffset=256" in fields)
+        assertTrue(fields, "repeatedBlockBytes=128 blockOffsets=256,384" in fields)
+        assertTrue(before.contentEquals(data))
+        data[256] = '9'.code.toByte()
+        assertFalse("repeatedBlockBytes" in MfiCertificateDiagnostics(data).structure())
+    }
+
     private fun fallback(bytes: ByteArray) = Mfi3AccessoryVerifier.verifiedKey(bytes) { _, _ ->
         throw java.security.cert.CertificateException("platform rejected")
     }
