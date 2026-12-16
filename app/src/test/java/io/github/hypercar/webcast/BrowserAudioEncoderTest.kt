@@ -9,7 +9,7 @@ import org.junit.Test
  */
 class BrowserAudioEncoderTest {
     private val opus96 = BrowserAudioEncoder.AudioMode.OPUS_96
-    private val flac = BrowserAudioEncoder.AudioMode.FLAC
+    private val opus48 = BrowserAudioEncoder.AudioMode.OPUS_48
     private val pcm = BrowserAudioEncoder.AudioMode.PCM
 
     @Test
@@ -25,10 +25,10 @@ class BrowserAudioEncoderTest {
     @Test
     fun releaseAlsoClearsUnavailableCapabilities() {
         val encoder = BrowserAudioEncoder()
-        encoder.markUnavailable(flac.codecId)
-        assertEquals(pcm, encoder.resolve(flac))
+        encoder.markUnavailable(opus48.codecId)
+        assertEquals(pcm, encoder.resolve(opus48))
         encoder.release()
-        assertEquals("release 后不应残留上一会话的不可用记录", flac, encoder.resolve(flac))
+        assertEquals("release 后不应残留上一会话的不可用记录", opus48, encoder.resolve(opus48))
     }
 
     @Test

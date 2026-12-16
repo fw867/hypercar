@@ -1217,7 +1217,7 @@ private fun ResolutionSection() {
             Text(stringResource(R.string.phone_hevc_fallback_hint),
                 style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             Spacer(modifier = Modifier.height(12.dp))
-            // 浏览器投屏音频档位：自动 / 强制无损 / 强制省流
+            // 浏览器投屏音频档位：自动（Opus 96k，停顿时 48k）/ 省流（Opus 24k）
             Text(
                 stringResource(R.string.webcast_audio_mode_title),
                 style = MaterialTheme.typography.bodySmall,
@@ -1227,7 +1227,6 @@ private fun ResolutionSection() {
             AdaptiveChoiceGroup(
                 options = listOf(
                     "auto" to stringResource(R.string.webcast_audio_mode_auto),
-                    "lossless" to stringResource(R.string.webcast_audio_mode_lossless),
                     "low" to stringResource(R.string.webcast_audio_mode_low),
                 ),
                 selected = audioMode,

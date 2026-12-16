@@ -568,19 +568,17 @@ internal object BrowserCastController {
     private var lastSeenCuts = 0L
 
     // ---- 音频档位自适应 ----
-    // 阶梯（从省到费）：OPUS_24 → 48 → 96 → 160 → FLAC（无损）。
-    // 「自动」只用 Opus 48k–160k（不升 FLAC；FLAC 只在设置里明确选「无损优先」时使用），
-    // 升档同样受链路停顿冷却约束。
+    // 阶梯（从省到费）：OPUS_24 → 48 → 96。
+    // 2026-12-16 精简：去掉 FLAC（车内无收益、带宽 6–10x）与不可达的 Opus 160 / 省流 48k。
+    // 「自动」= Opus 96k，仅真实链路停顿时降 48k；「省流」= Opus 24k；浏览器解不了 Opus 时退回裸 PCM。
     private val audioLadder = listOf(
         BrowserAudioEncoder.AudioMode.OPUS_24,
         BrowserAudioEncoder.AudioMode.OPUS_48,
         BrowserAudioEncoder.AudioMode.OPUS_96,
-        BrowserAudioEncoder.AudioMode.OPUS_160,
-        BrowserAudioEncoder.AudioMode.FLAC,
     )
     @Volatile private var lagSmoothMs = -1
-    /** 当前允许的档位下标范围（自动 1..3=Opus 48k–160k / 无损 4..4=FLAC / 省流 0..1=Opus 24–48k）。 */
-    @Volatile private var audioIndexRange = 1..3
+    /** 当前允许的档位下标范围（自动 1..2=Opus 48k–96k / 省流 0..0=Opus 24k）。 */
+    @Volatile private var audioIndexRange = 1..2
     @Volatile private var lastAudioAdjustMs = 0L
     /** 设置页切换音频档位后即时生效（投屏运行中不必重启投屏）。 */
     fun onAudioPreferenceChanged() {
@@ -595,7 +593,7 @@ internal object BrowserCastController {
      * 清掉「浏览器解不了」的编码。
      *
      * 这些状态属于「当前浏览器」而不是进程：新会话/新浏览器接入时必须清空，否则一次 audioFail
-     * 之后即使换成支持 FLAC/Opus 的浏览器也永久无法升回目标档位（R3-P1-3）。
+     * 之后即使换成支持 Opus 的浏览器也永久无法升回目标档位（R3-P1-3）。
      */
     private fun resetAudioNegotiation() {
         audioUnsupported = emptySet()
@@ -612,7 +610,7 @@ internal object BrowserCastController {
      * 新浏览器接入（刷新/接管/宽限期重连）：按当前设置校正档位。
      *
      * 若当前档位仍在允许范围内则**沿用**，只重新下发标签，不重建音频编码器——每次重连都重置到默认档
-     * 会造成一次断音（实测重连频繁时尤其明显）；若范围外（例如设置刚切到无损/省流）才回默认档。
+     * 会造成一次断音（实测重连频繁时尤其明显）；若范围外（例如设置刚切到省流）才回默认档。
      */
     private fun alignAudioPreferenceForClient() {
         val pref = BrowserCastAudioPolicy.preference(io.github.hypercar.settings.SettingsStore.webcastAudioMode)
@@ -679,8 +677,8 @@ internal object BrowserCastController {
      *
      * 不再按视频 lag 频繁升降档：音频带宽只占视频 ~1–5%，但每次换档都要重建音频 MediaCodec，
      * 实测（Sony XQ-DQ72）按 lag 切换 10 分钟重启 9 次，每次近百毫秒断音 → 用户听到「音频断断续续」。
-     * 现在只在**真实链路停顿**（服务端写阻塞/积压切流）时降一档，20s 冷却，不自动升档；
-     * 需要升档由用户显式选择「无损优先/省流优先」或重启投屏。
+     * 现在只在**真实链路停顿**（服务端写阻塞/积压切流）时从 96k 降一档到 48k，20s 冷却，不自动升档；
+     * 更低带宽由用户显式选择「省流优先」（Opus 24k）。
      */
     private fun adaptAudio(stalled: Boolean, now: Long) {
         if (!stalled) return
@@ -697,8 +695,10 @@ internal object BrowserCastController {
 
     private fun setAudioLadder(index: Int, reason: String) {
         val mode = audioLadder[index]
-        WebCastHub.setAudioMode(mode)
-        HyperCarRepo.log("WEBCAST: 自适应音频 $reason → ${mode.label}")
+        // 当前浏览器已上报解不了 Opus（codecId=1）：设置变更/新档位仍应发 PCM，HUD 标签也如实显示。
+        val effective = if (mode.codecId in audioUnsupported) BrowserAudioEncoder.AudioMode.PCM else mode
+        WebCastHub.setAudioMode(effective)
+        HyperCarRepo.log("WEBCAST: 自适应音频 $reason → ${effective.label}")
     }
 
     /**
@@ -766,28 +766,17 @@ internal object BrowserCastController {
     private fun onAudioDecodeFailed(codec: Int) {
         if (codec < 0) return
         audioUnsupported = audioUnsupported + codec
-        HyperCarRepo.log("WEBCAST: 浏览器无法解码该音频编码 codec=$codec，退回 Opus/PCM")
+        HyperCarRepo.log("WEBCAST: 浏览器无法解码该音频编码 codec=$codec，退回 PCM")
         WebCastHub.onAudioDecodeFailed(codec)
-        // 当前档位不是这个编码（例如在 Opus 档时浏览器上报 FLAC 不可用）：只记录能力，不换档、不重建音频编码器。
+        // 当前档位不是这个编码（例如旧页面/异常上报了别的 codecId）：只记录能力，不换档、不重建音频编码器。
         val current = WebCastHub.audioMode
         if (current != null && current.codecId != codec) {
             HyperCarRepo.log("WEBCAST: 当前音频档位 ${current.label} 不受影响，保持不变")
             return
         }
-        // 选一个仍可用的 Opus 档（优先当前设置范围内）：无损档 FLAC 失败时回 Opus 96k，而不是留在不可用编解码上。
-        val fallback = (audioIndexRange.toList() + listOf(2, 1, 3, 0))
-            .distinct()
-            .map { it to audioLadder[it] }
-            .firstOrNull { (_, mode) ->
-                mode.codecId != BrowserAudioEncoder.AudioMode.PCM.codecId &&
-                    mode.codecId != BrowserAudioEncoder.AudioMode.FLAC.codecId &&
-                    mode.codecId !in audioUnsupported
-            }
-        if (fallback != null) {
-            setAudioLadder(fallback.first, "浏览器不支持 codec=$codec，降级")
-        } else {
-            HyperCarRepo.log("WEBCAST: 无可用 Opus 档，退回 PCM")
-        }
+        // 当前只有 Opus 一种压缩编码：解不了就退回 PCM，并同步 HUD 标签（旧实现只记能力、标签仍显示 Opus）。
+        HyperCarRepo.log("WEBCAST: 当前 Opus 档位不可解码，退回 PCM")
+        WebCastHub.setAudioMode(BrowserAudioEncoder.AudioMode.PCM)
     }
 
     private fun adaptBitrate(lag: Int) {

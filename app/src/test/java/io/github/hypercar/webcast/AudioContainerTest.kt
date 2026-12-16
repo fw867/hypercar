@@ -7,9 +7,9 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 
 /**
- * 音频容器封装（Ogg Opus / FLAC）的纯逻辑单测。
+ * 音频容器封装（Ogg Opus）的纯逻辑单测。
  *
- * 这两段代码决定了浏览器能不能解码出声：Ogg 页长/分段表/CRC 错一位，
+ * 这段代码决定了浏览器能不能解码出声：Ogg 页长/分段表/CRC 错一位，
  * `decodeAudioData` 就直接抛错，而真机上很难看出是哪一位。所以这里逐字段校验。
  */
 class AudioContainerTest {
@@ -71,33 +71,6 @@ class AudioContainerTest {
                 ((page.raw[25].toInt() and 0xFF) shl 24)
             assertEquals("第 ${page.sequence} 页 CRC 不对", expected, actual)
         }
-    }
-
-    // ------------------------------------------------------------------ FLAC
-
-    @Test
-    fun flacHeaderCarriesStreamInfoFields() {
-        val header = FlacFile.header(sampleRate = 48_000, channels = 2, bitsPerSample = 16, totalSamples = 0)
-        assertEquals(42, header.size) // fLaC(4) + 块头(4) + STREAMINFO(34)
-        assertEquals("fLaC", String(header, 0, 4, Charsets.US_ASCII))
-        assertEquals(0x80, header[4].toInt() and 0xFF) // last-block + STREAMINFO
-        assertEquals(34, (header[5].toInt() and 0xFF) shl 16 or ((header[6].toInt() and 0xFF) shl 8) or (header[7].toInt() and 0xFF))
-
-        // STREAMINFO 从偏移 8 开始：前 4 字节是 min/max block size
-        val minBlock = ((header[8].toInt() and 0xFF) shl 8) or (header[9].toInt() and 0xFF)
-        val maxBlock = ((header[10].toInt() and 0xFF) shl 8) or (header[11].toInt() and 0xFF)
-        assertEquals(4096, minBlock)
-        assertEquals(4096, maxBlock)
-
-        // 偏移 18..25 是 sampleRate(20) | channels-1(3) | bits-1(5) | totalSamples(36)
-        var packed = 0L
-        for (i in 0 until 8) packed = (packed shl 8) or (header[18 + i].toLong() and 0xFF)
-        val rate = (packed ushr 44) and 0xFFFFF
-        val channels = ((packed ushr 41) and 0x7) + 1
-        val bits = ((packed ushr 36) and 0x1F) + 1
-        assertEquals(48_000L, rate)
-        assertEquals(2L, channels)
-        assertEquals(16L, bits)
     }
 
     // ------------------------------------------------------------------ helpers

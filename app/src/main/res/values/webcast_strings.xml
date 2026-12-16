@@ -21,9 +21,8 @@
     <string name="webcast_channel_desc">Keeps Browser Cast running in the background</string>
     <string name="webcast_audio_mode_title">Browser Cast audio</string>
     <string name="webcast_audio_mode_auto">Auto</string>
-    <string name="webcast_audio_mode_lossless">Lossless first</string>
     <string name="webcast_audio_mode_low">Low bandwidth first</string>
-    <string name="webcast_audio_mode_hint">Auto: Opus 96 kbps (drops to 48 kbps if the link stalls; stays stable to avoid audio restarts); Lossless first: FLAC; Low bandwidth first: Opus 24–48 kbps only.</string>
+    <string name="webcast_audio_mode_hint">Auto: Opus 96 kbps (drops to 48 kbps if the link stalls; stays stable to avoid audio restarts); Low bandwidth first: Opus 24 kbps only.</string>
     <string name="webcast_error_already_running">Browser Cast is already listening on port %1$d.</string>
     <string name="webcast_error_port_bind">Unable to start Browser Cast: port %1$d is unavailable or already in use.</string>
     <string name="webcast_error_session_failed">Unable to start the video source: %1$s</string>

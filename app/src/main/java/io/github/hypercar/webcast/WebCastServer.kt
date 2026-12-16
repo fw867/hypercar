@@ -696,7 +696,7 @@ class WebCastServer(
      */
     fun sendAudioFormat(codecId: Int, sampleRate: Int, channels: Int) {
         // 9 字节：codecId(1) | sampleRate(4 BE) | channels(4 BE)
-        // codecId: 0=裸 PCM(int16 LE) 1=Ogg Opus 2=FLAC
+        // codecId: 0=裸 PCM(int16 LE) 1=Ogg Opus（FLAC/codec 2 已于 2026-12-16 移除）
         val header = ByteArray(9)
         header[0] = codecId.toByte()
         header[1] = (sampleRate ushr 24).toByte()
@@ -713,7 +713,7 @@ class WebCastServer(
     }
 
     /**
-     * 广播一段音频（0x04，按当前音频格式解释：裸 PCM / 自包含 Ogg Opus / 自包含 FLAC）。
+     * 广播一段音频（0x04，按当前音频格式解释：裸 PCM / 自包含 Ogg Opus）。
      *
      * 音频队列积压 ≥ `AUDIO_BACKLOG_LIMIT`（48 片，约 2–4s）时丢新片，避免延迟越堆越大；
      * 视频队列积压达 `MEDIA_BACKLOG_LIMIT` 时由 [Client.offerMedia] 整段切流（音视频一起丢）。

@@ -308,8 +308,7 @@ internal object WebCastHub {
      * 音频帧：系统采集的 PCM（48 kHz / 立体声 / int16 交错）。
      *
      * 送进 [BrowserAudioEncoder] 编成浏览器能直接解的形式：
-     *  - Opus（默认，24~160 kbps）→ 每段一个自包含 Ogg Opus 流
-     *  - FLAC（带宽充裕时）→ 每段一个自包含 FLAC 文件
+     *  - Opus（默认，24~96 kbps）→ 每段一个自包含 Ogg Opus 流
      *  - 裸 PCM（兜底）→ int16 小端
      * 编码器/模式变化时先发一个 0x03 格式帧（带 codecId），浏览器据此切换解码路径。
      */

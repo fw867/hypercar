@@ -21,9 +21,8 @@
     <string name="webcast_channel_desc">保持浏览器投屏在后台运行</string>
     <string name="webcast_audio_mode_title">浏览器投屏音频</string>
     <string name="webcast_audio_mode_auto">自动</string>
-    <string name="webcast_audio_mode_lossless">无损优先</string>
     <string name="webcast_audio_mode_low">省流优先</string>
-    <string name="webcast_audio_mode_hint">自动：Opus 96 kbps（链路停顿时降到 48 kbps，不频繁换档以免断音）；无损优先：FLAC；省流优先：只用 Opus 24–48 kbps。</string>
+    <string name="webcast_audio_mode_hint">自动：Opus 96 kbps（链路停顿时降到 48 kbps，不频繁换档以免断音）；省流优先：只用 Opus 24 kbps。</string>
     <string name="webcast_error_already_running">浏览器投屏已在监听 :%1$d。</string>
     <string name="webcast_error_port_bind">浏览器投屏启动失败：端口 %1$d 不可用或已被占用。</string>
     <string name="webcast_error_session_failed">画面源启动失败：%1$s</string>

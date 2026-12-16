@@ -1046,16 +1046,14 @@
   }
 
   /* ============================== 音频 ============================== */
-  // 三种形态（由服务端 0x03 格式帧里的 codecId 决定）：
+  // 两种形态（由服务端 0x03 格式帧里的 codecId 决定）：
   //   0 = 裸 PCM int16 小端（兜底）
-  //   1 = 每段一个 Ogg Opus 流（默认，24~160 kbps）
-  //   2 = 每段一个 FLAC 文件（带宽充裕时的无损）
-  // Opus/FLAC 走 `decodeAudioData`（非安全上下文里 WebCodecs 不可用），
+  //   1 = 每段一个 Ogg Opus 流（主路径：自动 96k / 省流 24k）
+  // Opus 走 `decodeAudioData`（非安全上下文里 WebCodecs 不可用），
   // 解码是异步的，必须串成 Promise 链才能保证播放顺序。
 
   var AUDIO_CODEC_PCM = 0;
   var AUDIO_CODEC_OGG_OPUS = 1;
-  var AUDIO_CODEC_FLAC = 2;
   var audioCodec = -1;
   var audioDecodeChain = Promise.resolve();
   var audioPending = 0;
@@ -1154,7 +1152,7 @@
     if (!audioRate || !audioChannels || payload.byteLength < 4) {
       return;
     }
-    if (audioCodec === AUDIO_CODEC_OGG_OPUS || audioCodec === AUDIO_CODEC_FLAC) {
+    if (audioCodec === AUDIO_CODEC_OGG_OPUS) {
       // 积压超过 12 段（约 1 秒）就丢，延迟优先；解码链保持串行
       if (audioPending > 12 || audioFailedCodecs[audioCodec]) {
         return;
@@ -1194,7 +1192,7 @@
     scheduleDecodedBuffer(ctx, buffer);
   }
 
-  /** 解一段 Ogg Opus / FLAC；失败时上报服务端（它会退回 PCM）。 */
+  /** 解一段 Ogg Opus；失败时上报服务端（它会退回 PCM）。 */
   function decodeChunk(buf) {
     if (audioFailedCodecs[audioCodec]) {
       return Promise.resolve();
@@ -2080,7 +2078,7 @@
       fatal = true;
       showFatal('已在别处打开', String(msg.m || '这个页面已被新的浏览器窗口接管'));
     }
-    // 当前音频编码（自动/无损/省流模式下会变），显示在 HUD 的「音频」行
+    // 当前音频编码（自动 96k / 省流 24k / Opus 不可解码时 PCM），显示在 HUD 的「音频」行
     if (msg.t === 'audio') {
       audioLabel = String(msg.label || '');
       var audEl = document.getElementById('aud');

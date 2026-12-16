@@ -37,9 +37,11 @@
   落后且无关键帧可跳时才发 `{"t":"keyframe"}`（服务端 3s 限流）；卡住 ≥1.5s 自愈、≥5s 重连 WS；
   **源端静止**必须已有可播缓冲（无缓冲不是静止：首帧等待 2.5s 后周期请求 `keyframe`、8s 自愈重连）；
   `diag` 有 `idle`/`wf`/`rate` 字段；
-- **音频不要按视频 lag 频繁换档**：自动档固定 Opus 96k，只在真实链路停顿（写阻塞/切流）时降一档、20s 冷却、不自动升档
-  （换档=重建音频 MediaCodec，实测 10 分钟 9 次重启 → 音频断断续续）；新浏览器接入沿用合法档位避免重启；
-  浏览器音频抖动缓冲目标 180ms/上限 800ms，超限丢弃新段（不要归零排期与旧节点重叠）；策略在 `BrowserCastAudioPolicy`；
+- **音频不要按视频 lag 频繁换档**：自动档固定 Opus 96k（链路停顿时降 48k），20s 冷却、不自动升档
+  （换档=重建音频 MediaCodec，实测 10 分钟 9 次重启 → 音频断断续续）；省流档只提供 Opus 24k；
+  已移除 FLAC 与不可达的 Opus 160/省流 48k（`BrowserAudioEncoder`/`BrowserCastAudioPolicy`/设置 UI/前端 codec 2）；
+  新浏览器接入沿用合法档位避免重启；浏览器音频抖动缓冲目标 180ms/上限 800ms，超限丢弃新段（不要归零排期与旧节点重叠）；
+  策略在 `BrowserCastAudioPolicy`；
 - **新客户端时间轴归零**：`Listener.onClientJoining()`（`replayInit` 之前）→ `WebCastHub.resetClientTimeline()` →
   `Fmp4Muxer.resetTimeline()`（清 pending、`nextBaseTimescale=0`、`streamStarted=false`，保留 init 缓存）：reset 后 P 帧丢弃，
   首个交付分片必为 IDR 且 `tfdt=0`；否则运行中会话被新页面接管时 MSE `currentTime=0` 卡在 buffered 之前数秒；前端 `SYNC`（>0.05s）兜底；

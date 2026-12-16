@@ -12,7 +12,7 @@
                               │
               CarUiCaster.startForBrowserCast（复用自绘 UI 独立 sink 链路）
                ├─ 虚拟屏 + 编码器（SpikeCaster，H.264 1280×720@30，上限 2.8 Mbps）
-               └─ 音频（BrowserAudioEncoder：Opus / FLAC / PCM）
+               └─ 音频（BrowserAudioEncoder：Opus / PCM）
 ```
 
 - **启动入口**：首页选中「浏览器接收端」档案时显示 `BrowserCastSection` 卡片（替代「等待上车」卡）。
@@ -71,8 +71,8 @@
 | `0x01` | INIT | fMP4 init（ftyp+moov），新客户端/参数集变化时补发 |
 | `0x02` | MEDIA | fMP4 媒体分片（moof+mdat），**可从 GOP 中间开始**（首样本 P 帧） |
 | `0x05` | MEDIA_KEY | fMP4 媒体分片，**以关键帧（IDR）开头** |
-| `0x03` | AUDIO_FORMAT | 9 字节：`codecId(1)` + `sampleRate(4 BE)` + `channels(4 BE)`；0=PCM、1=Ogg Opus、2=FLAC |
-| `0x04` | AUDIO | 音频分片（按当前 codecId 解释；Opus/FLAC 每片自包含容器头，供 `decodeAudioData`） |
+| `0x03` | AUDIO_FORMAT | 9 字节：`codecId(1)` + `sampleRate(4 BE)` + `channels(4 BE)`；0=PCM、1=Ogg Opus |
+| `0x04` | AUDIO | 音频分片（按当前 codecId 解释；Ogg Opus 每片自包含容器头，供 `decodeAudioData`） |
 
 **WS 文本（JSON）**
 
@@ -181,10 +181,9 @@
 
 ## 6. 音频与自适应
 
-- 音频阶梯：`Opus 24 → 48 → 96 → 160 → FLAC`。**自动档默认 Opus 96k**（不升 FLAC，也不再随视频 lag
-  频繁升降档——音频带宽仅占视频 ~1–5%，但每次换档都要重建音频 MediaCodec，实测 Sony XQ-DQ72 自动档 10 分钟
-  重启 9 次、每次近百毫秒断音，是「音频偶尔断断续续」的主因）；「无损优先」= FLAC；「省流优先」= Opus 24–48k。
-  设置项在「画面与声音 → 浏览器投屏音频」。
+- 音频阶梯：`Opus 24 → 48 → 96`。**自动档默认 Opus 96k**，只在真实链路停顿时降一档到 48k（20s 冷却，不自动升档）；
+  「省流优先」= Opus 24k。设置项在「画面与声音 → 浏览器投屏音频」。
+  2026-12-16 精简：移除 FLAC（带宽 6–10x、车内无可闻收益、仅对采集 PCM “无损”得名不副实）与不可达的 Opus 160 / 省流 48k。
 - 音频自适应（2026-12-16 重做）：**只在真实链路停顿**（服务端写阻塞/积压切流）时降一档，20s 冷却，**不自动升档**
   （避免锯齿与反复重建）；需要升档由用户显式选择档位或重启投屏；新浏览器接入时若当前档位仍在允许范围内则沿用
   （不重启编码器），否则回默认档（`BrowserCastAudioPolicy`，纯 JVM 单测）。
@@ -198,7 +197,7 @@
     `rvmax≥1.5s`（源端静止期间不计）。**`div`（距上次分片）不再单独判停顿**——全屏地图静止时它天然 >1.5s。
     命中后立刻降 25%（3s 内不重复降）、暂停升档 12s（音频冷却 20s）；
   - 阈值按当前追平策略下的稳态 lead（实测 0.6–1.3s）校准；旧 450ms 阈值会把稳态当拥塞。
-- 上游历史：`auto` 曾常驻 FLAC，现只保留 Opus（高质量音频留待后续）。
+- 上游历史：`auto` 曾常驻 FLAC；2026-12-16 起只保留 Opus（自动 96k/48k、省流 24k），FLAC 已移除。
 
 ## 7. 输入与视口
 
@@ -224,7 +223,7 @@
 | `webcast/WebCastHub.kt` | 攒片、广播、关键帧请求、静止尾帧 flush 线程、音频编码与格式下发 |
 | `webcast/Fmp4Muxer.kt` | Annex-B → fMP4（init/分片/合成时间轴/精确时长/SPS 解析） |
 | `webcast/BrowserCastInput.kt` | 触摸手势状态机与按键转发（时间源可注入） |
-| `webcast/BrowserAudioEncoder.kt` | Opus/FLAC/PCM 编码与降级；`OggOpusWriter.kt`、`FlacFile.kt` 纯 JVM 容器 |
+| `webcast/BrowserAudioEncoder.kt` | Opus/PCM 编码与降级；`OggOpusWriter.kt` 纯 JVM 容器 |
 | `webcast/BrowserCastSession.kt` | 包装 `CarUiCaster.startForBrowserCast`，接视频/音频回调 |
 | `webcast/BrowserCastService.kt` | 前台保活服务、通知与停止动作 |
 | `ui/components/BrowserCastSection.kt` | 首页卡片（状态/地址/PIN/启停/错误与前置条件提示） |
@@ -238,8 +237,8 @@
 
 ## 9. 测试与验收
 
-- 单测：`./gradlew :app:testDebugUnitTest`（全量 **2879**；webcast：`Fmp4MuxerTest` 13、`WebCastHubTest` 7、
-  `WebCastServerTest` 19、`AudioContainerTest` 4、`BrowserAudioEncoderTest` 3、`BrowserCastInputTest` 8、
+- 单测：`./gradlew :app:testDebugUnitTest`（全量 **2878**；webcast：`Fmp4MuxerTest` 13、`WebCastHubTest` 7、
+  `WebCastServerTest` 19、`AudioContainerTest` 3、`BrowserAudioEncoderTest` 3、`BrowserCastInputTest` 8、
   `BrowserCastProtocolTest` 7、`BrowserCastSessionGenerationTest` 3、`BrowserCastAudioPolicyTest` 3；carui：
   `CastSourceLaunchTest` 3、`MapKeyframeRefreshTest` 1；另有 `RemoteProfilesTest` 门控、`AppLanguageResourcesTest`）。
   `WebCastHubTest` 起真实回环 server + WS 客户端断言 INIT/关键帧顺序、静止尾帧 flush、**接管新客户端时立即请求 IDR
@@ -248,7 +247,7 @@
 - 前端：`node --check app/src/main/assets/webcast/app.js`；触屏/浏览器链路用 headless Chromium + 假服务端脚本验证。
 - 发布构建：`./gradlew :app:assembleRelease :app:lintVitalRelease` 零错误；R8 不影响（无反射依赖）。
 - 真机已验证（Mi 10 作发射端 + 1280×720 浏览器接收端，同一 Wi-Fi）：PIN 鉴权与每次启动轮换、画布 1280×720
-  （含迟到 hello 重建）、2800 kbps、Opus 96k→160k、约 150–300ms 分片、`seek=0`、冻结 0 次、HUD 四行、
+  （含迟到 hello 重建）、2800 kbps、Opus 96k、约 150–300ms 分片、`seek=0`、冻结 0 次、HUD 四行、
   通知栏展开点 STOP 真正停服务、切换档案互斥、英文界面无中文残留；
   **浏览器端按键/触控端到端**：点左侧 Dock 进自绘设置页、点地图卡片进全屏地图后，用悬浮条「主页」都能返回首页
   （日志 `注入按键 home → BACK`，截图核验设置页/全屏地图/返回首页）。
@@ -259,7 +258,7 @@
 - 单测新增（2026-12-16 日志修复）：`BrowserCastAudioPolicyTest`（3）覆盖自动档只降不升/冷却/新客户端沿用档位；
   `WebCastHubTest.newClientGetsFreshTimelineSoMseDoesNotWaitBehindBuffered`（reset 后先 P 后 IDR 仍丢弃 P、首片 `tfdt=0`）；
   `WebCastHubTest.sourceSwitchDropsNonIdrBeforeMuxerSoTimelineHasNoGap`（源切换丢 P 帧不进 muxer、时间轴无空洞）；
-  `WebCastHubTest` 7、`WebCastServerTest` 19。
+  `WebCastHubTest` 7、`WebCastServerTest` 19。另 `BrowserCastAudioPolicyTest` 覆盖自动（96k→48k）/省流（24k）/旧 `lossless` 回落。
 - 真机新增 `switch-audio-e2e`（Mi 10，2026-12-16）：全屏地图↔首页切换 3 轮（**门禁** `seek 增量≤1/freeze=0/rate≤1.3`），自动档音频保持 Opus 96k、
   `seek=0/freeze=0/rate=1`、`audioDropped=0/audioUnderruns=0`、`alen≈280ms`、无 `无首页窗口`、无音频编码器重启；
   源切换后 ~64–95ms 内等到关键帧恢复发送。另新增 `midjoin-mse-e2e`：页面 A 播放 14s（推高服务端时间轴）后页面 B
