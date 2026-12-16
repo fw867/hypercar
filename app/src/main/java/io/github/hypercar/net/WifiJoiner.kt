@@ -87,6 +87,9 @@ class WifiJoiner(
     var lastFailureReason: String? = null
         private set
 
+    internal var channelFallbackFailed = false
+        private set
+
     internal var lastRequestWaitStage: String? = null
         private set
 
@@ -119,6 +122,7 @@ class WifiJoiner(
         preferSuccessfulAp: Boolean = false,
         retryMissingAp: Boolean = false,
         preferFullScan: Boolean = false,
+        channelTrial: WifiChannelHistory.Trial? = null,
         successfulAp: CarWifiApMemory.AccessPoint? = null,
         joinWaitMs: Long = SPECIFIER_WAIT_MS,
         channelCurrent: () -> Boolean = { true },
@@ -127,6 +131,7 @@ class WifiJoiner(
         onRequestSubmitted: ((String?, Int?, (() -> Boolean)?) -> Unit)? = null,
         deviceIdentifierHint: () -> String? = { null }): JoinResult {
         lastFailureReason = null
+        channelFallbackFailed = false
         lastRequestWaitStage = null
         hintRetryAllowed = false
         // Password length alone cannot distinguish WEP from valid 10/13/26-character WPA2.
@@ -204,6 +209,8 @@ class WifiJoiner(
         val admission = WifiApRetry.Admission({ maySubmitRequest() && credentialsCurrent() }, guardEverySubmission, submitRequest)
         val protocolFrequency = declaredFrequency.takeIf { android.os.Build.VERSION.SDK_INT >= 34 }
         var channelSubmitted = false
+        var fallbackSubmitted = false
+        val joinStarted = SystemClock.uptimeMillis()
         var firstAttempt = true
         var usedHint = false
         val retryTraces = mutableListOf<WifiJoinDiagnostics>()
@@ -251,7 +258,10 @@ class WifiJoiner(
                     request()
                     if (target.bssid == null && protocolFrequency != null) {
                         if (target.frequency == protocolFrequency) channelSubmitted = true
-                        else if (target.frequency == null) fullScanSubmitted = true
+                        else if (target.frequency == null) {
+                            fullScanSubmitted = true
+                            fallbackSubmitted = channelSubmitted
+                        }
                     }
                     onRequestSubmitted?.invoke(target.bssid, target.frequency.takeIf { android.os.Build.VERSION.SDK_INT >= 34 }, unavailable)
                 } }
@@ -259,7 +269,7 @@ class WifiJoiner(
                     preferSuccessfulAp, captureAp = preferSuccessfulAp || onRequestSubmitted != null,
                     allowShellSelection, channelCurrent, associationInProgress,
                     fallbackDecision, fullScanFailure.takeIf { !budget.repeatedFullScan && target.bssid == null && target.frequency == null },
-                    { retryTraces.add(it) }) as? JoinResult.Joined
+                    channelTrial, { retryTraces.add(it) }) as? JoinResult.Joined
                 if (joined != null && preferSuccessfulAp && channelSubmitted && fullScanSubmitted &&
                     ownsLiveRequest(joined.network) && channelCurrent() && credentialsCurrent())
                     joined.copy(recoveredByFullScan = true) else joined
@@ -273,6 +283,9 @@ class WifiJoiner(
                         lastRequestWaitStage = SpecifierJoinFailure.waitStage(blocked, isWifiEnabled(), true)
                     }
                 }
+                channelFallbackFailed = preferSuccessfulAp && fallbackSubmitted && currentNetwork == null &&
+                    retryTraces.none { it.delivered } && isWifiEnabled() && channelCurrent() && credentialsCurrent() &&
+                    WifiChannelHistory.isMiss(lastRequestWaitStage, SystemClock.uptimeMillis() - joinStarted, joinWaitMs)
                 JoinResult.Failed
             }
         } finally {
@@ -296,7 +309,8 @@ class WifiJoiner(
         credentialsCurrent: () -> Boolean, submitRequest: (() -> Unit) -> Boolean, budget: WifiApRetry.Budget,
         preferSuccessfulAp: Boolean, captureAp: Boolean, allowShellSelection: Boolean, channelCurrent: () -> Boolean,
         associationInProgress: suspend () -> Boolean, fallbackDecision: WifiApRetry.FallbackDecision,
-        fullScanFailure: WifiApRetry.FallbackDecision?, keepRetryTrace: (WifiJoinDiagnostics) -> Unit): JoinResult =
+        fullScanFailure: WifiApRetry.FallbackDecision?, channelTrial: WifiChannelHistory.Trial?,
+        keepRetryTrace: (WifiJoinDiagnostics) -> Unit): JoinResult =
         withContext(Dispatchers.IO) {
             lastRequestWaitStage = null
             val frequency = target.frequency.takeIf { android.os.Build.VERSION.SDK_INT >= 34 }
@@ -327,7 +341,7 @@ class WifiJoiner(
 
             val network = awaitSpecifierHandle(request, specifier, ssid, target, budget, verifiedFallback,
                 credentialsCurrent, submitRequest, security, frequency, preferSuccessfulAp, captureAp, allowShellSelection,
-                channelCurrent, associationInProgress, fallbackDecision, fullScanFailure, keepRetryTrace)
+                channelCurrent, associationInProgress, fallbackDecision, fullScanFailure, channelTrial, keepRetryTrace)
                 ?: return@withContext JoinResult.Failed
             val caps = connectivityManager.getNetworkCapabilities(network)
             if (!CarWifiPolicy.canReuse(caps, ownsLiveRequest(network))) {
@@ -348,7 +362,8 @@ class WifiJoiner(
         submitRequest: (() -> Unit) -> Boolean, security: CarWifiJoinPolicy.Security, frequency: Int?,
         preferSuccessfulAp: Boolean, captureAp: Boolean, allowShellSelection: Boolean, channelCurrent: () -> Boolean,
         associationInProgress: suspend () -> Boolean, fallbackDecision: WifiApRetry.FallbackDecision,
-        fullScanFailure: WifiApRetry.FallbackDecision?, keepRetryTrace: (WifiJoinDiagnostics) -> Unit): Network? {
+        fullScanFailure: WifiApRetry.FallbackDecision?, channelTrial: WifiChannelHistory.Trial?,
+        keepRetryTrace: (WifiJoinDiagnostics) -> Unit): Network? {
         val now = SystemClock.uptimeMillis()
         val timeoutMs = minOf(budget.associationWaitMs, budget.deadlineMillis - now)
         if (timeoutMs <= 0) return null
@@ -361,7 +376,7 @@ class WifiJoiner(
         // 立刻 onUnavailable 与「等到超时」是完全不同的病因，必须分开记
         val unavailable = java.util.concurrent.atomic.AtomicBoolean(false)
         val started = SystemClock.elapsedRealtime()
-        val trace = WifiJoinDiagnostics(context, ssid) { diagnose("initial_attempt=$initialAttempt $it") }
+        val trace = WifiJoinDiagnostics(context, ssid, channelTrial) { diagnose("initial_attempt=$initialAttempt $it") }
         val retryDecision = if (scopedHint) fallbackDecision else fullScanFailure
         val keepTrace = retryDecision != null
         if (keepTrace) keepRetryTrace(trace)
@@ -383,6 +398,7 @@ class WifiJoiner(
             override fun onUnavailable() {
                 if (!association.unavailable(this)) return
                 unavailable.set(true)
+                trace.unavailable()
                 trace.log("callback=unavailable handle_present=${result.get() != null}")
                 latch.countDown()
             }

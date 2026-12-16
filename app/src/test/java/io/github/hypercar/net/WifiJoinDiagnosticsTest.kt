@@ -6,6 +6,22 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class WifiJoinDiagnosticsTest {
+    @Test fun emptyCacheIsNotEvidenceOfMissingHotspot() {
+        assertEquals("unknown", WifiJoinDiagnostics.targetVisibility(0, false))
+        assertEquals("false", WifiJoinDiagnostics.targetVisibility(1, false))
+        assertEquals("true", WifiJoinDiagnostics.targetVisibility(1, true))
+    }
+
+    @Test fun opaqueCallbackCannotBeReportedAsUserRejectionOrMissingDialog() {
+        fun summary(stage: String?, delivered: Boolean = false) =
+            WifiJoinDiagnostics.authorizationSummary(true, delivered, true, stage)
+        assertEquals("result=unavailable approval=unknown approval_ui=unobservable", summary(null))
+        assertEquals("result=user_reject approval=rejected approval_ui=unobservable", summary("user_reject"))
+        assertEquals("result=network_delivered approval=unknown approval_ui=unobservable", summary("user_reject", true))
+        for (stage in listOf("authentication", "ap_not_found", "ip_provisioning"))
+            assertEquals("result=$stage approval=unknown approval_ui=unobservable", summary(stage))
+    }
+
     @Test fun lossClassificationUsesObservedReleaseOrderAndSingleStationEvidence() {
         val completed = SupplicantState.COMPLETED
         val disconnected = SupplicantState.DISCONNECTED

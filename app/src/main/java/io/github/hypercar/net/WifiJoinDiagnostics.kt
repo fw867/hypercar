@@ -1,6 +1,9 @@
 package io.github.hypercar.net
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.app.ActivityManager
 import android.content.Context
 import android.net.ConnectivityManager
@@ -24,6 +27,7 @@ import java.util.concurrent.Executor
 internal class WifiJoinDiagnostics(
     context: Context,
     private val target: String,
+    private val channelTrial: WifiChannelHistory.Trial? = null,
     private val output: (String) -> Unit,
 ) {
     enum class StationProgress {
@@ -35,7 +39,8 @@ internal class WifiJoinDiagnostics(
 
     val id: String = UUID.randomUUID().toString()
     private val started = SystemClock.elapsedRealtime()
-    private val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
+    private val app = context.applicationContext
+    private val wifi = app.getSystemService(WifiManager::class.java)
     private val multiSta = runCatching { wifi?.isStaConcurrencyForLocalOnlyConnectionsSupported }.getOrNull()
     private var previousStation: String? = null
     private var removeListener: (() -> Unit)? = null
@@ -44,6 +49,9 @@ internal class WifiJoinDiagnostics(
     @Volatile private var submittedAt: Long? = null
     @Volatile private var available: Pair<Long, Long>? = null
     @Volatile private var releasedAt: Long? = null
+    @Volatile private var unavailable = false
+    fun unavailable() { unavailable = true }
+    val delivered get() = available != null
     private var firstLoss: Pair<Long, Long>? = null
     val failureStage: String? get() = failureEvidence.code?.let(::failureReason)
 
@@ -64,6 +72,7 @@ internal class WifiJoinDiagnostics(
         val at = SystemClock.elapsedRealtime()
         val handle = network.networkHandle
         // The matching specifier identifies the single station even when WifiInfo hides the SSID.
+        channelTrial?.observe("delivered")
         if (specifierMatched && multiSta == false) sawTargetStation = true
         val previous = available
         if (previous?.first == handle) return
@@ -95,6 +104,13 @@ internal class WifiJoinDiagnostics(
         }.getOrNull()
         log("request_context sdk=${Build.VERSION.SDK_INT} process_importance=$importance wifi_enabled=${runCatching { wifi?.isWifiEnabled }.getOrNull()} " +
             "local_only_multi_sta=$multiSta")
+        fun granted(permission: String) = runCatching {
+            app.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+        }.getOrNull()
+        val location = runCatching { app.getSystemService(LocationManager::class.java)?.isLocationEnabled }.getOrNull()
+        val nearby = if (Build.VERSION.SDK_INT >= 33) granted(Manifest.permission.NEARBY_WIFI_DEVICES) else "not_required"
+        log("scan_environment location_enabled=$location fine_location=${granted(Manifest.permission.ACCESS_FINE_LOCATION)} " +
+            "nearby_wifi=$nearby coarse_location=${granted(Manifest.permission.ACCESS_COARSE_LOCATION)}")
         station()
         scanCache("before_request")
         if (Build.VERSION.SDK_INT >= 34 && wifi != null) {
@@ -111,7 +127,12 @@ internal class WifiJoinDiagnostics(
     private fun listenForFailure(wifi: WifiManager, specifier: WifiNetworkSpecifier, isCurrent: () -> Boolean,
         recordFailure: (String) -> Unit): () -> Unit {
         val listener = WifiManager.LocalOnlyConnectionFailureListener { failed, code ->
-            if (isCurrent() && failed == specifier) {
+            if (failed != specifier) return@LocalOnlyConnectionFailureListener
+            // The retry gate may already have advanced to the next request. This
+            // observer only owns the original trial, never the current global one.
+            val current = isCurrent()
+            if (current || submittedAt != null) channelTrial?.observe(failureReason(code))
+            if (current) {
                 recordFailure(failureReason(code))
                 failureEvidence.record(code)
                 log("framework_failure=${failureReason(code)} code=$code")
@@ -193,14 +214,14 @@ internal class WifiJoinDiagnostics(
     @Suppress("DEPRECATION")
     private fun scanCache(phase: String) {
         val snapshot = runCatching {
-            val scans = wifi?.scanResults ?: return@runCatching "unavailable"
+            val scans = wifi?.scanResults ?: return@runCatching "read=unavailable target_seen=unknown"
             val matches = scans.filter { it.SSID == target }
             val newest = matches.maxOfOrNull { it.timestamp }
             // Only protocol characteristics, never SSIDs, BSSIDs or raw vendor capability strings.
-            "entries=${scans.size} target_seen=${newest != null} newest_age_ms=${newest?.let { (SystemClock.elapsedRealtime() - it / 1000).coerceAtLeast(0) }} " +
+            "read=${if (scans.isEmpty()) "empty" else "ok"} entries=${scans.size} target_seen=${targetVisibility(scans.size, newest != null)} newest_age_ms=${newest?.let { (SystemClock.elapsedRealtime() - it / 1000).coerceAtLeast(0) }} " +
                 "target_frequencies=${matches.map { it.frequency }.distinct().sorted()} " +
                 "target_psk=${matches.any { it.capabilities.orEmpty().contains("PSK") }} target_sae=${matches.any { it.capabilities.orEmpty().contains("SAE") }}"
-        }.getOrElse { "unavailable=${it.javaClass.simpleName}" }
+        }.getOrElse { "read=${if (it is SecurityException) "denied" else "error"} error=${it.javaClass.simpleName} target_seen=unknown" }
         log("scan_cache phase=$phase $snapshot")
     }
 
@@ -208,11 +229,27 @@ internal class WifiJoinDiagnostics(
         runCatching { removeListener?.invoke() }.onFailure { log("failure_listener_remove_error=${it.javaClass.simpleName}") }
         removeListener = null
         failureEvidence.code?.let { log("failure_summary stage=${failureReason(it)} code=$it; framework category only, not peer rejection cause") }
+        log("join_summary " + authorizationSummary(submittedAt != null, delivered, unavailable, failureStage))
         station()
         scanCache("end_request")
     }
 
     companion object {
+        fun targetVisibility(entries: Int, seen: Boolean) = if (entries == 0) "unknown" else seen.toString()
+
+        // Neither onUnavailable nor delivery proves whether Android showed a dialog.
+        fun authorizationSummary(submitted: Boolean, delivered: Boolean, unavailable: Boolean, stage: String?): String {
+            val result = when {
+                delivered -> "network_delivered"
+                !submitted -> "not_submitted"
+                stage != null && stage != "unknown" -> stage
+                unavailable -> "unavailable"
+                else -> "no_callback"
+            }
+            val approval = if (result == "user_reject") "rejected" else "unknown"
+            return "result=$result approval=$approval approval_ui=unobservable"
+        }
+
         /** Association evidence describes what changed, without attributing the 802.11 disconnect to either side. */
         fun lossCategory(releaseFirst: Boolean, singleSta: Boolean, targetBeforeLoss: Boolean, match: String,
             state: SupplicantState?, handleVisible: Boolean): String = when {

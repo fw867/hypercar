@@ -61,6 +61,7 @@ import io.github.hypercar.net.WifiReconnectSignals
 import io.github.hypercar.net.CtrlInvitation
 import io.github.hypercar.net.CtrlDiscoveryTrace
 import io.github.hypercar.net.SpecifierPermissions
+import io.github.hypercar.net.WifiChannelHistory
 import io.github.hypercar.net.WifiJoiner
 import io.github.hypercar.net.BluetoothHotspot
 import io.github.hypercar.settings.SettingsStore
@@ -5132,6 +5133,8 @@ object HyperCarRepo {
     // ---------------------------------------------------------------- WiFi
 
     /** Learn only from a successful current engine's Network, never from a scan or receiver MAC. */
+    private val wifiChannelHistory = WifiChannelHistory()
+
     private fun preferSuccessfulBmwAp(): Boolean =
         headUnitProfile.id == HeadUnitProfiles.BMW_ID85.id && !headUnitProfile.allowOutboundIap2
 
@@ -5995,11 +5998,32 @@ object HyperCarRepo {
         try { ensureCurrent(); wifiJoiner = joiner } finally { autoConnectChanges.unlock() }
         val ssid = endpoint.ssid
         val psk = endpoint.passphrase
+        var channelTrial: WifiChannelHistory.Trial? = null
         var recoveredScanPeer: String? = null
         var matchingAfterScan: Network? = null
         val network = if (!ssid.isNullOrBlank() && psk != null) {
             val hotspot = requestHotspot()?.takeIf { endpoint.canRequestHotspot(it) }
-            val preferSuccessfulAp = preferSuccessfulBmwAp() && hotspot != null
+            val bmwPolicy = preferSuccessfulBmwAp()
+            val preferSuccessfulAp = bmwPolicy && hotspot != null
+            val channel = endpoint.wifiChannel
+            val learnedScan = bmwPolicy && hotspot != null && channel != null &&
+                SettingsStore.fullScanChannel(hotspot.peer, ssid) == channel
+            if (bmwPolicy) {
+                autoConnectChanges.lock()
+                try {
+                    ensureCurrent()
+                    if (wifiJoiner !== joiner) throw CancellationException("网络租约已更换")
+                    if (hotspot != null && channel != null && WifiChannelHistory.eligible(
+                            bmwPolicy, android.os.Build.VERSION.SDK_INT, channel,
+                            reconnect = pairedManualBmw || afterCachedJoin, learned = learnedScan, explicitAp = hotspot.bssid != null
+                        ) && !SettingsStore.isCarPaired(hotspot.peer) && !credentialsSuperseded() &&
+                        endpoints?.joinChannelChanged(endpoint) != true) {
+                        channelTrial = wifiChannelHistory.begin(attempt, hotspot, channel, endpoint.wifiSecurityType,
+                            psk, SystemClock.elapsedRealtime())
+                    } else wifiChannelHistory.skip(attempt)
+                } finally { autoConnectChanges.unlock() }
+                if (channelTrial?.fullScan == true) log("WIFI-JOIN: attempt=$attempt channel=$channel full_scan_preferred=1 reason=two_failed_joins")
+            }
             val cachedHandoffAdvertiser = ctrlAdvertiser.takeIf { (afterCachedJoin || pairedManualBmw) && !replacingCredentials }
             push(link = LinkState.Negotiating("连接车机局域网，首次请确认系统提示"))
             log("WIFI: 加入热点 $ssid，方式=HyperCar 专用局域网（最多60s）；其它 App 保留系统互联网")
@@ -6010,8 +6034,8 @@ object HyperCarRepo {
                 rememberedBssid = SettingsStore.carHotspotBssid(
                     currentBluetoothHotspot(attempt)?.peer ?: sessionReceiverMac ?: wifiReceiverMac ?: SettingsStore.targetCarMac, ssid),
                 preferSuccessfulAp = preferSuccessfulAp,
-                preferFullScan = preferSuccessfulAp && hotspot != null && endpoint.wifiChannel != null &&
-                    SettingsStore.fullScanChannel(hotspot.peer, ssid) == endpoint.wifiChannel,
+                preferFullScan = learnedScan || channelTrial?.fullScan == true,
+                channelTrial = channelTrial,
                 retryMissingAp = hotspot != null && headUnitProfile.id == HeadUnitProfiles.BMW_ID85.id,
                 successfulAp = if (preferSuccessfulAp) SettingsStore.carHotspotAp(hotspot?.peer, ssid) else null,
                 channelCurrent = { endpoints?.joinChannelChanged(endpoint) != true },
@@ -6076,10 +6100,18 @@ object HyperCarRepo {
             ensureCurrent()
             if (wifiJoiner !== joiner) throw CancellationException("网络租约已更换")
             if (credentialsSuperseded()) {
+                channelTrial?.let { wifiChannelHistory.finish(it, false, SystemClock.elapsedRealtime()) }
                 log("WIFI-BIND: attempt=$attempt handle=${effective?.networkHandle} phase=verify result=credentials_superseded")
                 wifiJoiner = null
                 joiner.release(keepConnected = false)
                 return null
+            }
+            channelTrial?.let { trial ->
+                val failedBoth = effective == null && joiner.channelFallbackFailed &&
+                    endpoints?.joinChannelChanged(endpoint) != true && !invitationPendingAfterScan && !associationPendingAfterScan
+                wifiChannelHistory.finish(trial, failedBoth, SystemClock.elapsedRealtime())?.let { misses ->
+                    log("WIFI-JOIN: attempt=$attempt channel_fallback_failed=$failedBoth consecutive_misses=$misses")
+                }
             }
             val capabilityCheck = effective?.let { runCatching { cm.getNetworkCapabilities(it) } }
             val capabilities = capabilityCheck?.getOrNull()
