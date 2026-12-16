@@ -28,6 +28,7 @@ object MusicApps {
         "cn.kuwo.player",           // 酷我音乐
         "com.spotify.music",        // Spotify
         "com.apple.android.music",  // Apple Music
+        "com.google.android.apps.youtube.music", // YouTube Music
         "cmccwm.mobilemusic",       // 咪咕音乐
         "com.huawei.music",         // 华为音乐
     )
