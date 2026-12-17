@@ -5050,6 +5050,7 @@ object HyperCarRepo {
         val requestReceiver = PairingEvidence.receiverKey(requestPeer?.peer) ?: wifiReceiverKey()
         hudSessionEnabled = false
         io.github.hypercar.carui.CarSpeechValidation.cancel()
+        io.github.hypercar.voice.VoiceAssistantController.cancel()
         // Retire the UI and capture its map evidence before clearing the Link reader.
         // Display and encoder cleanup can block in shell calls, so it runs asynchronously.
         sessionUiJob?.cancel()
@@ -7598,16 +7599,28 @@ object HyperCarRepo {
 
         override fun onMicrophonePcm(owner: Long, token: Long, pcm: ByteArray, rate: Int, end: Boolean) {
             val attempt = connectionAttemptId
+            if (!sessionLive.get() || connectionAttemptId != attempt) return
+            if (owner != 0L && RustCoreBridge.nativeVoiceKeyToken() != owner) return
             appContext()?.let { context ->
-                io.github.hypercar.carui.CarSpeechValidation.receive(context, token, pcm, rate, end) {
-                    sessionLive.get() && connectionAttemptId == attempt && RustCoreBridge.nativeVoiceKeyToken() == owner
-                }
+                io.github.hypercar.voice.VoiceAssistantController.onCarMicrophonePcm(
+                    context = context,
+                    owner = owner,
+                    token = token,
+                    pcmBytes = pcm,
+                    rate = rate,
+                    end = end,
+                )
             }
         }
 
         override fun onVoiceAssistant() {
             val attempt = connectionAttemptId
-            if (sessionLive.get()) io.github.hypercar.carui.CarVoiceAssistant.wake {
+            if (!sessionLive.get()) return
+            if (SettingsStore.selfVoiceAssistantMode == "amap") {
+                appContext()?.let { io.github.hypercar.carui.MapController.wakeAmapVoice(it) }
+                return
+            }
+            io.github.hypercar.carui.CarVoiceAssistant.wake {
                 sessionLive.get() && connectionAttemptId == attempt
             }
         }

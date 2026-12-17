@@ -1584,3 +1584,53 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCancelM
         JNI_TRUE
     } else {JNI_FALSE}
 }
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeToggleSelfVoice(
+    _env: JNIEnv, _class: JClass, owner: jlong,
+) -> jboolean {
+    if owner > 0 && ENGINE.lock().as_ref().is_some_and(|h|
+        owns_self_rendered_video(h.voice_input.token, owner, h.shutdown.requested()) &&
+        h.source_tx.send(engine::SourceEvent::ToggleSelfVoice).is_ok()) {
+        JNI_TRUE
+    } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStartVoiceAudio(
+    _env: JNIEnv, _class: JClass, owner: jlong, rate: jint, channels: jint,
+) -> jboolean {
+    let Some((rate, channels)) = navigation_audio_format(rate, channels, None) else { return JNI_FALSE; };
+    if ENGINE.lock().as_ref().is_some_and(|h|
+        owns_self_rendered_video(h.voice_input.token, owner, h.shutdown.requested()) &&
+        h.source_tx.send(engine::SourceEvent::VoiceAudioInit { rate, channels, generation: None }).is_ok()) {
+        JNI_TRUE
+    } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushVoiceAudioPcm(
+    env: JNIEnv, _class: JClass, owner: jlong, pcm: JShortArray, rate: jint, channels: jint,
+) -> jboolean {
+    let Ok(len) = env.get_array_length(&pcm) else { return JNI_FALSE; };
+    let Some((rate, channels)) = navigation_audio_format(rate, channels, Some(len as usize)) else { return JNI_FALSE; };
+    let mut samples = vec![0i16; len as usize];
+    if env.get_short_array_region(&pcm, 0, &mut samples).is_err() { return JNI_FALSE; }
+    let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    if ENGINE.lock().as_ref().is_some_and(|h|
+        owns_self_rendered_video(h.voice_input.token, owner, h.shutdown.requested()) &&
+        h.source_tx.send(engine::SourceEvent::VoiceAudioData { rate, channels, data }).is_ok()) {
+        JNI_TRUE
+    } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStopVoiceAudio(
+    _env: JNIEnv, _class: JClass, owner: jlong,
+) -> jboolean {
+    if ENGINE.lock().as_ref().is_some_and(|h|
+        owns_self_rendered_video(h.voice_input.token, owner, h.shutdown.requested()) &&
+        h.source_tx.send(engine::SourceEvent::VoiceAudioStop).is_ok()) {
+        JNI_TRUE
+    } else { JNI_FALSE }
+}

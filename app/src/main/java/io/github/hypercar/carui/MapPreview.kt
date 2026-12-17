@@ -79,6 +79,7 @@ object MapPreview {
     private var displayId: Int
         get() = mapDisplay.id
         set(value) { mapDisplay = ProjectionDisplay(mapDisplay.ticket, value) }
+    internal val currentDisplayId: Int get() = displayId
     private var parkedMapCheck: Job? = null
     private var cardSurface: Surface? = null
     private var width = 0

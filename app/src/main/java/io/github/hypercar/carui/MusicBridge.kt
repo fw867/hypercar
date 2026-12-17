@@ -1375,8 +1375,34 @@ object MusicBridge {
             .onFailure { HyperCarRepo.log("AUDIO-PLAYER: claim source=$source failed=${it.javaClass.simpleName} $audioListenerSnapshot") }
     }
 
+    fun play() {
+        cancelAutoPlay()
+        val c = controller ?: return
+        manualPauseRequested = false
+        requestPlaybackAudio("voicePlay")
+        c.transportControls.play()
+    }
+
+    fun pause() {
+        cancelAutoPlay()
+        val c = controller ?: return
+        manualPauseRequested = true
+        c.transportControls.pause()
+    }
+
     fun next() {
         controller?.transportControls?.skipToNext()
+    }
+
+    fun playFromSearch(query: String): Boolean {
+        cancelAutoPlay()
+        val c = controller ?: return false
+        manualPauseRequested = false
+        requestPlaybackAudio("voiceSearch")
+        return runCatching {
+            c.transportControls.playFromSearch(query, null)
+            true
+        }.getOrDefault(false)
     }
 
     private var pendingResume: Runnable? = null
@@ -1544,7 +1570,8 @@ object MusicBridge {
         runCatching {
             val target = controller
             val beforeMetadata = metadata
-            val snapshot = if (usage == 0xCD || deferred) runCatching { target?.playbackState }.getOrNull() else playback
+            val snapshot = if (usage == 0xCD || usage == CarMediaKeys.PAUSE_NO_TOGGLE || deferred)
+                runCatching { target?.playbackState }.getOrNull() else playback
             val beforeState = snapshot?.state
             if (deferred && beforeState != PlaybackState.STATE_PAUSED) {
                 if (trace) HyperCarRepo.log("MEDIA-KEY: drop=$diagnosticId reason=resume-state-changed state=$beforeState")
@@ -1577,7 +1604,7 @@ object MusicBridge {
                 val audio = context.getSystemService(android.media.AudioManager::class.java) ?: error("AudioManager unavailable")
                 audio.dispatchMediaKeyEvent(event(code, android.view.KeyEvent.ACTION_DOWN))
                 audio.dispatchMediaKeyEvent(event(code, android.view.KeyEvent.ACTION_UP))
-            }, selectedOnly = deferred || (usage == 0xCD && target != null))
+            }, selectedOnly = deferred || ((usage == 0xCD || resolved != usage) && target != null))
             val owner = playbackEngine
             if (trace) main.postDelayed({
                 if (carConnected && playbackEngine == owner && mediaDiagnosticId == diagnosticId) {

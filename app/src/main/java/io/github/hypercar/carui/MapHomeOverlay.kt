@@ -52,7 +52,7 @@ internal class MapHomeOverlay(
         private set
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var closed = false
-    private val hide = Runnable { synchronized(this) { if (!closed && call == null) bridge.setOverlayVisible(false) } }
+    private val hide = Runnable { synchronized(this) { if (!closed && call == null && !voice.visible) bridge.setOverlayVisible(false) } }
     private val scope = CoroutineScope(Dispatchers.Default)
     private val performanceLock = Any()
     private var performanceJob: Job? = null
@@ -61,6 +61,8 @@ internal class MapHomeOverlay(
     @Volatile private var focused: MapControl? = null
     private var call: CarCallPopup? = null
     private var callFocus: CarCallAction? = null
+    private var voice: io.github.hypercar.voice.VoiceUiState = io.github.hypercar.voice.VoiceUiState()
+    private var lastVoiceDrawMs = 0L
     @Volatile var shownCall: MapCallPopup? = null
         private set
 
@@ -158,6 +160,31 @@ internal class MapHomeOverlay(
                 }
             }
         }
+        scope.launch {
+            io.github.hypercar.voice.VoiceAssistantController.state.collect { next ->
+                synchronized(this@MapHomeOverlay) {
+                    if (closed) return@collect
+                    val prev = voice
+                    val contentChanged = next.stage != prev.stage ||
+                        next.transcript != prev.transcript ||
+                        next.reply != prev.reply ||
+                        next.error != prev.error ||
+                        next.micSource != prev.micSource
+                    val now = android.os.SystemClock.uptimeMillis()
+                    val levelChanged = next.stage == io.github.hypercar.voice.VoiceStage.LISTENING &&
+                        kotlin.math.abs(next.level - prev.level) >= 0.08f &&
+                        now - lastVoiceDrawMs >= 120L
+                    if (contentChanged || levelChanged) {
+                        voice = next
+                        lastVoiceDrawMs = now
+                        if (call == null) {
+                            redrawSafely()
+                            peek(hold = next.visible)
+                        }
+                    }
+                }
+            }
+        }
         peek()
     }
 
@@ -165,25 +192,169 @@ internal class MapHomeOverlay(
 
     private fun redraw() {
         val currentCall = call
-        if (currentCall == null) {
-            install(placement.layout)
+        if (currentCall != null) {
+            val popup = MapCallPopup.layout(currentCall, CarDisplayLayout.contentBounds(width, height))
+            val b = popup.bounds
+            val bitmap = Bitmap.createBitmap(b.width, b.height, Bitmap.Config.ARGB_8888)
+            try {
+                popup.draw(context, Canvas(bitmap), callFocus)
+                synchronized(bridge) {
+                    input = null
+                    shownCall = null
+                    bridge.installOverlay(bitmap, b.x, b.y) { shown, _, _ ->
+                        shownCall = popup.takeIf { shown }
+                        caster.requestSyncFrame()
+                    }
+                    bridge.setOverlayVisible(true)
+                }
+            } finally { bitmap.recycle() }
             return
         }
-        val popup = MapCallPopup.layout(currentCall, CarDisplayLayout.contentBounds(width, height))
-        val b = popup.bounds
-        val bitmap = Bitmap.createBitmap(b.width, b.height, Bitmap.Config.ARGB_8888)
+        if (voice.visible) {
+            drawVoiceOverlay(voice)
+            return
+        }
+        install(placement.layout)
+    }
+
+    private fun drawVoiceOverlay(state: io.github.hypercar.voice.VoiceUiState) {
+        val safe = CarDisplayLayout.contentBounds(width, height)
+        val scale = minOf(safe.width / 1920f, safe.height / 720f).coerceIn(0.65f, 1.8f)
+        val panelW = (safe.width * 0.54f).toInt().coerceIn(320, safe.width - 32)
+        val padH = (28f * scale).toInt()
+        val padV = (22f * scale).toInt()
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 30f * scale
+            isFakeBoldText = true
+        }
+        val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xD8E2E8F0.toInt()
+            textSize = 22f * scale
+        }
+        val inputPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 34f * scale
+        }
+        val replyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xE6E2FBE7.toInt()
+            textSize = 28f * scale
+        }
+        val errPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFF8A80.toInt()
+            textSize = 24f * scale
+        }
+
+        val stageColor = when (state.stage) {
+            io.github.hypercar.voice.VoiceStage.LISTENING -> 0xFF1E90FF.toInt()
+            io.github.hypercar.voice.VoiceStage.RECOGNIZING -> 0xFF7B51EB.toInt()
+            io.github.hypercar.voice.VoiceStage.THINKING -> 0xFF00BFA5.toInt()
+            io.github.hypercar.voice.VoiceStage.SPEAKING -> 0xFF22C55E.toInt()
+            io.github.hypercar.voice.VoiceStage.ERROR -> 0xFFEF4444.toInt()
+            io.github.hypercar.voice.VoiceStage.IDLE -> 0xFF1E90FF.toInt()
+        }
+        val stageLabel = when (state.stage) {
+            io.github.hypercar.voice.VoiceStage.LISTENING -> context.getString(R.string.car_voice_listening)
+            io.github.hypercar.voice.VoiceStage.RECOGNIZING -> context.getString(R.string.car_voice_recognizing)
+            io.github.hypercar.voice.VoiceStage.THINKING -> context.getString(R.string.car_voice_thinking)
+            io.github.hypercar.voice.VoiceStage.SPEAKING -> context.getString(R.string.car_voice_speaking)
+            io.github.hypercar.voice.VoiceStage.ERROR -> context.getString(R.string.car_voice_error)
+            io.github.hypercar.voice.VoiceStage.IDLE -> ""
+        }
+        val micLabel = if (state.micSource == io.github.hypercar.voice.VoiceMicSource.CAR) {
+            context.getString(R.string.car_voice_mic_car)
+        } else {
+            context.getString(R.string.car_voice_mic_phone)
+        }
+
+        val innerW = (panelW - padH * 2).toFloat()
+        val inputLine = when {
+            state.transcript.isNotBlank() -> "${context.getString(R.string.car_voice_input_label)}：${state.transcript}"
+            state.stage == io.github.hypercar.voice.VoiceStage.LISTENING -> context.getString(R.string.car_voice_listen_hint)
+            else -> ""
+        }
+        val replyLine = state.reply.takeIf { it.isNotBlank() }
+            ?.let { "${context.getString(R.string.car_voice_output_label)}：$it" }
+            .orEmpty()
+
+        var contentH = padV + (36f * scale).toInt()
+        if (state.stage == io.github.hypercar.voice.VoiceStage.LISTENING) contentH += (18f * scale).toInt()
+        if (inputLine.isNotBlank()) contentH += (44f * scale).toInt()
+        if (replyLine.isNotBlank()) contentH += (42f * scale).toInt()
+        if (state.error.isNotBlank()) contentH += (36f * scale).toInt()
+        contentH += padV
+        val panelH = contentH.coerceAtMost(safe.height - 32)
+
+        val bitmap = Bitmap.createBitmap(panelW, panelH, Bitmap.Config.ARGB_8888)
         try {
-            popup.draw(context, Canvas(bitmap), callFocus)
+            val canvas = Canvas(bitmap)
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+            bgPaint.color = 0xE6141821.toInt()
+            val radius = 24f * scale
+            canvas.drawRoundRect(0f, 0f, panelW.toFloat(), panelH.toFloat(), radius, radius, bgPaint)
+            bgPaint.style = Paint.Style.STROKE
+            bgPaint.strokeWidth = 2f * scale
+            bgPaint.color = 0x44FFFFFF
+            canvas.drawRoundRect(1f, 1f, panelW - 1f, panelH - 1f, radius, radius, bgPaint)
+            bgPaint.style = Paint.Style.FILL
+
+            var y = padV.toFloat()
+            // Stage dot + title + mic badge
+            bgPaint.color = stageColor
+            val dotR = 8f * scale
+            canvas.drawCircle(padH + dotR, y + 18f * scale, dotR, bgPaint)
+            canvas.drawText(stageLabel, padH + dotR * 2 + 12f * scale, y + 26f * scale, titlePaint)
+            val badgeW = badgePaint.measureText(micLabel)
+            canvas.drawText(micLabel, panelW - padH - badgeW, y + 24f * scale, badgePaint)
+            y += 38f * scale
+
+            // Audio level bar while listening
+            if (state.stage == io.github.hypercar.voice.VoiceStage.LISTENING) {
+                val barH = 6f * scale
+                bgPaint.color = 0x33FFFFFF
+                canvas.drawRoundRect(padH.toFloat(), y, padH + innerW, y + barH, barH / 2, barH / 2, bgPaint)
+                bgPaint.color = stageColor
+                val fillW = innerW * state.level.coerceIn(0.06f, 1f)
+                canvas.drawRoundRect(padH.toFloat(), y, padH + fillW, y + barH, barH / 2, barH / 2, bgPaint)
+                y += 18f * scale
+            }
+
+            if (inputLine.isNotBlank()) {
+                val p = if (state.transcript.isNotBlank()) inputPaint else badgePaint
+                canvas.drawText(ellipsizeText(inputLine, p, innerW), padH.toFloat(), y + 28f * scale, p)
+                y += 44f * scale
+            }
+            if (replyLine.isNotBlank()) {
+                canvas.drawText(ellipsizeText(replyLine, replyPaint, innerW), padH.toFloat(), y + 26f * scale, replyPaint)
+                y += 42f * scale
+            }
+            if (state.error.isNotBlank()) {
+                canvas.drawText(ellipsizeText(state.error, errPaint, innerW), padH.toFloat(), y + 24f * scale, errPaint)
+            }
+
+            val left = safe.x + (safe.width - panelW) / 2
+            val top = safe.y + (20f * scale).toInt()
             synchronized(bridge) {
                 input = null
                 shownCall = null
-                bridge.installOverlay(bitmap, b.x, b.y) { shown, _, _ ->
-                    shownCall = popup.takeIf { shown }
+                bridge.installOverlay(bitmap, left, top) { _, _, _ ->
                     caster.requestSyncFrame()
                 }
                 bridge.setOverlayVisible(true)
             }
-        } finally { bitmap.recycle() }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun ellipsizeText(text: String, paint: Paint, maxWidth: Float): String {
+        if (paint.measureText(text) <= maxWidth) return text
+        val suffix = "…"
+        val suffixW = paint.measureText(suffix)
+        var end = text.length
+        while (end > 1 && paint.measureText(text, 0, end) + suffixW > maxWidth) end--
+        return text.substring(0, end) + suffix
     }
 
     private fun install(layout: MapControlBar) {
@@ -329,7 +500,7 @@ internal class MapHomeOverlay(
                 if (!closed) {
                     bridge.setOverlayVisible(true)
                     main.removeCallbacks(hide)
-                    if (!hold && call == null) main.postDelayed(hide, 4000)
+                    if (!hold && call == null && !voice.visible) main.postDelayed(hide, 4000)
                 }
             }
         }

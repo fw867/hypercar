@@ -24,7 +24,12 @@ impl ProbeControl {
             *v=((*v>>1).wrapping_add(1)<<1)|u64::from(active);
             if let Some(sink)=self.carwith.as_ref(){report = sink.transition(*v);}true
         });
-        if unavailable { crate::emit_log("MIC-PROBE: unavailable/not ready; no assistant or phone microphone started"); }
+        if unavailable {
+            crate::emit_log("MIC-PROBE: unavailable/not ready; no car microphone started");
+            if self.self_asr {
+                crate::emit_microphone_pcm(self.owner, 0, &[], 0, true);
+            }
+        }
         if let Some(line) = report { crate::emit_log(&line); }
     }
     pub fn cancel_asr(&self,id:u64) {
@@ -64,11 +69,24 @@ impl ProbeControl {
         id
     }
 }
-struct AsrLease(Option<(Arc<ProbeControl>,u64,u32)>);
-impl Drop for AsrLease {fn drop(&mut self){if let Some((control,id,rate))=&self.0 {
-    let _=control.asr_token.compare_exchange(*id,0,Ordering::AcqRel,Ordering::Acquire);
-    crate::emit_microphone_pcm(control.owner,*id,&[],*rate,true);
-}}}
+struct AsrLease {
+    inner: Option<(Arc<ProbeControl>, u64, u32)>,
+    delivered_pcm: bool,
+    session_stopped: bool,
+}
+impl Drop for AsrLease {
+    fn drop(&mut self) {
+        if let Some((control, id, rate)) = &self.inner {
+            let _ = control.asr_token.compare_exchange(*id, 0, Ordering::AcqRel, Ordering::Acquire);
+            if self.delivered_pcm {
+                crate::emit_microphone_pcm(control.owner, *id, &[], *rate, true);
+            } else if !self.session_stopped {
+                crate::emit_log("MIC-PROBE: self_asr received 0 car mic packets; falling back to phone mic");
+                crate::emit_microphone_pcm(control.owner, 0, &[], 0, true);
+            }
+        }
+    }
+}
 pub(crate) struct Armed(Arc<ProbeControl>, u64);
 impl Armed {
     pub(crate) fn current(&self) -> bool { self.0.armed.load(Ordering::Acquire) == self.1 }
@@ -351,9 +369,16 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
     if let Some(socket) = &ctrl {
         crate::traffic_qos::configure_audio(socket, "speech_input_rtcp", true, control.trace_id(), id);
     }
-    let _asr_lease=AsrLease(if trigger.self_asr {
-        trigger.asr_token.store(id as u64,Ordering::Release);Some((trigger.clone(),id as u64,input.format().rate()))
-    } else {None});
+    let mut asr_lease = AsrLease {
+        inner: if trigger.self_asr {
+            trigger.asr_token.store(id as u64, Ordering::Release);
+            Some((trigger.clone(), id as u64, input.format().rate()))
+        } else {
+            None
+        },
+        delivered_pcm: false,
+        session_stopped: false,
+    };
     let uri=crate::rtsp_uri::audio_uri(host,port);
     let started=std::time::Instant::now();
     crate::emit_log(&format!("MIC-PROBE: RTSP#{} SETUP type{} input=true {:?} mono dataPort={data_port} controlPort={control_port:?}",control.trace_id(),input.kind(),input.format()));
@@ -421,13 +446,14 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
         let mut speech_end = (matches!(input, InputStream::Shared(_)) && trigger.carwith.is_some())
             .then(SharedSpeechEnd::default);
         loop {tokio::select!{biased;
-            _=&mut stop=>{crate::emit_log(&format!("MIC-PROBE: final {}",stats.line(decoder.rate())));return Err("session stopped".into());},
+            _=&mut stop=>{asr_lease.session_stopped=true;crate::emit_log(&format!("MIC-PROBE: final {}",stats.line(decoder.rate())));return Err("session stopped".into());},
             _=rx.changed()=>{rx.borrow_and_update();break;},
             _=tick.tick()=>{
                 crate::emit_log(&format!("MIC-PROBE: {}",stats.line(decoder.rate())));
                 if !generation_valid() { return Err("capture ownership changed".into()); }
                 if started.elapsed()>=limit {break;}
-                if stats.authenticated==0&&started.elapsed()>=Duration::from_secs(5){return Err("no authenticated microphone RTP within 5s".into());}
+                let first_packet_timeout = if trigger.self_asr { Duration::from_secs(2) } else { Duration::from_secs(5) };
+                if stats.authenticated==0&&started.elapsed()>=first_packet_timeout{return Err(format!("no authenticated microphone RTP within {}s", first_packet_timeout.as_secs()));}
                 if stats.authenticated>0&&last_packet.elapsed()>=Duration::from_secs(3){return Err("microphone RTP idle 3s".into());}
             },
             scheduled=reply_tick.tick(), if output.is_some()=>{
@@ -456,6 +482,7 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                     stats.pcm(&pcm);
                     if !generation_valid() {return Err("capture superseded".into());}
                     if trigger.self_asr {
+                        asr_lease.delivered_pcm = true;
                         let bytes:Vec<u8>=pcm.iter().flat_map(|s|s.to_le_bytes()).collect();
                         crate::emit_microphone_pcm(trigger.owner,id as u64,&bytes,decoder.rate(),false);
                     }

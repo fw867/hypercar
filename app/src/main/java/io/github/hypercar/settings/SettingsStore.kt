@@ -480,8 +480,43 @@ object SettingsStore {
         get() = p().getBoolean("bmw_id85_self_call_audio", false)
         set(value) = p().edit().putBoolean("bmw_id85_self_call_audio", value).apply()
 
-    // The retired self-rendered speech experiment also gates incoming native callbacks.
-    val carVoiceRecognition: Boolean get() = false
+    /** 自绘 UI 语音助手模式："system" = 手机麦克风（系统默认助手）；"amap" = 唤醒高德小德；"builtin" = 内置车机语音（车机麦优先）。 */
+    var selfVoiceAssistantMode: String
+        get() = p().getString("self_voice_assistant_mode", "system")?.takeIf { it in setOf("system", "amap", "builtin") } ?: "system"
+        set(value) = p().edit().putString(
+            "self_voice_assistant_mode",
+            when (value) {
+                "builtin", "amap" -> value
+                else -> "system"
+            },
+        ).apply()
+
+    val carVoiceRecognition: Boolean get() = selfVoiceAssistantMode == "builtin"
+
+    var voiceLlmBaseUrl: String
+        get() = p().getString("voice_llm_base_url", "")?.trim().orEmpty()
+        set(value) = p().edit().putString("voice_llm_base_url", value.trim()).apply()
+
+    var voiceLlmApiKey: String
+        get() = p().getString("voice_llm_api_key", "")?.trim().orEmpty()
+        set(value) = p().edit().putString("voice_llm_api_key", value.trim()).apply()
+
+    var voiceLlmModel: String
+        get() = p().getString("voice_llm_model", "")?.trim().orEmpty()
+        set(value) = p().edit().putString("voice_llm_model", value.trim()).apply()
+
+    var voiceCloudAsrBaseUrl: String
+        get() = p().getString("voice_cloud_asr_base_url", "")?.trim().orEmpty()
+        set(value) = p().edit().putString("voice_cloud_asr_base_url", value.trim()).apply()
+
+    var voiceCloudAsrApiKey: String
+        get() = p().getString("voice_cloud_asr_api_key", "")?.trim().orEmpty()
+        set(value) = p().edit().putString("voice_cloud_asr_api_key", value.trim()).apply()
+
+    var voiceCloudAsrModel: String
+        get() = p().getString("voice_cloud_asr_model", "FunAudioLLM/SenseVoiceSmall")?.trim().takeIf { !it.isNullOrBlank() }
+            ?: "FunAudioLLM/SenseVoiceSmall"
+        set(value) = p().edit().putString("voice_cloud_asr_model", value.trim().ifBlank { "FunAudioLLM/SenseVoiceSmall" }).apply()
 
     var audioCodec: String
         get() = p().getString("audio_codec", "auto")?.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto"
@@ -661,9 +696,9 @@ object SettingsStore {
             append("\"touch_display_h\":").append(tdH).append(",")
             append("\"fps\":").append(plan.fps).append(",")
             append("\"enable_audio\":").append(profile.airplayAudioEnabled).append(",")
-            // Public CarLife+ keeps its phone microphone, as in the reference.
-            // The existing Xiaomi car-microphone bridge remains unchanged.
-            append("\"carwith_microphone\":").append(profile.airplayAudioEnabled && carWithSource && !systemCarLifeSource).append(",")
+            // Encrypted 4.1 CarWith/CarLife+ sessions automatically arm the car microphone
+            // bridge; plaintext 3.0/3.2 System CarLife rounds stay on the phone microphone in Rust.
+            append("\"carwith_microphone\":").append(profile.airplayAudioEnabled && carWithSource).append(",")
             append("\"video_codec\":\"").append(VideoCodecPolicy.forHardware(videoCodec, VideoHardwareCapabilities.hevcEncoderAvailable)).append("\",")
             append("\"bmw_capabilities\":").append(profile.protocolProfileId.startsWith("bmw_")).append(",")
             append("\"audio_codec\":\"").append(audioCodec).append("\",")

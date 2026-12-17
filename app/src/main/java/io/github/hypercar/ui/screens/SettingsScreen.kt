@@ -128,6 +128,7 @@ private enum class SettingsPage(@androidx.annotation.StringRes val title: Int) {
     ElectricVehicle(R.string.phone_electric_vehicles),
     HeadUnitPicker(R.string.phone_choose_a_head_unit_profile),
     Display(R.string.phone_display_and_sound),
+    VoiceAssistant(R.string.phone_voice_assistant),
     Permissions(R.string.phone_permissions_and_background),
     Advanced(R.string.phone_advanced_settings),
     Appearance(R.string.phone_appearance),
@@ -155,8 +156,13 @@ fun SettingsScreen(
     val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
     val developerMode = remember(SettingsRevision.value) { SettingsStore.developerModeEnabled }
     val developerMenuVisible = remember(SettingsRevision.value) { SettingsStore.developerMenuVisible }
+    val isSelfRenderedUi = remember(SettingsRevision.value, startup.source) {
+        startup.source == "car_ui"
+    }
     val page = SettingsPage.entries.firstOrNull {
-        it.name == pageName && (it != SettingsPage.Developer || developerMenuVisible)
+        it.name == pageName &&
+            (it != SettingsPage.Developer || developerMenuVisible) &&
+            (it != SettingsPage.VoiceAssistant || isSelfRenderedUi)
     } ?: SettingsPage.Main
     fun open(destination: SettingsPage) { pageName = destination.name }
     BackHandler(enabled = page != SettingsPage.Main && page != SettingsPage.HeadUnitPicker) { open(page.parent) }
@@ -197,6 +203,10 @@ fun SettingsScreen(
                             SettingsMenuItem(stringResource(R.string.phone_my_head_unit), stringResource(R.string.phone_car_settings_summary)) { open(SettingsPage.Car) }
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
                             SettingsMenuItem(stringResource(R.string.phone_display_and_sound), stringResource(R.string.phone_display_settings_summary)) { open(SettingsPage.Display) }
+                            if (isSelfRenderedUi) {
+                                HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+                                SettingsMenuItem(stringResource(R.string.phone_voice_assistant), stringResource(R.string.phone_voice_assistant_summary)) { open(SettingsPage.VoiceAssistant) }
+                            }
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
                             SettingsMenuItem(stringResource(R.string.phone_projection_apps), stringResource(R.string.phone_selected_apps_count, CarUiSettings.projectionPackages.size)) {
                                 showProjectionApps = true
@@ -230,6 +240,7 @@ fun SettingsScreen(
                         ResolutionSection()
                         ScreenResourceSection()
                     }
+                    SettingsPage.VoiceAssistant -> VoiceAssistantSettingsSection()
                     SettingsPage.Permissions -> {
                         PermissionSettingsSection()
                         ShizukuSection()

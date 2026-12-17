@@ -283,7 +283,7 @@ fn prepare_source(
         crate::carlife::ReceiverDisplay::default()
     };
     let display = crate::carlife::DisplayRequest::new(receiver.unwrap_or(cached));
-    let microphone=cfg.carwith_microphone.then(||Arc::new(crate::mic_probe::ProbeControl::for_carwith()));
+    let microphone=cfg.carlife_microphone_enabled().then(||Arc::new(crate::mic_probe::ProbeControl::for_carwith()));
     let vehicle_gps = Arc::new(crate::carlife::vehicle_gps::PendingLocation::default());
     let theme = cfg.carlife_receiver_theme.then(crate::carlife::theme::ThemeSource::default);
     let config=CarLifeConfig{

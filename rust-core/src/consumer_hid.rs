@@ -173,6 +173,11 @@ pub const PHONE_HOOK: u32 = 0x000b_0020;
 pub const PHONE_DROP: u32 = 0x000b_0026;
 pub fn is_phone_key(key: u32) -> bool { matches!(key, PHONE_HOOK | PHONE_DROP) }
 
+/// Consumer Pause (0xB1) from a parsed HID descriptor on a receiver that never
+/// declares Play/Pause Toggle (0xCD). Android may treat it as Play only when
+/// the selected player is already paused and advertises ACTION_PLAY.
+pub const PAUSE_NO_TOGGLE: u32 = 0x0004_00b1;
+
 const MULTI_AXIS_CONTROLLER: u32 = 0x0001_0008;
 const TOUCH_PAD: u32 = 0x000d_0005;
 const MAX_ROTATION_STEPS: usize = 16;
@@ -788,6 +793,24 @@ mod tests {
         assert!(Device::parse(&[0xfe,10]).is_none());
         assert!(Device::parse(&b).unwrap().report(&[]).is_empty());
     }
+    #[test] fn pause_without_toggle_descriptor_marks_fallback_only_when_no_device_declares_cd() {
+        let id = Value::int(0x150c);
+        // BMW ID9 style descriptor: declares 0xB0/0xB1/0xB5/0xB6, never 0xCD.
+        let mut no_toggle = ConsumerHid::from_info(&Value::dict(vec![("hidDevices", Value::array(vec![
+            Value::dict(vec![("uuid", id.clone()), ("hidDescriptor", Value::Data(bitmap(false)))]),
+        ]))]));
+        assert_eq!(no_toggle.report(Some(&id), &[2]), Some(vec![PAUSE_NO_TOGGLE]));
+        assert_eq!(no_toggle.report(Some(&id), &[0]), Some(vec![]));
+        assert_eq!(no_toggle.report(Some(&id), &[1]), Some(vec![0xb0]));
+        assert_eq!(no_toggle.report(Some(&id), &[0]), Some(vec![]));
+        assert_eq!(no_toggle.report(Some(&id), &[4]), Some(vec![0xb5]));
+        // If any registered device declares 0xCD, 0xB1 stays discrete Pause.
+        let mut with_toggle = registry();
+        assert_eq!(with_toggle.report(Some(&Value::int(0)), &[2]), Some(vec![0xb1]));
+        // Raw direct fallback without descriptors also keeps 0xB1 discrete.
+        let mut raw = ConsumerHid::default();
+        assert_eq!(raw.report(None, &[0xb1]), Some(vec![0xb1]));
+    }
 }
 fn qualified(v: u32, page: u32) -> u32 { if v>0xffff { v } else { (page<<16)|v } }
 
@@ -894,6 +917,10 @@ impl Device {
             device.touch_fields.retain(|(id, _), _| device.touch_reports.contains(id));
         }
         (collections.is_empty() && (!device.fields.is_empty() || !device.touch_reports.is_empty())).then_some(device)
+    }
+
+    fn declares_usage(&self, qualified: u32) -> bool {
+        self.fields.iter().any(|field| field.usages.contains(&qualified))
     }
 
     fn diagnostic_layout(&self) -> String {
@@ -1286,6 +1313,10 @@ impl ConsumerHid {
             .filter(|key| matches!(key, 0xb3 | 0xb4)).collect()
     }
 
+    fn declares_usage(&self, qualified: u32) -> bool {
+        self.devices.values().any(|device| device.declares_usage(qualified))
+    }
+
     fn held_phone(&self) -> BTreeSet<u32> {
         self.devices.values().flat_map(|device| device.pressed.values())
             .flat_map(|keys| keys.iter().copied()).filter(|key| is_phone_key(*key)).collect()
@@ -1311,9 +1342,16 @@ impl ConsumerHid {
             let key = device.touch_pads.get_mut(&report_id).and_then(|pad| pad.swipe(body, grant));
             return Some(key.into_iter().collect());
         }
+        let pause_without_toggle = !self.declares_usage(0x000c_00cd);
         if let Some(device)=id.and_then(|id|self.devices.get_mut(id)) {
             if device.is_touch_report(bytes) { return None; }
-            return Some(device.report(bytes));
+            let mut edges = device.report(bytes);
+            if pause_without_toggle {
+                for key in &mut edges {
+                    if *key == 0xb1 { *key = PAUSE_NO_TOGGLE; }
+                }
+            }
+            return Some(edges);
         }
         if bytes.len()>=5 {
             // A declared device lacking a usable descriptor keeps legacy touch decoding.

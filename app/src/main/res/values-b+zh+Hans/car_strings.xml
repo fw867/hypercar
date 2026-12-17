@@ -179,4 +179,15 @@
     <string name="hud_signal_yellow">黄灯%1$d秒</string>
     <string name="hud_signal_straight">直行%1$s</string>
     <string name="car_turn_and_road">%1$s %2$s</string>
+    <string name="car_voice_assistant">语音助手</string>
+    <string name="car_voice_listening">正在聆听…</string>
+    <string name="car_voice_recognizing">正在识别…</string>
+    <string name="car_voice_thinking">正在思考…</string>
+    <string name="car_voice_speaking">正在播报</string>
+    <string name="car_voice_error">语音助手</string>
+    <string name="car_voice_mic_car">车机麦</string>
+    <string name="car_voice_mic_phone">手机麦</string>
+    <string name="car_voice_listen_hint">请说出指令，如“导航去某地”“下一首”“打电话”…</string>
+    <string name="car_voice_input_label">我说</string>
+    <string name="car_voice_output_label">助手</string>
 </resources>

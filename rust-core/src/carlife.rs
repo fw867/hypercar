@@ -713,6 +713,7 @@ impl CarLifeHub {
             }
             let automatic=config.dialect==CarLifeDialect::SystemAuto;
             let mut selection=protocol_selection::Selection::new(config.dialect);
+            let configured_microphone=config.microphone.clone();
             let mut config=config;
             let mut throttle=DialLogThrottle::new();
             let mut startup_refusals = 0;
@@ -729,6 +730,7 @@ impl CarLifeHub {
             let mut round_number = 0u64;
             loop {
                 config.dialect=selection.current();
+                config.microphone=round_microphone(config.dialect, configured_microphone.as_ref());
                 // Own all seven sockets together. A failed/closed CMD invalidates the whole round.
                 let mut sockets=Vec::new();
                 let mut listener_refused = false;
@@ -885,7 +887,7 @@ impl CarLifeHub {
                 children.abort_all(); while children.join_next().await.is_some() {}
                 stop.retire_reopen_video();
                 queue.lock().clear();
-                if let Some(mic) = config.microphone.as_ref() { mic.request(false); }
+                if let Some(mic) = configured_microphone.as_ref() { mic.request(false); }
                 let _ = events_task.send(CarLifeEvent::NavigationReset);
                 if stop.is_retired() {return;}
                 if let Err(error) = &outcome {
@@ -1230,6 +1232,15 @@ async fn clear_source_for_reopen(events: &mpsc::UnboundedSender<CarLifeEvent>, s
             tokio::time::sleep(cooldown).await;
         } => true,
     }
+}
+
+fn round_microphone(
+    dialect: CarLifeDialect,
+    configured: Option<&Arc<crate::mic_probe::ProbeControl>>,
+) -> Option<Arc<crate::mic_probe::ProbeControl>> {
+    // Plaintext System CarLife (3.0/3.2) always keeps the phone microphone;
+    // only encrypted 4.1 sessions may arm the car microphone and VR lane.
+    (dialect == CarLifeDialect::CarWithEncrypted41).then(|| configured.cloned()).flatten()
 }
 
 /// 单调毫秒时间戳（媒体帧头用；只需相对值）。
@@ -2261,5 +2272,15 @@ mod media_tts_downlink_tests {
             assert!(matches!(rx.recv().await, Some(CarLifeEvent::MediaTransportState { lane, active: false }) if lane == active));
         }
         assert!(matches!(rx.recv().await, Some(CarLifeEvent::ClientLeft { video: false })));
+    }
+
+    #[test]
+    fn round_microphone_only_arms_for_encrypted_41() {
+        let probe = Arc::new(crate::mic_probe::ProbeControl::for_carwith());
+        assert!(round_microphone(CarLifeDialect::CarWithEncrypted41, Some(&probe)).is_some());
+        assert!(round_microphone(CarLifeDialect::CarWithEncrypted41, None).is_none());
+        assert!(round_microphone(CarLifeDialect::SystemPlain30, Some(&probe)).is_none());
+        assert!(round_microphone(CarLifeDialect::SystemPlain32, Some(&probe)).is_none());
+        assert!(round_microphone(CarLifeDialect::SystemAuto, Some(&probe)).is_none());
     }
 }

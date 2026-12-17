@@ -412,12 +412,49 @@ private fun CarHomeContent(
                             }
                         }
                     }
-                    if (!limits.nonMusicLists) DockButton(Icons.Rounded.Settings, carString(R.string.car_settings), Color(0xFF5B5675)) {
-                        MapController.cancelPendingFullscreen()
-                        CarReceiverUi.showDestination(null)
-                        selectProjection(null)
-                        settings = true
-                        apps = false
+                    val voiceMode = io.github.hypercar.settings.SettingsStore.selfVoiceAssistantMode
+                    if (voiceMode == "builtin" || voiceMode == "amap") {
+                        val voiceState by io.github.hypercar.voice.VoiceAssistantController.state.collectAsStateWithLifecycle()
+                        val voiceActive = voiceMode == "builtin" && voiceState.visible
+                        DockAction(onClick = {
+                            if (voiceMode == "amap") {
+                                MapController.wakeAmapVoice(context)
+                            } else {
+                                io.github.hypercar.voice.VoiceAssistantController.triggerFromUi(context)
+                            }
+                        }) { press ->
+                            val visual = press.size(DockIconSize)
+                            Box(
+                                modifier = if (voiceActive) {
+                                    visual.carGlassFrame(13.dp, gloss = true).background(
+                                        Brush.linearGradient(
+                                            listOf(
+                                                CarAccent,
+                                                if (CarDark) Color(0xFF4F46E5) else Color(0xFF2563EB),
+                                            ),
+                                        ),
+                                    )
+                                } else {
+                                    visual.carGlass(13.dp, CarGlass.Control)
+                                },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Mic,
+                                    contentDescription = carString(R.string.car_voice_assistant),
+                                    tint = if (voiceActive) White else CarAccent,
+                                    modifier = Modifier.size(26.dp),
+                                )
+                            }
+                        }
+                    } else if (!limits.nonMusicLists) {
+                        DockButton(Icons.Rounded.Settings, carString(R.string.car_settings), Color(0xFF5B5675)) {
+                            MapController.cancelPendingFullscreen()
+                            CarReceiverUi.showDestination(null)
+                            selectProjection(null)
+                            settings = true
+                            apps = false
+                        }
                     }
                 }
                 Spacer(flexibleSpace)

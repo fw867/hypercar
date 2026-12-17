@@ -61,6 +61,22 @@ class CarMediaKeysTest {
         assertEquals(0xCD, CarMediaKeys.resolve(0xCD, PlaybackState.STATE_PAUSED, PlaybackState.ACTION_PLAY_PAUSE))
     }
 
+    @Test fun noTogglePauseResumesOnlyFromPausedWithPlayAction() {
+        val both = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE
+        assertTrue(CarMediaKeys.playbackKey(CarMediaKeys.PAUSE_NO_TOGGLE))
+        assertEquals(KeyEvent.KEYCODE_MEDIA_PAUSE, CarMediaKeys.keyCode(CarMediaKeys.PAUSE_NO_TOGGLE))
+        assertEquals(0xB0, CarMediaKeys.resolve(CarMediaKeys.PAUSE_NO_TOGGLE, PlaybackState.STATE_PAUSED, PlaybackState.ACTION_PLAY))
+        assertTrue(CarMediaKeys.requestsPlayback(CarMediaKeys.PAUSE_NO_TOGGLE, PlaybackState.STATE_PAUSED))
+        assertTrue(CarMediaKeys.canDeferResume(CarMediaKeys.PAUSE_NO_TOGGLE, PlaybackState.STATE_PAUSED, 500))
+        assertFalse(CarMediaKeys.canDeferResume(CarMediaKeys.PAUSE_NO_TOGGLE, PlaybackState.STATE_PAUSED, 1000))
+        assertEquals(CarMediaKeys.PAUSE_NO_TOGGLE, CarMediaKeys.resolve(CarMediaKeys.PAUSE_NO_TOGGLE, PlaybackState.STATE_PAUSED, PlaybackState.ACTION_PAUSE))
+        for (state in listOf(null, PlaybackState.STATE_PLAYING, PlaybackState.STATE_STOPPED, PlaybackState.STATE_BUFFERING, PlaybackState.STATE_NONE)) {
+            assertEquals(CarMediaKeys.PAUSE_NO_TOGGLE, CarMediaKeys.resolve(CarMediaKeys.PAUSE_NO_TOGGLE, state, both))
+            assertFalse(CarMediaKeys.requestsPlayback(CarMediaKeys.PAUSE_NO_TOGGLE, state))
+            assertFalse(CarMediaKeys.canDeferResume(CarMediaKeys.PAUSE_NO_TOGGLE, state, 0))
+        }
+    }
+
     @Test fun discreteCommandsAreNeverInvertedAndToggleDispatchesOnce() {
         for (state in listOf(null, PlaybackState.STATE_PLAYING, PlaybackState.STATE_PAUSED)) {
             for (usage in listOf(0xB0, 0xB1, 0xB9, 0xB7, 0xB5, 0xB6))

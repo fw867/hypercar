@@ -179,4 +179,15 @@
     <string name="hud_signal_yellow">Yellow %1$ds</string>
     <string name="hud_signal_straight">Straight %1$s</string>
     <string name="car_turn_and_road">%1$s %2$s</string>
+    <string name="car_voice_assistant">Voice</string>
+    <string name="car_voice_listening">Listening…</string>
+    <string name="car_voice_recognizing">Recognizing…</string>
+    <string name="car_voice_thinking">Thinking…</string>
+    <string name="car_voice_speaking">Speaking</string>
+    <string name="car_voice_error">Voice Assistant</string>
+    <string name="car_voice_mic_car">Car Mic</string>
+    <string name="car_voice_mic_phone">Phone Mic</string>
+    <string name="car_voice_listen_hint">Say a command, e.g. navigate, next track, or call…</string>
+    <string name="car_voice_input_label">You</string>
+    <string name="car_voice_output_label">Assistant</string>
 </resources>

@@ -164,6 +164,152 @@ object MapController {
         finishExitRequest(expectedHome, request)
     }
 
+    /** Launch or stop navigation from the built-in CarUI voice assistant on the map virtual display. */
+    suspend fun navigateFromVoice(
+        context: Context,
+        destination: String? = null,
+        homeOrWork: String? = null,
+        stop: Boolean = false,
+    ): Boolean {
+        val appCtx = context.applicationContext
+        val provider = MapApps.selected(appCtx) ?: return false
+        if (stop) {
+            if (provider == MapProvider.AMAP) {
+                runCatching {
+                    appCtx.sendBroadcast(android.content.Intent("AUTONAVI_STANDARD_BROADCAST_RECV").apply {
+                        setPackage(provider.packageName)
+                        putExtra("KEY_TYPE", 10010)
+                    })
+                }
+            }
+            requestExit()
+            return true
+        }
+        val query = destination?.trim().orEmpty()
+        val targetDisplayId = mapDisplayId.takeIf { it > 0 } ?: MapPreview.currentDisplayId.takeIf { it > 0 } ?: -1
+        val uri = buildNavigationUri(provider, query, homeOrWork) ?: return false
+        val launched = if (targetDisplayId > 0 && io.github.hypercar.shizuku.ShizukuTools.isReady) {
+            val cmd = if (provider == MapProvider.AMAP) {
+                val ucarUri = uri.replaceFirst("androidamap://", "amapuriucar://")
+                "am start --display $targetDisplayId -a com.ucar.intent.action.UCAR " +
+                    "-c com.ucar.intent.category.UCAR " +
+                    "-n ${provider.packageName}/com.autonavi.map.activity.UcarSplashActivity " +
+                    "--ez isUcarMode true --ei screenMode 1 --ei displayId $targetDisplayId " +
+                    "--ez isUCarNaviUseVerticalScreenLayout false " +
+                    "-d ${io.github.hypercar.shizuku.shellQuote(ucarUri)}"
+            } else {
+                "am start --display $targetDisplayId -a android.intent.action.VIEW " +
+                    "-p ${provider.packageName} -d ${io.github.hypercar.shizuku.shellQuote(uri)}"
+            }
+            runCatching { io.github.hypercar.shizuku.ShizukuTools.exec(cmd).ok }.getOrDefault(false)
+        } else false
+        val ok = launched || runCatching {
+            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(uri)).apply {
+                setPackage(provider.packageName)
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appCtx.startActivity(intent)
+            true
+        }.getOrDefault(false)
+        if (ok) {
+            HyperCarRepo.log("CARUI-VOICE: 导航已触发 provider=${provider.id} display=$targetDisplayId dest=${query.ifBlank { homeOrWork ?: "" }}")
+            requestEnter()
+        }
+        return ok
+    }
+
+    @Volatile private var cachedAmapVoiceButton: Triple<Int, Int, Pair<Int, Int>>? = null
+
+    /** Directly wake AMap's built-in voice assistant (小德) by tapping its voice button on the map virtual display. */
+    fun wakeAmapVoice(context: Context) {
+        val wasFullscreen = mapActive
+        requestEnter()
+        scope.launch {
+            if (!wasFullscreen) kotlinx.coroutines.delay(450)
+            val targetDisplayId = mapDisplayId.takeIf { it > 0 } ?: MapPreview.currentDisplayId.takeIf { it > 0 } ?: -1
+            if (targetDisplayId <= 0 || !io.github.hypercar.shizuku.ShizukuTools.isReady) {
+                HyperCarRepo.log("CARUI-VOICE: 唤醒小德失败 display=$targetDisplayId shizukuReady=${io.github.hypercar.shizuku.ShizukuTools.isReady}")
+                return@launch
+            }
+            val cached = cachedAmapVoiceButton?.takeIf { it.first == W && it.second == H }?.third
+            val point = cached ?: findAmapVoiceButtonViaUiDump()?.also {
+                cachedAmapVoiceButton = Triple(W, H, it)
+            }
+            if (point != null) {
+                val (cx, cy) = point
+                val tapRes = SpikeShell.tap(targetDisplayId, cx, cy)
+                val ok = !tapRes.startsWith("ERR")
+                if (!ok) {
+                    runCatching { io.github.hypercar.shizuku.ShizukuTools.exec("input -d $targetDisplayId tap $cx $cy") }
+                }
+                HyperCarRepo.log("CARUI-VOICE: 唤醒高德小德语音 display=$targetDisplayId tap=($cx,$cy) cached=${cached != null} res=$tapRes")
+            } else {
+                HyperCarRepo.log("CARUI-VOICE: 未在高德地图页面找到小德语音图标 display=$targetDisplayId")
+            }
+        }
+    }
+
+    private suspend fun findAmapVoiceButtonViaUiDump(): Pair<Int, Int>? {
+        val dumpPath = "/data/local/tmp/hc_amap_voice.xml"
+        val res = runCatching {
+            io.github.hypercar.shizuku.ShizukuTools.exec(
+                "uiautomator dump $dumpPath >/dev/null 2>&1 && cat $dumpPath && rm -f $dumpPath",
+                timeoutMs = 5_000,
+            )
+        }.getOrNull() ?: return null
+        val xml = res.out
+        if (xml.isBlank()) return null
+        return parseAmapVoiceButtonCenter(xml)
+    }
+
+    internal fun parseAmapVoiceButtonCenter(xml: String): Pair<Int, Int>? {
+        val nodeRegex = Regex("<node\\s+[^>]+>")
+        val boundsRegex = Regex("""bounds="\[(\d+),(\d+)]\[(\d+),(\d+)]"""")
+        var fallback: Pair<Int, Int>? = null
+        for (match in nodeRegex.findAll(xml)) {
+            val tag = match.value
+            if (!tag.contains("""package="com.autonavi.minimap"""")) continue
+            val isPrimary = tag.contains("语音对话")
+            val isFallback = tag.contains("语音输入")
+            if (!isPrimary && !isFallback) continue
+            val b = boundsRegex.find(tag) ?: continue
+            val x1 = b.groupValues[1].toIntOrNull() ?: continue
+            val y1 = b.groupValues[2].toIntOrNull() ?: continue
+            val x2 = b.groupValues[3].toIntOrNull() ?: continue
+            val y2 = b.groupValues[4].toIntOrNull() ?: continue
+            val center = ((x1 + x2) / 2) to ((y1 + y2) / 2)
+            if (isPrimary) return center
+            if (fallback == null) fallback = center
+        }
+        return fallback
+    }
+
+    internal fun buildNavigationUri(provider: MapProvider, destination: String, homeOrWork: String?): String? {
+        if (homeOrWork != null) {
+            return when (provider) {
+                MapProvider.AMAP -> {
+                    val dest = if (homeOrWork == "home") "home" else "corp"
+                    "androidamap://navi?sourceApplication=hypercar&poiname=${android.net.Uri.encode(if (dest == "home") "家" else "公司")}&dev=0&style=2"
+                }
+                MapProvider.BAIDU -> {
+                    val label = if (homeOrWork == "home") "家" else "公司"
+                    "baidumap://map/navi?query=${android.net.Uri.encode(label)}&src=hypercar"
+                }
+                MapProvider.GOOGLE -> {
+                    val label = if (homeOrWork == "home") "home" else "work"
+                    "google.navigation:q=${android.net.Uri.encode(label)}"
+                }
+            }
+        }
+        if (destination.isBlank()) return null
+        val encoded = android.net.Uri.encode(destination)
+        return when (provider) {
+            MapProvider.AMAP -> "androidamap://keywordNavi?sourceApplication=hypercar&keyword=$encoded&style=2"
+            MapProvider.BAIDU -> "baidumap://map/navi?query=$encoded&src=hypercar"
+            MapProvider.GOOGLE -> "google.navigation:q=$encoded"
+        }
+    }
+
     private fun finishExitRequest(expectedHome: SpikeCaster, request: PageRequest) {
         scope.launch {
             transitions.withLock {

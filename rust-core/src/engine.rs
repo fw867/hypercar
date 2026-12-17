@@ -51,6 +51,7 @@ pub enum SourceEvent {
     RequestViewArea(crate::display_layout::ViewRequest),
     OfferFocus(crate::receiver_ui::FocusOffer),
     CancelSelfAsr(u64),
+    ToggleSelfVoice,
     RequestAudioOwnership(PlaybackIntent, std::time::Instant),
     PhoneMediaPlayback { playing: bool, at: std::time::Instant },
     PhoneMediaBoundary { at: std::time::Instant },
@@ -217,6 +218,10 @@ pub struct EngineConfig {
 impl EngineConfig {
     fn m2pro_headset_candidate(&self) -> bool {
         self.m2pro_bluetooth_handoff && self.carlife_source && !self.system_carlife_source && !self.enable_audio
+    }
+
+    pub(crate) fn carlife_microphone_enabled(&self) -> bool {
+        self.enable_audio && self.carlife_source && self.carwith_microphone
     }
 
     pub(crate) fn carwith_fps(&self) -> u32 {
@@ -528,6 +533,7 @@ pub async fn run_engine(
                             } else if voice.receive(event,clock.elapsed().as_millis() as u64) {
                                 crate::emit_hid_log(&format!("VOICE-KEY: action=Start source={}",if voice_probe.is_some() {"car-microphone-probe"} else if carwith_voice {"CarWith"} else {"phone-assistant"}));
                                 if let Some(probe) = voice_probe.as_ref() {
+                                    voice_auxiliary_input.mark_user_intent();
                                     probe.toggle();
                                 } else if carwith_voice {
                                     if let Some(hub)=input_hub.as_ref(){voice_auxiliary_input.mark_user_intent();hub.voice_start();}
@@ -570,6 +576,12 @@ pub async fn run_engine(
                         }
                         Some(SourceEvent::CancelSelfAsr(id)) => {
                             if let Some(mic)=&microphone_cancel {mic.cancel_asr(id);}
+                        }
+                        Some(SourceEvent::ToggleSelfVoice) => {
+                            if let Some(mic)=&microphone_cancel {
+                                playback_input.mark_user_intent();
+                                mic.toggle();
+                            }
                         }
                         Some(SourceEvent::RequestHostUi) => { let _ = host_ui_tx.try_send(()); }
                         Some(SourceEvent::OfferFocus(offer)) => { let _ = focus_tx.try_send(offer); }
@@ -4365,6 +4377,18 @@ mod main_audio_command_tests {
         assert_eq!(input.push(Kind::Navigation,48000,2,&[0;4]),Route::Drop);
         assert!(stats.lock().playing,"independent signal still contributes to activity diagnostics");
         worker.abort();let _=worker.await;
+    }
+    #[test]
+    fn carlife_microphone_config_gates_audio_and_source() {
+        let parse = |extra: &str| {
+            let json = format!(r#"{{"device_id":"AA:BB:CC:DD:EE:FF","car_ip":"127.0.0.1","airplay_port":7000,"width":1280,"height":720,"fps":30,"identity_path":"id",{extra}}}"#);
+            EngineConfig::from_json(&json).unwrap()
+        };
+        assert!(parse(r#""carlife_source":true,"carwith_microphone":true"#).carlife_microphone_enabled());
+        assert!(parse(r#""carlife_source":true,"system_carlife_source":true,"carwith_microphone":true"#).carlife_microphone_enabled());
+        assert!(!parse(r#""carlife_source":true,"system_carlife_source":true"#).carlife_microphone_enabled());
+        assert!(!parse(r#""carlife_source":true,"system_carlife_source":true,"carwith_microphone":true,"enable_audio":false"#).carlife_microphone_enabled());
+        assert!(!parse(r#""carlife_source":false,"system_carlife_source":true,"carwith_microphone":true"#).carlife_microphone_enabled());
     }
     #[test]
     fn final_teardown_keeps_screen_and_main_entries_and_deduplicates_aux_types() {
