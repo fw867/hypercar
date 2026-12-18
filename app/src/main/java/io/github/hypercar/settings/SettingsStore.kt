@@ -59,6 +59,7 @@ object SettingsStore {
     private const val KEY_TARGET_MAC = "target_car_mac"
     private const val KEY_TARGET_NAME = "target_car_name"
     private const val KEY_AUTO_CONNECT = "auto_connect_on_bt"
+    private const val KEY_WAKE_PHONE_ON_CARPLAY = "wake_phone_on_carplay_connect"
     private const val KEY_COMPATIBILITY_CAFF = "compatibility_caff."
     private const val KEY_MANUAL_BT_MAC = "manual_bt_mac"
     private const val KEY_MANUAL_BT_MAC_EXPLICIT = "manual_bt_mac_explicit"
@@ -149,6 +150,10 @@ object SettingsStore {
     var autoConnect: Boolean
         get() = p().getBoolean(KEY_AUTO_CONNECT, true)
         set(v) = p().edit().putBoolean(KEY_AUTO_CONNECT, v).apply()
+
+    var wakePhoneOnCarPlayConnect: Boolean
+        get() = p().getBoolean(KEY_WAKE_PHONE_ON_CARPLAY, false)
+        set(v) = p().edit().putBoolean(KEY_WAKE_PHONE_ON_CARPLAY, v).apply()
 
     internal fun compatibilityCaffEnabled(mac: String?): Boolean =
         io.github.hypercar.session.PairingEvidence.receiverKey(mac)?.let {

@@ -222,6 +222,7 @@ object HyperCarRepo {
 
     private val videoCapabilityGeneration = java.util.concurrent.atomic.AtomicLong()
     private val engineCallbacks = EngineCallbackGate()
+    private val screenWake = CarPlayScreenWake.forPhone(::appContext, ::log)
     internal val projectionOwner = engineCallbacks.projectionOwner
     internal fun requestPlaybackAudio(owner: Long) = engineCallbacks.requestPlayback(owner) {
         sessionLive.get() && RustCoreBridge.nativeRequestAudioOwnership()
@@ -7350,6 +7351,9 @@ object HyperCarRepo {
                     }
                     activation?.connected()
                     engineCallbacks.setProjection(callbackOwner, true)
+                    if (engineCallbacks.projectionOwner.value == callbackOwner) {
+                        screenWake.onConnected(callbackOwner, SettingsStore.wakePhoneOnCarPlayConnect)
+                    }
                     sessionIdentity?.let { ensurePairingIdentity(it) }
                     val diagnosticId = connectionAttemptId
                     if (engineCallbacks.projectionOwner.value == callbackOwner && currentProjectionAudioDiagnosticScope() == null) {
