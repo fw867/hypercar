@@ -286,7 +286,6 @@ pub struct ScreenSender {
     /** 当前源参数集（配置变化和分包缓存；codec切换时清空）。 */
     last_sps: Option<Vec<u8>>,
     last_pps: Option<Vec<u8>>,
-    pub(crate) repeat_h264_parameter_sets: bool,
     /** 首帧 NAL 类型只打印一次（诊断 H.264/H.265）。 */
     logged_first_frame: bool,
     codec: VideoCodec,
@@ -350,7 +349,6 @@ impl ScreenSender {
             viewport_revision: 0,
             last_sps: None,
             last_pps: None,
-            repeat_h264_parameter_sets: false,
             logged_first_frame: false,
             codec: VideoCodec::H264,
             hevc_allowed: false,
@@ -865,7 +863,7 @@ impl ScreenSender {
 
     /// 发送一帧视频。输入 AnnexB（可能粘连 SPS/PPS/IDR/P 多 NAL）：
     ///  - 检测到 SPS/PPS 且与上次不同时，先发 VideoConfig(avcC)；
-    ///  - 通常帧内省略 SPS/PPS，无线盒子的 IDR 额外带一组与 avcC 一致的参数；
+    ///  - 帧内省略 SPS/PPS（避免无线盒子固件仅检查首 NAL == 5 时漏判 IDR）；
     ///  - 将 NAL 打成一帧（4 字节 BE 长度前缀序列）按加密形态密封后
     ///    作 VideoFrame；`pts_us` 为毫秒时间戳 * 1000，换算 NTP 32.32 写进 params[0]。
     ///
@@ -1031,7 +1029,7 @@ impl ScreenSender {
         }
         // A replacement SPS or PPS invalidates the entire saved pair. Wait for a
         // complete valid pair instead of replaying stale avcC on a partial update.
-        if (self.replay_config || self.m2pro_preview.is_some() || self.repeat_h264_parameter_sets) &&
+        if (self.replay_config || self.m2pro_preview.is_some()) &&
             (sps.is_some_and(|s| self.last_sps.as_deref() != Some(s))
             || pps.is_some_and(|p| self.last_pps.as_deref() != Some(p))) {
             self.m2pro_preview = None;
@@ -1086,29 +1084,14 @@ impl ScreenSender {
             self.video_log(format_args!("first IDR ready pts={pts_us}us clock={}us", crate::timing::monotonic_nanos() / 1000));
         }
 
-        // #340: repeat only the pair sent in VideoConfig, including on a bare IDR.
-        // Skip source copies below and keep any leading access unit delimiter first.
-        let mut pair = if self.repeat_h264_parameter_sets && self.codec == VideoCodec::H264 && is_idr {
-            self.last_sps.as_deref().zip(self.last_pps.as_deref())
-        } else { None };
-        let pair_bytes = pair.map_or(0, |(s, p)| 8 + s.len() + p.len());
-        let mut plain = Vec::with_capacity(annexb.len() + pair_bytes);
-        let mut append_nal = |nal: &[u8]| {
-            plain.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-            plain.extend_from_slice(nal);
-        };
+        let mut plain = Vec::with_capacity(annexb.len());
         for &nal in &nals {
             let kind = self.source_nal_type(nal);
             if match self.codec {VideoCodec::H264=>matches!(kind,7|8),VideoCodec::Hevc=>matches!(kind,32..=34|39|40)} {
                 continue;
             }
-            if kind != 9 {
-                if let Some((sps, pps)) = pair.take() {
-                    append_nal(sps);
-                    append_nal(pps);
-                }
-            }
-            append_nal(nal);
+            plain.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            plain.extend_from_slice(nal);
         }
         if plain.is_empty() {
             return Ok(true);
@@ -1206,9 +1189,6 @@ impl ScreenSender {
                 self.instrument_idr_gap_ms = self.last_instrument_idr.replace(now).map(|last| (now - last).as_millis());
             }
             if self.written_idrs == 1 || resuming {
-                if pair_bytes != 0 {
-                    self.video_log(format_args!("WIRELESS-BOX: type=110 H264 IDR in_band_sps_pps={pair_bytes}B pts=monotonic"));
-                }
                 self.video_log(format_args!("IDR TCP written pts={pts_us}us frame={} wire={}B origin={}; receiver decode/display unconfirmed", self.frames, wire.len(), origin.as_str()));
             }
         }
@@ -1445,14 +1425,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wireless_box_only_repeats_avcc_pair_inside_main_h264_idrs() {
-        // #340: same 8241-byte source AU, 32-byte avcC and 29 bytes of framed SPS/PPS.
+    async fn wireless_box_main_h264_idrs_omit_in_band_sps_pps_so_first_nal_is_idr() {
+        // #367: same 8241-byte source AU and 32-byte avcC. CarPlayBox CarLifeProxy checks
+        // data[4] & 0x1F == 5 on OP_FRAME to trigger EVENT_ARIPLAY_SWITCH_DISPLAY and touch.
         let sps = [0x67,0x42,0x80,0x1f,0xda,1,0,0x13,0x68,0x40,0,0,0xfa,0x40,0,0x3a,0x98,0x21];
         let pps = [0x68,0xce,0x3c];
-        let pair = [&[0,0,0,18][..], &sps, &[0,0,0,3], &pps].concat();
         let mut source = [&[0,0,0,1][..], &sps, &[0,0,0,1], &pps, &[0,0,0,1,0x65]].concat();
         source.resize(8241, 0xaa);
-        for (profile, wire_len) in [("bmw_id9", 8356), ("wireless_carplay_box", 8385)] {
+        for profile in ["bmw_id9", "wireless_carplay_box"] {
             let mut f = crate::screen_resource::tests::Fixture::new(crate::modes::Modes::initial()).await;
             let (mut sender, mut peer, key) = open_main_screen(&mut f, profile).await;
             sender.send_video_annexb(&source, 1_500_000).await.unwrap();
@@ -1461,42 +1441,37 @@ mod tests {
             assert_eq!(config, [&[1,0x42,0x80,0x1f,255,225,0,18][..], &sps, &[1,0,3], &pps].concat());
             let (header, body) = record(&mut peer, OP_FRAME).await;
             assert_eq!(u64::from_le_bytes(header[8..16].try_into().unwrap()), 0x1_8000_0000);
-            assert_eq!(header.len() + body.len(), wire_len, "{profile}");
+            assert_eq!(header.len() + body.len(), 8356, "{profile}");
             let plain = crate::crypto::chacha_open(&key, &nonce64(0), &body, &header).unwrap();
-            let prefix = if profile == "wireless_carplay_box" { pair.as_slice() } else { &[] };
-            assert_eq!(&plain[..prefix.len()], prefix);
-            assert_eq!(&plain[prefix.len()..prefix.len()+5], &[0,0,0x20,0x10,0x65]);
+            assert_eq!(&plain[..5], &[0,0,0x20,0x10,0x65], "{profile} OP_FRAME must start directly with IDR NAL");
 
-            // No extra VideoConfig, no parameter sets on deltas. A bare IDR reuses this stream's pair.
-            for (nonce, kind, expected) in [(1, 0x41, &[][..]), (2, 0x65, prefix)] {
+            // No extra VideoConfig and no in-band SPS/PPS on deltas or subsequent IDRs.
+            for (nonce, kind) in [(1, 0x41), (2, 0x65)] {
                 sender.send_video_annexb(&[0,0,1,kind,9], 1_500_000 + nonce * 33_333).await.unwrap();
                 let (header, body) = record(&mut peer, OP_FRAME).await;
                 assert_eq!(crate::crypto::chacha_open(&key, &nonce64(nonce), &body, &header).unwrap(),
-                    [expected, &[0,0,0,2,kind,9]].concat());
+                    vec![0,0,0,2,kind,9]);
             }
         }
     }
 
     #[tokio::test]
-    async fn wireless_box_idr_never_mixes_old_parameters_with_a_changed_source() {
+    async fn wireless_box_parameter_change_emits_new_avcc_without_in_band_sps_pps() {
         let mut f = crate::screen_resource::tests::Fixture::new(crate::modes::Modes::initial()).await;
         let (mut sender, mut peer, key) = open_main_screen(&mut f, "wireless_carplay_box").await;
         sender.send_video_annexb(&[0,0,1,0x67,0x42,0,31, 0,0,1,0x68,1, 0,0,1,0x65,2], 1000).await.unwrap();
         record(&mut peer, OP_CONFIG).await;
-        record(&mut peer, OP_FRAME).await;
-        sender.send_video_annexb(&[0,0,1,0x67,0x42,0,32, 0,0,1,0x65,3], 2000).await.unwrap();
-        sender.send_video_annexb(&[0,0,1,0x65,4], 3000).await.unwrap();
-        assert_eq!(sender.frames_sent(), 1);
+        let (header, body) = record(&mut peer, OP_FRAME).await;
+        assert_eq!(crate::crypto::chacha_open(&key, &nonce64(0), &body, &header).unwrap(), [0,0,0,2,0x65,2]);
 
-        // Keep the access unit delimiter first, one pair before SEI, and both slices in order.
-        sender.send_video_annexb(&[0,0,1,9,16, 0,0,1,0x67,0x42,0,32, 0,0,1,0x68,5,
-            0,0,1,6,6, 0,0,1,0x65,7, 0,0,1,0x65,8], 4000).await.unwrap();
+        // Changed SPS/PPS updates OP_CONFIG and keeps OP_FRAME free of in-band parameter sets.
+        sender.send_video_annexb(&[0,0,1,0x67,0x42,0,32, 0,0,1,0x68,5,
+            0,0,1,0x65,7, 0,0,1,0x65,8], 4000).await.unwrap();
         let (_, config) = record(&mut peer, OP_CONFIG).await;
         assert_eq!(config, [1,0x42,0,32,255,225,0,4,0x67,0x42,0,32,1,0,2,0x68,5]);
         let (header, body) = record(&mut peer, OP_FRAME).await;
         assert_eq!(crate::crypto::chacha_open(&key, &nonce64(1), &body, &header).unwrap(),
-            [0,0,0,2,9,16, 0,0,0,4,0x67,0x42,0,32, 0,0,0,2,0x68,5,
-             0,0,0,2,6,6, 0,0,0,2,0x65,7, 0,0,0,2,0x65,8]);
+            [0,0,0,2,0x65,7, 0,0,0,2,0x65,8]);
         sender.reset_source();
         sender.send_video_annexb(&[0,0,1,0x65,9], 5000).await.unwrap();
         assert_eq!(sender.frames_sent(), 2);

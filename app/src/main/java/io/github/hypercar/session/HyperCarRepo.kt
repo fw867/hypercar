@@ -9014,6 +9014,28 @@ object HyperCarRepo {
         }
     }
 
+    internal fun formatExportLogText(
+        stamp: String,
+        appVersion: String,
+        systemSummary: String,
+        logs: List<String>,
+        report: List<String> = emptyList(),
+        previousMedia: List<String> = emptyList(),
+        certificates: List<MfiCertificateExports.Sample> = emptyList(),
+    ): String = buildString {
+        appendLine("# HyperCar 调试日志  导出于 $stamp")
+        appendLine("# 应用 $appVersion")
+        appendLine("# 设备 $systemSummary")
+        appendLine("# 说明：以下时间戳为本机时间；保留的落盘日志（含上一份轮转，读取失败时回退当前日志）共 ${logs.size} 行")
+        appendLine("# 连接摘要：CONTROL_READY=控制就绪；VIDEO_WRITING=已有视频写出；均不代表车机已进入桌面或实际出声")
+        appendLine("# ACTIVATION-GAP/PIPELINE.activation_gaps 分别核对邀请、iAP2、资源、主屏及媒体；Wi-Fi iAP2 未就绪是独立观察，不强制套用所有接收端")
+        report.forEach { appendLine("# $it") }
+        previousMedia.forEach { appendLine("# SAVED_MEDIA $it") }
+        appendLine()
+        logs.forEach { appendLine(it) }
+        certificates.forEach { it.appendTo(this) }
+    }
+
     /** 写 `Download/HyperCar/hypercar-log-<时间戳>.txt`；Android 10+ 走 MediaStore 免权限。 */
     private fun writeDownloadsFile(logs: List<String>, report: List<String>, previousMedia: List<String>,
                                    certificates: List<MfiCertificateExports.Sample>): Result<String> = runCatching {
@@ -9021,19 +9043,15 @@ object HyperCarRepo {
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
             .format(java.util.Date())
         val name = "hypercar-log-$stamp.txt"
-        val text = buildString {
-            appendLine("# HyperCar 调试日志  导出于 $stamp")
-            appendLine("# 应用 ${DeviceInfo.appVersion(ctx)}")
-            appendLine("# 设备 ${DeviceInfo.systemSummary()}")
-            appendLine("# 说明：以下时间戳为本机时间；保留的落盘日志（含上一份轮转，读取失败时回退当前日志）共 ${logs.size} 行")
-            appendLine("# 连接摘要：CONTROL_READY=控制就绪；VIDEO_WRITING=已有视频写出；均不代表车机已进入桌面或实际出声")
-            appendLine("# ACTIVATION-GAP/PIPELINE.activation_gaps 分别核对邀请、iAP2、资源、主屏及媒体；Wi-Fi iAP2 未就绪是独立观察，不强制套用所有接收端")
-            report.forEach { appendLine("# $it") }
-            previousMedia.forEach { appendLine("# SAVED_MEDIA $it") }
-            appendLine()
-            logs.forEach { appendLine(it) }
-            certificates.forEach { it.appendTo(this) }
-        }
+        val text = formatExportLogText(
+            stamp = stamp,
+            appVersion = DeviceInfo.appVersion(ctx),
+            systemSummary = DeviceInfo.systemSummary(),
+            logs = logs,
+            report = report,
+            previousMedia = previousMedia,
+            certificates = certificates,
+        )
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             val values = android.content.ContentValues().apply {
                 put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)

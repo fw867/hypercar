@@ -368,42 +368,20 @@ object VoiceAssistantController {
 
         turnJob?.cancel()
         turnJob = scope.launch {
-            try {
-                val rms = RmsEndpointDetector.computeRms(samples16k)
-                val durationMs = samples16k.size * 1000L / SAMPLE_RATE
-                HyperCarRepo.log("VOICE-ASR: start durationMs=$durationMs rms=${"%.4f".format(rms)}")
-                _state.value = _state.value.copy(stage = VoiceStage.RECOGNIZING, level = 0f, error = "")
-                val asrResult = runAsr(context, samples16k)
-                if (!isCurrent()) return@launch
-                val transcript = asrResult.getOrElse { err ->
-                    HyperCarRepo.log("VOICE-ASR: 失败 ${err.message}")
-                    showErrorAndDismiss(err.message ?: "语音识别失败")
-                    return@launch
-                }.trim()
-                if (transcript.isBlank()) {
-                    showErrorAndDismiss("未识别到语音内容")
-                    return@launch
-                }
-                HyperCarRepo.log("VOICE-ASR: text=$transcript")
-                _state.value = _state.value.copy(transcript = transcript)
-
-                // 1. Local intent router first
-                val localIntent = CarVoiceIntentRouter.parse(transcript)
-                var resolvedIntent: CarVoiceIntent? = localIntent.takeIf { it !is CarVoiceIntent.Unknown }
-                val spokenReply = if (localIntent !is CarVoiceIntent.Unknown) {
-                    val res = CarVoiceActionExecutor.execute(context, localIntent)
-                    HyperCarRepo.log("VOICE-INTENT: local=${localIntent.javaClass.simpleName} handled=${res.handled}")
-                    res.spokenReply
-                } else {
-                    // 2. Optional cloud LLM fallback
+            executeUtteranceTurn(
+                samples16k = samples16k,
+                isCurrent = ::isCurrent,
+                transcribe = { runAsr(context, it) },
+                executeIntent = { CarVoiceActionExecutor.execute(context, it) },
+                askLlm = { transcript ->
                     val llmBase = SettingsStore.voiceLlmBaseUrl.trim()
                     val llmKey = SettingsStore.voiceLlmApiKey.trim()
                     val llmModel = SettingsStore.voiceLlmModel.trim()
-                    val isLocalEndpoint = llmBase.contains("localhost") || llmBase.contains("127.0.0.1") ||
-                        llmBase.contains("192.168.") || llmBase.contains("10.")
-                    if (llmBase.isNotBlank() && llmModel.isNotBlank() && (llmKey.isNotBlank() || isLocalEndpoint)) {
+                    if (llmBase.isNotBlank() && llmModel.isNotBlank() &&
+                        (llmKey.isNotBlank() || OpenAiChatClient.isLocalEndpoint(llmBase))
+                    ) {
                         _state.value = _state.value.copy(stage = VoiceStage.THINKING)
-                        val llmResult = runCatching {
+                        runCatching {
                             OpenAiChatClient.ask(
                                 baseUrl = llmBase,
                                 apiKey = llmKey,
@@ -411,54 +389,134 @@ object VoiceAssistantController {
                                 userText = transcript,
                             )
                         }
-                        if (!isCurrent()) return@launch
-                        when (val reply = llmResult.getOrNull()) {
-                            is LlmVoiceReply.Action -> {
-                                resolvedIntent = reply.intent
-                                val res = CarVoiceActionExecutor.execute(context, reply.intent)
-                                reply.speakText?.takeIf { it.isNotBlank() } ?: res.spokenReply
-                            }
-                            is LlmVoiceReply.Speak -> reply.text
-                            null -> {
-                                val err = llmResult.exceptionOrNull()?.message ?: "大模型请求失败"
-                                HyperCarRepo.log("VOICE-LLM: 失败 $err")
-                                "网络请求失败，请检查模型配置"
-                            }
-                        }
                     } else {
-                        "我没听懂，可以说导航去某地、播放音乐或打电话"
+                        null
                     }
-                }
-
-                if (!isCurrent()) return@launch
-                val shouldResumeMusic = resolvedIntent !is CarVoiceIntent.MusicPause &&
-                    resolvedIntent !is CarVoiceIntent.MusicPlay &&
-                    resolvedIntent !is CarVoiceIntent.MusicSearch &&
-                    resolvedIntent !is CarVoiceIntent.CallContact &&
-                    resolvedIntent !is CarVoiceIntent.CallNumber &&
-                    resolvedIntent !is CarVoiceIntent.AnswerCall
-                if (spokenReply.isBlank()) {
-                    releaseVoiceAudioFocus(resumeMusic = shouldResumeMusic)
-                    scheduleDismiss(1_500L)
-                    return@launch
-                }
-
-                _state.value = _state.value.copy(stage = VoiceStage.SPEAKING, reply = spokenReply)
-                val ttsPcm = runTts(context, spokenReply)
-                if (!isCurrent()) return@launch
-                if (ttsPcm != null && owner != 0L) {
-                    VoiceAudioOutput.play(owner, ttsPcm) { isActive && isCurrent() }
-                }
-                if (isCurrent()) {
-                    releaseVoiceAudioFocus(resumeMusic = shouldResumeMusic)
-                    scheduleDismiss(2_200L)
-                }
-            } catch (e: Throwable) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                HyperCarRepo.log("VOICE: 处理异常 ${e.javaClass.simpleName}: ${e.message}")
-                if (isCurrent()) showErrorAndDismiss(e.message ?: "语音助手异常")
-            }
+                },
+                synthesizeTts = { runTts(context, it) },
+                playTts = { pcm ->
+                    if (owner != 0L) {
+                        VoiceAudioOutput.play(owner, pcm) { isActive && isCurrent() }
+                    }
+                },
+                releaseFocus = { resumeMusic -> releaseVoiceAudioFocus(resumeMusic = resumeMusic) },
+                scheduleDismiss = ::scheduleDismiss,
+                showError = ::showErrorAndDismiss,
+                log = HyperCarRepo::log,
+            )
         }
+    }
+
+    internal suspend fun executeUtteranceTurn(
+        samples16k: ShortArray,
+        isCurrent: () -> Boolean,
+        transcribe: suspend (ShortArray) -> Result<String>,
+        executeIntent: suspend (CarVoiceIntent) -> VoiceActionResult,
+        askLlm: suspend (String) -> Result<LlmVoiceReply>?,
+        synthesizeTts: suspend (String) -> VoicePcm?,
+        playTts: suspend (VoicePcm) -> Unit,
+        releaseFocus: (resumeMusic: Boolean) -> Unit,
+        scheduleDismiss: (Long) -> Unit,
+        showError: (String) -> Unit,
+        log: (String) -> Unit = HyperCarRepo::log,
+    ) {
+        try {
+            val rms = RmsEndpointDetector.computeRms(samples16k)
+            val durationMs = samples16k.size * 1000L / SAMPLE_RATE
+            log("VOICE-ASR: start durationMs=$durationMs rms=${"%.4f".format(java.util.Locale.US, rms)}")
+            _state.value = _state.value.copy(stage = VoiceStage.RECOGNIZING, level = 0f, error = "")
+            val asrStartedAt = System.nanoTime()
+            val asrResult = transcribe(samples16k)
+            val asrElapsedMs = ((System.nanoTime() - asrStartedAt) / 1_000_000L).coerceAtLeast(0L)
+            if (!isCurrent()) return
+            val transcript = asrResult.getOrElse { err ->
+                log("VOICE-ASR: 失败 ${describeVoiceErrorForLog(err, asrElapsedMs)}")
+                showError(userFacingVoiceError(err, "语音识别失败"))
+                return
+            }.trim()
+            if (transcript.isBlank()) {
+                log("VOICE-ASR: empty elapsedMs=$asrElapsedMs")
+                showError("未识别到语音内容")
+                return
+            }
+            log("VOICE-ASR: ok elapsedMs=$asrElapsedMs")
+            _state.value = _state.value.copy(transcript = transcript)
+
+            // 1. Local intent router first
+            val localIntent = CarVoiceIntentRouter.parse(transcript)
+            var resolvedIntent: CarVoiceIntent? = localIntent.takeIf { it !is CarVoiceIntent.Unknown }
+            val spokenReply = if (localIntent !is CarVoiceIntent.Unknown) {
+                val res = executeIntent(localIntent)
+                log("VOICE-INTENT: local=${localIntent.javaClass.simpleName} handled=${res.handled}")
+                res.spokenReply
+            } else {
+                // 2. Optional cloud LLM fallback
+                val llmStartedAt = System.nanoTime()
+                val llmResult = askLlm(transcript)
+                val llmElapsedMs = ((System.nanoTime() - llmStartedAt) / 1_000_000L).coerceAtLeast(0L)
+                if (!isCurrent()) return
+                if (llmResult != null) {
+                    when (val reply = llmResult.getOrNull()) {
+                        is LlmVoiceReply.Action -> {
+                            resolvedIntent = reply.intent
+                            val res = executeIntent(reply.intent)
+                            log("VOICE-INTENT: llm=${reply.intent.javaClass.simpleName} handled=${res.handled} elapsedMs=$llmElapsedMs")
+                            reply.speakText?.takeIf { it.isNotBlank() } ?: res.spokenReply
+                        }
+                        is LlmVoiceReply.Speak -> {
+                            log("VOICE-LLM: ok kind=speak elapsedMs=$llmElapsedMs")
+                            reply.text
+                        }
+                        null -> {
+                            log("VOICE-LLM: 失败 ${describeVoiceErrorForLog(llmResult.exceptionOrNull(), llmElapsedMs)}")
+                            "网络请求失败，请检查模型配置"
+                        }
+                    }
+                } else {
+                    "我没听懂，可以说导航去某地、播放音乐或打电话"
+                }
+            }
+
+            if (!isCurrent()) return
+            val shouldResumeMusic = resolvedIntent !is CarVoiceIntent.MusicPause &&
+                resolvedIntent !is CarVoiceIntent.MusicPlay &&
+                resolvedIntent !is CarVoiceIntent.MusicSearch &&
+                resolvedIntent !is CarVoiceIntent.CallContact &&
+                resolvedIntent !is CarVoiceIntent.CallNumber &&
+                resolvedIntent !is CarVoiceIntent.AnswerCall
+            if (spokenReply.isBlank()) {
+                releaseFocus(shouldResumeMusic)
+                scheduleDismiss(1_500L)
+                return
+            }
+
+            _state.value = _state.value.copy(stage = VoiceStage.SPEAKING, reply = spokenReply)
+            val ttsPcm = synthesizeTts(spokenReply)
+            if (!isCurrent()) return
+            if (ttsPcm != null) {
+                playTts(ttsPcm)
+            }
+            if (isCurrent()) {
+                releaseFocus(shouldResumeMusic)
+                scheduleDismiss(2_200L)
+            }
+        } catch (e: Throwable) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            log("VOICE: 处理异常 ${e.javaClass.simpleName}")
+            if (isCurrent()) showError(userFacingVoiceError(e, "语音助手异常"))
+        }
+    }
+
+    internal fun describeVoiceErrorForLog(err: Throwable?, fallbackElapsedMs: Long): String = when (err) {
+        is VoiceServiceException -> "http=${err.httpCode ?: "none"} elapsedMs=${err.elapsedMs}"
+        is VoiceConfigException -> "config_missing elapsedMs=$fallbackElapsedMs"
+        null -> "error=unknown elapsedMs=$fallbackElapsedMs"
+        else -> "error=${err.javaClass.simpleName} elapsedMs=$fallbackElapsedMs"
+    }
+
+    internal fun userFacingVoiceError(err: Throwable?, fallback: String): String = when (err) {
+        is VoiceServiceException, is VoiceConfigException -> err.message?.takeIf { it.isNotBlank() } ?: fallback
+        else -> fallback
     }
 
     private suspend fun runAsr(context: Context, samples16k: ShortArray): Result<String> {
@@ -466,7 +524,7 @@ object VoiceAssistantController {
         val apiKey = SettingsStore.voiceCloudAsrApiKey.ifBlank { SettingsStore.voiceLlmApiKey }.trim()
         val model = SettingsStore.voiceCloudAsrModel.trim()
         if (baseUrl.isBlank() || apiKey.isBlank()) {
-            return Result.failure(IllegalStateException("请先在手机「设置 → 语音助手」中配置云端服务 API Key"))
+            return Result.failure(VoiceConfigException("请先在手机「设置 → 语音助手」中配置云端服务 API Key"))
         }
         val engine = OpenAiCompatibleAsr(
             baseUrl = baseUrl,

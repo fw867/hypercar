@@ -40,9 +40,25 @@ internal object OpenAiChatClient {
         }
     }
 
-    suspend fun ask(baseUrl: String, apiKey: String, model: String, userText: String): LlmVoiceReply =
+    internal fun isLocalEndpoint(baseUrl: String): Boolean {
+        val trimmed = baseUrl.trim().lowercase()
+        return trimmed.contains("localhost") ||
+            trimmed.contains("127.0.0.1") ||
+            trimmed.contains("192.168.") ||
+            trimmed.contains("10.")
+    }
+
+    suspend fun ask(
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        userText: String,
+        log: (String) -> Unit = io.github.hypercar.session.HyperCarRepo::log,
+    ): LlmVoiceReply =
         withContext(Dispatchers.IO) {
-            require(baseUrl.isNotBlank() && apiKey.isNotBlank() && model.isNotBlank()) { "未完整配置 LLM 参数" }
+            if (baseUrl.isBlank() || model.isBlank() || (apiKey.isBlank() && !isLocalEndpoint(baseUrl))) {
+                throw VoiceConfigException("未完整配置 LLM 参数")
+            }
             val endpoint = normalizeChatUrl(baseUrl)
             val payload = JSONObject().apply {
                 put("model", model.trim())
@@ -56,13 +72,16 @@ internal object OpenAiChatClient {
                     put(JSONObject().put("role", "user").put("content", userText))
                 })
             }.toString()
+            val startedAt = System.nanoTime()
 
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 8_000
                 readTimeout = 20_000
                 doOutput = true
-                setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
+                if (apiKey.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
+                }
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
             }
             try {
@@ -70,10 +89,17 @@ internal object OpenAiChatClient {
                 val code = conn.responseCode
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val elapsedMs = ((System.nanoTime() - startedAt) / 1_000_000L).coerceAtLeast(0L)
+                log(
+                    "VOICE-LLM: endpoint=${OpenAiCompatibleAsr.sanitizeEndpointForLog(endpoint)} model=${model.trim()} http=$code elapsedMs=$elapsedMs",
+                )
                 if (code !in 200..299) {
-                    throw IllegalStateException("LLM 请求失败 HTTP $code: ${body.take(160)}")
+                    throw VoiceServiceException("LLM 请求失败 HTTP $code", httpCode = code, elapsedMs = elapsedMs)
                 }
-                val content = JSONObject(body)
+                val json = runCatching { JSONObject(body) }.getOrElse {
+                    throw VoiceServiceException("LLM 响应解析失败 HTTP $code", httpCode = code, elapsedMs = elapsedMs)
+                }
+                val content = json
                     .optJSONArray("choices")
                     ?.optJSONObject(0)
                     ?.optJSONObject("message")

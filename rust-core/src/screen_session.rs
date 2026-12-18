@@ -123,8 +123,9 @@ impl ScreenSession {
         let (_,write)=socket.into_split();
         let (w,h)=*self.params.encoder_size.lock();
         let mut sender=ScreenSender::new(write,cipher,w,h,self.keep_stats);
-        // #340: the Box shares ID9 bootstrap, but only its type 110 repeats SPS/PPS.
-        sender.repeat_h264_parameter_sets = self.params.is_wireless_box();
+        // #367: CarPlayBox firmware (CarLifeProxy 0x5bd6c) only posts
+        // EVENT_ARIPLAY_SWITCH_DISPLAY (enabling touch & forceKeyFrame) when the
+        // first Annex-B NAL of OP_FRAME is IDR (type 5). Keep standard avcC + bare IDR.
         sender.set_receiver_size(self.display);
         sender.set_hevc_allowed(self.hevc_allowed);
         sender.attach_diagnostics(self.params.pipeline.clone(),conn_id as u64);

@@ -2,6 +2,7 @@ package io.github.hypercar.voice
 
 import java.io.DataOutputStream
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.util.Base64
 import java.util.UUID
@@ -9,6 +10,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+
+internal class VoiceConfigException(message: String) : IllegalStateException(message)
+
+internal class VoiceServiceException(
+    message: String,
+    val httpCode: Int? = null,
+    val elapsedMs: Long = 0L,
+) : IllegalStateException(message)
 
 internal interface VoiceAsrEngine {
     suspend fun transcribe(pcm16kMono: ShortArray): String
@@ -25,11 +34,12 @@ internal class OpenAiCompatibleAsr(
     private val apiKey: String,
     private val model: String,
     private val language: String = "zh",
+    private val log: (String) -> Unit = io.github.hypercar.session.HyperCarRepo::log,
 ) : VoiceAsrEngine {
 
     override suspend fun transcribe(pcm16kMono: ShortArray): String = withContext(Dispatchers.IO) {
-        require(baseUrl.isNotBlank()) { "未配置云端 ASR 接口地址" }
-        require(apiKey.isNotBlank()) { "未配置云端 ASR API Key" }
+        if (baseUrl.isBlank()) throw VoiceConfigException("未配置云端 ASR 接口地址")
+        if (apiKey.isBlank()) throw VoiceConfigException("未配置云端 ASR API Key")
         val wav = VoiceAudioOutput.encodeWav(pcm16kMono, sampleRate = 16_000, channels = 1)
         if (usesOmnimodalChatAsr(baseUrl, model)) {
             transcribeViaOmnimodalChat(wav)
@@ -41,7 +51,9 @@ internal class OpenAiCompatibleAsr(
     private fun transcribeViaMultipartEndpoint(wav: ByteArray): String {
         val isDeepSeek = baseUrl.lowercase().contains("deepseek.com")
         val endpoint = normalizeTranscriptionsUrl(baseUrl)
+        val effectiveModel = model.trim().ifBlank { if (isDeepSeek) "deepseek-asr" else "whisper-1" }
         val boundary = "----HyperCarAsr${UUID.randomUUID().toString().replace("-", "")}"
+        val startedAt = System.nanoTime()
 
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -60,7 +72,7 @@ internal class OpenAiCompatibleAsr(
                         out.write(value.toByteArray(Charsets.UTF_8))
                         out.writeBytes("\r\n")
                     }
-                    field("model", model.ifBlank { "whisper-1" })
+                    field("model", effectiveModel)
                     if (language.isNotBlank()) field("language", language)
                     field("response_format", "json")
                 }
@@ -75,13 +87,17 @@ internal class OpenAiCompatibleAsr(
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            io.github.hypercar.session.HyperCarRepo.log(
-                "VOICE-ASR: multipart endpoint=$endpoint model=$model wavBytes=${wav.size} http=$code body=${body.take(240)}"
+            val elapsedMs = ((System.nanoTime() - startedAt) / 1_000_000L).coerceAtLeast(0L)
+            log(
+                "VOICE-ASR: multipart endpoint=${sanitizeEndpointForLog(endpoint)} model=$effectiveModel wavBytes=${wav.size} http=$code elapsedMs=$elapsedMs",
             )
             if (code !in 200..299) {
-                throw IllegalStateException("云端 ASR 请求失败 HTTP $code: ${body.take(160)}")
+                throw VoiceServiceException("云端 ASR 请求失败 HTTP $code", httpCode = code, elapsedMs = elapsedMs)
             }
-            return JSONObject(body).optString("text", "").trim()
+            val json = runCatching { JSONObject(body) }.getOrElse {
+                throw VoiceServiceException("云端 ASR 响应解析失败 HTTP $code", httpCode = code, elapsedMs = elapsedMs)
+            }
+            return json.optString("text", "").trim()
         } finally {
             conn.disconnect()
         }
@@ -90,6 +106,7 @@ internal class OpenAiCompatibleAsr(
     /** 通过 OpenAI 兼容 `/chat/completions` 的全模态音频输入完成语音转写（适用于小米 MiMo 等）。 */
     private fun transcribeViaOmnimodalChat(wav: ByteArray): String {
         val endpoint = OpenAiChatClient.normalizeChatUrl(baseUrl)
+        val effectiveModel = model.trim().ifBlank { "mimo-v2.6-flash" }
         val b64 = Base64.getEncoder().encodeToString(wav)
         val content = JSONArray().apply {
             put(JSONObject().put("type", "text").put("text", "请直接把这段语音准确转写为纯文字，不要添加任何解释、引号或额外内容。"))
@@ -100,7 +117,7 @@ internal class OpenAiCompatibleAsr(
             )
         }
         val payload = JSONObject().apply {
-            put("model", model.ifBlank { "mimo-v2.6-flash" })
+            put("model", effectiveModel)
             put("temperature", 0.0)
             put("max_tokens", 512)
             if (baseUrl.lowercase().contains("xiaomimimo.com")) {
@@ -110,6 +127,7 @@ internal class OpenAiCompatibleAsr(
                 put(JSONObject().put("role", "user").put("content", content))
             })
         }.toString()
+        val startedAt = System.nanoTime()
 
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -124,13 +142,17 @@ internal class OpenAiCompatibleAsr(
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            io.github.hypercar.session.HyperCarRepo.log(
-                "VOICE-ASR: omni endpoint=$endpoint model=$model wavBytes=${wav.size} http=$code body=${body.take(240)}"
+            val elapsedMs = ((System.nanoTime() - startedAt) / 1_000_000L).coerceAtLeast(0L)
+            log(
+                "VOICE-ASR: omni endpoint=${sanitizeEndpointForLog(endpoint)} model=$effectiveModel wavBytes=${wav.size} http=$code elapsedMs=$elapsedMs",
             )
             if (code !in 200..299) {
-                throw IllegalStateException("云端语音识别失败 HTTP $code: ${body.take(160)}")
+                throw VoiceServiceException("云端语音识别失败 HTTP $code", httpCode = code, elapsedMs = elapsedMs)
             }
-            val msg = JSONObject(body)
+            val json = runCatching { JSONObject(body) }.getOrElse {
+                throw VoiceServiceException("云端语音识别响应解析失败 HTTP $code", httpCode = code, elapsedMs = elapsedMs)
+            }
+            val msg = json
                 .optJSONArray("choices")
                 ?.optJSONObject(0)
                 ?.optJSONObject("message")
@@ -145,6 +167,17 @@ internal class OpenAiCompatibleAsr(
     }
 
     companion object {
+        internal fun sanitizeEndpointForLog(endpoint: String): String = runCatching {
+            val uri = URI(endpoint)
+            if (uri.scheme.isNullOrBlank() || uri.host.isNullOrBlank()) error("invalid uri")
+            URI(uri.scheme, null, uri.host, uri.port, uri.path, null, null).toString()
+        }.getOrElse {
+            endpoint
+                .substringBefore('?')
+                .substringBefore('#')
+                .replace(Regex("://[^/@]*@"), "://")
+        }
+
         internal fun usesOmnimodalChatAsr(baseUrl: String, model: String): Boolean {
             val u = baseUrl.lowercase()
             val m = model.lowercase()

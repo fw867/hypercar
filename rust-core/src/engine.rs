@@ -4382,7 +4382,7 @@ mod main_audio_command_tests {
     fn carlife_microphone_config_gates_audio_and_source() {
         let parse = |extra: &str| {
             let json = format!(r#"{{"device_id":"AA:BB:CC:DD:EE:FF","car_ip":"127.0.0.1","airplay_port":7000,"width":1280,"height":720,"fps":30,"identity_path":"id",{extra}}}"#);
-            EngineConfig::from_json(&json).unwrap()
+            serde_json::from_str::<EngineConfig>(&json).unwrap()
         };
         assert!(parse(r#""carlife_source":true,"carwith_microphone":true"#).carlife_microphone_enabled());
         assert!(parse(r#""carlife_source":true,"system_carlife_source":true,"carwith_microphone":true"#).carlife_microphone_enabled());

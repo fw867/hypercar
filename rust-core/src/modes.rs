@@ -464,8 +464,11 @@ impl Modes {
     pub(crate) fn set_receiver_profile(&mut self, profile: &str) {
         self.lincoln = profile == "lincoln_generic";
     }
+    pub(crate) fn m2pro_locked_initial_screen(&self) -> bool {
+        self.resources[0] == Resource::owned(2, NEVER, NEVER)
+    }
     pub(crate) fn prepare_m2pro_video(&mut self, verified: bool) {
-        if verified && self.resources[0] == Resource::owned(2, NEVER, NEVER) {
+        if verified && self.m2pro_locked_initial_screen() {
             self.m2pro_video = M2ProVideo::PendingSetup;
         }
     }

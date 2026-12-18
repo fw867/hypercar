@@ -328,7 +328,7 @@ impl ScreenSession {
                 Err(error) => {
                     // A rejected snapshot is not a broken video socket. Only retain
                     // the original, still-authorized M2PRO pump. Never confirm audio.
-                    if self.m2pro_first_request.is_some() && self.session_is_live() &&
+                    if (self.m2pro_first_request.is_some() || self.params.m2pro_bluetooth_handoff) && self.session_is_live() &&
                         state.installed.is_some_and(|stream| {
                             let m = modes.lock();
                             let p = self.params.pipeline.lock();
@@ -2256,5 +2256,90 @@ pub(crate) mod tests {
         let body=bplist::encode(&Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![("type",Value::int(110)),("dataPort",Value::int(f.video.local_addr().unwrap().port() as i64))])]))]));
         reply(&mut f.car,&setup,200,&body).await;
         assert!(tokio::time::timeout(Duration::from_millis(50),f.video.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn m2pro_direct_handoff_waits_for_untake_then_opens_single_type110_without_teardown() {
+        let mut f = Fixture::new(m2pro_modes(false)).await;
+        {
+            let session = Arc::get_mut(&mut f.session).unwrap();
+            session.params.head_unit_profile = "motorcycle_generic".into();
+            session.params.skip_bluetooth_handoff = true;
+            session.params.m2pro_bluetooth_handoff = true;
+            session.activated.store(false, Ordering::Release);
+            let mut p = session.params.pipeline.lock();
+            p.m2pro_verified = true;
+            p.control_trace_id = Some(session.control.trace_id());
+        }
+        assert!(f.modes.lock().m2pro_locked_initial_screen());
+        assert!(!f.modes.lock().m2pro_transport());
+
+        let mut tasks = Vec::new();
+        let session = f.session.clone();
+        let modes = f.modes.clone();
+        let control = session.control.clone();
+        let shutdown = session.shutdown.clone();
+        let (startup, disable_bt) = tokio::join!(
+            crate::airplay::activate_screen_before_handoff(
+                &session,
+                &modes,
+                Some(async {
+                    crate::airplay::start_m2pro_direct_handoff(
+                        &mut tasks,
+                        control,
+                        "m2pro-phone".into(),
+                        shutdown,
+                        |write| Some(write()),
+                    ).await
+                }),
+                false,
+                false,
+            ),
+            async {
+                // Initial reconcile sends modesChanged (screen=2/2) with NO prebuilt SETUP.
+                f.modes_reply(2).await;
+                let command = read(&mut f.car).await;
+                assert_eq!(command.first_line, "POST /command RTSP/1.0");
+                let body = bplist::parse(&command.body).unwrap();
+                assert_eq!(body.get("type").and_then(Value::as_str), Some("disableBluetooth"));
+                assert_eq!(body.get("params").unwrap().get("deviceID").and_then(Value::as_str), Some("m2pro-phone"));
+                command
+            },
+        );
+        assert!(!startup.unwrap());
+        assert_eq!(f.session.params.pipeline.lock().video_stream, "WAIT_OWNERSHIP");
+        assert!(tokio::time::timeout(Duration::from_millis(50), f.video.accept()).await.is_err(),
+            "no prebuilt video TCP before Untake");
+
+        // Receiver emits Untake before replying to disableBluetooth.
+        f.update(|m| m2pro_release(m, &[1]));
+        let reconcile = f.reconcile();
+        f.modes_reply(1).await;
+        let setup = read(&mut f.car).await;
+        assert!(setup.first_line.starts_with("SETUP "), "expected single SCREEN_SETUP, got {}", setup.first_line);
+        let (mut video, id) = f.setup_reply(&setup).await;
+        reconcile.await.unwrap().unwrap();
+        reply(&mut f.car, &disable_bt, 200, &[]).await;
+        tasks.pop().unwrap().await.unwrap();
+
+        f.video_frame(&mut video, id).await;
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
+
+        // A rejected modesChanged after requestUI retains the single live type 110.
+        f.update(|m| m.request_ui());
+        let feedback = f.reconcile();
+        let pending = read(&mut f.car).await;
+        reply(&mut f.car, &pending, 200, &bplist::encode(&Value::dict(vec![("status", Value::int(1))]))).await;
+        feedback.await.unwrap().unwrap();
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
+        verify_followup_frame(&f, &mut video, id, 0x55).await;
+
+        // A real Take still tears down the single type 110 cleanly.
+        f.update(|m| assert!(m.change(&m2pro_take())));
+        let take = f.reconcile();
+        f.modes_reply(2).await;
+        f.teardown_reply().await;
+        take.await.unwrap().unwrap();
+        assert_eq!(f.session.params.pipeline.lock().video_stream, "WAIT_OWNERSHIP");
     }
 }
