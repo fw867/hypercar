@@ -193,7 +193,7 @@ impl Input {
     }
 
     pub(crate) fn for_session(reuse_carwith_navigation: bool, box_navigation: bool) -> Self {
-        Self { retain_navigation: true, reuse_carwith_navigation, box_navigation, ..Self::default() }
+        Self { retain_navigation: !box_navigation, reuse_carwith_navigation, box_navigation, ..Self::default() }
     }
 
     fn without_aux_audio<T>(&self, allocated: &[AtomicBool; 2], run: impl FnOnce() -> T) -> Option<T> {
@@ -261,16 +261,21 @@ impl Input {
         let mut pending=self.lanes[index(kind)].lock();
         let format = Some((rate, channels));
         if data.len() % (usize::from(channels.max(1))*2) != 0 { return Route::Drop; }
-        let retained_navigation = kind == Kind::Navigation && self.retain_navigation && self.route(kind, &pending) == Route::Independent;
-        let navigation_signal = retained_navigation && data.iter().any(|&byte| byte != 0);
-        if navigation_signal && !pending.route_closed &&
+        let independent_navigation = kind == Kind::Navigation && self.route(kind, &pending) == Route::Independent;
+        let retained_navigation = independent_navigation && self.retain_navigation;
+        let box_navigation_gate = independent_navigation && !self.retain_navigation && self.box_navigation;
+        let navigation_signal = (retained_navigation || box_navigation_gate) && data.iter().any(|&byte| byte != 0);
+        if retained_navigation && navigation_signal && !pending.route_closed &&
             (pending.route_ended && pending.format == format || pending.retired_navigation_format == format) {
             // A new route can reuse the source format without another INIT. The new
             // epoch queues its PCM while the old type 101 is being retired.
             self.replace_input(kind, &mut pending, format);
         }
+        if box_navigation_gate && navigation_signal && !pending.route_closed && pending.retired_navigation_format == format {
+            self.replace_input(kind, &mut pending, format);
+        }
         if pending.format != format { return Route::Drop; }
-        if retained_navigation && !navigation_signal {
+        if (retained_navigation || box_navigation_gate) && !navigation_signal {
             let Some(last) = pending.last_navigation_signal else { return Route::Drop; };
             if pending.ended || data.is_empty() { return Route::Drop; }
             let already_quiet = std::mem::replace(&mut pending.navigation_quiet, true);
@@ -285,7 +290,7 @@ impl Input {
         if pending.ended {
             if pending.route_ended { return Route::Drop; }
             let retain = kind == Kind::Navigation && self.retain_navigation && self.route(kind, &pending) == Route::Independent;
-            let Some(stopped) = pending.navigation_stop.as_ref().filter(|stop| (retain || stop.next_init) && !data.is_empty())
+            let Some(stopped) = pending.navigation_stop.as_ref().filter(|stop| (retain || box_navigation_gate || stop.next_init) && !data.is_empty())
                 else { return Route::Drop; };
             if (pending.installed_navigation.is_some() || retain) && stopped.can_resume() {
                 pending.navigation_stop = None;
@@ -345,7 +350,7 @@ impl Input {
     pub fn stop(&self, kind: Kind) {
         let mut pending = self.lanes[index(kind)].lock();
         let retain = self.retain_navigation && self.route(kind, &pending) == Route::Independent;
-        if kind == Kind::Navigation && (retain || self.reuse_carwith_navigation && !self.box_navigation) {
+        if kind == Kind::Navigation && (retain || self.box_navigation || self.reuse_carwith_navigation) {
             if let Some(stopped) = &mut pending.navigation_stop {
                 // A STOP for an INIT without data cannot extend the current deadline.
                 stopped.next_init = false;
@@ -2524,10 +2529,15 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                     }
                     true
                 } else if drained && !stale {
+                    let hold = if kind == Kind::Navigation && session.box_navigation {
+                        NAVIGATION_RELEASE_DELAY
+                    } else {
+                        CARWITH_NAVIGATION_HOLD
+                    };
                     lane.navigation_stop.as_mut().is_some_and(|stop| {
                         // Give the next prompt a short interval after the old tail drains.
                         let now = tokio::time::Instant::now();
-                        now < *stop.deadline.get_or_insert(now + CARWITH_NAVIGATION_HOLD)
+                        now < *stop.deadline.get_or_insert(now + hold)
                     })
                 } else { false };
                 let late_rejected = !stale && late_duck == Some(true);
@@ -2535,7 +2545,12 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                 let end_drained = retain_navigation && lane.route_ended && tail_empty &&
                     (lane.ended || last_data.elapsed() >= Duration::from_secs(1));
                 let retire_route = end_drained && !stale && !gain_failed && !late_rejected;
-                let close = stale || idle || gain_failed || late_rejected || retire_route || (drained && !waiting);
+                let box_silence_expired = !retain_navigation && kind == Kind::Navigation && session.box_navigation
+                    && !lane.ended && tail_empty && lane.last_navigation_signal.is_some_and(|at| {
+                        let timeout = if lane.navigation_quiet { NAVIGATION_QUIET_TAIL } else { NAVIGATION_SILENCE_RELEASE };
+                        at.elapsed() >= timeout
+                    });
+                let close = stale || idle || gain_failed || late_rejected || retire_route || box_silence_expired || (drained && !waiting);
                 let epoch = lane.epoch;
                 if close && lane.epoch == handled {
                     // Commit the close under the same lock that admits new PCM.
@@ -2545,11 +2560,16 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                             stopped.deadline = Some(tokio::time::Instant::now());
                         }
                     }
-                    if retire_route {
+                    let box_drained = !retain_navigation && kind == Kind::Navigation && session.box_navigation && drained && !waiting;
+                    if retire_route || box_silence_expired || box_drained {
                         let retired_format = lane.format;
                         input.replace_input(kind, &mut lane, None);
                         lane.retired_navigation_format = retired_format;
-                        crate::emit_log("AUX-AUDIO: route ended; drained type 101");
+                        if retire_route {
+                            crate::emit_log("AUX-AUDIO: route ended; drained type 101");
+                        } else if box_silence_expired {
+                            crate::emit_log("AUX-AUDIO: bmw_id85 box_navigation silence timeout; retiring type 101");
+                        }
                     }
                 }
                 (epoch, stale, idle, late_rejected || gain_failed && (!lane.ended || !tail_empty), close, silence_prompt)

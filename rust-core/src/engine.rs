@@ -737,7 +737,7 @@ pub async fn run_engine(
         bmw_capabilities: cfg.bmw_capabilities,
         microphone_probe,
         keep_alive_stats: cfg.keep_alive_stats,
-        request_receiver_stats: cfg.request_receiver_stats,
+        request_receiver_stats: cfg.request_receiver_stats || (cfg.head_unit_profile == "bmw_id85" && !cfg.desktop_receiver),
         bmw_box_bootstrap: cfg.bmw_box_bootstrap,
         skip_bluetooth_handoff: cfg.skip_bluetooth_handoff,
         cadillac_bluetooth_handoff: cfg.cadillac_bluetooth_handoff,
@@ -951,6 +951,9 @@ pub async fn run_engine(
         }
     }
     merge_auxiliary_teardown(&mut teardown, &remaining_auxiliary);
+    if shutdown.graceful() && cfg.head_unit_profile == "audi_mib3" {
+        airplay::release_resources_before_teardown(&close_control).await;
+    }
     airplay::finish_session(&close_control, &teardown, shutdown.graceful()).await;
     drop(outcome.event);
     Ok(())

@@ -345,6 +345,9 @@ pub struct AudioOut {
     media_recovery_fade: Option<MediaRecoveryFade>,
     pub(crate) scheduled_main_clock: bool,
     nbt_synced_generation: Option<u64>,
+    last_feedback_resync_sample_ns: u64,
+    last_feedback_resync_at: Option<Instant>,
+    feedback_resync_pending: bool,
     pub(crate) realtime_flush_enabled: bool,
     pub(crate) main_playback_generation: Option<u64>,
     media_timestamp_floor: Option<u32>,
@@ -438,6 +441,9 @@ impl AudioOut {
             media_recovery_fade: None,
             scheduled_main_clock: false,
             nbt_synced_generation: None,
+            last_feedback_resync_sample_ns: 0,
+            last_feedback_resync_at: None,
+            feedback_resync_pending: false,
             realtime_flush_enabled: false,
             main_playback_generation: None,
             media_timestamp_floor: None,
@@ -705,7 +711,7 @@ impl AudioOut {
 
     pub(crate) fn enable_nbt_media_resume(&mut self) {
         self.nbt_synced_generation = self.rtp_ownership().map(|state| {
-            if !state.owned && state.lost_at.is_some() { state.losses.wrapping_sub(1) } else { state.losses }
+            if !state.owned { state.losses.wrapping_sub(1) } else { state.losses }
         });
     }
 
@@ -1068,9 +1074,47 @@ impl AudioOut {
         self.uses_realtime_pcm() || self.uses_realtime_aac_worker()
     }
 
+    fn resync_realtime_audio_from_feedback(&mut self, rtp_generation: Option<u64>) {
+        let is_aac = self.uses_realtime_aac_worker();
+        if (!self.uses_realtime_pcm() && !is_aac) || !self.owns_audio() { return; }
+        let Some(generation) = rtp_generation else { return; };
+        if self.last_feedback_resync_at.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) { return; }
+        let Some(reading) = self.rtp_position.as_ref().and_then(|(pos, _)| pos.receiver_reading(generation)) else { return; };
+        if reading.mono_ns <= self.last_feedback_resync_sample_ns { return; }
+        let now_ns = crate::timing::monotonic_nanos();
+        let age_ns = now_ns.saturating_sub(reading.mono_ns);
+        if age_ns > 2_000_000_000 { return; }
+        let elapsed_frames = (age_ns as u128 * u128::from(self.sample_rate) / 1_000_000_000) as u32;
+        let receiver_now = reading.sample.wrapping_add(elapsed_frames);
+        let current_ts = if is_aac { self.aac_input_ts } else { self.ts };
+        let ahead = current_ts.wrapping_sub(receiver_now) as i32;
+        let lag_threshold = -(self.sample_rate as i32 / 10);
+        if ahead >= lag_threshold { return; }
+        let target_ts = receiver_now.wrapping_add(self.sample_rate / 2);
+        if is_aac {
+            self.aac_input_ts = target_ts;
+            self.media_timestamp_floor = Some(target_ts);
+        } else {
+            self.ts = target_ts;
+        }
+        self.marker_pending = true;
+        if self.nbt_synced_generation.is_some() {
+            self.nbt_synced_generation = Some(generation.wrapping_sub(1));
+        } else {
+            self.feedback_resync_pending = true;
+        }
+        self.last_feedback_resync_sample_ns = reading.mono_ns;
+        self.last_feedback_resync_at = Some(Instant::now());
+        crate::emit_log(&format!(
+            "AUDIO-RESYNC: receiver sampleTime ahead of RTP type={} (ahead={ahead} frames, receiver_now={receiver_now}); jumping ts {current_ts} -> {target_ts}",
+            self.pt
+        ));
+    }
+
     pub(crate) async fn send_main_tick_with_recovery(&mut self, frames: &[i16], generation: Option<u64>,
         recover_until: Option<Instant>, due: Instant, rtp_generation: Option<u64>,
         mix: Option<MainAudioMix<'_>>) -> std::io::Result<()> {
+        self.resync_realtime_audio_from_feedback(rtp_generation);
         // The mixer has already advanced missed slots. Each frame presented here
         // consumes source time even if the grant is lost before the UDP syscall or
         // AAC admission. For AAC the wire clock follows the actual encoded AU.
@@ -1657,9 +1701,11 @@ impl AudioOut {
             return Ok(true);
         }
         let nbt_resume = self.nbt_synced_generation.zip(rtp_generation).is_some_and(|(synced, current)| synced != current);
+        let feedback_resync = self.feedback_resync_pending;
+        let immediate_sync = nbt_resume || feedback_resync;
         let mut header = [0u8; RTP_HEADER_LEN];
         header[0] = 0x80;
-        header[1] = (self.pt & 0x7f) | if self.marker_pending || nbt_resume { 0x80 } else { 0 };
+        header[1] = (self.pt & 0x7f) | if self.marker_pending || immediate_sync { 0x80 } else { 0 };
         header[2..4].copy_from_slice(&self.seq.to_be_bytes());
         header[4..8].copy_from_slice(&self.ts.to_be_bytes());
         let rtp = RtpHeader { marker: header[1] & 0x80 != 0, seq: self.seq, rtp_ts: self.ts };
@@ -1689,7 +1735,7 @@ impl AudioOut {
             // The mixer or encoder may have met the deadline before waiting on ownership
             // or sealing RTP. Expiration here must not consume a sequence or AEAD nonce.
             if deadline.is_some_and(|at| Instant::now() >= at) { return Ok(false); }
-            if nbt_resume {
+            if immediate_sync {
                 // Use the first current PCM packet or encoded AU as the new anchor.
                 // The grant stays locked through both datagrams, so a stale packet
                 // cannot announce a new anchor after another take or return.
@@ -1735,6 +1781,9 @@ impl AudioOut {
         }
         if sent.as_ref().is_ok_and(|bytes| *bytes == wire.len()) {
             self.record_media_rtp(rtp_generation, rtp.rtp_ts);
+            if feedback_resync && resume_sync.as_ref().is_none_or(|result| result.is_ok()) {
+                self.feedback_resync_pending = false;
+            }
             if nbt_resume && resume_sync.as_ref().is_none_or(|result| result.is_ok()) {
                 self.nbt_synced_generation = rtp_generation;
                 crate::emit_log(&format!("AUDIO-RESUME: NBT retained={:?} type={} generation={rtp_generation:?} rate={} rtp={} sync={}",

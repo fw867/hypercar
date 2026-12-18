@@ -1646,6 +1646,66 @@ const CONTROL_CLOSE_BUDGET_MS: u64 = 200;
 pub(crate) const GRACEFUL_RTSP_CLOSE_BUDGET_MS: u64 = BUFFERED_CLOSE_WAIT_MS
     + STREAM_CLOSE_BUDGET_MS + SESSION_CLOSE_BUDGET_MS + CONTROL_CLOSE_BUDGET_MS;
 
+const AUDI_RELEASE_MODES_BUDGET_MS: u64 = 300;
+
+/// On Audi MIB3, return screen and audio ownership to the head unit before stream/session
+/// TEARDOWN so MMI cleanly exits the CarPlay view instead of lingering on a black screen.
+pub(crate) async fn release_resources_before_teardown(control: &RtspChannel) {
+    if control.is_closed() {
+        return;
+    }
+    let body = bplist::encode(&Value::dict(vec![
+        ("type", Value::str("modesChanged")),
+        ("params", Value::dict(vec![
+            ("resources", Value::array(vec![
+                Value::dict(vec![
+                    ("resourceID", Value::int(1)),
+                    ("entity", Value::int(2)),
+                    ("permanentEntity", Value::int(2)),
+                ]),
+                Value::dict(vec![
+                    ("resourceID", Value::int(2)),
+                    ("entity", Value::int(2)),
+                    ("permanentEntity", Value::int(2)),
+                ]),
+            ])),
+            ("appStates", Value::array(vec![
+                Value::dict(vec![
+                    ("appStateID", Value::int(1)),
+                    ("entity", Value::int(0)),
+                    ("speechMode", Value::int(-1)),
+                ]),
+                Value::dict(vec![
+                    ("appStateID", Value::int(2)),
+                    ("entity", Value::int(0)),
+                ]),
+                Value::dict(vec![
+                    ("appStateID", Value::int(3)),
+                    ("entity", Value::int(0)),
+                ]),
+            ])),
+        ])),
+    ]));
+    let started = tokio::time::Instant::now();
+    match control.request(
+        "POST",
+        "/command",
+        &body,
+        "application/x-apple-binary-plist",
+        &[],
+        Duration::from_millis(AUDI_RELEASE_MODES_BUDGET_MS),
+    ).await {
+        Ok(reply) => emit_log(&format!(
+            "SESSION-CLOSE: audi_mib3 release modesChanged status={} CSeq={:?} elapsed_ms={}",
+            reply.status(), reply.cseq(), started.elapsed().as_millis()
+        )),
+        Err(error) => emit_log(&format!(
+            "SESSION-CLOSE: audi_mib3 release modesChanged failed elapsed_ms={}: {error}",
+            started.elapsed().as_millis()
+        )),
+    }
+}
+
 /// Retire active resources while control is writable. Reserve a separate deadline for the
 /// session request even when a receiver ignores all stream releases.
 pub(crate) async fn finish_session(control: &RtspChannel, streams: &[Value], graceful: bool) {
@@ -7146,8 +7206,9 @@ pub(crate) async fn negotiate_realtime_audio(
         emit_log(&format!("AUDIO-RTCP: RTSP#{} type={} streamConnectionID={conn_id} SETUP advertisedControlPort={port}", channel.trace_id(), codec.stream_type()));
     }
     emit_log(&format!("AUDIO: SETUP {codec:?} {}Hz stereo SPF{} desktop={desktop} latencyMs={latency_ms}", codec.rate(), codec.spf()));
-    // The BMW box uses its session URI for both sides of a stream replacement.
-    let use_session_uri = replacing && uses_bmw_box_aac_restart(p, desktop);
+    // The BMW box uses its session URI for type 102 initial SETUP and stream replacement.
+    let use_session_uri = (replacing && uses_bmw_box_aac_restart(p, desktop))
+        || (codec.stream_type() == 102 && !desktop && p.head_unit_profile == "bmw_id85");
     let legacy_uri;
     let audio_uri = match channel.absolute_session_uri().filter(|_| use_session_uri) {
         Some(uri) => uri,
@@ -7323,7 +7384,8 @@ pub(crate) async fn negotiate_realtime_audio(
         out.scheduled_main_clock = p.head_unit_profile == "bmw_id85";
         out.realtime_flush_enabled = out.scheduled_main_clock && !p.desktop_receiver &&
             p.request_receiver_stats && codec.stream_type() == 102;
-        if p.head_unit_profile == "bmw_id6" && !desktop && crate::nbt::matches(info) {
+        if !desktop && ((p.head_unit_profile == "bmw_id6" && crate::nbt::matches(info))
+            || p.head_unit_profile == "bmw_id85") {
             out.enable_nbt_media_resume();
         }
         if p.head_unit_profile == "bmw_id9" {

@@ -464,7 +464,7 @@ object MapController {
             }
             mapOverlay = overlay
             observedOverlay = overlay
-            val id = MapPreview.showFullscreen(overlay.inputSurface, W, H, canStart = current)
+            val id = MapPreview.showFullscreen(overlay.inputSurface, W, H, canStart = current, gpuBridge = overlay.gpuBridge)
             attachedDisplay = id
             mapDisplayId = id
             pressedControl = null

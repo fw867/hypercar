@@ -5,6 +5,7 @@ import android.graphics.SurfaceTexture
 import android.opengl.*
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -18,6 +19,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                                   private val projectionStatistics: MapProjectionStatistics? = null,
                                   private val projectionFailure: ((Exception) -> Unit)? = null) : AutoCloseable {
     private var display = EGL14.EGL_NO_DISPLAY
+    private var eglConfig: EGLConfig? = null
     private var context = EGL14.EGL_NO_CONTEXT
     private var window = EGL14.EGL_NO_SURFACE
     private var texture: SurfaceTexture? = null
@@ -25,6 +27,15 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     private var textureId = 0
     private var overlayId = 0
     private var overlayBounds = FloatArray(4)
+    private var clusterProgram = 0
+    private var clusterSurfaceRef: Surface? = null
+    private var clusterWindow = EGL14.EGL_NO_SURFACE
+    private var clusterOverlayId = 0
+    private var clusterOverlayVersion = -1L
+    private var clusterHasOverlay = false
+    private val clusterVertices = ByteBuffer.allocateDirect(16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+    private val frameSignal = Object()
+    @Volatile private var latestMapFrameSeq = 0L
     private var mapNight = false
     private var showOverlay = false
     private var presentedOverlay: Boolean? = null
@@ -67,6 +78,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             check(EGL14.eglChooseConfig(display, intArrayOf(EGL14.EGL_RED_SIZE,8,EGL14.EGL_GREEN_SIZE,8,EGL14.EGL_BLUE_SIZE,8,
                 EGL14.EGL_RENDERABLE_TYPE,EGL14.EGL_OPENGL_ES2_BIT,EGL14.EGL_SURFACE_TYPE,EGL14.EGL_WINDOW_BIT,0x3142,1,EGL14.EGL_NONE),0,configs,0,1,IntArray(1),0))
             val config = checkNotNull(configs[0])
+            eglConfig = config
             context = EGL14.eglCreateContext(display,config,EGL14.EGL_NO_CONTEXT,intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION,2,EGL14.EGL_NONE),0)
             window = EGL14.eglCreateWindowSurface(display,config,output,intArrayOf(EGL14.EGL_NONE),0)
             current()
@@ -311,6 +323,10 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                 }
                 tex.getTransformMatrix(matrix)
                 hasFrame = true
+                synchronized(frameSignal) {
+                    latestMapFrameSeq++
+                    frameSignal.notifyAll()
+                }
             }
             GLES20.glViewport(0,0,tw,th);GLES20.glClearColor(0f,0f,0f,1f);GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             if (content != null) {
@@ -347,6 +363,209 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             return true
         } finally {detach()}
     }
+    /** Monotonic frame sequence incremented on each new map OES texture latch. */
+    fun mapFrameSeq(): Long = latestMapFrameSeq
+
+    /** Wait up to maxWaitMs for a newer map frame without holding the EGL/bridge monitor. */
+    fun awaitNextMapFrame(lastSeq: Long, maxWaitMs: Long) {
+        if (maxWaitMs <= 0L || latestMapFrameSeq != lastSeq || projectionRetired || failed) return
+        val deadline = SystemClock.uptimeMillis() + maxWaitMs
+        synchronized(frameSignal) {
+            while (latestMapFrameSeq == lastSeq && !projectionRetired && !failed) {
+                val remaining = deadline - SystemClock.uptimeMillis()
+                if (remaining <= 0L) break
+                try {
+                    frameSignal.wait(remaining)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+        }
+    }
+
+    /** True when this bridge owns a live map OES texture that can be sampled for cluster output. */
+    @Synchronized fun hasLiveMapFrame(): Boolean =
+        !projectionRetired && !failed && hasFrame && texture != null &&
+            display != EGL14.EGL_NO_DISPLAY && context != EGL14.EGL_NO_CONTEXT && textureId != 0
+
+    /**
+     * Zero-copy GPU render of the current map OES texture plus an optional pre-rendered transparent
+     * overlay (turn banner + compass) directly into the instrument cluster MediaCodec input Surface.
+     */
+    @Synchronized fun renderClusterFrame(
+        output: Surface,
+        ptsUs: Long,
+        targetWidth: Int,
+        targetHeight: Int,
+        viewX: Int,
+        viewY: Int,
+        viewW: Int,
+        viewH: Int,
+        cropU0: Float,
+        cropV0: Float,
+        cropU1: Float,
+        cropV1: Float,
+        overlay: Bitmap?,
+        overlayVersion: Long,
+    ): Boolean {
+        if (!hasLiveMapFrame() || !output.isValid) return false
+        val config = eglConfig ?: return false
+        if (clusterSurfaceRef !== output || clusterWindow == EGL14.EGL_NO_SURFACE) {
+            if (clusterWindow != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglDestroySurface(display, clusterWindow)
+                clusterWindow = EGL14.EGL_NO_SURFACE
+            }
+            clusterSurfaceRef = output
+            clusterWindow = EGL14.eglCreateWindowSurface(display, config, output, intArrayOf(EGL14.EGL_NONE), 0)
+            if (clusterWindow == EGL14.EGL_NO_SURFACE) {
+                clusterSurfaceRef = null
+                return false
+            }
+        }
+        if (!EGL14.eglMakeCurrent(display, clusterWindow, clusterWindow, context)) {
+            return false
+        }
+        try {
+            if (clusterProgram == 0) {
+                fun compile(kind: Int, source: String): Int {
+                    val id = GLES20.glCreateShader(kind)
+                    try {
+                        GLES20.glShaderSource(id, source)
+                        GLES20.glCompileShader(id)
+                        val status = IntArray(1)
+                        GLES20.glGetShaderiv(id, GLES20.GL_COMPILE_STATUS, status, 0)
+                        check(status[0] != 0) { GLES20.glGetShaderInfoLog(id) }
+                        return id
+                    } catch (e: Exception) {
+                        GLES20.glDeleteShader(id)
+                        throw e
+                    }
+                }
+                val vs = compile(
+                    GLES20.GL_VERTEX_SHADER,
+                    "attribute vec4 p; attribute vec2 uv; uniform mat4 m; uniform vec4 viewNorm; varying vec2 t; varying vec2 o; " +
+                        "void main(){ gl_Position=p; t=(m*vec4(uv,0.,1.)).xy; " +
+                        "o=vec2(viewNorm.x + (p.x+1.)*0.5*viewNorm.z, viewNorm.y + (1.-p.y)*0.5*viewNorm.w); }"
+                )
+                val fs = try {
+                    compile(
+                        GLES20.GL_FRAGMENT_SHADER,
+                        """
+                        #extension GL_OES_EGL_image_external : require
+                        precision highp float;
+                        uniform samplerExternalOES image;
+                        uniform sampler2D overlay;
+                        uniform bool hasOverlay;
+                        varying vec2 t;
+                        varying vec2 o;
+                        void main() {
+                            vec3 map = texture2D(image, t).rgb;
+                            if (hasOverlay) {
+                                vec4 ov = texture2D(overlay, o);
+                                map = ov.rgb + map * (1.0 - ov.a);
+                            }
+                            gl_FragColor = vec4(map, 1.0);
+                        }
+                        """.trimIndent()
+                    )
+                } catch (e: Exception) {
+                    GLES20.glDeleteShader(vs)
+                    throw e
+                }
+                val prog = GLES20.glCreateProgram()
+                GLES20.glAttachShader(prog, vs)
+                GLES20.glAttachShader(prog, fs)
+                GLES20.glLinkProgram(prog)
+                GLES20.glDeleteShader(vs)
+                GLES20.glDeleteShader(fs)
+                val status = IntArray(1)
+                GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, status, 0)
+                if (status[0] == 0) {
+                    GLES20.glDeleteProgram(prog)
+                    return false
+                }
+                clusterProgram = prog
+            }
+            if (overlay != null) {
+                if (clusterOverlayId == 0) {
+                    val ids = IntArray(1)
+                    GLES20.glGenTextures(1, ids, 0)
+                    clusterOverlayId = ids[0]
+                }
+                if (clusterOverlayVersion != overlayVersion) {
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, clusterOverlayId)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, overlay, 0)
+                    clusterOverlayVersion = overlayVersion
+                }
+                clusterHasOverlay = true
+            } else {
+                clusterHasOverlay = false
+            }
+            GLES20.glViewport(0, 0, targetWidth, targetHeight)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            // GL viewport origin is bottom-left; viewY is top-left based.
+            GLES20.glViewport(viewX, targetHeight - viewY - viewH, viewW, viewH)
+            // Note: SurfaceTexture UV has v=0 at bottom, v=1 at top.
+            // cropV0/cropV1 are passed in top-down normalized coordinates [0..1] (0=top, 1=bottom),
+            // so convert to OpenGL bottom-up: vBottom = 1 - cropV1, vTop = 1 - cropV0.
+            val vBottom = 1f - cropV1
+            val vTop = 1f - cropV0
+            clusterVertices.clear()
+            clusterVertices.put(floatArrayOf(
+                -1f, -1f, cropU0, vBottom,
+                 1f, -1f, cropU1, vBottom,
+                -1f,  1f, cropU0, vTop,
+                 1f,  1f, cropU1, vTop,
+            ))
+            clusterVertices.position(0)
+            GLES20.glUseProgram(clusterProgram)
+            val pos = GLES20.glGetAttribLocation(clusterProgram, "p")
+            val uv = GLES20.glGetAttribLocation(clusterProgram, "uv")
+            GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 16, clusterVertices)
+            GLES20.glEnableVertexAttribArray(pos)
+            clusterVertices.position(2)
+            GLES20.glVertexAttribPointer(uv, 2, GLES20.GL_FLOAT, false, 16, clusterVertices)
+            GLES20.glEnableVertexAttribArray(uv)
+            GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(clusterProgram, "m"), 1, false, matrix, 0)
+            GLES20.glUniform4f(
+                GLES20.glGetUniformLocation(clusterProgram, "viewNorm"),
+                viewX.toFloat() / targetWidth,
+                viewY.toFloat() / targetHeight,
+                viewW.toFloat() / targetWidth,
+                viewH.toFloat() / targetHeight,
+            )
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(clusterProgram, "image"), 0)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (clusterHasOverlay) clusterOverlayId else 0)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(clusterProgram, "overlay"), 1)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(clusterProgram, "hasOverlay"), if (clusterHasOverlay) 1 else 0)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            if (GLES20.glGetError() != GLES20.GL_NO_ERROR) return false
+            if (!EGLExt.eglPresentationTimeANDROID(display, clusterWindow, ptsUs * 1000L)) return false
+            return EGL14.eglSwapBuffers(display, clusterWindow)
+        } finally {
+            detach()
+        }
+    }
+
+    @Synchronized fun detachClusterSurface(output: Surface) {
+        if (clusterSurfaceRef !== output) return
+        if (display != EGL14.EGL_NO_DISPLAY && clusterWindow != EGL14.EGL_NO_SURFACE) {
+            EGL14.eglDestroySurface(display, clusterWindow)
+        }
+        clusterWindow = EGL14.EGL_NO_SURFACE
+        clusterSurfaceRef = null
+    }
+
     /** Stop drawing before the map display is rebound, while leaving its surface valid. */
     @Synchronized fun retireProjection() {
         if (projectionFailure == null || projectionRetired) return
@@ -355,26 +574,33 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         touchFramePriority.clear()
         worker?.removeCallbacksAndMessages(null)
         onPresented = null
+        synchronized(frameSignal) { frameSignal.notifyAll() }
     }
 
     @Synchronized override fun close() {
         retireProjection()
+        synchronized(frameSignal) { frameSignal.notifyAll() }
         worker = null
         decoderSurface?.release();decoderSurface=null
         texture?.release();texture=null
         thread?.quitSafely();thread=null
         if(display!=EGL14.EGL_NO_DISPLAY){
             if(context!=EGL14.EGL_NO_CONTEXT && window!=EGL14.EGL_NO_SURFACE && EGL14.eglMakeCurrent(display,window,window,context)){
+                if (clusterOverlayId != 0) GLES20.glDeleteTextures(1, intArrayOf(clusterOverlayId), 0)
+                if (clusterProgram != 0) GLES20.glDeleteProgram(clusterProgram)
                 if (overlayId != 0) GLES20.glDeleteTextures(1, intArrayOf(overlayId), 0)
                 if(program!=0)GLES20.glDeleteProgram(program)
                 if(textureId!=0)GLES20.glDeleteTextures(1,intArrayOf(textureId),0)
             }
             detach()
+            if(clusterWindow!=EGL14.EGL_NO_SURFACE)EGL14.eglDestroySurface(display,clusterWindow)
             if(window!=EGL14.EGL_NO_SURFACE)EGL14.eglDestroySurface(display,window)
             if(context!=EGL14.EGL_NO_CONTEXT)EGL14.eglDestroyContext(display,context)
             // Default EGLDisplay is process-shared: do not eglTerminate other active UI encoders.
             EGL14.eglReleaseThread()
         }
+        clusterWindow=EGL14.EGL_NO_SURFACE;clusterSurfaceRef=null;clusterProgram=0;clusterOverlayId=0;clusterOverlayVersion=-1L
+        eglConfig=null
         window=EGL14.EGL_NO_SURFACE;context=EGL14.EGL_NO_CONTEXT;display=EGL14.EGL_NO_DISPLAY
     }
 

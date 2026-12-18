@@ -17,6 +17,7 @@ impl BorrowId {
     fn parse(value: &Value) -> Option<Self> {
         match value.get("borrowID") {
             None => Some(Self::Anonymous),
+            Some(Value::String(s)) if s.is_empty() => Some(Self::Anonymous),
             Some(Value::Int(n)) => Some(Self::Number(*n)),
             Some(Value::String(s)) if s.len() <= 256 => Some(Self::Text(s.clone())),
             _ => None, // A malformed release must never pop an anonymous borrow.
@@ -1046,14 +1047,15 @@ mod tests {
     }
 
     #[test]
-    fn borrow_id_empty_string_in_initial_modes_is_distinct_from_absence() {
+    fn borrow_id_empty_string_in_initial_modes_matches_anonymous_unborrow() {
+        // Real BMW MGU-81 sends borrowID="" in /info.modes and omits borrowID in UNBORROW (#392).
         let info = Value::dict(vec![("modes", resources(vec![
             held(1, Value::str("")), held(2, Value::bool(false)),
         ]))]);
         let mut m = Modes::from_info(&info, true, false);
         assert!(m.change(&resources(vec![resource(1, 4), resource(2, 4)])));
-        assert!(!m.screen_owned() && !m.audio_owned());
-        assert!(m.change(&resources(vec![named(1, 4, Value::str("")), resource(2, 2)])));
+        assert!(m.screen_owned() && !m.audio_owned());
+        assert!(m.change(&resources(vec![resource(2, 2)])));
         assert!(m.screen_owned() && m.audio_owned());
     }
 

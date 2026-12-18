@@ -44,6 +44,7 @@ class ClusterMapEncoder private constructor(
         val height: Int
         val fullscreen: Boolean
         fun isCurrent(): Boolean
+        fun gpuBridge(): CodecSurfaceBridge? = null
         fun snapshot(plan: InstrumentMapCapture): Bitmap?
         fun legacySnapshot(w: Int, h: Int) =
             InstrumentMapCapture.plan(width, height, w, h, fillBackground = false)?.let(::snapshot)
@@ -57,6 +58,7 @@ class ClusterMapEncoder private constructor(
         override val height get() = binding.height
         override val fullscreen get() = binding.presentation == MapPresentation.FULLSCREEN
         override fun isCurrent() = MapPreview.currentInstrumentMap() === binding
+        override fun gpuBridge() = MapPreview.clusterGpuBridge(binding)
         override fun snapshot(plan: InstrumentMapCapture) = MapPreview.clusterMap(binding, plan)
         override fun acquireWrite() = MapPreview.acquireInstrumentMapWrite(binding)
         override fun releaseWrite(stamp: Long) = MapPreview.releaseInstrumentMapWrite(stamp)
@@ -121,6 +123,7 @@ class ClusterMapEncoder private constructor(
         internal fun hasMapImage(cardGeneration: Long, w: Int, h: Int): Boolean {
             val card = currentMap()?.takeIf { it.generation == cardGeneration } ?: return false
             if (!observeMap(bound = card.isCurrent()).ready) return false
+            if (card.gpuBridge() != null) return true
             val image = card.legacySnapshot(w, h) ?: return false
             image.recycle()
             return observeMap(bound = card.isCurrent()).ready
@@ -156,7 +159,7 @@ class ClusterMapEncoder private constructor(
         }
 
         internal fun open(w: Int, h: Int, x: Int, y: Int, sw: Int, sh: Int, fps: Int, round: Long, cardGeneration: Long): ClusterMapEncoder? {
-            if (round != ClusterMapVideoState.MAP_ROUND || fps !in 1..5 || !available(w, h) ||
+            if (round != ClusterMapVideoState.MAP_ROUND || fps !in 1..30 || !available(w, h) ||
                 sw < 64 || sh < 48 || x < 0 || y < 0 || x + sw > w || y + sh > h) return null
             val source = currentMap()?.takeIf { it.generation == cardGeneration } ?: return null
             val card = if (source is CarWithMap) source.forEncoder() ?: return null else source
@@ -164,7 +167,6 @@ class ClusterMapEncoder private constructor(
             val encoder = ClusterMapEncoder(w, h, safe, fps, card)
             return try {
                 encoder.caster.startEncoder()
-                encoder.bridge = CodecSurfaceBridge(checkNotNull(encoder.caster.encoderSurface), w, h, w, h)
                 encoder
             } catch (error: Exception) { encoder.close(); throw error }
         }
@@ -174,10 +176,32 @@ class ClusterMapEncoder private constructor(
                              val crop: Rect?, val guidance: Long)
     private val samples = ClusterMapSamples()
     private var lastSampleGuidance = 0L
-    private val caster = SpikeCaster(width, height, fps = fps, bitrate = 1_200_000, tag = "CLUSTER",
-        independentOutput = { bytes, pts, _ -> samples.offer(bytes, pts) })
+    private val caster = SpikeCaster(
+        width, height, fps = fps,
+        bitrate = when {
+            fps >= 20 -> 2_800_000
+            fps > 5 -> 2_000_000
+            else -> 1_200_000
+        },
+        tag = "CLUSTER",
+        independentOutput = { bytes, pts, _ -> samples.offer(bytes, pts) },
+    )
     private var bridge: CodecSurfaceBridge? = null
+    @Volatile private var boundGpuBridge: CodecSurfaceBridge? = null
+    private data class OverlayKey(val safe: DisplayRect, val text: String, val eta: String?, val compassDeg: Int?, val uiNight: Boolean?)
+    private var overlayBitmap: Bitmap? = null
+    private var overlayCanvas: android.graphics.Canvas? = null
+    private var lastOverlayKey: OverlayKey? = null
+    private var overlayVersion = 0L
+    private var gpuFrames = 0L
+    private var lastGpuSeq = -1L
+    private var lastGpuOverlayVersion = -1L
+    private var lastGpuCardGen = -1L
+    private var lastGpuView: DisplayRect? = null
+    private var lastGpuSourceSize: Pair<Int, Int>? = null
+    private var lastGpuGuidance = -1L
     private val paint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val compassPath = Path()
     @Volatile private var card = card
     private var layout = ClusterMapLayout(initialSafe, initialSafe)
     private data class CaptureLog(val card: Long, val view: DisplayRect, val safe: DisplayRect,
@@ -186,6 +210,7 @@ class ClusterMapEncoder private constructor(
     private var lastCaptureLog: CaptureLog? = null
     private var lastGrid = 0
     private var gridChangedAt = 0L
+    private var lastGridCheckedAt = 0L
     private var lastProgressAt = 0L
     private var captureMisses = 0L
     private var codecTimeouts = 0L
@@ -243,6 +268,9 @@ class ClusterMapEncoder private constructor(
     // Observe only the visible base map, before rendering any changing turn or ETA text.
     // A static grid is diagnostic only. It must never suppress a stationary map.
     private fun observeGrid(map: Bitmap, crop: Rect?, changedSource: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (!changedSource && lastGridCheckedAt != 0L && now - lastGridCheckedAt < 1_000L) return
+        lastGridCheckedAt = now
         val left = crop?.left ?: 0
         val top = crop?.top ?: 0
         val w = crop?.width() ?: map.width
@@ -251,7 +279,6 @@ class ClusterMapEncoder private constructor(
         for (y in 1..6) for (x in 1..8) {
             grid = 31 * grid + map.getPixel(left + x * w / 9, top + y * h / 7)
         }
-        val now = SystemClock.elapsedRealtime()
         if (changedSource || grid != lastGrid) gridChangedAt = now
         lastGrid = grid
     }
@@ -290,8 +317,160 @@ class ClusterMapEncoder private constructor(
         return null
     }
 
+    private fun ensureCanvasBridge(): CodecSurfaceBridge {
+        val outSurface = checkNotNull(caster.encoderSurface)
+        boundGpuBridge?.let {
+            it.detachClusterSurface(outSurface)
+            boundGpuBridge = null
+        }
+        return bridge ?: CodecSurfaceBridge(outSurface, width, height, width, height).also { bridge = it }
+    }
+
+    private fun prepareOverlay(cue: NavigationCue?, options: Int): Pair<Bitmap?, Long> {
+        if (cue == null) return null to 0L
+        val resources = HyperCarRepo.applicationResources ?: return null to 0L
+        val eta = cue.estimatedArrivalEpochSeconds?.takeIf { it > 0 && options and SHOW_ETA != 0 }?.let {
+            runCatching { Instant.ofEpochSecond(it).atZone(ZoneId.systemDefault()).format(etaFormat) }.getOrNull()
+        }
+        val text = cue.clusterBannerText(StatusStrings(resources::getString))
+        val compassDeg = if (options and COMPASS_USER != 0) {
+            val fix = WifiIap2Bridge.vehicleLocation.value
+            fix?.bearingDegrees?.takeIf {
+                System.nanoTime() / 1_000_000 - fix.receivedAtMillis in 0L until 10_000L
+            }?.let { ((it.toInt() % 360 + 360) % 360) / 2 * 2 }
+        } else null
+        val key = OverlayKey(layout.safe, text, eta, compassDeg, uiNight)
+        val bmp = overlayBitmap ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+            overlayBitmap = it
+            overlayCanvas = android.graphics.Canvas(it)
+        }
+        if (lastOverlayKey != key) {
+            bmp.eraseColor(Color.TRANSPARENT)
+            val canvas = checkNotNull(overlayCanvas)
+            val save = canvas.save()
+            val safe = layout.safe.toRectF()
+            canvas.clipRect(safe)
+            paint.color = panelColor
+            val banner = layout.bannerHeight
+            canvas.drawRect(safe.left, layout.bannerTop, safe.right, layout.bannerBottom, paint)
+            paint.color = labelColor
+            val fit = layout.fitBanner(text, eta) { value, size ->
+                paint.textSize = size
+                paint.measureText(value)
+            }
+            paint.textSize = fit.size
+            val baseline = layout.bannerTop + banner * 0.5f - (paint.ascent() + paint.descent()) / 2
+            val label = TextUtils.ellipsize(text, paint, fit.labelWidth, TextUtils.TruncateAt.END)
+            canvas.drawText(label.toString(), safe.left + fit.padding, baseline, paint)
+            if (eta != null) canvas.drawText(eta, fit.etaX, baseline, paint)
+            if (compassDeg != null) drawCompass(canvas, safe, compassDeg.toFloat())
+            canvas.restoreToCount(save)
+            lastOverlayKey = key
+            overlayVersion++
+        }
+        return bmp to overlayVersion
+    }
+
+    private fun renderSampleViaGpu(
+        source: MapInput,
+        before: ClusterMapVideoState.Observation,
+        sync: Boolean,
+        options: Int,
+        timeout: Long,
+    ): ByteArray? {
+        val gpu = source.gpuBridge() ?: return null
+        val outSurface = caster.encoderSurface?.takeIf { it.isValid } ?: return null
+        val fullscreenGuidance = source.fullscreen && before.routeActive
+        val plan = layout.capture(source.width, source.height, fullscreenGuidance) ?: return null
+        val bounds = layout.view
+        val scale = maxOf(bounds.width.toFloat() / plan.width, bounds.height.toFloat() / plan.height)
+        val visW = bounds.width / scale
+        val visH = bounds.height / scale
+        val visLeft = plan.left + (plan.width - visW) * 0.5f
+        val visTop = plan.top + (plan.height - visH) * 0.5f
+        val u0 = (visLeft / source.width).coerceIn(0f, 1f)
+        val u1 = ((visLeft + visW) / source.width).coerceIn(0f, 1f)
+        val v0 = (visTop / source.height).coerceIn(0f, 1f)
+        val v1 = ((visTop + visH) / source.height).coerceIn(0f, 1f)
+        // Release any fallback Canvas EGLSurface before attaching the shared map EGLContext to outSurface.
+        bridge?.let {
+            it.close()
+            bridge = null
+        }
+        if (boundGpuBridge !== gpu) {
+            boundGpuBridge?.detachClusterSurface(outSurface)
+            boundGpuBridge = gpu
+            lastGpuSeq = -1L
+        }
+        var currentObs = before
+        var (overlayBmp, ovVer) = prepareOverlay(currentObs.cue, options)
+        val sourceSize = source.width to source.height
+        if (!sync && lastGpuSeq >= 0L &&
+            gpu.mapFrameSeq() == lastGpuSeq &&
+            ovVer == lastGpuOverlayVersion &&
+            source.generation == lastGpuCardGen &&
+            bounds == lastGpuView &&
+            sourceSize == lastGpuSourceSize &&
+            currentObs.revision == lastGpuGuidance
+        ) {
+            // Static map: sleep until a new map OES frame arrives, capped at ~2fps keepalive.
+            gpu.awaitNextMapFrame(lastGpuSeq, 450L)
+            currentObs = mapSample(source) ?: return null
+            if (!gpu.hasLiveMapFrame()) return null
+            val refreshed = prepareOverlay(currentObs.cue, options)
+            overlayBmp = refreshed.first
+            ovVer = refreshed.second
+        }
+        val frameSeq = gpu.mapFrameSeq()
+        if (sync) caster.requestSyncFrame()
+        val pts = System.nanoTime() / 1000
+        samples.begin(pts)
+        val drawn = gpu.renderClusterFrame(
+            output = outSurface,
+            ptsUs = pts,
+            targetWidth = width,
+            targetHeight = height,
+            viewX = bounds.x,
+            viewY = bounds.y,
+            viewW = bounds.width,
+            viewH = bounds.height,
+            cropU0 = u0,
+            cropV0 = v0,
+            cropU1 = u1,
+            cropV1 = v1,
+            overlay = overlayBmp,
+            overlayVersion = ovVer,
+        )
+        if (!drawn) {
+            samples.clear()
+            gpu.detachClusterSurface(outSurface)
+            if (boundGpuBridge === gpu) boundGpuBridge = null
+            lastGpuSeq = -1L
+            return null
+        }
+        val bytes = samples.await(timeout) ?: run { codecTimeouts++; return null }
+        if (mapSample(source)?.revision != currentObs.revision) return null
+        lastSampleGuidance = currentObs.revision
+        lastGpuSeq = frameSeq
+        lastGpuOverlayVersion = ovVer
+        lastGpuCardGen = source.generation
+        lastGpuView = bounds
+        lastGpuSourceSize = sourceSize
+        lastGpuGuidance = currentObs.revision
+        gpuFrames++
+        val capture = CaptureLog(source.generation, layout.view, layout.safe, plan.width, plan.height,
+            nativeCrop = true, cropLeft = plan.left, routeActive = currentObs.routeActive)
+        if (lastCaptureLog != capture) {
+            lastCaptureLog = capture
+            HyperCarRepo.log("CLUSTER: gpu zero-copy card=${capture.card} area=${bounds.width}x${bounds.height} " +
+                "source=${source.width}x${source.height} crop=(${plan.left},${plan.top},${plan.width},${plan.height}) " +
+                "fullscreenGuidance=$fullscreenGuidance routeActive=${currentObs.routeActive}")
+        }
+        return bytes
+    }
+
     private fun paintFrame(frame: Frame?, options: Int = 0): Boolean {
-        val compositor = checkNotNull(bridge)
+        val compositor = ensureCanvasBridge()
         val pts = System.nanoTime() / 1000
         samples.begin(pts)
         val drawn = compositor.renderFreshCanvas(pts) { canvas ->
@@ -317,7 +496,6 @@ class ClusterMapEncoder private constructor(
         paint.color = Color.WHITE
         canvas.drawBitmap(map, frame.crop, RectF(bounds.centerX() - halfWidth, bounds.centerY() - halfHeight,
             bounds.centerX() + halfWidth, bounds.centerY() + halfHeight), paint)
-        if (mapNight) canvas.drawARGB(64, 0, 0, 0)
         canvas.restoreToCount(mapClip)
         val cue = frame.cue ?: return
         val safe = layout.safe.toRectF()
@@ -360,14 +538,13 @@ class ClusterMapEncoder private constructor(
         paint.color = labelColor
         canvas.save()
         canvas.rotate(course, x, y)
-        val arrow = Path().apply {
-            moveTo(x, y - radius * 0.63f)
-            lineTo(x + radius * 0.38f, y + radius * 0.39f)
-            lineTo(x, y + radius * 0.18f)
-            lineTo(x - radius * 0.38f, y + radius * 0.39f)
-            close()
-        }
-        canvas.drawPath(arrow, paint)
+        compassPath.reset()
+        compassPath.moveTo(x, y - radius * 0.63f)
+        compassPath.lineTo(x + radius * 0.38f, y + radius * 0.39f)
+        compassPath.lineTo(x, y + radius * 0.18f)
+        compassPath.lineTo(x - radius * 0.38f, y + radius * 0.39f)
+        compassPath.close()
+        canvas.drawPath(compassPath, paint)
         canvas.restore()
     }
 
@@ -387,15 +564,28 @@ class ClusterMapEncoder private constructor(
     fun lastSampleGuidance(): Long = lastSampleGuidance
 
     private fun renderSample(sync: Boolean, options: Int, timeout: Long): ByteArray? {
-        val next = snapshot()
+        val source = card
+        val before = mapSample(source)
         val now = SystemClock.elapsedRealtime()
-        if (next == null) captureMisses++
         if (lastProgressAt == 0L) lastProgressAt = now
+        if (before != null) {
+            val gpuBytes = renderSampleViaGpu(source, before, sync, options, timeout)
+            if (gpuBytes != null) {
+                if (now - lastProgressAt >= 15_000L) {
+                    lastProgressAt = now
+                    HyperCarRepo.log("CLUSTER: source progress card=${card.generation} mode=gpu_zero_copy " +
+                        "gpu_frames=$gpuFrames capture_misses=$captureMisses codec_timeouts=$codecTimeouts discarded_callbacks=${samples.discarded}")
+                }
+                return gpuBytes
+            }
+        }
+        val next = snapshot()
+        if (next == null) captureMisses++
         if (now - lastProgressAt >= 15_000L) {
             lastProgressAt = now
             val gridAge = if (next == null) -1L else now - gridChangedAt
             HyperCarRepo.log("CLUSTER: source progress card=${card.generation} grid_unchanged_ms=$gridAge " +
-                "capture_misses=$captureMisses codec_timeouts=$codecTimeouts discarded_callbacks=${samples.discarded}")
+                "gpu_frames=$gpuFrames capture_misses=$captureMisses codec_timeouts=$codecTimeouts discarded_callbacks=${samples.discarded}")
         }
         if (next == null) return null
         try {
@@ -409,7 +599,17 @@ class ClusterMapEncoder private constructor(
     }
 
     override fun close() {
+        val outSurface = caster.encoderSurface
+        if (outSurface != null) {
+            boundGpuBridge?.detachClusterSurface(outSurface)
+        }
+        boundGpuBridge = null
+        overlayBitmap?.recycle()
+        overlayBitmap = null
+        overlayCanvas = null
+        lastOverlayKey = null
         try { bridge?.close() } finally { caster.stop() }
+        bridge = null
         samples.clear()
     }
 }

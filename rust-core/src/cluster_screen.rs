@@ -36,23 +36,35 @@ const DIPLAY_MAIN_UUID: &str = "b7e6c5a0-1111-4000-8000-000000000001";
 const DIPLAY_ALT_UUID: &str = "b7e6c5a0-2222-4000-8000-000000000002";
 
 fn map_url_options(url: &str) -> Option<u8> {
-    instrument_url_options(url, false)
+    instrument_url_options_inner(url, false, true)
 }
 
 fn instrument_url_options(url: &str, bmw_ic: bool) -> Option<u8> {
+    instrument_url_options_inner(url, bmw_ic, false)
+}
+
+fn instrument_url_options_permissive(url: &str, bmw_ic: bool) -> Option<u8> {
+    instrument_url_options_inner(url, bmw_ic, true)
+}
+
+fn instrument_url_options_inner(url: &str, bmw_ic: bool, ignore_unknown: bool) -> Option<u8> {
     let (path, query) = url.split_once('?').map_or((url, None), |(p, q)| (p, Some(q)));
     if path != MAP_URL && !(bmw_ic && path == BMW_IC_URL) { return None; }
     let Some(query) = query else { return Some(0); };
     // MGU22 appends these display options in ICDisplay::setShowUiUrl.
     let mut options = 0;
     for option in query.split('&') {
-        let (mask, flag) = match option {
-            "showCompass=user" => (0b0001, 0b0001),
-            "showETA=yes" => (0b0110, 0b0010),
-            "showETA=no" => (0b0110, 0b0100),
-            "showSpeedLimit=no" => (0b1000, 0b1000),
+        if option.is_empty() { continue; }
+        let Some((mask, flag)) = (match option {
+            "showCompass=user" | "showCompass=yes" => Some((0b0001, 0b0001)),
+            "showCompass=no" => Some((0b0001, 0)),
+            "showETA=yes" => Some((0b0110, 0b0010)),
+            "showETA=no" => Some((0b0110, 0b0100)),
+            "showSpeedLimit=no" => Some((0b1000, 0b1000)),
+            "showSpeedLimit=yes" => Some((0b1000, 0)),
+            _ if ignore_unknown => None,
             _ => return None,
-        };
+        }) else { continue; };
         if options & mask != 0 { return None; }
         options |= flag;
     }
@@ -69,6 +81,7 @@ pub(crate) struct Display {
     view_areas: Vec<Option<ViewSafeArea>>,
     initial_appearance: (Option<bool>, Option<bool>),
     encoder_fps: i32,
+    declared_max_fps: Option<i32>,
     initial_map: Option<u8>,
     suggest_urls: Vec<String>,
     bmw_instrument: bool,
@@ -202,11 +215,13 @@ impl Display {
             .and_then(|urls| urls.iter().filter_map(Value::as_str).find(|url| map_url_options(url).is_some()))
             .map(str::to_owned);
         let fps_limit = if same_uuid(&uuid, BMW_IC_UUID) { 5 } else { 2 };
+        let declared_fps = airplay::display_max_fps(d).map(|fps| fps.clamp(1, 60) as i32);
         Ok(Self {
             uuid, width, height, safe: area.safe, background: area.background,
             view_areas: areas.into_iter().map(Result::ok).collect(),
             initial_appearance: crate::receiver_ui::declared_appearance(d),
-            encoder_fps: airplay::display_max_fps(d).unwrap_or(fps_limit).min(fps_limit) as i32,
+            encoder_fps: declared_fps.unwrap_or(fps_limit as i32).min(fps_limit as i32),
+            declared_max_fps: declared_fps,
             initial_map, suggest_urls: suggest_url.into_iter().collect(), bmw_instrument: false,
         })
     }
@@ -334,7 +349,7 @@ impl Offer {
         // but keep their proven startup when the receiver has not advertised one.
         if minimal_profile {
             let announced_map = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
-                .is_some_and(|urls| urls.iter().filter_map(Value::as_str).any(|url| instrument_url_options(url, true).is_some()));
+                .is_some_and(|urls| urls.iter().filter_map(Value::as_str).any(|url| instrument_url_options_permissive(url, true).is_some()));
             let invalid_auxiliary = info.get("displays").is_some_and(|value|
                 value.as_array().is_none_or(|displays| displays.iter().any(|display| display_kind(display) == Some(111))));
             return (announced_map && !invalid_auxiliary && source_capable()).then_some(Self::AwaitingDisplays);
@@ -407,7 +422,7 @@ impl Offer {
                 } else if let Some(urls) = info.get("altScreenSuggestUIURLs").and_then(Value::as_array) {
                     for url in urls.iter().filter_map(Value::as_str) {
                         // ICDisplay compares bare paths byte for byte. HUD options belong to showUI.
-                        if instrument_url_options(url, true).is_none() { continue; }
+                        if instrument_url_options_permissive(url, true).is_none() { continue; }
                         let path = url.split('?').next().unwrap_or(url);
                         if !display.suggest_urls.iter().any(|seen| seen == path) {
                             display.suggest_urls.push(path.to_owned());
@@ -718,7 +733,7 @@ impl Selection {
     fn parse(command: &str, body: &Value, received_at: Instant) -> Option<(String, Self)> {
         let id = crate::receiver_ui::display_target(body).ok()??;
         // Queue early root URLs until for_profile checks the authenticated target.
-        let options_for = |url| instrument_url_options(url, true);
+        let options_for = |url| instrument_url_options_permissive(url, true);
         let params = body.get("params");
         if params.is_some_and(|value| value.as_dict().is_none()) { return None; }
         let nested = params.and_then(|p| p.get("url"));
@@ -1067,11 +1082,22 @@ impl Commands {
         let enabled = alt_screen_enabled(reply);
         let mut matched_displays = 0;
         let confirmed_displays = session.control.cluster_display.get().map_or(0, Vec::len);
+        let self_drawn = session.params.carwith_media_rate.is_none();
         let displays: Vec<_> = session.control.cluster_display.get().into_iter().flatten().filter(|d| {
             if !enabled || !ids.iter().any(|id| same_uuid(id, &d.uuid)) { return false; }
             matched_displays += 1;
             available(d)
-        }).cloned().collect();
+        }).cloned().map(|mut d| {
+            // Self-drawn UI uses GPU zero-copy from the map SurfaceTexture.
+            // Never exceed the receiver's declared /info maxFPS; keep the conservative default when undeclared.
+            if self_drawn {
+                if let Some(peer_max) = d.declared_max_fps {
+                    let limit = if d.bmw_instrument || same_uuid(&d.uuid, BMW_IC_UUID) { 30 } else { 15 };
+                    d.encoder_fps = peer_max.clamp(1, limit);
+                }
+            }
+            d
+        }).collect();
         let initial_display = (ids.len() == 1 && displays.len() == 1).then(|| &displays[0]);
         let initial_map = initial_display.and_then(|d| d.initial_map);
         let suggestion_url = displays.iter().any(|display| !display.suggest_urls.is_empty());
@@ -1459,6 +1485,8 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
     let mut late_setup_reply = None;
     let mut reported_probe_waits = Vec::new();
     let mut reported_show = 0;
+    let mut deferred_show_for_main: Option<u64> = None;
+    let mut main_ready_deadline: Option<(u64, Instant)> = None;
     while session.session_is_live() {
         let desired = rx.borrow_and_update().clone();
         let context_ack = map_context.as_mut().and_then(|context| *context.received.borrow_and_update());
@@ -1812,14 +1840,32 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                 }
             }
         }
+        if !desired.has_live_grant() {
+            deferred_show_for_main = None;
+            main_ready_deadline = None;
+        }
         if let (None, Some(grant), Some(round), Some(display_index)) =
             (&pending_cleanup, desired.grant.as_ref(), ready_round, desired.display_index) {
             let display = &displays[display_index];
             let main = active_main_connection(&session, grant);
-            let initial_deadline = desired.first_idr_deadline(display).map(|deadline|
+            if main.is_none() && desired.first_idr_deadline(display).is_some() {
+                deferred_show_for_main = Some(desired.show_revision);
+            } else if main.is_some() && deferred_show_for_main == Some(desired.show_revision) {
+                deferred_show_for_main = None;
+                main_ready_deadline = Some((desired.show_revision, Instant::now() + BMW_FIRST_IDR_WINDOW));
+                crate::emit_log(&format!(
+                    "CLUSTER: RTSP#{} main ready after deferred showUI revision={}; opening type111 window",
+                    session.control.trace_id(), desired.show_revision
+                ));
+            }
+            let initial_deadline = desired.first_idr_deadline(display).map(|deadline| {
+                let deadline = main_ready_deadline
+                    .filter(|(rev, _)| *rev == desired.show_revision)
+                    .map_or(deadline, |(_, ready_end)| deadline.max(ready_end));
                 handoff_first_deadline.filter(|(attempt, _)|
                     Some(*attempt) == main.map(|main| (main, desired.show_revision, display_index)))
-                    .map_or(deadline, |(_, deadline)| deadline));
+                    .map_or(deadline, |(_, deadline)| deadline)
+            });
             let recovering = initial_deadline.is_some() && !before_first_idr_deadline(initial_deadline) &&
                 recovered_show != Some(desired.show_revision);
             let recovery_matches = |&(show, _, scope): &(u64, Instant, Option<(u64, u64)>)| {
@@ -2744,12 +2790,13 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
         let mut parked = false;
         loop {
             if !grant_current() {
-                if !first_written || !session.session_is_live() || !selected(&rx.borrow()) { break; }
+                let before_deadline = !first_written && before_first_idr_deadline(first_idr_deadline);
+                if (!first_written && !before_deadline) || !session.session_is_live() || !selected(&rx.borrow()) { break; }
                 match lease.as_mut().and_then(|lease| lease.after_borrow(session)) {
                     None => break,
                     Some(None) => {
                         if !parked {
-                            crate::emit_log(&format!("{log_tag}: main borrowed; holding type111 connection={connection}"));
+                            crate::emit_log(&format!("{log_tag}: main borrowed; holding type111 connection={connection} first_written={first_written}"));
                             parked = true;
                         }
                         tokio::select! {

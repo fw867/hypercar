@@ -11,6 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.hypercar.R
+import io.github.hypercar.core.CodecSurfaceBridge
 import io.github.hypercar.core.MainScreenFirstFrame
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.shizuku.ShizukuTools
@@ -82,6 +83,9 @@ object MapPreview {
     internal val currentDisplayId: Int get() = displayId
     private var parkedMapCheck: Job? = null
     private var cardSurface: Surface? = null
+    private var cardDisplaySurface: Surface? = null
+    @Volatile private var cardBridge: CodecSurfaceBridge? = null
+    @Volatile private var fullscreenGpuBridge: CodecSurfaceBridge? = null
     private var width = 0
     private var height = 0
     private class CardTarget(val texture: SurfaceTexture) {
@@ -148,6 +152,15 @@ object MapPreview {
     internal fun releaseInstrumentMapWrite(stamp: Long) = instrumentMap.release(stamp)
 
     /** Encoder thread. Reject pixels if the map output changed while capture was in flight. */
+    internal fun clusterGpuBridge(binding: InstrumentMapSource.Binding): CodecSurfaceBridge? {
+        if (currentInstrumentMap() !== binding) return null
+        val bridge = when (binding.presentation) {
+            MapPresentation.FULLSCREEN -> fullscreenGpuBridge
+            MapPresentation.CARD -> cardBridge
+        }
+        return bridge?.takeIf { it.hasLiveMapFrame() }
+    }
+
     internal fun clusterMap(binding: InstrumentMapSource.Binding, plan: InstrumentMapCapture): android.graphics.Bitmap? {
         if (currentInstrumentMap() !== binding) return null
         val image = SpikeShell.captureInstrumentMap(binding.displayId, binding.width, binding.height, plan)
@@ -319,6 +332,19 @@ object MapPreview {
         HyperCarRepo.log("CARUI-PREVIEW: 重连复用检查 $result presentation=$presentation")
     }
 
+    private fun releaseCardBridgeAndSurface(
+        bridge: CodecSurfaceBridge?,
+        displaySurface: Surface?,
+        surface: Surface?,
+    ) {
+        if (bridge != null) {
+            runCatching { bridge.close() }
+            runCatching { displaySurface?.release() }
+        } else {
+            runCatching { surface?.release() }
+        }
+    }
+
     fun attach(texture: SurfaceTexture, w: Int, h: Int) {
         val card = CardTarget(texture)
         instrumentMap.cardVisibilityChanged {
@@ -328,18 +354,42 @@ object MapPreview {
         scope.launch {
             lock.withLock {
                 if (visibleTarget !== card) return@withLock
-                val previous = cardSurface
+                val previousBridge = cardBridge
+                val previousDisplaySurface = cardDisplaySurface
+                val previousSurface = cardSurface
                 clearCardRetry()
                 clearCardInput()
                 target = card
                 width = w
                 height = h
                 texture.setDefaultBufferSize(w, h)
-                cardSurface = Surface(texture)
+                val outSurface = Surface(texture)
+                val nextBridge = runCatching {
+                    CodecSurfaceBridge(
+                        output = outSurface,
+                        sw = w,
+                        sh = h,
+                        tw = w,
+                        th = h,
+                        projectionFps = 60,
+                        projectionFailure = { error ->
+                            HyperCarRepo.log("CARUI-PREVIEW: 卡片 GPU 转发异常 ${error.message}")
+                        },
+                    )
+                }.getOrNull()
+                if (nextBridge != null) {
+                    cardBridge = nextBridge
+                    cardDisplaySurface = outSurface
+                    cardSurface = nextBridge.input
+                } else {
+                    cardBridge = null
+                    cardDisplaySurface = null
+                    cardSurface = outSurface
+                }
                 if (!fullscreen && !stopped) {
                     routeCard(cardSurface!!, deferLayout = MapController.mapPausedForLock)
                 }
-                previous?.release()
+                releaseCardBridgeAndSurface(previousBridge, previousDisplaySurface, previousSurface)
             }
         }
     }
@@ -362,18 +412,30 @@ object MapPreview {
                         SpikeShell.updateDisplaySurface(displayId, null, 0, 0, 0)
                     }
                     target = null
-                    cardSurface?.release()
+                    val oldBridge = cardBridge
+                    val oldDisplaySurface = cardDisplaySurface
+                    val oldSurface = cardSurface
+                    cardBridge = null
+                    cardDisplaySurface = null
                     cardSurface = null
+                    releaseCardBridgeAndSurface(oldBridge, oldDisplaySurface, oldSurface)
                 }
                 texture.release()
             }
         }
     }
 
-    internal suspend fun showFullscreen(surface: Surface, w: Int, h: Int, canStart: (() -> Boolean)? = null): Int = lock.withLock {
+    internal suspend fun showFullscreen(
+        surface: Surface,
+        w: Int,
+        h: Int,
+        canStart: (() -> Boolean)? = null,
+        gpuBridge: CodecSurfaceBridge? = null,
+    ): Int = lock.withLock {
         checkMap(!stopped) { CarUiText(R.string.car_map_session_stopped) }
         checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
         fullscreen = true
+        fullscreenGpuBridge = gpuBridge
         route(surface, w, h, MapPresentation.FULLSCREEN, canStart = canStart)
     }
 
@@ -410,6 +472,7 @@ object MapPreview {
         clearMapOutputs()
         stopped = false
         fullscreen = false
+        fullscreenGpuBridge = null
         val output = cardSurface?.takeIf { visibleTarget?.let { card -> card === target } == true && it.isValid }
         if (output != null) {
             routeCard(output, deferLayout = MapController.mapPausedForLock)
@@ -659,8 +722,14 @@ object MapPreview {
             MapDiagnostics.stop()
             io.github.hypercar.navigation.AmapLinkProbe.stop()
             // The TextureView owns its SurfaceTexture until its destruction callback.
-            cardSurface?.release()
+            val oldBridge = cardBridge
+            val oldDisplaySurface = cardDisplaySurface
+            val oldSurface = cardSurface
+            cardBridge = null
+            cardDisplaySurface = null
             cardSurface = null
+            fullscreenGpuBridge = null
+            releaseCardBridgeAndSurface(oldBridge, oldDisplaySurface, oldSurface)
             target = null
         }
     }

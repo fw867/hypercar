@@ -620,7 +620,29 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
     let mut phone_setup_written = false;
     let new_overlay_revision = std::sync::OnceLock::new();
     let receiver_handles_gain = kind == Kind::Navigation && !restore.phone_handles_gain;
+    let box_duck_before_setup = receiver_handles_gain && restore.box_navigation;
     tokio::pin!(cancel);
+    let mut duck_started = false;
+    if box_duck_before_setup {
+        let phase = format!("before_setup navStream={id}");
+        let (duck, started) = restore.change_gain(control, true, &phase, duck_check, GainWait::Until(cancel.as_mut(), None)).await;
+        duck_started = started;
+        if let Err(error) = duck {
+            let withdrawn = matches!(error, RequestError::Withdrawn);
+            if !duck_started {
+                return Err(before_write(format!("duck failed before SETUP: {error}"), withdrawn));
+            }
+            let mut cleanup_state = CloseState { torn_down: true, ..CloseState::default() };
+            let cleanup = close(control, kind, &mut cleanup_state, restore).await;
+            return Err(OpenError {
+                message: format!("duck failed before SETUP: {error}; cleanup={cleanup:?}"),
+                withdrawn,
+                cleanup_confirmed: cleanup.is_ok(),
+                cleanup_state,
+                retry_opus: false,
+            });
+        }
+    }
     let (reply, setup_started) = if restore.phone_handles_gain {
         crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=start navStream={id} gain_owner=phone",control.trace_id()));
         let _command = restore.command().await;
@@ -667,7 +689,7 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
     }
     let mut withdrawn = matches!(reply, Err(RequestError::Withdrawn));
     let setup_unwritten = withdrawn && !setup_started;
-    if (receiver_handles_gain || restore.retained_navigation || speech_tail) && setup_unwritten {
+    if ((receiver_handles_gain && !box_duck_before_setup) || restore.retained_navigation || speech_tail) && setup_unwritten {
         return Err(before_write(RequestError::Withdrawn.to_string(), true));
     }
     if allow_opus_fallback && reply.as_ref().is_ok_and(format_rejected) {
@@ -726,10 +748,9 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
         output.observe_d4(control.trace_id(), id, control_port.unwrap_or(0));
         Ok(output)
     })();
-    let mut duck_started = false;
     let mut pending_duck = None;
     let result = match result {
-        Ok(out) if receiver_handles_gain => {
+        Ok(out) if receiver_handles_gain && !box_duck_before_setup => {
             let (duck, started) = duck_after_setup(control, id, duck_check, restore, cancel.as_mut()).await;
             duck_started = started;
             match duck {

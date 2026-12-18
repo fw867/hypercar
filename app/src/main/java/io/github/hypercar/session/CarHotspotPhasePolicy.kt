@@ -11,8 +11,10 @@ internal object CarHotspotPhasePolicy {
     }
 
     fun releaseLease(profileId: String, stopOrigin: String): Boolean =
-        profileId == HeadUnitProfiles.LINCOLN_ID || profileId == HeadUnitProfiles.LANTONDA_T113_ID &&
-            (stopOrigin == "app_stop" || stopOrigin == "app_retry")
+        profileId == HeadUnitProfiles.LINCOLN_ID ||
+            (profileId == HeadUnitProfiles.LANTONDA_T113_ID &&
+                (stopOrigin == "app_stop" || stopOrigin == "app_retry")) ||
+            (profileId == HeadUnitProfiles.AUDI_MIB3.id && stopOrigin == "app_stop")
 }
 
 /** One manual restart of the same bonded T113. Never carry a dial budget across ACLs. */
