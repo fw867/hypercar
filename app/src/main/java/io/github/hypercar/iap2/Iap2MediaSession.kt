@@ -40,8 +40,14 @@ internal class Iap2MediaSession(
     }
     private fun dispatch(edges: List<Int>, registration: Registration? = null) {
         val current = { registration?.active == true }
+        val pauseWithoutToggle = devices.values.none { it.decoder.declaresUsage(0x000c_00cdL) }
         edges.filter { it != ConsumerReport.VOICE_DOWN && it != ConsumerReport.VOICE_UP && it !in setOf(0xb3, 0xb4) }
-            .forEach { keyWithRegistration(it, current) }
+            .forEach { usage ->
+                val routed = if (usage == 0xb1 && pauseWithoutToggle) {
+                    io.github.hypercar.carui.CarMediaKeys.PAUSE_NO_TOGGLE
+                } else usage
+                keyWithRegistration(routed, current)
+            }
         val scan = devices.values.flatMap { it.decoder.heldScan }.toSet()
         for (usage in heldScan.keys - scan) {
             heldScan.remove(usage)?.active = false
@@ -162,6 +168,7 @@ internal class ConsumerReport private constructor(val descriptor: ByteArray) {
     private var numbered = false
     val heldScan: Set<Int> get() = pressed.values.flatten().filterTo(mutableSetOf()) { it == 0xb3 || it == 0xb4 }
     val voicePressed: Boolean get() = pressed.values.any { VOICE_DOWN in it }
+    fun declaresUsage(qualified: Long): Boolean = fields.any { qualified in it.usages }
     fun reportRejection(bytes: ByteArray): String? {
         if (bytes.size > 4097) return "oversize-report"
         val id = if (numbered) bytes.firstOrNull()?.toInt()?.and(255) ?: return "missing-report-id" else 0
@@ -197,7 +204,8 @@ internal class ConsumerReport private constructor(val descriptor: ByteArray) {
     companion object {
         const val VOICE_DOWN = 0xcf
         const val VOICE_UP = 0x100cf // Internal edge marker, never a wire usage.
-        private val supported = setOf(0xb0, 0xb1, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb9, 0xcd, VOICE_DOWN)
+        // Includes Consumer Mute (0xE2), sent by BMW MGU/ID8.5 CinemoHIDComponent on volume-knob press.
+        private val supported = setOf(0xb0, 0xb1, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb9, 0xcd, 0xe2, VOICE_DOWN)
         fun parse(bytes: ByteArray): ConsumerReport? = runCatching {
             require(bytes.isNotEmpty() && bytes.size <= 4096)
             val result = ConsumerReport(bytes.copyOf())

@@ -205,4 +205,34 @@ class Iap2MediaSessionTest {
         assertTrue(p.report(bytes(2)).isEmpty()) // AC Back only.
         assertEquals(listOf(0xb5),p.report(bytes(6)))
     }
+
+    @Test fun bmwId85CinemoHidDescriptorSupportsMuteAndKeepsDiscretePause() {
+        // Exact 58-byte MediaPlaybackRemote descriptor from BMW ID8.5 libNmeIAP.so (CinemoHIDComponent).
+        val bmwId85 = bytes(
+            0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x25, 0x01,
+            0x75, 0x01, 0x95, 0x08, 0x09, 0xcd, 0x09, 0xb0, 0x09, 0xb1, 0x09, 0xb5, 0x09, 0xb6, 0x09, 0xbe, 0x09, 0xca, 0x09, 0xcb, 0x81, 0x02,
+            0x75, 0x01, 0x95, 0x08, 0x09, 0xe2, 0x09, 0xe9, 0x09, 0xea, 0x09, 0xb9, 0x09, 0xbc, 0x0a, 0x5b, 0x02, 0x0a, 0x5c, 0x02, 0x0a, 0x62, 0x02, 0x81, 0x02,
+            0xc0,
+        )
+        val keys = mutableListOf<Int>()
+        val s = identified(keys)
+        assertTrue(s.handle(start(descriptor = bmwId85)))
+        // Byte 1 bit 0 = Consumer Mute (0xE2) sent on BMW volume/mute knob press.
+        s.handle(frame(0x6802, 1, Iap2Csm.param(1, bytes(0x00, 0x01))))
+        s.handle(frame(0x6802, 1, Iap2Csm.param(1, bytes(0x00, 0x00))))
+        // Byte 0 bit 0 = 0xCD, bit 2 = 0xB1 (stays discrete because 0xCD is declared), bit 3 = 0xB5.
+        s.handle(frame(0x6802, 1, Iap2Csm.param(1, bytes(0x01, 0x00))))
+        s.handle(frame(0x6802, 1, Iap2Csm.param(1, bytes(0x04, 0x00))))
+        s.handle(frame(0x6802, 1, Iap2Csm.param(1, bytes(0x08, 0x00))))
+        assertEquals(listOf(0xe2, 0xcd, 0xb1, 0xb5), keys)
+    }
+
+    @Test fun iap2PauseWithoutToggleMarksFallbackOnlyWhenNoComponentDeclaresCd() {
+        val keys = mutableListOf<Int>()
+        val s = identified(keys)
+        // bitmap declares 0xB0, 0xB1, 0xB5, 0xB6 and omits 0xCD.
+        assertTrue(s.handle(start(descriptor = bitmap)))
+        s.handle(report(2))
+        assertEquals(listOf(io.github.hypercar.carui.CarMediaKeys.PAUSE_NO_TOGGLE), keys)
+    }
 }

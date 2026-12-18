@@ -288,6 +288,12 @@ pub(crate) fn route_display_key(
     key: u32,
     local_key: impl FnOnce(u32),
 ) {
+    if let Some(phone) = crate::consumer_hid::carwith_phone_key(key) {
+        if let Some(hub) = hub.filter(|hub| !hub.is_system_source()) {
+            hub.handle_phone_key(phone);
+        }
+        return;
+    }
     if crate::consumer_hid::is_phone_key(key) {
         if let Some(hub) = hub.filter(|hub| !hub.is_system_source()) { hub.handle_phone_key(key); }
         else { local_key(key); }
@@ -305,6 +311,11 @@ fn phone_hid_reaches_local_call_control_and_retains_its_usage_page() {
         let mut received = None;
         route_display_key(None, key, |key| received = Some(key));
         assert_eq!(received, Some(key));
+    }
+    for key in [crate::consumer_hid::CARWITH_PHONE_HOOK, crate::consumer_hid::CARWITH_PHONE_DROP] {
+        let mut received = None;
+        route_display_key(None, key, |key| received = Some(key));
+        assert_eq!(received, None, "CarWith-only phone fallback must never invoke local call control");
     }
 }
 

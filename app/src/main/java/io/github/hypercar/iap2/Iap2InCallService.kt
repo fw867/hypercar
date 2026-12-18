@@ -241,12 +241,13 @@ class Iap2InCallService : InCallService() {
             manageOngoingCalls = hasManageOngoingCallsPermission(context),
         )
 
-        internal fun dispatch(context: Context, command: Iap2CallCommand, current: () -> Boolean) {
+        internal fun dispatch(context: Context, command: Iap2CallCommand, current: () -> Boolean): Boolean {
             val service = active
             val expected = reports.value
             val received = millis()
-            if (command !is Iap2CallCommand.Dial && (service == null || expected.isNullOrEmpty())) return
-            if (!pending.compareAndSet(false, true)) return
+            if (command !is Iap2CallCommand.Dial && (service == null || expected.isNullOrEmpty())) return false
+            if (!access(context).allows(command)) return false
+            if (!pending.compareAndSet(false, true)) return true
             if (!handler.post {
                 fun mayApply() = millis() - received < 1_000 && active === service && reports.value == expected && current()
                 try {
@@ -261,7 +262,9 @@ class Iap2InCallService : InCallService() {
                 }
             }) {
                 pending.set(false)
+                return false
             }
+            return true
         }
 
         internal fun dispatchDtmf(context: Context, command: Iap2CallCommand.Dtmf, startedAtMillis: Long,

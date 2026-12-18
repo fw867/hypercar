@@ -139,6 +139,7 @@ class MusicNotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         connected = this
+        lastDisconnectedSyncDiag = null
         if (shouldListen()) {
             MusicBridge.attach(this)
             replayNavigation()
@@ -246,6 +247,8 @@ class MusicNotificationListener : NotificationListenerService() {
         // Keep the system-granted listener separate from optional media work. requestUnbind
         // during an idle callback can race requestRebind and leave a bound but idle service.
         @Volatile private var connected: MusicNotificationListener? = null
+        private var lastDisconnectedSyncDiag: String? = null
+        private var lastDisconnectedSyncDiagAt = 0L
         private val mutableDialerCall = MutableStateFlow<DialerCallNotification?>(null)
         internal val dialerCall = mutableDialerCall.asStateFlow()
         @Volatile internal var callEpoch: Any = Any()
@@ -308,7 +311,7 @@ class MusicNotificationListener : NotificationListenerService() {
         }
 
         /** Re-evaluate on delivery so rapid stop/start or switch changes cannot apply stale state. */
-        fun sync(context: Context) {
+        fun sync(context: Context, forceLog: Boolean = false) {
             val app = context.applicationContext
             main.post {
                 val component = ComponentName(app, MusicNotificationListener::class.java)
@@ -322,13 +325,36 @@ class MusicNotificationListener : NotificationListenerService() {
                     }
                 }.onFailure { HyperCarRepo.log("MUSIC: 恢复监听组件失败 ${it.message}") }
                 if (!shouldListen()) {
+                    lastDisconnectedSyncDiag = null
                     pauseListening()
                 } else if (connected != null) {
+                    lastDisconnectedSyncDiag = null
                     connected?.ensureAttached()
                     connected?.replayNavigation()
-                } else if (MusicBridge.hasAccess(app)) {
-                    runCatching { requestRebind(ComponentName(app, MusicNotificationListener::class.java)) }
-                        .onFailure { HyperCarRepo.log("MUSIC: 恢复系统绑定失败 ${it.message}") }
+                } else {
+                    val access = MusicBridge.hasAccess(app)
+                    val now = SystemClock.elapsedRealtime()
+                    if (access) {
+                        val rebindResult = runCatching { requestRebind(component) }
+                        rebindResult.onFailure {
+                            HyperCarRepo.log("MUSIC: 恢复系统绑定失败（access=true）${it.message}")
+                        }
+                        if (rebindResult.isSuccess) {
+                            val diag = "rebind-requested"
+                            if (forceLog || lastDisconnectedSyncDiag != diag || now - lastDisconnectedSyncDiagAt >= 10_000L) {
+                                lastDisconnectedSyncDiag = diag
+                                lastDisconnectedSyncDiagAt = now
+                                HyperCarRepo.log("MUSIC: 通知监听未连接，已请求系统重绑（access=true）")
+                            }
+                        }
+                    } else {
+                        val diag = "no-access"
+                        if (forceLog || lastDisconnectedSyncDiag != diag || now - lastDisconnectedSyncDiagAt >= 10_000L) {
+                            lastDisconnectedSyncDiag = diag
+                            lastDisconnectedSyncDiagAt = now
+                            HyperCarRepo.log("MUSIC: 通知监听未连接（access=false，未授予「通知使用权」；媒体状态与切歌将回退系统会话）")
+                        }
+                    }
                 }
             }
         }
@@ -1453,9 +1479,9 @@ object MusicBridge {
                 return@onMusicThread
             }
             if (CarMediaKeys.keyCode(usage) != 0) {
-                if (usage != 0xCD) toggleEdges.reset()
+                if (!CarMediaKeys.isToggle(usage)) toggleEdges.reset()
                 // A mirrored iAP2 toggle before RECORD cannot replace an eligible AirPlay resume.
-                if (usage != 0xCD || carConnected || source == "airplay") pendingResume = null
+                if (!CarMediaKeys.isToggle(usage) || carConnected || source == "airplay") pendingResume = null
             }
             if (usage == 0x100b3 || usage == 0x100b4) {
                 mediaHold.release(usage and 0xffff, source)
@@ -1570,25 +1596,25 @@ object MusicBridge {
         runCatching {
             val target = controller
             val beforeMetadata = metadata
-            val snapshot = if (usage == 0xCD || usage == CarMediaKeys.PAUSE_NO_TOGGLE || deferred)
+            val snapshot = if (CarMediaKeys.isToggle(usage) || usage == CarMediaKeys.PAUSE_NO_TOGGLE || deferred)
                 runCatching { target?.playbackState }.getOrNull() else playback
             val beforeState = snapshot?.state
             if (deferred && beforeState != PlaybackState.STATE_PAUSED) {
                 if (trace) HyperCarRepo.log("MEDIA-KEY: drop=$diagnosticId reason=resume-state-changed state=$beforeState")
                 return
             }
-            if (usage == 0xCD && toggleEdges.duplicate(playbackEngine, receipt, source)) {
+            if (CarMediaKeys.isToggle(usage) && toggleEdges.duplicate(playbackEngine, receipt, source)) {
                 if (trace) HyperCarRepo.log("MEDIA-KEY: drop=$diagnosticId source=$source reason=mirrored-toggle")
                 return
             }
             cancelAutoPlay()
-            val resolved = CarMediaKeys.resolve(usage, beforeState, snapshot?.actions ?: 0L)
+            val resolved = CarMediaKeys.resolve(usage, beforeState, snapshot?.actions ?: 0L, hasSession = target != null)
             if (CarMediaKeys.requestsPlayback(resolved, beforeState)) requestPlaybackAudio("hid-0x${usage.toString(16)}")
             val generation = sessionGeneration
             val now = SystemClock.uptimeMillis()
             fun event(code: Int, action: Int) = android.view.KeyEvent(now, now, action, code, 0)
             val route = CarMediaKeys.dispatch(resolved, session = { code ->
-                if (target == null) false else if (resolved != usage) {
+                if (target == null) false else if (resolved != usage && (resolved == 0xB0 || resolved == 0xB1)) {
                     val pause = resolved == 0xB1
                     if (pause) target.transportControls.pause() else target.transportControls.play()
                     manualPauseRequested = pause
@@ -1604,7 +1630,7 @@ object MusicBridge {
                 val audio = context.getSystemService(android.media.AudioManager::class.java) ?: error("AudioManager unavailable")
                 audio.dispatchMediaKeyEvent(event(code, android.view.KeyEvent.ACTION_DOWN))
                 audio.dispatchMediaKeyEvent(event(code, android.view.KeyEvent.ACTION_UP))
-            }, selectedOnly = deferred || ((usage == 0xCD || resolved != usage) && target != null))
+            }, selectedOnly = deferred || ((CarMediaKeys.isToggle(usage) || resolved != usage) && target != null))
             val owner = playbackEngine
             if (trace) main.postDelayed({
                 if (carConnected && playbackEngine == owner && mediaDiagnosticId == diagnosticId) {

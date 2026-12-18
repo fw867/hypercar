@@ -1552,6 +1552,15 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendVoi
         JNI_TRUE
     } else { JNI_FALSE }
 }
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendPhoneKey(
+    _env: JNIEnv, _class: JClass, token: jlong, usage: jint,
+) -> jboolean {
+    if ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested() &&
+        h.voice_input.send_carwith_phone(token as u64, usage as u32)) {
+        JNI_TRUE
+    } else { JNI_FALSE }
+}
 
 pub(crate) fn emit_m2pro_audio(tts: bool, rate: u32, channels: u8, pcm: &[u8]) {
     use jni::objects::JValue;

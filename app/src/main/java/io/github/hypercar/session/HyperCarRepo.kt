@@ -7358,6 +7358,7 @@ object HyperCarRepo {
                     }
                     connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.CONTROL_READY)
                     connectionDiagnostics.report().lastOrNull()?.let { log(it) }
+                    appContext()?.let { io.github.hypercar.carui.MusicNotificationListener.sync(it, forceLog = true) }
                     MusicBridge.onCarConnected(callbackOwner, diagnosticId, sessionCarSource)
                     streaming = true
                     val receiverName = knownReceiverName(
@@ -7692,6 +7693,34 @@ object HyperCarRepo {
             allowed
         }
         return null
+    }
+
+    /** Fallback for iAP2 AcceptCall/EndCall when Android InCallService is unbound (e.g. CarWith or notification calls). */
+    internal fun onIap2CallCommandFallback(
+        context: Context,
+        command: io.github.hypercar.iap2.Iap2CallCommand,
+        current: () -> Boolean,
+    ) {
+        val usage = when (command) {
+            is io.github.hypercar.iap2.Iap2CallCommand.Accept -> if (command.endAndAccept) return else 0xb0020
+            is io.github.hypercar.iap2.Iap2CallCommand.End -> 0xb0026
+            else -> return
+        }
+        val attempt = connectionAttemptId
+        if (!sessionLive.get() || !current()) return
+        if (sessionCarSource == "carwith") {
+            val token = RustCoreBridge.nativeVoiceKeyToken()
+            val queued = token != 0L && sessionLive.get() && connectionAttemptId == attempt && current() &&
+                RustCoreBridge.nativeSendPhoneKey(token, usage)
+            log("CALL-CONTROL: fallback source=carwith usage=0x${usage.toString(16)} queued=$queued")
+            return
+        }
+        val call = io.github.hypercar.carui.CarCallPopup.current(context)
+        val action = call?.hidAction(usage)
+        if (call != null && action != null) {
+            call.dispatch(context, action) { sessionLive.get() && connectionAttemptId == attempt && current() }
+            log("CALL-CONTROL: fallback source=$sessionCarSource action=$action state=${call.state}")
+        }
     }
 
     private fun appContext(): android.content.Context? = appCtx

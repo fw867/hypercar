@@ -186,6 +186,15 @@ impl Input {
         token == self.token && matches!(action, 2 | 3) &&
             self.sender.send((base + action as u32).into()).is_ok()
     }
+    /// Generation-scoped CarWith-only phone control fallback (e.g. BMW ID8.5 iAP2 AcceptCall/EndCall).
+    pub fn send_carwith_phone(&self, token: u64, usage: u32) -> bool {
+        let key = match usage {
+            crate::consumer_hid::PHONE_HOOK => crate::consumer_hid::CARWITH_PHONE_HOOK,
+            crate::consumer_hid::PHONE_DROP => crate::consumer_hid::CARWITH_PHONE_DROP,
+            _ => return false,
+        };
+        token == self.token && self.sender.send(key.into()).is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -232,5 +241,19 @@ mod input_tests {
         let accepted: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().and_then(|key| event(key.usage)))
             .enumerate().map(|(i, edge)| voice.receive(edge, i as u64)).collect();
         assert_eq!(accepted, [true, false, false, false, true]);
+    }
+
+    #[test]
+    fn carwith_phone_fallback_checks_token_and_usage() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let input = Input::new(tx.clone());
+        let other = Input::new(tx);
+        assert!(!other.send_carwith_phone(input.token, crate::consumer_hid::PHONE_HOOK));
+        assert!(!input.send_carwith_phone(input.token, 0xb5));
+        assert!(rx.try_recv().is_err());
+        assert!(input.send_carwith_phone(input.token, crate::consumer_hid::PHONE_HOOK));
+        assert!(input.send_carwith_phone(input.token, crate::consumer_hid::PHONE_DROP));
+        assert_eq!(rx.try_recv().unwrap().usage, crate::consumer_hid::CARWITH_PHONE_HOOK);
+        assert_eq!(rx.try_recv().unwrap().usage, crate::consumer_hid::CARWITH_PHONE_DROP);
     }
 }

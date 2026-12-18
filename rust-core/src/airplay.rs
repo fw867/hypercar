@@ -7708,6 +7708,11 @@ fn spawn_event_dispatcher(
                     if owned {
                         if let Some(url) = crate::receiver_ui::destination(&command) {
                             crate::emit_receiver_ui(cmd_type, serde_json::json!({"url": url}));
+                            if url == "mobilephone:" {
+                                let _ = key_tx.send(crate::media_key::QueuedKey::from(
+                                    crate::consumer_hid::CARWITH_PHONE_HOOK,
+                                ).at(msg.received_at));
+                            }
                         }
                     }
                     mode_feedback.schedule(ModeFeedback::RequestUi(msg.received_at));

@@ -1533,7 +1533,17 @@ mod tests {
             assert!(queue.lock().is_empty(),"system CarLife must not receive CarWith phone operations");
             assert_eq!(local.pop(), Some(key));
         }
+        for key in [crate::consumer_hid::CARWITH_PHONE_HOOK, crate::consumer_hid::CARWITH_PHONE_DROP] {
+            crate::engine::route_display_key(Some(&hub),key,|key|local.push(key));
+            assert!(queue.lock().is_empty(),"system CarLife must not receive CarWith-only phone fallback");
+            assert!(local.is_empty(),"CarWith-only phone fallback must not reach local call control");
+        }
         hub.system_voice=None;
+        for (key,code) in [(crate::consumer_hid::CARWITH_PHONE_HOOK,2),(crate::consumer_hid::CARWITH_PHONE_DROP,3)] {
+            crate::engine::route_display_key(Some(&hub),key,|key|local.push(key));
+            assert!(local.is_empty());
+            assert_eq!(queue.lock().remove(0).bytes,[0,2,0,0,0,6,128,8,8,code]);
+        }
         hub.stop.cancel();
         crate::engine::route_display_key(Some(&hub),0xb0026,|key|local.push(key));
         assert!(queue.lock().is_empty());assert!(local.is_empty());

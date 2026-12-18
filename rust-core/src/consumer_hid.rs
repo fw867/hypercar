@@ -173,6 +173,18 @@ pub const PHONE_HOOK: u32 = 0x000b_0020;
 pub const PHONE_DROP: u32 = 0x000b_0026;
 pub fn is_phone_key(key: u32) -> bool { matches!(key, PHONE_HOOK | PHONE_DROP) }
 
+/// CarWith-only phone control routes (e.g. AirPlay requestUI("mobilephone:") or iAP2
+/// AcceptCall/EndCall fallback when Android InCallService is unavailable). Never reaches local call control.
+pub const CARWITH_PHONE_HOOK: u32 = 0x0005_0020;
+pub const CARWITH_PHONE_DROP: u32 = 0x0005_0026;
+pub fn carwith_phone_key(key: u32) -> Option<u32> {
+    match key {
+        CARWITH_PHONE_HOOK => Some(PHONE_HOOK),
+        CARWITH_PHONE_DROP => Some(PHONE_DROP),
+        _ => None,
+    }
+}
+
 /// Consumer Pause (0xB1) from a parsed HID descriptor on a receiver that never
 /// declares Play/Pause Toggle (0xCD). Android may treat it as Play only when
 /// the selected player is already paused and advertises ACTION_PLAY.
