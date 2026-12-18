@@ -79,12 +79,13 @@ fun PermissionChecklistCard(
     val overlayMissing = !summary.overlay
     val batteryMissing = !summary.batteryWhitelisted
     val phoneMissing = selfDrawn && !summary.phoneState
-    if (requiredMissing == 0 && !phoneMissing && !overlayMissing && !batteryMissing && summary.notificationAccess) return
+    val micMissing = selfDrawn && !summary.microphone
+    if (requiredMissing == 0 && !phoneMissing && !micMissing && !overlayMissing && !batteryMissing && summary.notificationAccess) return
 
     // 可选项（自启动/电池）在 HyperOS 上无法回读，用户可主动收起，避免首页常年挂卡
     val context = LocalContext.current
     var optionalDismissed by remember { mutableStateOf(summary.optionalDismissed) }
-    if (requiredMissing == 0 && !phoneMissing && optionalDismissed) return
+    if (requiredMissing == 0 && !phoneMissing && !micMissing && optionalDismissed) return
 
     GlassPanel(
         modifier = modifier.fillMaxWidth(),
@@ -162,6 +163,13 @@ fun PermissionChecklistCard(
                 granted = summary.phoneState,
                 required = false,
                 onClick = { onRequest(PermGroup.PhoneState) },
+            )
+            StatusRow(
+                title = stringResource(R.string.phone_microphone),
+                detail = stringResource(R.string.phone_microphone_hint),
+                granted = summary.microphone,
+                required = false,
+                onClick = { onRequest(PermGroup.Microphone) },
             )
         }
         // Music metadata is optional and must not block CarWith or video connection.

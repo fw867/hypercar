@@ -43,7 +43,7 @@ enum class PermGroup {
     /** 通知（前台服务常驻通知）。 */
     Notification,
 
-    /** 麦克风（音频采集预留：本机自采自编的音轨）。 */
+    /** 麦克风（自绘界面语音助手：手机麦识别与车机麦回退）。 */
     Microphone,
 
     /** 自绘界面的电话状态与通话弹窗。 */
@@ -71,6 +71,7 @@ data class PermissionSummary(
      */
     val notificationAccess: Boolean = false,
     val phoneState: Boolean = false,
+    val microphone: Boolean = false,
 )
 
 object AppPermissions {
@@ -110,6 +111,7 @@ object AppPermissions {
     fun missingForPermissionSetup(context: Context, selfDrawn: Boolean): Array<String> = buildList {
         addAll(missingRequired(context))
         if (selfDrawn && !isGranted(context, PermGroup.PhoneState)) add(PermGroup.PhoneState)
+        if (selfDrawn && !isGranted(context, PermGroup.Microphone)) add(PermGroup.Microphone)
     }.flatMap { perms(it).asList() }.toTypedArray()
 
     /** 首启自动申请只发起一次（避免每次进前台都弹窗骚扰）。 */
@@ -202,6 +204,7 @@ object AppPermissions {
         autostart = autostartState(context),
         notificationAccess = hasNotificationAccess(context),
         phoneState = isGranted(context, PermGroup.PhoneState),
+        microphone = isGranted(context, PermGroup.Microphone),
     )
 
     /** 通知使用权（只能深链系统页授权，无法用 requestPermissions 申请）。 */

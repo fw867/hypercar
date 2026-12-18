@@ -1,5 +1,8 @@
 package io.github.hypercar.ui.screens
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -23,7 +26,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -37,13 +42,19 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.hypercar.R
+import io.github.hypercar.perm.AppPermissions
+import io.github.hypercar.perm.PermGroup
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.ui.components.AdaptiveChoiceGroup
 import io.github.hypercar.ui.components.CapsuleButton
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.SectionLabel
+import io.github.hypercar.ui.theme.AmberWarning
 import io.github.hypercar.ui.theme.CoralError
 import io.github.hypercar.ui.theme.ElectricCyan
 import io.github.hypercar.ui.theme.MintGreen
@@ -128,6 +139,21 @@ internal fun VoiceAssistantSettingsSection() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val revision = SettingsRevision.value
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var micCheckVersion by remember { mutableIntStateOf(0) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) micCheckVersion++
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { micCheckVersion++ }
+    val micGranted = remember(micCheckVersion) {
+        AppPermissions.isGranted(context, PermGroup.Microphone)
+    }
     val amapInstalled = remember {
         io.github.hypercar.carui.MapApps.installed(context).contains(io.github.hypercar.carui.MapProvider.AMAP)
     }
@@ -175,6 +201,9 @@ internal fun VoiceAssistantSettingsSection() {
                 onSelect = {
                     mode = it
                     SettingsStore.selfVoiceAssistantMode = it
+                    if (it != "amap" && !micGranted) {
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
                 },
                 labelStyle = MaterialTheme.typography.labelMedium,
             )
@@ -183,6 +212,19 @@ internal fun VoiceAssistantSettingsSection() {
                 color = TextSecondary,
                 style = MaterialTheme.typography.bodySmall,
             )
+            if (mode != "amap" && !micGranted) {
+                Text(
+                    stringResource(R.string.phone_voice_mic_missing_hint),
+                    color = AmberWarning,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                CapsuleButton(
+                    text = stringResource(R.string.phone_voice_grant_microphone),
+                    onClick = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                    modifier = Modifier.fillMaxWidth(),
+                    filled = true,
+                )
+            }
         }
     }
 

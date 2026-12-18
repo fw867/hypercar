@@ -773,6 +773,14 @@ private fun PermissionSettingsSection() {
                 },
             )
             InfoRow(
+                label = stringResource(R.string.phone_microphone),
+                value = if (summary.microphone) stringResource(R.string.phone_granted) else stringResource(R.string.phone_request_permission),
+                onClick = {
+                    if (summary.microphone) AppPermissions.openAppDetails(context)
+                    else launcher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                },
+            )
+            InfoRow(
                 label = stringResource(R.string.phone_car_lists),
                 value = stringResource(when (missingPhoneListPermissions.size) {
                     0 -> R.string.phone_granted

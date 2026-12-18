@@ -57,6 +57,8 @@
     <string name="phone_notification_permission_hint">"Show the ongoing service notification. Some phones stop the service when this notification is hidden."</string>
     <string name="phone_phone_state">"Phone state"</string>
     <string name="phone_phone_state_hint">"Show incoming and active calls in the HyperCar interface."</string>
+    <string name="phone_microphone">"Microphone"</string>
+    <string name="phone_microphone_hint">"Used for self-rendered UI voice assistant (phone mic &amp; car-mic fallback)."</string>
     <string name="phone_notification_access_music_card">"Notification access (music card)"</string>
     <string name="phone_music_access_hint">"The HyperCar music card uses this to read playback information. Connecting and using CarWith do not require it."</string>
     <string name="phone_auto_connect_overlay">"Display over other apps (for automatic connection)"</string>
@@ -482,6 +484,8 @@
     <string name="phone_voice_assistant_summary">Car mic, cloud speech recognition &amp; AI</string>
     <string name="phone_voice_mode_title">Assistant mode</string>
     <string name="phone_voice_mode_hint">Applies only to the self-rendered HyperCar UI. Phone mic and Wake XiaoDe use the phone microphone; Cloud AI prefers the car microphone (with automatic phone mic fallback) and speaks back through the car audio channel. Takes effect on the next connection.</string>
+    <string name="phone_voice_mic_missing_hint">Microphone permission is not granted yet. Required for phone mic recognition and car-mic fallback.</string>
+    <string name="phone_voice_grant_microphone">Grant Microphone Permission</string>
     <string name="phone_voice_mode_system">Phone mic</string>
     <string name="phone_voice_mode_amap">Wake XiaoDe</string>
     <string name="phone_voice_mode_builtin">Cloud AI</string>

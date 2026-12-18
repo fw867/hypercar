@@ -57,6 +57,8 @@
     <string name="phone_notification_permission_hint">"前台服务常驻通知；被隐藏时部分系统会回收服务"</string>
     <string name="phone_phone_state">"电话状态"</string>
     <string name="phone_phone_state_hint">"用于自绘界面的来电与通话弹窗"</string>
+    <string name="phone_microphone">"麦克风"</string>
+    <string name="phone_microphone_hint">"用于自绘界面语音助手（手机麦识别与车机麦回退）"</string>
     <string name="phone_notification_access_music_card">"通知使用权（音乐卡片）"</string>
     <string name="phone_music_access_hint">"自绘音乐卡片读取播放信息需要；不影响建立连接，CarWith 无需此项"</string>
     <string name="phone_auto_connect_overlay">"悬浮窗（自动上车连接需要）"</string>
@@ -482,6 +484,8 @@
     <string name="phone_voice_assistant_summary">车机麦收音、云端语音识别与大模型</string>
     <string name="phone_voice_mode_title">助手模式</string>
     <string name="phone_voice_mode_hint">仅对自绘界面生效。手机麦克风与唤醒小德使用手机麦克风，云端大模型优先使用车机麦克风（不支持时自动回退手机麦），并经车机低延迟语音通道播报。下次连接生效。</string>
+    <string name="phone_voice_mic_missing_hint">尚未授予麦克风权限。使用手机麦识别或车机麦回退时必须开启，建议现在授权。</string>
+    <string name="phone_voice_grant_microphone">授予麦克风权限</string>
     <string name="phone_voice_mode_system">手机麦克风</string>
     <string name="phone_voice_mode_amap">唤醒小德</string>
     <string name="phone_voice_mode_builtin">云端大模型</string>
