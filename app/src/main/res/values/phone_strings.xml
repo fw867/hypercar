@@ -363,6 +363,8 @@
     <string name="phone_frame_rate">"Frame rate"</string>
     <string name="phone_frame_rate_hint">"The selected frame rate is a target. A lower limit reported by the head unit takes priority."</string>
     <string name="phone_auto_connect_setting">"Auto-connect when entering the car"</string>
+    <string name="phone_wake_on_carplay">"Wake phone screen when CarPlay connects"</string>
+    <string name="phone_wake_on_carplay_hint">"If the screen is off, try to wake it once without unlocking it or keeping it on. Some devices may block this request."</string>
     <string name="phone_auto_connect_ready">"Ready to listen in standby and reconnect automatically"</string>
     <string name="phone_compatibility_caff">"Try outbound iAP2 (compatibility)"</string>
     <string name="phone_compatibility_caff_choose_car">"Pair the head unit in Android Bluetooth settings, then select it under Target head unit on this page."</string>

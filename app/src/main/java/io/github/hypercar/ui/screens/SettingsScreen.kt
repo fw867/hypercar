@@ -1249,6 +1249,7 @@ private fun AutoConnectSection(startup: io.github.hypercar.session.StartupReadin
     val revision = SettingsRevision.value
     val scope = rememberCoroutineScope()
     var autoConnect by remember(revision) { mutableStateOf(SettingsStore.autoConnect) }
+    var wakePhone by remember(revision) { mutableStateOf(SettingsStore.wakePhoneOnCarPlayConnect) }
     val profile = remember(revision) { HeadUnitProfiles.selection().profile }
     val target = SettingsStore.targetCarMac
     val supportsCompatibility = profile?.offersCompatibilityCaff == true
@@ -1269,6 +1270,16 @@ private fun AutoConnectSection(startup: io.github.hypercar.session.StartupReadin
                         HyperCarRepo.setAutoConnect(context, it)
                         autoConnect = SettingsStore.autoConnect
                     }
+                },
+            )
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+            SwitchRow(
+                title = stringResource(R.string.phone_wake_on_carplay),
+                subtitle = stringResource(R.string.phone_wake_on_carplay_hint),
+                checked = wakePhone,
+                onCheckedChange = {
+                    SettingsStore.wakePhoneOnCarPlayConnect = it
+                    wakePhone = it
                 },
             )
             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
