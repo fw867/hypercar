@@ -278,11 +278,20 @@ class CarHotspotPhasePolicyTest {
         assertEquals("t113_waiting_for_live_credentials", CarHotspotPhasePolicy.cacheResumeBlockReason(id))
     }
 
+    @Test fun audiMib3ReleasesHotspotLeaseOnlyOnManualDisconnect() {
+        val id = HeadUnitProfiles.AUDI_MIB3.id
+        assertTrue(CarHotspotPhasePolicy.releaseLease(id, "app_stop"))
+        assertFalse(CarHotspotPhasePolicy.releaseLease(id, "app_retry"))
+        assertFalse(CarHotspotPhasePolicy.releaseLease(id, "failure"))
+        assertEquals(null, CarHotspotPhasePolicy.cacheResumeBlockReason(id))
+    }
+
     @Test fun switchingProfilesDoesNotCarryOverThePhaseOneRequirement() {
         for (profile in HeadUnitProfiles.builtin) {
             if (profile.id == HeadUnitProfiles.LANTONDA_T113_ID) continue
             val lincoln = profile.id == HeadUnitProfiles.LINCOLN_ID
-            assertEquals(profile.id, lincoln, CarHotspotPhasePolicy.releaseLease(profile.id, "app_stop"))
+            val audiMib3 = profile.id == HeadUnitProfiles.AUDI_MIB3.id
+            assertEquals(profile.id, lincoln || audiMib3, CarHotspotPhasePolicy.releaseLease(profile.id, "app_stop"))
             assertEquals(profile.id, lincoln, CarHotspotPhasePolicy.releaseLease(profile.id, "failure"))
             assertEquals(profile.id, lincoln, CarHotspotPhasePolicy.cacheResumeBlockReason(profile.id) != null)
         }
