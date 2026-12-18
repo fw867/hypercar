@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 浏览器投屏：首页卡片、通知与音频设置 -->
+    <string name="webcast_title">浏览器投屏</string>
+    <string name="webcast_card_title">浏览器接收端</string>
+    <string name="webcast_card_status_running">运行中 · %1$d 个浏览器</string>
+    <string name="webcast_card_status_stopped">未启动</string>
+    <string name="webcast_card_hint_start">点「启动浏览器投屏」，在车机浏览器里打开下面出现的地址并输入 PIN。</string>
+    <string name="webcast_card_hint_waiting">服务已启动：在车机浏览器打开下面地址，输入 PIN 即可。</string>
+    <string name="webcast_card_hint_connected">已连接。车机浏览器正在显示画面，触控与声音同步。</string>
+    <string name="webcast_card_hint_preparing">浏览器已连接，正在准备画面…</string>
+    <string name="webcast_card_mdns_note">"%1$s（本地域名，部分车机浏览器可能不解析）"</string>
+    <string name="webcast_card_self_drawn_hint">浏览器投屏固定投送自绘车机界面，其它画面来源设置对它不生效。</string>
+    <string name="webcast_card_start">启动浏览器投屏</string>
+    <string name="webcast_card_stop">停止浏览器投屏</string>
+    <string name="webcast_pin_label">PIN</string>
+    <string name="webcast_need_shizuku">请先安装、启动 Shizuku 并授权 HyperCar 再启动浏览器投屏</string>
+    <string name="webcast_notification_waiting">等待浏览器连接</string>
+    <string name="webcast_notification_connected">已连接 %1$d 个浏览器</string>
+    <string name="webcast_notification_stop">停止</string>
+    <string name="webcast_channel_desc">保持浏览器投屏在后台运行</string>
+    <string name="webcast_audio_mode_title">浏览器投屏音频</string>
+    <string name="webcast_audio_mode_auto">自动</string>
+    <string name="webcast_audio_mode_low">省流优先</string>
+    <string name="webcast_audio_mode_hint">自动：Opus 96 kbps（链路停顿时降到 48 kbps，不频繁换档以免断音）；省流优先：只用 Opus 24 kbps。</string>
+    <string name="webcast_error_already_running">浏览器投屏已在监听 :%1$d。</string>
+    <string name="webcast_error_port_bind">浏览器投屏启动失败：端口 %1$d 不可用或已被占用。</string>
+    <string name="webcast_error_session_failed">画面源启动失败：%1$s</string>
+    <string name="webcast_error_start_failed">浏览器投屏启动失败。</string>
+    <string name="webcast_error_browser_cast_running">浏览器投屏仍在运行，请先停止浏览器投屏。</string>
+    <string name="webcast_error_yadea_running">雅迪投屏仍在运行，请先停止雅迪投屏。</string>
+    <string name="webcast_error_source_running">浏览器投屏画面源已在运行。</string>
+</resources>

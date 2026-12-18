@@ -32,7 +32,7 @@ HyperCar home screen (v0.1.0.699) · Map replaced for privacy · [More screensho
 
 ## Head unit profiles
 
-Choose a profile and target device under **Settings → My head unit**. The 16 built-in profiles work offline. You can also update remote profiles in the app. The models below are reference platforms. Check the [validation results](docs/VALIDATION.md) for tested combinations.
+Choose a profile and target device under **Settings → My head unit**. The 19 built-in profiles work offline. You can also update remote profiles in the app. The models below are reference platforms. Check the [validation results](docs/VALIDATION.md) for tested combinations.
 
 | Profile | Head unit | Connection behavior |
 | --- | --- | --- |
@@ -49,10 +49,12 @@ Choose a profile and target device under **Settings → My head unit**. The 16 b
 | **Lincoln (generic)** | Based on the Nautilus with Yanfeng Visteon SYNC4 | The head unit initiates the Bluetooth connection and supplies the current CarPlay endpoint or invitation. |
 | **Honda (generic)** | Alpine HFT1 (8A250-30A) | Follow the head unit’s pairing prompts. In-vehicle compatibility still needs confirmation. |
 | **Cadillac (generic)** | 2024 CT4 (GM / Cinemo) | Keeps Bluetooth calling and media connected. The phone initiates iAP2. Start the connection in HyperCar before adding a device on the head unit. |
+| **Lantonda T113** | NFCK aftermarket (`LATDSRM` / `T113_CP`) | Gets hotspot credentials over Bluetooth, then waits for the head unit invitation. Works with the ColorOS Car+ picture source, uses mDNS first and tries port 7000 if needed. |
 | **Generic (0.27)** | Receivers without a dedicated profile | Uses mDNS first and tries port 7000 if discovery finds no endpoint. |
 | **Wireless CarPlay Box** | Wireless adapters | Select this profile under General and pair with the adapter. Uses H.264 and real-time audio for adapters with black screens or unresponsive touch. [Vehicle testing pending](https://github.com/fw867/hypercar/issues/340) |
 | **Generic motorcycle** | AlienRider M2PRO | Uses H.264 and sends no audio to the head unit. CarWith prefers native Bluetooth headset audio and supports local headset replay. The development build can open a video connection early on a verified M2PRO and waits for a keyframe request before sending video. [Test status](https://github.com/fw867/hypercar/issues/320) |
 | **WinPlay** | WinPlay and DiPlay | Negotiates video, touch, and secondary screens from the receiver's capabilities. |
+| **Browser Cast** | Any head unit or tablet with a browser | No Bluetooth or CarPlay needed: start the built-in service on the Home screen, open the address shown on the card in the head unit browser, and enter the PIN. Always streams the self-drawn UI; requires Shizuku. [Details](docs/WEB-CAST.md) |
 
 Choose by hardware platform. Use **BMW ID9** for IDC23 and **BMW ID6** for NBT Evo. For an unknown head unit, start with **Generic (0.27)**. [Profile details](docs/HEADUNIT-PROFILES.md) · [Validation results](docs/VALIDATION.md)
 

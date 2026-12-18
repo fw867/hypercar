@@ -169,6 +169,16 @@ object SettingsStore {
         get() = p().getBoolean("screen_resource_lifecycle", false)
         set(v) = p().edit().putBoolean("screen_resource_lifecycle", v).apply()
 
+    /**
+     * 浏览器投屏的音频档位：
+     *  - `auto`  自动（Opus 96k；仅链路停顿时降 48k 并冷却，不按视频延迟频繁换档、不自动升档；Opus 不可解码时退回 PCM）
+     *  - `low`   省流（Opus 24k）
+     * 旧版本存过的 `lossless`（FLAC 已移除）读取时自动回落到 `auto`。
+     */
+    var webcastAudioMode: String
+        get() = p().getString("webcast_audio_mode", "auto")?.takeIf { it == "auto" || it == "low" } ?: "auto"
+        set(v) = p().edit().putString("webcast_audio_mode", if (v == "low") "low" else "auto").apply()
+
     /** 选中的车机档案 id（见 `headunit/HeadUnitProfile.kt`）；默认宝马 iD8.5。 */
     var headUnitProfileId: String
         get() = p().getString(KEY_HEAD_UNIT, "bmw_id85") ?: "bmw_id85"

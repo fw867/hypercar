@@ -56,6 +56,8 @@ useScreenResourceLifecycle 默认false；有效值为档案值 OR 用户开关�
 
 「设置 → 我的车机 → 车机档案」按品牌浏览，也可以搜索车型、车机系统和别名。多个车型可以共用一个档案 ID，按 `vehicleModels` 填写即可。同一汽车品牌的条目共用 `brandId` 和 `brandName`。其他分类使用 `category` 的 `motorcycle`、`general` 或 `receiver`。新条目缺少品牌信息时仍可搜索，也会列在「未分类」。
 
+`receiver` 分类当前包含「浏览器接收端」（`browser_cast`）：它不启用任何 CarPlay/iAP2 策略，选中后 App 停止 CarPlay 待机监听并改用内置 HTTP/WS 服务；`minVersionCode` 为 `10796`，旧版本（含已发布的 0.1.0.698/10794、0.1.0.699/10795 及更早版本）不会收到该远程条目。协议与验收见[浏览器投屏](WEB-CAST.md)。
+
 ### 远程档案的最低 App 版本
 
 把带版本门槛的条目放在顶层 `versionedProfiles` 数组，每条填写正整数 `minVersionCode`。App 使用安装编号比较，`versionCode >= minVersionCode` 时生效。例如「通用摩托车」的远程条目要求 `10716`（`0.1.0.620`）及以上。

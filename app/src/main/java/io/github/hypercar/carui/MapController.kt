@@ -38,6 +38,11 @@ object MapController {
     @Volatile private var mapOverlay: MapHomeOverlay? = null
     @Volatile private var imeDiagnostics: MapImeDiagnostics? = null
     private var mapDisplayId = -1
+    /** 自适应码率：全屏地图用的是独立的 caster，也要一起调速。 */
+    internal fun setBitrate(bitrate: Int) {
+        runCatching { mapCaster?.setBitrate(bitrate) }
+    }
+
     internal val fullscreenDisplayId: Int get() = if (mapActive) mapDisplayId else -1
     internal val lastFullscreenFrameAtMs: Long? get() = mapOverlay?.lastFrameAtMs
 
@@ -436,8 +441,10 @@ object MapController {
         val provider = MapApps.selected(ctx) ?: return ctx.getString(R.string.car_map_install)
 
         val plan = CarUiCaster.plan
-        val c = SpikeCaster(width = W, height = H, fps = plan.fps, bitrate = plan.bitrate, tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
+        val c = SpikeCaster(width = W, height = H, fps = plan.fps, bitrate = CarUiCaster.browserBitrateCap(plan.bitrate), tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
             independentOutput = if (CarUiCaster.isYadeaSource) CarUiCaster::offerYadeaVideo else null,
+            capFpsAtEncoder = home.receiverRateLimited || !CarUiCaster.isYadeaSource || CarUiCaster.browserCastActive,
+            iFrameIntervalSec = if (CarUiCaster.browserCastActive) 2 else 1,
             encoderMode = home.encoderMode, engineToken = home.videoEngineToken, projectionTimestamps = true)
         mapCaster = c
         val trace = home.firstFrameTrace?.fullscreen()
@@ -487,13 +494,17 @@ object MapController {
             if (provider == MapProvider.AMAP) imeDiagnostics = MapImeDiagnostics(id)
             home.setPushing(false)
             home.setSuspended(true)
+            // 首页编码器停推、地图编码器即将开推：通知投屏层只接受新源头部的关键帧（防跨源 P 帧花屏/绿屏）。
+            CarUiCaster.notifyVideoSourceSwitch("进入全屏地图")
             CarUiCaster.yadeaVideoPageChanged()
             c.reportVideoSize()
             c.setPushing(true)
             overlay.startPerformanceSampling()
             c.requestSyncFrame()
             showMapPage(true)
-            if (c.videoEngineToken != 0L) overlay.refreshFrame()
+            // 浏览器/雅迪投屏走独立 sink：地图静止时没有 CarHomeWindow 心跳保底，进入全屏瞬间主动刷一帧
+            // （触发首个 IDR），避免前几秒画面停在地图卡片状态。
+            if (c.videoEngineToken != 0L || CarUiCaster.isYadeaSource) overlay.refreshFrame()
             report("pushing")
             CarUiCaster.cancelRetiredHomeTouches()
             return "ok display=$id（保留${ctx.getString(provider.labelRes)}任务）"
@@ -546,12 +557,16 @@ object MapController {
         mapDisplayId = -1
         mapOverlay?.stopPerformanceSampling()
         mapCaster?.setPushing(false)
+        // 地图编码器停推、首页编码器即将恢复：投屏层先进入等关键帧，避免把首页恢复后的首帧 P 帧当连续流。
+        CarUiCaster.notifyVideoSourceSwitch("恢复首页画面")
         if (mapActive) CarUiCaster.yadeaVideoPageChanged()
         // Publish the home touch canvas before releasing the home encoder.
         homeCaster?.reportVideoSize()
         homeCaster?.setSuspended(false)
         homeCaster?.setPushing(true)
         homeCaster?.requestSyncFrame()
+        // 首页窗口若在全屏切换期间丢失，只 resume 编码器不会有内容/帧：确保窗口恢复。
+        CarUiCaster.ensureHomeWindow("恢复首页画面")
     }
 
     private suspend fun cleanupFailed(reason: String) {
@@ -571,8 +586,20 @@ object MapController {
         }
     }
 
+    /**
+     * 全屏地图请求一个 IDR。
+     *
+     * 不能只调 `mapCaster.requestSyncFrame()`：静止地图没有新输入帧时它只是一个标记，不会产帧。
+     * 必须同时强制 overlay 刷新一次（见 [MapKeyframeRefresh]），否则新连入/接管/静止时的
+     * 浏览器会一直停在「等关键帧」。
+     */
     fun requestKeyFrame() {
-        mapCaster?.requestSyncFrame()
+        val caster = mapCaster
+        val overlay = mapOverlay
+        MapKeyframeRefresh.request(
+            requestSyncFrame = { caster?.requestSyncFrame() },
+            refreshOverlay = { overlay?.refreshFrame() },
+        )
     }
 
     internal fun clearReceiverFocus() { mapOverlay?.clearFocus() }

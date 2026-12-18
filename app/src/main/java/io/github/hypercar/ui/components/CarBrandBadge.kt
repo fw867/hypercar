@@ -14,6 +14,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.ElectricScooter
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.TwoWheeler
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
@@ -64,6 +65,7 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
         else -> "generic"
     }
     val icon = when {
+        badgeKey == HeadUnitProfiles.BROWSER_CAST_ID -> Icons.Rounded.Language
         badgeKey == HeadUnitPicker.ELECTRIC_VEHICLE_GROUP -> Icons.Rounded.ElectricScooter
         badgeKey == HeadUnitProfiles.MOTORCYCLE_ID -> Icons.Rounded.TwoWheeler
         brand == "desktop" -> Icons.Rounded.DesktopWindows
