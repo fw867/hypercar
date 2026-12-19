@@ -9,6 +9,7 @@ class CarLifeSourcePolicyTest {
     @Test fun receiverThemeOnlyTargetsXiaomiAndTheSystemCarLifeEngine() {
         assertTrue(CarLifeSourcePolicy.receiverTheme("carwith", CarWithSourceProvider.Xiaomi))
         assertTrue(CarLifeSourcePolicy.receiverTheme("system_carlife", null))
+        assertTrue(CarLifeSourcePolicy.receiverTheme("carwith", CarWithSourceProvider.Jovi))
         assertFalse(CarLifeSourcePolicy.receiverTheme("carwith", CarWithSourceProvider.Oppo))
         assertFalse(CarLifeSourcePolicy.receiverTheme("carwith", null))
         assertFalse(CarLifeSourcePolicy.receiverTheme("car_ui", CarWithSourceProvider.Xiaomi))
@@ -40,6 +41,12 @@ class CarLifeSourcePolicyTest {
     @Test fun onlyNativeCarWithAndCarPlusCanOfferTheirPrivateInstrumentMap() {
         assertTrue(CarLifeSourcePolicy.allowsInstrumentMap("carwith", CarWithSourceProvider.Xiaomi))
         assertTrue(CarLifeSourcePolicy.allowsInstrumentMap("carwith", CarWithSourceProvider.Oppo))
+        // Jovi InCar uses the system CarLife+ map path (owner = com.baidu.carlife.vivo), not a private map window.
+        assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("carwith", CarWithSourceProvider.Jovi))
+        assertEquals("com.baidu.carlife.vivo",
+            CarLifeSourcePolicy.instrumentMapCandidate("carwith", CarWithSourceProvider.Jovi, "com.baidu.carlife.vivo", true))
+        assertFalse(CarLifeSourcePolicy.usesSystemEngine("carwith", CarWithSourceProvider.Xiaomi))
+        assertTrue(CarLifeSourcePolicy.usesSystemEngine("carwith", CarWithSourceProvider.Jovi))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("system_carlife", CarWithSourceProvider.Oppo))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("car_ui", CarWithSourceProvider.Oppo))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("carwith", null))
@@ -79,6 +86,10 @@ class CarLifeSourcePolicyTest {
         assertFalse(CarLifeSourcePolicy.allowsCallAudio("system_carlife", false, shizukuReady = true))
         assertTrue(CarLifeSourcePolicy.allowsCallAudio("system_carlife", true, shizukuReady = true))
         assertFalse(CarLifeSourcePolicy.allowsCallAudio("car_ui", true, shizukuReady = true))
+        // Jovi InCar wraps the stock CarLife+ engine: cellular calls need the same opt-in and Shizuku grant.
+        assertFalse(CarLifeSourcePolicy.allowsCallAudio("carwith", false, shizukuReady = true, CarWithSourceProvider.Jovi))
+        assertFalse(CarLifeSourcePolicy.allowsCallAudio("carwith", true, shizukuReady = false, CarWithSourceProvider.Jovi))
+        assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", true, shizukuReady = true, CarWithSourceProvider.Jovi))
     }
 
     @Test fun selfRenderedCallAudioOptInWorksForEveryProfile() {
@@ -106,6 +117,8 @@ class CarLifeSourcePolicyTest {
         assertFalse(CarLifeSourcePolicy.shouldReopen("system_carlife",false))
         assertTrue(CarLifeSourcePolicy.shouldReopen("system_carlife",true))
         assertFalse(CarLifeSourcePolicy.shouldReopen("car_ui",true))
+        assertFalse(CarLifeSourcePolicy.shouldReopen("carwith", false, CarWithSourceProvider.Jovi))
+        assertTrue(CarLifeSourcePolicy.shouldReopen("carwith", true, CarWithSourceProvider.Jovi))
     }
 
     @Test fun missingFirstFrameRecoveryIsLimitedToGenericXiaomiCarWith() {
@@ -115,6 +128,7 @@ class CarLifeSourcePolicyTest {
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", HeadUnitProfiles.HONDA_HFT1, xiaomi))
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", HeadUnitProfiles.BMW_ID85, xiaomi))
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", generic, CarWithSourceProvider.Oppo))
+        assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", generic, CarWithSourceProvider.Jovi))
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("system_carlife", generic, xiaomi))
     }
     @Test fun carWithPrewarmUsesTheReceiverCacheOrTheDefaultCanvas() {

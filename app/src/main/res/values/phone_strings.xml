@@ -233,6 +233,7 @@
     <string name="phone_guide_hypercar_source">"Start Shizuku on your phone, then return to HyperCar to authorize the HyperCar interface."</string>
     <string name="phone_guide_carwith_source">"CarWith requires a compatible Xiaomi phone with system CarWith enabled. Before pairing, download and install the CarLife+ plug-in under Settings → More connectivity options → CarWith → CarLife connection."</string>
     <string name="phone_guide_car_plus_source">"Enable system Car+ on a compatible OPPO phone. HyperCar opens Car+ when connecting."</string>
+    <string name="phone_guide_jovi_source">"Jovi InCar uses Baidu CarLife+ from vivo’s vehicle connectivity suite. Select Jovi InCar and start the connection; HyperCar uses root-mode Shizuku to trigger Jovi’s ADB entry and connects automatically without manual steps in system settings."</string>
     <string name="phone_guide_carlife_source">"CarLife+ requires a phone with built-in wireless CarLife+ support."</string>
     <string name="phone_guide_choose_source">"Choose the HyperCar interface, CarWith (compatible Xiaomi phones), or CarLife+ according to phone support, then finish setup on Home."</string>
     <string name="phone_carlife_wireless_tip">" Also open wireless CarLife+ in the phone’s vehicle connectivity app, start the connection, and leave the page open."</string>
@@ -388,10 +389,13 @@
     <string name="phone_hypercar_interface">"HyperCar interface"</string>
     <string name="phone_disconnect_to_switch_projection_sources">"Disconnect to switch projection sources."</string>
     <string name="phone_carlife_wireless_instructions">"Open wireless CarLife+ in the phone’s vehicle connectivity app, start connecting, and leave the page open. HyperCar will connect automatically."</string>
+    <string name="phone_jovi_source_instructions">"Select Jovi InCar and start the connection. Start Shizuku as root and authorize HyperCar first: HyperCar needs it to trigger Jovi’s ADB entry; otherwise the head unit may stay on the user-agreement screen."</string>
+    <string name="phone_jovi_needs_root_shizuku">"Jovi InCar needs Shizuku (root mode)"</string>
+    <string name="phone_jovi_available_hint">"Jovi InCar detected. Start Shizuku as root and authorize HyperCar; HyperCar uses it to trigger Jovi’s ADB entry and connect automatically."</string>
     <string name="phone_carwith_scaling_hint">"%1$s scales to fit the head unit screen, stretching as needed. The source supports up to 2560×2560 without manual configuration."</string>
     <string name="phone_hypercar_authorization_needed">"Authorize Shizuku under Permissions and background to use the HyperCar interface."</string>
     <string name="phone_hypercar_display_hint">"The HyperCar interface uses the display settings below."</string>
-    <string name="phone_carwith_unavailable">"Enable CarWith or Car+ on this phone to use this projection source."</string>
+    <string name="phone_carwith_unavailable">"Enable CarWith, Car+, or Jovi InCar on this phone to use this projection source."</string>
     <string name="phone_disconnect_to_change_source">"Disconnect the current session before switching projection sources"</string>
     <string name="phone_hypercar_head_unit_interface">"HyperCar head unit interface"</string>
     <string name="phone_hypercar_source_summary">"Maps and music. Start and authorize Shizuku first."</string>

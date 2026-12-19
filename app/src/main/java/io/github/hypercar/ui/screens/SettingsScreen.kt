@@ -1491,6 +1491,7 @@ fun CarSourceSection(
     val current = startup.source
     val carWithProvider = startup.carWithSourceProvider
     val carWithLabel = carWithProvider?.label
+    val joviStyle = current == "carwith" && carWithProvider?.systemEngine == true
     val shizukuState by ShizukuTools.status.collectAsStateWithLifecycle()
     val shizukuReadyForSwitches = shizukuState == ShizukuState.Ready
     val scope = rememberCoroutineScope()
@@ -1528,6 +1529,7 @@ fun CarSourceSection(
                 Text(when {
                     connected -> stringResource(R.string.phone_disconnect_to_switch_projection_sources)
                     current == "system_carlife" -> stringResource(R.string.phone_carlife_wireless_instructions)
+                    joviStyle -> stringResource(R.string.phone_jovi_source_instructions)
                     current == "carwith" && carWithLabel != null -> stringResource(R.string.phone_carwith_scaling_hint, carWithLabel)
                     current == "carwith" -> stringResource(R.string.phone_carwith_unavailable)
                     !shizukuReadyForSwitches -> stringResource(R.string.phone_hypercar_authorization_needed)
@@ -1540,9 +1542,10 @@ fun CarSourceSection(
                     SystemCarLifeSettingsShortcut(!connected)
                 }
                 if (current == "system_carlife" || current == "carwith" && carWithLabel != null) {
-                    InstrumentMapSwitch(current, connected, shizukuState)
+                    InstrumentMapSwitch(current, connected, shizukuState,
+                        systemStyle = current == "system_carlife" || carWithProvider?.systemEngine == true)
                 }
-                if (current == "car_ui" || current == "system_carlife") {
+                if (current == "car_ui" || current == "system_carlife" || joviStyle) {
                     CallAudioSwitch(current, connected, shizukuReadyForSwitches)
                 }
             }
@@ -1595,7 +1598,8 @@ fun CarSourceSection(
             Spacer(Modifier.height(16.dp))
             if (carWithLabel != null) {
                 Text(stringResource(R.string.phone_carwith_mode, carWithLabel), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
-                Text(stringResource(R.string.phone_carwith_available_hint, carWithLabel), color = TextSecondary,
+                Text(if (carWithProvider == CarWithSourceProvider.Jovi) stringResource(R.string.phone_jovi_available_hint)
+                    else stringResource(R.string.phone_carwith_available_hint, carWithLabel), color = TextSecondary,
                     style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(8.dp))
                 CapsuleButton(if (current == "carwith") stringResource(R.string.phone_carwith_selected, carWithLabel)
@@ -1603,7 +1607,11 @@ fun CarSourceSection(
                     onClick = { selectSource("carwith") }, enabled = !connected,
                     modifier = Modifier.fillMaxWidth(), filled = current == "carwith")
                 if (carWithProvider == CarWithSourceProvider.Xiaomi) CarWithSettingsShortcut()
-                if (current == "carwith") InstrumentMapSwitch(current, connected, shizukuState)
+                if (current == "carwith") InstrumentMapSwitch(current, connected, shizukuState,
+                    systemStyle = carWithProvider?.systemEngine == true)
+                if (current == "carwith" && carWithProvider?.systemEngine == true) {
+                    CallAudioSwitch(current, connected, shizukuReadyForSwitches)
+                }
             } else if (current == "carwith") {
                 Text(stringResource(R.string.phone_carwith_unavailable), color = AmberWarning,
                     style = MaterialTheme.typography.bodySmall)
@@ -1652,12 +1660,13 @@ internal fun instrumentMapHint(system: Boolean, connected: Boolean, permission: 
 }
 
 @Composable
-private fun InstrumentMapSwitch(source: String, connected: Boolean, shizukuState: ShizukuState) {
+private fun InstrumentMapSwitch(source: String, connected: Boolean, shizukuState: ShizukuState,
+                                systemStyle: Boolean = source == "system_carlife") {
     val shizukuReady = shizukuState == ShizukuState.Ready
     val scope = rememberCoroutineScope()
     val connectedNow by androidx.compose.runtime.rememberUpdatedState(connected)
-    val system = source == "system_carlife"
-    val saved = remember(source, SettingsRevision.value) {
+    val system = systemStyle
+    val saved = remember(source, systemStyle, SettingsRevision.value) {
         if (system) SettingsStore.systemCarLifeInstrumentMap else SettingsStore.carWithInstrumentMap
     }
     val state = ShizukuSwitchState(saved, connected, shizukuReady)

@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**
 
-HyperCar connects an Android phone to a wireless CarPlay head unit or a Yadea instrument cluster. Use the HyperCar interface or project your phone’s built-in car interface, including Xiaomi CarWith, OPPO or realme Car+, and system CarLife+.
+HyperCar connects an Android phone to a wireless CarPlay head unit or a Yadea instrument cluster. Use the HyperCar interface or project your phone’s built-in car interface, including Xiaomi CarWith, OPPO or realme Car+, vivo Jovi InCar, and system CarLife+.
 
 [Website](https://hypercar.cc/) · [Download APK](https://github.com/fw867/hypercar/releases/latest) · [Wiki guide (Chinese)](https://github.com/fw867/hypercar/wiki) · [User and developer docs (Chinese)](docs/README.md) · [Validation results](docs/VALIDATION.md) · [Report an issue](https://github.com/fw867/hypercar/issues)
 
@@ -60,16 +60,17 @@ Choose by hardware platform. Use **BMW ID9** for IDC23 and **BMW ID6** for NBT E
 
 - An **arm64-v8a** phone running **Android 12 or later**.
 - For CarPlay, a head unit that supports wireless Apple CarPlay. Keep Bluetooth and Wi-Fi enabled on the phone.
-- Choose a source under **Settings → Display and sound → Projection source**. CarWith and Car+ share an entry that shows the service available on your phone. For Yadea, follow the [separate setup instructions](#yadea-instrument-cluster-projection).
+- Choose a source under **Settings → Display and sound → Projection source**. CarWith, Car+, and Jovi InCar share an entry that shows the service available on your phone. For Yadea, follow the [separate setup instructions](#yadea-instrument-cluster-projection).
 
 | Projection source | Requirements | Setup and behavior |
 | --- | --- | --- |
 | **HyperCar interface** | Install and start Shizuku, then authorize HyperCar. Install the map and music apps you want to use. | On the head unit, choose the default map and music apps, autoplay, day/night theme, and wallpaper. Music artwork and controls require notification access. |
 | **Xiaomi CarWith** | A compatible Xiaomi phone with system CarWith (`com.miui.carlink`) enabled and the CarLife+ plug-in installed. | The CarWith interface adapts to the head unit display. Basic projection works without Shizuku. Android may prompt on first Wi-Fi join or when entering Bluetooth discoverable mode. |
 | **OPPO / realme Car+** | A phone with a compatible built-in Car+ service enabled. | Select Car+ and start the connection. HyperCar opens the system car interface. Basic projection works without Shizuku. |
+| **vivo Jovi InCar** | A vivo phone with Jovi InCar enabled (`com.vivo.car.networking`, `com.baidu.carlife.vivo`); Shizuku must be started as **root** | Select Jovi InCar and start the connection. HyperCar triggers Jovi’s ADB entry and connects automatically. With auto-connect off, tap Start connection manually. |
 | **System CarLife+** | A phone with built-in wireless CarLife+ that can connect. | Open the phone's car connectivity settings, start a wireless CarLife+ connection, and leave it waiting. Basic projection works without Shizuku and uses the phone microphone by default. |
 
-On Xiaomi, download the CarLife+ plug-in under **Settings → More connectivity options → CarWith → CarLife connection**. Some automatic Wi-Fi joins and Bluetooth reconnection features need Shizuku or system permissions. Menus for system CarLife+ vary by phone. [System CarLife+ setup](docs/SYSTEM-CARLIFE-SOURCE.md#使用)
+On Xiaomi, download the CarLife+ plug-in under **Settings → More connectivity options → CarWith → CarLife connection**. Some automatic Wi-Fi joins and Bluetooth reconnection features need Shizuku or system permissions. vivo Jovi InCar uses Jovi's Baidu CarLife+ channel; see [Jovi InCar source](docs/JOVI-SOURCE.md). Menus for system CarLife+ vary by phone. [System CarLife+ setup](docs/SYSTEM-CARLIFE-SOURCE.md#使用)
 
 **Shizuku is required** for the HyperCar interface, capturing Amap for the instrument cluster from a phone’s car interface, and experimental vehicle calls. Start Shizuku, authorize HyperCar under **Authorized applications**, and check the status under **Settings → Permissions and background**.
 

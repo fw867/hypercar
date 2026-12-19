@@ -357,7 +357,8 @@ private fun degradedChipHint(snapshot: SessionSnapshot, startup: StartupReadines
     snapshot.shizukuReady -> null
     io.github.hypercar.settings.SettingsStore.systemCarLifeMode -> stringResource(R.string.phone_carlife_projection_works_without_shizuku)
     io.github.hypercar.settings.SettingsStore.carWithMode -> startup.carWithSourceProvider?.let {
-        stringResource(R.string.phone_carwith_works_without_shizuku, it.label)
+        if (it == CarWithSourceProvider.Jovi) stringResource(R.string.phone_jovi_needs_root_shizuku)
+        else stringResource(R.string.phone_carwith_works_without_shizuku, it.label)
     }
     else -> stringResource(R.string.phone_hypercar_requires_shizuku)
 }
@@ -428,6 +429,7 @@ private fun FirstConnectSteps(startup: StartupReadiness, pairingHint: String?, s
         "carwith" -> when (startup.carWithSourceProvider) {
             CarWithSourceProvider.Xiaomi -> stringResource(R.string.phone_guide_carwith_source)
             CarWithSourceProvider.Oppo -> stringResource(R.string.phone_guide_car_plus_source)
+            CarWithSourceProvider.Jovi -> stringResource(R.string.phone_guide_jovi_source)
             null -> stringResource(R.string.phone_carwith_unavailable)
         }
         "system_carlife" -> stringResource(R.string.phone_guide_carlife_source)
@@ -486,7 +488,6 @@ private fun PairingGuideStep(title: String, description: String) {
         Text(description, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
     }
 }
-
 
 
 

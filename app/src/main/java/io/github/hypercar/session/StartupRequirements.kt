@@ -51,11 +51,18 @@ object StartupRequirements {
 
     @Suppress("DEPRECATION")
     internal fun canLaunchCarWith(context: Context, provider: CarWithSourceProvider): Boolean = runCatching {
-        val component = ComponentName(provider.packageName, provider.activityName)
-        val info = context.packageManager.getActivityInfo(component, 0)
-        val permission = info.permission
-        info.applicationInfo.enabled && info.enabled && info.exported &&
-            (permission.isNullOrEmpty() || context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED)
+        val component = ComponentName(provider.packageName, provider.entryName)
+        if (provider.service) {
+            val info = context.packageManager.getServiceInfo(component, 0)
+            val permission = info.permission
+            info.applicationInfo.enabled && info.enabled && info.exported &&
+                (permission.isNullOrEmpty() || context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED)
+        } else {
+            val info = context.packageManager.getActivityInfo(component, 0)
+            val permission = info.permission
+            info.applicationInfo.enabled && info.enabled && info.exported &&
+                (permission.isNullOrEmpty() || context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED)
+        }
     }.getOrDefault(false)
 
     fun read(context: Context): StartupReadiness = StartupReadiness(
@@ -80,5 +87,6 @@ object StartupRequirements {
         carWithInstalled = canLaunchCarWith(context, CarWithSourceProvider.Xiaomi),
         overlayAllowed = AppPermissions.hasOverlay(context),
         carPlusInstalled = canLaunchCarWith(context, CarWithSourceProvider.Oppo),
+        joviInstalled = canLaunchCarWith(context, CarWithSourceProvider.Jovi),
     )
 }

@@ -65,7 +65,8 @@ private fun String.exactStatus(strings: StatusStrings): String? {
         "开启手机 Wi-Fi" -> R.string.status_enable_wifi
         "开启系统定位服务" -> R.string.status_enable_location
         "安装、启动 Shizuku 并授权 HyperCar" -> R.string.status_enable_shizuku
-        "安装并启用系统 CarWith 或 Car+" -> R.string.status_enable_carwith
+        "用 root 启动 Shizuku 并授权 HyperCar（Jovi InCar 需要）" -> R.string.status_enable_shizuku_root_jovi
+        "安装并启用系统 CarWith、Car+ 或 Jovi InCar" -> R.string.status_enable_carwith
         "本轮车联启动入口已不可用" -> R.string.status_vehicle_projection_entry_unavailable
         "选择车机画面来源" -> R.string.status_source
         "允许悬浮窗权限，以便上车自动唤醒" -> R.string.status_enable_overlay

@@ -34,7 +34,8 @@
     <string name="status_enable_wifi">开启手机 Wi-Fi</string>
     <string name="status_enable_location">开启系统定位服务</string>
     <string name="status_enable_shizuku">安装、启动 Shizuku 并授权 HyperCar</string>
-    <string name="status_enable_carwith">安装并启用系统 CarWith 或 Car+</string>
+    <string name="status_enable_shizuku_root_jovi">用 root 启动 Shizuku 并授权 HyperCar（Jovi InCar 需要）</string>
+    <string name="status_enable_carwith">安装并启用系统 CarWith、Car+ 或 Jovi InCar</string>
     <string name="status_vehicle_projection_entry_unavailable">本轮车联启动入口已不可用</string>
     <string name="status_source">选择车机画面来源</string>
     <string name="status_enable_overlay">允许悬浮窗权限，以便上车自动唤醒</string>

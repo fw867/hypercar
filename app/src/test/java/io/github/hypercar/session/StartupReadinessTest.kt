@@ -66,12 +66,31 @@ class StartupReadinessTest {
         assertEquals("com.oplus.ocar/com.oplus.ocar.CarlifeActivity", oppo.carWithSourceProvider?.component)
     }
 
+    @Test fun vivoJoviSharesTheCarWithSelectionButNeedsRootShizukuForItsAdbEntry() {
+        val jovi = ready.copy(source = "carwith", shizukuReady = false, joviInstalled = true)
+        assertFalse(jovi.manualReady)
+        assertTrue(jovi.manualIssues.any { it.contains("Shizuku") })
+        val rooted = jovi.copy(shizukuReady = true)
+        assertTrue(rooted.manualReady)
+        assertTrue(rooted.automaticReady)
+        assertEquals("Jovi InCar", jovi.carWithSourceProvider?.label)
+        assertEquals("com.baidu.carlife.vivo/com.baidu.carlife.service.CarlifeConnectService",
+            jovi.carWithSourceProvider?.component)
+        assertTrue(jovi.carWithSourceProvider?.service == true)
+        assertTrue(jovi.carWithSourceProvider?.systemEngine == true)
+        assertFalse(jovi.copy(joviInstalled = false).manualReady)
+        assertEquals("安装并启用系统 CarWith、Car+ 或 Jovi InCar",
+            jovi.copy(joviInstalled = false).manualIssues.single())
+    }
+
     @Test fun xiaomiKeepsItsOriginalLabelAndEntryWhenBothProvidersAreEnabled() {
-        val xiaomi = ready.copy(source = "carwith", carWithInstalled = true, carPlusInstalled = true)
+        val xiaomi = ready.copy(source = "carwith", carWithInstalled = true, carPlusInstalled = true, joviInstalled = true)
         assertEquals("CarWith", xiaomi.carWithSourceProvider?.label)
         assertEquals("com.miui.carlink/com.miui.carlink.castfwk.usb.CarlifeAdbActivity",
             xiaomi.carWithSourceProvider?.component)
-        assertNull(xiaomi.copy(carWithInstalled = false, carPlusInstalled = false).carWithSourceProvider)
+        assertNull(xiaomi.copy(carWithInstalled = false, carPlusInstalled = false, joviInstalled = false).carWithSourceProvider)
+        assertEquals("Jovi InCar",
+            xiaomi.copy(carWithInstalled = false, carPlusInstalled = false).carWithSourceProvider?.label)
     }
 
     @Test fun systemCarLifeDoesNotRequireXiaomiPackageOrShizuku() {

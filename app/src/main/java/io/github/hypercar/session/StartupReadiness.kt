@@ -11,9 +11,10 @@ data class StartupReadiness(
     val carWithInstalled: Boolean = false,
     val overlayAllowed: Boolean = false,
     val carPlusInstalled: Boolean = false,
+    val joviInstalled: Boolean = false,
 ) {
     val carWithSourceProvider: CarWithSourceProvider?
-        get() = CarWithSourceProvider.detect(carWithInstalled, carPlusInstalled)
+        get() = CarWithSourceProvider.detect(carWithInstalled, carPlusInstalled, joviInstalled)
 
     val manualIssues: List<String> get() = buildList {
         addAll(missingPermissions)
@@ -22,7 +23,13 @@ data class StartupReadiness(
         if (!locationEnabled) add("开启系统定位服务")
         when (source) {
             "car_ui" -> if (!shizukuReady) add("安装、启动 Shizuku 并授权 HyperCar")
-            "carwith" -> if (carWithSourceProvider == null) add("安装并启用系统 CarWith 或 Car+")
+            "carwith" -> when {
+                carWithSourceProvider == null -> add("安装并启用系统 CarWith、Car+ 或 Jovi InCar")
+                // Jovi 的 ADB 启动入口受 signature|privileged 权限保护，必须由 root 身份的 Shizuku
+                // 触发 CarlifeAdbService；否则车机只能停在等待同意协议的静态页。
+                carWithSourceProvider == CarWithSourceProvider.Jovi && !shizukuReady ->
+                    add("用 root 启动 Shizuku 并授权 HyperCar（Jovi InCar 需要）")
+            }
             // User starts the phone's own WLAN connection screen; no Xiaomi dependency.
             "system_carlife" -> Unit
             else -> add("选择车机画面来源")

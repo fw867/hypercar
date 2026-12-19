@@ -233,6 +233,7 @@
     <string name="phone_guide_hypercar_source">"自绘界面需要在手机上启动 Shizuku，再回 HyperCar 授权。"</string>
     <string name="phone_guide_carwith_source">"CarWith 需要支持并已启用系统 CarWith 的小米手机。请在手机「设置 → 更多连接 → CarWith → CarLife 连接」中下载并安装 CarLife+ 插件，再开始配对。"</string>
     <string name="phone_guide_car_plus_source">"在支持 Car+ 的 OPPO 手机中启用系统 Car+。连接时 HyperCar 会打开 Car+。"</string>
+    <string name="phone_guide_jovi_source">"Jovi InCar 使用 vivo 智能车载的百度 CarLife+ 引擎。选择 Jovi InCar 后点启动连接，HyperCar 会用 root 模式的 Shizuku 触发 Jovi 的 ADB 入口，自动打开车联服务并接入，无需在系统设置里手动操作。"</string>
     <string name="phone_guide_carlife_source">"CarLife+ 需要手机自带支持无线连接的 CarLife+ 车联功能。"</string>
     <string name="phone_guide_choose_source">"根据手机支持情况选择自绘界面、CarWith（需小米手机）或 CarLife+，并完成首页提示的设置。"</string>
     <string name="phone_carlife_wireless_tip">"另外，在手机自带车联中打开 CarLife+ 无线连接，点开始连接并保持等待。"</string>
@@ -388,10 +389,13 @@
     <string name="phone_hypercar_interface">"自绘界面"</string>
     <string name="phone_disconnect_to_switch_projection_sources">"断开连接后可切换画面来源。"</string>
     <string name="phone_carlife_wireless_instructions">"在手机车联中打开 CarLife+ 的无线连接并开始连接，保持页面等待，HyperCar 会自动接入。"</string>
+    <string name="phone_jovi_source_instructions">"选择 Jovi InCar 后点「启动连接」。请先用 root 启动 Shizuku 并授权 HyperCar：HyperCar 需要它触发 Jovi 的 ADB 入口，否则车机可能停在「同意用户协议」页。"</string>
+    <string name="phone_jovi_needs_root_shizuku">"Jovi InCar 需 Shizuku（root 启动）"</string>
+    <string name="phone_jovi_available_hint">"已检测到 Jovi InCar。请用 root 启动 Shizuku 并授权 HyperCar，HyperCar 会通过它触发 Jovi 的 ADB 入口并自动接入。"</string>
     <string name="phone_carwith_scaling_hint">"%1$s 画面按车机屏幕自动换算并按需拉伸，源画面最高 2560×2560，无需手动设置。"</string>
     <string name="phone_hypercar_authorization_needed">"自绘 UI 需先在「权限与后台」完成 Shizuku 授权。"</string>
     <string name="phone_hypercar_display_hint">"自绘 UI 使用下方显示设置。"</string>
-    <string name="phone_carwith_unavailable">"启用系统 CarWith 或 Car+ 后可使用此画面来源。"</string>
+    <string name="phone_carwith_unavailable">"启用系统 CarWith、Car+ 或 Jovi InCar 后可使用此画面来源。"</string>
     <string name="phone_disconnect_to_change_source">"请先断开当前会话，再切换画面来源"</string>
     <string name="phone_hypercar_head_unit_interface">"自绘车机 UI"</string>
     <string name="phone_hypercar_source_summary">"地图与音乐界面，需要 Shizuku 已启动并授权。"</string>

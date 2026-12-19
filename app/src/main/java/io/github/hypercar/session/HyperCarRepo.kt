@@ -313,7 +313,7 @@ object HyperCarRepo {
                         hfpTimeline.start(context, attempt, callbackOwner,
                             if (bmwId85) receiver else bluetoothProfileReceiver, sessionCallAudioEnabled, bluetoothReceiverCurrent)
                     }
-                val displayPeer = receiver?.takeIf { !sessionSystemCarLife || it.equals(iap2?.activePeerAddress, true) }
+                val displayPeer = receiver?.takeIf { !sessionSystemEngine || it.equals(iap2?.activePeerAddress, true) }
                 val displayKey = PairingEvidence.canvasKey(headUnitProfile.protocolProfileId, displayPeer)
                  val diagnosticNetwork = sockets.network.takeIf { iap2Profile?.id == HeadUnitProfiles.BMW_ID85.id }
                  connectionDiagnostics.engineStarted(attempt, callbackOwner, receiver, SystemClock.uptimeMillis(),
@@ -407,7 +407,7 @@ object HyperCarRepo {
                             rustListener.onReceiverUi(kind, payload)
                             return
                         }
-                        if (!sessionCarLifeMode || sessionSystemCarLife || receiver == null ||
+                        if (!sessionCarLifeMode || sessionSystemEngine || receiver == null ||
                             !io.github.hypercar.iap2.Iap2Peer.isDensoOutback(receiver) ||
                             sessionSockets !== sockets || boundNetwork != sockets.network) return
                         val area = org.json.JSONObject(payload)
@@ -727,6 +727,9 @@ object HyperCarRepo {
     internal fun selfCallsEnabled() = sessionLive.get() && sessionSelfCallAudio
     private val sessionCarLifeMode: Boolean get() = CarLifeSourcePolicy.isGateway(sessionCarSource)
     private val sessionSystemCarLife: Boolean get() = sessionCarSource == "system_carlife"
+    /** 系统 CarLife+ 或 Jovi InCar（原版百度 CarLife+ 引擎）都按 SystemAuto 方言运行。 */
+    private val sessionSystemEngine: Boolean get() = sessionSystemCarLife ||
+        carWithEntries.provider(connectionAttemptId)?.systemEngine == true
     @Volatile private var sessionIdentity: PairingIdentityFiles.Location? = null
     @Volatile private var sessionPhoneIdentity: Triple<Long, String, io.github.hypercar.net.PhoneIdentitySnapshot.Identity>? = null
     private var automaticResumeJob: Job? = null
@@ -1113,7 +1116,8 @@ object HyperCarRepo {
     internal val mapNavigationAllowed: Boolean get() = hasCurrentSession && !sessionCarLifeMode &&
         !SettingsStore.carLifeMode && selfAmapOutputsAvailable
     private val sessionInstrumentMapEnabled: Boolean get() = when (sessionCarSource) {
-        "carwith" -> SettingsStore.carWithInstrumentMap
+        "carwith" -> if (sessionSystemEngine)
+            SettingsStore.systemCarLifeInstrumentMap else SettingsStore.carWithInstrumentMap
         "system_carlife" -> SettingsStore.systemCarLifeInstrumentMap
         else -> false
     }
@@ -1565,7 +1569,7 @@ object HyperCarRepo {
         clearVideoAssessment()
         sessionSelfCallAudio = CarLifeSourcePolicy.allowsSelfCallAudio(sessionCarSource, SettingsStore.selfCallAudio, ShizukuTools.isReady)
         sessionCallAudioEnabled = sessionSelfCallAudio ||
-            CarLifeSourcePolicy.allowsCallAudio(sessionCarSource, SettingsStore.systemCarLifeCallAudio, ShizukuTools.isReady)
+            CarLifeSourcePolicy.allowsCallAudio(sessionCarSource, SettingsStore.systemCarLifeCallAudio, ShizukuTools.isReady, carWithProvider)
         hudSessionEnabled = true
         io.github.hypercar.navigation.NavigationSources.clear()
         sessionIdentity = null
@@ -1599,9 +1603,11 @@ object HyperCarRepo {
         val moving = discoveryHandoff?.takeIf { source == "manual-retry" && it.successor == null }
         aclEdge?.ticket?.assign(connectionAttemptId)
         if (sessionCarLifeMode) {
-            val enabled = sessionInstrumentMapEnabled
+            val systemEngineSource = sessionSystemCarLife || carWithProvider?.systemEngine == true
+            // carWithEntries still belongs to the previous attempt here; derive the opt-in from this round's provider.
+            val enabled = if (systemEngineSource) SettingsStore.systemCarLifeInstrumentMap else SettingsStore.carWithInstrumentMap
             val ready = enabled && ShizukuTools.isReady
-            val systemPackage = if (sessionSystemCarLife && enabled) StartupRequirements.systemMapPackage(context) else null
+            val systemPackage = if (systemEngineSource && enabled) StartupRequirements.systemMapPackage(context) else null
             val owner = CarLifeSourcePolicy.instrumentMapCandidate(sessionCarSource, carWithProvider, systemPackage, enabled)
             carWithEntries.begin(connectionAttemptId, carWithProvider, owner)
             val reason = when {
@@ -4600,7 +4606,7 @@ object HyperCarRepo {
                                 receiverBluetoothMac = receiver, carWithSource = sessionCarLifeMode,
                                 receiverModel = coordinator.activePeerAddress?.takeIf { it.equals(receiver, ignoreCase = true) }
                                     ?.let { io.github.hypercar.iap2.Iap2Peer.modelFor(it) } ?: mdnsEndpoint?.model,
-                                headUnitProfile = headUnitProfile, systemCarLifeSource = sessionSystemCarLife,
+                                headUnitProfile = headUnitProfile, systemCarLifeSource = sessionSystemEngine,
                                 systemCarLifeCallAudio = sessionCallAudioEnabled,
                                 selfCallAudio = sessionSelfCallAudio,
                                 bondedReceiverName = m2proReceiver?.let(::bondedNameOf),
@@ -7527,7 +7533,7 @@ object HyperCarRepo {
         override fun onCarWithReopen(attempt: Long, startup: Boolean, ticket: Long) {
             scope.launch {
                 try {
-                    if (!CarLifeSourcePolicy.shouldReopen(sessionCarSource, startup)) return@launch
+                    if (!CarLifeSourcePolicy.shouldReopen(sessionCarSource, startup, carWithEntries.provider(attempt))) return@launch
                     val ctx = appContext() ?: return@launch
                     fun current() = sessionLive.get() && connectionAttemptId == attempt && sessionCarLifeMode &&
                         RustCoreBridge.nativeCarWithReopenCurrent(attempt, ticket)
@@ -7536,7 +7542,7 @@ object HyperCarRepo {
                     fun admit() = current() && (submitted ||
                         RustCoreBridge.nativeCarWithSubmitReopen(attempt, ticket).also { submitted = it })
                     val reason = when {
-                        startup && sessionSystemCarLife -> "源端 CMD 持续拒绝连接"
+                        startup && sessionSystemEngine -> "源端 CMD 持续拒绝连接"
                         startup -> "恢复源端启动"
                         else -> "收到车机显示尺寸或帧率声明"
                     }
@@ -9239,7 +9245,7 @@ object HyperCarRepo {
             ?: return null
         val invalidated = AtomicBoolean(false)
         fun current() = sessionLive.get() && connectionAttemptId == attempt &&
-            carWithEntries.current(attempt) && sessionSystemCarLife
+            carWithEntries.current(attempt) && sessionSystemEngine
         return key to RustCoreBridge.CarWithCanvasValidator {
             if (invalidated.get()) return@CarWithCanvasValidator false
             val now = iap2
@@ -9269,7 +9275,7 @@ object HyperCarRepo {
         if (!current()) return false
         // Known-Wi-Fi wakes run before resumeKnownCarNetwork populates wifiReceiverMac.
         val profile = headUnitProfile.protocolProfileId
-        val systemCarLife = sessionSystemCarLife
+        val systemCarLife = sessionSystemEngine
         val provider = carWithEntries.provider(diagnosticId)
         if (carWithEntries.mapOwner(diagnosticId, sessionInstrumentMapEnabled) != null) {
             io.github.hypercar.core.CarWithInstrumentMap.refresh()
@@ -9420,31 +9426,66 @@ object HyperCarRepo {
         return message
     }
 
+    /**
+     * 构造启动本轮车联入口的 intent。CarWith/Car+ 是导出 Activity（普通 intent 即可）；
+     * Jovi InCar 需要启动 CarLife 的 `CarlifeConnectService`，并把 vivo 混流服务参数交给它，
+     * 否则 CarLife 不会绑定 Jovi 的车机画面来源（见 [JoviInCarEntry]）。
+     */
+    private fun carWithEntryIntent(ctx: Context, provider: CarWithSourceProvider): android.content.Intent {
+        val intent = android.content.Intent().setComponent(
+            android.content.ComponentName(provider.packageName, provider.entryName))
+        if (provider.service) {
+            JoviInCarEntry.extras(JoviInCarEntry.hostVersion(ctx)).forEach { (key, value) -> intent.putExtra(key, value) }
+            intent.putExtra(JoviInCarEntry.USB_TYPE, JoviInCarEntry.USB_TYPE_ADB)
+        } else {
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return intent
+    }
+
+    private fun carWithEntryShellCommand(ctx: Context, provider: CarWithSourceProvider): String =
+        if (provider.service) {
+            "am startservice -n ${provider.component} ${JoviInCarEntry.shellArguments(JoviInCarEntry.hostVersion(ctx))}"
+        } else {
+            "am start -n ${provider.component}"
+        }
+
     internal suspend fun launchCarWith(
         ctx: Context,
         attempt: Long,
         entries: CarWithEntryGate = carWithEntries,
         canStart: () -> Boolean = { true },
     ): String {
-        val provider = entries.provider(attempt) ?: return "本轮没有可启动的 CarWith 或 Car+ 入口"
+        val provider = entries.provider(attempt) ?: return "本轮没有可启动的 CarWith、Car+ 或 Jovi InCar 入口"
         if (!StartupRequirements.canLaunchCarWith(ctx, provider)) return "${provider.label} 启动入口已不可用"
         // Do not probe 7240 with a disposable client: it consumes a real CarLife connection.
         val comp = provider.component
+        val entryVerb = if (provider.service) "startService" else "startActivity"
         var shellStatus = "Shizuku 未就绪"
         val launched = entries.launch(attempt, shell = {
             if (!ShizukuTools.isReady) return@launch false
-            val result = runCatching { ShizukuTools.exec("am start -n $comp", 8_000) { entries.current(attempt) && canStart() } }.getOrNull()
+            var bootStatus = ""
+            val result = runCatching {
+                if (provider.service) {
+                    // Jovi 要先走 ADB 启动流程（写 DeviceAttachEv），否则混流只会得到
+                    // 「请先在手机端点击同意智能车载用户协议」的静态等待页。
+                    val boot = ShizukuTools.exec(JoviInCarEntry.adbBootCommand(), 6_000) { entries.current(attempt) && canStart() }
+                    bootStatus = "am startservice ${JoviInCarEntry.ADB_BOOT_SERVICE} exit=${boot.code} out=${boot.out.take(160)} err=${boot.err.take(160)}；"
+                    kotlinx.coroutines.delay(900)
+                }
+                ShizukuTools.exec(carWithEntryShellCommand(ctx, provider), 8_000) { entries.current(attempt) && canStart() }
+            }.getOrNull()
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            shellStatus = result?.let { "am start exit=${it.code} out=${it.out.take(320)} err=${it.err.take(240)}" }
-                ?: "am start 未取得结果"
+            shellStatus = bootStatus + (result?.let { "am ${if (provider.service) "startservice" else "start"} exit=${it.code} out=${it.out.take(320)} err=${it.err.take(240)}" }
+                ?: "am ${if (provider.service) "startservice" else "start"} 未取得结果"
+            )
             result?.ok == true
         }, fallback = {
             shellStatus += runCatching {
-                ctx.startActivity(android.content.Intent().setComponent(
-                    android.content.ComponentName(provider.packageName, provider.activityName))
-                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-                "；startActivity($comp) 已调用"
-            }.getOrElse { "；startActivity($comp) 失败 ${it.javaClass.simpleName}" }
+                val intent = carWithEntryIntent(ctx, provider)
+                if (provider.service) ctx.startService(intent) else ctx.startActivity(intent)
+                "；$entryVerb($comp) 已调用"
+            }.getOrElse { "；$entryVerb($comp) 失败 ${it.javaClass.simpleName}" }
         }, canFallback = canStart)
         return if (launched) shellStatus else "已跳过过期 CarWith 启动 attempt=$attempt"
     }

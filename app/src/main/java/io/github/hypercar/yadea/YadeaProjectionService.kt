@@ -383,7 +383,8 @@ class YadeaProjectionService : Service() {
                     .put("car_ip", "127.0.0.1").put("airplay_port", 0).put("identity_path", "")
                     .put("width", sourceWidth).put("height", sourceHeight).put("fps", display.fps)
                     .put("carlife_source", source != YadeaSource.SelfDraw)
-                    .put("system_carlife_source", source == YadeaSource.SystemCarLife)
+                    .put("system_carlife_source", source == YadeaSource.SystemCarLife ||
+                        (source == YadeaSource.CarWith && provider?.systemEngine == true))
                     .put("hu_bt_address", deviceId).put("hu_bt_name", "HyperCar")
                     .put("hu_manufacturer", "HyperCar").put("hu_model", "HyperCar HU")
                     .put("carwith_cached_canvas", display.negotiated)
@@ -419,7 +420,9 @@ class YadeaProjectionService : Service() {
                     override fun onAudioStop(tts: Boolean) = player.stop(tts)
                     override fun onAudio(tts: Boolean, rate: Int, channels: Int, pcm: ByteArray) = player.offer(tts, rate, channels, pcm)
                     override fun onReopen(startup: Boolean) {
-                        if (source == YadeaSource.CarWith && entry.claimReopen(owner, startup)) launchCarWith()
+                        if (source == YadeaSource.CarWith &&
+                            io.github.hypercar.session.CarLifeSourcePolicy.shouldReopen("carwith", startup, provider) &&
+                            entry.claimReopen(owner, startup)) launchCarWith()
                     }
                     override fun onSourceClosed() {
                         if (!stopping.get()) failure.compareAndSet(null, IOException("导航来源已关闭"))

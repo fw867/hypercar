@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md)
 
-HyperCar 让 Android 手机连接无线 CarPlay 车机或雅迪仪表。你可以使用自绘车机界面，也可以投出手机自带的车联界面，包括小米 CarWith、OPPO / 真我 Car+ 和系统 CarLife+。
+HyperCar 让 Android 手机连接无线 CarPlay 车机或雅迪仪表。你可以使用自绘车机界面，也可以投出手机自带的车联界面，包括小米 CarWith、OPPO / 真我 Car+、vivo Jovi InCar 和系统 CarLife+。
 
 [官网](https://hypercar.cc/) · [下载 APK](https://github.com/fw867/hypercar/releases/latest) · [Wiki 使用指南](https://github.com/fw867/hypercar/wiki) · [使用与开发文档](docs/README.md) · [验证范围](docs/VALIDATION.md) · [反馈问题](https://github.com/fw867/hypercar/issues)
 
@@ -63,16 +63,17 @@ HyperCar 让 Android 手机连接无线 CarPlay 车机或雅迪仪表。你可�
 
 - **Android 12 及以上、arm64-v8a** 手机。
 - 使用 CarPlay 时，车机需支持无线 Apple CarPlay，手机蓝牙与 Wi-Fi 保持开启。雅迪仪表请按[独立连接步骤](#雅迪仪表投屏)操作。
-- 在手机「设置 → 画面与声音 → 画面来源」选择投屏界面。CarWith 和 Car+ 共用一个入口，按手机提供的车联服务显示名称。
+- 在手机「设置 → 画面与声音 → 画面来源」选择投屏界面。CarWith、Car+ 和 Jovi InCar 共用一个入口，按手机提供的车联服务显示名称。
 
 | 画面来源 | 必需条件 | 画面与设置 |
 |---|---|---|
 | **自绘车机 UI** | 安装并启动 Shizuku，授权 HyperCar。安装所需的地图与音乐 App | 在车机自绘界面选择默认地图、音乐、自动播放、日夜主题和壁纸。音乐封面和控制需要系统「通知使用权」 |
 | **小米 CarWith** | 支持并已启用系统 CarWith（`com.miui.carlink`）的小米手机，已安装 CarLife+ 插件 | 使用 CarWith 界面，自动适配车机屏幕。基础投屏无需 Shizuku，首次入网和蓝牙可发现可能需要系统确认 |
 | **OPPO / 真我 Car+** | 手机自带并已启用兼容的 Car+ | 选择 Car+ 后启动连接，HyperCar 会打开系统车联界面。基础投屏无需 Shizuku |
+| **vivo Jovi InCar** | 手机自带并已启用 vivo 智能车载（`com.vivo.car.networking`、`com.baidu.carlife.vivo`）；Shizuku 需以 **root** 身份启动 | 选择 Jovi InCar 后启动连接，HyperCar 会自动触发 Jovi 的 ADB 入口并接入。关闭了自动监听时仍需手动点启动连接 |
 | **系统 CarLife+** | 手机自带可用的 CarLife+ 无线连接功能 | 在手机车联中打开 CarLife+ 无线连接，点击开始连接并保持等待。基础投屏无需 Shizuku，默认使用手机麦克风 |
 
-小米 CarWith 的插件入口是手机「设置 → 更多连接 → CarWith → CarLife 连接」。在此下载并安装 CarLife+ 插件。部分静默入网与蓝牙回连辅助需要 Shizuku 或系统授权。系统 CarLife+ 在不同手机上的启用方式见[使用说明](docs/SYSTEM-CARLIFE-SOURCE.md#使用)。
+小米 CarWith 的插件入口是手机「设置 → 更多连接 → CarWith → CarLife 连接」。在此下载并安装 CarLife+ 插件。部分静默入网与蓝牙回连辅助需要 Shizuku 或系统授权。vivo Jovi InCar 使用 Jovi 的百度 CarLife+ 通道，说明见 [Jovi InCar 画面来源](docs/JOVI-SOURCE.md)；系统 CarLife+ 在不同手机上的启用方式见[使用说明](docs/SYSTEM-CARLIFE-SOURCE.md#使用)。
 
 **需要 Shizuku 的功能**包括自绘界面、从车联应用提取高德仪表地图和实验性车机通话。先启动 Shizuku，在「已授权应用」中允许 HyperCar，再回到「设置 → 权限与后台」核对状态。
 

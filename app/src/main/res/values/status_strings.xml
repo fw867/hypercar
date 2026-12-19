@@ -34,7 +34,8 @@
     <string name="status_enable_wifi">Turn on Wi-Fi</string>
     <string name="status_enable_location">Turn on location services</string>
     <string name="status_enable_shizuku">Install and start Shizuku, then grant access to HyperCar</string>
-    <string name="status_enable_carwith">Install and enable CarWith or Car+</string>
+    <string name="status_enable_shizuku_root_jovi">Start Shizuku as root and authorize HyperCar (required by Jovi InCar)</string>
+    <string name="status_enable_carwith">Install and enable CarWith, Car+, or Jovi InCar</string>
     <string name="status_vehicle_projection_entry_unavailable">The projection entry for this connection is unavailable</string>
     <string name="status_source">Choose a display source</string>
     <string name="status_enable_overlay">Allow display over other apps for automatic connection</string>

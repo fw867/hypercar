@@ -76,9 +76,10 @@
 
 软件回归覆盖 AirPlay Telephony HID 按键沿、CarWith 原生硬键 2/3、来源隔离和认证准入，以及蜂窝通话双向 PCM 加密。手机探针确认小米系统有下行读取和上行注入接口。实车仍需验收按键接挂、双向声音及挂断后媒体恢复。见[电话键说明](INPUT-AND-VOICE.md)和[音频说明](AUDIO.md)。
 
-## 系统 CarLife+ 与雅迪仪表
+## 系统 CarLife+、Jovi InCar 与雅迪仪表
 
 - 系统 CarLife+ 的 Android 原生回归覆盖握手、视频重配、音频格式切换、触摸、定位、语音命令和来源退出。三星、荣耀的系统引擎仍待真机验证。实验通话功能还需要手机系统接口和车机双向电话格式，见 [#124](https://github.com/fw867/hypercar/issues/124) 与[系统 CarLife+](SYSTEM-CARLIFE-SOURCE.md)。
+- Jovi InCar（vivo X100s Pro + DiPlay 手机车机）已端到端验证：root 身份的 Shizuku 触发 `CarlifeAdbService`（写 `DeviceAttachEv`）后再启动 `CarlifeConnectService`（含绑定 `CarLifeMixingService` 的 extras），CarLife 4.1 加密握手成功，`onCastPrepared displayId=90002` 后 `CarLauncherActivity` 出现在虚拟屏，HyperCar 收到约 30 fps H.264 与 44.1 kHz 双声道音频，车机画面与声音正常；断开后按同一入口重连再次成功（29.7 fps）。未用 root 时只会停在 6–7 fps 的「同意用户协议」等待页；`CarlifeAdbService` 受 `CARLIFE_ADB`（signature|privileged）保护，Shizuku 必须用 root 模式。其它 vivo 机型、版本升级兼容与仪表地图待验证。见 [Jovi InCar 来源](JOVI-SOURCE.md)。
 - 雅迪仪表分别用 CarWith 和 CarLife+ 验收画面、触摸、蓝牙音频、五分钟锁屏后的画面更新与解锁后的交互。操作见[编译、安装与发布](BUILD.md#雅迪仪表投屏)。
 
 ## 软件验证和实车验收

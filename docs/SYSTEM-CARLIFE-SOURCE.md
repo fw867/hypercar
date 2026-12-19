@@ -2,6 +2,11 @@
 
 CarLife+ 使用手机系统提供的无线投屏引擎。选择来源在下一轮连接时生效。
 
+vivo / iQOO 上另有免手动的 [Jovi InCar 画面来源](JOVI-SOURCE.md)：它同样走原版百度 CarLife+ 引擎，
+但由 HyperCar 自动触发 Jovi 的 ADB 入口并绑定 vivo 混流服务，无需在 Jovi 页面手动点「开始连接」；
+它要求 Shizuku 以 root 身份启动。本页仍适用于需要沿用 Jovi「百度 CarLife+ Wi-Fi Direct」页面、
+荣耀车联或三星车联等系统 CarLife+ 入口的情况（无需 root）。
+
 ## 使用
 
 1. 手机系统需提供 CarLife+ 无线连接功能；HyperCar 本身不包含该系统组件。
