@@ -3695,7 +3695,8 @@ object HyperCarRepo {
             val p = headUnitProfile
             val bmwCtrlHandoff = p.usesBmwCtrlRecovery
             val lincoln = p.id == HeadUnitProfiles.LINCOLN_ID
-            val credentialPeer = (sessionTargetCar() ?: wakePeer ?: coordinator.activePeerAddress)
+            val credentialPeer = (sessionTargetCar() ?: wakePeer ?: coordinator.activePeerAddress
+                ?: if (manual) manualCachedHotspotTarget(context, p.id) else null)
                 ?.takeIf { bmwCtrlHandoff }
             val cachedCtrlCredentials = AtomicReference<Result<CarWifiRequestIdentity?>?>()
             if (credentialPeer != null) CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).launch(Dispatchers.IO) {
@@ -4153,7 +4154,7 @@ object HyperCarRepo {
             var lastCacheSkip: String? = null
             fun cachedHotspotTrigger(): CarHotspotReconnect.RestoreAttempt.Trigger? {
                 val allowed = manual || automaticConnectionAllowed
-                val target = sessionTargetCar()
+                val target = if (manual) manualCachedHotspotTarget(context, p.id) else sessionTargetCar()
                 val trigger = if (allowed) cacheAttempt.candidate(target, SystemClock.elapsedRealtime()) else null
                 val skip = when {
                     !allowed -> "automatic_disabled_or_paused"
@@ -7030,6 +7031,33 @@ object HyperCarRepo {
     }
 
     @android.annotation.SuppressLint("MissingPermission")
+    private fun manualCachedHotspotTarget(context: Context, profileId: String): String? {
+        val explicit = sessionTargetCar()
+        if (!explicit.isNullOrBlank()) return explicit
+        val bonded = runCatching {
+            android.bluetooth.BluetoothAdapter.getDefaultAdapter()
+                ?.bondedDevices
+                ?.mapNotNull { it.address }
+                ?.toSet()
+        }.getOrNull().orEmpty()
+        if (bonded.isEmpty()) return null
+        val candidates = SettingsStore.pairedCars.mapNotNullTo(mutableSetOf()) { record ->
+            val peer = record.substringBefore('|')
+            peer.takeIf {
+                bonded.any { b -> b.equals(peer, ignoreCase = true) } &&
+                    !isDesktopHotspotPeer(profileId, peer) &&
+                    PairingEvidence.read(context.filesDir, peer).mayDropProfiles
+            }
+        }
+        return CarHotspotReconnect.resolveManualTarget(
+            explicitTarget = null,
+            activePeer = iap2?.activePeerAddress,
+            currentAclReceiver = cachedHotspotAcl.currentReceiver(SystemClock.elapsedRealtime()),
+            pairedCandidates = candidates,
+        )
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
     private fun carHotspotCacheBlockReason(context: Context, profileId: String, receiver: String): String? {
         CarHotspotPhasePolicy.cacheResumeBlockReason(profileId)?.let { return it }
         val paired = SettingsStore.isCarPaired(receiver) && PairingEvidence.read(context.filesDir, receiver).mayDropProfiles
@@ -7862,8 +7890,11 @@ object HyperCarRepo {
             log("CAR-WIFI-RESUME: attempt=$diagnosticId trigger=${if (manual) "manual" else "acl"} skipped=$reason")
         }
 
+        fun effectiveCacheTarget(): String? =
+            cachedHotspotTarget() ?: if (manual) manualCachedHotspotTarget(context, headUnitProfile.id) else null
+
         fun endpointWifiReady(freshCredentials: Boolean): Boolean = endpoints.canUseEndpoint(
-            hasCache = cachedWifiReceiver != null && cachedWifiReceiver.equals(cachedHotspotTarget(), ignoreCase = true),
+            hasCache = cachedWifiReceiver != null && cachedWifiReceiver.equals(effectiveCacheTarget(), ignoreCase = true),
             carNetworkReady = boundNetwork?.let { it != unverifiedInvitationNetwork } == true,
             freshCredentials = freshCredentials,
         )
@@ -7935,7 +7966,10 @@ object HyperCarRepo {
                 fun restoreBlockReason(): String? = when {
                     !sessionLive.get() || connectionAttemptId != diagnosticId || userDisconnectRequested ||
                         ctrlAdvertiser !== advertiser -> "attempt_changed"
-                    headUnitProfile.id != profileId || !cachedHotspotTarget().equals(receiver, true) -> "target_or_profile_changed"
+                    headUnitProfile.id != profileId ||
+                        projectionTargetEpoch.captureCarSelection() != discoveryTarget ||
+                        !(if (acl == null) effectiveCacheTarget() else cachedHotspotTarget()).equals(receiver, true) ->
+                        "target_or_profile_changed"
                     acl != null && !automaticConnectionAllowed -> "automatic_disabled_or_paused"
                     acl != null && !cachedHotspotAcl.isCurrent(acl, SystemClock.elapsedRealtime()) -> "acl_no_longer_current"
                     coordinator.activePeerAddress?.equals(receiver, true) == false -> "different_active_peer"

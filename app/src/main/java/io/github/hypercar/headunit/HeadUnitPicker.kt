@@ -38,7 +38,7 @@ internal object HeadUnitPicker {
         "uncategorized" to "未分类",
     )
     private val groupOrder = listOf(
-        "brand:toyota", "brand:lincoln", "brand:honda", "brand:cadillac", "brand:lantonda",
+        "brand:toyota", "brand:lincoln", "brand:honda", "brand:hyundai", "brand:cadillac", "brand:lantonda",
     ) + specialGroups.keys
     // Volkswagen ID.7 and BMW ID7 are different models.
     private val punctuation = Regex("[^\\p{L}\\p{N}.]+")

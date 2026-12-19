@@ -5,6 +5,22 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use crate::{bplist::{self, Value}, modes::Modes, screen_session::{GrantedTransport, ScreenSession, ScreenCommand}};
 
+const ID9_UI_REBUILD_MIN_AGE: Duration = Duration::from_secs(2);
+const ID9_UI_REBUILD_MIN_GAP: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug)]
+struct Id9BootstrapUiRecovery {
+    grant: u64,
+    installed_at: std::time::Instant,
+    first_request_ui: Option<std::time::Instant>,
+}
+
+impl Id9BootstrapUiRecovery {
+    fn armed(grant: u64, installed_at: std::time::Instant) -> Self {
+        Self { grant, installed_at, first_request_ui: None }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ResourceStream {
     negotiated: bool,
@@ -12,6 +28,7 @@ pub(crate) struct ResourceStream {
     box_bootstrap: Option<(u64, Vec<u8>)>,
     pub(crate) installed: Option<GrantedTransport>,
     auto_retry_revision: Option<u64>,
+    id9_ui_recovery: Option<Id9BootstrapUiRecovery>,
 }
 
 fn hid_input_mode(id: &Value) -> Vec<u8> {
@@ -233,6 +250,9 @@ impl ScreenSession {
             if installed.await.map_err(|_| "视频安装未确认".to_string())? {
                 state.installed = transport;
                 state.ever_installed = true;
+                if self.is_id9_bootstrap() {
+                    state.id9_ui_recovery = Some(Id9BootstrapUiRecovery::armed(revision, std::time::Instant::now()));
+                }
                 crate::pipeline::activation(&self.params.pipeline, "VIDEO_CHANNEL_READY");
             } else {
                 self.release_resource_stream(&mut state).await?;
@@ -261,6 +281,7 @@ impl ScreenSession {
         // Pump acknowledgement follows socket drop. Never retain stale TCP samples as live facts.
         self.params.pipeline.lock().retire_video_tcp();
         state.installed = None;
+        state.id9_ui_recovery = None;
         if let Some(signal) = &self.m2pro_first_request { signal.send_modify(|s| s.installed = None); }
         // Shutdown includes every still-negotiated stream in its own final TEARDOWN.
         if !self.session_is_live() { return Ok(()); }
@@ -299,12 +320,67 @@ impl ScreenSession {
         self.reconcile_resource(modes, None).await
     }
 
+    fn is_id9_bootstrap(&self) -> bool {
+        self.params.head_unit_profile == "bmw_id9"
+            && self.params.id9_screen_bootstrap
+            && !self.software_receiver
+    }
+
+    fn should_rebuild_id9_bootstrap_screen(
+        &self,
+        state: &mut ResourceStream,
+        revision: u64,
+        transport: u64,
+        request_ui_at: Option<std::time::Instant>,
+    ) -> bool {
+        if !self.is_id9_bootstrap() {
+            state.id9_ui_recovery = None;
+            return false;
+        }
+        let Some(recovery) = state.id9_ui_recovery.as_mut() else { return false; };
+        if revision != recovery.grant || transport != recovery.grant || self.has_mapped_touch(recovery.grant) {
+            state.id9_ui_recovery = None;
+            return false;
+        }
+        let Some(at) = request_ui_at else { return false; };
+        if at.checked_duration_since(recovery.installed_at)
+            .is_none_or(|age| age < ID9_UI_REBUILD_MIN_AGE)
+        {
+            return false;
+        }
+        match recovery.first_request_ui {
+            None => {
+                recovery.first_request_ui = Some(at);
+                false
+            }
+            Some(first) => {
+                if at.checked_duration_since(first)
+                    .is_none_or(|gap| gap < ID9_UI_REBUILD_MIN_GAP)
+                {
+                    return false;
+                }
+                state.id9_ui_recovery = None;
+                true
+            }
+        }
+    }
+
     pub async fn reconcile_resource(&self, modes: &Arc<Mutex<Modes>>, audio_return: Option<u64>) -> Result<(), String> {
+        self.reconcile_resource_with_ui(modes, audio_return, None).await
+    }
+
+    pub(crate) async fn reconcile_resource_with_ui(
+        &self,
+        modes: &Arc<Mutex<Modes>>,
+        audio_return: Option<u64>,
+        request_ui_at: Option<std::time::Instant>,
+    ) -> Result<(), String> {
         // Event dispatch is already running before the initial global RECORD. It may update
         // arbitration, but no lifecycle SETUP can precede successful session activation.
         if !self.activated.load(Ordering::Acquire) { return Ok(()); }
         let mut state = self.resource_state.lock().await;
         state.box_bootstrap = None;
+        let mut pending_ui = request_ui_at;
         loop {
             if !self.session_is_live() { return Err("屏幕控制会话已结束".into()); }
             let (revision, transport, can_open, declaration, note) = {
@@ -347,7 +423,16 @@ impl ScreenSession {
             }
             if modes.lock().screen_grant_generation() != revision { continue; }
             let failed = self.params.pipeline.lock().video_stream == "FAILED";
-            if state.negotiated && (!can_open || state.installed.map(|s|s.revision) != Some(transport) || failed) {
+            let id9_ui_rebuild = state.negotiated && can_open && !failed
+                && state.installed.map(|s| s.revision) == Some(transport)
+                && self.should_rebuild_id9_bootstrap_screen(&mut state, revision, transport, pending_ui.take());
+            if state.negotiated && (!can_open || state.installed.map(|s|s.revision) != Some(transport) || failed || id9_ui_rebuild) {
+                if id9_ui_rebuild {
+                    let conn_id = state.installed.map_or(0, |s| s.connection_id);
+                    crate::emit_log(&format!(
+                        "ID9: repeated requestUI without mapped touch on initial screenGrant={revision} connId={conn_id}; one screen-only TEARDOWN + SETUP rebuild"
+                    ));
+                }
                 self.release_resource_stream(&mut state).await?;
                 // A grant arriving during TEARDOWN needs its own current declaration before SETUP.
                 if modes.lock().screen_grant_generation() != revision { continue; }
@@ -516,7 +601,7 @@ pub(crate) mod tests {
             let pump=tokio::spawn(video_pump(Arc::new(Notify::new()),Arc::new(Mutex::new(PumpStat::default())),true,pipeline,rx,video_rx,None,30,None,None));
             let owned=Arc::new(AtomicBool::new(modes.screen_owned()));
             let session=Arc::new(ScreenSession {control,shutdown:Arc::new(crate::shutdown::EngineShutdown::new()),wifi_iap_id:0,factory:Arc::new(Factory),params,shared:Some([9;32]),uuid:"screen-test".into(),transport_failures:tokio::sync::watch::channel(None).0,first_frame_written:None,
-                m2pro_first_request:None,hevc_allowed:false,keep_stats:false,software_receiver:false,display:(1920,720),owned,commands,bootstrap_event:None,bootstrap_hids:Vec::new(),activated:AtomicBool::new(!mbux),resource_state:tokio::sync::Mutex::new(Default::default())});
+                m2pro_first_request:None,hevc_allowed:false,keep_stats:false,software_receiver:false,display:(1920,720),owned,commands,bootstrap_event:None,bootstrap_hids:Vec::new(),activated:AtomicBool::new(!mbux),mapped_touch_grant:std::sync::atomic::AtomicU64::new(0),resource_state:tokio::sync::Mutex::new(Default::default())});
             Self {session,modes:Arc::new(Mutex::new(modes)),car,video,source,pump}
         }
         fn reconcile(&self)->tokio::task::JoinHandle<Result<(),String>> {
@@ -2341,5 +2426,164 @@ pub(crate) mod tests {
         f.teardown_reply().await;
         take.await.unwrap().unwrap();
         assert_eq!(f.session.params.pipeline.lock().video_stream, "WAIT_OWNERSHIP");
+    }
+
+    async fn bootstrap_id9_fixture(profile: &str) -> (Fixture, TcpStream, u64) {
+        let mut f = Fixture::with_bootstrap(Modes::id9_initial(&Value::dict(vec![]), true, "ID9 test"), true).await;
+        {
+            let session = Arc::get_mut(&mut f.session).unwrap();
+            session.params.head_unit_profile = profile.into();
+            session.params.mbux_screen_bootstrap = false;
+            session.params.id9_screen_bootstrap = true;
+            session.params.bmw_box_bootstrap = false;
+        }
+        let session = f.session.clone();
+        let modes = f.modes.clone();
+        let task = tokio::spawn(async move { session.bootstrap_before_record(&modes).await });
+        if profile == "wireless_carplay_box" {
+            f.modes_reply(1).await;
+        } else {
+            f.modes_reply(2).await;
+            f.modes_reply(1).await;
+        }
+        let setup = read(&mut f.car).await;
+        let (video, id) = f.setup_reply(&setup).await;
+        let record = read(&mut f.car).await;
+        assert_eq!(record.first_line, "RECORD / RTSP/1.0");
+        reply(&mut f.car, &record, 200, &[]).await;
+        task.await.unwrap().unwrap();
+        (f, video, id)
+    }
+
+    #[tokio::test]
+    async fn id9_repeated_request_ui_without_touch_rebuilds_screen_once() {
+        let (mut f, mut video, first_id) = bootstrap_id9_fixture("bmw_id9").await;
+        f.video_frame(&mut video, first_id).await;
+        let installed_at = f.session.resource_state.lock().await.id9_ui_recovery.unwrap().installed_at;
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
+
+        let reconcile_ui = |f: &Fixture, at: std::time::Instant| {
+            let session = f.session.clone();
+            let modes = f.modes.clone();
+            tokio::spawn(async move { session.reconcile_resource_with_ui(&modes, None, Some(at)).await })
+        };
+
+        // Too early after bootstrap install: keep existing stream.
+        f.update(|m| m.request_ui());
+        let early = reconcile_ui(&f, installed_at + Duration::from_millis(500));
+        f.modes_reply(1).await;
+        early.await.unwrap().unwrap();
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
+
+        // First qualifying requestUI arms recovery without disrupting normal sessions.
+        f.update(|m| m.request_ui());
+        let first_ui = reconcile_ui(&f, installed_at + Duration::from_secs(3));
+        f.modes_reply(1).await;
+        first_ui.await.unwrap().unwrap();
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
+
+        // Burst duplicate within 1s must not trigger rebuild.
+        f.update(|m| m.request_ui());
+        let burst_ui = reconcile_ui(&f, installed_at + Duration::from_millis(3500));
+        f.modes_reply(1).await;
+        burst_ui.await.unwrap().unwrap();
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
+
+        // Second spaced requestUI with zero mapped touch triggers one screen-only TEARDOWN + SETUP.
+        f.update(|m| m.request_ui());
+        let rebuild = reconcile_ui(&f, installed_at + Duration::from_secs(5));
+        f.modes_reply(1).await;
+        f.teardown_reply().await;
+        let setup = read(&mut f.car).await;
+        let (mut rebuilt_video, second_id) = f.setup_reply(&setup).await;
+        rebuild.await.unwrap().unwrap();
+        assert_ne!(second_id, first_id);
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 1);
+        f.video_frame(&mut rebuilt_video, second_id).await;
+
+        // Further requestUI calls after the single rebuild never loop.
+        for offset in [8u64, 12] {
+            f.update(|m| m.request_ui());
+            let task = reconcile_ui(&f, installed_at + Duration::from_secs(offset));
+            f.modes_reply(1).await;
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 1);
+        let mut byte = [0];
+        assert!(tokio::time::timeout(Duration::from_millis(30), f.car.read(&mut byte)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn id9_request_ui_does_not_rebuild_after_mapped_touch_or_receiver_take() {
+        // Case 1: mapped touch confirms display on initial screenGrant=1.
+        let (mut f, mut video, first_id) = bootstrap_id9_fixture("bmw_id9").await;
+        f.video_frame(&mut video, first_id).await;
+        let installed_at = f.session.resource_state.lock().await.id9_ui_recovery.unwrap().installed_at;
+        let grant = f.modes.lock().screen_grant_generation();
+        f.session.observe_mapped_touch(grant);
+        for offset in [3u64, 6] {
+            f.update(|m| m.request_ui());
+            let session = f.session.clone();
+            let modes = f.modes.clone();
+            let task = tokio::spawn(async move {
+                session.reconcile_resource_with_ui(&modes, None, Some(installed_at + Duration::from_secs(offset))).await
+            });
+            f.modes_reply(1).await;
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
+
+        // Case 2: receiver Take tears down initial stream and disarms bootstrap recovery.
+        let (mut f2, _video2, _id2) = bootstrap_id9_fixture("bmw_id9").await;
+        let installed_at2 = f2.session.resource_state.lock().await.id9_ui_recovery.unwrap().installed_at;
+        f2.update(|m| borrow(m, 100));
+        let take = f2.reconcile();
+        f2.modes_reply(2).await;
+        f2.teardown_reply().await;
+        take.await.unwrap().unwrap();
+        assert!(f2.session.resource_state.lock().await.id9_ui_recovery.is_none());
+        f2.update(|m| m.request_ui());
+        let return_ui = {
+            let session = f2.session.clone();
+            let modes = f2.modes.clone();
+            tokio::spawn(async move {
+                session.reconcile_resource_with_ui(&modes, None, Some(installed_at2 + Duration::from_secs(3))).await
+            })
+        };
+        f2.modes_reply(1).await;
+        let setup = read(&mut f2.car).await;
+        let (_rebuilt, _id3) = f2.setup_reply(&setup).await;
+        return_ui.await.unwrap().unwrap();
+        assert_eq!(f2.session.params.pipeline.lock().screen_rebuilds, 1);
+        for offset in [6u64, 10] {
+            f2.update(|m| m.request_ui());
+            let session = f2.session.clone();
+            let modes = f2.modes.clone();
+            let task = tokio::spawn(async move {
+                session.reconcile_resource_with_ui(&modes, None, Some(installed_at2 + Duration::from_secs(offset))).await
+            });
+            f2.modes_reply(1).await;
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(f2.session.params.pipeline.lock().screen_rebuilds, 1);
+    }
+
+    #[tokio::test]
+    async fn non_id9_profile_never_auto_rebuilds_on_repeated_request_ui() {
+        let (mut f, mut video, first_id) = bootstrap_id9_fixture("wireless_carplay_box").await;
+        f.video_frame(&mut video, first_id).await;
+        assert!(f.session.resource_state.lock().await.id9_ui_recovery.is_none());
+        let now = std::time::Instant::now();
+        for offset in [3u64, 6] {
+            f.update(|m| m.request_ui());
+            let session = f.session.clone();
+            let modes = f.modes.clone();
+            let task = tokio::spawn(async move {
+                session.reconcile_resource_with_ui(&modes, None, Some(now + Duration::from_secs(offset))).await
+            });
+            f.modes_reply(1).await;
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
     }
 }

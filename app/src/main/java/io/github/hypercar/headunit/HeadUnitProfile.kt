@@ -163,6 +163,11 @@ data class HeadUnitProfile(
             openEaSessions = false, sendCarPlayAvailability = true, sendTransportIdentifier = true,
             advertiseOnCurrentWifi = false, requireAirplayActivation = true, requireFreshCtrlInvite = false, nbtAudioFirst = false,
             mbuxScreenBootstrap = false, id9ScreenBootstrap = false)
+        HeadUnitProfiles.HYUNDAI_CCNC_ID -> copy(allowOutboundIap2 = true, dropProfilesBeforeIap2 = false,
+            openEaSessions = false, sendCarPlayAvailability = true, sendTransportIdentifier = true,
+            replyPowerUpdates = true, advertiseOnCurrentWifi = false, requireAirplayActivation = true,
+            requireFreshCtrlInvite = false, useScreenResourceLifecycle = true, fallbackAirplayPorts = listOf(7000),
+            nbtAudioFirst = false, mbuxScreenBootstrap = false, id9ScreenBootstrap = false)
         else -> if (nbtAudioFirst) copy(nbtAudioFirst = false) else this
     }
 
@@ -201,6 +206,7 @@ object HeadUnitProfiles {
     internal const val TOYOTA_WILDLANDER_ID = "toyota_wildlander"
     internal const val LINCOLN_ID = "lincoln_generic"
     internal const val HONDA_HFT1_ID = "honda_hft1"
+    internal const val HYUNDAI_CCNC_ID = "hyundai_ccnc"
     internal const val LANTONDA_T113_ID = "lantonda_t113"
     internal const val GM_CADILLAC_ID = "gm_cadillac"
     internal const val TOYOTA_WILDLANDER_PAIRING_HINT =
@@ -519,6 +525,35 @@ object HeadUnitProfiles {
             aliases = listOf("HFT1", "Alpine", "8A250-30A", "阿尔派")),
     )
 
+    /** Issue #401 experimental profile for Hyundai Mobis ccNC (IONIQ 5 N). */
+    val HYUNDAI_CCNC = HeadUnitProfile(
+        id = HYUNDAI_CCNC_ID,
+        label = "现代 Hyundai ccNC",
+        model = "IONIQ 5 N / ccNC",
+        notes = "以 IONIQ 5 N（Mobis ccNC）为蓝本的实验档案。保留 HFP/A2DP、由手机主动发起 iAP2，并在会话 SETUP 前执行 MFi SAP（/auth-setup）。",
+        verified = false,
+        validatesDeviceId = false,
+        sendCarPlayAvailability = true,
+        openEaSessions = false,
+        sendTransportIdentifier = true,
+        replyPowerUpdates = true,
+        dropProfilesBeforeIap2 = false,
+        allowOutboundIap2 = true,
+        abortWhenCarPlayWindowClosed = false,
+        preferMdnsAirplay = true,
+        requireAirplayActivation = true,
+        advertiseOnCurrentWifi = false,
+        requireFreshCtrlInvite = false,
+        useScreenResourceLifecycle = true,
+        fallbackAirplayPorts = listOf(7000),
+        touchDisplay = null,
+        pairingHint = "先完成系统蓝牙配对并在「目标车机」选定该车机，再在 HyperCar 启动连接；首次请在车机添加设备界面确认配对。",
+        listing = HeadUnitListing(
+            brandId = "hyundai", brandName = "现代 Hyundai", platformName = "ccNC",
+            vehicleModels = listOf("IONIQ 5 N"), aliases = listOf("Ioniq5 N", "Mobis", "Hyundai Mobis", "NE1KNAS"),
+        ),
+    )
+
     val GM_CADILLAC = GENERIC.copy(
         id = GM_CADILLAC_ID,
         label = "凯迪拉克 Cadillac 通用",
@@ -560,7 +595,7 @@ object HeadUnitProfiles {
     /** 内置档案（出厂就有的，断网也一定在）。宝马排第一：它是默认档案。 */
     val builtin: List<HeadUnitProfile> =
         listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, WIRELESS_BOX, MOTORCYCLE, WINPLAY, AUDI_MIB3, AUDI_HCP3, VOLKSWAGEN,
-            CITROEN, CITROEN_VISTEON, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1, GM_CADILLAC, LANTONDA_T113)
+            CITROEN, CITROEN_VISTEON, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1, HYUNDAI_CCNC, GM_CADILLAC, LANTONDA_T113)
 
     /**
      * 全部可用档案 = 内置 + 远程（GitHub 下发的 `profiles/headunits.json`）。

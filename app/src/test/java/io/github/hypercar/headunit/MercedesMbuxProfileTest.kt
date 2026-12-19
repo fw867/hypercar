@@ -50,7 +50,7 @@ class MercedesMbuxProfileTest {
         assertTrue(profile.screenResourceLifecycleEnabled(false))
         val lifecycleProfiles = setOf(profile.id, HeadUnitProfiles.BMW_ID9.id, HeadUnitProfiles.BMW_ID6.id,
             HeadUnitProfiles.BMW_ID85.id, HeadUnitProfiles.MOTORCYCLE.id, HeadUnitProfiles.CITROEN_VISTEON.id,
-            HeadUnitProfiles.WIRELESS_BOX.id)
+            HeadUnitProfiles.WIRELESS_BOX.id, HeadUnitProfiles.HYUNDAI_CCNC.id)
         for (other in HeadUnitProfiles.builtin) {
             assertEquals(other.id, other.id in lifecycleProfiles, other.screenResourceLifecycleEnabled(false))
             assertTrue(other.id, other.screenResourceLifecycleEnabled(true))

@@ -525,6 +525,9 @@ async fn negotiate_connection(
         let previously_authenticated = saved_pin.as_ref().is_some_and(|pin|
             pin.mfi && Some(pin.key) == verified_receiver_key);
         crate::auth_setup::run_with_policy(&channel, previously_authenticated).await?;
+    } else if hyundai_ccnc_sap_enabled(&p.head_unit_profile, p.desktop_receiver, shared_secret.is_some()) {
+        emit_auth_log(&format!("HYUNDAI-CCNC: RTSP#{} /auth-setup before session SETUP", channel.trace_id()));
+        crate::auth_setup::run_with_policy(&channel, true).await?;
     }
     p.verify_screen_bootstrap(&channel, shared_secret.is_some()).await?;
 
@@ -945,7 +948,7 @@ async fn negotiate_connection(
         commands:screen_ready, transport_failures:tokio::sync::watch::channel(None).0,
         bootstrap_event: if p.id9_screen_bootstrap { Some(event_for_bootstrap) } else { None },
         bootstrap_hids: if p.id9_screen_bootstrap { id9_hid_ids(&info, display_uuid.as_deref()) } else { Vec::new() },
-        activated:std::sync::atomic::AtomicBool::new(false), resource_state:tokio::sync::Mutex::new(Default::default()),
+        activated:std::sync::atomic::AtomicBool::new(false), mapped_touch_grant:std::sync::atomic::AtomicU64::new(0), resource_state:tokio::sync::Mutex::new(Default::default()),
         first_frame_written,
         m2pro_first_request: (m2pro_handoff && !m2pro_direct_handoff).then(|| watch::channel(Default::default()).0),
     });
@@ -5886,6 +5889,16 @@ fn every_profile_proposes_hevc_only_when_effective_preference_allows_it() {
 }
 
 #[test]
+fn hyundai_ccnc_sap_gate_is_scoped_to_encrypted_non_desktop_profile() {
+    assert!(hyundai_ccnc_sap_enabled("hyundai_ccnc", false, true));
+    assert!(!hyundai_ccnc_sap_enabled("hyundai_ccnc", false, false));
+    assert!(!hyundai_ccnc_sap_enabled("hyundai_ccnc", true, true));
+    for other in ["bmw_id85", "generic", "mercedes_mbux", "gm_cadillac", "honda_hft1"] {
+        assert!(!hyundai_ccnc_sap_enabled(other, false, true), "{other}");
+    }
+}
+
+#[test]
 fn bmw_capabilities_match_implemented_paths_and_hevc_is_opt_in() {
     let features = video_session_features(false, false, false, true, false);
     for absent in ["hevc", "mainBuffered", "sessionManagement", "logTransfer", "vehicleStateProtocol", "altScreen"] {
@@ -5970,6 +5983,12 @@ fn use_box_bootstrap(requested: bool, info: &Value) -> bool {
         let value = info.get(key).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
         value.contains("winplay") || value.contains("diplay")
     })
+}
+
+/// Issue #401: Hyundai Mobis ccNC (AirTunes/450.14.3) experimental MFi SAP exchange.
+/// Strictly scoped to `hyundai_ccnc` on non-desktop encrypted sessions.
+fn hyundai_ccnc_sap_enabled(head_unit_profile: &str, desktop_receiver: bool, encrypted: bool) -> bool {
+    head_unit_profile == "hyundai_ccnc" && !desktop_receiver && encrypted
 }
 
 async fn activate_session(channel: &Arc<RtspChannel>, declaration: &[u8], pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>) -> Result<(), String> {
@@ -7871,7 +7890,12 @@ fn spawn_event_dispatcher(
                         // touch returned. HID buttons and late gestures are not evidence.
                         let mapped = touch_logged != before;
                         let first_mapped = mapped && owned && last_mapped_grant != Some(touch_grant);
-                        if first_mapped { last_mapped_grant = Some(touch_grant); }
+                        if first_mapped {
+                            last_mapped_grant = Some(touch_grant);
+                            if let Some(session) = &screen_lifecycle {
+                                session.observe_mapped_touch(touch_grant);
+                            }
+                        }
                         if first_mapped || touch_trace.is_some() {
                             last_touch_trace = Some(at);
                             crate::emit_hid_log(&format!("MEDIA-TIMELINE: {at} hid_touch_in RTSP#{} bytes={} mapped={mapped} screenGrant={touch_grant} firstMapped={first_mapped} current={owned}",
@@ -8006,7 +8030,7 @@ fn spawn_mode_feedback(
             if let Some(session) = screen_lifecycle.as_ref() {
                 let result = tokio::select! {
                     _ = stop.notified() => return,
-                    result = session.reconcile_resource(&modes, audio_return) => result,
+                    result = session.reconcile_resource_with_ui(&modes, audio_return, feedback.request_ui_at) => result,
                 };
                 if let Err(error) = result {
                     session.params.pipeline.lock().video_stream="FAILED".into();

@@ -10,7 +10,7 @@ class HeadUnitPickerTest {
         val profiles = HeadUnitProfiles.builtin
         val groups = HeadUnitPicker.groups(profiles)
         val motorcycle = groups.indexOfFirst { it.id == HeadUnitCategory.MOTORCYCLE.key }
-        val order = listOf("brand:toyota", "brand:lincoln", "brand:honda", "brand:cadillac", "brand:lantonda")
+        val order = listOf("brand:toyota", "brand:lincoln", "brand:honda", "brand:hyundai", "brand:cadillac", "brand:lantonda")
         assertEquals(order, groups.subList(motorcycle - order.size, motorcycle).map { it.id })
         val lincoln = groups.single { it.id == "brand:lincoln" }.profiles.single()
         assertEquals("lincoln_generic", lincoln.id)
@@ -83,6 +83,34 @@ class HeadUnitPickerTest {
         assertEquals(generic.connectionPolicy(), honda.connectionPolicy().copy(id = generic.id,
             label = generic.label, model = generic.model, notes = generic.notes, verified = generic.verified,
             listing = generic.listing, minVersionCode = generic.minVersionCode))
+    }
+
+    @Test fun hyundaiCcncFollowsHondaWithItsOwnBrandAndExperimentalPolicy() {
+        val profiles = HeadUnitProfiles.builtin
+        val groups = HeadUnitPicker.groups(profiles)
+        val hondaIndex = groups.indexOfFirst { it.id == "brand:honda" }
+        val hyundaiGroup = groups[hondaIndex + 1]
+        assertEquals("brand:hyundai", hyundaiGroup.id)
+        val hyundai = hyundaiGroup.profiles.single()
+        assertEquals("hyundai_ccnc", hyundai.id)
+        assertEquals("hyundai", hyundai.badgeKey)
+        assertEquals(listOf(hyundai), HeadUnitPicker.search(profiles, "现代 IONIQ 5 N"))
+        assertEquals(listOf(hyundai), HeadUnitPicker.search(profiles, "Hyundai Mobis ccNC"))
+        assertEquals(listOf(hyundai), HeadUnitPicker.search(profiles, "NE1KNAS"))
+        val policy = hyundai.connectionPolicy()
+        assertTrue(policy.allowOutboundIap2)
+        assertFalse(policy.dropProfilesBeforeIap2)
+        assertFalse(policy.openEaSessions)
+        assertTrue(policy.sendCarPlayAvailability)
+        assertTrue(policy.sendTransportIdentifier)
+        assertTrue(policy.replyPowerUpdates)
+        assertTrue(policy.requireAirplayActivation)
+        assertFalse(policy.requireFreshCtrlInvite)
+        assertFalse(policy.advertiseOnCurrentWifi)
+        assertTrue(policy.useScreenResourceLifecycle)
+        assertEquals(listOf(7000), policy.fallbackAirplayPorts)
+        assertEquals(null, policy.touchDisplay)
+        assertFalse(policy.verified)
     }
 
     @Test fun electricVehicleCategoryFollowsMotorcycleAndHasNoCarPlayProfiles() {

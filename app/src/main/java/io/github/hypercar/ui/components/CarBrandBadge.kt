@@ -58,6 +58,7 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
         "toyota" in identity || "丰田" in identity -> "Toyota"
         "lincoln" in identity || "林肯" in identity -> "Lincoln"
         "honda" in identity || "本田" in identity -> "Honda"
+        "hyundai" in identity || "现代" in identity -> "Hyundai"
         "cadillac" in identity || "凯迪拉克" in identity -> "Cadillac"
         "lantonda" in identity || "联安通达" in identity -> "Lantonda"
         "winplay" in identity || "diplay" in identity -> "desktop"
@@ -210,6 +211,30 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
                             }
                             drawPath(outline, silver, style = Stroke(2.5f))
                             drawPath(h, silver)
+                        }
+                        "Hyundai" -> {
+                            val oval = Path().apply { addOval(Rect(4f, 14f, 60f, 50f)) }
+                            clipPath(oval) {
+                                // Iconic slanted italic H inside horizontal oval (180-degree symmetric).
+                                val h = Path().apply {
+                                    moveTo(23.5f, 13f)
+                                    lineTo(31f, 13f)
+                                    quadraticTo(27.5f, 22f, 26f, 28.5f)
+                                    quadraticTo(33.5f, 27.5f, 40.5f, 22f)
+                                    lineTo(44.5f, 13f)
+                                    lineTo(52f, 13f)
+                                    quadraticTo(45f, 32f, 40.5f, 51f)
+                                    lineTo(33f, 51f)
+                                    quadraticTo(36.5f, 42f, 38f, 35.5f)
+                                    quadraticTo(30.5f, 36.5f, 23.5f, 42f)
+                                    lineTo(19.5f, 51f)
+                                    lineTo(12f, 51f)
+                                    quadraticTo(19f, 32f, 23.5f, 13f)
+                                    close()
+                                }
+                                drawPath(h, silver)
+                            }
+                            drawOval(silver, Offset(4f, 14f), Size(56f, 36f), style = Stroke(3f))
                         }
                     }
                 }

@@ -712,6 +712,26 @@ internal object CarHotspotReconnect {
         else -> null
     }
 
+    /**
+     * Manual cache restore prefers an explicit target; otherwise it follows the active iAP2/ACL peer
+     * (only when that peer is an eligible paired car) or the single eligible paired car.
+     */
+    fun resolveManualTarget(
+        explicitTarget: String?,
+        activePeer: String?,
+        currentAclReceiver: String?,
+        pairedCandidates: Set<String>,
+    ): String? {
+        if (!explicitTarget.isNullOrBlank()) return explicitTarget
+        val normalized = pairedCandidates.mapNotNull { candidate ->
+            candidate.takeIf { PairingEvidence.receiverKey(it) != null }
+        }.distinctBy { it.uppercase() }
+        fun match(peer: String): String? = normalized.firstOrNull { it.equals(peer, ignoreCase = true) }
+        if (!activePeer.isNullOrBlank()) return match(activePeer)
+        if (!currentAclReceiver.isNullOrBlank()) return match(currentAclReceiver)
+        return normalized.singleOrNull()
+    }
+
     fun canRemember(
         passphrase: String?, freshHotspot: Boolean, ownedRequest: Boolean, localOnly: Boolean, desktop: Boolean,
     ): Boolean = !passphrase.isNullOrEmpty() && freshHotspot && ownedRequest && localOnly && !desktop

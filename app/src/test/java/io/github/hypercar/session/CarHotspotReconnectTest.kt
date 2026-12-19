@@ -292,6 +292,29 @@ class CarHotspotReconnectTest {
     }
 
     @Test
+    fun manualTargetResolvesUniquePairedCarOrActiveAclWithoutGuessingAmbiguousCars() {
+        val pairedOne = setOf(receiver)
+        val pairedTwo = setOf(receiver, other)
+        val unpaired = "02:11:22:33:44:CC"
+        // Explicit selection always takes precedence.
+        assertEquals(other, CarHotspotReconnect.resolveManualTarget(other, receiver, receiver, pairedTwo))
+        // Unique paired bonded car resolves even when no target is selected and ACL is absent.
+        assertEquals(receiver, CarHotspotReconnect.resolveManualTarget(null, null, null, pairedOne))
+        // Multiple paired cars require an active iAP2 or current ACL match instead of guessing.
+        assertNull(CarHotspotReconnect.resolveManualTarget(null, null, null, pairedTwo))
+        assertEquals(receiver, CarHotspotReconnect.resolveManualTarget(null, receiver.lowercase(), null, pairedTwo))
+        assertEquals(other, CarHotspotReconnect.resolveManualTarget(null, null, other.lowercase(), pairedTwo))
+        // An active unpaired session or unknown ACL must never fall back to another paired car.
+        assertNull(CarHotspotReconnect.resolveManualTarget(null, unpaired, null, pairedOne))
+        assertNull(CarHotspotReconnect.resolveManualTarget(null, null, unpaired, pairedOne))
+        // No paired cars or invalid MAC entries stay unselected.
+        assertNull(CarHotspotReconnect.resolveManualTarget(null, null, null, emptySet()))
+        assertNull(CarHotspotReconnect.resolveManualTarget(null, null, null, setOf("not-a-mac")))
+        // Case-insensitive duplicates collapse to the single car.
+        assertEquals(receiver, CarHotspotReconnect.resolveManualTarget(null, null, null, setOf(receiver, receiver.lowercase())))
+    }
+
+    @Test
     fun desktopReceiversKeepTheExistingPath() {
         assertEquals("desktop_receiver", CarHotspotReconnect.credentialBlockReason(receiver, receiver, paired = true, desktop = true))
     }
