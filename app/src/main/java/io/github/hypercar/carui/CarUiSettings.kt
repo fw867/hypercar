@@ -35,6 +35,7 @@ object CarUiSettings {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs = p
+        homeMusicRatio = p.getFloat("home_music_ratio", Float.NaN).takeIf { it.isFinite() }
         defaultMap = MapApps.fromId(p.getString("default_map", MapProvider.AMAP.id))
         defaultMusicPackage = p.getString("default_music", "").orEmpty()
         autoPlayOnConnect = p.getBoolean("auto_play", false)
@@ -47,6 +48,16 @@ object CarUiSettings {
         }.getOrDefault(CarThemeMode.AUTO)
         drivingMode = CarDrivingMode.fromPreference(p.getString("driving_mode", null))
         wallpaper = CarWallpapers.fromId(p.getString("wallpaper", CarWallpaper.GUANGYING.id))
+    }
+
+    internal var homeMusicRatio by mutableStateOf<Float?>(null)
+        private set
+
+    internal fun updateHomeMusicRatio(ratio: Float?) {
+        homeMusicRatio = ratio
+        prefs?.edit()?.apply {
+            if (ratio == null) remove("home_music_ratio") else putFloat("home_music_ratio", ratio)
+        }?.apply()
     }
 
     internal fun mapButtonPosition(): MapButtonPosition? {
