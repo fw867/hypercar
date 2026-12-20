@@ -49,7 +49,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
@@ -58,7 +57,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -129,7 +127,6 @@ private fun CarHomeContent(
     val limits = receiver.limits
     val destination = receiver.destination
     val density = LocalDensity.current
-    val musicCardWidth = with(density) { (safe.width * .25f).toDp() }
     val cardVerticalInset = 22.dp
     val homeFooterHeight = 15.dp
     fun bounds(rect: DisplayRect): Modifier = with(density) {
@@ -516,32 +513,27 @@ private fun CarHomeContent(
                         }
                     }
                 } else {
-                    val contentDirection = LocalLayoutDirection.current
-                    val cardOrder = if (drivingArrangement.mapOnRight) LayoutDirection.Rtl else LayoutDirection.Ltr
-                    // Keep both card compositions and their surfaces at the same slots when changing sides.
-                    CompositionLocalProvider(LocalLayoutDirection provides cardOrder) {
-                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                            CompositionLocalProvider(LocalLayoutDirection provides contentDirection) {
-                                MapCard(Modifier.weight(1f).fillMaxHeight(), limits.blockMapApp)
-                                MusicCard(music, musicCardApps, displayedPackage, musicLabel, musicIcon,
-                                    Modifier.width(musicCardWidth).fillMaxHeight(), musicPicker, ::openMusicPicker,
-                                    onClosePicker = { musicPicker = false }, limits = limits, lightPhase = lightPhase,
-                                    projectedApp = projectedApp.takeIf { projectionInMusicCard && projectionInteractive },
-                                    projection = projection.takeIf { projectionInMusicCard && projectionInteractive },
-                                    onCloseProjection = ::closeMusicCard,
-                                    onExpandProjection = ::expandMusicCard,
-                                    onOpenApp = displayedApp?.takeIf { !limits.blockMusicApp }?.let { app ->
-                                        { if (ownsMusicCard()) openMediaApp(app, inMusicCard = true) }
-                                    },
-                                    onSelectApp = { app ->
-                                        if (ownsMusicCard()) {
-                                            if (ShortVideoApps.isSupported(app.packageName)) openMediaApp(app, inMusicCard = true)
-                                            else selectMusicSource(app)
-                                        }
-                                    })
-                            }
-                        }
-                    }
+                    HomeSplitRow(Modifier.weight(1f), safe.width, drivingArrangement.mapOnRight,
+                        map = { MapCard(it, limits.blockMapApp) },
+                        music = { modifier ->
+                            MusicCard(music, musicCardApps, displayedPackage, musicLabel, musicIcon,
+                                modifier, musicPicker, ::openMusicPicker,
+                                onClosePicker = { musicPicker = false }, limits = limits, lightPhase = lightPhase,
+                                projectedApp = projectedApp.takeIf { projectionInMusicCard && projectionInteractive },
+                                projection = projection.takeIf { projectionInMusicCard && projectionInteractive },
+                                onCloseProjection = ::closeMusicCard,
+                                onExpandProjection = ::expandMusicCard,
+                                onOpenApp = displayedApp?.takeIf { !limits.blockMusicApp }?.let { app ->
+                                    { if (ownsMusicCard()) openMediaApp(app, inMusicCard = true) }
+                                },
+                                onSelectApp = { app ->
+                                    if (ownsMusicCard()) {
+                                        if (ShortVideoApps.isSupported(app.packageName)) openMediaApp(app, inMusicCard = true)
+                                        else selectMusicSource(app)
+                                    }
+                                })
+                        },
+                    )
                 }
                 if (!expandedPane) {
                     Row(Modifier.fillMaxWidth().height(homeFooterHeight), horizontalArrangement = Arrangement.Center,

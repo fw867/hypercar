@@ -25,6 +25,7 @@
     <string name="car_distance_remaining">剩余 %1$s</string>
     <string name="car_duration_hours_minutes">%1$d小时%2$d分</string>
     <string name="car_duration_minutes">%1$d分钟</string>
+    <string name="car_resize_cards">左右拖动调整卡片大小，双击恢复默认布局</string>
     <string name="car_switch_music_source">切换音乐来源</string>
     <string name="car_open_in_music_card">在音乐卡片中打开</string>
     <string name="car_expand_projected_app">放大投屏应用</string>
