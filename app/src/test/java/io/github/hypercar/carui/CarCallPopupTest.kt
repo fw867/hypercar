@@ -10,6 +10,34 @@ import java.util.Locale
 import org.junit.Test
 
 class CarCallPopupTest {
+    @Test fun fallbackAcceptIsNeverAHookToggleAndMustTargetTheCurrentCall() {
+        val call = CarCallPopup("42", Iap2CallState.RINGING, null)
+        val accept = Iap2CallCommand.Accept("42", false)
+        assertEquals(CarCallAction.ANSWER, call.fallbackAction(accept))
+        assertNull(call.fallbackAction(accept.copy(endAndAccept = true)))
+        assertNull(call.fallbackAction(accept.copy(id = "old")))
+        assertNull(call.copy(id = null).fallbackAction(accept))
+        val active = call.copy(state = Iap2CallState.ACTIVE)
+        assertNull(active.fallbackAction(accept))
+        assertNull(active.fallbackAction(Iap2CallCommand.End("old")))
+        assertEquals(CarCallAction.END, active.fallbackAction(Iap2CallCommand.End("42")))
+        assertNull(active.copy(wechat = true).fallbackAction(Iap2CallCommand.End(null)))
+        assertEquals(CarCallAction.END, active.hidAction(0xb0020))
+    }
+
+    @Test fun carWithCanUseLiveCellularStateWithoutAnOpenPopupButNeverGuessAnId() {
+        val answer = Iap2CallCommand.Accept(null, false)
+        val ringing = android.telephony.TelephonyManager.CALL_STATE_RINGING
+        val active = android.telephony.TelephonyManager.CALL_STATE_OFFHOOK
+        val target = CarCallPopup.carWithTarget(null, ringing)!!
+        assertEquals(CarCallAction.ANSWER, target.fallbackAction(answer, carWith = true))
+        assertNull(target.fallbackAction(answer.copy(id = "old"), carWith = true))
+        assertNull(CarCallPopup.carWithTarget(null, active)!!.fallbackAction(answer, carWith = true))
+        assertNull(CarCallPopup.carWithTarget(target, active))
+        assertNull(CarCallPopup.carWithTarget(null, null))
+        assertNull(CarCallPopup.carWithTarget(target.copy(wechat = true), ringing))
+    }
+
     @Test fun oldCallActionExpiresAndCannotFollowTheSameNumberIntoANewCall() {
         val popup = CarCallPopup("old", Iap2CallState.RINGING, "10086")
         val epoch = Any()

@@ -27,6 +27,48 @@ class AirplayDnsRecordsTest {
     private fun address(ttl: Int = 120) = rr("car.local", 1, ttl, byteArrayOf(192.toByte(), 168.toByte(), 1, 2))
     private fun AirplayDnsRecords.feed(bytes: ByteArray) = accept(bytes, bytes.size)
 
+    @Test fun dualStackHandoffNeedsLiveRecordsFromOneAdvertisedResponder() {
+        var now = 0L
+        val records = AirplayDnsRecords { now }
+        val ipv6 = java.net.InetAddress.getByName("fd30::1")
+        fun aaaa(host: String = "car.local", ttl: Int = 120) = rr(host, 28, ttl, ipv6.address)
+        fun submit(vararg answers: ByteArray, peer: String = "192.168.1.2") {
+            val data = packet(answers.toList())
+            records.accept(data, data.size, peer = peer)
+        }
+        fun proof() = records.first()?.dualStackAddresses.orEmpty()
+        submit(pointer(), srv(7000), address(), aaaa("speaker.local"))
+        assertTrue(proof().isEmpty())
+        submit(aaaa(), peer = "192.168.1.3")
+        assertEquals(2, records.first()!!.addresses.size)
+        assertTrue(proof().isEmpty())
+        submit(aaaa(ttl = 1))
+        assertEquals(listOf("192.168.1.2", ipv6.hostAddress), proof())
+        now = 1001
+        assertTrue(proof().isEmpty())
+        submit(aaaa())
+        submit(aaaa(ttl = 0))
+        assertTrue(proof().isEmpty())
+        submit(aaaa())
+        submit(srv(7001))
+        assertTrue(proof().isEmpty())
+    }
+
+    @Test fun duplicateMulticastReplyViaScopedIpv6KeepsBothFamilies() {
+        val records = AirplayDnsRecords()
+        fun v6(ip: String) = rr("car.local", 28, 120, java.net.InetAddress.getByName(ip).address)
+        val data = packet(listOf(pointer()), listOf(srv(7000), address(), v6("fe80::1"), v6("fd30::1")))
+        for (peer in listOf("192.168.1.2", "fe80::1%wlan0")) {
+            records.accept(data, data.size, scopeId = 23, peer = peer)
+            val proof = records.first()!!.dualStackAddresses
+            assertEquals(3, proof.size)
+            assertTrue(proof.any { EndpointScope.sameAddressOnNetwork(it, "fd30::1") })
+        }
+        val ambiguous = packet(listOf(rr("car.local", 1, 120, byteArrayOf(10, 2, 3, 4))))
+        records.accept(ambiguous, ambiguous.size, peer = "fe80::1%wlan0")
+        assertTrue(records.first()!!.dualStackAddresses.isEmpty())
+    }
+
     @Test fun directResponderRequiresLiveListingServiceAndAddressFromSameHost() {
         val records = AirplayDnsRecords()
         fun submit(rr: ByteArray, peer: String = "192.168.1.2") {

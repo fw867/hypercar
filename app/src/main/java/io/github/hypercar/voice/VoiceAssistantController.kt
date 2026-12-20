@@ -31,6 +31,12 @@ import kotlin.math.sqrt
 enum class VoiceStage { IDLE, LISTENING, RECOGNIZING, THINKING, SPEAKING, ERROR }
 enum class VoiceMicSource { CAR, PHONE }
 
+internal fun CarVoiceIntent?.allowsMusicResume() = when (this) {
+    CarVoiceIntent.MusicPause, CarVoiceIntent.MusicPlay, is CarVoiceIntent.MusicSearch,
+    is CarVoiceIntent.CallContact, is CarVoiceIntent.CallNumber, CarVoiceIntent.AnswerCall -> false
+    else -> true
+}
+
 data class VoiceUiState(
     val stage: VoiceStage = VoiceStage.IDLE,
     val micSource: VoiceMicSource = VoiceMicSource.CAR,
@@ -108,6 +114,27 @@ class RmsEndpointDetector(
     }
 }
 
+// Confined to the controller lock. The request exists before native SETUP starts.
+internal class VoiceCapture {
+    private var sequence = 0L
+    private var owner = 0L
+    var token = 0L
+        private set
+
+    fun begin(owner: Long): Long {
+        this.owner = owner
+        token = ++sequence
+        return token
+    }
+
+    fun accepts(owner: Long, token: Long) = token != 0L && this.owner == owner && this.token == token
+
+    fun clear() {
+        owner = 0L
+        token = 0L
+    }
+}
+
 /**
  * End-to-end voice assistant controller for the self-rendered CarUI.
  *
@@ -134,17 +161,16 @@ object VoiceAssistantController {
 
     private var activeOwner: Long = 0L
     private var carMicFailedOwner: Long = 0L
-    private var activeToken: Long = 0L
-    private var finalizedToken: Long = 0L
-    private var activeMicSource: VoiceMicSource = VoiceMicSource.CAR
+    private val capture = VoiceCapture()
     private var pcmChunks = ArrayList<ShortArray>()
     private var pcmSampleCount = 0
     private var vad: VoiceEndpointDetector? = null
     private var phoneMicJob: Job? = null
+    private var replyPlayback: VoiceReplyPlayback? = null
     private var turnJob: Job? = null
     private var dismissJob: Job? = null
     private var turnSerial: Long = 0L
-    private var pausedMusicForVoice: Boolean = false
+    private var resumePausedMusic: (() -> Unit)? = null
     private var focusAppContext: Context? = null
     private var focusRequest: AudioFocusRequest? = null
 
@@ -158,131 +184,81 @@ object VoiceAssistantController {
         end: Boolean,
     ) {
         val appCtx = context.applicationContext
-        if (token == 0L && end) {
-            synchronized(lock) { carMicFailedOwner = owner }
-            HyperCarRepo.log("VOICE: 车机麦不可用，自动回退手机麦克风 owner=$owner")
-            startPhoneMicCapture(appCtx, owner)
+        // Only an explicit physical key can start a turn from native code.
+        if (token == 0L) {
+            if (!end && pcmBytes.isEmpty() && rate == 0) triggerFromUi(appCtx, owner)
             return
         }
-
-        val normalized = if (pcmBytes.isNotEmpty()) {
-            VoiceAudioOutput.toMono16k(pcmBytes, rate.takeIf { it > 0 } ?: SAMPLE_RATE)
-        } else {
-            ShortArray(0)
-        }
-        var samplesToProcess: ShortArray? = null
-        var cancelCarMic = false
-        var shouldStartNew = false
-
         synchronized(lock) {
-            if (token != activeToken && !end) {
-                if (token == finalizedToken) return
-                shouldStartNew = true
-                activeOwner = owner
-                activeToken = token
-                activeMicSource = VoiceMicSource.CAR
-                pcmChunks.clear()
-                pcmSampleCount = 0
+            if (!capture.accepts(owner, token)) return
+            if (end && rate == 0 && pcmSampleCount == 0) {
+                capture.clear()
                 vad?.close()
-                vad = RmsEndpointDetector()
-                HyperCarRepo.log("VOICE: 开始车机麦录音 token=$token rate=$rate")
+                vad = null
+                carMicFailedOwner = owner
+                HyperCarRepo.log("VOICE: 车机麦不可用，自动回退手机麦克风 owner=$owner")
+                startPhoneMicCapture(appCtx, owner)
+                return
             }
-
-            if (token != activeToken) return
-
-            if (normalized.isNotEmpty() && token != finalizedToken) {
+            if (pcmBytes.isNotEmpty()) {
+                val normalized = VoiceAudioOutput.toMono16k(pcmBytes, rate.takeIf { it > 0 } ?: SAMPLE_RATE)
                 pcmChunks.add(normalized)
                 pcmSampleCount += normalized.size
                 vad?.feed(normalized)
-                val rms = RmsEndpointDetector.computeRms(normalized)
-                val level = min(1f, rms * 6.5f)
-                _state.value = VoiceUiState(
-                    stage = VoiceStage.LISTENING,
-                    micSource = VoiceMicSource.CAR,
-                    level = level,
-                )
-                if (vad?.shouldStop == true || pcmSampleCount >= MAX_UTTERANCE_SAMPLES) {
-                    cancelCarMic = true
-                    finalizedToken = token
-                    samplesToProcess = flattenChunksLocked()
-                }
+                _state.value = _state.value.copy(level = min(1f, RmsEndpointDetector.computeRms(normalized) * 6.5f))
             }
-
-            if (end) {
-                if (token != finalizedToken) {
-                    finalizedToken = token
-                    samplesToProcess = flattenChunksLocked()
-                }
-                activeToken = 0L
-                vad?.close()
-                vad = null
+            if (end || vad?.shouldStop == true || pcmSampleCount >= MAX_UTTERANCE_SAMPLES) {
+                finishCarCapture(appCtx, stopNative = !end)
             }
-        }
-
-        if (shouldStartNew) {
-            cancelTurnOnly()
-            acquireVoiceAudioFocus(appCtx)
-            _state.value = VoiceUiState(stage = VoiceStage.LISTENING, micSource = VoiceMicSource.CAR)
-        }
-        if (cancelCarMic) {
-            runCatching { RustCoreBridge.nativeCancelMicrophone(token) }
-        }
-        samplesToProcess?.let { samples ->
-            launchUtteranceTurn(appCtx, owner, samples)
         }
     }
 
-    /** Triggered by CarUI on-screen voice button. */
+    private fun finishCarCapture(context: Context, stopNative: Boolean) {
+        val token = capture.token
+        capture.clear()
+        vad?.close()
+        vad = null
+        if (stopNative) runCatching { RustCoreBridge.nativeCancelMicrophone(token) }
+        launchUtteranceTurn(context, activeOwner, flattenChunksLocked())
+    }
+
+    /** Both the steering wheel and the screen use the same cancellable request. */
     fun triggerFromUi(context: Context, owner: Long = RustCoreBridge.nativeVoiceKeyToken()) {
         val appCtx = context.applicationContext
-        val current = _state.value
-        if (current.stage == VoiceStage.LISTENING) {
-            // Stop listening early and process what we have.
-            var carTokenToCancel = 0L
-            var phoneJobToCancel: Job? = null
-            synchronized(lock) {
-                if (activeMicSource == VoiceMicSource.CAR && activeToken != 0L) {
-                    carTokenToCancel = activeToken
+        synchronized(lock) {
+            if (_state.value.stage == VoiceStage.LISTENING) {
+                if (capture.token != 0L) {
+                    finishCarCapture(appCtx, stopNative = true)
                 } else {
-                    phoneJobToCancel = phoneMicJob
+                    phoneMicJob?.cancel()
+                    launchUtteranceTurn(appCtx, activeOwner, flattenChunksLocked())
                 }
-            }
-            if (carTokenToCancel != 0L) {
-                runCatching { RustCoreBridge.nativeCancelMicrophone(carTokenToCancel) }
-            } else if (phoneJobToCancel != null) {
-                phoneJobToCancel.cancel()
-            } else {
-                cancel()
-            }
-            return
-        }
-
-        // Barge-in if currently speaking / thinking / recognizing
-        if (current.stage != VoiceStage.IDLE) {
-            cancelTurnOnly()
-        }
-
-        val skipCarMic = synchronized(lock) { owner != 0L && owner == carMicFailedOwner }
-        if (owner != 0L && SettingsStore.carVoiceRecognition && !skipCarMic) {
-            val requested = runCatching { RustCoreBridge.nativeToggleSelfVoice(owner) }.getOrDefault(false)
-            if (requested) {
-                HyperCarRepo.log("VOICE: 屏幕触发车机麦语音 owner=$owner")
-                synchronized(lock) {
-                    activeOwner = owner
-                    activeMicSource = VoiceMicSource.CAR
-                }
-                acquireVoiceAudioFocus(appCtx)
-                _state.value = VoiceUiState(stage = VoiceStage.LISTENING, micSource = VoiceMicSource.CAR)
                 return
             }
+            cancelTurnOnly()
+            activeOwner = owner
+            val skipCarMic = owner != 0L && owner == carMicFailedOwner
+            if (owner != 0L && SettingsStore.carVoiceRecognition && !skipCarMic) {
+                val token = capture.begin(owner)
+                if (runCatching { RustCoreBridge.nativeStartSelfVoice(owner, token) }.getOrDefault(false)) {
+                    HyperCarRepo.log("VOICE: 触发车机麦语音 owner=$owner token=$token")
+                    pcmChunks.clear()
+                    pcmSampleCount = 0
+                    vad = RmsEndpointDetector()
+                    acquireVoiceAudioFocus(appCtx)
+                    _state.value = VoiceUiState(stage = VoiceStage.LISTENING, micSource = VoiceMicSource.CAR)
+                    return
+                }
+                capture.clear()
+            }
+            HyperCarRepo.log("VOICE: 手机麦兜底 owner=$owner skipCarMic=$skipCarMic")
+            startPhoneMicCapture(appCtx, owner)
         }
-        HyperCarRepo.log("VOICE: 屏幕触发手机麦兜底 owner=$owner skipCarMic=$skipCarMic")
-        startPhoneMicCapture(appCtx, owner)
     }
 
     @SuppressLint("MissingPermission")
     private fun startPhoneMicCapture(context: Context, owner: Long) {
-        cancelTurnOnly()
+        val serial = turnSerial
         acquireVoiceAudioFocus(context)
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
@@ -311,76 +287,89 @@ object VoiceAssistantController {
             return
         }
 
-        synchronized(lock) {
-            activeOwner = owner
-            activeToken = 0L
-            activeMicSource = VoiceMicSource.PHONE
-            pcmChunks.clear()
-            pcmSampleCount = 0
-        }
-
+        pcmChunks.clear()
+        pcmSampleCount = 0
         _state.value = VoiceUiState(stage = VoiceStage.LISTENING, micSource = VoiceMicSource.PHONE)
         val detector = RmsEndpointDetector()
-        phoneMicJob = scope.launch {
+        phoneMicJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             val frame = ShortArray(320) // 20ms @ 16kHz
             try {
+                kotlinx.coroutines.yield()
+                if (!isActive || synchronized(lock) { serial != turnSerial }) return@launch
                 recorder.startRecording()
                 while (isActive) {
                     val read = recorder.read(frame, 0, frame.size)
                     if (read <= 0) break
                     val chunk = if (read == frame.size) frame.copyOf() else frame.copyOf(read)
-                    synchronized(lock) {
-                        pcmChunks.add(chunk)
-                        pcmSampleCount += chunk.size
-                    }
                     detector.feed(chunk)
                     val level = min(1f, RmsEndpointDetector.computeRms(chunk) * 6.5f)
-                    _state.value = VoiceUiState(
-                        stage = VoiceStage.LISTENING,
-                        micSource = VoiceMicSource.PHONE,
-                        level = level,
-                    )
-                    if (detector.shouldStop || pcmSampleCount >= MAX_UTTERANCE_SAMPLES) break
+                    val done = synchronized(lock) {
+                        if (!isActive || serial != turnSerial) return@launch
+                        pcmChunks.add(chunk)
+                        pcmSampleCount += chunk.size
+                        _state.value = _state.value.copy(level = level)
+                        detector.shouldStop || pcmSampleCount >= MAX_UTTERANCE_SAMPLES
+                    }
+                    if (done) break
                 }
+            } catch (_: IllegalStateException) {
+                HyperCarRepo.log("VOICE: 手机麦克风录音中止")
             } finally {
                 runCatching { recorder.stop() }
                 runCatching { recorder.release() }
                 detector.close()
             }
-            val samples = synchronized(lock) { flattenChunksLocked() }
-            if (samples.size >= MIN_UTTERANCE_SAMPLES) {
-                launchUtteranceTurn(context, owner, samples)
-            } else {
-                releaseVoiceAudioFocus(resumeMusic = true)
-                _state.value = VoiceUiState()
+            synchronized(lock) {
+                if (!isActive || serial != turnSerial) return@launch
+                launchUtteranceTurn(context, owner, flattenChunksLocked())
             }
         }
     }
 
+    internal fun finishShortRecording(count: Int, releaseFocus: (Boolean) -> Unit): Boolean {
+        if (count >= MIN_UTTERANCE_SAMPLES) return false
+        releaseFocus(true)
+        _state.value = VoiceUiState()
+        return true
+    }
+
     private fun launchUtteranceTurn(context: Context, owner: Long, samples16k: ShortArray) {
-        if (samples16k.size < MIN_UTTERANCE_SAMPLES) {
-            _state.value = VoiceUiState()
-            return
-        }
         dismissJob?.cancel()
+        if (finishShortRecording(samples16k.size, ::releaseVoiceAudioFocus)) return
+        _state.value = _state.value.copy(stage = VoiceStage.RECOGNIZING, level = 0f)
         val mySerial = synchronized(lock) { ++turnSerial }
         fun isCurrent(): Boolean = synchronized(lock) { turnSerial == mySerial }
+        fun ifCurrent(block: () -> Unit) = synchronized(lock) {
+            if (turnSerial == mySerial) block()
+        }
 
         turnJob?.cancel()
+        replyPlayback?.close()
+        val playback = VoiceReplyPlayback(owner)
+        replyPlayback = playback
         turnJob = scope.launch {
             executeUtteranceTurn(
                 samples16k = samples16k,
                 isCurrent = ::isCurrent,
                 transcribe = { runAsr(context, it) },
-                executeIntent = { CarVoiceActionExecutor.execute(context, it) },
+                executeIntent = { intent ->
+                    // Dismissal or TTS failure must not undo a pause or start
+                    // music over a call while the spoken confirmation is pending.
+                    synchronized(lock) {
+                        if (turnSerial != mySerial) throw kotlinx.coroutines.CancellationException()
+                        if (!intent.allowsMusicResume()) resumePausedMusic = null
+                    }
+                    CarVoiceActionExecutor.execute(context, intent, ::isCurrent)
+                },
                 askLlm = { transcript ->
-                    val llmBase = SettingsStore.voiceLlmBaseUrl.trim()
-                    val llmKey = SettingsStore.voiceLlmApiKey.trim()
-                    val llmModel = SettingsStore.voiceLlmModel.trim()
+                    val llm = SettingsStore.voiceCloud().llm
+                    val llmBase = llm.url
+                    val llmKey = llm.key
+                    val llmModel = llm.model
                     if (llmBase.isNotBlank() && llmModel.isNotBlank() &&
                         (llmKey.isNotBlank() || OpenAiChatClient.isLocalEndpoint(llmBase))
                     ) {
-                        _state.value = _state.value.copy(stage = VoiceStage.THINKING)
+                        ifCurrent { _state.value = _state.value.copy(stage = VoiceStage.THINKING) }
                         runCatching {
                             OpenAiChatClient.ask(
                                 baseUrl = llmBase,
@@ -394,14 +383,10 @@ object VoiceAssistantController {
                     }
                 },
                 synthesizeTts = { runTts(context, it) },
-                playTts = { pcm ->
-                    if (owner != 0L) {
-                        VoiceAudioOutput.play(owner, pcm) { isActive && isCurrent() }
-                    }
-                },
-                releaseFocus = { resumeMusic -> releaseVoiceAudioFocus(resumeMusic = resumeMusic) },
-                scheduleDismiss = ::scheduleDismiss,
-                showError = ::showErrorAndDismiss,
+                playTts = { pcm -> VoiceAudioOutput.play(playback, pcm) },
+                releaseFocus = { resume -> ifCurrent { releaseVoiceAudioFocus(resume) } },
+                scheduleDismiss = { delay -> ifCurrent { scheduleDismiss(delay) } },
+                showError = { error -> ifCurrent { showErrorAndDismiss(error) } },
                 log = HyperCarRepo::log,
             )
         }
@@ -420,11 +405,17 @@ object VoiceAssistantController {
         showError: (String) -> Unit,
         log: (String) -> Unit = HyperCarRepo::log,
     ) {
+        fun publish(update: (VoiceUiState) -> VoiceUiState): Boolean = synchronized(lock) {
+            if (!isCurrent()) return false
+            _state.value = update(_state.value)
+            true
+        }
         try {
+            if (!isCurrent()) return
             val rms = RmsEndpointDetector.computeRms(samples16k)
             val durationMs = samples16k.size * 1000L / SAMPLE_RATE
             log("VOICE-ASR: start durationMs=$durationMs rms=${"%.4f".format(java.util.Locale.US, rms)}")
-            _state.value = _state.value.copy(stage = VoiceStage.RECOGNIZING, level = 0f, error = "")
+            if (!publish { it.copy(stage = VoiceStage.RECOGNIZING, level = 0f, error = "") }) return
             val asrStartedAt = System.nanoTime()
             val asrResult = transcribe(samples16k)
             val asrElapsedMs = ((System.nanoTime() - asrStartedAt) / 1_000_000L).coerceAtLeast(0L)
@@ -440,10 +431,11 @@ object VoiceAssistantController {
                 return
             }
             log("VOICE-ASR: ok elapsedMs=$asrElapsedMs")
-            _state.value = _state.value.copy(transcript = transcript)
+            if (!publish { it.copy(transcript = transcript) }) return
 
             // 1. Local intent router first
             val localIntent = CarVoiceIntentRouter.parse(transcript)
+            if (!isCurrent()) return
             var resolvedIntent: CarVoiceIntent? = localIntent.takeIf { it !is CarVoiceIntent.Unknown }
             val spokenReply = if (localIntent !is CarVoiceIntent.Unknown) {
                 val res = executeIntent(localIntent)
@@ -478,19 +470,14 @@ object VoiceAssistantController {
             }
 
             if (!isCurrent()) return
-            val shouldResumeMusic = resolvedIntent !is CarVoiceIntent.MusicPause &&
-                resolvedIntent !is CarVoiceIntent.MusicPlay &&
-                resolvedIntent !is CarVoiceIntent.MusicSearch &&
-                resolvedIntent !is CarVoiceIntent.CallContact &&
-                resolvedIntent !is CarVoiceIntent.CallNumber &&
-                resolvedIntent !is CarVoiceIntent.AnswerCall
+            val shouldResumeMusic = resolvedIntent.allowsMusicResume()
             if (spokenReply.isBlank()) {
                 releaseFocus(shouldResumeMusic)
                 scheduleDismiss(1_500L)
                 return
             }
 
-            _state.value = _state.value.copy(stage = VoiceStage.SPEAKING, reply = spokenReply)
+            if (!publish { it.copy(stage = VoiceStage.SPEAKING, reply = spokenReply) }) return
             val ttsPcm = synthesizeTts(spokenReply)
             if (!isCurrent()) return
             if (ttsPcm != null) {
@@ -520,9 +507,10 @@ object VoiceAssistantController {
     }
 
     private suspend fun runAsr(context: Context, samples16k: ShortArray): Result<String> {
-        val baseUrl = SettingsStore.voiceCloudAsrBaseUrl.ifBlank { SettingsStore.voiceLlmBaseUrl }.trim()
-        val apiKey = SettingsStore.voiceCloudAsrApiKey.ifBlank { SettingsStore.voiceLlmApiKey }.trim()
-        val model = SettingsStore.voiceCloudAsrModel.trim()
+        val asr = SettingsStore.voiceCloud().asr
+        val baseUrl = asr.url
+        val apiKey = asr.key
+        val model = asr.model
         if (baseUrl.isBlank() || apiKey.isBlank()) {
             return Result.failure(VoiceConfigException("请先在手机「设置 → 语音助手」中配置云端服务 API Key"))
         }
@@ -558,7 +546,6 @@ object VoiceAssistantController {
 
     private fun acquireVoiceAudioFocus(context: Context) {
         val appCtx = context.applicationContext
-        var shouldPauseMusic = false
         synchronized(lock) {
             if (focusRequest == null) {
                 focusAppContext = appCtx
@@ -576,38 +563,31 @@ object VoiceAssistantController {
                     appCtx.getSystemService(AudioManager::class.java)?.requestAudioFocus(req)
                 }
             }
-            if (!pausedMusicForVoice && MusicBridge.state.value.playing) {
-                pausedMusicForVoice = true
-                shouldPauseMusic = true
+            if (resumePausedMusic == null && MusicBridge.state.value.playing) {
+                resumePausedMusic = runCatching { MusicBridge.pauseForVoice() }.getOrNull()
+                if (resumePausedMusic != null) HyperCarRepo.log("VOICE: 暂停当前音乐会话")
             }
-        }
-        if (shouldPauseMusic) {
-            HyperCarRepo.log("VOICE: 语音期间暂停媒体播放以防干扰识别")
-            runCatching { MusicBridge.pause() }
         }
     }
 
     private fun releaseVoiceAudioFocus(resumeMusic: Boolean) {
         val req: AudioFocusRequest?
         val ctx: Context?
-        val shouldResume: Boolean
+        val resume: (() -> Unit)?
         synchronized(lock) {
             req = focusRequest
             ctx = focusAppContext
             focusRequest = null
             focusAppContext = null
-            shouldResume = pausedMusicForVoice && resumeMusic
-            pausedMusicForVoice = false
+            resume = resumePausedMusic.takeIf { resumeMusic }
+            resumePausedMusic = null
         }
         if (req != null && ctx != null) {
             runCatching {
                 ctx.getSystemService(AudioManager::class.java)?.abandonAudioFocusRequest(req)
             }
         }
-        if (shouldResume) {
-            HyperCarRepo.log("VOICE: 语音结束，恢复媒体播放")
-            runCatching { MusicBridge.play() }
-        }
+        if (resume != null) runCatching(resume)
     }
 
     private fun showErrorAndDismiss(message: String) {
@@ -618,54 +598,43 @@ object VoiceAssistantController {
 
     private fun scheduleDismiss(delayMs: Long) {
         dismissJob?.cancel()
+        val serial = synchronized(lock) { turnSerial }
         dismissJob = scope.launch {
             delay(delayMs)
-            _state.value = VoiceUiState()
+            synchronized(lock) {
+                if (turnSerial == serial) _state.value = VoiceUiState()
+            }
         }
     }
 
     private fun cancelTurnOnly() {
-        val ownerToStop: Long
-        synchronized(lock) {
-            turnSerial++
-            ownerToStop = activeOwner
-        }
+        // Both callers hold lock. Close before another turn can start on this engine.
+        turnSerial++
+        replyPlayback?.close()
+        replyPlayback = null
         phoneMicJob?.cancel()
         phoneMicJob = null
         turnJob?.cancel()
         turnJob = null
         dismissJob?.cancel()
         dismissJob = null
-        if (ownerToStop != 0L) {
-            runCatching { RustCoreBridge.nativeStopVoiceAudio(ownerToStop) }
-        }
     }
 
     /** Called on CarUI disconnect or user dismissal. */
-    fun cancel() {
-        val tokenToCancel: Long
-        val ownerToStop: Long
+    fun cancel(resumeMusic: Boolean = false) {
         synchronized(lock) {
-            turnSerial++
-            tokenToCancel = activeToken
-            ownerToStop = activeOwner
-            activeToken = 0L
-            finalizedToken = 0L
+            val token = capture.token
+            capture.clear()
+            if (token != 0L) runCatching { RustCoreBridge.nativeCancelMicrophone(token) }
+            cancelTurnOnly()
+            activeOwner = 0L
             carMicFailedOwner = 0L
             pcmChunks.clear()
             pcmSampleCount = 0
             vad?.close()
             vad = null
+            releaseVoiceAudioFocus(resumeMusic)
+            _state.value = VoiceUiState()
         }
-        phoneMicJob?.cancel()
-        phoneMicJob = null
-        turnJob?.cancel()
-        turnJob = null
-        dismissJob?.cancel()
-        dismissJob = null
-        if (tokenToCancel != 0L) runCatching { RustCoreBridge.nativeCancelMicrophone(tokenToCancel) }
-        if (ownerToStop != 0L) runCatching { RustCoreBridge.nativeStopVoiceAudio(ownerToStop) }
-        releaseVoiceAudioFocus(resumeMusic = false)
-        _state.value = VoiceUiState()
     }
 }

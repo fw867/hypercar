@@ -13,8 +13,18 @@ internal class CarWithEntryGate(private val stopDialer: (Long) -> Unit) {
     private var initialLaunchClaimed = false
     private var reopenClaimed = false
     private var startupRetryClaimed = false
+    private var honorVoice = false
+    private var systemCarLife = false
+    private var systemVideoMs: Long? = null
+    private var honorMonitor: kotlinx.coroutines.Job? = null
 
-    @Synchronized fun begin(attempt: Long, provider: CarWithSourceProvider? = null, mapOwner: String? = null) {
+    @Synchronized fun begin(attempt: Long, provider: CarWithSourceProvider? = null, mapOwner: String? = null,
+                            systemCarLife: Boolean = false) {
+        honorMonitor?.cancel()
+        honorMonitor = null
+        honorVoice = false
+        this.systemCarLife = systemCarLife
+        if (!systemCarLife) systemVideoMs = null
         owner = attempt
         this.provider = provider
         this.mapOwner = mapOwner
@@ -29,6 +39,8 @@ internal class CarWithEntryGate(private val stopDialer: (Long) -> Unit) {
     fun retire(attempt: Long) {
         synchronized(this) {
             if (owner == 0L || owner != attempt) return
+            honorMonitor?.cancel()
+            honorMonitor = null
             owner = 0L
             provider = null
             mapOwner = null
@@ -38,6 +50,40 @@ internal class CarWithEntryGate(private val stopDialer: (Long) -> Unit) {
     }
 
     @Synchronized fun current(attempt: Long) = attempt > 0 && owner == attempt
+
+    @Synchronized fun configureHonor(attempt: Long, enabled: Boolean) {
+        if (!current(attempt)) return
+        honorVoice = systemCarLife && enabled
+    }
+
+    @Synchronized fun monitorHonor(attempt: Long, start: () -> kotlinx.coroutines.Job) {
+        if (current(attempt) && honorVoice && honorMonitor == null) honorMonitor = start()
+    }
+
+    @Synchronized fun noteSystemVideo(attempt: Long, nowMs: Long) {
+        if (current(attempt) && systemCarLife) systemVideoMs = nowMs
+    }
+
+    // Only a recent successful projection qualifies. Never bring up Settings on first use.
+    @Synchronized fun systemReconnect(attempt: Long, nowMs: Long): Boolean =
+        current(attempt) && systemCarLife && systemVideoMs?.let { nowMs - it in 0L..120_000L } == true
+
+    // The real CMD dialer owns the deadline. Resolve outside the lock and recheck
+    // its ticket immediately before submitting the intent, serialized with retirement.
+    fun retrySystemManager(attempt: Long, pending: () -> Boolean, resolve: () -> (() -> Unit)?): Boolean {
+        if (!pending()) return false
+        synchronized(this) {
+            if (!systemCarLife || !current(attempt) || startupRetryClaimed) return false
+        }
+        val submit = resolve() ?: return false
+        synchronized(this) {
+            // A ticket invalidated during resolution never opened a page.
+            // Leave the single launch available after video and a fresh outage.
+            if (!current(attempt) || !pending() || !claimReopen(attempt, startup = true)) return false
+            submit()
+            return true
+        }
+    }
 
     @Synchronized fun provider(attempt: Long): CarWithSourceProvider? =
         if (current(attempt)) provider else null

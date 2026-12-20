@@ -1,5 +1,6 @@
 package io.github.hypercar.session
 
+import io.github.hypercar.headunit.HeadUnitProfile
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.settings.CarWithDisplay
 import org.junit.Assert.*
@@ -116,6 +117,19 @@ class CarLifeSourcePolicyTest {
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", HeadUnitProfiles.BMW_ID85, xiaomi))
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", generic, CarWithSourceProvider.Oppo))
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("system_carlife", generic, xiaomi))
+    }
+
+    @Test fun honorWatchdogRequiresId9AndTheSystemEngine() {
+        fun enabled(source: String = "system_carlife", profile: HeadUnitProfile = HeadUnitProfiles.BMW_ID9,
+                    maker: String = "Honor", engine: String? = HonorCarLifeShortcut.ENGINE) =
+            CarLifeSourcePolicy.recoverHonorFirstFrame(source, profile, maker, engine)
+        assertTrue(enabled())
+        assertFalse(enabled(source = "carwith"))
+        assertFalse(enabled(profile = HeadUnitProfiles.BMW_ID85))
+        assertFalse(enabled(profile = HeadUnitProfiles.GENERIC))
+        assertFalse(enabled(maker = "vivo"))
+        assertFalse(enabled(engine = HonorCarLifeShortcut.BAIDU))
+        assertFalse(enabled(engine = null))
     }
     @Test fun carWithPrewarmUsesTheReceiverCacheOrTheDefaultCanvas() {
         val manual = 2880 to 900

@@ -589,6 +589,7 @@ pub(crate) enum InstrumentSetupKind { Probe, Selected, SelectedWithGrace }
 
 enum RequestPurpose<'a> {
     Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure), BluetoothHandoff,
+    AudiMib3Release,
     InstrumentSetup(InstrumentSetupKind, &'a DeferredReply, ReplyCancellation<'a>), NavigationDuck(&'a DeferredReply),
     Metrics, RealtimeFlush, BoxHid(&'a DeferredReply), CheckedModes(ModeWriteCondition<'a>),
 }
@@ -1230,6 +1231,11 @@ impl RtspChannel {
         self.request_modes_checked(body, condition, Duration::from_secs(2), None).await
     }
 
+    pub(crate) async fn request_audi_mib3_release(&self, body: &[u8], timeout: Duration) -> Result<RtspMessage, String> {
+        self.request_resolved("POST", "/command", body, "application/x-apple-binary-plist", &[],
+            timeout, None, RequestPurpose::AudiMib3Release, None).await.map_err(|error| error.to_string())
+    }
+
     pub(crate) async fn request_modes_checked(&self, body: &[u8], condition: ModeWriteCondition<'_>,
         timeout: Duration, written: Option<oneshot::Sender<()>>) -> Result<RtspMessage, RequestError> {
         let path = self.session_uri.get().map_or_else(|| "/command".into(), |uri| uri.resolve("POST", "/command"));
@@ -1443,7 +1449,11 @@ impl RtspChannel {
                 }
             }
         };
-        let snapshot = (kind == Some("RESOURCE") && check.is_none()).then(|| self.session_end.mode_snapshot(body, false)).flatten();
+        // The final MIB3 declaration ends projection even if the phone keeps navigating.
+        // Only live snapshots should refresh (or omit) appStateID 3 at first write.
+        let audi_release = matches!(purpose, RequestPurpose::AudiMib3Release);
+        let snapshot = (kind == Some("RESOURCE") && check.is_none() && !audi_release)
+            .then(|| self.session_end.mode_snapshot(body, false)).flatten();
         let mode_condition = match purpose {
             RequestPurpose::CheckedModes(condition) if snapshot.is_some() => Some(condition),
             RequestPurpose::CheckedModes(_) => return Err(RequestError::Withdrawn),
@@ -1533,6 +1543,11 @@ impl RtspChannel {
         if let Some(mono_ms) = handoff_written_ms {
             let path = if mgu_handoff { "mgu" } else { "generic" };
             crate::emit_hid_log(&format!("HFP-NATIVE: disable_bluetooth_written mono_ms={mono_ms} rtsp={} cseq={cseq} path={path}", self.trace_id));
+        }
+        if audi_release {
+            let sent = written_snapshot.as_ref().map_or(body, |(bytes, _)| bytes.as_slice());
+            log(format!("SESSION-CLOSE: audi_mib3 release written RTSP#{} CSeq={cseq} {}",
+                self.trace_id, crate::resource_trace::audi_release_summary(sent)));
         }
         if let Some((body, head)) = written_snapshot {
             let mut plaintext = Vec::with_capacity(plaintext_bytes);

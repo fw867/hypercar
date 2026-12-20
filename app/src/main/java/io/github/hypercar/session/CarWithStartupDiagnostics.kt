@@ -32,7 +32,7 @@ internal object CarWithStartupDiagnostics {
             """echo "carplus.pid=$(pidof com.oplus.ocar)"
                dumpsys -t 2 activity activities com.oplus.ocar | grep -F 'com.oplus.ocar/.CarlifeActivity' | head -n 2""".trimIndent()
         } else {
-            """echo "CarWith.enable=$(settings get global ex_func_carWith) carlink.pid=$(pidof com.miui.carlink) carlife.pid=$(pidof com.baidu.carlife.xiaomi) samsung.link.pid=$(pidof com.samsung.android.carlink) samsung.life.pid=$(pidof com.baidu.carlife.samsung) honor.life.pid=$(pidof com.baidu.carlife.honor)"
+            """echo "CarWith.enable=$(settings get global ex_func_carWith) carlink.pid=$(pidof com.miui.carlink) carlife.pid=$(pidof com.baidu.carlife.xiaomi) samsung.link.pid=$(pidof com.samsung.android.carlink) samsung.life.pid=$(pidof com.baidu.carlife.samsung) honor.host.pid=$(pidof com.hihonor.auto) honor.life.pid=$(pidof com.baidu.carlife.honor) baidu.life.pid=$(pidof com.baidu.carlife)"
                dumpsys -t 2 activity services com.miui.carlink | grep -iE 'ServiceRecord.*CarlinkService' | head -n 2""".trimIndent()
         }
         val runtime = ShizukuTools.exec(runtimeCommand)

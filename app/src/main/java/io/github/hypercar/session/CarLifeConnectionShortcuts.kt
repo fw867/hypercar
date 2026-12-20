@@ -29,6 +29,9 @@ internal object JoviCarLifeShortcut {
 
     fun isAvailable(context: Context): Boolean = routes.any { (_, route) -> route.isAvailable(context) }
 
+    fun wirelessRoute(available: (CarLifePageRoute) -> Boolean) =
+        routes.firstOrNull { (page, route) -> page == Page.Wireless && available(route) }?.second
+
     fun open(context: Context): Page? = openFirst { it.open(context) }
 
     internal fun openFirst(start: (CarLifePageRoute) -> Boolean): Page? =
@@ -41,6 +44,31 @@ internal val honorCarLifePage = CarLifePageRoute(
     activityName = "com.hihonor.auto.settings.ManagerActivity",
 )
 
+internal object HonorCarLifeShortcut {
+    const val ENGINE = "com.baidu.carlife.honor"
+    const val BAIDU = "com.baidu.carlife"
+    // MagicOS may move the activity. Resolve the same action within the system host only.
+    private val routes = listOf(honorCarLifePage, honorCarLifePage.copy(activityName = null))
+    fun available(context: Context) = openFirst { it.isAvailable(context) }
+    fun open(context: Context) = openFirst { it.open(context) }
+
+    fun openFirst(start: (CarLifePageRoute) -> Boolean) = routes.firstOrNull(start)
+}
+
+internal val samsungCarLifePage = CarLifePageRoute(
+    packageName = "com.samsung.android.carlink",
+    action = "",
+    activityName = "com.samsung.android.carlink.setting.activity.carlife.CarLifeConnectCarActivity",
+)
+
+/** Auto-reconnect may open one verified connection page, never a generic launcher or chooser. */
+internal fun systemCarLifeManagerRoute(available: (CarLifePageRoute) -> Boolean): CarLifePageRoute? =
+    listOfNotNull(
+        samsungCarLifePage.takeIf(available),
+        HonorCarLifeShortcut.openFirst(available),
+        JoviCarLifeShortcut.wirelessRoute(available),
+    ).singleOrNull()
+
 internal enum class CarLifeShortcutHost(val packages: List<String>) {
     Jovi(JoviCarLifeShortcut.hostPackages),
     Honor(listOf(honorCarLifePage.packageName));
@@ -48,22 +76,25 @@ internal enum class CarLifeShortcutHost(val packages: List<String>) {
     companion object {
         @Suppress("DEPRECATION")
         fun detect(context: Context): CarLifeShortcutHost? = detect(
+            manufacturer = android.os.Build.MANUFACTURER,
             canOpen = { host ->
                 when (host) {
                     Jovi -> JoviCarLifeShortcut.isAvailable(context)
-                    Honor -> honorCarLifePage.isAvailable(context)
+                    Honor -> HonorCarLifeShortcut.available(context) != null
                 }
             },
             isInstalled = { name ->
-                runCatching { context.packageManager.getApplicationInfo(name, 0) }.isSuccess
+                runCatching { context.packageManager.getApplicationInfo(name, 0).enabled }.getOrDefault(false)
             },
         )
 
         internal fun detect(
             canOpen: (CarLifeShortcutHost) -> Boolean,
             isInstalled: (String) -> Boolean,
+            manufacturer: String = "",
         ): CarLifeShortcutHost? = entries.firstOrNull(canOpen)
             ?: entries.firstOrNull { host -> host.packages.any(isInstalled) }
+            ?: Honor.takeIf { manufacturer.equals("HONOR", true) && isInstalled(HonorCarLifeShortcut.ENGINE) }
     }
 }
 
@@ -81,8 +112,9 @@ internal data class CarLifePageRoute(
     }
 
     @Suppress("DEPRECATION")
-    private fun resolve(context: Context): Intent? = runCatching {
-        val intent = Intent(action).setPackage(packageName)
+    internal fun resolve(context: Context): Intent? = runCatching {
+        val intent = Intent().setPackage(packageName)
+        if (action.isNotEmpty()) intent.action = action
         if (uri != null) {
             intent.data = Uri.parse(uri)
             intent.addCategory(Intent.CATEGORY_BROWSABLE)

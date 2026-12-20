@@ -46,7 +46,9 @@ object RustCoreBridge {
 
         fun onLog(line: String)
         fun onQueuedMediaDiagnostic(line: String, eventWallMs: Long) = onLog(line)
-        fun onCarWithReopen(attempt: Long, startup: Boolean, ticket: Long) {}
+        fun onCarWithReopen(attempt: Long, startup: Boolean, ticket: Long) =
+            onCarWithReopenForEngine(attempt, startup, ticket, 0L)
+        fun onCarWithReopenForEngine(attempt: Long, startup: Boolean, ticket: Long, hintOwner: Long) {}
         fun onPipeline(json: String) {}
         fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) {}
         fun onCarLifeMedia(json: String) {}
@@ -171,6 +173,7 @@ object RustCoreBridge {
     external fun nativeCarWithInitialLaunchFinished(owner: Long)
     external fun nativeCarWithNeedsInitialEntry(owner: Long): Boolean
     external fun nativeCarWithReopenCurrent(owner: Long, ticket: Long): Boolean
+    external fun nativeSystemListenerRefused(owner: Long, ticket: Long): Boolean
     external fun nativeCarWithSubmitReopen(owner: Long, ticket: Long): Boolean
     external fun nativeCarWithFinishReopen(owner: Long, ticket: Long)
 
@@ -209,7 +212,7 @@ object RustCoreBridge {
     /** Capture the native engine generation; zero means no input receiver. */
     external fun nativeVoiceKeyToken(): Long
     external fun nativeCancelMicrophone(token: Long): Boolean
-    external fun nativeToggleSelfVoice(owner: Long): Boolean
+    external fun nativeStartSelfVoice(owner: Long, token: Long): Boolean
     external fun nativeStartVoiceAudio(owner: Long, rate: Int, channels: Int): Boolean
     external fun nativePushVoiceAudioPcm(owner: Long, pcm: ShortArray, rate: Int, channels: Int): Boolean
     external fun nativeStopVoiceAudio(owner: Long): Boolean

@@ -13,8 +13,8 @@ import io.github.hypercar.shizuku.ShizukuTools
 object StartupRequirements {
     const val CARWITH_PACKAGE = "com.miui.carlink"
     internal val SYSTEM_CARLIFE_PACKAGES = listOf("com.samsung.android.carlink",
-        "com.samsung.android.smartcarlink", "com.baidu.carlife.samsung", "com.baidu.carlife.honor",
-        "com.baidu.carlife", JoviCarLifeShortcut.ENGINE_PACKAGE)
+        "com.samsung.android.smartcarlink", "com.baidu.carlife.samsung", HonorCarLifeShortcut.ENGINE,
+        HonorCarLifeShortcut.BAIDU, JoviCarLifeShortcut.ENGINE_PACKAGE)
 
     // Capture discovery is independent of which package provides the settings shortcut.
     internal val SYSTEM_MAP_PACKAGES = SYSTEM_CARLIFE_PACKAGES + "com.baidu.carlife.xiaomi"
@@ -33,17 +33,26 @@ object StartupRequirements {
     fun openSystemCarLife(context: Context): Boolean {
         val pkg=systemCarLifePackage(context) ?: return false
         if (pkg == JoviCarLifeShortcut.ENGINE_PACKAGE) return false
-        if (pkg == "com.samsung.android.carlink") {
+        if (pkg == samsungCarLifePage.packageName) {
             val opened=runCatching {
                 context.startActivity(android.content.Intent().setClassName(pkg,
-                    "com.samsung.android.carlink.setting.activity.carlife.CarLifeConnectCarActivity")
+                    requireNotNull(samsungCarLifePage.activityName))
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 true
             }.getOrDefault(false)
             if (opened) return true
         }
-        val intent=context.packageManager.getLaunchIntentForPackage(pkg) ?: return false
-        return runCatching {context.startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));true}.getOrDefault(false)
+        val intent = context.packageManager.getLaunchIntentForPackage(pkg) ?: return false
+        return runCatching { context.startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+    }
+
+    internal fun launcher(context: Context, pkg: String) = runCatching {
+        context.packageManager.getLaunchIntentForPackage(pkg)?.takeIf { it.component?.packageName == pkg }
+    }.getOrNull()
+
+    internal fun openLauncher(context: Context, pkg: String): Boolean {
+        val intent = launcher(context, pkg) ?: return false
+        return runCatching { context.startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
     }
 
     internal fun carWithSourceProvider(context: Context): CarWithSourceProvider? =

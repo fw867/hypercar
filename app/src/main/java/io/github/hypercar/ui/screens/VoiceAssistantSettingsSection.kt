@@ -50,6 +50,7 @@ import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.perm.PermGroup
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
+import io.github.hypercar.settings.voiceKeyForUrl
 import io.github.hypercar.ui.components.AdaptiveChoiceGroup
 import io.github.hypercar.ui.components.CapsuleButton
 import io.github.hypercar.ui.components.GlassPanel
@@ -163,29 +164,26 @@ internal fun VoiceAssistantSettingsSection() {
         mutableStateOf(if (raw == "amap" && !amapInstalled) "system" else raw)
     }
 
-    var cloudUrl by remember(revision) {
-        mutableStateOf(SettingsStore.voiceCloudAsrBaseUrl.ifBlank { SettingsStore.voiceLlmBaseUrl })
-    }
-    var cloudKey by remember(revision) {
-        mutableStateOf(SettingsStore.voiceCloudAsrApiKey.ifBlank { SettingsStore.voiceLlmApiKey })
-    }
-    var llmModel by remember(revision) { mutableStateOf(SettingsStore.voiceLlmModel) }
-    var asrModel by remember(revision) { mutableStateOf(SettingsStore.voiceCloudAsrModel) }
+    val cloud = remember(revision) { SettingsStore.voiceCloud() }
+    var cloudUrl by remember(revision) { mutableStateOf(cloud.asr.url) }
+    var cloudKey by remember(revision) { mutableStateOf(cloud.asr.key) }
+    var llmModel by remember(revision) { mutableStateOf(cloud.llm.model) }
+    var asrModel by remember(revision) { mutableStateOf(cloud.asr.model) }
     var presetId by remember(revision) { mutableStateOf(matchUnifiedPreset(cloudUrl, asrModel)) }
 
     val activePreset = UnifiedCloudPresets.firstOrNull { it.id == presetId } ?: UnifiedCloudPresets.first()
 
-    fun persistUnifiedCloud(url: String, key: String, llm: String, asr: String) {
-        SettingsStore.voiceLlmBaseUrl = url
-        SettingsStore.voiceLlmApiKey = key
-        SettingsStore.voiceLlmModel = llm
-        SettingsStore.voiceCloudAsrBaseUrl = url
-        SettingsStore.voiceCloudAsrApiKey = key
-        SettingsStore.voiceCloudAsrModel = asr
+    fun changeCloudUrl(url: String) {
+        cloudKey = voiceKeyForUrl(cloudUrl, url, cloudKey)
+        cloudUrl = url
     }
 
     var testingLlm by remember { mutableStateOf(false) }
-    var testLlmStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    // Each edit gets its own result slot. A late response only updates the
+    // old slot, including when a user switches providers and switches back.
+    var testLlmStatus by remember(revision, presetId, cloudUrl, cloudKey, llmModel, asrModel) {
+        mutableStateOf<Pair<Boolean, String>?>(null)
+    }
 
     // 1. Assistant mode
     SectionLabel(stringResource(R.string.phone_voice_mode_title))
@@ -246,12 +244,11 @@ internal fun VoiceAssistantSettingsSection() {
                 selected = activePreset,
                 onSelect = { preset ->
                     presetId = preset.id
-                    testLlmStatus = null
                     if (preset.id != "custom") {
-                        cloudUrl = preset.baseUrl
+                        changeCloudUrl(preset.baseUrl)
                         llmModel = preset.llmModel
                         asrModel = preset.asrModel
-                        persistUnifiedCloud(cloudUrl, cloudKey, llmModel, asrModel)
+                        SettingsStore.saveVoiceCloud(cloudUrl, cloudKey, llmModel, asrModel)
                     }
                 },
             )
@@ -266,8 +263,8 @@ internal fun VoiceAssistantSettingsSection() {
                 VoiceTextField(
                     value = cloudUrl,
                     onValueChange = {
-                        cloudUrl = it
-                        persistUnifiedCloud(cloudUrl, cloudKey, llmModel, asrModel)
+                        changeCloudUrl(it)
+                        SettingsStore.saveVoiceCloud(cloudUrl, cloudKey, llmModel, asrModel)
                     },
                     label = stringResource(R.string.phone_voice_base_url),
                     placeholder = "https://api.openai.com/v1",
@@ -276,7 +273,7 @@ internal fun VoiceAssistantSettingsSection() {
                     value = asrModel,
                     onValueChange = {
                         asrModel = it
-                        persistUnifiedCloud(cloudUrl, cloudKey, llmModel, asrModel)
+                        SettingsStore.saveVoiceCloud(cloudUrl, cloudKey, llmModel, asrModel)
                     },
                     label = stringResource(R.string.phone_voice_asr_model_name),
                     placeholder = "FunAudioLLM/SenseVoiceSmall / whisper-1",
@@ -285,7 +282,7 @@ internal fun VoiceAssistantSettingsSection() {
                     value = llmModel,
                     onValueChange = {
                         llmModel = it
-                        persistUnifiedCloud(cloudUrl, cloudKey, llmModel, asrModel)
+                        SettingsStore.saveVoiceCloud(cloudUrl, cloudKey, llmModel, asrModel)
                     },
                     label = stringResource(R.string.phone_voice_llm_model_name),
                     placeholder = "gpt-4o-mini / Qwen/Qwen2.5-7B-Instruct",
@@ -302,7 +299,7 @@ internal fun VoiceAssistantSettingsSection() {
                     cloudUrl = effectiveUrl
                     llmModel = effectiveLlm
                     asrModel = effectiveAsr
-                    persistUnifiedCloud(effectiveUrl, it, effectiveLlm, effectiveAsr)
+                    SettingsStore.saveVoiceCloud(effectiveUrl, it, effectiveLlm, effectiveAsr)
                 },
                 label = stringResource(R.string.phone_voice_api_key),
                 placeholder = "sk-...",
@@ -316,18 +313,17 @@ internal fun VoiceAssistantSettingsSection() {
             ) {
                 val effectiveUrl = if (presetId != "custom") activePreset.baseUrl else cloudUrl
                 val effectiveLlm = if (presetId != "custom") activePreset.llmModel else llmModel
-                val effectiveAsr = if (presetId != "custom") activePreset.asrModel else asrModel
                 CapsuleButton(
                     text = if (testingLlm) stringResource(R.string.phone_voice_testing)
                     else stringResource(R.string.phone_voice_test_connection),
                     enabled = !testingLlm && effectiveUrl.isNotBlank() && effectiveLlm.isNotBlank(),
                     modifier = Modifier.height(40.dp),
                     onClick = {
-                        persistUnifiedCloud(effectiveUrl, cloudKey, effectiveLlm, effectiveAsr)
+                        val testKey = voiceKeyForUrl(cloudUrl, effectiveUrl, cloudKey)
                         testingLlm = true
                         testLlmStatus = null
                         scope.launch {
-                            val res = OpenAiChatClient.testConnection(effectiveUrl, cloudKey, effectiveLlm)
+                            val res = OpenAiChatClient.testConnection(effectiveUrl, testKey, effectiveLlm)
                             testingLlm = false
                             testLlmStatus = res.fold(
                                 onSuccess = { true to it },

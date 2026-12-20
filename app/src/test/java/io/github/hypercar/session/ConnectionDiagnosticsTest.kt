@@ -1,11 +1,235 @@
 package io.github.hypercar.session
 
 import io.github.hypercar.iap2.RfcommStamp
+import io.github.hypercar.iap2.RfcommTransport
+import io.github.hypercar.iap2.BluetoothStep
 import io.github.hypercar.session.ConnectionDiagnostics.Stage
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 class ConnectionDiagnosticsTest {
+    @Test fun standbyHandshakeAcrossPublicationIsCountedOnceAtEveryBoundary() {
+        val steps = listOf(BluetoothStep.HANDSHAKE_START, BluetoothStep.FIRST_RX,
+            BluetoothStep.FIRST_TX, BluetoothStep.HANDSHAKE_COMPLETE)
+        for (split in 0..steps.size) {
+            val journal = ConnectionDiagnostics { 100L }
+            val socket = RfcommTransport(java.io.Closeable {})
+            val arrival = RfcommStamp(0, 80, 7)
+            socket.prepareStandbySteps(arrival, "AA", { true }, journal::bluetoothStep)
+            val observe = socket.sessionSteps(arrival, RfcommStamp(0, 90), { true }, journal::bluetoothStep)
+            steps.take(split).forEach(observe)
+            val id = journal.begin("standby-iap2", "bmw_id85")
+            val claim = RfcommStamp(id, 100, 7)
+            socket.claimStandbySteps(claim, "aa")
+            socket.claimStandbySteps(claim, "AA")
+            steps.drop(split).forEach(observe)
+            val line = journal.report().single()
+            assertEquals(split > 0, line.contains("STANDBY_REPLAY=1"))
+            steps.forEach { assertTrue("split=$split $line", line.contains("$it=1@0ms")) }
+            val next = journal.begin("manual-retry", "bmw_id85")
+            socket.claimStandbySteps(RfcommStamp(next, 100, 7), "AA")
+            steps.forEach(observe)
+            assertFalse(journal.report().last().contains("bluetooth_steps="))
+        }
+    }
+
+    @Test fun concurrentStandbyFirstPacketAndClaimNeverLoseOrDoubleRecordThePacket() {
+        repeat(32) {
+            val journal = ConnectionDiagnostics { 100L }
+            val socket = RfcommTransport(java.io.Closeable {})
+            val arrival = RfcommStamp(0, 80, 7)
+            socket.prepareStandbySteps(arrival, "AA", { true }, journal::bluetoothStep)
+            val observe = socket.sessionSteps(arrival, RfcommStamp(0, 90), { true }, journal::bluetoothStep)
+            val stamp = RfcommStamp(journal.begin("standby-iap2", "bmw_id85"), 100, 7)
+            val start = CountDownLatch(1)
+            val reader = thread(isDaemon = true) {
+                start.await()
+                observe(BluetoothStep.FIRST_RX)
+            }
+            start.countDown()
+            socket.claimStandbySteps(stamp, "AA")
+            reader.join(2000)
+            assertFalse(reader.isAlive)
+            assertTrue(journal.report().single().contains("FIRST_RX=1@0ms"))
+        }
+    }
+
+    @Test fun standbyCannotPassATargetChangeReplacementOrSocketClose() {
+        for (reason in listOf("target", "selection", "owner", "close")) {
+            val journal = ConnectionDiagnostics { 100L }
+            val socket = RfcommTransport(java.io.Closeable {})
+            val arrival = RfcommStamp(0, 80, 7)
+            var owner = true
+            socket.prepareStandbySteps(arrival, "AA", { owner }, journal::bluetoothStep)
+            val observe = socket.sessionSteps(arrival, RfcommStamp(0, 90), { owner }, journal::bluetoothStep)
+            observe(BluetoothStep.FIRST_RX)
+            if (reason == "close") socket.endIo()
+            if (reason == "owner") owner = false
+            val stamp = RfcommStamp(journal.begin("manual", "citroen_generic"), 100, 7)
+            socket.claimStandbySteps(if (reason == "selection") stamp.copy(carSelection = 8) else stamp,
+                if (reason == "target") "BB" else "AA")
+            socket.claimStandbySteps(stamp, "AA")
+            observe(BluetoothStep.HANDSHAKE_COMPLETE)
+            assertFalse(reason, journal.report().single().contains("bluetooth_steps="))
+        }
+    }
+
+    @Test fun delayedAdmissionAndDelayedCallbacksCannotBorrowTheNextAttempt() {
+        val journal = ConnectionDiagnostics { 100L }
+        val old = journal.captureRfcommStamp(100, journal.begin("manual", "citroen_generic"))
+        val socket = RfcommTransport(java.io.Closeable {})
+        val late = socket.sessionSteps(old, old, { true }, journal::bluetoothStep)
+        val next = journal.captureRfcommStamp(100, journal.begin("retry", "citroen_generic"))
+        val delayedAdmission = socket.sessionSteps(old, next, { true }, journal::bluetoothStep)
+        val steps = listOf(BluetoothStep.HANDSHAKE_START, BluetoothStep.FIRST_TX,
+            BluetoothStep.FIRST_RX, BluetoothStep.HANDSHAKE_COMPLETE)
+        steps.forEach(late)
+        steps.forEach(delayedAdmission)
+        assertTrue(journal.report().none { "bluetooth_steps=" in it })
+
+        // An unassigned standby socket can legitimately wake a paired receiver.
+        val standby = RfcommTransport(java.io.Closeable {})
+        val fresh = standby.sessionSteps(RfcommStamp(0, 90), next, { true }, journal::bluetoothStep)
+        steps.forEach(fresh)
+        val summary = journal.report().last()
+        steps.forEach { assertTrue(summary.contains("$it=1@0ms")) }
+    }
+
+    @Test fun replacedOrClosingSocketCannotReportFirstIoOrHandshakeDuringTakeover() {
+        val journal = ConnectionDiagnostics { 100L }
+        val stamp = journal.captureRfcommStamp(100, journal.begin("manual", "bmw_id85"))
+        var owner = true
+        val old = RfcommTransport(java.io.Closeable {})
+        val callback = old.sessionSteps(stamp, stamp, { owner }, journal::bluetoothStep)
+        owner = false
+        callback(BluetoothStep.FIRST_RX)
+        callback(BluetoothStep.HANDSHAKE_COMPLETE)
+        val closing = RfcommTransport(java.io.Closeable {})
+        val inFlight = closing.sessionSteps(stamp, stamp, { true }, journal::bluetoothStep)
+        closing.endIo()
+        inFlight(BluetoothStep.FIRST_TX)
+        inFlight(BluetoothStep.HANDSHAKE_COMPLETE)
+        val current = RfcommTransport(java.io.Closeable {})
+        val fresh = current.sessionSteps(stamp, stamp, { true }, journal::bluetoothStep)
+        fresh(BluetoothStep.FIRST_RX)
+        fresh(BluetoothStep.HANDSHAKE_COMPLETE)
+        assertTrue(journal.report().single().contains("bluetooth_steps=[FIRST_RX=1@0ms,HANDSHAKE_COMPLETE=1@0ms]"))
+    }
+
+    @Test fun exportingTheJournalCannotHoldUpDialOrFirstPacketDiagnostics() {
+        val journal = ConnectionDiagnostics { 20L }
+        val id = journal.begin("manual", "citroen_generic")
+        val done = CountDownLatch(1)
+        // exportSnapshot holds this monitor while formatting the entire history.
+        val worker = synchronized(journal) {
+            val writer = thread(isDaemon = true) {
+                val stamp = journal.captureRfcommStamp(20, id)
+                journal.bluetoothStep(stamp, BluetoothStep.RFCOMM_CONNECT)
+                journal.bluetoothStep(stamp, BluetoothStep.FIRST_RX)
+                done.countDown()
+            }
+            assertTrue("Bluetooth blocked on export", done.await(2, TimeUnit.SECONDS))
+            writer
+        }
+        worker.join()
+        assertTrue(journal.report().single().contains("RFCOMM_CONNECT=1@0ms,FIRST_RX=1@0ms"))
+    }
+
+    @Test fun replacingAnAttemptAtTheSameUptimeRetiresItsPendingBluetoothEvents() {
+        val journal = ConnectionDiagnostics { 100L }
+        val id = journal.begin("manual", "citroen_generic")
+        val old = journal.captureRfcommStamp(100, id)
+        journal.bluetoothStep(old, BluetoothStep.RFCOMM_CONNECT)
+        val next = journal.begin("manual", "citroen_generic")
+        journal.bluetoothStep(old, BluetoothStep.FIRST_RX)
+        journal.bluetoothStep(old, BluetoothStep.RFCOMM_CONNECTED)
+        val fresh = journal.captureRfcommStamp(100, next)
+        journal.bluetoothStep(fresh, BluetoothStep.FIRST_TX)
+        val (a, b) = journal.report()
+        assertTrue(a.contains("bluetooth_steps=[RFCOMM_CONNECT=1@0ms]"))
+        assertTrue(b.contains("bluetooth_steps=[FIRST_TX=1@0ms]"))
+        journal.finish(next, "STOPPED", "user")
+        assertEquals(0L, journal.captureRfcommStamp(100, next).attempt)
+    }
+
+    @Test fun inboundAndOutboundObservationsAreCountedAcrossConcurrentSnapshots() {
+        val journal = ConnectionDiagnostics { 100L }
+        val stamp = RfcommStamp(journal.begin("manual", "citroen_generic"), 100)
+        val start = CountDownLatch(1)
+        val workers = listOf(BluetoothStep.INBOUND, BluetoothStep.RFCOMM_CONNECT).map { step ->
+            thread(isDaemon = true) {
+                start.await()
+                repeat(500) { journal.bluetoothStep(stamp, step) }
+            }
+        }
+        start.countDown()
+        repeat(50) { journal.exportSnapshot() }
+        workers.forEach { it.join(2_000); assertFalse(it.isAlive) }
+        val line = journal.report().single()
+        assertTrue(line.contains("INBOUND=500@0ms"))
+        assertTrue(line.contains("RFCOMM_CONNECT=500@0ms"))
+    }
+
+    @Test fun bluetoothEvidenceSurvivesWithoutDetailedLogsAndDoesNotInventAHandshake() {
+        var now = 100L
+        val journal = ConnectionDiagnostics { now }
+        val id = journal.begin("manual", "citroen_generic")
+        journal.mark(id, Stage.BLUETOOTH_LISTENING)
+        val stamp = journal.captureRfcommStamp(now, id)
+        journal.bluetoothStep(stamp, BluetoothStep.AUTO)
+        journal.bluetoothStep(stamp, BluetoothStep.SDP_TIMEOUT)
+        now = 120
+        repeat(30) { journal.bluetoothStep(stamp, BluetoothStep.NO_CANDIDATE) }
+        journal.bluetoothStep(stamp, BluetoothStep.RFCOMM_CONNECT)
+        journal.bluetoothStep(stamp, BluetoothStep.CONNECT_FAILED)
+        journal.finish(id, "STOPPED", "user")
+        val line = journal.exportSnapshot().first.single()
+        assertTrue(line.contains("SDP_TIMEOUT=1@0ms"))
+        assertTrue(line.contains("NO_CANDIDATE=30@20ms"))
+        assertTrue(line.contains("CONNECT_FAILED=1@20ms"))
+        assertTrue(line.contains("last=BLUETOOTH_LISTENING"))
+        assertTrue(line.contains("classic_iap2_started=false"))
+        assertFalse(line.contains("RFCOMM_CONNECTED"))
+    }
+
+    @Test fun lateBluetoothObservationsCannotRewriteAClosedOrNewAttempt() {
+        val journal = ConnectionDiagnostics { 20L }
+        val old = journal.begin("manual", "citroen_generic")
+        val stamp = RfcommStamp(old, 20L)
+        journal.finish(old, "STOPPED", "user")
+        journal.bluetoothStep(stamp, BluetoothStep.CONNECT_FAILED)
+        val next = journal.begin("manual", "citroen_generic")
+        journal.bluetoothStep(stamp, BluetoothStep.RFCOMM_CONNECTED)
+        journal.bluetoothStep(RfcommStamp(next, 19L), BluetoothStep.SDP_TIMEOUT)
+        journal.bluetoothStep(RfcommStamp(next, 20L), BluetoothStep.SELECTED_BONDED)
+        val (previous, current) = journal.report()
+        assertFalse(previous.contains("bluetooth_steps="))
+        assertTrue(current.contains("bluetooth_steps=[SELECTED_BONDED=1@0ms]"))
+        assertFalse(current.contains("RFCOMM_CONNECTED"))
+        assertFalse(current.contains("SDP_TIMEOUT"))
+    }
+
+    @Test fun socketAndFirstWriteDoNotImplyIncomingBytesOrCompletedHandshake() {
+        val journal = ConnectionDiagnostics { 100L }
+        val id = journal.begin("manual", "citroen_generic")
+        val stamp = RfcommStamp(id, 100)
+        journal.recordAcl("00:11:22:33:44:55", true, 100)
+        journal.recordAcl("00:11:22:33:44:55", false, 100)
+        for (step in listOf(BluetoothStep.RFCOMM_CONNECTED, BluetoothStep.HANDSHAKE_START, BluetoothStep.FIRST_TX)) {
+            journal.bluetoothStep(stamp, step)
+        }
+        val line = journal.report().single()
+        assertTrue(line.contains("acl_peers_up=1 acl_peers_down=1"))
+        assertFalse(line.contains("00:11:22:33:44:55"))
+        assertTrue(line.contains("FIRST_TX=1@0ms"))
+        assertFalse(line.contains("FIRST_RX"))
+        assertFalse(line.contains("HANDSHAKE_COMPLETE"))
+        assertTrue(line.contains("iap2_parameters=false"))
+    }
+
     @Test fun aDiscoverabilityFallbackRequiresTheSamePhysicalAclEdge() {
         val journal = ConnectionDiagnostics { 100L }
         journal.recordLiveAcl("AA", true, 90)

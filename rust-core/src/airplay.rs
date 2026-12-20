@@ -762,7 +762,10 @@ async fn negotiate_connection(
         .open_tcp(&p.car_ip, event_port, 5_000)
         .ok_or_else(|| format!("事件通道连接失败 {}:{event_port}", p.car_ip))?;
     let (ev_r, ev_w) = event_stream.into_split();
-    let mut initial_modes = if let Some(initial) = id9_modes {
+    let ccnc = p.ccnc_startup() && !desktop && shared_secret.is_some();
+    let mut initial_modes = if ccnc {
+        crate::modes::Modes::ccnc_initial(&info, p.enable_audio)
+    } else if let Some(initial) = id9_modes {
         initial
     } else if p.mbux_screen_bootstrap {
         crate::modes::Modes::from_info_with_audio_policy(&info, p.enable_audio, false, true)
@@ -839,12 +842,13 @@ async fn negotiate_connection(
         // compatibility timer opens the gate but before any picture is written.
         let awaiting_m2pro_grant = previous_m2pro.is_some() && !modes.screen_owned();
         if main_ui { modes.request_ui(); }
-        let previous_audio = box_session.then(|| (modes.audio_owned(), reply_audio_generation.load(std::sync::atomic::Ordering::Acquire)));
+        let previous_audio = (box_session || ccnc).then(|| (modes.audio_owned(), reply_audio_generation.load(std::sync::atomic::Ordering::Acquire)));
         let response = modes.response(&command, &reply_audio_generation);
         if let Some((was_owned, before)) = previous_audio {
             let generation = reply_audio_generation.load(std::sync::atomic::Ordering::Acquire);
             if before != generation {
-                emit_log(&format!("WIRELESS-BOX: RTSP#{rtsp_id} receiver audio generation={generation} phone_owned={was_owned}->{} {}", modes.audio_owned(), modes.diagnostics()));
+                let tag = if ccnc { "HYUNDAI-CCNC" } else { "WIRELESS-BOX" };
+                emit_log(&format!("{tag}: RTSP#{rtsp_id} receiver audio generation={generation} phone_owned={was_owned}->{} {}", modes.audio_owned(), modes.diagnostics()));
             }
         }
         let m2pro_return = awaiting_m2pro_grant && crate::screen::m2pro_screen_returned(&reply_pipeline, &mut modes, m2pro_handoff);
@@ -1033,6 +1037,8 @@ async fn negotiate_connection(
         }).await?;
     } else if p.mbux_screen_bootstrap || p.id9_screen_bootstrap {
         screen_session.bootstrap_before_record(&modes).await?;
+    } else if ccnc {
+        screen_session.activate_ccnc(&modes).await?;
     } else {
         activate_session(&channel, &declaration, &p.pipeline).await?;
     }
@@ -1135,7 +1141,11 @@ async fn negotiate_connection(
     }
     emit_log(&format!("AUDIO: enabled={} preference={} owner_controller={}", p.enable_audio, p.audio_codec, modes.lock().audio_owned()));
     let mut audio_retries = Vec::new();
-    if p.enable_audio && !nbt_mode {
+    if p.enable_audio && ccnc {
+        emit_log(&format!("HYUNDAI-CCNC: RTSP#{rtsp_id} waiting for audible MEDIA before claim and SETUP candidates={:?}",
+            p.ccnc_media_candidates(&auxiliary_info)));
+        let _ = auxiliary_input.buffered_owner.set(channel.buffered_ownership.subscribe());
+    } else if p.enable_audio && !nbt_mode {
         let candidates = if let Some(candidates) = idc23_initial_aac {
             channel.log_idc23(format!("ID9-150: RTSP#{} mono_ms={} initial_media type103_skipped=true candidates={candidates:?}",
                 channel.trace_id(), crate::timing::monotonic_nanos() / 1_000_000));
@@ -1232,7 +1242,7 @@ async fn negotiate_connection(
     let realtime_media_rebuild = supports_realtime_media_rebuild(p, &info, desktop);
     let realtime_media = realtime_media_rebuild && audio.as_ref().is_some_and(|out| out.stream_type() == 102);
     let shared_input = p.microphone_probe.is_some() && crate::mic_probe::shared_format(&auxiliary_info).is_some();
-    let aux_audio=if shared_input || p.can_bridge_calls(&auxiliary_info) || p.enable_audio && (!kinds.is_empty() || buffered_media || realtime_media
+    let aux_audio=if shared_input || p.can_bridge_calls(&auxiliary_info) || p.enable_audio && (ccnc || !kinds.is_empty() || buffered_media || realtime_media
         || crate::aux_audio::ringtone::supported(&auxiliary_info)) {
         shared_secret.map(|shared|crate::aux_audio::Session {
             kinds,
@@ -1690,14 +1700,7 @@ pub(crate) async fn release_resources_before_teardown(control: &RtspChannel) {
         ])),
     ]));
     let started = tokio::time::Instant::now();
-    match control.request(
-        "POST",
-        "/command",
-        &body,
-        "application/x-apple-binary-plist",
-        &[],
-        Duration::from_millis(AUDI_RELEASE_MODES_BUDGET_MS),
-    ).await {
+    match control.request_audi_mib3_release(&body, Duration::from_millis(AUDI_RELEASE_MODES_BUDGET_MS)).await {
         Ok(reply) => emit_log(&format!(
             "SESSION-CLOSE: audi_mib3 release modesChanged status={} CSeq={:?} elapsed_ms={}",
             reply.status(), reply.cseq(), started.elapsed().as_millis()
@@ -2321,8 +2324,8 @@ mod shutdown_tests {
             let mut features = video_session_features(false, id9, false, bmw_mgu || id9, false);
             features.push(Value::str("altScreen"));
             assert_eq!(request.get("features"), Some(&Value::array(features)));
-            let expected_urls = if bmw_mgu && !early_info { crate::cluster_screen::bmw_instrument_urls() }
-                else { Value::array(vec![Value::str(crate::cluster_screen::MAP_URL)]) };
+            let expected_urls = if bmw_mgu && !early_info { crate::cluster_screen::instrument_urls(true) }
+                else { Value::array(vec![Value::str(crate::cluster_screen::MAP_URL), Value::str("maps:/car/instrumentcluster")]) };
             assert_eq!(request.get("altScreenURLs"), Some(&expected_urls));
             let info_request = bplist::parse(&requests[1].body).unwrap();
             assert_eq!(info_request.get("altScreenURLs").is_some(), id9 || bmw_mgu && !early_info);
@@ -2346,7 +2349,7 @@ mod shutdown_tests {
                 let first = read_request(&mut peer).await;
                 let mut expected = bplist::parse(&first.body).unwrap();
                 assert!(expected.get("features").unwrap().as_array().unwrap().contains(&Value::str("altScreen")));
-                assert_eq!(expected.get("altScreenURLs"), Some(&Value::array(vec![Value::str(crate::cluster_screen::MAP_URL)])));
+                assert_eq!(expected.get("altScreenURLs"), Some(&Value::array(vec![Value::str(crate::cluster_screen::MAP_URL), Value::str("maps:/car/instrumentcluster")])));
                 let accepted = if withdraw {
                     peer.write_all(format!("RTSP/1.0 400 Bad Request\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n", first.cseq().unwrap()).as_bytes()).await.unwrap();
                     let retry = read_request(&mut peer).await;
@@ -2414,7 +2417,7 @@ mod shutdown_tests {
                 let body = bplist::parse(&info.body).unwrap();
                 let expected = Value::array(vec![Value::str("maps:/car/instrumentcluster"), Value::str("maps:/car/instrumentcluster/map")]);
                 let setup_body = bplist::parse(&setup.body).unwrap();
-                let generic = Value::array(vec![Value::str(crate::cluster_screen::MAP_URL)]);
+                let generic = Value::array(vec![Value::str(crate::cluster_screen::MAP_URL), Value::str("maps:/car/instrumentcluster")]);
                 assert_eq!(setup_body.get("altScreenURLs"), offer_cluster.then_some(if bmw_instrument { &expected } else { &generic }));
                 assert_eq!(setup_body.get("uiContextURLs"), None);
                 let screen = |kind, id| Value::dict(vec![("type", Value::int(kind)), ("uuid", Value::str(id)),
@@ -3065,6 +3068,60 @@ mod shutdown_tests {
         peer.write_all(format!("RTSP/1.0 500 Failed\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",exit.cseq().unwrap()).as_bytes()).await.unwrap();
         let error=task.await.unwrap().unwrap_err();assert!(error.contains("SETUP 应答解析失败"));assert!(control.is_closed());
     }
+    #[tokio::test]
+    async fn audi_mib3_exit_clears_navigation_on_wire_before_ordered_teardown() {
+        let (control, mut peer) = pair().await;
+        control.set_session_uri(crate::rtsp_uri::SessionUri::new("127.0.0.1", 42).unwrap()).unwrap();
+        let mut modes = crate::modes::Modes::initial();
+        let queued = modes.declaration();
+        let (claim, lease) = modes.navigation_begin().unwrap();
+        assert!(modes.commit_aux(&claim));
+        let modes = Arc::new(Mutex::new(modes));
+        control.bind_modes(modes.clone());
+        let task = crate::callback_context::spawn(async move {
+            // A normal queued snapshot must still pick up the live navigation owner.
+            control.request("POST", "/command", &queued, "application/x-apple-binary-plist",
+                &[], Duration::from_secs(1)).await.unwrap();
+            release_resources_before_teardown(&control).await;
+            let streams = [110, 100].map(|kind| Value::dict(vec![("type", Value::int(kind))]));
+            finish_session(&control, &streams, true).await;
+        });
+        for expected_navigation in [1, 0] {
+            let request = read_request(&mut peer).await;
+            assert_eq!(request.first_line, "POST /command RTSP/1.0");
+            let command = bplist::parse(&request.body).unwrap();
+            assert_eq!(command.get("type").and_then(Value::as_str), Some("modesChanged"));
+            let params = command.get("params").unwrap();
+            let apps = params.get("appStates").unwrap().as_array().unwrap();
+            let navigation = apps.iter().find(|a| a.get("appStateID").and_then(Value::as_int) == Some(3)).unwrap();
+            assert_eq!(navigation.get("entity").and_then(Value::as_int), Some(expected_navigation));
+            if expected_navigation == 0 {
+                assert_eq!(crate::resource_trace::audi_release_summary(&request.body),
+                    "screen_entity=2 audio_entity=2 navigation_entity=0");
+                let resources = params.get("resources").unwrap().as_array().unwrap();
+                for id in [1, 2] {
+                    let row = resources.iter().find(|r| r.get("resourceID").and_then(Value::as_int) == Some(id)).unwrap();
+                    assert_eq!(row.get("entity").and_then(Value::as_int), Some(2));
+                    assert_eq!(row.get("permanentEntity").and_then(Value::as_int), Some(2));
+                }
+            }
+            write_pcm_media_test_reply(&mut peer, &request, Value::dict(vec![])).await;
+        }
+        for kind in [Some(100), Some(110), None] {
+            let request = read_request(&mut peer).await;
+            assert_eq!(request.first_line, "TEARDOWN rtsp://127.0.0.1/42 RTSP/1.0");
+            if let Some(kind) = kind {
+                let body = bplist::parse(&request.body).unwrap();
+                assert_eq!(body.get("streams").unwrap().as_array().unwrap()[0].get("type").and_then(Value::as_int), Some(kind));
+            } else {
+                assert!(request.body.is_empty());
+            }
+            write_pcm_media_test_reply(&mut peer, &request, Value::dict(vec![])).await;
+        }
+        task.await.unwrap();
+        assert!(lease.valid(&modes.lock()), "closing the projection must not end the phone route");
+    }
+
     #[tokio::test]
     async fn manual_pause_releases_audio_then_screen_then_the_session_on_its_own_uri() {
         let (control, mut peer) = pair().await;
@@ -5991,11 +6048,20 @@ fn hyundai_ccnc_sap_enabled(head_unit_profile: &str, desktop_receiver: bool, enc
     head_unit_profile == "hyundai_ccnc" && !desktop_receiver && encrypted
 }
 
-async fn activate_session(channel: &Arc<RtspChannel>, declaration: &[u8], pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>) -> Result<(), String> {
+pub(crate) async fn activate_session(channel: &Arc<RtspChannel>, declaration: &[u8], pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>) -> Result<(), String> {
+    record_for_activation(channel, pipeline).await?;
+    declare_initial_resources(channel, declaration, pipeline).await
+}
+
+pub(crate) async fn record_for_activation(channel: &Arc<RtspChannel>, pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>) -> Result<(), String> {
     emit_log("AIRPLAY: 开始 RECORD（屏幕流建立前）");
     record_session(channel).await?;
     crate::pipeline::activation(pipeline, "RECORD");
     emit_log("AIRPLAY: ✓ RECORD 完成；声明资源后建立屏幕流");
+    Ok(())
+}
+
+pub(crate) async fn declare_initial_resources(channel: &Arc<RtspChannel>, declaration: &[u8], pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>) -> Result<(), String> {
     let reply = channel.request("POST", "/command", declaration, "application/x-apple-binary-plist", &[], Duration::from_secs(5)).await?;
     crate::resource_trace::validate_ack("RESOURCES", &reply)?;
     crate::pipeline::activation(pipeline, "RESOURCES_ACCEPTED");
@@ -6134,10 +6200,7 @@ async fn setup_and_read_info(
             *features=Value::array(offer);
         }
         if cluster_offered {
-            let urls = if bmw_instrument_urls {
-                crate::cluster_screen::bmw_instrument_urls()
-            } else { Value::array(vec![Value::str(crate::cluster_screen::MAP_URL)]) };
-            fields.push((Value::str("altScreenURLs"), urls));
+            fields.push((Value::str("altScreenURLs"), crate::cluster_screen::instrument_urls(bmw_instrument_urls)));
         }
     }
     let body=bplist::encode(&request);
@@ -6188,7 +6251,7 @@ async fn setup_and_read_info(
         crate::cluster_screen::alt_screen_enabled(&setup);
     let mut info_fields = Vec::new();
     if advertise_instrument_map {
-        info_fields.push(("altScreenURLs", crate::cluster_screen::bmw_instrument_urls()));
+        info_fields.push(("altScreenURLs", crate::cluster_screen::instrument_urls(true)));
     }
     let id9_map = id9_instrument && advertise_instrument_map;
     let advertise_map_context = (bmw_session_info || id9_map) && setup.get("enabledFeatures").and_then(Value::as_array)
@@ -6311,6 +6374,16 @@ pub(crate) fn effective_desktop(p: &AirplayParams, info: &Value) -> bool {
 }
 
 impl AirplayParams {
+    pub(crate) fn ccnc_startup(&self) -> bool {
+        self.head_unit_profile == "hyundai_ccnc" && !self.desktop_receiver && self.screen_resource_lifecycle
+            && !self.id9_screen_bootstrap && !self.mbux_screen_bootstrap && !self.nbt_audio_first
+    }
+
+    pub(crate) fn ccnc_media_candidates(&self, info: &Value) -> Vec<AudioCodec> {
+        // The ccNC advertises both 100/PCM and 102/AAC. Respect an explicit PCM override.
+        audio_candidates(info, if self.audio_codec == "pcm" { "pcm" } else { "aac" }, true)
+    }
+
     pub(crate) fn is_wireless_box(&self) -> bool {
         self.head_unit_profile == "wireless_carplay_box"
     }
@@ -6481,6 +6554,29 @@ mod capability_audio_selection_tests {
         Value::dict(vec![("type",Value::int(kind)),("audioType",Value::str(role)),(direction,Value::int(bits))])
     }
     fn info(formats: Vec<Value>) -> Value { Value::dict(vec![("audioFormats",Value::array(formats))]) }
+
+    #[test]
+    fn ccnc_defers_only_its_own_media_and_prefers_declared_main_high() {
+        let mut p = buffered_profile_params_for_test();
+        p.id9_screen_bootstrap = false;
+        p.bmw_box_bootstrap = false;
+        p.bmw_capabilities = false;
+        let formats = info(vec![format(100,"media","audioOutputFormats",1<<15),
+            format(102,"media","audioOutputFormats",1<<23)]);
+        for profile in ["bmw_id85", "bmw_id9", "wireless_carplay_box", "lincoln_generic", ""] {
+            p.head_unit_profile = profile.into();
+            assert!(!p.ccnc_startup());
+        }
+        p.head_unit_profile = "hyundai_ccnc".into();
+        assert!(p.ccnc_startup());
+        assert_eq!(p.ccnc_media_candidates(&formats), vec![AudioCodec::Aac, AudioCodec::Pcm]);
+        let pcm = info(vec![format(100,"media","audioOutputFormats",1<<15)]);
+        assert_eq!(p.ccnc_media_candidates(&pcm), vec![AudioCodec::Pcm]);
+        p.audio_codec = "pcm".into();
+        assert_eq!(p.ccnc_media_candidates(&formats), vec![AudioCodec::Pcm]);
+        p.desktop_receiver = true;
+        assert!(!p.ccnc_startup());
+    }
 
     #[test]
     fn receiver_compat_role_case_never_displaces_exact_or_combines_directions() {

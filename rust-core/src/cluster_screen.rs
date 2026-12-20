@@ -12,10 +12,12 @@ use tokio::sync::watch;
 use crate::receiver_ui::same_uuid;
 
 pub(crate) const MAP_URL: &str = "maps:/car/instrumentcluster/map";
-const BMW_IC_URL: &str = "maps:/car/instrumentcluster";
+const INSTRUMENT_ROOT: &str = "maps:/car/instrumentcluster";
 
-pub(crate) fn bmw_instrument_urls() -> Value {
-    Value::array(vec![Value::str(BMW_IC_URL), Value::str(MAP_URL)])
+pub(crate) fn instrument_urls(root_first: bool) -> Value {
+    // Keep the existing preferred URL first for both MGU and ordinary receivers.
+    let urls = if root_first { [INSTRUMENT_ROOT, MAP_URL] } else { [MAP_URL, INSTRUMENT_ROOT] };
+    Value::array(urls.into_iter().map(Value::str).collect())
 }
 const BMW_IC_UUID: &str = "dd44b566-fa53-4893-b573-b6344b262958";
 const BMW_FIRST_IDR_WINDOW: Duration = Duration::from_secs(3);
@@ -36,39 +38,56 @@ const DIPLAY_MAIN_UUID: &str = "b7e6c5a0-1111-4000-8000-000000000001";
 const DIPLAY_ALT_UUID: &str = "b7e6c5a0-2222-4000-8000-000000000002";
 
 fn map_url_options(url: &str) -> Option<u8> {
-    instrument_url_options_inner(url, false, true)
+    parse_map_url(url, true)
 }
 
-fn instrument_url_options(url: &str, bmw_ic: bool) -> Option<u8> {
-    instrument_url_options_inner(url, bmw_ic, false)
-}
-
-fn instrument_url_options_permissive(url: &str, bmw_ic: bool) -> Option<u8> {
-    instrument_url_options_inner(url, bmw_ic, true)
-}
-
-fn instrument_url_options_inner(url: &str, bmw_ic: bool, ignore_unknown: bool) -> Option<u8> {
+// Routing tolerates receiver extensions. Diagnostics never echo their keys or values.
+fn parse_map_url(url: &str, allow_extensions: bool) -> Option<u8> {
     let (path, query) = url.split_once('?').map_or((url, None), |(p, q)| (p, Some(q)));
-    if path != MAP_URL && !(bmw_ic && path == BMW_IC_URL) { return None; }
+    if !matches!(path, INSTRUMENT_ROOT | MAP_URL) { return None; }
     let Some(query) = query else { return Some(0); };
-    // MGU22 appends these display options in ICDisplay::setShowUiUrl.
+    if query.contains('#') || query.bytes().any(|b| b.is_ascii_control()) { return None; }
     let mut options = 0;
+    let mut seen = 0;
     for option in query.split('&') {
-        if option.is_empty() { continue; }
-        let Some((mask, flag)) = (match option {
-            "showCompass=user" | "showCompass=yes" => Some((0b0001, 0b0001)),
-            "showCompass=no" => Some((0b0001, 0)),
-            "showETA=yes" => Some((0b0110, 0b0010)),
-            "showETA=no" => Some((0b0110, 0b0100)),
-            "showSpeedLimit=no" => Some((0b1000, 0b1000)),
-            "showSpeedLimit=yes" => Some((0b1000, 0)),
-            _ if ignore_unknown => None,
+        let (name, value) = option.split_once('=').unwrap_or((option, ""));
+        // Encoded keys must not bypass duplicate or content-type checks.
+        if name.is_empty() || name.contains('%') { return None; }
+        let (mask, flag) = match name {
+            "showCompass" | "showETA" | "showSpeedLimit" => {
+                let enabled = match value {
+                    "1" => true,
+                    "0" => false,
+                    v if v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("user") => true,
+                    v if v.eq_ignore_ascii_case("no") => false,
+                    _ => return None,
+                };
+                match name {
+                    "showCompass" => (0b0001, u8::from(enabled)),
+                    "showETA" => (0b0110, if enabled { 0b0010 } else { 0b0100 }),
+                    _ => (0b1000, if enabled { 0 } else { 0b1000 }),
+                }
+            }
+            // This option selects content, not decoration. Never treat a card as a map.
+            "mapsPresentation" => {
+                if !value.eq_ignore_ascii_case("map") && !value.eq_ignore_ascii_case("anycontent") {
+                    return None;
+                }
+                (0b10000, 0)
+            }
+            // Layout hints (e.g. maneuverLayout) cannot override the negotiated safe area.
+            _ if allow_extensions => continue,
             _ => return None,
-        }) else { continue; };
-        if options & mask != 0 { return None; }
+        };
+        if seen & mask != 0 { return None; }
+        seen |= mask;
         options |= flag;
     }
     Some(options)
+}
+
+fn diagnostic_map_url(url: &str) -> &str {
+    if parse_map_url(url, false).is_some() { url } else { "<unknown_options>" }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +102,7 @@ pub(crate) struct Display {
     encoder_fps: i32,
     declared_max_fps: Option<i32>,
     initial_map: Option<u8>,
+    initial_other_content: bool,
     suggest_urls: Vec<String>,
     bmw_instrument: bool,
 }
@@ -103,8 +123,7 @@ pub(crate) fn bmw_suggestion_list(info: &Value) -> String {
     let Some(value) = info.get("altScreenSuggestUIURLs") else { return "absent".into(); };
     let Some(urls) = value.as_array() else { return "invalid_type".into(); };
     let entries: Vec<_> = urls.iter().take(16).map(|entry| match entry.as_str() {
-        Some(url) if instrument_url_options(url, true).is_some() => url,
-        Some(url) if matches!(url.split('?').next(), Some(MAP_URL | BMW_IC_URL)) => "<unknown_options>",
+        Some(url) if matches!(url.split('?').next(), Some(MAP_URL | INSTRUMENT_ROOT)) => diagnostic_map_url(url),
         Some(_) => "<other_url>",
         None => "<invalid_type>",
     }).collect();
@@ -125,8 +144,8 @@ pub(crate) fn bmw_initial_urls(info: &Value) -> String {
         match url.as_str() {
             None => "invalid_type".into(),
             Some("") => "empty".into(),
-            Some(url) if instrument_url_options(url, true).is_some() => url.to_owned(),
-            Some(url) if matches!(url.split('?').next(), Some(MAP_URL | BMW_IC_URL)) => "instrument_url_unknown_options".into(),
+            Some(url) if parse_map_url(url, false).is_some() => url.to_owned(),
+            Some(url) if matches!(url.split('?').next(), Some(MAP_URL | INSTRUMENT_ROOT)) => "instrument_url_unknown_options".into(),
             _ => "other".into(),
         }
     }
@@ -209,8 +228,12 @@ impl Display {
         };
         let mut urls = d.as_dict().ok_or("display_invalid_type")?.iter()
             .filter(|(key, _)| key.as_str() == Some("initialURL"));
-        let initial_map = urls.next().and_then(|(_, value)| value.as_str()).and_then(map_url_options)
-            .filter(|_| urls.next().is_none());
+        let initial_url = urls.next().and_then(|(_, value)| value.as_str());
+        let duplicate = urls.next().is_some();
+        let initial_map = initial_url.filter(|_| !duplicate).and_then(map_url_options);
+        // An explicit card (or ambiguous selection) must not be replaced by a map
+        // probe just because altScreenSuggestUIURLs also advertises a map.
+        let initial_other_content = duplicate || initial_map.is_none() && initial_url.is_some_and(|url| !url.is_empty());
         let suggest_url = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
             .and_then(|urls| urls.iter().filter_map(Value::as_str).find(|url| map_url_options(url).is_some()))
             .map(str::to_owned);
@@ -222,7 +245,7 @@ impl Display {
             initial_appearance: crate::receiver_ui::declared_appearance(d),
             encoder_fps: declared_fps.unwrap_or(fps_limit as i32).min(fps_limit as i32),
             declared_max_fps: declared_fps,
-            initial_map, suggest_urls: suggest_url.into_iter().collect(), bmw_instrument: false,
+            initial_map, initial_other_content, suggest_urls: suggest_url.into_iter().collect(), bmw_instrument: false,
         })
     }
 
@@ -349,7 +372,7 @@ impl Offer {
         // but keep their proven startup when the receiver has not advertised one.
         if minimal_profile {
             let announced_map = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
-                .is_some_and(|urls| urls.iter().filter_map(Value::as_str).any(|url| instrument_url_options_permissive(url, true).is_some()));
+                .is_some_and(|urls| urls.iter().filter_map(Value::as_str).any(|url| map_url_options(url).is_some()));
             let invalid_auxiliary = info.get("displays").is_some_and(|value|
                 value.as_array().is_none_or(|displays| displays.iter().any(|display| display_kind(display) == Some(111))));
             return (announced_map && !invalid_auxiliary && source_capable()).then_some(Self::AwaitingDisplays);
@@ -418,11 +441,11 @@ impl Offer {
                 display.bmw_instrument = true;
                 display.suggest_urls.clear();
                 if use_firmware_url {
-                    display.suggest_urls.extend([BMW_IC_URL.to_owned(), MAP_URL.to_owned()]);
+                    display.suggest_urls.extend([INSTRUMENT_ROOT.to_owned(), MAP_URL.to_owned()]);
                 } else if let Some(urls) = info.get("altScreenSuggestUIURLs").and_then(Value::as_array) {
                     for url in urls.iter().filter_map(Value::as_str) {
                         // ICDisplay compares bare paths byte for byte. HUD options belong to showUI.
-                        if instrument_url_options_permissive(url, true).is_none() { continue; }
+                        if map_url_options(url).is_none() { continue; }
                         let path = url.split('?').next().unwrap_or(url);
                         if !display.suggest_urls.iter().any(|seen| seen == path) {
                             display.suggest_urls.push(path.to_owned());
@@ -670,12 +693,13 @@ impl MapSource for Encoder {
 
 #[derive(Default, Clone)]
 struct Request {
-    bmw_instrument: bool,
     display_index: Option<usize>,
     suggestion_index: Option<usize>,
     grant: Option<Arc<AtomicBool>>,
     grant_since: Option<Instant>,
     first_idr_written: Arc<AtomicBool>,
+    #[cfg(test)]
+    probe_written_at: Arc<std::sync::OnceLock<Instant>>,
     first_idr_recovery_request: Option<Instant>,
     stream_retry_request: Option<Instant>,
     map_options: Option<u8>,
@@ -727,42 +751,34 @@ fn before_first_idr_deadline(deadline: Option<Instant>) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct Selection { received_at: Instant, map_options: Option<u8>, bmw_root: bool }
+struct Selection { received_at: Instant, map_options: Option<u8> }
 
 impl Selection {
     fn parse(command: &str, body: &Value, received_at: Instant) -> Option<(String, Self)> {
         let id = crate::receiver_ui::display_target(body).ok()??;
-        // Queue early root URLs until for_profile checks the authenticated target.
-        let options_for = |url| instrument_url_options_permissive(url, true);
         let params = body.get("params");
         if params.is_some_and(|value| value.as_dict().is_none()) { return None; }
         let nested = params.and_then(|p| p.get("url"));
         let top = body.get("url");
-        let bmw_root = nested.or(top).and_then(Value::as_str).and_then(|url| url.split('?').next()) == Some(BMW_IC_URL);
         let map_options = match command {
             "stopUI" => None,
             "showUI" => {
                 match (nested, top) {
                     (Some(a), Some(b)) if a != b => {
                         let (a, b) = (a.as_str()?, b.as_str()?);
-                        let options = options_for(a)?;
-                        if a.split('?').next() != b.split('?').next() || options_for(b) != Some(options) { return None; }
+                        let options = map_url_options(a)?;
+                        if a.split('?').next() != b.split('?').next() || map_url_options(b) != Some(options) { return None; }
                         Some(options)
                     }
                     _ => match nested.or(top) {
-                        Some(url) => options_for(url.as_str()?),
+                        Some(url) => map_url_options(url.as_str()?),
                         None => None,
                     },
                 }
             }
             _ => return None,
         };
-        Some((id, Self { received_at, map_options, bmw_root }))
-    }
-
-    fn for_profile(mut self, bmw_instrument: bool) -> Self {
-        if self.bmw_root && !bmw_instrument { self.map_options = None; }
-        self
+        Some((id, Self { received_at, map_options }))
     }
 
     fn follows(self, previous: Self) -> bool {
@@ -930,12 +946,12 @@ impl Ingress {
             same_uuid(id, BMW_IC_UUID) || same_uuid(id, BMW_STAGE_UUID) ||
                 matches!(&*self.state.lock(), IngressState::Active { uuids, .. } if uuids.iter().any(|uuid| same_uuid(uuid, id)))
         });
-        if !instrument_target && !matches!(path, Some(MAP_URL | "maps:/car/instrumentcluster")) { return; }
+        if !instrument_target && !matches!(path, Some(MAP_URL | INSTRUMENT_ROOT)) { return; }
         if self.trace_count.fetch_add(1, Ordering::Relaxed) >= 12 { return; }
         let uuid = target.and_then(|id| uuid::Uuid::parse_str(&id).ok());
         let kind = match url.and_then(Value::as_str) {
-            Some(value) if map_url_options(value).is_some() => "instrument_map",
-            _ if path == Some("maps:/car/instrumentcluster") => "instrument_root",
+            Some(value) if map_url_options(value).is_some() =>
+                if path == Some(INSTRUMENT_ROOT) { "instrument_root" } else { "instrument_map" },
             _ if url.is_none() => "absent",
             _ => "unsupported",
         };
@@ -973,7 +989,6 @@ impl Ingress {
             }
             IngressState::Active { uuids, latest, since, request } if received_at >= *since => {
                 if let Some(index) = uuids.iter().position(|uuid| same_uuid(uuid, &id)) {
-                    let selection = selection.for_profile(request.borrow().bmw_instrument);
                     if first_request() && latest[index].is_none_or(|previous| selection.follows(previous)) {
                         latest[index] = Some(selection);
                         if request.send_if_modified(|desired| {
@@ -1009,7 +1024,7 @@ impl Ingress {
             entries.sort_by_key(|(_, selected)| selected.received_at);
             for (id, selection) in entries.iter().filter(|(_, selected)| selected.received_at >= since) {
                 if let Some(index) = uuids.iter().position(|uuid| same_uuid(uuid, id)) {
-                    let selection = selection.for_profile(initial.bmw_instrument);
+                    let selection = *selection;
                     if latest[index].is_none_or(|previous| selection.follows(previous)) {
                         latest[index] = Some(selection);
                         selection.apply_to_display(index, &mut initial);
@@ -1113,6 +1128,8 @@ impl Commands {
             "ambiguous_instrument_display"
         } else if initial_map.is_some() {
             "initial_map_selected"
+        } else if displays[0].initial_other_content {
+            "initial_non_map_or_ambiguous"
         } else if !suggestion_url {
             "no_suggestion_url"
         } else {
@@ -1124,7 +1141,6 @@ impl Commands {
         if !displays.is_empty() {
             // A BMW IC can stop before its first showUI, even when /info also lists Stage.
             let rx = ingress.attach_displays(displays.iter().map(|d| d.uuid.clone()).collect(), since, Request {
-                bmw_instrument: matches!(displays.as_slice(), [display] if display.bmw_instrument),
                 display_index: (initial_display.is_some() || single_bmw_ic).then_some(0),
                 suggestion_index: displays.iter().position(|display| !display.suggest_urls.is_empty()),
                 grant: initial_map.map(|_| Arc::new(AtomicBool::new(true))),
@@ -2048,6 +2064,7 @@ async fn suggest_ui(session: &ScreenSession, urls: &[String], check: crate::rtsp
     match session.control.post_map_suggestion(&body, &track_write).await {
         Ok(None) => (false, None),
         Ok(Some(cseq)) => {
+            let urls: Vec<_> = urls.iter().map(|url| diagnostic_map_url(url)).collect();
             crate::emit_log(&format!("CLUSTER: map suggestion written RTSP#{} CSeq={cseq} urls={urls:?}; waiting for receiver showUI",
                 session.control.trace_id()));
             (true, Some(cseq))
@@ -2433,8 +2450,11 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
                         result => result.map_err(|error| error.to_string())?,
                     };
                     if retirement.wrote_idr {
+                        let completed_at = Instant::now();
+                        #[cfg(test)]
+                        let _ = rx.borrow().probe_written_at.set(completed_at);
                         written_probe = Some(WrittenProbeFrame { guidance: sample.map.guidance, scene: sample.map.scene,
-                            sampled_at: sample.sampled_at, completed_at: Instant::now(), presentation: sample.presentation });
+                            completed_at, presentation: sample.presentation });
                         crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} showUI wait expired; first config and IDR written connection={conn} card={bound_card} bytes={}", sample.frame.len()));
                         break;
                     }
@@ -2478,7 +2498,7 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
     // The control reader can register showUI just after the socket completes the
     // probe write. Coalesce that handoff without delaying either path.
     let overlap = written_probe.filter(|frame|
-        request.grant_since.is_some_and(|at| at <= frame.completed_at + PROBE_HANDOFF_GRACE));
+        probe_handoff(frame.completed_at, request.grant_since));
     let delayed_first_deadline = ack_window(&request);
     let mut allocation = retired.take().map(|probe| probe.stream);
     let original_first_deadline = request.first_idr_deadline(display);
@@ -2516,11 +2536,14 @@ impl ProbeSample {
     }
 }
 
+fn probe_handoff(completed_at: Instant, grant_since: Option<Instant>) -> bool {
+    grant_since.is_some_and(|at| at <= completed_at + PROBE_HANDOFF_GRACE)
+}
+
 #[derive(Clone, Copy)]
 struct WrittenProbeFrame {
     guidance: u64,
     scene: u64,
-    sampled_at: Instant,
     completed_at: Instant,
     presentation: Presentation,
 }
@@ -2748,6 +2771,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
         let mut idr_attempts = 0;
         let mut idr_revision = None;
         let mut last_written_options = None;
+        let mut adopted_probe_view = None;
         let mut last_written_scene = None;
         let mut rebind = MapRebindWait::default();
         let write_limit = Duration::from_millis(750);
@@ -2760,14 +2784,13 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 if selected(&current) &&
                     current.presentation(display) == frame.presentation &&
                     // The probe was freshness-checked at first write. A slow TCP
-                    // drain does not invalidate the IDR just delivered to IDC23.
+                    // drain does not invalidate the IDR just delivered to the instrument.
                     current.keyframe == keyframe_baseline &&
-                    (if display.bmw_instrument && !same_uuid(&display.uuid, BMW_IC_UUID) {
-                        frame.completed_at
-                    } else { frame.sampled_at }).elapsed() < Duration::from_secs(1) &&
+                    frame.completed_at.elapsed() < Duration::from_secs(1) &&
                     map.ready_round() == Some(round) && (map.guidance, map.scene) == (frame.guidance, frame.scene) &&
                     source_card.as_ref().is_some_and(|card| card.load(Ordering::Acquire) == map.card) && encoder.is_current() {
                     first_written = true;
+                    adopted_probe_view = Some(frame.presentation);
                     last_written_options = Some(current.options_revision);
                     last_written_scene = Some(frame.scene);
                     first_idr_written.store(true, Ordering::Release);
@@ -2926,7 +2949,11 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 let source = encoder.clone();
                 let sampled_at = Instant::now();
                 // A replacement cannot depend on an access unit that never reached the decoder.
-                needs_idr |= !first_written || sample.is_some() || scene_changed || last_written_options != Some(options_revision);
+                // A second showUI may supply ETA/compass options after probe adoption
+                // but before the first live frame. The decoder still has the same reference.
+                let view_changed = last_written_options != Some(options_revision) &&
+                    adopted_probe_view != Some(presentation);
+                needs_idr |= !first_written || sample.is_some() || scene_changed || view_changed;
                 let sync = needs_idr || next_key != written_keyframe;
                 let drawing = tokio::task::spawn_blocking(move || {
                     if !source.set_presentation(presentation) { return None; }
@@ -3064,6 +3091,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
             capture_failed_since = None;
             blank_written = false;
             idr_attempts = 0;
+            adopted_probe_view = None;
             last_written_options = Some(frame.options_revision);
             last_written_scene = Some(scene);
             wait_for_next_map_frame(&mut keyframe_requests, selected, (frame.options_revision, frame.guidance), round, written_keyframe,
@@ -3171,7 +3199,7 @@ mod tests {
             assert_eq!(chosen.len(),1);
             assert!(chosen[0].bmw_instrument && chosen[0].initial_map.is_none());
             assert_eq!(chosen[0].uuid,AUX);
-            assert_eq!(chosen[0].suggest_urls,[BMW_IC_URL,MAP_URL]);
+            assert_eq!(chosen[0].suggest_urls,[INSTRUMENT_ROOT,MAP_URL]);
             assert_eq!(chosen[0].background,[0,0,1792,718].map(|v| v*scale as i32));
             assert_eq!(chosen[0].safe,[650,150,492,420].map(|v| v*scale as i32));
             assert!(resolve(model,other.clone(),Some(Value::array(vec![])))[0].suggest_urls.is_empty());
@@ -3185,9 +3213,6 @@ mod tests {
             assert_eq!(wrong_size.len(),2);
             assert!(wrong_size.iter().all(|d| d.suggest_urls.is_empty()));
         }
-        let (_, early) = Selection::parse("showUI",&command(AUX,BMW_IC_URL),Instant::now()).unwrap();
-        assert_eq!(early.for_profile(true).map_options,Some(0));
-        assert_eq!(early.for_profile(false).map_options,None);
     }
 
     fn aux() -> Display { declared(vec![display(111,AUX),display(110,MAIN)]).unwrap() }
@@ -3288,7 +3313,7 @@ mod tests {
         let accepted = Value::dict(vec![("enabledFeatures",Value::array(vec![Value::str("altScreen")]))]);
         let resolved = Offer::AwaitingDisplays.resolve(&info, &accepted).unwrap();
         assert!(resolved[0].bmw_instrument);
-        assert_eq!(resolved[0].suggest_urls, vec![BMW_IC_URL, MAP_URL]);
+        assert_eq!(resolved[0].suggest_urls, vec![INSTRUMENT_ROOT, MAP_URL]);
     }
 
     #[test]
@@ -3470,7 +3495,11 @@ mod tests {
         use crate::screen_resource::tests::Fixture;
         for (url, accepted, available, expected) in [
             (None, true, true, Some(false)),
-            (Some("maps:/car/instrumentcluster/map?x=1"), true, true, Some(false)),
+            (Some("maps:/car/instrumentcluster/map?x=1"), true, true, Some(true)),
+            (Some(INSTRUMENT_ROOT), true, true, Some(true)),
+            (Some(INSTRUMENT_ROOT), false, true, None),
+            (Some("maps:/car/instrumentcluster?mapsPresentation=instructioncard"), true, true, Some(false)),
+            (Some("maps:/car/instrumentcluster/instructioncard?showETA=yes"), true, true, Some(false)),
             (Some(BMW_MAP_URL), true, true, Some(true)),
             (Some(MAP_URL), false, true, None),
             (Some(MAP_URL), true, false, None),
@@ -3599,7 +3628,7 @@ mod tests {
         let summary = bmw_initial_urls(&info(vec![panel(BMW_IC_UUID, vec![])]));
         assert!(summary.contains("IC.initialURL=absent"));
         assert!(summary.contains("Stage.initialURL=display_absent"));
-        let summary = bmw_initial_urls(&info(vec![panel(BMW_IC_UUID, vec![BMW_IC_URL, MAP_URL])]));
+        let summary = bmw_initial_urls(&info(vec![panel(BMW_IC_UUID, vec![INSTRUMENT_ROOT, MAP_URL])]));
         assert!(summary.contains("IC.initialURL=duplicate_field"));
     }
 
@@ -3758,7 +3787,7 @@ mod tests {
             let ingress = f.session.control.cluster_ingress();
             ingress.configure_views(f.session.control.cluster_display.get().unwrap());
             if phase == Show::BeforeAttach {
-                ingress.queue("showUI",&command(AUX,BMW_IC_URL),Instant::now(),|| true);
+                ingress.queue("showUI",&command(AUX,INSTRUMENT_ROOT),Instant::now(),|| true);
                 ingress.queue("showUI",&command(STAGE,MAP_URL),Instant::now(),|| true);
             }
             let mut workers = Vec::new();
@@ -3783,7 +3812,7 @@ mod tests {
             assert_eq!(stream.get("uuid").and_then(Value::as_str),Some(AUX));
             let conn = stream.get("streamConnectionID").and_then(Value::as_int).unwrap();
             let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            if phase == Show::DuringSetup { assert!(commands.handle("showUI",&command(AUX,BMW_IC_URL))); }
+            if phase == Show::DuringSetup { assert!(commands.handle("showUI",&command(AUX,INSTRUMENT_ROOT))); }
             reply(&mut f.car,&setup,200,&instrument_allocation(AUX,conn,&video)).await;
             let (mut socket,_) = timeout(limit,video.accept()).await.unwrap().unwrap();
             let key = airplay::stream_key(f.session.shared.as_ref().unwrap(),conn as u64);
@@ -3791,8 +3820,8 @@ mod tests {
                 let mut header = [0;128];
                 timeout(limit,socket.read_exact(&mut header)).await.unwrap().unwrap();
                 if phase == Show::DuringProbeWrite && index == 0 {
-                    assert!(commands.handle("showUI",&command(AUX,BMW_IC_URL)));
-                    assert!(commands.handle("showUI",&command(AUX,BMW_IC_URL)));
+                    assert!(commands.handle("showUI",&command(AUX,INSTRUMENT_ROOT)));
+                    assert!(commands.handle("showUI",&command(AUX,INSTRUMENT_ROOT)));
                 }
                 assert_eq!(header[4],opcode);
                 let mut data = vec![0;u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
@@ -3809,6 +3838,34 @@ mod tests {
             reply(&mut f.car,&teardown,200,&[]).await;
             drop(commands);
             timeout(limit,workers.pop().unwrap()).await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_instruction_card_does_not_probe_even_with_an_advertised_map() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, time::timeout};
+        for url in ["maps:/car/instrumentcluster/instructioncard",
+                    "maps:/car/instrumentcluster/map?mapsPresentation=instructioncard"] {
+            let mut info = startup_info(Some(url));
+            let Value::Dict(fields) = &mut info else { unreachable!() };
+            fields.push((Value::str("altScreenSuggestUIURLs"), Value::array(vec![Value::str(INSTRUMENT_ROOT)])));
+            let (mut f, info, _main, _peer) = fixture_with_info(info, MAIN, Offer::AwaitingDisplays).await;
+            f.session.params.pipeline.lock().control_ready = true;
+            let mut workers = Vec::new();
+            let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers,
+                |_| true, |_, _, _| Some(FixtureMap), ready_map);
+            let hint = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
+            assert_eq!(bplist::parse(&hint.body).unwrap().get("type").and_then(Value::as_str), Some("suggestUI"));
+            reply(&mut f.car, &hint, 200, &[]).await;
+            assert!(timeout(Duration::from_millis(500), f.car.read_u8()).await.is_err(),
+                "a suggestion alone cannot replace the selected card");
+            assert!(commands.handle("showUI", &command(AUX, INSTRUMENT_ROOT)));
+            let setup = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
+            assert!(setup.first_line.starts_with("SETUP "));
+            reply(&mut f.car, &setup, 400, &[]).await;
+            drop(commands);
+            workers.pop().unwrap().await.unwrap();
         }
     }
 
@@ -3872,6 +3929,7 @@ mod tests {
     #[tokio::test]
     async fn instrument_probe_updates_show_overlays_without_a_second_initial_idr() {
         exercise_instrument_probe(ProbeExit::BoundaryShowOptions).await;
+        exercise_instrument_probe(ProbeExit::BoundaryFollowupOptions).await;
     }
 
     #[tokio::test]
@@ -4099,7 +4157,6 @@ mod tests {
         assert!(probe.first_line.starts_with("SETUP "));
         assert!(in_use.load(Ordering::Acquire));
         selection.send_modify(|request| {
-            request.bmw_instrument = true;
             request.display_index = Some(0);
             request.grant = Some(Arc::new(AtomicBool::new(true)));
             request.grant_since = Some(Instant::now());
@@ -4176,7 +4233,6 @@ mod tests {
         let probe = read(&mut f.car).await;
         assert!(probe.first_line.starts_with("SETUP "));
         selection.send_modify(|request| {
-            request.bmw_instrument = true;
             request.display_index = Some(0);
             request.grant = Some(Arc::new(AtomicBool::new(true)));
             request.grant_since = Some(Instant::now() - if expired_show { BMW_FIRST_IDR_WINDOW } else { Duration::ZERO });
@@ -4235,7 +4291,6 @@ mod tests {
             while !SAMPLING.load(Ordering::Acquire) { tokio::task::yield_now().await; }
         }).await.unwrap();
         selection.send_modify(|request| {
-            request.bmw_instrument = true;
             request.display_index = Some(0);
             request.grant = Some(Arc::new(AtomicBool::new(true)));
             request.grant_since = Some(Instant::now() - Duration::from_millis(2_950));
@@ -4341,7 +4396,7 @@ mod tests {
     enum ProbeExit {
         NoShow, Stop, CardChanged, Reselected, Disconnect, DeclaredCanvas, Refresh, EarlyShowRefresh,
         EarlyShowRebindBeforeReply, EarlyShowRebindDuringConnect,
-        PromptShow, PromptStop, PromptDisconnect, BoundaryShow, BoundaryShowOptions, BoundaryAfterWrite, ShowDuringProbeSetup,
+        PromptShow, PromptStop, PromptDisconnect, BoundaryShow, BoundaryShowOptions, BoundaryFollowupOptions, BoundaryAfterWrite, ShowDuringProbeSetup,
         LateReplyAfterEarlyShow, StopDuringLateProbeSetup, FailedSocketAfterLateProbeSetup,
     }
 
@@ -4437,7 +4492,8 @@ mod tests {
         let prompt_stop = exit == ProbeExit::PromptStop;
         let new_overlays = exit == ProbeExit::BoundaryShowOptions;
         let show_after_write = exit == ProbeExit::BoundaryAfterWrite;
-        let boundary = exit == ProbeExit::BoundaryShow || new_overlays || show_after_write;
+        let followup = exit == ProbeExit::BoundaryFollowupOptions;
+        let boundary = exit == ProbeExit::BoundaryShow || new_overlays || show_after_write || followup;
         let continued = matches!(exit, ProbeExit::Stop | ProbeExit::Disconnect | ProbeExit::DeclaredCanvas | ProbeExit::Refresh);
         let replace_map = exit == ProbeExit::CardChanged;
         let (mut f, _, _main, _peer) = fixture_with_live_main_display(true, BMW_IC_UUID, Offer::BmwInstrument).await;
@@ -4575,9 +4631,8 @@ mod tests {
         } else { |_: &Display, _, _| Some(ProbeMap { declared: false, bound_card: None, boundary: false }) };
         if early_formal_show {
             selection.send_modify(|request| {
-                request.bmw_instrument = true;
                 request.display_index = Some(0);
-                assert!(Selection { received_at: Instant::now(), map_options: Some(0), bmw_root: false }.apply(request));
+                assert!(Selection { received_at: Instant::now(), map_options: Some(0) }.apply(request));
             });
         }
         let worker = tokio::spawn(run(displays, f.session.clone(), rx, open, map_status, None, true));
@@ -4682,17 +4737,15 @@ mod tests {
         }
         if prompt_show || prompt_stop {
             selection.send_modify(|request| {
-                request.bmw_instrument = true;
                 request.display_index = Some(0);
-                assert!(Selection { received_at: Instant::now(), map_options: prompt_show.then_some(0), bmw_root: false }.apply(request));
+                assert!(Selection { received_at: Instant::now(), map_options: prompt_show.then_some(0) }.apply(request));
             });
         }
-        let select_at_boundary = || {
+        let select_at_boundary = |received_at| {
             selection.send_modify(|request| {
-                request.bmw_instrument = true;
                 request.display_index = Some(0);
                 let options = if new_overlays { map_url_options(BMW_MAP_URL).unwrap() } else { 0 };
-                assert!(Selection { received_at: Instant::now(), map_options: Some(options), bmw_root: false }.apply(request));
+                assert!(Selection { received_at, map_options: Some(options) }.apply(request));
             });
         };
         let key = airplay::stream_key(f.session.shared.as_ref().unwrap(), connection as u64);
@@ -4703,12 +4756,19 @@ mod tests {
             let mut body = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
             if boundary && opcode == 0 {
                 assert!(body.len() > 256 * 1024, "hold the probe IDR in flight with TCP backpressure");
-                if !show_after_write { select_at_boundary(); }
+                if !show_after_write { select_at_boundary(Instant::now()); }
             }
             timeout(Duration::from_secs(2), socket.read_exact(&mut body)).await.unwrap().unwrap();
             if show_after_write && opcode == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                select_at_boundary();
+                // Model the control reader timestamp relative to the actual write,
+                // independently of test-runner scheduling and TCP receive latency.
+                let written = timeout(Duration::from_secs(2), async {
+                    loop {
+                        if let Some(&at) = selection.borrow().probe_written_at.get() { break at; }
+                        tokio::task::yield_now().await;
+                    }
+                }).await.unwrap();
+                select_at_boundary(written + PROBE_HANDOFF_GRACE);
             }
             if (declared || refresh) && opcode == 1 {
                 let w = f32::from_le_bytes(header[16..20].try_into().unwrap());
@@ -4728,11 +4788,25 @@ mod tests {
         if show_during_probe_setup {
             assert!(selection.borrow().first_idr_written.load(Ordering::Acquire));
             assert!(timeout(Duration::from_millis(100), f.car.read_u8()).await.is_err());
-        } else if !early_show && !new_overlays {
+        } else if !early_show && !boundary {
             // A live 5 fps IC can legitimately deliver its next frame after 200 ms.
             // Before showUI, the probe must still be the only frame.
-            let quiet_ms = if boundary || prompt_show { 100 } else { 250 };
+            let quiet_ms = if prompt_show { 100 } else { 250 };
             assert!(timeout(Duration::from_millis(quiet_ms), socket.read_u8()).await.is_err());
+        }
+        if followup {
+            timeout(Duration::from_secs(2), async {
+                while !selection.borrow().first_idr_written.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            selection.send_modify(|request| {
+                let options = map_url_options(BMW_MAP_URL);
+                let show = Selection { received_at: Instant::now(), map_options: options };
+                assert!(show.apply(request));
+                let repeat = Selection { received_at: show.received_at + Duration::from_micros(1), ..show };
+                assert!(!repeat.apply(request));
+            });
         }
         if boundary {
             let mut header = [0; 128];
@@ -4748,13 +4822,12 @@ mod tests {
         if !early_show && !prompt_show && !prompt_stop && !boundary && exit != ProbeExit::NoShow {
             if replace_map { REPLACED.store(true, Ordering::Release); }
             selection.send_modify(|request| {
-                request.bmw_instrument = true;
                 request.display_index = Some(0);
                 let now = Instant::now();
                 if exit == ProbeExit::Reselected {
-                    assert!(Selection { received_at: now, map_options: None, bmw_root: false }.apply(request));
+                    assert!(Selection { received_at: now, map_options: None }.apply(request));
                 }
-                assert!(Selection { received_at: now + Duration::from_micros(1), map_options: Some(0), bmw_root: false }.apply(request));
+                assert!(Selection { received_at: now + Duration::from_micros(1), map_options: Some(0) }.apply(request));
             });
         }
         if continued {
@@ -4836,12 +4909,12 @@ mod tests {
                 return;
             }
             selection.send_modify(|request| {
-                assert!(Selection { received_at: Instant::now(), map_options: None, bmw_root: false }.apply(request));
+                assert!(Selection { received_at: Instant::now(), map_options: None }.apply(request));
             });
         }
         if prompt_show || boundary {
             selection.send_modify(|request| {
-                assert!(Selection { received_at: Instant::now(), map_options: None, bmw_root: false }.apply(request));
+                assert!(Selection { received_at: Instant::now(), map_options: None }.apply(request));
             });
         }
         let teardown = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
@@ -5219,14 +5292,81 @@ mod tests {
     }
 
     #[test]
-    fn a_root_show_requires_the_negotiated_bmw_instrument_and_valid_options() {
+    fn display_options_reject_invalid_known_flags_and_non_map_content() {
+        for query in ["showETA=maybe", "showCompass=no&showCompass=yes", "showETA=0&showETA=yes",
+                      "mapsPresentation=instructionCard", "mapsPresentation=map&mapsPresentation=instructioncard",
+                      "mapsPresentation=unknown", "mapsPresentation=instructioncard&vendor=a", "showCompass",
+                      "showSpeedLimit=yes&showSpeedLimit=no", "showETA=yes&"] {
+            let url = format!("{MAP_URL}?{query}");
+            assert_eq!(map_url_options(&url), None, "{url}");
+            assert_eq!(Selection::parse("showUI", &command(AUX, &url), Instant::now()).unwrap().1.map_options, None);
+        }
+    }
+
+    #[test]
+    fn instrument_urls_share_display_options_without_granting_card_content() {
+        for base in [INSTRUMENT_ROOT, MAP_URL] {
+            for (query, flags) in [
+                ("showETA=no&maneuverLayout=topAligned&showSpeedLimit=no", 12),
+                ("showCompass=1&showETA=YES&showSpeedLimit=0&vendor=next", 11),
+                ("showCompass=0&showETA=0&showSpeedLimit=1", 4),
+                ("showCompass=user&showETA=user&showSpeedLimit=user", 3),
+                ("mapsPresentation=anyContent&maneuverLayout=leftAligned", 0),
+                ("mapsPresentation=map&custom=1&custom=2", 0),
+            ] {
+                let url = format!("{base}?{query}");
+                assert_eq!(map_url_options(&url), Some(flags), "{url}");
+                let show = Selection::parse("showUI", &command(AUX, &url), Instant::now()).unwrap().1;
+                assert_eq!(show.map_options, Some(flags));
+            }
+        }
+        let now = Instant::now();
+        let (commands, rx) = test_commands(now);
+        let show = |ms, url| commands.handle_test_at("showUI", &command(AUX, url), now + Duration::from_millis(ms));
+        assert!(show(1, "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=rightAligned"));
+        let grant = rx.borrow().grant.clone().unwrap();
+        assert!(show(2, "maps:/car/instrumentcluster/map?showETA=1&vendor=abc"));
+        assert!(Arc::ptr_eq(&grant, rx.borrow().grant.as_ref().unwrap()));
+        assert_eq!(rx.borrow().options_revision, 0);
+        assert!(show(3, "maps:/car/instrumentcluster?mapsPresentation=instructionCard"));
+        assert!(!grant.load(Ordering::Acquire));
+        assert!(show(4, "maps:/car/instrumentcluster/instructioncard?mapsPresentation=map"));
+        assert!(!rx.borrow().has_live_grant());
+    }
+
+    #[test]
+    fn instrument_urls_ignore_extensions_without_logging_them_or_suggesting_cards() {
+        let mut info = startup_info(None);
+        let Value::Dict(fields) = &mut info else { unreachable!() };
+        let root = "maps:/car/instrumentcluster?maneuverLayout=topAligned&private=secret";
+        fields.push((Value::str("altScreenSuggestUIURLs"), Value::array(vec![
+            Value::str("maps:/car/instrumentcluster?mapsPresentation=instructioncard"),
+            Value::str("maps:/car/instrumentcluster/instructioncard"), Value::str(root),
+        ])));
+        assert_eq!(Display::declared(&info).unwrap().suggest_urls, [root]);
+        assert!(!bmw_suggestion_list(&info).contains("secret"));
+    }
+
+    #[test]
+    fn probe_grace_includes_the_exact_boundary_only() {
+        let written = Instant::now();
+        let edge = written + PROBE_HANDOFF_GRACE;
+        assert!(probe_handoff(written, Some(written)));
+        assert!(probe_handoff(written, Some(edge)));
+        assert!(!probe_handoff(written, Some(edge + Duration::from_nanos(1))));
+        assert!(!probe_handoff(written, None));
+    }
+
+    #[test]
+    fn early_root_show_requires_the_negotiated_uuid_and_valid_options() {
         for bmw in [false, true] {
             let ingress = Ingress::default();
             let now = Instant::now();
-            ingress.queue("showUI", &command(BMW_IC_UUID, BMW_IC_URL), now, || true);
-            let requests = ingress.attach(BMW_IC_UUID.into(), now, Request { bmw_instrument: bmw, ..Default::default() });
-            assert_eq!(requests.borrow().has_live_grant(), bmw);
-            ingress.queue("showUI", &command(BMW_IC_UUID, "maps:/car/instrumentcluster?showETA=maybe"),
+            let id = if bmw { BMW_IC_UUID } else { AUX };
+            ingress.queue("showUI", &command(id, INSTRUMENT_ROOT), now, || true);
+            let requests = ingress.attach(id.into(), now, Request::default());
+            assert!(requests.borrow().has_live_grant());
+            ingress.queue("showUI", &command(id, "maps:/car/instrumentcluster?showETA=maybe"),
                 now + Duration::from_millis(1), || true);
             assert!(!requests.borrow().has_live_grant());
         }
@@ -6361,13 +6501,13 @@ mod tests {
     fn unselected_cluster_stop_is_scoped_to_the_suggested_panel() {
         let mut request = Request { suggestion_index: Some(1), ..Default::default() };
         let now = Instant::now();
-        let stop = Selection { received_at: now, map_options: None, bmw_root: false };
+        let stop = Selection { received_at: now, map_options: None };
         assert!(!stop.apply_to_display(0, &mut request));
         assert_eq!(request.selection, 0);
         assert!(stop.apply_to_display(1, &mut request));
         assert_eq!(request.selection, 1);
         assert_eq!(request.display_index, None);
-        let show = Selection { received_at: now + Duration::from_millis(1), map_options: Some(0), bmw_root: false };
+        let show = Selection { received_at: now + Duration::from_millis(1), map_options: Some(0) };
         assert!(show.apply_to_display(1, &mut request));
         assert!(request.has_live_grant());
     }
@@ -6528,6 +6668,8 @@ mod tests {
                 while sent < 128 * 1024 {
                     match socket.write(&[0x55; 4096]) {
                         Ok(n) if n > 0 => sent += n,
+                        // Android may interrupt a blocking send before the buffer fills.
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                         Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
                         result => panic!("unexpected socket preload: {result:?}"),
                     }
@@ -7442,14 +7584,14 @@ mod tests {
         let mut suggestion = SuggestionState::default();
         let mut request = Request::default();
         let now = Instant::now();
-        assert!(Selection { bmw_root: false, received_at: now, map_options: Some(0) }.apply_to_display(0, &mut request));
+        assert!(Selection { received_at: now, map_options: Some(0) }.apply_to_display(0, &mut request));
         suggestion.observe(&request, ready_map(), None);
         let cleanup = Cleanup::new(RetiredStream { connection: 123, late_setup: None,
             recover_after_timeout: false, sender_until_teardown: None }, 0, Some(0), request.show_revision, 1);
-        assert!(Selection { bmw_root: false, received_at: now + Duration::from_millis(1), map_options: Some(1) }.apply_to_display(1, &mut request));
+        assert!(Selection { received_at: now + Duration::from_millis(1), map_options: Some(1) }.apply_to_display(1, &mut request));
         assert!(suggestion.needs_update(&request));
         suggestion.observe(&request, MapStatus { round: 1, ..ready_map() }, Some(&cleanup));
-        assert!(Selection { bmw_root: false, received_at: now + Duration::from_millis(2), map_options: None }.apply(&mut request));
+        assert!(Selection { received_at: now + Duration::from_millis(2), map_options: None }.apply(&mut request));
         suggestion.observe(&request, MapStatus { round: 2, ..ready_map() }, Some(&cleanup));
         assert_eq!(suggestion.suggested_round, Some(1));
     }
@@ -7711,7 +7853,7 @@ mod tests {
         }
         let mut f = Fixture::new(crate::modes::Modes::initial()).await;
         let display = Display { width:64, height:48, safe:[0,0,64,48], background:[0,0,64,48],
-            view_areas:Vec::new(), initial_appearance:(None, None), uuid:AUX.into(), encoder_fps:2, declared_max_fps:None, initial_map:None, suggest_urls:Vec::new(), bmw_instrument:false };
+            view_areas:Vec::new(), initial_appearance:(None, None), uuid:AUX.into(), encoder_fps:2, declared_max_fps:None, initial_map:None, initial_other_content:false, suggest_urls:Vec::new(), bmw_instrument:false };
         let (commands, rx) = test_commands(Instant::now());
         let worker = tokio::spawn(run(vec![display], f.session.clone(), rx, |_, _, _| Some(FixtureMap), ready_map, None, false));
         let request = command(AUX,MAP_URL);
@@ -7767,7 +7909,7 @@ mod tests {
         use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}};
         let sample = SAMPLE;
         let display = Display { width:64, height:48, safe:[0,0,64,48], background:[0,0,64,48],
-            view_areas:Vec::new(), initial_appearance:(None, None), uuid:AUX.into(), encoder_fps:2, declared_max_fps:None, initial_map:None, suggest_urls:Vec::new(), bmw_instrument:false };
+            view_areas:Vec::new(), initial_appearance:(None, None), uuid:AUX.into(), encoder_fps:2, declared_max_fps:None, initial_map:None, initial_other_content:false, suggest_urls:Vec::new(), bmw_instrument:false };
         assert!(first_idr(sample, &display));
         assert!(!first_idr(sample, &aux()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7986,7 +8128,7 @@ mod tests {
             ("showUI", AUX, MAP_URL, true),
             ("showUI", AUX, "maps:/car/instrumentcluster/instructioncard", false),
             ("showUI", AUX, MAP_URL, true),
-            ("showUI", AUX, BMW_IC_URL, false),
+            ("showUI", AUX, INSTRUMENT_ROOT, true),
             ("showUI", AUX, MAP_URL, true),
             ("stopUI", AUX, "", false),
         ].into_iter().enumerate() {
@@ -8002,10 +8144,10 @@ mod tests {
     fn bmw_info_keeps_wire_order_and_known_options_in_diagnostics() {
         let info = Value::dict(vec![("altScreenSuggestUIURLs", Value::array(vec![
             Value::str(BMW_MAP_URL), Value::str("stage:/private?key=secret"),
-            Value::str(BMW_IC_URL), Value::str(BMW_MAP_URL),
+            Value::str(INSTRUMENT_ROOT), Value::str(BMW_MAP_URL),
         ]))]);
         assert_eq!(bmw_suggestion_list(&info),
-            format!("count=4 first=[{BMW_MAP_URL:?}, \"<other_url>\", {BMW_IC_URL:?}, {BMW_MAP_URL:?}]"));
+            format!("count=4 first=[{BMW_MAP_URL:?}, \"<other_url>\", {INSTRUMENT_ROOT:?}, {BMW_MAP_URL:?}]"));
     }
 
     #[test]
@@ -8022,7 +8164,7 @@ mod tests {
         let displays = Offer::BmwInstrument.resolve(&info, &reply).unwrap();
         assert_eq!(displays.len(), 1);
         assert!(same_uuid(&displays[0].uuid, BMW_IC_UUID));
-        assert_eq!(displays[0].suggest_urls, [BMW_IC_URL, MAP_URL]);
+        assert_eq!(displays[0].suggest_urls, [INSTRUMENT_ROOT, MAP_URL]);
         let mut explicit = info.clone();
         let Value::Dict(fields) = &mut explicit else { unreachable!() };
         fields.push((Value::str("altScreenSuggestUIURLs"), Value::array(vec![])));
@@ -8032,8 +8174,8 @@ mod tests {
         assert_eq!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_urls, [MAP_URL]);
         let Value::Dict(fields) = &mut explicit else { unreachable!() };
         fields.last_mut().unwrap().1 = Value::array(vec![Value::str(MAP_URL), Value::str("stage:/"),
-            Value::str(BMW_IC_URL)]);
-        assert_eq!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_urls, [MAP_URL, BMW_IC_URL]);
+            Value::str(INSTRUMENT_ROOT)]);
+        assert_eq!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_urls, [MAP_URL, INSTRUMENT_ROOT]);
         let ingress = Ingress::default();
         let since = Instant::now();
         let rx = ingress.attach_displays(vec![displays[0].uuid.clone()], since, Request::default());

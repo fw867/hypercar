@@ -2,7 +2,7 @@
 
 自绘 UI 优先使用高德 Link 结构化数据，持续导航通知提供有限的兜底。CarWith 和可提供结构化导航消息的系统 CarLife+ 使用本轮 CarLife 通道。车机通过当前 iAP2 会话订阅后接收导航，投屏视频独立工作。
 
-HUD 按车机 iAP2 导航接收消息声明和本轮 `0x5200` 订阅输出，车道等扩展数据另核对对应消息支持。系统 CarLife+ 的路线数据补全不按车型限制。仪表地图按车机 `/info` 的副屏、地图 URL 和会话 `altScreen` 授权协商，实际建流仍需有效的地图选择及可用画面来源；车型档案不屏蔽车机明确声明的副屏。BMW 已声明的 IC UUID 保留固件专用 URL 和恢复时序，未知副屏不会套用固定 UUID。
+HUD 按车机 iAP2 导航接收消息声明和本轮 `0x5200` 订阅输出，车道等扩展数据另核对对应消息支持。系统 CarLife+ 的路线数据补全不按车型限制。仪表地图按车机 `/info` 的副屏、地图 URL 和会话 `altScreen` 授权协商，实际建流仍需有效的地图选择及可用画面来源；车型档案不屏蔽车机明确声明的副屏。BMW 已确认的 IC 保留固件要求的建议地址顺序和恢复时序，未知副屏不会套用固定 UUID。
 
 ## 自绘 UI 与高德 Link
 
@@ -52,7 +52,7 @@ BMW ID8.5 的 CarWith 在最近一次路口匹配后的 30 秒内，允许对已
 
 DiPlay 通过 iAP2 组件 42 订阅导航，可从 `0x5202` 和 `0x5201` 解析出转向和路口距离。Beam Pro 上可以验证这一接收过程，实体 HUD 的显示还取决于车端输出服务。
 
-DiPlay 在认证后的 `/info` 中声明自己的 type 111 副屏 UUID。若该屏的 `initialURL` 已选择 `maps:/car/instrumentcluster/map`，自绘、CarWith 或 Car+ 的高德画面就绪后即可建流，无需等到发起导航。其他页面按车机对该 UUID 的 `showUI` 或 `stopUI` 处理。
+DiPlay 在认证后的 `/info` 中声明自己的 type 111 副屏 UUID。若该屏的 `initialURL` 已选择 `maps:/car/instrumentcluster` 或 `maps:/car/instrumentcluster/map`，自绘、CarWith 或 Car+ 的高德画面就绪后即可建流，无需等到发起导航。其他页面按车机对该 UUID 的 `showUI` 或 `stopUI` 处理。
 
 在画面来源下选择「仪表地图」。CarWith / Car+ 沿用原来的默认开启行为，系统 CarLife+ 单独保存选择，默认关闭。连接前需启动 Shizuku 并授权 HyperCar，授权暂时失效时显示关闭，保留已保存的选择。连接期间不能修改。关闭仅停止副屏地图协商和取图，主屏、结构化导航和 HUD 独立工作。
 
@@ -61,6 +61,10 @@ DiPlay 在认证后的 `/info` 中声明自己的 type 111 副屏 UUID。若该�
 OPPO / 真我 Car+ 的仪表地图需要在连接前授权 Shizuku。`com.oplus.ocar` 直接创建的虚拟屏与系统或高德代建的虚拟屏均须通过包名、UID 和宿主校验。所有候选副屏上只允许一个可见的高德 `UcarMapActivity`，代建屏还需确认同屏有可见的 Car+ 窗口。取图前后核对显示屏和窗口令牌，只读取高德独占 UID 的图层，拒绝主屏、物理屏和身份不明的窗口。Car+ 按地图中心取图。取图失败时 `CARWITH-MAP` 每 30 秒最多记录一次等待原因、至多六个副屏的编号、归属类别、UID 类别、类型和尺寸，不记录原始屏幕名称或窗口内容。无可用画面时仍可独立发送结构化导航。
 
 排查时先看 `CLUSTER: /info` 中的 `type111_ids` 和 `peer_enabled`。若车机已提供并允许副屏，再看 `CARWITH-MAP` 中的 `provider` 和画面尺寸。等待期间的 `no_virtual_display` 表示未发现符合条件的虚拟屏，`unverified_owner` 表示无法确认独立归属，`no_unique_amap_window` 表示没有唯一可用的高德窗口。
+
+仪表根地址和 `/map` 适用于所有已协商的仪表。普通车机优先声明 `/map`，宝马 IC 保留原有建议顺序。显示参数 `showCompass`、`showETA` 和 `showSpeedLimit` 可用 `yes/no`、`1/0` 或 `user`，目前 `user` 按允许显示处理。忽略不支持的布局提示和厂商扩展，不将扩展值写入仪表 URL 诊断。已知开关值无效或重复时不授予地图。
+
+`/instructioncard` 和 `mapsPresentation=instructioncard` 只选择转向卡片。若初始页面已选非地图内容，即使车机同时声明支持地图，也要等该屏的地图 `showUI` 才能启动地图流。此选择不改变 iAP2 HUD 订阅。
 
 `type 111` 共用首帧流程。协商 `altScreen`、唯一确认仪表目标且本轮已发出地图建议时，App 可以先申请流，在有效的 `SETUP 200` 后等待 `showUI`。500 毫秒后仍未收到才发送探针首帧。提前获得选屏授权时直接发送正式地图，探针后收到 `showUI` 时沿用已分配的流和编码器。车机通过 `stopUI` 结束仪表显示。
 

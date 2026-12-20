@@ -7,6 +7,107 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWithEntryGateTest {
+    @Test fun managerRechecksAfterResolutionAndNeverRetriesTheSameAttempt() {
+        val gate = CarWithEntryGate {}
+        var submitted = 0
+        var refused = true
+        val launch: () -> Unit = { submitted++ }
+        gate.begin(1, systemCarLife = true)
+        gate.noteSystemVideo(1, 100)
+        gate.retire(1)
+        gate.begin(2, systemCarLife = true)
+        gate.configureHonor(2, false)
+        assertTrue(gate.systemReconnect(2, 300))
+        assertFalse(gate.retrySystemManager(2, { refused }) {
+            refused = false
+            launch
+        })
+        gate.noteSystemVideo(2, 400)
+        assertTrue(gate.retrySystemManager(2, { gate.systemReconnect(2, 8500) }) { launch })
+        gate.noteSystemVideo(2, 9000)
+        assertFalse(gate.retrySystemManager(2, { true }) { error("already launched") })
+        assertEquals(1, submitted)
+        gate.begin(3, systemCarLife = true)
+        assertFalse(gate.retrySystemManager(3, { refused }) { error("listener back") })
+        refused = true
+        assertFalse(gate.retrySystemManager(3, { refused }) {
+            gate.retire(3)
+            gate.begin(4, systemCarLife = true)
+            launch
+        })
+        assertFalse(gate.retrySystemManager(3, { refused }) { error("old ticket") })
+        assertTrue(gate.retrySystemManager(4, { refused }) { launch })
+        assertFalse(gate.retrySystemManager(4, { refused }) { error("duplicate") })
+        assertEquals(2, submitted)
+        assertTrue(MediaDiagnosticLog.queuesNativeLine("CARLIFE-VOICE: attempt=3"))
+    }
+
+    @Test fun systemReconnectOnlySelectsAnUnambiguousDedicatedConnectionPage() {
+        val samsung = systemCarLifeManagerRoute { it.packageName == "com.samsung.android.carlink" }
+        assertEquals("com.samsung.android.carlink.setting.activity.carlife.CarLifeConnectCarActivity", samsung?.activityName)
+        assertEquals(honorCarLifePage, systemCarLifeManagerRoute { it.packageName == "com.hihonor.auto" })
+        val vivo = systemCarLifeManagerRoute { it.packageName == "com.vivo.carlauncher" }
+        assertEquals("vivo.carlauncher.intent.action.CARLIFE_WLAN", vivo?.action)
+        assertNull(systemCarLifeManagerRoute { it.packageName == HonorCarLifeShortcut.BAIDU })
+        assertNull(systemCarLifeManagerRoute { it.uri != null })
+        assertNull(systemCarLifeManagerRoute { true })
+        assertNull(systemCarLifeManagerRoute { false })
+    }
+
+    @Test fun switchingToCarWithForgetsRecentSystemVideo() {
+        val gate = CarWithEntryGate {}
+        gate.begin(1, systemCarLife = true)
+        gate.noteSystemVideo(1, 100)
+        gate.begin(2, CarWithSourceProvider.Xiaomi)
+        gate.noteSystemVideo(2, 200)
+        assertFalse(gate.systemReconnect(2, 201))
+        assertFalse(gate.retrySystemManager(2, { true }) { error("CarWith uses its existing launcher") })
+        gate.begin(3, systemCarLife = true)
+        assertFalse(gate.systemReconnect(3, 300))
+    }
+
+    @Test fun honorRecoveryRequiresRecentVideoAndRetiresTheOldObserver() {
+        val gate = CarWithEntryGate {}
+        val first = kotlinx.coroutines.Job()
+        val second = kotlinx.coroutines.Job()
+        gate.begin(1, systemCarLife = true)
+        gate.configureHonor(1, true)
+        assertFalse(gate.systemReconnect(1, 10))
+        gate.monitorHonor(1) { first }
+        gate.monitorHonor(1) { error("duplicate observer") }
+        gate.noteSystemVideo(1, 100)
+        gate.retire(1)
+        assertTrue(first.isCancelled)
+        gate.begin(2, systemCarLife = true)
+        gate.configureHonor(2, true)
+        gate.monitorHonor(2) { second }
+        gate.retire(1)
+        gate.noteSystemVideo(1, 1000)
+        assertFalse(second.isCancelled)
+        assertFalse(gate.systemReconnect(1, 200))
+        assertTrue(gate.systemReconnect(2, 120100))
+        assertFalse(gate.systemReconnect(2, 120101))
+        gate.begin(3)
+        assertTrue(second.isCancelled)
+        gate.configureHonor(3, false)
+        gate.monitorHonor(3) { error("another profile") }
+        assertFalse(gate.systemReconnect(3, 300))
+    }
+
+    @Test fun recordingTimelineDistinguishesDeviceChangesFromSilenceAndUnknownOwners() {
+        val t = VoiceInputTimeline(20)
+        assertTrue(t.inputs(0, emptyList())!!.contains("recording=snapshot"))
+        val start = t.inputs(3, listOf("builtInMic", "unknown"))!!
+        assertTrue(start.contains("bootMs=3 recording=start") && start.contains("owner=unknown"))
+        assertNull(t.inputs(4, listOf("unknown", "builtInMic")))
+        assertTrue(t.inputs(5, listOf("btSco"))!!.contains("recording=change"))
+        assertTrue(t.assistantUsage(6, true)!!.contains("mediaContent=unknown"))
+        assertNull(t.assistantUsage(7, true))
+        assertTrue(t.assistantUsage(8, false)!!.contains("androidAssistantUsage=false"))
+        assertTrue(t.inputs(9, emptyList())!!.contains("recording=stop"))
+        assertTrue(VoiceInputTimeline(21).inputs(10, emptyList())!!.contains("attempt=21"))
+    }
+
     @Test fun instrumentMapIsBoundToTheAuthorizedAttemptAndNotItsSuccessor() {
         val gate = CarWithEntryGate {}
         val owner = "com.baidu.carlife.vivo"

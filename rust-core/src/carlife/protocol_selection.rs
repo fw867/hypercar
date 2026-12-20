@@ -93,7 +93,10 @@ impl Selection {
     }
 
     pub(super) fn reconnect_delay(&self) -> Duration {
-        let normal = Duration::from_secs(1);
+        self.listener_retry_delay(Duration::from_secs(1))
+    }
+
+    pub(super) fn listener_retry_delay(&self, normal: Duration) -> Duration {
         match self.stage {
             ProbeStage::Plain32Backoff { until, .. } => {
                 until.saturating_duration_since(Instant::now()).max(normal)

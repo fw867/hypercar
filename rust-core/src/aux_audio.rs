@@ -12,6 +12,7 @@ use crate::pipeline::PendingAacReplacement;
 use crate::shutdown::EngineShutdown;
 pub(crate) mod duplex;
 pub(crate) mod ringtone;
+mod ccnc;
 
 #[derive(Clone, Copy)]
 pub(crate) enum RealtimeReplacement {
@@ -26,6 +27,7 @@ pub enum MainCommand {
         hold_mixed_voice: bool,
     },
     Install(Option<AudioOut>),
+    InstallCcnc(ccnc::Install),
     ObserveNavigationTeardown(NavigationTeardown),
     RetireRejectedRealtime {
         target: ClockTarget,
@@ -207,7 +209,7 @@ impl Input {
             };
         let active = |lane: &Pending| lane.format.is_some() && (!lane.ended || !lane.samples.is_empty());
         // INIT followed only by zero fill has no pending prompt or overlay.
-        let awaiting_sound = self.retain_navigation && self.route(Kind::Navigation, &navigation) == Route::Independent
+        let awaiting_sound = (self.retain_navigation || self.box_navigation) && self.route(Kind::Navigation, &navigation) == Route::Independent
             && navigation.samples.is_empty() && navigation.last_navigation_signal.is_none();
         let input_active = active(&speech) || active(&navigation) && !idle_navigation && !awaiting_sound;
         if input_active || allocated[index(Kind::Speech)].load(Ordering::Acquire)
@@ -318,7 +320,7 @@ impl Input {
             remain.push(data,rate,channels,48000,samples);
             let overflow=samples.len().saturating_sub(cap);
             if overflow>0 {
-                if retained_navigation && !navigation_signal { samples.truncate(cap); }
+                if (retained_navigation || box_navigation_gate) && !navigation_signal { samples.truncate(cap); }
                 else if retained_navigation { trim_navigation_queue(samples, cap); }
                 else { samples.drain(..overflow); }
             }
@@ -581,6 +583,7 @@ struct MainAudioTransition {
 #[derive(Default)]
 struct Stop {
     requested:AtomicBool,
+    ccnc_pending_setup: AtomicU8,
     wake:Notify,
     call_media_restore: Notify,
     // R14G17 type100/102 SETUP and TEARDOWN share a receiver slot. Serialize
@@ -914,8 +917,8 @@ impl Controller {
                 }
             }));
         }
-        if session.realtime_media_rebuild && matches!(*session.media_codec.lock(),
-            Some(AudioCodec::Aac | AudioCodec::Aac441 | AudioCodec::BufferedAac)) {
+        if session.realtime_media_rebuild && (session.params.ccnc_startup() || matches!(*session.media_codec.lock(),
+            Some(AudioCodec::Aac | AudioCodec::Aac441 | AudioCodec::BufferedAac))) {
             let recovery = session.clone();
             let stopping = stop.clone();
             let commands = commands.clone();
@@ -952,6 +955,8 @@ impl Controller {
         let mut pending: Vec<_> = [Kind::Speech,Kind::Navigation].into_iter()
             .filter(|k|self.allocated[index(*k)].load(Ordering::Acquire)).map(Kind::stream_type).collect();
         if self.call_allocated.load(Ordering::Acquire) && !pending.contains(&100) { pending.push(100); }
+        let kind = self.stop.ccnc_pending_setup.load(Ordering::Acquire) as i64;
+        if kind != 0 && !pending.contains(&kind) { pending.push(kind); }
         pending
     }
 }
@@ -2759,7 +2764,7 @@ mod tests {
             let at = tokio::time::Instant::now();
             let sound = 1i16.to_le_bytes().repeat(1920);
             assert_eq!(input.push(kind, 48_000, 2, &sound), Route::Independent);
-            for _ in 0..32 { input.push(kind, 48_000, 2, &quiet); }
+            for _ in 0..64 { input.push(kind, 48_000, 2, &quiet); }
             assert!(input.without_aux_audio(&allocated, || ()).is_none());
             {
                 let mut lane = input.lanes[index(kind)].lock();
@@ -2769,7 +2774,12 @@ mod tests {
             tokio::time::advance(NAVIGATION_QUIET_TAIL).await;
             assert_eq!(input.push(kind, 48_000, 2, &quiet), Route::Drop);
             input.stop(kind);
-            assert_eq!(input.navigation_playback.borrow().release_at, Some(at + NAVIGATION_QUIET_TAIL));
+            if bmw {
+                // AltAudio restores on teardown, without a retained playback phase.
+                assert!(input.navigation_playback.borrow().release_at.is_none());
+            } else {
+                assert_eq!(input.navigation_playback.borrow().release_at, Some(at + NAVIGATION_QUIET_TAIL));
+            }
             input.init(kind, 48_000, 2);
             assert_eq!(input.push(kind, 48_000, 2, &quiet), Route::Drop);
             assert_eq!(input.push(kind, 48_000, 2, &sound), Route::Independent);

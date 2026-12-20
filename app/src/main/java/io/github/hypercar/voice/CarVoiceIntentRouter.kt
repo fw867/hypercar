@@ -165,7 +165,7 @@ object CarVoiceIntentRouter {
 }
 
 object CarVoiceActionExecutor {
-    suspend fun execute(context: Context, intent: CarVoiceIntent): VoiceActionResult = when (intent) {
+    suspend fun execute(context: Context, intent: CarVoiceIntent, isCurrent: () -> Boolean): VoiceActionResult = when (intent) {
         is CarVoiceIntent.Navigate -> {
             val ok = MapController.navigateFromVoice(context, destination = intent.destination)
             if (ok) VoiceActionResult(true, "正在导航去${intent.destination}")
@@ -209,7 +209,7 @@ object CarVoiceActionExecutor {
         CarVoiceIntent.AnswerCall -> {
             val popup = CarCallPopup.current(context)
             if (popup != null && CarCallAction.ANSWER in popup.actions) {
-                popup.dispatch(context, CarCallAction.ANSWER) { true }
+                popup.dispatch(context, CarCallAction.ANSWER, isCurrent)
                 VoiceActionResult(true, "已接听来电")
             } else {
                 VoiceActionResult(false, "当前没有可接听的来电")
@@ -218,20 +218,20 @@ object CarVoiceActionExecutor {
         CarVoiceIntent.HangupCall -> {
             val popup = CarCallPopup.current(context)
             if (popup != null && CarCallAction.END in popup.actions) {
-                popup.dispatch(context, CarCallAction.END) { true }
+                popup.dispatch(context, CarCallAction.END, isCurrent)
                 VoiceActionResult(true, "已挂断通话")
             } else {
                 VoiceActionResult(false, "当前没有进行中的通话")
             }
         }
-        is CarVoiceIntent.CallNumber -> placeCall(context, intent.number, intent.number)
+        is CarVoiceIntent.CallNumber -> placeCall(context, intent.number, intent.number, isCurrent)
         is CarVoiceIntent.CallContact -> {
             val resolved = findContactPhoneNumber(context, intent.name)
             when {
                 resolved == ContactLookupResult.NoPermission ->
                     VoiceActionResult(false, "需要通讯录权限才能按姓名拨号")
                 resolved is ContactLookupResult.Found ->
-                    placeCall(context, resolved.number, resolved.displayName)
+                    placeCall(context, resolved.number, resolved.displayName, isCurrent)
                 else ->
                     VoiceActionResult(false, "通讯录中未找到${intent.name}")
             }
@@ -285,7 +285,7 @@ object CarVoiceActionExecutor {
         }.getOrDefault(ContactLookupResult.NotFound)
     }
 
-    private fun placeCall(context: Context, rawNumber: String, label: String): VoiceActionResult {
+    private fun placeCall(context: Context, rawNumber: String, label: String, isCurrent: () -> Boolean): VoiceActionResult {
         val number = rawNumber.filter { it.isDigit() || it == '+' }
         if (number.isBlank()) return VoiceActionResult(false, "电话号码无效")
         val canDirectCall = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) ==
@@ -294,6 +294,8 @@ object CarVoiceActionExecutor {
         val intent = Intent(action, Uri.parse("tel:$number")).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+        // Contact lookup and permission checks can outlive a cancelled turn.
+        if (!isCurrent()) return VoiceActionResult(false, "")
         val ok = runCatching {
             context.applicationContext.startActivity(intent)
             true

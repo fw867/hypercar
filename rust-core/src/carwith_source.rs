@@ -235,6 +235,11 @@ pub(crate) fn reopen_ticket_is_current(owner: u64, ticket: u64) -> bool {
         .is_some_and(|source| source.stop.reopen_ticket_is_current(ticket))
 }
 
+pub(crate) fn system_listener_refused(owner: u64, ticket: u64) -> bool {
+    SOURCE.lock().current.as_ref().filter(|source| source.owner == owner)
+        .is_some_and(|source| source.stop.system_listener_refused(ticket))
+}
+
 pub(crate) fn submit_reopen(owner: u64, ticket: u64) -> bool {
     SOURCE.lock().current.as_ref().filter(|source| source.owner == owner)
         .is_some_and(|source| source.stop.submit_reopen(ticket))
@@ -293,7 +298,7 @@ fn prepare_source(
         width:cfg.width,height:cfg.height,fps:cfg.carwith_fps(),
         source_max_edge:cfg.carwith_source_max_edge(),
         source_budget:source_budget.clone(),
-        recover_missing_first_frame: !system && cfg.carwith_recover_missing_first_frame,
+        recover_missing_first_frame: cfg.carwith_recover_missing_first_frame,
         cached_system_canvas:system_canvas.filter(|_|system || cfg.denso_outback_hint),
         bt_address:if system && !cfg.hu_bt_address.is_empty() {cfg.hu_bt_address.clone()} else {cfg.device_id.clone()},
         bt_name:if system && !cfg.hu_bt_name.is_empty() {cfg.hu_bt_name.clone()} else {"HyperCar".into()},

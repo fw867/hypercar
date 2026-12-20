@@ -440,6 +440,7 @@ class ClusterMapEncoder private constructor(
             cropV1 = v1,
             overlay = overlayBmp,
             overlayVersion = ovVer,
+            clusterMapNight = mapNight,
         )
         if (!drawn) {
             samples.clear()
@@ -496,6 +497,7 @@ class ClusterMapEncoder private constructor(
         paint.color = Color.WHITE
         canvas.drawBitmap(map, frame.crop, RectF(bounds.centerX() - halfWidth, bounds.centerY() - halfHeight,
             bounds.centerX() + halfWidth, bounds.centerY() + halfHeight), paint)
+        if (mapNight) canvas.drawARGB(clusterMapShade(mapNight), 0, 0, 0)
         canvas.restoreToCount(mapClip)
         val cue = frame.cue ?: return
         val safe = layout.safe.toRectF()

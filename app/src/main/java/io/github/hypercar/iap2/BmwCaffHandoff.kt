@@ -112,6 +112,23 @@ internal class BmwCafeReservations<S : Closeable>(private val closeIncoming: (S)
     }
 }
 
+// The phone may still be inside BluetoothSocket.close(). Only the retired ID6
+// first-pair dial may relinquish ownership before that call returns.
+internal fun RfcommTransport<*>.canReleaseForCafe(id6FirstPair: Boolean): Boolean =
+    socketClosed || id6FirstPair && firstPairPending && firstPairTargetIsCurrent &&
+        (localStopRequested || endedByIo)
+
+internal fun <S : Closeable> BmwCafeReservations<RfcommTransport<S>>.reserveId6FirstPair(
+    attempt: Long, outgoingAttempt: Long, old: RfcommTransport<S>, incoming: RfcommTransport<S>,
+    samePeer: Boolean, onReady: (BmwCaffHandoff<RfcommTransport<S>>) -> Unit,
+): Boolean? {
+    if (!samePeer || !old.firstPairPending || !old.firstPairTargetIsCurrent) return null
+    // False rejects an older arrival. Null would fall through and close the new dial.
+    if (attempt in 1L until outgoingAttempt) return false
+    if (attempt <= 0 || attempt != outgoingAttempt) return null
+    return reserve(attempt, old, incoming, onReady)
+}
+
 /** Null leaves normal admission in charge. False means a matching handoff was already retired or held. */
 internal fun <S : Closeable> BmwCafeReservations<RfcommTransport<S>>.reserveAfterPeerClose(
     attempt: Long,

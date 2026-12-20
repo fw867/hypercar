@@ -7,7 +7,8 @@ import java.net.InetAddress
 
 /** Query-local cache; a malformed datagram never publishes partial records. No DNS lookups. */
 internal class AirplayDnsRecords(private val now: () -> Long = { System.nanoTime() / 1_000_000 }) {
-    data class Endpoint(val host: String, val port: Int, val instance: String, val model: String?, val targetHost: String = "", val addresses: List<String> = listOf(host), val directResponder: String? = null)
+    data class Endpoint(val host: String, val port: Int, val instance: String, val model: String?, val targetHost: String = "",
+        val addresses: List<String> = listOf(host), val directResponder: String? = null, val dualStackAddresses: List<String> = emptyList())
     data class Question(val labels: List<String>, val type: Int) {
         constructor(name: String, type: Int) : this(name.trimEnd('.').split('.'), type)
     }
@@ -182,8 +183,20 @@ internal class AirplayDnsRecords(private val now: () -> Long = { System.nanoTime
             val port = service.value.toInt()
             val host = requireNotNull(service.target)
             val model = cache.lastOrNull { it.owner == service.owner && it.type == 16 }?.value?.ifEmpty { null }
-            cache.filter { it.owner == host && (it.type == 1 || it.type == 28) }.forEach { address ->
-                val candidates = cache.filter { it.owner == host && (it.type == 1 || it.type == 28) }.map { it.value }.distinct()
+            val records = cache.filter { it.owner == host && (it.type == 1 || it.type == 28) }
+            val candidates = records.map { it.value }.distinct()
+            // Ordinary discovery can combine responders. Cross-family handoff needs a live,
+            // unambiguous PTR/SRV and both address records from the advertised receiver itself.
+            val peer = service.peer
+            val dualStack = if (peer != null && !service.goodbye &&
+                cache.none { it.type == 33 && it.owner == service.owner && it !== service && !it.goodbye } &&
+                cache.any { it.type == 12 && it.target == service.owner && !it.goodbye && it.peer == peer }) {
+                records.filter { !it.goodbye && it.peer == peer }.map { it.value }.takeIf { addresses ->
+                    addresses.any { ':' in it } && addresses.count { ':' !in it } == 1 &&
+                        addresses.any { EndpointScope.sameAddressOnNetwork(it, peer) }
+                }.orEmpty()
+            } else emptyList()
+            records.forEach { address ->
                 // Only a live PTR → SRV → A chain from the advertised host itself can
                 // stand in for missing hotspot metadata. Never trust additional siblings.
                 val direct = service.peer?.takeIf { peer ->
@@ -193,7 +206,7 @@ internal class AirplayDnsRecords(private val now: () -> Long = { System.nanoTime
                         }
                 }
                 val endpoint = Endpoint(address.value, port, service.owner.joinToString("."), model, host.joinToString("."),
-                    listOf(address.value) + candidates.filter { it != address.value }, direct)
+                    listOf(address.value) + candidates.filter { it != address.value }, direct, dualStack)
                 if (accept(endpoint)) return endpoint
             }
         }

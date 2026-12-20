@@ -31,7 +31,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     private var clusterSurfaceRef: Surface? = null
     private var clusterWindow = EGL14.EGL_NO_SURFACE
     private var clusterOverlayId = 0
-    private var clusterOverlayVersion = -1L
+    private val clusterOverlay = ClusterOverlayCache()
     private var clusterHasOverlay = false
     private val clusterVertices = ByteBuffer.allocateDirect(16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
     private val frameSignal = Object()
@@ -408,6 +408,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         cropV1: Float,
         overlay: Bitmap?,
         overlayVersion: Long,
+        clusterMapNight: Boolean,
     ): Boolean {
         if (!hasLiveMapFrame() || !output.isValid) return false
         val config = eglConfig ?: return false
@@ -416,6 +417,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                 EGL14.eglDestroySurface(display, clusterWindow)
                 clusterWindow = EGL14.EGL_NO_SURFACE
             }
+            clusterOverlay.reset()
             clusterSurfaceRef = output
             clusterWindow = EGL14.eglCreateWindowSurface(display, config, output, intArrayOf(EGL14.EGL_NONE), 0)
             if (clusterWindow == EGL14.EGL_NO_SURFACE) {
@@ -457,10 +459,11 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                         uniform samplerExternalOES image;
                         uniform sampler2D overlay;
                         uniform bool hasOverlay;
+                        uniform float mapBrightness;
                         varying vec2 t;
                         varying vec2 o;
                         void main() {
-                            vec3 map = texture2D(image, t).rgb;
+                            vec3 map = texture2D(image, t).rgb * mapBrightness;
                             if (hasOverlay) {
                                 vec4 ov = texture2D(overlay, o);
                                 map = ov.rgb + map * (1.0 - ov.a);
@@ -493,7 +496,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                     GLES20.glGenTextures(1, ids, 0)
                     clusterOverlayId = ids[0]
                 }
-                if (clusterOverlayVersion != overlayVersion) {
+                if (clusterOverlay.needsUpload(overlay, overlayVersion)) {
                     GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
                     GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, clusterOverlayId)
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
@@ -501,7 +504,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
                     GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, overlay, 0)
-                    clusterOverlayVersion = overlayVersion
+                    clusterOverlay.uploaded(overlay, overlayVersion)
                 }
                 clusterHasOverlay = true
             } else {
@@ -526,6 +529,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             ))
             clusterVertices.position(0)
             GLES20.glUseProgram(clusterProgram)
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(clusterProgram, "mapBrightness"), clusterMapBrightness(clusterMapNight))
             val pos = GLES20.glGetAttribLocation(clusterProgram, "p")
             val uv = GLES20.glGetAttribLocation(clusterProgram, "uv")
             GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 16, clusterVertices)
@@ -564,6 +568,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         }
         clusterWindow = EGL14.EGL_NO_SURFACE
         clusterSurfaceRef = null
+        clusterOverlay.reset()
     }
 
     /** Stop drawing before the map display is rebound, while leaving its surface valid. */
@@ -599,7 +604,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             // Default EGLDisplay is process-shared: do not eglTerminate other active UI encoders.
             EGL14.eglReleaseThread()
         }
-        clusterWindow=EGL14.EGL_NO_SURFACE;clusterSurfaceRef=null;clusterProgram=0;clusterOverlayId=0;clusterOverlayVersion=-1L
+        clusterWindow=EGL14.EGL_NO_SURFACE;clusterSurfaceRef=null;clusterProgram=0;clusterOverlayId=0;clusterOverlay.reset()
         eglConfig=null
         window=EGL14.EGL_NO_SURFACE;context=EGL14.EGL_NO_CONTEXT;display=EGL14.EGL_NO_DISPLAY
     }

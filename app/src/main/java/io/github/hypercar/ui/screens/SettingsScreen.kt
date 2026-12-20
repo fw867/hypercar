@@ -89,7 +89,7 @@ import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.JoviCarLifeShortcut
 import io.github.hypercar.session.StartupRequirements
-import io.github.hypercar.session.honorCarLifePage
+import io.github.hypercar.session.HonorCarLifeShortcut
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.headunit.Hcp3Trial
 import io.github.hypercar.headunit.profileLanguage
@@ -1711,7 +1711,7 @@ private fun CallAudioSwitch(source: String, connected: Boolean, shizukuReady: Bo
 @Composable
 internal fun SystemCarLifeSettingsShortcut(enabled: Boolean, showFallback: Boolean = false, filled: Boolean = true) {
     val context = LocalContext.current
-    val host = CarLifeShortcutHost.detect(context)
+    val host = remember(context) { CarLifeShortcutHost.detect(context) }
     if (host == null && !showFallback && StartupRequirements.systemCarLifePackage(context) == null) return
     var manualHint by rememberSaveable { mutableStateOf<Int?>(null) }
     val label = when (host) {
@@ -1729,11 +1729,15 @@ internal fun SystemCarLifeSettingsShortcut(enabled: Boolean, showFallback: Boole
                     null
                 }
             }
-            CarLifeShortcutHost.Honor -> if (honorCarLifePage.open(context)) {
-                R.string.phone_honor_wireless_instructions
-            } else {
-                manualHint = R.string.phone_honor_wireless_manually
-                null
+            CarLifeShortcutHost.Honor -> {
+                val route = HonorCarLifeShortcut.open(context)
+                HyperCarRepo.log("SYSTEM-CARLIFE: user_entry=honor opened=${route != null} " +
+                    "route=${route?.let { it.activityName ?: it.action } ?: "manual"}")
+                if (route != null) R.string.phone_honor_wireless_instructions
+                else {
+                    manualHint = R.string.phone_honor_wireless_manually
+                    null
+                }
             }
             null -> if (StartupRequirements.openSystemCarLife(context)) null
                 else R.string.phone_open_wireless_carlife_manually
@@ -1742,6 +1746,16 @@ internal fun SystemCarLifeSettingsShortcut(enabled: Boolean, showFallback: Boole
             android.widget.Toast.makeText(context, hint, android.widget.Toast.LENGTH_LONG).show()
         }
     }, enabled = enabled, modifier = Modifier.fillMaxWidth(), filled = filled)
+    // An installed APK does not identify the CMD listener. Never switch engines automatically.
+    if (host == CarLifeShortcutHost.Honor && remember(context) {
+            StartupRequirements.launcher(context, HonorCarLifeShortcut.BAIDU) != null
+        }) {
+        CapsuleButton(stringResource(R.string.phone_open_baidu_carlife), onClick = {
+            val opened = StartupRequirements.openLauncher(context, HonorCarLifeShortcut.BAIDU)
+            HyperCarRepo.log("SYSTEM-CARLIFE: user_entry=baidu opened=$opened")
+            if (!opened) manualHint = R.string.phone_open_wireless_carlife_manually
+        }, enabled = enabled, modifier = Modifier.fillMaxWidth(), filled = false)
+    }
     manualHint?.let { hint ->
         AlertDialog(
             onDismissRequest = { manualHint = null },

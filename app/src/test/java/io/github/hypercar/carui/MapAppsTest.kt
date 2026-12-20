@@ -4,11 +4,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MapAppsTest {
-    @Test fun amapKeepsCarWithDensityAcrossAllMapSurfaces() {
-        assertEquals(280, MapProvider.AMAP.projectionDensityDpi(240))
-        assertEquals(280, MapProvider.AMAP.projectionDensityDpi(200))
-        assertEquals(200, MapProvider.BAIDU.projectionDensityDpi(200))
-        assertEquals(240, MapProvider.GOOGLE.projectionDensityDpi(240))
+    @Test fun amapUsesFullCanvasHeightEvenWhenTheFirstSurfaceIsACard() {
+        assertEquals(192, MapProvider.AMAP.projectionDensityDpi(120, 480))
+        assertEquals(240, MapProvider.AMAP.projectionDensityDpi(160, 600))
+        assertEquals(280, MapProvider.AMAP.projectionDensityDpi(240, 720))
+        assertEquals(280, MapProvider.AMAP.projectionDensityDpi(240, 1080))
+        assertEquals(120, MapProvider.AMAP.projectionDensityDpi(120, 240))
+        assertEquals(280, MapProvider.AMAP.projectionDensityDpi(120, 0))
+    }
+
+    @Test fun liveMapKeepsItsDensityUntilTheDisplayIsReplaced() {
+        val card = MapProvider.AMAP.projectionDensityDpi(120, 480)
+        val fullscreen = MapProvider.AMAP.projectionDensityDpi(120, 480, card)
+        assertEquals(card, fullscreen)
+        assertEquals(card, MapProvider.AMAP.projectionDensityDpi(200, 720, fullscreen))
+        assertEquals(280, MapProvider.AMAP.projectionDensityDpi(200, 720, null))
+        assertEquals(192, MapProvider.AMAP.projectionDensityDpi(120, 480, -1))
+        assertEquals(200, MapProvider.BAIDU.projectionDensityDpi(200, 480, card))
+        assertEquals(240, MapProvider.GOOGLE.projectionDensityDpi(240, 480))
     }
 
     @Test fun installedPreferredMapWinsWhenBothArePresent() {

@@ -1,7 +1,11 @@
 package io.github.hypercar.session
 
+import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.iap2.Iap2EndpointGeneration
 import io.github.hypercar.iap2.Iap2LinkChannel
+import io.github.hypercar.net.AirplayServiceProbe
+import io.github.hypercar.net.CtrlInvitation
+import io.github.hypercar.net.CtrlInvitationInbox
 import java.net.ServerSocket
 import java.net.Socket
 import kotlinx.coroutines.CancellationException
@@ -12,6 +16,428 @@ import org.junit.Test
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class AirplayEndpointConnectorTest {
+    private val v4 = "10.173.189.1"
+    private val v6 = "fd30:e08e:c0e1:3103::1"
+    private val service = AirplayServiceProbe.Endpoint(v4, 7000, "carplay._airplay._tcp.local", null,
+        "vw-infotainment.local", listOf(v4, v6), dualStackAddresses = listOf(v4, v6))
+
+    private fun report(host: String, port: Int, source: Iap2EndpointGeneration) =
+        CarPlayEndpoint(null, null, port, null, null, null, listOf(host), null,
+            requiresBoundAirplayRoute = true, sourceGeneration = source)
+            .verifiedAirplayEndpoint(null, 212) { true }!!
+
+    @Test fun reportAtIpv6FailureSurvivesUntilBrowseAndNewerPortWins() {
+        val source = Iap2EndpointGeneration()
+        val failed = AirplayTarget(v6, 7000)
+        for (host in listOf(v4, v6)) {
+            val first = report(host, 7000, source)
+            val pending = java.util.concurrent.atomic.AtomicReference<CarPlayEndpoint?>(first)
+            assertNull(pending.reportForAirplayDial(false, v6, failed))
+            assertSame(first, pending.get())
+            val moved = report(host, 7100, source)
+            pending.set(moved)
+            if (host == v4) assertNull(pending.reportForAirplayDial(false, v6, failed))
+            assertSame(moved, pending.reportForAirplayDial(false, if (host == v4) null else v6, failed))
+            assertNull(pending.get())
+        }
+    }
+
+    @Test fun newerIpv6PortAfterFailedIpv4PortSupersedesOldDiscovery() = runTest {
+        val source = Iap2EndpointGeneration()
+        val hints = AirplayEndpointHints()
+        val proof = DualStackAirplayService.verified(service, 212) { true }!!
+        var next: CarPlayEndpoint? = null
+        var clock = 0L
+        val ports = mutableListOf<Int>()
+        val connector = AirplayEndpointConnector(current = { true }, now = { clock },
+            open = {
+                ports += it.port
+                clock += 50
+                if (it.port == 7100) next = report(v6, 7200, source)
+                34.takeIf { _ -> it.port == 7200 }
+            }, close = { fail() }, invalidate = {},
+            updates = {
+                val late = next?.reportedAirplayTarget(212, v6, hints.preferredRoute(it, false))
+                next = null
+                listOfNotNull(late?.let(hints::advertised))
+            },
+            discover = {
+                next = report(v4, 7100, source)
+                hints.retryAfterIpv6Failure(AirplayTarget(v6, 7000), v6, 212, proof)
+            }, pause = { clock += 400 }, networkHandle = 212)
+        assertEquals(34, connector.connect(listOf(AirplayTarget(v6, 7000)), 1600)?.socket)
+        assertEquals(listOf(7000, 7100, 7200), ports)
+    }
+
+    @Test fun originalSrvAfterRefusalKeepsProofForNextIpv4PortReport() {
+        val hints = AirplayEndpointHints()
+        val proof = DualStackAirplayService.verified(service, 212) { true }!!
+        val fallback = hints.retryAfterIpv6Failure(AirplayTarget(v6, 7000), v6, 212, proof).single()
+        hints.advertised(AirplayTarget(v6, 7000, 212))
+        val preferred = hints.preferredRoute(null, false)
+        assertSame(fallback, preferred)
+        val moved = report(v4, 7100, Iap2EndpointGeneration()).reportedAirplayTarget(212, v6, preferred)!!
+        hints.advertised(moved)
+        hints.advertised(AirplayTarget(v6, 7000, 212))
+        assertSame(moved, hints.invitation(Any(), v6))
+    }
+
+    @Test fun newIpv6OnlyPortRefusedDoesNotRepeatOnCtrlOrOldSrv() = runTest {
+        val hints = AirplayEndpointHints()
+        val proof = DualStackAirplayService.verified(service, 212) { true }!!
+        val source = Iap2EndpointGeneration()
+        var clock = 0L
+        val opened = mutableListOf<Pair<String, Int>>()
+        var next: CarPlayEndpoint? = null
+        val connector = AirplayEndpointConnector<Int>(current = { true }, now = { clock },
+            open = { target ->
+                opened += target.host to target.port
+                if (opened.size == 2) next = report(v6, 7100, source)
+                clock += 100
+                null
+            }, close = { fail() }, invalidate = {},
+            updates = {
+                val late = next?.reportedAirplayTarget(212, v6, hints.preferredRoute(it, false))
+                next = null
+                listOfNotNull(late?.let(hints::advertised) ?: hints.invitation(Any(), v6, it))
+            },
+            discover = {
+                if (opened.size == 1) hints.retryAfterIpv6Failure(AirplayTarget(v6, 7000), v6, 212, proof)
+                else listOf(hints.advertised(AirplayTarget(v6, 7000, 212)))
+            }, pause = { clock += 400 }, networkHandle = 212)
+        assertNull(connector.connect(listOf(AirplayTarget(v6, 7000)), 1600))
+        assertEquals(listOf(v6 to 7000, v4 to 7000, v6 to 7100), opened)
+    }
+
+    @Test fun finalClaimAdoptsSamePortOrClosesOldFdBeforeSwitchingPorts() = runTest {
+        for (host in listOf(v4, v6)) for (port in listOf(7000, 7100)) {
+            val source = Iap2EndpointGeneration()
+            val proof = DualStackAirplayService.verified(service, 212) { true }!!
+            val fallback = proof.fallback(AirplayTarget(v6, 7000), v6, 212)!!
+            val events = mutableListOf<String>()
+            var latest: CarPlayEndpoint? = null
+            var owned: AirplayTarget? = null
+            suspend fun transfer(fd: Int, target: AirplayTarget) {
+                var checked = target
+                handOffControlSocket(Mutex(), Any(), closeUnclaimed = { events += "close $fd" },
+                    checkCurrent = {
+                        val late = latest?.reportedAirplayTarget(212, v6, checked.takeIf { it.dualStack != null })
+                        checked = checked.confirmAirplayHandoff(v6, late)
+                    }, prepare = { latest = report(host, port, source) },
+                    start = { _, claim -> claim { events += "claim $fd"; owned = checked } })
+            }
+            try {
+                transfer(31, fallback)
+            } catch (change: AirplayPortChanged) {
+                events += "dial ${change.route.host}:${change.route.port}"
+                transfer(32, change.route)
+            }
+            assertEquals(if (port == 7000) listOf("claim 31") else
+                listOf("close 31", "dial $host:7100", "claim 32"), events)
+            assertSame(source, owned!!.sourceGeneration)
+        }
+    }
+
+    @Test fun newPortReportDuringBrowseDoesNotRestartTheSameDialOnRefusal() = runTest {
+        val hints = AirplayEndpointHints()
+        val source = Iap2EndpointGeneration()
+        val proof = DualStackAirplayService.verified(service, 212) { true }!!
+        val opened = mutableListOf<Int>()
+        var clock = 0L
+        var next: CarPlayEndpoint? = null
+        val connector = AirplayEndpointConnector<Int>(current = { true }, now = { clock },
+            open = { opened += it.port; clock += 100; null }, close = { fail() }, invalidate = {},
+            updates = {
+                val late = next?.reportedAirplayTarget(212, v6, hints.preferredRoute(it, false))
+                next = null
+                listOfNotNull(late?.let(hints::advertised))
+            },
+            discover = {
+                next = report(v4, 7100, source)
+                hints.retryAfterIpv6Failure(AirplayTarget(v6, 7000), v6, 212, proof)
+            }, pause = { clock += 400 }, networkHandle = 212)
+        assertNull(connector.connect(listOf(AirplayTarget(v6, 7000)), 1800))
+        assertEquals(listOf(7000, 7100), opened)
+    }
+
+    @Test fun duplicateCtrlAnd4301BeforeOrDuringFallbackSelectOneVerifiedRoute() = runTest {
+        for (duringOpen in listOf(false, true)) for (host in listOf(v4, v6)) for (port in listOf(7000, 7100)) {
+            val hints = AirplayEndpointHints()
+            val source = Iap2EndpointGeneration()
+            val opened = mutableListOf<Pair<String, Int>>()
+            val closed = mutableListOf<Int>()
+            var clock = 0L
+            var update: CarPlayEndpoint? = null
+            var invite = Any()
+            fun simultaneous() {
+                update = report(host, port, source)
+                invite = Any()
+            }
+            val connector = AirplayEndpointConnector(current = { true }, now = { clock },
+                open = { target ->
+                    opened += target.host to target.port
+                    clock += 100
+                    if (duringOpen && opened.size == 2) simultaneous()
+                    if (opened.size == 1) null else opened.size
+                }, close = { closed += it }, invalidate = {},
+                updates = { connected ->
+                    val late = update?.reportedAirplayTarget(212, v6, hints.preferredRoute(connected, false))
+                    update = null
+                    val ctrl = hints.invitation(invite, v6, connected)
+                    listOfNotNull(late?.let(hints::advertised) ?: ctrl)
+                },
+                discover = {
+                    if (!duringOpen) simultaneous()
+                    hints.retryAfterIpv6Failure(AirplayTarget(v6, 7000), v6, 212,
+                        DualStackAirplayService.verified(service, 212) { true })
+                }, pause = { clock += 400 }, networkHandle = 212)
+            val result = connector.connect(listOf(AirplayTarget(v6, 7000)), 2000)!!
+            val expected = buildList {
+                add(v6 to 7000)
+                if (duringOpen && port != 7000) add(v4 to 7000)
+                add((if (port == 7000) v4 else host) to port)
+            }
+            assertEquals("duringOpen=$duringOpen host=$host port=$port", expected, opened)
+            assertEquals(if (expected.size == 3) listOf(2) else emptyList(), closed)
+            assertSame(source, result.target.sourceGeneration)
+            result.target.confirmAirplayHandoff(v6, null)
+            assertEquals(result.target, hints.invitation(Any(), v6, result.target))
+        }
+    }
+
+    @Test fun exhaustedFallbackDoesNotRedialWhen4301AddsGenerationButAcceptsChangedPort() = runTest {
+        val hints = AirplayEndpointHints()
+        val source = Iap2EndpointGeneration()
+        var clock = 0L
+        var next: AirplayTarget? = null
+        val opened = mutableListOf<Pair<String, Int>>()
+        val connector = AirplayEndpointConnector(current = { true }, now = { clock },
+            open = { target ->
+                opened += target.host to target.port
+                clock += 100
+                if (opened.size == 2) next = AirplayTarget(v4, 7000, 212, source)
+                3.takeIf { target.port == 7100 }
+            }, close = { fail() }, invalidate = {}, updates = { listOfNotNull(next.also { next = null }) },
+            discover = {
+                hints.retryAfterIpv6Failure(AirplayTarget(v6, 7000), v6, 212,
+                    DualStackAirplayService.verified(service, 212) { true })
+            }, pause = { clock += 400; next = AirplayTarget(v4, 7100, 212, source) }, networkHandle = 212)
+        assertEquals(3, connector.connect(listOf(AirplayTarget(v6, 7000)), 2000)?.socket)
+        assertEquals(listOf(v6 to 7000, v4 to 7000, v4 to 7100), opened)
+    }
+
+    @Test fun ordinaryDualStackBrowseWithoutCtrlStillRetriesStartingReceiver() = runTest {
+        val proof = DualStackAirplayService.verified(service, 212) { true }!!
+        val opened = mutableListOf<String>()
+        var clock = 0L
+        val connector = AirplayEndpointConnector(current = { true }, now = { clock },
+            open = { target -> opened += target.host; 46.takeIf { clock >= 400 } },
+            close = { fail() }, invalidate = {}, updates = { emptyList() },
+            discover = { emptyList() }, pause = { clock += 400 }, networkHandle = 212)
+        val result = connector.connect(listOf(AirplayTarget(v4, 7000, 212, dualStack = proof),
+            AirplayTarget(v6, 7000, 212)), 1200)
+        assertEquals(listOf(v4, v6, v4), opened)
+        assertEquals(46, result?.socket)
+    }
+
+    @Test fun retiredBrowseNeverRunsRouteChecksAgainstTheNextSession() = runTest {
+        var active = true
+        val proof = DualStackAirplayService.verified(service, 212) { true }!!
+        val connector = AirplayEndpointConnector<Int>(current = { active }, now = { 0L },
+            open = { null }, close = { fail() }, invalidate = {}, updates = { emptyList() },
+            discover = {
+                active = false
+                listOf(AirplayTarget(v4, 7000, 212, dualStack = proof))
+            }, pause = { fail() }, networkHandle = 212, allowTarget = { assertTrue(active); true })
+        try {
+            connector.connect(listOf(AirplayTarget(v6, 7000)), 8000)
+            fail("must cancel")
+        } catch (_: CancellationException) {}
+    }
+
+    @Test fun ctrlAckBetweenConnectAndNativeClaimCannotRetireProvenSocket() = runTest {
+        val proof = DualStackAirplayService.verified(service, 212) { true }!!
+        val target = AirplayTarget(v4, 7000, 212, dualStack = proof)
+        val dial = AudiBoundDiscovery.Dial(target)
+        assertFalse(dial.allowsCtrl(null))
+        assertTrue(dial.begin(target))
+        val closed = mutableListOf<Int>()
+        var verifiedHost: String? = null
+        val adopted = handOffControlSocket(Mutex(), Any(), closeUnclaimed = { closed += 45 },
+            checkCurrent = { assertTrue(dial.allowsCtrl(verifiedHost)) },
+            prepare = { verifiedHost = v6 }, start = { _, claim -> claim { 45 } })
+        assertEquals(45, adopted)
+        assertTrue(closed.isEmpty())
+        assertFalse(dial.allowsCtrl("fd30::2"))
+    }
+
+    @Test fun ctrlWithoutPortKeepsNonDefaultVerifiedSrvIfOnlyIpv4WasQueued() {
+        val proof = DualStackAirplayService.verified(service.copy(port = 7100), 212) { true }!!
+        val target = AirplayTarget(v4, 7100, 212, dualStack = proof)
+        val hints = AirplayEndpointHints()
+        hints.advertised(target)
+        assertEquals(target, hints.invitation(Any(), v6, target))
+        val updated = hints.advertised(AirplayTarget(v6, 7200, 212))
+        assertEquals(updated, hints.invitation(Any(), v6, target))
+    }
+
+    @Test fun failedProactiveIpv4ThenItsIpv6AliasDoNotRestartThePair() = runTest {
+        val proof = DualStackAirplayService.verified(service, 212) { true }!!
+        val hints = AirplayEndpointHints()
+        var clock = 0L
+        val opened = mutableListOf<AirplayTarget>()
+        val connector = AirplayEndpointConnector<Int>(current = { true }, now = { clock },
+            open = { opened += it; clock += 100; null },
+            close = { fail() }, invalidate = {}, updates = { emptyList() },
+            discover = { hints.retryAfterIpv6Failure(opened.last(), v6, 212, proof) },
+            pause = { clock += 400 }, networkHandle = 212)
+        assertNull(connector.connect(listOf(AirplayTarget(v4, 7000, 212, dualStack = proof),
+            AirplayTarget(v6, 7000, 212)), 1800))
+        assertEquals(listOf(v4, v6), opened.map { it.host })
+    }
+
+    @Test fun repeatedCtrlDuringRediscoveryDoesNotPreemptVerifiedIpv4Retry() = runTest {
+        val hints = AirplayEndpointHints()
+        var invite = Any()
+        var clock = 0L
+        val opened = mutableListOf<AirplayTarget>()
+        val connector = AirplayEndpointConnector(current = { true }, now = { clock },
+            open = { target -> opened += target; clock += 100; if (target.host == v4) 42 else null },
+            close = { fail() }, invalidate = {},
+            updates = { connected -> listOfNotNull(hints.invitation(invite, v6, connected)) },
+            discover = {
+                invite = Any()
+                val proof = DualStackAirplayService.verified(service, 212) { true }
+                hints.retryAfterIpv6Failure(opened.last(), v6, 212, proof)
+            }, pause = { clock += 400 }, networkHandle = 212)
+        val result = connector.connect(listOf(AirplayTarget(v6, 7000)), 2000)
+        assertEquals(listOf(v6, v4), opened.map { it.host })
+        assertEquals(42, result?.socket)
+    }
+
+    @Test fun exhaustedDualStackPairWaitsForNewPortWithoutRepeatingEitherDial() = runTest {
+        val hints = AirplayEndpointHints()
+        var clock = 0L
+        val opened = mutableListOf<AirplayTarget>()
+        var report: AirplayTarget? = null
+        val connector = AirplayEndpointConnector(current = { true }, now = { clock },
+            open = { target -> opened += target; clock += 100; if (target.port == 7100) 43 else null },
+            close = { fail() }, invalidate = {},
+            updates = { listOfNotNull(report.also { report = null }) },
+            discover = {
+                val proof = DualStackAirplayService.verified(service, 212) { true }
+                hints.retryAfterIpv6Failure(opened.last(), v6, 212, proof)
+            }, pause = { clock += 400; if (clock >= 900) report = AirplayTarget(v6, 7100, 212) },
+            networkHandle = 212)
+        val result = connector.connect(listOf(AirplayTarget(v6, 7000)), 2000)
+        assertEquals(listOf(v6 to 7000, v4 to 7000, v6 to 7100), opened.map { it.host to it.port })
+        assertEquals(43, result?.socket)
+    }
+
+    @Test fun matchingCtrlAtDeadlineKeepsAlreadyConnectedDiscoverySocket() = runTest {
+        val proof = DualStackAirplayService.verified(service, 212) { true }!!
+        val target = AirplayTarget(v4, 7000, 212, dualStack = proof)
+        val hints = AirplayEndpointHints()
+        val closed = mutableListOf<Int>()
+        var clock = 0L
+        val connector = AirplayEndpointConnector(current = { true }, now = { clock },
+            open = { clock = 8000; 44 }, close = { closed += it }, invalidate = {},
+            updates = { connected -> listOfNotNull(connected?.let { hints.invitation(Any(), v6, it) }) },
+            discover = { error("unexpected query") }, pause = { fail() }, networkHandle = 212)
+        assertEquals(44, connector.connect(listOf(target), 8000)?.socket)
+        assertTrue(closed.isEmpty())
+    }
+
+    @Test fun pendingIpv6CtrlNeedsCompletedAckAndCurrentLocalAddress() {
+        val proof = DualStackAirplayService.verified(service, 212) { true }!!
+        val target = AirplayTarget(v4, 7000, 212, dualStack = proof)
+        val inbox = CtrlInvitationInbox<Long, String, CtrlInvitation<Long>>(
+            clockMillis = { 100L }, valueIsCurrent = { it.isOn(it.network) },
+        ) { _, _ -> }
+        val epoch = inbox.select(212L)!!
+        inbox.addresses(epoch, setOf("local"))
+        val invite = CtrlInvitation(v6, 100L, epoch, "car")
+        fun matches() = inbox.pendingRoute()?.let { target.acceptsCtrlRoute(it.host, "car", it.receiverId) } == true
+        for (address in listOf("unrelated", "local")) {
+            val receipt = inbox.accept(epoch)!!
+            assertTrue(inbox.beginAcknowledgement(receipt))
+            assertFalse(matches())
+            inbox.acknowledge(receipt, address, invite)
+            assertEquals(address == "local", matches())
+        }
+        assertNull(inbox.latest.get())
+        inbox.select(213L)
+        assertFalse(matches())
+    }
+
+    @Test fun lateIpv6CtrlKeepsConnectedIpv4OnSameSrvThroughBothHandoffChecks() = runTest {
+        val proof = DualStackAirplayService.verified(service, 212) { true }!!
+        val hints = AirplayEndpointHints()
+        val ipv4 = hints.advertised(AirplayTarget(v4, 7000, 212, dualStack = proof))
+        val ipv6 = hints.advertised(AirplayTarget(v6, 7000, 212))
+        val opened = mutableListOf<AirplayTarget>()
+        var invite: Any? = null
+        val connector = AirplayEndpointConnector(current = { true }, now = { 0L },
+            open = { target -> opened += target; invite = Any(); 191 },
+            close = { fail("closed fd $it") }, invalidate = { fail() },
+            updates = { connected -> listOfNotNull(invite?.let { hints.invitation(it, v6, connected) }) },
+            discover = { error("unexpected second browse") }, pause = { fail() }, networkHandle = 212)
+        val connected = connector.connect(listOf(ipv4, ipv6), 8000)!!
+        assertEquals(listOf(ipv4), opened)
+        assertEquals(191, connected.socket)
+        var current = connected.target
+        var checks = 0
+        val transferred = handOffControlSocket(Mutex(), Any(), closeUnclaimed = { fail() },
+            checkCurrent = { checks++; current = current.confirmAirplayHandoff(v6, null) },
+            prepare = { Unit }, start = { _, claim -> claim { assertEquals(ipv4, current); connected.socket } })
+        assertEquals(191, transferred)
+        assertEquals(2, checks)
+    }
+
+    @Test fun failedIpv6InviteRetriesVerifiedIpv4FirstWithinOriginalWindow() = runTest {
+        val ipv6 = AirplayTarget(v6, 7000)
+        val opened = mutableListOf<AirplayTarget>()
+        var clock = 0L
+        val connector = AirplayEndpointConnector(current = { true }, now = { clock },
+            open = { target -> opened += target; clock += 1000; if (target.host == v4) 82 else null },
+            close = { fail() }, invalidate = {}, updates = { emptyList() },
+            discover = {
+                val proof = DualStackAirplayService.verified(service, 212) { true }!!
+                AirplayEndpointHints().retryAfterIpv6Failure(opened.last(), v6, 212, proof)
+            }, pause = { clock += 400 }, networkHandle = 212)
+        val result = connector.connect(listOf(ipv6), 8000)!!
+        assertEquals(listOf(v6, v4), opened.map { it.host })
+        assertEquals(82, result.socket)
+        assertEquals(212L, result.target.verifiedNetworkHandle)
+        assertTrue(result.target.confirmsDualStackInvite("fd30:e08e:c0e1:3103:0:0:0:1"))
+    }
+
+    @Test fun aliasDoesNotOverrideNetworkPortOrExplicitIap2Route() {
+        val proof = DualStackAirplayService.verified(service, 212) { true }!!
+        val failed = AirplayTarget(v6, 7000, 212)
+        val ipv4 = proof.fallback(failed, v6, 212)!!
+        assertNull(DualStackAirplayService.verified(service, 212) { it != v4 })
+        assertNull(DualStackAirplayService.verified(service, 212) { it != v6 })
+        assertNull(DualStackAirplayService.verified(service.copy(dualStackAddresses = emptyList()), 212) { true })
+        assertNull(proof.fallback(failed.copy(port = 7001), v6, 212))
+        assertNull(proof.fallback(failed.copy(verifiedNetworkHandle = 213), v6, 212))
+        assertNull(proof.fallback(failed, v6, 213))
+        assertNull(proof.fallback(failed, "fd30::2", 212))
+        assertFalse(ipv4.copy(verifiedNetworkHandle = 213).confirmsDualStackInvite(v6))
+        assertFalse(ipv4.copy(port = 7001).confirmsDualStackInvite(v6))
+        assertFalse(ipv4.sameRoute(failed))
+        val hints = AirplayEndpointHints()
+        assertTrue(hints.retryAfterIpv6Failure(failed, v6, 212, null).isEmpty())
+        assertTrue(hints.retryAfterIpv6Failure(failed, v6, 213, proof).isEmpty())
+        val alternateNetwork = hints.advertised(failed.copy(verifiedNetworkHandle = 213))
+        assertEquals(alternateNetwork, hints.invitation(Any(), v6, ipv4))
+        assertFalse(ipv4.acceptsCtrlRoute(v6, "receiver1", "receiver2"))
+        assertThrows(AirplayPortChanged::class.java) { ipv4.confirmAirplayHandoff(v6, AirplayTarget(v4, 7001)) }
+        assertThrows(AirplayEndpointChanged::class.java) { ipv4.confirmAirplayHandoff("fd30::2", null) }
+        assertThrows(AirplayEndpointChanged::class.java) { ipv4.confirmAirplayHandoff(v6, failed.copy(port = 7001)) }
+        assertThrows(AirplayEndpointChanged::class.java) { ipv4.copy(dualStack = null).confirmAirplayHandoff(v6, null) }
+    }
+
     @Test fun eachAddressRetainsItsExplicitSrvPortWhenInvited() {
         val hints = AirplayEndpointHints(7000)
         val ipv4 = AirplayTarget("192.0.2.4", 7001)

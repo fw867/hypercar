@@ -13,6 +13,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AudiBoundDiscoveryTest {
+    @Test fun lateQueryCannotReturnAfterRebindingEvenOnSameNetwork() = runBlocking {
+        for (network in listOf(1, 2)) {
+            val discovery = AudiBoundDiscovery<Int>()
+            val original = discovery.bind("audi_mib3", 1, credentials)!!
+            assertNull(discovery.query(original, current = { true }) { start ->
+                assertTrue(start())
+                discovery.bind("audi_mib3", network, credentials)
+                "old"
+            })
+            val replacement = discovery.binding!!
+            assertEquals("fresh", discovery.query(replacement, current = { true }) { start ->
+                assertTrue(start())
+                "fresh"
+            })
+        }
+    }
+
     private val credentials = CarPlayEndpoint("Audi", "test-password", 0, null, null, null, emptyList(), null,
         bluetoothHotspot = BluetoothHotspot.fromPeer("12:34:56:78:9A:BC", "Audi"))
 

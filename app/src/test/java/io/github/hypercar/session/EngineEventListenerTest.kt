@@ -1,6 +1,11 @@
 package io.github.hypercar.session
 
+import io.github.hypercar.core.AudioStats
+import io.github.hypercar.core.LinkState
+import io.github.hypercar.core.PipelineDiagnostics
 import io.github.hypercar.core.RustCoreBridge
+import io.github.hypercar.core.SessionSnapshot
+import io.github.hypercar.core.VideoStats
 import io.github.hypercar.iap2.Iap2Csm
 import io.github.hypercar.iap2.Iap2NowPlaying
 import io.github.hypercar.iap2.Iap2NowPlayingSession
@@ -10,6 +15,53 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EngineEventListenerTest {
+    @Test fun lateSourceRetryStillFinishesButCannotBorrowTheNewEnginesHintOwner() {
+        val gate = EngineCallbackGate()
+        val queued = mutableListOf<() -> Unit>()
+        val retries = mutableListOf<Long>()
+        val ready = PipelineDiagnostics(active = true, recordAccepted = true, videoChannelReady = true)
+        var home = SessionSnapshot(connectionAttemptId = 6, link = LinkState.Connected("BMW", 0), pipeline = ready)
+        val target = object : RustCoreBridge.EventListener {
+            override fun onState(state: String, detail: String) {}
+            override fun onLog(line: String) {}
+            override fun onNightMode(night: Boolean) {}
+            override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {
+                home = home.withMediaStats(VideoStats(frames = frames), AudioStats())
+            }
+            override fun onCarWithReopenForEngine(attempt: Long, startup: Boolean, ticket: Long, hintOwner: Long) {
+                queued += {
+                    retries += ticket
+                    gate.deliver(hintOwner) { home = home.withCarLifeRefusal(attempt, "system_carlife") }
+                }
+            }
+        }
+        val first = EngineEventListener(gate, gate.begin(), target)
+        first.onCarWithReopen(6, true, 1)
+        val second = EngineEventListener(gate, gate.begin(), target)
+        first.onCarWithReopen(6, true, 2)
+        queued.removeAt(0)()
+        queued.removeAt(0)()
+        assertEquals(listOf(1L, 2L), retries)
+        assertFalse(home.showCarLifeHelp)
+        second.onCarWithReopen(6, true, 3)
+        queued.removeAt(0)()
+        assertTrue(home.showCarLifeHelp)
+        second.onStats(1, 1, 10, false, false)
+        assertFalse(home.showCarLifeHelp)
+
+        val third = EngineEventListener(gate, gate.begin(), target)
+        home = home.copy(connectionAttemptId = 7).withPipeline(ready.copy(generation = 2))
+        second.onCarWithReopen(6, true, 4)
+        queued.removeAt(0)()
+        assertFalse(home.showCarLifeHelp)
+        third.onCarWithReopen(7, true, 5)
+        queued.removeAt(0)()
+        second.onStats(1, 2, 10, false, false)
+        assertTrue(home.showCarLifeHelp)
+        third.onStats(1, 1, 10, false, false)
+        assertFalse(home.showCarLifeHelp)
+    }
+
     @Test fun retiredCarLifeMetadataAndResetCannotReachANewEngine() {
         val gate = EngineCallbackGate()
         val updates = mutableListOf<String>()

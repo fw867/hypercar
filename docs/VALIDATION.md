@@ -41,6 +41,8 @@
 
 ## 主屏、主音频和 iAP2 协商
 
+- [现代 ccNC #401](https://github.com/fw867/hypercar/issues/401#issuecomment-7866783753) 的 iPhone 摘录中，首条 `modesChanged from MX` 早于第一条入站事件 7 ms。前 11 条事件体长度与 706 的 `iAPSendMessage` 逐一相同，摘录未解出事件类型。按 Apple Communication Plug-in R14G17 的 `AirPlayCommon.h`，车机用 `changeModes` 请求变更，手机用 `modesChanged` 通报归属。不要以收到车机 `modesChanged` 作为启动条件。
+- ccNC 复测时先暂停音乐。按该车的双 Take 声明，若无现场变更，确认 RECORD 成功后先报主屏和主音频都归车机，再只接管主屏，回执成功后建立一条 type 110。若等待 RECORD 时车机已归还主屏，首份声明应直接反映最新归属。确认静音阶段能持续显示，再播放音乐，核对主音频申请和 type 102 SETUP。706 的首帧后 EOF 没有附带原因，需分阶段记录断开时间。
 - 无线 CarPlay Box 分两组验证。主屏 `take=100` 时核对启动顺序为单次 `modesChanged`、视频 SETUP、视频 TCP、RECORD 200、控制通道 HID。车机持有主屏且 `take=borrow=1000` 时，确认 RECORD 后等待真实归还，未授权不发视频 SETUP。归还后确认仅建立一条视频流，重复 requestUI 不重复初始化 HID。两组均核对主屏绑定的 UUID 0、1、2 各初始化一次，跳过电话键 3，并核对实际出画、触摸、方向盘切歌和首条事件通道 HID 日志。
 - 无线 CarPlay Box 初始主音频归盒子时，核对 MEDIA_INIT、全零 PCM、导航和语音均不申请主音频。播放音乐时第一次申请被拒后，连续有效音乐应在约 2 秒、再过 4 秒时最多重试两次。核对暂停、切歌、断线和车机 Take 使旧请求失效，车机索回后持续 PCM 不抢占，明确重新播放或归还时验证声音恢复。核对 RTSP 回执、归属变化和实际可听性。
 - 对照同一 RTSP、流 ID 和音频授权代次下的 `AUDIO-FEEDBACK`。观察 `sampleTime`、已写 RTP 和最近一次同步包的 `boxSyncRtp`、`boxSyncNtpNs`、`boxSyncSent`，同时记录反馈前后的主屏归属。同步包写入成功只证明本地发送，仍需确认车内能听到音乐。

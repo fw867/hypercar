@@ -49,8 +49,8 @@ internal class EngineCallbackGate {
     }
 
     /** Ordered with Take receipt, even before its music-thread callback runs. */
-    fun requestPlayback(engine: Long, enqueue: () -> Boolean): Boolean = synchronized(audioLock) {
-        if (!isCurrent(engine) || !enqueue()) return false
+    fun requestPlayback(engine: Long, automaticResume: Boolean = false, enqueue: () -> Boolean): Boolean = synchronized(audioLock) {
+        if (!isCurrent(engine) || (automaticResume && take != null) || !enqueue()) return false
         take?.supersedePause()
         true
     }

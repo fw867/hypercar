@@ -188,7 +188,10 @@ pub struct Modes {
     apps: [i64; 3],
     speech: i64,
     playback_enabled: bool,
+    // Until the first ccNC media sender is installed, an Untake only frees the slot.
+    ccnc_waiting_for_media: bool,
     receiver_audio_taken: bool,
+    receiver_screen_requested: bool,
     revision: u64,
     screen_grant_generation: u64,
     // Only the most recent changeModes can pair with an immediately following requestUI.
@@ -599,9 +602,23 @@ impl Modes {
     }
 
     pub(crate) fn screen_initial(info: &Value, enable_audio: bool, trace: &str, defer_audio: bool) -> Self {
+        Self::screen_initial_with_base(info, enable_audio, trace, defer_audio, Self::initial())
+    }
+
+    pub(crate) fn ccnc_initial(info: &Value, enable_audio: bool) -> Self {
+        // A release-only /info row has no owner. Start from the receiver, while
+        // still honouring explicit permanent owners, borrows and constraints.
+        let mut value = Self::screen_initial_with_base(info, enable_audio, "HYUNDAI-CCNC", true, Self::box_initial());
+        value.ccnc_waiting_for_media = true;
+        value
+    }
+
+    pub(crate) fn ccnc_media_installed(&mut self) { self.ccnc_waiting_for_media = false; }
+
+    fn screen_initial_with_base(info: &Value, enable_audio: bool, trace: &str, defer_audio: bool, base: Self) -> Self {
         let raw = info.get("modes");
         crate::resource_trace::info_modes(&format!("{trace} INFO_MODES"), raw);
-        let (mut value, fields, source) = match raw.and_then(Self::read_initial) {
+        let (mut value, fields, source) = match raw.and_then(|params| Self::read_initial_into(params, base)) {
             Some((value, fields)) => (value, fields, "receiver"),
             None => {
                 let mut value = Self::initial();
@@ -629,8 +646,11 @@ impl Modes {
     }
 
     fn read_initial(params: &Value) -> Option<(Self, ResourceFields)> {
+        Self::read_initial_into(params, Self::initial())
+    }
+
+    fn read_initial_into(params: &Value, mut next: Self) -> Option<(Self, ResourceFields)> {
         params.as_dict()?;
-        let mut next = Self::initial();
         let mut fields: [ResourceFields; 2] = Default::default();
         if let Some(values) = params.get("initialPermanentEntity") {
             let entries = values.as_array()?;
@@ -719,6 +739,7 @@ impl Modes {
                 resource_request = true;
                 audio_request |= id == 1;
                 if id == 0 {
+                    next.receiver_screen_requested = true;
                     // Even a repeated Take with identical constraints supersedes the
                     // startup exception. Commit only if the entire request succeeds.
                     if next.m2pro_video != M2ProVideo::Disabled {
@@ -814,13 +835,13 @@ impl Modes {
         let mut response = vec![("status", Value::int(if accepted { 0 } else { 1 }))];
         if accepted { response.push(("params", self.snapshot())); }
         let body = bplist::encode(&Value::dict(response));
-        let audio_requires_claim = accepted && self.resources[1].current == 0;
+        let audio_requires_claim = accepted && self.resources[1].current == 0 && !self.ccnc_waiting_for_media;
         if accepted {
             // First acknowledge the release as requested, then publish a new local claim. A car
             // Untake must not leave playback permanently muted after the resource is available.
             let before = self.resources[0].clone();
             for (i,r) in self.resources.iter_mut().enumerate() {
-                if r.current == 0 && (i == 0 || self.playback_enabled) {
+                if r.current == 0 && (i == 0 || (self.playback_enabled && !self.ccnc_waiting_for_media)) {
                     r.take_by(1, ANYTIME, ANYTIME, ANYTIME);
                     crate::emit_log(&format!("MODES: reclaimed released local resource={}",i+1));
                 }
@@ -855,6 +876,15 @@ impl Modes {
         self.track_screen_change(&before);
         crate::emit_log(&format!("MODES: requestUI local screen claim accepted={accepted} screen={}/{} audio={}/{}; receiver display unconfirmed",
             self.resources[0].current, self.resources[0].permanent, self.resources[1].current, self.resources[1].permanent));
+    }
+
+    /// ccNC boot is not a user request. Keep the usual ANYTIME priority and
+    /// leave a receiver Take/Borrow that arrived during RECORD untouched.
+    pub(crate) fn claim_ccnc_screen(&mut self) {
+        if self.screen_owned() || self.revision != 0 || self.receiver_screen_requested { return; }
+        let before = self.resources[0].clone();
+        self.resources[0].take_by(1, ANYTIME, ANYTIME, ANYTIME);
+        self.track_screen_change(&before);
     }
 
     /// Box 0x28cb8 -> 0x7d034 requests screen Take at priority 500 after session start.
@@ -928,6 +958,29 @@ mod tests {
         assert!(!m.commit_audio_claim(epoch, &claim));
         assert!(!m.audio_owned());
     }
+    #[test]
+    fn ccnc_release_only_info_does_not_claim_audio_or_change_box_untake() {
+        let info = Value::dict(vec![("modes", change(2, 2))]);
+        let mut m = Modes::ccnc_initial(&info, true);
+        assert!(!m.audio_owned());
+        let command = Value::dict(vec![("type", Value::str("changeModes")), ("params", change(2, 2))]);
+        let reply = m.response(&command, &Default::default()).unwrap();
+        assert!(!reply.audio_requires_claim && !reply.audio_returned && !m.audio_owned());
+        assert!(m.audio_claim(true).is_some());
+        let mut other = Modes::box_initial();
+        assert!(other.response(&command, &Default::default()).unwrap().audio_returned);
+        assert!(other.audio_owned());
+    }
+
+    #[test]
+    fn ccnc_startup_does_not_steal_a_reasserted_screen_take() {
+        let mut m = Modes::ccnc_initial(&Value::dict(vec![]), true);
+        assert!(m.change(&Value::dict(vec![("resources", Value::array(vec![resource(1,1)]))])));
+        m.claim_ccnc_screen();
+        assert!(!m.screen_owned());
+        assert!(!m.audio_owned());
+    }
+
     fn resource(id: i64, transfer: i64) -> Value {
         let mut fields = vec![("resourceID", Value::int(id)), ("transferType", Value::int(transfer))];
         if transfer == 1 { fields.extend([("transferPriority", Value::int(500)), ("takeConstraint", Value::int(100)), ("borrowConstraint", Value::int(100))]); }

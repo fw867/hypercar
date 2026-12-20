@@ -51,7 +51,7 @@ pub enum SourceEvent {
     RequestViewArea(crate::display_layout::ViewRequest),
     OfferFocus(crate::receiver_ui::FocusOffer),
     CancelSelfAsr(u64),
-    ToggleSelfVoice,
+    StartSelfVoice(u64, u64),
     RequestAudioOwnership(PlaybackIntent, std::time::Instant),
     PhoneMediaPlayback { playing: bool, at: std::time::Instant },
     PhoneMediaBoundary { at: std::time::Instant },
@@ -352,8 +352,11 @@ pub async fn run_engine(
     let (host_ui_tx, mut host_ui_rx) = mpsc::channel::<()>(1);
     let (focus_tx, mut focus_rx) = mpsc::channel(1);
     let (view_tx, view_rx) = mpsc::channel::<crate::display_layout::ViewRequest>(1);
-    let box_media = (cfg.head_unit_profile == "wireless_carplay_box").then(||
-        Arc::new(Mutex::new(BoxMedia::new(receiver_audio_generation.clone()))));
+    let ccnc = cfg.head_unit_profile == "hyundai_ccnc" && cfg.screen_resource_lifecycle && !cfg.desktop_receiver;
+    let box_media = (cfg.head_unit_profile == "wireless_carplay_box" || ccnc).then(|| {
+        let generation = receiver_audio_generation.clone();
+        Arc::new(Mutex::new(if ccnc { BoxMedia::ccnc(generation) } else { BoxMedia::new(generation) }))
+    });
     let (audio_claim_tx, mut audio_claim_rx) = mpsc::channel::<(PlaybackIntent, std::time::Instant)>(4);
     let (video_tx, video_rx) = crate::video_queue::channel();
     let video_queue_observer = video_rx.observer();
@@ -588,10 +591,12 @@ pub async fn run_engine(
                         Some(SourceEvent::CancelSelfAsr(id)) => {
                             if let Some(mic)=&microphone_cancel {mic.cancel_asr(id);}
                         }
-                        Some(SourceEvent::ToggleSelfVoice) => {
-                            if let Some(mic)=&microphone_cancel {
+                        Some(SourceEvent::StartSelfVoice(owner, token)) => {
+                            if let Some(mic) = microphone_cancel.as_ref().filter(|mic| mic.is_self_asr(owner)) {
                                 playback_input.mark_user_intent();
-                                mic.toggle();
+                                mic.start_asr(token);
+                            } else {
+                                crate::emit_microphone_pcm(owner, token, &[], 0, true);
                             }
                         }
                         Some(SourceEvent::RequestHostUi) => { let _ = host_ui_tx.try_send(()); }
@@ -653,7 +658,7 @@ pub async fn run_engine(
     // ---- 音频泵：重采样 + 闪避混音 + RTP ----
     let (audio_out_tx, audio_out_rx) = tokio::sync::oneshot::channel::<AudioOut>();
     let audio_stats = Arc::new(Mutex::new(AudioPumpStat {
-        box_media: box_media.clone(), ..Default::default()
+        box_media: box_media.clone(), ccnc, ..Default::default()
     }));
     let (main_audio_tx, main_audio_rx) = mpsc::unbounded_channel();
     let audio_task = AudioPumpThread::start(shutdown.clone(), audio_pump(stop.clone(), audio_stats.clone(), audio_claim_tx.clone(),
@@ -813,7 +818,7 @@ pub async fn run_engine(
     let mut auxiliary=outcome.aux_audio.map(|session| {
         let mut controller = crate::aux_audio::Controller::spawn(session,auxiliary_input.clone(),main_audio_tx.clone(),fallback_audio_tx,shutdown.clone());
         controller.arm_ringtone(main_audio_tx.clone(), ring_state);
-        if call_audio_enabled { controller.arm_calls(main_audio_tx); }
+        if call_audio_enabled { controller.arm_calls(main_audio_tx.clone()); }
         controller
     });
     let mut keepalive = outcome.keepalive;
@@ -823,46 +828,50 @@ pub async fn run_engine(
     let had_audio = audio_stream_type.is_some();
     let audio_resource = outcome.audio_resource;
     let stop_audio_claim = stop.clone();
-    tasks.spawn(async move {
-        loop {
-            tokio::select! {
-                _ = stop_audio_claim.notified() => return,
-                request = audio_claim_rx.recv() => {
-                    let Some(first) = request else { return; };
-                    let intent = fresh_audio_claim(first, &mut audio_claim_rx, &receiver_audio_generation);
-                    if let Some((claim, at)) = intent.filter(|_| had_audio) {
-                        let granted = tokio::select! {
-                            _ = stop_audio_claim.notified() => {
-                                emit_log(&format!("AUDIO-RESOURCE: claim {claim:?} cancelled by session stop"));
-                                return;
+    let deferred = auxiliary.as_mut().filter(|_| ccnc && !had_audio && auxiliary_input.buffered_owner.get().is_some());
+    if let (Some(controller), Some(state)) = (deferred, box_media.clone()) {
+        controller.arm_ccnc(audio_resource, state, audio_claim_rx, auxiliary_input, main_audio_tx);
+    } else {
+        drop(main_audio_tx);
+        tasks.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_audio_claim.notified() => return,
+                    request = audio_claim_rx.recv() => {
+                        let Some(first) = request else { return; };
+                        let intent = fresh_audio_claim(first, &mut audio_claim_rx, &receiver_audio_generation);
+                        if let Some((claim, at)) = intent.filter(|_| had_audio) {
+                            let granted = tokio::select! {
+                                _ = stop_audio_claim.notified() => {
+                                    emit_log(&format!("AUDIO-RESOURCE: claim {claim:?} cancelled by session stop"));
+                                    return;
+                                }
+                                granted = async {
+                                    if let Some(state) = &box_media {
+                                        let mut written = false;
+                                        let granted = audio_resource.request_checked(claim, |modes| {
+                                            state.lock().eligible(at, &auxiliary_input, modes)
+                                        }, Some(&mut written)).await;
+                                        state.lock().complete(at, written, granted, std::time::Instant::now());
+                                        if written {
+                                            emit_log(&format!("WIRELESS-BOX: media claim granted={granted} {}", audio_resource.modes.lock().diagnostics()));
+                                        }
+                                        granted
+                                    } else { audio_resource.request(claim).await }
+                                } => granted,
+                            };
+                            if granted { auxiliary_input.media_granted(); }
+                            if box_media.is_none() && matches!(claim, PlaybackIntent::Play(_)) && claim.is_current(&receiver_audio_generation) {
+                                auxiliary_input.retry_rejected_media_on_playback_at(at);
                             }
-                            granted = async {
-                                if let Some(state) = &box_media {
-                                    let mut written = false;
-                                    let granted = audio_resource.request_checked(claim, |modes| {
-                                        let state = state.lock();
-                                        state.current(at) && auxiliary_input.flush_playback_generation() == Some(state.playback)
-                                            && modes.box_media_allowed(state.explicit.is_some())
-                                    }, Some(&mut written)).await;
-                                    state.lock().complete(at, written, granted, std::time::Instant::now());
-                                    if written {
-                                        emit_log(&format!("WIRELESS-BOX: media claim granted={granted} {}", audio_resource.modes.lock().diagnostics()));
-                                    }
-                                    granted
-                                } else { audio_resource.request(claim).await }
-                            } => granted,
-                        };
-                        if granted { auxiliary_input.media_granted(); }
-                        if box_media.is_none() && matches!(claim, PlaybackIntent::Play(_)) && claim.is_current(&receiver_audio_generation) {
-                            auxiliary_input.retry_rejected_media_on_playback_at(at);
+                        } else if let Some((claim, _)) = intent {
+                            emit_log(&format!("AUDIO-RESOURCE: claim {claim:?} skipped: no negotiated main audio"));
                         }
-                    } else if let Some((claim, _)) = intent {
-                        emit_log(&format!("AUDIO-RESOURCE: claim {claim:?} skipped: no negotiated main audio"));
                     }
                 }
             }
-        }
-    });
+        });
+    }
     let control = outcome.control;
     let view_control = control.clone();
     let view_stop = stop.clone();
@@ -1038,7 +1047,7 @@ async fn audio_pump(
     mut commands:mpsc::UnboundedReceiver<MainCommand>, auxiliary:Arc<crate::aux_audio::Input>,
     pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
 ) {
-    let box_media = stats.lock().box_media.clone();
+    let (box_media, ccnc) = { let s = stats.lock(); (s.box_media.clone(), s.ccnc) };
     let mut out: Option<AudioOut> = None;
     let mut levels = crate::audio_levels::MainAudioLevels::default();
     let mut navigation_levels = crate::audio_levels::NavigationMediaLevels::default();
@@ -1178,6 +1187,16 @@ async fn audio_pump(
                         }
                     }
                     emit_log("AUDIO-RESOURCE: main sender released; pause acknowledged");
+                }
+                Some(MainCommand::InstallCcnc(install)) => {
+                    if !ccnc || out.is_some() || paused { continue; }
+                    let Some(sender) = install.accept(&auxiliary) else { continue; };
+                    ready = None;
+                    initial_output = false;
+                    realtime_startup_at = None;
+                    clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+                    sender.set_resend_active(true);
+                    out = Some(sender);
                 }
                 Some(MainCommand::Install(next)) => {
                     auxiliary.clear_buffered_failure();
@@ -1454,12 +1473,21 @@ async fn audio_pump(
                         // The initial Box grant is deliberately closed. Inspect only fresh music
                         // before dropping unowned PCM. Never replay that PCM after a grant.
                         if let Some(state) = &box_media {
-                            if !paused && ownership.is_some_and(|o| !o.owned) &&
+                            // ccNC can already own audio after a failed SETUP. Keep waiting
+                            // for new audible samples, without queueing the pre-SETUP audio.
+                            let waiting = ccnc && out.is_none();
+                            if ccnc && ownership.is_some_and(|o| {
+                                let boundary = if o.owned { o.regained_at } else { o.lost_at };
+                                boundary.is_some_and(|at| received_at < at ||
+                                    capture_nanos.is_some_and(|stamp| stamp < crate::timing::monotonic_at(at)))
+                            }) { continue; }
+                            if !paused && ownership.is_some_and(|o| !o.owned || waiting) &&
                                 !crate::audio_pacing::realtime_media_expired(intake, received_at) && pcm_has_signal(&data) {
                                 if let Some(playback) = auxiliary.flush_playback_generation() {
                                     state.lock().signal(intake, playback, &claims);
                                 }
                             }
+                            if waiting { continue; }
                         }
                         if !accepted {
                             levels.observe_media(&data, false);
@@ -1792,6 +1820,10 @@ async fn audio_pump(
                         if audio_errors==1 || audio_errors%100==0 { emit_log(&format!("AUDIO: RTP write failed count={audio_errors}: {error}")); }
                     }
                     let written=a.packets_sent().saturating_sub(before);
+                    if ccnc && before == 0 && written != 0 {
+                        emit_log(&format!("HYUNDAI-CCNC: first RTP written RTSP={rtsp:?} type={} stream={:?} packets={written} monoNs={}",
+                            a.stream_type(), sender_id.map(|id| id.stream_id), crate::timing::monotonic_nanos()));
+                    }
                     sent_packets += written;
                     let mut counters=stats.lock();
                     counters.packets += written;
@@ -2983,10 +3015,11 @@ fn publish_audio_flags(stats: &Mutex<AudioPumpStat>, publish: impl FnOnce(bool, 
     publish(playing, ducking);
 }
 
-// #340. Retries are driven by a new audible MEDIA packet, never by a detached timer.
+// #340, #401. Retries are driven by a new audible MEDIA packet, never by a detached timer.
 // A receiver Take changes the generation even when it already owns main audio.
-struct BoxMedia {
+pub(crate) struct BoxMedia {
     generation: Arc<std::sync::atomic::AtomicU64>,
+    ccnc_generation: Option<u64>,
     playback: u64,
     explicit: Option<(PlaybackIntent, std::time::Instant)>,
     pending: Option<(PlaybackIntent, std::time::Instant)>,
@@ -2996,8 +3029,15 @@ struct BoxMedia {
 }
 
 impl BoxMedia {
-    fn new(generation: Arc<std::sync::atomic::AtomicU64>) -> Self {
-        Self { generation, playback: 0, explicit: None, pending: None, last_signal: None, retry_at: None, attempts: 0 }
+    pub(crate) fn new(generation: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        Self { generation, ccnc_generation: None, playback: 0, explicit: None, pending: None, last_signal: None, retry_at: None, attempts: 0 }
+    }
+    pub(crate) fn ccnc(generation: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        let epoch = generation.load(std::sync::atomic::Ordering::Acquire);
+        Self { ccnc_generation: Some(epoch), ..Self::new(generation) }
+    }
+    pub(crate) fn playback_at(&self, at: std::time::Instant) -> Option<u64> {
+        self.current(at).then_some(self.playback)
     }
     fn reset(&mut self, clear_play: bool) {
         if clear_play { self.explicit = None; }
@@ -3013,15 +3053,26 @@ impl BoxMedia {
             self.explicit = Some((intent, at));
         }
     }
-    fn signal(&mut self, now: std::time::Instant, playback: u64, claims: &mpsc::Sender<(PlaybackIntent, std::time::Instant)>) {
+    pub(crate) fn signal(&mut self, now: std::time::Instant, playback: u64, claims: &mpsc::Sender<(PlaybackIntent, std::time::Instant)>) {
+        if let Some(epoch) = self.ccnc_generation {
+            let current = self.generation.load(std::sync::atomic::Ordering::Acquire);
+            if current != epoch {
+                self.ccnc_generation = Some(current);
+                self.reset(false);
+            }
+        }
         if self.playback != playback || self.last_signal.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(2)) {
             self.playback = playback;
             self.reset(false);
         }
         self.last_signal = Some(now);
-        if self.pending.is_some_and(|(_, at)| now.saturating_duration_since(at) < Duration::from_secs(5)) { return; }
+        // ccNC's worker owns the ticket through SETUP (up to 8 s) and pump ACK.
+        // Continuous playback refreshes last_signal without replacing that ticket.
+        if self.pending.is_some_and(|(_, at)| self.ccnc_generation.is_some()
+            || now.saturating_duration_since(at) < Duration::from_secs(5)) { return; }
         if self.attempts >= 3 || self.retry_at.is_some_and(|due| now < due) { return; }
-        let intent = PlaybackIntent::play(&self.generation);
+        let intent = self.ccnc_generation.map(PlaybackIntent::Play)
+            .unwrap_or_else(|| PlaybackIntent::play(&self.generation));
         if let Some((play, at)) = self.explicit {
             if play != intent || (self.attempts == 0 && now.saturating_duration_since(at) >= Duration::from_secs(2)) {
                 self.explicit = None;
@@ -3032,11 +3083,15 @@ impl BoxMedia {
             self.pending = Some(ticket);
         }
     }
+    pub(crate) fn eligible(&self, at: std::time::Instant, input: &crate::aux_audio::Input, modes: &crate::modes::Modes) -> bool {
+        self.current(at) && input.flush_playback_generation() == Some(self.playback)
+            && modes.box_media_allowed(self.explicit.is_some())
+    }
     fn current(&self, at: std::time::Instant) -> bool {
         self.pending.is_some_and(|(play, sent)| sent == at && play.is_current(&self.generation)) &&
             self.last_signal.is_some_and(|last| last.elapsed() < Duration::from_secs(2))
     }
-    fn complete(&mut self, at: std::time::Instant, written: bool, granted: bool, now: std::time::Instant) {
+    pub(crate) fn complete(&mut self, at: std::time::Instant, written: bool, granted: bool, now: std::time::Instant) {
         if !self.pending.is_some_and(|(_, sent)| sent == at) { return; }
         self.pending = None;
         if !written {
@@ -3046,7 +3101,7 @@ impl BoxMedia {
             return;
         }
         self.attempts += 1;
-        emit_log(&format!("WIRELESS-BOX: audible MEDIA written={} explicit={}", self.attempts, self.explicit.is_some()));
+        emit_log(&format!("AUDIO-RESOURCE: audible MEDIA written={} explicit={}", self.attempts, self.explicit.is_some()));
         if granted { self.reset(true); }
         else if self.attempts < 3 {
             self.retry_at = Some(now + Duration::from_secs(2 * self.attempts as u64));
@@ -3057,6 +3112,7 @@ impl BoxMedia {
 #[derive(Default)]
 struct AudioPumpStat {
     box_media: Option<Arc<Mutex<BoxMedia>>>,
+    ccnc: bool,
     payload_bytes: u64,
     packets: u64,
     signal_packets: u64,
@@ -3162,6 +3218,24 @@ fn fresh_audio_claim(
 mod audio_intent_tests {
     use super::*;
     use crate::{bplist::Value, modes::Modes};
+
+    #[test]
+    fn ccnc_continuous_media_keeps_one_ticket_through_slow_setup() {
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut state = BoxMedia::ccnc(generation.clone());
+        let (tx, mut rx) = mpsc::channel(4);
+        let now = std::time::Instant::now();
+        for seconds in (0..=8).rev() {
+            state.signal(now - Duration::from_secs(seconds), 1, &tx);
+        }
+        let (_, at) = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err() && state.current(at));
+        generation.fetch_add(2, std::sync::atomic::Ordering::AcqRel);
+        state.signal(now, 1, &tx);
+        assert_eq!(rx.try_recv().unwrap(), (PlaybackIntent::Play(2), now));
+        state.complete(at, true, false, now);
+        assert!(state.current(now));
+    }
 
     #[test]
     fn box_retry_needs_fresh_signal_and_stops_after_two_retries() {
@@ -3511,14 +3585,22 @@ mod main_audio_command_tests {
     }
     #[tokio::test]
     async fn wireless_box_only_audible_music_requests_audio_before_ownership() {
-        let state = Arc::new(Mutex::new(BoxMedia::new(Arc::default())));
-        let stats = Arc::new(Mutex::new(AudioPumpStat { box_media: Some(state.clone()), ..Default::default() }));
+        audible_music_claim(false).await;
+    }
+    #[tokio::test]
+    async fn ccnc_init_silence_and_navigation_never_claim_main_audio() {
+        audible_music_claim(true).await;
+    }
+    async fn audible_music_claim(ccnc: bool) {
+        let state = Arc::new(Mutex::new(if ccnc { BoxMedia::ccnc(Arc::default()) } else { BoxMedia::new(Arc::default()) }));
+        let stats = Arc::new(Mutex::new(AudioPumpStat { box_media: Some(state.clone()), ccnc, ..Default::default() }));
         let (claims, mut requests) = mpsc::channel(4);
         let (_ready, rx) = tokio::sync::oneshot::channel();
         let (events, audio) = mpsc::unbounded_channel();
         let (_commands, cmd) = mpsc::unbounded_channel();
         let input = Arc::new(crate::aux_audio::Input::default());
         let ownership = crate::buffered_ownership::BufferedOwnership::default();
+        if ccnc { ownership.publish(true); } // already owned but no SETUP yet
         assert!(input.buffered_owner.set(ownership.subscribe()).is_ok());
         let worker = crate::callback_context::spawn(audio_pump(Arc::default(), stats, claims, rx, audio, cmd, input, test_pipeline()));
         let pcm = |tts, value: i16| SourceEvent::AudioData { tts, rate: 44100, channels: 2,
@@ -3526,6 +3608,12 @@ mod main_audio_command_tests {
         events.send(SourceEvent::AudioInit { tts: false, rate: 44100, channels: 2 }).unwrap();
         events.send(pcm(false, 0)).unwrap();
         events.send(pcm(true, 1000)).unwrap();
+        if ccnc {
+            let before_take = pcm(false, 1000);
+            ownership.publish(false);
+            ownership.publish(true);
+            events.send(before_take).unwrap();
+        }
         assert!(tokio::time::timeout(Duration::from_millis(40), requests.recv()).await.is_err());
         events.send(pcm(false, 1000)).unwrap();
         let (claim, at) = tokio::time::timeout(Duration::from_secs(1), requests.recv()).await.unwrap().unwrap();

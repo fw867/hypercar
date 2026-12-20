@@ -352,6 +352,7 @@ struct SourceEntryReopen {
     sequence: u64,
     request: Option<ReopenRequest>,
     startup_submitted: bool,
+    manager_submitted: bool,
     native_canvas_submitted: bool,
     video: Option<watch::Receiver<VideoSync>>,
 }
@@ -436,7 +437,8 @@ impl DialStop {
             else { return false; };
         request.submitted = true;
         let reason = request.reason;
-        entry.startup_submitted |= reason.is_startup();
+        entry.startup_submitted |= reason.is_startup() && reason != SourceReopen::ListenerManager;
+        entry.manager_submitted |= reason == SourceReopen::ListenerManager;
         entry.native_canvas_submitted |= reason == SourceReopen::NativeCanvas;
         true
     }
@@ -449,6 +451,33 @@ impl DialStop {
     fn startup_reopen_spent(&self) -> bool { self.reopen.lock().startup_submitted }
 
     fn reopen_pending(&self) -> bool { self.reopen.lock().request.is_some() }
+
+    pub(crate) fn system_listener_refused(&self, ticket: u64) -> bool {
+        let entry = self.reopen.lock();
+        entry.request.as_ref().is_some_and(|r| r.ticket == ticket && r.submitted &&
+            r.reason == SourceReopen::ListenerManager) && !self.is_retired() &&
+            !Self::has_ready_video(entry.video.as_ref())
+    }
+
+    // A manager launch is valid only between a confirmed refusal and the next real CMD dial.
+    // Revoke before polling TCP, including when a slow Android resolver is still running.
+    fn begin_system_dial(&self, since: Option<tokio::time::Instant>, now: tokio::time::Instant) -> bool {
+        let mut entry = self.reopen.lock();
+        if entry.request.as_ref().is_some_and(|r| r.reason == SourceReopen::ListenerManager) {
+            entry.request = None;
+        }
+        // Protocol backoff may span the entire deadline before the eighth
+        // refusal. The optional UI hint must not gate a confirmed reconnect.
+        !entry.manager_submitted &&
+            since.is_some_and(|first| now.saturating_duration_since(first) >= Duration::from_secs(8))
+    }
+
+    fn end_listener_refusal(&self) {
+        let mut entry = self.reopen.lock();
+        if entry.request.as_ref().is_some_and(|r| matches!(r.reason, SourceReopen::ListenerManager | SourceReopen::ListenerHint)) {
+            entry.request = None;
+        }
+    }
 
     pub(crate) fn reopen_ticket_is_current(&self, ticket: u64) -> bool {
         let entry = self.reopen.lock();
@@ -464,7 +493,13 @@ impl DialStop {
 
     fn retire_reopen_video(&self) {
         let mut entry = self.reopen.lock();
-        if Self::has_ready_video(entry.video.as_ref()) { entry.request = None; }
+        if Self::has_ready_video(entry.video.as_ref()) {
+            entry.request = None;
+            // A cold-start refusal may have been ineligible on Android. After
+            // real video, let Android recheck a new outage on the same source.
+            // Its attempt gate still permits just one actual manager launch.
+            entry.manager_submitted = false;
+        }
         entry.video = None;
     }
 
@@ -497,6 +532,8 @@ impl DialStop {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SourceReopen {
+    ListenerHint,
+    ListenerManager,
     NativeCanvas,
     FirstFrame,
     Handshake,
@@ -510,6 +547,7 @@ impl SourceReopen {
 impl SourceEntryReopen {
     fn spent(&self, reason: SourceReopen) -> bool {
         match reason {
+            SourceReopen::ListenerManager => self.manager_submitted,
             SourceReopen::NativeCanvas => self.native_canvas_submitted,
             SourceReopen::Display => false,
             _ => self.startup_submitted,
@@ -594,6 +632,7 @@ struct ResetRequests {
 
 enum ResetReason {
     Source,
+    MissingFirstFrame(watch::Receiver<VideoSync>),
     Screen(crate::screen::keyframe::ScreenReset),
 }
 
@@ -601,6 +640,11 @@ impl ResetReason {
     fn try_prefix(&self, write: &mut dyn FnMut() -> std::io::Result<usize>) -> Option<std::io::Result<usize>> {
         match self {
             Self::Source => Some(write()),
+            Self::MissingFirstFrame(sync) => {
+                let state = sync.borrow();
+                if *state != VideoSync::Waiting { return None; }
+                Some(write())
+            }
             Self::Screen(permit) => permit.try_prefix(write),
         }
     }
@@ -712,6 +756,9 @@ impl CarLifeHub {
                 }
             }
             let automatic=config.dialect==CarLifeDialect::SystemAuto;
+            let honor_recovery = automatic && config.recover_missing_first_frame;
+            let mut honor_waiting = honor_recovery;
+            let mut refused_since = None;
             let mut selection=protocol_selection::Selection::new(config.dialect);
             let configured_microphone=config.microphone.clone();
             let mut config=config;
@@ -736,17 +783,29 @@ impl CarLifeHub {
                 let mut listener_refused = false;
                 for (index, port) in ports.into_iter().enumerate() {
                     if (automatic || config.dialect.is_system_plain()) && index > 0 { break; }
+                    // A refusal returned late from a dial started before the deadline is not proof.
+                    let confirm_manager = automatic &&
+                        stop.begin_system_dial(refused_since, tokio::time::Instant::now());
                     let Some(result) = stop.dial(&md_host, port).await else { return; };
                     match result {
                         Ok(socket) => {
+                            if automatic { stop.end_listener_refusal(); }
                             sockets.push(socket);
                         }
                         Err(error) => {
                             listener_refused = error.kind() == std::io::ErrorKind::ConnectionRefused;
+                            if automatic && !listener_refused {
+                                stop.end_listener_refusal();
+                                refused_since = None;
+                            }
                             if sockets.is_empty() && listener_refused {
                                 selection.command_listener_unavailable();
+                                if confirm_manager && !stop.reopen_pending() && stop.can_reopen_source() {
+                                    emit_log("CARLIFE-HS: system CMD refused again after 8s, check reconnect eligibility");
+                                    stop.send_reopen(SourceReopen::ListenerManager, &reopen_source);
+                                }
                             }
-                            let may_recover = startup_reopen_requested || stop.reused_initial_entry.load(Ordering::Acquire) ||
+                            let may_recover = automatic || startup_reopen_requested || stop.reused_initial_entry.load(Ordering::Acquire) ||
                                 if recover_startup { startup_recovery_pending } else { first_round_pending };
                             if !stop.startup_reopen_spent() && !stop.reopen_pending() && !deferred_reopen.waiting() &&
                                 stop.can_reopen_source() && may_recover &&
@@ -754,12 +813,16 @@ impl CarLifeHub {
                                 startup_refusals += 1;
                                 if startup_refusals == 8 {
                                     startup_refusals = 0;
+                                    if automatic {
+                                        emit_log("CARLIFE-HS: system CMD refused 8 times; request connection hint, keep dialing the system listener");
+                                    }
                                     // The Android attempt gate submits at most one startup retry.
                                     // Keep checking until the AirPlay listener is available.
                                     if !stop.is_retired() {
                                         startup_reopen_requested = true;
                                         startup_recovery_pending = false;
-                                        stop.send_reopen(SourceReopen::Handshake, &reopen_source);
+                                        stop.send_reopen(if automatic { SourceReopen::ListenerHint }
+                                            else { SourceReopen::Handshake }, &reopen_source);
                                     }
                                 }
                             } else {
@@ -788,10 +851,21 @@ impl CarLifeHub {
                         stop.send_reopen(reason, &reopen_source);
                         continue;
                     }
-                    tokio::select! { biased; _=stop.cancelled()=>return, _=tokio::time::sleep(selection.reconnect_delay())=>{} }
+                    let delay = if automatic && listener_refused {
+                        let since = refused_since.get_or_insert_with(tokio::time::Instant::now);
+                        // Poll the local listener more promptly during cold start only.
+                        // Never shorten the protocol selector's explicit backoff.
+                        if honor_recovery && since.elapsed() < Duration::from_secs(30) {
+                            selection.listener_retry_delay(Duration::from_millis(500))
+                        } else { selection.reconnect_delay() }
+                    } else { selection.reconnect_delay() };
+                    tokio::select! { biased; _=stop.cancelled()=>return, _=tokio::time::sleep(delay)=>{} }
                     continue;
                 }
                 if stop.is_retired() { return; }
+                if let Some(since) = refused_since.take() {
+                    emit_log(&format!("CARLIFE-HS: system CMD connected after {}ms waiting for listener; waiting for START and configured video", since.elapsed().as_millis()));
+                }
                 startup_refusals = 0;
                 fallback_refusals = 0;
                 // A CarWith listener can accept every socket and close before the Android entry finishes launching.
@@ -805,6 +879,10 @@ impl CarLifeHub {
                 queue.lock().clear();
                 let _ = events_task.send(CarLifeEvent::SourceReset { cache_cleared: None });
                 let mut round = session::Session::new(config.dialect);
+                round.honor_first_frame = honor_recovery;
+                if honor_recovery {
+                    round.voice_trace = Some(Arc::new(channel_diagnostics::VoiceMark::new(stop.diagnostic_phase.source_attempt)));
+                }
                 let native_canvas = (!native_canvas_fallback && config.dialect.supports_native_canvas())
                     .then(|| watch::Sender::new(NativeCanvas::Idle));
                 round.native_canvas = native_canvas.clone();
@@ -896,7 +974,15 @@ impl CarLifeHub {
                 }
                 let mut evidence = protocol_progress.evidence();
                 evidence.video_sync = video_sync_received.as_ref().is_some_and(|sync| *sync.borrow() == VideoSync::Ready);
-                if evidence.video_sync { startup_recovery_pending = false; }
+                if evidence.video_sync {
+                    startup_recovery_pending = false;
+                    honor_waiting = false;
+                } else if honor_waiting && cause == RoundEnd::VideoStartup && stop.can_reopen_source() && !stop.startup_reopen_spent() {
+                    // System CarLife owns its entry. Only tell Android to show the
+                    // existing attempt-bound hint; do not restart the system app.
+                    emit_log("CARLIFE-HS: HONOR no configured picture after START; retry local channels and request connection hint");
+                    stop.send_reopen(SourceReopen::FirstFrame, &reopen_source);
+                }
                 if evidence.started {
                     first_round_pending = false;
                     emit_log(&format!("CARLIFE-PROTOCOL: START sent mode={:?} authentication={} video_sync={}",config.dialect,evidence.authentication,evidence.video_sync));
@@ -1216,7 +1302,7 @@ async fn prepare_local_reopen(reason: SourceReopen, events: &mpsc::UnboundedSend
         SourceReopen::NativeCanvas => emit_log("CARWITH-SIZE: native canvas unconfirmed; retrying local source with the existing size policy"),
         SourceReopen::FirstFrame => emit_log("CARWITH-START: VIDEO START timed out without a configured sync picture; reopening local source once"),
         SourceReopen::Handshake => emit_log("CARWITH-START: source handshake timed out before VIDEO START; reopening local source once"),
-        SourceReopen::Display => (),
+        SourceReopen::Display | SourceReopen::ListenerHint | SourceReopen::ListenerManager => (),
     }
     true
 }
@@ -1507,6 +1593,8 @@ async fn handle_media_client(
     static NEXT_AUDIO_LANE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let audio_lane = (!is_video).then(|| NEXT_AUDIO_LANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let media_lane = audio_lane.filter(|_| matches!(kind, MediaKind::Media));
+    let voice_trace = media_lane.and_then(|_| encryption.as_ref()?.lock().voice_trace.clone());
+    let mut voice_media = channel_diagnostics::VoiceMedia::default();
     // Keep the pause on this socket, including while a new engine attaches to the source.
     // Only M2PRO headset replay consumes this flag. Other audio paths still receive the PCM.
     let mut media_paused = false;
@@ -1559,6 +1647,7 @@ async fn handle_media_client(
         // All complete frames from this read share a receive timestamp. Keep the
         // original PCM enqueue timestamp separate for playback and expiry.
         let read_at = std::time::Instant::now();
+        let voice_read = voice_trace.as_ref().map(|trace| (trace.latest(), crate::timing::elapsed_realtime_millis()));
         match read {
             Ok(0) => {
                 media_lane_state(false);
@@ -1716,6 +1805,7 @@ async fn handle_media_client(
                     let tts = matches!(kind, MediaKind::Tts);
                     match service_type {
                         MEDIA_INIT | TTS_INIT => {
+                            voice_media.boundary();
                             media_paused = false;
                             media_lane_state(true);
                             let (r, c) = parse_audio_init(&payload);
@@ -1750,6 +1840,7 @@ async fn handle_media_client(
                             ));
                         }
                         MEDIA_STOP | TTS_STOP => {
+                            voice_media.boundary();
                             media_paused = true;
                             if channel_stats.has_pcm_window() {
                                 emit_log(&channel_stats.report(label, "beforeStop", buf.len()));
@@ -1768,6 +1859,7 @@ async fn handle_media_client(
                             if events.send(CarLifeEvent::AudioStop { tts }).is_err() {channel_stats.event_closed+=1;}
                         }
                         MEDIA_PAUSE | MEDIA_RESUME if !tts => {
+                            voice_media.boundary();
                             let resumed = service_type == MEDIA_RESUME;
                             media_paused = !resumed;
                             let marker = if resumed { "resume" } else { "pause" };
@@ -1783,6 +1875,11 @@ async fn handle_media_client(
                             let before = channel_stats.nonzero_samples;
                             let signal = channel_stats.observe_audio_data(tts, service_type, &payload);
                             if !tts && service_type == MEDIA_DATA && !payload.is_empty() {
+                                if let Some((key, now)) = voice_read {
+                                    if let Some(marker) = voice_media.observe(key, now, channel_stats.nonzero_samples > before) {
+                                        log_media_marker(format_args!("{marker} paused={media_paused}"));
+                                    }
+                                }
                                 if let Some(sink) = microphone.as_ref().and_then(|mic| mic.carwith.as_ref()) {
                                     sink.observe_media(media_lane, payload.len(), channel_stats.nonzero_samples - before);
                                 }

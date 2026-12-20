@@ -10,6 +10,16 @@ internal object ShellDisplayWindow {
     private const val DESTROY_ON_REMOVAL = 2
     private const val FLAG_TRUSTED = 1 shl 7  // Display.FLAG_TRUSTED, distinct from the creation flag.
 
+    fun resizeTarget(name: String, previous: Triple<Int, Int, Int>?, width: Int, height: Int,
+                     requestedDpi: Int): Triple<Int, Int, Int>? {
+        if (width <= 0 || height <= 0 || requestedDpi <= 0) return null
+        // A retained AMap task restarts on a density change. Even if the app lost
+        // its snapshot, the display owner still knows the density used at creation.
+        val dpi = if (name == "hypercar-map-amap") previous?.third?.takeIf { it > 0 } ?: requestedDpi
+            else requestedDpi
+        return Triple(width, height, dpi).takeUnless { it == previous }
+    }
+
     fun configureIme(display: Display, flags: Int?, checkFirst: Boolean = false): String {
         if (flags == null) return "unavailable(display flags)"
         if (flags and FLAG_TRUSTED == 0) return "unavailable(untrusted display)"

@@ -387,6 +387,8 @@
     <string name="phone_2_choose_the_projection_source">"2. 选择车机画面来源"</string>
     <string name="phone_hypercar_interface">"自绘界面"</string>
     <string name="phone_disconnect_to_switch_projection_sources">"断开连接后可切换画面来源。"</string>
+    <string name="phone_carlife_waiting_video">"车机已连接，正在等待 CarLife+ 画面"</string>
+    <string name="phone_open_baidu_carlife">"打开百度 CarLife+ 独立版"</string>
     <string name="phone_carlife_wireless_instructions">"在手机车联中打开 CarLife+ 的无线连接并开始连接，保持页面等待，HyperCar 会自动接入。"</string>
     <string name="phone_carwith_scaling_hint">"%1$s 画面按车机屏幕自动换算并按需拉伸，源画面最高 2560×2560，无需手动设置。"</string>
     <string name="phone_hypercar_authorization_needed">"自绘 UI 需先在「权限与后台」完成 Shizuku 授权。"</string>

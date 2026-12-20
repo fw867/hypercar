@@ -181,6 +181,7 @@ class Iap2Coordinator(
     private val log: (String) -> Unit,
     private val onInboundSession: (String?, RfcommStamp, RfcommStamp) -> Unit = { _, _, _ -> },
     private val captureRfcommStamp: (Long) -> RfcommStamp = { RfcommStamp(0L, it) },
+    private val onBluetoothStep: (RfcommStamp, BluetoothStep) -> Unit = { _, _ -> },
     private val carSelectionProvider: (() -> RfcommCarSelection?)? = null,
     private val wifiCredentialHistory: () -> Iap2WifiCredentialHistory = { Iap2WifiCredentialHistory() },
     private val onMfiResult: (Long, Boolean, () -> Boolean) -> Unit = { _, _, _ -> },
@@ -244,6 +245,10 @@ class Iap2Coordinator(
 
     internal fun prepareInbound(attempt: Long, peer: String?) { bluetooth?.prepareInbound(attempt, peer) }
 
+    internal fun claimStandbySteps(stamp: RfcommStamp, target: String?) {
+        bluetooth?.claimStandbySteps(stamp, target)
+    }
+
     internal fun cancelPreparedInbound(attempt: Long) { bluetooth?.cancelPreparedInbound(attempt) }
 
     fun diagnosticSummary(): String = bluetooth?.diagnosticSummary() ?: "transport=not-created"
@@ -292,6 +297,7 @@ class Iap2Coordinator(
                     onEndpoint = { proposed -> endpointCallback?.invoke(proposed) == true },
                     onInboundSession = onInboundSession,
                     captureRfcommStamp = captureRfcommStamp,
+                    onBluetoothStep = onBluetoothStep,
                     carSelectionProvider = carSelectionProvider,
                     wifiCredentialHistory = wifiCredentialHistory,
                     onMfiResult = onMfiResult,

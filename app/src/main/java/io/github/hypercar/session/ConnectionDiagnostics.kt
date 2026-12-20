@@ -1,6 +1,7 @@
 package io.github.hypercar.session
 
 import io.github.hypercar.iap2.RfcommStamp
+import io.github.hypercar.iap2.BluetoothStep
 
 /** Bounded evidence journal. Tokens reject late events; a missing milestone is never inferred as success. */
 class ConnectionDiagnostics(private val clockMillis: () -> Long) {
@@ -99,10 +100,12 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
     }
     internal data class RadioLog(val engine: Long, val at: Long, val detail: String)
     private data class WifiRadioSample(val networkHandle: Long, val at: Long, val reading: WifiRadioReading)
+    private class StepCount(val count: Int, val lastMs: Long)
     private data class Attempt(
         val id: Long, val source: String, val profile: String, val started: Long, val startedUptime: Long,
         val reached: LinkedHashMap<Stage, Long> = linkedMapOf(),
         val notes: LinkedHashMap<Stage, String> = linkedMapOf(),
+        val bluetooth: LinkedHashMap<BluetoothStep, StepCount> = linkedMapOf(),
         var outcome: String = "WAITING", var reason: String = "", var ended: Long? = null,
         var endedUptime: Long? = null,
         var transport: Transport? = null,
@@ -179,6 +182,10 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
     private val mediaProcess = java.util.UUID.randomUUID()
     private var serial = 0L
     private val history = ArrayDeque<Attempt>()
+    // RFCOMM workers must not wait for media history formatting or the journal monitor.
+    // Only publish/retire, one step update and copying bounded counters use this lock.
+    private val bluetoothLock = Any()
+    @Volatile private var bluetoothAttempt: Attempt? = null
     private val ctrlStages = setOf(Stage.CTRL_REGISTERED, Stage.CTRL_TCP_ACCEPTED, Stage.CTRL_INVITE_HEAD,
         Stage.CTRL_INVITE_ACK, Stage.CTRL_INVITED)
 
@@ -328,9 +335,8 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
 
     @Synchronized internal fun exportSnapshot() = report() to mediaSummaries()
 
-    @Synchronized internal fun captureRfcommStamp(uptime: Long, publishedAttempt: Long): RfcommStamp {
-        val attempt = history.lastOrNull()
-            ?.takeIf { it.id == publishedAttempt && it.ended == null && uptime >= it.startedUptime }
+    internal fun captureRfcommStamp(uptime: Long, publishedAttempt: Long): RfcommStamp {
+        val attempt = bluetoothAttempt?.takeIf { it.id == publishedAttempt && uptime >= it.startedUptime }
         return RfcommStamp(attempt?.id ?: 0L, uptime)
     }
 
@@ -365,6 +371,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
     ): Long {
         val now = clockMillis()
         history.lastOrNull()?.takeIf { it.ended == null }?.let {
+            synchronized(bluetoothLock) { bluetoothAttempt = null }
             it.outcome = "SUPERSEDED"; it.ended = now
             it.endedUptime = startedUptime
         }
@@ -381,6 +388,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         idleAcl.clear()
         attempt.reached[Stage.REQUESTED] = 0L
         history.addLast(attempt)
+        synchronized(bluetoothLock) { bluetoothAttempt = attempt }
         while (history.size > 8) history.removeFirst()
         return attempt.id
     }
@@ -399,20 +407,36 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
 
     @Synchronized fun finish(id: Long, outcome: String, reason: String, endedUptime: Long? = null) {
         val a = history.lastOrNull()?.takeIf { it.id == id && it.ended == null } ?: return
+        synchronized(bluetoothLock) { bluetoothAttempt = null }
         a.outcome = clean(outcome); a.reason = clean(reason); a.ended = clockMillis()
         a.endedUptime = endedUptime
+    }
+
+    internal fun bluetoothStep(stamp: RfcommStamp, step: BluetoothStep) {
+        if (stamp.attempt == 0L) return
+        synchronized(bluetoothLock) {
+            val a = bluetoothAttempt?.takeIf { it.id == stamp.attempt && stamp.uptime >= it.startedUptime } ?: return
+            val count = a.bluetooth.remove(step)?.count ?: 0
+            a.bluetooth[step] = StepCount(count + 1, (clockMillis() - a.started).coerceAtLeast(0))
+        }
     }
 
     @Synchronized fun report(): List<String> = history.map { a ->
         val elapsed = ((a.ended ?: clockMillis()) - a.started).coerceAtLeast(0)
         val milestones = a.reached.entries.joinToString(",") { (stage, ms) -> "$stage@${ms}ms" }
         val notes = a.notes.entries.joinToString("; ") { (stage, note) -> "$stage:$note" }
+        val acl = if (a.acl.isEmpty()) "" else "acl_peers_up=${a.acl.values.count { it.up != null }} " +
+            "acl_peers_down=${a.acl.values.count { it.down != null }} "
+        val steps = synchronized(bluetoothLock) { a.bluetooth.toList() }
+        val bluetooth = if (steps.isEmpty()) "" else steps.joinToString(",", "bluetooth_steps=[", "] ") {
+            (step, seen) -> "$step=${seen.count}@${seen.lastMs}ms"
+        }
         "ATTEMPT#${a.id} source=${a.source} profile=${a.profile} outcome=${a.outcome} elapsed=${elapsed}ms " +
             "record=${Stage.RECORD in a.reached} invite=${Stage.CTRL_INVITED in a.reached} " +
             "classic_iap2_started=${Stage.IAP2_STARTED in a.reached} iap2_parameters=${Stage.IAP2_PARAMETERS in a.reached} " +
             "receiver_display=unknown receiver_audio=unknown " +
             "last=${a.reached.keys.last()} milestones=[$milestones] notes=[$notes] " +
-            (a.transport?.let { it.summary() + " " } ?: "") + "reason=${a.reason}"
+            acl + bluetooth + (a.transport?.let { it.summary() + " " } ?: "") + "reason=${a.reason}"
     }
 
     /** Called for the original broadcast, with the round bound under the same lock as begin/finish. */

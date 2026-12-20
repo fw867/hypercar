@@ -20,6 +20,14 @@ class CarLifeShortcutHostTest {
         assertEquals(CarLifeShortcutHost.Honor, host)
     }
 
+    @Test fun honorEngineWithStandaloneBaiduOnMagicOsKeepsTheSystemGuide() {
+        val packages = setOf("com.baidu.carlife", "com.baidu.carlife.honor")
+        assertEquals(CarLifeShortcutHost.Honor,
+            CarLifeShortcutHost.detect({ false }, packages::contains, "HONOR"))
+        assertNull(CarLifeShortcutHost.detect({ false }, { it == "com.baidu.carlife" }, "HONOR"))
+        assertNull(CarLifeShortcutHost.detect({ false }, packages::contains, "other"))
+    }
+
     @Test fun standalonePluginsAndOtherVehicleAppsKeepTheGenericPath() {
         val packages = setOf("com.baidu.carlife", "com.baidu.carlife.honor", "com.carwith", "com.oplus.ocar")
         assertNull(CarLifeShortcutHost.detect({ false }, packages::contains))

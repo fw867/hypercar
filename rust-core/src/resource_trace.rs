@@ -42,6 +42,19 @@ impl AudioModeRequest {
     }
 }
 
+/// Summarize only the three ownership fields in the completed MIB3 write.
+pub(crate) fn audi_release_summary(body: &[u8]) -> String {
+    let command = bplist::parse(body).ok();
+    let entity = |array, key, id| {
+        command.as_ref().and_then(|c| AudioModeRequest::entry(c.get("params")?, array, key, id))
+            .and_then(|row| row.get("entity")?.as_int())
+            .map_or_else(|| "missing".to_owned(), |value| value.to_string())
+    };
+    format!("screen_entity={} audio_entity={} navigation_entity={}",
+        entity("resources", "resourceID", 1), entity("resources", "resourceID", 2),
+        entity("appStates", "appStateID", 3))
+}
+
 /// Transport ACK only. Empty bodies are legal, but never confirm resource ownership.
 pub(crate) fn validate_ack(stage:&str, reply:&RtspMessage)->Result<(),String> {
     if !reply.first_line.starts_with("RTSP/") { return Err(format!("{stage} non-RTSP response")); }

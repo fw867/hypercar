@@ -137,24 +137,26 @@ mod tests {
     async fn real_slow_reader_keeps_a_progressing_tcp_write_alive() {
         use std::os::fd::AsRawFd;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut phone = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        // Set the receive window before TCP negotiation. Shrinking it to 8 KiB
+        // after connect can turn a slow reader into repeated zero-window probes.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(32 * 1024).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let sender = tokio::net::TcpSocket::new_v4().unwrap();
+        sender.set_send_buffer_size(8192).unwrap();
+        let mut phone = sender.connect(listener.local_addr().unwrap()).await.unwrap();
         let (mut car, _) = listener.accept().await.unwrap();
-        let buffer = 8192i32;
-        for (fd, option) in [(phone.as_raw_fd(), libc::SO_SNDBUF), (car.as_raw_fd(), libc::SO_RCVBUF)] {
-            assert_eq!(unsafe {libc::setsockopt(fd,libc::SOL_SOCKET,option,
-                (&buffer as *const i32).cast(),std::mem::size_of_val(&buffer) as libc::socklen_t)},0);
-        }
         let payload = vec![7;512*1024];
         let reader = tokio::spawn(async move {
             let mut total = 0;
             let mut chunk = [0;8192];
             while total < 512*1024 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                let n = car.read(&mut chunk).await.unwrap();
-                assert!(n>0);
-                assert!(chunk[..n].iter().all(|v|*v==7));
-                total += n;
+                // Pace bytes, not partial reads whose size depends on the kernel.
+                car.read_exact(&mut chunk).await.unwrap();
+                assert!(chunk.iter().all(|v| *v == 7));
+                total += chunk.len();
             }
             total
         });

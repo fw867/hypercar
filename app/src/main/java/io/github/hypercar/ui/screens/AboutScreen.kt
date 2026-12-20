@@ -62,7 +62,7 @@ import io.github.hypercar.update.InstallState
 import io.github.hypercar.update.UpdateDownloadService
 import io.github.hypercar.ui.openUpdateBrowser
 
-internal const val SUPPORT_EMAIL = "fw867@163.com"
+internal const val SUPPORT_EMAIL = "fw867@dotmail.com"
 
 /**
  * 「关于」页（独立 Tab，位于诊断之后）：版本信息、作者、仓库、以及更新检查。

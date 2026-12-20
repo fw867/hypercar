@@ -290,6 +290,8 @@ pub(super) struct Session {
     declared_display: Option<(u32,u32)>,
     pub started: bool,
     pub(super) video_start_written: Arc<Notify>,
+    pub(super) honor_first_frame: bool,
+    pub(super) voice_trace: Option<Arc<super::channel_diagnostics::VoiceMark>>,
     pub(super) video_sync_received: Option<watch::Sender<VideoSync>>,
     pub(super) native_canvas: Option<watch::Sender<NativeCanvas>>,
     plain_native_feature: bool,
@@ -315,6 +317,8 @@ impl Default for Session {
             init_used_fallback: false,
             proof_ok: false, protocol_progress: Arc::new(Progress::default()), admitted: false, features_requested: false, features_sent: false, feature_ack: false, feature_deadline: None,
             init_display: ReceiverDisplay::default(),
+            honor_first_frame: false,
+            voice_trace: None,
             rsa: None, seed: None, ready: false, init_sent: false, init_fps: None, init_canvas: None, reconfigure_request: Arc::new(Notify::new()), encoder_epoch: 0, encoder_actual: None, encoder_fps: None, declared_display: None, started: false, video_start_written:Arc::new(Notify::new()), video_sync_received:None, native_canvas:None, plain_native_feature:false, matched: false, navigation_requested: false, navigation_started: false, vehicle_gps_subscribed: false, voice_epoch: 0, voice_bound_at: None, voice_request: Arc::new(Notify::new()), voice_lease: None, voice_pending: std::collections::VecDeque::new() }
     }
 }
@@ -825,6 +829,10 @@ async fn write_system_voice(wr:&mut tokio::net::tcp::OwnedWriteHalf, state:&Shar
     let written=tokio::time::timeout(Duration::from_millis(250),send_cmd(wr,0x68008,&body)).await;
     if !matches!(written,Ok(true)) { return Err("System CarLife voice command write failed".into()); }
     state.lock().voice_lease=if key==0x21 {Some(tokio::time::Instant::now()+Duration::from_secs(60))} else {None};
+    if key == 0x21 {
+        let trace = state.lock().voice_trace.clone();
+        if let Some(trace) = trace { trace.written("CMD"); }
+    }
     crate::emit_hid_log(&format!("VOICE-KEY: System CMD 0x68008 key=0x{key:x} written (recognition unconfirmed)"));
     Ok(())
 }
@@ -947,6 +955,7 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
     let mut theme = cfg.theme.as_ref().map(super::theme::ThemeSource::subscribe);
     let mut sent_theme = None;
     let mut next_reset = tokio::time::Instant::now();
+    let mut honor_reset: Option<(tokio::time::Instant, watch::Receiver<VideoSync>)> = None;
     #[cfg(test)]
     { state.lock().probe_reset = Some(reset_request.clone()); }
     let mut navigation_diagnostics = super::navigation::Diagnostics::default();
@@ -1112,12 +1121,22 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                 // Leave the single Notify permit pending through the cooldown.
                 // The command socket can still read and handle other work meanwhile.
                 if next_reset > tokio::time::Instant::now() { tokio::time::sleep_until(next_reset).await; }
-                reset_request.notified().await
+                let Some((deadline, sync)) = &honor_reset else { return reset_request.notified().await; };
+                tokio::select! {
+                    biased;
+                    request = reset_request.notified() => request,
+                    // Never queue a timer on the hub's cross-round Notify.
+                    _ = tokio::time::sleep_until(*deadline) => ResetReason::MissingFirstFrame(sync.clone()),
+                }
             }, if started => {
+                let startup = matches!(reset, ResetReason::MissingFirstFrame(_));
                 // mcarplay CarLifeSession.requestKeyFrame: CMD 0x1800B, not CTRL or START.
                 if !reset.send(&mut wr).await.map_err(|e| format!("CarWith RESET write failed: {e}"))? {
+                    if startup { honor_reset = None; }
                     continue;
                 }
+                honor_reset = None;
+                if startup { emit_log("CARLIFE-HS: HONOR no configured picture 2s after START; requested one keyframe on current CMD"); }
                 #[cfg(test)]
                 { state.lock().probe_reset_written = true; }
                 next_reset = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -1203,7 +1222,10 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                     emit_log(&format!("CARWITH-SIZE: receiver={width}x{height} request={}x{} max_edge={} requested_fps={} effective_fps={}",first_int(&body,1).unwrap_or(0),first_int(&body,2).unwrap_or(0),cfg.source_max_edge.unwrap_or(2560),cfg.fps,first_int(&body,3).unwrap_or(0)));
                 }
                 if id==CMD_VIDEO_ENCODER_START {
-                    protocol_progress.started.store(true, Ordering::Relaxed);
+                    let initial = !protocol_progress.started.swap(true, Ordering::Relaxed);
+                    if initial && state.lock().honor_first_frame {
+                        honor_reset = source_sync.clone().map(|sync| (tokio::time::Instant::now() + Duration::from_secs(2), sync));
+                    }
                     state.lock().video_start_written.notify_one();
                     emit_log("CARWITH-NAV: authenticated CMD/DATA monitoring 0x10030; dashboard card alone does not confirm HUD output");
                     let _=events.send(CarLifeEvent::Handshake);
@@ -1372,6 +1394,10 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
             sent+=1;
             if let Some(code) = phone_key { crate::emit_hid_log(&format!("PHONE-KEY: encrypted CTRL written key={code} (execution unconfirmed)")); }
             if let Some(code) = hard_key {
+                if code == 0x21 {
+                    let trace = state.lock().voice_trace.clone();
+                    if let Some(trace) = trace { trace.written("CTRL"); }
+                }
                 last_selector = selector.map(|key| (key, std::time::Instant::now()));
                 if code == 0x21 || sent <= 8 || sent % 60 == 0 {
                     crate::emit_hid_log(&format!("CARWITH-KEY: encrypted CTRL write key={code}"));
@@ -1726,6 +1752,84 @@ mod tests {
                 (!video_ready && !retired).then_some(SourceReopen::NativeCanvas));
             assert_eq!(deferred.take_ready(&stop, true), None);
         }
+    }
+
+    #[test]
+    fn system_manager_requires_a_new_refusal_after_eight_seconds() {
+        use super::super::SourceReopen;
+        let first = tokio::time::Instant::now();
+        let stop = DialStop::after_receiver_display();
+        let hint = stop.queue_reopen(SourceReopen::ListenerHint).unwrap();
+        assert!(stop.submit_reopen(hint));
+        assert!(!stop.system_listener_refused(hint));
+        stop.finish_reopen(hint);
+        assert!(!stop.begin_system_dial(Some(first), first + Duration::from_millis(7999)));
+        assert!(stop.begin_system_dial(Some(first), first + Duration::from_secs(8)));
+        // A successful boundary dial must never have an actionable ticket.
+        assert!(stop.pending_reopen_ticket(true).is_none());
+        stop.end_listener_refusal();
+        assert!(!stop.begin_system_dial(None, first + Duration::from_secs(9)));
+        let next = first + Duration::from_secs(10);
+        assert!(!stop.begin_system_dial(Some(next), next + Duration::from_secs(7)));
+        assert!(stop.begin_system_dial(Some(next), next + Duration::from_secs(8)));
+        let ticket = stop.queue_reopen(SourceReopen::ListenerManager).unwrap();
+        assert!(stop.submit_reopen(ticket));
+        assert!(stop.system_listener_refused(ticket));
+        // Another TCP connect in progress invalidates even a previously admitted intent.
+        assert!(!stop.begin_system_dial(Some(next), next + Duration::from_secs(9)));
+        assert!(!stop.system_listener_refused(ticket));
+        assert!(stop.queue_reopen(SourceReopen::ListenerManager).is_none());
+    }
+
+    #[test]
+    fn system_manager_deadline_survives_protocol_backoff_and_a_cold_first_launch() {
+        use super::super::SourceReopen;
+        let first = tokio::time::Instant::now();
+        let stop = DialStop::after_receiver_display();
+        // Protocol backoff can delay dial #2 beyond eight seconds, before hint #8.
+        let retry = first + Duration::from_secs(15);
+        assert!(stop.begin_system_dial(Some(first), retry));
+        let cold = stop.queue_reopen(SourceReopen::ListenerManager).unwrap();
+        assert!(stop.submit_reopen(cold));
+        // Android has no recent video yet. Do not keep asking during the same outage.
+        stop.finish_reopen(cold);
+        assert!(!stop.begin_system_dial(Some(first), retry + Duration::from_secs(1)));
+        stop.end_listener_refusal();
+        let sync = watch::Sender::new(VideoSync::Ready);
+        stop.track_reopen_video(Some(&sync));
+        stop.retire_reopen_video();
+        assert!(!stop.begin_system_dial(None, retry));
+        assert!(stop.begin_system_dial(Some(retry), retry + Duration::from_secs(8)));
+        let warm = stop.queue_reopen(SourceReopen::ListenerManager).unwrap();
+        stop.finish_reopen(cold);
+        assert!(stop.submit_reopen(warm));
+        assert!(stop.system_listener_refused(warm));
+    }
+
+    #[test]
+    fn system_manager_only_during_the_same_submitted_listener_refusal() {
+        use super::super::SourceReopen;
+        for reason in [SourceReopen::ListenerManager, SourceReopen::FirstFrame, SourceReopen::Handshake] {
+            let stop = DialStop::after_receiver_display();
+            let ticket = stop.queue_reopen(reason).unwrap();
+            assert!(!stop.system_listener_refused(ticket));
+            assert!(stop.submit_reopen(ticket));
+            assert_eq!(stop.system_listener_refused(ticket), reason == SourceReopen::ListenerManager);
+            assert!(!stop.system_listener_refused(ticket + 1));
+            stop.end_listener_refusal();
+            assert!(!stop.system_listener_refused(ticket));
+            assert_eq!(stop.reopen_ticket_is_current(ticket), reason != SourceReopen::ListenerManager);
+        }
+        let stop = DialStop::after_receiver_display();
+        let ticket = stop.queue_reopen(SourceReopen::ListenerManager).unwrap();
+        stop.end_listener_refusal();
+        assert!(!stop.submit_reopen(ticket));
+        let next = stop.queue_reopen(SourceReopen::ListenerManager).unwrap();
+        assert!(stop.submit_reopen(next));
+        stop.finish_reopen(ticket);
+        assert!(stop.system_listener_refused(next));
+        stop.cancel();
+        assert!(!stop.system_listener_refused(next));
     }
 
     #[test]

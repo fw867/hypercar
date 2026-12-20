@@ -493,30 +493,26 @@ object SettingsStore {
 
     val carVoiceRecognition: Boolean get() = selfVoiceAssistantMode == "builtin"
 
-    var voiceLlmBaseUrl: String
-        get() = p().getString("voice_llm_base_url", "")?.trim().orEmpty()
-        set(value) = p().edit().putString("voice_llm_base_url", value.trim()).apply()
+    // Read and write each URL/key pair together, including during provider changes.
+    internal fun voiceCloud(): VoiceCloud {
+        val snapshot = p().all
+        fun field(name: String) = (snapshot[name] as? String)?.trim().orEmpty()
+        val llm = VoiceEndpoint(field("voice_llm_base_url"), field("voice_llm_api_key"), field("voice_llm_model"))
+        val asr = VoiceEndpoint(field("voice_cloud_asr_base_url"), field("voice_cloud_asr_api_key"),
+            field("voice_cloud_asr_model").ifBlank { "FunAudioLLM/SenseVoiceSmall" })
+        return VoiceCloud(llm, asr.withFallback(llm))
+    }
 
-    var voiceLlmApiKey: String
-        get() = p().getString("voice_llm_api_key", "")?.trim().orEmpty()
-        set(value) = p().edit().putString("voice_llm_api_key", value.trim()).apply()
-
-    var voiceLlmModel: String
-        get() = p().getString("voice_llm_model", "")?.trim().orEmpty()
-        set(value) = p().edit().putString("voice_llm_model", value.trim()).apply()
-
-    var voiceCloudAsrBaseUrl: String
-        get() = p().getString("voice_cloud_asr_base_url", "")?.trim().orEmpty()
-        set(value) = p().edit().putString("voice_cloud_asr_base_url", value.trim()).apply()
-
-    var voiceCloudAsrApiKey: String
-        get() = p().getString("voice_cloud_asr_api_key", "")?.trim().orEmpty()
-        set(value) = p().edit().putString("voice_cloud_asr_api_key", value.trim()).apply()
-
-    var voiceCloudAsrModel: String
-        get() = p().getString("voice_cloud_asr_model", "FunAudioLLM/SenseVoiceSmall")?.trim().takeIf { !it.isNullOrBlank() }
-            ?: "FunAudioLLM/SenseVoiceSmall"
-        set(value) = p().edit().putString("voice_cloud_asr_model", value.trim().ifBlank { "FunAudioLLM/SenseVoiceSmall" }).apply()
+    internal fun saveVoiceCloud(url: String, key: String, llm: String, asr: String) {
+        p().edit()
+            .putString("voice_llm_base_url", url.trim())
+            .putString("voice_llm_api_key", key.trim())
+            .putString("voice_llm_model", llm.trim())
+            .putString("voice_cloud_asr_base_url", url.trim())
+            .putString("voice_cloud_asr_api_key", key.trim())
+            .putString("voice_cloud_asr_model", asr.trim())
+            .apply()
+    }
 
     var audioCodec: String
         get() = p().getString("audio_codec", "auto")?.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto"

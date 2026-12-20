@@ -536,14 +536,15 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     override fun updateDisplaySurface(displayId: Int, surface: Surface?, width: Int, height: Int, dpi: Int): String = synchronized(lock) {
         val vd = displays[displayId] ?: return@synchronized "ERR display=$displayId missing"
         runCatching {
-            val size = Triple(width, height, dpi)
-            if (width > 0 && height > 0 && dpi > 0 && displaySizes[displayId] != size) {
-                vd.resize(width, height, dpi)
+            val name = if (surface != null || width > 0 && height > 0 && dpi > 0) vd.display.name else ""
+            val size = ShellDisplayWindow.resizeTarget(name, displaySizes[displayId], width, height, dpi)
+            if (size != null) {
+                vd.resize(width, height, size.third)
                 displaySizes[displayId] = size
             }
             vd.surface = surface
             // A resized or reused map display can return to the ROM's default keyboard policy.
-            val ime = if (surface != null && vd.display.name.startsWith("hypercar-map-")) {
+            val ime = if (surface != null && name.startsWith("hypercar-map-")) {
                 val grantedFlags = runCatching { vd.display.flags }.getOrNull()
                 " ime=${ShellDisplayWindow.configureIme(vd.display, grantedFlags, checkFirst = true)}"
             } else ""

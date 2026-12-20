@@ -84,7 +84,7 @@ internal class MediaDiagnosticLog(
                 line.startsWith("AUDIO-PACING: ") || line.startsWith("AV-CLOCK: ") ||
                 line.startsWith("AUDIO: 发包 ") ||
                 line.startsWith("CARUI-AUDIO: samples=") ||
-                line.startsWith("CARWITH-MEDIA: ") ||
+                line.startsWith("CARWITH-MEDIA: ") || line.startsWith("CARLIFE-VOICE: ") ||
                 line.startsWith("CARWITH-CHANNEL: ") || line.startsWith("CARLINK-AUDIO: ") ||
                 line.startsWith("MAIN-FIRST-FRAME: ") ||
                 line.startsWith("CARUI-MAP-PERF: ") ||

@@ -35,6 +35,12 @@ internal class ReceiverPauseTarget<P, K>(val player: P, val token: K, val genera
         token == selected && this.generation == generation && this.switchRevision == switchRevision
 }
 
+internal class VoiceMusicResume(private val paused: CarMediaKeys.Receipt, private val command: Long) {
+    fun matches(current: CarMediaKeys.Receipt, latestCommand: Long) =
+        command == latestCommand && paused.engine == current.engine &&
+            paused.matches(current.generation, current.selection)
+}
+
 private fun MediaController.isPlayingPhoneMusic(context: Context, preferred: String?): Boolean =
     playbackState?.state == PlaybackState.STATE_PLAYING && isLocalMusic(context, preferred)
 
@@ -492,15 +498,17 @@ object MusicBridge {
         get() = _preferredPlayer.value
         set(value) { _preferredPlayer.value = value }
     private val packageSwitchRevision = java.util.concurrent.atomic.AtomicLong()
+    private val playbackCommand = java.util.concurrent.atomic.AtomicLong()
     private var autoPlayPending = false
     private var autoPlayDeadline = 0L
-    private var receiverAudioTake: (() -> Boolean)? = null
+    @Volatile private var receiverAudioTake: (() -> Boolean)? = null
 
     /** A permanent receiver Take cancels pending connect autoplay, including a late audio-ready callback. */
     internal fun onReceiverAudioTake(context: Context, ticket: EngineCallbackGate.AudioTake, connected: () -> Boolean) {
         // Capture on receipt, before posting or querying Android. Never substitute a later session.
         val locked = observedPlaying
         val current = { ticket.isCurrent() && connected() }
+        if (current()) playbackCommand.incrementAndGet()
         onMusicThread(wait = false) {
             if (!current()) return@onMusicThread
             receiverAudioTake = current
@@ -1322,13 +1330,15 @@ object MusicBridge {
         ))
     }
 
-    private fun cancelAutoPlay() {
+    private fun cancelAutoPlay(): Long {
+        val command = playbackCommand.incrementAndGet()
         pendingResume = null
         autoPlayPending = false
         autoPlayDeadline = 0L
         // Explicit user playback controls supersede the saved automatic-resume request.
         resumePackage = null
         playbackPrefs?.edit()?.remove("resume_package")?.apply()
+        return command
     }
 
     fun pauseForShortVideo() = onMusicThread {
@@ -1399,6 +1409,24 @@ object MusicBridge {
         runCatching { HyperCarRepo.requestPlaybackAudio(owner) }
             .onSuccess { HyperCarRepo.log("AUDIO-PLAYER: claim source=$source queued=$it $audioListenerSnapshot") }
             .onFailure { HyperCarRepo.log("AUDIO-PLAYER: claim source=$source failed=${it.javaClass.simpleName} $audioListenerSnapshot") }
+    }
+
+    /** Only the player actually paused by this turn may be resumed. */
+    internal fun pauseForVoice(): (() -> Unit)? {
+        val target = observedPlaying ?: return null
+        val receipt = keyReceipt()
+        if (!receipt.matches(target.generation, target.switchRevision) || receiverAudioTake?.invoke() == true) return null
+        val resume = VoiceMusicResume(receipt, cancelAutoPlay())
+        if (observedPlaying !== target || !resume.matches(keyReceipt(), playbackCommand.get())) return null
+        target.player.transportControls.pause()
+        return {
+            if (resume.matches(keyReceipt(), playbackCommand.get()) &&
+                (receipt.engine == 0L || HyperCarRepo.requestPlaybackAudio(receipt.engine, automaticResume = true)) &&
+                resume.matches(keyReceipt(), playbackCommand.get())) {
+                manualPauseRequested = false
+                target.player.transportControls.play()
+            }
+        }
     }
 
     fun play() {

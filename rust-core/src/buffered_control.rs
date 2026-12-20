@@ -66,6 +66,21 @@ impl Stream {
         self.request_while(method, body, CONTROL_TIMEOUT, None).await
     }
 
+    async fn playback_request(&self, method: &'static str, body: Value, start_grant: Option<u64>) -> io::Result<Option<Value>> {
+        if self.mode() != Mode::Id9SetRate { return self.request(method, body).await; }
+        // The shared RTSP writer can be busy after buffered_commands was acquired.
+        // Only the start needs its original grant. A rapid return still owes the
+        // old prefix a flush and pause before new samples can be admitted.
+        let check = |write: &mut dyn FnMut() -> io::Result<usize>| {
+            let retired = self.retired.borrow();
+            if *retired || self.channel.peer_teardown_pending() { return None; }
+            let owner = self.ownership.borrow();
+            if start_grant.is_some_and(|g| !owner.owned || owner.losses != g) { return None; }
+            Some(write())
+        };
+        self.request_while(method, body, CONTROL_TIMEOUT, Some(&check)).await
+    }
+
     async fn request_while(&self, method: &'static str, body: Value, timeout: Duration, check: Option<crate::rtsp::CheckedWrite<'_>>) -> io::Result<Option<Value>> {
         if *self.retired.borrow() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "buffered stream retired"));
@@ -137,10 +152,10 @@ impl Stream {
                 self.request("SETRATEANCHORTIME", audible_rate(1, ts, self.sample_rate)).await?;
             }
             Mode::Id9SetRate => {
-                let reply = self.request("SETRATE", Value::dict(vec![
+                let reply = self.playback_request("SETRATE", Value::dict(vec![
                     ("rate", Value::int(1)), ("mediaTimeValue", Value::int(ts.into())),
                     ("mediaTimeScale", Value::int(self.sample_rate.into())),
-                ])).await?.ok_or_else(|| io::Error::other("type103 SETRATE missing receiver anchor"))?;
+                ]), Some(generation)).await?.ok_or_else(|| io::Error::other("type103 SETRATE missing receiver anchor"))?;
                 let [secs, frac, timeline, flags] = setrate_anchor(&reply, ts, self.sample_rate)?;
                 crate::emit_log(&format!("BUFFERED-AUDIO: type103 mode=ID9_SETRATE lossGeneration={generation} rtp={ts} receiver_mapping=validated networkTimeSecs={secs} networkTimeFrac={frac} networkTimeTimelineID={timeline} networkTimeFlags={flags}"));
             }
@@ -193,21 +208,23 @@ impl Stream {
         let last_sample = ts.wrapping_add(self.samples_per_packet.saturating_sub(1));
         let _ordered = self.channel.buffered_commands.lock().await;
         let started = owner.lost_at.unwrap_or_else(Instant::now);
-        let flush = self.request("FLUSHBUFFERED", Value::dict(vec![
+        let flush = self.playback_request("FLUSHBUFFERED", Value::dict(vec![
             ("flushUntilSeq", Value::int(seq.into())),
             ("flushUntilTS", Value::int(last_sample.into())),
-        ])).await;
+        ]), None).await;
         let flush_ms = started.elapsed().as_millis();
         let mode = self.mode();
         let pause_method = match mode { Mode::Id9SetRate => "SETRATE", Mode::GetAnchor | Mode::DeferredAnchor => "SETRATEANCHORTIME" };
-        let pause = self.request(pause_method, rate(0)).await;
+        let pause = self.playback_request(pause_method, rate(0), None).await;
         let pause_ms = started.elapsed().as_millis();
         // Even a rejected flush should still attempt to stop playback.
         crate::emit_log(&format!(
             "BUFFERED-AUDIO: type103 lossGeneration={generation} flushUntilSeq={seq} flushUntilTS={last_sample} flush_ms={flush_ms} flush={:?} mode={} pause_method={pause_method} rate=0 pause_ms={pause_ms} pause={:?}",
             flush.as_ref().map(|_| ()), mode.name(), pause.as_ref().map(|_| ())));
         flush.and(pause).map(|_| ()).inspect_err(|error| {
-            if !*self.retired.borrow() { let _ = self.failure.set(error.to_string()); }
+            if !*self.retired.borrow() && !(mode == Mode::Id9SetRate && self.channel.peer_teardown_pending()) {
+                let _ = self.failure.set(error.to_string());
+            }
         })?;
         Ok(())
     }
@@ -390,7 +407,8 @@ impl BufferedControl {
         if !state.start_requested && self.stream.permits(state.losses) {
             state.start_requested = true;
             let generation = state.losses;
-            let skip_stale_error = self.suppress_player_flush;
+            let id9 = self.stream.mode() == Mode::Id9SetRate;
+            let skip_stale_error = self.suppress_player_flush || id9;
             let stream = self.stream.clone();
             // Keep RTSP waits off the shared mixer. Same-generation AUs may prime
             // within the negotiated byte capacity until rate=1 is acknowledged.
@@ -402,7 +420,8 @@ impl BufferedControl {
                     // A late rate=1 rejection from an ID9 grant already taken back
                     // must not prevent the next grant from anchoring its own RTP.
                     let owner = stream.ownership.borrow();
-                    if !skip_stale_error || owner.owned && owner.losses == generation {
+                    let stale = skip_stale_error && (!owner.owned || owner.losses != generation);
+                    if !stale && !(id9 && stream.channel.peer_teardown_pending()) {
                         let _ = stream.failure.set(error.to_string());
                     }
                 }
@@ -782,6 +801,62 @@ mod tests {
         let play = next_setrate(&mut peer, 0).await;
         reply(&mut peer, &play, 200, Some(mapping(0, 48000))).await;
         until(|| control.playing()).await;
+    }
+
+    #[tokio::test]
+    async fn id9_queued_start_loses_ownership_before_the_first_byte() {
+        let (mut control, channel, mut peer) = pair_with_player_flush_suppressed(true).await;
+        probe(&control, &mut peer, true, 501, None).await.unwrap();
+        let held = channel.hold_writer_for_test().await;
+        let before = channel.last_cseq_for_test();
+        assert!(control.prepare_packet(7, 0, control.loss_generation()).await.unwrap());
+        control.packet_written(7, 0).await.unwrap();
+        until(|| channel.last_cseq_for_test() != before).await;
+        channel.buffered_ownership.publish(false);
+        channel.buffered_ownership.publish(true);
+        drop(held);
+        let (flush, body) = request(&mut peer, "FLUSHBUFFERED").await;
+        assert_eq!(body.get("flushUntilSeq"), Some(&Value::int(7)));
+        let fresh = control.loss_generation();
+        assert!(!control.prepare_packet(8, 1024, fresh).await.unwrap());
+        assert!(timeout(Duration::from_millis(30), peer.peek(&mut [0])).await.is_err());
+        reply(&mut peer, &flush, 200, None).await;
+        let (pause, body) = request(&mut peer, "SETRATE").await;
+        assert_eq!(body, rate(0));
+        assert!(!control.prepare_packet(8, 1024, fresh).await.unwrap());
+        reply(&mut peer, &pause, 200, None).await;
+        until(|| control.state.try_lock().is_ok()).await;
+        assert!(control.prepare_packet(8, 1024, fresh).await.unwrap());
+        control.packet_written(8, 1024).await.unwrap();
+        let play = next_setrate(&mut peer, 1024).await;
+        reply(&mut peer, &play, 200, Some(mapping(1024, 48000))).await;
+        until(|| control.playing()).await;
+    }
+
+    #[tokio::test]
+    async fn id9_retired_stream_never_writes_queued_flush_or_pause() {
+        for during_pause in [false, true] {
+            let (mut control, channel, mut peer) = pair_with_player_flush_suppressed(true).await;
+            probe(&control, &mut peer, true, 501, None).await.unwrap();
+            assert!(control.prepare_packet(7, 0, control.loss_generation()).await.unwrap());
+            control.packet_written(7, 0).await.unwrap();
+            let play = next_setrate(&mut peer, 0).await;
+            reply(&mut peer, &play, 200, Some(mapping(0, 48000))).await;
+            until(|| control.playing()).await;
+            let flush = if during_pause {
+                channel.buffered_ownership.publish(false);
+                Some(request(&mut peer, "FLUSHBUFFERED").await.0)
+            } else { None };
+            let held = channel.hold_writer_for_test().await;
+            let before = channel.last_cseq_for_test();
+            if let Some(flush) = flush { reply(&mut peer, &flush, 200, None).await; }
+            else { channel.buffered_ownership.publish(false); }
+            until(|| channel.last_cseq_for_test() != before).await;
+            drop(control);
+            drop(held);
+            until(|| channel.buffered_commands.try_lock().is_ok()).await;
+            assert!(timeout(Duration::from_millis(30), peer.peek(&mut [0])).await.is_err());
+        }
     }
 
     #[tokio::test]

@@ -172,6 +172,7 @@ fun HomeScreen(
                         profileLabel = profileLabel,
                         badgeKey = badgeKey,
                     )
+                    CarLifeHelpCard(snapshot)
                     ReceiverPairingRecoveryCard(snapshot, onStop)
                     StatGrid(
                         snapshot = snapshot,
@@ -220,6 +221,7 @@ fun HomeScreen(
                     profileLabel = profileLabel,
                     badgeKey = badgeKey,
                 )
+                CarLifeHelpCard(snapshot)
                 ReceiverPairingRecoveryCard(snapshot, onStop)
                 // 四枚状态芯片改成 2×2：原来单行横滑，Shizuku 在窄屏上被挤出屏幕
                 StatGrid(
@@ -237,6 +239,18 @@ fun HomeScreen(
                 Spacer(modifier = Modifier.height(8.dp + LocalFloatingNavBarClearance.current))
             }
         }
+    }
+}
+
+@Composable
+private fun CarLifeHelpCard(snapshot: SessionSnapshot) {
+    if (!snapshot.showCarLifeHelp) return
+    GlassPanel(modifier = Modifier.fillMaxWidth()) {
+        Text(stringResource(R.string.phone_carlife_waiting_video), style = MaterialTheme.typography.titleMedium,
+            color = AmberWarning)
+        Text(stringResource(R.string.phone_carlife_wireless_instructions), style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary, modifier = Modifier.padding(vertical = 8.dp))
+        SystemCarLifeSettingsShortcut(enabled = true, showFallback = true, filled = false)
     }
 }
 

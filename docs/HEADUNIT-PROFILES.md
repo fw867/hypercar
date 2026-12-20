@@ -23,7 +23,7 @@
 | citroen_visteon | false | false | true | 由 Crony 1.2 发起蓝牙连接。iAP2 v1 先完成 MFi 认证再识别 |
 | mercedes_mbux | false | true | true | 使用本轮 iAP2 端点，单次 RECORD 后协商屏幕与音频 |
 | lincoln_generic | false | false | true | 车机主动拨入，接收本轮热点和 AirPlay 端点 |
-| hyundai_ccnc | false | true | true | [#401](https://github.com/fw867/hypercar/issues/401) 现代 Mobis ccNC（IONIQ 5 N）实验档案。保留 HFP/A2DP、由手机主动发起 iAP2，并在会话 SETUP 前执行 MFi SAP（`/auth-setup`），启用屏幕资源生命周期，未声明端口时回退 7000。 |
+| hyundai_ccnc | false | true | true | [#401](https://github.com/fw867/hypercar/issues/401) 现代 Mobis ccNC（IONIQ 5 N）实验档案。保留 HFP/A2DP、由手机主动发起 iAP2，并在会话 SETUP 前执行 MFi SAP（`/auth-setup`），启用屏幕资源生命周期，未声明端口时回退 7000。RECORD 后先报告主屏和主音频归车机，再接管主屏。收到有效媒体声音后才申请主音频并建流，自动模式优先使用车机声明的 type 102 AAC，保留手动 PCM 选择。 |
 | gm_cadillac | false | true | true | 以 2024 款 CT4（GM / Cinemo）为蓝本，手机主动连车机的 iAP2 服务。未声明控制端口时用 7000。#306 对照保留建链前的 HFP/A2DP，主屏首帧写出、Wi-Fi iAP2 就绪且近期 feedback 成功后，向已验证的凯迪拉克请求一次 `disableBluetooth`。 |
 
 MGU BMW/generic/Audi 启用0x4300、EA及0x4E0E；大众/奔驰启用0x4300、0x4E0E但不主动打开EA；WinPlay关闭三项。ID6 仅启用0x4300，不套用MGU的EA、传输标识及SAP引导；nbtAudioFirst只允许ID6启用，禁止与ID9/MBUX前置策略混用。全部回复电源更新，不因CarPlay窗口关闭就主动中止。音频配置保护只涉及HFP/A2DP，不能因此提前断掉RFCOMM控制链。

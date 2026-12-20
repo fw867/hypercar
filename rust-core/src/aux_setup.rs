@@ -694,10 +694,10 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
     }
     if allow_opus_fallback && reply.as_ref().is_ok_and(format_rejected) {
         let status = reply.as_ref().unwrap().status();
-        // No duck command has been sent. Retire the rejected slot with the same
-        // stream-scoped ACK checks used for retained navigation before retrying.
-        let mut cleanup_state = CloseState { no_duck: true, ..CloseState::default() };
-        cleanup_state.confirm_gain_restored();
+        // BMW AltAudio may already have ducked before SETUP. Restore it even
+        // when cancellation prevents the Opus retry from ever starting.
+        let mut cleanup_state = CloseState { no_duck: !duck_started, ..CloseState::default() };
+        if !duck_started { cleanup_state.confirm_gain_restored(); }
         let cleanup = close(control, kind, &mut cleanup_state, restore.with_retained_navigation(true)).await;
         if cleanup.is_ok() {
             if let Some(&revision) = new_overlay_revision.get() {
@@ -990,53 +990,84 @@ mod tests {
     }
     #[tokio::test]
     async fn navigation_retries_declared_opus_only_after_a_confirmed_rejection_cleanup() {
-        for (cleanup_ok, superseded) in [(true, false), (false, false), (true, true)] {
-            let (control, mut peer) = channel().await;
-            let factory: Arc<dyn SocketProvider> = Arc::new(Factory { fail: false });
-            let (cancel, cancelled) = oneshot::channel();
-            let task = tokio::spawn(async move {
-                let info = Value::dict(vec![("audioFormats", Value::array(vec![Value::dict(vec![
-                    ("type", Value::int(101)), ("audioType", Value::str("default")),
-                    ("audioOutputFormats", Value::int((1_i64 << 30) | (1_i64 << 32))),
-                ])]))]);
-                open_at(&control, &factory, "127.0.0.1", 7000, &[7; 32], &info, Kind::Navigation,
-                    None, VolumeRestore::default().with_retained_navigation(true), async { let _ = cancelled.await; }).await
-            });
-            let mut buf = Vec::new();
-            let first = next(&mut peer, &mut buf).await;
-            let body = bplist::parse(&first.body).unwrap();
-            let eld = &body.get("streams").unwrap().as_array().unwrap()[0];
-            assert_eq!(eld.get("audioFormat").and_then(Value::as_int), Some(1_i64 << 32));
-            peer.write_all(format!("RTSP/1.0 415 Unsupported Media Type\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
-                first.cseq().unwrap()).as_bytes()).await.unwrap();
-            let teardown = next(&mut peer, &mut buf).await;
-            assert!(teardown.first_line.starts_with("TEARDOWN "));
-            let retired = bplist::parse(&teardown.body).unwrap();
-            assert!(retired.get("streams").unwrap().as_array().unwrap()[0].get("streamConnectionID").is_none());
-            if superseded { cancel.send(()).unwrap(); }
-            reply(&mut peer, &teardown, (!cleanup_ok).then(|| Value::dict(vec![("dataPort", Value::int(5555))]))).await;
-            if !cleanup_ok {
-                assert!(!task.await.unwrap().err().unwrap().cleanup_confirmed);
-                continue;
+        async fn gain(peer: &mut TcpStream, buf: &mut Vec<u8>, expected: &str) {
+            let request = next(peer, buf).await;
+            assert_eq!(bplist::parse(&request.body).unwrap().get("type").and_then(Value::as_str), Some(expected));
+            reply(peer, &request, None).await;
+        }
+        for pre_duck in [true, false] {
+            for (cleanup_ok, superseded, reject_restore) in [
+                (true, false, false), (false, false, false), (true, true, false), (true, false, true),
+            ] {
+                if reject_restore && !pre_duck { continue; }
+                let (control, mut peer) = channel().await;
+                let factory: Arc<dyn SocketProvider> = Arc::new(Factory { fail: false });
+                let (cancel, cancelled) = oneshot::channel();
+                let restore = VolumeRestore {
+                    receiver: reject_restore.then_some("bt_0200000000F8"), ..VolumeRestore::default()
+                }.with_retained_navigation(!pre_duck).with_box_navigation(pre_duck);
+                let session = control.clone();
+                let task = tokio::spawn(async move {
+                    let info = Value::dict(vec![("audioFormats", Value::array(vec![Value::dict(vec![
+                        ("type", Value::int(101)), ("audioType", Value::str("default")),
+                        ("audioOutputFormats", Value::int((1_i64 << 30) | (1_i64 << 32))),
+                    ])]))]);
+                    open_at(&control, &factory, "127.0.0.1", 7000, &[7; 32], &info, Kind::Navigation,
+                        None, restore, async { let _ = cancelled.await; }).await
+                });
+                let mut buf = Vec::new();
+                if pre_duck { gain(&mut peer, &mut buf, "duckAudio").await; }
+                let first = next(&mut peer, &mut buf).await;
+                let body = bplist::parse(&first.body).unwrap();
+                let eld = &body.get("streams").unwrap().as_array().unwrap()[0];
+                assert_eq!(eld.get("audioFormat").and_then(Value::as_int), Some(1_i64 << 32));
+                peer.write_all(format!("RTSP/1.0 415 Unsupported Media Type\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
+                    first.cseq().unwrap()).as_bytes()).await.unwrap();
+                if reject_restore {
+                    let gain = next(&mut peer, &mut buf).await;
+                    assert_eq!(bplist::parse(&gain.body).unwrap().get("type").and_then(Value::as_str), Some("unduckAudio"));
+                    peer.write_all(format!("RTSP/1.0 500 Error\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
+                        gain.cseq().unwrap()).as_bytes()).await.unwrap();
+                } else if pre_duck { gain(&mut peer, &mut buf, "unduckAudio").await; }
+                let teardown = next(&mut peer, &mut buf).await;
+                assert!(teardown.first_line.starts_with("TEARDOWN "));
+                let retired = bplist::parse(&teardown.body).unwrap();
+                assert!(retired.get("streams").unwrap().as_array().unwrap()[0].get("streamConnectionID").is_none());
+                if superseded { cancel.send(()).unwrap(); }
+                reply(&mut peer, &teardown, (!cleanup_ok).then(|| Value::dict(vec![("dataPort", Value::int(5555))]))).await;
+                if reject_restore {
+                    let mut error = task.await.unwrap().err().unwrap();
+                    assert!(!error.cleanup_confirmed && restore.has_pending_restore());
+                    assert!(error.cleanup_state.torn_down && !error.cleanup_state.unducked);
+                    // Retry only the unacknowledged gain change, never SETUP or TEARDOWN.
+                    let retry = close(&session, Kind::Navigation, &mut error.cleanup_state, restore);
+                    let (result, ()) = tokio::join!(retry, gain(&mut peer, &mut buf, "unduckAudio"));
+                    result.unwrap();
+                    assert!(!restore.has_pending_restore());
+                    continue;
+                }
+                if !cleanup_ok {
+                    assert!(!task.await.unwrap().err().unwrap().cleanup_confirmed);
+                    continue;
+                }
+                if superseded {
+                    let error = task.await.unwrap().err().unwrap();
+                    assert!(error.withdrawn && error.cleanup_confirmed);
+                    continue;
+                }
+                if pre_duck { gain(&mut peer, &mut buf, "duckAudio").await; }
+                let second = next(&mut peer, &mut buf).await;
+                assert!(second.first_line.starts_with("SETUP "));
+                let body = bplist::parse(&second.body).unwrap();
+                let opus = &body.get("streams").unwrap().as_array().unwrap()[0];
+                assert_eq!(opus.get("audioFormat").and_then(Value::as_int), Some(1_i64 << 30));
+                assert_ne!(opus.get("streamConnectionID"), eld.get("streamConnectionID"));
+                reply(&mut peer, &second, Some(Value::dict(vec![("streams", Value::array(vec![
+                    Value::dict(vec![("type", Value::int(101)), ("dataPort", Value::int(5555))]),
+                ]))]))).await;
+                if !pre_duck { gain(&mut peer, &mut buf, "duckAudio").await; }
+                assert_eq!(task.await.unwrap().unwrap().output.codec_name(), "OPUS");
             }
-            if superseded {
-                let error = task.await.unwrap().err().unwrap();
-                assert!(error.withdrawn && error.cleanup_confirmed);
-                continue;
-            }
-            let second = next(&mut peer, &mut buf).await;
-            assert!(second.first_line.starts_with("SETUP "));
-            let body = bplist::parse(&second.body).unwrap();
-            let opus = &body.get("streams").unwrap().as_array().unwrap()[0];
-            assert_eq!(opus.get("audioFormat").and_then(Value::as_int), Some(1_i64 << 30));
-            assert_ne!(opus.get("streamConnectionID"), eld.get("streamConnectionID"));
-            reply(&mut peer, &second, Some(Value::dict(vec![("streams", Value::array(vec![
-                Value::dict(vec![("type", Value::int(101)), ("dataPort", Value::int(5555))]),
-            ]))]))).await;
-            let duck = next(&mut peer, &mut buf).await;
-            assert_eq!(bplist::parse(&duck.body).unwrap().get("type").and_then(Value::as_str), Some("duckAudio"));
-            reply(&mut peer, &duck, None).await;
-            assert_eq!(task.await.unwrap().unwrap().output.codec_name(), "OPUS");
         }
     }
     #[tokio::test]

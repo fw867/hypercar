@@ -41,6 +41,10 @@ internal object CarLifeSourcePolicy {
     fun recoverMissingFirstFrame(source: String, profile: HeadUnitProfile, provider: CarWithSourceProvider?) =
         source == "carwith" && profile.id == HeadUnitProfiles.GENERIC.id && provider == CarWithSourceProvider.Xiaomi
 
+    fun recoverHonorFirstFrame(source: String, profile: HeadUnitProfile, manufacturer: String, engine: String?) =
+        source == "system_carlife" && profile.id == HeadUnitProfiles.BMW_ID9.id &&
+            manufacturer.equals("HONOR", true) && engine == HonorCarLifeShortcut.ENGINE
+
     fun prewarmSize(systemCarLife: Boolean, cached: CarWithDisplay?, manualSize: Pair<Int, Int>): Pair<Int, Int> =
         cached?.let { it.width to it.height } ?: if (systemCarLife) manualSize else
             SettingsStore.DEFAULT_VIDEO_WIDTH to SettingsStore.DEFAULT_VIDEO_HEIGHT

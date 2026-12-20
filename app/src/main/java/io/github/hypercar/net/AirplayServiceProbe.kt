@@ -19,7 +19,11 @@ class AirplayServiceProbe(
     private val log: (String) -> Unit,
 ) {
     data class Endpoint(val host: String, val port: Int, val instance: String, val model: String?,
-        val targetHost: String = "", val addresses: List<String> = listOf(host), val directResponder: String? = null)
+        val targetHost: String = "", val addresses: List<String> = listOf(host), val directResponder: String? = null,
+        val dualStackAddresses: List<String> = emptyList())
+
+    private fun AirplayDnsRecords.Endpoint.toEndpoint() =
+        Endpoint(host, port, instance, model, targetHost, addresses, directResponder, dualStackAddresses)
 
     suspend fun browse(network: Network?, timeoutMillis: Long = 3_000, strictNetwork: Boolean = false,
         startQuery: () -> Boolean = { true },
@@ -49,10 +53,10 @@ class AirplayServiceProbe(
                 open = { family -> openTransport(family, network, nif) },
                 startQuery = startQuery,
                 continueQuery = continueQuery, directIpv4Only = directIpv4Only,
-                accept = { accept(Endpoint(it.host, it.port, it.instance, it.model, it.targetHost, it.addresses, it.directResponder)) })
+                accept = { accept(it.toEndpoint()) })
             return endpoint?.let {
                 log("MDNS: ✓ ${it.instance} → ${it.host}:${it.port}")
-                Endpoint(it.host, it.port, it.instance, it.model, it.targetHost, it.addresses, it.directResponder)
+                it.toEndpoint()
             }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) {

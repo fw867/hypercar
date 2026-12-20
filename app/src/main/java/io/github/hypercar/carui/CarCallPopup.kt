@@ -1,6 +1,7 @@
 package io.github.hypercar.carui
 
 import android.content.Context
+import android.telephony.TelephonyManager
 import io.github.hypercar.R
 import io.github.hypercar.iap2.Iap2CallCommand
 import io.github.hypercar.iap2.Iap2CallReport
@@ -60,6 +61,23 @@ internal data class CarCallPopup(
         }
     }
 
+    // iAP2 specifies the action, unlike a physical hook button which toggles.
+    fun fallbackAction(command: Iap2CallCommand, carWith: Boolean = false): CarCallAction? {
+        val action = when (command) {
+            is Iap2CallCommand.Accept -> {
+                if (command.endAndAccept || state != Iap2CallState.RINGING ||
+                    (command.id != null && command.id != id)) return null
+                CarCallAction.ANSWER
+            }
+            is Iap2CallCommand.End -> {
+                if (wechat || (command.id != null && command.id != id)) return null
+                CarCallAction.END
+            }
+            else -> return null
+        }
+        return action.takeIf { if (carWith) !wechat else it in actions }
+    }
+
     fun hidAction(usage: Int): CarCallAction? = when (usage) {
         0xb0020 -> when (state) {
             Iap2CallState.RINGING -> CarCallAction.ANSWER
@@ -93,6 +111,20 @@ internal data class CarCallPopup(
                 CarCellularCall.states(context), WechatCalls.popup) { reports, dialer, cellular, wechat ->
                 select(context, reports, dialer?.popup, cellular) ?: wechat
             }
+
+        // CarWith can run without subscribers to the self-rendered phone overlay.
+        // A live cellular state can confirm the action but cannot supply a missing call ID.
+        fun carWithTarget(popup: CarCallPopup?, phoneState: Int?): CarCallPopup? {
+            if (popup?.wechat == true) return null
+            val state = when (phoneState) {
+                TelephonyManager.CALL_STATE_RINGING -> Iap2CallState.RINGING
+                TelephonyManager.CALL_STATE_OFFHOOK -> Iap2CallState.CONNECTING
+                null -> return popup
+                else -> return null
+            }
+            if (popup == null) return CarCallPopup(null, state, null, controlsAvailable = false)
+            return popup.takeIf { (it.state == Iap2CallState.RINGING) == (state == Iap2CallState.RINGING) }
+        }
 
         fun current(context: Context): CarCallPopup? = select(context, Iap2InCallService.callReports.value,
             MusicNotificationListener.dialerCall.value?.popup, CarCellularCall.states(context).value) ?: WechatCalls.popup.value

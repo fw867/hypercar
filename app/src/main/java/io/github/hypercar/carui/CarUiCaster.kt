@@ -904,11 +904,14 @@ object CarUiCaster {
         }
         privateHome?.let { home -> release("private home") { withContext(NonCancellable + Dispatchers.Main.immediate) { home.close() } } }
         privateHome = null
-        if (shellHomeDisplayId > 0) release("display") { SpikeShell.releaseDisplay(shellHomeDisplayId) }
+        val retiringService = displayService
+        if (shellHomeDisplayId > 0 && retiringService != null) release("display") {
+            SpikeShell.releaseDisplay(shellHomeDisplayId, retiringService)
+        }
         shellHomeDisplayId = -1
-        if (idleDisplay != null && displayService != null && displayService == SpikeShell.userServiceBinder)
+        if (idleDisplay != null && retiringService != null && retiringService == SpikeShell.userServiceBinder)
             release("parked displays") {
-                MapPreview.parkAfterProjection(idleDisplay) { lifecycle.isCurrent(idleDisplay.ticket + 1) }
+                MapPreview.parkAfterProjection(idleDisplay, retiringService) { lifecycle.isCurrent(idleDisplay.ticket + 1) }
             }
         displayId = -1
         displayService = null

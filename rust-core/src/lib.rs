@@ -1004,6 +1004,13 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWith
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSystemListenerRefused(
+    _env: JNIEnv, _class: JClass, owner: jlong, ticket: jlong,
+) -> jboolean {
+    jboolean::from(carwith_source::system_listener_refused(owner as u64, ticket as u64))
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWithSubmitReopen(
     _env: JNIEnv, _class: JClass, owner: jlong, ticket: jlong,
 ) -> jboolean {
@@ -1595,12 +1602,12 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCancelM
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeToggleSelfVoice(
-    _env: JNIEnv, _class: JClass, owner: jlong,
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStartSelfVoice(
+    _env: JNIEnv, _class: JClass, owner: jlong, token: jlong,
 ) -> jboolean {
-    if owner > 0 && ENGINE.lock().as_ref().is_some_and(|h|
+    if owner > 0 && token > 0 && ENGINE.lock().as_ref().is_some_and(|h|
         owns_self_rendered_video(h.voice_input.token, owner, h.shutdown.requested()) &&
-        h.source_tx.send(engine::SourceEvent::ToggleSelfVoice).is_ok()) {
+        h.source_tx.send(engine::SourceEvent::StartSelfVoice(owner as u64, token as u64)).is_ok()) {
         JNI_TRUE
     } else { JNI_FALSE }
 }

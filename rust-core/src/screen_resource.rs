@@ -25,7 +25,7 @@ impl Id9BootstrapUiRecovery {
 pub(crate) struct ResourceStream {
     negotiated: bool,
     ever_installed: bool,
-    box_bootstrap: Option<(u64, Vec<u8>)>,
+    startup_declaration: Option<(u64, Vec<u8>)>,
     pub(crate) installed: Option<GrantedTransport>,
     auto_retry_revision: Option<u64>,
     id9_ui_recovery: Option<Id9BootstrapUiRecovery>,
@@ -92,6 +92,27 @@ impl ScreenSession {
             if failures.changed().await.is_err() { return; }
         }
     }
+    /// #401: acknowledge the receiver's initial owners first. Normal reconciliation
+    /// publishes the screen-only change and waits for its ACK before SETUP.
+    pub(crate) async fn activate_ccnc(&self, modes: &Arc<Mutex<Modes>>) -> Result<(), String> {
+        // The event channel is already live. An Untake or requestUI during
+        // RECORD must be reflected in the very first modesChanged.
+        crate::airplay::record_for_activation(&self.control, &self.params.pipeline).await?;
+        let (declaration, grant, owners) = {
+            let m = modes.lock();
+            (m.declaration(), m.screen_grant_generation(), m.diagnostics())
+        };
+        crate::emit_log(&format!("HYUNDAI-CCNC: RTSP#{} after RECORD initial modesChanged {owners}", self.control.trace_id()));
+        crate::airplay::declare_initial_resources(&self.control, &declaration, &self.params.pipeline).await?;
+        self.resource_state.lock().await.startup_declaration = Some((grant, declaration));
+        let mut m = modes.lock();
+        m.claim_ccnc_screen();
+        self.owned.store(m.screen_owned(), Ordering::Release);
+        self.params.pipeline.lock().screen_owned = Some(m.screen_owned());
+        crate::emit_log(&format!("HYUNDAI-CCNC: RTSP#{} after initial ACK {}", self.control.trace_id(), m.diagnostics()));
+        Ok(())
+    }
+
     /// Match the MGU box's post-handoff initial Take, without replaying a receiver decision.
     /// The caller has completed RECORD/resources but has not activated screen reconciliation.
     pub async fn claim_box_startup_screen(&self, modes: &Arc<Mutex<Modes>>, revision: u64) -> Result<(), String> {
@@ -258,7 +279,7 @@ impl ScreenSession {
                 self.release_resource_stream(&mut state).await?;
             }
         }
-        if wireless_box { state.box_bootstrap = Some((revision, declaration)); }
+        if wireless_box { state.startup_declaration = Some((revision, declaration)); }
         // A concurrent resource event can now reconcile; never keep the bootstrap lock across it.
         Ok(prepared)
     }
@@ -300,20 +321,27 @@ impl ScreenSession {
 
     pub(crate) async fn reconcile_after_record(&self, modes: &Arc<Mutex<Modes>>) -> Result<(), String> {
         // Skip only the startup echo. Live requestUI and audio returns still get feedback.
-        if self.params.is_wireless_box() {
+        if self.params.is_wireless_box() || self.params.ccnc_startup() {
             let mut state = self.resource_state.lock().await;
-            if let Some((grant, sent)) = state.box_bootstrap.take() {
-                let m = modes.lock();
-                if self.session_is_live() && m.screen_grant_generation() == grant && m.declaration() == sent {
-                    let mut pipeline = self.params.pipeline.lock();
-                    if !m.screen_owned() && !state.negotiated {
-                        pipeline.video_stream = "WAIT_OWNERSHIP".into();
-                        return Ok(());
-                    }
-                    if m.screen_owned() && pipeline.video_stream != "FAILED"
-                        && state.installed.is_some_and(|stream| stream.revision == grant) {
-                        return Ok(());
-                    }
+            if let Some((grant, sent)) = state.startup_declaration.take() {
+                let open = {
+                    let m = modes.lock();
+                    if self.session_is_live() && m.screen_grant_generation() == grant && m.declaration() == sent {
+                        let mut pipeline = self.params.pipeline.lock();
+                        if !m.screen_owned() && !state.negotiated {
+                            pipeline.video_stream = "WAIT_OWNERSHIP".into();
+                            return Ok(());
+                        }
+                        if m.screen_owned() && pipeline.video_stream != "FAILED"
+                            && state.installed.is_some_and(|stream| stream.revision == grant) {
+                            return Ok(());
+                        }
+                        self.params.ccnc_startup() && m.screen_owned() && !state.negotiated
+                    } else { false }
+                };
+                if open && self.establish_resource_stream(&mut state, modes, grant, false).await?
+                    && modes.lock().screen_grant_generation() == grant {
+                    return Ok(());
                 }
             }
         }
@@ -379,7 +407,7 @@ impl ScreenSession {
         // arbitration, but no lifecycle SETUP can precede successful session activation.
         if !self.activated.load(Ordering::Acquire) { return Ok(()); }
         let mut state = self.resource_state.lock().await;
-        state.box_bootstrap = None;
+        state.startup_declaration = None;
         let mut pending_ui = request_ui_at;
         loop {
             if !self.session_is_live() { return Err("屏幕控制会话已结束".into()); }
@@ -392,6 +420,12 @@ impl ScreenSession {
             // This also publishes audio/app updates while video is awaiting screen ownership.
             let feedback = self.control.request("POST", "/command", &declaration, "application/x-apple-binary-plist", &[], Duration::from_secs(3)).await
                 .and_then(|response| {
+                    // Apply the same ACK rules to both ccNC declarations. A
+                    // malformed status must not be mistaken for an absent key.
+                    if self.params.ccnc_startup() && self.shared.is_some() {
+                        crate::resource_trace::validate_ack("HYUNDAI-CCNC SCREEN_MODES", &response)?;
+                        return Ok(response);
+                    }
                     let business = bplist::parse_rtsp(&response.body).ok().and_then(|v| v.get("status").and_then(Value::as_int));
                     crate::emit_log(&format!("SCREEN-LIFECYCLE: modes feedback revision={revision} RTSP_status={} business_status={business:?}; receiver display unconfirmed", response.status()));
                     if response.status() != 200 || business.is_some_and(|s| s != 0) {
@@ -763,6 +797,101 @@ pub(crate) mod tests {
         setup.await.unwrap().unwrap();
         ui.await.unwrap().unwrap();
         f.video_frame(&mut video, id).await;
+    }
+
+    async fn ccnc_fixture() -> Fixture {
+        // #401, RTSP#9: ccNC declares both permanent owners as iOS but
+        // issues a Nice Take for both resources in the same /info response.
+        let info = Value::dict(vec![("modes", Value::dict(vec![
+            ("initialPermanentEntity", Value::array((1..=2).map(|id| Value::dict(vec![
+                ("resourceID", Value::int(id)), ("permanentEntity", Value::int(1)),
+            ])).collect())),
+            ("resources", Value::array((1..=2).map(|id| Value::dict(vec![
+                ("resourceID", Value::int(id)), ("transferType", Value::int(1)),
+                ("transferPriority", Value::int(100)), ("takeConstraint", Value::int(100)),
+                ("borrowConstraint", Value::int(100)),
+            ])).collect())),
+            ("appStates", Value::array(vec![
+                Value::dict(vec![("appStateID", Value::int(2)), ("state", Value::Bool(false))]),
+                Value::dict(vec![("appStateID", Value::int(1)), ("speechMode", Value::int(-1))]),
+                Value::dict(vec![("appStateID", Value::int(3)), ("state", Value::Bool(false))]),
+            ])),
+        ]))]);
+        let mut f = Fixture::new(Modes::ccnc_initial(&info, true)).await;
+        let session = Arc::get_mut(&mut f.session).unwrap();
+        session.params.head_unit_profile = "hyundai_ccnc".into();
+        session.params.bmw_capabilities = false;
+        session.params.bmw_box_bootstrap = false;
+        session.activated.store(false, Ordering::Release);
+        f
+    }
+
+    #[tokio::test]
+    async fn ccnc_untake_during_record_is_in_first_declaration() {
+        let mut f = ccnc_fixture().await;
+        let (session, modes) = (f.session.clone(), f.modes.clone());
+        let task = tokio::spawn(async move {
+            session.activate_ccnc(&modes).await.unwrap();
+            session.activated.store(true, Ordering::Release);
+            session.reconcile_after_record(&modes).await.unwrap();
+        });
+        let record = read(&mut f.car).await;
+        assert!(record.first_line.starts_with("RECORD "));
+        f.update(|m| {
+            let release = Value::dict(vec![("resourceID", Value::int(1)), ("transferType", Value::int(2))]);
+            let command = Value::dict(vec![("type", Value::str("changeModes")),
+                ("params", Value::dict(vec![("resources", Value::array(vec![release]))]))]);
+            m.response(&command, &Default::default()).unwrap();
+            assert!(m.screen_owned());
+        });
+        reply(&mut f.car, &record, 200, &[]).await;
+        f.modes_reply_with_audio(1, 2).await;
+        let setup = read(&mut f.car).await;
+        let (_video, _) = f.setup_reply(&setup).await;
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ccnc_invalid_screen_ack_cannot_start_video() {
+        let mut f = ccnc_fixture().await;
+        let (session, modes) = (f.session.clone(), f.modes.clone());
+        let task = tokio::spawn(async move {
+            session.activate_ccnc(&modes).await.unwrap();
+            session.activated.store(true, Ordering::Release);
+            session.reconcile_after_record(&modes).await
+        });
+        let record = read(&mut f.car).await;
+        reply(&mut f.car, &record, 200, &[]).await;
+        f.modes_reply_with_audio(2, 2).await;
+        let claim = read(&mut f.car).await;
+        assert!(claim.first_line.starts_with("POST /command "));
+        let malformed = bplist::encode(&Value::dict(vec![("status", Value::str("rejected"))]));
+        reply(&mut f.car, &claim, 200, &malformed).await;
+        tokio::select! {
+            result = task => assert!(result.unwrap().unwrap_err().contains("invalid business status")),
+            request = read(&mut f.car) => panic!("unexpected stream after invalid ACK: {}", request.first_line),
+        }
+    }
+
+    #[tokio::test]
+    async fn ccnc_reports_car_then_screen_only_before_single_setup() {
+        let mut f = ccnc_fixture().await;
+        let (session, modes) = (f.session.clone(), f.modes.clone());
+        let task = tokio::spawn(async move {
+            session.activate_ccnc(&modes).await.unwrap();
+            session.activated.store(true, Ordering::Release);
+            session.reconcile_after_record(&modes).await.unwrap();
+        });
+        let record = read(&mut f.car).await;
+        assert!(record.first_line.starts_with("RECORD "));
+        reply(&mut f.car, &record, 200, &[]).await;
+        f.modes_reply_with_audio(2, 2).await;
+        f.modes_reply_with_audio(1, 2).await;
+        let setup = read(&mut f.car).await;
+        let (_video, _) = f.setup_reply(&setup).await;
+        task.await.unwrap();
+        assert!(f.session.owned.load(Ordering::Acquire));
+        assert!(!f.modes.lock().audio_owned());
     }
 
     #[tokio::test]

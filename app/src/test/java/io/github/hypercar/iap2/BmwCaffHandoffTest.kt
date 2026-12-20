@@ -12,6 +12,141 @@ class BmwCaffHandoffTest {
         override fun close() { closes++ }
     }
 
+    @Test fun id6FirstPairWaitsForActualExitAndReleasesIncomingOnlyOnce() {
+        val slots = BmwCafeReservations<RfcommTransport<Socket>>()
+        val old = RfcommTransport(Socket())
+        val incoming = RfcommTransport(Socket())
+        var claims = 0
+        fun retain(attempt: Long, samePeer: Boolean = true) =
+            slots.reserveId6FirstPair(attempt, 4, old, incoming, samePeer) {
+                assertTrue(it.claim(incoming))
+                claims++
+            }
+        assertNull(retain(4)) // paired reconnect
+        old.bindFirstPairTarget { true }
+        // A stale inbound must be rejected, not passed to legacy replacement.
+        assertEquals(false, retain(3))
+        assertNull(retain(4, false))
+        assertEquals(true, retain(4))
+        slots.exited(incoming)
+        assertEquals(0, claims)
+        slots.exited(old)
+        slots.exited(old)
+        assertEquals(1, claims)
+        assertEquals(0, incoming.socket.closes)
+        assertTrue(old.completeFirstPair())
+        assertNull(retain(4))
+    }
+
+    @Test fun id6BlockedCloseAtDeadlineCannotDiscardCafeOrRetireItsNewOwner() {
+        val connections = RfcommConnections<Closeable>()
+        val slots = BmwCafeReservations<RfcommTransport<Closeable>>()
+        val closing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val old = connections.register(Closeable {
+            closing.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+        }).apply { bindFirstPairTarget { true } }
+        connections.admit(old)
+        val socket = Socket()
+        val incoming = connections.register(socket)
+        var starts = 0
+        assertEquals(true, slots.reserveId6FirstPair(7, 7, old, incoming, true) {
+            assertTrue(it.claim(incoming))
+            connections.admit(incoming)
+            starts++
+        })
+        val held = checkNotNull(slots.pending)
+        assertFalse(old.canReleaseForCafe(true))
+        old.markLocalStop()
+        val closer = Thread { old.cancelSocket() }.apply { start() }
+        try {
+            assertTrue(closing.await(2, TimeUnit.SECONDS))
+            old.finishWhenSocketClosed {
+                connections.forget(old)
+                slots.exited(old)
+            }
+            assertFalse(old.canReleaseForCafe(false))
+            assertTrue(slots.expire(held) { retiring ->
+                if (!retiring.canReleaseForCafe(true)) return@expire false
+                retiring.revokeEndpointPublication()
+                connections.forget(retiring)
+                true
+            })
+            assertSame(incoming, connections.session.get())
+        } finally {
+            release.countDown()
+            closer.join(2000)
+        }
+        assertFalse(closer.isAlive)
+        assertTrue(old.socketClosed)
+        assertSame(incoming, connections.session.get())
+        assertEquals(1, starts)
+        assertEquals(0, socket.closes)
+        assertFalse(slots.expire(held) { fail(); false })
+    }
+
+    @Test fun id6CloseAndDeadlineQueueOneReaderWithTheFirstPacketIntact() {
+        // The admission lock serializes close, timeout and the asynchronous reader's claim.
+        for (closeFirst in listOf(true, false)) for (claimBeforeLateCallback in listOf(true, false)) {
+            val connections = RfcommConnections<Closeable>()
+            val slots = BmwCafeReservations<RfcommTransport<Closeable>>()
+            val old = connections.register(Socket()).apply { bindFirstPairTarget { true } }
+            connections.admit(old)
+            val first = Iap2LinkEngine.MARKER
+            val queued = java.io.ByteArrayInputStream(first)
+            val incoming = connections.register(queued)
+            val launches = mutableListOf<BmwCaffHandoff<RfcommTransport<Closeable>>>()
+            assertEquals(true, slots.reserveId6FirstPair(7, 7, old, incoming, true) { launches.add(it) })
+            val held = checkNotNull(slots.pending)
+            old.markLocalStop()
+            old.cancelSocket()
+            assertTrue(old.socketClosed)
+            fun notifyExit() = old.finishWhenSocketClosed {
+                connections.forget(old)
+                slots.exited(old)
+            }
+            fun deadline() = slots.expire(held) { retiring ->
+                if (!retiring.canReleaseForCafe(true)) return@expire false
+                retiring.revokeEndpointPublication()
+                connections.forget(retiring)
+                true
+            }
+            fun lateCallback() = if (closeFirst) assertFalse(deadline()) else notifyExit()
+
+            if (closeFirst) notifyExit() else assertTrue(deadline())
+            if (!claimBeforeLateCallback) lateCallback()
+            val ready = launches.single()
+            assertTrue(slots.canClaim(ready))
+            assertTrue(ready.claim(incoming))
+            slots.finish(ready)
+            connections.admit(incoming)
+            if (claimBeforeLateCallback) lateCallback()
+
+            assertSame(incoming, connections.session.get())
+            assertFalse(incoming.socketClosed)
+            assertEquals(first.size, queued.available())
+            val engine = Iap2LinkEngine()
+            engine.start(0, passive = true)
+            engine.feed(queued.readBytes(), 1)
+            assertArrayEquals(first, engine.takeOutput())
+            assertFalse(ready.claim(incoming))
+            assertEquals(1, launches.size)
+            assertNull(slots.pending)
+        }
+    }
+
+    @Test fun retiredId6AttemptDoesNotStartLateIncoming() {
+        val slots = BmwCafeReservations<RfcommTransport<Socket>>()
+        val old = RfcommTransport(Socket()).apply { bindFirstPairTarget { true } }
+        val incoming = RfcommTransport(Socket())
+        assertEquals(true, slots.reserveId6FirstPair(4, 4, old, incoming, true) { fail() })
+        slots.retire(4)
+        slots.exited(old)
+        assertEquals(1, incoming.socket.closes)
+        assertNull(slots.pending)
+    }
+
     @Test fun queuedCafeLosesToPauseOrInvitationButClaimedCafeStaysOpen() {
         for (cancelFirst in listOf(true, false)) {
             val slots = BmwCafeReservations<Socket>()

@@ -3,6 +3,67 @@ use super::{MEDIA_DATA, TTS_DATA};
 use super::RoundEnd;
 use std::sync::{Arc, OnceLock};
 
+/// One per CMD round. A key write establishes a time reference, not a speech classification.
+pub(super) struct VoiceMark {
+    attempt: u64,
+    boot_ms: std::sync::atomic::AtomicU64,
+}
+
+impl VoiceMark {
+    pub fn new(attempt: u64) -> Self {
+        Self { attempt, boot_ms: 0.into() }
+    }
+    pub fn written(&self, route: &str) {
+        let now = crate::timing::elapsed_realtime_millis();
+        self.boot_ms.store(now, std::sync::atomic::Ordering::Relaxed);
+        crate::emit_hid_log(&format!("CARLIFE-VOICE: attempt={} route={route} keyWrittenBootMs={now} recognition=unknown", self.attempt));
+    }
+    pub fn latest(&self) -> u64 {
+        self.boot_ms.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Reuse the PCM counter. Debounce short silent gaps and bound log volume even on noisy MEDIA.
+#[derive(Default)]
+pub(super) struct VoiceMedia {
+    key: u64,
+    last_signal: Option<u64>,
+    active: bool,
+    reports: u8,
+}
+
+impl VoiceMedia {
+    // A player can send repeated INIT/PAUSE/RESUME. Reset signal history without
+    // granting a new log budget for each transport boundary.
+    pub fn boundary(&mut self) {
+        self.last_signal = None;
+        self.active = false;
+    }
+
+    pub fn observe(&mut self, key: u64, now: u64, signal: bool) -> Option<String> {
+        let previous = self.last_signal;
+        if signal { self.last_signal = Some(now); }
+        if key == 0 || now < key || now - key >= 30_000 { return None; }
+        let recent = previous.is_some_and(|at| now.saturating_sub(at) < 180);
+        let event = if self.key != key {
+            self.key = key;
+            self.reports = 0;
+            self.active = signal || recent;
+            "snapshot"
+        } else if signal && (!self.active || !recent) {
+            self.active = true;
+            "signal"
+        } else if !signal && self.active && !recent {
+            self.active = false;
+            "quiet"
+        } else { return None; };
+        if self.reports >= 24 { return None; }
+        self.reports += 1;
+        Some(format!("voiceWindow={event} keyWrittenBootMs={key} rxBootMs={now} deltaMs={} signal={signal} previousSignalBootMs={} stage=ingress_pcm16 mediaContent=unknown",
+            now - key, previous.unwrap_or(0)))
+    }
+}
+
 /// Keep the operation and OS error, never payloads or application-supplied error text.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ChannelEnd {
@@ -195,6 +256,28 @@ impl Observer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_edges_are_bounded_and_never_label_music_as_speech() {
+        let mut trace = VoiceMedia::default();
+        assert!(trace.observe(0, 900, true).is_none());
+        let snapshot = trace.observe(1000, 1010, true).unwrap();
+        assert!(snapshot.contains("previousSignalBootMs=900") && snapshot.contains("mediaContent=unknown"));
+        assert!(trace.observe(1000, 1189, false).is_none());
+        assert!(trace.observe(1000, 1190, false).unwrap().contains("quiet"));
+        assert!(trace.observe(1000, 1200, true).unwrap().contains("signal"));
+        for i in 0..50 {
+            trace.boundary();
+            trace.observe(1000, 1500 + i * 250, i % 2 == 0);
+        }
+        assert_eq!(trace.reports, 24);
+        trace.boundary();
+        assert!(trace.observe(1000, 14500, true).is_none());
+        assert!(trace.observe(15000, 15001, true).unwrap().contains("deltaMs=1"));
+        assert!(trace.observe(15000, 45000, false).is_none());
+        assert_eq!(VoiceMark::new(2).latest(), 0);
+        assert!(VoiceMedia::default().observe(15000, 15002, true).unwrap().contains("previousSignalBootMs=0"));
+    }
 
     #[tokio::test]
     async fn first_channel_survives_simultaneous_cmd_end_and_sibling_cleanup_is_round_local() {

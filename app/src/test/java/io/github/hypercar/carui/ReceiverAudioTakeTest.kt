@@ -57,6 +57,16 @@ class ReceiverAudioTakeTest {
         assertTrue(take()())
     }
 
+    @Test fun voiceAutoResumeCannotOverrideATakeBeforeTheMusicThreadRuns() {
+        val pending = take()
+        assertFalse(engines.requestPlayback(owner, automaticResume = true) { error("must not request audio") })
+        assertTrue(pending())
+        engines.receiverAudioTake(owner, false)
+        assertTrue(engines.requestPlayback(owner, automaticResume = true) { true })
+        engines.retire()
+        assertFalse(engines.requestPlayback(owner, automaticResume = true) { error("retired") })
+    }
+
     // The slow Android lookup can finish after either the player or the car has changed.
     private fun take(): () -> Boolean {
         val ticket = engines.receiverAudioTake(owner, true)!!

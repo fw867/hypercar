@@ -78,6 +78,8 @@ data class SessionSnapshot(
     /** 最近日志（环形缓冲，供「诊断」页展示，无需 adb）。 */
     val recentLogs: List<String> = emptyList(),
     val receiverPairingRecovery: ReceiverPairingRecovery? = null,
+    private val carLifeRefusedAttempt: Long? = null,
+    private val carLifeVideoAttempt: Long? = null,
     /** 最新一行的序号。清空或环形淘汰时不复用，重复文本也能独立定位。 */
     val lastLogId: Long = 0L,
 ) {
@@ -85,6 +87,41 @@ data class SessionSnapshot(
         recentLogs = (recentLogs + lines).takeLast(LOG_KEEP_LINES),
         lastLogId = lastLogId + lines.size,
     )
+
+    private val PipelineDiagnostics.hasSourceFrame get() = sourceUnits > 0 || writtenFrames > 0
+
+    internal val showCarLifeHelp: Boolean get() =
+        carLifeRefusedAttempt == connectionAttemptId && link is LinkState.Connected &&
+            pipeline.active && pipeline.recordAccepted && pipeline.videoChannelReady &&
+            pipeline.screenOwned != false && !pipeline.hasSourceFrame
+
+    internal fun withCarLifeRefusal(attempt: Long, source: String): SessionSnapshot {
+        if (attempt <= 0 || attempt != connectionAttemptId || source != "system_carlife" ||
+            (link !is LinkState.Negotiating && link !is LinkState.Connected) ||
+            carLifeVideoAttempt == attempt || pipeline.active && pipeline.hasSourceFrame) return this
+        return copy(carLifeRefusedAttempt = attempt)
+    }
+
+    // Sender counters reset on a new screen grant. A startup refusal is obsolete
+    // once this source delivered a frame, even if the sender is replaced.
+    internal fun withMediaStats(video: VideoStats, audio: AudioStats) = copy(
+        video = video,
+        audio = audio,
+        carLifeRefusedAttempt = carLifeRefusedAttempt?.takeUnless { video.frames > 0 },
+        carLifeVideoAttempt = if (video.frames > 0) connectionAttemptId else carLifeVideoAttempt,
+    )
+
+    internal fun withPipeline(next: PipelineDiagnostics): SessionSnapshot {
+        val received = next.active && next.hasSourceFrame
+        return copy(
+            pipeline = next,
+            carLifeRefusedAttempt = carLifeRefusedAttempt?.takeIf {
+                it == connectionAttemptId && next.active && !received &&
+                    (!pipeline.active || pipeline.generation == next.generation)
+            },
+            carLifeVideoAttempt = if (received) connectionAttemptId else carLifeVideoAttempt,
+        )
+    }
 
     internal fun withMfiResult(attempt: Long, verified: Boolean): SessionSnapshot {
         if (attempt == 0L || connectionAttemptId != attempt || link !is LinkState.Negotiating ||

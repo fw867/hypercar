@@ -9,6 +9,10 @@ import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -24,6 +28,7 @@ internal interface VoiceTtsEngine {
 internal class SystemTtsEngine(context: Context) : VoiceTtsEngine {
     private val appContext = context.applicationContext
     @Volatile private var engine: TextToSpeech? = null
+    private val synthesis = Mutex()
     private val ready = CompletableDeferred<Boolean>()
 
     init {
@@ -47,6 +52,14 @@ internal class SystemTtsEngine(context: Context) : VoiceTtsEngine {
         val tts = engine ?: return@withContext null
         if (!ok) return@withContext null
 
+        // TextToSpeech has one listener. Retire cancelled synthesis before replacing it.
+        synthesis.withLock {
+            currentCoroutineContext().ensureActive()
+            synthesizeFile(tts, clean)
+        }
+    }
+
+    private suspend fun synthesizeFile(tts: TextToSpeech, clean: String): VoicePcm? {
         val utteranceId = "hc-tts-${UUID.randomUUID()}"
         val file = File(appContext.cacheDir, "$utteranceId.wav")
         val done = CompletableDeferred<Boolean>()
@@ -63,14 +76,15 @@ internal class SystemTtsEngine(context: Context) : VoiceTtsEngine {
                 if (id == utteranceId) done.complete(false)
             }
         })
-        try {
+        return try {
             val params = Bundle()
             val queued = tts.synthesizeToFile(clean, params, file, utteranceId)
-            if (queued != TextToSpeech.SUCCESS) return@withContext null
+            if (queued != TextToSpeech.SUCCESS) return null
             val finished = withTimeoutOrNull(12_000) { done.await() } == true
-            if (!finished || !file.isFile || file.length() < 44) return@withContext null
+            if (!finished || !file.isFile || file.length() < 44) return null
             VoiceAudioOutput.decodeWav(file.readBytes())
         } finally {
+            if (!done.isCompleted) runCatching { tts.stop() }
             runCatching { file.delete() }
         }
     }

@@ -321,6 +321,104 @@ async fn encrypted_start_without_video_socket_retires_and_retries_encrypted() {
 }
 
 #[tokio::test]
+async fn system_persistent_cmd_refusal_gives_one_hint_then_one_manager_opportunity() {
+    let (mut listeners, ports) = listeners().await;
+    drop(listeners.remove(0));
+    let stop = Arc::new(DialStop::after_receiver_display().with_android_reopen_ack());
+    stop.initial_launch_finished();
+    let display = DisplayRequest::new(ReceiverDisplay { confirmed: true, ..Default::default() });
+    let (send, mut receive) = mpsc::unbounded_channel();
+    let cfg = config(); // SystemAuto without the HONOR / ID9 first-frame watchdog.
+    let callback = stop.clone();
+    let start = tokio::time::Instant::now();
+    let (_hub, _events) = CarLifeHub::connect_to_ports(cfg, "127.0.0.1".into(), ports,
+        stop.clone(), Some(display), move |startup| {
+            let ticket = callback.pending_reopen_ticket(startup).unwrap();
+            assert!(callback.submit_reopen(ticket));
+            let _ = send.send((ticket, callback.system_listener_refused(ticket), start.elapsed()));
+        }).unwrap();
+    let (hint, manager, _) = tokio::time::timeout(Duration::from_secs(11), receive.recv()).await.unwrap().unwrap();
+    assert!(!manager);
+    stop.finish_reopen(hint);
+    let (ticket, manager, elapsed) = tokio::time::timeout(Duration::from_secs(8), receive.recv()).await.unwrap().unwrap();
+    assert!(manager && elapsed >= Duration::from_secs(8));
+    // Leave the Android callback outstanding while CMD comes back. It must not
+    // be able to open the manager while this connection waits for its first byte.
+    let listener = TcpListener::bind(("127.0.0.1", ports[0])).await.unwrap();
+    let mut cmd = accept(&listener).await;
+    assert!(!stop.system_listener_refused(ticket));
+    stop.finish_reopen(ticket);
+    assert_eq!(frame(&mut cmd).await.0, CMD_HU_PROTOCOL_VERSION);
+    assert!(receive.try_recv().is_err());
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn honor_listener_recovery_keeps_dialing_and_only_hints_once() {
+    let (mut listeners, ports) = listeners().await;
+    drop(listeners.remove(0));
+    let stop = Arc::new(DialStop::after_receiver_display());
+    stop.initial_launch_finished();
+    let display = DisplayRequest::new(ReceiverDisplay { confirmed: true, ..Default::default() });
+    let (hint, mut hints) = mpsc::unbounded_channel();
+    let mut cfg = config();
+    cfg.recover_missing_first_frame = true;
+    let (_hub, _events) = CarLifeHub::connect_to_ports(cfg, "127.0.0.1".into(), ports,
+        stop.clone(), Some(display), move |startup| { let _ = hint.send(startup); }).unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(6), hints.recv()).await.unwrap(), Some(true));
+    listeners.insert(0, TcpListener::bind(("127.0.0.1", ports[0])).await.unwrap());
+    let mut peers = accept_round(&listeners).await;
+    encrypted_start(&mut peers[0], None).await;
+    // Even after the phone hint, a missing first sync picture gets a local RESET.
+    assert_eq!(frame_with_timeout(&mut peers[0], Duration::from_secs(5)).await, (0x1800b, vec![]));
+    assert!(tokio::time::timeout(Duration::from_secs(8), peers[0].read_u8()).await.unwrap().is_err());
+    drop(peers);
+    let mut next = accept(&listeners[0]).await;
+    assert_eq!(frame(&mut next).await, (CMD_HU_PROTOCOL_VERSION, vec![8,4,16,1]));
+    assert!(hints.try_recv().is_err());
+    stop.cancel();
+}
+
+#[test]
+fn honor_reset_rechecks_video_at_first_byte() {
+    for final_state in [VideoSync::Ready, VideoSync::Expired] {
+        let (tx, rx) = watch::channel(VideoSync::Waiting);
+        let reset = ResetReason::MissingFirstFrame(rx);
+        tx.send_replace(final_state);
+        assert!(reset.try_prefix(&mut || panic!("stale RESET")).is_none());
+    }
+}
+
+#[tokio::test]
+async fn honor_missing_sync_requests_one_reset_on_the_existing_cmd_then_disarms() {
+    let (listeners, ports) = listeners().await;
+    let stop = Arc::new(DialStop::default());
+    let mut cfg = config();
+    cfg.recover_missing_first_frame = true;
+    let (_hub, mut events) = CarLifeHub::connect_to_ports(cfg, "127.0.0.1".into(), ports,
+        stop.clone(), None, |_| panic!("system engine must not be relaunched")).unwrap();
+    for delayed in [true, false] {
+        let mut peers = accept_round(&listeners).await;
+        let (seed, _, _) = encrypted_start(&mut peers[0], None).await;
+        if delayed {
+            peers[1].write_all(&build_media_frame(VIDEO_HEARTBEAT, 0, &[])).await.unwrap();
+            assert_eq!(frame_with_timeout(&mut peers[0], Duration::from_secs(5)).await, (0x1800b, vec![]));
+            assert!(tokio::time::timeout(Duration::from_millis(2200), peers[0].read_u8()).await.is_err());
+        }
+        let encrypted = crypt(H264_SYNC, Some(&seed), true).unwrap();
+        peers[1].write_all(&build_media_frame(VIDEO_DATA, 0, &encrypted)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = events.recv().await {
+                if matches!(event, CarLifeEvent::VideoFrameTagged { .. }) { return; }
+            }
+            panic!("source exited");
+        }).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(2400), peers[0].read_u8()).await.is_err());
+    }
+    stop.cancel();
+}
+
+#[tokio::test]
 async fn encrypted_video_socket_without_sync_picture_retries_encrypted() {
     let (listeners, ports) = listeners().await;
     let stop = Arc::new(DialStop::default());

@@ -572,6 +572,13 @@ object SpikeShell {
         service?.releaseDisplayById(displayId) ?: "ERR 未连接"
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
 
+    /** Delayed cleanup must call the checked service even if Shizuku rebinds during the RPC. */
+    internal fun releaseDisplay(displayId: Int, owner: IBinder): String = runCatching {
+        val bound = currentBinding()?.service?.takeIf { it.asBinder() == owner }
+            ?: return "ERR display owner changed"
+        bound.releaseDisplayById(displayId)
+    }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+
     fun status(): String = runCatching {
         service?.status() ?: "ERR 未连接"
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }

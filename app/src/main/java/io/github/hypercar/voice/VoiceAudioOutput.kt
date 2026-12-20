@@ -15,34 +15,62 @@ internal data class VoicePcm(
     val channels: Int = 1,
 )
 
+// The native owner identifies an engine, which is shared across assistant turns.
+// Closing a turn must be atomic with its JNI calls, including a delayed first start.
+internal class VoiceReplyPlayback(
+    private val owner: Long,
+    private val startAudio: (Long, Int, Int) -> Boolean = RustCoreBridge::nativeStartVoiceAudio,
+    private val pushAudio: (Long, ShortArray, Int, Int) -> Boolean = RustCoreBridge::nativePushVoiceAudioPcm,
+    private val stopAudio: (Long) -> Boolean = RustCoreBridge::nativeStopVoiceAudio,
+) {
+    private var closed = false
+    private var started = false
+
+    @Synchronized fun start(rate: Int, channels: Int): Boolean {
+        if (closed || started || owner <= 0L) return false
+        started = startAudio(owner, rate, channels)
+        return started
+    }
+
+    @Synchronized fun push(chunk: ShortArray, rate: Int, channels: Int): Boolean =
+        !closed && started && pushAudio(owner, chunk, rate, channels)
+
+    @Synchronized fun close() {
+        if (closed) return
+        closed = true
+        if (started) stopAudio(owner)
+    }
+}
+
 /**
  * 流式把合成好的语音 PCM 推给 Rust 的 `type=100` 低延迟语音下行（不支持时自动混音压低音乐）。
  */
 internal object VoiceAudioOutput {
-    suspend fun play(owner: Long, pcm: VoicePcm, isCurrent: () -> Boolean): Boolean {
-        if (owner <= 0L || pcm.samples.isEmpty() || !isCurrent()) return false
+    suspend fun play(playback: VoiceReplyPlayback, pcm: VoicePcm): Boolean {
+        if (pcm.samples.isEmpty()) return false
         val rate = pcm.sampleRate.coerceIn(8_000, 48_000)
         val channels = pcm.channels.coerceIn(1, 2)
         val boosted = normalizeLoudness(pcm.samples)
-        if (!RustCoreBridge.nativeStartVoiceAudio(owner, rate, channels)) return false
+        currentCoroutineContext().ensureActive()
+        if (!playback.start(rate, channels)) return false
         try {
             val framesPerChunk = (rate / 50).coerceAtLeast(160) // 20 ms
             val samplesPerChunk = framesPerChunk * channels
             var offset = 0
-            while (offset < boosted.size && currentCoroutineContext().isActive && isCurrent()) {
+            while (offset < boosted.size && currentCoroutineContext().isActive) {
                 currentCoroutineContext().ensureActive()
                 val end = minOf(offset + samplesPerChunk, boosted.size)
                 val chunk = boosted.copyOfRange(offset, end)
-                if (!RustCoreBridge.nativePushVoiceAudioPcm(owner, chunk, rate, channels)) return false
+                if (!playback.push(chunk, rate, channels)) return false
                 offset = end
                 // 按实时节拍略快一点推流，既不挤爆队列又支持随时秒打断。
                 delay(16)
             }
             // 给底层 RTP/Opus 发送缓冲区留一小段排空时间。
-            if (currentCoroutineContext().isActive && isCurrent()) delay(180)
+            if (currentCoroutineContext().isActive) delay(180)
             return true
         } finally {
-            RustCoreBridge.nativeStopVoiceAudio(owner)
+            playback.close()
         }
     }
 

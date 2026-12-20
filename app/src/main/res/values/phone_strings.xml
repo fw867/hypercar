@@ -387,6 +387,8 @@
     <string name="phone_2_choose_the_projection_source">"2. Choose the projection source"</string>
     <string name="phone_hypercar_interface">"HyperCar interface"</string>
     <string name="phone_disconnect_to_switch_projection_sources">"Disconnect to switch projection sources."</string>
+    <string name="phone_carlife_waiting_video">"Waiting for video from CarLife+"</string>
+    <string name="phone_open_baidu_carlife">"Open Baidu CarLife+ (standalone)"</string>
     <string name="phone_carlife_wireless_instructions">"Open wireless CarLife+ in the phone’s vehicle connectivity app, start connecting, and leave the page open. HyperCar will connect automatically."</string>
     <string name="phone_carwith_scaling_hint">"%1$s scales to fit the head unit screen, stretching as needed. The source supports up to 2560×2560 without manual configuration."</string>
     <string name="phone_hypercar_authorization_needed">"Authorize Shizuku under Permissions and background to use the HyperCar interface."</string>

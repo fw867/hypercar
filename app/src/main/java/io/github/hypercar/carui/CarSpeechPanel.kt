@@ -116,7 +116,7 @@ fun CarSpeechPanel(modifier: Modifier = Modifier) {
                     )
                 }
                 IconButton(
-                    onClick = { VoiceAssistantController.cancel() },
+                    onClick = { VoiceAssistantController.cancel(resumeMusic = true) },
                     modifier = Modifier.size(34.dp),
                 ) {
                     Icon(Icons.Rounded.Close, contentDescription = carString(R.string.car_close), tint = CarInk)

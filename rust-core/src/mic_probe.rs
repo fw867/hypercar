@@ -12,7 +12,22 @@ impl ProbeControl {
     #[cfg(test)] pub(crate) fn arm_test(&self){self.armed.store(1,Ordering::Release);}
     pub fn generation(&self)->u64 {*self.tx.borrow()}
     pub(crate) fn subscribe(&self) -> watch::Receiver<u64> { self.tx.subscribe() }
-    pub fn request(&self,active:bool){
+    pub fn request(&self, active: bool) { self.set_request(active, None); }
+
+    pub fn is_self_asr(&self, owner: u64) -> bool { self.self_asr && self.owner == owner }
+
+    pub fn start_asr(&self, token: u64) {
+        if self.self_asr && token != 0 { self.set_request(true, Some(token)); }
+    }
+
+    fn capture_token(&self, generation: u64) -> Option<u64> {
+        // Read token under the generation guard so the next request cannot replace it.
+        let current = self.tx.borrow();
+        (*current == generation && generation & 1 != 0 && self.self_asr)
+            .then(|| self.asr_token.load(Ordering::Acquire)).filter(|&id| id != 0)
+    }
+
+    fn set_request(&self, active: bool, token: Option<u64>) {
         let mut unavailable = false;
         let mut report = None;
         self.tx.send_if_modified(|v| {
@@ -20,14 +35,17 @@ impl ProbeControl {
                 unavailable = true;
                 return false;
             }
-            if (*v&1!=0)==active {return false;}
+            if let Some(id) = token {
+                if *v & 1 != 0 && self.asr_token.load(Ordering::Acquire) == id { return false; }
+                self.asr_token.store(id, Ordering::Release);
+            } else if (*v&1!=0)==active {return false;}
             *v=((*v>>1).wrapping_add(1)<<1)|u64::from(active);
             if let Some(sink)=self.carwith.as_ref(){report = sink.transition(*v);}true
         });
         if unavailable {
             crate::emit_log("MIC-PROBE: unavailable/not ready; no car microphone started");
-            if self.self_asr {
-                crate::emit_microphone_pcm(self.owner, 0, &[], 0, true);
+            if let Some(id) = token {
+                crate::emit_microphone_pcm(self.owner, id, &[], 0, true);
             }
         }
         if let Some(line) = report { crate::emit_log(&line); }
@@ -38,7 +56,14 @@ impl ProbeControl {
             *v=v.wrapping_add(1);true
         });
     }
-    pub fn toggle(&self){self.request(self.generation()&1==0);}
+    pub fn toggle(&self) {
+        if self.self_asr {
+            // Route the physical button through the same request owner as the screen button.
+            crate::emit_microphone_pcm(self.owner, 0, &[], 0, false);
+        } else {
+            self.request(self.generation() & 1 == 0);
+        }
+    }
     pub(crate) fn finish(&self,generation:u64){
         let mut report = None;
         self.tx.send_if_modified(|v| {if *v!=generation{return false;}*v=v.wrapping_add(1);if let Some(sink)=self.carwith.as_ref(){report = sink.transition(*v);}true});
@@ -70,6 +95,7 @@ impl ProbeControl {
     }
 }
 struct AsrLease {
+    generation: u64,
     inner: Option<(Arc<ProbeControl>, u64, u32)>,
     delivered_pcm: bool,
     session_stopped: bool,
@@ -77,12 +103,12 @@ struct AsrLease {
 impl Drop for AsrLease {
     fn drop(&mut self) {
         if let Some((control, id, rate)) = &self.inner {
-            let _ = control.asr_token.compare_exchange(*id, 0, Ordering::AcqRel, Ordering::Acquire);
+            if self.session_stopped || control.capture_token(self.generation) != Some(*id) { return; }
             if self.delivered_pcm {
                 crate::emit_microphone_pcm(control.owner, *id, &[], *rate, true);
-            } else if !self.session_stopped {
+            } else {
                 crate::emit_log("MIC-PROBE: self_asr received 0 car mic packets; falling back to phone mic");
-                crate::emit_microphone_pcm(control.owner, 0, &[], 0, true);
+                crate::emit_microphone_pcm(control.owner, *id, &[], 0, true);
             }
         }
     }
@@ -355,6 +381,13 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
     tokio::pin!(stop);
     let generation_valid = || trigger.generation() == generation && valid();
     if !generation_valid() { return Err("capture superseded before SETUP".into()); }
+    let capture_token = trigger.capture_token(generation);
+    let mut asr_lease = AsrLease {
+        generation,
+        inner: capture_token.map(|token| (trigger.clone(), token, input.format().rate())),
+        delivered_pcm: false,
+        session_stopped: false,
+    };
     let peer=host.trim_matches(['[',']']).split('%').next().unwrap_or("").parse::<std::net::IpAddr>().map(normalized).map_err(|_|"probe requires numeric car IP")?;
     let mut decoder=Decoder::new(input.format()).map_err(|e|e.to_string())?;
     let data=factory.open_udp(host,0).ok_or("network-bound receive socket unavailable")?;
@@ -369,16 +402,6 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
     if let Some(socket) = &ctrl {
         crate::traffic_qos::configure_audio(socket, "speech_input_rtcp", true, control.trace_id(), id);
     }
-    let mut asr_lease = AsrLease {
-        inner: if trigger.self_asr {
-            trigger.asr_token.store(id as u64, Ordering::Release);
-            Some((trigger.clone(), id as u64, input.format().rate()))
-        } else {
-            None
-        },
-        delivered_pcm: false,
-        session_stopped: false,
-    };
     let uri=crate::rtsp_uri::audio_uri(host,port);
     let started=std::time::Instant::now();
     crate::emit_log(&format!("MIC-PROBE: RTSP#{} SETUP type{} input=true {:?} mono dataPort={data_port} controlPort={control_port:?}",control.trace_id(),input.kind(),input.format()));
@@ -481,10 +504,10 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                     if stats.samples==0 && !pcm.is_empty(){crate::emit_log("MIC-PROBE: first decoded PCM; assistant recognition and audible output remain unconfirmed");}
                     stats.pcm(&pcm);
                     if !generation_valid() {return Err("capture superseded".into());}
-                    if trigger.self_asr {
+                    if let Some(token) = capture_token.filter(|_| !pcm.is_empty()) {
                         asr_lease.delivered_pcm = true;
                         let bytes:Vec<u8>=pcm.iter().flat_map(|s|s.to_le_bytes()).collect();
-                        crate::emit_microphone_pcm(trigger.owner,id as u64,&bytes,decoder.rate(),false);
+                        crate::emit_microphone_pcm(trigger.owner,token,&bytes,decoder.rate(),false);
                     }
                     if let Some(target)=trigger.carwith.as_ref(){target.push(generation,&pcm,decoder.rate())?;}
                     if speech_end.as_mut().is_some_and(|end| end.observe(&pcm, decoder.rate()))
@@ -705,6 +728,25 @@ mod tests {
         assert!(Stats::default().open(107,&extended,&key).is_err());
         let mut padded=fixed;padded[0]|=0x20;
         assert!(Stats::default().open(107,&padded,&key).is_err());
+    }
+    #[test]
+    fn self_asr_cancel_before_setup_and_late_cleanup_are_request_scoped() {
+        let control = ProbeControl::for_self_asr(7);
+        control.arm_test();
+        control.start_asr(41);
+        let first = control.generation();
+        control.cancel_asr(41);
+        assert_eq!(control.generation() & 1, 0);
+        assert_eq!(control.capture_token(first), None);
+        control.start_asr(42);
+        let second = control.generation();
+        control.cancel_asr(41);
+        control.finish(first);
+        assert_eq!(control.capture_token(first), None);
+        assert_eq!(control.capture_token(second), Some(42));
+        control.start_asr(43);
+        assert_eq!(control.capture_token(second), None);
+        assert_eq!(control.capture_token(control.generation()), Some(43));
     }
     #[test] fn self_asr_cancellation_is_capture_scoped_and_separate_from_carwith() {
         let control=ProbeControl::for_self_asr(0);control.arm_test();control.request(true);

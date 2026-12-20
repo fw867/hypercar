@@ -36,7 +36,13 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
     internal val usesCarInterface: Boolean get() = this != GOOGLE
 
     // AMap's activity relaunches on a density change, even when Android keeps its task ID.
-    internal fun projectionDensityDpi(defaultDpi: Int): Int = if (this == AMAP) 280 else defaultDpi
+    internal fun projectionDensityDpi(defaultDpi: Int, canvasHeight: Int, liveDpi: Int? = null): Int {
+        if (this != AMAP) return defaultDpi
+        if (liveDpi != null && liveDpi > 0) return liveDpi
+        // Reserve about 400 dp vertically for route selection on short screens.
+        // The card's surface height changes with layout, so never use it as the reference.
+        return if (canvasHeight > 0) (canvasHeight * 160L / 400).coerceIn(120L, 280L).toInt() else 280
+    }
 
     fun carLaunchCommand(displayId: Int, presentation: MapPresentation, initial: Boolean): String {
         val activity = when (this) {
