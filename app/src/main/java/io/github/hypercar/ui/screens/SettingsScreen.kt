@@ -1601,6 +1601,12 @@ fun CarSourceSection(
                 Text(if (carWithProvider == CarWithSourceProvider.Jovi) stringResource(R.string.phone_jovi_available_hint)
                     else stringResource(R.string.phone_carwith_available_hint, carWithLabel), color = TextSecondary,
                     style = MaterialTheme.typography.bodySmall)
+                // Shizuku 已在无线调试（shell）下运行不够：Jovi 的 ADB 入口受 signature|privileged 保护。
+                if (carWithProvider == CarWithSourceProvider.Jovi &&
+                    shizukuState == ShizukuState.Ready && !startup.shizukuRoot) {
+                    Text(stringResource(R.string.phone_jovi_root_restart_needed), color = AmberWarning,
+                        style = MaterialTheme.typography.bodySmall)
+                }
                 Spacer(Modifier.height(8.dp))
                 CapsuleButton(if (current == "carwith") stringResource(R.string.phone_carwith_selected, carWithLabel)
                     else stringResource(R.string.phone_select_carwith, carWithLabel),

@@ -19,9 +19,11 @@ am startservice -n com.vivo.car.networking/com.vivo.car.networking.base.monitor.
 
 这个 Service 在 manifest 里受 `com.vivo.car.networking.CARLIFE_ADB`（`signature|privileged`）保护，
 普通应用和 adb shell（uid 2000）都无权启动。**只有 root 身份的 Shizuku 才能执行它**：
-在 Shizuku 里选择「通过 root 启动服务」，再在 HyperCar 里授权 Shizuku。所以本来源的启动条件里，
-选中 Jovi InCar 且 Shizuku 未就绪时，会提示「用 root 启动 Shizuku 并授权 HyperCar」。
-用无线调试启动的 Shizuku（shell 身份）不够。
+在 Shizuku 里选择「通过 root 启动服务」，再在 HyperCar 里授权 Shizuku。所以本来源的启动条件
+同时要求 `ShizukuTools.isReady` 与 `ShizukuTools.isRootReady`（`Shizuku.getUid() == 0`）：
+Shizuku 未就绪，或 Shizuku 是无线调试（shell，uid 2000）启动的，都会提示
+「用 root 启动 Shizuku 并授权 HyperCar（Jovi InCar 需要）」，首页不会放行「启动连接」；
+设置页在检测到 shell 身份的 Shizuku 时还会提示改用 root 重新启动。
 
 没有 root / Shizuku 时，HyperCar 仍会退回到直接 `startService(CarlifeConnectService)`：CarLife 会跑起来、
 能建立 CarLife 会话，但 Jovi 的混流画面停在约 6–7 fps 的「请先在手机端点击同意智能车载用户协议」静态等待页，
@@ -30,7 +32,7 @@ am startservice -n com.vivo.car.networking/com.vivo.car.networking.base.monitor.
 ## 使用
 
 1. 手机是 vivo / iQOO，已启用 vivo 智能车载（`com.vivo.car.networking`、`com.vivo.carlauncher`、
-   `com.baidu.carlife.vivo` 都在）。HyperCar 会检测这三个包的入口。
+   `com.baidu.carlife.vivo` 都在）。HyperCar 检测 `com.baidu.carlife.vivo` 的 `CarlifeConnectService` 入口是否可用。
 2. 在 Shizuku 中选择通过 **root** 启动服务，回到 HyperCar 授权 Shizuku（设置 → 权限与后台）。
 3. 「设置 → 画面与声音 → 画面来源」选 **Jovi InCar**。
 4. 回首页点「启动连接」，按原有流程连无线 CarPlay 车机。本机车机显示协商完成后，HyperCar 会

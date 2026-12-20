@@ -391,6 +391,7 @@
     <string name="phone_carlife_wireless_instructions">"在手机车联中打开 CarLife+ 的无线连接并开始连接，保持页面等待，HyperCar 会自动接入。"</string>
     <string name="phone_jovi_source_instructions">"选择 Jovi InCar 后点「启动连接」。请先用 root 启动 Shizuku 并授权 HyperCar：HyperCar 需要它触发 Jovi 的 ADB 入口，否则车机可能停在「同意用户协议」页。"</string>
     <string name="phone_jovi_needs_root_shizuku">"Jovi InCar 需 Shizuku（root 启动）"</string>
+    <string name="phone_jovi_root_restart_needed">"Shizuku 当前以无线调试（shell）身份运行，不能启动 Jovi 的受保护入口。请在 Shizuku 中选择通过 root 启动服务后再试。"</string>
     <string name="phone_jovi_available_hint">"已检测到 Jovi InCar。请用 root 启动 Shizuku 并授权 HyperCar，HyperCar 会通过它触发 Jovi 的 ADB 入口并自动接入。"</string>
     <string name="phone_carwith_scaling_hint">"%1$s 画面按车机屏幕自动换算并按需拉伸，源画面最高 2560×2560，无需手动设置。"</string>
     <string name="phone_hypercar_authorization_needed">"自绘 UI 需先在「权限与后台」完成 Shizuku 授权。"</string>

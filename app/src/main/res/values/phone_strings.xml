@@ -391,6 +391,7 @@
     <string name="phone_carlife_wireless_instructions">"Open wireless CarLife+ in the phone’s vehicle connectivity app, start connecting, and leave the page open. HyperCar will connect automatically."</string>
     <string name="phone_jovi_source_instructions">"Select Jovi InCar and start the connection. Start Shizuku as root and authorize HyperCar first: HyperCar needs it to trigger Jovi’s ADB entry; otherwise the head unit may stay on the user-agreement screen."</string>
     <string name="phone_jovi_needs_root_shizuku">"Jovi InCar needs Shizuku (root mode)"</string>
+    <string name="phone_jovi_root_restart_needed">"Shizuku is running as shell (wireless debugging) and cannot start Jovi’s protected entry. Restart Shizuku as root and try again."</string>
     <string name="phone_jovi_available_hint">"Jovi InCar detected. Start Shizuku as root and authorize HyperCar; HyperCar uses it to trigger Jovi’s ADB entry and connect automatically."</string>
     <string name="phone_carwith_scaling_hint">"%1$s scales to fit the head unit screen, stretching as needed. The source supports up to 2560×2560 without manual configuration."</string>
     <string name="phone_hypercar_authorization_needed">"Authorize Shizuku under Permissions and background to use the HyperCar interface."</string>

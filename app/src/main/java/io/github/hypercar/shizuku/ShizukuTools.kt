@@ -81,6 +81,13 @@ object ShizukuTools {
     val isReady get() = authorization.grantedBroker != null
     internal val currentGrant get() = authorization.currentGrant
 
+    /**
+     * Shizuku 服务以 root（uid 0）运行。`isReady` 只代表已授权，无线调试启动的 Shizuku 是
+     * shell（uid 2000），不能执行受 `signature|privileged` 权限保护的 Jovi ADB 入口。
+     */
+    val isRootReady: Boolean
+        get() = isReady && runCatching { Shizuku.getUid() == 0 }.getOrDefault(false)
+
     fun init(app: android.app.Application) {
         // A single process listener never retains a screen or delivers an old
         // dialog result to another request. The broker, not grantResult, decides.

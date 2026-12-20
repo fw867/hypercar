@@ -70,7 +70,11 @@ class StartupReadinessTest {
         val jovi = ready.copy(source = "carwith", shizukuReady = false, joviInstalled = true)
         assertFalse(jovi.manualReady)
         assertTrue(jovi.manualIssues.any { it.contains("Shizuku") })
-        val rooted = jovi.copy(shizukuReady = true)
+        // Wireless-debug Shizuku (shell, uid 2000) is Ready but cannot start the privileged ADB entry.
+        val shellShizuku = jovi.copy(shizukuReady = true, shizukuRoot = false)
+        assertFalse(shellShizuku.manualReady)
+        assertEquals(listOf("用 root 启动 Shizuku 并授权 HyperCar（Jovi InCar 需要）"), shellShizuku.manualIssues)
+        val rooted = jovi.copy(shizukuReady = true, shizukuRoot = true)
         assertTrue(rooted.manualReady)
         assertTrue(rooted.automaticReady)
         assertEquals("Jovi InCar", jovi.carWithSourceProvider?.label)

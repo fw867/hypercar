@@ -84,6 +84,7 @@ object StartupRequirements {
         }.getOrDefault(false),
         locationEnabled = AppPermissions.isLocationServiceOn(context),
         shizukuReady = ShizukuTools.isReady,
+        shizukuRoot = ShizukuTools.isRootReady,
         carWithInstalled = canLaunchCarWith(context, CarWithSourceProvider.Xiaomi),
         overlayAllowed = AppPermissions.hasOverlay(context),
         carPlusInstalled = canLaunchCarWith(context, CarWithSourceProvider.Oppo),

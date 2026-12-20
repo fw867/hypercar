@@ -354,6 +354,10 @@ internal fun StartupReadiness.radioSettingsEntries(): List<Pair<Int, String>> = 
 
 @Composable
 private fun degradedChipHint(snapshot: SessionSnapshot, startup: StartupReadiness): String? = when {
+    // 无线调试启动的 Shizuku 也是 Ready，但 Jovi 的受保护 ADB 入口需要 root 身份。
+    io.github.hypercar.settings.SettingsStore.carWithMode &&
+        startup.carWithSourceProvider == CarWithSourceProvider.Jovi && !startup.shizukuRoot ->
+        stringResource(R.string.phone_jovi_needs_root_shizuku)
     snapshot.shizukuReady -> null
     io.github.hypercar.settings.SettingsStore.systemCarLifeMode -> stringResource(R.string.phone_carlife_projection_works_without_shizuku)
     io.github.hypercar.settings.SettingsStore.carWithMode -> startup.carWithSourceProvider?.let {
