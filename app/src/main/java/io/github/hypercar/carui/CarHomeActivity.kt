@@ -6,6 +6,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.core.view.WindowCompat
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.spike.SpikeDisplay
 
 /** Shell-launched home on receivers whose display has an independent group or lock policy. */
 class CarHomeActivity : ComponentActivity() {
@@ -16,10 +17,18 @@ class CarHomeActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val id = display?.displayId ?: 0
+        val recovery = if (intent.hasExtra(SpikeDisplay.HOME_RECOVERY)) {
+            val serial = intent.getLongExtra(SpikeDisplay.HOME_RECOVERY, 0)
+            CarUiCaster.homeRelaunches.claim(serial, id) ?: run {
+                // A retired command must not remove another instance's task.
+                finish()
+                return
+            }
+        } else null
         // Reject a launch or task migration onto the phone's physical display.
         if (id <= 0 || id != CarUiCaster.currentDisplayId) {
             HyperCarRepo.log("CARUI: CarHomeActivity 不在本次投屏副屏 display=$id → 结束")
-            finishAndRemoveTask()
+            if (recovery == null) finishAndRemoveTask() else finish()
             return
         }
         expectedDisplayId = id
@@ -43,13 +52,23 @@ class CarHomeActivity : ComponentActivity() {
         val mounted = CarHomeWindow(this, window, id)
         home = mounted
         setContentView(mounted.root)
-        mounted.publish()
+        if (recovery == null) {
+            mounted.publish()
+        } else {
+            if (isFinishing || !CarUiCaster.homeRelaunches.publish(
+                    recovery, display?.displayId ?: 0, mounted, CarHomeWindow::publish)) {
+                setShowWhenLocked(false)
+                finish()
+                return
+            }
+            intent.removeExtra(SpikeDisplay.HOME_RECOVERY)
+        }
         HyperCarRepo.log("CARUI: CarHomeActivity onCreate display=$id mode=${display?.mode?.physicalWidth}x${display?.mode?.physicalHeight}")
     }
 
     private fun finishProjection() {
         setShowWhenLocked(false)
-        finishAndRemoveTask()
+        if (home != null && CarHomeWindow.current === home) finishAndRemoveTask() else finish()
     }
 
     private fun checkProjectionDisplay() {

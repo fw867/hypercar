@@ -6,16 +6,23 @@ import java.net.Inet6Address
 import java.net.InetAddress
 
 /** Query-local cache; a malformed datagram never publishes partial records. No DNS lookups. */
-internal class AirplayDnsRecords(private val now: () -> Long = { System.nanoTime() / 1_000_000 }) {
+internal class AirplayDnsRecords(
+    private val preserveDirectIpv4: Boolean = false,
+    private val now: () -> Long = { System.nanoTime() / 1_000_000 },
+) {
     data class Endpoint(val host: String, val port: Int, val instance: String, val model: String?, val targetHost: String = "",
-        val addresses: List<String> = listOf(host), val directResponder: String? = null, val dualStackAddresses: List<String> = emptyList())
+        val addresses: List<String> = listOf(host), val directResponder: String? = null, val dualStackAddresses: List<String> = emptyList(),
+        val srvResponder: String? = null)
     data class Question(val labels: List<String>, val type: Int) {
         constructor(name: String, type: Int) : this(name.trimEnd('.').split('.'), type)
     }
     private data class Record(
         val owner: List<String>, val type: Int, val value: String, val target: List<String>?,
         val expires: Long, val flush: Boolean, val received: Long, val goodbye: Boolean, val peer: String?,
+        val priorIpv4: Record? = null,
     ) {
+        fun directSource(time: Long): String? = priorIpv4?.takeIf { it.expires > time }?.peer ?: peer
+
         fun matches(other: Record): Boolean =
             owner == other.owner && type == other.type && value == other.value && target == other.target
     }
@@ -139,8 +146,15 @@ internal class AirplayDnsRecords(private val now: () -> Long = { System.nanoTime
                     }
                     if (!matched && record.type == 12) cache += record.copy(expires = time + 1000)
                 } else {
+                    // An identical IPv6 announcement cannot refresh or erase the sender
+                    // proof obtained over IPv4. Keep at most one live original, never a chain.
+                    val prior = if (preserveDirectIpv4 && record.peer?.contains(':') == true) {
+                        cache.firstOrNull { it.matches(record) && !it.goodbye }?.let { old ->
+                            old.priorIpv4 ?: old.takeIf { it.peer?.contains(':') == false }
+                        }
+                    } else null
                     cache.removeAll { it.matches(record) }
-                    cache += record
+                    cache += if (prior != null) record.copy(priorIpv4 = prior) else record
                 }
             }
         }
@@ -176,7 +190,8 @@ internal class AirplayDnsRecords(private val now: () -> Long = { System.nanoTime
     }
 
     fun first(accept: (Endpoint) -> Boolean = { true }): Endpoint? {
-        prune()
+        val time = now()
+        prune(time)
         val listed = cache.filter { it.type == 12 && !it.goodbye }.mapNotNull { it.target }.toSet()
         cache.filter { it.type == 33 && (it.owner !in browsedInstances || it.owner in listed) }
             .groupBy { it.owner }.values.map { it.last() }.forEach { service ->
@@ -188,25 +203,30 @@ internal class AirplayDnsRecords(private val now: () -> Long = { System.nanoTime
             // Ordinary discovery can combine responders. Cross-family handoff needs a live,
             // unambiguous PTR/SRV and both address records from the advertised receiver itself.
             val peer = service.peer
-            val dualStack = if (peer != null && !service.goodbye &&
-                cache.none { it.type == 33 && it.owner == service.owner && it !== service && !it.goodbye } &&
+            val uniqueService = cache.none { it.type == 33 && it.owner == service.owner && it !== service && !it.goodbye }
+            val dualStack = if (peer != null && !service.goodbye && uniqueService &&
                 cache.any { it.type == 12 && it.target == service.owner && !it.goodbye && it.peer == peer }) {
                 records.filter { !it.goodbye && it.peer == peer }.map { it.value }.takeIf { addresses ->
                     addresses.any { ':' in it } && addresses.count { ':' !in it } == 1 &&
                         addresses.any { EndpointScope.sameAddressOnNetwork(it, peer) }
                 }.orEmpty()
             } else emptyList()
-            records.forEach { address ->
-                // Only a live PTR → SRV → A chain from the advertised host itself can
-                // stand in for missing hotspot metadata. Never trust additional siblings.
-                val direct = service.peer?.takeIf { peer ->
-                    !service.goodbye && !address.goodbye && address.type == 1 &&
-                        address.value == peer && address.peer == peer && cache.any {
-                            it.type == 12 && !it.goodbye && it.target == service.owner && it.peer == peer
-                        }
-                }
+            // A box can list its gateway before its own A record. Prefer only the
+            // address that proves the entire live PTR → SRV → A chain itself.
+            val sender = service.directSource(time)
+            val directAddress = if (sender != null && (!preserveDirectIpv4 || uniqueService) &&
+                !service.goodbye && cache.any {
+                    it.type == 12 && !it.goodbye && it.target == service.owner && it.directSource(time) == sender
+                }) records.firstOrNull {
+                    !it.goodbye && it.type == 1 && it.value == sender && it.directSource(time) == sender
+                } else null
+            val ordered = if (preserveDirectIpv4 && directAddress != null && records.first() !== directAddress)
+                listOf(directAddress) + records.filterNot { it === directAddress } else records
+            ordered.forEach { address ->
+                val direct = sender.takeIf { address === directAddress }
                 val endpoint = Endpoint(address.value, port, service.owner.joinToString("."), model, host.joinToString("."),
-                    listOf(address.value) + candidates.filter { it != address.value }, direct, dualStack)
+                    listOf(address.value) + candidates.filter { it != address.value }, direct, dualStack,
+                    peer.takeIf { preserveDirectIpv4 })
                 if (accept(endpoint)) return endpoint
             }
         }

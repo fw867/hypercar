@@ -8,6 +8,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class KnownWifiWaitCopyTest {
+    @Test fun firstPairHintOnlyReplacesGenericWaitAndClearsWhenProgressResumes() {
+        val waiting = "等待车机开启 CarPlay"
+        val hint = KnownWifiWaitCopy.bmwPairingStep(waiting, true)
+        assertTrue(hint.contains("连接新设备"))
+        assertEquals(waiting, KnownWifiWaitCopy.bmwPairingStep(hint, false))
+        for (step in listOf(KnownWifiWaitCopy.HERO, KnownWifiWaitCopy.ENDPOINT_STEP, "正在认证"))
+            assertEquals(step, KnownWifiWaitCopy.bmwPairingStep(step, true))
+    }
+
     @Test fun manualMacUnknownIsNotAMismatchAndMatchesClearTheHint() {
         val manual = io.github.hypercar.settings.PhoneMacSource.EXPLICIT
         val unknown = requireNotNull(KnownWifiWaitCopy.identityHint(manual, "unavailable"))

@@ -10,6 +10,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MapProjectionStatisticsTest {
+    @Test fun queuedRefreshRechecksUnlockPageAndSameTokenRebindBeforeDrawing() = runBlocking {
+        val stats = MapProjectionStatistics { 100L }
+        val run = stats.start(7)
+        val pages = io.github.hypercar.carui.CarTouchPage().apply { showMap(true) }
+        var interactive = false
+        fun enqueue(): () -> Boolean {
+            val page = pages.snapshot()
+            return { stats.acceptsRefresh(run) { !interactive && pages.snapshot() == page } }
+        }
+        val unlock = enqueue()
+        interactive = true
+        assertFalse(unlock())
+        interactive = false
+        val switch = enqueue()
+        pages.showMap(false)
+        pages.showMap(true)
+        assertFalse(switch())
+        val rebind = enqueue()
+        assertTrue(rebind())
+        val newest = stats.start(7)
+        assertFalse(rebind())
+        assertNull(stats.runForFrame(101, run))
+        assertTrue(stats.acceptsRefresh(newest) { true })
+        assertSame(newest, stats.runForFrame(102, newest))
+        assertEquals(102L, withTimeout(1_000) { newest.awaitFirstFrame() })
+    }
+
     @Test fun sourceArrivalCompositionAndEncoderSubmissionAreMeasuredSeparately() {
         val stats = MapProjectionStatistics { 1_000_000_000L }
         val run = stats.start(engineToken = 10)

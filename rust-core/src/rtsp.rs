@@ -329,9 +329,30 @@ struct SessionEnd {
     native_navigation_pending: Mutex<NativeNavigationPending>,
     modes: std::sync::OnceLock<Arc<Mutex<crate::modes::Modes>>>,
     bmw_audio_diagnostics: std::sync::OnceLock<BmwAudioDiagnostics>,
+    ccnc_keep_alive: std::sync::OnceLock<Mutex<CcncKeepAlive>>,
     uri: Arc<std::sync::OnceLock<crate::rtsp_uri::SessionUri>>,
     session_header: Arc<SessionHeader>,
     status: watch::Sender<SessionEndStatus>,
+}
+
+// Shared by the control and event readers of one RTSP session. Only an
+// installed main screen can publish successfully completed writes.
+#[derive(Default, Clone, Copy)]
+struct CcncKeepAlive {
+    connection: Option<u64>,
+    writes: u64,
+    first: Option<tokio::time::Instant>,
+    last: Option<tokio::time::Instant>,
+}
+
+impl CcncKeepAlive {
+    fn eof_summary(&self, now: tokio::time::Instant) -> String {
+        let elapsed = |at: Option<tokio::time::Instant>| at
+            .and_then(|t| now.checked_duration_since(t))
+            .map_or_else(|| "none".to_owned(), |d| d.as_millis().to_string());
+        format!("streamConnectionID={:?} writes={} first_keepalive_to_eof_ms={} last_keepalive_to_eof_ms={}",
+            self.connection, self.writes, elapsed(self.first), elapsed(self.last))
+    }
 }
 
 struct IapPostReply {
@@ -783,6 +804,26 @@ impl RtspChannel {
     }
     pub(crate) fn enable_bmw_audio_diagnostics(&self) {
         self.session_end.bmw_audio_diagnostics.get_or_init(|| BmwAudioDiagnostics::start(self.trace_id));
+    }
+
+    pub(crate) fn enable_ccnc_keep_alive_diagnostics(&self) {
+        self.session_end.ccnc_keep_alive.get_or_init(Default::default);
+    }
+
+    pub(crate) fn main_screen_installed(&self, connection: u64) {
+        if let Some(trace) = self.session_end.ccnc_keep_alive.get() {
+            *trace.lock() = CcncKeepAlive { connection: Some(connection), ..Default::default() };
+        }
+    }
+
+    pub(crate) fn main_keep_alive_written(&self, connection: u64, at: tokio::time::Instant) {
+        if let Some(trace) = self.session_end.ccnc_keep_alive.get() {
+            let mut t = trace.lock();
+            if t.connection != Some(connection) { return; }
+            t.first.get_or_insert(at);
+            t.last = Some(at);
+            t.writes += 1;
+        }
     }
 
     pub(crate) fn bmw_audio_diagnostics_enabled(&self) -> bool {
@@ -2015,6 +2056,10 @@ async fn read_messages<'a>(
         };
         let n = match read_result {
             Ok(0) => {
+                let screen = session_end.ccnc_keep_alive.get().map(|trace| {
+                    let state = trace.lock();
+                    (*state, tokio::time::Instant::now())
+                });
                 retired.send_replace(true);
                 if let Some(trace) = &event_trace {
                     // Capture read order before diagnostics or queued event dispatch can yield.
@@ -2022,6 +2067,10 @@ async fn read_messages<'a>(
                     trace.close("peer_eof");
                 }
                 crate::emit_log(&format!("RTSP#{trace_id}: 对端 EOF，未完成事务={}，残留密文={}B 明文={}B", pending.lock().len(), raw.len(), plain.len()));
+                if let Some((trace, at)) = screen {
+                    let channel = if event_trace.is_some() { "event" } else { "control" };
+                    crate::emit_log(&format!("HYUNDAI-CCNC: RTSP#{trace_id} peer_eof channel={channel} type=110 {}", trace.eof_summary(at)));
+                }
                 break;
             }
             Ok(n) => n,
@@ -3602,6 +3651,54 @@ mod cancellation_tests {
             if ingress == "control" { assert!(line.contains("business_status=None reply_main_entity=None")); }
             else { assert!(line.contains("business_status=Some(0) reply_main_entity=Some(2)")); }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ccnc_empty_keep_alive_every_second_and_eof_timing_per_stream() {
+        use crate::screen::{ScreenCipher, ScreenSender};
+        use tokio::time::{advance, Instant};
+        let (control, _car) = pair().await;
+        control.enable_ccnc_keep_alive_diagnostics();
+        let trace = control.session_end.ccnc_keep_alive.get().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut sender = ScreenSender::new(socket.into_split().1, ScreenCipher::ChaCha([7;32]), 1920, 720, false);
+        sender.transport_monitor = Some(crate::screen_session::TransportMonitor {
+            control: control.clone(), shutdown: Arc::new(crate::shutdown::EngineShutdown::new()),
+            failures: watch::channel(None).0, connection_id: 17,
+        });
+        sender.activate_keyframe_trace();
+        for count in 0..2 {
+            advance(Duration::from_millis(999)).await;
+            sender.maybe_send_keep_alive().await.unwrap();
+            assert_eq!(trace.lock().writes, count);
+            advance(Duration::from_millis(1)).await;
+            sender.maybe_send_keep_alive().await.unwrap();
+            assert_eq!(trace.lock().writes, count + 1);
+        }
+        advance(Duration::from_millis(97)).await;
+        let summary = trace.lock().eof_summary(Instant::now());
+        assert!(summary.contains("first_keepalive_to_eof_ms=1097 last_keepalive_to_eof_ms=97"), "{summary}");
+        drop(sender);
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).await.unwrap();
+        let mut expected = [0u8; 256];
+        expected[4] = 2;
+        expected[132] = 2;
+        assert_eq!(wire, expected);
+
+        control.main_screen_installed(18);
+        control.main_keep_alive_written(17, Instant::now());
+        assert!(trace.lock().eof_summary(Instant::now()).contains(
+            "writes=0 first_keepalive_to_eof_ms=none last_keepalive_to_eof_ms=none"));
+        let (next, _next_car) = pair().await;
+        next.main_screen_installed(18);
+        assert!(next.session_end.ccnc_keep_alive.get().is_none());
+        next.enable_ccnc_keep_alive_diagnostics();
+        next.main_screen_installed(18);
+        control.main_keep_alive_written(18, Instant::now());
+        assert_eq!(next.session_end.ccnc_keep_alive.get().unwrap().lock().writes, 0);
     }
 
     async fn pair() -> (Arc<RtspChannel>, TcpStream) {

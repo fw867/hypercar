@@ -237,10 +237,13 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     }
 
     /** Wake a static map when a replacement video stream needs a fresh keyframe. */
-    fun refreshProjectionFrame(run: MapProjectionStatistics.Run) {
+    fun refreshProjectionFrame(run: MapProjectionStatistics.Run, stillCurrent: () -> Boolean) {
         worker?.post {
             synchronized(this) {
-                if (hasFrame) renderProjection(overlayChanged = true, refreshRun = run)
+                // The page or lock state can change while a previous eglSwapBuffers is blocked.
+                if (hasFrame && !projectionRetired && projectionStatistics?.acceptsRefresh(run, stillCurrent) == true) {
+                    renderProjection(overlayChanged = true, refreshRun = run)
+                }
             }
         }
     }

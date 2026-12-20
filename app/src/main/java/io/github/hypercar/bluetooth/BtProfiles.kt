@@ -97,6 +97,13 @@ object BtProfiles {
         return hfp to a2dp
     }
 
+    /** A progress hint must never wait for getProfileProxy on the endpoint discovery loop. */
+    internal fun hasHfpOnExistingProxy(device: BluetoothDevice): Boolean {
+        val service = synchronized(proxies) { proxies[BluetoothProfile.HEADSET] } ?: return false
+        return runCatching { service.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED }
+            .getOrDefault(false)
+    }
+
     /** 该地址当前在线（已连接）的配置文件名称。 */
     fun connectedNames(
         context: Context,

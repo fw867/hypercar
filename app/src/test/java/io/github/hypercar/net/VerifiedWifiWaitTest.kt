@@ -10,6 +10,140 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VerifiedWifiWaitTest {
+    @Test fun bmwDeadlineDeliveryIsRetainedWithoutWaitingForDhcpOrRetrying() = runTest {
+        val now = { testScheduler.currentTime }
+        for (duration in listOf(60_000L, 12_000L)) {
+            val state = WifiRequestAssociation<Any, String>(1)
+            val owner = Any()
+            val deadline = now() + duration
+            var attempts = 0
+            var ready = false
+            val result = WifiApRetry.join<String>(null, duration, { true }, { state.network() != null },
+                protocolFrequency = 5785, preferSuccessfulAp = true, now = now) { _, budget ->
+                attempts++
+                assertTrue(state.register(owner))
+                assertEquals(VerifiedWifiWait.CallbackWait.TIMEOUT, VerifiedWifiWait.awaitCallback(
+                    budget.associationWaitMs, now, { true }, poll = { delay(it); false },
+                    hintCheckMillis = budget.hintCheckMillis, keepHint = { true }))
+                assertNull(state.network())
+                assertTrue(state.available(owner, "car"))
+                val delivered = state.settlePending(owner, 1) { fail("withdrew during DHCP") }
+                assertEquals("car", delivered)
+                delivered?.takeIf { ready }
+            }
+            assertNull(result)
+            assertEquals(1, attempts)
+            assertEquals(deadline, now())
+            assertEquals("car", state.finish(true) { fail("lost pending address") })
+            ready = true
+            assertEquals("car", VerifiedWifiWait.awaitRetained(deadline, now, { state.current(owner, 1) }) {
+                state.network()?.takeIf { ready }
+            })
+            assertEquals(deadline, now())
+        }
+    }
+
+    @Test fun onlyOneOfVerifiedSystemNetworkAndRacingCallbackCanTakeOver() {
+        for (deliveryWins in listOf(true, false)) {
+            val state = WifiRequestAssociation<Any, String>()
+            val owner = Any()
+            assertTrue(state.register(owner))
+            val selected = VerifiedWifiWait.claimCandidate("system", { state.networkFor(owner) }) {
+                if (deliveryWins) assertTrue(state.available(owner, "specifier"))
+                state.cancelPending(owner) != null
+            }
+            assertEquals(if (deliveryWins) "specifier" else "system", selected)
+            if (deliveryWins) assertTrue(state.owns("specifier"))
+            else {
+                val next = Any()
+                assertTrue(state.register(next))
+                assertTrue(state.available(next, "fresh"))
+                assertFalse(state.available(owner, "late"))
+                assertNull(state.networkFor(owner))
+                assertEquals("fresh", state.networkFor(next))
+            }
+        }
+    }
+
+    @Test fun bmwDeliveryDuringFinalProbeWinsEvenWhileDhcpIsPending() = runTest {
+        val now = { testScheduler.currentTime }
+        for (addressReady in listOf(true, false)) {
+            val state = WifiRequestAssociation<Any, String>()
+            val owner = Any()
+            var requests = 0
+            val result = WifiApRetry.join<String>(null, 60_000L, { true }, { state.network() != null },
+                protocolFrequency = 5785, preferSuccessfulAp = true, now = now) { _, budget ->
+                requests++
+                assertTrue(state.register(owner))
+                delay(12_650)
+                launch { delay(50); assertTrue(state.available(owner, "car")) }
+                VerifiedWifiWait.probeBeforeDeadline(budget.deadlineMillis, now, state::network,
+                    { it == "other" || addressReady }) {
+                    delay(100)
+                    "other"
+                }.also { assertNull(state.cancelPending(owner)) }
+            }
+            assertEquals(if (addressReady) "car" else null, result)
+            assertEquals("car", state.network())
+            assertEquals(1, requests)
+        }
+    }
+
+    @Test fun bmwFinalProbeAndFrameworkGraceCannotStartAnotherWaitAfterExpiry() = runTest {
+        val now = { testScheduler.currentTime }
+        val failed = SpecifierJoinFailure.Evidence()
+        delay(59_850)
+        assertNull(VerifiedWifiWait.probeBeforeDeadline<String>(60_000, now, { null }, { true }) {
+            delay(700)
+            "late"
+        })
+        assertNull(failed.awaitAfterUnavailable(60_000 - now()))
+        assertNull(VerifiedWifiWait.probeBeforeDeadline<String>(60_000, now, { null }, { true }) {
+            error("no shell probe after deadline")
+        })
+        assertEquals("car", VerifiedWifiWait.probeBeforeDeadline(60_000, now, { "car" }, { true }) {
+            error("use the delivered network")
+        })
+        assertEquals(60_000L, now())
+        assertNull(failed.awaitAfterUnavailable(20))
+        assertEquals(60_020L, now())
+    }
+
+    @Test fun bmwHiddenCompletedAtCheckpointOrDuringGraceWaitsForTheSameCallback() = runTest {
+        val now = { testScheduler.currentTime }
+        for (hiddenAt in listOf(2_000L, 12_300L)) {
+            val start = now()
+            var requests = 0
+            val result = WifiApRetry.join(null, 60_000, { true }, { false }, protocolFrequency = 5785,
+                now = now, preferSuccessfulAp = true) { _, budget ->
+                requests++
+                val outcome = VerifiedWifiWait.awaitCallback(budget.associationWaitMs, now, { true },
+                    poll = { delay(it); now() - start >= 15_000 }, hintCheckMillis = budget.hintCheckMillis,
+                    keepHint = {
+                        val state = if (now() - start >= hiddenAt) android.net.wifi.SupplicantState.COMPLETED else null
+                        WifiJoinDiagnostics.stationProgress("unknown", state, false).protectBmwRequest
+                    }, lateDeliveryGraceMs = { 650 }, recheckHintOnExpiry = true)
+                assertEquals(VerifiedWifiWait.CallbackWait.SIGNAL, outcome)
+                "callback"
+            }
+            assertEquals("callback", result)
+            assertEquals(1, requests)
+        }
+    }
+
+    @Test fun hiddenCompletedAloneNeverProvesIdentityOrExtendsBmwWait() = runTest {
+        val now = { testScheduler.currentTime }
+        val hidden = WifiJoinDiagnostics.stationProgress("unknown", android.net.wifi.SupplicantState.COMPLETED, false)
+        for (budget in listOf(60_000L, 12_000L)) {
+            val start = now()
+            val result = VerifiedWifiWait.awaitCallback(budget, now, { true }, poll = { delay(it); false },
+                hintCheckMillis = start + 4_000, keepHint = { hidden.protectBmwRequest },
+                recheckHintOnExpiry = true, useVerifiedSystemNetwork = { false })
+            assertEquals(VerifiedWifiWait.CallbackWait.TIMEOUT, result)
+            assertEquals(budget, now() - start)
+        }
+    }
+
     @Test fun frameworkFailureCanArriveAfterUnavailableWithinTheSameRequest() = runTest {
         val failed = SpecifierJoinFailure.Evidence()
         val next = SpecifierJoinFailure.Evidence()

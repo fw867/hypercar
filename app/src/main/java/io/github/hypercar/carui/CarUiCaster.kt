@@ -59,7 +59,7 @@ object CarUiCaster {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var touchListener: CastTouchListener? = null
 
-    private var caster: SpikeCaster? = null
+    @Volatile private var caster: SpikeCaster? = null
     @Volatile private var displayId = -1
     private var shellHomeDisplayId = -1
     @Volatile private var privateHome: CarHomePresentation? = null
@@ -81,6 +81,7 @@ object CarUiCaster {
     internal val usesIndependentOutput: Boolean get() = independentFrameSink != null
 
     private val lifecycle = SessionResourceLifecycle()
+    internal val homeRelaunches = HomeRelaunchGate<CarHomeWindow>()
     private enum class RecoveryResult { SKIPPED, FAILED, REBUILT }
     private data class ActivitySample(
         val displayId: Int, val sampledForMs: Long, val uptime: Long, val state: String,
@@ -215,6 +216,10 @@ object CarUiCaster {
         var recovery: Deferred<RecoveryResult>? = null
         var frameRecovery = false
         val watchdog = CarUiFrameWatchdog()
+        val missingHome = MissingHomeCheck()
+        val lockedFrames = LockedProjectionProbe(scope, main)
+        val monitor = coroutineContext[kotlinx.coroutines.Job]!!
+        var relaunch: kotlinx.coroutines.Job? = null
         var lastSnapshot: PipelineDiagnostics? = null
         val snapshotAt = AtomicLong()
         fun videoOnline(pipeline: PipelineDiagnostics, now: Long): Boolean =
@@ -486,6 +491,7 @@ object CarUiCaster {
                 }
                 val originalService = displayService
                 val sourcePage = MapController.touchPageStamp()
+                val pageRequest = MapController.stablePageRequest(sourcePage)
                 val privateDisplayLost = privateHome?.active == false
                 val homeMissing = displays != null && id > 0 && display == null
                 val privateHomeUnavailable = privateHome != null && (privateDisplayLost || homeMissing)
@@ -496,13 +502,85 @@ object CarUiCaster {
                 }
                 val online = videoOnline(pipeline, now)
                 val homeCovered = homeWindow.get()?.let { it.displayId == id && it.screenCycle == observedCycle && it.keyguard } == true
+                val home = caster
+                val binding = home?.videoBinding
+                val mounted = CarHomeWindow.current
+                val canRepair = running && !pending && recovery == null && online && mainAlive &&
+                    home != null && userService != null && originalService === userService &&
+                    id > 0 && display?.state == Display.STATE_ON && pageRequest != null &&
+                    sourcePage.screenCycle == observedCycle &&
+                    (!keyguardShowing || !homeCovered)
+                fun samePage() = monitor.isActive && active() && running && caster === home &&
+                    home?.videoBinding === binding && displayId == id &&
+                    displayService === userService && SpikeShell.userServiceBinder === userService &&
+                    ShizukuTools.isReady && pageRequest != null &&
+                    MapController.stablePageRequest(sourcePage) === pageRequest &&
+                    HyperCarRepo.snapshots.value.pipeline.screenOwned == true
+                val missing = canRepair && privateHome == null && !sourcePage.map && mounted == null
+                val missingOwner = if (missing) Triple(sourcePage, pageRequest, binding) else null
+                if (missingHome.observe(uptime, id, missing, missingOwner) && home != null && binding != null) {
+                    relaunch?.cancel()
+                    relaunch = launch(Dispatchers.IO) {
+                        fun inTime() = SystemClock.uptimeMillis() - uptime in 0L until 3_000L &&
+                            power?.isInteractive == interactive && samePage()
+                        fun eligible() = isActive && inTime() && privateHome == null && CarHomeWindow.current == null &&
+                            displays?.getDisplay(id)?.state == Display.STATE_ON
+                        val request = homeRelaunches.issue(id, ::eligible) ?: return@launch
+                        try {
+                            log("event=home_relaunch displayId=$id reason=window_missing")
+                            val result = SpikeDisplay.amStartComponentOnDisplay(id, homeComponent,
+                                recovery = request.serial, canStart = ::eligible)
+                            while (request.mounted == null && inTime()) {
+                                kotlinx.coroutines.delay(50)
+                            }
+                            if (!samePage()) return@launch
+                            val window = request.mounted
+                            val restored = window != null && window === CarHomeWindow.current
+                            log("event=home_relaunch_result displayId=$id accepted=${result.contains(" → exit=0 ")} restored=$restored")
+                            if (window != null && restored) main.post {
+                                if (inTime() && window === CarHomeWindow.current && home.requestProjectionSync(binding)) {
+                                    window.refreshFrame()
+                                }
+                            }
+                        } finally { homeRelaunches.retire(request) }
+                    }
+                }
+                val lockedEncoder = when {
+                    !canRepair || interactive != false || MapController.mapPausedForLock -> null
+                    sourcePage.map -> MapController.fullscreenEncoder?.takeIf {
+                        output?.mode == MapPresentation.FULLSCREEN && output.display.id > 0 &&
+                            displays?.getDisplay(output.display.id)?.state == Display.STATE_ON
+                    }
+                    mounted?.displayId == id -> home
+                    else -> null
+                }
+                if (lockedEncoder == null || userService == null || pageRequest == null) {
+                    lockedFrames.clear()
+                } else {
+                    val target = LockedProjectionProbe.Target(sourcePage, pageRequest, lockedEncoder, mounted, output, privateHome)
+                    fun lockedOutputCurrent() = samePage() && power?.isInteractive == false &&
+                        CarHomeWindow.current === mounted && lockedEncoder.videoBinding === target.binding &&
+                        privateHome === target.presentation && output === MapPreview.currentProjectionOutput() &&
+                        !MapController.mapPausedForLock
+                    if (lockedFrames.poll(target, width, height, ::log, ::lockedOutputCurrent)) {
+                        val sampledAt = lockedFrames.sampledAt
+                        val refreshed = MapController.refreshLockedProjection(target, userService, lockedFrames) {
+                            SystemClock.uptimeMillis() - sampledAt in 0..1_500L && lockedOutputCurrent()
+                        }
+                        log("event=locked_black_recovery displayId=$id map=${sourcePage.map} refreshed=$refreshed")
+                    }
+                }
                 val watchFrames = !MapController.switchingVideoSource &&
                     !(keyguardShowing && (homeCovered || privateHome == null && MapController.mapPausedForLock))
                 val stalled = watchdog.observe(now, running && recovery == null && online && watchFrames,
-                    pipeline.sourceUnits, pipeline.writtenFrames)
+                    pipeline.sourceUnits, pipeline.writtenFrames, sourcePage.takeIf { it.map && interactive == false }) {
+                    MapController.redrawIdleMap { samePage() && power?.isInteractive == false &&
+                        output === MapPreview.currentProjectionOutput() }
+                }
                 val retryFrame = !running && online && watchFrames && watchdog.shouldRetry(now)
                 val deferHomeRepair = privateHomeUnavailable && sourcePage.map && originalService === userService && pending
                 if ((pending || stalled || retryFrame) && recovery == null && mainAlive && now >= retryAt &&
+                    (pending || !missingHome.awaitingWindow(uptime)) &&
                     !MapController.switchingVideoSource && !deferHomeRepair) {
                     val stalledSource = !pending
                     frameRecovery = stalledSource
@@ -563,6 +641,8 @@ object CarUiCaster {
                 event = withTimeoutOrNull(500) { events.receive() }
             }
         } finally {
+            lockedFrames.clear()
+            relaunch?.cancel()
             activityDiagnostics.cancel()
             activitySamples.close()
             recovery?.cancel()
@@ -753,12 +833,13 @@ object CarUiCaster {
         displayId = shellId
         encoder.setPushing(true)
         encoder.requestSyncFrame()
-        val component = "io.github.hypercar/" + CarHomeActivity::class.java.name
-        val launch = SpikeDisplay.amStartComponentOnDisplay(shellId, component, clearTask = false)
+        val launch = SpikeDisplay.amStartComponentOnDisplay(shellId, homeComponent, canStart = current)
         if (launch.contains(" → exit=0 ")) return launch
         HyperCarRepo.log("CARUI: 首页启动失败 $launch")
         return null
     }
+
+    private val homeComponent get() = "io.github.hypercar/" + CarHomeActivity::class.java.name
 
     private fun homeId(result: String): Int =
         result.takeIf { it.startsWith("OK id=") }?.removePrefix("OK id=")?.substringBefore(' ')?.toIntOrNull() ?: -1

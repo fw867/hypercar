@@ -36,7 +36,11 @@ internal class MapLockRecovery(initiallyBlocked: Boolean = false) {
                 wasProducingFrames = frameAt != null && now - frameAt in 0 until FRAME_STALL_MS
             }
             val keyguardOnMap = recentWindow?.let { it.at >= start && it.window == Window.KEYGUARD } == true
-            val frameStalled = checkFrameStall && wasProducingFrames && now - start >= FRAME_STALL_MS &&
+            // A stationary map may stop submitting buffers. Cover the 5 s interval between
+            // window probes, without relaxing keyguard, OFF or power recovery checks.
+            val visibleMap = displayOn == true && window?.window == Window.MAP && window.at >= start &&
+                now - window.at in 0..6_500L
+            val frameStalled = checkFrameStall && !visibleMap && wasProducingFrames && now - start >= FRAME_STALL_MS &&
                 (frameAt == null || now - frameAt >= FRAME_STALL_MS)
             // Only a power loss is reversible while locked. A stalled surface during
             // that outage is expected, but a real keyguard must always latch.

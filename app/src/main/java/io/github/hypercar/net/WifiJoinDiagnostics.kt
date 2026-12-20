@@ -3,7 +3,6 @@ package io.github.hypercar.net
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
-import android.location.LocationManager
 import android.app.ActivityManager
 import android.content.Context
 import android.net.ConnectivityManager
@@ -16,6 +15,7 @@ import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
 import android.os.SystemClock
 import androidx.annotation.RequiresApi
+import io.github.hypercar.perm.AppPermissions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -31,10 +31,18 @@ internal class WifiJoinDiagnostics(
     private val output: (String) -> Unit,
 ) {
     enum class StationProgress {
-        ACTIVE, IDLE, UNKNOWN;
+        ACTIVE, IDLE, UNKNOWN, COMPLETED_HIDDEN;
 
         // Redacted or secondary STA state still permits verification by Network handle.
         val mayVerifyNetwork: Boolean get() = this != IDLE
+        val ambiguous: Boolean get() = this == UNKNOWN || this == COMPLETED_HIDDEN
+        // #410: this protects a pending request, never proves the receiver's identity.
+        val protectBmwRequest: Boolean get() = this == ACTIVE || this == COMPLETED_HIDDEN
+
+        // After onUnavailable a redacted primary STA can be unrelated to the failed
+        // local-only request. A verified target or a delivered handle still wins.
+        fun blocksBmwFallback(joining: Boolean, unavailable: Boolean, delivered: Boolean): Boolean =
+            joining || delivered || this == ACTIVE || (this == COMPLETED_HIDDEN && !unavailable)
     }
 
     val id: String = UUID.randomUUID().toString()
@@ -49,14 +57,17 @@ internal class WifiJoinDiagnostics(
     @Volatile private var submittedAt: Long? = null
     @Volatile private var available: Pair<Long, Long>? = null
     @Volatile private var releasedAt: Long? = null
-    @Volatile private var unavailable = false
+    @Volatile var unavailable = false
+        private set
     fun unavailable() { unavailable = true }
     val delivered get() = available != null
+    var hiddenCompletedObserved = false
+        private set
     private var firstLoss: Pair<Long, Long>? = null
     val failureStage: String? get() = failureEvidence.code?.let(::failureReason)
 
-    suspend fun awaitFailureAfterUnavailable() {
-        if (removeListener != null) failureEvidence.awaitAfterUnavailable()
+    suspend fun awaitFailureAfterUnavailable(remainingMs: Long = Long.MAX_VALUE) {
+        if (removeListener != null) failureEvidence.awaitAfterUnavailable(remainingMs)
     }
 
     fun log(message: String, at: Long = SystemClock.elapsedRealtime()) =
@@ -97,6 +108,18 @@ internal class WifiJoinDiagnostics(
             "app_release_before_loss=${releasedAt?.let { it <= firstLossAt(network.networkHandle, at) } == true}", at / 1_000_000)
     }
 
+    private fun granted(permission: String) = runCatching {
+        app.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+    }.getOrNull()
+
+    fun hiddenSsidHint(shizukuReady: Boolean): String? {
+        hiddenCompletedObserved = true
+        val fine = granted(Manifest.permission.ACCESS_FINE_LOCATION)
+        val location = AppPermissions.systemLocationEnabled(app)
+        log("ssid_visibility=hidden supplicant=COMPLETED fine_location=$fine location_enabled=$location shizuku_ready=$shizukuReady target_verified=false")
+        return visibilityHint(fine, location, shizukuReady)
+    }
+
     fun start(specifier: WifiNetworkSpecifier, isCurrent: () -> Boolean,
         recordFailure: (String) -> Unit = {}) {
         val importance = runCatching {
@@ -104,10 +127,7 @@ internal class WifiJoinDiagnostics(
         }.getOrNull()
         log("request_context sdk=${Build.VERSION.SDK_INT} process_importance=$importance wifi_enabled=${runCatching { wifi?.isWifiEnabled }.getOrNull()} " +
             "local_only_multi_sta=$multiSta")
-        fun granted(permission: String) = runCatching {
-            app.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
-        }.getOrNull()
-        val location = runCatching { app.getSystemService(LocationManager::class.java)?.isLocationEnabled }.getOrNull()
+        val location = AppPermissions.systemLocationEnabled(app)
         val nearby = if (Build.VERSION.SDK_INT >= 33) granted(Manifest.permission.NEARBY_WIFI_DEVICES) else "not_required"
         log("scan_environment location_enabled=$location fine_location=${granted(Manifest.permission.ACCESS_FINE_LOCATION)} " +
             "nearby_wifi=$nearby coarse_location=${granted(Manifest.permission.ACCESS_COARSE_LOCATION)}")
@@ -260,7 +280,15 @@ internal class WifiJoinDiagnostics(
             else -> "undetermined"
         }
 
+        fun visibilityHint(fine: Boolean?, location: Boolean?, shizukuReady: Boolean): String? = when {
+            shizukuReady -> null
+            location == false -> CarWifiFailure.LOCATION_DISABLED.message
+            fine == false -> CarWifiFailure.SSID_HIDDEN.message
+            else -> null
+        }
+
         fun stationProgress(match: String, state: SupplicantState?, multiSta: Boolean?): StationProgress {
+            if (match == "unknown" && state == SupplicantState.COMPLETED) return StationProgress.COMPLETED_HIDDEN
             if (match != "false" && when (state) {
                     SupplicantState.AUTHENTICATING, SupplicantState.ASSOCIATING, SupplicantState.ASSOCIATED,
                     SupplicantState.FOUR_WAY_HANDSHAKE, SupplicantState.GROUP_HANDSHAKE -> true
@@ -268,7 +296,7 @@ internal class WifiJoinDiagnostics(
                     else -> false
                 }) return StationProgress.ACTIVE
             if (multiSta != false || state == null || state == SupplicantState.INVALID ||
-                state == SupplicantState.UNINITIALIZED || state == SupplicantState.COMPLETED && match == "unknown") {
+                state == SupplicantState.UNINITIALIZED) {
                 return StationProgress.UNKNOWN
             }
             return StationProgress.IDLE

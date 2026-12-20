@@ -7,6 +7,55 @@ class SystemCarLifeHintTest {
     private val ready = PipelineDiagnostics(active = true, recordAccepted = true, videoChannelReady = true)
     private val connected = SessionSnapshot(connectionAttemptId = 8, link = LinkState.Connected("BMW", 0), pipeline = ready)
 
+    @Test fun lowFrameRateOrStillImagesAloneNeverTriggerJoviHelp() {
+        val video = connected.withPipeline(ready.copy(generation = 5, writtenFrames = 1))
+        for (fps in listOf(0, 1, 6, 7, 30)) {
+            val live = video.withMediaStats(VideoStats(fps = fps, frames = 1), AudioStats())
+            assertFalse(live.showJoviHelp)
+            val probe = requireNotNull(live.newJoviProbe(8))
+            val waiting = live.beginJoviProbe(probe).withJoviWaiting(probe, true)
+            assertTrue(waiting.showJoviHelp)
+            assertFalse(waiting.showCarLifeHelp)
+            assertFalse(waiting.withJoviWaiting(probe, false).showJoviHelp)
+            assertEquals(live.pipeline, waiting.pipeline)
+        }
+        assertNull(connected.newJoviProbe(8))
+    }
+
+    @Test fun delayedJoviResultsCannotSetOrClearAnotherAttemptsHint() {
+        val first = ready.copy(generation = 5, writtenFrames = 1)
+        val initial = connected.withPipeline(first)
+        val old = requireNotNull(initial.newJoviProbe(8))
+        val hint = initial.beginJoviProbe(old).withJoviWaiting(old, true)
+        assertTrue(hint.showJoviHelp)
+        assertFalse(hint.copy(link = LinkState.Idle).showJoviHelp)
+        assertFalse(hint.copy(link = LinkState.Connected("BMW", 1)).showJoviHelp)
+        val next = hint.withPipeline(first.copy(generation = 6))
+        assertFalse(next.withJoviWaiting(old, true).showJoviHelp)
+        val reconnect = next.copy(connectionAttemptId = 9)
+        assertNull(reconnect.newJoviProbe(8))
+        val new = requireNotNull(reconnect.newJoviProbe(9))
+        val fresh = reconnect.beginJoviProbe(new).withJoviWaiting(new, true)
+        assertTrue(fresh.withJoviWaiting(old, false).endJoviProbe(old).showJoviHelp)
+    }
+
+    @Test fun losingTheScreenBreaksContinuityEvenWhenTheEngineIsReused() {
+        val readyVideo = ready.copy(generation = 7, writtenFrames = 10)
+        val live = connected.withPipeline(readyVideo)
+        val old = requireNotNull(live.newJoviProbe(8))
+        val hint = live.beginJoviProbe(old).withJoviWaiting(old, true)
+        for (gap in listOf(readyVideo.copy(screenOwned = false), readyVideo.copy(active = false),
+                readyVideo.copy(writtenFrames = 1), readyVideo.copy(rebuilds = 1),
+                readyVideo.copy(videoChannelReady = false), readyVideo.copy(videoProjectionFailed = true))) {
+            val restored = hint.withPipeline(gap).withPipeline(readyVideo)
+            assertFalse(restored.showJoviHelp)
+            assertFalse(restored.withJoviWaiting(old, true).showJoviHelp)
+            val new = requireNotNull(restored.newJoviProbe(8))
+            val fresh = restored.beginJoviProbe(new).withJoviWaiting(new, true)
+            assertTrue(fresh.endJoviProbe(old).showJoviHelp)
+        }
+    }
+
     @Test fun onlyCurrentSystemStartupRefusalShowsTheShortcut() {
         assertFalse(connected.showCarLifeHelp)
         assertFalse(connected.withCarLifeRefusal(7, "system_carlife").showCarLifeHelp)

@@ -11,6 +11,14 @@ import io.github.hypercar.settings.PhoneMacSource
  * 奔驰不走那两句，进度只说还在等这轮 iAP2 上的 0x4301。
  */
 internal object KnownWifiWaitCopy {
+    const val BMW_NEW_DEVICE = "请在宝马「连接新设备」中搜索本机并选择 CarPlay"
+
+    fun bmwPairingStep(step: String, suggest: Boolean): String = when {
+        suggest && step == "等待车机开启 CarPlay" -> BMW_NEW_DEVICE
+        !suggest && step == BMW_NEW_DEVICE -> "等待车机开启 CarPlay"
+        else -> step
+    }
+
     private const val GENERATED = "未收到车机邀请，请在高级设置填写本机蓝牙 MAC 后重连"
     private const val UNVERIFIED = "未收到车机邀请，请核对高级设置中的手动蓝牙 MAC 与本机地址是否一致"
     private const val MISMATCH = "手动蓝牙 MAC 与本机地址不一致，请在高级设置核对后重连"

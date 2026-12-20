@@ -39,9 +39,9 @@ internal class MapHomeOverlay(
     val inputSurface get() = bridge.input
     internal val gpuBridge: CodecSurfaceBridge get() = bridge
     fun prioritizeAfterTouch(issuedAtNs: Long) = bridge.prioritizeProjectionAfterTouch(issuedAtNs)
-    fun refreshFrame() {
+    fun refreshFrame(current: () -> Boolean = { true }) {
         val run = performance.currentRun ?: return
-        bridge.refreshProjectionFrame(run)
+        if (current()) bridge.refreshProjectionFrame(run, current)
     }
     fun retireFrames() {
         stopPerformanceSampling()
@@ -128,9 +128,11 @@ internal class MapHomeOverlay(
     @Synchronized fun attach(withReset: Boolean) {
         placement = MapButtonPlacement(CarDisplayLayout.contentBounds(width, height), withReset,
             CarUiSettings.mapButtonPosition())
-        bridge.setMapNight(CarReceiverUi.state.value.effectiveMapNight == true)
-        scope.launch {
-            CarReceiverUi.state.collect { bridge.setMapNight(it.effectiveMapNight == true) }
+        if (provider != MapProvider.AMAP) {
+            bridge.setMapNight(provider.needsNightShade(CarReceiverUi.state.value.effectiveMapNight))
+            scope.launch {
+                CarReceiverUi.state.collect { bridge.setMapNight(provider.needsNightShade(it.effectiveMapNight)) }
+            }
         }
         context.applicationContext.registerComponentCallbacks(localeChanges)
         observingLocale = true

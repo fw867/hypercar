@@ -37,6 +37,8 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
         return true
     }
     @Synchronized fun owner(): O? = callback
+    @Synchronized fun current(owner: O, expectedAttempt: Long?): Boolean =
+        callback === owner && (expectedAttempt == null || attempt == expectedAttempt)
     /** Register before requestNetwork. A later registration never resets this callback's signal. */
     @Synchronized fun watchUnavailable(): () -> Boolean {
         check(callback != null && unavailableSignal == null)
@@ -45,6 +47,8 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
         return signal::get
     }
     @Synchronized fun network(): N? = association
+    @Synchronized fun networkFor(owner: O, expectedAttempt: Long? = null): N? =
+        association.takeIf { current(owner, expectedAttempt) }
     @Synchronized fun owns(network: N): Boolean = callback != null && association == network
     @Synchronized fun available(owner: O, network: N): Boolean {
         if (callback !== owner || unavailableSignal?.get() == true) return false
@@ -81,9 +85,21 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
         association = null
         return attempt
     }
-    @Synchronized fun cancelPending(owner: O): O? {
-        if (callback !== owner || association != null) return null
+    @Synchronized fun cancelPending(owner: O, expectedAttempt: Long? = null): O? {
+        if (!current(owner, expectedAttempt) || association != null) return null
         return release()
+    }
+
+    /** Settle the original wait in one decision with onAvailable and lease adoption.
+     * A delivered handle belongs to the Wi-Fi lifetime, even before DHCP completes. */
+    fun settlePending(owner: O, expectedAttempt: Long, unregister: (O) -> Unit): N? {
+        synchronized(this) {
+            if (!current(owner, expectedAttempt)) return null
+            association?.let { return it }
+            release()
+        }
+        unregister(owner)
+        return null
     }
     @Synchronized fun release(): O? {
         val previous = callback
@@ -95,8 +111,12 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
     }
 
     /** Decide under the same lock as onAvailable. Run Android cleanup after releasing the lock. */
-    fun finish(keepConnected: Boolean, cleanup: (O?) -> Unit): N? {
+    fun finish(keepConnected: Boolean, cleanup: (O?) -> Unit): N? =
+        finish(keepConnected, null, cleanup)
+
+    fun finish(keepConnected: Boolean, expectedAttempt: Long?, cleanup: (O?) -> Unit): N? {
         val detached = synchronized(this) {
+            if (expectedAttempt != null && attempt != expectedAttempt) return null
             if (keepConnected) association?.let { return it }
             finished = true
             release()

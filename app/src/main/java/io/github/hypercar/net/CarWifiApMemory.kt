@@ -28,6 +28,18 @@ internal object CarWifiApMemory {
 
     fun encode(ap: AccessPoint): String = ap.frequency?.let { "${ap.bssid}|$it" } ?: ap.bssid
 
+    /** A redacted station cannot be identified by the first name in a multi-STA dump. */
+    fun singleConnectedSsid(status: String): String? {
+        val header = Regex("""(?:Wi-?Fi is )?connected to "([^"]+)"""", RegexOption.IGNORE_CASE)
+        val name = status.lineSequence().mapNotNull { header.matchEntire(it.trim())?.groupValues?.get(1) }
+            .singleOrNull()?.let(CarWifiPolicy::visibleSsid) ?: return null
+        val stations = status.lineSequence().map { it.trim() }.filter { it.startsWith("WifiInfo: SSID: ") }.toList()
+        if (stations.isEmpty()) return name
+        val station = stations.singleOrNull() ?: return null
+        return name.takeIf { station.startsWith("WifiInfo: SSID: \"$name\",") &&
+            station.substringAfter("\",").split(',').any { it.trim() == "Supplicant state: COMPLETED" } }
+    }
+
     /** Shell WifiInfo can describe another STA: match the exact SSID and a unique local address. */
     fun recordFromStatus(status: String, localAddresses: Set<String>, expectedSsid: String): AccessPoint? =
         stationsFromStatus(status).filter { it.ssid == expectedSsid && it.address in localAddresses }.singleOrNull()?.ap

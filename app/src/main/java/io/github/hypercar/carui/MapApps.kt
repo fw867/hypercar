@@ -35,6 +35,9 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
 
     internal val usesCarInterface: Boolean get() = this != GOOGLE
 
+    // Amap handles its own map palette, including its native night rendering.
+    internal fun needsNightShade(night: Boolean?) = this != AMAP && night == true
+
     // AMap's activity relaunches on a density change, even when Android keeps its task ID.
     internal fun projectionDensityDpi(defaultDpi: Int, canvasHeight: Int, liveDpi: Int? = null): Int {
         if (this != AMAP) return defaultDpi

@@ -18,8 +18,9 @@ val CarBg: Color
     @Composable @ReadOnlyComposable get() = if (CarDark) Color(0xFF05050C) else Color(0xFFE8EEF6)
 
 
+internal val DayCarInk = Color(0xFF1F2A37)
 val CarInk: Color
-    @Composable @ReadOnlyComposable get() = if (CarDark) Color(0xFFF5F5FA) else Color(0xFF1F2A37)
+    @Composable @ReadOnlyComposable get() = if (CarDark) Color(0xFFF5F5FA) else DayCarInk
 
 val CarMuted: Color
     @Composable @ReadOnlyComposable get() = if (CarDark) Color(0xFFB4B5C5) else Color(0xFF475973)

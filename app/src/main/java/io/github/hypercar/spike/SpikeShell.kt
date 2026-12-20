@@ -535,6 +535,13 @@ object SpikeShell {
         }, onWaiting = { SpikeReport.add("CALL-AUDIO", "output recovery journal waiting for shell acknowledgement") })
     }
 
+    internal fun refreshProjectionSurface(expected: IBinder, id: Int, surface: Surface, current: () -> Boolean): Boolean {
+        val shell = currentBinding()?.service?.takeIf { id > 0 && it.asBinder() === expected && surface.isValid }
+            ?: return false
+        // Re-submit the existing output in one transaction. Never leave a live display detached.
+        return runCatching { current() && shell.updateDisplaySurface(id, surface, 0, 0, 0).startsWith("OK") }.getOrDefault(false)
+    }
+
     internal fun restoreProjectionDisplayPower(expected: IBinder, id: Int): String {
         val shell = currentBinding()?.service?.takeIf { id > 0 && it.asBinder() === expected }
             ?: return "stale"

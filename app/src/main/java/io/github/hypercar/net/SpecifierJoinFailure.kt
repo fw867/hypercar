@@ -11,6 +11,8 @@ internal enum class CarWifiFailure(val code: String, val message: String) {
     NOT_WIFI("not_wifi", "系统返回的网络不是 Wi-Fi"),
     AP_MISMATCH("access_point_mismatch", "当前 Wi-Fi 接入点与本轮车机热点不匹配"),
     UNVERIFIED_NETWORK("unverified_network", "无法确认当前网络属于本轮车机"),
+    SSID_HIDDEN("ssid_hidden", "系统已连接 Wi-Fi，但看不到网络名称，无法确认是否为车机热点。请允许 HyperCar 使用精确位置，或启动 Shizuku 并授权 HyperCar 后重试。"),
+    LOCATION_DISABLED("location_disabled", "系统已连接 Wi-Fi，但无法确认车机热点。请开启定位服务并允许 HyperCar 使用精确位置，或启动 Shizuku 并授权 HyperCar 后重试。"),
     NO_USABLE_ADDRESS("no_usable_address", "车机热点尚无可用的本地 IP 地址"),
     NO_INVITATION_ROUTE("no_invitation_route", "当前车机热点没有通往邀请地址的本地路由"),
     ACCESS_POINT_NOT_FOUND("ap_not_found", "Android 报告未找到本轮车机热点"),
@@ -34,8 +36,8 @@ internal object SpecifierJoinFailure {
             reported.complete(Unit)
         }
 
-        suspend fun awaitAfterUnavailable(graceMs: Long = 200): Int? {
-            if (code == null) withTimeoutOrNull(graceMs) { reported.await() }
+        suspend fun awaitAfterUnavailable(remainingMs: Long = Long.MAX_VALUE): Int? {
+            if (code == null) withTimeoutOrNull(minOf(remainingMs, 200L)) { reported.await() }
             return code
         }
     }
@@ -65,13 +67,14 @@ internal object SpecifierJoinFailure {
     }
 
     fun describe(elapsedMs: Long, timeoutMs: Long, unavailable: Boolean, wifiEnabled: Boolean,
-        frameworkStage: String? = null): String {
+        frameworkStage: String? = null, visibilityHint: String? = null): String {
         val elapsed = elapsedMs.coerceAtLeast(0)
         val evidence = "耗时=${elapsed}ms，onUnavailable=$unavailable"
         val frameworkFailure = frameworkFailure(frameworkStage)
         return when {
             !wifiEnabled -> "Wi-Fi 开关已关闭（$evidence）；请开启 Wi-Fi 后重试"
             frameworkFailure != null -> frameworkFailure.message
+            visibilityHint != null -> visibilityHint
             elapsed >= timeoutMs - 1_000 ->
                 "车机 Wi-Fi 入网超时（$evidence）；请保持 HyperCar 在前台并确认系统连接提示，检查热点是否开启；可先在系统 Wi-Fi 中连接车机热点后重试"
             unavailable ->

@@ -84,6 +84,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hypercar.carui.CarUiSettings
 import io.github.hypercar.headunit.ElectricVehicleProfile
 import io.github.hypercar.perm.AppPermissions
+import io.github.hypercar.perm.PermGroup
 import io.github.hypercar.session.CarLifeShortcutHost
 import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.session.HyperCarRepo
@@ -731,6 +732,34 @@ private fun PermissionSettingsSection() {
             Spacer(modifier = Modifier.height(6.dp))
             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
 
+            if (!summary.locationRequired) {
+                val locationOff = remember(version) { AppPermissions.systemLocationEnabled(context) == false }
+                var requested by remember { mutableStateOf(false) }
+                InfoRow(
+                    label = stringResource(R.string.phone_wifi_precise_location),
+                    value = stringResource(when {
+                        !summary.location && !requested -> R.string.phone_request_permission
+                        !summary.location -> R.string.phone_open_settings
+                        locationOff -> R.string.phone_wifi_enable_location
+                        else -> R.string.phone_granted
+                    }),
+                    onClick = {
+                        when {
+                            !summary.location && !requested -> {
+                                requested = true
+                                launcher.launch(AppPermissions.perms(PermGroup.Location))
+                            }
+                            summary.location && locationOff -> AppPermissions.openLocationSettings(context)
+                            else -> AppPermissions.openAppDetails(context)
+                        }
+                    },
+                )
+                Text(
+                    text = stringResource(R.string.phone_wifi_precise_location_hint),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary,
+                )
+            }
             InfoRow(
                 label = stringResource(R.string.phone_autostart),
                 value = when (summary.autostart) {
@@ -1545,7 +1574,7 @@ fun CarSourceSection(
                     CarWithSettingsShortcut()
                 }
                 if (current == "system_carlife") {
-                    SystemCarLifeSettingsShortcut(!connected)
+                    SystemCarLifeSettingsShortcut(!connected, showJoviGuide = true)
                 }
                 if (current == "system_carlife" || current == "carwith" && carWithLabel != null) {
                     InstrumentMapSwitch(current, connected, shizukuState)
@@ -1627,7 +1656,7 @@ fun CarSourceSection(
             CapsuleButton(if (current == "system_carlife") stringResource(R.string.phone_carlife_selected) else stringResource(R.string.phone_select_carlife),
                 onClick = { selectSource("system_carlife") }, enabled = !connected,
                 modifier = Modifier.fillMaxWidth(), filled = current == "system_carlife")
-            SystemCarLifeSettingsShortcut(!connected)
+            SystemCarLifeSettingsShortcut(!connected, showJoviGuide = true)
             if (current == "system_carlife") InstrumentMapSwitch(current, connected, shizukuState)
             if (current == "system_carlife") CallAudioSwitch(current, connected, shizukuReadyForSwitches)
             if (!compact) {
@@ -1717,7 +1746,8 @@ private fun CallAudioSwitch(source: String, connected: Boolean, shizukuReady: Bo
 }
 
 @Composable
-internal fun SystemCarLifeSettingsShortcut(enabled: Boolean, showFallback: Boolean = false, filled: Boolean = true) {
+internal fun SystemCarLifeSettingsShortcut(enabled: Boolean, showFallback: Boolean = false, filled: Boolean = true,
+                                           showJoviGuide: Boolean = false) {
     val context = LocalContext.current
     val host = remember(context) { CarLifeShortcutHost.detect(context) }
     if (host == null && !showFallback && StartupRequirements.systemCarLifePackage(context) == null) return
@@ -1727,9 +1757,15 @@ internal fun SystemCarLifeSettingsShortcut(enabled: Boolean, showFallback: Boole
         CarLifeShortcutHost.Honor -> R.string.phone_open_honor_wireless
         null -> R.string.phone_open_vehicle_connectivity
     }
+    if (showJoviGuide && host == CarLifeShortcutHost.Jovi) {
+        Text(stringResource(R.string.phone_jovi_bluetooth_help), color = TextSecondary,
+            style = MaterialTheme.typography.bodySmall)
+    }
     CapsuleButton(stringResource(label), onClick = {
         val hint = when (host) {
-            CarLifeShortcutHost.Jovi -> when (JoviCarLifeShortcut.open(context)) {
+            CarLifeShortcutHost.Jovi -> when (JoviCarLifeShortcut.open(context).also {
+                if (showJoviGuide) HyperCarRepo.log("SYSTEM-CARLIFE: user_entry=jovi page=${it ?: "manual"}")
+            }) {
                 JoviCarLifeShortcut.Page.Wireless -> null
                 JoviCarLifeShortcut.Page.Settings -> R.string.phone_jovi_wireless_instructions
                 null -> {

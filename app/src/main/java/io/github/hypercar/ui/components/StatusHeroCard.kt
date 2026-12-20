@@ -1,4 +1,4 @@
-﻿package io.github.hypercar.ui.components
+package io.github.hypercar.ui.components
 
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -60,8 +61,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.github.hypercar.core.LinkState
 import io.github.hypercar.core.localizedStatus
 import io.github.hypercar.ui.theme.AmberWarning
@@ -125,69 +130,136 @@ fun StatusHeroCard(
         glow = link !is LinkState.Idle,
         glowColor = accent,
     ) {
-        // The top-right shortcut changes automatic mode without replacing the session action.
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val shortcutWidth = if (onToggleAutoConnect != null) 48.dp else 0.dp
-            val compact = maxWidth - shortcutWidth - 106.dp < 136.dp * LocalDensity.current.fontScale
-            Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                Crossfade(
-                    targetState = link,
-                    animationSpec = tween(300),
-                    label = "hero-state",
-                    modifier = Modifier.padding(end = if (compact) 0.dp else shortcutWidth),
-                ) { state ->
-                    HeroHeadline(state, nowMillis, badgeKey, profileLabel, autoConnectEnabled,
-                        idleHint, connectedLabel, manualRetryHint, compact)
-                }
-                // Replacing the action/attempt cancels a press that began on the old button.
-                // A touch-down on Start must never become Stop when automatic connection wins.
-                key(connectionAttemptId, link.javaClass) {
-                    HeroAction(link = link, onStartClick = onStartClick, onStopClick = onStopClick, startEnabled = startEnabled)
-                }
-                if (onMakeDiscoverable != null && link is LinkState.Negotiating) {
-                    Text(stringResource(R.string.phone_bmw_invitation_hint),
-                        color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-                    key(connectionAttemptId) {
-                        CapsuleButton(stringResource(R.string.phone_enable_discoverability), onClick = onMakeDiscoverable, filled = false)
+        Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+            // Measure the switch first. Both sides of a crossfade share the remaining space.
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                BoxWithConstraints(Modifier.weight(1f)) {
+                    val width = maxWidth
+                    val fontScale = LocalDensity.current.fontScale
+                    val layout = remember(width, fontScale) { HeroHeaderLayout(width, fontScale) }
+                    Crossfade(targetState = link, animationSpec = tween(300), label = "hero-state") { state ->
+                        HeroHeadline(state, nowMillis, badgeKey, profileLabel, autoConnectEnabled,
+                            idleHint, connectedLabel, manualRetryHint, layout)
                     }
                 }
-                if (!startEnabled && link !is LinkState.Connected && link !is LinkState.Negotiating) {
-                    Text(startBlockReason ?: stringResource(R.string.phone_complete_the_setup_guide_first), color = AmberWarning,
-                        style = MaterialTheme.typography.bodySmall)
+                if (onToggleAutoConnect != null) {
+                    AutoConnectShortcut(autoConnectEnabled, autoConnectToggleEnabled, onToggleAutoConnect)
                 }
             }
-            if (onToggleAutoConnect != null) {
-                val toggleState = if (autoConnectEnabled) stringResource(R.string.phone_on) else stringResource(R.string.phone_off)
-                IconToggleButton(
-                    checked = autoConnectEnabled,
-                    onCheckedChange = onToggleAutoConnect,
-                    enabled = autoConnectToggleEnabled,
-                    colors = IconButtonDefaults.iconToggleButtonColors(
-                        containerColor = Color.Transparent,
-                        contentColor = TextSecondary,
-                        checkedContainerColor = Color.Transparent,
-                        checkedContentColor = ElectricCyan,
-                    ),
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(48.dp)
-                        .liquidSurface(
-                            24.dp,
-                            if (autoConnectEnabled) ElectricCyan.copy(alpha = 0.14f) else StrokeGlass.copy(alpha = 0.35f),
-                            if (autoConnectEnabled) ElectricCyan.copy(alpha = 0.56f) else StrokeGlass,
-                        )
-                        .semantics { stateDescription = toggleState },
-                ) {
-                    Icon(Icons.Rounded.Autorenew,
-                        contentDescription = stringResource(R.string.phone_auto_connect, if (autoConnectEnabled) stringResource(R.string.phone_on_tap_to_turn_off) else stringResource(R.string.phone_off_tap_to_turn_on)),
-                        modifier = Modifier.size(24.dp))
+            // A touch-down on Start must never become Stop when automatic connection wins.
+            key(connectionAttemptId, link.javaClass) {
+                HeroAction(link = link, onStartClick = onStartClick, onStopClick = onStopClick, startEnabled = startEnabled)
+            }
+            if (onMakeDiscoverable != null && link is LinkState.Negotiating) {
+                Text(stringResource(R.string.phone_bmw_invitation_hint),
+                    color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                key(connectionAttemptId) {
+                    CapsuleButton(stringResource(R.string.phone_enable_discoverability), onClick = onMakeDiscoverable, filled = false)
                 }
+            }
+            if (!startEnabled && link !is LinkState.Connected && link !is LinkState.Negotiating) {
+                Text(startBlockReason ?: stringResource(R.string.phone_complete_the_setup_guide_first), color = AmberWarning,
+                    style = MaterialTheme.typography.bodySmall)
             }
         }
     }
 }
 
+@Composable
+private fun AutoConnectShortcut(autoConnectEnabled: Boolean, autoConnectToggleEnabled: Boolean,
+                                onToggleAutoConnect: (Boolean) -> Unit) {
+    val toggleState = if (autoConnectEnabled) stringResource(R.string.phone_on) else stringResource(R.string.phone_off)
+    IconToggleButton(
+        checked = autoConnectEnabled,
+        onCheckedChange = onToggleAutoConnect,
+        enabled = autoConnectToggleEnabled,
+        colors = IconButtonDefaults.iconToggleButtonColors(
+            containerColor = Color.Transparent,
+            contentColor = TextSecondary,
+            checkedContainerColor = Color.Transparent,
+            checkedContentColor = ElectricCyan,
+        ),
+        modifier = Modifier
+            .size(48.dp)
+            .liquidSurface(
+                24.dp,
+                if (autoConnectEnabled) ElectricCyan.copy(alpha = 0.14f) else StrokeGlass.copy(alpha = 0.35f),
+                if (autoConnectEnabled) ElectricCyan.copy(alpha = 0.56f) else StrokeGlass,
+            )
+            .semantics { stateDescription = toggleState },
+    ) {
+        Icon(Icons.Rounded.Autorenew,
+            contentDescription = stringResource(R.string.phone_auto_connect, if (autoConnectEnabled) stringResource(R.string.phone_on_tap_to_turn_off) else stringResource(R.string.phone_off_tap_to_turn_on)),
+            modifier = Modifier.size(24.dp))
+    }
+}
+
 /* ---------- 头部：图形 + 文案 ---------- */
+
+/** Width inside the card, after reserving the optional 48 dp toggle and its gap. */
+internal class HeroHeaderLayout(width: Dp, fontScale: Float) {
+    // Give larger system text more space by shrinking the artwork first.
+    private val room = ((width.value / fontScale.coerceAtLeast(1f) - 188f) / 76f).coerceIn(0f, 1f)
+    val diameter = (44f + 44f * room).dp
+    val gap = (8f + 10f * room).dp
+    val textWidth = (width - diameter - gap).coerceAtLeast(0.dp)
+    val timerSize = (14f + 4f * room).sp
+    val statusGap = (4f + 4f * room).dp
+
+    // Scaling sp is nonlinear on recent Android versions. Check the rendered widths
+    // and allow for independent pixel rounding of the icon, gaps and text.
+    fun fitScale(minimum: Float, measure: (Float) -> Dp): Float {
+        val limit = textWidth - 2.dp
+        if (measure(1f) <= limit) return 1f
+        if (measure(minimum) >= limit) return minimum
+        var low = minimum
+        var high = 1f
+        repeat(4) {
+            val mid = (low + high) / 2
+            if (measure(mid) <= limit) low = mid else high = mid
+        }
+        return low
+    }
+}
+
+private fun TextStyle.scaledForHeader(scale: Float) = if (scale == 1f) this else copy(
+    fontSize = fontSize * scale,
+    lineHeight = lineHeight * scale,
+    letterSpacing = letterSpacing * scale,
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ConnectedHeadline(name: String, label: String, duration: String, layout: HeroHeaderLayout) {
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val title = MaterialTheme.typography.titleLarge
+    val body = MaterialTheme.typography.bodyMedium
+    val timer = MonoDuration.copy(fontSize = layout.timerSize)
+    fun width(text: String, style: TextStyle) = with(density) {
+        measurer.measure(text, style = style, softWrap = false, maxLines = 1).size.width.toDp()
+    }
+    val titleScale = remember(name, layout, title, measurer) {
+        layout.fitScale(16f / title.fontSize.value) { width(name, title.scaledForHeader(it)) }
+    }
+    // Monospace digits have equal advances. Refit at 100:00, not on each tick.
+    val statusScale = remember(label, duration.length, layout, body, timer, measurer) {
+        val minimum = with(density) { (12.dp.toSp().value / body.fontSize.value).coerceAtMost(1f) }
+        layout.fitScale(minimum) {
+            width(label, body.scaledForHeader(it)) + layout.statusGap + width(duration, timer.scaledForHeader(it))
+        }
+    }
+    Text(name, style = title.scaledForHeader(titleScale), color = TextPrimary,
+        maxLines = 1, overflow = TextOverflow.Ellipsis)
+    // If a localized label still cannot fit, keep both pieces inside the text
+    // column. Never squeeze the label to one character per line beside the timer.
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(layout.statusGap)) {
+        Text(label, style = body.scaledForHeader(statusScale), color = MintGreen.copy(alpha = 0.9f),
+            modifier = Modifier.align(Alignment.CenterVertically))
+        Text(duration, style = timer.scaledForHeader(statusScale), color = TextPrimary,
+            maxLines = 1, softWrap = false, modifier = Modifier.align(Alignment.CenterVertically))
+    }
+}
 
 @Composable
 private fun HeroHeadline(
@@ -199,27 +271,16 @@ private fun HeroHeadline(
     idleHint: String?,
     connectedLabel: String,
     manualRetryHint: String,
-    compact: Boolean,
+    layout: HeroHeaderLayout,
 ) {
-    val headline: @Composable (Modifier) -> Unit = { modifier ->
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(layout.gap)) {
+        HeroGlyph(link, badgeKey, profileLabel.orEmpty(), layout.diameter)
         HeroHeadlineText(link, nowMillis, profileLabel, autoConnectEnabled,
-            idleHint, connectedLabel, manualRetryHint, modifier)
-    }
-    if (compact) {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            HeroGlyph(link, badgeKey, profileLabel.orEmpty())
-            headline(Modifier.fillMaxWidth())
-        }
-    } else {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-            HeroGlyph(link, badgeKey, profileLabel.orEmpty())
-            headline(Modifier.weight(1f))
-        }
+            idleHint, connectedLabel, manualRetryHint, layout, Modifier.weight(1f))
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HeroHeadlineText(
     link: LinkState,
@@ -229,6 +290,7 @@ private fun HeroHeadlineText(
     idleHint: String?,
     connectedLabel: String,
     manualRetryHint: String,
+    layout: HeroHeaderLayout,
     modifier: Modifier,
 ) {
     val context = LocalContext.current
@@ -277,31 +339,9 @@ private fun HeroHeadlineText(
                 }
             }
 
-            is LinkState.Connected -> {
-                Text(
-                    text = link.carName,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = TextPrimary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = connectedLabel,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MintGreen.copy(alpha = 0.9f),
-                    )
-                    Text(
-                        text = formatDuration(nowMillis - link.sinceMillis),
-                        style = MonoDuration,
-                        color = TextPrimary,
-                        maxLines = 1,
-                    )
-                }
-            }
+            is LinkState.Connected -> ConnectedHeadline(
+                link.carName, connectedLabel, formatDuration(nowMillis - link.sinceMillis), layout,
+            )
 
             is LinkState.Failed -> {
                 Text(
@@ -350,13 +390,13 @@ private fun HeroHeadlineText(
 /* ---------- 图形（每状态一个） ---------- */
 
 @Composable
-private fun HeroGlyph(link: LinkState, badgeKey: String, profileLabel: String) {
+private fun HeroGlyph(link: LinkState, badgeKey: String, profileLabel: String, diameter: Dp) {
     Box(
-        modifier = Modifier.size(88.dp),
+        modifier = Modifier.size(diameter),
         contentAlignment = Alignment.Center,
     ) {
         when (link) {
-            is LinkState.Idle -> IdleGlyph(badgeKey, profileLabel)
+            is LinkState.Idle -> IdleGlyph(badgeKey, profileLabel, diameter)
             is LinkState.Negotiating -> if (link.mfiRejected) FailedGlyph() else ArcGlyph(
                 colors = listOf(ElectricCyan, NebulaViolet, ElectricCyan),
                 centerIcon = Icons.Rounded.Bluetooth,
@@ -374,7 +414,7 @@ private fun HeroGlyph(link: LinkState, badgeKey: String, profileLabel: String) {
 }
 
 @Composable
-private fun IdleGlyph(badgeKey: String, profileLabel: String) {
+private fun IdleGlyph(badgeKey: String, profileLabel: String, diameter: Dp) {
     val accent = ElectricCyan
 
     val transition = rememberInfiniteTransition(label = "idle-pulse")
@@ -390,20 +430,20 @@ private fun IdleGlyph(badgeKey: String, profileLabel: String) {
         animationSpec = infiniteRepeatable(tween(1800, easing = LinearEasing), RepeatMode.Restart),
         label = "pulse-alpha",
     )
-    Canvas(modifier = Modifier.size(88.dp)) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
         drawCircle(
             color = accent.copy(alpha = pulseAlpha),
             radius = size.minDimension / 2f * pulse,
         )
     }
-    Canvas(modifier = Modifier.size(88.dp)) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
         drawCircle(
             color = accent.copy(alpha = 0.22f),
             radius = size.minDimension / 2f - 1.dp.toPx(),
             style = Stroke(width = 1.5.dp.toPx()),
         )
     }
-    CarBrandBadge(badgeKey, profileLabel, size = 58.dp, framed = false)
+    CarBrandBadge(badgeKey, profileLabel, size = diameter * (58f / 88f), framed = false)
 }
 
 @Composable
@@ -427,7 +467,7 @@ private fun ArcGlyph(
     )
     Canvas(
         modifier = Modifier
-            .size(88.dp)
+            .fillMaxSize()
             .rotate(rotation),
     ) {
         val stroke = 3.5.dp.toPx()
@@ -447,7 +487,7 @@ private fun ArcGlyph(
         imageVector = centerIcon,
         contentDescription = null,
         tint = centerTint,
-        modifier = Modifier.size(30.dp),
+        modifier = Modifier.fillMaxSize(30f / 88f),
     )
 }
 
@@ -456,14 +496,14 @@ private fun ConnectedGlyph() {
     val success = MintGreen
     val accent = ElectricCyan
 
-    Canvas(modifier = Modifier.size(88.dp)) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
         drawCircle(
             brush = Brush.linearGradient(
                 listOf(success.copy(alpha = 0.24f), accent.copy(alpha = 0.10f)),
             ),
         )
     }
-    Canvas(modifier = Modifier.size(88.dp)) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
         drawCircle(
             color = success.copy(alpha = 0.55f),
             radius = size.minDimension / 2f - 1.dp.toPx(),
@@ -474,7 +514,7 @@ private fun ConnectedGlyph() {
         imageVector = Icons.Rounded.Check,
         contentDescription = stringResource(R.string.phone_connected),
         tint = success,
-        modifier = Modifier.size(44.dp),
+        modifier = Modifier.fillMaxSize(0.5f),
     )
 }
 
@@ -483,14 +523,14 @@ private fun FailedGlyph() {
     val error = CoralError
     val warning = AmberWarning
 
-    Canvas(modifier = Modifier.size(88.dp)) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
         drawCircle(
             brush = Brush.linearGradient(
                 listOf(error.copy(alpha = 0.22f), warning.copy(alpha = 0.10f)),
             ),
         )
     }
-    Canvas(modifier = Modifier.size(88.dp)) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
         drawCircle(
             color = error.copy(alpha = 0.55f),
             radius = size.minDimension / 2f - 1.dp.toPx(),
@@ -501,7 +541,7 @@ private fun FailedGlyph() {
         imageVector = Icons.Rounded.Warning,
         contentDescription = stringResource(R.string.phone_failed),
         tint = error,
-        modifier = Modifier.size(40.dp),
+        modifier = Modifier.fillMaxSize(40f / 88f),
     )
 }
 

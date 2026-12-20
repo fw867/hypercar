@@ -42,14 +42,19 @@ internal object WifiApRetry {
         fullScanFailure: FallbackDecision? = null, associationInProgress: suspend () -> Boolean = { false },
         advertisedBssid: String? = null,
         preferFullScan: Boolean = false,
+        deadlineMillis: Long? = null,
         attempt: suspend (Target, Budget) -> T?): T? {
         val started = now()
-        val deadline = started + normalWaitMs
+        val deadline = minOf(started + normalWaitMs, deadlineMillis ?: Long.MAX_VALUE)
+        suspend fun admitted(): Boolean {
+            if (!preferSuccessfulAp) return mayStartRequest()
+            return withTimeoutOrNull(deadline - now()) { mayStartRequest() } == true && now() < deadline
+        }
         val advertised = CarWifiApMemory.normalize(advertisedBssid)
         if (advertised != null) {
-            if (!mayStartRequest()) return null
+            if (!admitted()) return null
             // Search for the exact AP without imposing a potentially ambiguous channel number.
-            return attempt(Target(null, advertisedBssid = advertised), Budget(normalWaitMs, deadline))
+            return attempt(Target(null, advertisedBssid = advertised), Budget(deadline - started, deadline))
         }
         // Only pin the AP on the first request if its scan agrees with the supplied channel.
         // An exact BSSID can otherwise go straight through Android's cached approval path.
@@ -73,17 +78,25 @@ internal object WifiApRetry {
             else -> null
         }
         val hintCheck = checkAfter?.let { started + it }?.takeIf { it < deadline }
-        if (!mayStartRequest()) return null
+        if (!admitted()) return null
         // Android applies the requestNetwork timeout before the app can inspect STA progress.
-        attempt(first, Budget(normalWaitMs, deadline, hintCheck, guardedFullScan = guardedFullScan,
+        attempt(first, Budget(deadline - started, deadline, hintCheck, guardedFullScan = guardedFullScan,
             watchHintFailure = fallback != null))?.let { return it }
         // A delivered request, including one still waiting for DHCP/capabilities, belongs
         // to the Wi-Fi lifetime. Do not withdraw or replace it to retry an AP hint.
         suspend fun remainingForRetry(allowed: () -> Boolean): Long {
             currentCoroutineContext().ensureActive()
-            if (!current() || associated() || !allowed() || !mayStartRequest()) return 0
+            if (!current() || associated() || !allowed() || !admitted()) return 0
             currentCoroutineContext().ensureActive()
             if (!current() || associated() || !allowed()) return 0
+            // A BMW station can start joining while the old request is being
+            // retired or while the re-admission check is suspended.
+            if (preferSuccessfulAp) {
+                val probeMs = (deadline - now()).coerceIn(0L, 500L)
+                if (withTimeoutOrNull(probeMs) { associationInProgress() } != false) return 0
+                currentCoroutineContext().ensureActive()
+                if (!current() || associated() || !allowed()) return 0
+            }
             return (deadline - now()).coerceIn(0, normalWaitMs)
         }
         if (fallback != null) {
@@ -102,7 +115,9 @@ internal object WifiApRetry {
         // request's listener through the backoff, including the final submission decision.
         val systemIdle = withTimeoutOrNull(remaining) {
             delay(MISSING_AP_BACKOFF_MS)
-            current() && !associated() && fullScanFailure.canRepeatFullScan() && !associationInProgress()
+            // BMW checks again after mayStartRequest, within the remaining budget.
+            current() && !associated() && fullScanFailure.canRepeatFullScan() &&
+                (preferSuccessfulAp || !associationInProgress())
         } == true
         if (!systemIdle) return null
         val retryWait = remainingForRetry(fullScanFailure::canRepeatFullScan)

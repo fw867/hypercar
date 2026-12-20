@@ -35,10 +35,13 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.InputMode
@@ -70,6 +73,7 @@ import io.github.hypercar.navigation.AmapNavigation
 import io.github.hypercar.navigation.NavigationCue
 import io.github.hypercar.navigation.withDisplayInstruction
 import io.github.hypercar.core.StatusStrings
+import io.github.hypercar.shizuku.ShizukuTools
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.delay
@@ -83,6 +87,9 @@ private val DockSideWidth = 88.dp
 private val DockBottomHeight = 72.dp
 private val DockButtonSize = 60.dp
 private val DockIconSize = 48.dp
+private val DockStatusIconWidth = 28.dp
+private val DockStatusIconHeight = 14.dp
+private val DockStatusLabelGap = 4.dp
 
 @Composable
 fun CarHomeScreen(overlays: @Composable BoxScope.() -> Unit = {}) {
@@ -352,10 +359,17 @@ private fun CarHomeContent(
                     .carGlass(if (bottomDock) 24.dp else 30.dp, CarGlass.Dock)
                     .dockLight(horizontal = bottomDock, phase = lightPhase)
                     .padding(horizontal = if (bottomDock) 12.dp else 0.dp, vertical = if (bottomDock) 0.dp else 12.dp)
-                    .then(if (bottomDock && dockWidth < 520.dp)
-                        Modifier.horizontalScroll(rememberScrollState()) else Modifier),
+                    // Keep the trailing action at the far edge when everything fits.
+                    // On narrower receivers scroll only the content, never the glass.
+                    .then(if (bottomDock) Modifier.horizontalScroll(rememberScrollState())
+                        .widthIn(min = (dockWidth - 24.dp).coerceAtLeast(0.dp)) else Modifier),
             ) { flexibleSpace ->
-                CarDockStatus()
+                // The fixed 88dp rail must fit HH:mm and the full 100% indicator.
+                if (!bottomDock && density.fontScale > 1f) {
+                    CompositionLocalProvider(LocalDensity provides Density(density.density, 1f)) {
+                        CarDockStatus(horizontal = false)
+                    }
+                } else CarDockStatus(horizontal = bottomDock)
                 Spacer(Modifier.size(16.dp))
                 DockItems(bottomDock, spacing = 10.dp) {
                     // **地图/音乐用当前 App 的真实图标**（2026-10-31）：
@@ -439,7 +453,7 @@ private fun CarHomeContent(
                                 Icon(
                                     imageVector = Icons.Rounded.Mic,
                                     contentDescription = carString(R.string.car_voice_assistant),
-                                    tint = if (voiceActive) White else CarAccent,
+                                    tint = if (voiceActive) White else if (dark) CarAccent else DayDockAccent,
                                     modifier = Modifier.size(26.dp),
                                 )
                             }
@@ -552,7 +566,7 @@ private fun CarHomeContent(
 private val DockClockFormat = DateTimeFormatter.ofPattern("HH:mm")
 
 @Composable
-private fun CarDockStatus() {
+private fun CarDockStatus(horizontal: Boolean) {
     val context = LocalContext.current.applicationContext
     var time by remember { mutableStateOf(LocalTime.now().format(DockClockFormat)) }
     var battery by remember { mutableIntStateOf(0) }
@@ -581,50 +595,34 @@ private fun CarDockStatus() {
     }
     // **蜂窝信号**（2026-10-31）：Dock 顶部只显示「信号柱 + 制式(4G/5G)」，不显示 Wi-Fi。
     // 电平与制式都靠 Shizuku 读 telephony.registry，避开 READ_PHONE_STATE 权限。
-    var cellLevel by remember { mutableIntStateOf(0) }      // 0..4
-    var cellKnown by remember { mutableStateOf(false) }
-    var cellLabel by remember { mutableStateOf("") }        // 5G / 4G / 3G / 2G
+    var signal by remember { mutableStateOf(DockSignal.Unavailable) }
     LaunchedEffect(Unit) {
         while (true) {
-            if (io.github.hypercar.shizuku.ShizukuTools.isReady) {
-                // **必须切到 IO 线程**：ShizukuTools.exec 有主线程保护，在 Compose 的
-                // LaunchedEffect（Main）里直接调会被拒绝（日志："调用 shell（第 N 次）…
-                // ——必须切到后台线程"），于是信号永远读不到、指示器不显示（2026-10-31）。
-                val r = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    runCatching {
-                        io.github.hypercar.shizuku.ShizukuTools.exec(
-                            "dumpsys telephony.registry | grep -m1 mSignalStrength; " +
-                            "dumpsys telephony.registry | grep -m1 mNetworkType", 4_000)
-                    }.getOrNull()
-                }
-                val raw = r?.out.orEmpty()
-                if (raw.isNotBlank()) {
-                    // MIUI 用 miuiLevel，AOSP 用 level；两者都试
-                    val m = Regex("miuiLevel = (\\d+)").find(raw)
-                        ?: Regex("level = (\\d+)").find(raw)
-                    m?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
-                        cellLevel = it.coerceIn(0, 4); cellKnown = true
-                    }
-                    // 制式 → 显示文本（mNetworkType=NR / LTE / HSPA / GSM …）
-                    Regex("mNetworkType=([A-Z_]+)").find(raw)?.groupValues?.getOrNull(1)?.let { rat ->
-                        cellLabel = when (rat) {
-                            "NR" -> "5G"
-                            "LTE" -> "4G"
-                            "HSPAP", "HSPA", "HSDPA", "HSUPA", "UMTS", "TD_SCDMA", "EVDO" -> "3G"
-                            "EDGE", "GPRS", "GSM", "CDMA" -> "2G"
-                            else -> ""
-                        }
-                    }
-                }
+            val grant = ShizukuTools.currentGrant
+            val sample = if (grant == null) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val result = runCatching {
+                    ShizukuTools.exec(
+                        "dumpsys telephony.registry | grep -m 4 -E 'mSignalStrength|mNetworkType'", 4_000)
+                }.getOrNull()
+                parseDockSignal(result?.out.orEmpty())
             }
+            signal = sample?.takeIf { grant === ShizukuTools.currentGrant } ?: DockSignal.Unavailable
             delay(15_000)
         }
     }
+    DockStatusIndicators(horizontal, time, signal, battery, charging)
+}
+
+@Composable
+private fun DockStatusIndicators(horizontal: Boolean, time: String, signal: DockSignal, battery: Int, charging: Boolean) {
     Text(time, color = CarInk, fontSize = 25.sp, fontWeight = FontWeight.Medium)
+    // Centre the common two-digit readout on the launcher column. Leave room on the
+    // trailing side for the third digit without shifting the icons or labels.
+    val item = if (horizontal) Modifier else Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp)
     Spacer(Modifier.size(6.dp))
-    NetworkIndicator(cellLevel = cellLevel, cellKnown = cellKnown, label = cellLabel)
+    NetworkIndicator(item, signal)
     Spacer(Modifier.size(6.dp))
-    BatteryIndicator(battery, charging)
+    BatteryIndicator(item, battery, charging)
 }
 
 @Composable
@@ -640,40 +638,48 @@ private fun DockItems(horizontal: Boolean, modifier: Modifier = Modifier, spacin
 }
 
 @Composable
-private fun BatteryIndicator(level: Int, charging: Boolean) {
-    val pct = level.coerceIn(0, 100)
-    val color = when {
-        charging -> Color(0xFF34D399)
-        pct <= 15 -> Color(0xFFEF4444)
-        pct <= 40 -> Color(0xFFF59E0B)
-        else -> Color(0xFF34D399)
+private fun DockStatusItem(modifier: Modifier, label: String, labelWidth: TextUnit, icon: @Composable (Modifier) -> Unit) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        icon(Modifier.size(DockStatusIconWidth, DockStatusIconHeight))
+        Spacer(Modifier.width(DockStatusLabelGap))
+        // Reserve label space even at zero bars so the next item never moves.
+        Text(label, modifier = Modifier.widthIn(min = with(LocalDensity.current) { labelWidth.toDp() }),
+            color = CarInk, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Canvas(Modifier.width(38.dp).height(18.dp)) {
-            val cap = 3f
-            val bodyW = size.width - cap - 1f
+}
+
+@Composable
+private fun BatteryIndicator(modifier: Modifier, level: Int, charging: Boolean) {
+    val pct = level.coerceIn(0, 100)
+    val dark = CarDark
+    val color = dockBatteryColor(pct, charging, dark)
+    DockStatusItem(modifier, "$pct%", 34.sp) { icon ->
+        Canvas(icon) {
+            val unit = size.height / DockStatusIconHeight.value
+            val stroke = 1.5f * unit
+            val cap = 2.5f * unit
+            val bodyW = size.width - cap - unit
             val bodyH = size.height
-            val corner = androidx.compose.ui.geometry.CornerRadius(4f)
-            drawRoundRect(color.copy(alpha = .16f),
-                size = androidx.compose.ui.geometry.Size(bodyW, bodyH), cornerRadius = corner)
-            drawRoundRect(color,
-                size = androidx.compose.ui.geometry.Size(bodyW, bodyH), cornerRadius = corner,
-                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f))
-            val pad = 3.5f
+            if (bodyW <= stroke || bodyH <= stroke) return@Canvas
+            // Keep the entire outline within the same height as the signal bars.
+            val inset = Offset(stroke / 2, stroke / 2)
+            val body = Size(bodyW - stroke, bodyH - stroke)
+            val corner = CornerRadius(2.5f * unit)
+            drawRoundRect(color.copy(alpha = .16f), inset, body, corner)
+            drawRoundRect(color, inset, body, corner, style = Stroke(stroke))
+            val pad = 2.5f * unit
             val fillW = (bodyW - pad * 2) * pct / 100f
             if (fillW > 0f) {
-                drawRoundRect(color.copy(alpha = .78f),
-                    topLeft = androidx.compose.ui.geometry.Offset(pad, pad),
-                    size = androidx.compose.ui.geometry.Size(fillW, bodyH - pad * 2),
-                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(2f))
+                drawRoundRect(if (dark) color.copy(alpha = .78f) else color,
+                    topLeft = Offset(pad, pad),
+                    size = Size(fillW, bodyH - pad * 2),
+                    cornerRadius = CornerRadius(unit))
             }
             drawRoundRect(color,
-                topLeft = androidx.compose.ui.geometry.Offset(bodyW + 1f, bodyH * .3f),
-                size = androidx.compose.ui.geometry.Size(cap, bodyH * .4f),
-                cornerRadius = androidx.compose.ui.geometry.CornerRadius(1f))
+                topLeft = Offset(size.width - cap, bodyH * .3f),
+                size = Size(cap, bodyH * .4f),
+                cornerRadius = CornerRadius(unit))
         }
-        Spacer(Modifier.width(6.dp))
-        Text("$pct%", color = CarInk, fontSize = 12.sp, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -701,7 +707,7 @@ private fun DockAction(
         // Keep the full touch target transparent. Show rotary focus around the icon only.
         if (focused || hovered) {
             Spacer(Modifier.size(DockIconSize + 6.dp).border(
-                if (focused) 2.dp else 1.dp, CarAccent, RoundedCornerShape(16.dp),
+                if (focused) 2.dp else 1.dp, if (CarDark) CarAccent else DayDockAccent, RoundedCornerShape(16.dp),
             ))
         }
         content(visual)
@@ -738,6 +744,7 @@ private fun DockButton(
 private fun MapCard(modifier: Modifier, limited: Boolean, interactive: Boolean = true) {
     val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
     val status by MapPreview.status.collectAsStateWithLifecycle()
+    val provider by MapPreview.projectedProvider.collectAsStateWithLifecycle()
     val cardRetry by MapPreview.cardRetry.collectAsStateWithLifecycle()
     val lockState by MapController.mapLockState.collectAsStateWithLifecycle()
     val pausedForLock = lockState != MapController.LockState.NORMAL
@@ -753,7 +760,7 @@ private fun MapCard(modifier: Modifier, limited: Boolean, interactive: Boolean =
         MapPreviewView(Modifier.fillMaxSize(), interactive = interactive && !limited && !pausedForLock && cardRetry == null)
         if (pausedForLock) {
             Box(Modifier.fillMaxSize().background(Color(0xFF1B2637)))
-        } else if (receiver.effectiveMapNight == true) {
+        } else if (provider?.needsNightShade(receiver.effectiveMapNight) == true) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .25f)))
         }
         guidance?.takeIf { (status == null || pausedForLock) && it.state == 1 }?.let { guidance ->
@@ -1439,31 +1446,25 @@ private fun formatTime(ms: Long): String {
 
 /**
  * 蜂窝信号指示（2026-10-31）：左侧四格信号柱，右侧制式文字（5G / 4G / 3G / 2G）。
- * 不显示 Wi-Fi；读不到（无 SIM / Shizuku 未启动）时整块不画。
+ * 读不到信号时显示空柱和问号，已知零格时只显示空柱。
  */
 @Composable
-private fun NetworkIndicator(cellLevel: Int, cellKnown: Boolean, label: String) {
-    if (!cellKnown) return
+private fun NetworkIndicator(modifier: Modifier, signal: DockSignal) {
     val ink = CarInk
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Canvas(Modifier.width(24.dp).height(14.dp)) {
+    DockStatusItem(modifier, signal.label, 18.sp) { icon ->
+        Canvas(icon) {
             val bars = 4
-            val gap = 2f
+            val gap = size.width * .1f
             val barW = (size.width - gap * (bars - 1)) / bars
             for (i in 0 until bars) {
                 val h = size.height * (0.32f + 0.22f * i)
                 drawRoundRect(
-                    color = ink.copy(alpha = if (i < cellLevel) .9f else .22f),
+                    color = ink.copy(alpha = if (i < signal.level) .9f else .22f),
                     topLeft = Offset(i * (barW + gap), size.height - h),
                     size = androidx.compose.ui.geometry.Size(barW, h),
                     cornerRadius = androidx.compose.ui.geometry.CornerRadius(1.5f),
                 )
             }
-        }
-        if (label.isNotBlank()) {
-            Spacer(Modifier.width(4.dp))
-            Text(label, color = CarInk.copy(alpha = .8f), fontSize = 11.sp,
-                fontWeight = FontWeight.Medium)
         }
     }
 }

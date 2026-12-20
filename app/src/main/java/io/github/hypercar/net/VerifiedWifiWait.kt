@@ -15,6 +15,25 @@ internal object VerifiedWifiWait {
     fun addressBudget(remainingMs: Long, associated: Boolean): Long =
         remainingMs.coerceIn(0L, if (associated) ASSOCIATED_ADDRESS_WAIT_MS else 3_000L)
 
+    /** A callback can arrive while the optional station query is suspended. The
+     * request's own handle wins even if its address has not been published yet. */
+    suspend fun <N : Any> probeBeforeDeadline(
+        deadline: Long, now: () -> Long, delivered: () -> N?, ready: (N) -> Boolean,
+        lookup: suspend () -> N?,
+    ): N? {
+        delivered()?.let { return it.takeIf(ready) }
+        val candidate = withTimeoutOrNull(deadline - now()) { lookup() }
+        delivered()?.let { return it.takeIf(ready) }
+        return candidate?.takeIf { now() < deadline && ready(it) }
+    }
+
+    /** A system candidate may only take over if the original request is still pending.
+     * cancelPending must use the same ownership lock as onAvailable. */
+    fun <N : Any> claimCandidate(candidate: N, delivered: () -> N?, cancelPending: () -> Boolean): N? {
+        delivered()?.let { return it }
+        return if (cancelPending()) candidate else delivered()
+    }
+
     suspend fun awaitCallback(
         waitMs: Long,
         now: () -> Long,

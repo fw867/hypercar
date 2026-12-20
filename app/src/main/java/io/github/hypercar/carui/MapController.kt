@@ -40,6 +40,50 @@ object MapController {
     private var mapDisplayId = -1
     internal val fullscreenDisplayId: Int get() = if (mapActive) mapDisplayId else -1
     internal val lastFullscreenFrameAtMs: Long? get() = mapOverlay?.lastFrameAtMs
+    internal val fullscreenEncoder get() = mapCaster.takeIf { fullscreenInputActive }
+    // The request changes before switchingVideoSource or the visible page can change.
+    internal fun stablePageRequest(page: CarTouchPage.Stamp): Any? =
+        pageRequest.get().takeIf { it.fullscreen == page.map && touchPage.snapshot() == page && !switchingVideoSource }
+
+    internal fun redrawIdleMap(current: () -> Boolean) {
+        val overlay = mapOverlay ?: return
+        overlay.refreshFrame { current() && fullscreenInputActive && mapOverlay === overlay }
+    }
+
+    internal suspend fun refreshLockedProjection(
+        target: LockedProjectionProbe.Target, service: android.os.IBinder, probe: LockedProjectionProbe,
+        current: () -> Boolean,
+    ): Boolean = transitions.withLock {
+        if (!current() || switchingVideoSource || target.page != touchPage.snapshot()) return@withLock false
+        val encoder = target.encoder
+        if (target.page.map) {
+            val overlay = mapOverlay ?: return@withLock false
+            val output = target.output ?: return@withLock false
+            if (encoder !== fullscreenEncoder || output.mode != MapPresentation.FULLSCREEN ||
+                output !== MapPreview.currentProjectionOutput() || output.display.id != fullscreenDisplayId) return@withLock false
+            if (!probe.claim(target, current)) return@withLock false
+            if (!SpikeShell.refreshProjectionSurface(service, fullscreenDisplayId, overlay.inputSurface, current)) return@withLock false
+            if (!current() || !encoder.requestProjectionSync(target.binding)) return@withLock false
+            overlay.refreshFrame { current() && fullscreenInputActive && mapOverlay === overlay && mapCaster === encoder }
+        } else {
+            val window = target.home ?: return@withLock false
+            val surface = encoder.encoderSurface ?: return@withLock false
+            if (encoder !== homeCaster || window !== CarHomeWindow.current) return@withLock false
+            if (!probe.claim(target, current)) return@withLock false
+            // A private Presentation owns its Surface locally. Only invalidate its content.
+            if (target.presentation == null) {
+                if (!SpikeShell.refreshProjectionSurface(service, window.displayId, surface, current)) return@withLock false
+            } else if (!target.presentation.active) return@withLock false
+            if (!current() || !encoder.requestProjectionSync(target.binding)) return@withLock false
+            window.root.post {
+                if (current()) {
+                    window.root.invalidate()
+                    window.refreshFrame()
+                }
+            }
+        }
+        true
+    }
 
     internal suspend fun rebindVideoEngine(home: SpikeCaster, engineToken: Long,
                                           trace: MainScreenFirstFrame?, current: () -> Boolean): Boolean =

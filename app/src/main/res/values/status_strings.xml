@@ -58,6 +58,7 @@
     <string name="status_identity">Resolving the phone Bluetooth identity</string>
     <string name="status_bt_wait">Waiting for Bluetooth iAP2 negotiation</string>
     <string name="status_wait_car">Waiting for the receiver to start CarPlay</string>
+    <string name="status_bmw_new_device">On your BMW, open “Connect new device”, find this phone and select CarPlay</string>
     <string name="status_hold">Waiting for CarPlay with iAP2 connected</string>
     <string name="status_join">Joining the receiver hotspot</string>
     <string name="status_lookup">Finding the receiver AirPlay service</string>
@@ -153,6 +154,8 @@
     <string name="status_car_hotspot_not_wifi">Android returned a network that is not Wi-Fi</string>
     <string name="status_car_hotspot_ap_mismatch">The current Wi-Fi access point does not match the receiver hotspot for this attempt</string>
     <string name="status_car_hotspot_unverified">HyperCar could not verify that this network belongs to the receiver for this attempt</string>
+    <string name="status_car_hotspot_ssid_hidden">Wi-Fi is connected, but the network name is hidden. To help HyperCar verify the receiver hotspot, allow precise location or start Shizuku and grant HyperCar access, then retry.</string>
+    <string name="status_car_hotspot_location_disabled">Wi-Fi is connected, but HyperCar could not verify the receiver hotspot. Turn on location services and allow precise location, or start Shizuku and grant HyperCar access, then retry.</string>
     <string name="status_car_hotspot_no_usable_address">The receiver hotspot has no usable local IP address yet</string>
     <string name="status_car_hotspot_no_invitation_route">The receiver hotspot has no local route to the invitation address</string>
     <string name="status_waiting_for_invitation_after_wifi_failure">Waiting for a new receiver invitation · %1$s</string>

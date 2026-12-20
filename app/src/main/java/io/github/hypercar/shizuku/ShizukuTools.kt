@@ -69,6 +69,8 @@ object ShizukuTools {
         private set
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val wifiReader = WifiShellReader(CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2)))
     private val authorization = ShizukuAuthorization(
         // A replaced broker can recover even if the previous process is stuck in IPC.
         java.util.concurrent.ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS,
@@ -182,6 +184,14 @@ object ShizukuTools {
     suspend fun exec(command: String, timeoutMs: Long = 8_000, canStart: (() -> Boolean)? = null): ExecResult {
         assertNotMainThread(command)
         return withContext(Dispatchers.IO) { doExec(command, timeoutMs, canStart) }
+    }
+
+    /** Only read-only Wi-Fi queries may continue on the worker after a join is cancelled. */
+    internal suspend fun readWifi(scanResults: Boolean = false, current: () -> Boolean): String? {
+        val grant = currentGrant ?: return null
+        val command = if (scanResults) "timeout 2 cmd wifi list-scan-results" else "timeout 2 cmd wifi status"
+        fun valid() = currentGrant === grant && current()
+        return wifiReader.read(3_000L, ::valid) { doExec(command, 3_000L, ::valid) }
     }
 
     /** 主线程守卫：记录并断言，绝不放行到进程等待。 */

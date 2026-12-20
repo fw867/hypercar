@@ -32,7 +32,11 @@ private typealias CardTarget = MapCardTargets.Target<SurfaceTexture>
 /** The map card and fullscreen output share one navigation task. */
 object MapPreview {
     private var appContext: android.content.Context? = null
-    @Volatile private var activeProvider: MapProvider? = null
+    private val providerState = MutableStateFlow<MapProvider?>(null)
+    internal val projectedProvider: StateFlow<MapProvider?> = providerState
+    private var activeProvider: MapProvider?
+        get() = providerState.value
+        set(value) { providerState.value = value }
     fun init(context: android.content.Context) { appContext = context.applicationContext }
     private var compatProvider: MapProvider? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

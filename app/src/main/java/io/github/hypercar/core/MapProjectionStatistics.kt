@@ -78,6 +78,10 @@ internal class MapProjectionStatistics(private val clockNs: () -> Long = System:
         if (observe(nowNs) != null) sourceFrames++
     }
 
+    // Evaluate the page check on the GL worker, outside the statistics lock. runForFrame
+    // then verifies the run again under lock before consuming any pending source frame.
+    fun acceptsRefresh(run: Run, current: () -> Boolean) = currentRun === run && current()
+
     @Synchronized fun runForFrame(frameAtNs: Long, refreshRun: Run? = null): Run? {
         if (refreshRun != null && currentRun !== refreshRun) return null
         return observe(frameAtNs)

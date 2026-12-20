@@ -9,8 +9,8 @@ import android.net.Uri
 /** User-opened entry to the vivo/iQOO system CarLife connection screen. */
 internal object JoviCarLifeShortcut {
     const val ENGINE_PACKAGE = "com.baidu.carlife.vivo"
-    private const val LAUNCHER_PACKAGE = "com.vivo.carlauncher"
-    private const val CAR_PACKAGE = "com.vivo.car.networking"
+    const val LAUNCHER_PACKAGE = "com.vivo.carlauncher"
+    const val CAR_PACKAGE = "com.vivo.car.networking"
     private const val WLAN_ACTION = "vivo.carlauncher.intent.action.CARLIFE_WLAN"
     private const val WLAN_ACTIVITY = "com.vivo.connectguide.activity.connect.CarLifeWlanConnectActivity"
     private const val SETTINGS_URI = "carlauncher://com.vivo.carlauncher.settings/joviincar?from=8&usejoviincar=true"

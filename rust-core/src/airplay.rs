@@ -641,11 +641,8 @@ async fn negotiate_connection(
     ));
 
     // 按会话 SETUP 后的 /info 选择显示 UUID、坐标空间和屏幕保活格式。
-    let keep_alive_stats = p.keep_alive_stats
-        || info
-            .get("keepAliveSendStatsAsBody")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    let ccnc = p.ccnc_startup() && !desktop && shared_secret.is_some();
+    let keep_alive_stats = main_screen_keep_alive_stats(ccnc, p.keep_alive_stats, &info);
     let display = if p.id9_screen_bootstrap { select_id9_display(&info) } else { select_display(&info) };
     let display_uuid = display.and_then(display_uuid);
     if display.is_none() {
@@ -762,8 +759,10 @@ async fn negotiate_connection(
         .open_tcp(&p.car_ip, event_port, 5_000)
         .ok_or_else(|| format!("事件通道连接失败 {}:{event_port}", p.car_ip))?;
     let (ev_r, ev_w) = event_stream.into_split();
-    let ccnc = p.ccnc_startup() && !desktop && shared_secret.is_some();
     let mut initial_modes = if ccnc {
+        channel.enable_ccnc_keep_alive_diagnostics();
+        emit_log(&format!("HYUNDAI-CCNC: RTSP#{} type=110 keepAlive opcode=2 body=0B receiver_stats={:?} forced_stats={} experiment=401",
+            channel.trace_id(), info.get("keepAliveSendStatsAsBody").and_then(Value::as_bool), p.keep_alive_stats));
         crate::modes::Modes::ccnc_initial(&info, p.enable_audio)
     } else if let Some(initial) = id9_modes {
         initial
@@ -6373,6 +6372,11 @@ pub(crate) fn effective_desktop(p: &AirplayParams, info: &Value) -> bool {
     p.desktop_receiver || !use_box_bootstrap(true, info)
 }
 
+// #401: change only the type 110 keep-alive format for the ccNC experiment.
+fn main_screen_keep_alive_stats(ccnc: bool, forced: bool, info: &Value) -> bool {
+    !ccnc && (forced || info.get("keepAliveSendStatsAsBody").and_then(Value::as_bool).unwrap_or(false))
+}
+
 impl AirplayParams {
     pub(crate) fn ccnc_startup(&self) -> bool {
         self.head_unit_profile == "hyundai_ccnc" && !self.desktop_receiver && self.screen_resource_lifecycle
@@ -6554,6 +6558,23 @@ mod capability_audio_selection_tests {
         Value::dict(vec![("type",Value::int(kind)),("audioType",Value::str(role)),(direction,Value::int(bits))])
     }
     fn info(formats: Vec<Value>) -> Value { Value::dict(vec![("audioFormats",Value::array(formats))]) }
+
+    #[test]
+    fn ccnc_only_overrides_requested_main_screen_keep_alive_body() {
+        let mut p = buffered_profile_params_for_test();
+        p.id9_screen_bootstrap = false;
+        for profile in ["hyundai_ccnc", "hyundai", "bmw_id85", "bmw_id9", "wireless_carplay_box", "lincoln_generic", ""] {
+            p.head_unit_profile = profile.into();
+            for declared in [None, Some(false), Some(true)] {
+                let info = Value::dict(declared.into_iter()
+                    .map(|v| ("keepAliveSendStatsAsBody", Value::Bool(v))).collect());
+                for forced in [false, true] {
+                    assert_eq!(main_screen_keep_alive_stats(p.ccnc_startup(), forced, &info),
+                        profile != "hyundai_ccnc" && (forced || declared == Some(true)), "{profile}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn ccnc_defers_only_its_own_media_and_prefers_declared_main_high() {

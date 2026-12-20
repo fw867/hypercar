@@ -1,5 +1,6 @@
 package io.github.hypercar.session
 
+import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.iap2.AirplayRouteBinding
 import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.net.AirplayServiceProbe
@@ -127,14 +128,32 @@ internal class LegacyWifiAirplayFallback<N : Any> {
         return true
     }
 
+    enum class ResponderPolicy {
+        HOTSPOT_ONLY, MISSING_HOTSPOT_HOSTS, WIRELESS_BOX;
+
+        companion object {
+            fun forProfile(profileId: String, hostsKnown: Boolean) = when {
+                profileId == HeadUnitProfiles.WIRELESS_BOX_ID -> WIRELESS_BOX
+                profileId == HeadUnitProfiles.BMW_ID85.id && !hostsKnown -> MISSING_HOTSPOT_HOSTS
+                else -> HOTSPOT_ONLY
+            }
+        }
+    }
+
     companion object {
-        /** Require the actual CarPlay service and a host supplied by the verified hotspot's link properties. */
+        /** The receiver's own live PTR/SRV/A proof never authorizes sibling addresses. */
         fun endpoint(credentials: CarPlayEndpoint, service: AirplayServiceProbe.Endpoint,
-                     hotspotHosts: Set<String>, allowDirectResponder: Boolean = false): CarPlayEndpoint? {
+                     hotspotHosts: Set<String>, policy: ResponderPolicy = ResponderPolicy.HOTSPOT_ONLY): CarPlayEndpoint? {
             if (service.port !in 1..65535 ||
                 !service.instance.trimEnd('.').equals("carplay._airplay._tcp.local", ignoreCase = true)) return null
+            if (policy == ResponderPolicy.WIRELESS_BOX && service.directResponder != null) {
+                val peer = service.directResponder
+                if (peer != service.host || peer !in service.addresses || ':' in peer ||
+                    EndpointScope.invitationHost(peer) != peer) return null
+                return boundEndpoint(credentials, service.port, listOf(peer))
+            }
             val hosts = service.addresses.filter { address ->
-                if (hotspotHosts.isEmpty()) allowDirectResponder && service.directResponder == address
+                if (hotspotHosts.isEmpty()) policy == ResponderPolicy.MISSING_HOTSPOT_HOSTS && service.directResponder == address
                 else hotspotHosts.any { EndpointScope.sameAddressOnNetwork(it, address) }
             }.distinctBy(EndpointScope::addressKey)
             if (hosts.isEmpty()) return null

@@ -5,16 +5,20 @@ import io.github.hypercar.shizuku.shellQuote
 
 /** Shell launch helpers used by the production car UI. */
 object SpikeDisplay {
+    internal const val HOME_RECOVERY = "hypercar_home_recovery"
     internal data class LaunchResult(val ok: Boolean, val detail: String)
 
     suspend fun amStartComponentOnDisplay(
         displayId: Int,
         component: String,
         clearTask: Boolean = false,
+        recovery: Long? = null,
+        canStart: () -> Boolean = { true },
     ): String {
         val flag = if (clearTask) "--activity-clear-task " else ""
-        val command = "am start $flag-n ${shellQuote(component)} --display $displayId"
-        return amStart(command).detail
+        val extra = recovery?.let { " --el $HOME_RECOVERY $it" }.orEmpty()
+        val command = "am start $flag-n ${shellQuote(component)} --display $displayId$extra"
+        return amStart(command, canStart).detail
     }
 
     internal fun launcherCommand(

@@ -76,6 +76,22 @@ class MapLockRecoveryTest {
         assertFalse(idle.observe(6_100, true, true, 100, null))
     }
 
+    @Test fun visibleStationaryMapSurvivesProbeIntervalsButStillHonorsKeyguardAndOff() {
+        val recovery = MapLockRecovery()
+        val visible = MapLockRecovery.Sample(1_100, map)
+        assertFalse(recovery.observe(1_000, true, true, 990, null))
+        assertFalse(recovery.observe(3_500, true, true, 990, visible))
+        assertFalse(recovery.observe(7_000, true, true, 990, visible))
+        assertFalse(recovery.observe(10_000, true, true, 990, MapLockRecovery.Sample(7_100, map)))
+        assertTrue(recovery.observe(10_200, true, true, 990, MapLockRecovery.Sample(10_100, keyguard)))
+        val off = MapLockRecovery()
+        assertFalse(off.observe(1_000, true, true, 990, null))
+        assertTrue(off.observe(3_500, true, false, 990, visible))
+        val stale = MapLockRecovery()
+        assertFalse(stale.observe(1_000, true, true, 990, null))
+        assertTrue(stale.observe(8_000, true, true, 990, visible))
+    }
+
     @Test fun theReplacementMapDisplayCannotReuseEvidenceFromTheOldDisplay() {
         val recovery = MapLockRecovery(initiallyBlocked = true)
         assertTrue(recovery.observe(1_000, false, true, 990, MapLockRecovery.Sample(990, map)))

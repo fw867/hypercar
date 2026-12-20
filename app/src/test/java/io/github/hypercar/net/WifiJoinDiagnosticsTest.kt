@@ -70,7 +70,33 @@ class WifiJoinDiagnosticsTest {
         assertEquals(StationProgress.ACTIVE, WifiJoinDiagnostics.stationProgress("true", SupplicantState.COMPLETED, false))
         assertEquals(StationProgress.IDLE, WifiJoinDiagnostics.stationProgress("false", SupplicantState.COMPLETED, false))
         assertEquals(StationProgress.IDLE, WifiJoinDiagnostics.stationProgress("unknown", SupplicantState.SCANNING, false))
-        assertEquals(StationProgress.UNKNOWN, WifiJoinDiagnostics.stationProgress("unknown", SupplicantState.COMPLETED, false))
+        assertEquals(StationProgress.COMPLETED_HIDDEN, WifiJoinDiagnostics.stationProgress("unknown", SupplicantState.COMPLETED, false))
         assertEquals(StationProgress.UNKNOWN, WifiJoinDiagnostics.stationProgress("false", SupplicantState.COMPLETED, true))
+    }
+
+    @Test fun hiddenCompletedProtectsOnlyTheRequestAndNeverProvesTheTarget() {
+        for (multi in listOf(true, false, null)) {
+            val hidden = WifiJoinDiagnostics.stationProgress("unknown", SupplicantState.COMPLETED, multi)
+            assertEquals(StationProgress.COMPLETED_HIDDEN, hidden)
+            assertEquals(true, hidden.protectBmwRequest)
+            assertEquals(true, hidden.mayVerifyNetwork)
+            assertEquals(true, hidden.ambiguous)
+            assertEquals(false, WifiJoinDiagnostics.stationProgress("false", SupplicantState.COMPLETED, multi).protectBmwRequest)
+            assertEquals(false, WifiJoinDiagnostics.stationProgress("unknown", null, multi).protectBmwRequest)
+        }
+    }
+
+    @Test fun locationHelpRequiresMissingAccessAndNeverMasksAnExplicitFailure() {
+        val hint = WifiJoinDiagnostics.visibilityHint(false, true, false)
+        assertEquals(CarWifiFailure.SSID_HIDDEN.message, hint)
+        assertEquals(CarWifiFailure.LOCATION_DISABLED.message, WifiJoinDiagnostics.visibilityHint(true, false, false))
+        assertEquals(null, WifiJoinDiagnostics.visibilityHint(true, true, false))
+        assertEquals(null, WifiJoinDiagnostics.visibilityHint(false, true, true))
+        assertEquals(null, WifiJoinDiagnostics.visibilityHint(null, null, false))
+        assertEquals(hint, SpecifierJoinFailure.describe(60_000, 60_000, true, true, "unknown", hint))
+        for (stage in listOf("authentication", "user_reject", "ap_not_found", "ip_provisioning")) {
+            assertEquals(SpecifierJoinFailure.reported(stage),
+                SpecifierJoinFailure.describe(60_000, 60_000, true, true, stage, hint))
+        }
     }
 }

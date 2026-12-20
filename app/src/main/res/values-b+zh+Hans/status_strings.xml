@@ -58,6 +58,7 @@
     <string name="status_identity">解析本机蓝牙身份</string>
     <string name="status_bt_wait">等待车机蓝牙 iAP2 协商</string>
     <string name="status_wait_car">等待车机开启 CarPlay</string>
+    <string name="status_bmw_new_device">请在宝马「连接新设备」中搜索本机并选择 CarPlay</string>
     <string name="status_hold">等车机 CarPlay（保持 iAP2，不拆链）</string>
     <string name="status_join">静默加入车机热点</string>
     <string name="status_lookup">查找车机 AirPlay 服务</string>
@@ -153,6 +154,8 @@
     <string name="status_car_hotspot_not_wifi">系统返回的网络不是 Wi-Fi</string>
     <string name="status_car_hotspot_ap_mismatch">当前 Wi-Fi 接入点与本轮车机热点不匹配</string>
     <string name="status_car_hotspot_unverified">无法确认当前网络属于本轮车机</string>
+    <string name="status_car_hotspot_ssid_hidden">系统已连接 Wi-Fi，但看不到网络名称，无法确认是否为车机热点。请允许 HyperCar 使用精确位置，或启动 Shizuku 并授权 HyperCar 后重试。</string>
+    <string name="status_car_hotspot_location_disabled">系统已连接 Wi-Fi，但无法确认车机热点。请开启定位服务并允许 HyperCar 使用精确位置，或启动 Shizuku 并授权 HyperCar 后重试。</string>
     <string name="status_car_hotspot_no_usable_address">车机热点尚无可用的本地 IP 地址</string>
     <string name="status_car_hotspot_no_invitation_route">当前车机热点没有通往邀请地址的本地路由</string>
     <string name="status_waiting_for_invitation_after_wifi_failure">等待车机新邀请：%1$s</string>

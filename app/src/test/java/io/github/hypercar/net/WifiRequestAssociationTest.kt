@@ -7,6 +7,41 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WifiRequestAssociationTest {
+    @Test fun adoptedCallbackCannotBeRetiredByOldTimeoutOrCredentialCleanup() {
+        val state = WifiRequestAssociation<Any, Int>(1)
+        val owner = Any()
+        assertTrue(state.register(owner))
+        assertTrue(state.available(owner, 7))
+        assertTrue(state.adopt(7, 2) { true })
+        assertNull(state.settlePending(owner, 1) { fail("retired adopted callback") })
+        assertNull(state.finish(false, 1) { fail("old credential cleanup") })
+        assertNull(state.networkFor(owner, 1))
+        assertEquals(7, state.networkFor(owner, 2))
+        assertTrue(state.owns(7))
+        assertEquals(2L, state.lost(owner, 7))
+        assertNull(state.cancelPending(owner, 1))
+        assertTrue(state.available(owner, 8))
+        assertEquals(8, state.networkFor(owner))
+    }
+
+    @Test fun timeoutThatWinsDetachesOnlyItsOwnRegistration() {
+        val state = WifiRequestAssociation<Any, Int>(1)
+        val old = Any()
+        val fresh = Any()
+        assertTrue(state.register(old))
+        var releases = 0
+        assertNull(state.settlePending(old, 1) {
+            assertSame(old, it)
+            releases++
+            assertTrue(state.register(fresh))
+            assertTrue(state.available(fresh, 8))
+        })
+        assertFalse(state.available(old, 7))
+        assertNull(state.settlePending(old, 1) { releases++ })
+        assertEquals(1, releases)
+        assertEquals(8, state.networkFor(fresh))
+    }
+
     @Test fun observingAMonitorLossKeepsTheSpecifierRequestUntilConfirmation() {
         val state = WifiRequestAssociation<Any, Int>(1)
         val callback = Any()
@@ -175,7 +210,18 @@ class WifiRequestAssociationTest {
         assertNull(state.release())
     }
 
-    @Test fun concurrentDeliveryAndCancellationNeverLeaveAnUnownedAssociation() {
+    @Test fun concurrentDeliveryAndCancellationNeverLeaveAnUnownedAssociation() =
+        raceDelivery { state, owner -> state.cancelPending(owner) }
+
+    @Test fun concurrentDeadlineAndDeliveryAgreeOnTheRetainedHandle() =
+        raceDelivery { state, owner ->
+            var detached: Any? = null
+            val retained = state.settlePending(owner, 0) { detached = it }
+            assertSame(retained, state.network())
+            detached
+        }
+
+    private fun raceDelivery(cancel: (WifiRequestAssociation<Any, Any>, Any) -> Any?) {
         val pool = Executors.newFixedThreadPool(2)
         try {
             repeat(300) {
@@ -183,7 +229,7 @@ class WifiRequestAssociationTest {
                 val owner = Any(); val network = Any(); val start = CountDownLatch(1)
                 state.register(owner)
                 val delivery = pool.submit<Boolean> { start.await(); state.available(owner, network) }
-                val cancellation = pool.submit<Any?> { start.await(); state.cancelPending(owner) }
+                val cancellation = pool.submit<Any?> { start.await(); cancel(state, owner) }
                 start.countDown()
                 val accepted = delivery.get(2, TimeUnit.SECONDS)
                 val unregister = cancellation.get(2, TimeUnit.SECONDS)

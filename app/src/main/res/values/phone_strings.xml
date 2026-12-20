@@ -51,6 +51,9 @@
     <string name="phone_nearby_bluetooth_wifi">"Nearby devices (Bluetooth and Wi-Fi)"</string>
     <string name="phone_nearby_permission_hint">"Connect to the head unit hotspot, pair over iAP2, and wake automatically when you enter the car."</string>
     <string name="phone_location">"Location"</string>
+    <string name="phone_wifi_precise_location">"Precise location (optional)"</string>
+    <string name="phone_wifi_enable_location">"Turn on location"</string>
+    <string name="phone_wifi_precise_location_hint">"If Android hides the Wi-Fi name, allow precise location and turn on location services to help identify the head unit hotspot."</string>
     <string name="phone_location_service_disabled">"Permission granted. Turn on system location so Android 12 can connect to the hotspot."</string>
     <string name="phone_location_permission_hint">"Required on Android 12 and 12L to connect to the head unit hotspot."</string>
     <string name="phone_notifications">"Notifications"</string>
@@ -388,6 +391,9 @@
     <string name="phone_hypercar_interface">"HyperCar interface"</string>
     <string name="phone_disconnect_to_switch_projection_sources">"Disconnect to switch projection sources."</string>
     <string name="phone_carlife_waiting_video">"Waiting for video from CarLife+"</string>
+    <string name="phone_jovi_bluetooth_help">"Choose Baidu CarLife+ via Wi-Fi Direct in Jovi. If Start connection is disabled, turn on Wi-Fi, connect to the car over Bluetooth and check that Jovi shows it as connected. Pairing alone may be insufficient."</string>
+    <string name="phone_jovi_waiting_desktop">"Video received, Jovi dashboard not yet confirmed"</string>
+    <string name="phone_jovi_check_desktop">"If the car still shows the agreement screen, open Jovi InCar on your phone and check the initial prompts and connection status."</string>
     <string name="phone_open_baidu_carlife">"Open Baidu CarLife+ (standalone)"</string>
     <string name="phone_carlife_wireless_instructions">"Open wireless CarLife+ in the phone’s vehicle connectivity app, start connecting, and leave the page open. HyperCar will connect automatically."</string>
     <string name="phone_carwith_scaling_hint">"%1$s scales to fit the head unit screen, stretching as needed. The source supports up to 2560×2560 without manual configuration."</string>

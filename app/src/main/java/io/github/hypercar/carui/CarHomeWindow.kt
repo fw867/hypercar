@@ -42,6 +42,8 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
         isFocusable = false
     }
     private var pulseLight = false
+    @Volatile var lastPulseDrawMs = 0L
+        private set
     private val pulsePixel = object : View(context) {
         private val paint = Paint()
 
@@ -49,6 +51,7 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
             // A changed pixel submits a buffer even when the Compose content is static.
             paint.color = if (pulseLight) 0x01FFFFFF else 0x01000000
             canvas.drawRect(0f, 0f, 1f, 1f, paint)
+            lastPulseDrawMs = SystemClock.uptimeMillis()
         }
     }.apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
     private val heartbeat = object : Runnable {

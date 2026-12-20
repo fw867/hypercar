@@ -10,6 +10,102 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WifiApRetryTest {
+    @Test fun hiddenPrimaryWifiOnlyProtectsPendingBmwRequestsAfterTheTargetRecheck() = runTest {
+        val hidden = WifiJoinDiagnostics.StationProgress.COMPLETED_HIDDEN
+        assertTrue(hidden.protectBmwRequest)
+        assertTrue(WifiJoinDiagnostics.StationProgress.ACTIVE.blocksBmwFallback(false, true, false))
+        for (scenario in listOf("ap_not_found", "pending", "joining", "delivered", "authentication", "user_reject")) {
+            val start = testScheduler.currentTime
+            val unavailable = scenario != "pending"
+            val attempts = mutableListOf<String>()
+            val reason = if (scenario == "authentication" || scenario == "user_reject") scenario else "ap_not_found"
+            WifiApRetry.join<String>(null, 60_000, { true }, { false }, protocolFrequency = 5785,
+                preferSuccessfulAp = true, now = { testScheduler.currentTime },
+                retryAllowed = { CarWifiJoinPolicy.canRetryHint(reason, false, unavailable) },
+                associationInProgress = {
+                    hidden.blocksBmwFallback(scenario == "joining", unavailable, scenario == "delivered")
+                }) { target, budget ->
+                attempts += target.source
+                assertEquals(start + 60_000, budget.deadlineMillis)
+                if (target.frequency != null) delay(5_000) else assertEquals(55_000, budget.associationWaitMs)
+                null
+            }
+            assertEquals(scenario, if (scenario == "ap_not_found") listOf("iap2", "full_scan") else listOf("iap2"), attempts)
+        }
+    }
+
+    @Test fun bmwScansAndSlowFallbackAdmissionConsumeTheSameDeadline() = runTest {
+        var admissions = 0
+        var attempts = 0
+        val now = { testScheduler.currentTime }
+        delay(3_000)
+        assertNull(WifiApRetry.join<String>(null, 60_000, { true }, { false }, protocolFrequency = 5785,
+            now = now, preferSuccessfulAp = true, deadlineMillis = 60_000,
+            mayStartRequest = { if (++admissions == 2) delay(250); true }) { _, budget ->
+            attempts++
+            assertEquals(60_000L, budget.deadlineMillis)
+            assertEquals(57_000L, budget.associationWaitMs)
+            delay(56_900)
+            null
+        })
+        assertEquals(1, attempts)
+        assertEquals(2, admissions)
+        assertEquals(60_000L, now())
+    }
+
+    @Test fun bmwFullScanRechecksAfterAdmissionWithoutReplacingALateAssociation() = runTest {
+        for (scenario in listOf("joining", "timeout", "new_credentials", "delivered", "idle")) {
+            val start = testScheduler.currentTime
+            var current = true
+            var delivered = false
+            var admissions = 0
+            var probes = 0
+            val requests = mutableListOf<String>()
+            val result = WifiApRetry.join<String>(null, 60_000L, { current }, { delivered },
+                protocolFrequency = 5785, preferSuccessfulAp = true, now = { testScheduler.currentTime },
+                mayStartRequest = { admissions++; true },
+                associationInProgress = {
+                    assertEquals(2, admissions)
+                    probes++
+                    delay(if (scenario == "timeout") 501 else 100)
+                    if (scenario == "new_credentials") current = false
+                    if (scenario == "delivered") delivered = true
+                    scenario == "joining"
+                }) { target, budget ->
+                requests += target.source
+                assertEquals(start + 60_000, budget.deadlineMillis)
+                if (target.frequency != null) {
+                    delay(12_650)
+                    null
+                } else {
+                    assertEquals(47_250L, budget.associationWaitMs)
+                    "joined"
+                }
+            }
+            assertEquals(1, probes)
+            if (scenario == "idle") {
+                assertEquals(listOf("iap2", "full_scan"), requests)
+                assertEquals("joined", result)
+            } else {
+                assertEquals(listOf("iap2"), requests)
+                assertNull(result)
+            }
+        }
+    }
+
+    @Test fun bmwFallbackProbeCannotExtendTheRemainingBudget() = runTest {
+        var count = 0
+        WifiApRetry.join<String>(null, 60_000, { true }, { false }, protocolFrequency = 5785,
+            now = { testScheduler.currentTime }, preferSuccessfulAp = true,
+            associationInProgress = { delay(500); false }) { _, _ ->
+            count++
+            delay(59_900)
+            null
+        }
+        assertEquals(1, count)
+        assertEquals(60_000L, testScheduler.currentTime)
+    }
+
     @Test fun learnedScanSkipsOnlyChannelHintAndKeepsExplicitOrSuccessfulAp() = runTest {
         val ap = CarWifiApMemory.AccessPoint("14:61:02:00:00:01", 5785)
         suspend fun first(bmw: Boolean = true, learned: Boolean = true,

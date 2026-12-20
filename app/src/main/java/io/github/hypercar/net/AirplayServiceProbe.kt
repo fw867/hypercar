@@ -20,15 +20,16 @@ class AirplayServiceProbe(
 ) {
     data class Endpoint(val host: String, val port: Int, val instance: String, val model: String?,
         val targetHost: String = "", val addresses: List<String> = listOf(host), val directResponder: String? = null,
-        val dualStackAddresses: List<String> = emptyList())
+        val dualStackAddresses: List<String> = emptyList(), val srvResponder: String? = null)
 
     private fun AirplayDnsRecords.Endpoint.toEndpoint() =
-        Endpoint(host, port, instance, model, targetHost, addresses, directResponder, dualStackAddresses)
+        Endpoint(host, port, instance, model, targetHost, addresses, directResponder, dualStackAddresses, srvResponder)
 
     suspend fun browse(network: Network?, timeoutMillis: Long = 3_000, strictNetwork: Boolean = false,
         startQuery: () -> Boolean = { true },
         continueQuery: () -> Boolean = { true },
         directIpv4Only: Boolean = false,
+        preserveDirectIpv4: Boolean = false,
         accept: (Endpoint) -> Boolean = { true }): Endpoint? {
         var multicastLock: WifiManager.MulticastLock? = null
         try {
@@ -53,6 +54,7 @@ class AirplayServiceProbe(
                 open = { family -> openTransport(family, network, nif) },
                 startQuery = startQuery,
                 continueQuery = continueQuery, directIpv4Only = directIpv4Only,
+                preserveDirectIpv4 = preserveDirectIpv4,
                 accept = { accept(it.toEndpoint()) })
             return endpoint?.let {
                 log("MDNS: ✓ ${it.instance} → ${it.host}:${it.port}")

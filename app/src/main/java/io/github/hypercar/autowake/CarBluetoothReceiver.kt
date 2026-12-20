@@ -104,6 +104,7 @@ class CarBluetoothReceiver : BroadcastReceiver() {
         CarTargetPolicy.acceptsAcl(
             SettingsStore.targetCarMac, address, name,
             knownCar = SettingsStore.isCarPaired(address),
+            deviceClass = runCatching { device.bluetoothClass?.deviceClass }.getOrNull(),
             hasIap2 = runCatching {
                 device.bondState == BluetoothDevice.BOND_BONDED &&
                     device.uuids?.any { it.uuid == io.github.hypercar.iap2.Iap2Bluetooth.ACCESSORY_IAP2_UUID } == true

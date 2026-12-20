@@ -4,6 +4,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWifiApMemoryTest {
+    @Test fun redactedBmwStationRequiresAnUnambiguousConnectedName() {
+        val header = "Wifi is connected to \"car\""
+        val status = header + "\n" + info()
+        assertEquals("car", CarWifiApMemory.singleConnectedSsid(status))
+        assertEquals("car", CarWifiApMemory.singleConnectedSsid(header))
+        for (ambiguous in listOf(
+            "Wifi is disconnected to \"car\"", "not connected to \"car\"",
+            status + "\nWifi is connected to \"home\"",
+            status + "\n" + info().replace("\"car\"", "\"home\""),
+            header + "\n" + info().replace("\"car\"", "\"home\""),
+            status.replace("COMPLETED", "ASSOCIATING"),
+            "Wifi is connected to \"<unknown ssid>\""
+        )) assertNull(ambiguous, CarWifiApMemory.singleConnectedSsid(ambiguous))
+    }
+
     @Test fun shellRecordMustMatchTheExactSsidEvenWhenAddressesOverlap() {
         val addresses = setOf("172.16.1.2")
         assertNull(CarWifiApMemory.recordFromStatus(info().replace("\"car\"", "\"other\""), addresses, "car"))

@@ -45,6 +45,7 @@ class SpikeCaster(
     private val lock = Any()
     private val frameAdmission = VideoFrameAdmission(engineToken)
     internal val videoEngineToken get() = frameAdmission.binding.engineToken
+    internal val videoBinding get() = frameAdmission.binding
     private var codec: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var thread: HandlerThread? = null
@@ -136,6 +137,13 @@ class SpikeCaster(
                 )
             }
         }
+    }
+
+    // A queued recovery may wait behind an engine rebind on the same codec.
+    internal fun requestProjectionSync(expected: VideoFrameAdmission.Binding): Boolean = synchronized(lock) {
+        if (!running || !pushing || frameAdmission.binding !== expected) return@synchronized false
+        requestSyncFrame()
+        true
     }
 
     /** 让编码器立即产出关键帧（切源后解码器需要 IDR + SPS/PPS 重新同步）。 */

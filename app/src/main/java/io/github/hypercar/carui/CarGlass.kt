@@ -229,7 +229,7 @@ internal enum class CarGlass { Dock, Page, Group, Control, Selected, Popup }
 internal fun Modifier.carGlass(radius: Dp, style: CarGlass): Modifier {
     val dark = CarDark
     val tint = when (style) {
-        CarGlass.Dock -> if (dark) Color(0xA00A1326) else Color(0xA8F6FAFF)
+        CarGlass.Dock -> if (dark) Color(0xA00A1326) else DayDockTint
         CarGlass.Page -> if (dark) Color(0xBC0B1426) else Color(0xB8F4F9FF)
         CarGlass.Group -> if (dark) Color(0x69324360) else Color(0x8CFFFFFF)
         CarGlass.Control -> if (dark) Color(0x98202C40) else Color(0xA8FFFFFF)
@@ -239,7 +239,8 @@ internal fun Modifier.carGlass(radius: Dp, style: CarGlass): Modifier {
     val fixed = style == CarGlass.Dock || style == CarGlass.Page
     val rim = if (style == CarGlass.Selected) CarAccent.copy(alpha = .70f)
         else if (dark) Color(0x525CAFFF) else Color(0x596C97C6)
-    return liquidSurface(radius, tint, rim, frosted = fixed, refract = fixed || style == CarGlass.Popup)
+    val glass = liquidSurface(radius, tint, rim, frosted = fixed, refract = fixed || style == CarGlass.Popup)
+    return if (style == CarGlass.Dock && !dark) glass.dayDockCrystal(radius) else glass
 }
 
 /** Outline only. Keep live map pixels and application icons unfiltered. */

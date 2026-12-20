@@ -18,7 +18,7 @@ internal object CarWithStartupDiagnostics {
         }.distinct().take(8).joinToString(",").ifEmpty { "no_entry" }
     }
 
-    suspend fun collect(sinceMillis: Long, provider: CarWithSourceProvider?, emit: (String) -> Unit) {
+    suspend fun collect(sinceMillis: Long, provider: CarWithSourceProvider?, jovi: Boolean, emit: (String) -> Unit) {
         if (!ShizukuTools.isReady) {
             emit("7240 系统监听表与车联引擎系统日志不可读（Shizuku 未就绪）；已建立 CMD 与协议选择日志仍有效")
             return
@@ -28,6 +28,8 @@ internal object CarWithStartupDiagnostics {
             val rows = ShizukuTools.exec("awk '\$2 ~ /:1C48$/ { print \$2, \$4 }' /proc/net/$table")
             emit("$table port=7240 ${socketState(rows)}")
         }
+        // Jovi collects its own package-scoped diagnostics, without copying system log lines.
+        if (jovi) return
         val runtimeCommand = if (provider == CarWithSourceProvider.Oppo) {
             """echo "carplus.pid=$(pidof com.oplus.ocar)"
                dumpsys -t 2 activity activities com.oplus.ocar | grep -F 'com.oplus.ocar/.CarlifeActivity' | head -n 2""".trimIndent()

@@ -51,6 +51,9 @@
     <string name="phone_nearby_bluetooth_wifi">"附近设备（蓝牙 + Wi-Fi）"</string>
     <string name="phone_nearby_permission_hint">"连接车机热点、iAP2 配对、上车自动唤醒"</string>
     <string name="phone_location">"定位"</string>
+    <string name="phone_wifi_precise_location">"精确位置（可选）"</string>
+    <string name="phone_wifi_enable_location">"开启定位服务"</string>
+    <string name="phone_wifi_precise_location_hint">"如果系统隐藏了 Wi-Fi 名称，允许精确位置并开启定位服务有助于识别车机热点。"</string>
     <string name="phone_location_service_disabled">"已授权，但系统定位服务未开启——Android 12 仍连不上热点"</string>
     <string name="phone_location_permission_hint">"Android 12/12L 连车机热点需要"</string>
     <string name="phone_notifications">"通知"</string>
@@ -431,6 +434,9 @@
     <string name="phone_carlife_calls_hint">"使用车机扬声器和麦克风进行蜂窝通话。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_open_vehicle_connectivity">"打开手机车联"</string>
     <string name="phone_open_jovi_wireless">"打开 Jovi 无线连接页"</string>
+    <string name="phone_jovi_bluetooth_help">"在 Jovi 中选择「百度 CarLife+ Wi-Fi Direct」。如果「开始连接」是灰色，请开启 Wi-Fi，先连接车机蓝牙，确认 Jovi 显示已连接。仅配对可能不够。"</string>
+    <string name="phone_jovi_waiting_desktop">"已收到视频，尚未确认 Jovi 车机桌面"</string>
+    <string name="phone_jovi_check_desktop">"如果车机仍停在协议提示页，请在手机上打开 Jovi 智能车载，检查首次使用提示和连接状态。"</string>
     <string name="phone_jovi_wireless_instructions">"在 Jovi 智能车载中选择「百度 CarLife+ Wi-Fi Direct」，再点「开始连接」。"</string>
     <string name="phone_open_honor_wireless">"打开荣耀车联无线连接页"</string>
     <string name="phone_honor_wireless_instructions">"在荣耀车联中打开「无线 WLAN 连接」，再点「开始连接」。"</string>

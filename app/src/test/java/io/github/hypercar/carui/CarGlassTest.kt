@@ -1,11 +1,75 @@
 package io.github.hypercar.carui
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.luminance
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarGlassTest {
+    @Test fun signalUsesThePrimaryRadioBeforeLookingForVendorOrAndroidLevels() {
+        val dump = "mSignalStrength=SignalStrength:{mCdma=CellSignalStrengthCdma: level=0," +
+            "mLte=CellSignalStrengthLte: level=4,mNr=CellSignalStrengthNr:{miuiLevel = 2 level=1}"
+        assertEquals(DockSignal(4, "4G"), parseDockSignal("$dump,primary=CellSignalStrengthLte}\nmNetworkType=LTE"))
+        assertEquals(DockSignal(2, "5G"), parseDockSignal("$dump,primary=CellSignalStrengthNr}\nmNetworkType=NR"))
+        assertEquals(DockSignal(2, "5G"), parseDockSignal("$dump,primary=CellSignalStrengthNr}\nmNetworkType=UNKNOWN"))
+        assertEquals(DockSignal(4, "4G"), parseDockSignal("$dump,primary=CellSignalStrengthLte}"))
+        assertEquals(DockSignal(4, "4G"), parseDockSignal("$dump}\nmNetworkType=LTE_CA"))
+        assertEquals(DockSignal.Unavailable, parseDockSignal("$dump}\nmNetworkType=UNKNOWN"))
+        assertEquals(DockSignal.Unavailable, parseDockSignal("$dump,primary=CellSignalStrengthGsm}\nmNetworkType=GSM"))
+        assertEquals(DockSignal.Unavailable, parseDockSignal(dump.replace("level=4", "invalid") + "}\nmNetworkType=LTE"))
+    }
+
+    @Test fun dockSignalDoesNotBorrowAnotherSimsLabel() {
+        val second = "mSignalStrength=miuiLevel=4\nmNetworkType=NR"
+        assertEquals(DockSignal(2, "?"), parseDockSignal("mSignalStrength=level=2\n$second"))
+        assertEquals(DockSignal(0, "?"), parseDockSignal("mSignalStrength=unknown\n$second"))
+    }
+
+    @Test fun dockSignalReplacesBothFieldsEvenWhenTheNetworkTypeDisappears() {
+        val samples = listOf(
+            "mSignalStrength=miuiLevel = 4 level = 1\nmNetworkType=NR",
+            "mSignalStrength=level=3\nmNetworkType=LTE_CA",
+            "mSignalStrength=level=2\nmNetworkType=HSPA",
+            "mSignalStrength=level=1\nmNetworkType=EDGE",
+            "mSignalStrength=level=2",
+            "mSignalStrength=level=0\nmNetworkType=NR",
+            "mNetworkType=LTE", "", "mSignalStrength=level=3\nmNetworkType=UNKNOWN",
+        )
+        assertEquals(listOf(DockSignal(4, "5G"), DockSignal(3, "4G"), DockSignal(2, "3G"),
+            DockSignal(1, "2G"), DockSignal(2, "?"), DockSignal(0, ""),
+            DockSignal(0, "?"), DockSignal(0, "?"), DockSignal(3, "?")),
+            samples.map(::parseDockSignal))
+    }
+
+    @Test fun daylightDockKeepsInkReadableWithoutHidingTheWallpaper() {
+        val face = DayDockFace.filter { it.first in 0.07f..0.92f }
+        assertTrue(face.first().first <= .09f && face.last().first >= .91f)
+        val symbols = listOf(DayDockAccent, dockBatteryColor(15, false, false),
+            dockBatteryColor(40, false, false), dockBatteryColor(100, false, false))
+        for ((position, shine) in face) {
+            val dark = shine.compositeOver(DayDockTint.compositeOver(Color.Black))
+            val light = shine.compositeOver(DayDockTint.compositeOver(Color.White))
+            fun contrast(ink: Color) = (dark.luminance() + .05f) / (ink.luminance() + .05f)
+            assertTrue("Ink contrast at $position", contrast(DayCarInk) >= 4.5f)
+            for (symbol in symbols) assertTrue("Icon contrast at $position", contrast(symbol) >= 3f)
+            assertTrue("Translucency at $position", light.luminance() - dark.luminance() > .2f)
+        }
+    }
+
+    @Test fun dockBatteryUsesCurrentThemeAndChargingOverridesLowLevel() {
+        assertEquals(Color(0xFFEF4444), dockBatteryColor(15, false, true))
+        assertEquals(Color(0xFFF59E0B), dockBatteryColor(16, false, true))
+        assertEquals(Color(0xFF34D399), dockBatteryColor(41, false, true))
+        for (dark in listOf(false, true, false)) {
+            assertEquals(dockBatteryColor(100, false, dark), dockBatteryColor(5, true, dark))
+            assertTrue(dockBatteryColor(15, false, dark) != dockBatteryColor(16, false, dark))
+            assertTrue(dockBatteryColor(40, false, dark) != dockBatteryColor(41, false, dark))
+        }
+    }
+
     @Test fun progressDragDoesNotRequireLyricsOrArtwork() {
         val song = NowPlaying(available = true, durationMs = 180000,
             mediaDetails = MediaPlaybackDetails(canSeek = true))

@@ -394,6 +394,9 @@ impl ScreenSender {
     // SETUP may open a socket before the pump accepts its grant. Only an installed
     // sender can service a receiver request on this engine.
     pub(crate) fn activate_keyframe_trace(&self) {
+        if let Some(monitor) = &self.transport_monitor {
+            monitor.control.main_screen_installed(monitor.connection_id);
+        }
         if let (Some((pipeline, id)), Some(trace)) = (&self.tcp_diagnostics, &self.keyframe_trace) {
             let mut p = pipeline.lock();
             if p.control_trace_id == trace.control && p.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == *id) {
@@ -1257,6 +1260,9 @@ impl ScreenSender {
             self.w.write_all(&wire).await?;
         }
         let completed = tokio::time::Instant::now();
+        if let Some(monitor) = &self.transport_monitor {
+            monitor.control.main_keep_alive_written(monitor.connection_id, completed);
+        }
         self.keep_alive_count = self.keep_alive_count.wrapping_add(1);
         self.last_interval_ms = self.last_keep_alive_write.replace(completed)
             .map(|previous| (completed - previous).as_millis());

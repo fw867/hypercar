@@ -69,6 +69,41 @@ class AirplayDnsRecordsTest {
         assertTrue(records.first()!!.dualStackAddresses.isEmpty())
     }
 
+    @Test fun boxKeepsOnlyLiveIpv4ProofAcrossDuplicateIpv6Announcements() {
+        var now = 0L
+        val box = AirplayDnsRecords(preserveDirectIpv4 = true) { now }
+        val normal = AirplayDnsRecords { now }
+        val peer = "192.168.50.2"
+        val label = "carplay._airplay._tcp.local"
+        val host = "sk_mainboard.local"
+        fun boxSrv(port: Int, ttl: Int) = rr(label, 33, ttl,
+            byteArrayOf(0, 0, 0, 0, (port shr 8).toByte(), port.toByte()) + name(host))
+        fun announce(sender: String, ttl: Int) {
+            val data = packet(listOf(pointer(ttl, label), boxSrv(5000, ttl),
+                rr(host, 1, ttl, byteArrayOf(192.toByte(), 168.toByte(), 50, 1)),
+                rr(host, 1, ttl, byteArrayOf(192.toByte(), 168.toByte(), 50, 2))))
+            for (records in listOf(box, normal)) records.accept(data, data.size, peer = sender)
+        }
+        announce(peer, 1)
+        now = 100
+        announce("fe80::2%17", 120)
+        val selected = checkNotNull(box.first())
+        assertEquals(peer, selected.host)
+        assertEquals("192.168.50.1", normal.first()!!.host)
+        assertEquals(peer, selected.directResponder)
+        assertEquals(5000, selected.port)
+        assertEquals("fe80::2%17", selected.srvResponder)
+        assertNull(normal.first()!!.directResponder)
+        now = 1_001
+        assertNull(box.first()!!.directResponder)
+        announce(peer, 120)
+        val conflict = packet(listOf(boxSrv(5001, 120)))
+        box.accept(conflict, conflict.size, peer = peer)
+        assertNull(box.first()!!.directResponder)
+        announce(peer, 0)
+        assertNull(box.first()?.directResponder)
+    }
+
     @Test fun directResponderRequiresLiveListingServiceAndAddressFromSameHost() {
         val records = AirplayDnsRecords()
         fun submit(rr: ByteArray, peer: String = "192.168.1.2") {

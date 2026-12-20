@@ -244,13 +244,16 @@ fun HomeScreen(
 
 @Composable
 private fun CarLifeHelpCard(snapshot: SessionSnapshot) {
-    if (!snapshot.showCarLifeHelp) return
+    val jovi = snapshot.showJoviHelp
+    if (!jovi && !snapshot.showCarLifeHelp) return
     GlassPanel(modifier = Modifier.fillMaxWidth()) {
-        Text(stringResource(R.string.phone_carlife_waiting_video), style = MaterialTheme.typography.titleMedium,
+        Text(stringResource(if (jovi) R.string.phone_jovi_waiting_desktop else R.string.phone_carlife_waiting_video),
+            style = MaterialTheme.typography.titleMedium,
             color = AmberWarning)
-        Text(stringResource(R.string.phone_carlife_wireless_instructions), style = MaterialTheme.typography.bodySmall,
+        Text(stringResource(if (jovi) R.string.phone_jovi_check_desktop else R.string.phone_carlife_wireless_instructions),
+            style = MaterialTheme.typography.bodySmall,
             color = TextSecondary, modifier = Modifier.padding(vertical = 8.dp))
-        SystemCarLifeSettingsShortcut(enabled = true, showFallback = true, filled = false)
+        SystemCarLifeSettingsShortcut(enabled = true, showFallback = true, filled = false, showJoviGuide = true)
     }
 }
 
