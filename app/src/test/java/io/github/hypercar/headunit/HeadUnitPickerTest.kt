@@ -6,6 +6,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HeadUnitPickerTest {
+    @Test fun browserIsAnIndependentTopLevelTargetRightAfterDesktopReceivers() {
+        for (catalog in listOf(HeadUnitProfiles.builtin, HeadUnitProfiles.builtin.reversed(), emptyList())) {
+            val groups = HeadUnitPicker.groups(catalog)
+            val browser = groups.single { it.id == HeadUnitPicker.BROWSER_BADGE }
+            assertEquals("浏览器投屏", browser.label)
+            assertTrue(browser.profiles.isEmpty() && browser.electricVehicles.isEmpty())
+            val desktop = groups.indexOfFirst { it.id == HeadUnitCategory.RECEIVER.key }
+            if (catalog.isEmpty()) assertEquals(-1, desktop)
+            else {
+                assertTrue(desktop >= 0)
+                assertEquals(listOf(HeadUnitProfiles.WINPLAY), groups[desktop].profiles)
+                assertEquals(browser, groups[desktop + 1])
+            }
+        }
+    }
+
+    @Test fun browserSearchIsSeparateFromDesktopReceivers() {
+        assertTrue(HeadUnitPicker.search(HeadUnitProfiles.builtin, "浏览器投屏").isEmpty())
+        for (term in listOf("浏览器投屏", "browser", "Edge", "Chrome", "webcast")) {
+            assertTrue(term, HeadUnitPicker.browserMatches(term))
+        }
+        assertFalse(HeadUnitPicker.browserMatches("桌面接收端"))
+        assertFalse(HeadUnitPicker.browserMatches("Desktop receivers"))
+        assertFalse(HeadUnitPicker.browserMatches("WinPlay"))
+        assertFalse(HeadUnitPicker.browserMatches("雅迪"))
+    }
+
     @Test fun lincolnFollowsToyotaAndUsesReceiverInitiatedCarPlay() {
         val profiles = HeadUnitProfiles.builtin
         val groups = HeadUnitPicker.groups(profiles)

@@ -84,6 +84,7 @@ private val catalogStrings: Map<String, Int> by lazy {
             "Wi-Fi 仪表投屏" to R.string.profile_wifi_cluster,
             "摩托车" to R.string.profile_motorcycles,
             "通用" to R.string.profile_general,
+            "浏览器投屏" to R.string.browser_title,
             "桌面接收端" to R.string.profile_desktop_receivers,
             "未分类" to R.string.profile_uncategorized,
             BMW_ID85.listing.brandName to R.string.profile_bmw_id85_brand_name,

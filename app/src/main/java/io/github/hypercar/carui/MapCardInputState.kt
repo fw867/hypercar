@@ -3,6 +3,60 @@ package io.github.hypercar.carui
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.StampedLock
 
+/** Texture callbacks run on the UI thread. The map worker installs and retires outputs under its mutex. */
+internal class MapCardTargets<T : Any>(private val instrument: InstrumentMapSource) {
+    class Target<T : Any>(val texture: T, val width: Int, val height: Int) {
+        @Volatile var lastFrameAtMs = 0L
+        @Volatile var firstFrame: MapPreview.CardFirstFrame? = null
+    }
+
+    @Volatile var visible: Target<T>? = null
+        private set
+    @Volatile var routed: Target<T>? = null
+        private set
+
+    fun show(texture: T, width: Int, height: Int, resize: Boolean): Target<T>? {
+        val current = visible
+        if (width <= 0 || height <= 0 || resize && current?.texture !== texture) return null
+        if (current != null && current.texture === texture && current.width == width && current.height == height) return null
+        val next = Target(texture, width, height)
+        instrument.cardVisibilityChanged {
+            visible = next
+            true
+        }
+        return next
+    }
+
+    fun hide(texture: T) {
+        if (visible?.texture !== texture) return
+        instrument.cardVisibilityChanged {
+            visible = null
+            true
+        }
+    }
+
+    fun install(next: Target<T>): Boolean {
+        if (visible !== next) return false
+        routed = next
+        return true
+    }
+
+    fun retire(texture: T): Boolean {
+        if (routed?.texture !== texture) return false
+        routed = null
+        return true
+    }
+
+    fun frameTarget(texture: T): Target<T>? =
+        visible?.takeIf { it === routed && it.texture === texture }
+
+    fun readyForTouch(texture: T, width: Int, height: Int): Boolean {
+        val current = frameTarget(texture) ?: return false
+        return current.lastFrameAtMs > 0 &&
+            current.width == width && current.height == height
+    }
+}
+
 /** One immutable input binding per card surface handoff; a gesture never retargets mid-stream. */
 internal class MapCardInputState {
     class Binding(val source: Any, val displayId: Int, val width: Int, val height: Int) {

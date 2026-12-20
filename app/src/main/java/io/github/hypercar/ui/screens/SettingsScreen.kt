@@ -224,10 +224,10 @@ fun SettingsScreen(
                         }
                     }
                     SettingsPage.Car -> {
-                        AutoConnectSection(startup)
-                        HeadUnitSection(target = target, connected = linkConnected && target == ProjectionTarget.CarPlay,
+                        if (target != ProjectionTarget.Browser) AutoConnectSection(startup)
+                        HeadUnitSection(target = target, connected = linkConnected && target != ProjectionTarget.Yadea,
                             onOpenPicker = { open(SettingsPage.HeadUnitPicker) })
-                        TargetCarSection()
+                        if (target != ProjectionTarget.Browser) TargetCarSection()
                     }
                     SettingsPage.ElectricVehicle -> when (ElectricVehicleProfile.entries.firstOrNull { it.name == electricProfile }
                         ?: ElectricVehicleProfile.Yadea) {
@@ -1414,19 +1414,27 @@ private fun agoText(atMillis: Long): String {
 
 /* ---------- 车机档案（品牌/型号） ---------- */
 
+private data class ProfileSummary(val badge: String, val label: String, val model: String, val description: String)
+
 @Composable
 private fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpenPicker: () -> Unit) {
     val context = LocalContext.current
     val selection = remember(SettingsRevision.value) { io.github.hypercar.headunit.HeadUnitProfiles.selection() }
     val current = selection.profile ?: selection.lockedProfile
     LocalConfiguration.current
-    val yadeaSelected = target == ProjectionTarget.Yadea
-    val badge = if (yadeaSelected) ElectricVehicleProfile.Yadea.id else current?.badgeKey.orEmpty()
-    val label = if (yadeaSelected) stringResource(R.string.phone_yadea_profile_title) else selection.displayLabel(context)
-    val profileText = current?.displayText(context)
-    val model = if (yadeaSelected) stringResource(R.string.phone_electric_vehicle_dashboard) else profileText?.model
-    val description = if (yadeaSelected) stringResource(R.string.phone_yadea_profile_description)
-        else selection.blockReason(context) ?: profileText?.notes.orEmpty()
+    val (badge, label, model, description) = when (target) {
+        ProjectionTarget.Browser -> ProfileSummary(io.github.hypercar.headunit.HeadUnitPicker.BROWSER_BADGE,
+            stringResource(R.string.browser_title), stringResource(R.string.browser_model),
+            stringResource(R.string.browser_intro))
+        ProjectionTarget.Yadea -> ProfileSummary(ElectricVehicleProfile.Yadea.id,
+            stringResource(R.string.phone_yadea_profile_title), stringResource(R.string.phone_electric_vehicle_dashboard),
+            stringResource(R.string.phone_yadea_profile_description))
+        ProjectionTarget.CarPlay -> {
+            val profileText = current?.displayText(context)
+            ProfileSummary(current?.badgeKey.orEmpty(), selection.displayLabel(context), profileText?.model.orEmpty(),
+                selection.blockReason(context) ?: profileText?.notes.orEmpty())
+        }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel(text = stringResource(R.string.phone_head_unit_profile))
         GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
@@ -1441,19 +1449,19 @@ private fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpen
                 CarBrandBadge(badge, label, size = 48.dp)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(label, color = TextPrimary, style = MaterialTheme.typography.titleMedium)
-                    model?.takeIf { it.isNotBlank() }?.let {
+                    model.takeIf { it.isNotBlank() }?.let {
                         Text(it, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                     }
                     if (description.isNotBlank()) {
                         Text(description, style = MaterialTheme.typography.bodySmall,
-                            color = if (yadeaSelected || selection.blockReason == null) TextSecondary else AmberWarning)
+                            color = if (target != ProjectionTarget.CarPlay || selection.blockReason == null) TextSecondary else AmberWarning)
                     }
                 }
                 Text("›", color = if (connected) TextSecondary else ElectricCyan,
                     style = MaterialTheme.typography.titleLarge)
             }
         }
-        if (!yadeaSelected && selection.profile?.id == HeadUnitProfiles.AUDI_HCP3_ID) {
+        if (target == ProjectionTarget.CarPlay && selection.profile?.id == HeadUnitProfiles.AUDI_HCP3_ID) {
             val trial = SettingsStore.hcp3Trial
             AdaptiveChoiceGroup(
                 options = listOf(

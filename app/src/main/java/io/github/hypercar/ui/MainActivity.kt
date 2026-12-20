@@ -278,7 +278,13 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     }
     val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
     val showingYadea = target == ProjectionTarget.Yadea || yadea.active
-    val currentLink = if (showingYadea) yadea.link else snapshot.link
+    val browser by io.github.hypercar.webcast.BrowserProjectionService.state.collectAsStateWithLifecycle()
+    val showingBrowser = target == ProjectionTarget.Browser || browser.run != null
+    val currentLink = when {
+        showingBrowser -> browser.link
+        showingYadea -> yadea.link
+        else -> snapshot.link
+    }
     val projectionBusy = currentLink is LinkState.Connected || currentLink is LinkState.Negotiating ||
         currentLink is LinkState.Stopping
     val visibleConnectionAttempt = snapshot.connectionAttemptId
@@ -342,7 +348,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         if (!resumedOnce || AppPermissions.wasPrompted(context)) return@LaunchedEffect
         AppPermissions.markPrompted(context)
         val all = AppPermissions.missingForPermissionSetup(context,
-            !showingYadea && SettingsStore.carSourceSelected && SettingsStore.carSource == "car_ui")
+            !showingBrowser && !showingYadea && SettingsStore.carSourceSelected && SettingsStore.carSource == "car_ui")
         if (all.isEmpty()) return@LaunchedEffect
         delay(300)
         permissionLauncher.launch(all)
@@ -391,7 +397,9 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                                 label = "tab-crossfade",
                             ) { tab ->
                                 when (tab) {
-                                    AppTab.Home -> if (showingYadea) {
+                                    AppTab.Home -> if (showingBrowser) {
+                                        io.github.hypercar.webcast.BrowserHome(browser)
+                                    } else if (showingYadea) {
                                         io.github.hypercar.ui.screens.YadeaHomeScreen(startup, yadea)
                                     } else HomeScreen(
                                         startup = startup,

@@ -25,7 +25,7 @@ internal fun HomeSplitRow(
     modifier: Modifier,
     safeWidth: Int,
     mapOnRight: Boolean,
-    map: @Composable (Modifier) -> Unit,
+    map: @Composable (Modifier, Boolean) -> Unit,
     music: @Composable (Modifier) -> Unit,
 ) {
     BoxWithConstraints(modifier.fillMaxWidth(), contentAlignment = AbsoluteAlignment.TopLeft) {
@@ -52,7 +52,7 @@ internal fun HomeSplitRow(
         // A resized TextureView would attach a second EGL producer to the old
         // SurfaceTexture. Only replace the map pane after committing the width.
         key(layout.map.committed, constraints.maxHeight) {
-            pane(layout.map, map)
+            pane(layout.map) { map(it, dragWidth == null) }
         }
         pane(layout.music, music)
 

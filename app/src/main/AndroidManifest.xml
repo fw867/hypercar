@@ -195,6 +195,10 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice|mediaPlayback|microphone" />
         <service
+            android:name=".webcast.BrowserProjectionService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+        <service
             android:name=".yadea.YadeaProjectionService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />

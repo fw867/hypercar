@@ -7,6 +7,43 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MusicTrackTextTest {
+    @Test fun rapidBrowserPicksRetainOutstandingPausesAndReleaseReselectedPlayer() {
+        val scope = BrowserMusicScope<Int>(Any(), "saved", true)
+        scope.select("b", 1, "a")
+        scope.select("c", null, null)
+        assertEquals(mapOf(1 to "a"), scope.pausing)
+        val oldQuery = scope.pausing
+        scope.select("d", 3, "c")
+        assertEquals(setOf(1, 3), scope.pausing.keys)
+        assertEquals(setOf(1), oldQuery.keys)
+        scope.select("a", 4, "d")
+        assertEquals(setOf(3, 4), scope.pausing.keys)
+        scope.confirmed(setOf(4))
+        assertEquals(setOf(4), scope.pausing.keys)
+        scope.confirmed(emptySet())
+        assertTrue(scope.pausing.isEmpty())
+        assertEquals("a", scope.chosen)
+        assertEquals("saved", scope.savedPreference)
+        assertTrue(scope.savedManualPause)
+    }
+
+    @Test fun browserSwitchDoesNotReusePreviousSessionWhileNewPlayerStarts() {
+        data class Player(val pkg: String, val playing: Boolean)
+        val old = Player("a", true)
+        val new = Player("b", false)
+        fun choose(pending: String?, vararg sessions: Player) = browserMusicPlayer(
+            sessions.toList(), pending, "a", "a", Player::pkg, Player::playing, { true })
+        assertEquals(null, choose("b", old))
+        assertEquals(new, choose("b", old, new))
+        assertEquals(old, choose("a", new, old))
+        // While waiting for B, A has paused. Never show its cover as B's fallback.
+        assertEquals(null, browserMusicPlayer(listOf(old.copy(playing = false)), null, null, "b",
+            Player::pkg, Player::playing, { true }))
+        val live = new.copy(playing = true)
+        assertEquals(live, choose("b", new, live))
+        assertEquals(live, choose(null, old.copy(playing = false), live))
+    }
+
     @Test fun artworkCannotCrossSessionTrackOrEmbeddedImageChanges() {
         val requests = ArtworkRequests()
         val song = ArtworkOwner(1, 10, listOf("content://cover"), false)

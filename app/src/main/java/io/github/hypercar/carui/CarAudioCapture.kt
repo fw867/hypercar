@@ -45,7 +45,7 @@ object CarAudioCapture {
         val context: Context,
         val split: Boolean,
         val timedMedia: Boolean,
-        val externalSink: ((ShortArray, Int, Int) -> Unit)?,
+        val externalSink: ((ShortArray, Int, Int, Long) -> Unit)?,
     ) {
         val live = AtomicBoolean(true)
         var navigation: NavigationPcmGate? = null
@@ -67,7 +67,7 @@ object CarAudioCapture {
     internal fun navigationCapturePath(): Int = navigationCapturePath
 
     @Synchronized
-    fun start(context: Context, externalSink: ((ShortArray, Int, Int) -> Unit)? = null) {
+    fun start(context: Context, externalSink: ((ShortArray, Int, Int, Long) -> Unit)? = null) {
         wanted = true
         pump?.let {
             if (it.externalSink !== externalSink) {
@@ -83,13 +83,13 @@ object CarAudioCapture {
                 RustCoreBridge.nativeResetNavigationAudio()
             }
             startCallMonitorLocked(it)
-            MusicBridge.onCarAudioReady()
+            if (externalSink == null) MusicBridge.onCarAudioReady()
             return
         }
         startLocked(context.applicationContext, recovery.preferSplit(externalSink == null), externalSink)
     }
 
-    private fun startLocked(context: Context, preferSplit: Boolean, externalSink: ((ShortArray, Int, Int) -> Unit)? = null) {
+    private fun startLocked(context: Context, preferSplit: Boolean, externalSink: ((ShortArray, Int, Int, Long) -> Unit)? = null) {
         val owner = Binder()
         val uid = if (preferSplit) runCatching {
             context.packageManager.getApplicationInfo("com.autonavi.minimap", 0).uid
@@ -155,7 +155,7 @@ object CarAudioCapture {
         startCallMonitorLocked(current)
         HyperCarRepo.log(if (split) "CARUI-AUDIO: split active media=exclude-map-uid navigation=map-uid; PCM48k stereo, disjoint policy sinks"
             else "CARUI-AUDIO: legacy system mix active PCM48k stereo; navigation included once in MEDIA")
-        MusicBridge.onCarAudioReady()
+        if (externalSink == null) MusicBridge.onCarAudioReady()
     }
 
     private fun startCallMonitorLocked(current: Pump) {
@@ -246,6 +246,8 @@ object CarAudioCapture {
                 val bytes = ByteArray(3840)
                 while (current.live.get()) {
                     val before = if (scopedMedia) HyperCarRepo.currentProjectionAudioDiagnosticScope() else null
+                    // Bound an in-flight read even on devices without AudioRecord timestamps.
+                    val readStarted = if (current.externalSink != null) System.nanoTime() else 0L
                     val timed = lane == 0 && current.timedMedia
                     val length = if (timed) input.readInt() else bytes.size
                     check(length in 4..bytes.size && length % 4 == 0) { "invalid capture block size=$length" }
@@ -277,7 +279,8 @@ object CarAudioCapture {
                     val hasSignal = blockNonzero > 0
                     synchronized(this) {
                         if (pump !== current || !current.live.get()) return
-                        if (current.externalSink != null) current.externalSink.invoke(pcm, 48000, 2)
+                        if (current.externalSink != null) current.externalSink.invoke(pcm, 48000, 2,
+                            if (captureNanos > 0L) captureNanos else readStarted)
                         else if (lane == 1) current.navigation?.accept(pcm, SystemClock.elapsedRealtime())
                         else {
                             current.mediaFrames = (current.mediaFrames + pcm.size / 2).coerceAtMost(48_000)

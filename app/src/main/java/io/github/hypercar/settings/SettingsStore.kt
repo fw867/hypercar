@@ -440,7 +440,10 @@ object SettingsStore {
         set(v) = p().edit().putInt(KEY_FPS, v.coerceIn(20, 60)).apply()
 
     internal var projectionTarget: ProjectionTarget
-        get() = if (p().getString("projection_target", null) == "yadea") ProjectionTarget.Yadea else ProjectionTarget.CarPlay
+        get() {
+            val key = p().getString("projection_target", null)
+            return ProjectionTarget.entries.firstOrNull { it.key == key } ?: ProjectionTarget.CarPlay
+        }
         set(value) = p().edit().putString("projection_target", value.key).apply()
 
     internal val yadea = YadeaSettings(::p)

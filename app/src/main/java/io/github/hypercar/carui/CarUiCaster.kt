@@ -68,8 +68,8 @@ object CarUiCaster {
     private var cpuLock: PowerManager.WakeLock? = null
     @Volatile private var independentFrameSink: ((ByteArray, Long, Int) -> Unit)? = null
     @Volatile private var independentPageChanged: (() -> Unit)? = null
-    private val yadeaTouchGesture = CarTouchGesture()
-    @Volatile private var independentAudioSink: ((ShortArray, Int, Int) -> Unit)? = null
+    private val independentTouchGesture = CarTouchGesture()
+    @Volatile private var independentAudioSink: ((ShortArray, Int, Int, Long) -> Unit)? = null
 
     @Volatile
     var running: Boolean = false
@@ -78,7 +78,7 @@ object CarUiCaster {
         private set
 
     val currentDisplayId: Int get() = displayId
-    internal val isYadeaSource: Boolean get() = independentFrameSink != null
+    internal val usesIndependentOutput: Boolean get() = independentFrameSink != null
 
     private val lifecycle = SessionResourceLifecycle()
     private enum class RecoveryResult { SKIPPED, FAILED, REBUILT }
@@ -98,6 +98,40 @@ object CarUiCaster {
         } ?: "会话已停止，取消界面启动"
     }
 
+    @Volatile private var browserOwner: Any? = null
+    internal val browserMusicActive get() = browserOwner != null && running
+
+    internal suspend fun startBrowser(
+        owner: Any, context: Context, onVideo: (ByteArray, Long, Int) -> Unit,
+        onAudio: (ShortArray, Int, Int, Long) -> Unit, onPageChanged: () -> Unit, current: () -> Boolean,
+    ) {
+        val ticket = lifecycle.ticket()
+        lifecycle.start(ticket, current, { stopLocked() }) {
+            check(!running && !usesIndependentOutput)
+            browserOwner = owner
+            independentFrameSink = onVideo
+            independentAudioSink = onAudio
+            independentPageChanged = onPageChanged
+            startLocked(context.applicationContext, ticket, 0) { lifecycle.isCurrent(ticket) && current() }
+        }
+        check(current() && browserOwner === owner && running)
+    }
+
+    internal suspend fun stopBrowser(owner: Any) {
+        if (browserOwner !== owner) return
+        val retired = lifecycle.retire()
+        try {
+            // Suspend projection only. Releasing MapPreview here would force-stop navigation.
+            lifecycle.stop(retired) { stopLocked() }
+        } finally {
+            independentFrameSink = null
+            independentPageChanged = null
+            independentAudioSink = null
+            browserOwner = null
+            main.post { independentTouchGesture.cancelIfRetired() }
+        }
+    }
+
     suspend fun startForYadea(
         context: Context,
         onVideo: (ByteArray, Long, Int) -> Unit,
@@ -106,7 +140,7 @@ object CarUiCaster {
     ): String {
         independentPageChanged = onPageChanged
         independentFrameSink = onVideo
-        independentAudioSink = onAudio
+        independentAudioSink = { pcm, rate, channels, _ -> onAudio(pcm, rate, channels) }
         val result = start(context) { io.github.hypercar.session.HyperCarRepo.yadeaSourceOwned }
         if (!running) {
             independentFrameSink = null
@@ -125,16 +159,17 @@ object CarUiCaster {
         independentFrameSink = null
         independentAudioSink = null
         independentPageChanged = null
-        main.post { yadeaTouchGesture.cancelIfRetired() }
+        main.post { independentTouchGesture.cancelIfRetired() }
     }
 
-    internal fun yadeaVideoPageChanged() {
+    internal fun independentVideoPageChanged() {
         independentPageChanged?.invoke()
     }
 
-    internal fun offerYadeaVideo(data: ByteArray, ptsUs: Long, codec: io.github.hypercar.settings.VideoCodec) {
-        independentFrameSink?.invoke(data, ptsUs, codec.wireId)
-    }
+    internal fun independentOutput(): ((ByteArray, Long, io.github.hypercar.settings.VideoCodec) -> Unit)? =
+        independentFrameSink?.let { sink ->
+            { data, pts, codec -> if (sink === independentFrameSink) sink(data, pts, codec.wireId) }
+        }
 
     internal fun yadeaCanvasSize(): Pair<Int, Int> = width to height
 
@@ -546,10 +581,13 @@ object CarUiCaster {
         if (!current()) return "会话已停止，取消界面启动"
         val engineToken = if (independentFrameSink == null) RustCoreBridge.nativeVoiceKeyToken() else 0L
         if (!current() || (independentFrameSink == null && engineToken == 0L)) return "会话已停止，取消界面启动"
-        val desiredCodec = SettingsStore.preferredVideoCodec
+        val browser = browserOwner != null
+        val desiredCodec = if (browser) io.github.hypercar.settings.VideoCodec.H264 else SettingsStore.preferredVideoCodec
         val configuredFps = SettingsStore.videoFps
-        val requested = SettingsStore.encodingPlan
-        val limited = SettingsStore.receiverMaxFps != null
+        val requested = if (browser) io.github.hypercar.settings.VideoEncodingPlan.fit(
+            1280, 720, SettingsStore.videoFps.coerceIn(1, 30)
+        ) else SettingsStore.encodingPlan
+        val limited = browser || SettingsStore.receiverMaxFps != null
         if (running && (caster?.preferredCodec != desiredCodec || videoEncoding?.requested != requested ||
                 caster?.receiverRateLimited != limited)) {
             HyperCarRepo.log("CARUI: rebuilding home/map encoders codec=$desiredCodec target=${requested.width}x${requested.height}@${requested.fps}")
@@ -584,7 +622,7 @@ object CarUiCaster {
             if (!current()) return "会话已停止，取消编码启动"
             val next = SpikeCaster(width = candidate.width, height = candidate.height, fps = candidate.fps,
                 bitrate = candidate.bitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
-                independentOutput = if (isYadeaSource) ::offerYadeaVideo else null,
+                independentOutput = independentOutput(),
                 encoderMode = mode, engineToken = engineToken, projectionTimestamps = true)
             try {
                 encoder = if (support == null) next.startEncoder() else next.startHardwareEncoder(codec, support)
@@ -725,8 +763,11 @@ object CarUiCaster {
     private fun homeId(result: String): Int =
         result.takeIf { it.startsWith("OK id=") }?.removePrefix("OK id=")?.substringBefore(' ')?.toIntOrNull() ?: -1
 
-    fun requestKeyFrame() {
+    fun requestKeyFrame() = requestKeyFrame { true }
+
+    internal fun requestKeyFrame(current: () -> Boolean) {
         main.post {
+            if (!current()) return@post
             if (MapController.mapActive) MapController.requestKeyFrame()
             else {
                 caster?.requestSyncFrame()
@@ -816,15 +857,19 @@ object CarUiCaster {
     }
 
     internal fun dispatchYadeaTouch(action: Int, x: Int, y: Int, sessionCurrent: () -> Boolean): Boolean {
-        val sink = independentFrameSink ?: return false
         val frame = CarTouchFrame.fromNative(action, intArrayOf(0, x, y)) ?: return false
+        return dispatchIndependentTouch(frame, sessionCurrent)
+    }
+
+    internal fun dispatchIndependentTouch(frame: CarTouchFrame, sessionCurrent: () -> Boolean): Boolean {
+        val sink = independentFrameSink ?: return false
         val ticket = lifecycle.ticket()
         val page = MapController.touchPageStamp()
         val grant = CarTouchGesture.Grant(ticket, 0, page)
         fun current() = independentFrameSink === sink && lifecycle.isCurrent(ticket) &&
             !MapController.switchingVideoSource && sessionCurrent()
         fun dispatch() {
-            yadeaTouchGesture.dispatch(frame, grant, current() && MapController.touchPageStamp() == page) {
+            independentTouchGesture.dispatch(frame, grant, current() && MapController.touchPageStamp() == page) {
                 targetForDown(page, ::current, ::current)
             }
         }
@@ -869,9 +914,9 @@ object CarUiCaster {
 
     internal fun cancelRetiredHomeTouches() {
         touchListener?.cancelRetiredGesture()
-        if (isYadeaSource) {
-            if (Looper.myLooper() == Looper.getMainLooper()) yadeaTouchGesture.cancelIfRetired()
-            else main.post { yadeaTouchGesture.cancelIfRetired() }
+        if (usesIndependentOutput) {
+            if (Looper.myLooper() == Looper.getMainLooper()) independentTouchGesture.cancelIfRetired()
+            else main.post { independentTouchGesture.cancelIfRetired() }
         }
         MapPreview.cancelRetiredCardGesture()
     }

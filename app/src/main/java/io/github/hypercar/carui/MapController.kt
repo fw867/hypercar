@@ -437,7 +437,7 @@ object MapController {
 
         val plan = CarUiCaster.plan
         val c = SpikeCaster(width = W, height = H, fps = plan.fps, bitrate = plan.bitrate, tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
-            independentOutput = if (CarUiCaster.isYadeaSource) CarUiCaster::offerYadeaVideo else null,
+            independentOutput = CarUiCaster.independentOutput(),
             encoderMode = home.encoderMode, engineToken = home.videoEngineToken, projectionTimestamps = true)
         mapCaster = c
         val trace = home.firstFrameTrace?.fullscreen()
@@ -487,7 +487,7 @@ object MapController {
             if (provider == MapProvider.AMAP) imeDiagnostics = MapImeDiagnostics(id)
             home.setPushing(false)
             home.setSuspended(true)
-            CarUiCaster.yadeaVideoPageChanged()
+            CarUiCaster.independentVideoPageChanged()
             c.reportVideoSize()
             c.setPushing(true)
             overlay.startPerformanceSampling()
@@ -546,7 +546,7 @@ object MapController {
         mapDisplayId = -1
         mapOverlay?.stopPerformanceSampling()
         mapCaster?.setPushing(false)
-        if (mapActive) CarUiCaster.yadeaVideoPageChanged()
+        if (mapActive) CarUiCaster.independentVideoPageChanged()
         // Publish the home touch canvas before releasing the home encoder.
         homeCaster?.reportVideoSize()
         homeCaster?.setSuspended(false)
@@ -828,7 +828,7 @@ object MapController {
     }
 
     private fun receiverBlocksMap(): Boolean =
-        !CarUiCaster.isYadeaSource && CarReceiverUi.state.value.limits.blockMapApp
+        !CarUiCaster.usesIndependentOutput && CarReceiverUi.state.value.limits.blockMapApp
 
     private fun inject(displayId: Int, action: Int, x: Int, y: Int, downTimeMs: Long,
                        frame: CarTouchFrame? = null, admission: IMapCardTouchAdmission) {

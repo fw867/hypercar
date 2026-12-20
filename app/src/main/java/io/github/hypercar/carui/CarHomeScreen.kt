@@ -514,7 +514,7 @@ private fun CarHomeContent(
                     }
                 } else {
                     HomeSplitRow(Modifier.weight(1f), safe.width, drivingArrangement.mapOnRight,
-                        map = { MapCard(it, limits.blockMapApp) },
+                        map = { modifier, interactive -> MapCard(modifier, limits.blockMapApp, interactive) },
                         music = { modifier ->
                             MusicCard(music, musicCardApps, displayedPackage, musicLabel, musicIcon,
                                 modifier, musicPicker, ::openMusicPicker,
@@ -735,7 +735,7 @@ private fun DockButton(
 }
 
 @Composable
-private fun MapCard(modifier: Modifier, limited: Boolean) {
+private fun MapCard(modifier: Modifier, limited: Boolean, interactive: Boolean = true) {
     val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
     val status by MapPreview.status.collectAsStateWithLifecycle()
     val cardRetry by MapPreview.cardRetry.collectAsStateWithLifecycle()
@@ -750,7 +750,7 @@ private fun MapCard(modifier: Modifier, limited: Boolean) {
     }
     Box(modifier.carGlassFrame(22.dp).background(Color(0xFF1B2637))) {
         // Keep the SurfaceTexture attached so a new map frame can be observed after unlock.
-        MapPreviewView(Modifier.fillMaxSize(), interactive = !limited && !pausedForLock && cardRetry == null)
+        MapPreviewView(Modifier.fillMaxSize(), interactive = interactive && !limited && !pausedForLock && cardRetry == null)
         if (pausedForLock) {
             Box(Modifier.fillMaxSize().background(Color(0xFF1B2637)))
         } else if (receiver.effectiveMapNight == true) {

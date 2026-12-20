@@ -1,0 +1,19 @@
+<resources>
+    <string name="browser_title">Browser projection</string>
+    <string name="browser_model">Local network · Connect with a PIN</string>
+    <string name="browser_starting">Starting browser projection</string>
+    <string name="browser_waiting">Waiting for browser</string>
+    <string name="browser_notification">Use a trusted local network and stop the service when done.</string>
+    <string name="browser_failed">Check the network, port availability and Shizuku permission, then try again.</string>
+    <string name="browser_permission">Start Shizuku and grant HyperCar permission first.</string>
+    <string name="browser_leave">Return to CarPlay</string>
+    <string name="browser_begin">Start projection</string>
+    <string name="browser_stop">Stop projection</string>
+    <string name="browser_intro">Use the dashboard, maps, audio and touch controls in a browser on the same local network. Switching pauses CarPlay standby. Start manually from Home.</string>
+    <string name="browser_help">Connect the receiver to your hotspot or the same trusted Wi-Fi. Only share the PIN with a trusted device. It can hear projected audio and control the dashboard.</string>
+    <string name="browser_refresh">Refresh networks</string>
+    <string name="browser_network">No local IPv4 address found</string>
+    <string name="browser_verify">Open the address above. Verify the SHA-256 fingerprint of this session’s self-signed certificate before entering the PIN.</string>
+    <string name="browser_timeout">Stops after 5 minutes without a connection or 30 seconds after disconnect.</string>
+    <string name="browser_live">Browser connected</string>
+</resources>

@@ -1039,6 +1039,18 @@ object HyperCarRepo {
     // ---------------------------------------------------------------- 对 UI
 
     val hasCurrentSession: Boolean get() = sessionLive.get() || connecting || streaming
+    // Keep ownership through the last encoder/audio cleanup, including service destruction.
+    private val browserOwner = java.util.concurrent.atomic.AtomicReference<Any?>()
+    internal suspend fun claimBrowserSource(owner: Any): Boolean = autoConnectChanges.withLock {
+        SettingsStore.projectionTarget == ProjectionTarget.Browser && !hasCurrentSession &&
+            _snapshots.value.link !is LinkState.Stopping && !yadeaSourceOwned &&
+            !YadeaProjectionService.sessionState.value.active && browserOwner.compareAndSet(null, owner)
+    }
+
+    internal fun releaseBrowserSource(owner: Any) {
+        browserOwner.compareAndSet(owner, null)
+    }
+
     private val yadeaOwner = java.util.concurrent.atomic.AtomicLong()
     internal val yadeaSourceOwned: Boolean get() = yadeaOwner.get() != 0L
     private val yadeaScanHandoff = YadeaScanHandoff(YadeaP2p::closeAndAwait)
@@ -1064,19 +1076,19 @@ object HyperCarRepo {
         val app = context.applicationContext
         scope.launch {
             val changed = autoConnectChanges.withLock {
-                if (hasCurrentSession || yadeaOwner.get() != 0L || _snapshots.value.link is LinkState.Stopping ||
+                if (browserOwner.get() != null || hasCurrentSession || yadeaOwner.get() != 0L || _snapshots.value.link is LinkState.Stopping ||
                     YadeaProjectionService.sessionState.value.active || SettingsStore.projectionTarget == target) {
                     return@withLock false
                 }
-                if (target == ProjectionTarget.CarPlay && !yadeaScanHandoff.closeCurrent())
-                    log("YADEA: 扫描清理未在期限内确认，恢复 CarPlay 待机")
+                if (SettingsStore.projectionTarget == ProjectionTarget.Yadea && !yadeaScanHandoff.closeCurrent())
+                    log("YADEA: 切换投屏目标时扫描清理未在期限内确认")
                 synchronized(targetCarChanges) {
                     projectionTargetEpoch.advance()
                     _snapshots.update { it.copy(receiverPairingRecovery = null) }
                     cachedHotspotAcl.disconnected()
                     SettingsStore.projectionTarget = target
                 }
-                if (target == ProjectionTarget.Yadea) stopStandbyListening(standbyReady = false)
+                if (target != ProjectionTarget.CarPlay) stopStandbyListening(standbyReady = false)
                 else if (SettingsStore.headUnitProfileId == HeadUnitProfiles.BMW_ID85.id)
                     reconnectBudget.grantWifiWakeAfterProjectionSwitch()
                 true
@@ -1723,7 +1735,7 @@ object HyperCarRepo {
     internal suspend fun selectHeadUnitProfile(context: Context, profileId: String, expectedTargetMac: String?, keepTarget: Boolean): String? =
         autoConnectChanges.withLock {
             synchronized(targetCarChanges) {
-                if (hasCurrentSession || yadeaOwner.get() != 0L || YadeaProjectionService.sessionState.value.active)
+                if (browserOwner.get() != null || hasCurrentSession || yadeaOwner.get() != 0L || YadeaProjectionService.sessionState.value.active)
                     return@synchronized context.getString(R.string.profile_disconnect_first)
                 val selection = HeadUnitProfiles.catalog().select(profileId)
                 selection.blockReason(context)?.let { return@synchronized it }
@@ -2046,7 +2058,7 @@ object HyperCarRepo {
                 !ShizukuTools.isReady) ShizukuTools.awaitWakeGrant()
             autoConnectChanges.lock()
             try {
-                if (SettingsStore.projectionTarget == ProjectionTarget.Yadea) {
+                if (SettingsStore.projectionTarget != ProjectionTarget.CarPlay) {
                     stopStandbyListening(standbyReady = false)
                     return@launch
                 }

@@ -7,6 +7,76 @@ import org.junit.Test
 class HomeSplitTest {
     private val split = HomeSplit(1000, 1200, 1f)
 
+    @Test fun lateTextureCleanupAndQueuedResizeCannotRetireResetOutput() {
+        val instrument = InstrumentMapSource()
+        val cards = MapCardTargets<Any>(instrument)
+        val first = checkNotNull(cards.show(Any(), 700, 400, resize = false))
+        assertTrue(cards.install(first))
+        instrument.bind(44, 700, 400, MapPresentation.CARD, true) { cards.visible === first }
+        val old = checkNotNull(instrument.current)
+        val drag = checkNotNull(cards.show(Any(), 420, 400, resize = false))
+        assertNull(instrument.current)
+        assertEquals(0L, instrument.tryAcquire(old))
+        val reset = checkNotNull(cards.show(Any(), 700, 400, resize = false))
+        assertFalse(cards.install(drag))
+        assertTrue(cards.install(reset))
+        instrument.bind(44, 700, 400, MapPresentation.CARD, true) { cards.visible === reset }
+        val current = checkNotNull(instrument.current)
+        for (retired in listOf(drag, first)) {
+            cards.hide(retired.texture)
+            assertFalse(cards.retire(retired.texture))
+            assertNull(cards.show(retired.texture, 345, 400, resize = true))
+            assertNull(cards.frameTarget(retired.texture))
+            assertSame(reset, cards.routed)
+            assertSame(reset, cards.visible)
+            assertSame(current, instrument.current)
+        }
+        val stamp = instrument.tryAcquire(current)
+        assertNotEquals(0L, stamp)
+        instrument.release(stamp)
+    }
+
+    @Test fun onlyTheFirstFrameAtTheCommittedSizeEnablesTouch() {
+        val instrument = InstrumentMapSource()
+        val cards = MapCardTargets<Any>(instrument)
+        val texture = Any()
+        val old = checkNotNull(cards.show(texture, 700, 400, resize = false))
+        assertTrue(cards.install(old))
+        old.lastFrameAtMs = 20
+        assertTrue(cards.readyForTouch(texture, 700, 400))
+        instrument.bind(44, 700, 400, MapPresentation.CARD, true) { true }
+        val initial = instrument.current
+        assertNull(cards.show(texture, 700, 400, resize = true))
+        assertSame(initial, instrument.current)
+        val resized = checkNotNull(cards.show(texture, 550, 400, resize = true))
+        assertNull(cards.frameTarget(texture))
+        assertFalse(cards.readyForTouch(texture, 700, 400))
+        assertTrue(cards.install(resized))
+        assertFalse(cards.readyForTouch(texture, 550, 400))
+        checkNotNull(cards.frameTarget(texture)).lastFrameAtMs = 25
+        assertFalse(cards.readyForTouch(texture, 700, 400))
+        assertTrue(cards.readyForTouch(texture, 550, 400))
+        cards.hide(texture)
+        assertFalse(cards.readyForTouch(texture, 550, 400))
+        assertTrue(cards.retire(texture))
+        assertFalse(cards.retire(texture))
+    }
+
+    @Test fun oldCardRetirementBeforeInstallKeepsPendingTargetAndFullscreenMap() {
+        val instrument = InstrumentMapSource()
+        val cards = MapCardTargets<Any>(instrument)
+        val old = checkNotNull(cards.show(Any(), 500, 400, resize = false))
+        assertTrue(cards.install(old))
+        instrument.bind(44, 1920, 720, MapPresentation.FULLSCREEN, true) { false }
+        val full = checkNotNull(instrument.current)
+        cards.hide(old.texture)
+        val pending = checkNotNull(cards.show(Any(), 700, 400, resize = false))
+        assertTrue(cards.retire(old.texture))
+        assertSame(pending, cards.visible)
+        assertTrue(cards.install(pending))
+        assertSame(full, instrument.current)
+    }
+
     @Test fun defaultUsesSafeWidthButSavedRatioUsesCardSpace() {
         assertEquals(300, split.musicWidth(null))
         assertEquals(500, split.musicWidth(.5f))

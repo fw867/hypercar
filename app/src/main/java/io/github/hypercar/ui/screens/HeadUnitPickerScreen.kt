@@ -43,6 +43,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.R
+import io.github.hypercar.headunit.HeadUnitCategory
 import io.github.hypercar.headunit.HeadUnitPicker
 import io.github.hypercar.headunit.ElectricVehicleProfile
 import io.github.hypercar.headunit.HeadUnitProfile
@@ -93,6 +94,9 @@ internal fun HeadUnitPickerScreen(
     val searching = query.isNotBlank()
     val electricVehicles = if (searching) remember(query, searchLanguages) { HeadUnitPicker.electricVehicles(query, searchLanguages) }
         else group?.electricVehicles.orEmpty()
+    val showBrowser = searching && remember(query, searchLanguages) {
+        HeadUnitPicker.browserMatches(query, searchLanguages)
+    }
     val candidates = when {
         searching -> remember(catalog, query, searchLanguages) { HeadUnitPicker.search(catalog.profiles, query, searchLanguages) }
         group != null -> group.profiles
@@ -191,7 +195,7 @@ internal fun HeadUnitPickerScreen(
                 }
                 if (searching || group != null) {
                     item("heading") { SectionLabel(if (searching) stringResource(R.string.profile_results) else group?.displayLabel(language).orEmpty()) }
-                    if (candidates.isEmpty() && electricVehicles.isEmpty()) {
+                    if (candidates.isEmpty() && electricVehicles.isEmpty() && !showBrowser) {
                         item("empty") {
                             Text(stringResource(R.string.profile_no_matches), color = TextSecondary, modifier = Modifier.padding(8.dp))
                         }
@@ -205,6 +209,9 @@ internal fun HeadUnitPickerScreen(
                             selected = target == ProjectionTarget.CarPlay && profile.id == selectedId,
                             enabled = !connected, notes = text.notes) { choose(profile) }
                     }
+                    if (showBrowser) item("target:browser") {
+                        BrowserPickerRow(target, connected, onClose)
+                    }
                     items(electricVehicles, key = { "electric:${it.id}" }) { profile ->
                         val label = language.text(profile.label)
                         PickerRow(label, language.text(profile.model), profile.id, label,
@@ -214,7 +221,9 @@ internal fun HeadUnitPickerScreen(
                     item("heading") { SectionLabel(stringResource(R.string.profile_browse)) }
                     items(groups, key = { it.id }) { entry ->
                         val badge = entry.profiles.firstOrNull()
-                        if (badge == null) {
+                        if (entry.id == HeadUnitPicker.BROWSER_BADGE) {
+                            BrowserPickerRow(target, connected, onClose)
+                        } else if (badge == null) {
                             val label = entry.displayLabel(language)
                             PickerRow(label, entry.electricVehicles.joinToString(" · ") { language.text(it.label) },
                                 entry.id, label, selected = entry.electricVehicles.any { it.target == target }) {
@@ -223,7 +232,8 @@ internal fun HeadUnitPickerScreen(
                         } else {
                             val detail = entry.profiles.take(3).joinToString(" · ") {
                                 val text = it.displayText(language)
-                                text.platformName.ifBlank { text.model }
+                                if (entry.id == HeadUnitCategory.RECEIVER.key) text.label
+                                else text.platformName.ifBlank { text.model }
                             }
                             PickerRow(entry.displayLabel(language), detail, badge.badgeKey, badge.displayText(language).label,
                                 selected = target == ProjectionTarget.CarPlay &&
@@ -284,6 +294,19 @@ internal fun HeadUnitPickerScreen(
                 }) { Text(stringResource(R.string.profile_select)) }
             },
         )
+    }
+}
+
+@Composable
+private fun BrowserPickerRow(target: ProjectionTarget, connected: Boolean, onClose: () -> Unit) {
+    val context = LocalContext.current
+    val title = stringResource(R.string.browser_title)
+    PickerRow(title, stringResource(R.string.browser_model), HeadUnitPicker.BROWSER_BADGE,
+        title, selected = target == ProjectionTarget.Browser, enabled = !connected) {
+        if (target != ProjectionTarget.Browser) {
+            HyperCarRepo.setProjectionTarget(context, ProjectionTarget.Browser)
+        }
+        onClose()
     }
 }
 
