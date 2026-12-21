@@ -108,6 +108,36 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
             MusicCardModePicker(textColor = CarInk, mutedColor = CarMuted, accentColor = CarAccent)
         }
         Spacer(Modifier.height(14.dp))
+        SettingsGroup(carString(R.string.car_driving_restrictions)) {
+            var confirmDrivingOff by remember { mutableStateOf(false) }
+            SettingSwitch(
+                title = carString(R.string.car_driving_restrictions),
+                subtitle = carString(R.string.car_driving_restrictions_hint),
+                checked = CarUiSettings.drivingRestrictions,
+                onCheckedChange = { checked ->
+                    if (checked) CarUiSettings.updateDrivingRestrictions(true) else confirmDrivingOff = true
+                },
+            )
+            if (confirmDrivingOff) {
+                AlertDialog(
+                    onDismissRequest = { confirmDrivingOff = false },
+                    title = { Text(carString(R.string.phone_driving_restrictions_confirm_title)) },
+                    text = { Text(carString(R.string.phone_driving_restrictions_confirm_body)) },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            CarUiSettings.updateDrivingRestrictions(false)
+                            confirmDrivingOff = false
+                        }) { Text(carString(R.string.phone_driving_restrictions_confirm_off)) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmDrivingOff = false }) {
+                            Text(carString(R.string.phone_driving_restrictions_keep))
+                        }
+                    },
+                )
+            }
+        }
+        Spacer(Modifier.height(14.dp))
         SettingsGroup(carString(R.string.car_music)) {
             if (musicListsAllowed) MusicDefaultRow(
                 installed = installed,

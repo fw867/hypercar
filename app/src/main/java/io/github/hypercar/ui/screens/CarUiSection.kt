@@ -82,6 +82,35 @@ internal fun CarUiSection() {
             MusicCardModePicker(textColor = TextPrimary, mutedColor = TextSecondary, accentColor = TextPrimary)
         }
 
+        GlassPanel(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
+            var confirmDrivingOff by remember { mutableStateOf(false) }
+            SwitchRow(
+                title = stringResource(R.string.car_driving_restrictions),
+                subtitle = stringResource(R.string.car_driving_restrictions_hint),
+                checked = CarUiSettings.drivingRestrictions,
+                onCheckedChange = { checked ->
+                    if (checked) CarUiSettings.updateDrivingRestrictions(true) else confirmDrivingOff = true
+                },
+            )
+            if (confirmDrivingOff) {
+                AlertDialog(
+                    onDismissRequest = { confirmDrivingOff = false },
+                    title = { Text(stringResource(R.string.phone_driving_restrictions_confirm_title)) },
+                    text = { Text(stringResource(R.string.phone_driving_restrictions_confirm_body)) },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            CarUiSettings.updateDrivingRestrictions(false)
+                            confirmDrivingOff = false
+                        }) { Text(stringResource(R.string.phone_driving_restrictions_confirm_off)) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmDrivingOff = false }) {
+                            Text(stringResource(R.string.phone_driving_restrictions_keep))
+                        }
+                    },
+                )
+            }
+        }
     }
 
 }

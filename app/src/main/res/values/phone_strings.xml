@@ -531,5 +531,9 @@
     <string name="phone_voice_test_connection">Test connection</string>
     <string name="phone_voice_testing">Testing…</string>
     <string name="phone_car_ui">Car UI</string>
-    <string name="phone_car_ui_summary">Default map and music, music card</string>
+    <string name="phone_car_ui_summary">Default map and music, music card and driving restrictions</string>
+    <string name="phone_driving_restrictions_confirm_title">Turn off driving restrictions?</string>
+    <string name="phone_driving_restrictions_confirm_body">When off, restrictions pushed by the head unit (hiding app lists while driving) are ignored and all entries are available.</string>
+    <string name="phone_driving_restrictions_confirm_off">Turn off</string>
+    <string name="phone_driving_restrictions_keep">Keep on</string>
 </resources>

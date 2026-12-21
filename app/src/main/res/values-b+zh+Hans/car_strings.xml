@@ -95,6 +95,8 @@
     <string name="car_amap_auto">高德车机版</string>
     <string name="car_baidu_maps">百度地图</string>
     <string name="car_music_card_mode">音乐卡内容</string>
+    <string name="car_driving_restrictions">行驶中限制</string>
+    <string name="car_driving_restrictions_hint">开启时尊重车机下发的行驶限制（隐藏「更多应用」等入口）；关闭后全部入口可用。</string>
     <string name="car_google_maps">Google 地图</string>
     <string name="car_answer">接听</string>
     <string name="car_end_call">挂断</string>

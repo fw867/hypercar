@@ -531,5 +531,9 @@
     <string name="phone_voice_test_connection">测试连接</string>
     <string name="phone_voice_testing">测试中…</string>
     <string name="phone_car_ui">车机界面</string>
-    <string name="phone_car_ui_summary">默认导航/音乐、音乐卡</string>
+    <string name="phone_car_ui_summary">默认导航/音乐、音乐卡与行驶中限制</string>
+    <string name="phone_driving_restrictions_confirm_title">关闭「行驶中限制」？</string>
+    <string name="phone_driving_restrictions_confirm_body">关闭后，车机下发的行驶限制（行驶中隐藏应用列表等）会被忽略，全部入口可用。</string>
+    <string name="phone_driving_restrictions_confirm_off">确认关闭</string>
+    <string name="phone_driving_restrictions_keep">保持开启</string>
 </resources>

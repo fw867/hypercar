@@ -122,7 +122,12 @@ internal open class ReceiverUiStore {
                         if (name in limitedElements) add(name)
                     }
                 } else emptySet()
-                old.copy(limits = UiLimits(enabled, elements))
+                // 行驶中限制是开关（默认开）：关掉后忽略车机下发的 limitedUI，全部入口可用。
+                if (!CarUiSettings.drivingRestrictions) {
+                    old.copy(limits = UiLimits())
+                } else {
+                    old.copy(limits = UiLimits(enabled, elements))
+                }
             }
             "requestUI" -> {
                 if (old.screenOwned == false) return

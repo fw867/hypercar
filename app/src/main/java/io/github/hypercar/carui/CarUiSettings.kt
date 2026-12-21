@@ -43,6 +43,9 @@ object CarUiSettings {
     /** 投屏模式下指定的包名；空 = 跟随当前/默认音乐 App。 */
     var musicCardProjectionPackage: String by mutableStateOf("")
         private set
+    /** 行驶中隐藏「更多应用」等入口（= 尊重车机下发的 limitedUI），默认开。 */
+    var drivingRestrictions: Boolean by mutableStateOf(true)
+        private set
     fun init(context: Context) {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -64,6 +67,7 @@ object CarUiSettings {
             MusicCardMode.valueOf(p.getString("music_card_mode", MusicCardMode.PROJECTION.name)!!)
         }.getOrDefault(MusicCardMode.PROJECTION)
         musicCardProjectionPackage = p.getString("music_card_projection_package", "").orEmpty()
+        drivingRestrictions = p.getBoolean("driving_restrictions", true)
     }
 
     internal var homeMusicRatio by mutableStateOf<Float?>(null)
@@ -141,6 +145,12 @@ object CarUiSettings {
     fun updateMusicCardProjectionPackage(packageName: String) {
         musicCardProjectionPackage = packageName
         prefs?.edit()?.putString("music_card_projection_package", packageName)?.apply()
+    }
+
+    /** 行驶中是否隐藏「更多应用」等入口；关闭前 UI 必须二次确认。 */
+    fun updateDrivingRestrictions(value: Boolean) {
+        drivingRestrictions = value
+        prefs?.edit()?.putBoolean("driving_restrictions", value)?.apply()
     }
 
 }
