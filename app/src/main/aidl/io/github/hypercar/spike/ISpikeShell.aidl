@@ -75,7 +75,7 @@ interface ISpikeShell {
                                int areaWidth, int areaHeight, boolean fillBackground, int cropLeft, in SharedMemory pixels);
 
     ParcelFileDescriptor openCallAudio(IBinder owner, long token, long offer, String callId, int rate, ICallAudioRoute route);
-    void closeCallAudio(long token);
+    void closeCallAudio(long token, long offer);
     /** Lease, retry key, first diagnostic sequence, then sanitized diagnostics after the given cursor. */
     String[] pollCallAudioIdentity(boolean verify, long publishedThrough);
     String callAudioStatus();

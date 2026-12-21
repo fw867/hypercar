@@ -9,6 +9,11 @@ const MAX_PASSTHROUGH_INSET_PX: i32 = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
 impl Rect {
+    fn insets_in(self, outer: Rect) -> [i32; 4] {
+        [self.x - outer.x, self.y - outer.y,
+            outer.x + outer.w - self.x - self.w, outer.y + outer.h - self.y - self.h]
+    }
+
     fn intersect(self, other: Self) -> Option<Self> {
         let x = self.x.max(other.x); let y = self.y.max(other.y);
         let right = (self.x + self.w).min(other.x + other.w);
@@ -31,6 +36,7 @@ impl Rect {
 pub(crate) struct ViewportProjection {
     pub canvas: (u32, u32),
     pub view: Rect,
+    pub fit_only: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -58,7 +64,7 @@ impl ViewportProjection {
         let y = near(self.view.y, canvas.1, height);
         let w = far(self.view.x + self.view.w, canvas.0, width) - x;
         let h = far(self.view.y + self.view.h, canvas.1, height) - y;
-        (w > 0 && h > 0).then_some(Self { canvas, view: Rect { x, y, w, h } })
+        (w > 0 && h > 0).then_some(Self { canvas, view: Rect { x, y, w, h }, ..self })
     }
 
     pub fn content(self, source: (u32, u32)) -> Rect {
@@ -133,6 +139,41 @@ fn declared_rect(raw: Option<&Value>) -> String {
         None => "undeclared".into(),
         Some(area) => Rect::read(area).map_or_else(|| "invalid".into(), |r|
             format!("{},{},{}x{}", r.x, r.y, r.w, r.h)),
+    }
+}
+
+/// Report the receiver's declarations once per /info, independently of screen selection.
+pub(crate) fn log_displays(info: &Value, selected: Option<&Value>, stage: &str, mut log: impl FnMut(&str)) {
+    use crate::airplay::{display_kind, display_max_fps, display_uuid, read_display_size};
+    let entries = info.get("displays").and_then(Value::as_array);
+    let prefix = format!("DISPLAY-INFO: engine={} stage={stage}", engine_generation());
+    let Some(entries) = entries.filter(|entries| !entries.is_empty()) else {
+        log(&format!("{prefix} displays=none"));
+        return;
+    };
+    for (index, display) in entries.iter().enumerate() {
+        let main = selected.is_some_and(|entry| std::ptr::eq(entry, display));
+        if index >= 32 && !main { continue; }
+        let physical = |keys: &[&str]| {
+            let value = keys.iter().find_map(|key| display.get(key));
+            let number = match value {
+                Some(Value::Int(n)) => Some(*n as f64),
+                Some(Value::Real(n)) => Some(*n),
+                Some(Value::String(s)) if s.len() <= 24 => s.trim().parse::<f64>().ok(),
+                _ => None,
+            };
+            number.filter(|n| (0.0..=100_000.0).contains(n))
+                .map_or_else(|| "?".into(), |n| n.to_string())
+        };
+        let (w, h) = read_display_size(display);
+        let pw = physical(&["widthPhysical", "WidthPhysical", "physicalWidth"]);
+        let ph = physical(&["heightPhysical", "HeightPhysical", "physicalHeight"]);
+        let uuid = display_uuid(display);
+        log(&format!("{prefix} displays={} index={index} selected={main} type={:?} uuid={} pixels={w}x{h} physical={pw}x{ph} maxFPS={:?} features={:?} viewAreas={:?} initialViewArea={:?}",
+            entries.len(), display_kind(display), log_uuid(uuid.as_deref()), display_max_fps(display),
+            display.get("features").and_then(Value::as_int),
+            display.get("viewAreas").and_then(Value::as_array).map(Vec::len),
+            display.get("initialViewArea").and_then(Value::as_int)));
     }
 }
 
@@ -240,19 +281,25 @@ impl ViewAreas {
     fn publish(&self, active: &ActiveArea, layout: &Layout) {
         if let Some((pipeline, area)) = self.projection.as_ref() {
             let full = Rect { x: 0, y: 0, w: self.width as i32, h: self.height as i32 };
+            // Measure the safe-area asymmetry inside the active view. A separate
+            // receiver toolbar outside that view is not a cutout (e.g. BMW ID9).
+            let [left, top, right, bottom] = layout.safe.insets_in(layout.view);
+            let fit_only = matches!(area, ProjectionArea::Safe) &&
+                (left - right).abs().max((top - bottom).abs()) > MAX_PASSTHROUGH_INSET_PX;
             let projection = match area {
                 ProjectionArea::View => Some(layout.view),
                 ProjectionArea::Safe => {
-                    let visible = if layout.draw_outside { layout.view } else { layout.safe };
-                    let insets = [
-                        visible.x,
-                        visible.y,
-                        full.w - visible.x - visible.w,
-                        full.h - visible.y - visible.h,
-                    ];
-                    insets.into_iter().any(|inset| inset > MAX_PASSTHROUGH_INSET_PX).then_some(visible)
+                    // External video contains both background and controls. Permission
+                    // to draw outside the safe area cannot protect those controls.
+                    let visible = if layout.draw_outside && !fit_only { layout.view } else { layout.safe };
+                    visible.insets_in(full).into_iter().any(|inset| inset > MAX_PASSTHROUGH_INSET_PX)
+                        .then_some(visible)
                 }
-            }.map(|view| ViewportProjection { canvas: (self.width, self.height), view });
+            }.map(|view| ViewportProjection { canvas: (self.width, self.height), view, fit_only });
+            if fit_only {
+                crate::emit_log(&format!("VIEW-AREA: external fit-only canvas={}x{} view={:?} safe={:?} drawOutside={}",
+                    self.width, self.height, layout.view, layout.safe, layout.draw_outside));
+            }
             let mut pipeline = pipeline.lock();
             if pipeline.viewport_projection != projection {
                 pipeline.viewport_projection = projection;
@@ -408,12 +455,12 @@ pub fn read(info: &Value, width: u32, height: u32, display_uuid: Option<&str>) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[test]
     fn outback_keeps_portrait_content_inside_the_declared_view_area() {
         let view = Rect { x: 0, y: 308, w: 1080, h: 1172 };
-        let projection = ViewportProjection { canvas: (1080, 1920), view };
+        let projection = ViewportProjection { canvas: (1080, 1920), fit_only: false, view };
         assert_eq!(projection.content((1080, 1172)), view);
         assert_eq!(projection.content((1080, 1920)), Rect { x: 210, y: 308, w: 659, h: 1172 });
     }
@@ -422,6 +469,66 @@ mod tests {
         if let Value::Dict(ref mut pairs) = area { pairs.push((Value::str("safeArea"),safe)); }
         Value::dict(vec![("viewAreas",Value::array(vec![area]))])
     }
+    fn with_outside(mut safe: Value, allowed: bool) -> Value {
+        let Value::Dict(pairs) = &mut safe else { unreachable!() };
+        pairs.push((Value::str("drawUIOutsideSafeArea"), Value::Bool(allowed)));
+        safe
+    }
+
+    // Synthetic safe area. #432 only supplied the canvas dimensions.
+    pub(crate) fn cutout_display(draw_outside: bool) -> Value {
+        info(rect(0, 0, 1896, 554), with_outside(rect(0, 7, 1728, 540), draw_outside))
+    }
+
+    #[test]
+    fn cutout_uses_opposite_insets_within_the_view_and_preserves_normal_passthrough() {
+        for (safe, expected) in [
+            (rect(120, 0, 1776, 554), Some(Rect { x:120, y:0, w:1776, h:554 })),
+            (rect(0, 34, 1896, 520), Some(Rect { x:0, y:34, w:1896, h:520 })),
+            (rect(10, 0, 1886, 554), None),
+            (rect(48, 12, 1800, 530), None),
+            (rect(0, 0, 1896, 554), None),
+        ] {
+            let source = info(rect(0, 0, 1896, 554), with_outside(safe, true));
+            let pipeline = std::sync::Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+            let areas = ViewAreas::new(&source, 1896, 554, Some("Main"), true, false)
+                .with_projection_pipeline(pipeline.clone(), Some(ProjectionArea::Safe));
+            areas.publish_initial(&read(&source, 1896, 554, Some("Main")).unwrap());
+            assert_eq!(pipeline.lock().viewport_projection.map(|p| p.view), expected);
+        }
+    }
+
+    #[test]
+    fn cutout_switch_invalidates_touch_even_when_the_destination_rect_stays_the_same() {
+        let mut second = rect(100, 0, 1700, 900);
+        let Value::Dict(pairs) = &mut second else { unreachable!() };
+        pairs.push((Value::str("safeArea"), with_outside(rect(100, 0, 1600, 900), true)));
+        let source = Value::dict(vec![("viewAreas", Value::array(vec![rect(100, 0, 1600, 900), second]))]);
+        let pipeline = std::sync::Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+        let areas = ViewAreas::new(&source, 1920, 960, Some("Main"), true, false)
+            .with_projection_pipeline(pipeline.clone(), Some(ProjectionArea::Safe));
+        areas.publish_initial(&read(&source, 1920, 960, Some("Main")).unwrap());
+        let before = {
+            let mut p = pipeline.lock();
+            let projection = p.viewport_projection.unwrap();
+            assert!(!projection.fit_only);
+            p.set_screen_config_size(Some((1920, 960)));
+            p.present_viewport(projection.view);
+            (projection.view, p.viewport_revision)
+        };
+        for index in [1, 0] {
+            let update = Value::dict(vec![("uuid", Value::str("Main")), ("viewAreaIndex", Value::int(index))]);
+            assert!(match_update(Some(&areas), Some(&update), |_| {}).is_ok());
+            let p = pipeline.lock();
+            let projection = p.viewport_projection.unwrap();
+            assert_eq!(projection.view, before.0);
+            assert_eq!(projection.fit_only, index == 1);
+            assert_ne!(p.viewport_revision, before.1);
+            assert!(p.viewport_presented.is_none());
+            assert!(p.screen_config_size.is_none());
+        }
+    }
+
     #[test]
     fn system_carlife_fits_bmw_x1_video_inside_the_safe_area() {
         let source = info(rect(0, 6, 1920, 834), rect(4, 6, 1910, 834));
@@ -642,6 +749,26 @@ mod tests {
         let fresh = areas.active.lock().revision;
         assert!(areas.request(&ViewRequest { revision:fresh, ..next }).is_some());
     }
+    #[test]
+    fn geometry_diagnostics_identify_the_selected_panel_without_guessing_pixels_from_physical_size() {
+        let info = Value::dict(vec![("displays", Value::array(vec![
+            Value::dict(vec![("type", Value::int(111)), ("uuid", Value::str("IC")),
+                ("widthPhysical", Value::int(300)), ("heightPhysical", Value::int(90))]),
+            Value::dict(vec![("type", Value::int(0)), ("UUID", Value::str("Main")),
+                ("widthPixels", Value::str("1024")), ("heightPixels", Value::int(576)),
+                ("widthPhysical", Value::real(255.5)), ("HeightPhysical", Value::str("144")),
+                ("maxFPS", Value::int(60)), ("other", Value::str("private-data"))]),
+        ]))]);
+        let main = &info.get("displays").unwrap().as_array().unwrap()[1];
+        let mut lines = Vec::new();
+        log_displays(&info, Some(main), "session", |s| lines.push(s.to_owned()));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("selected=false") && lines[0].contains("pixels=0x0"));
+        assert!(lines[1].contains("selected=true") && lines[1].contains("uuid=Main"));
+        assert!(lines[1].contains("pixels=1024x576 physical=255.5x144"));
+        assert!(!lines.join("").contains("private-data"));
+    }
+
     #[test]
     fn view_area_diagnostics_preserve_array_indices_and_original_owner() {
         let context = crate::callback_context::Context::new(None);

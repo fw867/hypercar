@@ -734,6 +734,7 @@ object HyperCarRepo {
     private var sessionUiJob: Job? = null
     @Volatile private var sessionCarSource = "car_ui"
     @Volatile private var sessionCallAudioEnabled = false
+    @Volatile private var sessionCallMuteCompat = false
     @Volatile private var sessionSelfCallAudio = false
     internal fun selfCallsEnabled() = sessionLive.get() && sessionSelfCallAudio
     private val sessionCarLifeMode: Boolean get() = CarLifeSourcePolicy.isGateway(sessionCarSource)
@@ -1589,7 +1590,10 @@ object HyperCarRepo {
         clearVideoAssessment()
         sessionSelfCallAudio = CarLifeSourcePolicy.allowsSelfCallAudio(sessionCarSource, SettingsStore.selfCallAudio, ShizukuTools.isReady)
         sessionCallAudioEnabled = sessionSelfCallAudio ||
-            CarLifeSourcePolicy.allowsCallAudio(sessionCarSource, SettingsStore.systemCarLifeCallAudio, ShizukuTools.isReady)
+            CarLifeSourcePolicy.allowsCallAudio(sessionCarSource, SettingsStore.systemCarLifeCallAudio,
+                ShizukuTools.isReady, carWithProvider, SettingsStore.carPlusCallAudio(profile.id))
+        sessionCallMuteCompat = sessionCallAudioEnabled && SettingsStore.callMuteCompat(
+            CarLifeSourcePolicy.callMuteKey(profile.id, sessionCarSource, carWithProvider))
         hudSessionEnabled = true
         io.github.hypercar.navigation.NavigationSources.clear()
         sessionIdentity = null
@@ -4664,11 +4668,13 @@ object HyperCarRepo {
                                         it.equals(knownWifiReceiver(joinedSsid), true)))
                             }
                             val json = SettingsStore.engineConfigJson(linkHost, port, engineDeviceMac, identityPath,
+                                manualConnection = manual,
                                 receiverBluetoothMac = receiver, carWithSource = sessionCarLifeMode,
                                 receiverModel = coordinator.activePeerAddress?.takeIf { it.equals(receiver, ignoreCase = true) }
                                     ?.let { io.github.hypercar.iap2.Iap2Peer.modelFor(it) } ?: mdnsEndpoint?.model,
                                 headUnitProfile = headUnitProfile, systemCarLifeSource = sessionSystemCarLife,
                                 systemCarLifeCallAudio = sessionCallAudioEnabled,
+                                carPlusCallAudio = sessionCallAudioEnabled,
                                 selfCallAudio = sessionSelfCallAudio,
                                 bondedReceiverName = m2proReceiver?.let(::bondedNameOf),
                                 m2proCanLearn = m2proCanLearn)
@@ -7487,6 +7493,7 @@ object HyperCarRepo {
             } else null
             log("CORE: [$state] $detail")
             if (state in setOf("ended", "failed", "error", "stopping")) {
+                MusicBridge.logRecentMusicClick(connectionAttemptId, callbackOwner, state)
                 closedPipelineGeneration.accumulateAndGet(_snapshots.value.pipeline.generation, ::maxOf)
                 _snapshots.update { s -> s.withPipeline(s.pipeline.copy(active = false)) }
             }
@@ -7504,7 +7511,8 @@ object HyperCarRepo {
                     val rate = detail.substringAfter(' ').toIntOrNull() ?: return
                     val receiver = sessionReceiverMac
                     val attempt = connectionAttemptId
-                    log("CALL-AUDIO: armed source=$sessionCarSource rate=$rate")
+                    val muteCompat = sessionCallMuteCompat
+                    log("CALL-AUDIO: armed source=$sessionCarSource rate=$rate missing_control_mute=$muteCompat")
                     val hfpTrace = hfpTimeline.forEngine(callbackOwner)
                     scope.launch {
                         fun current() = sessionLive.get() && engineCallbacks.isCurrent(callbackOwner) &&
@@ -7512,7 +7520,7 @@ object HyperCarRepo {
                             receiver.equals(sessionReceiverMac, ignoreCase = true)
                         val wechat = if (sessionSelfCallAudio && current()) WechatCallOffers.arm(token, ::current) else null
                         try {
-                            CarWithCallAudio.monitor(context, token, rate, ::current, receiver,
+                            CarWithCallAudio.monitor(context, token, rate, ::current, receiver, muteCompat,
                                 onOfferLink = { offer, call, knownHfpReturn -> hfpTrace?.linkOffer(token, offer, call, knownHfpReturn) }) { line ->
                                 hfpTrace?.bridgeLine(line, token)
                                 log(line)
@@ -7555,8 +7563,8 @@ object HyperCarRepo {
                     }
                     connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.CONTROL_READY)
                     connectionDiagnostics.report().lastOrNull()?.let { log(it) }
-                    appContext()?.let { io.github.hypercar.carui.MusicNotificationListener.sync(it, forceLog = true) }
                     MusicBridge.onCarConnected(callbackOwner, diagnosticId, sessionCarSource)
+                    appContext()?.let { io.github.hypercar.carui.MusicNotificationListener.sync(it, forceLog = true) }
                     streaming = true
                     val receiverName = knownReceiverName(
                         mac, SettingsStore.targetCarMac, SettingsStore.targetCarName,
@@ -9519,7 +9527,8 @@ object HyperCarRepo {
         val config = org.json.JSONObject(SettingsStore.engineConfigJson("127.0.0.1", 0, deviceMac, "",
             receiverBluetoothMac = if (systemCarLife) wakePeer ?: SettingsStore.targetCarMac else null,
             carWithSource = true, headUnitProfile = headUnitProfile,
-            systemCarLifeSource = systemCarLife, systemCarLifeCallAudio = sessionCallAudioEnabled))
+            systemCarLifeSource = systemCarLife, systemCarLifeCallAudio = sessionCallAudioEnabled,
+            carPlusCallAudio = sessionCallAudioEnabled))
         val systemSelection = if (systemCarLife) systemCanvasSelection(diagnosticId, profile) else null
         fun outbackPrewarmPeer(): String? {
             val selected = SettingsStore.targetCarMac

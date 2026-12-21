@@ -385,6 +385,13 @@ private fun CarHomeContent(
                         bitmap = mapIcon) { enterMap() }
                     DockButton(Icons.Rounded.MusicNote, musicLabel, Color(0xFF7B51EB),
                         bitmap = musicIcon) {
+                        MusicBridge.noteMusicDockClick(when {
+                            limits.blockMusicApp -> "now_playing"
+                            music.packageName.isNotBlank() && displayedApp != null -> "project"
+                            music.packageName.isNotBlank() -> "now_playing"
+                            idlePlayer != null -> "launch"
+                            else -> "picker"
+                        })
                         MapController.cancelPendingFullscreen()
                         CarReceiverUi.showDestination(null)
                         apps = false

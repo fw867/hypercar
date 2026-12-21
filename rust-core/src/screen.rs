@@ -278,6 +278,7 @@ pub struct ScreenSender {
     // Retain the lower bound even after the first IDR. A delayed encoder
     // callback must never resurrect a picture from before the latest grant.
     return_window: Option<keyframe::ReturnWindow>,
+    pub(crate) live_start: bool,
     /** 是否已发过 VideoConfig（未发前丢弃视频帧，对齐参考实现）。 */
     config_sent: bool,
     replay_config: bool,
@@ -338,7 +339,7 @@ impl ScreenSender {
             keep_alive_with_stats,
             last_keep_alive: opened,
             opened, first_keep_alive_ms: None, last_keep_alive_write: None,
-            last_interval_ms: None, max_interval_ms: None, keyframe_trace: None, return_window: None,
+            last_interval_ms: None, max_interval_ms: None, keyframe_trace: None, return_window: None, live_start: false,
             frames: 0,
             bytes: 0,
             frames_since_keep_alive: 0,
@@ -393,13 +394,19 @@ impl ScreenSender {
 
     // SETUP may open a socket before the pump accepts its grant. Only an installed
     // sender can service a receiver request on this engine.
-    pub(crate) fn activate_keyframe_trace(&self) {
+    pub(crate) fn activate_keyframe_trace(&mut self) {
         if let Some(monitor) = &self.transport_monitor {
             monitor.control.main_screen_installed(monitor.connection_id);
         }
         if let (Some((pipeline, id)), Some(trace)) = (&self.tcp_diagnostics, &self.keyframe_trace) {
             let mut p = pipeline.lock();
             if p.control_trace_id == trace.control && p.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == *id) {
+                // #433: a complete parking cycle can fit between TCP open and
+                // installation. After publication, retained_screen_changed
+                // advances the floor under this same lock on each return.
+                if self.live_start {
+                    self.return_window = Some(keyframe::ReturnWindow::new(0, p.screen_source.is_some()));
+                }
                 p.keyframe_trace = Arc::downgrade(trace);
             }
         }

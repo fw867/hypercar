@@ -42,7 +42,7 @@ internal object CarWithCallAudio {
     }
 
     suspend fun monitor(context: Context, token: Long, rate: Int, current: () -> Boolean,
-                        receiver: String?, onOfferLink: (Long, Long, Boolean?) -> Unit = { _, _, _ -> },
+                        receiver: String?, muteCompat: Boolean, onOfferLink: (Long, Long, Boolean?) -> Unit = { _, _, _ -> },
                         log: (String) -> Unit) {
         fun armed() = current() && RustCoreBridge.nativeCallAudioArmed(token)
         withArmedMonitor(::armed) {
@@ -58,7 +58,7 @@ internal object CarWithCallAudio {
                     }
                 }
                 try {
-                    monitorCall(context, token, rate, ::armed, receiver, hfp, shellOffer, onOfferLink, log)
+                    monitorCall(context, token, rate, ::armed, receiver, hfp, shellOffer, muteCompat, onOfferLink, log)
                 } finally {
                     hfp?.close()
                 }
@@ -78,7 +78,7 @@ internal object CarWithCallAudio {
 
     private suspend fun monitorCall(context: Context, token: Long, rate: Int, armed: () -> Boolean,
                                     receiver: String?, bluetooth: CarHfpAudio?, shellOffer: AtomicReference<Offer?>,
-                                    onOfferLink: (Long, Long, Boolean?) -> Unit, log: (String) -> Unit) {
+                                    muteCompat: Boolean, onOfferLink: (Long, Long, Boolean?) -> Unit, log: (String) -> Unit) {
         val audio = context.getSystemService(AudioManager::class.java) ?: return
         val owner = Binder()
         var foreground: ForegroundCall? = null
@@ -160,7 +160,7 @@ internal object CarWithCallAudio {
                             )
                             shellOffer.compareAndSet(offer, null)
                             call.offer = null
-                            runCatching { SpikeShell.closeCallAudio(token) }
+                            runCatching { SpikeShell.closeCallAudio(token, offer.id) }
                         }
                     }
                 }
@@ -273,7 +273,7 @@ internal object CarWithCallAudio {
                                 }
                                 socket.use {
                                     if (routeAllowsStart() &&
-                                        RustCoreBridge.nativeOfferCallAudio(token, offer.id, captureRate, it.detachFd())) {
+                                        RustCoreBridge.nativeOfferCallAudio(token, offer.id, captureRate, it.detachFd(), muteCompat)) {
                                         call.offer = offer
                                         log("CALL-AUDIO: phone audio offered token=$token offer=${offer.id} rate=$captureRate")
                                     }
@@ -282,7 +282,7 @@ internal object CarWithCallAudio {
                             } finally {
                                 if (call.offer == null) {
                                     shellOffer.compareAndSet(offer, null)
-                                    runCatching { SpikeShell.closeCallAudio(token) }
+                                    runCatching { SpikeShell.closeCallAudio(token, offer.id) }
                                 }
                             }
                         }
@@ -293,7 +293,7 @@ internal object CarWithCallAudio {
         } finally {
             hfpIdentityProbe?.cancel()
             shellOffer.set(null)
-            if (foreground?.offer != null) runCatching { SpikeShell.closeCallAudio(token) }
+            foreground?.offer?.let { offer -> runCatching { SpikeShell.closeCallAudio(token, offer.id) } }
             flushIdentityDiagnostics()
         }
     }

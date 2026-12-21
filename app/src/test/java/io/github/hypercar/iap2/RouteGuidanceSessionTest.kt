@@ -341,6 +341,35 @@ class RouteGuidanceSessionTest {
         assertArrayEquals(byteArrayOf(0, 0, 0x0d, 0xac.toByte()), fields(restored)[0x07])
     }
 
+    @Test fun id85TurnAndLanesStayLiveWithoutAnAppStateClaim() {
+        val session = RouteGuidanceSession {}
+        session.declareReceiveSupport(true, laneGuidanceSupported = true)
+        session.handle(start(42))
+        val token = (1L shl 62) or 1L
+        var grant: Long? = null
+        val live = cue.copy(lanes = listOf(NavigationLane(3, true, 3)), routeGeneration = 10)
+        fun packets(now: Long, current: NavigationCue? = live) = session.queuedUpdates(now, true, current,
+            receiverConfirmed = { false }, laneGrant = { grant })
+        val initial = packets(0)
+        assertEquals(listOf(0x5202, 0x5201), initial.map { it.frame.messageId })
+        initial.forEach { it.commitStart?.invoke() }
+        grant = token
+        val table = packets(100).single()
+        assertEquals(0x5204, table.frame.messageId)
+        assertEquals(HudLaneAuthority(10, token), table.hudLaneAuthority)
+        table.commitStart?.invoke()
+        table.onWritten!!.invoke()
+        val turn = packets(110)
+        assertEquals(listOf(0x5202, 0x5201), turn.map { it.frame.messageId })
+        assertTrue(turn.all { it.hudReplay == null && it.hudLaneAuthority == HudLaneAuthority(10, token) && it.canStart() })
+        assertNotNull(fields(turn.last().frame)[0x10])
+        turn.forEach { it.commitStart?.invoke() }
+        grant = null
+        val clear = packets(2000, null).single()
+        assertEquals(0x5201, clear.frame.messageId)
+        assertArrayEquals(byteArrayOf(0), fields(clear.frame)[1])
+    }
+
     @Test fun referencesWaitForTheWholeLaneTableFromTheCurrentNavigationGrant() {
         val session = RouteGuidanceSession {}
         session.declareReceiveSupport(true, laneGuidanceSupported = true)

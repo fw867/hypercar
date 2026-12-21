@@ -914,7 +914,7 @@ mod tests {
         assert_eq!(sender.frames_sent(), 1);
         assert_eq!(trace.watermark(), 0);
 
-        let (replacement, _peer2) = connect(12).await;
+        let (mut replacement, _peer2) = connect(12).await;
         replacement.activate_keyframe_trace();
         observe_receiver_keyframe_request(&pipeline, 72, "forceKeyFrame");
         sender.observe_source_sync(&idr, 300, VideoCodec::H264, FrameOrigin::Live, Some(0));

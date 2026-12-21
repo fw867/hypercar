@@ -235,11 +235,9 @@ pub(crate) struct AuxTransition { base:(u64,u64,u64), next:Modes, speech:bool }
 impl AuxTransition {
     pub fn declaration(&self)->Vec<u8> { self.next.declaration() }
 
-    pub(crate) fn navigation_declaration(&self) -> Vec<u8> {
-        if self.next.lincoln { return self.declaration(); }
-        let app = Value::dict(vec![("appStateID", Value::int(3)), ("entity", Value::int(self.next.apps[2]))]);
-        bplist::encode(&Value::dict(vec![("type", Value::str("modesChanged")),
-            ("params", Value::dict(vec![("appStates", Value::array(vec![app]))]))]))
+    pub(crate) fn main_audio_owners(&self) -> (i64, i64) {
+        let audio = &self.next.resources[1];
+        (audio.current, audio.permanent)
     }
 }
 
@@ -406,8 +404,8 @@ impl Modes {
         // A full declaration queued behind another command must not undo its changes.
         // After the write, the ACK still commits only appStateID 3.
         let next = &proposal.next;
-        self.aux_transition_current(proposal) && (!self.lincoln ||
-            (self.resources == next.resources && self.apps[..2] == next.apps[..2] && self.speech == next.speech))
+        self.aux_transition_current(proposal) && self.resources == next.resources
+            && self.apps[..2] == next.apps[..2] && self.speech == next.speech
     }
     pub(crate) fn aux_transition_current(&self, proposal: &AuxTransition) -> bool {
         let base = self.aux_generations();
@@ -710,9 +708,10 @@ impl Modes {
             }).collect())),
         ])
     }
-    pub fn declaration(&self) -> Vec<u8> {
-        bplist::encode(&Value::dict(vec![("type", Value::str("modesChanged")), ("params", self.snapshot())]))
+    pub(crate) fn declaration_value(&self) -> Value {
+        Value::dict(vec![("type", Value::str("modesChanged")), ("params", self.snapshot())])
     }
+    pub fn declaration(&self) -> Vec<u8> { bplist::encode(&self.declaration_value()) }
     pub(crate) fn phone_entity(&self) -> i64 { self.apps[1] }
     pub(crate) fn set_phone_entity(&mut self, entity: i64) {
         if entity == self.apps[1] { return; }
@@ -876,6 +875,23 @@ impl Modes {
         self.track_screen_change(&before);
         crate::emit_log(&format!("MODES: requestUI local screen claim accepted={accepted} screen={}/{} audio={}/{}; receiver display unconfirmed",
             self.resources[0].current, self.resources[0].permanent, self.resources[1].current, self.resources[1].permanent));
+    }
+
+    pub(crate) fn can_claim_startup_500(&self) -> bool {
+        let screen = &self.resources[0];
+        self.revision == 0 && !self.receiver_screen_requested &&
+            screen.current == 2 && screen.permanent == 2 && screen.take == USER_INITIATED &&
+            screen.borrows.is_empty()
+    }
+
+    pub(crate) fn claim_startup_500(&mut self) -> bool {
+        if !self.can_claim_startup_500() { return false; }
+        let before = self.resources[0].clone();
+        // Raise only the priority of our initial Take. Let the receiver reclaim
+        // or borrow the screen with its usual priority afterwards.
+        if !self.resources[0].take_by(1, USER_INITIATED, ANYTIME, ANYTIME) { return false; }
+        self.track_screen_change(&before);
+        true
     }
 
     /// ccNC boot is not a user request. Keep the usual ANYTIME priority and
@@ -1424,6 +1440,20 @@ mod tests {
         assert_eq!(modes.screen_grant_generation(), grant);
         modes.request_ui();
         assert!(modes.screen_owned());
+    }
+
+    #[test]
+    fn smart_dhu_initial_borrow_blocks_even_a_user_priority_claim() {
+        let screen = Value::dict(vec![("resourceID", Value::int(1)), ("permanentEntity", Value::int(2)),
+            ("takeConstraint", Value::int(USER_INITIATED)), ("borrowConstraint", Value::int(ANYTIME))]);
+        let info = Value::dict(vec![("modes", Value::dict(vec![
+            ("initialPermanentEntity", Value::array(vec![screen])),
+            ("resources", Value::array(vec![camera_borrow(ANYTIME)])),
+        ]))]);
+        let mut m = Modes::from_info(&info, true, false);
+        assert!(!m.claim_startup_500());
+        assert!(!m.screen_owned());
+        assert!(m.audio_owned());
     }
 
     #[test]

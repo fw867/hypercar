@@ -2123,6 +2123,31 @@ mod tests {
         assert!(*trial.borrow() == NativeCanvas::Rejected);
     }
 
+    #[test]
+    fn carwith_reconnect_rechecks_same_display_after_capability_failure() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = calls.clone();
+        let policy = CarWithSourcePolicy::new(move |size, fps| {
+            match n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => None,
+                1 => Some(((1280, 720), 30)),
+                _ => Some((size, fps)),
+            }
+        });
+        let size = (1920, 1080);
+        let current = policy.subscribe();
+        for expected in [None, Some((1280, 720)), Some(size)] {
+            policy.begin_session();
+            assert!(current.borrow().is_none());
+            for _ in 0..2 {
+                let budget = policy.select(size, 60);
+                assert_eq!(budget.map(|b| b.size), expected);
+                policy.publish(budget);
+            }
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
     #[tokio::test]
     async fn carwith_init_uses_cached_and_fresh_viewport_budgets() {
         for (display_size, expected, cached) in [

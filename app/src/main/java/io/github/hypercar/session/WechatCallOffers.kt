@@ -61,7 +61,7 @@ internal object WechatCallOffers : IWechatAudioOffer.Stub() {
     override fun offer(token: Long, socket: ParcelFileDescriptor): Long = socket.use {
         if (Binder.getCallingUid() != 2000) return 0
         owner.offer(token) { id ->
-            RustCoreBridge.nativeOfferCallAudio(token, id, 24_000, socket.detachFd()).also {
+            RustCoreBridge.nativeOfferCallAudio(token, id, 24_000, socket.detachFd(), false).also {
                 HyperCarRepo.log("WECHAT-AUDIO: token=$token offer=$id accepted=$it")
             }
         }

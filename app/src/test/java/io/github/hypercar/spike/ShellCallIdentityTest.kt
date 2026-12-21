@@ -37,6 +37,31 @@ class ShellCallIdentityTest {
         }
     }
 
+    @Test fun recoveryRejectsAnOldTelecomReadAcrossHangupAndImmediateReplacement() {
+        var elapsed = 0L
+        var active = "TC@4"
+        val identity = ShellCallIdentity({ elapsed }, { confirmed(active) })
+        val monitor = identity.beginTracking()
+        identity.trackSubscriptions(monitor, setOf(1))
+        identity.onPreciseCallState(monitor, 1, singleActive)
+        identity.trackingReady(monitor)
+        assertNotNull(identity.current())
+        assertEquals(4L, identity.checkedRecoveryCall { 4L })
+        assertNull(identity.checkedRecoveryCall {
+            active = "TC@9"
+            elapsed += 200
+            assertNotNull(identity.current())
+            4L
+        })
+        assertNull(identity.checkedRecoveryCall { 4L })
+        assertEquals(9L, identity.checkedRecoveryCall { 9L })
+        assertNull(identity.checkedRecoveryCall {
+            identity.onPreciseCallState(monitor, 1, PreciseCallRoles(0, 0, 0))
+            9L
+        })
+        assertEquals(ShellCallIdentity.NO_RECOVERY_CALL, identity.checkedRecoveryCall { ShellCallIdentity.NO_RECOVERY_CALL })
+    }
+
     @Test fun returnedLegGetsANewKeyAfterWatchdogObservesSwap() {
         var elapsed = 0L
         var active = "TC@4"

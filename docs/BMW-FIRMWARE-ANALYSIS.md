@@ -253,6 +253,12 @@ MGU 的建议列表构造函数（`carplay 0x4a6950`）按状态提供空列表�
 
 盒子发送端 `xiap2` 的 `0x49378` 将主屏上下文编码为 `changeUIContext`，地址位于 `params.url`。HyperCar 在协商了 `uiContext` 并确认 BMW IC 后，按实际全屏地图页面和主屏连接上报 `maps:`，主屏重建后会重新上报仍打开的地图页。车机接受上下文后，只要同一路线和主屏画面仍有效，App 等导航恢复可用后可为该路线补发一次 `suggestUI`。车机发来 `showUI` 或 `stopUI` 后由车机控制仪表地图。地图卡继续走原有的 `suggestUI`。会话内 `/info` 日志按 IC 和 Stage 区分 `initialURL`。
 
+### 逐向导航与主音频归属
+
+此版本的 `libNmeCarPlay.so` 在解析 `modesChanged` 前清零模式结构（`0x945e8–0x945ec`）。仅提供 `appStateID=3` 时，主音频当前及永久归属均保持为零。车机 `carplay` 的音频处理器分别转换这两个值（`0x21d458、0x21d464`），转换失败时写入 `EN_ACCESSORY=2`（`0x21d3e8–0x21d3ec`）。
+
+离线执行上述 ARM64 解析与转换分支时，导航开始和结束省略主音频均得到车机持有。显式提供当前归属 2、永久归属 1 则能保留临时借用关系。验证止于音频服务代理调用前，最终扬声器路由仍需实车核对。各档案的发送规则见[独立助手和导航输出](AUDIO.md#独立助手和导航输出)。
+
 ### MGU22 HUD 的路线元数据门槛
 
 同一 `ivi_fs.zip` 的 `carplay` 中，`updateServiceStatus`（代码 `0x457664`）调用 `0x45b280`：除当前路口列表非空外，`0x45b1a0` 要求缓存的 ETA、全程剩余距离、全程距离显示文本和单位均存在。缓存复制入口 `0x45cb60` 可将这四个存在标记对应到 `0x5201` 字段 `0x05/0x07/0x08/0x09`。`onRouteGuidanceUpdate`（`0x45790c`）仅在服务状态为 2 时处理路线，否则进入 `Not yet ready to process update` 分支（字符串 `+0x5c8b28`）。因此只有转向和路段距离的 CarWith 消息，即使获得 RTSP 200 和链路 ACK，也不足以启动该固件的 HUD 显示。目的地转换 `0x45e808` 还分别检查 ETA 和剩余时间。

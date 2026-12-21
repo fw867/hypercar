@@ -310,12 +310,7 @@ private fun PhoneVideoPerformance(source: String?, snapshot: SessionSnapshot, pr
     val liveTarget = live?.takeIf { peer != null && peer.equals(it.peer, ignoreCase = true) &&
         (!useRecent || snapshot.link is LinkState.Connected) }
     val receiver = liveTarget ?: if (source != null && peer != null) {
-        val profileKey = profile?.let { PairingEvidence.canvasKey(it, peer) }
-        val profileDisplay = PairingEvidence.cachedDisplay(profileKey, SettingsStore::carWithDisplay)
-        val recentDisplay = profileDisplay ?: if (useRecent) {
-            PairingEvidence.receiverKey(peer)?.let(SettingsStore::unambiguousReceiverDisplay)
-        } else null
-        recentDisplay?.takeIf { it.width >= 320 && it.height >= 240 }
+        SettingsStore.assessmentDisplay(profile, peer, useRecent)
             ?.let { VideoReceiverTarget(source, it.width, it.height, it.maxFps, peer, it.hevcAllowed) }
     } else null
     val sourceStatus = snapshot.videoSourceStatusFor(source, peer)
@@ -328,7 +323,11 @@ private fun PhoneVideoPerformance(source: String?, snapshot: SessionSnapshot, pr
             key(receiver, plan, preferred) {
                 produceState<VideoPerformance?>(initialValue = null) {
                     value = withContext(Dispatchers.IO) {
-                        runCatching { VideoHardwareCapabilities.estimatePerformance(receiver.source, plan, preferred) }.getOrNull()
+                        runCatching {
+                            val forceFill = io.github.hypercar.session.CarLifeSourcePolicy.isGateway(receiver.source) &&
+                                SettingsStore.projectionForceFill
+                            VideoHardwareCapabilities.forProjection(forceFill).estimatePerformance(receiver.source, plan, preferred)
+                        }.getOrNull()
                     }
                 }.value
             }

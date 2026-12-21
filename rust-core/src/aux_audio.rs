@@ -172,6 +172,7 @@ pub struct Input {
     retain_navigation: bool,
     reuse_carwith_navigation: bool,
     pub(crate) box_navigation: bool,
+    id85_queued_navigation: AtomicBool,
     realtime_playback: watch::Sender<RealtimePlayback>,
     realtime_grant_wake: Notify,
     pub(crate) buffered_owner: std::sync::OnceLock<tokio::sync::watch::Receiver<crate::buffered_ownership::Ownership>>,
@@ -294,7 +295,10 @@ impl Input {
             let retain = kind == Kind::Navigation && self.retain_navigation && self.route(kind, &pending) == Route::Independent;
             let Some(stopped) = pending.navigation_stop.as_ref().filter(|stop| (retain || box_navigation_gate || stop.next_init) && !data.is_empty())
                 else { return Route::Drop; };
-            if (pending.installed_navigation.is_some() || retain) && stopped.can_resume() {
+            let queued = box_navigation_gate && pending.installed_navigation.is_none()
+                && self.id85_queued_navigation.load(Ordering::Relaxed);
+            if queued && !stopped.next_init { return Route::Drop; }
+            if (pending.installed_navigation.is_some() || retain || queued) && stopped.can_resume() {
                 pending.navigation_stop = None;
                 pending.ended = false;
                 pending.remain.clear();
@@ -313,6 +317,7 @@ impl Input {
         // become an independent prompt when capabilities arrive after INIT.
         if route!=Route::Drop && !(kind == Kind::Navigation && route == Route::Mix) {
             let pending_duplex = pending.duplex;
+            let awaiting_setup = pending.installed_navigation.is_none();
             let Pending{remain,samples,..}=&mut *pending;
             let reply_is_waiting = kind == Kind::Speech && route == Route::Independent &&
                 (pending_duplex || self.shared_voice_wait.load(Ordering::Acquire) || samples.len() > 48000);
@@ -321,7 +326,8 @@ impl Input {
             let overflow=samples.len().saturating_sub(cap);
             if overflow>0 {
                 if (retained_navigation || box_navigation_gate) && !navigation_signal { samples.truncate(cap); }
-                else if retained_navigation { trim_navigation_queue(samples, cap); }
+                else if retained_navigation || box_navigation_gate && awaiting_setup
+                    && self.id85_queued_navigation.load(Ordering::Relaxed) { trim_navigation_queue(samples, cap); }
                 else { samples.drain(..overflow); }
             }
             if kind == Kind::Navigation && route == Route::Independent && !samples.is_empty() {
@@ -356,6 +362,15 @@ impl Input {
             if let Some(stopped) = &mut pending.navigation_stop {
                 // A STOP for an INIT without data cannot extend the current deadline.
                 stopped.next_init = false;
+            } else if !pending.ended && pending.installed_navigation.is_none()
+                && pending.failed.is_none() && !pending.samples.is_empty() && pending.last_navigation_signal.is_some()
+                && self.id85_queued_navigation.load(Ordering::Relaxed) {
+                // Keep queued speech across a same-format STOP/INIT while the receiver
+                // answers SETUP. Neither repeated INIT nor zero fill renews the window.
+                pending.navigation_stop = Some(NavigationStop {
+                    deadline: Some(tokio::time::Instant::now() + NAVIGATION_RELEASE_DELAY),
+                    next_init: false,
+                });
             } else if !pending.ended && (retain || pending.installed_navigation.is_some()) {
                 pending.navigation_stop = Some(NavigationStop::default());
                 if retain {
@@ -391,6 +406,9 @@ impl Input {
     pub(crate) fn end_navigation_route(&self) {
         let kind = Kind::Navigation;
         let mut pending = self.lanes[index(kind)].lock();
+        if pending.installed_navigation.is_none() && self.id85_queued_navigation.load(Ordering::Relaxed) {
+            pending.navigation_stop = None;
+        }
         if self.retain_navigation {
             pending.route_closed = true;
             pending.route_ended = pending.format.is_some();
@@ -642,7 +660,7 @@ impl Controller {
             let mut offers = crate::call_audio::Offers::arm(format);
             let mut ownership = session.control.buffered_ownership.subscribe();
             while !stop.requested.load(Ordering::Acquire) && !session.control.is_closed() {
-                let crate::call_audio::Offer { attempt, rate, socket: local } = tokio::select! {
+                let crate::call_audio::Offer { attempt, rate, socket: local, mute_compat } = tokio::select! {
                     biased;
                     _ = stop.wait() => break,
                     _ = session.control.wait_for_control_close() => break,
@@ -741,7 +759,7 @@ impl Controller {
                 let result = match pause {
                     Ok(()) if !stop.requested.load(Ordering::Acquire) =>
                         crate::call_audio::run(&session, rate, local, prepared, grant, stop.wait(), &mut call_id, &call_allocated,
-                            &mut announced, &mut outcome, trace).await,
+                            &mut announced, &mut outcome, trace, mute_compat).await,
                     result => {
                         // Let the phone endpoint close before we report the stop or wait for media cleanup.
                         drop(local);
@@ -810,6 +828,7 @@ impl Controller {
     }
 
     pub fn spawn(session:Session,input:Arc<Input>,commands:mpsc::UnboundedSender<MainCommand>,fallback:mpsc::UnboundedSender<crate::engine::SourceEvent>,shutdown:Arc<EngineShutdown>)->Self {
+        input.id85_queued_navigation.store(session.box_navigation && session.params.id85_independent_navigation(), Ordering::Relaxed);
         input.configure(&session.info,session.kinds);
         let session=Arc::new(session);let stop=Arc::new(Stop::default());
         let allocated=Arc::new([AtomicBool::new(false),AtomicBool::new(false)]);
@@ -2722,6 +2741,38 @@ fn fallback_to_mix(input: &Input, kind: Kind, epoch: u64, fallback: &mpsc::Unbou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn id85_queued_stop_only_bridges_a_prompt_in_the_same_short_gap() {
+        let kind = Kind::Navigation;
+        let sound = 1000i16.to_le_bytes().repeat(960);
+        for (enabled, route_end, delay, reuse) in [
+            (true, false, 299, true),
+            (true, false, 300, false),
+            (true, true, 1, false),
+            (false, false, 1, false),
+        ] {
+            let input = Input::for_session(true, true);
+            input.id85_queued_navigation.store(enabled, Ordering::Relaxed);
+            input.configure(&capabilities(), &[kind]);
+            input.init(kind, 48_000, 1);
+            input.push(kind, 48_000, 1, &sound);
+            let first = input.navigation_source_epoch();
+            input.stop(kind);
+            assert_eq!(input.push(kind, 48_000, 1, &sound), Route::Drop);
+            input.init(kind, 48_000, 1);
+            assert_eq!(input.push(kind, 48_000, 1, &[0; 1920]), Route::Drop);
+            tokio::time::advance(Duration::from_millis(delay)).await;
+            if route_end {
+                input.end_navigation_route();
+                input.begin_navigation_route();
+            }
+            input.stop(kind);
+            input.init(kind, 48_000, 1);
+            assert_eq!(input.push(kind, 48_000, 1, &sound), Route::Independent);
+            assert_eq!(input.navigation_source_epoch() == first, reuse);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn navigation_pause_under_setup_backpressure_preserves_both_words() {

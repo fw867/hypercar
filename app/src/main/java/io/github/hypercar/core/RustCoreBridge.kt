@@ -2,6 +2,7 @@ package io.github.hypercar.core
 
 import io.github.hypercar.settings.VideoEncodingPlan
 import io.github.hypercar.settings.VideoHardwareCapabilities
+import io.github.hypercar.settings.SettingsStore
 
 /**
  * Rust 核心层 JNI 桥（libhypercar_core.so）。
@@ -179,7 +180,8 @@ object RustCoreBridge {
 
     // JNI asks only when a cached or live receiver viewport becomes available.
     private fun resolveCarWithSourceMode(width: Int, height: Int, fps: Int): IntArray {
-        val mode = VideoHardwareCapabilities.carWithSourcePlan(VideoEncodingPlan(width, height, fps, 160))
+        val hardware = VideoHardwareCapabilities.forProjection(SettingsStore.projectionForceFill)
+        val mode = hardware.carWithSourcePlan(VideoEncodingPlan(width, height, fps, 160))
         return intArrayOf(mode.width, mode.height, mode.fps)
     }
 
@@ -273,7 +275,7 @@ object RustCoreBridge {
     external fun nativeStartNavigationAudio(rate: Int, channels: Int)
     external fun nativeSetCarRingtone(state: Long): Boolean
     external fun nativeCallAudioArmed(token: Long): Boolean
-    external fun nativeOfferCallAudio(token: Long, attempt: Long, rate: Int, socketFd: Int): Boolean
+    external fun nativeOfferCallAudio(token: Long, attempt: Long, rate: Int, socketFd: Int, muteCompat: Boolean): Boolean
     external fun nativeTryCallOutputJournalLock(fd: Int): Boolean
 
     /** The registered shell journal retains this shared selector until the UserService exits. */

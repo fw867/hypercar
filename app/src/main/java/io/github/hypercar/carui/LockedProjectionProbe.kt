@@ -71,20 +71,24 @@ internal class LockedProjectionProbe(private val worker: CoroutineScope, private
         sampledAt = now
         // Exclude the fullscreen map's overlaid edge controls.
         val crop = if (target.page.map) Rect(width / 8, height / 8, width - width / 8, height - height / 8) else null
-        pending = worker.async { if (current()) read(surface, crop) else null }
+        pending = worker.async {
+            if (current()) readPixels(surface, crop, 48, 24)?.let { LockedFrameCheck.blackPixels(it) } else null
+        }
         return false
     }
 
-    private suspend fun read(surface: Surface, crop: Rect?): Boolean? {
-        val result = CompletableDeferred<Boolean?>()
-        val image = Bitmap.createBitmap(48, 24, Bitmap.Config.ARGB_8888)
+    suspend fun readPixels(surface: Surface, crop: Rect?, w: Int, h: Int): IntArray? {
+        val result = CompletableDeferred<IntArray?>()
+        val image = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         try {
             PixelCopy.request(surface, crop, image, { code ->
                 try {
-                    val pixels = if (code == PixelCopy.SUCCESS) IntArray(48 * 24).also {
-                        image.getPixels(it, 0, 48, 0, 0, 48, 24)
+                    val pixels = if (code == PixelCopy.SUCCESS) IntArray(w * h).also {
+                        image.getPixels(it, 0, w, 0, 0, w, h)
                     } else null
-                    result.complete(pixels?.let { LockedFrameCheck.blackPixels(it) })
+                    result.complete(pixels)
+                } catch (_: RuntimeException) {
+                    result.complete(null)
                 } finally { image.recycle() }
             }, handler)
         } catch (_: RuntimeException) {

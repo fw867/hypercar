@@ -157,6 +157,8 @@ pub struct EngineConfig {
     pub system_carlife_source: bool,
     #[serde(default)]
     pub system_carlife_call_audio: bool,
+    #[serde(default)]
+    pub carplus_call_audio: Option<bool>,
     #[serde(default, alias = "bmw_id85_self_call_audio")]
     pub self_call_audio: bool,
     #[serde(default)]
@@ -180,6 +182,8 @@ pub struct EngineConfig {
     #[serde(default)]
     pub carwith_source_max_edge: Option<u32>,
     #[serde(default)]
+    pub projection_force_fill: bool,
+    #[serde(default)]
     pub carwith_navigation_token: u64,
     #[serde(default)]
     pub carwith_navigation_enabled: bool,
@@ -196,6 +200,8 @@ pub struct EngineConfig {
     pub receiver_model: Option<String>,
     #[serde(default)]
     pub receiver_previously_connected: bool,
+    #[serde(default)]
+    pub manual_connection: bool,
     /// 接收端 `/info` 报 0x0 时的**触摸显示空间**宽/高（0 = 用协商的屏幕尺寸）。
     ///
     /// 旧接收端未上报有效像素尺寸时，HID 坐标按其配置的窗口空间换算
@@ -228,6 +234,13 @@ impl EngineConfig {
         self.fps.clamp(1, 60)
     }
 
+    fn carwith_video_profile(&self) -> Option<CarWithVideoProfile> {
+        self.carlife_source.then(|| CarWithVideoProfile {
+            name: self.head_unit_profile.clone(),
+            force_fill: self.projection_force_fill,
+        })
+    }
+
     pub(crate) fn carwith_source_max_edge(&self) -> Option<u32> {
         self.carwith_source_max_edge.filter(|edge| {
             self.carlife_source && !self.system_carlife_source && !self.denso_outback_hint &&
@@ -236,7 +249,9 @@ impl EngineConfig {
     }
 
     fn carlife_call_audio_enabled(&self) -> bool {
-        self.carlife_source && (!self.system_carlife_source || self.system_carlife_call_audio)
+        self.carlife_source && if self.system_carlife_source {
+            self.system_carlife_call_audio
+        } else { self.carplus_call_audio.unwrap_or(true) }
     }
 
     fn call_audio_enabled(&self) -> bool {
@@ -262,6 +277,11 @@ fn carlife_call_audio_is_opt_in_for_the_system_source() {
     json["carlife_source"] = true.into();
     json.as_object_mut().unwrap().remove("system_carlife_call_audio");
     assert!(enabled(&json));
+    json["carplus_call_audio"] = false.into();
+    assert!(!enabled(&json));
+    json["carplus_call_audio"] = true.into();
+    assert!(enabled(&json));
+    json["carplus_call_audio"] = false.into();
     json["system_carlife_source"] = true.into();
     assert!(!enabled(&json));
     json["system_carlife_call_audio"] = false.into();
@@ -652,7 +672,7 @@ pub async fn run_engine(
     let (screen_ready_tx, screen_ready_rx) = mpsc::channel::<crate::screen_session::ScreenCommand>(2);
     let video_stats = Arc::new(Mutex::new(PumpStat::default()));
     tasks.spawn(video_pump(stop.clone(), video_stats.clone(), cfg.screen_resource_lifecycle,
-        pipeline.clone(), screen_ready_rx, video_rx, cfg.carlife_source.then(|| cfg.head_unit_profile.clone()), cfg.carwith_fps(),
+        pipeline.clone(), screen_ready_rx, video_rx, cfg.carwith_video_profile(), cfg.carwith_fps(),
         cfg.carlife_source.then_some(cfg.carwith_source_owner), cfg.carwith_source_max_edge()));
 
     // ---- 音频泵：重采样 + 闪避混音 + RTP ----
@@ -734,6 +754,7 @@ pub async fn run_engine(
         receiver_id: cfg.receiver_id.clone(),
         receiver_model: cfg.receiver_model.clone(),
         receiver_previously_connected: cfg.receiver_previously_connected,
+        manual_connection: cfg.manual_connection,
         enable_audio: cfg.enable_audio,
         call_audio_enabled,
         independent_navigation_audio: cfg.independent_navigation_audio,
@@ -1899,6 +1920,11 @@ async fn audio_pump(
     }
 }
 
+pub(crate) struct CarWithVideoProfile {
+    name: String,
+    force_fill: bool,
+}
+
 /// Optional screen lifecycle commands are a separate control plane. Its producer may finish after
 /// negotiation with resource lifecycle disabled; that does not end the active media source/stream.
 pub(crate) async fn video_pump(
@@ -1908,15 +1934,19 @@ pub(crate) async fn video_pump(
     video_pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
     mut screen_ready_rx: mpsc::Receiver<crate::screen_session::ScreenCommand>,
     video_rx: crate::video_queue::Receiver,
-    carwith_profile: Option<String>, fps:u32, source_owner:Option<u64>,
+    carwith_profile: Option<CarWithVideoProfile>, fps:u32, source_owner:Option<u64>,
     carwith_source_max_edge: Option<u32>,
 ) {
     use crate::pipeline::VideoOutputMode;
     let diagnostic_phase = VideoLogLease(source_owner.and_then(crate::carwith_source::diagnostic_phase));
     let transcode = carwith_profile.is_some();
     let mut converter = crate::video_transcode::Router::for_carwith_profile(
-        carwith_profile.as_deref(), fps, crate::video_transcode::hardware_factory(),
+        carwith_profile.as_ref().map(|p| p.name.as_str()), fps, crate::video_transcode::hardware_factory(),
     );
+    converter.force_fill = carwith_profile.is_some_and(|p| p.force_fill);
+    if converter.force_fill {
+        crate::emit_log("CARWITH-TRANSCODE: force_fill requested; actual route follows source and receiver geometry");
+    }
     converter.source_max_edge = carwith_source_max_edge;
     let source_budget = source_owner.and_then(crate::carwith_source::observe_source_budget);
     let mut converted=std::collections::VecDeque::new();
@@ -1939,6 +1969,11 @@ pub(crate) async fn video_pump(
     // The existing 16ms tick also wakes an idle pump for M2PRO requestUI.
     let mut tick = tokio::time::interval(Duration::from_millis(16));
     loop {
+        // Handle both timer-drain and input failures before another dequeue,
+        // screen handoff or cached preview can reuse the old codec's geometry.
+        if converter.retire_failed_output(&mut converted) {
+            if let Some(s) = sender.as_mut() { s.reset_source(); }
+        }
         let (viewport_revision, viewport_projection) = {
             // Keep the RTSP readers runnable while waiting for the viewport. No
             // command or video frame has been dequeued at this point.
@@ -1998,12 +2033,15 @@ pub(crate) async fn video_pump(
                     }
                     s.activate_keyframe_trace();
                     s.note_keyframe_request("install");
+                    let live_start = s.live_start;
                     sender = Some(s);
                     recovering_backlog = false;
                     waiting_for_live_sync = false;
                     last_backlog_request = None;
-                    if let Some(owner)=source_owner {crate::carwith_source::replay(owner);}
-                    else { crate::emit_force_keyframe(); }
+                    if let Some(owner) = source_owner {
+                        if live_start { crate::carwith_source::request_fresh_video(owner); }
+                        else { crate::carwith_source::replay(owner); }
+                    } else { crate::emit_force_keyframe(); }
                     emit_log(&format!("VIDEO: sender ready; discarded_before_ready_units={before_ready_units}; request fresh SPS/PPS/IDR"));
                 }
                 Some(crate::screen_session::ScreenCommand::InstallIfOwned { sender: mut next, modes, revision, reply }) => {
@@ -2037,7 +2075,9 @@ pub(crate) async fn video_pump(
                         last_backlog_request = None;
                         if let Some(s) = &sender { s.note_keyframe_request("resume"); }
                         if let Some(owner) = source_owner {
-                            if replacement { crate::carwith_source::request_fresh_video(owner); }
+                            if replacement || sender.as_ref().is_some_and(|s| s.live_start) {
+                                crate::carwith_source::request_fresh_video(owner);
+                            }
                             else { crate::carwith_source::replay(owner); }
                         } else { crate::emit_force_keyframe(); }
                     }
@@ -2382,6 +2422,24 @@ mod video_pump_tests {
     }
 
     #[test]
+    fn force_fill_is_opt_in_for_both_gateways_and_excluded_from_self_sources() {
+        let mut cfg: EngineConfig = serde_json::from_value(serde_json::json!({
+            "device_id":"test","car_ip":"127.0.0.1","airplay_port":7000,
+            "width":1024,"height":512,"fps":30,"identity_path":"unused","carlife_source":true
+        })).unwrap();
+        assert!(!cfg.carwith_video_profile().unwrap().force_fill);
+        cfg.system_carlife_source = true;
+        assert!(!cfg.carwith_video_profile().unwrap().force_fill);
+        cfg.system_carlife_source = false;
+        cfg.projection_force_fill = true;
+        assert!(cfg.carwith_video_profile().unwrap().force_fill);
+        cfg.system_carlife_source = true;
+        assert!(cfg.carwith_video_profile().unwrap().force_fill);
+        cfg.carlife_source = false;
+        assert!(cfg.carwith_video_profile().is_none());
+    }
+
+    #[test]
     fn m2pro_headset_only_for_verified_carwith_without_airplay_audio() {
         let mut cfg: EngineConfig = serde_json::from_value(serde_json::json!({
             "device_id":"test","car_ip":"127.0.0.1","airplay_port":7000,
@@ -2541,7 +2599,9 @@ mod video_pump_tests {
         sender.attach_diagnostics(pipeline.clone(), 1);
         commands.send(crate::screen_session::ScreenCommand::Install(sender)).await.unwrap();
         let pump = tokio::spawn(video_pump(Arc::new(Notify::new()), Arc::new(Mutex::new(PumpStat::default())),
-            true, pipeline.clone(), rx, video_rx, Some("bmw_id9".into()), 30, None, None));
+            true, pipeline.clone(), rx, video_rx, Some(CarWithVideoProfile {
+                name: "bmw_id9".into(), force_fill: false,
+            }), 30, None, None));
         let ack = |epoch| SourceEvent::EncoderResolution { width: 64, height: 48, carwith: true, source_epoch: Some(epoch) };
         let sync = |tag| SourceEvent::h264(1000 + u64::from(tag), vec![0,0,1,0x67,0x42,0,0x1f,0,0,1,0x68,1,0,0,1,0x65,tag]);
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -4487,6 +4547,12 @@ mod main_audio_command_tests {
             serde_json::from_str::<EngineConfig>(&json).unwrap()
         };
         assert!(parse(r#""carlife_source":true,"carwith_microphone":true"#).carlife_microphone_enabled());
+        let carplus = parse(r#""carlife_source":true,"carwith_microphone":true,"carplus_call_audio":false"#);
+        assert!(carplus.carlife_microphone_enabled());
+        assert!(!carplus.call_audio_enabled());
+        let system = parse(r#""carlife_source":true,"system_carlife_source":true,"carwith_microphone":true,"system_carlife_call_audio":true,"carplus_call_audio":false"#);
+        assert!(system.carlife_microphone_enabled() && system.call_audio_enabled());
+        assert!(parse(r#""self_call_audio":true,"carplus_call_audio":false"#).call_audio_enabled());
         assert!(parse(r#""carlife_source":true,"system_carlife_source":true,"carwith_microphone":true"#).carlife_microphone_enabled());
         assert!(!parse(r#""carlife_source":true,"system_carlife_source":true"#).carlife_microphone_enabled());
         assert!(!parse(r#""carlife_source":true,"system_carlife_source":true,"carwith_microphone":true,"enable_audio":false"#).carlife_microphone_enabled());

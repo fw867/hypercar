@@ -208,6 +208,11 @@ internal class LocalCallMute(
     val restoration = CallOutputRestoration(isMuted, { setMuted(false) }, ::finishRestore)
 
     fun confirm(validUntil: Long, authorize: () -> Boolean) {
+        // Binder reads may return after the watchdog has already restored this mute.
+        val observedGeneration = synchronized(this) {
+            if (retiring || restoreRequested || suppressed) return
+            muteGeneration
+        }
         val now = elapsed()
         if (validUntil <= now || validUntil - now > LEASE_MS || !authorize()) return
         if (!onHandset()) {
@@ -217,7 +222,7 @@ internal class LocalCallMute(
         expire()
         val muted = runCatching(isMuted).getOrNull()
         val ownedGeneration = synchronized(this) {
-            if (retiring || restoreRequested || suppressed) return
+            if (muteGeneration != observedGeneration || retiring || restoreRequested || suppressed) return
             if (ownsMute) {
                 if (muted == false) {
                     suppressed = true
@@ -362,6 +367,7 @@ internal class LocalCallMute(
         val cleared = current && persist(CallOutputJournal.State.CLEAR)
         synchronized(this) {
             if (cleared && muteGeneration == generation) {
+                muteGeneration++
                 ownsMute = false
                 restoreRequested = false
                 restoreUntil = null
@@ -769,12 +775,15 @@ internal class ShellCallAudio(
     }
 
     private fun canRestoreCallOutput(scope: CallOutputRecoveryScope, confirmed: Boolean, manager: AudioManager): Boolean {
-        val mode = manager.mode
+        val before = session
         val pid = scope.telecomPid?.let { ShellCallIdentity.recoveryTelecomPid() }
         if (scope.telecomPid != null && pid != scope.telecomPid) return false
-        val call = ShellCallIdentity.recoveryCallNumber() ?: return false
-        return scope.allows(SystemClock.elapsedRealtime(), call, confirmed, pid) &&
-            mode == if (call == ShellCallIdentity.NO_RECOVERY_CALL) AudioManager.MODE_NORMAL else AudioManager.MODE_IN_CALL
+        val call = callIdentity.checkedRecoveryCall {
+            val reported = ShellCallIdentity.recoveryCallNumber() ?: return@checkedRecoveryCall null
+            val expected = if (reported == ShellCallIdentity.NO_RECOVERY_CALL) AudioManager.MODE_NORMAL else AudioManager.MODE_IN_CALL
+            reported.takeIf { manager.mode == expected }
+        } ?: return false
+        return session === before && scope.allows(SystemClock.elapsedRealtime(), call, confirmed, pid)
     }
 
     fun hasActiveResources(): Boolean = session != null || outputWatchdogRunning.get() ||
@@ -989,7 +998,11 @@ internal class ShellCallAudio(
             stage = "attach endpoints"
             val pair = ParcelFileDescriptor.createSocketPair()
             sockets = pair
-            val ownerDeath = IBinder.DeathRecipient { close(token, "owner_disconnected") }
+            val ownerDeath = IBinder.DeathRecipient {
+                synchronized(this) {
+                    session?.takeIf { it.socket === pair[0] }?.let { close(it, "owner_disconnected") }
+                }
+            }
             death = ownerDeath
             owner.linkToDeath(ownerDeath, 0)
             check(owner.isBinderAlive && safeCall())
@@ -1056,7 +1069,7 @@ internal class ShellCallAudio(
             Log.i("HyperCar", "CALL-AUDIO: shell endpoints ready rate=$rate")
             pair[1]
         } catch (error: Exception) {
-            close(token)
+            close(token, offer)
             death?.let { runCatching { owner.unlinkToDeath(it, 0) } }
             runCatching { record?.release() }
             runCatching { track?.release() }
@@ -1276,8 +1289,8 @@ internal class ShellCallAudio(
     }
 
     @Synchronized
-    fun close(token: Long, reason: String = "controller_closed") {
-        session?.takeIf { it.token == token }?.let { close(it, reason) }
+    fun close(token: Long, offer: Long) {
+        session?.takeIf { it.token == token && it.offer == offer }?.let { close(it, "controller_closed") }
     }
 
     @Synchronized

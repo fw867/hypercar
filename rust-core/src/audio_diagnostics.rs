@@ -879,12 +879,27 @@ impl FeedbackTrace {
 }
 
 fn unique_stream(streams: &[Value], target: ClockTarget) -> Option<&Value> {
+    unique_stream_id(streams, target.stream_type, target.stream_id)
+}
+
+fn unique_stream_id(streams: &[Value], kind: i64, id: i64) -> Option<&Value> {
     let mut matches = streams.iter().filter(|stream| {
-        stream.get("type").and_then(Value::as_int) == Some(target.stream_type) &&
-            stream.get("streamConnectionID").and_then(Value::as_int) == Some(target.stream_id)
+        stream.get("type").and_then(Value::as_int) == Some(kind) &&
+            stream.get("streamConnectionID").and_then(Value::as_int) == Some(id)
     });
     let stream = matches.next()?;
     matches.next().is_none().then_some(stream)
+}
+
+pub(crate) fn call_sample(streams: &[Value], stream_id: i64, rate: u32) -> Option<u32> {
+    let row = unique_stream_id(streams, 100, stream_id)?;
+    if row.get("audioType").is_some_and(|v| v.as_str() != Some("telephony")) ||
+        row.get("status").is_some_and(|v| v.as_int() != Some(0)) ||
+        feedback_rate(row)? != f64::from(rate) ||
+        ["sr", "sampleRate"].iter().any(|key| row.get(key).is_some_and(|v| rate_number(v) != Some(f64::from(rate)))) {
+        return None;
+    }
+    feedback_sample_time(row)
 }
 
 fn rate_number(value: &Value) -> Option<f64> {

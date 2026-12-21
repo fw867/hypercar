@@ -186,7 +186,7 @@ object SpikeShell {
     fun openCallAudio(owner: IBinder, token: Long, offer: Long, callId: String, rate: Int,
                       route: ICallAudioRoute): android.os.ParcelFileDescriptor? =
         requestOutputJournal()?.openCallAudio(owner, token, offer, callId, rate, route)
-    fun closeCallAudio(token: Long) { service?.closeCallAudio(token) }
+    fun closeCallAudio(token: Long, offer: Long) { service?.closeCallAudio(token, offer) }
     fun revokeCallAudio(token: Long, offer: Long) { service?.revokeCallAudio(token, offer) }
     fun audioCaptureStatus(): String = service?.audioCaptureStatus() ?: "shell disconnected"
     fun startBluetoothDiscoverable(owner: IBinder, token: String, seconds: Int): String =
@@ -429,7 +429,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, if (isolated) "spike_map" else "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 40)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 41)
         }
         SpikeReport.add("SHELL", "bindUserService lane=${if (isolated) "map" else "shared"}")
         // The SDK caches callbacks by component and unbind(false) clears the whole set. Use the

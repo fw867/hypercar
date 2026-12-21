@@ -906,6 +906,59 @@ class ShellCallAudioTest {
         assertTrue(writes.isEmpty())
     }
 
+    @Test fun delayedVolumeReadCannotReapplyAnExpiredAndRestoredMute() {
+        var now = 0L
+        var muted = false
+        var finishWhileReading = false
+        val writes = mutableListOf<Boolean>()
+        lateinit var output: LocalCallMute
+        output = LocalCallMute({ now }, { true }, {
+            if (finishWhileReading) {
+                finishWhileReading = false
+                now = 650
+                output.expire()
+                assertTrue(output.restore())
+            }
+            muted
+        }, { muted = it; writes += it })
+        output.confirm(650, approveMute)
+        now = 400
+        finishWhileReading = true
+        output.confirm(1050, approveMute)
+        assertEquals(listOf(true, false), writes)
+        assertFalse(muted)
+    }
+
+    @Test fun compatibilityRenewalsExpireOrRestoreAtHangupWithoutChangingAnExistingMute() {
+        for (hangup in listOf(false, true)) {
+            var now = 3_000L
+            var muted = false
+            val writes = mutableListOf<Boolean>()
+            val output = LocalCallMute({ now }, { true }, { muted }, { muted = it; writes += it })
+            val supervisor = CallOutputMuteWatchdog()
+            assertNull(supervisor.update(output))
+            repeat(6) {
+                output.confirm(now + 650, approveMute)
+                now += 200
+                assertNull(supervisor.update(output))
+            }
+            assertEquals(listOf(true), writes)
+            if (!hangup) {
+                now = 4_649
+                assertNull(supervisor.update(output))
+                now++
+            }
+            assertEquals(output, supervisor.update(if (hangup) null else output))
+            assertTrue(output.restore())
+            output.confirm(4_650, approveMute)
+            assertEquals(listOf(true, false), writes)
+            val alreadyMuted = LocalCallMute({ now }, { true }, { true }, { error("user mute changed") })
+            alreadyMuted.confirm(now + 650, approveMute)
+            alreadyMuted.requestRestore(retire = true)
+            assertFalse(alreadyMuted.needsRestore())
+        }
+    }
+
     @Test fun muteWatchdogExpiresWithoutPcmAndRetriesTheRetiredOwnersRestore() {
         var now = 0L
         var muted = false

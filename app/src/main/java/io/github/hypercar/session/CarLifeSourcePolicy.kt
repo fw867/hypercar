@@ -29,8 +29,17 @@ internal object CarLifeSourcePolicy {
         if (isGateway(source)) profile.id == HeadUnitProfiles.BMW_ID85.id && mac(peer) != null
         else profile.protocolProfileId.startsWith("bmw_")
 
-    fun allowsCallAudio(source: String, systemCallAudio: Boolean, shizukuReady: Boolean) =
-        source == "carwith" || source == "system_carlife" && systemCallAudio && shizukuReady
+    fun allowsCallAudio(source: String, systemCallAudio: Boolean, shizukuReady: Boolean,
+                        provider: CarWithSourceProvider? = null, carPlusCalls: Boolean = true) =
+        source == "carwith" && (provider != CarWithSourceProvider.Oppo || carPlusCalls) ||
+            source == "system_carlife" && systemCallAudio && shizukuReady
+
+    fun carPlusCallKey(profileId: String) = "carplus_call_audio_$profileId"
+
+    fun callMuteKey(profileId: String, source: String, provider: CarWithSourceProvider?): String {
+        val route = if (source == "carwith") provider?.name ?: "unknown" else source
+        return "call_mute_compat_${route}_$profileId"
+    }
 
     fun allowsSelfCallAudio(source: String, enabled: Boolean, shizukuReady: Boolean) =
         enabled && shizukuReady && source == "car_ui"

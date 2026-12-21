@@ -394,6 +394,13 @@
     <string name="phone_open_baidu_carlife">"打开百度 CarLife+ 独立版"</string>
     <string name="phone_carlife_wireless_instructions">"在手机车联中打开 CarLife+ 的无线连接并开始连接，保持页面等待，HyperCar 会自动接入。"</string>
     <string name="phone_carwith_scaling_hint">"%1$s 画面按车机屏幕自动换算并按需拉伸，源画面最高 2560×2560，无需手动设置。"</string>
+    <string name="phone_projection_force_fill">强制铺满全屏</string>
+    <string name="phone_projection_force_fill_hint">画面已自动全屏时无需开启。仅在画面留边时尝试，可能拉伸画面、增加耗电。Car+、CarWith 和 CarLife+ 共用，下次连接生效。</string>
+    <string name="phone_projection_fill_insufficient">按上次车机参数检测，手机硬件编解码能力可能不足。强制铺满可能导致音画卡顿、音画不同步，建议保持关闭。</string>
+    <string name="phone_projection_fill_limited">手机可能无法按车机分辨率稳定转码。强制铺满可能导致音画卡顿、音画不同步，建议保持关闭。</string>
+    <string name="phone_projection_fill_unknown">暂时无法确认手机能否按车机分辨率稳定转码。强制铺满可能导致音画卡顿、音画不同步，是否继续？</string>
+    <string name="phone_projection_fill_warning">如果画面已自动全屏，无需开启。需要转码时会增加手机负担，可能导致音画卡顿、音画不同步。是否继续？</string>
+    <string name="phone_projection_fill_confirm">继续开启</string>
     <string name="phone_hypercar_authorization_needed">"自绘 UI 需先在「权限与后台」完成 Shizuku 授权。"</string>
     <string name="phone_hypercar_display_hint">"自绘 UI 使用下方显示设置。"</string>
     <string name="phone_carwith_unavailable">"启用系统 CarWith 或 Car+ 后可使用此画面来源。"</string>
@@ -431,6 +438,10 @@
     <string name="phone_calls_require_shizuku">"请先启动 Shizuku 并授权 HyperCar，才能使用车机通话。"</string>
     <string name="phone_hypercar_calls_hint">"使用车机扬声器和麦克风，需设备支持并授权 Shizuku。自绘界面可在 Android 17 及以上试用微信通话。下次连接生效。"</string>
     <string name="phone_carlife_calls_experimental">"CarLife+ 车机通话（实验）"</string>
+    <string name="phone_carplus_calls">"Car+ 车机通话"</string>
+    <string name="phone_call_mute_compat">"通话静音兼容模式"</string>
+    <string name="phone_call_mute_compat_hint">"仅在手机和车机同时出声时开启。车机未提供控制端口且通话收发、进度正常时，暂时静音手机。无法确认车机实际出声，如听不到请关闭。仅对当前档案和画面来源生效，下次连接生效。"</string>
+    <string name="phone_carplus_calls_hint">"仅控制当前车机档案的蜂窝通话桥接，不影响语音助手和地图。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_carlife_calls_hint">"使用车机扬声器和麦克风进行蜂窝通话。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_open_vehicle_connectivity">"打开手机车联"</string>
     <string name="phone_open_jovi_wireless">"打开 Jovi 无线连接页"</string>

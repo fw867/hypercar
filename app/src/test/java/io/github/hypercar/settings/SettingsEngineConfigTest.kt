@@ -10,6 +10,22 @@ import org.junit.Test
 import java.lang.reflect.Proxy
 
 class SettingsEngineConfigTest {
+    @Test fun manualConnectionIsNeverInheritedByTheNextAutomaticConnection() {
+        val prefs = SettingsStore::class.java.getDeclaredField("prefs").apply { isAccessible = true }
+        val original = prefs.get(SettingsStore)
+        try {
+            prefs.set(SettingsStore, Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, _, args -> args[1] })
+            fun config(manual: Boolean) = JSONObject(SettingsStore.engineConfigJson(
+                "127.0.0.1", 7000, "11:22:33:44:55:66", "/identity", headUnitProfile = HeadUnitProfiles.GENERIC,
+                carWithSource = true, systemCarLifeSource = false, manualConnection = manual,
+            )).optBoolean("manual_connection")
+            assertTrue(config(true))
+            assertFalse(config(false))
+        } finally {
+            prefs.set(SettingsStore, original)
+        }
+    }
+
     @Test fun independentNavigationDefaultsOffAndRespectsSavedChoicesForEverySource() {
         val prefs = SettingsStore::class.java.getDeclaredField("prefs").apply { isAccessible = true }
         val original = prefs.get(SettingsStore)

@@ -7,6 +7,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
+    @Test fun carPlusCallSwitchDoesNotChangeOtherSourcesOrMicrophonePolicy() {
+        fun enabled(source: String, provider: CarWithSourceProvider?, system: Boolean = false) =
+            CarLifeSourcePolicy.allowsCallAudio(source, system, true, provider, carPlusCalls = false)
+        assertFalse(enabled("carwith", CarWithSourceProvider.Oppo, true))
+        assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", false, true, CarWithSourceProvider.Oppo))
+        assertTrue(enabled("carwith", CarWithSourceProvider.Xiaomi))
+        assertTrue(enabled("system_carlife", CarWithSourceProvider.Oppo, true))
+        assertFalse(enabled("system_carlife", CarWithSourceProvider.Oppo))
+        assertFalse(enabled("car_ui", null, true))
+    }
+
+    @Test fun carPlusDisabledForOneProfileDoesNotDisableAnotherProfile() {
+        val prefs = mapOf(CarLifeSourcePolicy.carPlusCallKey("bmw_id85") to false)
+        fun enabled(profile: String) = CarLifeSourcePolicy.allowsCallAudio("carwith", false, true,
+            CarWithSourceProvider.Oppo, prefs[CarLifeSourcePolicy.carPlusCallKey(profile)] ?: true)
+        assertFalse(enabled("bmw_id85"))
+        assertTrue(enabled("bmw_id9"))
+    }
+
+    @Test fun callMuteKeyIsScopedToProfileAndActualSource() {
+        fun key(profile: String, source: String, provider: CarWithSourceProvider? = null) =
+            CarLifeSourcePolicy.callMuteKey(profile, source, provider)
+        val oppo = key("bmw_id85", "carwith", CarWithSourceProvider.Oppo)
+        assertNotEquals(oppo, key("bmw_id9", "carwith", CarWithSourceProvider.Oppo))
+        assertNotEquals(oppo, key("bmw_id85", "carwith", CarWithSourceProvider.Xiaomi))
+        assertNotEquals(oppo, key("bmw_id85", "system_carlife"))
+        assertEquals(key("bmw_id85", "car_ui"), key("bmw_id85", "car_ui", CarWithSourceProvider.Oppo))
+    }
+
     @Test fun receiverThemeOnlyTargetsXiaomiAndTheSystemCarLifeEngine() {
         assertTrue(CarLifeSourcePolicy.receiverTheme("carwith", CarWithSourceProvider.Xiaomi))
         assertTrue(CarLifeSourcePolicy.receiverTheme("system_carlife", null))

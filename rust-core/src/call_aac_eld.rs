@@ -3,6 +3,8 @@
 pub(crate) const SAMPLES_PER_AU: usize = 480;
 pub(crate) const PCM_BYTES_PER_AU: usize = SAMPLES_PER_AU * size_of::<i16>();
 const MAX_AU_BYTES: usize = 4_096;
+#[cfg(any(target_os = "android", test))]
+const CALL_BITRATE: i32 = 24_000;
 
 pub(crate) fn valid_au_size(size: usize) -> bool {
     (1..=MAX_AU_BYTES).contains(&size)
@@ -20,7 +22,34 @@ fn decoder_asc(sample_rate: u32) -> Result<[u8; 4], String> {
     }
 }
 
+// Only a well-formed ELD config with the wrong frame length can select the
+// call fallback. Keep all other failures distinct, including truncated ASC.
+#[derive(Debug)]
+enum EncodeError {
+    Frame512,
+    Other(String),
+}
+
+impl From<String> for EncodeError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl EncodeError {
+    fn message(self) -> String {
+        match self {
+            Self::Frame512 => "AAC-ELD encoder selected 512 samples per AU, expected 480".into(),
+            Self::Other(error) => error,
+        }
+    }
+}
+
 pub(crate) fn validate_asc(asc: &[u8], sample_rate: u32) -> Result<(), String> {
+    check_asc(asc, sample_rate).map_err(EncodeError::message)
+}
+
+fn check_asc(asc: &[u8], sample_rate: u32) -> Result<(), EncodeError> {
     let mut bits = asc
         .iter()
         .flat_map(|byte| (0..8).rev().map(move |bit| (byte >> bit) & 1));
@@ -32,25 +61,52 @@ pub(crate) fn validate_asc(asc: &[u8], sample_rate: u32) -> Result<(), String> {
         })
     };
     if read(5)? != 31 || read(6)? != 7 {
-        return Err("AAC-ELD encoder did not select audio object type 39".into());
+        return Err(EncodeError::Other(
+            "AAC-ELD encoder did not select audio object type 39".into(),
+        ));
     }
     let rate = match read(4)? {
         3 => 48_000,
         6 => 24_000,
         8 => 16_000,
         15 => read(24)?,
-        _ => return Err("AAC-ELD encoder selected an unsupported sampling frequency".into()),
+        _ => {
+            return Err(EncodeError::Other(
+                "AAC-ELD encoder selected an unsupported sampling frequency".into(),
+            ))
+        }
     };
     if rate != sample_rate || read(4)? != 1 {
-        return Err("AAC-ELD encoder did not select the requested mono rate".into());
+        return Err(EncodeError::Other(
+            "AAC-ELD encoder did not select the requested mono rate".into(),
+        ));
     }
-    if read(1)? != 1 {
-        return Err("AAC-ELD encoder selected 512 samples per AU, expected 480".into());
-    }
+    let short_frame = read(1)? == 1;
     // The stream does not signal any codec-specific options to the receiver.
     if read(4)? != 0 || read(4)? != 0 || read(2)? != 0 || bits.any(|bit| bit != 0) {
-        return Err("AAC-ELD encoder selected unsupported SBR, resilience, or extensions".into());
+        return Err(EncodeError::Other(
+            "AAC-ELD encoder selected unsupported SBR, resilience, or extensions".into(),
+        ));
     }
+    if !short_frame {
+        return Err(EncodeError::Frame512);
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "android", test))]
+fn accept_encoder_asc(asc: &[u8], rate: u32, checked: &mut bool) -> Result<(), EncodeError> {
+    // MediaCodec can supply ASC both in the output format and in a config buffer.
+    // A change after accepting 480 is an inconsistent encoder, not a 512-only one.
+    match check_asc(asc, rate) {
+        Err(EncodeError::Frame512) if *checked => {
+            return Err(EncodeError::Other(
+                "AAC-ELD encoder changed frame length from 480 to 512".into(),
+            ));
+        }
+        result => result?,
+    }
+    *checked = true;
     Ok(())
 }
 
@@ -64,10 +120,64 @@ fn validate_pcm_frame(size: usize) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "android")]
-pub(crate) use platform::{CallAacEld, Decoder, Encoder};
+#[cfg(any(target_os = "android", test))]
+type Frame = (u64, Vec<u8>);
+
+/// A single output slot mirrors MediaCodec's queue/poll contract. Never
+/// overwrite an undrained AU or carry the last overlap into another call.
+#[cfg(any(target_os = "android", test))]
+struct SoftwareEncoder {
+    codec: Box<oxideav_aac::encoder::StreamEncoder>,
+    pending: Option<Frame>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl SoftwareEncoder {
+    fn open(rate: u32) -> Result<Self, String> {
+        use oxideav_aac::encoder::{EncoderConfig, StreamEncoder};
+        if !matches!(rate, 16_000 | 24_000) {
+            return Err(format!("AAC-ELD unsupported telephony rate {rate}"));
+        }
+        let codec = StreamEncoder::new_eld(
+            EncoderConfig::new(rate, 1, CALL_BITRATE as u32),
+            SAMPLES_PER_AU,
+        )
+        .map_err(|e| format!("OxideAV ELD init: {e}"))?;
+        let asc = codec
+            .audio_specific_config()
+            .map_err(|e| format!("OxideAV ELD ASC: {e}"))?;
+        validate_asc(&asc, rate)?;
+        Ok(Self {
+            codec: Box::new(codec),
+            pending: None,
+        })
+    }
+
+    fn queue(&mut self, pcm_le: &[u8], pts_us: u64) -> Result<bool, String> {
+        validate_pcm_frame(pcm_le.len())?;
+        if self.pending.is_some() {
+            return Ok(false);
+        }
+        let mut mono = [0; SAMPLES_PER_AU];
+        for (sample, bytes) in mono.iter_mut().zip(pcm_le.chunks_exact(2)) {
+            *sample = i16::from_le_bytes([bytes[0], bytes[1]]);
+        }
+        let au = self
+            .codec
+            .encode_access_unit(&mono)
+            .map_err(|e| format!("OxideAV ELD encode: {e}"))?;
+        if !valid_au_size(au.len()) {
+            return Err("OxideAV ELD invalid AU size".into());
+        }
+        self.pending = Some((pts_us, au));
+        Ok(true)
+    }
+}
+
 #[cfg(all(target_os = "android", test))]
 pub(crate) use platform::decode_navigation_test_packets;
+#[cfg(target_os = "android")]
+pub(crate) use platform::{CallAacEld, Decoder, Encoder};
 
 #[cfg(not(target_os = "android"))]
 pub(crate) use unsupported::{CallAacEld, Decoder, Encoder};
@@ -96,8 +206,6 @@ mod platform {
     const PROBE_ENCODED: usize = 6;
     const PROBE_DECODED: usize = 4;
     const PROBE_MAX_INPUT: usize = 12;
-
-    type Frame = (u64, Vec<u8>);
 
     #[repr(C)]
     #[derive(Default)]
@@ -256,7 +364,7 @@ mod platform {
                 format.set_i32(c"pcm-encoding", 2); // Android AudioFormat.ENCODING_PCM_16BIT
                 format.set_i32(c"max-input-size", MAX_AU_BYTES as i32);
                 if encode {
-                    format.set_i32(c"bitrate", 24_000);
+                    format.set_i32(c"bitrate", CALL_BITRATE);
                     format.set_i32(c"aac-sbr-mode", 0);
                 } else {
                     // CarPlay specifies the bitstream through the negotiated audio format.
@@ -414,49 +522,76 @@ mod platform {
         Ok(())
     }
 
+    enum Backend {
+        Native {
+            codec: MediaCodec,
+            asc_checked: bool,
+        },
+        Software(SoftwareEncoder),
+    }
+
     pub(crate) struct Encoder {
-        codec: MediaCodec,
+        backend: Backend,
         sample_rate: u32,
-        asc_checked: bool,
     }
 
     impl Encoder {
         fn open(sample_rate: u32, name: Option<&CStr>) -> Result<Self, String> {
             Ok(Self {
-                codec: MediaCodec::open(sample_rate, true, name)?,
+                backend: Backend::Native {
+                    codec: MediaCodec::open(sample_rate, true, name)?,
+                    asc_checked: false,
+                },
                 sample_rate,
-                asc_checked: false,
+            })
+        }
+
+        fn software(sample_rate: u32) -> Result<Self, String> {
+            Ok(Self {
+                backend: Backend::Software(SoftwareEncoder::open(sample_rate)?),
+                sample_rate,
             })
         }
 
         /// `false` means MediaCodec has not taken this PCM frame. Drain and retry it.
         pub(crate) fn try_queue_pcm(&mut self, pcm_le: &[u8], pts_us: u64) -> Result<bool, String> {
-            validate_pcm_frame(pcm_le.len())?;
-            self.codec.queue(pcm_le, pts_us)
+            match &mut self.backend {
+                Backend::Native { codec, .. } => {
+                    validate_pcm_frame(pcm_le.len())?;
+                    codec.queue(pcm_le, pts_us)
+                }
+                Backend::Software(encoder) => encoder.queue(pcm_le, pts_us),
+            }
         }
 
         pub(crate) fn poll_encoded(&mut self) -> Result<Option<Frame>, String> {
+            self.poll().map_err(EncodeError::message)
+        }
+
+        fn poll(&mut self) -> Result<Option<Frame>, EncodeError> {
+            let (codec, asc_checked) = match &mut self.backend {
+                Backend::Native { codec, asc_checked } => (codec, asc_checked),
+                Backend::Software(encoder) => return Ok(encoder.pending.take()),
+            };
             for _ in 0..8 {
-                match self.codec.output()? {
+                match codec.output()? {
                     None => return Ok(None),
                     Some(Output::Empty) => {}
                     Some(Output::Format(format)) => {
                         check_output_format(&format, self.sample_rate)?;
                         if let Some(asc) = format.asc()? {
-                            validate_asc(asc, self.sample_rate)?;
-                            self.asc_checked = true;
+                            accept_encoder_asc(asc, self.sample_rate, asc_checked)?;
                         }
                     }
                     Some(Output::Config(asc)) => {
-                        validate_asc(&asc, self.sample_rate)?;
-                        self.asc_checked = true;
+                        accept_encoder_asc(&asc, self.sample_rate, asc_checked)?;
                     }
                     Some(Output::Frame(frame)) => {
-                        if !self.asc_checked {
-                            return Err(
+                        if !*asc_checked {
+                            return Err(EncodeError::Other(
                                 "AAC-ELD encoder emitted audio before a valid AudioSpecificConfig"
                                     .into(),
-                            );
+                            ));
                         }
                         return Ok(Some(frame));
                     }
@@ -531,17 +666,46 @@ mod platform {
         /// Run on a blocking thread. Only the startup probe waits for codec buffers.
         pub(crate) fn probe(sample_rate: u32) -> Result<Self, String> {
             let deadline = Instant::now() + PROBE_LIMIT;
-            let mut encoder = Encoder::open(sample_rate, None)?;
+            match Self::roundtrip(Encoder::open(sample_rate, None)?, deadline) {
+                Ok(codec) => Ok(codec),
+                Err(EncodeError::Frame512) if matches!(sample_rate, 16_000 | 24_000) => {
+                    // The rejected codec has been dropped. Share the original
+                    // deadline, and never retry during live RTP transmission.
+                    Encoder::software(sample_rate)
+                        .and_then(|encoder| {
+                            Self::roundtrip(encoder, deadline).map_err(EncodeError::message)
+                        })
+                        .map_err(|e| format!("native_spf=512 fallback=OxideAV failed: {e}"))
+                }
+                Err(error) => Err(error.message()),
+            }
+        }
+
+        pub(crate) fn encoder_description(&self) -> &'static str {
+            match self.0.backend {
+                Backend::Native { .. } => "MediaCodec",
+                Backend::Software(_) => "OxideAV native_spf=512",
+            }
+        }
+
+        fn roundtrip(mut encoder: Encoder, deadline: Instant) -> Result<Self, EncodeError> {
+            let sample_rate = encoder.sample_rate;
             let encoded = probe_encode(&mut encoder, deadline)?;
             let mut decoder = Decoder::open(sample_rate, None)?;
             probe_decode(&mut decoder, &encoded, deadline)?;
 
             // Fresh instances avoid leaving synthetic probe audio in codec state. Reopen the
             // same components and recheck their actual config/PCM output during the call.
-            let encoder_name = encoder.codec.name()?;
+            let encoder_name = match &encoder.backend {
+                Backend::Native { codec, .. } => Some(codec.name()?),
+                Backend::Software(_) => None,
+            };
             let decoder_name = decoder.codec.name()?;
             drop((encoder, decoder));
-            let encoder = Encoder::open(sample_rate, Some(&encoder_name))?;
+            let encoder = match encoder_name {
+                Some(name) => Encoder::open(sample_rate, Some(&name))?,
+                None => Encoder::software(sample_rate)?,
+            };
             let decoder = Decoder::open(sample_rate, Some(&decoder_name))?;
             Ok(Self(encoder, decoder))
         }
@@ -551,7 +715,7 @@ mod platform {
         }
     }
 
-    fn probe_encode(encoder: &mut Encoder, deadline: Instant) -> Result<Vec<Frame>, String> {
+    fn probe_encode(encoder: &mut Encoder, deadline: Instant) -> Result<Vec<Frame>, EncodeError> {
         let sample_rate = encoder.sample_rate;
         let period = SAMPLES_PER_AU as u64 * 1_000_000 / u64::from(sample_rate);
         let mut pcm = [0; PCM_BYTES_PER_AU];
@@ -567,11 +731,11 @@ mod platform {
             let queued = submitted < PROBE_MAX_INPUT
                 && encoder.try_queue_pcm(&pcm, PROBE_PTS + submitted as u64 * period)?;
             submitted += usize::from(queued);
-            if let Some(frame) = encoder.poll_encoded()? {
+            if let Some(frame) = encoder.poll()? {
                 if frame.0 != PROBE_PTS + output.len() as u64 * period {
-                    return Err(
+                    return Err(EncodeError::Other(
                         "AAC-ELD encoded access units do not follow 480-sample timestamps".into(),
-                    );
+                    ));
                 }
                 output.push(frame);
                 if output.len() == PROBE_ENCODED {
@@ -581,7 +745,9 @@ mod platform {
                 thread::sleep(PROBE_TICK);
             }
         }
-        Err("AAC-ELD encoder probe timed out waiting for 480-sample access units".into())
+        Err(EncodeError::Other(
+            "AAC-ELD encoder probe timed out waiting for 480-sample access units".into(),
+        ))
     }
 
     fn probe_decode(
@@ -628,15 +794,33 @@ mod platform {
         let mut submitted = 0;
         let deadline = Instant::now() + Duration::from_secs(2);
         while pcm.len() < aus.len() * SAMPLES_PER_AU {
-            assert!(Instant::now() < deadline, "Android decoder returned {} samples", pcm.len());
+            assert!(
+                Instant::now() < deadline,
+                "Android decoder returned {} samples",
+                pcm.len()
+            );
             if let Some(au) = aus.get(submitted) {
-                if decoder.try_queue_au(au, PROBE_PTS + submitted as u64 * 10_000).unwrap() { submitted += 1; }
+                if decoder
+                    .try_queue_au(au, PROBE_PTS + submitted as u64 * 10_000)
+                    .unwrap()
+                {
+                    submitted += 1;
+                }
             }
             if let Some((pts, bytes)) = decoder.poll_decoded().unwrap() {
-                assert_eq!(pts, PROBE_PTS + (pcm.len() / SAMPLES_PER_AU) as u64 * 10_000);
+                assert_eq!(
+                    pts,
+                    PROBE_PTS + (pcm.len() / SAMPLES_PER_AU) as u64 * 10_000
+                );
                 assert_eq!(bytes.len(), PCM_BYTES_PER_AU);
-                pcm.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
-            } else { thread::sleep(PROBE_TICK); }
+                pcm.extend(
+                    bytes
+                        .chunks_exact(2)
+                        .map(|b| i16::from_le_bytes([b[0], b[1]])),
+                );
+            } else {
+                thread::sleep(PROBE_TICK);
+            }
         }
         pcm
     }
@@ -646,11 +830,15 @@ mod platform {
         use super::*;
 
         #[test]
-        fn device_roundtrips_480_sample_eld_or_rejects_incompatible_encoder() {
+        fn device_roundtrips_480_sample_eld_with_the_selected_call_encoder() {
             crate::call_aac_eld::start_test_binder_pool();
             for sample_rate in [16_000, 24_000] {
                 match CallAacEld::probe(sample_rate) {
                     Ok(codec) => {
+                        eprintln!(
+                            "{sample_rate} Hz encoder={} decoder=MediaCodec spf=480",
+                            codec.encoder_description()
+                        );
                         let (mut encoder, mut decoder) = codec.into_parts();
                         let deadline = Instant::now() + PROBE_LIMIT;
                         let encoded = probe_encode(&mut encoder, deadline).unwrap();
@@ -658,8 +846,7 @@ mod platform {
                     }
                     Err(error) => {
                         assert!(
-                            error.contains("selected 512 samples")
-                                || error.contains("did not select audio object type 39")
+                            error.contains("did not select audio object type 39")
                                 || error.contains("encoder unavailable")
                                 || error.contains("configure encoder: MediaCodec status"),
                             "{sample_rate} Hz: {error}"
@@ -695,6 +882,10 @@ mod unsupported {
     impl CallAacEld {
         pub(crate) fn probe(_: u32) -> Result<Self, String> {
             Err(ERROR.into())
+        }
+
+        pub(crate) fn encoder_description(&self) -> &'static str {
+            "unsupported"
         }
 
         pub(crate) fn into_parts(self) -> (Encoder, Decoder) {
@@ -752,6 +943,76 @@ mod tests {
     fn desktop_does_not_offer_a_codec() {
         assert!(CallAacEld::probe(16_000).is_err());
         assert!(CallAacEld::probe(24_000).is_err());
+    }
+
+    #[test]
+    fn conflicting_encoder_configs_do_not_authorize_software_fallback() {
+        for (rate, index) in [(16_000, 0xf0), (24_000, 0xec)] {
+            let mut checked = false;
+            let long = [0xf8, index, 0x20, 0];
+            let short = decoder_asc(rate).unwrap();
+            assert!(matches!(
+                accept_encoder_asc(&long, rate, &mut checked),
+                Err(EncodeError::Frame512)
+            ));
+            assert!(!checked);
+            accept_encoder_asc(&short, rate, &mut checked).unwrap();
+            accept_encoder_asc(&short, rate, &mut checked).unwrap();
+            assert!(matches!(
+                accept_encoder_asc(&long, rate, &mut checked),
+                Err(EncodeError::Other(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn only_valid_512_eld_asc_is_a_frame_length_mismatch() {
+        for (rate, index) in [(16_000, 0xf0), (24_000, 0xec)] {
+            assert!(matches!(
+                check_asc(&[0xf8, index, 0x20, 0], rate),
+                Err(EncodeError::Frame512)
+            ));
+            assert!(check_asc(&[0xf8, index, 0x30, 0], rate).is_ok());
+            for invalid in [
+                &[0xf8, index, 0x20][..],   // truncated after the frame flag
+                &[0xf8, index, 0x21, 0],    // LD-SBR
+                &[0xf8, index, 0x20, 0x40], // extension
+                &[0xf8, index, 0x20, 0x04], // error protection
+                &[0xf8, index, 0x40, 0],    // stereo
+                &[0xf8, 0xe6, 0x20, 0],     // navigation rate
+                &[0x13, 0x08],              // AAC-LC
+            ] {
+                assert!(
+                    matches!(check_asc(invalid, rate), Err(EncodeError::Other(_))),
+                    "{invalid:02x?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn software_call_encoder_preserves_one_au_and_pts_without_overwriting_pending_audio() {
+        assert!(SoftwareEncoder::open(48_000).is_err());
+        for (rate, period) in [(16_000, 30_000), (24_000, 20_000)] {
+            let mut encoder = SoftwareEncoder::open(rate).unwrap();
+            assert!(encoder.queue(&[0; 1024], 0).is_err());
+            let mut pcm = [0; PCM_BYTES_PER_AU];
+            for (i, bytes) in pcm.chunks_exact_mut(2).enumerate() {
+                bytes.copy_from_slice(&((i as i16 - 240) * 30).to_le_bytes());
+            }
+            for index in 0..8 {
+                let pts = 1_000_000 + index * period;
+                assert!(encoder.queue(&pcm, pts).unwrap());
+                assert!(!encoder.queue(&[0; PCM_BYTES_PER_AU], pts + period).unwrap());
+                let (actual, bytes) = encoder.pending.take().unwrap();
+                assert_eq!(actual, pts);
+                assert!(valid_au_size(bytes.len()));
+            }
+            let mut fresh = SoftwareEncoder::open(rate).unwrap();
+            assert!(fresh.pending.is_none());
+            assert!(fresh.queue(&[0; PCM_BYTES_PER_AU], 0).unwrap());
+            assert_eq!(fresh.pending.take().unwrap().0, 0);
+        }
     }
 
     #[test]

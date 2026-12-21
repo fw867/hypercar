@@ -1,6 +1,7 @@
 package io.github.hypercar.carui
 
 import android.app.Notification
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadata
@@ -72,7 +73,7 @@ internal object MusicArtwork {
         refreshRequested = false
     }
 
-    fun resolve(service: NotificationListenerService?, pkg: String, metadata: MediaMetadata?, track: MusicTrackText,
+    fun resolve(context: Context?, pkg: String, metadata: MediaMetadata?, track: MusicTrackText,
         token: MediaSession.Token, sessionRevision: Long, trackRevision: Long, changed: () -> Unit): Bitmap? {
         val embedded = listOf(MediaMetadata.METADATA_KEY_ALBUM_ART, MediaMetadata.METADATA_KEY_ART,
             MediaMetadata.METADATA_KEY_DISPLAY_ICON).firstNotNullOfOrNull {
@@ -88,7 +89,9 @@ internal object MusicArtwork {
             reportedSource="metadata"
             return embedded
         }
-        if (service == null || isResolving) return cached
+        if (context == null || isResolving) return cached
+        val service = context as? NotificationListenerService
+        if (service == null && uris.isEmpty()) return cached
         if (cached != null && !refreshRequested) return cached
         if (SystemClock.elapsedRealtime()-attemptedAt < 5_000) return cached
         attemptedAt = SystemClock.elapsedRealtime(); refreshRequested=false
@@ -96,9 +99,9 @@ internal object MusicArtwork {
         job = scope.launch {
             var source = "none"
             val image = uris.firstNotNullOfOrNull { text ->
-                runCatching { loadUri(service,Uri.parse(text)) }.getOrNull()?.also { source="uri" }
+                runCatching { loadUri(context,Uri.parse(text)) }.getOrNull()?.also { source="uri" }
             } ?: runCatching {
-                service.activeNotifications.orEmpty().filter { it.packageName == pkg }
+                service?.activeNotifications.orEmpty().filter { it.packageName == pkg }
                     .sortedByDescending { it.postTime }.asSequence().filter {
                         val extras = it.notification.extras ?: return@filter false
                         @Suppress("DEPRECATION")
@@ -107,7 +110,7 @@ internal object MusicArtwork {
                         track.matchesArtwork(extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
                             extras.getCharSequence(Notification.EXTRA_TEXT)?.toString(), token, notificationToken)
                     }.firstNotNullOfOrNull { notification ->
-                        notification.notification.getLargeIcon()?.loadDrawable(service)?.let { drawable ->
+                        notification.notification.getLargeIcon()?.loadDrawable(context)?.let { drawable ->
                             val w=drawable.intrinsicWidth.coerceAtLeast(1);val h=drawable.intrinsicHeight.coerceAtLeast(1)
                             val scale=minOf(1.0,1024.0/maxOf(w,h))
                             drawable.toBitmap((w*scale).toInt().coerceAtLeast(1),(h*scale).toInt().coerceAtLeast(1))
@@ -127,12 +130,12 @@ internal object MusicArtwork {
         return cached
     }
 
-    private fun loadUri(service: NotificationListenerService, uri: Uri): Bitmap? {
+    private fun loadUri(context: Context, uri: Uri): Bitmap? {
         val connection = if (uri.scheme in listOf("https","http")) URL(uri.toString()).openConnection() as HttpURLConnection else null
         connection?.apply { connectTimeout=1500;readTimeout=2000;instanceFollowRedirects=true }
         return try {
             val input = if (connection != null) connection.inputStream
-                else if (uri.scheme in listOf("content","android.resource","file")) service.contentResolver.openInputStream(uri) else null
+                else if (uri.scheme in listOf("content","android.resource","file")) context.contentResolver.openInputStream(uri) else null
             val bytes=input?.use { stream ->
                 val out=ByteArrayOutputStream();val buffer=ByteArray(8192)
                 while (true) { val n=stream.read(buffer);if(n<0)break;check(out.size()+n<=4*1024*1024){"artwork too large"};out.write(buffer,0,n) }

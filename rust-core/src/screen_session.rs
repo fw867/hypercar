@@ -47,6 +47,7 @@ pub struct ScreenSession {
     pub factory: Arc<dyn SocketProvider>,
     pub params: AirplayParams,
     pub software_receiver: bool,
+    pub(crate) startup_claim: Option<&'static str>,
     pub shared: Option<[u8;32]>,
     pub uuid: String,
     pub keep_stats: bool,
@@ -138,6 +139,7 @@ impl ScreenSession {
         sender.set_receiver_size(self.display);
         sender.set_hevc_allowed(self.hevc_allowed);
         sender.attach_diagnostics(self.params.pipeline.clone(),conn_id as u64);
+        sender.live_start = self.startup_claim.is_some();
         if self.params.carwith_stretch { sender.set_display_target(self.display.0,self.display.1); }
         sender.set_ownership(self.owned.clone());
         sender.first_frame_written = self.first_frame_written.clone();

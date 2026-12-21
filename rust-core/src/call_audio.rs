@@ -74,13 +74,18 @@ pub(crate) async fn prepare_formats(info: &Value) -> Vec<PreparedFormat> {
     let mut prepared = Vec::with_capacity(candidates.len());
     for format in candidates {
         let eld = if format.codec == Codec::AacEld {
+            let started = Instant::now();
             let probe = tokio::task::spawn_blocking(move || CallAacEld::probe(format.rate));
             let result = match tokio::time::timeout(Duration::from_secs(1), probe).await {
                 Ok(result) => result.map_err(|error| error.to_string()).and_then(|result| result),
-                Err(_) => Err("MediaCodec probe timed out".into()),
+                Err(_) => Err("codec probe timed out".into()),
             };
             match result {
-                Ok(codec) => Some(codec),
+                Ok(codec) => {
+                    crate::emit_log(&format!("CALL-AUDIO: AAC-ELD {}Hz encoder={} decoder=MediaCodec spf=480 roundtrip=ok probe_ms={}",
+                        format.rate, codec.encoder_description(), started.elapsed().as_millis()));
+                    Some(codec)
+                }
                 Err(error) => {
                     crate::emit_log(&format!("CALL-AUDIO: AAC-ELD {}Hz unavailable: {error}", format.rate));
                     continue;
@@ -105,7 +110,7 @@ pub(crate) enum OfferResult {
     Withdrawn = 4,
 }
 
-pub(crate) struct Offer { pub attempt: i64, pub rate: u32, pub socket: LocalSocket }
+pub(crate) struct Offer { pub attempt: i64, pub rate: u32, pub socket: LocalSocket, pub mute_compat: bool }
 struct Inbox { token: i64, sender: mpsc::Sender<Offer>, result: Option<(i64, OfferResult)> }
 static OFFER: Mutex<Option<Inbox>> = Mutex::new(None);
 
@@ -113,10 +118,15 @@ pub(crate) fn armed(token: i64) -> bool {
     OFFER.lock().as_ref().is_some_and(|inbox| inbox.token == token)
 }
 
+#[cfg(test)]
 pub(crate) fn offer(token: i64, attempt: i64, rate: u32, socket: LocalSocket) -> bool {
+    offer_with_policy(token, attempt, rate, socket, false)
+}
+
+pub(crate) fn offer_with_policy(token: i64, attempt: i64, rate: u32, socket: LocalSocket, mute_compat: bool) -> bool {
     if !matches!(rate, 16_000 | 24_000 | 44_100 | 48_000) { return false; }
     OFFER.lock().as_ref().is_some_and(|inbox| inbox.token == token && attempt > 0
-        && inbox.sender.try_send(Offer { attempt, rate, socket }).is_ok())
+        && inbox.sender.try_send(Offer { attempt, rate, socket, mute_compat }).is_ok())
 }
 
 pub(crate) fn take_result(token: i64, attempt: i64) -> OfferResult {
@@ -259,7 +269,7 @@ fn accept(format: Format, id: i64, row: &Value) -> Result<(u16, Option<u16>), St
 
 pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStream, prepared: Vec<PreparedFormat>,
     loss_generation: u64, stop: impl std::future::Future<Output = ()>, allocated: &mut Option<i64>,
-    pending: &AtomicBool, announced: &mut bool, outcome: &mut OfferResult, trace: CallTrace,
+    pending: &AtomicBool, announced: &mut bool, outcome: &mut OfferResult, trace: CallTrace, mute_compat: bool,
 ) -> Result<(), String> {
     let CallTrace { token, offer, .. } = trace;
     let mut ownership = session.control.buffered_ownership.subscribe();
@@ -281,7 +291,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
     let mut selected = candidates.next().ok_or("no usable bidirectional telephony format")?;
     let mut setup_fields = SetupFields::Extended(rtcp.as_ref().map(|(_, port)| *port));
     let mut tried_compact = false;
-    let (id, data, receiver_control_port) = loop {
+    let (id, data, receiver_control_port, compat) = loop {
         let format = selected.format;
         tokio::select! { biased; _ = &mut stop => return Ok(()), _ = std::future::ready(()) => {} }
         if !valid(&ownership.borrow()) {
@@ -341,10 +351,15 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
         }
         let row = selected?;
         let (data, sync) = accept(format, id, row)?;
-        break (id, data, sync);
+        let compat = crate::call_mute::eligible(mute_compat, confirmed, sync, row.get("controlPort").is_some());
+        break (id, data, sync, compat);
     };
     drop(candidates);
     let PreparedFormat { format, eld } = selected;
+    if let Some(codec) = &eld {
+        trace.log(format_args!("phase=telephony_setup accepted stream={id} rate={} encoder={} decoder=MediaCodec spf={}",
+            format.rate, codec.encoder_description(), format.frames()));
+    }
     let (mut eld_encoder, eld_decoder) = match eld.map(CallAacEld::into_parts) {
         Some((encoder, decoder)) => (Some(encoder), Some(decoder)),
         None => (None, None),
@@ -376,7 +391,8 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
     if report_socket.is_none() {
         // /feedback clocks can advance even when the unsynchronized receiver is silent.
         let reason = if receiver_control_port.is_some() { "socket_open_failed" } else { "receiver_omitted_control_port" };
-        crate::emit_log(&format!("CALL-AUDIO: telephony receiver report socket unavailable token={token} offer={offer} stream={id} reason={reason}; keep handset output"));
+        let action = if compat { "compat waiting for duplex and sampleTime" } else { "keep handset output" };
+        crate::emit_log(&format!("CALL-AUDIO: telephony receiver report socket unavailable token={token} offer={offer} stream={id} reason={reason}; {action}"));
     }
     speaker.set_ownership(session.resource.owned.clone());
     speaker.track_rtp_ownership(&session.control.buffered_ownership);
@@ -436,6 +452,11 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
     let (first_rtp_sent, mut first_rtp) = tokio::sync::oneshot::channel();
     let speaker_receipt = Mutex::new(CallSpeakerReceipt::default());
     let expect_reports = report_socket.is_some();
+    let compat = compat.then(|| {
+        let state = std::sync::Arc::new(Mutex::new(crate::call_mute::CallMute::new(id, format.rate)));
+        session.control.call_mute.bind(&state);
+        state
+    });
     let mut downlink_reads = 1_u64;
     let mut downlink_nonzero_reads = u64::from(initial_pcm.iter().any(|byte| *byte != 0));
     let down = async {
@@ -487,6 +508,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
             let sent_at = expect_reports.then(receipt_clock);
             if let Some(sequence) = speaker.send_call_audio(&payload, format.frames() as u32, loss_generation, phone_fd).await
                 .map_err(|error| format!("telephony downlink stopped: {error}"))? {
+                if let Some(state) = &compat { state.lock().sent(receipt_clock()); }
                 if let Some(started) = first_rtp_sent.take() {
                     let _ = started.send(());
                     crate::emit_log(&format!("CALL-AUDIO: telephony first downlink RTP written token={token} offer={offer} stream={id} data_port={data} reports={expect_reports}; receiver playback unconfirmed"));
@@ -555,6 +577,11 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
                     let mut frame = Vec::with_capacity(2 + bytes);
                     frame.extend_from_slice(&(bytes as u16).to_be_bytes());
                     frame.extend(converted.drain(..).flat_map(i16::to_le_bytes));
+                    // Deliver the authenticated microphone frame before the expiring lease.
+                    if let Some(until) = compat.as_ref().and_then(|state| state.lock().microphone(receipt_clock())) {
+                        frame.extend_from_slice(&OUTPUT_RECEIPT_FRAME.to_be_bytes());
+                        frame.extend_from_slice(&(until.as_millis() as u64).to_be_bytes());
+                    }
                     frame
                 }
             };
@@ -627,7 +654,7 @@ fn next_call_sender_report_time() -> u64 {
 
 // Shared with System.nanoTime in the shell process. Carry the original RTP expiry
 // through logging, scheduling and IPC without restarting its lifetime.
-fn receipt_clock() -> Duration {
+pub(crate) fn receipt_clock() -> Duration {
     Duration::from_nanos(crate::timing::monotonic_nanos())
 }
 
@@ -1031,16 +1058,34 @@ fn mono_pcm(payload: &[u8], channels: usize) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    fn report(sequence: u32, lsr: u32) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(&[0x81, 201, 0, 7]);
+        bytes[16..20].copy_from_slice(&sequence.to_be_bytes());
+        bytes[24..28].copy_from_slice(&lsr.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn speaker_receipt_requires_a_new_stable_window_after_a_late_report() {
+        for gap in [400, 401] {
+            let mut receipt = CallSpeakerReceipt::default();
+            receipt.sent_sender_report(128, Duration::ZERO);
+            let restart = 900 + gap;
+            let times = [0, 300, 600, 900, restart, restart + 400, restart + 800, restart + 1200, restart + 1300];
+            for (seq, ms) in times.into_iter().enumerate() {
+                let at = Duration::from_millis(ms);
+                receipt.sent(seq as u16, at);
+                let expected = if gap == 400 { ms >= 1300 } else { ms >= restart + 1300 };
+                assert_eq!(receipt.confirmed(&report(seq as u32, 128), at),
+                    expected.then_some(at + SPEAKER_RECEIPT_LIFETIME), "gap={gap}ms at={ms}ms");
+            }
+        }
+    }
+
     #[test]
     fn call_speaker_receipt_matches_only_recent_sent_sequences_and_rejects_replay() {
         let start = Duration::from_secs(12);
-        let report = |sequence: u32, lsr: u32| {
-            let mut bytes = [0; 32];
-            bytes[..4].copy_from_slice(&[0x81, 201, 0, 7]);
-            bytes[16..20].copy_from_slice(&sequence.to_be_bytes());
-            bytes[24..28].copy_from_slice(&lsr.to_be_bytes());
-            bytes
-        };
         let mut receipt = CallSpeakerReceipt::default();
         receipt.sent_sender_report(128, start);
         receipt.sent(u16::MAX, start);

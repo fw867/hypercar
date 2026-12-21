@@ -267,6 +267,13 @@ impl CarWithSourcePolicy {
         Self { resolve: Arc::new(resolve), last: Arc::new(Mutex::new(None)), selected: watch::Sender::new(None) }
     }
 
+    fn begin_session(&self) {
+        // The source service survives CMD reconnects. Cache only within one
+        // handshake, including when the last capability query returned None.
+        *self.last.lock() = None;
+        self.publish(None);
+    }
+
     fn select(&self, size: (u32, u32), fps: u32) -> Option<CarWithSourceBudget> {
         let mut last = self.last.lock();
         if let Some((input, result)) = *last {
@@ -878,6 +885,7 @@ impl CarLifeHub {
                 emit_log(&format!("CARLIFE-PROTOCOL: mode={:?} automatic={automatic}; package version is not protocol version",config.dialect));
                 queue.lock().clear();
                 let _ = events_task.send(CarLifeEvent::SourceReset { cache_cleared: None });
+                if let Some(policy) = &config.source_budget { policy.begin_session(); }
                 let mut round = session::Session::new(config.dialect);
                 round.honor_first_frame = honor_recovery;
                 if honor_recovery {

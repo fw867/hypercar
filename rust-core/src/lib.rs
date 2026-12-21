@@ -34,6 +34,7 @@ mod mic_probe;
 mod call_aac_eld;
 mod navigation_eld;
 mod call_audio;
+mod call_mute;
 mod audio_resource;
 mod bplist;
 mod consumer_hid;
@@ -103,12 +104,12 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCallAud
 
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeOfferCallAudio(
-    _env: JNIEnv, _class: JClass, token: jlong, attempt: jlong, rate: jint, fd: jint,
+    _env: JNIEnv, _class: JClass, token: jlong, attempt: jlong, rate: jint, fd: jint, mute_compat: jboolean,
 ) -> jboolean {
     if fd < 0 { return JNI_FALSE; }
     // The Java side detaches this FD even for offers from a retired engine.
     let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
-    if call_audio::offer(token, attempt, rate as u32, socket) { JNI_TRUE } else { JNI_FALSE }
+    if call_audio::offer_with_policy(token, attempt, rate as u32, socket, mute_compat == JNI_TRUE) { JNI_TRUE } else { JNI_FALSE }
 }
 
 #[cfg(target_os = "android")]

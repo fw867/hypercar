@@ -512,6 +512,19 @@ internal class ShellCallIdentity(
         if (sample != null && freshSampleLocked(elapsed()) == null) "telecom_identity_expired" else status
     }
 
+    // A Telecom dump can finish after a precise-state change, or after Telecom has
+    // switched foreground legs with exactly the same Android call roles.
+    fun checkedRecoveryCall(read: () -> Long?): Long? {
+        val (generation, lease) = synchronized(stateLock) { boundary to sample?.identity }
+        val reported = read() ?: return null
+        return synchronized(stateLock) {
+            if (boundary != generation || sample?.identity != lease) return null
+            val current = freshSampleLocked(elapsed())?.callId
+            if (current != null && current != "TC@$reported") return null
+            reported
+        }
+    }
+
     fun verifiedCallNumber(identity: String): Long? = synchronized(stateLock) {
         freshSampleLocked(elapsed())?.takeIf { it.identity == identity }?.callId?.substringAfter("TC@")?.toLongOrNull()
     }

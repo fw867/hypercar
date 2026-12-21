@@ -218,6 +218,8 @@ object CarUiCaster {
         val watchdog = CarUiFrameWatchdog()
         val missingHome = MissingHomeCheck()
         val lockedFrames = LockedProjectionProbe(scope, main)
+        val edgeWindow = EdgeProbeWindow()
+        var edgeSample: kotlinx.coroutines.Job? = null
         val monitor = coroutineContext[kotlinx.coroutines.Job]!!
         var relaunch: kotlinx.coroutines.Job? = null
         var lastSnapshot: PipelineDiagnostics? = null
@@ -570,6 +572,55 @@ object CarUiCaster {
                         log("event=locked_black_recovery displayId=$id map=${sourcePage.map} refreshed=$refreshed")
                     }
                 }
+                // Observe only the active encoder input. Never block the watchdog, request
+                // a redraw or sample the phone display when there is no projection surface.
+                val edgeEncoder = when {
+                    !HyperCarRepo.logRecording || !canRepair || MapController.mapPausedForLock -> null
+                    sourcePage.map -> MapController.fullscreenEncoder?.takeIf {
+                        output?.mode == MapPresentation.FULLSCREEN && output.display.id > 0
+                    }
+                    mounted?.displayId == id || privateHome?.active == true -> home
+                    else -> null
+                }
+                if (edgeEncoder == null || pageRequest == null) {
+                    edgeWindow.clear()
+                    edgeSample?.cancel()
+                    edgeSample = null
+                } else if (edgeSample?.isActive != true && uptime - lockedFrames.sampledAt >= 1_000) {
+                    val owner = edgeEncoder.videoBinding
+                    val frames = edgeEncoder.encodedFrameCount
+                    if (edgeWindow.due(uptime, pageRequest, owner, frames)) {
+                        val targetHome = privateHome
+                        val input = edgeEncoder.encoderSurface
+                        val w = width
+                        val h = height
+                        val sampledDisplay = if (sourcePage.map) output?.display?.id else id
+                        edgeSample = scope.launch {
+                            fun valid(): Boolean {
+                                if (!isActive || !HyperCarRepo.logRecording || !samePage() ||
+                                    edgeEncoder.videoBinding !== owner || input !== edgeEncoder.encoderSurface ||
+                                    MapController.mapPausedForLock) return false
+                                val latest = HyperCarRepo.snapshots.value.pipeline
+                                if (latest.generation != pipeline.generation || latest.rebuilds != pipeline.rebuilds ||
+                                    !videoOnline(latest, SystemClock.elapsedRealtime())) return false
+                                return if (sourcePage.map) MapController.fullscreenEncoder === edgeEncoder &&
+                                    output === MapPreview.currentProjectionOutput()
+                                else CarHomeWindow.current === mounted && privateHome === targetHome
+                            }
+                            if (!valid()) return@launch
+                            val pixels = input?.takeIf { it.isValid }?.let {
+                                lockedFrames.readPixels(it, null, ProjectionEdges.W, ProjectionEdges.H)
+                            }
+                            val evidence = ProjectionEdges.describe(pixels, w, h)
+                            if (valid() && SystemClock.uptimeMillis() - uptime in 0..1_500L) {
+                                val page = if (sourcePage.map) "fullscreen_map" else "home"
+                                log("event=encoder_edges page=$page displayId=$sampledDisplay canvas=${w}x$h " +
+                                    "gen=${pipeline.generation} frames=$frames written=${pipeline.writtenFrames} " +
+                                    "$evidence receiver_display=unknown")
+                            }
+                        }
+                    }
+                }
                 val watchFrames = !MapController.switchingVideoSource &&
                     !(keyguardShowing && (homeCovered || privateHome == null && MapController.mapPausedForLock))
                 val stalled = watchdog.observe(now, running && recovery == null && online && watchFrames,
@@ -641,6 +692,7 @@ object CarUiCaster {
                 event = withTimeoutOrNull(500) { events.receive() }
             }
         } finally {
+            edgeSample?.cancel()
             lockedFrames.clear()
             relaunch?.cancel()
             activityDiagnostics.cancel()
@@ -698,7 +750,7 @@ object CarUiCaster {
         var lastError: Exception? = null
         var encoder = ""
         var realtimeGuaranteed = false
-        for ((candidate, codec, mode, support) in requested.encoderAttempts(desiredCodec, VideoHardwareCapabilities::encoderSupport)) {
+        for ((candidate, codec, mode, support) in requested.encoderAttempts(desiredCodec, VideoHardwareCapabilities.shared::encoderSupport)) {
             if (!current()) return "会话已停止，取消编码启动"
             val next = SpikeCaster(width = candidate.width, height = candidate.height, fps = candidate.fps,
                 bitrate = candidate.bitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,

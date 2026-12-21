@@ -397,6 +397,13 @@
     <string name="phone_open_baidu_carlife">"Open Baidu CarLife+ (standalone)"</string>
     <string name="phone_carlife_wireless_instructions">"Open wireless CarLife+ in the phone’s vehicle connectivity app, start connecting, and leave the page open. HyperCar will connect automatically."</string>
     <string name="phone_carwith_scaling_hint">"%1$s scales to fit the head unit screen, stretching as needed. The source supports up to 2560×2560 without manual configuration."</string>
+    <string name="phone_projection_force_fill">Force full screen</string>
+    <string name="phone_projection_force_fill_hint">Leave off if the screen already fills automatically. Use only for unwanted borders. May stretch the image and increase power use. Applies to Car+, CarWith and CarLife+ on the next connection.</string>
+    <string name="phone_projection_fill_insufficient">Based on the last display settings, the phone may lack hardware decoding or encoding support. Forcing full screen may cause stuttering or put audio and video out of sync. We recommend leaving it off.</string>
+    <string name="phone_projection_fill_limited">The phone may struggle to transcode at the display resolution. Forcing full screen may cause stuttering or put audio and video out of sync. We recommend leaving it off.</string>
+    <string name="phone_projection_fill_unknown">We cannot confirm that the phone can transcode smoothly at the display resolution. Forcing full screen may cause stuttering or put audio and video out of sync. Continue?</string>
+    <string name="phone_projection_fill_warning">Leave off if the screen already fills automatically. If transcoding is needed, the extra processing may cause stuttering or put audio and video out of sync. Continue?</string>
+    <string name="phone_projection_fill_confirm">Enable anyway</string>
     <string name="phone_hypercar_authorization_needed">"Authorize Shizuku under Permissions and background to use the HyperCar interface."</string>
     <string name="phone_hypercar_display_hint">"The HyperCar interface uses the display settings below."</string>
     <string name="phone_carwith_unavailable">"Enable CarWith or Car+ on this phone to use this projection source."</string>
@@ -434,6 +441,10 @@
     <string name="phone_calls_require_shizuku">"Start Shizuku and authorize HyperCar to use the head unit for calls."</string>
     <string name="phone_hypercar_calls_hint">"Use the head unit speakers and microphone. Requires compatible devices and Shizuku authorization. The HyperCar UI offers experimental WeChat calls on Android 17 and later. Applies at the next connection."</string>
     <string name="phone_carlife_calls_experimental">"CarLife+ calls (experimental)"</string>
+    <string name="phone_carplus_calls">"Car+ calls"</string>
+    <string name="phone_call_mute_compat">"Call mute compatibility"</string>
+    <string name="phone_call_mute_compat_hint">"Only enable if calls play on both devices. Temporarily mute the phone when the head unit omits its control port and two-way audio and playback progress look healthy. Playback cannot be verified. Disable if silent. Applies to this profile and source on the next connection."</string>
+    <string name="phone_carplus_calls_hint">"Route cellular calls through the head unit for this profile only. Voice assistant and maps are unaffected. Requires Shizuku authorization. Applies on next connection."</string>
     <string name="phone_carlife_calls_hint">"Use the head unit speakers and microphone for cellular calls. Start and authorize Shizuku first. Applies at the next connection."</string>
     <string name="phone_open_vehicle_connectivity">"Open vehicle connectivity"</string>
     <string name="phone_open_jovi_wireless">"Open Jovi wireless connection"</string>

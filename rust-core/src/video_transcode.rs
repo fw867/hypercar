@@ -61,6 +61,8 @@ pub struct Router {
     composed_output_needs_sync: bool,
     source_canvas: Option<(u32, u32)>,
     fit_oversize_display: bool,
+    pub(crate) force_fill: bool,
+    failed_output_pending: bool,
     requested_fps: u32,
     display_max_fps: Option<u32>,
     source_fps: Option<u32>,
@@ -84,7 +86,8 @@ impl Router {
             viewport_projection: None, reduced_viewport: None, viewport_retry_pending: false,
             viewport_hevc_attempt: false, viewport_use_avc: false,
             viewport_content: None, composed_output_pts: None, composed_output_needs_sync: false,
-            source_canvas: None, fit_oversize_display: false,
+            source_canvas: None, fit_oversize_display: false, force_fill: false,
+            failed_output_pending: false,
             input_codec: None, output_size: None, target: None,
             vps: Vec::new(), sps: Vec::new(), pps: Vec::new(), origins: VecDeque::new(), return_sync: None,
             active: None, failed: false,
@@ -118,6 +121,7 @@ impl Router {
     pub fn reset_source(&mut self) {
         self.source_fps = None;
         self.source_canvas = None;
+        self.failed_output_pending = false;
         self.reset();
     }
 
@@ -186,6 +190,14 @@ impl Router {
     }
     fn output_canvas(&self, source: (u32,u32)) -> (u32,u32) {
         if let Some(projection) = self.reduced_viewport.or(self.viewport_projection) { return projection.canvas; }
+        // A smaller picture can be centered even at a matching aspect ratio.
+        // Do not add a downscale when the source already covers the display.
+        if self.force_fill {
+            if let Some(target) = self.target.filter(|&target|
+                source.0 < target.0 || source.1 < target.1 || needs_stretch(source, target)) {
+                return target;
+            }
+        }
         if let Some(budget) = self.source_budget.filter(|budget| budget.limited) {
             // Reuse the tested size when the source falls back to a different aspect.
             return self.target.filter(|&target| needs_stretch(source, target) &&
@@ -228,7 +240,18 @@ impl Router {
         self.pps.clear();
         self.origins.clear();
     }
+    // The pump can still own a batch from the previous drain. A failed queue()
+    // can also return the live source IDR immediately, which must survive.
+    pub(crate) fn retire_failed_output(&mut self, pending: &mut VecDeque<Unit>) -> bool {
+        if !std::mem::take(&mut self.failed_output_pending) { return false; }
+        pending.retain(|frame| !frame.transcoded);
+        true
+    }
+
     fn fail(&mut self, error: impl std::fmt::Display) -> bool {
+        if self.force_fill && self.active.is_some() && self.produced > 0 {
+            self.failed_output_pending = true;
+        }
         if self.active.is_some() && self.produced == 0 && self.hevc_fallback == HevcFallback::AfterAvcStartupFailure {
             // MediaCodec initialization runs off-thread. Dropping the old codec
             // also drops the input reference chain, so wait for a new source IDR.
@@ -427,13 +450,17 @@ impl Router {
                         VideoCodec::Hevc
                     } else { VideoCodec::H264 };
                     let projection = self.reduced_viewport.or(self.viewport_projection);
-                    let content = projection.map(|projection| projection.content(source));
+                    let content = projection.map(|projection| if self.force_fill && !projection.fit_only {
+                        projection.view
+                    } else {
+                        projection.content(source)
+                    });
                     let composition = projection.map(|projection| {
                         let view = projection.view;
                         // A confirmed logical canvas matching the receiver can be recovered from
                         // a differently sized decoder picture without hiding any source controls.
-                        let fill = self.source_canvas.is_some_and(|canvas|
-                            !needs_stretch(canvas, (view.w as u32, view.h as u32)));
+                        let fill = !projection.fit_only && (self.force_fill || self.source_canvas.is_some_and(|canvas|
+                            !needs_stretch(canvas, (view.w as u32, view.h as u32))));
                         Composition { view, fill }
                     });
                     let inset = content.is_some_and(|rect| rect.x != 0 || rect.y != 0 || (rect.w as u32, rect.h as u32) != target);
@@ -685,7 +712,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
 
     #[test]
     fn outback_codec_receives_the_whole_allowed_area_for_decoder_based_fit() {
-        let projection = ViewportProjection { canvas: (1080, 1920), view: Rect { x: 0, y: 308, w: 1080, h: 1172 } };
+        let projection = ViewportProjection { canvas: (1080, 1920), fit_only: false, view: Rect { x: 0, y: 308, w: 1080, h: 1172 } };
         let fit = projection.content((1920, 1080));
         let mut router = Router::new(true, 60, Box::new(move |_, output, source, target, _, _, rect| {
             assert_eq!(source, (1920, 1080));
@@ -713,7 +740,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
             queued_at: None, transcoded: true, viewport_content: Some(viewport_content),
         };
         let mut router = Router::new(true, 60, Box::new(|_, _, _, _, _, _, _| unreachable!()));
-        router.set_viewport_projection(Some(ViewportProjection { canvas: (2880, 960), view }));
+        router.set_viewport_projection(Some(ViewportProjection { canvas: (2880, 960), fit_only: false, view }));
         router.active = Some(Box::new(Batch(vec![
             picture(10, old, true), picture(30, view, false), picture(20, old, false),
             picture(40, view, false), picture(50, old, true),
@@ -728,7 +755,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
     #[test]
     fn carwith_id9_uses_a_matching_confirmed_logical_canvas_to_fill_the_safe_area() {
         let view = Rect { x: 10, y: 4, w: 2860, h: 836 };
-        let projection = ViewportProjection { canvas: (2880, 960), view };
+        let projection = ViewportProjection { canvas: (2880, 960), fit_only: false, view };
         let mut router = Router::new(true, 60, Box::new(move |_, output, source, target, _, _, composition| {
             assert_ne!(source, (2560, 748));
             assert_eq!(target, projection.canvas);
@@ -747,7 +774,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
     #[test]
     fn viewport_codec_failure_retries_once_with_smaller_composed_canvas() {
         for runtime_failure in [false, true] {
-            let projection = ViewportProjection { canvas: (1920, 960), view: Rect { x: 40, y: 32, w: 1840, h: 896 } };
+            let projection = ViewportProjection { canvas: (1920, 960), fit_only: false, view: Rect { x: 40, y: 32, w: 1840, h: 896 } };
             let opens = Arc::new(AtomicUsize::new(0));
             let count = opens.clone();
             let mut router = Router::new(true, 60, Box::new(move |_, output, _, target, _, _, rect| {
@@ -780,7 +807,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
                 Err(io::Error::other("no hardware encoder"))
             }));
             router.set_viewport_projection(Some(ViewportProjection {
-                canvas: (1920, 960), view: Rect { x: 40, y: 32, w: 1840, h: 896 },
+                canvas: (1920, 960), fit_only: false, view: Rect { x: 40, y: 32, w: 1840, h: 896 },
             }));
             let budget = if hevc_allowed { 4 } else { 2 };
             for pts in 1..=6 {
@@ -804,7 +831,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
             }));
             let canvas = (1920, 960);
             router.set_viewport_projection(Some(ViewportProjection {
-                canvas, view: Rect { x: 40, y: 32, w: 1840, h: 896 },
+                canvas, fit_only: false, view: Rect { x: 40, y: 32, w: 1840, h: 896 },
             }));
             assert!(router.input(true, 1, avc(true), VideoCodec::H264, FrameOrigin::Live).is_empty());
             assert!(router.input(true, 2, avc(false), VideoCodec::H264, FrameOrigin::Live).is_empty());
@@ -835,6 +862,189 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
     }
     fn router(enabled:bool,fail:bool)->(Router,Arc<AtomicUsize>) {let n=Arc::new(AtomicUsize::new(0));let count=n.clone();(Router::new(enabled,60,Box::new(move|_,output,source,_,_,_, _|{assert_eq!(source,(1920,1080));count.fetch_add(1,Ordering::SeqCst);Ok(Box::new(Fake{output,fail,pending:vec![]}))})),n)}
     #[test] fn priority_and_receiver_gate_hardware_creation() {for (on,allowed) in [(false,true),(true,false)] {let(mut r,n)=router(on,false);assert_eq!(r.input(allowed,1,avc(true),VideoCodec::H264,FrameOrigin::Live)[0].codec,VideoCodec::H264);assert_eq!(n.load(Ordering::SeqCst),0);}}
+
+    #[test]
+    fn force_fill_does_not_downscale_an_already_covering_passthrough_source() {
+        for force in [false, true] {
+            let (mut router, attempts) = router(true, false);
+            router.force_fill = force;
+            router.set_target(Some((1280, 720)), Some(30));
+            let frames = router.input(false, 1, avc(true), VideoCodec::H264, FrameOrigin::Live);
+            assert!(!frames[0].transcoded);
+            assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn cutout_fit_overrides_logical_canvas_and_forced_stretch_even_on_retry() {
+        use crate::display_layout::{self, ViewAreas, ProjectionArea};
+        for (draw_outside, force_fill) in [(false, false), (false, true), (true, true)] {
+            let info = display_layout::tests::cutout_display(draw_outside);
+            let pipeline = Arc::new(parking_lot::Mutex::new(crate::pipeline::Pipeline::new()));
+            let areas = ViewAreas::new(&info, 1896, 554, Some("Main"), true, false)
+                .with_projection_pipeline(pipeline.clone(), Some(ProjectionArea::Safe));
+            areas.publish_initial(&display_layout::read(&info, 1896, 554, Some("Main")).unwrap());
+            let projection = pipeline.lock().viewport_projection.unwrap();
+            let mut router = Router::new(true, 30, Box::new(move |_, output, _, target, _, _, composition| {
+                let composition = composition.unwrap();
+                assert!(!composition.fill);
+                if target == (1896, 554) {
+                    assert_eq!(composition.view, Rect { x:0, y:7, w:1728, h:540 });
+                    return Err(io::Error::other("retry on smaller canvas"));
+                }
+                assert_eq!(target, (1422, 414));
+                assert_eq!(composition.view, Rect { x:0, y:6, w:1296, h:402 });
+                let content = Rect { x:291, y:6, w:714, h:402 };
+                Ok(Box::new(FakeViewport(Fake { output, fail:false, pending:vec![] }, content)))
+            }));
+            router.set_viewport_projection(Some(projection));
+            router.force_fill = force_fill;
+            router.set_source_canvas((1728, 540));
+            assert!(router.input(false, 1, avc_with_sps(SPS_720, true), VideoCodec::H264, FrameOrigin::Live).is_empty());
+            assert!(router.take_viewport_retry());
+            let frames = router.input(false, 2, avc_with_sps(SPS_720, true), VideoCodec::H264, FrameOrigin::Live);
+            assert!(frames[0].transcoded);
+        }
+    }
+
+    #[test]
+    fn force_fill_stretches_only_inside_the_permitted_view_and_reports_its_touch_rect() {
+        let view = Rect { x: 10, y: 4, w: 2860, h: 836 };
+        let projection = ViewportProjection { canvas: (2880, 960), fit_only: false, view };
+        let mut router = Router::new(true, 60, Box::new(move |_, output, _, target, _, _, composition| {
+            assert_eq!(target, projection.canvas);
+            assert_eq!(composition, Some(Composition { view, fill: true }));
+            Ok(Box::new(FakeViewport(Fake { output, fail: false, pending: vec![] }, view)))
+        }));
+        router.force_fill = true;
+        router.set_viewport_projection(Some(projection));
+        router.set_source_canvas((1920, 1080));
+        let frames = router.input(false, 1, avc(true), VideoCodec::H264, FrameOrigin::Live);
+        assert_eq!(frames[0].viewport_content, Some(view));
+    }
+
+    #[test]
+    fn force_fill_drain_failure_retires_queued_output_and_ignores_late_same_pts() {
+        #[derive(Default)]
+        struct Worker { ready: Vec<Unit>, failed: bool }
+        struct AsyncCodec(Arc<parking_lot::Mutex<Worker>>);
+        impl Codec for AsyncCodec {
+            fn queue(&mut self, _: &[u8], _: u64) -> io::Result<()> { Ok(()) }
+            fn drain(&mut self) -> io::Result<Vec<Unit>> {
+                let mut worker = self.0.lock();
+                if worker.failed { return Err(io::Error::other("drain failed")); }
+                Ok(std::mem::take(&mut worker.ready))
+            }
+        }
+        let old = Arc::new(parking_lot::Mutex::new(Worker::default()));
+        let new = Arc::new(parking_lot::Mutex::new(Worker::default()));
+        let mut workers = [old.clone(), new.clone()].into_iter();
+        let mut router = Router::new(true, 30, Box::new(move |_, _, _, _, _, _, _|
+            Ok(Box::new(AsyncCodec(workers.next().expect("no repeated open within one round"))))));
+        router.force_fill = true;
+        router.set_target(Some((2560, 1440)), Some(30));
+        let encoded = |tag| Unit { pts: 7, data: vec![tag], codec: VideoCodec::H264,
+            origin: FrameOrigin::Unknown, queued_at: None, transcoded: true, viewport_content: None };
+        old.lock().ready.push(encoded(1));
+        let mut pending = VecDeque::from(router.input(false, 7, avc(true), VideoCodec::H264, FrameOrigin::Live));
+        assert_eq!(pending.len(), 1);
+        // The timer drains the worker again before the pump sends its previous batch.
+        old.lock().failed = true;
+        pending.extend(router.poll());
+        assert!(router.retire_failed_output(&mut pending));
+        assert!(pending.is_empty());
+        assert!(!router.retire_failed_output(&mut pending));
+        old.lock().ready.push(encoded(2));
+        assert!(router.poll().is_empty());
+        assert!(router.input(false, 8, avc(false), VideoCodec::H264, FrameOrigin::Live).is_empty());
+        let direct = router.input(false, 9, avc(true), VideoCodec::H264, FrameOrigin::Live);
+        assert_eq!(direct[0].data, avc(true));
+        assert!(!direct[0].transcoded);
+        router.reset_source();
+        new.lock().ready.push(encoded(3));
+        let current = router.input(false, 7, avc(true), VideoCodec::H264, FrameOrigin::Live);
+        assert_eq!(current[0].data, vec![3]);
+        assert_eq!(current[0].origin, FrameOrigin::Live);
+    }
+
+    #[test]
+    fn force_fill_queue_failure_keeps_immediate_source_idr() {
+        let (mut router, _) = router(true, false);
+        router.force_fill = true;
+        router.set_target(Some((2560, 1440)), None);
+        assert!(router.input(false, 1, avc(true), VideoCodec::H264, FrameOrigin::Live)[0].transcoded);
+        router.active = Some(Box::new(Fake { output: VideoCodec::H264, fail: true, pending: vec![] }));
+        let mut pending = VecDeque::from(router.input(false, 2, avc(true), VideoCodec::H264, FrameOrigin::Live));
+        assert!(router.retire_failed_output(&mut pending));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].data, avc(true));
+        assert!(!pending[0].transcoded);
+    }
+
+    #[test]
+    fn force_fill_running_encoder_failure_falls_back_only_on_a_fresh_source_idr() {
+        let (mut router, attempts) = router(true, false);
+        router.force_fill = true;
+        router.set_target(Some((2560, 1440)), Some(30));
+        assert!(router.input(false, 1, avc(true), VideoCodec::H264, FrameOrigin::Live)[0].transcoded);
+        assert_eq!(router.output_size(), Some((2560, 1440)));
+        router.fail("encoder lost");
+        assert_eq!(router.output_size(), None);
+        assert!(router.input(false, 2, avc(false), VideoCodec::H264, FrameOrigin::Live).is_empty());
+        let frames = router.input(false, 3, avc(true), VideoCodec::H264, FrameOrigin::Live);
+        assert!(!frames[0].transcoded);
+        assert_eq!(frames[0].data, avc(true));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn force_fill_keeps_matching_avc_canvas_passthrough() {
+        let (mut router, attempts) = router(true, false);
+        router.force_fill = true;
+        router.set_target(Some((1920, 1080)), Some(30));
+        router.set_source_fps(Some(60));
+        let frames = router.input(false, 1, avc(true), VideoCodec::H264, FrameOrigin::Live);
+        assert_eq!(frames[0].data, avc(true));
+        assert!(!frames[0].transcoded);
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn force_fill_overrides_only_output_size_and_preserves_source_budget() {
+        let mut router = Router::for_carwith_profile(Some("bmw_id85"), 60,
+            Box::new(|_, output, source, target, fps, _, _| {
+                assert_eq!((source, target, fps), ((2560, 744), (2736, 800), 30));
+                Ok(Box::new(Fake { output, fail: false, pending: vec![] }))
+            }));
+        router.source_max_edge = Some(1920);
+        router.set_target(Some((2736, 800)), Some(60));
+        for budget in [None, Some(CarWithSourceBudget { size: (1920, 560), fps: 30, limited: true })] {
+            router.set_source_budget(budget);
+            router.force_fill = false;
+            assert_eq!(router.output_canvas((1920, 560)), (1920, 560));
+            router.force_fill = true;
+            assert_eq!(router.output_canvas((1920, 560)), (2736, 800));
+            assert_eq!(router.target_fps(), 30);
+        }
+        let frames = router.input(false, 1, avc_with_sps(SPS_744, true), VideoCodec::H264, FrameOrigin::Live);
+        assert!(frames[0].transcoded);
+        router.set_target(None, None);
+        assert_eq!(router.output_canvas((1920, 560)), (1920, 560));
+    }
+
+    #[test]
+    fn force_fill_failure_keeps_original_stream_until_target_changes() {
+        let (mut router, attempts) = router(true, true);
+        router.force_fill = true;
+        router.set_source_budget(Some(CarWithSourceBudget { size: (1920, 1080), fps: 30, limited: true }));
+        router.set_target(Some((2560, 1440)), Some(60));
+        for pts in 1..=2 {
+            let frames = router.input(false, pts, avc(true), VideoCodec::H264, FrameOrigin::Live);
+            assert_eq!(frames[0].data, avc(true));
+            assert!(!frames[0].transcoded);
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn constrained_carwith_passes_compatible_avc_without_upscaling_or_converting_to_hevc() {

@@ -218,10 +218,10 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 
-    override fun closeCallAudio(token: Long) {
+    override fun closeCallAudio(token: Long, offer: Long) {
         if (android.os.Binder.getCallingUid() != appContext?.applicationInfo?.uid) return
         val identity = android.os.Binder.clearCallingIdentity()
-        try { if (callAudio.isInitialized()) callAudio.value.close(token) }
+        try { if (callAudio.isInitialized()) callAudio.value.close(token, offer) }
         finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 

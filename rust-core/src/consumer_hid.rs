@@ -636,6 +636,20 @@ mod tests {
     }
 
     #[test]
+    fn geometry_diagnostics_keep_report_and_logical_touch_axes_distinct() {
+        let descriptor = [
+            0x05,0x0d,0x09,4,0xa1,1,0x85,7,0x09,0x42,0x15,0,0x25,1,0x75,8,0x95,1,0x81,2,
+            0x05,1,0x09,0x30,0x15,0,0x26,0xff,0x03,0x75,16,0x81,2,
+            0x09,0x31,0x15,1,0x26,0x40,0x02,0x81,2,0xc0,
+        ];
+        let device = Device::parse_with_outback(&descriptor, false).unwrap();
+        let summary = device.diagnostic_layout();
+        assert!(summary.contains("report=7") && summary.contains("x=0..1023 y=1..576"), "{summary}");
+        let keys = Device::parse_with_outback(TELEPHONY, false).unwrap();
+        assert!(!keys.diagnostic_layout().contains("touch_axes"));
+    }
+
+    #[test]
     fn multi_touch_uses_declared_transducer_ids_and_rejects_duplicate_active_contacts() {
         let mut descriptor = vec![0x05,0x0d,0x09,4,0xa1,1,0x85,7];
         let finger = [
@@ -936,11 +950,16 @@ impl Device {
     }
 
     fn diagnostic_layout(&self) -> String {
-        self.fields.iter().take(8).map(|f| format!(
+        let controls = self.fields.iter().take(8).map(|f| format!(
             "id={} offset={} size={} count={} variable={} relative={} min={} usages={:x?}",
             f.id,f.offset,f.size,f.count,f.variable,f.relative,f.min,
             f.usages.iter().take(24).collect::<Vec<_>>()
-        )).collect::<Vec<_>>().join("; ")
+        ));
+        let axis = |field: Option<TouchField>| field.map_or_else(|| "?".to_owned(), |field|
+            format!("{}..{}", field.min, field.max.map_or_else(|| "?".into(), |n| n.to_string())));
+        let axes = self.touch_fields.iter().take(8).map(|((report, slot), fields)|
+            format!("touch_axes report={report} slot={slot} x={} y={}", axis(fields.x), axis(fields.y)));
+        axes.chain(controls).collect::<Vec<_>>().join("; ")
     }
 
     fn is_touch_report(&self, bytes: &[u8]) -> bool {
@@ -1136,7 +1155,9 @@ impl ConsumerHid {
                 }
                 if let Some(device)=device {
                     crate::emit_hid_log(&format!("HID-KEY: device={id} descriptor={}B control_fields={} report_ids={} touch_reports={:?} pad_ids={:?}",descriptor.unwrap().len(),device.fields.len(),device.has_ids,device.touch_reports,device.touch_pads.keys()));
-                    crate::emit_hid_log(&format!("HID-LAYOUT: device={id} {}",device.diagnostic_layout()));
+                    let target = display_bindings(entry).next().and_then(|v| crate::airplay::uuid_text(Some(v)));
+                    let target = target.as_deref().filter(|s| s.len() <= 80 && s.bytes().all(|b| b.is_ascii_graphic()));
+                    crate::emit_hid_log(&format!("HID-LAYOUT: device={id} display={} {}", target.unwrap_or("unknown"), device.diagnostic_layout()));
                     result.devices.insert(id,device);
                 } else {
                     crate::emit_hid_log(&format!("HID-LAYOUT: device={id} descriptor_bytes={:?} consumer_layout=unavailable; touch fallback preserved",descriptor.map(|d| d.len())));

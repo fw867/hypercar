@@ -39,7 +39,7 @@ impl NavigationAudio {
         let declaration = match output {
             NavigationOutput::Mixed => "skipped_single_mix",
             NavigationOutput::Pending => "waiting_for_audio_path",
-            NavigationOutput::Independent => "independent_path",
+            NavigationOutput::Independent => "independent_full_modes",
         };
         let (stream, codec, ready, sent, signal) = {
             let pipeline = self.pipeline.lock();
@@ -243,8 +243,8 @@ impl SpeechResource {
     }
     #[cfg(test)]
     async fn publish_test_navigation(&self, proposal: AuxTransition) -> bool {
-        self.control.request("POST", "/command", &proposal.navigation_declaration(),
-            "application/x-apple-binary-plist", &[], Duration::from_secs(3)).await
+        self.control.command_while(&proposal.declaration(), Duration::from_secs(3),
+            &|write| self.modes.lock().navigation_write_current(&proposal).then(write), std::future::pending()).await
             .is_ok_and(|reply| response_accepted(reply.status(), &reply.body))
             && self.modes.lock().commit_aux(&proposal)
     }
@@ -315,15 +315,23 @@ impl SpeechResource {
             let Some((proposal, new_lease)) = proposal else { continue; };
             let previous_wire_state = Mutex::new(None);
             let expected_output = if active { NavigationOutput::Independent } else { NavigationOutput::Mixed };
-            let audio_path_current = || source_route.is_none() ||
-                navigation_audio.as_ref().is_none_or(|audio| audio.output(&self.modes.lock()) == expected_output);
+            let audio_path_current = || source_route.is_none() || navigation_audio.as_ref().is_none_or(|audio| {
+                let output = audio.output(&self.modes.lock());
+                // A quiet tail may retire type 101 before the route ACK. Pending
+                // cannot start a claim, but it does not revoke an on-wire claim.
+                output == expected_output || (active && output == NavigationOutput::Pending
+                    && previous_wire_state.lock().is_some())
+            });
             let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+                // Speech, calls and main media may have already proposed new ownership.
+                // Yield to them and rebuild next tick. Never hold serial across a navigation ACK.
+                let _serial = self.serial.try_lock().ok()?;
                 // Match the cluster sender's modes -> shutdown -> RTSP lock order.
                 let mut modes = self.modes.lock();
                 if !modes.navigation_write_current(&proposal) { return None; }
                 let mut changed = false;
                 let result = shutdown.while_running(|| self.control.while_session_live(|| {
-                    self.control.without_pending_native_navigation(|| with_route_write(source_route, &mut || {
+                    self.control.without_pending_mode_change(|| with_route_write(source_route, &mut || {
                         let Some(audio) = navigation_audio.as_ref().filter(|_| source_route.is_some()) else { return write(); };
                         audio.with_output(&modes, |output| {
                             if output != expected_output {
@@ -353,15 +361,20 @@ impl SpeechResource {
                     }
                 }
             };
-            let result = self.control.command_while(&proposal.navigation_declaration(), Duration::from_secs(3), &check, cancel).await;
+            // A partial modesChanged can reset omitted main audio fields to the receiver (MGU22).
+            let result = self.control.command_while(&proposal.declaration(), Duration::from_secs(3), &check, cancel).await;
+            if previous_wire_state.lock().is_some() {
+                let (owner, permanent) = proposal.main_audio_owners();
+                crate::emit_log(&format!("NAVIGATION-RESOURCE: RTSP#{} full_modes active={active} mainAudio={owner} permanentEntity={permanent} status={:?}",
+                    self.control.trace_id(), result.as_ref().ok().map(|reply| reply.status())));
+            }
             if shutdown.requested() || !self.control.session_is_live() { return; }
             let accepted = result.as_ref().is_ok_and(|reply| response_accepted(reply.status(), &reply.body));
             if accepted && self.modes.lock().commit_aux(&proposal) {
                 // A written claim can have taken effect even when its reply crossed a source
                 // change. Retain that lease for release, but require fresh proof for replay.
                 let confirmed = generation.zip(new_lease.clone())
-                    .filter(|(route, _)| route_generation() == Some(Some(*route)) &&
-                        navigation_audio.as_ref().is_none_or(|audio| audio.output(&self.modes.lock()) == NavigationOutput::Independent));
+                    .filter(|(route, _)| route_generation() == Some(Some(*route)) && audio_path_current());
                 *self.control.navigation_confirmation.lock() = confirmed;
                 lease = new_lease;
                 crate::emit_log(&format!("NAVIGATION-RESOURCE: route active={active} acknowledged"));
@@ -515,7 +528,13 @@ mod tests {
             let encoded = encoded.clone();
             move |message| {
                 let command = bplist::parse(&message.body).ok()?;
-                let reply = modes.lock().response(&command, &Default::default())?;
+                let mut modes = modes.lock();
+                let reply = modes.response(&command, &Default::default())?;
+                if reply.audio_returned {
+                    message.main_audio_return = Some(crate::rtsp::ReceiverAudioReturn {
+                        epoch: modes.call_audio_epochs().1, requires_claim: reply.audio_requires_claim,
+                    });
+                }
                 encoded.notify_one();
                 Some(reply.body)
             }
@@ -618,7 +637,8 @@ mod tests {
                     |route, write| (route == Some(7)).then(write),
                     Some(NavigationAudio {
                         profile, input: Arc::new(crate::aux_audio::Input::default()), self_capture: false,
-                        independent_output, pipeline: Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
+                        independent_output,
+                        pipeline: Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
                     })).await
             }
         });
@@ -732,8 +752,8 @@ mod tests {
             assert_eq!(navigation_entity(&navigation), entity);
             let body = bplist::parse(&navigation.body).unwrap();
             let params = body.get("params").unwrap();
-            assert!(params.get("resources").is_none());
-            assert_eq!(params.get("appStates").unwrap().as_array().unwrap().len(), 1);
+            assert_eq!(params.get("resources").unwrap().as_array().unwrap().len(), 2);
+            assert_eq!(params.get("appStates").unwrap().as_array().unwrap().len(), 3);
             drop(writer);
             let reply = request(&mut event_peer).await;
             assert_eq!(reply.cseq(), Some(cseq as i32));
@@ -871,8 +891,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_lincoln_announces_full_modes_on_route_start_and_end() {
-        for profile in ["bmw_id85", "lincoln_generic"] {
+    async fn navigation_start_and_end_always_declare_full_modes() {
+        for profile in ["", "bmw_id85", "bmw_id9", "lincoln_generic", "audi_mib3"] {
             let (resource, mut peer) = route_fixture().await;
             resource.modes.lock().set_receiver_profile(profile);
             let active = Arc::new(AtomicBool::new(true));
@@ -887,16 +907,11 @@ mod tests {
                 let mode = bplist::parse(&msg.body).unwrap();
                 let params = mode.get("params").unwrap();
                 let apps = params.get("appStates").unwrap().as_array().unwrap();
-                if profile == "lincoln_generic" {
-                    assert_eq!(apps.len(), 3);
-                    assert_eq!(apps[0].get("speechMode").and_then(Value::as_int), Some(-1));
-                    assert_eq!(apps[1].get("entity").and_then(Value::as_int), Some(if entity == 1 { 0 } else { 2 }));
-                    let snapshot = resource.modes.lock().snapshot();
-                    assert_eq!(bplist::encode(params.get("resources").unwrap()), bplist::encode(snapshot.get("resources").unwrap()));
-                } else {
-                    assert_eq!(apps.len(), 1);
-                    assert!(params.get("resources").is_none());
-                }
+                assert_eq!(apps.len(), 3);
+                assert_eq!(apps[0].get("speechMode").and_then(Value::as_int), Some(-1));
+                assert_eq!(apps[1].get("entity").and_then(Value::as_int), Some(if entity == 1 { 0 } else { 2 }));
+                let snapshot = resource.modes.lock().snapshot();
+                assert_eq!(bplist::encode(params.get("resources").unwrap()), bplist::encode(snapshot.get("resources").unwrap()));
                 ack(&mut peer, &msg, 200).await;
                 if entity == 1 {
                     tokio::time::timeout(Duration::from_secs(1), async {
@@ -913,29 +928,248 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lincoln_rebuilds_queued_navigation_snapshot_but_ack_preserves_later_changes() {
+    async fn queued_navigation_feedback_cannot_advertise_reclaim_before_audio_untake_ack() {
         let (resource, mut peer) = route_fixture().await;
-        resource.modes.lock().set_receiver_profile("lincoln_generic");
+        let (event, mut event_peer, _inbound, applied) = route_event(&resource).await;
+        let writer = resource.control.hold_writer_for_test().await;
+        let event_writer = event.hold_writer_for_test().await;
+        let feedback = tokio::spawn({
+            let resource = resource.clone();
+            async move {
+                let body = resource.modes.lock().declaration();
+                resource.control.send_mode_feedback(&resource.modes, &body).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while resource.control.last_cseq_for_test() == 0 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        receiver_command(&mut event_peer, 37, "changeModes", Value::dict(vec![
+            ("resources", Value::array(vec![Value::dict(vec![
+                ("resourceID", Value::int(2)), ("transferType", Value::int(2)),
+            ])])),
+        ])).await;
+        tokio::time::timeout(Duration::from_secs(1), applied.notified()).await.unwrap();
+        assert!(resource.modes.lock().audio_owned());
+        drop(writer);
+        assert!(tokio::time::timeout(Duration::from_millis(80), peer.read_u8()).await.is_err());
+        drop(event_writer);
+        let reply = request(&mut event_peer).await;
+        let value = bplist::parse(&reply.body).unwrap();
+        let audio = &value.get("params").unwrap().get("resources").unwrap().as_array().unwrap()[1];
+        assert_eq!(audio.get("entity").and_then(Value::as_int), Some(0));
+        let current = request(&mut peer).await;
+        assert_eq!(current.body, resource.modes.lock().declaration());
+        ack(&mut peer, &current, 200).await;
+        assert!(feedback.await.unwrap().is_ok());
+    }
+
+    fn receiver_audio(transfer: i64, reverse: bool) -> Value {
+        let mut fields = vec![("resourceID", Value::int(2)), ("transferType", Value::int(transfer))];
+        if transfer == 1 {
+            fields.extend([("transferPriority", Value::int(500)), ("takeConstraint", Value::int(100)),
+                ("borrowConstraint", Value::int(100))]);
+        }
+        if reverse { fields.reverse(); }
+        Value::dict(vec![("resources", Value::array(vec![Value::dict(fields)]))])
+    }
+
+    fn wire_audio(message: &crate::rtsp::RtspMessage) -> (i64, i64) {
+        let body = bplist::parse(&message.body).unwrap();
+        let audio = &body.get("params").unwrap().get("resources").unwrap().as_array().unwrap()[1];
+        (audio.get("entity").unwrap().as_int().unwrap(), audio.get("permanentEntity").unwrap().as_int().unwrap())
+    }
+
+    #[tokio::test]
+    async fn mirrored_audio_take_advances_once_and_each_socket_gets_its_own_ack() {
+        let (resource, mut peer) = route_fixture().await;
+        *resource.modes.lock() = Modes::initial();
+        let (_event, mut event_peer, mut inbound, applied) = route_event(&resource).await;
+        let writer = resource.control.hold_writer_for_test().await;
+        receiver_command(&mut peer, 51, "changeModes", receiver_audio(1, false)).await;
+        tokio::time::timeout(Duration::from_secs(1), applied.notified()).await.unwrap();
+        let epoch = resource.modes.lock().call_audio_epochs().1;
+        receiver_command(&mut event_peer, 54, "changeModes", receiver_audio(1, true)).await;
+        let mirror = request(&mut event_peer).await;
+        assert_eq!(mirror.cseq(), Some(54));
+        assert_eq!(wire_audio(&mirror), (2, 2));
+        assert_eq!(resource.modes.lock().call_audio_epochs().1, epoch);
+        drop(writer);
+        let first = request(&mut peer).await;
+        assert_eq!(first.cseq(), Some(51));
+        assert_eq!(first.body, mirror.body);
+        // A later Take is a fresh assertion, even with identical constraints.
+        receiver_command(&mut event_peer, 55, "changeModes", receiver_audio(1, false)).await;
+        assert_eq!(request(&mut event_peer).await.cseq(), Some(55));
+        assert_eq!(inbound.recv().await.unwrap().cseq(), Some(55));
+        assert_eq!(resource.modes.lock().call_audio_epochs().1, epoch + 1);
+    }
+
+    #[tokio::test]
+    async fn native_navigation_ack_during_control_untake_does_not_publish_local_reclaim() {
+        let (resource, mut peer) = route_fixture().await;
+        let (_event, mut event_peer, _inbound, applied) = route_event(&resource).await;
+        let writer = resource.control.hold_writer_for_test().await;
+        receiver_command(&mut peer, 56, "changeModes", receiver_audio(2, false)).await;
+        tokio::time::timeout(Duration::from_secs(1), applied.notified()).await.unwrap();
+        receiver_command(&mut event_peer, 57, "changeModes", native_navigation_params(true)).await;
+        let nav = request(&mut event_peer).await;
+        assert_eq!(snapshot_navigation_entity(&bplist::parse(&nav.body).unwrap()), 2);
+        assert_eq!(wire_audio(&nav), (0, 0));
+        drop(writer);
+        assert_eq!(wire_audio(&request(&mut peer).await), (0, 0));
+        receiver_command(&mut event_peer, 58, "changeModes", native_navigation_params(false)).await;
+        let end = request(&mut event_peer).await;
+        assert_eq!(wire_audio(&end), (1, 1));
+        assert_eq!(snapshot_navigation_entity(&bplist::parse(&end.body).unwrap()), 0);
+    }
+
+    #[tokio::test]
+    async fn mirrored_audio_untake_keeps_both_replies_released_and_fences_full_declaration() {
+        let (resource, mut peer) = route_fixture().await;
+        let (event, mut event_peer, mut inbound, applied) = route_event(&resource).await;
+        let writer = event.hold_writer_for_test().await;
+        receiver_command(&mut event_peer, 61, "changeModes", receiver_audio(2, false)).await;
+        tokio::time::timeout(Duration::from_secs(1), applied.notified()).await.unwrap();
+        receiver_command(&mut peer, 63, "changeModes", receiver_audio(2, true)).await;
+        let mirror = request(&mut peer).await;
+        assert_eq!(mirror.cseq(), Some(63));
+        assert_eq!(wire_audio(&mirror), (0, 0));
+        let declaration = resource.modes.lock().declaration();
+        let send = resource.control.request("POST", "/command", &declaration,
+            "application/x-apple-binary-plist", &[], Duration::from_secs(1));
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("early completion {result:?}"),
+            result = peer.read_u8() => panic!("early ownership declaration {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(60)) => (),
+        }
+        drop(writer);
+        let first = request(&mut event_peer).await;
+        assert_eq!(first.cseq(), Some(61));
+        assert_eq!(first.body, mirror.body);
+        assert_eq!(inbound.recv().await.unwrap().cseq(), Some(61));
+        let (result, ()) = tokio::join!(send, async {
+            let current = request(&mut peer).await;
+            assert_eq!(wire_audio(&current), (1, 1));
+            ack(&mut peer, &current, 200).await;
+        });
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_audio_borrow_and_event_return_fence_navigation_without_changing_hud() {
+        let (resource, mut peer) = route_fixture().await;
+        *resource.modes.lock() = Modes::initial();
+        let (event, mut event_peer, _inbound, applied) = route_event(&resource).await;
+        let params = |transfer| {
+            let mut fields = vec![("resourceID", Value::int(2)), ("transferType", Value::int(transfer))];
+            if transfer == 3 {
+                fields.extend([("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(100))]);
+            }
+            Value::dict(vec![("resources", Value::array(vec![Value::dict(fields)]))])
+        };
+        receiver_command(&mut peer, 41, "changeModes", params(3)).await;
+        let borrowed = request(&mut peer).await;
+        assert_eq!(borrowed.cseq(), Some(41));
+        assert!(!resource.modes.lock().audio_owned());
+        assert_eq!(bplist::parse(&borrowed.body).unwrap().get("status").and_then(Value::as_int), Some(0));
+        tokio::time::timeout(Duration::from_secs(1), applied.notified()).await.unwrap();
+
+        let writer = event.hold_writer_for_test().await;
+        receiver_command(&mut event_peer, 42, "changeModes", params(4)).await;
+        tokio::time::timeout(Duration::from_secs(1), applied.notified()).await.unwrap();
+        assert!(resource.modes.lock().audio_owned());
+        let stop = Arc::new(crate::shutdown::EngineShutdown::new());
+        let task = tokio::spawn({
+            let (resource, stop) = (resource.clone(), stop.clone());
+            async move { resource.follow_test_navigation_route(stop, || Some(Some(8))).await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while resource.control.last_cseq_for_test() == 0 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(60), peer.read_u8()).await.is_err());
+        drop(writer);
+        assert_eq!(request(&mut event_peer).await.cseq(), Some(42));
+        let claim = request(&mut peer).await;
+        assert_eq!(claim.body, resource.modes.lock().navigation_begin().unwrap().0.declaration());
+        receiver_command(&mut peer, 43, "changeModes", params(3)).await;
+        assert_eq!(request(&mut peer).await.cseq(), Some(43));
+        ack(&mut peer, &claim, 200).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !resource.control.confirmed_navigation(8) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert!(!resource.modes.lock().audio_owned());
+        assert!(resource.control.with_hud_lane_grant(8, None, |_| ()).is_some());
+        assert_eq!(resource.control.with_instrument_navigation(&resource.modes.lock(), Some(8), |valid| valid), Some(true));
+        stop.request(false);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn navigation_rebuilds_queued_snapshot_but_ack_preserves_later_changes() {
+        let (resource, mut peer) = route_fixture().await;
+        *resource.modes.lock() = Modes::initial();
+        resource.modes.lock().set_receiver_profile("bmw_id85");
         let shutdown = Arc::new(crate::shutdown::EngineShutdown::new());
         let writer = resource.control.hold_writer_for_test().await;
+        let (route, current) = tokio::sync::watch::channel(Some(5));
         let worker = tokio::spawn({
             let (resource, shutdown) = (resource.clone(), shutdown.clone());
-            async move { resource.follow_test_navigation_route(shutdown, || Some(Some(5))).await }
+            async move { resource.follow_test_navigation_route(shutdown, || Some(*current.borrow())).await }
         });
         tokio::time::timeout(Duration::from_secs(1), async {
             while resource.control.last_cseq_for_test() == 0 { tokio::task::yield_now().await; }
         }).await.unwrap();
         resource.modes.lock().set_phone_entity(2);
+        let audio_change = |transfer| {
+            let mut fields = vec![("resourceID", Value::int(2)), ("transferType", Value::int(transfer))];
+            if transfer == 3 {
+                fields.extend([("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(100))]);
+            }
+            assert!(resource.modes.lock().change(&Value::dict(vec![("resources", Value::array(vec![Value::dict(fields)]))])));
+        };
+        audio_change(3);
         drop(writer);
         let msg = request(&mut peer).await;
         let expected = resource.modes.lock().navigation_begin().unwrap().0.declaration();
         assert_eq!(msg.body, expected);
+        let body = bplist::parse(&msg.body).unwrap();
+        let audio = &body.get("params").unwrap().get("resources").unwrap().as_array().unwrap()[1];
+        assert_eq!(audio.get("entity").and_then(Value::as_int), Some(2));
+        assert_eq!(audio.get("permanentEntity").and_then(Value::as_int), Some(1));
+        audio_change(4);
         resource.modes.lock().set_phone_entity(0);
         ack(&mut peer, &msg, 200).await;
         tokio::time::timeout(Duration::from_secs(1), async {
             while !resource.control.confirmed_navigation(5) { tokio::task::yield_now().await; }
         }).await.unwrap();
         assert_eq!(resource.modes.lock().phone_entity(), 0);
+        assert!(resource.modes.lock().audio_owned());
+        // Reverse the race at route end. Return while the release is queued,
+        // then borrow again before its ACK. Neither transition belongs to app 3.
+        audio_change(3);
+        let writer = resource.control.hold_writer_for_test().await;
+        let prior = resource.control.last_cseq_for_test();
+        route.send(None).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while resource.control.last_cseq_for_test() == prior { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        audio_change(4);
+        drop(writer);
+        let release = request(&mut peer).await;
+        assert_eq!(navigation_entity(&release), 0);
+        let body = bplist::parse(&release.body).unwrap();
+        let audio = &body.get("params").unwrap().get("resources").unwrap().as_array().unwrap()[1];
+        assert_eq!(audio.get("entity").and_then(Value::as_int), Some(1));
+        assert_eq!(audio.get("permanentEntity").and_then(Value::as_int), Some(1));
+        audio_change(3);
+        ack(&mut peer, &release, 200).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while resource.modes.lock().wire_navigation(false) != Some(0) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert!(!resource.modes.lock().audio_owned());
+        audio_change(4);
+        assert!(resource.modes.lock().audio_owned());
         shutdown.request(false);
         worker.await.unwrap();
     }
@@ -1244,22 +1478,28 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn concurrent_navigation_declaration_leaves_unacknowledged_speech_alone() {
-        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let socket=TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();let(mut peer,_)=listener.accept().await.unwrap();
-        let(r,w)=socket.into_split();let(control,_)=RtspChannel::spawn(r,w,None);
-        let resource=Arc::new(SpeechResource::new(control,Arc::new(Mutex::new(Modes::box_initial())),Arc::new(AtomicBool::new(false))));
-        let worker=resource.clone();let speech=tokio::spawn(async move {worker.begin_speech(false).await});
-        let first=request(&mut peer).await;
-        let worker=resource.clone();let navigation=tokio::spawn(async move {worker.begin_navigation().await});
-        let second=request(&mut peer).await;let declaration=bplist::parse(&second.body).unwrap();
-        let apps=declaration.get("params").unwrap().get("appStates").unwrap().as_array().unwrap();
-        assert_eq!(apps.len(), 1);
-        assert_eq!(apps[0].get("appStateID").and_then(Value::as_int),Some(3));
-        assert_eq!(apps[0].get("entity").and_then(Value::as_int),Some(1));
-        ack(&mut peer,&second,200).await;let navigation=navigation.await.unwrap().unwrap();
-        ack(&mut peer,&first,200).await;let speech=speech.await.unwrap().unwrap();
-        assert!(resource.speech_valid(&speech));assert!(resource.navigation_valid(&navigation));
+    async fn full_navigation_snapshot_waits_for_pending_speech_borrow() {
+        let (resource, mut peer) = route_fixture().await;
+        let worker = resource.clone();
+        let speech = tokio::spawn(async move { worker.begin_speech(false).await });
+        let first = request(&mut peer).await;
+        let shutdown = Arc::new(crate::shutdown::EngineShutdown::new());
+        let worker = tokio::spawn({
+            let (resource, shutdown) = (resource.clone(), shutdown.clone());
+            async move { resource.follow_test_navigation_route(shutdown, || Some(Some(7))).await }
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(400), peer.read_u8()).await.is_err());
+        ack(&mut peer, &first, 200).await;
+        let speech = speech.await.unwrap().unwrap();
+        let next = request(&mut peer).await;
+        assert_eq!(next.body, resource.modes.lock().navigation_begin().unwrap().0.declaration());
+        ack(&mut peer, &next, 200).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !resource.control.confirmed_navigation(7) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert!(resource.speech_valid(&speech));
+        shutdown.request(false);
+        worker.await.unwrap();
     }
     #[tokio::test]
     async fn speech_end_waits_for_ack_and_cannot_restore_over_receiver_take() {

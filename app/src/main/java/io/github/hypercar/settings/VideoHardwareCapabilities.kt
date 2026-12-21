@@ -5,8 +5,10 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 
 /** General preflight only. Each actual producer still validates its real size/rate and configure/start. */
-internal object VideoHardwareCapabilities {
-    private val codecInfos by lazy { runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }.getOrNull() }
+internal class VideoHardwareCapabilities(
+    readCodecs: () -> Array<MediaCodecInfo> = { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos },
+) {
+    private val codecInfos by lazy { runCatching(readCodecs).getOrNull() }
     private val hardwareCodecs by lazy {
         codecInfos.orEmpty().filter { it.isHardwareAccelerated && !it.isSoftwareOnly }
     }
@@ -26,6 +28,22 @@ internal object VideoHardwareCapabilities {
 
     fun encoderSupport(plan: VideoEncodingPlan, codec: VideoCodec): Set<HardwareVideoSupport> =
         hardwareSupport(true, codec, plan).toSet()
+
+    fun projectionFillSupport(source: String, display: CarWithDisplay?): HardwareVideoSupport {
+        if (display == null || codecInfos == null) return HardwareVideoSupport.UNKNOWN
+        val preference = VideoCodecPolicy.forHardware(SettingsStore.videoCodec, hevcEncoderAvailable)
+        return fillTranscodeSupport(display, SettingsStore.videoFps, preference, {
+            if (source == "carwith") carWithSourcePlan(it) else it.fitCarWithSource()
+        }) { encode, plan, codec ->
+            val format = transcodeFormat(encode, codec.mime, plan.width, plan.height, plan.fps)
+            hardwareCodecs.filter { info ->
+                info.isEncoder == encode && info.supportedTypes.any { it.equals(codec.mime, ignoreCase = true) }
+            }.maxOfOrNull { info ->
+                runCatching { transcodeSupport(info, codec.mime, format, plan.fps) }
+                    .getOrDefault(HardwareVideoSupport.UNKNOWN)
+            } ?: HardwareVideoSupport.UNSUPPORTED
+        }
+    }
 
     fun estimatePerformance(source: String, plan: VideoEncodingPlan, preferred: VideoCodec): VideoPerformance? {
         val codecs = codecInfos ?: return null
@@ -85,10 +103,47 @@ internal object VideoHardwareCapabilities {
             realtimeSupport(capability, plan.width, plan.height, plan.fps)
         }
 
-    fun realtimeSupport(video: MediaCodecInfo.VideoCapabilities, width: Int, height: Int, fps: Int): HardwareVideoSupport =
-        runCatching {
+    companion object {
+        val shared = VideoHardwareCapabilities()
+
+        // A temporary codec service failure must not pin a later forced-fill session
+        // to the previous budget. Other producers keep their existing cached probe.
+        fun forProjection(forceFill: Boolean) = if (forceFill) VideoHardwareCapabilities() else shared
+
+        // Keep the settings preflight and actual MediaCodec configuration in sync.
+        fun transcodeFormat(encode: Boolean, mime: String, width: Int, height: Int, fps: Int): MediaFormat =
+            MediaFormat.createVideoFormat(mime, width, height).apply {
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                if (encode) {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_PROFILE, if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC)
+                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain else MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_BIT_RATE, (width.toLong() * height * fps / 12).coerceIn(4_000_000, 24_000_000).toInt())
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                    setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                } else {
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+            }
+
+        fun transcodeSupport(info: MediaCodecInfo, mime: String, format: MediaFormat, fps: Int): HardwareVideoSupport {
+            val caps = info.getCapabilitiesForType(mime)
+            if ((info.isEncoder && MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface !in caps.colorFormats) ||
+                !caps.isFormatSupported(format)) return HardwareVideoSupport.UNSUPPORTED
+            return queryRealtimeSupport(caps.videoCapabilities, format.getInteger(MediaFormat.KEY_WIDTH),
+                format.getInteger(MediaFormat.KEY_HEIGHT), fps)
+        }
+
+        fun realtimeSupport(video: MediaCodecInfo.VideoCapabilities, width: Int, height: Int, fps: Int): HardwareVideoSupport =
+            runCatching { queryRealtimeSupport(video, width, height, fps) }.getOrDefault(HardwareVideoSupport.UNSUPPORTED)
+
+        private fun queryRealtimeSupport(video: MediaCodecInfo.VideoCapabilities, width: Int, height: Int, fps: Int): HardwareVideoSupport {
             if (!video.areSizeAndRateSupported(width, height, fps.toDouble())) return HardwareVideoSupport.UNSUPPORTED
             val target = MediaCodecInfo.VideoCapabilities.PerformancePoint(width, height, fps)
-            HardwareVideoSupport.fromPerformancePoints(video.supportedPerformancePoints) { it.covers(target) }
-        }.getOrDefault(HardwareVideoSupport.UNSUPPORTED)
+            return HardwareVideoSupport.fromPerformancePoints(video.supportedPerformancePoints) { it.covers(target) }
+        }
+    }
 }

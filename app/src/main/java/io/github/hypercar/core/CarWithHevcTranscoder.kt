@@ -149,22 +149,9 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                 lifecycle.acquire()
                 pair.lease.set(true)
                 if (pair.closed) return@Thread
-                val format = MediaFormat.createVideoFormat(outputMime, targetWidth, targetHeight).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_PROFILE, if (outputHevc) MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
-                        else MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                    setInteger(MediaFormat.KEY_BIT_RATE, (targetWidth.toLong() * targetHeight * fps / 12).coerceIn(4_000_000, 24_000_000).toInt())
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                    setInteger(MediaFormat.KEY_PRIORITY, 0)
-                    setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
-                }
-                val decoderFormat = MediaFormat.createVideoFormat(sourceMime, width, height).apply {
+                val format = VideoHardwareCapabilities.transcodeFormat(true, outputMime, targetWidth, targetHeight, fps)
+                val decoderFormat = VideoHardwareCapabilities.transcodeFormat(false, sourceMime, width, height, fps).apply {
                     setByteBuffer("csd-0", ByteBuffer.wrap(csd))
-                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
-                    setInteger(MediaFormat.KEY_PRIORITY, 0)
-                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
                 val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
                 fun hardware(mime: String, encode: Boolean, f: MediaFormat): List<MediaCodecInfo> {
@@ -176,10 +163,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                     }
                     return rankTranscodeComponents(candidates) { item ->
                         runCatching {
-                            val caps = item.getCapabilitiesForType(mime)
-                            if ((encode && MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface !in caps.colorFormats) ||
-                                !caps.isFormatSupported(f)) HardwareVideoSupport.UNSUPPORTED
-                            else VideoHardwareCapabilities.realtimeSupport(caps.videoCapabilities, codecWidth, codecHeight, fps)
+                            VideoHardwareCapabilities.transcodeSupport(item, mime, f, fps)
                         }.getOrDefault(HardwareVideoSupport.UNSUPPORTED)
                     }.also {
                         if (it.isEmpty()) throw TranscodeHardwareUnavailable(
