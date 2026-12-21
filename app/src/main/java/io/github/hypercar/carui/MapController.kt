@@ -348,6 +348,7 @@ object MapController {
                     val label = if (homeOrWork == "home") "home" else "work"
                     "google.navigation:q=${android.net.Uri.encode(label)}"
                 }
+                MapProvider.AMAP_AUTO -> null
             }
         }
         if (destination.isBlank()) return null
@@ -356,6 +357,7 @@ object MapController {
             MapProvider.AMAP -> "androidamap://keywordNavi?sourceApplication=hypercar&keyword=$encoded&style=2"
             MapProvider.BAIDU -> "baidumap://map/navi?query=$encoded&src=hypercar"
             MapProvider.GOOGLE -> "google.navigation:q=$encoded"
+            MapProvider.AMAP_AUTO -> null
         }
     }
 

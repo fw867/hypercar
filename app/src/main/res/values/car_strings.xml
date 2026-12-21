@@ -92,6 +92,7 @@
     <string name="car_wallpaper_starry_sands">Starry Sands</string>
     <string name="car_wallpaper_default">Default</string>
     <string name="car_amap">AMap</string>
+    <string name="car_amap_auto">AMap Auto</string>
     <string name="car_baidu_maps">Baidu Maps</string>
     <string name="car_google_maps">Google Maps</string>
     <string name="car_answer">Answer</string>

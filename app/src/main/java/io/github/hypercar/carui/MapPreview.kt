@@ -37,6 +37,8 @@ object MapPreview {
     private var activeProvider: MapProvider?
         get() = providerState.value
         set(value) { providerState.value = value }
+    /** 本次会话里高德车机版启动失败过：不再反复重试，直接按手机版高德走。 */
+    @Volatile private var amapAutoUnavailable = false
     fun init(context: android.content.Context) { appContext = context.applicationContext }
     private var compatProvider: MapProvider? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -827,7 +829,9 @@ object MapPreview {
         clearMapOutputs()
         val beganAt = SystemClock.uptimeMillis()
         val context = appContext ?: throw CarUiTextError(CarUiText(R.string.car_map_uninitialized), null)
-        val provider = MapApps.selected(context) ?: throw CarUiTextError(CarUiText(R.string.car_map_install), context)
+        val provider = MapApps.selected(context)?.let { picked ->
+            if (amapAutoUnavailable && picked == MapProvider.AMAP_AUTO) MapProvider.AMAP else picked
+        } ?: throw CarUiTextError(CarUiText(R.string.car_map_install), context)
         val canvas = CarUiCaster.plan
         val mapDpi = provider.projectionDensityDpi(canvas.densityDpi, canvas.height, mapDisplay.dpi)
         checkMap(recoveringProvider == null || recoveringProvider == provider && activeProvider == provider) { CarUiText(R.string.car_map_source_changed) }
@@ -910,6 +914,16 @@ object MapPreview {
             else "ERR ${result.err.ifBlank { result.out }}"
         }
         val started = launch.startsWith("OK")
+        if (!started && provider == MapProvider.AMAP_AUTO && recoveringProvider == null) {
+            // 高德车机版不可用（未安装、被禁用、主界面被改）：记录现象后回退手机版高德。
+            HyperCarRepo.log("CARUI-PREVIEW: 高德车机版启动失败 $launch → 回退手机版高德")
+            amapAutoUnavailable = true
+            if (displayId > 0) SpikeShell.releaseDisplay(displayId)
+            displayId = -1
+            presentation = null
+            activeProvider = null
+            return route(output, w, h, nextPresentation, canStart, recoveringProvider, resumeRetainedCard)
+        }
         if (started) {
             carMode = provider.usesCarInterface && (recoveringProvider == null || carMode)
             presentation = nextPresentation

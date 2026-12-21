@@ -112,4 +112,24 @@ class MapAppsTest {
         }
     }
 
+    @Test fun amapAutoIsSelectableAndFallsBackToPhoneAmapWhenMissing() {
+        assertEquals(MapProvider.AMAP_AUTO, MapApps.resolve(MapProvider.AMAP_AUTO, MapProvider.entries))
+        assertEquals(MapProvider.AMAP, MapApps.resolve(MapProvider.AMAP_AUTO, listOf(MapProvider.AMAP, MapProvider.BAIDU)))
+        assertEquals(MapProvider.BAIDU, MapApps.resolve(MapProvider.AMAP_AUTO, listOf(MapProvider.BAIDU)))
+        assertEquals(MapProvider.AMAP_AUTO, MapApps.fromId("amap_auto"))
+    }
+
+    @Test fun amapAutoOnlyProjectsItsOwnLauncherWithoutUCarContract() {
+        val launch = MapProvider.AMAP_AUTO.carLaunchCommand(42, MapPresentation.CARD, true)
+        assertEquals(
+            "am start --activity-single-top -n com.autonavi.amapauto/com.autonavi.amapauto.MainMapActivity --display 42",
+            launch,
+        )
+        assertFalse(MapProvider.AMAP_AUTO.usesCarInterface)
+        assertFalse(MapProvider.AMAP_AUTO.needsNightShade(true))
+        assertFalse(MapProvider.AMAP.needsNightShade(true))
+        assertTrue(MapProvider.BAIDU.needsNightShade(true))
+        assertEquals(160, MapProvider.AMAP_AUTO.projectionDensityDpi(160, 480, 240))
+    }
+
 }

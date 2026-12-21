@@ -92,6 +92,7 @@
     <string name="car_wallpaper_starry_sands">流沙星影</string>
     <string name="car_wallpaper_default">默认</string>
     <string name="car_amap">高德地图</string>
+    <string name="car_amap_auto">高德车机版</string>
     <string name="car_baidu_maps">百度地图</string>
     <string name="car_google_maps">Google 地图</string>
     <string name="car_answer">接听</string>

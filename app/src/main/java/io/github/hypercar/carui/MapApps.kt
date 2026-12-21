@@ -30,13 +30,19 @@ internal fun amapStartArguments(displayId: Int, presentation: MapPresentation, e
 
 enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelRes: Int, val packageName: String) {
     AMAP("amap", R.string.car_amap, "com.autonavi.minimap"),
+    /** 高德车机版（Amap Auto）：横屏车机界面，不接受手机版的 UCAR 卡片/全屏协议。 */
+    AMAP_AUTO("amap_auto", R.string.car_amap_auto, "com.autonavi.amapauto"),
     BAIDU("baidu", R.string.car_baidu_maps, "com.baidu.BaiduMap"),
     GOOGLE("google", R.string.car_google_maps, "com.google.android.apps.maps");
 
-    internal val usesCarInterface: Boolean get() = this != GOOGLE
+    internal val usesCarInterface: Boolean get() = this == AMAP || this == BAIDU
+
+    /** 高德系（手机版或车机版）：用于高德结构化导航数据与布局切换判断。 */
+    internal val isAmap: Boolean get() = this == AMAP || this == AMAP_AUTO
 
     // Amap handles its own map palette, including its native night rendering.
-    internal fun needsNightShade(night: Boolean?) = this != AMAP && night == true
+    internal fun needsNightShade(night: Boolean?) =
+        this != AMAP && this != AMAP_AUTO && night == true
 
     // AMap's activity relaunches on a density change, even when Android keeps its task ID.
     internal fun projectionDensityDpi(defaultDpi: Int, canvasHeight: Int, liveDpi: Int? = null): Int {
@@ -51,6 +57,8 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
         val activity = when (this) {
             AMAP -> return "am " + amapStartArguments(displayId, presentation,
                 if (initial) AmapEntry.CAR_SPLASH else AmapEntry.CAR_MAP).joinToString(" ")
+            AMAP_AUTO -> return "am start --activity-single-top -n $packageName/$AUTO_MAIN_ACTIVITY " +
+                "--display $displayId"
             BAIDU -> "com.baidu.hicar.HiCarWelcomeScreen"
             GOOGLE -> return "am start --activity-single-top -a android.intent.action.MAIN " +
                 "-c android.intent.category.LAUNCHER -p $packageName --display $displayId"
@@ -61,7 +69,10 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
             "--ez isUCarNaviUseVerticalScreenLayout false --display $displayId"
     }
 
-
+    companion object {
+        /** 高德车机版主界面。 */
+        internal const val AUTO_MAIN_ACTIVITY = "com.autonavi.amapauto.MainMapActivity"
+    }
 }
 
 /** Only refresh an existing UCar activity on the map display. Another foreground page may own the route. */
@@ -72,6 +83,7 @@ internal fun hasResumedUcarActivity(summary: String, displayId: Int): Boolean {
             onMapDisplay = line.substringAfter('#').takeWhile(Char::isDigit).toIntOrNull() == displayId
         } else if (onMapDisplay && (line.startsWith("topResumedActivity=") || line.startsWith("mResumedActivity:"))) {
             if (line.contains(" com.autonavi.minimap/com.autonavi.map.activity.UcarMapActivity ")) return true
+            if (line.contains(" com.autonavi.amapauto/${MapProvider.AUTO_MAIN_ACTIVITY} ")) return true
         }
     }
     return false
@@ -86,8 +98,12 @@ object MapApps {
         runCatching { context.packageManager.getApplicationInfo(provider.packageName, 0).enabled }.getOrDefault(false)
     }.also { installedMaps = InstalledMaps(it, SystemClock.elapsedRealtime()) }
 
-    fun resolve(preferred: MapProvider, installed: List<MapProvider>): MapProvider? =
-        preferred.takeIf { it in installed } ?: installed.firstOrNull()
+    fun resolve(preferred: MapProvider, installed: List<MapProvider>): MapProvider? {
+        preferred.takeIf { it in installed }?.let { return it }
+        // 高德车机版没装/被禁用时回退到手机版高德，其余退回第一个可用项。
+        if (preferred == MapProvider.AMAP_AUTO && MapProvider.AMAP in installed) return MapProvider.AMAP
+        return installed.firstOrNull()
+    }
 
     fun selected(context: Context): MapProvider? = resolve(CarUiSettings.defaultMap, installed(context))
 
