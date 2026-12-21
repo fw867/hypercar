@@ -244,8 +244,37 @@ internal class MediaCardProjection(
                 if (confirmed && customApp && !weChatTablet) windowUsable = applyWindowMode(request)
                 return confirmed
             }
-            var result = launchApp()
+            // 音乐播放器已经在别处运行时，把它现有的任务搬到这块投屏屏，而不是 am start 重新拉起
+            // （重新拉起会新建/重建 Activity，正在播放的音乐会中断，再按播放从头开始）。
+            val reusable = if (isMusicPlayer && !weChatTablet) {
+                previous.orEmpty()
+                    .filter { it.packageName == packageName && it.displayId != id }
+                    .sortedWith(compareBy<MediaTaskWindow.Task> { it.displayId == 0 }
+                        .thenByDescending { it.visible })
+                    .firstOrNull()
+            } else null
+            var reuseDetail: String? = null
+            var reusedExisting = false
+            if (reusable != null) {
+                val moved = runCatching {
+                    ShizukuTools.exec("am display move-stack ${reusable.rootId} $id", 3_000, ::active)
+                }.getOrNull()
+                if (moved?.ok == true) {
+                    reuseDetail = "reuse task=${reusable.id} display=${reusable.displayId}→$id"
+                    reusedExisting = true
+                    HyperCarRepo.log("VIDEO-CARD: package=$packageName $reuseDetail (no relaunch)")
+                }
+            }
+            var result = reuseDetail?.let { SpikeDisplay.LaunchResult(true, it) } ?: launchApp()
             var confirmed = result.ok && confirmApp()
+            if (!confirmed && reusedExisting && active()) {
+                // 迁移已有任务到新屏要等 Activity 完成换屏配置变更。
+                repeat(2) {
+                    if (confirmed || !active()) return@repeat
+                    delay(500)
+                    confirmed = confirmApp()
+                }
+            }
             if (window.customFreeform && result.ok && !(confirmed && windowUsable) &&
                 MediaTaskWindow.canRetryExitedApp(packageName, ::active)
             ) {

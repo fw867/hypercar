@@ -824,7 +824,13 @@ object MusicBridge {
         }
     }
 
+    /** 该包是否已有任务（手机屏/虚显上都算），用来避免重复拉起正在播放的 App。 */
+    private suspend fun packageRunning(packageName: String): Boolean = runCatching {
+        MediaTaskWindow.snapshot().orEmpty().any { it.packageName == packageName }
+    }.getOrDefault(false)
+
     private suspend fun launchMusicApp(ctx: android.content.Context, pkg: String): String {
+        if (packageRunning(pkg)) return "already-running"
         val intent = runCatching { ctx.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull()
             ?: return "no-launch-intent"
         val comp = intent.component
@@ -1143,11 +1149,15 @@ object MusicBridge {
             // 车机上点一下切歌不该把手机前台让给系统确认框。
             val cmd = "am start -n ${component.flattenToShortString()} --display 0"
             launchScope.launch {
+                if (packageSwitchRevision.get() != switchRevision) return@launch
+                // 已在运行就不重新拉起：am start 到主屏可能迁移/重建任务，正在播放的音乐会中断。
+                if (packageRunning(packageName)) {
+                    HyperCarRepo.log("MUSIC: $packageName 已在运行，跳过重新拉起")
+                    return@launch
+                }
+                val result = runCatching { ShizukuTools.exec(cmd, 4_000) { packageSwitchRevision.get() == switchRevision } }
                 if (packageSwitchRevision.get() == switchRevision) {
-                    val result = runCatching { ShizukuTools.exec(cmd, 4_000) { packageSwitchRevision.get() == switchRevision } }
-                    if (packageSwitchRevision.get() == switchRevision) {
-                        HyperCarRepo.log("MUSIC: launch app=$packageName via=shell code=${result.getOrNull()?.code} error=${result.exceptionOrNull()?.javaClass?.simpleName}")
-                    }
+                    HyperCarRepo.log("MUSIC: launch app=$packageName via=shell code=${result.getOrNull()?.code} error=${result.exceptionOrNull()?.javaClass?.simpleName}")
                 }
             }
         } else if (intent != null) {
