@@ -1701,6 +1701,7 @@ class Iap2Bluetooth internal constructor(
             admitted = if (caffAttempt == 0L) stamp else stamp.copy(attempt = caffAttempt)
         }
         val attempt = admitted.attempt
+        if (profile.id == HeadUnitProfiles.AUDI_MIB3.id) transport.audiMib3Attempt = attempt
         fun ownsSession() = sessionOwner.get() === transport && sessions.allows(ticket) &&
             reconnect?.owns(transport.registration) != false &&
             !transport.localStopRequested && transport.firstPairTargetIsCurrent

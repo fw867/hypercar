@@ -91,6 +91,10 @@ class Iap2EndpointGeneration internal constructor(
     @Volatile private var retired = false
     @Volatile private var wildlanderPeer: String? = null
     @Volatile private var verifiedMfiKey: java.security.PublicKey? = null
+    @Volatile private var audiSuccessWritten = 0L
+    internal fun markAudiSuccessWritten(attempt: Long) { audiSuccessWritten = attempt }
+    internal fun authenticatedAudiLink(attempt: Long): Boolean =
+        attempt > 0 && audiSuccessWritten == attempt && canPublish && verifiedMfiKey != null
     internal fun confirmMfi(key: java.security.PublicKey) { verifiedMfiKey = key }
     internal fun mfiKey(): java.security.PublicKey? =
         if (canPublish) verifiedMfiKey ?: parent?.mfiKey() else null

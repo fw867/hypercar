@@ -1,11 +1,13 @@
 //! Receiver feedback is scoped to the socket alive at both request and reply.
 use crate::{bplist::{self, Value}, pipeline::Pipeline};
 use parking_lot::Mutex;
-use std::sync::{Weak, atomic::{AtomicU64, Ordering}};
+use std::sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering}};
 
 #[derive(Default)]
 struct ReceiverStats {
     state: &'static str,
+    container: &'static str,
+    rows: usize,
     stty: Option<i64>,
     rfps: Option<f64>,
     latency: Option<f64>,
@@ -13,29 +15,48 @@ struct ReceiverStats {
 }
 
 fn receiver_stats(body: &[u8], stream_id: u64) -> ReceiverStats {
-    stats_for(body, stream_id, 110, None)
+    stats_for(body, stream_id, 110, None, Report::Feedback)
 }
 
-fn stats_for(body: &[u8], stream_id: u64, expected_type: i64, display: Option<uuid::Uuid>) -> ReceiverStats {
-    let unavailable = |state| ReceiverStats { state, ..Default::default() };
+#[derive(Clone, Copy, PartialEq)]
+enum Report { Feedback, Metrics }
+
+fn connection_id(key: &Value) -> Option<u64> {
+    match key {
+        Value::String(key) => key.parse::<u64>().ok().or_else(|| key.parse::<i64>().ok().map(|n| n as u64)),
+        Value::Int(key) => Some(*key as u64),
+        _ => None,
+    }
+}
+
+fn stats_for(body: &[u8], stream_id: u64, expected_type: i64, display: Option<uuid::Uuid>, report: Report) -> ReceiverStats {
+    let unavailable = |state| ReceiverStats { state, container: "none", ..Default::default() };
     if body.is_empty() { return unavailable("empty_body"); }
     if body.len() > 65536 { return unavailable("body_over_64KiB"); }
     let Ok(plist) = bplist::parse_rtsp(body) else { return unavailable("invalid_plist"); };
-    let Some(stats) = plist.get("statsDictionary") else { return unavailable("missing_dictionary"); };
+    // MGU22 /metrics uses the stream IDs as root keys. Never interpret arbitrary
+    // /feedback root fields or the first audio stream as instrument statistics.
+    let (container, stats) = match plist.get("statsDictionary") {
+        Some(stats) => ("statsDictionary", stats),
+        None if report == Report::Metrics => ("root", &plist),
+        None => return ReceiverStats { rows: plist.get("streams").and_then(Value::as_array).map_or(0, Vec::len),
+            container: if plist.get("streams").is_some() { "streams" } else { "none" },
+            ..unavailable("missing_dictionary") },
+    };
     let Some(rows) = stats.as_dict() else { return unavailable("invalid_dictionary"); };
-    let mut matches = rows.iter().filter(|(key, _)| {
-        let id = match key {
-            Value::String(key) => key.parse::<u64>().ok().or_else(|| key.parse::<i64>().ok().map(|n| n as u64)),
-            Value::Int(key) => Some(*key as u64),
-            _ => None,
-        };
-        id == Some(stream_id)
-    });
+    let unavailable = |state| ReceiverStats { state, container, rows: rows.len(), ..Default::default() };
+    let mut matches = rows.iter().filter(|(key, _)| connection_id(key) == Some(stream_id));
     let Some((_, row)) = matches.next() else { return unavailable("stream_absent"); };
     if matches.next().is_some() { return unavailable("ambiguous_stream"); }
     if row.as_dict().is_none() { return unavailable("invalid_stream"); }
     let stty = row.get("stty");
     let stream_type = row.get("type");
+    if report == Report::Metrics && stty.is_none() && stream_type.is_none() {
+        return unavailable("missing_stream_type");
+    }
+    if expected_type == 111 && row.get("streamConnectionID").is_some_and(|v| connection_id(v) != Some(stream_id)) {
+        return unavailable("stream_id_mismatch");
+    }
     if [stty, stream_type].into_iter().flatten().any(|value| value.as_int() != Some(expected_type)) {
         return unavailable("stream_type_mismatch");
     }
@@ -49,7 +70,7 @@ fn stats_for(body: &[u8], stream_id: u64, expected_type: i64, display: Option<uu
         _ => None,
     };
     ReceiverStats {
-        state: "matched", stty: stty.and_then(Value::as_int),
+        state: "matched", container, rows: rows.len(), stty: stty.and_then(Value::as_int),
         rfps: number("rfps").filter(|n| *n >= 0.0), latency: number("ltnc"),
         uuid,
     }
@@ -74,13 +95,24 @@ impl FeedbackTarget {
 pub(crate) struct InstrumentTarget {
     pub stream_id: u64,
     display: Option<uuid::Uuid>,
+    pub source: (u64, u64),
+    grant: Option<Weak<AtomicBool>>,
 }
 
 impl InstrumentTarget {
-    pub fn attach(p: &mut Pipeline, stream_id: u64, display: &str) -> std::sync::Arc<Self> {
-        let target = std::sync::Arc::new(Self { stream_id, display: uuid::Uuid::parse_str(display).ok() });
-        p.instrument_video = std::sync::Arc::downgrade(&target);
-        target
+    // A socket can outlive several maps and even stopUI while awaiting TEARDOWN.
+    // The frame loop alone owns this token, from a successful write to withdrawal.
+    pub fn publish(p: &mut Pipeline, rtsp: u64, stream_id: u64, display: &str, source: (u64, u64),
+        grant: Option<&Arc<AtomicBool>>) -> Option<Arc<Self>> {
+        if p.control_trace_id != Some(rtsp) || grant.is_some_and(|g| !g.load(Ordering::Acquire)) { return None; }
+        let target = Arc::new(Self { stream_id, display: uuid::Uuid::parse_str(display).ok(), source,
+            grant: grant.map(Arc::downgrade) });
+        p.instrument_video = Arc::downgrade(&target);
+        Some(target)
+    }
+
+    fn selected(&self) -> bool {
+        self.grant.as_ref().is_none_or(|g| g.upgrade().is_some_and(|g| g.load(Ordering::Acquire)))
     }
 }
 
@@ -88,26 +120,40 @@ impl InstrumentTarget {
 pub(crate) struct FeedbackTrace {
     last: Option<(Weak<AtomicU64>, u64, u64, Option<u64>)>,
     last_instrument: Option<(Weak<InstrumentTarget>, u64)>,
+    last_metrics: Option<(Weak<InstrumentTarget>, u64)>,
 }
 
 impl FeedbackTrace {
     pub(crate) fn instrument(&mut self, pipeline: &Mutex<Pipeline>, requested: &Weak<InstrumentTarget>,
         rtsp: u64, cseq: i32, body: &[u8], now_ms: u64) -> Option<String> {
-        if self.last_instrument.as_ref().is_some_and(|(last, at)|
+        self.instrument_report(pipeline, requested, rtsp, cseq, body, now_ms, Report::Feedback)
+    }
+
+    pub(crate) fn instrument_metrics(&mut self, pipeline: &Mutex<Pipeline>, requested: &Weak<InstrumentTarget>,
+        rtsp: u64, cseq: i32, body: &[u8], now_ms: u64) -> Option<String> {
+        self.instrument_report(pipeline, requested, rtsp, cseq, body, now_ms, Report::Metrics)
+    }
+
+    fn instrument_report(&mut self, pipeline: &Mutex<Pipeline>, requested: &Weak<InstrumentTarget>,
+        rtsp: u64, cseq: i32, body: &[u8], now_ms: u64, report: Report) -> Option<String> {
+        let (tag, previous) = match report {
+            Report::Feedback => ("CLUSTER-FEEDBACK", &mut self.last_instrument),
+            Report::Metrics => ("CLUSTER-METRICS", &mut self.last_metrics),
+        };
+        if previous.as_ref().is_some_and(|(last, at)|
             last.ptr_eq(requested) && now_ms.saturating_sub(*at) < 10_000) { return None; }
-        let target = requested.upgrade()?;
-        let stats = stats_for(body, target.stream_id, 111, target.display);
-        let id = target.stream_id;
-        drop(target);
+        // Do not extend the sender lifetime while parsing a late reply.
+        let (id, display, (card, scene)) = requested.upgrade().map(|t| (t.stream_id, t.display, t.source))?;
+        let stats = stats_for(body, id, 111, display, report);
         {
             let p = pipeline.lock();
             if p.control_trace_id != Some(rtsp) || !p.instrument_video.ptr_eq(requested) ||
-                requested.strong_count() == 0 { return None; }
+                !requested.upgrade().is_some_and(|t| t.selected()) { return None; }
         }
-        self.last_instrument = Some((requested.clone(), now_ms));
+        *previous = Some((requested.clone(), now_ms));
         let field = |v: Option<f64>| v.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into());
-        Some(format!("CLUSTER-FEEDBACK: RTSP#{rtsp} CSeq={cseq} type=111 streamConnectionID={id} stats={} rfps={} ltnc={} receiver_display=unknown",
-            stats.state, field(stats.rfps), field(stats.latency)))
+        Some(format!("{tag}: RTSP#{rtsp} CSeq={cseq} type=111 streamConnectionID={id} card={card} scene={scene} stats={} rfps={} ltnc={} body={}B container={} rows={} monoMs={now_ms} receiver_display=unknown",
+            stats.state, field(stats.rfps), field(stats.latency), body.len(), stats.container, stats.rows))
     }
 
     pub(crate) fn observe(&mut self, pipeline: &Mutex<Pipeline>, requested: &FeedbackTarget,
@@ -150,11 +196,86 @@ mod tests {
     }
 
     #[test]
+    fn instrument_440_metrics_are_independent_of_empty_feedback_and_old_connections() {
+        let pipeline = Mutex::new(Pipeline::new());
+        pipeline.lock().control_trace_id = Some(3);
+        let uuid = "dd44b566-fa53-4893-b573-b6344b262958";
+        let old = InstrumentTarget::publish(&mut pipeline.lock(), 3, 7, uuid, (1, 1), None).unwrap();
+        let requested = Arc::downgrade(&old);
+        let mut trace = FeedbackTrace::default();
+        let empty = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![]))]));
+        let line = trace.instrument(&pipeline, &requested, 3, 1, &empty, 1).unwrap();
+        assert!(line.contains("missing_dictionary rfps=unknown") && line.contains("container=streams rows=0"));
+        let rows = vec![
+            (Value::str("2"), Value::dict(vec![("stty", Value::int(110)), ("rfps", Value::int(60))])),
+            (Value::str("7"), Value::dict(vec![("stty", Value::int(111)), ("rfps", Value::real(4.25)),
+                ("uuid", Value::str(uuid)), ("ltnc", Value::int(23))])),
+        ];
+        let direct = bplist::encode(&Value::Dict(rows.clone()));
+        let line = trace.instrument_metrics(&pipeline, &requested, 3, 2, &direct, 2).unwrap();
+        assert!(line.starts_with("CLUSTER-METRICS:") && line.contains("rfps=4.25 ltnc=23"));
+        assert!(line.contains("container=root rows=2") && line.contains("receiver_display=unknown"));
+        assert!(trace.instrument_metrics(&pipeline, &requested, 3, 3, &direct, 5002).is_none());
+        let current = InstrumentTarget::publish(&mut pipeline.lock(), 3, 7, uuid, (2, 1), None).unwrap();
+        assert!(trace.instrument_metrics(&pipeline, &requested, 3, 4, &direct, 10002).is_none());
+        let new = Arc::downgrade(&current);
+        assert!(trace.instrument_metrics(&pipeline, &new, 2, 5, &direct, 10003).is_none());
+        let line = trace.instrument_metrics(&pipeline, &new, 3, 6, &feedback(rows), 10004).unwrap();
+        assert!(line.contains("container=statsDictionary") && line.contains("rfps=4.25"));
+        drop(current);
+        assert!(trace.instrument_metrics(&pipeline, &new, 3, 7, &direct, 20004).is_none());
+    }
+
+    #[test]
+    fn instrument_440_switch_back_and_stop_discard_both_pending_reports() {
+        let pipeline = Mutex::new(Pipeline::new());
+        pipeline.lock().control_trace_id = Some(11);
+        let grant = Arc::new(AtomicBool::new(true));
+        let bind = |rtsp, card| InstrumentTarget::publish(&mut pipeline.lock(), rtsp, 42, "map", (card, 5), Some(&grant));
+        let old = bind(11, 1).unwrap();
+        let middle = bind(11, 2).unwrap();
+        let current = bind(11, 1).unwrap();
+        let mut trace = FeedbackTrace::default();
+        for stale in [&old, &middle] {
+            let request = Arc::downgrade(stale);
+            assert!(trace.instrument(&pipeline, &request, 11, 1, &[], 1).is_none());
+            assert!(trace.instrument_metrics(&pipeline, &request, 11, 2, &[], 1).is_none());
+        }
+        let request = Arc::downgrade(&current);
+        assert!(trace.instrument(&pipeline, &request, 11, 3, &[], 2).unwrap().contains("card=1 scene=5"));
+        grant.store(false, Ordering::Release);
+        assert!(trace.instrument_metrics(&pipeline, &request, 11, 4, &[], 3).is_none());
+        assert!(trace.instrument(&pipeline, &request, 11, 5, &[], 10003).is_none());
+        assert!(bind(11, 3).is_none());
+        pipeline.lock().control_trace_id = Some(12);
+        let next = InstrumentTarget::publish(&mut pipeline.lock(), 12, 42, "map", (1, 5), None).unwrap();
+        assert!(InstrumentTarget::publish(&mut pipeline.lock(), 11, 42, "map", (1, 5), None).is_none());
+        assert!(trace.instrument_metrics(&pipeline, &Arc::downgrade(&next), 12, 1, &[], 4).is_some());
+    }
+
+    #[test]
+    fn instrument_440_metrics_reject_unrelated_or_ambiguous_rows_and_preserve_zero() {
+        let row = |ty, id| Value::dict(vec![("stty", Value::int(ty)),
+            ("streamConnectionID", Value::int(id)), ("rfps", Value::int(0))]);
+        let read = |rows| stats_for(&bplist::encode(&Value::Dict(rows)), u64::MAX, 111, None, Report::Metrics);
+        let key = || Value::str(&u64::MAX.to_string());
+        assert_eq!(read(vec![(key(), row(111, -1))]).rfps, Some(0.0));
+        for rows in [
+            vec![(key(), row(102, -1))], vec![(key(), row(111, 8))],
+            vec![(Value::str("8"), row(111, 8))],
+            vec![(key(), Value::dict(vec![("rfps", Value::int(50))]))],
+            vec![(key(), row(111, -1)), (Value::int(-1), row(111, -1))],
+        ] {
+            assert_eq!(read(rows).rfps, None);
+        }
+    }
+
+    #[test]
     fn instrument_336_feedback_requires_live_matching_socket_type_and_display() {
         let mut p = Pipeline::new();
         p.control_trace_id = Some(9);
         let uuid = "dd44b566-fa53-4893-b573-b6344b262958";
-        let attach = |p: &mut Pipeline| InstrumentTarget::attach(p, 7, uuid);
+        let attach = |p: &mut Pipeline| InstrumentTarget::publish(p, 9, 7, uuid, (1, 1), None).unwrap();
         let old = attach(&mut p);
         let previous = p.instrument_video.clone();
         let current = attach(&mut p);

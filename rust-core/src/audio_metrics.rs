@@ -79,12 +79,25 @@ pub(crate) async fn run(control: Arc<RtspChannel>, pipeline: Arc<Mutex<Pipeline>
     };
     let polling = async {
         let mut trace = Trace::default();
+        let mut video = crate::video_feedback::FeedbackTrace::default();
         let mut previous_error = None;
         loop {
             tokio::time::sleep(INTERVAL).await;
             let Some(before) = target() else { trace = Trace::default(); continue; };
+            // Piggyback on the existing ID8.5 poll. A main audio grant change
+            // doesn't invalidate a still-live, independently owned type 111.
+            let instrument = pipeline.lock().instrument_video.clone();
             let queued_ns = monotonic_nanos();
             let result = control.request_metrics().await;
+            if let Ok(reply) = &result {
+                if reply.status() == 200 {
+                    if let Some(line) = reply.cseq().and_then(|seq| video.instrument_metrics(
+                        &pipeline, &instrument, before.clock.rtsp, seq, &reply.body, monotonic_nanos() / 1_000_000,
+                    )) {
+                        crate::media_log::offer(line);
+                    }
+                }
+            }
             if target() != Some(before) { trace = Trace::default(); continue; }
             let now = monotonic_nanos();
             let detail = match result {

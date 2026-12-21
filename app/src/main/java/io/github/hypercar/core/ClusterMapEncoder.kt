@@ -173,7 +173,7 @@ class ClusterMapEncoder private constructor(
     }
 
     private data class Frame(val source: MapInput, val cue: NavigationCue?, val map: Bitmap,
-                             val crop: Rect?, val guidance: Long)
+                             val crop: Rect?, val guidance: Long, val probe: ClusterPixelProbe.Sample?)
     private val samples = ClusterMapSamples()
     private var lastSampleGuidance = 0L
     private val caster = SpikeCaster(
@@ -206,8 +206,9 @@ class ClusterMapEncoder private constructor(
     private var layout = ClusterMapLayout(initialSafe, initialSafe)
     private data class CaptureLog(val card: Long, val view: DisplayRect, val safe: DisplayRect,
                                   val width: Int, val height: Int, val nativeCrop: Boolean, val cropLeft: Int,
-                                  val routeActive: Boolean)
+                                  val scene: Long)
     private var lastCaptureLog: CaptureLog? = null
+    private val pixels = ClusterPixelProbe()
     private var lastGrid = 0
     private var gridChangedAt = 0L
     private var lastGridCheckedAt = 0L
@@ -234,6 +235,7 @@ class ClusterMapEncoder private constructor(
         }
         layout = ClusterMapLayout(view, safe)
         uiNight = when (uiMode) { 0 -> false; 1 -> true; else -> null }
+        if (mapNight != (mapMode == 1)) pixels.reset()
         mapNight = mapMode == 1
     }
 
@@ -244,6 +246,7 @@ class ClusterMapEncoder private constructor(
     fun rebindCard(generation: Long): Boolean {
         val next = currentMap() ?: return false
         if (next.generation != generation || next.javaClass != card.javaClass || !next.isCurrent()) return false
+        pixels.reset()
         card = next
         return true
     }
@@ -267,9 +270,9 @@ class ClusterMapEncoder private constructor(
 
     // Observe only the visible base map, before rendering any changing turn or ETA text.
     // A static grid is diagnostic only. It must never suppress a stationary map.
-    private fun observeGrid(map: Bitmap, crop: Rect?, changedSource: Boolean) {
+    private fun observeGrid(map: Bitmap, crop: Rect?, changedSource: Boolean, probe: ClusterPixelProbe.Sample?) {
         val now = SystemClock.elapsedRealtime()
-        if (!changedSource && lastGridCheckedAt != 0L && now - lastGridCheckedAt < 1_000L) return
+        if (probe == null && !changedSource && lastGridCheckedAt != 0L && now - lastGridCheckedAt < 1_000L) return
         lastGridCheckedAt = now
         val left = crop?.left ?: 0
         val top = crop?.top ?: 0
@@ -277,7 +280,9 @@ class ClusterMapEncoder private constructor(
         val h = crop?.height() ?: map.height
         var grid = 1
         for (y in 1..6) for (x in 1..8) {
-            grid = 31 * grid + map.getPixel(left + x * w / 9, top + y * h / 7)
+            val pixel = map.getPixel(left + x * w / 9, top + y * h / 7)
+            grid = 31 * grid + pixel
+            probe?.source?.add(Color.red(pixel), Color.green(pixel), Color.blue(pixel))
         }
         if (changedSource || grid != lastGrid) gridChangedAt = now
         lastGrid = grid
@@ -300,8 +305,11 @@ class ClusterMapEncoder private constructor(
                 Rect(it.x, it.y, it.right, it.bottom)
             }
             val capture = CaptureLog(source.generation, layout.view, layout.safe, map.width, map.height,
-                native != null, crop?.left ?: plan.left, before.routeActive)
-            observeGrid(map, crop, lastCaptureLog != capture)
+                native != null, crop?.left ?: plan.left, before.sceneRevision)
+            val enabled = source is CarWithMap && HyperCarRepo.instrumentPixelDiagnostics
+            if (!enabled || lastCaptureLog != capture) pixels.reset()
+            val probe = if (enabled) pixels.begin(SystemClock.elapsedRealtime(), layout) else null
+            observeGrid(map, crop, lastCaptureLog != capture, probe)
             if (lastCaptureLog != capture) {
                 lastCaptureLog = capture
                 HyperCarRepo.log("CLUSTER: map sample card=${capture.card} area=${areaWidth}x$areaHeight " +
@@ -311,7 +319,7 @@ class ClusterMapEncoder private constructor(
                     "bannerTop=${layout.bannerTop.toInt()} bannerHeight=${layout.bannerHeight.toInt()} " +
                     "elapsed=${SystemClock.elapsedRealtime() - beganAt}ms")
             }
-            return Frame(source, before.cue, map, crop, before.revision)
+            return Frame(source, before.cue, map, crop, before.revision, probe)
         }
         map.recycle()
         return null
@@ -460,7 +468,7 @@ class ClusterMapEncoder private constructor(
         lastGpuGuidance = currentObs.revision
         gpuFrames++
         val capture = CaptureLog(source.generation, layout.view, layout.safe, plan.width, plan.height,
-            nativeCrop = true, cropLeft = plan.left, routeActive = currentObs.routeActive)
+            nativeCrop = true, cropLeft = plan.left, scene = currentObs.sceneRevision)
         if (lastCaptureLog != capture) {
             lastCaptureLog = capture
             HyperCarRepo.log("CLUSTER: gpu zero-copy card=${capture.card} area=${bounds.width}x${bounds.height} " +
@@ -474,7 +482,7 @@ class ClusterMapEncoder private constructor(
         val compositor = ensureCanvasBridge()
         val pts = System.nanoTime() / 1000
         samples.begin(pts)
-        val drawn = compositor.renderFreshCanvas(pts) { canvas ->
+        val drawn = compositor.renderFreshCanvas(pts, frame?.probe) { canvas ->
             canvas.drawColor(Color.BLACK)
             if (frame != null) drawMap(canvas, frame, options)
         }
@@ -492,6 +500,15 @@ class ClusterMapEncoder private constructor(
         val scale = maxOf(bounds.width() / mapWidth, bounds.height() / mapHeight)
         val halfWidth = mapWidth * scale / 2f
         val halfHeight = mapHeight * scale / 2f
+        frame.probe?.let { probe ->
+            // Invert the same centered crop used by drawBitmap, including legacy full-display captures.
+            val y = ((probe.y + 0.5f - bounds.centerY() + halfHeight) / scale).toInt().coerceIn(0, mapHeight - 1)
+            for (i in 1..8) {
+                val x = ((bounds.width() * (i / 9f - 0.5f) + halfWidth) / scale).toInt().coerceIn(0, mapWidth - 1)
+                val pixel = map.getPixel((frame.crop?.left ?: 0) + x, (frame.crop?.top ?: 0) + y)
+                probe.sourceRow.add(Color.red(pixel), Color.green(pixel), Color.blue(pixel))
+            }
+        }
         val mapClip = canvas.save()
         canvas.clipRect(bounds)
         paint.color = Color.WHITE
@@ -553,6 +570,7 @@ class ClusterMapEncoder private constructor(
     fun firstSample(options: Int): ByteArray? = renderSample(false, options, 1000)
 
     fun clearSample(requireReady: Boolean): ByteArray? {
+        pixels.reset()
         fun permitted() = HyperCarRepo.instrumentMapAllowed && isCardCurrent() &&
             (mapSample() != null) == requireReady
         if (!permitted()) return null
@@ -582,7 +600,10 @@ class ClusterMapEncoder private constructor(
             }
         }
         val next = snapshot()
-        if (next == null) captureMisses++
+        if (next == null) {
+            captureMisses++
+            pixels.reset()
+        }
         if (now - lastProgressAt >= 15_000L) {
             lastProgressAt = now
             val gridAge = if (next == null) -1L else now - gridChangedAt
@@ -596,6 +617,12 @@ class ClusterMapEncoder private constructor(
         } finally { next.map.recycle() }
         val bytes = samples.await(timeout) ?: run { codecTimeouts++; return null }
         if (mapSample(next.source)?.revision != next.guidance) return null
+        if (next.probe != null && HyperCarRepo.instrumentPixelDiagnostics) {
+            pixels.record(next.probe)?.let { report ->
+                HyperCarRepo.log("CLUSTER-PIXELS: card=${next.source.generation} scene=${lastCaptureLog?.scene} night=$mapNight " +
+                    "guidance=${next.guidance} encoded=${bytes.size}B $report")
+            }
+        }
         lastSampleGuidance = next.guidance
         return bytes
     }

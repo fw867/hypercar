@@ -542,12 +542,20 @@ object MusicBridge {
     private val carConnected get() = playbackEngine != 0L
     private val musicDisplayConnected get() = carConnected || CarUiCaster.browserMusicActive
     private class ProjectionMediaDiagnostics(val attempt: Long, val engine: Long, val source: String) {
+        // The setting is immutable while connected. Keep preferences off the native HID reader.
+        val videoHost = if (!io.github.hypercar.settings.SettingsStore.shortVideoKeys) null else when (source) {
+            "car_ui" -> ""
+            "carwith" -> HyperCarRepo.projectedHost(attempt)
+            else -> null
+        }
+        val videoKeys = ShortVideoKeys.Queue()
+        val musicEdges = CarMediaKeys.SkipEdges<Boolean>()
         val playback = MediaPlaybackDiagnostics()
         val admission = MediaPlaybackDiagnostics.ReportAdmission()
         var reported: ReportedPlayback? = null
     }
     private data class ReportedPlayback(val player: MediaPlaybackDiagnostics.Player, val state: PlaybackState)
-    private var projectionMediaDiagnostics: ProjectionMediaDiagnostics? = null
+    @Volatile private var projectionMediaDiagnostics: ProjectionMediaDiagnostics? = null
     private val progressTicker = object : Runnable {
         override fun run() {
             val projection = projectionMediaDiagnostics ?: return
@@ -1548,7 +1556,7 @@ object MusicBridge {
         }
     }
 
-    private fun projectedSessions(context: Context, packageName: String): List<MediaController>? = runCatching {
+    internal fun projectedSessions(context: Context, packageName: String): List<MediaController>? = runCatching {
         context.getSystemService(MediaSessionManager::class.java)
             ?.getActiveSessions(ComponentName(context, MusicNotificationListener::class.java))
             ?.filter { it.packageName == packageName }
@@ -1645,7 +1653,21 @@ object MusicBridge {
     private var pendingResume: Runnable? = null
     private val toggleEdges = CarMediaKeys.ToggleEdges()
 
-    internal fun keyReceipt() = CarMediaKeys.Receipt(sessionGeneration, packageSwitchRevision.get(), SystemClock.elapsedRealtime(), playbackEngine)
+    internal fun keyReceipt(usage: Int = 0, context: Context? = null): CarMediaKeys.Receipt {
+        val receipt = CarMediaKeys.Receipt(sessionGeneration, packageSwitchRevision.get(),
+            SystemClock.elapsedRealtime(), playbackEngine)
+        if (context == null || usage != 0xB5 && usage != 0xB6) return receipt
+        val session = projectionMediaDiagnostics ?: return receipt
+        val host = session.videoHost ?: return receipt
+        val panel = if (host.isEmpty()) ShortVideoKeys.panel else null
+        if (!ShortVideoKeys.eligible(usage, session.source, true, panel != null)) return receipt
+        val request = ShortVideoKeys.Request(launchScope, session.videoKeys, context, host, panel, usage == 0xB5,
+            session.attempt, receipt.timeMs) {
+            receipt.engine == playbackEngine && session === projectionMediaDiagnostics &&
+                receipt.matches(sessionGeneration, packageSwitchRevision.get())
+        }
+        return receipt.copy(video = request)
+    }
     private var mediaDiagnosticCount = 0
     private var mediaDiagnosticId = 0L
     private val mediaHold = CarMediaKeyHold()
@@ -1677,7 +1699,7 @@ object MusicBridge {
     }
 
     internal fun onCarMediaKey(context: Context, usage: Int, source: String = "airplay",
-                               receipt: CarMediaKeys.Receipt = keyReceipt(), current: () -> Boolean = { true }) {
+                               receipt: CarMediaKeys.Receipt = keyReceipt(usage, context), current: () -> Boolean = { true }) {
         val receivedTrack = io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack()
         val receivedCallEpoch = CarCallPopup.epoch()
         val receivedAt = receipt.timeMs
@@ -1798,12 +1820,48 @@ object MusicBridge {
                 if (trace) HyperCarRepo.log("MEDIA-KEY: drop=$diagnosticId reason=${if (!carConnected) "not-connected" else "unsupported-usage"}")
                 return@onMusicThread
             }
+            if (usage == 0xB5 || usage == 0xB6) {
+                val session = projectionMediaDiagnostics
+                val request = receipt.video
+                if (request != null || session?.videoHost != null) {
+                    if (session == null || session.videoHost == null || receipt.engine != playbackEngine ||
+                        !receipt.matches(sessionGeneration, packageSwitchRevision.get()) ||
+                        SystemClock.elapsedRealtime() - receivedAt !in 0 until 1000) return@onMusicThread
+                    if (request != null && request.grant == null) {
+                        // Only a new key received without permission may take this path. Never
+                        // turn a failed/retired video lookup into a background music command.
+                        val playing = runCatching { controller?.isPlayingPhoneMusic(context, preferredPackage) == true }
+                            .getOrDefault(false)
+                        if (ShortVideoKeys.musicOnly(ShizukuTools.isReady, ShortVideoKeys.panel != null, playing) &&
+                            request.valid() && current() && CarCallPopup.current(context) == null &&
+                            !session.musicEdges.duplicate(usage, receipt, source, true)) {
+                            dispatchConnectedKey(context, usage, source, diagnosticId, trace, receipt, selectedOnly = true)
+                        }
+                        return@onMusicThread
+                    }
+                    if (request != null) {
+                        request.route(launchScope, receipt, source, current) { selectedOnly, valid ->
+                            onMusicThread(wait = false) {
+                                if (valid() && receipt.matches(sessionGeneration, packageSwitchRevision.get())) {
+                                    dispatchConnectedKey(context, usage, source, diagnosticId, trace, receipt,
+                                        selectedOnly = selectedOnly)
+                                }
+                            }
+                        }
+                        return@onMusicThread
+                    }
+                    // A panel appeared after a normal music key was received.
+                    if (session.source != "car_ui" || ShortVideoKeys.panel != null ||
+                        session.musicEdges.duplicate(usage, receipt, source, false)) return@onMusicThread
+                }
+            }
             dispatchConnectedKey(context, usage, source, diagnosticId, trace, receipt)
         }
     }
 
     private fun dispatchConnectedKey(context: Context, usage: Int, source: String, diagnosticId: Long,
-                                     trace: Boolean, receipt: CarMediaKeys.Receipt, deferred: Boolean = false) {
+                                     trace: Boolean, receipt: CarMediaKeys.Receipt, deferred: Boolean = false,
+                                     selectedOnly: Boolean = false) {
         runCatching {
             val target = controller
             val beforeMetadata = metadata
@@ -1841,7 +1899,7 @@ object MusicBridge {
                 val audio = context.getSystemService(android.media.AudioManager::class.java) ?: error("AudioManager unavailable")
                 audio.dispatchMediaKeyEvent(event(code, android.view.KeyEvent.ACTION_DOWN))
                 audio.dispatchMediaKeyEvent(event(code, android.view.KeyEvent.ACTION_UP))
-            }, selectedOnly = deferred || ((CarMediaKeys.isToggle(usage) || resolved != usage) && target != null))
+            }, selectedOnly = selectedOnly || deferred || ((CarMediaKeys.isToggle(usage) || resolved != usage) && target != null))
             val owner = playbackEngine
             if (trace) main.postDelayed({
                 if (carConnected && playbackEngine == owner && mediaDiagnosticId == diagnosticId) {

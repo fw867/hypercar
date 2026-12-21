@@ -96,6 +96,7 @@ object SpikeShell {
         ConnectedBinding(ticket, bound, broker)
     }
 
+    internal fun shortVideoService(): ISpikeShell? = currentBinding()?.service
     internal val userServiceBinder: IBinder? get() = currentBinding()?.service?.asBinder()
 
     fun isConnected(): Boolean = userServiceBinder != null
@@ -429,7 +430,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, if (isolated) "spike_map" else "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 41)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 43)
         }
         SpikeReport.add("SHELL", "bindUserService lane=${if (isolated) "map" else "shared"}")
         // The SDK caches callbacks by component and unbind(false) clears the whole set. Use the

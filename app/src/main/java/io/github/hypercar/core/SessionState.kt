@@ -99,6 +99,9 @@ data class SessionSnapshot(
         active && recordAccepted && videoChannelReady && screenOwned != false && writtenFrames > 0 &&
             activationFailure == null && !videoProjectionFailed
 
+    internal fun hasProjectedVideo(attempt: Long) =
+        attempt > 0 && attempt == connectionAttemptId && link is LinkState.Connected && pipeline.showingVideo
+
     internal fun newJoviProbe(attempt: Long): JoviProbe? =
         if (attempt > 0 && attempt == connectionAttemptId && link is LinkState.Connected && pipeline.showingVideo)
             JoviProbe(attempt, pipeline.generation, link) else null

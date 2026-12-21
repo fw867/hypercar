@@ -25,7 +25,7 @@
 //!    部分真车（Audi 4851）**会话不断、触摸正常、屏全黑**——车机把后续密封帧按
 //!    明文 NAL 解析，日志里看不出任何错误（DiPlay/WinPlay 只读 body 不校验头，
 //!    所以测试台一直正常，真车才暴露）；
-//!  - 屏幕流 keepAlive 必须每 1 秒发一帧（明文）——它不是视频流量的备份，而是接收端
+//!  - 屏幕流 keepAlive 默认每 1 秒发一帧（明文，ccNC 首包对照为 3 秒）——它不是视频流量的备份，而是接收端
 //!    独立的存活信号；缺失时 RECORD 后约 10s 整轮会话被 reset（2026-10-19 奥迪 3315
 //!    两轮实测，视频/feedback/事件通道当时全都健康）。
 
@@ -97,9 +97,9 @@ const TAG_SIZE: usize = 16;
 const SCREEN_FLAG_ENCRYPTED: u8 = 0x04;
 
 /** 屏幕流 keepAlive 间隔（catplay `DEFAULT_KEEP_ALIVE` = 1s）。 */
-const KEEPALIVE_INTERVAL_MS: u64 = 1_000;
-// Diagnostic threshold only. Scheduling is based exclusively on KEEPALIVE_INTERVAL_MS.
-const KEEPALIVE_GAP_MS: u128 = 1_500;
+pub(crate) const KEEPALIVE_INTERVAL_MS: u64 = 1_000;
+pub(crate) const CCNC_FIRST_KEEPALIVE_MS: u64 = 3_000;
+const KEEPALIVE_LATE_MS: u128 = 500;
 
 type SharedPipeline = parking_lot::Mutex<crate::pipeline::Pipeline>;
 
@@ -242,7 +242,7 @@ struct M2ProPreview {
 /// 屏幕流发送器：持有 TCP 写半部（由调用方 `split_owned` 后传入）与加密形态。
 pub struct ScreenSender {
     instrument_map: bool,
-    instrument_target: Option<Arc<crate::video_feedback::InstrumentTarget>>,
+    instrument_connection: Option<u64>,
     last_instrument_idr: Option<tokio::time::Instant>,
     instrument_idr_gap_ms: Option<u128>,
     instrument_probe: Option<(u64, i64)>,
@@ -258,7 +258,8 @@ pub struct ScreenSender {
     receiver_size: Option<(u32,u32)>,
     /** 车机 /info 声明 keepAliveSendStatsAsBody 时为 true → opcode=5 + 统计体。 */
     keep_alive_with_stats: bool,
-    /** 上一次屏幕流 keepAlive 的时刻（1s 节流）。 */
+    ccnc_keep_alive: bool,
+    /** 首包从 TCP 就绪起算，之后按上一次屏幕流 keepAlive 的时刻节流。 */
     last_keep_alive: tokio::time::Instant,
     /** 累计发送帧数（对外统计）。 */
     frames: u64,
@@ -330,13 +331,14 @@ impl ScreenSender {
             cipher,
             frame_counter: 0,
             instrument_map: false,
-            instrument_target: None, last_instrument_idr: None, instrument_idr_gap_ms: None,
+            instrument_connection: None, last_instrument_idr: None, instrument_idr_gap_ms: None,
             instrument_probe: None,
             width: even_width as f32,
             height: even_height as f32,
             display_target: None,
             receiver_size: None,
             keep_alive_with_stats,
+            ccnc_keep_alive: false,
             last_keep_alive: opened,
             opened, first_keep_alive_ms: None, last_keep_alive_write: None,
             last_interval_ms: None, max_interval_ms: None, keyframe_trace: None, return_window: None, live_start: false,
@@ -378,9 +380,8 @@ impl ScreenSender {
 
     pub(crate) fn mark_instrument_map(&mut self) { self.instrument_map = true; }
 
-    pub(crate) fn attach_instrument_diagnostics(&mut self, pipeline: &parking_lot::Mutex<crate::pipeline::Pipeline>,
-        connection: i64, display: &str) {
-        self.instrument_target = Some(crate::video_feedback::InstrumentTarget::attach(&mut pipeline.lock(), connection as u64, display));
+    pub(crate) fn set_instrument_connection(&mut self, connection: i64) {
+        self.instrument_connection = Some(connection as u64);
     }
 
     pub(crate) fn mark_instrument_probe(&mut self, trace: u64, connection: i64) {
@@ -396,7 +397,7 @@ impl ScreenSender {
     // sender can service a receiver request on this engine.
     pub(crate) fn activate_keyframe_trace(&mut self) {
         if let Some(monitor) = &self.transport_monitor {
-            monitor.control.main_screen_installed(monitor.connection_id);
+            monitor.control.main_screen_installed(monitor.connection_id, self.opened);
         }
         if let (Some((pipeline, id)), Some(trace)) = (&self.tcp_diagnostics, &self.keyframe_trace) {
             let mut p = pipeline.lock();
@@ -670,10 +671,10 @@ impl ScreenSender {
         format!("source_units={} skipped_owner={} skipped_sync={} tcp_written_frames={} tcp_written_bytes={} payload_bytes={} written_idrs={} config={} waiting_idr={} video_allowed={:?} source_age_ms={} write_age_ms={} {} receiver_display=unknown",
             self.source_frames, self.ownership_skips, self.sync_skips, self.frames, self.wire_bytes,
             self.bytes, self.written_idrs, self.config_sent, self.waiting_idr, self.last_owner,
-            age(self.last_source), age(self.last_write), self.instrument_target.as_ref().map_or_else(
-                || self.keepalive_summary(), |target| {
+            age(self.last_source), age(self.last_write), self.instrument_connection.map_or_else(
+                || self.keepalive_summary(), |connection| {
                     // Sample the owned type 111 socket only at progress/release, never via the main monitor.
-                    let tcp = crate::tcp_diagnostics::TcpSnapshot::capture(self.w.as_ref().as_raw_fd(), target.stream_id);
+                    let tcp = crate::tcp_diagnostics::TcpSnapshot::capture(self.w.as_ref().as_raw_fd(), connection);
                     let elapsed = self.opened.elapsed();
                     format!("{} sender_age_ms={} avg_write_fps={:.2} idr_gap_ms={} idr_age_ms={}",
                         tcp.summary(), elapsed.as_millis(), self.frames as f64 / elapsed.as_secs_f64().max(0.001),
@@ -1215,7 +1216,25 @@ impl ScreenSender {
         Ok(true)
     }
 
-    /// 屏幕流 keepAlive（内部按 1s 节流，调用方在推流循环里逐帧调用即可）。
+    // #401: only the first keep-alive of a new ccNC type 110 socket is delayed.
+    pub(crate) fn delay_ccnc_first_keep_alive(&mut self) {
+        self.ccnc_keep_alive = true;
+    }
+
+    fn keep_alive_window(&self) -> (tokio::time::Instant, u64) {
+        match (self.ccnc_keep_alive, self.last_keep_alive_write) {
+            (true, None) => (self.opened, CCNC_FIRST_KEEPALIVE_MS),
+            // A slow TCP write must not cause a catch-up burst on ccNC.
+            (true, Some(completed)) => (completed, KEEPALIVE_INTERVAL_MS),
+            (false, _) => (self.last_keep_alive, KEEPALIVE_INTERVAL_MS),
+        }
+    }
+
+    fn keep_alive_gap(expected_ms: u64, elapsed_ms: u128) -> bool {
+        elapsed_ms >= u128::from(expected_ms) + KEEPALIVE_LATE_MS
+    }
+
+    /// 屏幕流 keepAlive（首包之后按 1s 节流，调用方在推流循环里逐帧调用即可）。
     ///
     /// 明文帧、不消耗 ChaCha 帧计数。与 UDP keepAlive / RTSP feedback 是三条相互独立的
     /// 存活信号；缺失时车机会话 ~10s 被拆（见模块文档）。stats 模式（车机 /info 声明
@@ -1223,7 +1242,8 @@ impl ScreenSender {
     /// （偏移 124，f32 LE），与 catplay 逐字节一致。
     pub async fn maybe_send_keep_alive(&mut self) -> std::io::Result<()> {
         self.observe_owner();
-        if self.last_keep_alive.elapsed() < Duration::from_millis(KEEPALIVE_INTERVAL_MS) {
+        let (start, expected_ms) = self.keep_alive_window();
+        if start.elapsed() < Duration::from_millis(expected_ms) {
             return Ok(());
         }
         let window = self.last_keep_alive.elapsed().as_secs_f64().max(0.001);
@@ -1275,12 +1295,12 @@ impl ScreenSender {
             .map(|previous| (completed - previous).as_millis());
         self.max_interval_ms = self.max_interval_ms.max(self.last_interval_ms);
         let first_ms = *self.first_keep_alive_ms.get_or_insert_with(|| (completed - self.opened).as_millis());
-        let gap = self.last_interval_ms.unwrap_or(first_ms) >= KEEPALIVE_GAP_MS;
+        let gap = Self::keep_alive_gap(expected_ms, self.last_interval_ms.unwrap_or(first_ms));
         if self.keep_alive_count == 1 || self.keep_alive_count % 10 == 0 || gap {
             if !self.instrument_map {
                 let rtsp = self.keyframe_trace.as_ref().and_then(|t| t.control).unwrap_or(0);
                 crate::emit_media_trace(keyframe::now_ms(), "screen_keepalive_write", &format!(
-                    "RTSP#{rtsp} gap={gap} expected_ms={KEEPALIVE_INTERVAL_MS} opcode={opcode} body_bytes={} {}",
+                    "RTSP#{rtsp} gap={gap} expected_ms={expected_ms} opcode={opcode} body_bytes={} {}",
                     body.len(), self.keepalive_summary()));
             }
             let placeholders = if self.keep_alive_with_stats { " wire_placeholders=[queuedFramesAvg=0,lossAvg=0]" } else { "" };
@@ -1793,8 +1813,7 @@ mod tests {
         let key = [7; 32];
         let mut sender = ScreenSender::new(client.into_split().1, ScreenCipher::ChaCha(key), 64, 48, false);
         sender.mark_instrument_map();
-        let pipeline = parking_lot::Mutex::new(crate::pipeline::Pipeline::new());
-        sender.attach_instrument_diagnostics(&pipeline, 336, "dd44b566-fa53-4893-b573-b6344b262958");
+        sender.set_instrument_connection(336);
         let idr = [0,0,1,0x67,0x42,0,0x1e,0xf4,0,0,1,0x68,0xce,0x3c,0x80,0,0,1,0x65,0x88,0x84];
         assert!(!sender.send_instrument_map_while(&idr, 1_000, &|_| None, Duration::from_millis(750)).await.unwrap());
         assert!(!sender.config_sent);
@@ -1821,11 +1840,9 @@ mod tests {
         assert!(crate::crypto::chacha_open(&key, &nonce64(0), &body, &header).is_ok());
         let report = sender.diagnostics();
         assert!(report.contains("conn=336 ") && report.contains("acked_bytes=") && report.contains("outq_bytes="));
-        assert!(report.contains("idr_gap_ms=-1 ") && pipeline.lock().video_tcp.is_none());
+        assert!(report.contains("idr_gap_ms=-1 "));
         assert!(sender.send_instrument_map_while(&idr, 4_000, &|write| Some(write()), Duration::from_millis(750)).await.unwrap());
         assert!(sender.instrument_idr_gap_ms.is_some());
-        drop(sender);
-        assert!(pipeline.lock().instrument_video.upgrade().is_none());
     }
 
     #[tokio::test]
@@ -1982,6 +1999,38 @@ mod tests {
         assert!(sent.unwrap());
         assert!(!sender.send_instrument_map_while(&idr, 2_000, &write_while_bound, Duration::from_millis(750)).await.unwrap());
         assert_eq!(sender.frames_sent(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ccnc_keepalive_waits_a_full_second_after_a_slow_first_write() {
+        use tokio::time::{advance, Instant};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        let mut sender = ScreenSender::new(socket.into_split().1, ScreenCipher::ChaCha([0;32]), 1920, 720, false);
+        sender.delay_ccnc_first_keep_alive();
+        // Reproduce an 800 ms TCP stall without relying on the OS send buffer size.
+        advance(Duration::from_secs(3)).await;
+        let started = Instant::now();
+        let (_, first_ms) = sender.keep_alive_window();
+        assert!(!ScreenSender::keep_alive_gap(first_ms, 3000));
+        assert!(!ScreenSender::keep_alive_gap(first_ms, 3499));
+        assert!(ScreenSender::keep_alive_gap(first_ms, 3500));
+        advance(Duration::from_millis(800)).await;
+        sender.maybe_send_keep_alive().await.unwrap();
+        sender.last_keep_alive = started;
+        let (_, next_ms) = sender.keep_alive_window();
+        assert!(!ScreenSender::keep_alive_gap(next_ms, 1499));
+        assert!(ScreenSender::keep_alive_gap(next_ms, 1500));
+        for ms in [200, 799] {
+            advance(Duration::from_millis(ms)).await;
+            sender.maybe_send_keep_alive().await.unwrap();
+            assert_eq!(sender.keep_alive_count, 1);
+        }
+        advance(Duration::from_millis(1)).await;
+        sender.maybe_send_keep_alive().await.unwrap();
+        assert_eq!(sender.keep_alive_count, 2);
+        assert_eq!(sender.last_interval_ms, Some(1000));
     }
 
     #[tokio::test(start_paused = true)]

@@ -394,6 +394,8 @@
     <string name="phone_open_baidu_carlife">"打开百度 CarLife+ 独立版"</string>
     <string name="phone_carlife_wireless_instructions">"在手机车联中打开 CarLife+ 的无线连接并开始连接，保持页面等待，HyperCar 会自动接入。"</string>
     <string name="phone_carwith_scaling_hint">"%1$s 画面按车机屏幕自动换算并按需拉伸，源画面最高 2560×2560，无需手动设置。"</string>
+    <string name="phone_short_video_keys">短视频切换键</string>
+    <string name="phone_short_video_keys_hint">仅在投屏前台为支持的短视频应用时，用上一首、下一首切换视频。需启动并授权 Shizuku，请在停车时使用。</string>
     <string name="phone_projection_force_fill">强制铺满全屏</string>
     <string name="phone_projection_force_fill_hint">画面已自动全屏时无需开启。仅在画面留边时尝试，可能拉伸画面、增加耗电。Car+、CarWith 和 CarLife+ 共用，下次连接生效。</string>
     <string name="phone_projection_fill_insufficient">按上次车机参数检测，手机硬件编解码能力可能不足。强制铺满可能导致音画卡顿、音画不同步，建议保持关闭。</string>

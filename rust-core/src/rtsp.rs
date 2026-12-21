@@ -343,6 +343,7 @@ struct SessionEnd {
 #[derive(Default, Clone, Copy)]
 struct CcncKeepAlive {
     connection: Option<u64>,
+    opened: Option<tokio::time::Instant>,
     writes: u64,
     first: Option<tokio::time::Instant>,
     last: Option<tokio::time::Instant>,
@@ -353,8 +354,8 @@ impl CcncKeepAlive {
         let elapsed = |at: Option<tokio::time::Instant>| at
             .and_then(|t| now.checked_duration_since(t))
             .map_or_else(|| "none".to_owned(), |d| d.as_millis().to_string());
-        format!("streamConnectionID={:?} writes={} first_keepalive_to_eof_ms={} last_keepalive_to_eof_ms={}",
-            self.connection, self.writes, elapsed(self.first), elapsed(self.last))
+        format!("streamConnectionID={:?} writes={} first_keepalive_to_eof_ms={} last_keepalive_to_eof_ms={} screen_open_to_eof_ms={}",
+            self.connection, self.writes, elapsed(self.first), elapsed(self.last), elapsed(self.opened))
     }
 }
 
@@ -960,9 +961,9 @@ impl RtspChannel {
         self.session_end.ccnc_keep_alive.get_or_init(Default::default);
     }
 
-    pub(crate) fn main_screen_installed(&self, connection: u64) {
+    pub(crate) fn main_screen_installed(&self, connection: u64, opened: tokio::time::Instant) {
         if let Some(trace) = self.session_end.ccnc_keep_alive.get() {
-            *trace.lock() = CcncKeepAlive { connection: Some(connection), ..Default::default() };
+            *trace.lock() = CcncKeepAlive { connection: Some(connection), opened: Some(opened), ..Default::default() };
         }
     }
 
@@ -3929,7 +3930,7 @@ mod cancellation_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ccnc_empty_keep_alive_every_second_and_eof_timing_per_stream() {
+    async fn ccnc_empty_keep_alive_at_three_then_every_second_and_eof_timing_per_stream() {
         use crate::screen::{ScreenCipher, ScreenSender};
         use tokio::time::{advance, Instant};
         let (control, _car) = pair().await;
@@ -3943,7 +3944,13 @@ mod cancellation_tests {
             control: control.clone(), shutdown: Arc::new(crate::shutdown::EngineShutdown::new()),
             failures: watch::channel(None).0, connection_id: 17,
         });
+        sender.delay_ccnc_first_keep_alive();
         sender.activate_keyframe_trace();
+        advance(Duration::from_millis(2000)).await;
+        sender.maybe_send_keep_alive().await.unwrap();
+        let early = trace.lock().eof_summary(Instant::now());
+        assert!(early.contains("writes=0 first_keepalive_to_eof_ms=none"), "{early}");
+        assert!(early.contains("screen_open_to_eof_ms=2000"), "{early}");
         for count in 0..2 {
             advance(Duration::from_millis(999)).await;
             sender.maybe_send_keep_alive().await.unwrap();
@@ -3955,6 +3962,8 @@ mod cancellation_tests {
         advance(Duration::from_millis(97)).await;
         let summary = trace.lock().eof_summary(Instant::now());
         assert!(summary.contains("first_keepalive_to_eof_ms=1097 last_keepalive_to_eof_ms=97"), "{summary}");
+        assert!(summary.contains("screen_open_to_eof_ms=4097"), "{summary}");
+        assert!(sender.diagnostics().contains("first_keepalive_ms=3000 last_interval_ms=1000"));
         drop(sender);
         let mut wire = Vec::new();
         peer.read_to_end(&mut wire).await.unwrap();
@@ -3963,15 +3972,15 @@ mod cancellation_tests {
         expected[132] = 2;
         assert_eq!(wire, expected);
 
-        control.main_screen_installed(18);
+        control.main_screen_installed(18, Instant::now());
         control.main_keep_alive_written(17, Instant::now());
         assert!(trace.lock().eof_summary(Instant::now()).contains(
             "writes=0 first_keepalive_to_eof_ms=none last_keepalive_to_eof_ms=none"));
         let (next, _next_car) = pair().await;
-        next.main_screen_installed(18);
+        next.main_screen_installed(18, Instant::now());
         assert!(next.session_end.ccnc_keep_alive.get().is_none());
         next.enable_ccnc_keep_alive_diagnostics();
-        next.main_screen_installed(18);
+        next.main_screen_installed(18, Instant::now());
         control.main_keep_alive_written(18, Instant::now());
         assert_eq!(next.session_end.ccnc_keep_alive.get().unwrap().lock().writes, 0);
     }

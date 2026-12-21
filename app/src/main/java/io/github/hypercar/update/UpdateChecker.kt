@@ -2,11 +2,13 @@ package io.github.hypercar.update
 
 import android.content.Context
 import io.github.hypercar.BuildConfig
+import io.github.hypercar.session.HyperCarRepo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -56,23 +58,62 @@ sealed interface UpdateUiState {
     data class Failed(val message: String) : UpdateUiState
 }
 
+/** Main-thread state shared by the About page and foreground starts. */
+internal class UpdateChecks {
+    private val resultState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
+    private val offer = MutableStateFlow<ReleaseInfo?>(null)
+    val state = resultState.asStateFlow()
+    val pending = offer.asStateFlow()
+    private var startupRequested = false
+
+    fun begin(startup: Boolean): Boolean {
+        if (startup && pending.value != null) return false
+        if (startup) startupRequested = true
+        if (state.value == UpdateUiState.Checking) return false
+        resultState.value = UpdateUiState.Checking
+        return true
+    }
+
+    fun disableStartup() {
+        startupRequested = false
+        offer.value = null
+    }
+
+    fun take(info: ReleaseInfo) = offer.compareAndSet(info, null)
+
+    // Start the six-hour cooldown only when there is no reminder left to deliver.
+    fun finish(result: UpdateUiState, previousTag: String?): Boolean {
+        resultState.value = result
+        // A manual refresh can finish while a startup reminder is queued behind
+        // the installer. Refresh that reminder, but never recreate a consumed one.
+        val startup = startupRequested
+        startupRequested = false
+        if (!startup && offer.value == null) return false
+        when (result) {
+            is UpdateUiState.Available ->
+                offer.value = result.info.takeIf { UpdateCenter.shouldOffer(it.version, previousTag) }
+            is UpdateUiState.UpToDate -> offer.value = null
+            else -> return false
+        }
+        return startup && offer.value == null
+    }
+}
+
 object UpdateCenter {
 
     private const val API = "https://api.github.com/repos/fw867/hypercar/releases/latest"
     private const val PREFS = "hypercar_update"
-    private const val KEY_LAST_CHECK = "last_check_at"
+    private const val KEY_LAST_CHECK = "last_auto_check_at"
     private const val KEY_DISMISSED = "dismissed_tag"
     private const val KEY_STARTUP = "check_on_startup"
 
     /** 自动检查间隔：6 小时（手动检查不受限）。 */
     private const val AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
 
-    private val _state = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
-    val state: StateFlow<UpdateUiState> = _state
+    private val checks = UpdateChecks()
+    val state: StateFlow<UpdateUiState> = checks.state
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val _startupOffer = MutableStateFlow<ReleaseInfo?>(null)
-    internal val startupOffer: StateFlow<ReleaseInfo?> = _startupOffer
-    private var allowOffer = false
+    internal val startupOffer: StateFlow<ReleaseInfo?> = checks.pending
 
     /** 当前安装版本（来自共享版本文件）。 */
     val currentVersion: String get() = BuildConfig.VERSION_NAME
@@ -83,10 +124,7 @@ object UpdateCenter {
 
     fun setStartupEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_STARTUP, enabled).apply()
-        if (!enabled) {
-            allowOffer = false
-            _startupOffer.value = null
-        }
+        if (!enabled) checks.disableStartup()
     }
 
     internal fun due(enabled: Boolean, last: Long, now: Long) =
@@ -97,10 +135,11 @@ object UpdateCenter {
 
     // Only a foreground UI consumes an offer. Reuse the old "later" key for upgrades.
     internal fun takeStartupOffer(context: Context, info: ReleaseInfo): Boolean {
-        if (!_startupOffer.compareAndSet(info, null) || !startupEnabled(context)) return false
+        if (!checks.take(info) || !startupEnabled(context)) return false
         val prefs = prefs(context)
         if (!shouldOffer(info.version, prefs.getString(KEY_DISMISSED, null))) return false
-        prefs.edit().putString(KEY_DISMISSED, info.tag).apply()
+        prefs.edit().putString(KEY_DISMISSED, info.tag).putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
+        HyperCarRepo.log("UPDATE: 启动提醒已显示 ${info.tag}")
         return true
     }
 
@@ -111,23 +150,29 @@ object UpdateCenter {
     fun check(context: Context, startup: Boolean = false) {
         val app = context.applicationContext
         val prefs = prefs(app)
-        if (startup && !due(startupEnabled(app), prefs.getLong(KEY_LAST_CHECK, 0L), System.currentTimeMillis())) return
-        if (!startup) {
-            allowOffer = false
-            _startupOffer.value = null
+        if (startup) {
+            val enabled = startupEnabled(app)
+            val last = prefs.getLong(KEY_LAST_CHECK, 0L)
+            val now = System.currentTimeMillis()
+            if (!due(enabled, last, now)) {
+                HyperCarRepo.log(if (enabled) "UPDATE: 自动检查间隔未到，距上次 ${(now - last) / 60000} 分钟" else "UPDATE: 启动检查已关闭")
+                return
+            }
         }
-        if (_state.value == UpdateUiState.Checking) return
-        allowOffer = startup
-        _state.value = UpdateUiState.Checking
+        if (!checks.begin(startup)) return
         scope.launch {
             val result = load(app)
-            _state.value = result
-            if (result !is UpdateUiState.Failed) {
+            val previous = prefs.getString(KEY_DISMISSED, null)
+            if (checks.finish(result, previous)) {
                 prefs.edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
             }
-            if (allowOffer && result is UpdateUiState.Available && startupEnabled(app)) {
-                _startupOffer.value = result.info
+            val outcome = when (result) {
+                is UpdateUiState.Available -> "latest=${result.info.version} seen=$previous pending=${startupOffer.value?.tag}"
+                is UpdateUiState.UpToDate -> "latest=${result.latest} 无需升级"
+                is UpdateUiState.Failed -> "检查失败 ${result.message.take(120)}"
+                else -> return@launch
             }
+            HyperCarRepo.log("UPDATE: startup=$startup current=$currentVersion $outcome")
         }
     }
 

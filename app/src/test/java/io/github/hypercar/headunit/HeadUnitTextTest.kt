@@ -36,6 +36,22 @@ class HeadUnitTextTest {
     private val english = language(Locale.US)
     private val simplifiedChinese = language(Locale.SIMPLIFIED_CHINESE)
 
+    @Test fun aftermarketLinuxRecommendationIsVisibleForCurrentAndCachedT113() {
+        val current = HeadUnitProfiles.LANTONDA_T113
+        val cached = current.copy(model = "NFCK 后装", listing = current.listing.copy(platformName = "T113 / NFCK",
+            aliases = listOf("NFCK")), notes = "通过蓝牙获取热点凭据后等待车机邀请。支持 ColorOS Car+ 画面源。")
+        for (profile in listOf(current, cached)) {
+            val zh = profile.displayText(simplifiedChinese)
+            assertTrue(zh.platformName.contains("后装 Linux 主机首选"))
+            assertTrue(zh.notes.startsWith("后装 Linux 主机首选"))
+            assertTrue(profile.displayText(english).notes.contains("aftermarket Linux"))
+            for (query in listOf("Linux", "后装Linux主机", "NFCK")) {
+                assertEquals(listOf(profile), HeadUnitPicker.search(listOf(profile), query, listOf(simplifiedChinese)))
+            }
+        }
+        assertTrue(current.matchesCoordinatorProfile(cached))
+    }
+
     @Test fun allBundledAndPublishedProfilesHaveEnglishDisplayText() {
         val published = listOf(java.io.File("../profiles/headunits.json"), java.io.File("profiles/headunits.json"))
             .first { it.isFile }.readText()

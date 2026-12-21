@@ -837,6 +837,75 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         return if (ok) "OK" else "ERR $inputError"
     }
 
+    // A local Binder round-trip keeps the window details inside the shell. A replacement
+    // service cannot accept the old process's token, even if the display ID is reused.
+    private class VideoObservation(val host: String, val id: Int, val pkg: String, val panel: VirtualDisplay?,
+                                   val focus: VideoFocus) : android.os.Binder() {
+        val claimed = java.util.concurrent.atomic.AtomicBoolean()
+    }
+
+    override fun observeShortVideoKey(host: String, panelId: Int, panelPackage: String): IBinder? {
+        val ctx = appContext ?: return null
+        if (android.os.Binder.getCallingUid() != ctx.applicationInfo.uid ||
+            android.os.Process.myUid() !in listOf(0, 2000)) return null
+        val panel = if (host.isEmpty()) synchronized(lock) {
+            displays[panelId]?.takeIf { panelId > 0 && it.display.name == SpikeShell.MEDIA_CARD_DISPLAY_NAME }
+        } ?: return null else null
+        val token = android.os.Binder.clearCallingIdentity()
+        return try {
+            val focus = ShellCarWithMap.videoFocus(ctx, host, panelId, panelPackage)
+            VideoObservation(host, panelId, panelPackage, panel, focus)
+        } finally { android.os.Binder.restoreCallingIdentity(token) }
+    }
+
+    override fun sameShortVideoTarget(first: IBinder, second: IBinder): Boolean {
+        val a = first as? VideoObservation ?: return false
+        val b = second as? VideoObservation ?: return false
+        return a.host == b.host && a.panel === b.panel && a.focus == b.focus
+    }
+
+    override fun routeShortVideoKey(observation: IBinder, next: Boolean, key: IShortVideoKey): String {
+        val ctx = appContext ?: return "unavailable"
+        val proof = observation as? VideoObservation ?: return "expired"
+        if (!proof.claimed.compareAndSet(false, true)) return "expired"
+        fun panelAttached() = proof.panel == null || synchronized(lock) {
+            displays[proof.id] === proof.panel && proof.panel.display.isValid
+        }
+        fun current() = panelAttached() && key.isCurrent()
+        fun observe() = ShellCarWithMap.videoFocus(ctx, proof.host, proof.id, proof.pkg)
+        val token = android.os.Binder.clearCallingIdentity()
+        return try {
+            dispatchShortVideo(proof.focus, ::current, ::observe, key::prepareSkip) { target ->
+                swipeVideo(target, next, ::current, ::panelAttached) { observe() == target }
+            }
+        } catch (_: Exception) { "failed" }
+        catch (_: LinkageError) { "unsupported" }
+        finally { android.os.Binder.restoreCallingIdentity(token) }
+    }
+
+    private fun swipeVideo(target: VideoFocus.Target, next: Boolean, current: () -> Boolean,
+                           panelAttached: () -> Boolean, sameWindow: () -> Boolean): Boolean {
+        val id = target.display.id
+        if (id <= 0 || !synchronized(lock) { ensureInput() }) return false
+        val getId = InputEvent::class.java.getMethod("getDisplayId")
+        val downTime = SystemClock.uptimeMillis()
+        fun send(action: Int, y: Float): Boolean {
+            val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, target.x, y, 0)
+            return try {
+                event.source = InputDevice.SOURCE_TOUCHSCREEN
+                setDisplayIdMethod!!.invoke(event, id)
+                getId.invoke(event) == id && injectMethod!!.invoke(inputManager, event,
+                    if (action == MotionEvent.ACTION_MOVE) 0 else 1) == true
+            } finally { event.recycle() }
+        }
+        // Never hold the display registry lock across a Binder callback or animation.
+        val displayMatches = ShellCarWithMap.videoDisplayCheck(target.display)
+        return runVideoSwipe(target, next, current, { SystemClock.sleep(16) }, ::send,
+            { panelAttached() && displayMatches() }, sameWindow) {
+            ShellInstrumentMap.windowDump("displays")?.let { stillFocused(target, it) } == true
+        }
+    }
+
     override fun touchEvent(displayId: Int, event: MotionEvent): String = injectTouchEvent(displayId, event)
 
     override fun startAmapActivity(displayId: Int, layout: Int, entry: Int, admission: IMapCardTouchAdmission?): String {

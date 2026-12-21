@@ -54,6 +54,7 @@ impl Flow {
 pub(crate) struct CallMute {
     id: i64,
     rate: u32,
+    format: i64,
     tx: Flow,
     rx: Flow,
     clock: Option<(Duration, u32)>,
@@ -63,8 +64,8 @@ pub(crate) struct CallMute {
 }
 
 impl CallMute {
-    pub(crate) fn new(id: i64, rate: u32) -> Self {
-        Self { id, rate, tx: Flow::default(), rx: Flow::default(), clock: None,
+    pub(crate) fn new(id: i64, rate: u32, format: i64) -> Self {
+        Self { id, rate, format, tx: Flow::default(), rx: Flow::default(), clock: None,
             advances: 0, issued: None, stopped: false }
     }
 
@@ -114,7 +115,7 @@ impl CallMute {
     fn feedback(&mut self, started: Duration, now: Duration, rows: &[Value]) {
         self.check(now);
         if self.stopped { return; }
-        let sample = crate::audio_diagnostics::call_sample(rows, self.id, self.rate);
+        let sample = crate::audio_diagnostics::call_sample(rows, self.id, self.rate, self.format);
         let Some(sample) = sample.filter(|_| now.saturating_sub(started) <= Duration::from_millis(600)
             && self.tx.fresh(now) && self.rx.fresh(now)
             && self.tx.since.max(self.rx.since) <= started) else { return self.reset(); };
@@ -148,7 +149,7 @@ mod tests {
     }
 
     fn ready() -> CallMute {
-        let mut state = CallMute::new(7, 24_000);
+        let mut state = CallMute::new(7, 24_000, 1 << 6);
         for t in (0..=3000).step_by(20) {
             assert_eq!(tick(&mut state, t), None);
             if t > 0 && t % 1000 == 0 {
@@ -174,7 +175,7 @@ mod tests {
         let first = Arc::new(Mutex::new(ready()));
         target.bind(&first);
         let old = target.snapshot().unwrap();
-        let second = Arc::new(Mutex::new(CallMute::new(7, 24_000)));
+        let second = Arc::new(Mutex::new(CallMute::new(7, 24_000, 1 << 6)));
         target.bind(&second);
         assert!(target.current(&old).is_none());
         assert!(tick(&mut second.lock(), 3020).is_none());
@@ -235,9 +236,56 @@ mod tests {
     }
 
     #[test]
+    fn estimated_dac_rate_still_requires_duplex_and_two_advances() {
+        for (rate, bit) in [(16000, 4), (24000, 6), (44100, 11), (48000, 15)] {
+            let mut state = CallMute::new(7, rate, 1 << bit);
+            for t in (0..=3000).step_by(20) {
+                assert!(tick(&mut state, t).is_none());
+                if t > 0 && t % 1000 == 0 {
+                    let sr = f64::from(rate) + if t == 2000 { -0.25 } else { 0.25 };
+                    let stream = Value::dict(vec![("type", Value::int(100)), ("streamConnectionID", Value::int(7)),
+                        ("sr", Value::real(sr)), ("sampleRate", Value::int(rate.into())), ("audioFormat", Value::int(1 << bit)),
+                        ("sampleTime", Value::int((t as i64 / 1000 - 1) * i64::from(rate)))]);
+                    state.feedback(ms(t), ms(t), &[stream]);
+                }
+            }
+            assert!(tick(&mut state, 3020).is_some());
+            assert!(state.microphone(ms(3500)).is_none());
+        }
+    }
+
+    #[test]
+    fn estimated_rate_cannot_hide_a_different_call_format_or_stalled_clock() {
+        for wrong_format in [false, true] {
+            let mut state = CallMute::new(7, 44_100, 1 << 11);
+            for t in (0..=4000).step_by(20) {
+                assert!(tick(&mut state, t).is_none());
+                if t > 0 && t % 1000 == 0 {
+                    let row = Value::dict(vec![("type", Value::int(100)), ("streamConnectionID", Value::int(7)),
+                        ("audioFormat", Value::int(if wrong_format { 1 << 15 } else { 1 << 11 })),
+                        ("sr", Value::real(44100.25)), ("sampleTime", Value::int(if wrong_format { t as i64 * 44 } else { 0 }))]);
+                    state.feedback(ms(t), ms(t), &[row]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn estimated_rate_tolerance_is_bounded_and_checks_each_alias() {
+        for key in ["sr", "sampleRate"] {
+            for (rate, ok) in [(23976.0, true), (24024.0, true), (23975.99, false), (24024.01, false),
+                (f64::NAN, false), (f64::INFINITY, false), (0.0, false)] {
+                let row = Value::dict(vec![("type", Value::int(100)), ("streamConnectionID", Value::int(7)),
+                    (key, Value::real(rate)), ("sampleTime", Value::int(512))]);
+                assert_eq!(crate::audio_diagnostics::call_sample(&[row], 7, 24000, 1 << 6).is_some(), ok, "{key} {rate}");
+            }
+        }
+    }
+
+    #[test]
     fn wrong_rate_or_media_cannot_confirm_the_call_and_late_feedback_cannot_rearm() {
         for (tag, value) in [("sampleRate", Value::int(48000)), ("audioType", Value::str("media")),
-                             ("status", Value::int(1))] {
+                             ("audioFormat", Value::int(1 << 29)), ("status", Value::int(1))] {
             let mut state = ready();
             for t in (3020..=4000).step_by(20) { tick(&mut state, t); }
             let stream = Value::dict(vec![("type", Value::int(100)), ("streamConnectionID", Value::int(7)),

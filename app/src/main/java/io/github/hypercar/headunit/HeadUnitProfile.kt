@@ -574,8 +574,8 @@ object HeadUnitProfiles {
     val LANTONDA_T113 = GENERIC.copy(
         id = LANTONDA_T113_ID,
         label = "联安通达 T113",
-        model = "NFCK 后装",
-        notes = "通过蓝牙获取热点凭据后等待车机邀请。支持 ColorOS Car+ 画面源。",
+        model = "NFCK 系列",
+        notes = "后装 Linux 主机首选。通过蓝牙获取热点凭据后等待车机邀请。支持 ColorOS Car+ 画面源。",
         verified = true,
         sendCarPlayAvailability = true,
         openEaSessions = false,
@@ -587,8 +587,8 @@ object HeadUnitProfiles {
         touchDisplay = "1280x720",
         pairingHint = "先在系统蓝牙中配对车机，再选择对应的目标设备。使用 ColorOS 手机时可选 Car+ 画面源。断开后点「连接」重新获取热点凭据。",
         listing = HeadUnitListing(
-            brandId = "lantonda", brandName = "联安通达 Lantonda", platformName = "T113 / NFCK",
-            aliases = listOf("LATDSRM", "T113_CP", "NFCK", "T113i_DA", "联安通达"),
+            brandId = "lantonda", brandName = "联安通达 Lantonda", platformName = "T113 · 后装 Linux 主机首选",
+            aliases = listOf("LATDSRM", "T113_CP", "NFCK", "T113i_DA", "联安通达", "T113 / NFCK"),
         ),
     )
 

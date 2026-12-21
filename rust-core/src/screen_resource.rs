@@ -1046,6 +1046,37 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn ccnc_delays_only_the_first_main_video_keepalive() {
+        use tokio::time::advance;
+        // A second ccNC session must wait again. The following BMW session
+        // must keep its own normal cadence even in the same runtime.
+        for ccnc in [true, true, false] {
+            let mut f = if ccnc { ccnc_fixture().await } else { Fixture::new(Modes::initial()).await };
+            let session = f.session.clone();
+            let opening = tokio::spawn(async move { session.open().await.unwrap() });
+            let setup = read(&mut f.car).await;
+            let (mut peer, _) = f.setup_reply(&setup).await;
+            let mut sender = opening.await.unwrap();
+            tokio::time::pause();
+            sender.activate_keyframe_trace();
+            for second in 1..=4 {
+                advance(Duration::from_secs(1)).await;
+                sender.maybe_send_keep_alive().await.unwrap();
+                let writes = if ccnc { (second - 2).max(0) } else { second };
+                let report = sender.diagnostics();
+                assert!(report.contains(&format!("keepalive_writes={writes} ")), "ccnc={ccnc} second={second} {report}");
+            }
+            tokio::time::resume();
+            drop(sender);
+            let mut wire = Vec::new();
+            peer.read_to_end(&mut wire).await.unwrap();
+            let mut empty = [0u8; 128];
+            empty[4] = 2;
+            assert_eq!(wire, empty.repeat(if ccnc { 2 } else { 4 }));
+        }
+    }
+
+    #[tokio::test]
     async fn ccnc_untake_during_record_is_in_first_declaration() {
         let mut f = ccnc_fixture().await;
         let (session, modes) = (f.session.clone(), f.modes.clone());

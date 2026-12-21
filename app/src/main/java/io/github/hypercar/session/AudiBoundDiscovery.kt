@@ -11,6 +11,8 @@ import kotlinx.coroutines.supervisorScope
 
 /** Each connection round gets a small budget, even if its network or credentials change. */
 internal class AudiBoundDiscovery<N> {
+    val cached = AudiCachedDiscovery<N>()
+
     class Dial(private val preferred: AirplayTarget) {
         @Volatile private var startedIpv4 = false
 
@@ -68,7 +70,7 @@ internal class AudiBoundDiscovery<N> {
         }
 
     fun mayProbe(expected: Binding<N>): Boolean =
-        isCurrent(expected) && remaining > 0 && setupFailed !== expected
+        !cached.dialed && isCurrent(expected) && remaining > 0 && setupFailed !== expected
 
     fun cancelQuery(whileCurrent: () -> Boolean = { true }) {
         val query = activeQuery.get() ?: return

@@ -82,6 +82,7 @@ pub(crate) enum NavigationOutput { Pending, Mixed, Independent }
 struct Pending {
     epoch: u64,
     recognition: Option<u64>,
+    reply_duck_until: Option<Instant>,
     duplex: bool,
     duplex_tail: bool,
     format: Option<(u32, u8)>,
@@ -162,6 +163,7 @@ impl NavigationStop {
 pub struct Input {
     lanes:[Mutex<Pending>;2],supported:AtomicU8,media_epoch:AtomicU64,wake:Notify,user_intent:Mutex<Option<std::time::Instant>>,
     shared_voice_wait:AtomicBool,
+    speech_epoch: watch::Sender<u64>,
     speech_capture: std::sync::OnceLock<duplex::Binding>,
     navigation_epoch: watch::Sender<u64>,
     navigation_pcm_epoch: watch::Sender<u64>,
@@ -199,7 +201,7 @@ impl Input {
         Self { retain_navigation: !box_navigation, reuse_carwith_navigation, box_navigation, ..Self::default() }
     }
 
-    fn without_aux_audio<T>(&self, allocated: &[AtomicBool; 2], run: impl FnOnce() -> T) -> Option<T> {
+    fn without_aux_audio<T>(&self, allocated: &[AtomicU8; 2], run: impl FnOnce() -> T) -> Option<T> {
         // FLUSH is optional. Yield if an auxiliary source is changing state.
         let speech = self.lanes[index(Kind::Speech)].try_lock()?;
         let navigation = self.lanes[index(Kind::Navigation)].try_lock()?;
@@ -213,8 +215,8 @@ impl Input {
         let awaiting_sound = (self.retain_navigation || self.box_navigation) && self.route(Kind::Navigation, &navigation) == Route::Independent
             && navigation.samples.is_empty() && navigation.last_navigation_signal.is_none();
         let input_active = active(&speech) || active(&navigation) && !idle_navigation && !awaiting_sound;
-        if input_active || allocated[index(Kind::Speech)].load(Ordering::Acquire)
-            || allocated[index(Kind::Navigation)].load(Ordering::Acquire) && !idle_navigation { return None; }
+        if input_active || allocated[index(Kind::Speech)].load(Ordering::Acquire) != 0
+            || allocated[index(Kind::Navigation)].load(Ordering::Acquire) != 0 && !idle_navigation { return None; }
         Some(run())
     }
 
@@ -255,6 +257,7 @@ impl Input {
             self.navigation_pending_pcm.send_replace(None);
             self.navigation_playback.send_replace(NavigationPlayback { epoch, ..Default::default() });
         }
+        if kind == Kind::Speech { self.speech_epoch.send_replace(epoch); }
         let route_closed = pending.route_closed;
         let route_ended = route_closed && format.is_some();
         *pending = Pending { epoch, format, route_closed, route_ended, ..Default::default() };
@@ -313,9 +316,10 @@ impl Input {
             Route::Mix if pending.duplex_tail => Route::Independent,
             route => route,
         };
-        // Mixed navigation already goes to the main pump. Its duplicate must not
-        // become an independent prompt when capabilities arrive after INIT.
-        if route!=Route::Drop && !(kind == Kind::Navigation && route == Route::Mix) {
+        // Before the first media tick, /info can still route the queued VR
+        // prefix to the independent speaker. Never mirror mixed navigation.
+        let undecided_speech = kind == Kind::Speech && route == Route::Mix && pending.failed.is_none();
+        if route == Route::Independent || undecided_speech {
             let pending_duplex = pending.duplex;
             let awaiting_setup = pending.installed_navigation.is_none();
             let Pending{remain,samples,..}=&mut *pending;
@@ -395,7 +399,9 @@ impl Input {
         pending.route_closed = false;
         pending.route_ended = false;
         pending.retired_navigation_format = None;
-        if self.reuse_carwith_navigation || self.retain_navigation && self.route(kind, &pending) == Route::Independent {
+        // A source reset also retires a SETUP in flight or a failed SETUP whose
+        // PCM is already queued for the mixer. A normal STOP still drains its tail.
+        if self.reuse_carwith_navigation || pending.failed.is_some() || self.route(kind, &pending) == Route::Independent {
             self.replace_input(Kind::Navigation, &mut pending, None);
         } else {
             drop(pending);
@@ -423,14 +429,33 @@ impl Input {
         *self.navigation_gain_scope.borrow()
     }
     pub fn independent(&self,kind:Kind)->bool {self.route(kind,&self.lanes[index(kind)].lock())==Route::Independent}
-    pub(crate) fn speech_mix_tick(&self) -> (bool, Option<VecDeque<i16>>) {
+    pub(crate) fn speech_epoch_is(&self, epoch: u64) -> bool { *self.speech_epoch.borrow() == epoch }
+
+    #[cfg(test)]
+    fn speech_duck_active(&self) -> bool { self.speech_mix_state(false).2 }
+
+    #[cfg(test)]
+    fn speech_mix_tick(&self) -> (bool, Option<VecDeque<i16>>) {
+        let (clear, tail, _) = self.speech_mix_state(false);
+        (clear, tail)
+    }
+
+    pub(crate) fn speech_mix_state(&self, mixing_voice: bool) -> (bool, Option<VecDeque<i16>>, bool) {
         let mut lane = self.lanes[index(Kind::Speech)].lock();
         let route = self.route(Kind::Speech, &lane);
+        // Commit only when the pump takes this reply for an owned media tick.
+        // An independent sender must never replay a prefix already mixed.
+        if mixing_voice && route == Route::Mix && lane.failed.is_none() {
+            lane.failed = Some(Route::Mix);
+            lane.samples.clear();
+            lane.remain.clear();
+        }
         let tail = (route == Route::Mix && std::mem::take(&mut lane.duplex_tail))
             .then(|| std::mem::take(&mut lane.samples));
         // A newer capture also invalidates a previously handed-off mixed tail.
         let clear_mixed = route == Route::Independent || (route == Route::Drop && lane.recognition.is_some());
-        (clear_mixed, tail)
+        let duck = route == Route::Independent && lane.reply_duck_until.is_some_and(|until| Instant::now() < until);
+        (clear_mixed, tail, duck)
     }
     pub(crate) fn navigation_source_epoch(&self) -> Option<u64> {
         let epoch = *self.navigation_epoch.borrow();
@@ -472,6 +497,7 @@ impl Input {
         let mut p=self.lanes[index(kind)].lock();
         if p.epoch!=epoch {return Vec::new();}
         p.failed=Some(route);p.remain.clear();
+        p.reply_duck_until = None;
         if kind == Kind::Speech && route == Route::Mix && p.recognition.is_some() {
             // Keep the tail on this INIT until speech_mix_tick can check its
             // generation. An untagged AuxFallback could arrive after a new INIT.
@@ -588,7 +614,7 @@ pub struct Session {
 }
 pub struct Controller {
     session: Arc<Session>,
-    stop:Arc<Stop>,tasks:Vec<tokio::task::JoinHandle<()>>,allocated:Arc<[AtomicBool;2]>,
+    stop:Arc<Stop>,tasks:Vec<tokio::task::JoinHandle<()>>,allocated:Arc<[AtomicU8; 2]>,
     call_allocated: Arc<AtomicBool>,
 }
 #[derive(Default)]
@@ -604,9 +630,14 @@ struct Stop {
     ccnc_pending_setup: AtomicU8,
     wake:Notify,
     call_media_restore: Notify,
+    call_pending: watch::Sender<bool>,
     // R14G17 type100/102 SETUP and TEARDOWN share a receiver slot. Serialize
     // media swaps and temporary users of the slot until cleanup is acknowledged.
     main_transition: Arc<tokio::sync::Mutex<MainAudioTransition>>,
+}
+struct CallPriority<'a>(&'a watch::Sender<bool>);
+impl Drop for CallPriority<'_> {
+    fn drop(&mut self) { self.0.send_replace(false); }
 }
 impl Stop {
     async fn wait(&self) {
@@ -693,6 +724,10 @@ impl Controller {
                     offers.finish_before_setup(attempt, OfferResult::Rejected, "no usable local bidirectional telephony codec".into());
                     continue;
                 }
+                let _priority = crate::aux_setup::speech106(&session.info).then(|| {
+                    stop.call_pending.send_replace(true);
+                    CallPriority(&stop.call_pending)
+                });
                 // A live call has priority over the optional assistant microphone lease.
                 if let Some(probe) = &session.params.microphone_probe { probe.request(false); }
                 let mut attempted_borrow = None;
@@ -829,9 +864,17 @@ impl Controller {
 
     pub fn spawn(session:Session,input:Arc<Input>,commands:mpsc::UnboundedSender<MainCommand>,fallback:mpsc::UnboundedSender<crate::engine::SourceEvent>,shutdown:Arc<EngineShutdown>)->Self {
         input.id85_queued_navigation.store(session.box_navigation && session.params.id85_independent_navigation(), Ordering::Relaxed);
+        let independent = mic_probe::independent_format(&session.info).is_some();
+        let reply = crate::aux_setup::speech106(&session.info);
+        let shared = mic_probe::shared_format(&session.info).is_some();
+        if let Some(trigger) = session.params.microphone_probe.as_ref().filter(|t| t.carwith.is_some() && (shared || reply)) {
+            let _ = input.speech_capture.set(duplex::Binding::new(trigger.clone(), independent, reply));
+        }
+        crate::emit_log(&format!("AUX-AUDIO: RTSP#{} speech capabilities input107={independent} reply106={reply} duplex100={shared} output100={}",
+            session.control.trace_id(), crate::aux_setup::speech100(&session.info)));
         input.configure(&session.info,session.kinds);
         let session=Arc::new(session);let stop=Arc::new(Stop::default());
-        let allocated=Arc::new([AtomicBool::new(false),AtomicBool::new(false)]);
+        let allocated=Arc::new([AtomicU8::new(0), AtomicU8::new(0)]);
         let mut tasks: Vec<_> = session.kinds.iter().copied().map(|kind| {
             crate::callback_context::spawn(run_lane(kind,session.clone(),input.clone(),commands.clone(),fallback.clone(),stop.clone(),allocated.clone()))
         }).collect();
@@ -894,9 +937,6 @@ impl Controller {
             }));
         }
         if let Some((trigger, format)) = session.params.microphone_probe.clone().zip(mic_probe::shared_format(&session.info)) {
-            if trigger.carwith.is_some() {
-                let _ = input.speech_capture.set(duplex::Binding::new(trigger.clone(), mic_probe::independent_format(&session.info).is_some()));
-            }
             let session = session.clone();
             let mix_input = input.clone();
             let commands = commands.clone();
@@ -971,8 +1011,8 @@ impl Controller {
             for task in &self.tasks {task.abort();}
             crate::emit_log("AUX-AUDIO: cleanup budget exceeded; final session teardown includes pending streams");
         }
-        let mut pending: Vec<_> = [Kind::Speech,Kind::Navigation].into_iter()
-            .filter(|k|self.allocated[index(*k)].load(Ordering::Acquire)).map(Kind::stream_type).collect();
+        let mut pending: Vec<_> = self.allocated.iter().map(|slot| i64::from(slot.load(Ordering::Acquire)))
+            .filter(|&stream_type| stream_type != 0).collect();
         if self.call_allocated.load(Ordering::Acquire) && !pending.contains(&100) { pending.push(100); }
         let kind = self.stop.ccnc_pending_setup.load(Ordering::Acquire) as i64;
         if kind != 0 && !pending.contains(&kind) { pending.push(kind); }
@@ -980,6 +1020,32 @@ impl Controller {
     }
 }
 impl Drop for Controller {fn drop(&mut self) {self.stop.requested.store(true,Ordering::Release);self.stop.wake.notify_waiters();for task in &self.tasks {task.abort();}}}
+
+// PCM is removed from the queue before encoding. Revalidate the exact reply
+// at the nonblocking write, including its D4 sync and any type 100 fallback.
+pub(crate) struct SpeechOutputGrant {
+    input: Arc<Input>,
+    epoch: u64,
+    stop: Arc<Stop>,
+    resource: Arc<SpeechResource>,
+    lease: crate::modes::SpeechLease,
+    split: bool,
+}
+impl SpeechOutputGrant {
+    pub(crate) fn while_valid<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        let modes = self.resource.modes.lock();
+        if !self.lease.valid(&modes) || self.stop.requested.load(Ordering::Acquire) { return None; }
+        let lane = self.input.lanes[index(Kind::Speech)].lock();
+        if lane.epoch != self.epoch || lane.duplex || lane.failed.is_some() { return None; }
+        let calls = self.stop.call_pending.borrow();
+        if *calls { return None; }
+        let send = || self.resource.control.while_session_live(write);
+        match lane.recognition.zip(self.input.speech_capture.get()) {
+            Some((turn, binding)) => binding.while_current(turn, self.split, send).flatten(),
+            None => send(),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct NavigationAudioGrant {
@@ -1869,7 +1935,7 @@ impl Session {
     }
 
     async fn run_shared_microphone(&self, trigger: Arc<ProbeControl>, owner: (mic_probe::Armed, watch::Receiver<u64>), format: InputFormat,
-        mix_input: &Input, commands: &mpsc::UnboundedSender<MainCommand>, stop: &Stop, allocated: &[AtomicBool;2]) {
+        mix_input: &Input, commands: &mpsc::UnboundedSender<MainCommand>, stop: &Stop, allocated: &[AtomicU8; 2]) {
         const CAPTURE_START_BUDGET: Duration = Duration::from_secs(3);
         const SHARED_CLEANUP_ATTEMPTS: u32 = 3;
         let (armed, mut rx) = owner;
@@ -1979,7 +2045,7 @@ impl Session {
                 pipeline.main_audio_stream_type == Some(codec.stream_type()) ||
                     pipeline.rejected_audio_recovery.is_some_and(|state| state.retired.stream_type == codec.stream_type())
             });
-            if transition.call_media_paused || !media_ready {
+            if transition.call_media_paused || !media_ready || allocated[index(Kind::Speech)].load(Ordering::Acquire) == 106 {
                 drop(transition);
                 // Install is asynchronous, so its pipeline publication can trail
                 // release of the transition guard.
@@ -2010,7 +2076,7 @@ impl Session {
                 });
                 capture.sample(input, &mut rx, stop.wait(), &trigger, generation, Duration::from_secs(20), learn_sender_port, duplex, valid, |event| {
                     let id = match event { mic_probe::Allocation::Proposed(id) => Some(id), mic_probe::Allocation::Refused => None };
-                    allocated[index(Kind::Speech)].store(id.is_some(), Ordering::Release);
+                    allocated[index(Kind::Speech)].store(if id.is_some() { 100 } else { 0 }, Ordering::Release);
                     cleanup.shared_input = id.map(|id| (input, id));
                 }).await
             }.await;
@@ -2186,7 +2252,7 @@ impl Cleanup {
         Ok(())
     }
 
-    async fn run(&mut self,kind:Kind,session:&Session,commands:&mpsc::UnboundedSender<MainCommand>,allocated:&[AtomicBool;2],stopping:bool)->bool {
+    async fn run(&mut self,kind:Kind,session:&Session,commands:&mpsc::UnboundedSender<MainCommand>,allocated:&[AtomicU8; 2],stopping:bool)->bool {
         if let Err(error)=self.retire_pending_media(session).await {crate::emit_log(&format!("AUX-AUDIO: pending media teardown: {error}"));return false;}
         if self.close {
             let media_type = session.media_codec.lock().map(AudioCodec::stream_type);
@@ -2236,7 +2302,7 @@ impl Cleanup {
                 }
             }
             if let Err(error) = closed {crate::emit_log(&format!("AUX-AUDIO: {:?} pending stream cleanup: {error}",kind));return false;}
-            self.close=false;allocated[index(kind)].store(false,Ordering::Release);
+            self.close=false;allocated[index(kind)].store(0,Ordering::Release);
             if let Some((grant, epochs)) = realtime_gain {
                 let result = match epochs {
                     Some(epochs) => grant.restore_realtime_gain(restore, epochs, &session.params.pipeline, media_type).await,
@@ -2255,7 +2321,7 @@ impl Cleanup {
             }
             self.shared_input = None;
             session.control.udp_media.set(input.kind(), false);
-            allocated[index(Kind::Speech)].store(false, Ordering::Release);
+            allocated[index(Kind::Speech)].store(0, Ordering::Release);
         }
         if let Some(lease)=self.lease.as_ref() {
             if !lease.finish(session).await {crate::emit_log(&format!("AUX-AUDIO: {:?} app/resource release pending",kind));return false;}
@@ -2269,7 +2335,7 @@ impl Cleanup {
         true
     }
 }
-async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<Stop>,commands:&mpsc::UnboundedSender<MainCommand>,allocated:&[AtomicBool;2],cleanup:&mut Cleanup,transition:Option<tokio::sync::OwnedMutexGuard<MainAudioTransition>>)->Result<Active,StartError> {
+async fn start(kind:Kind,session:&Arc<Session>,input:&Arc<Input>,epoch:u64,stop:&Arc<Stop>,commands:&mpsc::UnboundedSender<MainCommand>,allocated:&[AtomicU8; 2],cleanup:&mut Cleanup,transition:Option<tokio::sync::OwnedMutexGuard<MainAudioTransition>>)->Result<Active,StartError> {
     let tail = if kind == Kind::Speech {
         let lane = input.lanes[index(kind)].lock();
         if lane.epoch != epoch || input.route(kind, &lane) != Route::Independent {
@@ -2277,9 +2343,18 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
         }
         lane.recognition.zip(session.params.microphone_probe.as_ref())
     } else { None };
+    // A 107 refusal switches just this recognition to duplex 100. Its tail
+    // must stay on that path even when the receiver advertises 106.
+    let binding = tail.and_then(|(turn, _)| input.speech_capture.get().map(|b| (b, turn)));
+    let shared = || binding.is_some_and(|(b, turn)| b.uses_shared(turn));
+    let split = kind == Kind::Speech && crate::aux_setup::speech106(&session.info) && !shared();
+    let interrupted = || split && (*stop.call_pending.borrow() || shared());
+    if split && (interrupted() || transition.as_ref().is_some_and(|state| state.call_media_paused)) {
+        return Err(StartError::Refused("call or duplex capture has priority".into()));
+    }
     let lease=match kind {
         Kind::Speech=>{
-            crate::opus_encode::OpusEncoder::new(kind.rate(),kind.spf()).map_err(|e|StartError::Failed(e.to_string()))?;
+            if !split { crate::opus_encode::OpusEncoder::new(kind.rate(),kind.spf()).map_err(|e|StartError::Failed(e.to_string()))?; }
             Lease::Speech(session.resource.begin_speech(input.user_initiated()).await.ok_or_else(||StartError::Refused("speech resource denied or superseded".into()))?)
         }
         Kind::Navigation=>{
@@ -2294,17 +2369,11 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
     cleanup.lease=Some(lease.clone());
     let call_media_paused = transition.as_ref().is_some_and(|state| state.call_media_paused);
     cleanup.main_transition = transition;
-    if kind==Kind::Speech && !call_media_paused {
-        if let Err(error)=session.pause_main(commands, cleanup, false).await {
-            if cleanup.retire_media.is_empty() { cleanup.run(kind,session,commands,allocated,false).await; }
-            return Err(StartError::Refused(format!("media teardown pending; no conflicting SETUP: {error}")));
-        }
-    }
-    {
+    let publish = |stream_type| {
         // Serialize publishing the allocation with the FLUSH first-byte check.
         let _lane = input.lanes[index(kind)].lock();
-        allocated[index(kind)].store(true, Ordering::Release);
-    }
+        allocated[index(kind)].store(stream_type, Ordering::Release);
+    };
     cleanup.close_state=crate::aux_setup::CloseState::default(); // A new stream lifecycle, not a cleanup retry.
     let navigation = match &lease { Lease::Navigation(grant) => Some(grant), _ => None };
     // R14G17 delegates receiver ducking when the session does not own main audio.
@@ -2332,26 +2401,39 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
             })).flatten();
         if retained_navigation { stop.with_call_idle(write_prompt) } else { write_prompt() }
     });
-    let setup_check = |write: &mut dyn FnMut() -> std::io::Result<usize>| check(write, cleanup.phone_handles_gain);
+    let phone_gain = cleanup.phone_handles_gain;
+    let setup_check = |write: &mut dyn FnMut() -> std::io::Result<usize>| check(write, phone_gain);
     let duck_check = |write: &mut dyn FnMut() -> std::io::Result<usize>| check(write, true);
     use crate::aux_setup::StreamWriteChecks;
+    let reply_current = |lane: &Pending| !stop.requested.load(Ordering::Acquire) && !interrupted() &&
+        !lane.duplex && lane.epoch == epoch && input.route(kind, lane) == Route::Independent;
+    let reply_live = || reply_current(&input.lanes[index(kind)].lock()) && session.control.while_session_live(|| ()).is_some();
     let tail_check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
         let lane = input.lanes[index(kind)].lock();
-        if lane.epoch != epoch || input.route(kind, &lane) != Route::Independent { return None; }
+        if !reply_current(&lane) { return None; }
         session.control.while_session_live(write)
     };
     let checks = navigation.map(|_| StreamWriteChecks::Navigation { setup: &setup_check, duck: &duck_check })
-        .or_else(|| tail.map(|_| StreamWriteChecks::SpeechTail(&tail_check)));
-    let cancel = async {
+        .or_else(|| (tail.is_some() || split).then_some(StreamWriteChecks::SpeechTail(&tail_check)));
+    let cancel = || async {
         if let Some(grant) = navigation {
             grant.wait_for_prompt_end().await;
-        } else if let Some((turn, probe)) = tail {
-            // Only the post-capture speaker waits here. A fresh START needs
-            // the same main-audio slot before the normal SETUP timeout.
-            let mut changes = probe.subscribe();
+        } else if tail.is_some() || split {
+            let mut calls = stop.call_pending.subscribe();
+            let mut inits = input.speech_epoch.subscribe();
             tokio::select! {
+                _ = inits.wait_for(|&current| current != epoch) => {},
                 _ = stop.wait() => {},
-                _ = changes.wait_for(|&id| id != turn && id != turn.wrapping_add(1)) => {},
+                _ = calls.wait_for(|&pending| pending), if split => {},
+                _ = async {
+                    if let Some((turn, probe)) = tail {
+                        let mut changes = probe.subscribe();
+                        let _ = changes.wait_for(|&id| id != turn && id != turn.wrapping_add(1)).await;
+                    }
+                }, if tail.is_some() => {},
+                _ = async {
+                    if let Some((b, turn)) = binding { b.wait_for_shared(turn).await; }
+                }, if split && binding.is_some() => {},
             }
         } else {
             std::future::pending().await
@@ -2362,10 +2444,49 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
         .with_box_navigation(box_navigation)
         .with_retained_navigation(retained_navigation)
         .with_phone_gain(cleanup.phone_handles_gain);
-    match crate::aux_setup::open(&session.control,&session.factory,&session.params,&session.shared,&session.info,kind,checks,restore,cancel).await {
+    let independent = if split {
+        publish(106);
+        // 106 does not replace main media. In particular, a slow SETUP must
+        // not look like a phone call to the retained navigation sender.
+        cleanup.main_transition = None;
+        let opened = crate::aux_setup::open_speech106(&session.control, &session.factory, &session.params,
+            &session.shared, &session.info, &tail_check, cancel()).await;
+        match opened {
+            Err(error) if error.retry_format && error.cleanup_confirmed && !error.withdrawn &&
+                crate::aux_setup::speech100(&session.info) && lease.valid(session) && reply_live() => {
+                // A call or a new INIT can win while media is changing. Do
+                // not pause the new owner or transfer the stale PCM to MIX.
+                let transition = tokio::select! {
+                    biased;
+                    _ = cancel() => None,
+                    guard = stop.main_transition.clone().lock_owned() => Some(guard),
+                };
+                if let Some(guard) = transition.filter(|g| !g.call_media_paused && reply_live() && lease.valid(session)) {
+                    cleanup.main_transition = Some(guard);
+                    publish(0);
+                    crate::emit_log(&format!("AUX-AUDIO: RTSP#{} type=106 unavailable, retired; fallback to declared type=100: {error}", session.control.trace_id()));
+                    None
+                } else {
+                    Some(Err(crate::aux_setup::OpenError { withdrawn: true, ..error }))
+                }
+            }
+            result => Some(result),
+        }
+    } else { None };
+    let result = if let Some(result) = independent { result } else {
+        if kind==Kind::Speech && !call_media_paused {
+            if let Err(error)=session.pause_main(commands, cleanup, false).await {
+                if cleanup.retire_media.is_empty() { cleanup.run(kind,session,commands,allocated,false).await; }
+                return Err(StartError::Refused(format!("media teardown pending; no conflicting SETUP: {error}")));
+            }
+        }
+        publish(kind.stream_type() as u8);
+        crate::aux_setup::open(&session.control,&session.factory,&session.params,&session.shared,&session.info,kind,checks,restore,cancel()).await
+    };
+    match result {
         Ok(crate::aux_setup::OpenedStream { mut output, stream_id, pending_duck, close_state }) => {
             cleanup.close_state = close_state;
-            if !lease.valid(session) {
+            if !lease.valid(session) || split && !reply_live() {
                 drop(output);cleanup.close=true;
                 cleanup.run(kind,session,commands,allocated,false).await;
                 return Err(StartError::Refused("resource changed during SETUP".into()));
@@ -2375,7 +2496,13 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
                 cleanup.run(kind,session,commands,allocated,stop.requested.load(Ordering::Acquire)).await;
                 return Err(StartError::NavigationDeferred);
             }
-            if kind==Kind::Speech {output.set_ownership(session.resource.owned.clone());}
+            if let Lease::Speech(speech) = &lease {
+                output.set_ownership(session.resource.owned.clone());
+                output.set_speech_grant(SpeechOutputGrant {
+                    input: input.clone(), epoch, stop: stop.clone(), resource: session.resource.clone(),
+                    lease: speech.clone(), split,
+                });
+            }
             if let Some(grant) = navigation { output.set_navigation_grant(grant.clone()); }
             // Ownership of cleanup moves to Active only after the stream is usable.
             cleanup.lease = None;
@@ -2391,9 +2518,9 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
         Err(error)=>{
             cleanup.close=!error.cleanup_confirmed;
             cleanup.close_state=error.cleanup_state;
-            if error.cleanup_confirmed {allocated[index(kind)].store(false,Ordering::Release);}
+            if error.cleanup_confirmed {allocated[index(kind)].store(0,Ordering::Release);}
             let cleaned=cleanup.run(kind,session,commands,allocated,false).await;
-            if error.withdrawn && tail.is_some() {Err(StartError::Refused(error.to_string()))}
+            if split && !reply_live() || error.withdrawn && kind == Kind::Speech {Err(StartError::Refused(error.to_string()))}
             else if error.withdrawn {Err(StartError::NavigationDeferred)}
             else if let Some(grant) = navigation {Err(StartError::NavigationFailed(grant.clone(), error.to_string()))}
             else if cleaned {Err(StartError::Failed(error.to_string()))}
@@ -2401,7 +2528,7 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
         }
     }
 }
-async fn finish(kind:Kind,active:Active,session:&Session,commands:&mpsc::UnboundedSender<MainCommand>,allocated:&[AtomicBool;2],cleanup:&mut Cleanup,stopping:bool) {
+async fn finish(kind:Kind,active:Active,session:&Session,commands:&mpsc::UnboundedSender<MainCommand>,allocated:&[AtomicU8; 2],cleanup:&mut Cleanup,stopping:bool) {
     drop(active.output);
     if let Lease::Navigation(grant) = &active.lease {
         if session.params.head_unit_profile == "bmw_id85" && session.params.request_receiver_stats && !stopping {
@@ -2428,7 +2555,7 @@ async fn finish(kind:Kind,active:Active,session:&Session,commands:&mpsc::Unbound
     cleanup.run(kind,session,commands,allocated,stopping).await;
 }
 
-async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc::UnboundedSender<MainCommand>,fallback:mpsc::UnboundedSender<crate::engine::SourceEvent>,stop:Arc<Stop>,allocated:Arc<[AtomicBool;2]>) {
+async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc::UnboundedSender<MainCommand>,fallback:mpsc::UnboundedSender<crate::engine::SourceEvent>,stop:Arc<Stop>,allocated:Arc<[AtomicU8; 2]>) {
     if !crate::aux_setup::supports(&session.info,kind) {return;}
     let retain_navigation = kind == Kind::Navigation && input.retain_navigation;
     // WinPlay's Opus renderer can compact a long timestamp gap, rebase to
@@ -2525,7 +2652,10 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                 let mut lane = input.lanes[index(kind)].lock();
                 // The tail speaker may have completed SETUP after a new
                 // RECOG_START, even before the next VR INIT changes epoch.
-                let stale = lane.epoch != handled || !lease_valid ||
+                let preempted = kind == Kind::Speech && (*stop.call_pending.borrow() ||
+                    current.output.stream_type() == 106 &&
+                    lane.recognition.is_some_and(|id| input.speech_capture.get().is_some_and(|b| b.uses_shared(id))));
+                let stale = lane.epoch != handled || !lease_valid || preempted ||
                     (kind == Kind::Speech && input.route(kind, &lane) == Route::Drop);
                 let tail_empty = lane.samples.is_empty()
                     && !current.output.navigation_eld.as_ref().is_some_and(|eld| eld.overlap_pending());
@@ -2577,6 +2707,7 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                 let close = stale || idle || gain_failed || late_rejected || retire_route || box_silence_expired || (drained && !waiting);
                 let epoch = lane.epoch;
                 if close && lane.epoch == handled {
+                    lane.reply_duck_until = None;
                     // Commit the close under the same lock that admits new PCM.
                     lane.installed_navigation = None;
                     if gain_failed {
@@ -2634,6 +2765,7 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                         Lease::Navigation(grant) => Some(grant.lease.clone()),
                         Lease::Speech(_) => None,
                     };
+                    let wire_type = output.output.stream_type();
                     let samples = output.output.samples_per_packet();
                     let rate = output.output.sample_rate();
                     let codec = output.output.codec_name();
@@ -2641,7 +2773,7 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     active=Some(output);tick.reset();sync.reset();last_data=tokio::time::Instant::now();
                     input.set_navigation_output_installed(kind, epoch, navigation);
-                    crate::emit_log(&format!("AUX-AUDIO: {:?} independent type={} {codec} {rate}Hz mono SPF{samples} ready; receiver audibility unconfirmed",kind,kind.stream_type()));
+                    crate::emit_log(&format!("AUX-AUDIO: {:?} independent type={} {codec} {rate}Hz mono SPF{samples} ready; receiver audibility unconfirmed",kind,wire_type));
                 }
                 Err(error)=>{
                     let (message,route)=match error {
@@ -2686,6 +2818,7 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                 if !frame.is_empty() {last_data=tokio::time::Instant::now();}
                 let rtp = a.output.next_rtp_timestamp();
                 let before_write = a.output.packets_sent();
+                let audible_reply = a.output.stream_type() == 106 && frame.iter().any(|sample| *sample != 0);
                 let signal = recovery_diagnostics.as_ref().is_some_and(|probe|
                     probe.wants_signal() && frame.iter().any(|sample| *sample != 0));
                 if let Err(error)=a.output.send_aux_pcm(&mut frame).await {
@@ -2703,6 +2836,15 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                 }
                 packets=a.output.packets_sent();
                 if packets > before_write {
+                    if audible_reply {
+                        let mut lane = input.lanes[index(kind)].lock();
+                        if lane.epoch == handled {
+                            lane.reply_duck_until = Some(Instant::now() + Duration::from_millis(150));
+                        }
+                    }
+                    if before_write == 0 && a.output.stream_type() == 106 {
+                        crate::emit_log(&format!("AUX-AUDIO: RTSP#{} type=106 first RTP id={} ts={rtp} signal={audible_reply}", session.control.trace_id(), a.stream_id));
+                    }
                     if let Some(probe) = &mut recovery_diagnostics {
                         let packet = crate::nav_recovery_diagnostics::Packet { stream: a.stream_id, rtp,
                             rate: a.output.sample_rate(), ns: crate::timing::monotonic_nanos() };
@@ -2725,6 +2867,7 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
     }
     if let Some(current)=active {
         input.set_navigation_output_installed(kind, handled, None);
+        if kind == Kind::Speech { input.fail(kind, handled, Route::Drop); }
         finish(kind,current,&session,&commands,&allocated,&mut cleanup,true).await;
     }
     if cleanup.pending() {cleanup.run(kind,&session,&commands,&allocated,true).await;}
@@ -2733,7 +2876,7 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
 fn fallback_to_mix(input: &Input, kind: Kind, epoch: u64, fallback: &mpsc::UnboundedSender<crate::engine::SourceEvent>) {
     let samples = input.fail(kind, epoch, Route::Mix);
     if !samples.is_empty() {
-        let _ = fallback.send(crate::engine::SourceEvent::AuxFallback { kind, samples });
+        let _ = fallback.send(crate::engine::SourceEvent::AuxFallback { kind, epoch, samples });
     }
 }
 
@@ -2805,7 +2948,7 @@ mod tests {
         for (carwith, bmw) in [(false, false), (true, true)] {
             let input = Input::for_session(carwith, bmw);
             let kind = Kind::Navigation;
-            let allocated = [AtomicBool::new(false), AtomicBool::new(false)];
+            let allocated = [AtomicU8::new(0), AtomicU8::new(0)];
             let quiet = [0; 3840];
             input.init(kind, 48_000, 2);
             assert_eq!(input.push(kind, 48_000, 2, &quiet), Route::Mix);
@@ -2842,12 +2985,12 @@ mod tests {
     #[test]
     fn flush_waits_for_navigation_stream_teardown_after_the_input_drains() {
         let input = Input::default();
-        let allocated = [AtomicBool::new(false), AtomicBool::new(false)];
+        let allocated = [AtomicU8::new(0), AtomicU8::new(0)];
         input.init(Kind::Navigation, 48_000, 2);
         input.stop(Kind::Navigation);
-        allocated[index(Kind::Navigation)].store(true, Ordering::Release);
+        allocated[index(Kind::Navigation)].store(101, Ordering::Release);
         assert!(input.without_aux_audio(&allocated, || 42).is_none());
-        allocated[index(Kind::Navigation)].store(false, Ordering::Release);
+        allocated[index(Kind::Navigation)].store(0, Ordering::Release);
         assert_eq!(input.without_aux_audio(&allocated, || 42), Some(42));
     }
 
@@ -2877,6 +3020,21 @@ mod tests {
         Value::dict(vec![("type",Value::int(100)),("audioType",Value::str("speechRecognition")),("audioOutputFormats",Value::int(1<<29))]),
         Value::dict(vec![("type",Value::int(101)),("audioType",Value::str("default")),("audioOutputFormats",Value::int(1<<30))]),
     ]))])}
+    #[test]
+    fn navigation_reset_retires_a_failed_setup_before_delayed_mix_delivery() {
+        let kind = Kind::Navigation;
+        for pre_duck in [true, false] {
+            let input = Input::for_session(false, pre_duck);
+            input.configure(&capabilities(), &[kind]);
+            input.init(kind, 48000, 1);
+            let epoch = input.navigation_source_epoch().unwrap();
+            assert_eq!(input.push(kind, 48000, 1, &[1; 480]), Route::Independent);
+            assert!(!input.fail(kind, epoch, Route::Mix).is_empty());
+            input.reset_navigation_source();
+            assert_ne!(input.navigation_source_epoch(), Some(epoch));
+            assert_eq!(input.push(kind, 48000, 1, &[1; 480]), Route::Drop);
+        }
+    }
     #[test]
     fn actual_capture_and_output_fallback_override_the_advertised_split() {
         let input = Input::default();
@@ -2935,6 +3093,34 @@ mod tests {
         assert!(input.retire_late(Kind::Speech,next,960));
         assert!(input.lanes[0].lock().samples.len()<samples.len());
     }
+    #[test]
+    fn speech106_capabilities_before_first_mix_move_the_prefix_to_the_reply_lane_once() {
+        let input = Input::default();
+        input.init(Kind::Speech, 48000, 2);
+        assert_eq!(input.push(Kind::Speech, 48000, 2, &[1; 3840]), Route::Mix);
+        assert_eq!(input.speech_mix_state(false), (false, None, false));
+        input.configure(&capabilities(), &[Kind::Speech]);
+        assert_eq!(input.speech_mix_state(true), (true, None, false));
+        assert_eq!(input.lanes[0].lock().samples.len(), 1920);
+    }
+
+    #[test]
+    fn speech106_late_capabilities_do_not_replay_pcm_already_handed_to_the_mixer() {
+        let input = Input::default();
+        let reply = Kind::Speech;
+        input.init(reply, 16000, 1);
+        let previous = *input.speech_epoch.borrow();
+        assert_eq!(input.push(reply, 16000, 1, &[1; 640]), Route::Mix);
+        assert_eq!(input.speech_mix_state(true), (false, None, false));
+        input.configure(&capabilities(), &[reply]);
+        assert_eq!(input.push(reply, 16000, 1, &[2; 640]), Route::Mix);
+        assert!(input.lanes[0].lock().samples.is_empty());
+        input.stop(reply);
+        input.init(reply, 16000, 1);
+        assert!(!input.speech_epoch_is(previous));
+        assert_eq!(input.push(reply, 16000, 1, &[3; 640]), Route::Independent);
+    }
+
     #[test]
     fn unsupported_lanes_keep_the_existing_mixer_route() {
         let input=Input::default();input.configure(&Value::dict(vec![]), &[Kind::Speech,Kind::Navigation]);input.init(Kind::Speech,16000,1);

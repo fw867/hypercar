@@ -1,5 +1,6 @@
 package io.github.hypercar.spike
 
+import android.media.AudioRecord
 import java.nio.ByteBuffer
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
@@ -18,6 +19,37 @@ class ShellCallAudioTest {
 
     private val firstCall = CallOutputRecoveryScope(4, 6_000, 31)
     private val nextCall = CallOutputRecoveryScope(5, 8_000, 32)
+
+    @Test fun downlinkNeverBatchesStartupOrWaitsForExtraPcm() {
+        for (rate in listOf(16_000, 24_000, 44_100, 48_000)) {
+            val frame = 2 * (if (rate >= 44_100) 352 else rate / 50)
+            val capacity = rate * 160 / 1000 * 2
+            fun capture(ready: Boolean, elapsed: Long, first: Int = frame, extra: Int? = null): Int {
+                var reads = 0
+                val count = readCallDownlink(ready, rate, frame, capacity, { if (reads == 0) 0L else elapsed }) { offset, size, mode ->
+                    if (reads++ == 0) {
+                        assertEquals(0, offset)
+                        assertEquals(frame, size)
+                        assertEquals(AudioRecord.READ_BLOCKING, mode)
+                        first
+                    } else {
+                        assertEquals(frame, offset)
+                        assertEquals(capacity - frame, size)
+                        assertEquals(AudioRecord.READ_NON_BLOCKING, mode)
+                        checkNotNull(extra)
+                    }
+                }
+                assertEquals(if (extra == null) 1 else 2, reads)
+                return count
+            }
+            assertEquals(frame, capture(false, 0))
+            assertEquals(frame, capture(true, frame * 250_000_000L / rate))
+            assertEquals(frame - 2, capture(true, 0, first = frame - 2))
+            assertEquals(frame, capture(true, 0, extra = 0))
+            assertEquals(capacity, capture(true, 0, extra = capacity - frame))
+            assertEquals(-6, capture(true, 0, extra = -6))
+        }
+    }
 
     @Test
     fun uplinkPrefillBeforePlayIsLimitedToTheReportedSamsungPlatform() {

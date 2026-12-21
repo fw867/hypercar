@@ -31,6 +31,7 @@ internal class RfcommTransport<S : Closeable>(
     }
 
     internal val registration = registrations.incrementAndGet()
+    internal var audiMib3Attempt = 0L
     // Optional ownership check for queued endpoints, including DETECT successors.
     @Volatile private var endpointOwner: (() -> Boolean)? = null
     fun bindEndpointOwner(current: () -> Boolean) { endpointOwner = current }
@@ -191,7 +192,14 @@ internal class RfcommTransport<S : Closeable>(
     fun sendMfiControl(engine: Iap2LinkEngine, bytes: ByteArray, nowMillis: Long, awaitAck: Boolean,
                        result: Boolean, drain: () -> IOException?): Boolean {
         val accepted = try {
-            commitMfi { engine.sendMfiControl(bytes, nowMillis, awaitAck, result) }
+            // A queued AA05 may still be waiting for a transmit window. Capture its
+            // logical link so a delayed write cannot authorize a DETECT successor.
+            val attempt = audiMib3Attempt
+            val source = endpointSource
+            commitMfi {
+                engine.sendMfiControl(bytes, nowMillis, awaitAck, result,
+                    if (result && attempt > 0) ({ source.markAudiSuccessWritten(attempt) }) else null)
+            }
         } catch (cancelled: InterruptedIOException) {
             if (result) engine.mfiLog?.invoke("MFi RFCOMM cancelled id=0xaa05 before_enqueue")
             throw cancelled

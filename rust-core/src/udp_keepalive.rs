@@ -30,7 +30,7 @@ impl MediaActivity {
 
     pub(crate) fn set(&self, kind: i64, active: bool) {
         let Some(tx) = self.0.get() else { return; };
-        let bit = match kind { 110 => 1, 100 => 2, 102 => 4, 101 => 8, 103 => 16, _ => return };
+        let bit = match kind { 110 => 1, 100 => 2, 102 => 4, 101 => 8, 103 => 16, 106 => 32, _ => return };
         tx.send_if_modified(|state| {
             let was_idle = state.idle();
             if active { state.streams |= bit; } else { state.streams &= !bit; }

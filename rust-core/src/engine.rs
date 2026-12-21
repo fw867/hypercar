@@ -72,7 +72,7 @@ pub enum SourceEvent {
     ResetNavigationAudio,
     NavigationRouteStarted,
     NavigationRouteEnded,
-    AuxFallback { kind:crate::aux_setup::Kind, samples:Vec<i16> },
+    AuxFallback { kind:crate::aux_setup::Kind, epoch:u64, samples:Vec<i16> },
     /// 音频流停止。
     AudioStop { tts: bool },
     /// 一包 PCM（16-bit 小端，交错）。
@@ -1339,8 +1339,11 @@ async fn audio_pump(
                 ready = None;
             }
             ev = async { if let Some(event)=pending_events.pop_front() {Some(event)} else {audio_rx.recv().await} } => match ev {
-                Some(SourceEvent::AuxFallback{kind,samples}) => {
-                    if kind == crate::aux_setup::Kind::Speech && voice.discarded_reply { continue; }
+                Some(SourceEvent::AuxFallback{kind,epoch,samples}) => {
+                    if kind == crate::aux_setup::Kind::Navigation && auxiliary.navigation_source_epoch() != Some(epoch) {
+                        continue;
+                    }
+                    if kind == crate::aux_setup::Kind::Speech && (voice.discarded_reply || !auxiliary.speech_epoch_is(epoch)) { continue; }
                     let limit = if kind == crate::aux_setup::Kind::Speech {
                         voice.queue_limit(mix_rate, hold_mixed_voice)
                     } else {
@@ -1691,7 +1694,8 @@ async fn audio_pump(
                 let mix_started = crate::timing::monotonic_nanos();
                 let mix_cpu = crate::audio_pacing::thread_cpu_ns();
                 let navigation_independent = auxiliary.independent(crate::aux_setup::Kind::Navigation);
-                let (clear_mixed_voice, tail) = auxiliary.speech_mix_tick();
+                let (clear_mixed_voice, tail, reply_duck) =
+                    auxiliary.speech_mix_state(main_owned && !defer_voice && !voice.mix.is_empty());
                 if let Some(mut tail) = tail.filter(|_| !voice.discarded_reply) {
                     if mix_rate == 48000 {
                         voice.mix.append(&mut tail);
@@ -1720,11 +1724,12 @@ async fn audio_pump(
                 // Keep silent frames for pacing, but don't let digital silence renew ducking.
                 // Look only at this tick (including catch-up), not future queued prompts.
                 let auxiliary_queued = !tts_mix.is_empty() || !voice.mix.is_empty();
-                duck_hold = mixed_duck_hold(duck_hold, &tts_mix, SPF + recovered, !voice.mix.is_empty());
+                let voice_signal = !defer_voice && voice.mix.iter().take((SPF + recovered) * 2).any(|&sample| sample != 0);
+                duck_hold = mixed_duck_hold(duck_hold, &tts_mix, SPF + recovered, voice_signal);
                 let navigation_gain = auxiliary.navigation_gain_scope();
                 navigation_levels.select(navigation_gain.map(|scope| (scope, sender_id.map(|id| id.stream_id), generation)));
                 let navigation_duck = main_owned && navigation_gain.is_some_and(|scope| scope.local_duck);
-                let ducking = duck_hold > 0 || navigation_duck;
+                let ducking = duck_hold > 0 || navigation_duck || (main_owned && reply_duck);
                 let target = if ducking { 0.25f32 } else { 1.0f32 };
                 gain += (target - gain) * 0.15;
 
@@ -3789,7 +3794,7 @@ mod main_audio_command_tests {
         let rebound=UdpSocket::bind(local).await;assert!(rebound.is_ok(),"pause acknowledgment must follow physical sender drop");
         assert_eq!(pipeline.lock().activation_snapshot("SCREEN_SETUP").unwrap().main_audio_stream_type, None);
         let(next,peer,_)=output().await;commands.send(MainCommand::Install(Some(next))).unwrap();
-        events.send(SourceEvent::AuxFallback{kind:crate::aux_setup::Kind::Speech,samples:vec![2000;7040]}).unwrap();
+        events.send(SourceEvent::AuxFallback{kind:crate::aux_setup::Kind::Speech,epoch:0,samples:vec![2000;7040]}).unwrap();
         let mut heard=false;
         for _ in 0..20 {
             let n=tokio::time::timeout(Duration::from_secs(1),peer.recv(&mut packet)).await.unwrap().unwrap();
@@ -4244,6 +4249,9 @@ mod main_audio_command_tests {
         events.send(SourceEvent::ResetNavigationAudio).unwrap();
         for sample in [1234i16, 2345] {
             events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
+            // The first source's fallback was queued while its reset was in flight.
+            events.send(SourceEvent::AuxFallback { kind: crate::aux_setup::Kind::Navigation,
+                epoch: 1, samples: vec![9000; SPF * 2] }).unwrap();
             events.send(pcm(sample)).unwrap();
             events.send(SourceEvent::AudioStop { tts: true }).unwrap();
             events.send(pcm(-1000)).unwrap(); // Late PCM after STOP must stay silent.

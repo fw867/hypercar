@@ -647,6 +647,20 @@ internal fun callUplinkPrimeFrames(rate: Int, startThresholdFrames: Int, bufferF
     return maxOf(rate / 50, startThresholdFrames).coerceAtMost(minOf(bufferFrames, startupBudgetFrames))
 }
 
+// The first message is length-prefixed and must remain a single short capture.
+// After READY, drain only already available PCM when the read took less than
+// half a normal capture period. Rust owns the single backlog/drop decision.
+internal inline fun readCallDownlink(
+    ready: Boolean, rate: Int, frameBytes: Int, capacity: Int,
+    elapsedNs: () -> Long, read: (offset: Int, size: Int, mode: Int) -> Int,
+): Int {
+    val start = elapsedNs()
+    val count = read(0, frameBytes, AudioRecord.READ_BLOCKING)
+    if (!ready || count != frameBytes || elapsedNs() - start >= frameBytes * 250_000_000L / rate) return count
+    val extra = read(count, capacity - count, AudioRecord.READ_NON_BLOCKING)
+    return if (extra < 0) extra else count + extra
+}
+
 /** Live PSTN downlink/extraction and uplink/injection owned by the authorized shell service. */
 internal class ShellCallAudio(
     private val callIdentity: ShellCallIdentity,
@@ -988,6 +1002,7 @@ internal class ShellCallAudio(
             stage = "validate endpoints"
             trace("route format token=$token offer=$offer record_state=${downlink.state} record_rate=${downlink.sampleRate} " +
                 "record_mask=0x${downlink.channelConfiguration.toString(16)} record_encoding=${downlink.audioFormat} " +
+                "record_buffer_frames=${downlink.bufferSizeInFrames} " +
                 "track_state=${uplink.state} track_rate=${uplink.sampleRate} " +
                 "track_mask=0x${uplink.channelConfiguration.toString(16)} track_encoding=${uplink.audioFormat}")
             check(downlink.state == AudioRecord.STATE_INITIALIZED && uplink.state == AudioTrack.STATE_INITIALIZED)
@@ -1169,12 +1184,15 @@ internal class ShellCallAudio(
         Thread({
             var reason = "downlink_call_no_longer_eligible"
             try {
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
                 val writable = arrayOf(StructPollfd().apply { this.fd = fd; events = OsConstants.POLLOUT.toShort() })
                 val frames = if (rate >= 44100) 352 else rate / 50
-                val buffer = ByteArray(frames * 2)
+                val buffer = ByteArray(rate * 160 / 1000 * 2)
                 var ready = false
                 while (active.endpoint.isLive()) {
-                    val count = active.record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                    val count = readCallDownlink(ready, rate, frames * 2, buffer.size, System::nanoTime) { offset, size, mode ->
+                        active.record.read(buffer, offset, size, mode)
+                    }
                     if (count <= 0 || count % 2 != 0) {
                         reason = "downlink_read_$count"
                         break

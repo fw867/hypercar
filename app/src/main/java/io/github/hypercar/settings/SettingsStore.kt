@@ -481,6 +481,10 @@ object SettingsStore {
         get() = p().getBoolean("car_ringtone", true)
         set(value) = p().edit().putBoolean("car_ringtone", value).apply()
 
+    var shortVideoKeys: Boolean
+        get() = p().getBoolean("short_video_keys", false)
+        set(value) = p().edit().putBoolean("short_video_keys", value).apply()
+
     // Existing CarWith/Car+ users keep automatic map output. System CarLife+ is opt-in.
     var carWithInstrumentMap: Boolean
         get() = p().getBoolean("carwith_instrument_map", true)

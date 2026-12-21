@@ -11,6 +11,7 @@ impl ProbeControl {
     pub fn for_carwith()->Self {Self{carwith:Some(Arc::new(Default::default())),..Self::new()}}
     #[cfg(test)] pub(crate) fn arm_test(&self){self.armed.store(1,Ordering::Release);}
     pub fn generation(&self)->u64 {*self.tx.borrow()}
+    pub(crate) fn generation_guard(&self) -> watch::Ref<'_, u64> { self.tx.borrow() }
     pub(crate) fn subscribe(&self) -> watch::Receiver<u64> { self.tx.subscribe() }
     pub fn request(&self, active: bool) { self.set_request(active, None); }
 

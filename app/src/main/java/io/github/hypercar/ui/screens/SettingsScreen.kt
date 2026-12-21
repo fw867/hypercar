@@ -1590,7 +1590,7 @@ fun CarSourceSection(
                     InstrumentMapSwitch(current, connected, shizukuState)
                 }
                 if (current == "car_ui" || current == "system_carlife" || current == "carwith" && carWithProvider != null) {
-                    CallAudioSwitch(current, connected, shizukuReadyForSwitches, carWithProvider)
+                    ProjectionControlSwitches(current, connected, shizukuReadyForSwitches, carWithProvider)
                 }
             }
         }
@@ -1608,7 +1608,7 @@ fun CarSourceSection(
                 else stringResource(R.string.phone_hypercar_source_details),
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
             if (current == "car_ui") {
-                CallAudioSwitch(current, connected, shizukuReadyForSwitches)
+                ProjectionControlSwitches(current, connected, shizukuReadyForSwitches)
             }
             Spacer(Modifier.height(8.dp))
             if (shizukuReadyForSwitches) {
@@ -1653,7 +1653,7 @@ fun CarSourceSection(
                 if (current == "carwith") {
                     ProjectionFillSwitch(current, connected)
                     InstrumentMapSwitch(current, connected, shizukuState)
-                    CallAudioSwitch(current, connected, shizukuReadyForSwitches, carWithProvider)
+                    ProjectionControlSwitches(current, connected, shizukuReadyForSwitches, carWithProvider)
                 }
             } else if (current == "carwith") {
                 Text(stringResource(R.string.phone_carwith_unavailable), color = AmberWarning,
@@ -1674,7 +1674,7 @@ fun CarSourceSection(
             if (current == "system_carlife") {
                 ProjectionFillSwitch(current, connected)
                 InstrumentMapSwitch(current, connected, shizukuState)
-                CallAudioSwitch(current, connected, shizukuReadyForSwitches)
+                ProjectionControlSwitches(current, connected, shizukuReadyForSwitches)
             }
             if (!compact) {
                 Spacer(Modifier.height(8.dp))
@@ -1791,11 +1791,29 @@ private fun InstrumentMapSwitch(source: String, connected: Boolean, shizukuState
 }
 
 @Composable
-private fun CallAudioSwitch(source: String, connected: Boolean, shizukuReady: Boolean,
+private fun ProjectionControlSwitches(source: String, connected: Boolean, shizukuReady: Boolean,
                             provider: CarWithSourceProvider? = null) {
     val scope = rememberCoroutineScope()
     val connectedNow by androidx.compose.runtime.rememberUpdatedState(connected)
     val self = source == "car_ui"
+    if (self || source == "carwith" && provider != null) {
+        val saved = remember(SettingsRevision.value) { SettingsStore.shortVideoKeys }
+        SwitchRow(
+            title = stringResource(R.string.phone_short_video_keys),
+            subtitle = stringResource(R.string.phone_short_video_keys_hint),
+            dimDisabledSubtitle = false,
+            checked = saved,
+            enabled = !connected && (saved || shizukuReady),
+            onCheckedChange = { enable ->
+                scope.launch {
+                    if (enable && !ShizukuTools.verifyReady()) return@launch
+                    if (connectedNow || HyperCarRepo.hasCurrentSession || source != SettingsStore.carSource) return@launch
+                    SettingsStore.shortVideoKeys = enable
+                    SettingsRevision.bump()
+                }
+            },
+        )
+    }
     val carPlus = source == "carwith" && provider == CarWithSourceProvider.Oppo
     val profile = remember(SettingsRevision.value) { HeadUnitProfiles.selection().profile?.id }
     if (carPlus && profile == null) return

@@ -13,6 +13,8 @@ import io.github.hypercar.spike.IPlaybackMediaRefreshAdmission;
 import io.github.hypercar.spike.IWechatAudioOffer;
 import io.github.hypercar.spike.IWechatClickGuard;
 
+import io.github.hypercar.spike.IShortVideoKey;
+
 interface ISpikeShell {
     /** 返回 "OK id=<n> flags=0x<hex>" 或 "ERR ..."。 */
     String createDisplay(IBinder owner, in Surface surface, int width, int height, int dpi, int flags, String name);
@@ -123,4 +125,7 @@ interface ISpikeShell {
     String restoreProjectionDisplayPower(IBinder owner, int displayId);
     /** Number of players exclusively on remote submix per media/navigation lane, -1 if mixed. */
     int[] divertedPlaybackCounts();
+    IBinder observeShortVideoKey(String host, int panelId, String panelPackage);
+    String routeShortVideoKey(IBinder observation, boolean next, IShortVideoKey key);
+    boolean sameShortVideoTarget(IBinder first, IBinder second);
 }

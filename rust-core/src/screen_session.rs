@@ -133,6 +133,9 @@ impl ScreenSession {
         let (_,write)=socket.into_split();
         let (w,h)=*self.params.encoder_size.lock();
         let mut sender=ScreenSender::new(write,cipher,w,h,self.keep_stats);
+        if self.params.ccnc_session(self.software_receiver, self.shared.is_some()) {
+            sender.delay_ccnc_first_keep_alive();
+        }
         // #367: CarPlayBox firmware (CarLifeProxy 0x5bd6c) only posts
         // EVENT_ARIPLAY_SWITCH_DISPLAY (enabling touch & forceKeyFrame) when the
         // first Annex-B NAL of OP_FRAME is IDR (type 5). Keep standard avcC + bare IDR.

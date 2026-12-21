@@ -333,7 +333,7 @@ pub struct AudioOut {
     d4: Option<crate::audio_diagnostics::D4Trace>,
     rtp_position: Option<(Arc<crate::audio_diagnostics::RtpPosition>, tokio::sync::watch::Receiver<crate::buffered_ownership::Ownership>)>,
     #[cfg(test)]
-    before_rtp_write: Option<Box<dyn FnOnce() + Send + Sync>>,
+    pub(crate) before_rtp_write: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]
     before_sync_write: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]
@@ -385,6 +385,7 @@ pub struct AudioOut {
     /** 首包 Marker 待打标记（打完即清）。 */
     marker_pending: bool,
     ownership: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    speech_grant: Option<crate::aux_audio::SpeechOutputGrant>,
     navigation_grant: Option<crate::aux_audio::NavigationAudioGrant>,
     blocked_samples: u64,
     aac: Option<crate::aac::AacEncoder>,
@@ -473,6 +474,7 @@ impl AudioOut {
             sync_count: 0,
             marker_pending: true,
             ownership: None,
+            speech_grant: None,
             navigation_grant: None,
             blocked_samples: 0,
             aac: None,
@@ -805,6 +807,10 @@ impl AudioOut {
     /// 采集是原生小端，漏换序实测得到「沙沙声」（cardeck 2026-10-10 真车验证）。
     /// AAC receives little-endian PCM at the encoder input; its raw output is never byte-swapped.
     pub fn set_ownership(&mut self, ownership: std::sync::Arc<std::sync::atomic::AtomicBool>) { self.ownership = Some(ownership); }
+
+    pub(crate) fn set_speech_grant(&mut self, grant: crate::aux_audio::SpeechOutputGrant) {
+        self.speech_grant = Some(grant);
+    }
 
     pub(crate) fn set_navigation_grant(&mut self, grant: crate::aux_audio::NavigationAudioGrant) {
         self.navigation_grant = Some(grant);
@@ -1756,6 +1762,9 @@ impl AudioOut {
                     return Ok(true);
                 };
                 result
+            } else if let Some(grant) = &self.speech_grant {
+                let Some(result) = grant.while_valid(write) else { return Ok(true); };
+                result
             } else { write() }
         };
         // Only live main PCM can spend this slot's slack. A catch-up burst,
@@ -1895,6 +1904,9 @@ impl AudioOut {
             None => socket2::SockRef::from(sync).send_with_flags(&packet, libc::MSG_DONTWAIT),
         };
         let result = if let Some(grant) = &self.navigation_grant {
+            let Some(result) = grant.while_valid(write) else { return Ok(()); };
+            result
+        } else if let Some(grant) = &self.speech_grant {
             let Some(result) = grant.while_valid(write) else { return Ok(()); };
             result
         } else { write() };

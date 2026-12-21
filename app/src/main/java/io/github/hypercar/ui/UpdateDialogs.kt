@@ -23,6 +23,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -30,6 +31,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
+import androidx.lifecycle.repeatOnLifecycle
 import io.github.hypercar.R
 import io.github.hypercar.ui.theme.ElectricCyan
 import io.github.hypercar.ui.theme.SurfaceInset
@@ -55,27 +57,32 @@ internal fun openUpdateBrowser(context: Context, info: ReleaseInfo) {
 @Composable
 internal fun UpdateDialogs() {
     val context = LocalContext.current
-    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val owner = LocalLifecycleOwner.current
+    val lifecycle by owner.lifecycle.currentStateAsState()
     val pending by UpdateCenter.startupOffer.collectAsStateWithLifecycle()
     val install by UpdateInstaller.state.collectAsStateWithLifecycle()
     var offer by remember { mutableStateOf<ReleaseInfo?>(null) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(owner) {
         UpdateInstaller.restore(context.applicationContext)
-        UpdateCenter.check(context, startup = true)
-    }
-    LaunchedEffect(pending, lifecycle, install == null) {
-        val info = pending ?: return@LaunchedEffect
-        if (lifecycle == Lifecycle.State.RESUMED && install == null && UpdateCenter.takeStartupOffer(context, info)) {
-            offer = info
+        // singleTask can keep this composition alive across many foreground launches.
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            UpdateCenter.check(context, startup = true)
         }
     }
     install?.let {
         InstallDialog(it)
         return
     }
-    val info = offer ?: return
+    val info = offer ?: pending?.takeIf { lifecycle == Lifecycle.State.RESUMED } ?: return
     val titles = remember(info) { info.updateTitles() }
     AlertDialog(
+        // Don't consume a reminder if the Activity stops before the dialog is laid out.
+        modifier = Modifier.onGloballyPositioned {
+            if (offer == null && owner.lifecycle.currentState == Lifecycle.State.RESUMED &&
+                UpdateInstaller.state.value == null && UpdateCenter.takeStartupOffer(context, info)) {
+                offer = info
+            }
+        },
         onDismissRequest = { offer = null },
         containerColor = SurfaceInset,
         title = { Text(stringResource(R.string.phone_new_version_available, info.version), color = TextPrimary) },

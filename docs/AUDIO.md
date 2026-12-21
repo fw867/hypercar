@@ -12,9 +12,15 @@
 | 导航 | 101 | `default` → `compatibility` | `default` |
 | 电话 | 100 | `telephony` → `default` → `compatibility` | `telephony` |
 | 来电铃声 | 100 仅输出 | `alert` → `default` → `compatibility` | `alert` |
-| 助手收音与回复 | 107 收音、100 双向或输出 | `speechRecognition` → `default` → `compatibility` | `speechRecognition` |
+| 助手收音与回复 | 优先 107 收音、106 回复，兼容 100 双向或输出 | `speechRecognition` → `default` → `compatibility` | `speechRecognition` |
+
+本次连接的 `/info` 同时声明可用的 type 107 输入和 type 106 输出（`0x40000000`，48 kHz 单声道 Opus）时，助手回复按每包 960 个采样独立发送。音乐流保持连接，发送非静音回复后短时降低音乐增益。连续静音、回复结束或电话抢占时释放这项压音，导航压音独立生效。
+
+车机明确拒绝 106 格式时，按本轮流 ID 确认清理，再尝试车机已声明的 100 回复格式。107 退回 100 双向收发后，同一轮不再创建 106。日志 `AUX-AUDIO` 记录能力选择、SETUP、首个 RTP 和清理结果。发送成功仍需实车确认扬声器出声及音量恢复。
 
 自动选择音乐流时优先使用明确声明的用途，同级沿用原有档案和采样率顺序。手动 PCM 只选 PCM，AAC 优先设置仍优先尝试 AAC。电话和共享麦克风要求同一条记录的输入和输出同时支持同一格式。独立麦克风继续优先使用 type 107。用途回退只用于选择能力，不改变资源授权、SETUP 回执检查和 `audioLatencies` 的匹配规则。
+
+主媒体 type 100、102、103 的 SETUP 允许省略可选回显。若车机回填了流 ID、用途、方向、编码、采样率或每包采样数，必须与本轮请求一致。明确冲突时不启动发送端，沿用对应流的清理流程。
 
 ## 蜂窝通话
 
@@ -45,6 +51,8 @@ Car+ 的「车机通话」按车机档案独立保存，默认开启。旧设置
 车机未返回通话控制端口时，默认继续桥接并保留手机听筒或扬声器音量。实车曾出现 `/feedback` 的 `sampleTime` 持续推进、车机扬声器仍无声的情况。只有确认车机和手机同时出声时，才建议试用「通话静音兼容模式」。它按车机档案和画面来源分别保存，重新连接后生效。
 
 兼容模式仅用于蜂窝通话。要求 SETUP 回显当前流 ID 且未声明 `controlPort`，有效车机麦克风和下行 RTP 持续收发，同一条 type 100 的 `sampleTime` 按协商采样率连续推进两次。符合时记录 `CALL-AUDIO: compat`，再由手机端核实当前通话和输出设备，实际静音以 `local_output muted` 为准。收发中断、反馈异常或超过 1.8 秒未更新时停止续期，每次授权最长 650 毫秒。挂断、切换路由或断线时沿用原有恢复机制。返回控制端口的通话仍需 RTCP 回执，微信通话不使用此模式。
+
+`/feedback` 的 `sr` 是估算采样率。上述兼容模式允许它与协商值偏差不超过 ±0.1%，`sr` 和 `sampleRate` 至少存在一个，二者同时出现时分别校验。若反馈包含 `audioFormat`，还必须与当前通话的协商格式一致。此容差仅用于通话反馈，不适用于 SETUP。
 
 已有的降档记录仍在原通话授权和恢复窗口内按所记录的设备恢复。Android 跳过当前设备的定向写入时，可在窗口内读回并重试。已由用户调整的音量保留原样。
 
@@ -148,13 +156,19 @@ BMW ID8.5 保留实际音频路径判断。独立导航输出就绪后声明路�
 
 排查音乐无声时先区分自绘 `CARUI-AUDIO` 的媒体电平与 `CARUI-NAV-AUDIO` 的导航电平，再核对 `NAV-VOLUME` 的恢复时序。手机侧主动降音的目标增益为 0.25。媒体输入本身全零或车机未恢复音量时，需要分别排查采集路由或车机回执。
 
-独立导航按本轮 `/info` 能力启用。按导航用途匹配 `type=101` 的 `audioOutputFormats`，依次选择 AAC-ELD（bit32）、Opus（bit30）、48 kHz PCM16（bit14）、44.1 kHz PCM16（bit10），均为单声道。PCM16 每包 352 个采样，44.1 kHz 转换跨包保留采样相位。AAC-ELD 使用随 APK 分发的 OxideAV 软件编码器，在降音和 SETUP 前检查实际 AudioSpecificConfig。车机同时声明 Opus 且明确拒绝 AAC-ELD SETUP 时，先确认 type 101 清理，再用新的流 ID 尝试一次 Opus。若 AAC-ELD 编码器在发出 SETUP 前预检失败，也可直接尝试车机声明的 Opus。AAC-ELD 每 10 ms 发送一个 480 采样的原始访问单元，播报最后一个短帧补零，并发出末尾重叠帧后拆流。没有可用的独立编码格式时，将待播导航 PCM 按本轮资源授权退回媒体混音。独立助手/Siri 使用匹配助手用途的 `type=100` 记录。优先使用 `audioOutputFormats` 声明的 24 kHz 单声道 Opus（bit29），仅声明 24 kHz 单声道 PCM16（bit6）时按该格式发送，每包 480 个采样。只有收到对应 PCM 才申请资源并建立独立流。语音经过主音频借用、暂停或关闭、语音流释放、结束资源确认和按原编码及采样率恢复媒体。未声明对应输出格式时沿用媒体混音。SETUP 拒绝时确认清理并恢复媒体后只回退一次。清理未完成则保留有界 PCM 等待，资源归属拒绝不绕过。
+独立导航按本轮 `/info` 能力启用。按导航用途匹配 `type=101` 的 `audioOutputFormats`，依次选择 AAC-ELD（bit32）、Opus（bit30）、48 kHz PCM16（bit14）、44.1 kHz PCM16（bit10），均为单声道。PCM16 每包 352 个采样，44.1 kHz 转换跨包保留采样相位。AAC-ELD 使用随 APK 分发的 OxideAV 软件编码器，在降音和 SETUP 前检查实际 AudioSpecificConfig。编码器预检失败时直接尝试下一个已声明的格式。车机明确拒绝格式时，先确认清理并恢复已申请的降音，再用新流 ID 尝试下一种格式。每种格式最多尝试一次。遇到超时、回执含糊、清理未确认或播报被取消时停止换格式。AAC-ELD 每 10 ms 发送一个 480 采样的原始访问单元，播报最后一个短帧补零，并发出末尾重叠帧后拆流。没有可用的独立编码格式时，将待播导航 PCM 按本轮资源授权退回媒体混音。
+
+助手收到回复 PCM 后才申请资源。优先使用上文的 107 收音与 106 回复组合。106 仅用于助手回复，按自己的 `streamConnectionID` 清理。普通音乐、电话和导航不进入这条流。
+
+走独立 `type=100` 回复时，优先使用车机声明的 24 kHz 单声道 Opus（bit29），也支持 24 kHz 单声道 PCM16（bit6），每包 480 个采样。借用主音频期间暂停原媒体，语音流释放并确认结束资源后按原编码和采样率恢复媒体。未声明对应输出格式时沿用媒体混音。SETUP 拒绝时确认清理并恢复媒体后只回退一次。清理未完成则保留有界 PCM 等待，资源归属拒绝不绕过。
 
 首句 PCM 到达后先发送 type 101 SETUP。确认回包和音频端口有效后，按本轮主音频归属处理增益。手机持有主音频时，直接降低主媒体 PCM 的增益。车机持有主音频时，发送 `duckAudio`。在同一条 type 101 上切换音源也重新判断归属。
 
 通用建流路径在降音命令完整写出后最多等待 100 ms 再发送导航 RTP，此后短暂跟踪原 CSeq。BMW 盒子兼容路径等待降音应答。首句和复用流后续播报遇到明确拒绝时，都在清理后将剩余 PCM 退回混音。已写出但应答超时时沿用当前播报。新会话、流或播报阶段使旧回包失效。
 
-type 101 的 `audioLatencyMs` 按本轮实际协商的 Opus 或 AAC-ELD（48 kHz 单声道）匹配车机的 `audioLatencies.outputLatencyMicros`，换算成毫秒发送。显式零值照常发送，缺少有效声明时发送无线默认的 80 ms。宝马盒子兼容路径沿用其匹配顺序和正值限制。
+type 101 的 `audioLatencyMs` 按本轮实际协商的编码和采样率（包括两档 PCM）匹配车机的 `audioLatencies.outputLatencyMicros`，换算成毫秒发送。显式零值照常发送，缺少有效声明时发送无线默认的 80 ms。宝马盒子兼容路径沿用其匹配顺序和正值限制。
+
+切换格式时，若 SETUP 回执提供了 `sr`、`spf` 或 `ct`，逐项核对本轮格式。导航源重置后丢弃旧来源排队的混音回退数据。正常 STOP 仍允许播完已接收的尾音。
 
 会话 SETUP 当前省略 `enhancedSiri`。普通方向盘语音键、车机的 `requestSiri` 以及按需启用的麦克风和语音回复仍按各自的能力协商。
 
@@ -166,7 +180,8 @@ MGU22 的 `OnSessionUnDuckAudio` 转交车载音频服务异步恢复音量，`o
 |---|---|---|---|
 | 媒体MEDIA | 原media type100/102 | 保留用户选定PCM/AAC；当前PCM不改成AAC | 仍受主音频资源门禁 |
 | 共享识别期间的 CarWith VR 回复 | 复用已确认的双向 type100 / speechRecognition | 沿用 16 或 24 kHz 单声道 Opus 或 PCM16，每 20 ms 发送 320 或 480 个采样 | 保持 Recognizing，使用原连接 ID，不再借用主音频 |
-| 独立助手 VR 回复 | type100 / speechRecognition，audioFormat bit29 或 bit6 | 24 kHz 单声道 Opus 或 PCM16，20 ms，每包 480 采样 | Speaking 及临时 mainAudio 借用，结束后重新 SETUP 原媒体 |
+| 独立助手 VR 回复 | type106 / speechRecognition，audioFormat bit30 | 48 kHz 单声道 Opus，20 ms，每包 960 采样 | Speaking，保留原媒体流 |
+| 兼容助手 VR 回复 | type100 / speechRecognition，audioFormat bit29 或 bit6 | 24 kHz 单声道 Opus 或 PCM16，20 ms，每包 480 采样 | Speaking 及临时 mainAudio 借用，结束后重新 SETUP 原媒体 |
 | 导航TTS | type101 / default，audioFormat bit32、30、14 或 10 | 单声道，48 kHz AAC-ELD 每包 480 帧，48 kHz Opus 每包 960 帧，48 或 44.1 kHz PCM16 每包 352 帧 | 按主音频归属选择手机或车机降音 |
 
 复用 type 101 时，手机侧降音跟随当前播报的 PCM 和尾帧，新播报接续时继续维持增益。只在车机侧有待恢复的降音时发送 `unduckAudio`。通话占用主音频时暂停车机增益写入，通话结束后按会话和音频归属恢复。SETUP 已写出但音频端口不可用时，先清理可能分配的流，再回退混音。写出首字节前复核会话、播报代次、媒体输出权、通话状态及原导航授权。

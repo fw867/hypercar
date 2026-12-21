@@ -267,6 +267,85 @@ class UpdateCenterTest {
         }
     }
 
+    @Test fun manualCheckCannotConsumeTheNextStartupOrResetItsCooldown() {
+        val checks = UpdateChecks()
+        val newer = UpdateUiState.Available(info)
+        assertTrue(checks.begin(startup = false))
+        assertFalse(checks.finish(newer, null))
+        assertEquals(newer, checks.state.value)
+        assertNull(checks.pending.value)
+        assertTrue(checks.begin(startup = true))
+        assertFalse(checks.finish(newer, null))
+        assertEquals(info, checks.pending.value)
+    }
+
+    @Test fun manualAndForegroundChecksShareOneRequestInEitherOrder() {
+        for (startupFirst in listOf(true, false)) {
+            val checks = UpdateChecks()
+            assertTrue(checks.begin(startupFirst))
+            assertFalse(checks.begin(!startupFirst))
+            assertFalse(checks.finish(UpdateUiState.Available(info), null))
+            assertFalse(checks.begin(startup = true))
+            assertFalse(checks.take(info.copy(tag = "v0.1.0.689")))
+            assertTrue(checks.take(info))
+            assertFalse(checks.take(info))
+            assertTrue(checks.begin(startup = true))
+            assertTrue(checks.finish(UpdateUiState.Available(info), tag))
+            assertNull(checks.pending.value)
+        }
+    }
+
+    @Test fun pendingReminderSurvivesBackgroundAndCanBeRediscoveredAfterProcessLoss() {
+        val checks = UpdateChecks()
+        assertTrue(checks.begin(true))
+        assertFalse(checks.finish(UpdateUiState.Available(info), null))
+        assertFalse(checks.begin(true))
+        assertEquals(info, checks.pending.value)
+        val restarted = UpdateChecks()
+        assertTrue(restarted.begin(true))
+        assertFalse(restarted.finish(UpdateUiState.Available(info), null))
+        assertTrue(restarted.take(info))
+    }
+
+    @Test fun manualRefreshOnlyUpdatesAnUndeliveredReminder() {
+        val checks = UpdateChecks()
+        val newer = info.copy(tag = "v0.1.0.691", version = "0.1.0.691")
+        assertTrue(checks.begin(true))
+        assertFalse(checks.finish(UpdateUiState.Available(info), null))
+        assertTrue(checks.begin(false))
+        assertFalse(checks.finish(UpdateUiState.Failed("offline"), null))
+        assertEquals(info, checks.pending.value)
+        assertTrue(checks.begin(false))
+        assertFalse(checks.finish(UpdateUiState.Available(newer), null))
+        assertFalse(checks.take(info))
+        assertEquals(newer, checks.pending.value)
+        assertTrue(checks.begin(false))
+        assertFalse(checks.finish(UpdateUiState.UpToDate(info.version), null))
+        assertNull(checks.pending.value)
+        assertTrue(checks.begin(true))
+        assertFalse(checks.finish(UpdateUiState.Available(info), null))
+        assertTrue(checks.begin(false))
+        assertTrue(checks.take(info))
+        assertFalse(checks.finish(UpdateUiState.Available(newer), tag))
+        assertNull(checks.pending.value)
+    }
+
+    @Test fun disabledOrFailedCheckDoesNotSuppressTheNextForegroundCheck() {
+        val checks = UpdateChecks()
+        assertTrue(checks.begin(true))
+        checks.disableStartup()
+        assertFalse(checks.finish(UpdateUiState.Available(info), null))
+        assertNull(checks.pending.value)
+        assertTrue(checks.begin(true))
+        assertFalse(checks.finish(UpdateUiState.Failed("offline"), null))
+        assertTrue(checks.begin(true))
+        assertTrue(checks.finish(UpdateUiState.UpToDate(info.version), null))
+        assertTrue(checks.begin(true))
+        assertFalse(checks.finish(UpdateUiState.Available(info), null))
+        checks.disableStartup()
+        assertFalse(checks.take(info))
+    }
+
     @Test fun startupRespectsSwitchIntervalAndClockRollback() {
         assertFalse(UpdateCenter.due(false, 0, 1))
         assertTrue(UpdateCenter.due(true, 0, 1))

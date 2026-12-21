@@ -666,8 +666,9 @@ class Iap2LinkEngine(
         onWritten: (() -> Unit)? = null,
     ): Boolean = enqueueControl(bytes, nowMillis, awaitAck, hudMessageId, onSequenceAssigned, mfi = null, onWritten = onWritten)
 
-    internal fun sendMfiControl(bytes: ByteArray, nowMillis: Long, awaitAck: Boolean, result: Boolean = false): Boolean =
-        enqueueControl(bytes, nowMillis, awaitAck, 0, null, if (result) MfiControl.SUCCESS else MfiControl.OTHER)
+    internal fun sendMfiControl(bytes: ByteArray, nowMillis: Long, awaitAck: Boolean, result: Boolean = false,
+                                onWritten: (() -> Unit)? = null): Boolean =
+        enqueueControl(bytes, nowMillis, awaitAck, 0, null, if (result) MfiControl.SUCCESS else MfiControl.OTHER, onWritten)
 
     internal fun sendMfiFailure(bytes: ByteArray, nowMillis: Long, onWritten: () -> Unit): Boolean =
         enqueueControl(bytes, nowMillis, false, 0, null, MfiControl.FAILURE, onWritten)
@@ -1598,7 +1599,7 @@ class Iap2LinkEngine(
             packet.writeTicket = ++nextWriteTicket
             val deadline = if (firstAttempt && cancellable) packet.bulk?.firstWriteDeadline ?: 0 else 0
             socketWrites += SocketWrite(output.size(), packet.writeTicket, cancellable, hudFirst, deadline, rfcommControlFirst)
-            if (firstAttempt && (packet.onWritten != null || packet.onWrittenAt != null)) {
+            if (firstAttempt && packet.mfi != MfiControl.SUCCESS && (packet.onWritten != null || packet.onWrittenAt != null)) {
                 writeCallbacks[packet.writeTicket] = { writtenAt ->
                     packet.onWritten?.invoke()
                     packet.onWrittenAt?.invoke(writtenAt)
@@ -1626,7 +1627,8 @@ class Iap2LinkEngine(
         }
         writePacket(packet.payload, packet.sequence, CONTROL_ACKNOWLEDGEMENT, packet.sessionId ?: controlSessionId(),
             recordOutput = !(rfcommHudWriteFeedback && hudFirst || rfcommControlFirst))
-        if (firstAttempt && !socketWriteFeedback && !needsCompletion && packet.mfi != MfiControl.FAILURE)
+        // Without socket tickets, MFi results complete via MfiResultFrame after the RFCOMM write.
+        if (firstAttempt && !socketWriteFeedback && !needsCompletion && packet.mfi?.resultId == null)
             packet.onWritten?.invoke()
     }
 

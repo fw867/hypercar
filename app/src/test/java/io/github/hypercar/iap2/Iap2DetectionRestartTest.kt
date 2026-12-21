@@ -330,6 +330,38 @@ class Iap2DetectionRestartTest {
         assertTrue(lines[1].contains("RFCOMM write_failed id=0xaa05 seq=101 retry=0 "))
     }
 
+    @Test fun audiDiscoveryNeedsTheVerifiedLinksActualSuccessWrite() {
+        val key = java.security.KeyPairGenerator.getInstance("EC").generateKeyPair().public
+        for (mode in listOf("ok", "reset", "failed", "other")) {
+            val link = normal(window = 1)
+            val transport = RfcommTransport(java.io.Closeable {})
+            if (mode != "other") transport.audiMib3Attempt = 42
+            val source = transport.endpointSource
+            source.confirmMfi(key)
+            link.sendControl(Iap2Csm.encode(0xaa02), 3)
+            val sequence = link.takeOutput()[5].toInt() and 255
+            assertTrue(transport.sendMfiControl(link, Iap2Csm.encode(0xaa05), 4, true, result = true) {
+                assertEquals(0, transport.writeOutput(link) { fail("window is full") })
+                null
+            })
+            link.feed(packet(0x40, 40, sequence), 5)
+            assertFalse(source.authenticatedAudiLink(42))
+            if (mode == "reset") {
+                transport.restartEndpointSource()
+                transport.endpointSource.confirmMfi(key)
+            }
+            if (mode == "failed") {
+                assertThrows(java.io.IOException::class.java) {
+                    transport.writeOutput(link) { throw java.io.IOException("failed") }
+                }
+            } else transport.writeOutput(link) { assertFalse(source.authenticatedAudiLink(42)) }
+            assertEquals(mode == "ok", transport.endpointSource.authenticatedAudiLink(42))
+            assertFalse(source.authenticatedAudiLink(43))
+            transport.revokeEndpointPublication()
+            assertFalse(source.authenticatedAudiLink(42))
+        }
+    }
+
     @Test fun mfiFailureWaitsForAWindowSlotAndOnlyCompletesAfterSocketWrite() {
         val link = normal(window = 1)
         val transport = RfcommTransport(java.io.Closeable {})

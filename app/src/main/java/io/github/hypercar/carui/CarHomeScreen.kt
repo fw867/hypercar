@@ -1593,6 +1593,10 @@ private fun ProjectedMediaPanel(
     var updatedTexture by remember { mutableStateOf<android.graphics.SurfaceTexture?>(null) }
     val readyWindow = if (inMusicCard) projection.readyViewport(updatedTexture, viewport) else viewport
     val settlingWindow = (inMusicCard || projection.stabilizeExpandedWindow) && readyWindow == null
+    DisposableEffect(projection, readyWindow, interactive, error) {
+        val release = projection.bindVideoKeys(readyWindow, interactive && error == null)
+        onDispose { release() }
+    }
     Box(modifier.background(Color.Black), contentAlignment = Alignment.Center) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),

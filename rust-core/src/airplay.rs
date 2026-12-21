@@ -645,7 +645,7 @@ async fn negotiate_connection(
     ));
 
     // 按会话 SETUP 后的 /info 选择显示 UUID、坐标空间和屏幕保活格式。
-    let ccnc = p.ccnc_startup() && !desktop && shared_secret.is_some();
+    let ccnc = p.ccnc_session(desktop, shared_secret.is_some());
     let keep_alive_stats = main_screen_keep_alive_stats(ccnc, p.keep_alive_stats, &info);
     let display = if p.id9_screen_bootstrap { select_id9_display(&info) } else { select_display(&info) };
     crate::display_layout::log_displays(&info, display, if session_info.fresh { "session" } else { "fallback" }, emit_log);
@@ -766,8 +766,9 @@ async fn negotiate_connection(
     let (ev_r, ev_w) = event_stream.into_split();
     let mut initial_modes = if ccnc {
         channel.enable_ccnc_keep_alive_diagnostics();
-        emit_log(&format!("HYUNDAI-CCNC: RTSP#{} type=110 keepAlive opcode=2 body=0B receiver_stats={:?} forced_stats={} experiment=401",
-            channel.trace_id(), info.get("keepAliveSendStatsAsBody").and_then(Value::as_bool), p.keep_alive_stats));
+        emit_log(&format!("HYUNDAI-CCNC: RTSP#{} type=110 keepAlive opcode=2 body=0B first_delay_ms={} period_ms={} receiver_stats={:?} forced_stats={} experiment=401",
+            channel.trace_id(), crate::screen::CCNC_FIRST_KEEPALIVE_MS, crate::screen::KEEPALIVE_INTERVAL_MS,
+            info.get("keepAliveSendStatsAsBody").and_then(Value::as_bool), p.keep_alive_stats));
         crate::modes::Modes::ccnc_initial(&info, p.enable_audio)
     } else if let Some(initial) = id9_modes {
         initial
@@ -952,7 +953,7 @@ async fn negotiate_connection(
     let screen_session=Arc::new(ScreenSession {
         startup_claim,
         control:channel.clone(), shutdown, wifi_iap_id, factory:factory.clone(), params:p.clone(), shared:shared_secret,
-        software_receiver:p.desktop_receiver || !use_box_bootstrap(true, &info),
+        software_receiver:desktop,
         uuid:main_screen_id.clone(),
         hevc_allowed, keep_stats:keep_alive_stats, display:(disp_w,disp_h), owned:screen_owned.clone(),
         commands:screen_ready, transport_failures:tokio::sync::watch::channel(None).0,
@@ -6418,7 +6419,7 @@ pub(crate) fn effective_desktop(p: &AirplayParams, info: &Value) -> bool {
     p.desktop_receiver || !use_box_bootstrap(true, info)
 }
 
-// #401: change only the type 110 keep-alive format for the ccNC experiment.
+// #401: retain the empty opcode 2 body during the first-delay experiment.
 fn main_screen_keep_alive_stats(ccnc: bool, forced: bool, info: &Value) -> bool {
     !ccnc && (forced || info.get("keepAliveSendStatsAsBody").and_then(Value::as_bool).unwrap_or(false))
 }
@@ -6442,6 +6443,10 @@ impl AirplayParams {
         // The motorcycle profile shares ID8.5's protocol ID but skips Bluetooth handoff.
         self.head_unit_profile == "bmw_id85" && !self.skip_bluetooth_handoff
             && !self.desktop_receiver && self.independent_navigation_audio
+    }
+
+    pub(crate) fn ccnc_session(&self, desktop: bool, encrypted: bool) -> bool {
+        self.ccnc_startup() && !desktop && encrypted
     }
 
     pub(crate) fn ccnc_startup(&self) -> bool {
@@ -6632,6 +6637,9 @@ mod capability_audio_selection_tests {
         p.id9_screen_bootstrap = false;
         for profile in ["hyundai_ccnc", "hyundai", "bmw_id85", "bmw_id9", "wireless_carplay_box", "lincoln_generic", ""] {
             p.head_unit_profile = profile.into();
+            assert_eq!(p.ccnc_session(false, true), profile == "hyundai_ccnc", "{profile}");
+            assert!(!p.ccnc_session(true, true));
+            assert!(!p.ccnc_session(false, false));
             for declared in [None, Some(false), Some(true)] {
                 let info = Value::dict(declared.into_iter()
                     .map(|v| ("keepAliveSendStatsAsBody", Value::Bool(v))).collect());
@@ -7073,18 +7081,50 @@ fn build_audio_setup_request(conn_id: i64, latency_ms: i64, codec: AudioCodec, s
     bplist::encode(&Value::dict(vec![("streams",Value::array(vec![Value::dict(stream)]))]))
 }
 
-/// Type 103 has a TCP data port. Its optional control port is separate from the RTSP anchor.
-fn buffered_endpoints(stream: &Value, connection_id: i64) -> Result<(u16, u32), String> {
+// A receiver may omit echoes. An explicit conflict cannot be used to open
+// a sender with the proposed key, packet size or clock.
+fn validate_media_echo(stream: &Value, connection_id: i64, codec: AudioCodec) -> Result<(), String> {
     for (field, expected) in [("status", 0), ("streamConnectionID", connection_id),
-        ("audioFormat", 1 << 23), ("sr", 48000), ("spf", 1024), ("ct", 4)] {
+        ("audioFormat", codec.format()), ("sr", i64::from(codec.rate())),
+        ("spf", codec.spf()), ("ct", codec.compression_type())] {
         if stream.get(field).is_some_and(|v| v.as_int() != Some(expected)) {
             return Err(format!("unexpected {field}"));
         }
     }
-    if stream.get("audioType").is_some_and(|v| v.as_str() != Some("media"))
-        || stream.get("input").is_some_and(|v| v.as_bool() != Some(false))
-        || !uses_classic_buffered_packets(stream) {
-        return Err("unsupported output direction, media type or packet format".into());
+    if stream.get("audioType").is_some_and(|v| v.as_str() != Some("media")) {
+        return Err("unexpected audioType".into());
+    }
+    if stream.get("input").is_some_and(|v| v.as_bool() != Some(false)) {
+        return Err("unexpected input".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn media_setup_echo_allows_omissions_but_rejects_conflicting_fields() {
+    use AudioCodec::*;
+    for codec in [Pcm, Pcm441, Aac, Aac441, BufferedAac] {
+        let check = |row: Value| validate_media_echo(&row, 42, codec);
+        assert!(check(Value::dict(vec![])).is_ok());
+        let offer = bplist::parse(&build_audio_setup_for_codec(42, 100, codec)).unwrap();
+        assert!(check(offer.get("streams").unwrap().as_array().unwrap()[0].clone()).is_ok());
+        for (key, wrong) in [
+            ("status", Value::int(1)), ("streamConnectionID", Value::int(43)),
+            ("streamConnectionID", Value::real(42.0)), ("audioFormat", Value::int(1 << 6)),
+            ("sr", Value::int(24000)), ("spf", Value::int(480)), ("ct", Value::int(32)),
+            ("audioType", Value::str("telephony")), ("input", Value::bool(true)),
+            ("input", Value::int(0)),
+        ] {
+            assert!(check(Value::dict(vec![(key, wrong)])).is_err(), "{codec:?} {key}");
+        }
+    }
+}
+
+/// Type 103 has a TCP data port. Its optional control port is separate from the RTSP anchor.
+fn buffered_endpoints(stream: &Value, connection_id: i64) -> Result<(u16, u32), String> {
+    validate_media_echo(stream, connection_id, AudioCodec::BufferedAac)?;
+    if !uses_classic_buffered_packets(stream) {
+        return Err("unsupported buffered packet format".into());
     }
     let data = stream.get("dataPort").and_then(valid_port).ok_or("invalid TCP dataPort")?;
     if stream.get("controlPort").is_some_and(|v| valid_port(v).is_none()) {
@@ -7524,17 +7564,8 @@ pub(crate) async fn negotiate_realtime_audio(
             Ok(stream) => stream,
             Err(error) => { emit_log(&format!("AUDIO: {error}")); return None; }
         };
-        if stream.get("status").is_some_and(|status| status.as_int() != Some(0)) {
-            emit_log(&format!("AUDIO: type{} SETUP stream rejected status={:?}", codec.stream_type(), stream.get("status")));
-            return None;
-        }
-        if stream.get("audioFormat").is_some_and(|v| v.as_int()!=Some(codec.format()))
-            || stream.get("sr").is_some_and(|v| v.as_int()!=Some(i64::from(codec.rate()))) {
-            emit_log(&format!("AUDIO: receiver SETUP format/rate differs from {codec:?}; release stream and try next declared format"));
-            return None;
-        }
-        if (replacing || pcm) && stream.get("streamConnectionID").is_some_and(|id| id.as_int() != Some(conn_id)) {
-            emit_log(&format!("AUDIO: SETUP returned a different streamConnectionID offered={conn_id} reported={reported:?}"));
+        if let Err(error) = validate_media_echo(stream, conn_id, codec) {
+            emit_log(&format!("AUDIO: type{} {codec:?} SETUP {error} offered={conn_id} reported={reported:?} replacing={replacing}", codec.stream_type()));
             return None;
         }
         let data_port = port_of(stream.get("dataPort"));

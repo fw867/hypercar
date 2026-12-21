@@ -397,6 +397,8 @@
     <string name="phone_open_baidu_carlife">"Open Baidu CarLife+ (standalone)"</string>
     <string name="phone_carlife_wireless_instructions">"Open wireless CarLife+ in the phone’s vehicle connectivity app, start connecting, and leave the page open. HyperCar will connect automatically."</string>
     <string name="phone_carwith_scaling_hint">"%1$s scales to fit the head unit screen, stretching as needed. The source supports up to 2560×2560 without manual configuration."</string>
+    <string name="phone_short_video_keys">Short video controls</string>
+    <string name="phone_short_video_keys_hint">Use previous and next for short videos only when a supported app is in the foreground on the projected display. Requires Shizuku to be running and authorized. Use only while parked.</string>
     <string name="phone_projection_force_fill">Force full screen</string>
     <string name="phone_projection_force_fill_hint">Leave off if the screen already fills automatically. Use only for unwanted borders. May stretch the image and increase power use. Applies to Car+, CarWith and CarLife+ on the next connection.</string>
     <string name="phone_projection_fill_insufficient">Based on the last display settings, the phone may lack hardware decoding or encoding support. Forcing full screen may cause stuttering or put audio and video out of sync. We recommend leaving it off.</string>

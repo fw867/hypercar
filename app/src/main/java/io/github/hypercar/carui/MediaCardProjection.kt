@@ -83,6 +83,17 @@ internal class MediaCardProjection(
         val request: Request, val surface: Surface, val displayId: Int, val viewport: WindowViewport,
     )
 
+    fun bindVideoKeys(viewport: WindowViewport?, interactive: Boolean): () -> Unit {
+        if (!shortVideo) return {}
+        val target = display
+        val view = attachment
+        return ShortVideoKeys.attach(VideoPanel(packageName, target?.id ?: -1, target?.owner) {
+            interactive && target != null && target.id > 0 && display === target &&
+                view != null && view.displayId == target.id && attachment === view &&
+                isCurrent(view.request) && viewport === view.viewport && windowViewport.value === viewport
+        })
+    }
+
     fun bindView() = views.bind()
 
     fun preparePaneHandoff() {

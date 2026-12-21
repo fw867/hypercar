@@ -245,6 +245,48 @@ internal object ShellCarWithMap {
         return selected.second
     }
 
+    // Check the virtual display identity independently of foreground window checks.
+    fun videoDisplayCheck(screen: VideoDisplay): () -> Boolean {
+        val (api, service) = manager()
+        val method = api.getMethod("getDisplayInfo", Int::class.javaPrimitiveType)
+        return check@{
+            val info = method.invoke(service, screen.id) ?: return@check false
+            fun field(name: String) = info.javaClass.getField(name).get(info)?.toString()
+            field("type") == "5" && field("uniqueId") == screen.identity && field("name") == screen.name &&
+                field("state")?.toIntOrNull() != android.view.Display.STATE_OFF &&
+                field("ownerUid")?.toIntOrNull() == screen.uid && field("ownerPackageName").orEmpty() == screen.owner &&
+                field("logicalWidth")?.toIntOrNull() == screen.width && field("logicalHeight")?.toIntOrNull() == screen.height
+        }
+    }
+
+    fun videoFocus(context: Context, host: String, panelId: Int, panelPackage: String): VideoFocus {
+        val (api, service) = manager()
+        val screens = if (host.isEmpty()) {
+            // The service also checks the actual VirtualDisplay instance in its media-card registry.
+            val info = api.getMethod("getDisplayInfo", Int::class.javaPrimitiveType).invoke(service, panelId)
+                ?: return VideoFocus.Blocked
+            fun field(name: String) = info.javaClass.getField(name).get(info)?.toString()
+            if (field("type") != "5" || field("name") != SpikeShell.MEDIA_CARD_DISPLAY_NAME) return VideoFocus.Blocked
+            listOf(VideoDisplay(panelId, field("uniqueId") ?: return VideoFocus.Blocked,
+                field("logicalWidth")!!.toInt(), field("logicalHeight")!!.toInt(),
+                field("ownerPackageName").orEmpty(), field("ownerUid")!!.toInt(), SpikeShell.MEDIA_CARD_DISPLAY_NAME))
+        } else {
+            if (CarWithSourceProvider.values().none { it.packageName == host }) return VideoFocus.Blocked
+            candidates(api, service, host).filter { source ->
+                if (source.ownerPackage == host) {
+                    (host != CarWithSourceProvider.Xiaomi.packageName || source.xiaomiParent) &&
+                        dedicatedOwner(context, source)
+                } else source.ownerUid == 1000 && source.ownerPackage in setOf("", "android")
+            }.map { VideoDisplay(it.id, it.uniqueId, it.width, it.height, it.ownerPackage, it.ownerUid, it.name) }
+        }
+        if (screens.isEmpty()) return VideoFocus.Blocked
+        return shortVideoFocus(host, panelPackage, screens,
+            ShellInstrumentMap.windowDump("displays") ?: return VideoFocus.Blocked,
+            ShellInstrumentMap.windowDump("windows") ?: return VideoFocus.Blocked) { pkg ->
+            runCatching { context.packageManager.getApplicationInfo(pkg, 0).uid }.getOrNull()
+        }
+    }
+
     fun observe(context: Context, owner: String): Array<String>? {
         val (api, service) = manager()
         val carPlus = owner == CarWithSourceProvider.Oppo.packageName

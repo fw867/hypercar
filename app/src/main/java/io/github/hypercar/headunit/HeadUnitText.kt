@@ -157,6 +157,10 @@ private val catalogStrings: Map<String, Int> by lazy {
             GM_CADILLAC.listing.brandName to R.string.profile_cadillac_brand_name,
             GM_CADILLAC.notes to R.string.profile_gm_cadillac_notes,
             GM_CADILLAC.pairingHint!! to R.string.profile_gm_cadillac_hint,
+            // The previous downloaded catalog still has the original T113 wording.
+            "NFCK 后装" to R.string.profile_lantonda_t113_model,
+            "T113 / NFCK" to R.string.profile_lantonda_platform_name,
+            "通过蓝牙获取热点凭据后等待车机邀请。支持 ColorOS Car+ 画面源。" to R.string.profile_lantonda_t113_notes,
             LANTONDA_T113.label to R.string.profile_lantonda_t113_label,
             LANTONDA_T113.model to R.string.profile_lantonda_t113_model,
             LANTONDA_T113.listing.brandName to R.string.profile_lantonda_brand_name,

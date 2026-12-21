@@ -16,13 +16,41 @@ internal object CarMediaKeys {
 
     fun playbackKey(usage: Int) = isToggle(usage) || usage == 0xB0 || usage == 0xB9 || usage == 0xB1 || usage == PAUSE_NO_TOGGLE
 
-    data class Receipt(val generation: Long, val selection: Long, val timeMs: Long, val engine: Long) {
+    data class Receipt(val generation: Long, val selection: Long, val timeMs: Long, val engine: Long,
+                       val video: ShortVideoKeys.Request? = null) {
         fun acceptsOwner(owner: Long) = engine == 0L || engine == owner
         fun matches(session: Long, revision: Long) = generation == session && selection == revision
     }
 
     // HID already filters held buttons per transport. Only merge copies arriving
     // on another transport, never a second press on the same one.
+    class SkipEdges<T> {
+        private class Press<T>(val usage: Int, val receipt: Receipt, val target: T, source: String) {
+            val sources = mutableSetOf(source)
+        }
+        private val pending = ArrayDeque<Press<T>>()
+
+        // A1 A2 B1 B2 are two presses. Match each mirror to the oldest compatible
+        // press missing that source, without extending the window for later copies.
+        fun duplicate(usage: Int, receipt: Receipt, source: String, target: T,
+                      sameTarget: (T, T) -> Boolean = { a, b -> a == b }): Boolean {
+            pending.removeAll { receipt.timeMs - it.receipt.timeMs > 60L }
+            for (press in pending) {
+                val previous = press.receipt
+                if (press.usage == usage && previous.engine == receipt.engine &&
+                    previous.matches(receipt.generation, receipt.selection) &&
+                    receipt.timeMs - previous.timeMs in -60L..60L && source !in press.sources &&
+                    sameTarget(press.target, target)) {
+                    press.sources.add(source)
+                    return true
+                }
+            }
+            if (pending.size == 8) pending.removeFirst()
+            pending.addLast(Press(usage, receipt.copy(video = null), target, source))
+            return false
+        }
+    }
+
     class ToggleEdges {
         private var first: Receipt? = null
         private var owner = 0L
