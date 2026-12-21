@@ -94,6 +94,7 @@
     <string name="car_amap">高德地图</string>
     <string name="car_amap_auto">高德车机版</string>
     <string name="car_baidu_maps">百度地图</string>
+    <string name="car_music_card_mode">音乐卡内容</string>
     <string name="car_google_maps">Google 地图</string>
     <string name="car_answer">接听</string>
     <string name="car_end_call">挂断</string>

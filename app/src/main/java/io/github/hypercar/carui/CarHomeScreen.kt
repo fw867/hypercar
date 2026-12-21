@@ -196,16 +196,6 @@ private fun CarHomeContent(
         selectProjection(null)
         if (limits.blockMapApp) CarReceiverUi.showDestination(CarUiDestination.MAPS) else MapController.requestEnter()
     }
-    androidx.activity.compose.BackHandler {
-        when {
-            destination != null -> CarReceiverUi.showDestination(null)
-            settings -> settings = false
-            about -> about = false
-            apps -> apps = false
-            projectedApp != null && !projectionInMusicCard -> returnHome()
-            projectedApp != null -> closeMusicCard()
-        }
-    }
     val locales = carStringResources().configuration.locales
     val weChat = remember(context, apps, locales) { ProjectionApps.weChat(context) }
         ?.takeIf { limits.allowsProjection(it.packageName, dialer) }
@@ -228,6 +218,59 @@ private fun CarHomeContent(
     val musicLabel = music.appLabel.ifBlank { displayedApp?.label ?: carString(R.string.car_music) }
     val musicIcon = displayedApp?.icon ?: remember(context, displayedPackage) {
         MusicApps.iconFor(context, displayedPackage)
+    }
+    // 音乐卡内容模式：信息卡 or 投屏指定 App（可在设置里选原生音乐卡 / 投屏应用）。
+    var musicInfoForced by remember(receiver.session) { mutableStateOf(false) }
+    val musicProjectionTarget = remember(
+        CarUiSettings.musicCardMode, CarUiSettings.musicCardProjectionPackage,
+        displayedPackage, CarUiSettings.defaultMusicPackage, musicApps, videoApps, customApps,
+    ) {
+        if (CarUiSettings.musicCardMode != MusicCardMode.PROJECTION) null
+        else {
+            val fixed = CarUiSettings.musicCardProjectionPackage.takeIf { it.isNotBlank() }
+            val target = fixed ?: displayedPackage.ifBlank { CarUiSettings.defaultMusicPackage }
+            if (target.isBlank()) null
+            else (musicApps + videoApps + customApps).firstOrNull { it.packageName == target }
+                ?: MusicApps.Entry(target, target, MusicApps.iconFor(context, target))
+        }
+    }
+    val autoProjection = remember(
+        context, musicProjectionTarget?.packageName, musicInfoForced, dialer, receiver.session,
+    ) {
+        musicProjectionTarget?.takeIf { !musicInfoForced }?.let {
+            MediaCardProjection(context, it.packageName, dialer, receiverSession = receiver.session)
+        }
+    }
+    DisposableEffect(autoProjection) { onDispose { autoProjection?.dispose() } }
+    // 重新进入/修改音乐卡设置后，允许自动投屏再次生效；按返回键临时切回信息卡的状态不应一直锁死。
+    LaunchedEffect(settings, CarUiSettings.musicCardMode, CarUiSettings.musicCardProjectionPackage,
+        CarUiSettings.defaultMusicPackage) {
+        if (!settings) musicInfoForced = false
+    }
+    val cardProjection = projection ?: autoProjection
+    val cardProjectedApp = projectedApp ?: musicProjectionTarget?.takeIf { projection == null && !musicInfoForced }
+    val cardProjectionInMusic = projectionInMusicCard || (projection == null && autoProjection != null)
+    val cardProjectionInteractive = cardProjection?.allowsInteraction(limits) == true && !limits.musicLists
+    LaunchedEffect(CarUiSettings.musicCardMode, CarUiSettings.musicCardProjectionPackage,
+        musicProjectionTarget?.packageName, musicInfoForced, limits.enabled, limits.elements) {
+        io.github.hypercar.session.HyperCarRepo.log(
+            "CARUI: musicCard mode=${CarUiSettings.musicCardMode} target=${musicProjectionTarget?.packageName}" +
+                " fixed=${CarUiSettings.musicCardProjectionPackage} forced=$musicInfoForced" +
+                " limits=${limits.elements} interactive=$cardProjectionInteractive")
+    }
+    androidx.activity.compose.BackHandler {
+        when {
+            destination != null -> CarReceiverUi.showDestination(null)
+            settings -> settings = false
+            about -> about = false
+            apps -> apps = false
+            projectedApp != null && !projectionInMusicCard -> returnHome()
+            projectedApp != null -> closeMusicCard()
+            projection == null && autoProjection != null && !musicInfoForced -> {
+                musicInfoForced = true
+                autoProjection?.dismissMusicCard()
+            }
+        }
     }
     var musicPicker by remember(receiver.session) { mutableStateOf(destination == CarUiDestination.MUSIC) }
     fun expandMusicCard() {
@@ -540,10 +583,21 @@ private fun CarHomeContent(
                             MusicCard(music, musicCardApps, displayedPackage, musicLabel, musicIcon,
                                 modifier, musicPicker, ::openMusicPicker,
                                 onClosePicker = { musicPicker = false }, limits = limits, lightPhase = lightPhase,
-                                projectedApp = projectedApp.takeIf { projectionInMusicCard && projectionInteractive },
-                                projection = projection.takeIf { projectionInMusicCard && projectionInteractive },
-                                onCloseProjection = ::closeMusicCard,
-                                onExpandProjection = ::expandMusicCard,
+                                projectedApp = cardProjectedApp.takeIf { cardProjectionInMusic && cardProjectionInteractive },
+                                projection = cardProjection.takeIf { cardProjectionInMusic && cardProjectionInteractive },
+                                autoProjected = projection == null && autoProjection != null &&
+                                    cardProjectionInMusic && cardProjectionInteractive,
+                                onCloseProjection = {
+                                    if (projection == null) {
+                                        musicInfoForced = true
+                                        autoProjection?.dismissMusicCard()
+                                    } else closeMusicCard()
+                                },
+                                onExpandProjection = {
+                                    if (projection == null) {
+                                        musicProjectionTarget?.let { selectProjection(it, inMusicCard = true) }
+                                    } else expandMusicCard()
+                                },
                                 onOpenApp = displayedApp?.takeIf { !limits.blockMusicApp }?.let { app ->
                                     { if (ownsMusicCard()) openMediaApp(app, inMusicCard = true) }
                                 },
@@ -967,6 +1021,7 @@ private fun MusicCard(
     lightPhase: FloatState,
     projectedApp: MusicApps.Entry? = null,
     projection: MediaCardProjection? = null,
+    autoProjected: Boolean = false,
     onCloseProjection: () -> Unit = {},
     onExpandProjection: () -> Unit = {},
     onOpenApp: (() -> Unit)? = null,
@@ -992,6 +1047,15 @@ private fun MusicCard(
     }
     Box(frame) {
       if (projectedApp != null && projection != null) {
+        if (autoProjected) {
+            // 自动投屏（音乐卡=投屏应用）：卡片内容就是 App 本身，不再画顶部黑色标题/状态栏。
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                key(projection, constraints.maxWidth, constraints.maxHeight) {
+                    ProjectedMediaPanel(projection, Modifier.fillMaxSize(), interactive = !picker,
+                        showClose = false, inMusicCard = true, onClose = onCloseProjection)
+                }
+            }
+        } else {
         Column(Modifier.fillMaxSize().background(Color.Black)) {
             Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
                 Row(
@@ -1024,6 +1088,7 @@ private fun MusicCard(
                         showClose = false, inMusicCard = true, onClose = onCloseProjection)
                 }
             }
+        }
         }
       } else {
         // Players can update a mutable bitmap in place. Rebind both the sharp

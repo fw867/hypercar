@@ -7,6 +7,12 @@ import androidx.compose.runtime.setValue
 
 enum class CarThemeMode { AUTO, LIGHT, DARK }
 
+/** 音乐卡内容：信息卡（媒体会话）还是投屏某个 App 的原生界面。 */
+enum class MusicCardMode(val label: String) {
+    INFO("信息卡"),
+    PROJECTION("投屏应用"),
+}
+
 /**
  * 车机 UI 自己的偏好（与手机 App 的 SettingsStore 分开，避免车机设置污染手机侧）。
  */
@@ -31,6 +37,12 @@ object CarUiSettings {
         private set
     var wallpaper: CarWallpaper by mutableStateOf(CarWallpaper.GUANGYING)
         private set
+    /** 音乐卡内容：信息卡 or 投屏指定 App。 */
+    var musicCardMode: MusicCardMode by mutableStateOf(MusicCardMode.PROJECTION)
+        private set
+    /** 投屏模式下指定的包名；空 = 跟随当前/默认音乐 App。 */
+    var musicCardProjectionPackage: String by mutableStateOf("")
+        private set
     fun init(context: Context) {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -48,6 +60,10 @@ object CarUiSettings {
         }.getOrDefault(CarThemeMode.AUTO)
         drivingMode = CarDrivingMode.fromPreference(p.getString("driving_mode", null))
         wallpaper = CarWallpapers.fromId(p.getString("wallpaper", CarWallpaper.GUANGYING.id))
+        musicCardMode = runCatching {
+            MusicCardMode.valueOf(p.getString("music_card_mode", MusicCardMode.PROJECTION.name)!!)
+        }.getOrDefault(MusicCardMode.PROJECTION)
+        musicCardProjectionPackage = p.getString("music_card_projection_package", "").orEmpty()
     }
 
     internal var homeMusicRatio by mutableStateOf<Float?>(null)
@@ -114,4 +130,17 @@ object CarUiSettings {
         drivingMode = mode
         prefs?.edit()?.putString("driving_mode", mode.name)?.apply()
     }
+
+    /** 音乐卡内容：信息卡 or 投屏指定 App。 */
+    fun updateMusicCardMode(mode: MusicCardMode) {
+        musicCardMode = mode
+        prefs?.edit()?.putString("music_card_mode", mode.name)?.apply()
+    }
+
+    /** 投屏模式下指定要投的 App；空串 = 跟随当前/默认音乐 App。 */
+    fun updateMusicCardProjectionPackage(packageName: String) {
+        musicCardProjectionPackage = packageName
+        prefs?.edit()?.putString("music_card_projection_package", packageName)?.apply()
+    }
+
 }

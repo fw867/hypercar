@@ -94,6 +94,7 @@
     <string name="car_amap">AMap</string>
     <string name="car_amap_auto">AMap Auto</string>
     <string name="car_baidu_maps">Baidu Maps</string>
+    <string name="car_music_card_mode">Music card</string>
     <string name="car_google_maps">Google Maps</string>
     <string name="car_answer">Answer</string>
     <string name="car_end_call">End call</string>

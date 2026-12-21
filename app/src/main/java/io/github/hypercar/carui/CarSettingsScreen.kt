@@ -1,4 +1,4 @@
-﻿@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
+@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
 package io.github.hypercar.carui
 
 import androidx.compose.foundation.Image
@@ -103,6 +103,10 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
             }
         }
 
+        Spacer(Modifier.height(14.dp))
+        SettingsGroup(carString(R.string.car_music_card_mode)) {
+            MusicCardModePicker(textColor = CarInk, mutedColor = CarMuted, accentColor = CarAccent)
+        }
         Spacer(Modifier.height(14.dp))
         SettingsGroup(carString(R.string.car_music)) {
             if (musicListsAllowed) MusicDefaultRow(
