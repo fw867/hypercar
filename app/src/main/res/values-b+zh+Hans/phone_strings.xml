@@ -268,7 +268,7 @@
     <string name="phone_choose_a_setting">"选择要调整的功能"</string>
     <string name="phone_car_settings_summary">"车机型号、目标设备与上车自动连接"</string>
     <string name="phone_display_settings_summary">"画面来源、音频格式与显示参数"</string>
-    <string name="phone_selected_apps_count">"仅对自绘车机 UI 生效 · 已选 %1$s 个"</string>
+    <string name="phone_selected_apps_count">"已选 %1$s 个 · 在车机「更多应用」中打开"</string>
     <string name="phone_appearance_settings_summary">"跟随系统、液态玻璃浅色与深色"</string>
     <string name="phone_permission_settings_summary">"系统权限、后台运行与 Shizuku 授权"</string>
     <string name="phone_advanced_settings_summary">"启动时检查更新、手动蓝牙地址与配对重置"</string>
@@ -501,9 +501,7 @@
     <string name="phone_no_developer_options">暂无开发者选项</string>
     <string name="phone_car_ringtone">车机来电铃声</string>
     <string name="phone_car_ringtone_hint">支持的车机会在手机静音或振动时照常播放固定来电铃声。自绘界面开启通知访问后也支持微信来电。下次连接生效。</string>
-    <string name="phone_voice_assistant">语音助手（自绘界面）</string>
-    <string name="phone_voice_assistant_summary">车机麦收音、云端语音识别与大模型</string>
-    <string name="phone_voice_mode_title">助手模式</string>
+    <string name="phone_voice_mode_title">语音助手</string>
     <string name="phone_voice_mode_hint">仅对自绘界面生效。手机麦克风与唤醒小德使用手机麦克风，云端大模型优先使用车机麦克风（不支持时自动回退手机麦），并经车机低延迟语音通道播报。下次连接生效。</string>
     <string name="phone_voice_mic_missing_hint">尚未授予麦克风权限。使用手机麦识别或车机麦回退时必须开启，建议现在授权。</string>
     <string name="phone_voice_grant_microphone">授予麦克风权限</string>
@@ -534,5 +532,6 @@
     <string name="phone_voice_testing">测试中…</string>
     <string name="phone_car_map_pending">默认导航将在下次连接时生效，当前导航保持不变。</string>
     <string name="phone_car_ui">车机界面</string>
-    <string name="phone_car_ui_summary">默认导航/音乐、音乐卡</string>
+    <string name="phone_car_ui_summary">默认应用、音乐卡、自定义投屏应用和语音助手</string>
+    <string name="phone_default_apps">默认应用</string>
 </resources>

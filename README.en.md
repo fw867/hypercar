@@ -28,7 +28,7 @@ HyperCar home screen (v0.1.0.699) · Map replaced for privacy · [More screensho
 - **Maps and navigation** support Amap, Baidu Maps, and Google Maps. Choose an installed app under **Settings → Navigation → Default map** on the head unit. The card and full-screen views share the same map task. Compatible vehicles can also show [cluster maps or HUD directions](#cluster-maps-and-hud).
 - **Music controls** include play, pause, track changes, favorites where supported, and autoplay on connection. When the head unit subscribes to iAP2 media updates and requests progress, HyperCar updates playback progress every second during playback.
 - **Synced lyrics** require notification access. Tap the center of the album art to view them. Tap again to return to track details. The card shows up to five lines and highlights the current one. Support varies by track and version of QQ Music, NetEase Cloud Music, Kugou Music, and Qishui Music. Opening lyrics in Qishui Music loads its official share page and may use mobile data. [Music card details](docs/CARUI-REDESIGN.md)
-- **Music card projection** lets you continue using an app when you return Home. Select apps under **Settings → Projection apps** on the phone. Open an app from **More apps** on the head unit to start playback. Use the expand button in the card header to return to the larger window. Closing a projected music player restores the music card and lets playback continue.
+- **Music card projection** lets you continue using an app when you return Home. Select apps under **Settings → Car UI → Projection apps** on the phone. Open an app from **More apps** on the head unit to start playback. Use the expand button in the card header to return to the larger window. Closing a projected music player restores the music card and lets playback continue.
 - **Audio and calls** support automatic selection, PCM, or preferred AAC, with an optional separate navigation channel. Compatible receivers can play a built-in ringtone and use the vehicle’s speakers and microphone for calls. [Calls and voice](#calls-and-voice)
 - **Auto-connect and diagnostics** include target selection, enhanced discovery, standby notifications, and reconnection. Pause or resume standby listening from the ongoing notification. Connecting manually also resumes listening. Diagnostics show connection stages and streaming parameters and can export logs.
 
@@ -125,8 +125,7 @@ Test Wi-Fi Direct, phone preview touch, vehicle Bluetooth audio, and projection 
 | --- | --- |
 | **My head unit** | Auto-connect, head unit profile, and target device. Browser projection and Yadea are available in the profile picker. |
 | **Display and sound** | Projection source, instrument cluster map, display settings, audio format, calls, ringtone, and screen resource management. |
-| **Voice assistant (HyperCar UI)** | Appears when the HyperCar interface is selected. Choose Phone mic, Wake XiaoDe with Amap installed, or Cloud AI. |
-| **Projection apps** | Apps available through **More apps** in the HyperCar interface. |
+| **Car UI** | Appears only when the HyperCar interface is selected. Set the default map and music apps, music card content, projection apps, and voice assistant. Voice options include Phone mic, Wake XiaoDe with Amap installed, and Cloud AI. |
 | **Appearance** | App language and Liquid Glass Light, Dark, or system theme. Choose the head unit theme separately. |
 | **Permissions and background** | System permissions, notification access, background operation, and Shizuku authorization. |
 | **Advanced settings** | Startup update checks, manual Bluetooth address, and clearing pairing identities. |

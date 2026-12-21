@@ -268,7 +268,7 @@
     <string name="phone_choose_a_setting">"Choose a setting"</string>
     <string name="phone_car_settings_summary">"Head unit profile, target device, and automatic connection"</string>
     <string name="phone_display_settings_summary">"Projection source, audio format, and display settings"</string>
-    <string name="phone_selected_apps_count">"HyperCar interface only · Selected apps: %1$s"</string>
+    <string name="phone_selected_apps_count">"%1$s selected · Open from More apps on the head unit"</string>
     <string name="phone_appearance_settings_summary">"Follow system or choose Liquid Glass Light or Dark"</string>
     <string name="phone_permission_settings_summary">"System permissions, background operation, and Shizuku access"</string>
     <string name="phone_advanced_settings_summary">"Startup updates, manual Bluetooth address and pairing reset"</string>
@@ -501,9 +501,7 @@
     <string name="phone_no_developer_options">No developer options available</string>
     <string name="phone_car_ringtone">Car ringtone</string>
     <string name="phone_car_ringtone_hint">Play a built-in ringtone on supported receivers, even when the phone is silent or vibrating. The HyperCar UI also supports incoming WeChat calls with notification access. Applies at the next connection.</string>
-    <string name="phone_voice_assistant">Voice assistant (HyperCar UI)</string>
-    <string name="phone_voice_assistant_summary">Car mic, cloud speech recognition &amp; AI</string>
-    <string name="phone_voice_mode_title">Assistant mode</string>
+    <string name="phone_voice_mode_title">Voice assistant</string>
     <string name="phone_voice_mode_hint">Applies only to the self-rendered HyperCar UI. Phone mic and Wake XiaoDe use the phone microphone; Cloud AI prefers the car microphone (with automatic phone mic fallback) and speaks back through the car audio channel. Takes effect on the next connection.</string>
     <string name="phone_voice_mic_missing_hint">Microphone permission is not granted yet. Required for phone mic recognition and car-mic fallback.</string>
     <string name="phone_voice_grant_microphone">Grant Microphone Permission</string>
@@ -534,5 +532,6 @@
     <string name="phone_voice_testing">Testing…</string>
     <string name="phone_car_map_pending">The new default map will apply on the next connection. Your current navigation stays active.</string>
     <string name="phone_car_ui">Car UI</string>
-    <string name="phone_car_ui_summary">Default map and music, music card</string>
+    <string name="phone_car_ui_summary">Default apps, music card, projection apps, voice assistant</string>
+    <string name="phone_default_apps">Default apps</string>
 </resources>
