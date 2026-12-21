@@ -530,4 +530,5 @@
     <string name="phone_voice_asr_model_name">识别模型</string>
     <string name="phone_voice_test_connection">测试连接</string>
     <string name="phone_voice_testing">测试中…</string>
+    <string name="phone_fake_screen_off">假熄屏</string>
 </resources>

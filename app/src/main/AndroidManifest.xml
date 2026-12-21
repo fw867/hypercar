@@ -166,6 +166,15 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|locale|layoutDirection"
             android:theme="@style/Theme.HyperCar" />
 
+        <!-- 假熄屏：手机侧首页入口打开的假锁屏界面（不再用悬浮球）。 -->
+        <activity
+            android:name=".carui.FakeLockActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:screenOrientation="fullUser"
+            android:theme="@style/Theme.HyperCar"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode" />
+
         <!-- P1：音乐卡片的数据源。需要用户在系统设置里授予「通知使用权」。 -->
         <service
             android:name=".iap2.Iap2InCallService"
@@ -236,4 +245,3 @@
         </receiver>
     </application>
 </manifest>
-

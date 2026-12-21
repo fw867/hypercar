@@ -179,6 +179,7 @@ fun HomeScreen(
                         onOpenShizuku = onOpenShizukuSettings,
                         degradedHint = degradedChipHint(snapshot, startup),
                     )
+                    FakeScreenOffEntry()
                     Spacer(modifier = Modifier.height(LocalFloatingNavBarClearance.current))
                 }
                 Column(
@@ -229,6 +230,7 @@ fun HomeScreen(
                     onOpenShizuku = onOpenShizukuSettings,
                     degradedHint = degradedChipHint(snapshot, startup),
                 )
+                FakeScreenOffEntry()
                 if (startup.manualReady) Checklist()
                 if (snapshot.link is io.github.hypercar.core.LinkState.Connected) {
                     ConnectionStageCard(snapshot.pipeline.takeIf { it.active }
@@ -240,6 +242,18 @@ fun HomeScreen(
             }
         }
     }
+}
+
+/**
+ * 手机侧首页的「假熄屏」入口：点一下立即进入假熄屏界面（不再用悬浮球）。
+ * 界面里可解锁退出（置后台也会自动退出并还原系统限制）。
+ */
+@Composable
+private fun FakeScreenOffEntry() {
+    val context = LocalContext.current
+    CapsuleButton(stringResource(R.string.phone_fake_screen_off), onClick = {
+        runCatching { context.startActivity(io.github.hypercar.carui.FakeLockActivity.intent(context)) }
+    }, modifier = Modifier.fillMaxWidth(), filled = false)
 }
 
 @Composable
