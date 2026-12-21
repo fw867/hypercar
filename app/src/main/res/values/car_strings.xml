@@ -25,7 +25,8 @@
     <string name="car_distance_remaining">%1$s left</string>
     <string name="car_duration_hours_minutes">%1$d h %2$d min</string>
     <string name="car_duration_minutes">%1$d min</string>
-    <string name="car_resize_cards">Drag to resize cards. Double-tap to reset.</string>
+    <string name="car_home_divider">Home screen · Card divider</string>
+    <string name="car_resize_cards">Drag the divider to resize the cards. Double-tap to swap them without resizing. Press and hold to restore their default positions and sizes.</string>
     <string name="car_switch_music_source">Switch music source</string>
     <string name="car_open_in_music_card">Open in music card</string>
     <string name="car_expand_projected_app">Expand projected app</string>

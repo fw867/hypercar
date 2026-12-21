@@ -35,7 +35,10 @@ object CarUiSettings {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs = p
-        homeMusicRatio = p.getFloat("home_music_ratio", Float.NaN).takeIf { it.isFinite() }
+        homeCards = HomeCardLayout(
+            musicRatio = p.getFloat("home_music_ratio", Float.NaN).takeIf { it.isFinite() },
+            swapped = p.getBoolean("home_cards_swapped", false),
+        )
         defaultMap = MapApps.fromId(p.getString("default_map", MapProvider.AMAP.id))
         defaultMusicPackage = p.getString("default_music", "").orEmpty()
         autoPlayOnConnect = p.getBoolean("auto_play", false)
@@ -50,13 +53,16 @@ object CarUiSettings {
         wallpaper = CarWallpapers.fromId(p.getString("wallpaper", CarWallpaper.GUANGYING.id))
     }
 
-    internal var homeMusicRatio by mutableStateOf<Float?>(null)
+    internal var homeCards by mutableStateOf(HomeCardLayout())
         private set
 
-    internal fun updateHomeMusicRatio(ratio: Float?) {
-        homeMusicRatio = ratio
+    internal fun updateHomeCards(cards: HomeCardLayout) {
+        if (cards == homeCards) return
+        homeCards = cards
         prefs?.edit()?.apply {
+            val ratio = cards.musicRatio
             if (ratio == null) remove("home_music_ratio") else putFloat("home_music_ratio", ratio)
+            if (cards.swapped) putBoolean("home_cards_swapped", true) else remove("home_cards_swapped")
         }?.apply()
     }
 

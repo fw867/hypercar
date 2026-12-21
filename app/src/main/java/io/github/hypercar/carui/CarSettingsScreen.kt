@@ -70,6 +70,11 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
         }
 
         Spacer(Modifier.height(14.dp))
+        SettingsGroup(carString(R.string.car_home_divider)) {
+            Text(carString(R.string.car_resize_cards), color = CarInk, fontSize = 16.sp)
+        }
+
+        Spacer(Modifier.height(14.dp))
         SettingsGroup(carString(R.string.car_navigation)) {
             Text(carString(R.string.car_default_map), color = CarInk, fontSize = 16.sp)
             Spacer(Modifier.height(8.dp))

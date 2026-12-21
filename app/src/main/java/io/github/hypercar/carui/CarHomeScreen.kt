@@ -105,7 +105,9 @@ fun CarHomeScreen(overlays: @Composable BoxScope.() -> Unit = {}) {
         val drivingArrangement = CarUiSettings.drivingMode.arrangement(layout)
         val base = LocalDensity.current
         val scale = minOf(maxWidth.value / 1280f, maxHeight.value / 480f).coerceIn(0.75f, 2.0f)
-        LaunchedEffect(drivingArrangement) { CarUiCaster.cancelHomeLayoutTouches() }
+        LaunchedEffect(drivingArrangement, CarUiSettings.homeCards.swapped) {
+            CarUiCaster.cancelHomeLayoutTouches()
+        }
         CarGlassTheme(background) { wallpaper ->
             CompositionLocalProvider(LocalDensity provides Density(base.density * scale, base.fontScale)) {
                 CarHomeContent(safe, background, drivingArrangement, wallpaper)

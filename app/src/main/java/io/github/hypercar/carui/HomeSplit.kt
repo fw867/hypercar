@@ -2,6 +2,13 @@ package io.github.hypercar.carui
 
 import kotlin.math.roundToInt
 
+// Keep the saved width attached to music, and the order relative to the driving side.
+internal data class HomeCardLayout(val musicRatio: Float? = null, val swapped: Boolean = false) {
+    fun mapOnRight(defaultRight: Boolean) = defaultRight xor swapped
+    fun swap() = copy(swapped = !swapped)
+    fun reset() = HomeCardLayout()
+}
+
 /** Widths in pixels. [available] excludes the dock, outer margins and divider. */
 internal class HomeSplit(val available: Int, private val safeWidth: Int, density: Float) {
     // Leave room for playback controls and map guidance. Relax on very narrow receivers.

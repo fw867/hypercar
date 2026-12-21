@@ -7,6 +7,41 @@ import org.junit.Test
 class HomeSplitTest {
     private val split = HomeSplit(1000, 1200, 1f)
 
+    @Test fun doubleTapMirrorsBothPanesWithoutResizingOrChangingDriverSide() {
+        for (right in listOf(false, true)) {
+            for (ratio in listOf(null, .18f, .46f, .5f, .7f)) {
+                val original = HomeCardLayout(ratio)
+                val swapped = original.swap()
+                val before = split.layout(split.musicWidth(ratio), null, right, 20, 48)
+                val after = split.layout(split.musicWidth(swapped.musicRatio), null, swapped.mapOnRight(right), 20, 48)
+                assertEquals(!right, swapped.mapOnRight(right))
+                assertEquals(before.map.committed, after.map.committed)
+                assertEquals(before.music.committed, after.music.committed)
+                assertEquals(1020, before.map.x + after.map.x + after.map.committed)
+                assertEquals(1020, before.music.x + after.music.x + after.music.committed)
+                assertEquals(original, swapped.swap())
+            }
+        }
+    }
+
+    @Test fun dragAfterSwapFollowsTheFingerAndLongPressRestoresBothDefaults() {
+        for (right in listOf(false, true)) {
+            val swapped = HomeCardLayout(.35f).swap()
+            val side = swapped.mapOnRight(right)
+            val start = split.musicWidth(swapped.musicRatio)
+            val end = split.drag(start, 60f, side)
+            val resized = swapped.copy(musicRatio = end.toFloat() / split.available)
+            assertEquals(side, resized.mapOnRight(right))
+            val before = split.layout(start, null, side, 20, 48)
+            val after = split.layout(split.musicWidth(resized.musicRatio), null, side, 20, 48)
+            assertEquals(before.gripX + 60, after.gripX)
+            val reset = resized.reset()
+            assertEquals(right, reset.mapOnRight(right))
+            assertNull(reset.musicRatio)
+            assertEquals(split.musicWidth(null), split.musicWidth(reset.musicRatio))
+        }
+    }
+
     @Test fun lateTextureCleanupAndQueuedResizeCannotRetireResetOutput() {
         val instrument = InstrumentMapSource()
         val cards = MapCardTargets<Any>(instrument)

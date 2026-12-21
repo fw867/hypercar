@@ -24,7 +24,7 @@ import io.github.hypercar.R
 internal fun HomeSplitRow(
     modifier: Modifier,
     safeWidth: Int,
-    mapOnRight: Boolean,
+    defaultMapOnRight: Boolean,
     map: @Composable (Modifier, Boolean) -> Unit,
     music: @Composable (Modifier) -> Unit,
 ) {
@@ -34,7 +34,9 @@ internal fun HomeSplitRow(
         val available = (constraints.maxWidth - gap).coerceAtLeast(0)
         if (available < 2) return@BoxWithConstraints
         val split = remember(available, safeWidth, density) { HomeSplit(available, safeWidth, density.density) }
-        val saved = split.musicWidth(CarUiSettings.homeMusicRatio)
+        val cards = CarUiSettings.homeCards
+        val mapOnRight = cards.mapOnRight(defaultMapOnRight)
+        val saved = split.musicWidth(cards.musicRatio)
         var dragWidth by remember(split, mapOnRight, saved) { mutableStateOf<Int?>(null) }
         val layout = split.layout(saved, dragWidth, mapOnRight, gap, with(density) { 48.dp.roundToPx() })
 
@@ -63,7 +65,10 @@ internal fun HomeSplitRow(
             .size(with(density) { layout.gripWidth.toDp() }, 112.dp)
             .semantics { contentDescription = description }
             .pointerInput(split, mapOnRight, saved) {
-                detectTapGestures(onDoubleTap = { CarUiSettings.updateHomeMusicRatio(null) })
+                detectTapGestures(
+                    onDoubleTap = { CarUiSettings.updateHomeCards(CarUiSettings.homeCards.swap()) },
+                    onLongPress = { CarUiSettings.updateHomeCards(CarUiSettings.homeCards.reset()) },
+                )
             }
             .pointerInput(split, mapOnRight, saved) {
                 var dx = 0f
@@ -72,7 +77,9 @@ internal fun HomeSplitRow(
                     onDragCancel = { dragWidth = null },
                     onDragEnd = {
                         dragWidth?.takeIf { it != saved }?.let {
-                            CarUiSettings.updateHomeMusicRatio(it.toFloat() / available)
+                            CarUiSettings.updateHomeCards(
+                                CarUiSettings.homeCards.copy(musicRatio = it.toFloat() / available),
+                            )
                         }
                         dragWidth = null
                     },
