@@ -26,7 +26,7 @@ internal object ProjectionApps {
         packages.filter { pkg ->
             pkg.isNotBlank() && pkg != ownPackage && pkg != "com.miui.carlink" &&
                 pkg != WECHAT_PACKAGE && pkg != activeMap?.packageName &&
-                MapProvider.entries.none { it.usesCarInterface && it.packageName == pkg } &&
+                MapProvider.entries.none { (it.usesCarInterface || it == MapProvider.AMAP_AUTO) && it.packageName == pkg } &&
                 !MusicApps.isKnownPlayer(pkg) && !ShortVideoApps.isSupported(pkg)
         }.distinct()
 

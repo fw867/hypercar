@@ -92,7 +92,14 @@
     <string name="car_wallpaper_starry_sands">流沙星影</string>
     <string name="car_wallpaper_default">默认</string>
     <string name="car_amap">高德地图</string>
+    <string name="car_amap_auto_hint">高德车机版仅投屏。需要仪表地图和 HUD 导航时，请选择手机版高德。</string>
+    <string name="car_amap_auto">高德车机版</string>
     <string name="car_baidu_maps">百度地图</string>
+    <string name="car_music_card_mode">音乐卡内容</string>
+    <string name="car_music_info">原生信息卡</string>
+    <string name="car_music_project">投屏应用</string>
+    <string name="car_music_follow">跟随当前音乐</string>
+    <string name="car_music_project_hint">可固定投屏一个应用，或跟随当前播放器。应用不可用时显示原生信息卡。</string>
     <string name="car_google_maps">Google 地图</string>
     <string name="car_answer">接听</string>
     <string name="car_end_call">挂断</string>

@@ -532,4 +532,7 @@
     <string name="phone_voice_asr_model_name">识别模型</string>
     <string name="phone_voice_test_connection">测试连接</string>
     <string name="phone_voice_testing">测试中…</string>
+    <string name="phone_car_map_pending">默认导航将在下次连接时生效，当前导航保持不变。</string>
+    <string name="phone_car_ui">车机界面</string>
+    <string name="phone_car_ui_summary">默认导航/音乐、音乐卡</string>
 </resources>

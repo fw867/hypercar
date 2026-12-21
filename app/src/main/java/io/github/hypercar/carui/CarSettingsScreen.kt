@@ -1,4 +1,4 @@
-﻿@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
+@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
 package io.github.hypercar.carui
 
 import androidx.compose.foundation.Image
@@ -90,6 +90,9 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
                     else -> carString(R.string.car_switch_map_hint)
                 }, color = CarMuted, fontSize = 12.sp,
             )
+            if (selectedMap == MapProvider.AMAP_AUTO) {
+                Text(carString(R.string.car_amap_auto_hint), color = CarMuted, fontSize = 12.sp)
+            }
             if (selectedMap?.usesCarInterface == true) {
                 Spacer(Modifier.height(8.dp))
                 HorizontalDivider(color = CarMuted.copy(alpha = .18f))
@@ -103,6 +106,10 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
             }
         }
 
+        Spacer(Modifier.height(14.dp))
+        if (musicListsAllowed) SettingsGroup(carString(R.string.car_music_card_mode)) {
+            MusicCardModePicker(mutedColor = CarMuted)
+        }
         Spacer(Modifier.height(14.dp))
         SettingsGroup(carString(R.string.car_music)) {
             if (musicListsAllowed) MusicDefaultRow(
@@ -120,7 +127,6 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
                             .clip(RoundedCornerShape(12.dp))
                             .clickable {
                                 CarUiSettings.updateDefaultMusicPackage(app.packageName)
-                                MusicBridge.setDefaultPackage(app.packageName)
                                 musicPicker = false
                             }
                             .padding(horizontal = 12.dp, vertical = 10.dp),

@@ -333,15 +333,21 @@ object MapPreview {
 
     /** Called under the projection lifecycle lock, before creating the new home display. */
     internal suspend fun prepareProjection(ticket: Long, trace: MainScreenFirstFrame?) = lock.withLock {
+        CarUiSettings.applySavedMap()
+        // A retained phone task may still be guiding after an Auto launch failed.
+        MapApps.resetLaunchSession(activeProvider?.takeIf { displayId > 0 })
         parkedMapCheck?.cancel()
         clearCardRetry()
         clearMapOutputs()
         val provider = appContext?.let { MapApps.selected(it) }
-        if (activeProvider != null && activeProvider != provider) releaseMapTask()
+        if (activeProvider != null && activeProvider != provider) {
+            releaseMapTask(terminateProvider = !(activeProvider == MapProvider.AMAP && provider == MapProvider.AMAP_AUTO))
+        }
         val result = SpikeShell.prepareProjection(provider?.let(::displayName).orEmpty())
         check(result.startsWith("OK")) { result }
         val prepared = ProjectionDisplay.fromShell(ticket, result)
         val retainedId = prepared.id
+        if (retainedId <= 0) MapApps.resetLaunchSession()
         if (retainedId != displayId || provider == MapProvider.AMAP &&
             prepared.dpi != null && mapDisplay.dpi != null && prepared.dpi != mapDisplay.dpi) {
             presentation = null
@@ -676,7 +682,7 @@ object MapPreview {
     }
 
     private fun resumeMapCommand(provider: MapProvider, id: Int, layout: MapPresentation, native: Boolean): String =
-        if (native) provider.carLaunchCommand(id, layout, initial = false)
+        if (native || provider == MapProvider.AMAP_AUTO) provider.carLaunchCommand(id, layout, initial = false)
         else "am start --activity-single-top -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p ${provider.packageName} --display $id"
 
     private fun resumeAmapTask(id: Int, layout: MapPresentation, current: () -> Boolean): Boolean {
@@ -814,6 +820,7 @@ object MapPreview {
     }
 
     suspend fun release() = lock.withLock {
+        MapApps.resetLaunchSession()
         parkedMapCheck?.cancel()
         stopped = true
         fullscreen = false
@@ -827,15 +834,21 @@ object MapPreview {
         clearMapOutputs()
         val beganAt = SystemClock.uptimeMillis()
         val context = appContext ?: throw CarUiTextError(CarUiText(R.string.car_map_uninitialized), null)
-        val provider = MapApps.selected(context) ?: throw CarUiTextError(CarUiText(R.string.car_map_install), context)
+        val session = MapApps.launchSession
+        val preferred = CarUiSettings.defaultMap
+        val provider = session.resolve(preferred, MapApps.installed(context))
+            ?: throw CarUiTextError(CarUiText(R.string.car_map_install), context)
         val canvas = CarUiCaster.plan
         val mapDpi = provider.projectionDensityDpi(canvas.densityDpi, canvas.height, mapDisplay.dpi)
         checkMap(recoveringProvider == null || recoveringProvider == provider && activeProvider == provider) { CarUiText(R.string.car_map_source_changed) }
-        if (activeProvider != null && activeProvider != provider) releaseMapTask()
+        if (activeProvider != null && activeProvider != provider) {
+            releaseMapTask(terminateProvider = !(activeProvider == MapProvider.AMAP && provider == MapProvider.AMAP_AUTO))
+        }
         activeProvider = provider
         val card = target?.takeIf { nextPresentation == MapPresentation.CARD && it === visibleTarget }
         val probe = card?.let { armCardFrame(it, beganAt, deferred = false) }
         fun publishOutput(reused: Boolean) {
+            session.onBound(preferred, provider)
             val surfaceRebind = if (reused && card != null && mapDisplay === retainedForCardRebind) {
                 MapCardSurfaceRebind(attachedAtMs = SystemClock.uptimeMillis(), routeStartedAtMs = beganAt)
             } else null
@@ -894,7 +907,8 @@ object MapPreview {
         checkMap(displayId > 0, result) { CarUiText(R.string.car_map_create_failed) }
         displayAlwaysUnlocked = SpikeShell.usedAlwaysUnlockedDisplayFlag(result)
         val id = displayId
-        fun current() = displayId == id && activeProvider == provider && canStart?.invoke() != false
+        fun current() = displayId == id && activeProvider == provider &&
+            session === MapApps.launchSession && canStart?.invoke() != false
         val launch = if (provider == MapProvider.AMAP) {
             val entry = when {
                 recoveringProvider == null -> AmapEntry.CAR_SPLASH
@@ -905,11 +919,36 @@ object MapPreview {
         } else {
             val command = if (recoveringProvider == null) provider.carLaunchCommand(id, nextPresentation, true)
                 else resumeMapCommand(provider, id, nextPresentation, carMode)
-            val result = ShizukuTools.exec(command, if (recoveringProvider == null) 12_000 else 3_000, ::current)
-            if (result.ok && !result.err.contains("Error") && !result.out.contains("Error")) "OK"
-            else "ERR ${result.err.ifBlank { result.out }}"
+            try {
+                val result = ShizukuTools.exec(command, if (recoveringProvider == null) 12_000 else 3_000, ::current)
+                when {
+                    !result.ok || result.err.contains("Error") || result.out.contains("Error") ->
+                        "ERR ${result.err.ifBlank { result.out }}"
+                    provider == MapProvider.AMAP_AUTO && !confirmAutoDisplay(id, ::current) ->
+                        "ERR Auto task not found on display=$id"
+                    else -> "OK"
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException || provider != MapProvider.AMAP_AUTO) throw e
+                "ERR Auto launch ${e.javaClass.simpleName}"
+            }
         }
         val started = launch.startsWith("OK")
+        if (!started && provider == MapProvider.AMAP_AUTO) {
+            releaseMapTask(terminateProvider = false)
+            val installed = MapApps.installed(context)
+            checkMap(session === MapApps.launchSession && canStart?.invoke() != false) {
+                CarUiText(R.string.car_map_recovery_cancelled)
+            }
+            checkMap(session.fallbackToPhone(installed), launch) {
+                CarUiText(R.string.car_map_launch_check, CarUiText(provider.labelRes))
+            }
+            HyperCarRepo.log("CARUI-PREVIEW: 高德车机版启动失败，本次投屏回退手机版高德")
+            // A replacement phone display needs the normal UCar entry, even during Auto recovery.
+            return route(output, w, h, nextPresentation, {
+                session === MapApps.launchSession && canStart?.invoke() != false
+            })
+        }
         if (started) {
             carMode = provider.usesCarInterface && (recoveringProvider == null || carMode)
             presentation = nextPresentation
@@ -926,11 +965,13 @@ object MapPreview {
             HyperCarRepo.log("CARUI-PREVIEW: 车联入口不可用，回退手机地图 $launch")
             // Native Ucar activities already support landscape. Compat changes kill the app,
             // so only the portrait-locked phone fallback needs them, once before its launch.
-            if (compatProvider != provider) {
+            val entry = phoneFallbackEntry(preferred)
+            if (entry == AmapEntry.PHONE_SPLASH && compatProvider != provider) {
                 compatProvider = provider
                 HyperCarRepo.log("CARUI-PREVIEW: ${MapCompat.enable(provider.packageName)}")
             }
-            val fallback = SpikeShell.startAmapActivity(id, nextPresentation, AmapEntry.PHONE_SPLASH, ::current)
+            checkMap(current()) { CarUiText(R.string.car_map_recovery_cancelled) }
+            val fallback = SpikeShell.startAmapActivity(id, nextPresentation, entry, ::current)
             checkMap(fallback.startsWith("OK"), fallback) { CarUiText(R.string.car_map_launch_failed, CarUiText(provider.labelRes)) }
             carMode = false
             presentation = nextPresentation
@@ -946,6 +987,17 @@ object MapPreview {
         if (provider.usesCarInterface) HyperCarRepo.log("CARUI-PREVIEW: 自动巡航跟随${context.getString(provider.labelRes)}原生设置")
         if (!resumeRetainedCard) _status.value = null
         return displayId
+    }
+
+    // Single-task launchers can report success while keeping the activity on another display.
+    private suspend fun confirmAutoDisplay(id: Int, current: () -> Boolean): Boolean {
+        repeat(6) { attempt ->
+            if (!current()) return false
+            val tasks = MediaTaskWindow.snapshot { ShizukuTools.exec(it, 2_000, current) } ?: return false
+            if (MapApps.hasAutoTask(tasks, id)) return current()
+            if (attempt < 5) delay(250)
+        }
+        return false
     }
 
     private suspend fun releaseMapTask(terminateProvider: Boolean = true) {

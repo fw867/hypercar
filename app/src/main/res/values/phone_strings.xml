@@ -532,4 +532,7 @@
     <string name="phone_voice_asr_model_name">ASR model</string>
     <string name="phone_voice_test_connection">Test connection</string>
     <string name="phone_voice_testing">Testing…</string>
+    <string name="phone_car_map_pending">The new default map will apply on the next connection. Your current navigation stays active.</string>
+    <string name="phone_car_ui">Car UI</string>
+    <string name="phone_car_ui_summary">Default map and music, music card</string>
 </resources>

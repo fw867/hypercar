@@ -217,6 +217,7 @@ object MapController {
     ): Boolean {
         val appCtx = context.applicationContext
         val provider = MapApps.selected(appCtx) ?: return false
+        if (provider == MapProvider.AMAP_AUTO) return false
         if (stop) {
             if (provider == MapProvider.AMAP) {
                 runCatching {
@@ -348,6 +349,7 @@ object MapController {
                     val label = if (homeOrWork == "home") "home" else "work"
                     "google.navigation:q=${android.net.Uri.encode(label)}"
                 }
+                MapProvider.AMAP_AUTO -> null
             }
         }
         if (destination.isBlank()) return null
@@ -356,6 +358,7 @@ object MapController {
             MapProvider.AMAP -> "androidamap://keywordNavi?sourceApplication=hypercar&keyword=$encoded&style=2"
             MapProvider.BAIDU -> "baidumap://map/navi?query=$encoded&src=hypercar"
             MapProvider.GOOGLE -> "google.navigation:q=$encoded"
+            MapProvider.AMAP_AUTO -> null
         }
     }
 
@@ -528,7 +531,7 @@ object MapController {
                 cleanupFailed("未等到全屏地图的编码首帧")
                 return "继续显示地图卡片"
             }
-            if (provider == MapProvider.AMAP) imeDiagnostics = MapImeDiagnostics(id)
+            if (MapPreview.projectedProvider.value == MapProvider.AMAP) imeDiagnostics = MapImeDiagnostics(id)
             home.setPushing(false)
             home.setSuspended(true)
             CarUiCaster.independentVideoPageChanged()
@@ -540,7 +543,8 @@ object MapController {
             if (c.videoEngineToken != 0L) overlay.refreshFrame()
             report("pushing")
             CarUiCaster.cancelRetiredHomeTouches()
-            return "ok display=$id（保留${ctx.getString(provider.labelRes)}任务）"
+            val displayed = MapPreview.projectedProvider.value ?: provider
+            return "ok display=$id（保留${ctx.getString(displayed.labelRes)}任务）"
         } catch (cancelled: CancellationException) {
             report("cancelled")
             observedOverlay?.stopPerformanceSampling()

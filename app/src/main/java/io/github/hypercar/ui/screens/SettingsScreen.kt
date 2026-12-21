@@ -142,6 +142,7 @@ private enum class SettingsPage(@androidx.annotation.StringRes val title: Int) {
     Permissions(R.string.phone_permissions_and_background),
     Advanced(R.string.phone_advanced_settings),
     Appearance(R.string.phone_appearance),
+    CarUi(R.string.phone_car_ui),
     Developer(R.string.phone_developer_menu);
 
     val parent: SettingsPage get() = when (this) {
@@ -224,6 +225,8 @@ fun SettingsScreen(
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
                             SettingsMenuItem(stringResource(R.string.phone_appearance), stringResource(R.string.phone_appearance_settings_summary)) { open(SettingsPage.Appearance) }
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+                            SettingsMenuItem(stringResource(R.string.phone_car_ui), stringResource(R.string.phone_car_ui_summary)) { open(SettingsPage.CarUi) }
+                            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
                             SettingsMenuItem(stringResource(R.string.phone_permissions_and_background), stringResource(R.string.phone_permission_settings_summary)) { open(SettingsPage.Permissions) }
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
                             SettingsMenuItem(stringResource(R.string.phone_advanced_settings), stringResource(R.string.phone_advanced_settings_summary)) { open(SettingsPage.Advanced) }
@@ -256,6 +259,7 @@ fun SettingsScreen(
                         ShizukuSection()
                     }
                     SettingsPage.Appearance -> AppearanceSection()
+                    SettingsPage.CarUi -> CarUiSection()
                     SettingsPage.Advanced -> {
                         val context = LocalContext.current
                         var autoCheck by remember { mutableStateOf(UpdateCenter.startupEnabled(context)) }

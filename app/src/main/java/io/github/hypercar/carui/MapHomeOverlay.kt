@@ -128,7 +128,7 @@ internal class MapHomeOverlay(
     @Synchronized fun attach(withReset: Boolean) {
         placement = MapButtonPlacement(CarDisplayLayout.contentBounds(width, height), withReset,
             CarUiSettings.mapButtonPosition())
-        if (provider != MapProvider.AMAP) {
+        if (provider.needsNightShade(true)) {
             bridge.setMapNight(provider.needsNightShade(CarReceiverUi.state.value.effectiveMapNight))
             scope.launch {
                 CarReceiverUi.state.collect { bridge.setMapNight(provider.needsNightShade(it.effectiveMapNight)) }

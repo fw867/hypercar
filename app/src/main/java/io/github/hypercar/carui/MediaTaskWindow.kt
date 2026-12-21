@@ -293,6 +293,14 @@ internal object MediaTaskWindow {
                     }) null
                 else "am stack remove $root"
             }
+            // Older stack reports omit topActivity. Only restore such legacy tasks by
+            // their original ID and package. Never move a known foreign top activity.
+            else if (MusicApps.isKnownPlayer(packageName) && tasks.any { task ->
+                    val original = origins[task.id]
+                    original?.packageName != packageName ||
+                        original.topPackageName?.let { it != packageName } == true ||
+                        task.topPackageName?.let { it != packageName } == true
+                }) null
             else if (destination != displayId) "am display move-stack $root $destination"
             else null
         }
@@ -304,6 +312,21 @@ internal object MediaTaskWindow {
                                requireVisible: Boolean = true): Task? =
         tasks.filter { it.involves(packageName) }.singleOrNull()
             ?.takeIf { it.displayId == displayId && (!requireVisible || it.visible) && it.belongsTo(packageName) }
+
+    // move-stack migrates every child. Never borrow a shared stack or an unrelated virtual display.
+    fun reusableMusicTask(tasks: List<Task>, packageName: String, destination: Int, idleDisplay: Int): Task? {
+        val task = tasks.singleOrNull { it.involves(packageName) } ?: return null
+        return task.takeIf {
+            destination > 0 && it.displayId != destination &&
+                (it.displayId == 0 || idleDisplay > 0 && it.displayId == idleDisplay) &&
+                it.rootId > 0 && it.id > 0 && it.belongsTo(packageName) &&
+                tasks.count { sibling -> sibling.rootId == it.rootId } == 1
+        }
+    }
+
+    fun sameMusicTask(before: Task, after: Task?) = after != null &&
+        before.id == after.id && before.rootId == after.rootId && before.displayId == after.displayId &&
+        after.belongsTo(before.packageName)
 
     fun canCloseDisplayTasks(displayId: Int, packageName: String, previous: List<Task>?, current: List<Task>?): Boolean {
         if (displayId <= 0 || previous == null || current == null) return false
@@ -385,7 +408,8 @@ internal object MediaTaskWindow {
             closeProjectedTasks, keepNewTasksOnDisplay, requireVerifiedTopForRemoval = verifyRemovals)
         val commands = commandsFor(current)
         for (command in commands) {
-            if (verifyRemovals && command.startsWith("am stack remove ")) {
+            if (verifyRemovals && command.startsWith("am stack remove ") ||
+                MusicApps.isKnownPlayer(packageName) && command.startsWith("am display move-stack ")) {
                 val observed = readTasks(exec) ?: return false
                 if (command !in commandsFor(observed)) continue
             }

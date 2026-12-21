@@ -184,7 +184,9 @@ internal class MediaCardProjection(
             val lease = handoffs.tryAcquire(packageName)
             if (lease != null) {
                 try {
-                    return open(request, surface, lease, weChatTablet)
+                    return MusicApps.withLaunchLock(packageName) {
+                        isCurrent(request) && open(request, surface, lease, weChatTablet)
+                    }
                 } finally {
                     // Failures before display creation have no owner or cleanup to wait for.
                     if (lease.ownerAlive == null) handoffs.finish(packageName, lease)
@@ -210,7 +212,7 @@ internal class MediaCardProjection(
             if (!weChatTablet && isCurrent(request)) error.value = R.string.car_projection_task_failed
             return false
         }
-        val previousTokens = MusicBridge.projectedTokens(app, packageName)?.toSet()
+        val previousTokens = if (isMusicPlayer) null else MusicBridge.projectedTokens(app, packageName)?.toSet()
         if (!isCurrent(request)) return false
         request.texture.setDefaultBufferSize(viewport.width, viewport.height)
         // Leave Android's task migration enabled if the display owner dies or cleanup cannot run.
@@ -242,7 +244,7 @@ internal class MediaCardProjection(
             fun active() = isCurrent(request) && display === created && created.owner.asBinder().isBinderAlive
             suspend fun launchApp() = SpikeDisplay.amStartLauncherOnDisplay(
                 id, component.flattenToShortString(), window.customFreeform,
-                newFullscreenTask = weChatTablet, canStart = ::active,
+                newFullscreenTask = weChatTablet, retry = !isMusicPlayer, canStart = ::active,
             )
             var windowUsable = true
             suspend fun confirmApp(): Boolean {
@@ -255,8 +257,35 @@ internal class MediaCardProjection(
                 if (confirmed && customApp && !weChatTablet) windowUsable = applyWindowMode(request)
                 return confirmed
             }
-            var result = launchApp()
-            var confirmed = result.ok && confirmApp()
+            val reuse = if (isMusicPlayer) {
+                val idle = MusicBridge.liveIdleDisplay(app)
+                val fresh = MediaTaskWindow.snapshot { ShizukuTools.exec(it, 2_000, ::active) }
+                val before = MediaTaskWindow.reusableMusicTask(previous, packageName, id, idle)
+                val after = fresh?.let { MediaTaskWindow.reusableMusicTask(it, packageName, id, idle) }
+                val coldStart = fresh != null && previous.none { it.involves(packageName) } &&
+                    fresh.none { it.involves(packageName) }
+                if (!active()) return false
+                if (!coldStart && (before == null || !MediaTaskWindow.sameMusicTask(before, after))) {
+                    error.value = R.string.car_projection_task_failed
+                    HyperCarRepo.log("VIDEO-CARD: package=$packageName skip ambiguous or changed player task")
+                    return false
+                }
+                before
+            } else null
+            var result = if (reuse == null) launchApp() else {
+                val moved = runCatching {
+                    ShizukuTools.exec("am display move-stack ${reuse.rootId} $id", 3_000, ::active)
+                }.getOrNull()
+                val ok = moved?.ok == true && !moved.err.contains("Error") && !moved.out.contains("Error")
+                SpikeDisplay.LaunchResult(ok, "reuse task=${reuse.id} display=${reuse.displayId}→$id moved=$ok")
+            }
+            // ActivityManager can accept a move/start even when the shell result is lost.
+            // Confirm the task instead of issuing another launcher intent.
+            var confirmed = (result.ok || isMusicPlayer) && active() && confirmApp()
+            if (confirmed && reuse != null) {
+                val tasks = MediaTaskWindow.snapshot { ShizukuTools.exec(it, 2_000, ::active) }
+                confirmed = tasks?.let { MediaTaskWindow.exclusiveProjectedTask(it, id, packageName) }?.id == reuse.id
+            }
             if (window.customFreeform && result.ok && !(confirmed && windowUsable) &&
                 MediaTaskWindow.canRetryExitedApp(packageName, ::active)
             ) {
@@ -376,7 +405,8 @@ internal class MediaCardProjection(
 
     private fun sessionCurrent() = receiverSession == null || CarReceiverUi.state.value.session == receiverSession
 
-    private fun isCurrent(request: Request) = !closed && desired === request && sessionCurrent()
+    private fun isCurrent(request: Request) = !closed && desired === request && sessionCurrent() &&
+        (!request.inMusicCard || CarReceiverUi.state.value.limits.let { !it.musicLists && allowsInteraction(it) })
 
     private suspend fun outputViewport(
         request: Request, target: SpikeShell.MediaCardDisplay, size: PhoneProjectionSize,
@@ -477,8 +507,8 @@ internal class MediaCardProjection(
         val pkg = packageName
         val closeMusicCard = closeReason == CloseReason.MusicCardDismissed ||
             closeReason == CloseReason.UserDismissed && usedMusicCard
-        // The ordinary music card still controls this player after its projected UI closes.
-        val finishCardTasks = closeMusicCard && !(closeReason == CloseReason.MusicCardDismissed && isMusicPlayer)
+        val policy = MediaReleasePolicy(isMusicPlayer, closeMusicCard)
+        val finishCardTasks = policy.finishCardTasks
         val closeTasks = closeReason == CloseReason.UserDismissed && shortVideo && !closeMusicCard
         val orientation = window.shortVideo?.restoreIgnoreOrientation?.takeUnless { closeTasks || finishCardTasks }
         val moveTasksBeforeReset = window.customFreeform || closeMusicCard
@@ -504,7 +534,7 @@ internal class MediaCardProjection(
                     target.id, pkg, previous, fullscreen, orientation, closeTasks, expectedDestinations,
                     reportWindow = { HyperCarRepo.log("VIDEO-CARD: package=$pkg restored window differs: $it") },
                     moveTasksBeforeReset = moveTasksBeforeReset,
-                    keepNewTasksOnDisplay = closeMusicCard, exec = shell,
+                    keepNewTasksOnDisplay = policy.keepNewTasks, exec = shell,
                 )
             },
             release = {
@@ -543,10 +573,17 @@ internal class MediaCardProjection(
         }
     }
 
-    private companion object {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val handoffs = MediaCardHandoffs()
+    companion object {
+        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val handoffs = MediaCardHandoffs()
+        internal fun ownsPlayer(pkg: String) = handoffs.owns(pkg)
     }
+}
+
+// Closing a view never means stopping a player, even when its first task was created on the card.
+internal class MediaReleasePolicy(player: Boolean, closeMusicCard: Boolean) {
+    val finishCardTasks = closeMusicCard && !player
+    val keepNewTasks = closeMusicCard || player
 }
 
 /** A package's next launch may snapshot tasks once the original display is released or its owner dies. */
@@ -558,10 +595,14 @@ internal class MediaCardHandoffs {
     }
     private val leases = mutableMapOf<String, Lease>()
 
+    @Synchronized fun owns(packageName: String): Boolean {
+        val held = leases[packageName] ?: return false
+        return held.cleaning || held.ownerAlive?.invoke() != false
+    }
+
     @Synchronized fun tryAcquire(packageName: String): Lease? {
-        val held = leases[packageName]
-        if (held != null && (held.cleaning || held.ownerAlive?.invoke() != false)) {
-            held.retireIfHidden?.invoke()
+        if (owns(packageName)) {
+            leases[packageName]?.retireIfHidden?.invoke()
             return null
         }
         return Lease().also { leases[packageName] = it }
