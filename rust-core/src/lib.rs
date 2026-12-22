@@ -23,6 +23,7 @@ mod audio_metrics;
 mod realtime_flush;
 mod audio_pacing;
 mod media_log;
+mod async_logger;
 mod audio_resample;
 mod aac;
 mod opus;
@@ -882,18 +883,16 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeInitLog
 ) {
     *JAVA_VM.write() = Some(env.get_java_vm().expect("JavaVM 获取失败"));
     *TRANSCODER_BRIDGE.write()=env.new_global_ref(bridge).ok();
-    android_logger::init_once(
-        android_logger::Config::default()
-            .with_max_level(log::LevelFilter::Info)
-            .with_tag("HyperCar-Core"),
-    );
+    // logcat 写会阻塞，统一交给 async_logger 的工作线程；实时回路只入队。
+    async_logger::init();
     media_log::init();
     // 崩溃取证：默认 panic hook 写 stderr，Android 应用进程的 stderr 基本看不到。
     // 换成打到 logcat（tag HyperCar-Core）后，App 侧用 Shizuku 跑 `logcat -s HyperCar-Core`
     // 就能把「哪一行 panic 的」抓进导出日志（现场 2026-10-23 20:30 崩得无声无息）。
-    // 这里只用 `log`（liblog），不碰 JNI——panic 钩子里调 JNI 有死锁风险。
+    // 这里只用 liblog，不碰 JNI——panic 钩子里调 JNI 有死锁风险。
+    // 进程马上要没了，不能等队列：直接同步写一行。
     std::panic::set_hook(Box::new(|info| {
-        log::error!("PANIC: {info}");
+        async_logger::write_now(log::Level::Error, &format!("PANIC: {info}"));
     }));
     log::info!("HyperCar Rust 核心层已初始化（协商下沉版）");
 }
