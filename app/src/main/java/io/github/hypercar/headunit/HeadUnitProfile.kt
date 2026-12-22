@@ -56,8 +56,22 @@ data class HeadUnitProfile(
      */
     val dropProfilesBeforeIap2: Boolean = true,
 
+    /**
+     * [dropProfilesBeforeIap2] 生效时是否保留通话链路（HFP），只断媒体/低功耗音频。
+     * 车机在通话链路被掐断时会连带拆掉蓝牙底层连接、把正在进行的 iAP2 通道一起带断；
+     * 保留通话后，通话与方向盘按键由系统原生蓝牙链路处理，CarPlay 只承载画面与媒体声音。
+     */
+    val keepCallAudioProfile: Boolean = false,
+
     /** false = 不做主动 iAP2 出站拨号；音频配置保护由独立字段控制。 */
     val allowOutboundIap2: Boolean = true,
+
+    /**
+     * 被动档案（[allowOutboundIap2] = false）专用：车机蓝牙一连上，就由手机主动敲一次门
+     * （最多 3 次，仍不通就停手，等它下次连上），其余时间只等车机连入、不轮询其它已配对设备。
+     * 拨号前照旧先给「等车机自己连入」的宽限，所以对会主动连入的车机没有副作用。
+     */
+    val dialOnCarBluetoothLink: Boolean = false,
 
     /** 能力识别为 CarPlay 窗口未开放时是否主动结束；当前内置档案均为 false。 */
     val abortWhenCarPlayWindowClosed: Boolean = false,
@@ -115,7 +129,8 @@ data class HeadUnitProfile(
 
     internal fun withCompatibilityCaff(target: String?): HeadUnitProfile =
         if (target == null || !offersCompatibilityCaff) this
-        else copy(allowOutboundIap2 = false, dropProfilesBeforeIap2 = false, compatibilityCaffTarget = target)
+        else copy(allowOutboundIap2 = false, dropProfilesBeforeIap2 = false, dialOnCarBluetoothLink = false,
+            compatibilityCaffTarget = target)
 
     /** A waiting listener only depends on the selected profile's connection settings. */
     internal fun matchesCoordinatorProfile(other: HeadUnitProfile?): Boolean {
@@ -176,7 +191,7 @@ data class HeadUnitProfile(
 
     val protocolProfileId: String get() = when (id) {
         HeadUnitProfiles.MOTORCYCLE_ID -> "bmw_id85"
-        HeadUnitProfiles.HONDA_HFT1_ID -> "generic"
+        HeadUnitProfiles.HONDA_HFT1_ID, HeadUnitProfiles.LINCOLN_ZEPHYR_INBOUND_ID -> "generic"
         else -> id
     }
     val skipBluetoothHandoff: Boolean get() = id == HeadUnitProfiles.MOTORCYCLE_ID
@@ -205,6 +220,7 @@ object HeadUnitProfiles {
     internal const val CITROEN_VISTEON_ID = "citroen_visteon"
     internal const val TOYOTA_WILDLANDER_ID = "toyota_wildlander"
     internal const val LINCOLN_ID = "lincoln_generic"
+    internal const val LINCOLN_ZEPHYR_INBOUND_ID = "lincoln_zephyr_inbound"
     internal const val HONDA_HFT1_ID = "honda_hft1"
     internal const val HYUNDAI_CCNC_ID = "hyundai_ccnc"
     internal const val LANTONDA_T113_ID = "lantonda_t113"
@@ -515,6 +531,44 @@ object HeadUnitProfiles {
         ),
     )
 
+    /**
+     * 林肯 Corsair（SYNC+ / 德赛西威）：与 [GENERIC] 逐项相同，只关掉持续出站拨号。
+     *
+     * 实测（2026-12-15）：这台车机点火后自己连入 iAP2（连续 3 次），持续出站循环只会
+     * 反复向其它已配对设备发 SDP 查询、白白耗电。保留蓝牙、只等车机发起即可；握手与引擎
+     * 配置仍按通用档案（[protocolProfileId] 仍是 `generic`），车机不主动连入时改回通用档案。
+     * 车机在 0x1D01 与 mDNS 里自报型号 `Lincoln Zephyr`，实车是 Corsair；档案 id 沿用车机
+     * 自报型号，改 id 会让已选中它的手机丢设置。
+     *
+     * 2026-12-16 补：车机自己连入的时间在 3.5 秒到 146 秒之间波动，而车机蓝牙早就连上了，
+     * 所以打开 [dialOnCarBluetoothLink]——蓝牙一连上就敲一次门，不连上就一次都不敲。
+     *
+     * 2026-12-17 改：敲门与车机自己的连入互相打断，且掐断通话链路会把正在进行的 iAP2 通道
+     * 一起带断。改回只等车机发起，并打开 [keepCallAudioProfile]——蓝牙连上时只断媒体音频，
+     * 通话与方向盘按键交给系统原生蓝牙链路。
+     *
+     * 2026-12-18 改回敲门：实车复测确认车机**只在开机时**自己发起 CarPlay（蓝牙连上后
+     * 1.2–1.6 秒），其余时候一律等用户在车机上点 Apple CarPlay——不敲门就每次都要点屏幕。
+     * 12-17 关掉敲门的两个原因都已消除：通话链路保留（[keepCallAudioProfile]）；会话已在途
+     * 时不再敲门（出站循环的第三道闸门 `sessionInFlight`），车机自己连入时照旧让路。
+     */
+    val LINCOLN_ZEPHYR_INBOUND = GENERIC.copy(
+        id = LINCOLN_ZEPHYR_INBOUND_ID,
+        label = "林肯 Corsair",
+        model = "SYNC+（德赛西威）无线 CarPlay · 加多宝苏曦适配",
+        notes = "手机不持续拨号；蓝牙连上时自动只断媒体音频，保留通话链路（接打电话与方向盘按键走蓝牙原生链路，无需 Shizuku）；车机 8 秒内不连入就由手机敲一次门（最多 3 次）。",
+        verified = false,
+        allowOutboundIap2 = false,
+        dialOnCarBluetoothLink = true,
+        keepCallAudioProfile = true,
+        pairingHint = "在 HyperCar 启动连接并保持等待；车机蓝牙连上后手机先等 8 秒，仍不连入就敲一次门；万一没连上，请在车机上点一次 Apple CarPlay。",
+        listing = HeadUnitListing(
+            brandId = "lincoln", brandName = "林肯 Lincoln", platformName = "SYNC+（德赛西威）",
+            vehicleModels = listOf("Corsair"),
+            aliases = listOf("SYNC+", "Lincoln Corsair", "Lincoln Zephyr", "冒险家", "Desay SV"),
+        ),
+    )
+
     val HONDA_HFT1 = GENERIC.copy(
         id = HONDA_HFT1_ID,
         label = "本田通用",
@@ -595,7 +649,8 @@ object HeadUnitProfiles {
     /** 内置档案（出厂就有的，断网也一定在）。宝马排第一：它是默认档案。 */
     val builtin: List<HeadUnitProfile> =
         listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, WIRELESS_BOX, MOTORCYCLE, WINPLAY, AUDI_MIB3, AUDI_HCP3, VOLKSWAGEN,
-            CITROEN, CITROEN_VISTEON, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1, HYUNDAI_CCNC, GM_CADILLAC, LANTONDA_T113)
+            CITROEN, CITROEN_VISTEON, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, LINCOLN_ZEPHYR_INBOUND, HONDA_HFT1,
+            HYUNDAI_CCNC, GM_CADILLAC, LANTONDA_T113)
 
     /**
      * 全部可用档案 = 内置 + 远程（GitHub 下发的 `profiles/headunits.json`）。
@@ -618,9 +673,4 @@ object HeadUnitProfiles {
     /** 当前设置里选中的档案。 */
     fun current(): HeadUnitProfile = byId(SettingsStore.headUnitProfileId)
 }
-
-
-
-
-
 
