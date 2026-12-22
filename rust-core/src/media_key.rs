@@ -1,19 +1,24 @@
 //! Capture local call, playback and scan targets before waiting behind other engine input.
+pub(crate) mod skip;
+
 pub(crate) struct QueuedKey<T = jni::objects::GlobalRef> {
     pub usage: u32,
+    pub source: skip::Source,
     pub received_at: std::time::Instant,
     prepared: Option<Option<T>>,
 }
 
 impl<T> From<u32> for QueuedKey<T> {
-    fn from(usage: u32) -> Self { Self { usage, received_at: std::time::Instant::now(), prepared: None } }
+    fn from(usage: u32) -> Self { Self { usage, source: skip::Source::Hid, received_at: std::time::Instant::now(), prepared: None } }
 }
 
 impl<T> QueuedKey<T> {
     pub fn receive(usage: u32, local_phone: bool, prepare: impl FnOnce(u32) -> Option<T>) -> Self {
         let needs_target = matches!(usage, 0xb0 | 0xb1 | 0xb9 | 0xcd | 0xb3 | 0xb4 | crate::consumer_hid::PAUSE_NO_TOGGLE) ||
             (local_phone && crate::consumer_hid::is_phone_key(usage));
-        Self { usage, received_at: std::time::Instant::now(), prepared: needs_target.then(|| prepare(usage)) }
+        let mut key = Self::from(usage);
+        key.prepared = needs_target.then(|| prepare(usage));
+        key
     }
 
     pub fn at(mut self, received_at: std::time::Instant) -> Self {

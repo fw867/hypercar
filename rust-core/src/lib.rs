@@ -1560,6 +1560,18 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendVoi
     } else { JNI_FALSE }
 }
 #[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendTrackKey(
+    _env: JNIEnv, _class: JClass, token: jlong, usage: jint, wifi_iap2: jboolean, received_nanos: jlong,
+) -> jboolean {
+    let now = std::time::Instant::now();
+    let Some(at) = media_key::skip::receipt(received_nanos as u64, timing::monotonic_nanos(), now)
+        else { return JNI_FALSE; };
+    if ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested() &&
+        h.voice_input.send_skip(token as u64, usage as u32, wifi_iap2 != JNI_FALSE, at)) {
+        JNI_TRUE
+    } else { JNI_FALSE }
+}
+#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendPhoneKey(
     _env: JNIEnv, _class: JClass, token: jlong, usage: jint,
 ) -> jboolean {

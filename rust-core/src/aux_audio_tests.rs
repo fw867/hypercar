@@ -657,11 +657,74 @@ fn telephony_formats_row() -> Value {
 }
 
 async fn telephony_fixture() -> Fixture {
-    Fixture::with_config(|_, info| {
+    telephony_fixture_for("bmw_id85").await
+}
+
+async fn telephony_fixture_for(profile: &str) -> Fixture {
+    Fixture::with_config(|p, info| {
+        p.head_unit_profile = profile.into();
         let mut formats = info.get("audioFormats").unwrap().as_array().unwrap().clone();
         formats.push(telephony_formats_row());
         *info = Value::dict(vec![("audioFormats", Value::array(formats))]);
     }).await
+}
+
+#[tokio::test]
+async fn id6_phone_state_precedes_setup_once_and_clears_before_music() {
+    let _guard = CALL_AUDIO_TESTS.lock().await;
+    for interrupt in ["none", "hangup", "borrow", "reject", "borrow_at_setup"] {
+        let mut f = telephony_fixture_for("bmw_id6").await;
+        let token = call_audio_token().await;
+        let (offered, phone) = tokio::net::UnixStream::pair().unwrap();
+        let mut phone = Some(phone);
+        assert!(crate::call_audio::offer(token, 1, 24_000, offered.into_std().unwrap()));
+        let (pause, _) = f.request("teardown:100").await;
+        f.ack(&pause, None).await;
+        let (start, body) = f.request("modesChanged").await;
+        let entity = |body: &Value| body.get("params").unwrap().get("appStates").unwrap()
+            .as_array().unwrap()[1].get("entity").and_then(Value::as_int);
+        assert_eq!(entity(&body), Some(1));
+        let borrow = |f: &Fixture| receiver_changes_call_resources(f, vec![Value::dict(vec![
+            ("resourceID", Value::int(2)), ("transferType", Value::int(3)),
+            ("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(1000)),
+        ])]);
+        match interrupt {
+            "hangup" => drop(phone.take()),
+            "borrow" => borrow(&f),
+            _ => {}
+        }
+        f.ack(&start, (interrupt == "reject").then(|| Value::dict(vec![("status", Value::int(1))]))).await;
+        if matches!(interrupt, "none" | "borrow_at_setup") {
+            let (first, _) = f.request("setup:100:telephony").await;
+            f.reject(&first, 451).await;
+            let (setup, body) = f.request("setup:100:telephony").await;
+            if interrupt == "borrow_at_setup" { borrow(&f); }
+            f.setup_reply(&setup, &body).await;
+            let ready = tokio::time::timeout(Duration::from_secs(1), phone.as_mut().unwrap().read_u8()).await.unwrap();
+            if interrupt == "none" { assert_eq!(ready.unwrap(), 1); } else { assert!(ready.is_err()); }
+            drop(phone.take());
+            let (close, _) = f.request("teardown:100").await;
+            f.ack(&close, None).await;
+        }
+        let (clear, body) = f.request("modesChanged").await;
+        assert_eq!(entity(&body), Some(0));
+        if interrupt.starts_with("borrow") {
+            let audio = &body.get("params").unwrap().get("resources").unwrap().as_array().unwrap()[1];
+            assert_eq!(audio.get("entity").and_then(Value::as_int), Some(2));
+        }
+        f.ack(&clear, None).await;
+        if interrupt.starts_with("borrow") {
+            assert!(tokio::time::timeout(Duration::from_millis(50), f.peer.read_u8()).await.is_err());
+            receiver_changes_call_resources(&f, vec![Value::dict(vec![
+                ("resourceID", Value::int(2)), ("transferType", Value::int(4)),
+            ])]);
+        }
+        let (restore, body) = f.request("setup:100:media").await;
+        f.setup_reply(&restore, &body).await;
+        assert_eq!(f.commands.try_recv().unwrap(), "pause");
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("install"));
+        f.stopped().await;
+    }
 }
 
 #[tokio::test]
@@ -4842,6 +4905,7 @@ async fn carwith_stop_with_prompt_pcm_reuses_navigation_past_the_wait_window() {
 
 #[tokio::test]
 async fn carwith_stop_with_init_only_restores_volume_and_late_pcm_opens_a_new_stream() {
+    // Exercise the non-retained compatibility path separately from for_session below.
     let mut f = Fixture::carwith().await;
     let kind = Kind::Navigation;
     let pcm = 4000i16.to_le_bytes().repeat(320);
@@ -4851,13 +4915,7 @@ async fn carwith_stop_with_init_only_restores_volume_and_late_pcm_opens_a_new_st
     f.setup_reply(&setup, &body).await;
     f.opus_packet(101).await;
 
-    f.input.stop(kind);
-    f.input.init(kind, 16000, 1);
-    assert_eq!(f.input.push(kind, 16000, 1, &[0]), super::Route::Drop);
-    assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read_u8()).await.is_err());
-    f.input.init(kind, 16000, 1);
-    let (teardown, _) = tokio::time::timeout(Duration::from_millis(280), f.request("teardown:101"))
-        .await.expect("repeated INIT cannot postpone restoring media");
+    let (teardown, _) = carwith_release_after_repeated_init(&mut f, 16_000, "teardown:101").await;
     f.ack(&teardown, None).await;
     let (restore, _) = f.request("unduckAudio").await;
     f.ack(&restore, None).await;
@@ -4873,6 +4931,96 @@ async fn carwith_stop_with_init_only_restores_volume_and_late_pcm_opens_a_new_st
     f.ack(&teardown, None).await;
     let (restore, _) = f.request("unduckAudio").await;
     f.ack(&restore, None).await;
+    f.stopped().await;
+}
+
+// The compatibility and ID8.5 holds start when the last sample drains. A
+// retained stream schedules gain restoration at STOP. Check the original
+// deadline directly, independently of the host scheduler and RTSP read time.
+async fn carwith_release_after_repeated_init(f: &mut Fixture, rate: u32, expected: &str) -> (RtspMessage, Value) {
+    let _clock = stepped_audio_clock();
+    let kind = Kind::Navigation;
+    let input = &f.input;
+    let retained = input.retain_navigation;
+    let filters_silence = retained || input.box_navigation;
+    let hold = if filters_silence { super::NAVIGATION_RELEASE_DELAY } else { super::CARWITH_NAVIGATION_HOLD };
+    let release_at = || {
+        if retained { input.navigation_playback.borrow().release_at }
+        else { input.lanes[super::index(kind)].lock().navigation_stop.as_ref().and_then(|s| s.deadline) }
+    };
+    let stopped = tokio::time::Instant::now();
+    input.stop(kind);
+    input.init(kind, rate, 1);
+    let silence = vec![0; if filters_silence { rate as usize / 50 * 2 } else { 0 }];
+    let mut original = None;
+    for _ in 0..3 {
+        assert!(tokio::time::timeout(hold / 4, f.peer.read_u8()).await.is_err());
+        let deadline = release_at().expect("STOP must arm release once the tail drains");
+        assert_eq!(deadline, *original.get_or_insert(deadline));
+        input.init(kind, rate, 1);
+        assert_eq!(input.push(kind, rate, 1, &silence), super::Route::Drop);
+        assert_eq!(release_at(), Some(deadline), "INIT without speech must not renew the hold");
+    }
+    let deadline = original.unwrap();
+    assert!(deadline >= stopped + hold && deadline <= stopped + hold + Duration::from_millis(40));
+    let message = tokio::time::timeout_at(deadline + Duration::from_millis(60), f.request(expected))
+        .await.expect("release must follow the original deadline");
+    assert!(tokio::time::Instant::now() >= deadline, "preserve the short pause between words");
+    message
+}
+
+#[tokio::test]
+async fn carwith_repeated_init_and_zero_pcm_restore_gain_on_the_retained_stream() {
+    let mut f = Fixture::with_input(AudioCodec::Pcm, |params, info| {
+        generic_receiver(params, info);
+        params.carwith_media_rate = Some(watch::channel(Some(48_000)).1);
+    }, Input::for_session(true, false)).await;
+    let kind = Kind::Navigation;
+    let pcm = 4000i16.to_le_bytes().repeat(960);
+    f.input.init(kind, 48_000, 1);
+    assert_eq!(f.input.push(kind, 48_000, 1, &pcm), super::Route::Independent);
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    let (duck, _) = f.request("duckAudio").await;
+    f.ack(&duck, None).await;
+    let first = retained_navigation_rtp(&f).await;
+    let (restore, _) = carwith_release_after_repeated_init(&mut f, 48_000, "unduckAudio").await;
+    f.ack(&restore, None).await;
+    wait_for_retained_navigation_restore(&f).await;
+    assert_eq!(f.input.push(kind, 48_000, 1, &pcm), super::Route::Independent);
+    let (duck, _) = f.request("duckAudio").await;
+    f.ack(&duck, None).await;
+    let next = retained_navigation_rtp(&f).await;
+    assert_eq!((next.0, next.2), (first.0.wrapping_add(1), first.2));
+    f.input.stop(kind);
+    let (restore, _) = f.request("unduckAudio").await;
+    f.ack(&restore, None).await;
+    wait_for_retained_navigation_restore(&f).await;
+    f.input.end_navigation_route();
+    let (end, _) = f.request("teardown:101").await;
+    f.ack(&end, None).await;
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn id85_carwith_repeated_init_and_zero_pcm_restore_gain_before_teardown() {
+    let mut f = Fixture::with_input(AudioCodec::Pcm, |params, _| {
+        params.carwith_media_rate = Some(watch::channel(Some(48_000)).1);
+    }, Input::for_session(true, true)).await;
+    let kind = Kind::Navigation;
+    f.input.init(kind, 48_000, 1);
+    assert_eq!(f.input.push(kind, 48_000, 1, &4000i16.to_le_bytes().repeat(960)), super::Route::Independent);
+    let (duck, _) = f.request("duckAudio").await;
+    f.ack(&duck, None).await;
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let (restore, _) = carwith_release_after_repeated_init(&mut f, 48_000, "unduckAudio").await;
+    f.ack(&restore, None).await;
+    let (end, _) = f.request("teardown:101").await;
+    f.ack(&end, None).await;
+    let (supplemental, _) = f.request("unduckAudio").await;
+    f.ack(&supplemental, None).await;
     f.stopped().await;
 }
 

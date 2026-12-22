@@ -148,7 +148,7 @@ class Iap2SenderSession internal constructor(
     private val navigationEnabled: () -> Boolean = { false },
     private val navigationCue: () -> io.github.hypercar.navigation.NavigationCue? = { null },
     private val onMediaKey: (Int) -> Unit = {},
-    private val onGuardedMediaKey: ((Int, () -> Boolean) -> Unit)? = null,
+    private val onGuardedMediaKey: ((Int, Long, () -> Boolean) -> Unit)? = null,
     private val nowPlayingProvider: () -> Iap2NowPlaying = { Iap2NowPlaying() },
     private val nowPlayingArtworkProvider: () -> Iap2NowPlaying = nowPlayingProvider,
     private val onSeek: (Long, Iap2NowPlayingTrack, () -> Boolean) -> Unit = { _, _, _ -> },
@@ -209,11 +209,11 @@ class Iap2SenderSession internal constructor(
     private var pendingHudStopDeadline = 0L
     private var pendingStatusStopOffset: Long? = null
     private var pendingStatusStopDeadline = 0L
-    private val media = Iap2MediaSession(log, { usage, current ->
+    private val media = Iap2MediaSession(log, { usage, receivedNanos, current ->
         val generation = linkGeneration
         val valid = { usage == ConsumerReport.VOICE_UP ||
             (channel.isAlive && channel.linkGeneration == generation && current()) }
-        onGuardedMediaKey?.invoke(usage, valid) ?: if (valid()) onMediaKey(usage) else Unit
+        onGuardedMediaKey?.invoke(usage, receivedNanos, valid) ?: if (valid()) onMediaKey(usage) else Unit
     })
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, requestSeek = { position, track, current ->
         val generation = linkGeneration

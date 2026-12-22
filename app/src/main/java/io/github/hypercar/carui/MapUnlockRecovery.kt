@@ -11,13 +11,24 @@ internal class MapUnlockRecovery {
     private var dueAt: Long? = null
     private var observedScreenCycle = 0L
     private var observedTarget: MapRecoveryTarget? = null
+    private var wasOff = false
+    private var waitingForWindow = false
+
+    fun observePower(now: Long, off: Boolean, on: Boolean) {
+        if (off) wasOff = true
+        if (wasOff && on) {
+            wasOff = false
+            dueAt = now + FRAME_GRACE_MS
+        }
+    }
 
     fun next(now: Long, unlocked: Boolean, paused: Boolean, visible: Boolean, ready: Boolean,
-             screenCycle: Long = 0, target: MapRecoveryTarget? = null): Action? {
+             screenCycle: Long = 0, target: MapRecoveryTarget? = null, frameAt: Long? = null): Action? {
         if (screenCycle != observedScreenCycle || target != observedTarget || !unlocked || !paused) {
             observedScreenCycle = screenCycle
             observedTarget = target
             next = Action.REATTACH
+            waitingForWindow = false
             dueAt = null
         }
         if (!unlocked || !paused) return null
@@ -26,16 +37,29 @@ internal class MapUnlockRecovery {
             return null
         }
         val due = dueAt ?: (now + FRAME_GRACE_MS).also { dueAt = it }
-        return next.takeIf { !ready && now >= due }
+        if (ready || now < due || next == null) return null
+        // Allow one extra window probe when frames arrive before the window dump.
+        // If visibility remains unknown, offer a retry instead of detaching a live card.
+        if (frameAt != null && now - frameAt < FRAME_GRACE_MS && next != Action.OFFER_RETRY) {
+            if (!waitingForWindow) {
+                waitingForWindow = true
+                dueAt = now + FRAME_GRACE_MS
+                return null
+            }
+            next = Action.OFFER_RETRY
+        }
+        return next
     }
 
     fun finished(action: Action, now: Long) {
         check(action == next)
+        waitingForWindow = false
         next = Action.entries.getOrNull(action.ordinal + 1)
         dueAt = now + FRAME_GRACE_MS
     }
 
     fun retryNow(now: Long) {
+        waitingForWindow = false
         next = Action.REATTACH
         dueAt = now
     }

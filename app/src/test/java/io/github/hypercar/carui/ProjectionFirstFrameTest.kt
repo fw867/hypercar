@@ -1,5 +1,6 @@
 package io.github.hypercar.carui
 
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -10,6 +11,34 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProjectionFirstFrameTest {
+    @Test fun lockAndUnlockBetweenTwoOnSamplesRestartsFirstFrameGrace() {
+        val rebind = MapCardSurfaceRebind(10)
+        rebind.observePower(100, true, 3)
+        rebind.observePower(2_010, true, 5)
+        assertFalse(rebind.claim(2_010, null))
+        rebind.observePower(4_009, true, 5)
+        assertFalse(rebind.claim(4_009, null))
+        assertTrue(rebind.isDue(4_010, null))
+        assertFalse(rebind.claim(4_010, 4_010))
+        assertFalse(rebind.awaitingFrame(4_010))
+    }
+
+    @Test fun retainedCardWaitsForActualPowerAndFreshDrawingBeforeDetaching() {
+        val rebind = MapCardSurfaceRebind(0)
+        rebind.observePower(1_900, false)
+        assertFalse(rebind.claim(12_000, null))
+        rebind.observePower(12_000, true)
+        rebind.observePower(13_000, true)
+        assertFalse(rebind.claim(13_999, null))
+        assertTrue(rebind.isDue(14_000, null))
+        rebind.observePower(14_000, false)
+        assertFalse(rebind.claim(14_000, null))
+        rebind.observePower(14_100, true)
+        assertFalse(rebind.claim(16_100, 14_200))
+        assertTrue(rebind.claim(16_100, null))
+        assertFalse(rebind.claim(20_000, null))
+    }
+
     @Test fun retainedCardCanRebindOnlyOnceAfterItsFirstFrameDeadline() {
         val rebind = MapCardSurfaceRebind(attachedAtMs = 300)
         assertFalse(rebind.claim(2_299, null))
@@ -60,6 +89,24 @@ class ProjectionFirstFrameTest {
         assertFalse(waiting.isDue(4_499, null))
         assertTrue(waiting.isDue(4_500, null))
         assertFalse(waiting.isDue(4_500, 1_800))
+    }
+
+    @Test fun disconnectDuringDetachRestoresOnlyTheSameSurfaceAndSkipsOldSessionWork() = runTest {
+        for (replacement in listOf(false, true)) {
+            val original = Any()
+            var current = original
+            var restores = 0
+            var published = false
+            val job = launch {
+                restoreDetachedMapCard({ current === original }) { restores++; true }
+                published = true
+            }
+            delay(60)
+            if (replacement) current = Any()
+            job.cancelAndJoin()
+            assertEquals(if (replacement) 0 else 1, restores)
+            assertFalse(published)
+        }
     }
 
     @Test fun failedAttachRetriesOnlyTheCurrentSurfaceAndReportsExhaustion() {

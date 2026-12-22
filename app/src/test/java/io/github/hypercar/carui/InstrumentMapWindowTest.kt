@@ -25,6 +25,25 @@ class InstrumentMapWindowTest {
         assertFalse(instrumentMapFocused("$card\n$map\n${ime}false", 2))
     }
 
+    @Test fun autoRequiresTheDedicatedDisplayAndExactAutoWindowWithoutIme() {
+        val auto = "mCurrentFocus=Window{bf94ddb u0 com.autonavi.amapauto/com.autonavi.amapauto.MainMapActivity}"
+        val provider = checkNotNull(instrumentMapProvider("hypercar-map-amap_auto"))
+        assertEquals(MapProvider.AMAP_AUTO, provider)
+        assertEquals(MapProvider.AMAP, instrumentMapProvider("hypercar-map-amap"))
+        assertNull(instrumentMapProvider("hypercar-map-amap_auto2"))
+        assertNull(instrumentMapProvider("hypercar-d1"))
+        val valid = "$card\n$auto\nmImeWindow=null"
+        assertEquals(InstrumentMapWindow("bf94ddb", 0), instrumentMapWindow(valid.lineSequence(), 12, provider))
+        assertNull(instrumentMapWindow(valid.lineSequence(), 12))
+        assertNull(instrumentMapWindow(valid.replace(auto, map).lineSequence(), 12, provider))
+        assertNull(instrumentMapWindow(valid.replace("MainMapActivity", "SearchActivity").lineSequence(), 12, provider))
+        assertNull(instrumentMapWindow("$valid\ntype=ime visible=true".lineSequence(), 12, provider))
+        assertNull(instrumentMapWindow(valid.replace("Id=12", "Id=0").lineSequence(), 0, provider))
+        assertNull(instrumentMapWindow("$phone\n$card\nmImeWindow=null".lineSequence(), 12, provider) {
+            InstrumentMapWindow("abc23", 0)
+        })
+    }
+
     data class Layer(val uid: Int, val secure: Boolean, val label: String)
     class LayerArgsBuilder {
         private var filter = -1L

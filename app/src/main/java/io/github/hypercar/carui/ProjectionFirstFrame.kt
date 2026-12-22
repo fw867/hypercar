@@ -13,9 +13,23 @@ internal class MapCardSurfaceRebind(
 ) {
     @Volatile private var attempted = false
 
-    fun isDue(nowMs: Long, lastFrameAtMs: Long?): Boolean =
-        !attempted && nowMs - attachedAtMs >= FIRST_FRAME_TIMEOUT_MS &&
-            (lastFrameAtMs == null || lastFrameAtMs < routeStartedAtMs)
+    private var cycle: Long? = null
+    private var waitingForPower = false
+    private var readyAtMs = attachedAtMs
+
+    // A retained display may spend the entire first-frame interval OFF. Give the existing
+    // surface its full drawing interval once power actually returns.
+    @Synchronized fun observePower(nowMs: Long, on: Boolean, screenCycle: Long = 0L) {
+        // The screen can lock and unlock between polls without an observable OFF sample.
+        if (on && (waitingForPower || cycle != null && cycle != screenCycle)) readyAtMs = nowMs
+        cycle = screenCycle
+        waitingForPower = !on
+    }
+
+    fun awaitingFrame(lastFrameAtMs: Long?): Boolean = lastFrameAtMs == null || lastFrameAtMs < routeStartedAtMs
+
+    @Synchronized fun isDue(nowMs: Long, lastFrameAtMs: Long?): Boolean =
+        !attempted && !waitingForPower && nowMs - readyAtMs >= FIRST_FRAME_TIMEOUT_MS && awaitingFrame(lastFrameAtMs)
 
     @Synchronized fun claim(nowMs: Long, lastFrameAtMs: Long?): Boolean {
         if (!isDue(nowMs, lastFrameAtMs)) return false
@@ -33,6 +47,20 @@ internal class RetainedCardRetry<T : Any>(private val output: T?, private val fr
     fun matches(candidate: T?, atMs: Long): Boolean = output != null && candidate === output && atMs >= frameFromMs
 
     fun claimLateFrame(candidate: T?, atMs: Long): Boolean = matches(candidate, atMs) && claimed.compareAndSet(false, true)
+}
+
+/** Hold the page and preview locks until the detached surface is restored, even on disconnect.
+ * The caller checks the physical attachment here and checks the session separately before reporting. */
+internal suspend fun restoreDetachedMapCard(sameSurface: () -> Boolean, detached: () -> Unit = {},
+                                            attach: () -> Boolean): MapCardSurfaceRestore {
+    val result: MapCardSurfaceRestore
+    try {
+        detached()
+        delay(120)
+    } finally {
+        result = restoreMapCardSurface(sameSurface, attach)
+    }
+    return result
 }
 
 /** Give a failed attach one retry without detaching the map display again. */

@@ -36,17 +36,22 @@ class ShortVideoKeysTest {
     private fun target() = read() as VideoFocus.Target
     private fun normal() = read(focus = focus(pkg = music), windows = window(pkg = music)) as VideoFocus.Music
 
-    @Test fun offAndUnrelatedKeysBypassLookup() {
-        for (source in listOf("car_ui", "carwith")) {
-            for (key in listOf(0xB5, 0xB6)) {
-                assertFalse(ShortVideoKeys.eligible(key, source, false, true))
-                assertTrue(ShortVideoKeys.eligible(key, source, true, true))
+    @Test fun onlySelfSkipsCanUseTheAttachedPanel() {
+        val panel = VideoPanel(app, 7, null) { true }
+        val detach = ShortVideoKeys.attach(panel)
+        try {
+            for (source in listOf("car_ui", "carwith", "system_carlife", "browser", "yadea")) {
+                for (key in listOf(0xB5, 0xB6)) {
+                    assertNull(ShortVideoKeys.target(key, source, false))
+                    assertSame(if (source == "car_ui") panel else null, ShortVideoKeys.target(key, source, true))
+                }
+                for (key in listOf(0xCD, 0xB0, 0xB1, 0xB3, 0xB4, 0xCF, 0x100CF, 0xB0020, 0xB0026))
+                    assertNull(ShortVideoKeys.target(key, source, true))
             }
-            for (key in listOf(0xCD, 0xB0, 0xB1, 0xB3, 0xB4, 0xCF, 0x100CF, 0xB0020, 0xB0026))
-                assertFalse(ShortVideoKeys.eligible(key, source, true, true))
+        } finally {
+            detach()
         }
-        assertFalse(ShortVideoKeys.eligible(0xB5, "system_carlife", true, true))
-        assertFalse(ShortVideoKeys.eligible(0xB5, "car_ui", true, false))
+        assertNull(ShortVideoKeys.target(0xB5, "car_ui", true))
     }
 
     @Test fun phoneAndNonVideoForegroundDoNotQualify() {
@@ -126,10 +131,25 @@ class ShortVideoKeysTest {
         val fresh = VideoPanel(app, 7, null) { true }
         val dispose = ShortVideoKeys.attach(old)
         val release = ShortVideoKeys.attach(fresh)
+        val since = ShortVideoKeys.panelChangedNs
         try {
             dispose()
+            assertEquals(since, ShortVideoKeys.panelChangedNs)
             assertSame(fresh, ShortVideoKeys.panel)
             assertNotSame(old.token, fresh.token)
+        } finally { release() }
+        assertNull(ShortVideoKeys.panel)
+    }
+
+    @Test fun previousAttachmentOfTheSamePanelCannotClearANewKeyTarget() {
+        val panel = VideoPanel(app, 7, null) { true }
+        val old = ShortVideoKeys.attach(panel)
+        val release = ShortVideoKeys.attach(panel)
+        try {
+            old()
+            assertSame(panel, ShortVideoKeys.panel)
+            val start = ShortVideoKeys.panelChangedNs
+            assertNull(CarMediaKeys.trackTimeMs(start - 1L, start, start + 1L, 200L))
         } finally { release() }
         assertNull(ShortVideoKeys.panel)
     }
@@ -286,11 +306,7 @@ class ShortVideoKeysTest {
         assertTrue(key(165, "wifi-iap2"))
     }
 
-    @Test fun missingPermissionOnlyAllowsPlayingMusicWithoutVideoEvidence() {
-        assertTrue(ShortVideoKeys.musicOnly(hasGrant = false, hasVideoPanel = false, playingLocalMusic = true))
-        assertFalse(ShortVideoKeys.musicOnly(hasGrant = true, hasVideoPanel = false, playingLocalMusic = true))
-        assertFalse(ShortVideoKeys.musicOnly(hasGrant = false, hasVideoPanel = true, playingLocalMusic = true))
-        assertFalse(ShortVideoKeys.musicOnly(hasGrant = false, hasVideoPanel = false, playingLocalMusic = false))
+    @Test fun selectedOnlyDoesNotSendGlobalSkip() {
         for (usage in listOf(0xB5, 0xB6)) {
             var attempts = 0
             val result = CarMediaKeys.dispatch(usage, { attempts++; false }, { error("global dispatch") }, selectedOnly = true)

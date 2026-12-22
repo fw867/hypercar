@@ -24,6 +24,37 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarHotspotReconnectTest {
+    @Test fun freshReportRechecksSystemAndCtrlAtSubmissionAndBeforeFallback() {
+        for (station in listOf(false, true)) {
+            val gate = CarHotspotReconnect.LiveJoinGate(replacingCredentials = false, allowStation = true)
+            var calls = 0
+            var ready = false
+            fun submit() = gate.submit({ ready && station }, { ready && !station }, { true }) { calls++ }
+            assertTrue(submit())
+            ready = true
+            assertFalse(submit())
+            assertEquals(1, calls)
+            assertEquals(station, gate.stationPending)
+            assertEquals(!station, gate.invitationPending)
+            val first = CarHotspotReconnect.LiveJoinGate(false, true)
+            assertFalse(first.submit({ ready && station }, { ready && !station }, { true }) { calls++ })
+            assertEquals(1, calls)
+        }
+    }
+
+    @Test fun staleJoinCannotSubmitAndSameNameAloneCannotBlockNewCredentialsOrLincoln() {
+        var calls = 0
+        var current = true
+        val stale = CarHotspotReconnect.LiveJoinGate(false, true)
+        assertFalse(stale.submit({ current = false; false }, { false }, { current }) { calls++ })
+        val replacement = CarHotspotReconnect.LiveJoinGate(true, true)
+        assertTrue(replacement.submit({ true }, { true }, { true }) { calls++ })
+        val strict = CarHotspotReconnect.LiveJoinGate(false, false)
+        assertTrue(strict.submit({ true }, { false }, { true }) { calls++ })
+        assertFalse(strict.submit({ true }, { true }, { true }) { calls++ })
+        assertEquals(2, calls)
+    }
+
     @Test fun shortWaitLeavesRecoveryOpenAndFreshCredentialsTakePriorityOverRejoin() =
         kotlinx.coroutines.test.runTest {
             val hotspot = checkNotNull(BluetoothHotspot.fromPeer("AA:BB:CC:DD:EE:01", "CAR-WIFI"))
@@ -152,6 +183,40 @@ class CarHotspotReconnectTest {
         assertFalse(join.canReuse(report))
     }
 
+    @Test fun cachedChannelRetryRechecksCtrlAndStationWithoutReclaimingTheAcl() {
+        val acl = CarHotspotReconnect.AclTrigger()
+        val attempt = CarHotspotReconnect.RestoreAttempt(acl)
+        acl.connected(receiver, 1_000)
+        val trigger = checkNotNull(attempt.candidate(receiver, 1_000))
+        val join = CarHotspotReconnect.CachedJoin(receiver, CarHotspotReconnect.Credentials("CAR-WIFI", "password", 2))
+        val ctrlLock = Any()
+        val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.passphrase != null })
+        var systemJoined = false
+        var ctrlPending = false
+        var claims = 0
+        var requests = 0
+        val admission = io.github.hypercar.net.WifiApRetry.Admission({ true }, recheck = true) { request ->
+            inbox.submitCachedWifi(ctrlLock, { !systemJoined && !ctrlPending }) {
+                join.submitAfterAdmission({ claims++; attempt.submit(trigger, 1_500, it) }, request)
+            }
+        }
+        fun submit() = admission.submit {
+            requests++
+            join.markSubmitted(null, if (requests == 1) 5180 else null)
+        }
+        assertTrue(submit())
+        systemJoined = true
+        assertFalse(submit())
+        systemJoined = false
+        ctrlPending = true
+        assertFalse(submit())
+        assertEquals(1, requests)
+        ctrlPending = false
+        assertTrue(submit())
+        assertEquals(1, claims)
+        assertEquals(2, requests)
+    }
+
     @Test fun finalCachedRequestAdmissionLetsTheSystemCtrlAndCurrentCredentialsWin() {
         val acl = CarHotspotReconnect.AclTrigger()
         val attempt = CarHotspotReconnect.RestoreAttempt(acl)
@@ -224,6 +289,15 @@ class CarHotspotReconnectTest {
         assertSame(invite, invitations.latest.get())
         assertNull(waiter.await())
         assertEquals(start, testScheduler.currentTime)
+    }
+
+    @Test fun cachedHotspotPrioritizesLocalRequestWhenThereIsWorkingInternetToKeep() {
+        assertTrue(CarHotspotReconnect.preferLocalRequest(true, true, true, false))
+        assertFalse(CarHotspotReconnect.preferLocalRequest(true, true, true, false, possibleCarWifi = true))
+        assertFalse(CarHotspotReconnect.preferLocalRequest(false, true, true, false))
+        assertFalse(CarHotspotReconnect.preferLocalRequest(true, false, true, false))
+        assertFalse(CarHotspotReconnect.preferLocalRequest(true, true, false, false))
+        assertFalse(CarHotspotReconnect.preferLocalRequest(true, true, true, true))
     }
 
     @Test fun onlyAutomaticCacheRestoreGivesSavedSystemWifiAnAssociationWindow() {

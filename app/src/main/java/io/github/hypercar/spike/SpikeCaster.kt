@@ -139,6 +139,14 @@ class SpikeCaster(
         }
     }
 
+    /** Commit a timeout against the same binding that delivers video to the engine. */
+    internal fun pauseIfSilent(expected: VideoFrameAdmission.Binding, count: Long,
+                               claim: () -> Boolean): Boolean = synchronized(lock) {
+        if (!running || !pushing || !frameAdmission.stillSilent(expected, count) || !claim()) return@synchronized false
+        setPushing(false)
+        true
+    }
+
     // A queued recovery may wait behind an engine rebind on the same codec.
     internal fun requestProjectionSync(expected: VideoFrameAdmission.Binding): Boolean = synchronized(lock) {
         if (!running || !pushing || frameAdmission.binding !== expected) return@synchronized false
@@ -356,9 +364,12 @@ class SpikeCaster(
             try {
                 if (codec !== this@SpikeCaster.codec) return
                 if (info.size > 0) {
+                    val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                    if (projectionTimestamps && !config) synchronized(lock) {
+                        if (pushing && codec === this@SpikeCaster.codec) frameBinding.observeProjectionFrame(info.presentationTimeUs)
+                    }
                     val buf = codec.getOutputBuffer(index)
                     if (buf != null) {
-                        val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
                         // Account for map output before a buffer copy can straddle a session change.
                         val matchingProjectionSubmission = !config && mapStats != null && synchronized(lock) {
                             mapRun != null && codec === this@SpikeCaster.codec && pushing &&

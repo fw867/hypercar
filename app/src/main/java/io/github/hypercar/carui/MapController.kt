@@ -132,8 +132,8 @@ object MapController {
         MapPreview.visibleRecoveryCard()?.let { MapRecoveryTarget(pageRequest.get(), it) }
 
     internal suspend fun rebindRetainedCard(output: MapPreview.ProjectionOutput, expected: MapRecoveryTarget,
-                                            sessionCurrent: () -> Boolean, unlocked: () -> Boolean) = transitions.withLock {
-        fun canStart() = sessionCurrent() && unlocked() && homeCaster != null && !mapPausedForLock &&
+                                            sessionCurrent: () -> Boolean, canDetach: () -> Boolean) = transitions.withLock {
+        fun canStart() = sessionCurrent() && canDetach() && homeCaster != null && !mapPausedForLock &&
             !mapActive && !fullscreenRequested && recoveryTarget() == expected
         if (canStart()) MapPreview.rebindRetainedCard(output, sessionCurrent, ::canStart)
     }
@@ -408,16 +408,17 @@ object MapController {
         }
     }
 
-    internal suspend fun recoverMapAfterUnlock(action: MapUnlockRecovery.Action, current: () -> Boolean): Boolean =
+    internal suspend fun recoverMapAfterUnlock(action: MapUnlockRecovery.Action, canStart: () -> Boolean,
+                                              current: () -> Boolean): Boolean =
         transitions.withLock {
-            if (!current() || !mapPausedForLock || mapActive || homeCaster == null) return@withLock false
+            if (!current() || !mapPausedForLock || mapActive || homeCaster == null || !canStart()) return@withLock false
             if (action == MapUnlockRecovery.Action.OFFER_RETRY) {
                 lockState.value = LockState.RETRY
-                HyperCarRepo.log("CARUI-MAP: 解锁后自动恢复未出帧，保留首页并允许重试")
+                HyperCarRepo.log("CARUI-MAP: 解锁后未确认地图窗口与画面均已恢复，保留首页并允许重试")
             } else {
                 lockState.value = LockState.RECOVERING
                 val result = try {
-                    MapPreview.recoverCardAfterUnlock(action, current)
+                    MapPreview.recoverCardAfterUnlock(action, current, canStart) ?: return@withLock false
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -921,7 +922,9 @@ object MapController {
     }
 
     /** Stop projection only; retain the map display, task, route and native camera. */
-    suspend fun stop() = transitions.withLock {
+    suspend fun stop(claim: () -> Boolean = { true }): Boolean = transitions.withLock {
+        // A page switch or map recovery can hold this lock past a frame timeout.
+        if (!claim()) return@withLock false
         pageRequest.set(PageRequest(false))
         mapOverlay?.stopPerformanceSampling()
         mapCaster?.setPushing(false)
@@ -943,6 +946,7 @@ object MapController {
         lockState.value = LockState.NORMAL
         MapPreview.pauseInstrumentMapForLock(false)
         nextLockRestoreAt = 0L
+        true
     }
 
     private fun stopImeDiagnostics() {

@@ -6,6 +6,83 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarUiFrameWatchdogTest {
+    @Test fun zeroFrameRedrawsBeforeOneRebuildEvenIfTheReplacementStaysEmpty() {
+        val watch = FirstVideoFrameWatchdog()
+        val owner = Any()
+        fun tick(now: Long, page: Any = owner) = watch.observe(now, page, 0, 0)
+        assertEquals(FirstVideoFrameWatchdog.Action.WAIT, tick(0))
+        assertEquals(FirstVideoFrameWatchdog.Action.WAIT, tick(4_999))
+        assertEquals(FirstVideoFrameWatchdog.Action.REDRAW, tick(5_000))
+        watch.dispatched(5_000, owner, true)
+        assertFalse(watch.claim(7_999, owner))
+        assertEquals(FirstVideoFrameWatchdog.Action.REBUILD, tick(8_000))
+        assertFalse(watch.claim(8_000, Any()))
+        assertTrue(watch.claim(8_000, owner))
+        assertFalse(watch.claim(8_000, owner))
+        val replacement = Any()
+        for (time in listOf(9_000L, 14_000L, 20_000L, 70_000L))
+            assertEquals(FirstVideoFrameWatchdog.Action.WAIT, tick(time, replacement))
+    }
+
+    @Test fun firstFrameOrChangedPageOrOfflineCancelsPendingRebuild() {
+        val owner = Any()
+        for ((next, source, written) in listOf(Triple(null, 0L, 0L), Triple(Any(), 0L, 0L),
+                Triple(owner, 1L, 0L), Triple(owner, 0L, 1L))) {
+            val watch = FirstVideoFrameWatchdog()
+            watch.observe(0, owner, 0, 0)
+            assertEquals(FirstVideoFrameWatchdog.Action.REDRAW, watch.observe(8_000, owner, 0, 0))
+            watch.dispatched(8_000, owner, true)
+            assertEquals(FirstVideoFrameWatchdog.Action.WAIT, watch.observe(11_000, next, source, written))
+            assertFalse(watch.claim(11_000, owner))
+            assertEquals(FirstVideoFrameWatchdog.Action.WAIT, watch.observe(11_001, owner, 0, 0))
+        }
+    }
+
+    @Test fun coldStartGraceBeginsWhenMainActuallyDispatchesAndOldPostsCannotAcknowledgeANewProbe() {
+        val watch = FirstVideoFrameWatchdog()
+        data class Output(val generation: Int)
+        val old = Output(1)
+        val fresh = old.copy()
+        watch.observe(0, old, 0, 0)
+        assertEquals(FirstVideoFrameWatchdog.Action.REDRAW, watch.observe(5_000, old, 0, 0))
+        assertEquals(FirstVideoFrameWatchdog.Action.WAIT, watch.observe(8_000, old, 0, 0))
+        assertFalse(watch.claim(8_000, old))
+        watch.observe(8_001, null, 0, 0)
+        watch.observe(8_010, fresh, 0, 0)
+        assertEquals(FirstVideoFrameWatchdog.Action.REDRAW, watch.observe(13_010, fresh, 0, 0))
+        assertFalse(watch.pending(old))
+        watch.dispatched(13_011, old, true)
+        assertTrue(watch.pending(fresh))
+        assertFalse(watch.claim(16_011, fresh))
+        watch.dispatched(16_012, fresh, true)
+        assertFalse(watch.claim(19_011, fresh))
+        assertTrue(watch.claim(19_012, fresh))
+    }
+
+    @Test fun powerOrCodecProgressAtTheDeadlineInvalidatesTheOldOutput() {
+        data class Output(val on: Boolean, val encoded: Long)
+        val before = Output(false, 0)
+        for (after in listOf(Output(true, 0), Output(false, 1))) {
+            val watch = FirstVideoFrameWatchdog()
+            watch.observe(0, before, 0, 0)
+            watch.observe(5_000, before, 0, 0)
+            watch.dispatched(5_000, before, true)
+            assertEquals(FirstVideoFrameWatchdog.Action.WAIT, watch.observe(8_000, after, 0, 0))
+            assertFalse(watch.claim(8_000, before))
+            assertEquals(FirstVideoFrameWatchdog.Action.WAIT, watch.observe(12_999, after, 0, 0))
+        }
+    }
+
+    @Test fun establishedStreamGetsFreshGraceAfterPowerReturns() {
+        val watch = CarUiFrameWatchdog()
+        watch.observe(0, true, 1, 1)
+        watch.observe(1_000, true, 2, 2)
+        watch.powerChanged(9_000)
+        assertFalse(watch.observe(9_000, true, 2, 2))
+        assertFalse(watch.observe(16_999, true, 2, 2))
+        assertTrue(watch.observe(17_000, true, 2, 2))
+    }
+
     @Test fun staticLockedMapProbesTheExistingTextureBeforeRebuild() {
         val watch = CarUiFrameWatchdog()
         val page = CarTouchPage().apply { showMap(true) }.snapshot()

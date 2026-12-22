@@ -1821,8 +1821,8 @@ class Iap2Bluetooth internal constructor(
                         isBmwBluetoothName(receiverName) && isBonded(receiver),
                     navigationEnabled = { ownsSession() && io.github.hypercar.session.HyperCarRepo.hudNavigationAllowed },
                     navigationCue = { io.github.hypercar.navigation.NavigationSources.snapshot() },
-                    onGuardedMediaKey = { usage, current ->
-                        io.github.hypercar.session.HyperCarRepo.onIap2MediaKey(usage, wifiIap2 = false) { ownsSession() && current() }
+                    onGuardedMediaKey = { usage, receivedNanos, current ->
+                        io.github.hypercar.session.HyperCarRepo.onIap2MediaKey(usage, wifiIap2 = false, receivedNanos = receivedNanos) { ownsSession() && current() }
                     },
                     profile = profile,
                 )

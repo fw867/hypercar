@@ -39,6 +39,8 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
     // Keep the existing fallback order. Auto does not implement the phone's UCar protocol.
     AMAP_AUTO("amap_auto", R.string.car_amap_auto, "com.autonavi.amapauto");
 
+    internal val supportsAmapOutputs: Boolean get() = this == AMAP || this == AMAP_AUTO
+    internal fun instrumentSource(nativeLayout: Boolean) = this == AMAP_AUTO || this == AMAP && nativeLayout
     internal val usesCarInterface: Boolean get() = this == AMAP || this == BAIDU
 
     // Amap handles its own map palette, including its native night rendering.
@@ -156,10 +158,10 @@ object MapApps {
             it.displayId == displayId && it.visible && it.belongsTo(MapProvider.AMAP_AUTO.packageName)
         }
 
-    internal fun supportsAmapOutputs(context: Context): Boolean = selectedForNavigation(context) == MapProvider.AMAP
+    internal fun supportsAmapOutputs(context: Context): Boolean = selectedForNavigation(context)?.supportsAmapOutputs == true
 
     internal fun supportsAmapOutputs(preferred: MapProvider, installed: List<MapProvider>): Boolean =
-        resolve(preferred, installed) == MapProvider.AMAP
+        resolve(preferred, installed)?.supportsAmapOutputs == true
 
     fun fromId(id: String?): MapProvider = MapProvider.entries.firstOrNull { it.id == id } ?: MapProvider.AMAP
 }

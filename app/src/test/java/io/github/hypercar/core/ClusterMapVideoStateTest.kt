@@ -10,6 +10,25 @@ class ClusterMapVideoStateTest {
     private val idle = ClusterNavigationRoute.Status(0, false, null)
     private val turn = NavigationCue("右转", maneuver = 2, distanceMeters = 230)
 
+    @Test fun autoAndPhoneUseIndependentRouteHistoryButKeepTheSameStreamRound() {
+        val state = ClusterMapVideoState()
+        val phone = state.routesFor(8)
+        val auto = state.routesFor(8, auto = true)
+        val cue = turn.copy(routeGeneration = 12)
+        val navigating = state.observe(auto.autoRoute.update(cue), true, true, false)
+        assertEquals(cue, navigating.cue)
+        assertSame(auto, state.routesFor(8, auto = true))
+        val fallback = state.routesFor(8)
+        assertNotSame(phone, fallback)
+        val empty = ClusterRouteObservation(null, null, null)
+        val cruising = state.observe(fallback.self.update(100, empty, empty), true, true, false)
+        assertEquals(navigating.packedStatus, cruising.packedStatus)
+        assertNull(cruising.cue)
+        assertFalse(cruising.routeActive)
+        assertNotEquals(navigating.sceneRevision, cruising.sceneRevision)
+        assertNotSame(auto, state.routesFor(9, auto = true))
+    }
+
     @Test fun onlyAnActiveUnboundXiaomiMapGetsTheExtendedDisplayWait() {
         val state = ClusterMapVideoState()
         val missing = state.observe(idle, allowed = true, bound = false, blocked = false, gatewaySelected = true)

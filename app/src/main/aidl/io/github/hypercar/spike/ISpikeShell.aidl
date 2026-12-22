@@ -128,4 +128,6 @@ interface ISpikeShell {
     IBinder observeShortVideoKey(String host, int panelId, String panelPackage);
     String routeShortVideoKey(IBinder observation, boolean next, IShortVideoKey key);
     boolean sameShortVideoTarget(IBinder first, IBinder second);
+    String restoreCurrentProjectionPower(IBinder owner, int displayId, IMapCardTouchAdmission admission);
+    String detachMapSurface(IBinder owner, int displayId, IMapCardTouchAdmission admission);
 }

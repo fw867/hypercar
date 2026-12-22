@@ -8,6 +8,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SpikeCasterOutputTest {
+    @Test fun callbackAtRecoveryDeadlineProtectsCurrentOutputBeforeTheCopyCompletes() {
+        val admission = VideoFrameAdmission(1)
+        val previous = admission.binding
+        admission.requireKeyFrame(2, earliestPresentationUs = 500)
+        val active = admission.binding
+        previous.observeProjectionFrame(501)
+        active.observeProjectionFrame(499)
+        assertFalse(admission.stillSilent(previous, 1))
+        assertTrue(admission.stillSilent(active, 0))
+        active.observeProjectionFrame(500)
+        assertFalse(admission.stillSilent(active, 0))
+        assertTrue(admission.admit(active, keyFrame = true, presentationTimeUs = 500))
+        val baseline = active.observedFrames
+        active.observeProjectionFrame(550)
+        assertFalse(admission.stillSilent(active, baseline))
+    }
+
     @Test fun aReusedEncoderAcceptsTheFirstKeyframeFromTheNewBinding() {
         val admission = VideoFrameAdmission(1)
         val old = admission.binding

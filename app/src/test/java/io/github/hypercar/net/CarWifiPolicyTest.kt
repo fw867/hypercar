@@ -5,6 +5,45 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWifiPolicyTest {
+    @Test fun preferDedicatedLanOnlyForSameVerifiedApAndUniqueReadyLink() {
+        val ap = "12:34:56:78:90:ab"
+        fun choose(handles: List<Int>, secondAp: String?, local: Set<Int> = setOf(2)) =
+            CarWifiPolicy.preferLocal(handles, { if (it == 1) ap else secondAp }, { it in local })
+        assertEquals(2, choose(listOf(1, 2), ap.uppercase()))
+        assertEquals(2, choose(listOf(2, 1), ap))
+        assertEquals(1, choose(listOf(1), null))
+        assertNull(choose(listOf(1, 2), null))
+        assertNull(choose(listOf(1, 2), "12:34:56:78:90:ac"))
+        assertNull(choose(listOf(1, 2), ap, setOf(1, 2)))
+        assertNull(choose(listOf(1, 2), ap, emptySet()))
+    }
+
+    @Test fun redactedLocalLinkRequiresConsistentEvidenceFromTheSameRequest() {
+        val ap = "12:34:56:78:90:ab"
+        assertEquals(ap, CarWifiPolicy.verifiedAp("CAR", "<unknown ssid>", "02:00:00:00:00:00", null, ap))
+        assertEquals(ap, CarWifiPolicy.verifiedAp("CAR", "CAR", ap, "CAR", ap.uppercase()))
+        assertNull(CarWifiPolicy.verifiedAp("CAR", "OTHER", ap, "CAR", ap))
+        assertNull(CarWifiPolicy.verifiedAp("CAR", "CAR", ap, "OTHER", ap))
+        assertNull(CarWifiPolicy.verifiedAp("CAR", null, "12:34:56:78:90:ac", null, ap))
+        assertNull(CarWifiPolicy.verifiedAp("CAR", null, null, null, null))
+    }
+
+    @Test fun warnsOnlyForPersistentUnvalidatedDefaultAndNeverForProcessBindingAlone() {
+        val route = CarDefaultRoute(411, 411, 411, wifi = true, vpn = false, internet = true,
+            validated = false, dnsCount = 0, gateway = false, cellularValidated = true)
+        val check = CarDefaultRouteCheck()
+        assertFalse(check.persistent(0, route))
+        assertFalse(check.persistent(4_999, route))
+        assertTrue(check.persistent(5_000, route))
+        for (safe in listOf(null, route.copy(defaultNetwork = 400), route.copy(internet = false),
+                route.copy(validated = true), route.copy(vpn = true), route.copy(wifi = false),
+                route.copy(gateway = true, dnsCount = 1))) {
+            assertFalse(check.persistent(6_000, safe))
+            assertFalse(check.persistent(7_000, route))
+        }
+        assertFalse(CarDefaultRouteCheck().persistent(30_000, route))
+    }
+
     @Test fun handoffDistinguishesActualNetworkNamesFromTheAndroidUnknownSsid() {
         assertEquals("UnknownHome", CarWifiPolicy.handoffSourceSsid("\"UnknownHome\"", "Car"))
         assertEquals("<unknown ssid>", CarWifiPolicy.handoffSourceSsid("\"<unknown ssid>\"", "Car"))

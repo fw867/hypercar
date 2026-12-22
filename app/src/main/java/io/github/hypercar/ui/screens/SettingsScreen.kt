@@ -1402,7 +1402,7 @@ private fun AudioSection() {
 }
 
 @Composable
-private fun SwitchRow(
+internal fun SwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
@@ -1799,7 +1799,7 @@ private fun ProjectionControlSwitches(source: String, connected: Boolean, shizuk
     val scope = rememberCoroutineScope()
     val connectedNow by androidx.compose.runtime.rememberUpdatedState(connected)
     val self = source == "car_ui"
-    if (self || source == "carwith" && provider != null) {
+    if (self) {
         val saved = remember(SettingsRevision.value) { SettingsStore.shortVideoKeys }
         SwitchRow(
             title = stringResource(R.string.phone_short_video_keys),

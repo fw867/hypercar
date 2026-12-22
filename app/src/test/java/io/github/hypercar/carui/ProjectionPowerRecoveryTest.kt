@@ -50,6 +50,25 @@ class ProjectionPowerRecoveryTest {
         assertEquals(51, requested.last())
     }
 
+    @Test fun unlockDuringOffReadOrFinalReadRetiresPowerWork() = runTest {
+        val power = ProjectionPowerRecovery()
+        var current = true
+        var reads = 0
+        assertNull(power.restoreIfOff(45, 1, {
+            if (++reads == 2) current = false
+            Display.STATE_OFF
+        }, { current }) { error("old cycle requested power") })
+        current = true
+        reads = 0
+        var calls = 0
+        assertNull(power.restoreIfOff(45, 2, {
+            if (++reads == 4) current = false
+            if (calls > 0) Display.STATE_ON else Display.STATE_OFF
+        }, { current }) { calls++; "accepted" })
+        assertEquals(1, calls)
+        assertTrue(power.restoreIfOff(45, 3, { Display.STATE_OFF }, { true }) { "accepted" }!!.contains("attempts=3"))
+    }
+
     @Test fun replacementDuringRequestStopsRetriesAndDiscardsTheResult() = runTest {
         var current = true
         var calls = 0

@@ -6,7 +6,7 @@ import org.junit.Test
 class Iap2MediaSessionTest {
     @Test fun scanHoldSurvivesAnotherComponentReleaseAndEndsOnReset() {
         val events = mutableListOf<Pair<Int, () -> Boolean>>()
-        val session = Iap2MediaSession({}, { usage, current -> events += usage to current })
+        val session = Iap2MediaSession({}, { usage, _, current -> events += usage to current })
         session.identify(listOf(Iap2Messages.HidComponent(1, 1), Iap2Messages.HidComponent(2, 1)))
         session.authenticated()
         val descriptor = byteArrayOf(5, 12, 9, 1, 0xa1.toByte(), 1, 9, 0xb3.toByte(), 9, 0xb4.toByte(),
@@ -123,6 +123,25 @@ class Iap2MediaSessionTest {
         s.handle(report(1));s.handle(report(1));s.handle(report(0));s.handle(report(2))
         assertEquals(listOf(0xb5,0xb6),keys)
     }
+    @Test fun deferredSkipsKeepTheOriginalReceiptAndRestartDropsQueuedReports() {
+        val keys = mutableListOf<Pair<Int, Long>>()
+        val session = Iap2MediaSession({}, { usage, received, current ->
+            if (current()) keys += usage to received
+        })
+        session.identify(listOf(Iap2Messages.HidComponent(1,1)))
+        session.handle(start())
+        session.handle(report(2), 10L)
+        session.restartLink()
+        session.handle(start())
+        session.handle(report(1), 20L)
+        session.handle(report(0), 30L)
+        session.handle(report(1), 40L)
+        session.authenticated()
+        session.handle(report(0), 50L)
+        session.handle(report(2), 60L)
+        assertEquals(listOf(0xb5 to 20L, 0xb5 to 40L, 0xb6 to 60L), keys)
+    }
+
     @Test fun registrationAndKeysAreDeferredUntilAuthenticationFinishes() {
         val keys=mutableListOf<Int>(); val s=identified(keys,false)
         s.handle(start());s.handle(report(1));assertTrue(keys.isEmpty());assertEquals(0,s.registeredCount)

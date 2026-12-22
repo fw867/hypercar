@@ -7,6 +7,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
+    @Test fun onlyGatewayTrackSkipsBypassThePhonePlayer() {
+        for (source in listOf("carwith", "system_carlife", "car_ui", "other")) {
+            for (usage in listOf(0xb5, 0xb6, 0xcd, 0xb0, 0xb1, 0xb3, 0xb4, 0xcf, 0xb0020, 0x100b5)) {
+                assertEquals("$source/$usage", source in listOf("carwith", "system_carlife") &&
+                    usage in listOf(0xb5, 0xb6), CarLifeSourcePolicy.nativeTrackKey(source, usage))
+            }
+        }
+    }
+
     @Test fun carPlusCallSwitchDoesNotChangeOtherSourcesOrMicrophonePolicy() {
         fun enabled(source: String, provider: CarWithSourceProvider?, system: Boolean = false) =
             CarLifeSourcePolicy.allowsCallAudio(source, system, true, provider, carPlusCalls = false)

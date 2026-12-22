@@ -10,6 +10,8 @@ import io.github.hypercar.settings.SettingsStore
 /** Entry lifecycle uses the attempt snapshot; wire protocol is negotiated separately in Rust. */
 internal object CarLifeSourcePolicy {
     fun isGateway(source: String) = source == "carwith" || source == "system_carlife"
+    fun nativeTrackKey(source: String, usage: Int) =
+        (usage == 0xB5 || usage == 0xB6) && isGateway(source)
     fun receiverTheme(source: String, provider: CarWithSourceProvider?) =
         source == "system_carlife" || source == "carwith" && provider == CarWithSourceProvider.Xiaomi
     fun allowsInstrumentMap(source: String, provider: CarWithSourceProvider?) =

@@ -530,6 +530,8 @@
     <string name="phone_voice_asr_model_name">ASR model</string>
     <string name="phone_voice_test_connection">Test connection</string>
     <string name="phone_voice_testing">Testing…</string>
+    <string name="phone_amap_auto_gps">Send vehicle GPS and wheel speed to AMap Auto</string>
+    <string name="phone_amap_auto_gps_hint">Uses available vehicle signals in the custom UI. Enable back-end fusion in AMap Auto (see the 9.5 guide). HyperCar leaves Android location and AMap permissions unchanged.</string>
     <string name="phone_car_map_pending">The new default map will apply on the next connection. Your current navigation stays active.</string>
     <string name="phone_car_ui">Car UI</string>
     <string name="phone_car_ui_summary">Default apps, music card, projection apps, voice assistant</string>

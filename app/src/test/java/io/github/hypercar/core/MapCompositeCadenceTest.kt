@@ -6,6 +6,66 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MapCompositeCadenceTest {
+    @Test fun unseenDelayedBufferCannotBecomeFreshByAgingPastTheClockTolerance() {
+        val source = ClusterSourceFrame()
+        source.latched(1_990_000_000L, 1_995_000_000L)
+        source.retire(3_000_000_000L)
+        source.latched(2_000_000_000L, 3_010_000_000L)
+        assertFalse(source.ready)
+        source.latched(3_000_000_000L, 4_010_000_000L)
+        assertFalse(source.ready)
+        source.latched(3_010_000_000L, 4_020_000_000L)
+        assertTrue(source.ready)
+    }
+
+    @Test fun phoneFallbackRequiresFreshPixelsEvenIfAnAutoCallbackWasQueued() {
+        val source = ClusterSourceFrame()
+        assertTrue(source.ready)
+        source.retire(200)
+        source.latched(220, 190) // predicted presentation of the old display
+        assertFalse(source.ready)
+        source.latched(190, 210) // callback delivered after fallback
+        assertFalse(source.ready)
+        source.latched(201, 220)
+        assertTrue(source.ready)
+        source.retire(250)
+        source.latched(0, 250)
+        assertFalse(source.ready)
+        source.latched(0, 251)
+        assertTrue(source.ready)
+    }
+
+    @Test fun returningToAnOldCardCannotReuseItsTextureOrAnOldPendingCallback() {
+        val source = ClusterSourceFrame()
+        source.latched(100, 110)
+        source.retire(2_000_000_000L)
+        source.latched(100, 2_000_000_010L) // a previous card, idle for more than one second
+        assertFalse(source.ready)
+        source.latched(2_000_000_030L, 2_000_000_040L)
+        assertTrue(source.ready)
+        source.retire(3_000_000_000L)
+        source.latched(3_000_000_020L, 2_999_999_999L)
+        assertFalse(source.ready)
+        source.latched(3_000_000_021L, 3_000_000_022L)
+        assertTrue(source.ready)
+    }
+
+    @Test fun rapidReattachmentDoesNotLetAnOldCallbackConsumeTheOnlyFreshBuffer() {
+        val source = ClusterSourceFrame()
+        source.latched(100, 105)
+        repeat(10) { cycle ->
+            val switch = 1000L * (cycle + 1)
+            source.retire(switch - 100)
+            source.retire(switch)
+            // A deferred draw was scheduled before reattachment. The latest buffer
+            // already belongs to the new producer and has its own callback.
+            source.latched(switch + 10, switch - 1)
+            assertFalse(source.ready)
+            source.latched(switch + 10, switch + 12)
+            assertTrue(source.ready)
+        }
+    }
+
     @Test fun firstFrameRunsImmediatelyAndPacingUsesTheEncoderRate() {
         val thirty = MapCompositeCadence(30)
         val sixty = MapCompositeCadence(60)

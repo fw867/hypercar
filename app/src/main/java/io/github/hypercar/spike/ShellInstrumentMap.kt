@@ -20,7 +20,8 @@ import io.github.hypercar.carui.visibleInstrumentMapWindow
 internal object ShellInstrumentMap {
     fun capture(
         context: Context, id: Int, width: Int, height: Int, areaWidth: Int, areaHeight: Int,
-        fillBackground: Boolean, cropLeft: Int, pixels: SharedMemory, source: CarWithMapIdentity? = null, bound: () -> Boolean,
+        fillBackground: Boolean, cropLeft: Int, pixels: SharedMemory, source: CarWithMapIdentity? = null,
+        provider: MapProvider = MapProvider.AMAP, bound: () -> Boolean,
     ): IntArray? {
         if (id <= 0 || source != null && (source.id != id || source.type != 5)) return null
         val plan = InstrumentMapCapture.plan(width, height, areaWidth, areaHeight, fillBackground) { cropLeft } ?: return null
@@ -29,7 +30,8 @@ internal object ShellInstrumentMap {
         val trackedWindow = source?.windowToken != null
         if (!bound()) return if (trackedWindow) intArrayOf() else null
         if (pixels.size != plan.byteCount) return null
-        val pkg = MapProvider.AMAP.packageName
+        if (!provider.supportsAmapOutputs || source != null && provider != MapProvider.AMAP) return null
+        val pkg = provider.packageName
         val pm = context.packageManager
         val uid = pm.getApplicationInfo(pkg, 0).uid
         // Shared UIDs cannot distinguish other packages' layers.
@@ -38,7 +40,7 @@ internal object ShellInstrumentMap {
         var lostWindow = false
         val result = readInstrumentMap(uid, user,
             window = {
-                mapWindow(context, id, source) { lostWindow = true }?.takeIf {
+                mapWindow(context, id, source, provider) { lostWindow = true }?.takeIf {
                     bound().also { current -> if (trackedWindow && !current) lostWindow = true }
                 }
             },
@@ -56,14 +58,14 @@ internal object ShellInstrumentMap {
         return if (lostWindow) intArrayOf() else result
     }
 
-    private fun mapWindow(context: Context, id: Int, source: CarWithMapIdentity?,
+    private fun mapWindow(context: Context, id: Int, source: CarWithMapIdentity?, provider: MapProvider,
         onWindowLost: () -> Unit): io.github.hypercar.carui.InstrumentMapWindow? {
         val displays = windowDump("displays") ?: return null
         if (source != null && (source.windowToken != null || source.ownerPackage in StartupRequirements.SYSTEM_MAP_PACKAGES)) {
             if (source.id != id) return null
             return ShellCarWithMap.currentSystemWindow(context, source, displays, onWindowLost)
         }
-        return instrumentMapWindow(displays.asSequence(), id) {
+        return instrumentMapWindow(displays.asSequence(), id, provider) {
             if (source != null) windowDump("windows")?.let { visibleInstrumentMapWindow(it, id) } else null
         }
     }

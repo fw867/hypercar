@@ -530,6 +530,8 @@
     <string name="phone_voice_asr_model_name">识别模型</string>
     <string name="phone_voice_test_connection">测试连接</string>
     <string name="phone_voice_testing">测试中…</string>
+    <string name="phone_amap_auto_gps">向高德车机版发送车机 GPS 和轮速</string>
+    <string name="phone_amap_auto_gps_hint">仅在自绘界面发送车机能提供的数据。需高德开启后端融合，9.5 版配置见使用文档。不会修改高德权限或系统定位。</string>
     <string name="phone_car_map_pending">默认导航将在下次连接时生效，当前导航保持不变。</string>
     <string name="phone_car_ui">车机界面</string>
     <string name="phone_car_ui_summary">默认应用、音乐卡、自定义投屏应用和语音助手</string>

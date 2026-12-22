@@ -26,6 +26,8 @@ data class NavigationCue(
     @androidx.annotation.StringRes val generatedTurnLabel: Int? = null,
     val upcomingManeuver: UpcomingNavigationManeuver? = null,
     val hudSignal: HudSignal? = null,
+    /** Auto may issue identical turn text at consecutive junctions. Scoped to routeGeneration. */
+    val autoManeuverSequence: Int? = null,
 ) {
     init {
         require(state in 0..6)

@@ -44,6 +44,11 @@ internal class CarUiFrameWatchdog {
         return hasWritten && now >= retryAt && now - lastProgressAt >= STALL_MS
     }
 
+    fun powerChanged(now: Long) {
+        lastProgressAt = now
+        probedPage = null
+    }
+
     fun restarted(now: Long) {
         restartFinished(now, rebuilt = true)
     }
@@ -62,5 +67,50 @@ internal class CarUiFrameWatchdog {
         const val PROBE_WAIT_MS = 3_000L
         const val COOLDOWN_MS = 30_000L
         const val MAX_RESTARTS = 3
+    }
+}
+
+/** Cold start has no progress baseline. Count only continuous, online silence on one output. */
+internal class FirstVideoFrameWatchdog {
+    enum class Action { WAIT, REDRAW, REBUILD }
+    private var owner: Any? = null
+    private var since = 0L
+    private var probedAt: Long? = null
+    private var queued: Any? = null
+    private var rebuilt = false
+
+    @Synchronized fun observe(now: Long, current: Any?, source: Long, written: Long): Action {
+        val eligible = current.takeIf { !rebuilt && source == 0L && written == 0L }
+        if (owner != eligible || eligible == null) {
+            owner = eligible
+            since = now
+            queued = null
+            probedAt = null
+            return Action.WAIT
+        }
+        val probe = probedAt
+        if (probe != null) return if (now - probe >= 3_000) Action.REBUILD else Action.WAIT
+        if (queued != null || now - since < 5_000) return Action.WAIT
+        queued = current
+        return Action.REDRAW
+    }
+
+    // The UI thread can be busy mounting the home window. Time the grace interval
+    // from dispatch, not from enqueue. Identity excludes retired but equal samples.
+    @Synchronized fun pending(sample: Any) = queued === sample
+
+    @Synchronized fun dispatched(now: Long, sample: Any, valid: Boolean) {
+        if (queued !== sample) return
+        queued = null
+        if (valid) probedAt = now else owner = null
+    }
+
+    // Called only after the lifecycle lock and a final live-frame check. A replacement
+    // source which still draws nothing must not cause a restart loop in the same engine.
+    @Synchronized fun claim(now: Long, current: Any): Boolean {
+        val probe = probedAt ?: return false
+        if (rebuilt || owner != current || now - probe < 3_000) return false
+        rebuilt = true
+        return true
     }
 }

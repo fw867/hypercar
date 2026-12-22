@@ -76,6 +76,12 @@ internal fun CarUiSection() {
             }
             if (MapApps.resolve(CarUiSettings.savedMap, maps) == MapProvider.AMAP_AUTO) {
                 Text(stringResource(R.string.car_amap_auto_hint), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                SwitchRow(
+                    title = stringResource(R.string.phone_amap_auto_gps),
+                    subtitle = stringResource(R.string.phone_amap_auto_gps_hint),
+                    checked = CarUiSettings.autoVehicleGps,
+                    onCheckedChange = CarUiSettings::updateAutoVehicleGps,
+                )
             }
             if (CarUiSettings.savedMap != CarUiSettings.defaultMap) {
                 Text(stringResource(R.string.phone_car_map_pending), style = MaterialTheme.typography.bodySmall, color = TextSecondary)

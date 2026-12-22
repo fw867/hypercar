@@ -36,13 +36,26 @@ class HomeSplitTest {
         instrument.release(stamp)
     }
 
+    @Test fun delayedCallbackAndQueuedEglBufferCannotSatisfyAReattachedCard() {
+        val card = MapCardTargets.Target(Any(), 700, 400)
+        val old = card.frames
+        card.frames = MapCardTargets.Frames(fromNs = 500)
+        assertTrue(old.record(22) { 490 })
+        assertEquals(0L, card.lastFrameAtMs)
+        assertFalse(card.frames.record(23) { 499 })
+        assertEquals(0L, card.lastFrameAtMs)
+        assertTrue(card.frames.record(24) { 500 })
+        assertTrue(card.frames.record(25) { error("steady state must not read the buffer timestamp") })
+        assertEquals(25L, card.lastFrameAtMs)
+    }
+
     @Test fun onlyTheFirstFrameAtTheCommittedSizeEnablesTouch() {
         val instrument = InstrumentMapSource()
         val cards = MapCardTargets<Any>(instrument)
         val texture = Any()
         val old = checkNotNull(cards.show(texture, 700, 400, resize = false))
         assertTrue(cards.install(old))
-        old.lastFrameAtMs = 20
+        old.frames.record(20) { 0 }
         assertTrue(cards.readyForTouch(texture, 700, 400))
         instrument.bind(44, 700, 400, MapPresentation.CARD, true) { true }
         val initial = instrument.current
@@ -53,7 +66,7 @@ class HomeSplitTest {
         assertFalse(cards.readyForTouch(texture, 700, 400))
         assertTrue(cards.install(resized))
         assertFalse(cards.readyForTouch(texture, 550, 400))
-        checkNotNull(cards.frameTarget(texture)).lastFrameAtMs = 25
+        checkNotNull(cards.frameTarget(texture)).frames.record(25) { 0 }
         assertFalse(cards.readyForTouch(texture, 700, 400))
         assertTrue(cards.readyForTouch(texture, 550, 400))
         cards.hide(texture)

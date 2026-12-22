@@ -4,6 +4,7 @@ use parking_lot::{Condvar, Mutex};
 use tokio::sync::Notify;
 
 pub struct EngineShutdown {
+    started_at: Instant,
     pub signal: std::sync::Arc<Notify>,
     requested: AtomicBool,
     graceful: AtomicBool,
@@ -23,8 +24,15 @@ impl Completion {
 
 impl EngineShutdown {
     pub fn new() -> Self {
-        Self { signal: std::sync::Arc::new(Notify::new()), requested: AtomicBool::new(false),
+        Self { started_at: Instant::now(), signal: std::sync::Arc::new(Notify::new()), requested: AtomicBool::new(false),
             graceful: AtomicBool::new(false), completion: Mutex::new(Completion::default()), completed: Condvar::new() }
+    }
+    pub(crate) fn accepts_key(&self, received: Instant) -> bool {
+        self.with_live_key(received, || ()).is_some()
+    }
+    pub(crate) fn with_live_key<T>(&self, received: Instant, write: impl FnOnce() -> T) -> Option<T> {
+        let state = self.completion.lock();
+        (received >= self.started_at && !state.engine_done && !self.requested()).then(write)
     }
     pub fn request(&self, graceful: bool) {
         {
@@ -83,6 +91,19 @@ pub fn stop_retaining<T>(slot: &Mutex<Option<T>>, stop: impl FnOnce(&T) -> bool)
 }
 
 #[cfg(test)] mod tests {
+    #[test]
+    fn input_must_arrive_during_the_engine_lifetime() {
+        let engine = EngineShutdown::new();
+        let at = Instant::now();
+        assert!(!engine.accepts_key(engine.started_at - Duration::from_millis(1)));
+        assert!(engine.accepts_key(at));
+        engine.request(true);
+        assert!(!engine.accepts_key(at));
+        let next = EngineShutdown::new();
+        next.finish();
+        assert!(!next.accepts_key(Instant::now()));
+    }
+
     use super::*;
     #[tokio::test] async fn stop_before_wait_is_not_lost() {
         let stop = EngineShutdown::new(); stop.request(true);

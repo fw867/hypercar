@@ -5,9 +5,23 @@
 | 地图 | 包名 | 已对照的车联入口 |
 |---|---|---|
 | 高德 | com.autonavi.minimap | UcarSplashActivity |
+| 高德车机版 | com.autonavi.amapauto | MainMapActivity |
 | 百度 | com.baidu.BaiduMap | HiCarWelcomeScreen / HiCarMapsActivity，UCAR action/category |
 
 入口与具体地图版本有关，不代表所有版本兼容。MapPreview 使用一个持久虚拟屏：卡片接 TextureView，全屏改接编码 Surface，保持 DPI 和地图任务。返回首页不销毁导航；切换提供方会结束旧任务。全屏暂停首页编码，退出恢复首页，触摸目标同步切换。
+
+## 高德车机版使用车机 GPS
+
+在手机「设置 → 车机界面」选择高德车机版后，可打开「向高德车机版发送车机 GPS 和轮速」。默认关闭。高德需支持后端融合。HyperCar 仅在该地图的自绘虚拟屏运行期间转发车机通过 iAP2 实际提供的信号，不写入 Android 系统定位，不修改高德权限。
+
+车机提供 `PASCD` 时，HyperCar 按[高德 LocPulse 接口](https://a.amap.com/amapauto/static/bl/500/android/api/classcom_1_1autonavi_1_1gbl_1_1pos_1_1model_1_1_loc_pulse.html)将轮速从 m/s 换算为 km/h，倒车取负值。宝马 MGU22 固件 24.51.3 每 900 毫秒定时发送一批轮速，包内采样间隔可变。每批只转发最新一点，发送的 `interval` 取车机采样时间差。高德 9.5 内部会按调用到达时间重新计算间隔。GPS 失效时仍可发送有效轮速，不用 GPS 速度或手机传感器补点。日志中的 `AMAP-AUTO: wheel pulse AIDL TX` 表示轮速已发出，不能单凭这条日志确认高德已采用。`sampleDeltaMs` 是前后两次转发的采样点在车机上的时间差，`txDeltaMs` 是手机两次调用的时间差，单位均为毫秒。
+
+已在高德车机版 9.5.0.600013 上验证以下配置。车厂定制版可能优先读取自己的定位设置。如果车机版已启用后端融合，可跳过手动配置。
+
+1. 停车后退出导航，记下高德车机版原有的存储读取权限。确认它能读取共享存储中的文本文件。此权限可能允许读取其它文件，请自行决定是否授权。
+2. 检查内部共享存储根目录下的 `amapautoadapter/locationMode.txt`。保留已有配置。如果没有这个文件，可用文件管理器新建纯文本文件，第一行只写数字 `3`。这是该版本的调试文件取值。
+3. 完全退出高德车机版并重新启动。连接车机后检查位置和方向是否与实际一致。日志中的 `AMAP-AUTO: GPS AIDL TX` 只表示已发送，高德是否采用请看地图。
+4. 要恢复原状，关闭发送开关，恢复原文件或删除自己新建的文件，恢复原读取权限，再重启高德车机版。
 
 ## 首页卡片触摸
 

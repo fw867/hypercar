@@ -19,6 +19,7 @@ import io.github.hypercar.carui.MapPresentation
 import io.github.hypercar.carui.MapPreview
 import io.github.hypercar.carui.CarReceiverUi
 import io.github.hypercar.iap2.WifiIap2Bridge
+import io.github.hypercar.navigation.AmapAutoNavigation
 import io.github.hypercar.navigation.AmapLinkNavigation
 import io.github.hypercar.navigation.AmapNavigation
 import io.github.hypercar.navigation.CarWithNavigation
@@ -85,18 +86,20 @@ class ClusterMapEncoder private constructor(
         private val etaFormat = DateTimeFormatter.ofPattern("HH:mm")
 
         private fun observeMap(bound: Boolean) = synchronized(videoState) {
-            val routes = videoState.routesFor(HyperCarRepo.projectionOwner.value)
+            val auto = HyperCarRepo.autoMapNavigationAllowed
+            val routes = videoState.routesFor(HyperCarRepo.projectionOwner.value, auto)
             val now = SystemClock.elapsedRealtime()
             val gateway = HyperCarRepo.carWithInstrumentMapAllowed
             val route = if (gateway)
                 routes.carWith.update(CarWithNavigation.snapshot())
+            else if (auto) routes.autoRoute.update(AmapAutoNavigation.snapshot(now))
             else routes.self.update(now, AmapLinkNavigation.clusterRoute(now), AmapNavigation.clusterRoute(now))
             val allowed = HyperCarRepo.instrumentMapAllowed && (!gateway || SpikeShell.mapServiceBinder != null)
             videoState.observe(route, allowed, bound, CarReceiverUi.state.value.limits.blockMapApp, gateway)
         }
 
         private fun currentMap(): MapInput? = when {
-            HyperCarRepo.mapNavigationAllowed -> MapPreview.currentInstrumentMap()?.let(::SelfMap)
+            HyperCarRepo.selfInstrumentMapAllowed -> MapPreview.currentInstrumentMap()?.let(::SelfMap)
             HyperCarRepo.carWithInstrumentMapAllowed -> CarWithInstrumentMap.current()?.let(::CarWithMap)
             else -> null
         }
@@ -104,7 +107,7 @@ class ClusterMapEncoder private constructor(
         internal fun foregroundEntry(): Long {
             if (CarReceiverUi.state.value.limits.blockMapApp) return 0
             if (HyperCarRepo.carWithInstrumentMapAllowed) return CarWithInstrumentMap.foregroundEntry * 2
-            if (!HyperCarRepo.mapNavigationAllowed) return 0
+            if (!HyperCarRepo.selfInstrumentMapAllowed) return 0
             val page = MapController.touchPageStamp()
             val binding = MapPreview.currentInstrumentMap() ?: return 0
             return if (page.map && MapController.fullscreenInputActive && binding.presentation == MapPresentation.FULLSCREEN &&
@@ -137,7 +140,7 @@ class ClusterMapEncoder private constructor(
 
         // Codec enumeration can block. Do not advertise an offer from a retired grant.
         private inline fun canOfferMap(checkCodec: () -> Boolean): Boolean {
-            if (HyperCarRepo.mapNavigationAllowed) return checkCodec()
+            if (HyperCarRepo.selfInstrumentMapAllowed) return checkCodec()
             val access = HyperCarRepo.verifyInstrumentMapAccess() ?: return false
             return checkCodec() && HyperCarRepo.verifyInstrumentMapAccess() === access
         }

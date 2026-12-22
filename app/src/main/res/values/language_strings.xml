@@ -7,6 +7,7 @@
     <string name="notification_pause">Pause listening</string>
     <string name="notification_resume">Resume listening</string>
     <string name="notification_standby_paused">Listening paused. Resume here or connect manually.</string>
+    <string name="car_wifi_default_warning">The car Wi-Fi is the default network and appears offline. Enable mobile data and turn off auto-connect for this Wi-Fi before reconnecting.</string>
     <string name="notification_resume_blocked">Check Bluetooth, Wi-Fi and auto-connect permissions first.</string>
     <string name="notification_listen">Listening for a vehicle to connect</string>
     <string name="notification_allow_discoverability">Open HyperCar to allow Bluetooth discovery</string>

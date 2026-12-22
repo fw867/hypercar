@@ -271,6 +271,14 @@ fn accept(format: Format, id: i64, row: &Value) -> Result<(u16, Option<u16>), St
     Ok((data, control))
 }
 
+async fn announce_call(session: &Session, trace: CallTrace, announced: &mut bool, outcome: &mut OfferResult,
+    grant_valid: impl FnOnce() -> bool) -> Result<(), String> {
+    *announced = true; // Clear even if the receiver applied the declaration but its ACK was lost.
+    if session.resource.set_phone_call(true, trace).await { return Ok(()); }
+    if !grant_valid() { *outcome = OfferResult::SameRate; }
+    Err("phoneCall app state rejected".into())
+}
+
 pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStream, prepared: Vec<PreparedFormat>,
     loss_generation: u64, stop: impl std::future::Future<Output = ()>, allocated: &mut Option<i64>,
     pending: &AtomicBool, announced: &mut bool, outcome: &mut OfferResult, trace: CallTrace, mute_compat: bool,
@@ -295,6 +303,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
     let mut selected = candidates.next().ok_or("no usable bidirectional telephony format")?;
     let mut setup_fields = SetupFields::Extended(rtcp.as_ref().map(|(_, port)| *port));
     let mut tried_compact = false;
+    let early_phone = session.params.head_unit_profile == "bmw_id6";
     let (id, data, receiver_control_port, compat) = loop {
         let format = selected.format;
         tokio::select! { biased; _ = &mut stop => return Ok(()), _ = std::future::ready(()) => {} }
@@ -305,6 +314,13 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
         if !matches!(local.try_read(&mut [0]), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock) {
             *outcome = OfferResult::Withdrawn;
             return Err("phone call ended during SETUP".into());
+        }
+        // ID6 can borrow main audio on seeing SETUP without a phoneCall declaration.
+        // A call borrow already declared it. set_phone_call is idempotent in that case.
+        if early_phone && !*announced {
+            trace.log(format_args!("phase=phone_before_setup profile=bmw_id6"));
+            announce_call(session, trace, announced, outcome, || valid(&ownership.borrow())).await?;
+            continue; // Recheck stop, grant generation and local hangup after the ACK.
         }
         let id = crate::airplay::random_positive_i64();
         *allocated = Some(id);
@@ -412,10 +428,8 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
             return Err("phone call ended during SETUP".into());
         }
     }
-    *announced = true; // An ACK can be lost after the receiver applied the state.
-    if !session.resource.set_phone_call(true, trace).await {
-        if !valid(&ownership.borrow()) { *outcome = OfferResult::SameRate; }
-        return Err("phoneCall app state rejected".into());
+    if !early_phone {
+        announce_call(session, trace, announced, outcome, || valid(&ownership.borrow())).await?;
     }
     let initial_pcm = tokio::select! {
         biased;

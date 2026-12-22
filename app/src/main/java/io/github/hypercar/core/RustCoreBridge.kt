@@ -213,6 +213,7 @@ object RustCoreBridge {
 
     /** Capture the native engine generation; zero means no input receiver. */
     external fun nativeVoiceKeyToken(): Long
+    external fun nativeSendTrackKey(token: Long, usage: Int, wifiIap2: Boolean, receivedNanos: Long): Boolean
     external fun nativeCancelMicrophone(token: Long): Boolean
     external fun nativeStartSelfVoice(owner: Long, token: Long): Boolean
     external fun nativeStartVoiceAudio(owner: Long, rate: Int, channels: Int): Boolean

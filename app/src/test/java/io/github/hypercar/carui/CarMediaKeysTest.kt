@@ -6,6 +6,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarMediaKeysTest {
+    @Test fun deferredIap2MirrorsKeepPressTimeAndCannotRetargetAfterASwitch() {
+        val edges = CarMediaKeys.SkipEdges<Unit>()
+        fun key(ms: Long, source: String) = edges.duplicate(0xB5, CarMediaKeys.Receipt(3, 4, ms, 5), source, Unit)
+        assertFalse(key(1000, "airplay"))
+        assertFalse(key(1080, "airplay"))
+        // Authentication completed at 1160, but the first mirror arrived at 1010.
+        val time = CarMediaKeys.trackTimeMs(510_000_000L, 500_000_000L, 660_000_000L, 1160)
+        assertEquals(1010L, time)
+        assertTrue(key(checkNotNull(time), "wifi-iap2"))
+        assertTrue(key(1090, "wifi-iap2"))
+        assertFalse(key(1100, "wifi-iap2"))
+        assertNull(CarMediaKeys.trackTimeMs(510_000_000L, 520_000_000L, 660_000_000L, 1160))
+        assertNull(CarMediaKeys.trackTimeMs(510_000_000L, 500_000_000L, 1_510_000_000L, 2010))
+    }
+
     @Test fun mirroredToggleAcrossTransportsDoesNotSwallowRapidRealPresses() {
         val edge = CarMediaKeys.ToggleEdges()
         val first = CarMediaKeys.Receipt(2, 3, 100, 0)

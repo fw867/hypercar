@@ -314,6 +314,7 @@ pub(crate) struct SystemCanvasHint {
 
 /// Authenticated seven-channel CarWith gateway with video/audio events and touch input.
 struct QueuedControl {
+    track_owner: Option<std::sync::Weak<crate::shutdown::EngineShutdown>>,
     bytes: Vec<u8>,
     expires: Option<std::time::Instant>,
     touch: Option<QueuedTouch>,
@@ -700,7 +701,8 @@ impl ResetRequests {
 pub struct CarLifeHub {
     stop: Arc<DialStop>,
     input_queue: Arc<Mutex<Vec<QueuedControl>>>,
-    system_voice: Option<Arc<session::SystemVoiceTarget>>,
+    key_target: Arc<session::HardKeyTarget>,
+    system_source: bool,
     /// 当前编码分辨率共享单元（与 AirPlay 协商/触摸换算共用）。
     encoder_size: Arc<Mutex<(u32, u32)>>,
     keyframe_request: Arc<ResetRequests>,
@@ -733,8 +735,9 @@ impl CarLifeHub {
         cfg: CarLifeConfig, md_host: String, ports: [u16; 7], stop: Arc<DialStop>, requested: Option<DisplayRequest>,
         reopen_source: impl Fn(bool) + Send + 'static,
     ) -> Result<(Self, mpsc::UnboundedReceiver<CarLifeEvent>), String> {
-        let system_voice = (cfg.dialect != CarLifeDialect::CarWithEncrypted41).then(|| Arc::new(session::SystemVoiceTarget::default()));
-        let voice_target = system_voice.clone();
+        let system_source = cfg.dialect != CarLifeDialect::CarWithEncrypted41;
+        let key_target = Arc::new(session::HardKeyTarget::default());
+        let round_keys = key_target.clone();
         let keyframe_request = Arc::new(ResetRequests::default());
         let reset_request = keyframe_request.clone();
         let (events, event_rx) = mpsc::unbounded_channel();
@@ -905,7 +908,7 @@ impl CarLifeHub {
                 let protocol_progress = round.protocol_progress.clone();
                 let video_start_written = round.video_start_written.clone();
                 let state = session::Shared::new(Mutex::new(round));
-                if let Some(target) = &voice_target { target.bind(&state); }
+                round_keys.bind(&state);
                 // Keep a probe RESET permit local to these seven sockets if this round terminates.
                 #[cfg(test)]
                 let reset_request = if std::env::var_os("HC_PROBE_VIDEO_RECOVERY").is_some() {
@@ -969,7 +972,7 @@ impl CarLifeHub {
                 let lane_detail = channels.first_lane_detail();
                 reset_request.retire_screen();
                 *size.lock() = (0, 0);
-                if let Some(target) = &voice_target { target.clear(); }
+                round_keys.clear();
                 children.abort_all(); while children.join_next().await.is_some() {}
                 stop.retire_reopen_video();
                 queue.lock().clear();
@@ -1050,7 +1053,7 @@ impl CarLifeHub {
                 tokio::select! { biased; _=stop.cancelled()=>return, _=tokio::time::sleep(selection.reconnect_delay())=>{} }
             }
         }));
-        Ok((Self {stop:hub_stop,input_queue,system_voice,encoder_size,keyframe_request},event_rx))
+        Ok((Self {stop:hub_stop,input_queue,key_target,system_source,encoder_size,keyframe_request},event_rx))
     }
 
     pub fn request_keyframe(&self) {
@@ -1073,6 +1076,7 @@ impl CarLifeHub {
             return;
         }
         let _ = self.enqueue_control(QueuedControl {
+            track_owner: None,
             bytes: Vec::new(), expires: None, touch: Some(QueuedTouch::Report(report.clone(), size)),
         });
     }
@@ -1080,13 +1084,14 @@ impl CarLifeHub {
     /// A media subscriber can disappear while a finger is down; the source survives it.
     pub fn release_touch(&self) {
         let expires = Some(std::time::Instant::now() + Duration::from_secs(1));
-        let _ = self.enqueue_control(QueuedControl { bytes: Vec::new(), expires, touch: Some(QueuedTouch::Release) });
+        let _ = self.enqueue_control(QueuedControl { track_owner: None, bytes: Vec::new(), expires, touch: Some(QueuedTouch::Release) });
     }
 
     fn queue_hard_key(&self, code: u64, lifetime: Duration) -> bool {
         let mut body = Vec::new();
         proto::varint(&mut body, 1, code);
         self.enqueue_control(QueuedControl {
+            track_owner: None,
             bytes: build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &body),
             expires: Some(std::time::Instant::now() + lifetime),
             touch: None,
@@ -1100,18 +1105,32 @@ impl CarLifeHub {
         true
     }
 
+    pub(crate) fn track_key(&self, engine: &Arc<crate::shutdown::EngineShutdown>, code: u64, at: std::time::Instant, source: crate::media_key::skip::Source) -> &'static str {
+        if self.stop.is_retired() { return "retired"; }
+        self.key_target.track_key(engine, code, at, source, |expires| self.enqueue_control(QueuedControl {
+            track_owner: Some(Arc::downgrade(engine)),
+            bytes: build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &[8, code as u8]),
+            expires: Some(expires),
+            touch: None,
+        }))
+    }
+
+    fn system_voice(&self) -> Option<&session::HardKeyTarget> {
+        self.system_source.then_some(&self.key_target)
+    }
+
     pub(crate) fn system_voice_route(&self) -> Option<VoiceRoute> {
         if self.stop.is_retired() { return None; }
-        self.system_voice.as_ref()?.route()
+        self.system_voice()?.route()
     }
 
     pub(crate) fn system_voice_route_at(&self, received_at: std::time::Instant) -> Option<VoiceRoute> {
         if self.stop.is_retired() { return None; }
-        self.system_voice.as_ref()?.route_at(received_at)
+        self.system_voice()?.route_at(received_at)
     }
 
     pub(crate) fn encrypted_voice_start(&self, epoch: u64) -> bool {
-        let queued = self.system_voice.as_ref().is_some_and(|target|
+        let queued = self.system_voice().is_some_and(|target|
             target.encrypted_start(epoch, || self.queue_hard_key(0x21, Duration::from_secs(2))));
         crate::emit_hid_log(&format!("VOICE-KEY: System encrypted CTRL epoch={epoch} key=0x21 queued={queued}"));
         queued
@@ -1119,12 +1138,12 @@ impl CarLifeHub {
 
     pub fn system_voice_epoch(&self) -> Option<u64> {
         if self.stop.is_retired() { return None; }
-        self.system_voice.as_ref().and_then(|target| target.epoch())
+        self.system_voice().and_then(|target| target.epoch())
     }
 
     pub fn system_voice_key_for_epoch(&self, epoch:u64, key:u64) -> bool {
         let queued = matches!(key, 0x21 | 0x22) && !self.stop.is_retired() &&
-            self.system_voice.as_ref().is_some_and(|target| target.queue_for_epoch(epoch,key));
+            self.system_voice().is_some_and(|target| target.queue_for_epoch(epoch,key));
         crate::emit_hid_log(&format!("VOICE-KEY: System CMD 0x68008 epoch={epoch} key=0x{key:x} queued={queued} (recognition unconfirmed)"));
         queued
     }
@@ -1132,7 +1151,7 @@ impl CarLifeHub {
     /// System's current CMD connection owns these short-lived VR_START/VR_STOP requests.
     pub fn system_voice_key(&self, key: u64) -> bool {
         let queued = matches!(key, 0x21 | 0x22) && !self.stop.is_retired() &&
-            self.system_voice.as_ref().is_some_and(|target| target.queue(key));
+            self.system_voice().is_some_and(|target| target.queue(key));
         crate::emit_hid_log(&format!("VOICE-KEY: System CMD 0x68008 key=0x{key:x} queued={queued} (recognition unconfirmed)"));
         queued
     }
@@ -1151,7 +1170,7 @@ impl CarLifeHub {
         };
         // Only the explicitly selected CarWith 4.1 source has no system voice target.
         // SystemAuto can probe that dialect too; it still must not gain phone control.
-        if self.system_voice.is_some() {
+        if self.system_source {
             crate::emit_hid_log(&format!("PHONE-KEY: usage=0x{key:x} dropped source=system-carlife"));
             return;
         }
@@ -1159,7 +1178,7 @@ impl CarLifeHub {
         crate::emit_hid_log(&format!("PHONE-KEY: usage=0x{key:x} CarWith key={code} queued={queued} (execution unconfirmed)"));
     }
 
-    pub(crate) fn is_system_source(&self) -> bool { self.system_voice.is_some() }
+    pub(crate) fn is_system_source(&self) -> bool { self.system_source }
 
     pub fn handle_console_key(&self, key: u32) -> bool {
         use crate::consumer_hid::*;
@@ -2044,7 +2063,7 @@ mod input_lease_tests {
         let input_queue=Arc::new(Mutex::new(Vec::new()));
         let pending=Pending(input_queue.clone());
         (Arc::new(CarLifeHub {
-            system_voice: None,
+            key_target: Default::default(), system_source: false,
             stop: Arc::new(DialStop::default()), input_queue, encoder_size: Arc::new(Mutex::new((1920, 720))),
             keyframe_request: Arc::default(),
         }), pending)

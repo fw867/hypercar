@@ -7,6 +7,7 @@
     <string name="notification_pause">暂停监听</string>
     <string name="notification_resume">恢复监听</string>
     <string name="notification_standby_paused">监听已暂停，可从通知恢复或手动连接</string>
+    <string name="car_wifi_default_warning">车机热点已成为默认网络，可能导致其他应用无法上网。请开启移动数据，并在下次连接前关闭该热点的自动连接。</string>
     <string name="notification_resume_blocked">请先开启蓝牙、Wi-Fi 并检查自动连接所需权限</string>
     <string name="notification_listen">正在监听车机，等待自动连接</string>
     <string name="notification_allow_discoverability">打开 HyperCar 允许蓝牙可发现</string>

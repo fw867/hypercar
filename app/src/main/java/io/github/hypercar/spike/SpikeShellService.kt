@@ -510,7 +510,25 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         "OK released=$had"
     }
 
-    override fun restoreProjectionDisplayPower(owner: IBinder, displayId: Int): String = synchronized(lock) {
+    // Keep the original Binder slot, but never execute a request without the caller's current ticket.
+    override fun restoreProjectionDisplayPower(owner: IBinder, displayId: Int): String = "stale"
+
+    override fun detachMapSurface(owner: IBinder, displayId: Int,
+                                  admission: IMapCardTouchAdmission): String = synchronized(lock) {
+        if (displayId <= 0 || !owner.isBinderAlive || !displayLease.owns(owner)) return@synchronized "stale"
+        val vd = displays[displayId] ?: return@synchronized "missing"
+        runCatching {
+            val target = vd.display
+            if (!target.isValid || target.displayId != displayId || !target.name.startsWith("hypercar-map-") ||
+                vd.surface?.isValid != true || target.state != Display.STATE_ON ||
+                !admission.isCurrent || target.state != Display.STATE_ON) return@synchronized "stale"
+            vd.surface = null
+            "OK"
+        }.getOrElse { "ERR ${it.javaClass.simpleName}" }
+    }
+
+    override fun restoreCurrentProjectionPower(owner: IBinder, displayId: Int,
+                                               admission: IMapCardTouchAdmission): String = synchronized(lock) {
         // Keep release and surface detachment serialized with the per-display request.
         if (displayId <= 0 || !owner.isBinderAlive || !displayLease.owns(owner)) return@synchronized "stale"
         val vd = displays[displayId] ?: return@synchronized "missing"
@@ -522,10 +540,11 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             // This is deliberately display-scoped. Never use a device wake or a global power fallback.
             val api = Class.forName("android.hardware.display.DisplayManagerGlobal")
             val instance = api.getMethod("getInstance").invoke(null)
+            val request = api.getMethod("requestDisplayPower", Integer.TYPE, Integer.TYPE)
+            if (!admission.isCurrent || target.state != Display.STATE_OFF) return@synchronized "stale"
             val identity = android.os.Binder.clearCallingIdentity()
             val result = try {
-                api.getMethod("requestDisplayPower", Integer.TYPE, Integer.TYPE)
-                    .invoke(instance, displayId, Display.STATE_ON)
+                request.invoke(instance, displayId, Display.STATE_ON)
             } finally {
                 android.os.Binder.restoreCallingIdentity(identity)
             }
@@ -779,13 +798,16 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                     val vd = displays[displayId] ?: return null
                     vd to (vd.surface ?: return null)
                 }
-                ShellInstrumentMap.capture(ctx, displayId, width, height, areaWidth, areaHeight, fillBackground, cropLeft, memory) {
+                val name = vd.display.name
+                val provider = io.github.hypercar.carui.instrumentMapProvider(name) ?: return null
+                ShellInstrumentMap.capture(ctx, displayId, width, height, areaWidth, areaHeight, fillBackground, cropLeft, memory,
+                    provider = provider) {
                     synchronized(lock) {
                         val size = displaySizes[displayId]
                         val actual = android.graphics.Point()
                         vd.display.getRealSize(actual)
                         owner.isBinderAlive && displayLease.owns(owner) && displays[displayId] === vd &&
-                            vd.display.isValid && vd.display.name == "hypercar-map-amap" && vd.surface === surface &&
+                            vd.display.isValid && vd.display.name == name && vd.surface === surface &&
                             surface.isValid && size?.first == width && size.second == height &&
                             actual.x == width && actual.y == height
                     }
@@ -839,7 +861,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
 
     // A local Binder round-trip keeps the window details inside the shell. A replacement
     // service cannot accept the old process's token, even if the display ID is reused.
-    private class VideoObservation(val host: String, val id: Int, val pkg: String, val panel: VirtualDisplay?,
+    private class VideoObservation(val host: String, val id: Int, val pkg: String, val panel: VirtualDisplay,
                                    val focus: VideoFocus) : android.os.Binder() {
         val claimed = java.util.concurrent.atomic.AtomicBoolean()
     }
@@ -848,9 +870,10 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         val ctx = appContext ?: return null
         if (android.os.Binder.getCallingUid() != ctx.applicationInfo.uid ||
             android.os.Process.myUid() !in listOf(0, 2000)) return null
-        val panel = if (host.isEmpty()) synchronized(lock) {
+        if (host.isNotEmpty()) return null
+        val panel = synchronized(lock) {
             displays[panelId]?.takeIf { panelId > 0 && it.display.name == SpikeShell.MEDIA_CARD_DISPLAY_NAME }
-        } ?: return null else null
+        } ?: return null
         val token = android.os.Binder.clearCallingIdentity()
         return try {
             val focus = ShellCarWithMap.videoFocus(ctx, host, panelId, panelPackage)
@@ -868,7 +891,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         val ctx = appContext ?: return "unavailable"
         val proof = observation as? VideoObservation ?: return "expired"
         if (!proof.claimed.compareAndSet(false, true)) return "expired"
-        fun panelAttached() = proof.panel == null || synchronized(lock) {
+        fun panelAttached() = synchronized(lock) {
             displays[proof.id] === proof.panel && proof.panel.display.isValid
         }
         fun current() = panelAttached() && key.isCurrent()

@@ -18,6 +18,32 @@ internal class MapCompositeCadence(fps: Int) {
     }
 }
 
+// Virtual displays normally use a monotonic clock. Allow predicted presentation timestamps.
+private fun mapFrameTime(timestampNs: Long, arrivedAtNs: Long) = if (timestampNs > 0L &&
+    timestampNs >= arrivedAtNs - 1_000_000_000L && timestampNs <= arrivedAtNs + 50_000_000L
+) timestampNs else arrivedAtNs
+
+/** A reused texture may still contain the previous display, even after a late redraw. */
+internal class ClusterSourceFrame {
+    @Volatile private var retiredAt = Long.MIN_VALUE
+    private var lastTimestamp = 0L
+    val ready get() = retiredAt == Long.MIN_VALUE
+
+    fun retire(nowNs: Long) { retiredAt = nowNs }
+
+    fun latched(timestampNs: Long, arrivedAtNs: Long) {
+        // A pending draw from the previous attachment must not consume the timestamp
+        // of the first buffer delivered to the new attachment.
+        if (arrivedAtNs <= retiredAt) return
+        // Unlike touch pacing, a delayed callback cannot date an unseen buffer.
+        // Only producers without a timestamp need the callback-time fallback.
+        if (!ready && (timestampNs <= 0L || timestampNs > retiredAt && timestampNs != lastTimestamp)) {
+            retiredAt = Long.MIN_VALUE
+        }
+        lastTimestamp = timestampNs
+    }
+}
+
 internal class MapTouchFramePriority {
     private var requestedAtNs: Long? = null
 
@@ -36,11 +62,7 @@ internal class MapTouchFramePriority {
 
     fun onPresented(timestampNs: Long, arrivedAtNs: Long, nowNs: Long) {
         if (!isPending(arrivedAtNs, nowNs)) return
-        // Virtual-display buffers normally carry a monotonic timestamp. Accept small
-        // differences from callback delivery time, including predicted presentation.
-        val frameAtNs = if (timestampNs > 0L &&
-            timestampNs >= arrivedAtNs - 1_000_000_000L && timestampNs <= arrivedAtNs + 50_000_000L
-        ) timestampNs else arrivedAtNs
+        val frameAtNs = mapFrameTime(timestampNs, arrivedAtNs)
         if (frameAtNs >= checkNotNull(requestedAtNs)) clear()
     }
 

@@ -21,7 +21,7 @@ class Iap2MediaBluetoothTest {
         val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.WINPLAY,
             nanoTime = { channel.time }, verifyAccessory = ::fixtureProof,
             nowPlayingProvider = { Iap2NowPlaying(title = "same", canSeek = true) },
-            onGuardedMediaKey = { _, current -> keys += current },
+            onGuardedMediaKey = { _, _, current -> keys += current },
             onSeek = { _, _, current -> requests += current })
         session.run(10_000)
         channel.queue += Iap2Csm.encode(0x5003, Iap2Csm.u32(0, 1000))

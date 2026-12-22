@@ -786,13 +786,6 @@ private fun MapCard(modifier: Modifier, limited: Boolean, interactive: Boolean =
     val cardRetry by MapPreview.cardRetry.collectAsStateWithLifecycle()
     val lockState by MapController.mapLockState.collectAsStateWithLifecycle()
     val pausedForLock = lockState != MapController.LockState.NORMAL
-    val guidance by produceState<NavigationCue?>(null) {
-        while (true) {
-            value = if (io.github.hypercar.session.HyperCarRepo.mapNavigationAllowed)
-                AmapLinkNavigation.snapshot() ?: AmapNavigation.snapshot() else null
-            delay(500)
-        }
-    }
     Box(modifier.carGlassFrame(22.dp).background(Color(0xFF1B2637))) {
         // Keep the SurfaceTexture attached so a new map frame can be observed after unlock.
         MapPreviewView(Modifier.fillMaxSize(), interactive = interactive && !limited && !pausedForLock && cardRetry == null)
@@ -801,8 +794,24 @@ private fun MapCard(modifier: Modifier, limited: Boolean, interactive: Boolean =
         } else if (provider?.needsNightShade(receiver.effectiveMapNight) == true) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .25f)))
         }
-        guidance?.takeIf { (status == null || pausedForLock) && it.state == 1 }?.let { guidance ->
-            MapGuidanceOverlay(guidance, Modifier.fillMaxSize())
+        if ((status == null || pausedForLock) && MapGuidanceLayout.showOverlay(provider, pausedForLock)) {
+            // Discard the old snapshot immediately when Auto falls back to the phone app.
+            key(provider) {
+                val guidance by produceState<NavigationCue?>(null) {
+                    while (true) {
+                        value = when {
+                            provider == MapProvider.AMAP_AUTO -> io.github.hypercar.navigation.AmapAutoNavigation.snapshot()
+                            io.github.hypercar.session.HyperCarRepo.mapNavigationAllowed ->
+                                AmapLinkNavigation.snapshot() ?: AmapNavigation.snapshot()
+                            else -> null
+                        }
+                        delay(500)
+                    }
+                }
+                guidance?.takeIf { it.state == 1 }?.let {
+                    MapGuidanceOverlay(it, Modifier.fillMaxSize())
+                }
+            }
         }
         val message = when (lockState) {
             MapController.LockState.NORMAL -> status?.localized().orEmpty()

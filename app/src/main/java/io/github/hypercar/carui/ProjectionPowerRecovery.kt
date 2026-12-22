@@ -11,14 +11,14 @@ internal class ProjectionPowerRecovery {
 
     suspend fun restoreIfOff(displayId: Int, screenCycle: Long, state: () -> Int?,
                              current: () -> Boolean, request: (Int) -> String): String? {
-        if (displayId <= 0 || state() != Display.STATE_OFF) return null
+        if (displayId <= 0 || state() != Display.STATE_OFF || !current()) return null
         if (cycle != screenCycle || id != displayId) {
             cycle = screenCycle
             id = displayId
             attempts = 0
         }
         var result: String? = null
-        while (attempts < 3 && current() && state() == Display.STATE_OFF) {
+        while (attempts < 3 && current() && state() == Display.STATE_OFF && current()) {
             attempts++
             result = request(displayId)
             // Acknowledgement alone doesn't tell us what the display group actually did.
@@ -26,6 +26,7 @@ internal class ProjectionPowerRecovery {
         }
         if (result == null || !current()) return null
         val observed = state()
+        if (!current()) return null
         return "displayId=$displayId attempts=$attempts $result state=$observed restored=${observed == Display.STATE_ON}"
     }
 }

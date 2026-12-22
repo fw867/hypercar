@@ -116,6 +116,7 @@ internal object NavigationSources {
         val live = when {
             HyperCarRepo.carWithHudNavigationAllowed -> CarWithNavigation.snapshot(forHud = true)
             HyperCarRepo.googleHudNavigationAllowed -> GoogleNavigation.snapshot()
+            HyperCarRepo.autoMapNavigationAllowed -> AmapAutoNavigation.snapshot(forHud = true)
             else -> {
                 val now = SystemClock.elapsedRealtime()
                 AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now))
@@ -136,11 +137,13 @@ internal object NavigationSources {
         if (HyperCarRepo.googleHudNavigationAllowed) return null
         val now = SystemClock.elapsedRealtime()
         if (HyperCarRepo.carWithHudNavigationAllowed) return CarWithNavigation.ownedRouteGeneration()
+        if (HyperCarRepo.autoMapNavigationAllowed) return AmapAutoNavigation.snapshot(now)?.routeGeneration
         return AmapLinkNavigation.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now))
     }
 
     fun clear() {
         if (io.github.hypercar.BuildConfig.DEBUG) HudSourceWrites.publish { preview.set(null) }
+        AmapAutoNavigation.stop()
         AmapNavigation.clear()
         GoogleNavigation.clear()
         AmapLinkNavigation.clear()

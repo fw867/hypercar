@@ -5,9 +5,28 @@ import java.util.concurrent.locks.StampedLock
 
 /** Texture callbacks run on the UI thread. The map worker installs and retires outputs under its mutex. */
 internal class MapCardTargets<T : Any>(private val instrument: InstrumentMapSource) {
+    // The same TextureView may outlive a route, a temporary detach, or the whole video engine.
+    // Keep callbacks already running confined to their original frame record.
+    class Frames(val probe: MapPreview.CardFirstFrame? = null, private val fromNs: Long = 0L,
+                 previousMs: Long = 0L) {
+        @Volatile var lastAtMs = previousMs
+            private set
+        private var awaitingBuffer = fromNs > 0L
+
+        // CodecSurfaceBridge stamps the EGL output with System.nanoTime(). Only read the
+        // timestamp until the first fresh buffer. A direct ROM surface has no such contract.
+        inline fun record(nowMs: Long, timestamp: () -> Long): Boolean {
+            if (awaitingBuffer && timestamp() < fromNs) return false
+            awaitingBuffer = false
+            lastAtMs = nowMs
+            return true
+        }
+    }
+
     class Target<T : Any>(val texture: T, val width: Int, val height: Int) {
-        @Volatile var lastFrameAtMs = 0L
-        @Volatile var firstFrame: MapPreview.CardFirstFrame? = null
+        @Volatile var frames = Frames()
+        val lastFrameAtMs get() = frames.lastAtMs
+        val firstFrame get() = frames.probe
     }
 
     @Volatile var visible: Target<T>? = null
@@ -59,7 +78,8 @@ internal class MapCardTargets<T : Any>(private val instrument: InstrumentMapSour
 
 /** One immutable input binding per card surface handoff; a gesture never retargets mid-stream. */
 internal class MapCardInputState {
-    class Binding(val source: Any, val displayId: Int, val width: Int, val height: Int) {
+    class Binding(val source: Any, val displayId: Int, val width: Int, val height: Int,
+                  val autoControls: AutoCardHitTest? = null) {
         fun scaleFrom(viewWidth: Int, viewHeight: Int): Pair<Float, Float> {
             require(viewWidth > 0 && viewHeight > 0)
             return width.toFloat() / viewWidth to height.toFloat() / viewHeight
@@ -69,9 +89,10 @@ internal class MapCardInputState {
     @Volatile var current: Binding? = null
         private set
 
-    fun bind(source: Any, displayId: Int, width: Int, height: Int) {
+    fun bind(source: Any, displayId: Int, width: Int, height: Int, autoDpi: Int? = null) {
         require(displayId > 0 && width > 0 && height > 0)
-        current = Binding(source, displayId, width, height)
+        val controls = autoDpi?.takeIf { it > 0 }?.let { AutoCardHitTest(width, height, it) }
+        current = Binding(source, displayId, width, height, controls)
     }
 
     fun acquire(source: Any): Binding? = current?.takeIf { it.source === source }
@@ -126,6 +147,11 @@ internal class InstrumentMapSource {
     fun clear() = update {
         fullscreenOutput = null
         null
+    }
+
+    /** The display and layout may survive a switch to a different native engine. */
+    fun renewProjection() = update { binding ->
+        binding?.let { Binding(it.displayId, it.width, it.height, it.presentation) }
     }
 
     fun setPausedForLock(paused: Boolean) = update { binding ->

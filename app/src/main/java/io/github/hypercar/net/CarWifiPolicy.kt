@@ -9,6 +9,25 @@ import java.net.InetAddress
 
 /** A Wi-Fi capability alone is not proof that an unvalidated AP belongs to this car. */
 internal object CarWifiPolicy {
+    /** Only break a tie for already matched SSIDs when every handle identifies the same AP. */
+    fun <N : Any> preferLocal(candidates: Collection<N>, bssid: (N) -> String?, readyLocal: (N) -> Boolean): N? {
+        if (candidates.size <= 1) return candidates.singleOrNull()
+        val aps = candidates.map { CarWifiApMemory.normalize(bssid(it)) }.distinct()
+        if (aps.singleOrNull() == null) return null
+        return candidates.singleOrNull(readyLocal)
+    }
+
+    // A stale station callback can outlive a network's move to a different AP.
+    fun verifiedAp(expectedSsid: String, liveSsid: String?, liveBssid: String?,
+                   observedSsid: String?, observedBssid: String?): String? {
+        if (visibleSsid(liveSsid)?.let { it != expectedSsid } == true ||
+            visibleSsid(observedSsid)?.let { it != expectedSsid } == true) return null
+        val live = CarWifiApMemory.normalize(liveBssid)
+        val observed = CarWifiApMemory.normalize(observedBssid)
+        if (live != null && observed != null && live != observed) return null
+        return live ?: observed
+    }
+
     fun handoffSourceSsid(rawSsid: String?, target: String): String? =
         visibleSsid(rawSsid)?.takeUnless { it == target }
 

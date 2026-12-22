@@ -1,5 +1,6 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.navigation.AmapAutoNavigationState
 import io.github.hypercar.navigation.HudSignal
 import io.github.hypercar.navigation.AmapTrafficSignal
 import io.github.hypercar.R
@@ -10,6 +11,48 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RouteGuidanceSessionTest {
+    @Test fun autoCountdownCannotReplaceAPrimaryTurnOrSurviveAnIdenticalTurnOnANewRoute() {
+        val auto = AmapAutoNavigationState()
+        fun guide(at: Long, icon: Int, total: Int) = auto.receive(at, 10000, mapOf(
+            "KEY_TYPE" to 10001, "TYPE" to 0, "NEW_ICON" to icon, "CUR_SEG_NUM" to 1,
+            "ROUTE_ALL_DIS" to total, "ROUTE_REMAIN_DIS" to 1600, "ROUTE_REMAIN_TIME" to 120,
+            "SEG_REMAIN_DIS" to 74, "NEXT_ROAD_NAME" to "甲路")::get)
+        fun light(at: Long) = auto.receive(at, 10000, mapOf(
+            "KEY_TYPE" to 60073, "trafficLightStatus" to 1, "redLightCountDownSeconds" to 30)::get)
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        guide(0, 3, 2000)
+        light(1)
+        val first = session.updates(2, true, auto.snapshot(2, true))
+        assertEquals(listOf(0x5202, 0x5201), first.map { it.messageId })
+        assertEquals("右转 甲路", label(first.first()))
+        var live = auto.snapshot(3, true)
+        val delayed = session.queuedUpdates(3, true, live, liveCue = { true to live }).single()
+        assertEquals("右转 甲路 · 红灯30秒", label(delayed.frame))
+        auto.receive(4, 10000, mapOf("KEY_TYPE" to 12103, "EXTRA_NAVI_REROUTE_RESULT" to true)::get)
+        live = auto.snapshot(4, true)
+        assertFalse(delayed.liveSourceAllowsFirstWrite!!.invoke())
+        guide(5, 3, 2000)
+        light(6)
+        assertNull(auto.snapshot(6, true)?.hudSignal)
+        guide(2005, 3, 2000)
+        light(2006)
+        live = auto.snapshot(2006, true)
+        assertEquals("红灯30秒", live?.hudSignal?.text)
+        assertFalse(delayed.liveSourceAllowsFirstWrite.invoke())
+        val replacement = session.updates(2006, true, live)
+        assertEquals("右转 甲路", label(replacement.first()))
+        guide(2007, 2, 2000)
+        val turn = session.updates(2007, true, auto.snapshot(2007, true))
+        assertEquals(listOf(0x5202, 0x5201), turn.map { it.messageId })
+        assertEquals("左转 甲路", label(turn.first()))
+        assertFalse(delayed.canStart())
+        val left = checkNotNull(auto.snapshot(2008, true))
+        assertTrue(session.updates(2008, true, left.copy(distanceMeters = 70)).isEmpty())
+        val phone = left.copy(sourceName = "高德地图", routeGeneration = 9876, autoManeuverSequence = null)
+        assertEquals(listOf(0x5202, 0x5201), session.updates(2009, true, phone).map { it.messageId })
+    }
+
     @Test fun writtenGreenIsReplacedByRedEvenInsideTheCountdownThrottle() {
         val session = RouteGuidanceSession {}
         session.handle(start(42))

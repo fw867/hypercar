@@ -25,16 +25,18 @@ internal class VideoPanel(val pkg: String, val id: Int, val service: ISpikeShell
 }
 
 internal object ShortVideoKeys {
-    private val visible = AtomicReference<VideoPanel?>()
-    val panel get() = visible.get()
+    private class Binding(val panel: VideoPanel?, val sinceNs: Long = System.nanoTime())
+    private val visible = AtomicReference(Binding(null, Long.MIN_VALUE))
+    val panelChangedNs get() = visible.get().sinceNs
+    val panel get() = visible.get().panel
     fun attach(panel: VideoPanel): () -> Unit {
-        visible.set(panel)
-        return { visible.compareAndSet(panel, null) }
+        val binding = Binding(panel)
+        visible.set(binding)
+        return { visible.compareAndSet(binding, Binding(null)) }
     }
 
-    fun eligible(usage: Int, source: String?, enabled: Boolean, panelVisible: Boolean) =
-        enabled && (usage == 0xB5 || usage == 0xB6) &&
-            (source == "carwith" || source == "car_ui" && panelVisible)
+    fun target(usage: Int, source: String?, enabled: Boolean): VideoPanel? =
+        if (enabled && source == "car_ui" && (usage == 0xB5 || usage == 0xB6)) panel else null
 
     fun supportsSkip(next: Boolean, state: Int, actions: Long): Boolean {
         val action = if (next) PlaybackState.ACTION_SKIP_TO_NEXT else PlaybackState.ACTION_SKIP_TO_PREVIOUS
@@ -49,10 +51,7 @@ internal object ShortVideoKeys {
         val keys = Mutex()
         val edges = CarMediaKeys.SkipEdges<Target>()
     }
-    class Target(val grant: Any, val panel: Any?, val proof: IBinder)
-
-    internal fun musicOnly(hasGrant: Boolean, hasVideoPanel: Boolean, playingLocalMusic: Boolean) =
-        !hasGrant && !hasVideoPanel && playingLocalMusic
+    class Target(val grant: Any, val panel: Any, val proof: IBinder)
 
     internal fun <T> samePlayer(expected: T, active: List<T>?, next: Boolean, state: Int, actions: Long) =
         active?.singleOrNull() == expected && supportsSkip(next, state, actions)
@@ -68,22 +67,20 @@ internal object ShortVideoKeys {
 
     // Start discovery at receipt, before the music handler or a previous swipe can delay it.
     // Only the commit is serialized. A delayed observation cannot retarget an old key.
-    class Request(scope: CoroutineScope, private val queue: Queue, private val context: Context, private val host: String,
-                  private val expected: VideoPanel?, private val next: Boolean, private val attempt: Long,
+    class Request(scope: CoroutineScope, private val queue: Queue, private val context: Context,
+                  private val expected: VideoPanel, private val next: Boolean, private val attempt: Long,
                   private val at: Long, private val connected: () -> Boolean) {
         private val initial = HyperCarRepo.snapshots.value
         val grant = ShizukuTools.currentGrant
         private val receiver = CarReceiverUi.state.value
         private val call = CarCallPopup.epoch()
-        private val bound = if (grant != null) expected?.service ?: SpikeShell.shortVideoService() else null
+        private val bound = if (grant != null) expected.service ?: SpikeShell.shortVideoService() else null
         private val lookup = if (grant == null) null else scope.async(queue.lookups) {
             runCatching {
                 if (!valid()) return@async null
-                if (bound == null && expected == null)
-                    SpikeShell.connect(context) { valid() && !SpikeShell.isConnected() }
-                val service = bound ?: SpikeShell.shortVideoService() ?: return@async null
+                val service = bound ?: return@async null
                 if (!valid() || !owns(service) || SystemClock.elapsedRealtime() - at > 250) return@async null
-                val proof = service.observeShortVideoKey(host, expected?.id ?: -1, expected?.pkg.orEmpty())
+                val proof = service.observeShortVideoKey("", expected.id, expected.pkg)
                     ?: return@async null
                 service to proof
             }.getOrNull()
@@ -95,7 +92,7 @@ internal object ShortVideoKeys {
             return SystemClock.elapsedRealtime() - at in 0 until 1000 && connected() &&
                 grant === ShizukuTools.currentGrant && receiver.session == CarReceiverUi.state.value.session &&
                 call == CarCallPopup.epoch() && initial.pipeline.generation == live.pipeline.generation &&
-                (expected == null || panel === expected && expected.active())
+                panel === expected && expected.active()
         }
 
         private fun allowed(): Boolean {
@@ -106,36 +103,33 @@ internal object ShortVideoKeys {
         }
 
         fun route(scope: CoroutineScope, receipt: CarMediaKeys.Receipt, source: String,
-                  current: () -> Boolean, music: (Boolean, () -> Boolean) -> Unit) {
+                  current: () -> Boolean) {
             scope.launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
                 queue.keys.withLock {
                     withContext(Dispatchers.IO) {
                         val result = runCatching {
                             val (service, proof) = lookup?.await() ?: return@runCatching "unconfirmed"
                             if (!valid() || !current() || !owns(service)) return@runCatching "expired"
-                            val target = Target(checkNotNull(grant), expected?.token, proof)
+                            val target = Target(checkNotNull(grant), expected.token, proof)
                             val mirrored = queue.edges.duplicate(if (next) 0xB5 else 0xB6, receipt, source, target) { a, b ->
                                 a.grant === b.grant && a.panel === b.panel && service.sameShortVideoTarget(a.proof, b.proof)
                             }
                             if (mirrored) return@runCatching "mirrored"
-                            commit(service, proof, current, music)
+                            commit(service, proof, current)
                         }.getOrElse { "failed" }
-                        HyperCarRepo.log("VIDEO-KEY: host=${host.ifEmpty { "self" }} next=$next route=$result ageMs=${SystemClock.elapsedRealtime() - at}")
+                        HyperCarRepo.log("VIDEO-KEY: host=self next=$next route=$result ageMs=${SystemClock.elapsedRealtime() - at}")
                     }
                 }
             }
         }
 
-        private fun commit(service: ISpikeShell, proof: IBinder, current: () -> Boolean,
-                           music: (Boolean, () -> Boolean) -> Unit): String {
+        private fun commit(service: ISpikeShell, proof: IBinder, current: () -> Boolean): String {
             val selected = AtomicReference<MediaController?>()
-            val video = java.util.concurrent.atomic.AtomicBoolean()
             val guard = object : IShortVideoKey.Stub() {
-                override fun isCurrent() = valid() && current() && owns(service) && (!video.get() || allowed())
+                override fun isCurrent() = valid() && current() && owns(service) && allowed()
                 override fun prepareSkip(packageName: String, exclusive: Boolean): Boolean {
-                    video.set(true)
                     if (!isCurrent() || !exclusive || !ShortVideoApps.isSupported(packageName) ||
-                        expected != null && expected.pkg != packageName) return false
+                        expected.pkg != packageName) return false
                     val player = MusicBridge.projectedSessions(context, packageName)?.singleOrNull() ?: return false
                     val state = player.playbackState ?: return false
                     return supportsSkip(next, state.state, state.actions) && selected.compareAndSet(null, player)
@@ -149,14 +143,12 @@ internal object ShortVideoKeys {
                     val state = player.playbackState ?: return@commitSkip false
                     samePlayer(player.sessionToken, tokens, next, state.state, state.actions)
                 }, sameWindow = {
-                    val live = service.observeShortVideoKey(host, expected?.id ?: -1, expected?.pkg.orEmpty())
+                    val live = service.observeShortVideoKey("", expected.id, expected.pkg)
                     live != null && service.sameShortVideoTarget(proof, live)
                 }) {
                     if (next) player.transportControls.skipToNext() else player.transportControls.skipToPrevious()
                 }
                 if (!sent) return "expired"
-            } else if ((route == "music" || route == "selected-music") && expected == null && !video.get()) {
-                music(route == "selected-music", guard::isCurrent)
             }
             return route
         }

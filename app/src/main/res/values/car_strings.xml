@@ -92,7 +92,7 @@
     <string name="car_wallpaper_starry_sands">Starry Sands</string>
     <string name="car_wallpaper_default">Default</string>
     <string name="car_amap">AMap</string>
-    <string name="car_amap_auto_hint">AMap Auto projects its screen only. Choose AMap on your phone for cluster maps and HUD guidance.</string>
+    <string name="car_amap_auto_hint">AMap Auto supports cluster maps and HUD guidance on compatible vehicles. Traffic light countdowns depend on data from AMap Auto.</string>
     <string name="car_amap_auto">AMap Auto</string>
     <string name="car_baidu_maps">Baidu Maps</string>
     <string name="car_music_card_mode">Music card</string>

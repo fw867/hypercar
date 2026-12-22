@@ -92,7 +92,7 @@
     <string name="car_wallpaper_starry_sands">流沙星影</string>
     <string name="car_wallpaper_default">默认</string>
     <string name="car_amap">高德地图</string>
-    <string name="car_amap_auto_hint">高德车机版仅投屏。需要仪表地图和 HUD 导航时，请选择手机版高德。</string>
+    <string name="car_amap_auto_hint">高德车机版支持仪表地图和 HUD 导航，需车机支持。红绿灯倒计时以高德实际提供的数据为准。</string>
     <string name="car_amap_auto">高德车机版</string>
     <string name="car_baidu_maps">百度地图</string>
     <string name="car_music_card_mode">音乐卡内容</string>

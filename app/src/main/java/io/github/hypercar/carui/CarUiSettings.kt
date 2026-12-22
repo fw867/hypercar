@@ -31,6 +31,8 @@ object CarUiSettings {
         private set
     var defaultMusicPackage: String by mutableStateOf("")
         private set
+    var autoVehicleGps by mutableStateOf(false)
+        private set
     var autoPlayOnConnect: Boolean by mutableStateOf(false)
         private set
     var projectionPackages: Set<String> by mutableStateOf(emptySet())
@@ -57,6 +59,7 @@ object CarUiSettings {
         defaultMap = MapApps.fromId(p.getString("default_map", MapProvider.AMAP.id))
         savedMap = defaultMap
         defaultMusicPackage = p.getString("default_music", "").orEmpty()
+        autoVehicleGps = p.getBoolean("amap_auto_vehicle_gps", false)
         autoPlayOnConnect = p.getBoolean("auto_play", false)
         projectionPackages = ProjectionApps.eligiblePackages(
             p.getStringSet("projection_packages", emptySet()).orEmpty(), context.packageName,
@@ -113,6 +116,11 @@ object CarUiSettings {
         defaultMusicPackage = packageName
         MusicBridge.setDefaultPackage(packageName)
         prefs?.edit()?.putString("default_music", packageName)?.apply()
+    }
+
+    fun updateAutoVehicleGps(value: Boolean) {
+        autoVehicleGps = value
+        prefs?.edit()?.putBoolean("amap_auto_vehicle_gps", value)?.apply()
     }
 
     fun updateAutoPlayOnConnect(value: Boolean) {

@@ -4,6 +4,7 @@ import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
 import java.time.format.ResolverStyle
+import kotlin.math.roundToLong
 
 /** A vehicle GNSS fix for in-process consumers. Received time uses the Wi-Fi worker's monotonic clock. */
 data class Iap2VehicleLocation(
@@ -17,14 +18,23 @@ data class Iap2VehicleLocation(
     val fixQuality: Int = 1,
     val satellitesUsed: Int = 0,
     val hdop: Double? = null,
+    internal val subscription: Any? = null,
 ) {
     override fun toString(): String = "Iap2VehicleLocation(receivedAtMillis=$receivedAtMillis)"
 }
 
 internal const val LOCATION_WHEEL_SPEED_SELECTOR = 4
+internal const val WHEEL_SPEED_LIFETIME_MILLIS = 5_000L
 
 /** Independent of GNSS and stamped on the Wi-Fi worker's monotonic clock. */
-data class Iap2WheelSpeed(val metersPerSecond: Double, val receivedAtMillis: Long)
+data class Iap2WheelSpeed(
+    val metersPerSecond: Double,
+    val receivedAtMillis: Long,
+    val gear: Char,
+    /** Vehicle clock, only comparable between samples on this link. */
+    val sampleTimeMillis: Long,
+    internal val subscription: Any? = null,
+)
 
 /** Owned by one authenticated Wi-Fi control link. Raw NMEA never leaves this class. */
 internal class Iap2VehicleLocationSession(
@@ -34,7 +44,8 @@ internal class Iap2VehicleLocationSession(
     data class SubscriptionChange(val stopPrevious: Boolean, val start: Iap2QueuedControl?)
 
     private var requested = emptySet<Int>()
-    private var subscriptionGeneration = 0L
+    // StateFlow may conflate a reset to null and the first sample of a new subscription.
+    private var subscriptionGeneration = Any()
     private var startWrittenAt: Long? = null
     private var pendingStartSequence: Int? = null
     private var fix: Iap2VehicleLocation? = null
@@ -55,9 +66,9 @@ internal class Iap2VehicleLocationSession(
         val start = next.takeIf { it.isNotEmpty() }?.let {
             val body = it.sorted().fold(byteArrayOf()) { body, id -> body + Iap2Csm.param(id, byteArrayOf()) }
             Iap2QueuedControl(Iap2Csm.Frame(Iap2MessageIds.START_LOCATION_INFORMATION, body),
-                canStart = { generation == subscriptionGeneration },
-                onFinalSequenceAssigned = { if (generation == subscriptionGeneration) pendingStartSequence = it },
-                onWrittenAt = { if (generation == subscriptionGeneration) startWrittenAt = it })
+                canStart = { generation === subscriptionGeneration },
+                onFinalSequenceAssigned = { if (generation === subscriptionGeneration) pendingStartSequence = it },
+                onWrittenAt = { if (generation === subscriptionGeneration) startWrittenAt = it })
         }
         return SubscriptionChange(stopPrevious, start)
     }
@@ -84,11 +95,11 @@ internal class Iap2VehicleLocationSession(
 
     fun expire(now: Long) {
         fix?.let { if (now - it.receivedAtMillis >= FIX_LIFETIME_MILLIS) clearFix() }
-        wheelSpeed?.let { if (now - it.receivedAtMillis >= SPEED_LIFETIME_MILLIS) clearWheelSpeed() }
+        wheelSpeed?.let { if (now - it.receivedAtMillis >= WHEEL_SPEED_LIFETIME_MILLIS) clearWheelSpeed() }
     }
 
     fun reset() {
-        subscriptionGeneration++
+        subscriptionGeneration = Any()
         requested = emptySet()
         startWrittenAt = null
         pendingStartSequence = null
@@ -99,7 +110,7 @@ internal class Iap2VehicleLocationSession(
     private fun receiveSentence(sentence: String, arrivedAt: Long, age: Long) {
         val wheelSentence = sentence.startsWith("\$PASCD,")
         if (wheelSentence) {
-            if (LOCATION_WHEEL_SPEED_SELECTOR !in requested || age >= SPEED_LIFETIME_MILLIS) return
+            if (LOCATION_WHEEL_SPEED_SELECTOR !in requested || age >= WHEEL_SPEED_LIFETIME_MILLIS) return
         } else if (age >= FIX_LIFETIME_MILLIS) return
         val limit = if (wheelSentence) MAX_PARAM_BYTES - 1 else MAX_SENTENCE_LENGTH
         if (sentence.length !in 9..limit || sentence[0] != '$') return
@@ -144,7 +155,7 @@ internal class Iap2VehicleLocationSession(
             else previous?.satellitesUsed ?: 0
         val hdop = if (gga) finiteNumber(fields[8])?.takeIf { it in 0.0..100.0 } else previous?.hdop
         val next = Iap2VehicleLocation(lat, lon, arrivedAt, altitude, speed, course,
-            dateTime, quality ?: previous?.fixQuality ?: 1, satellitesUsed, hdop)
+            dateTime, quality ?: previous?.fixQuality ?: 1, satellitesUsed, hdop, subscriptionGeneration)
         fix = next
         onLocation(next)
     }
@@ -153,8 +164,8 @@ internal class Iap2VehicleLocationSession(
         // Verified $PASCD variant: monotonic seconds, C, gear, 0, count, then offset and m/s pairs.
         val count = fields.getOrNull(5)?.toIntOrNull()?.takeIf { it in 1..MAX_WHEEL_SAMPLES } ?: return
         if (fields.size != 6 + count * 2 || fields[2] != "C" || fields[4] != "0" ||
-            fields[3].singleOrNull()?.let { it in "PRND" } != true ||
-            finiteNumber(fields[1])?.let { it >= 0 } != true) return
+            fields[3].singleOrNull()?.let { it in "PRND" } != true) return
+        val base = finiteNumber(fields[1])?.takeIf { it >= 0 } ?: return
         var lastOffset = 0.0
         var lastSpeed = 0.0
         for (index in 0 until count) {
@@ -163,7 +174,14 @@ internal class Iap2VehicleLocationSession(
             lastOffset = offset
             lastSpeed = speed
         }
-        val sample = Iap2WheelSpeed(lastSpeed, now)
+        // PASCD batches use one gear and offsets in seconds. Only publish the newest point.
+        val sampleMillis = (base + lastOffset) * 1000
+        if (sampleMillis >= Long.MAX_VALUE.toDouble()) return
+        val sampleTime = sampleMillis.roundToLong()
+        // A stale sentence must not overwrite a newer stop in StateFlow before it is collected.
+        val latest = wheelSpeed
+        if (latest != null && sampleTime <= latest.sampleTimeMillis) return
+        val sample = Iap2WheelSpeed(lastSpeed, now, fields[3].single(), sampleTime, subscriptionGeneration)
         wheelSpeed = sample
         onWheelSpeed(sample)
     }
@@ -213,6 +231,5 @@ internal class Iap2VehicleLocationSession(
         const val MAX_SENTENCE_LENGTH = 160
         const val MAX_WHEEL_SAMPLES = 32
         const val FIX_LIFETIME_MILLIS = 10_000
-        const val SPEED_LIFETIME_MILLIS = 5_000
     }
 }

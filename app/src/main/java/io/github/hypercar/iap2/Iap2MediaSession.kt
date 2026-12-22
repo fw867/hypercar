@@ -3,11 +3,11 @@ package io.github.hypercar.iap2
 /** One authenticated CSM transport owns its components, descriptors and key edges. */
 internal class Iap2MediaSession(
     private val log: (String) -> Unit,
-    private val keyWithRegistration: (Int, () -> Boolean) -> Unit,
+    private val keyWithRegistration: (Int, Long, () -> Boolean) -> Unit,
     private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     constructor(log: (String) -> Unit, key: (Int) -> Unit,
-        nowMillis: () -> Long = { System.nanoTime() / 1_000_000L }) : this(log, { usage, _ -> key(usage) }, nowMillis)
+        nowMillis: () -> Long = { System.nanoTime() / 1_000_000L }) : this(log, { usage, _, _ -> key(usage) }, nowMillis)
 
     private class Registration(val decoder: ConsumerReport) {
         @Volatile var active = true
@@ -15,7 +15,10 @@ internal class Iap2MediaSession(
 
     private val components = linkedSetOf<Int>()
     private val devices = mutableMapOf<Int, Registration>()
-    private val deferred = ArrayDeque<Iap2Csm.Frame>()
+    // Deferred HID must keep its original time across authentication. Replaying
+    // an old press as "now" could target a different projection or duplicate HID.
+    private class Deferred(val frame: Iap2Csm.Frame, val receivedNanos: Long)
+    private val deferred = ArrayDeque<Deferred>()
     private var identified = false
     private var ready = false
     private var diagnostics = 0
@@ -35,10 +38,10 @@ internal class Iap2MediaSession(
     private fun releaseVoice() {
         if (voiceDown) {
             voiceDown = false
-            keyWithRegistration(ConsumerReport.VOICE_UP) { true }
+            keyWithRegistration(ConsumerReport.VOICE_UP, System.nanoTime()) { true }
         }
     }
-    private fun dispatch(edges: List<Int>, registration: Registration? = null) {
+    private fun dispatch(edges: List<Int>, registration: Registration? = null, receivedNanos: Long = System.nanoTime()) {
         val current = { registration?.active == true }
         val pauseWithoutToggle = devices.values.none { it.decoder.declaresUsage(0x000c_00cdL) }
         edges.filter { it != ConsumerReport.VOICE_DOWN && it != ConsumerReport.VOICE_UP && it !in setOf(0xb3, 0xb4) }
@@ -46,23 +49,23 @@ internal class Iap2MediaSession(
                 val routed = if (usage == 0xb1 && pauseWithoutToggle) {
                     io.github.hypercar.carui.CarMediaKeys.PAUSE_NO_TOGGLE
                 } else usage
-                keyWithRegistration(routed, current)
+                keyWithRegistration(routed, receivedNanos, current)
             }
         val scan = devices.values.flatMap { it.decoder.heldScan }.toSet()
         for (usage in heldScan.keys - scan) {
             heldScan.remove(usage)?.active = false
-            keyWithRegistration(usage or 0x10000) { true }
+            keyWithRegistration(usage or 0x10000, System.nanoTime()) { true }
         }
         for (usage in scan - heldScan.keys) {
             val hold = ScanHold()
             heldScan[usage] = hold
-            keyWithRegistration(usage) { hold.active }
+            keyWithRegistration(usage, receivedNanos) { hold.active }
         }
         val down = devices.values.any { it.decoder.voicePressed }
         if (down != voiceDown) {
             if (down) {
                 voiceDown = true
-                keyWithRegistration(ConsumerReport.VOICE_DOWN, current)
+                keyWithRegistration(ConsumerReport.VOICE_DOWN, receivedNanos, current)
             } else releaseVoice()
         }
     }
@@ -79,7 +82,7 @@ internal class Iap2MediaSession(
         ready = true
         val queued = deferred.toList(); deferred.clear()
         replaying = true
-        try { queued.forEach(::handle) } finally { replaying = false }
+        try { queued.forEach { handle(it.frame, it.receivedNanos) } } finally { replaying = false }
     }
     /** Link-only resync keeps the business auth context; reports require a new StartHID. */
     fun restartLink() {
@@ -89,13 +92,13 @@ internal class Iap2MediaSession(
         releaseVoice()
         for ((usage, hold) in heldScan) {
             hold.active = false
-            keyWithRegistration(usage or 0x10000) { true }
+            keyWithRegistration(usage or 0x10000, System.nanoTime()) { true }
         }
         heldScan.clear()
     }
     fun reset() { restartLink(); components.clear(); identified = false; ready = false }
 
-    fun handle(frame: Iap2Csm.Frame): Boolean {
+    fun handle(frame: Iap2Csm.Frame, receivedNanos: Long = System.nanoTime()): Boolean {
         if (frame.messageId !in 0x6800..0x6803 || frame.messageId == 0x6801) return false
         if (!replaying) when (frame.messageId) {
             0x6800 -> starts++
@@ -114,7 +117,7 @@ internal class Iap2MediaSession(
             return false // Do not interpret keyboards/touch as media.
         }
         if (!ready || !identified) {
-            if (deferred.size < 64 && frame.body.size <= 8192) deferred += frame
+            if (deferred.size < 64 && frame.body.size <= 8192) deferred += Deferred(frame, receivedNanos)
             else { rejected++; note("reject reason=deferred-overflow component=$component bytes=${frame.body.size}") }
             note("deferred component=$component identified=$identified authenticated=$ready queued=${deferred.size}")
             return true
@@ -139,7 +142,7 @@ internal class Iap2MediaSession(
                 val edges = device.decoder.report(report)
                 parsedReports++; keyEdges += edges.size
                 note("report component=$component bytes=${report.size} result=parsed edges=${edges.size}")
-                runCatching { dispatch(edges, device) }.onFailure { note("dispatch failed component=$component error=${it.javaClass.simpleName}") }
+                runCatching { dispatch(edges, device, receivedNanos) }.onFailure { note("dispatch failed component=$component error=${it.javaClass.simpleName}") }
             }
             0x6803 -> { devices.remove(component)?.active = false; dispatch(emptyList()); note("StopHID component=$component") }
         }

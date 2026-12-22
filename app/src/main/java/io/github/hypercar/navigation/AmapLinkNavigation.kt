@@ -112,7 +112,7 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
                 }
                 val road = info.optString("nextRouteName").replace('\u0000', ' ').trim().take(100)
                 val currentRoad = info.optString("curRouteName").replace('\u0000', ' ').trim().take(100)
-                val action = maneuvers[maneuver]
+                val action = amapManeuvers[maneuver]
                 val path = pathId(info.opt("pathID"))
                 // Only a new route selection can re-enable an earlier path on this binding.
                 // Reject before touching segment, lanes, freshness or route generation.
@@ -247,7 +247,7 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
             5 -> {
                 val current = cue?.takeIf { it.state == 1 } ?: return false
                 val maneuver = integer(data?.opt("maneuverID"), 65535)?.toInt() ?: return false
-                val action = maneuvers[maneuver]
+                val action = amapManeuvers[maneuver]
                 val unchanged = rawManeuver == maneuver
                 rawManeuver = maneuver
                 if (unchanged) current else {
@@ -469,7 +469,7 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
         val current = index?.let { plan.segments.getOrNull(it) } ?: return null
         if (current.icon != rawIcon || distance == null || distance > current.length || remaining == null) return null
         val upcoming = plan.segments.getOrNull(index + 1) ?: return null
-        val turn = maneuvers[upcoming.icon] ?: return null
+        val turn = amapManeuvers[upcoming.icon] ?: return null
         if (distance + upcoming.length > remaining) return null
         return UpcomingNavigationManeuver(index + 1, turn.wireType, upcoming.length, turn.canonical, turn.label)
     }
@@ -574,21 +574,21 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
         const val GUIDANCE_MAX_AGE_MS = 15_000L
         const val ROUTE_OWNERSHIP_GRACE_MS = 45_000L
         const val END_SETTLE_MS = 2_000L
-
-        // AMap AutoSDK ManeuverIconID -> CP maneuver type. Unknowns intentionally have no arrow.
-        val maneuvers = mapOf(
-            2 to NavigationTurn.LEFT, 3 to NavigationTurn.RIGHT, 4 to NavigationTurn.SLIGHT_LEFT,
-            5 to NavigationTurn.SLIGHT_RIGHT, 6 to NavigationTurn.SHARP_LEFT, 7 to NavigationTurn.SHARP_RIGHT,
-            8 to NavigationTurn.UTURN, 9 to NavigationTurn.STRAIGHT, 11 to NavigationTurn.ROUNDABOUT_ENTER,
-            12 to NavigationTurn.ROUNDABOUT_EXIT, 19 to NavigationTurn.UTURN, 20 to NavigationTurn.CONTINUE,
-            17 to NavigationTurn.ROUNDABOUT_ENTER, 18 to NavigationTurn.ROUNDABOUT_EXIT,
-            21 to NavigationTurn.ROUNDABOUT_LEFT, 22 to NavigationTurn.ROUNDABOUT_RIGHT,
-            23 to NavigationTurn.ROUNDABOUT_STRAIGHT, 24 to NavigationTurn.ROUNDABOUT_UTURN,
-            25 to NavigationTurn.ROUNDABOUT_LEFT, 26 to NavigationTurn.ROUNDABOUT_RIGHT,
-            27 to NavigationTurn.ROUNDABOUT_STRAIGHT, 28 to NavigationTurn.ROUNDABOUT_UTURN,
-        )
     }
 }
+
+// AMap AutoSDK ManeuverIconID -> CP maneuver type. Unknowns intentionally have no arrow.
+internal val amapManeuvers = mapOf(
+    2 to NavigationTurn.LEFT, 3 to NavigationTurn.RIGHT, 4 to NavigationTurn.SLIGHT_LEFT,
+    5 to NavigationTurn.SLIGHT_RIGHT, 6 to NavigationTurn.SHARP_LEFT, 7 to NavigationTurn.SHARP_RIGHT,
+    8 to NavigationTurn.UTURN, 9 to NavigationTurn.STRAIGHT, 11 to NavigationTurn.ROUNDABOUT_ENTER,
+    12 to NavigationTurn.ROUNDABOUT_EXIT, 19 to NavigationTurn.UTURN, 20 to NavigationTurn.CONTINUE,
+    17 to NavigationTurn.ROUNDABOUT_ENTER, 18 to NavigationTurn.ROUNDABOUT_EXIT,
+    21 to NavigationTurn.ROUNDABOUT_LEFT, 22 to NavigationTurn.ROUNDABOUT_RIGHT,
+    23 to NavigationTurn.ROUNDABOUT_STRAIGHT, 24 to NavigationTurn.ROUNDABOUT_UTURN,
+    25 to NavigationTurn.ROUNDABOUT_LEFT, 26 to NavigationTurn.ROUNDABOUT_RIGHT,
+    27 to NavigationTurn.ROUNDABOUT_STRAIGHT, 28 to NavigationTurn.ROUNDABOUT_UTURN,
+)
 
 internal object AmapLinkNavigation {
     private val state = AmapLinkNavigationState(signalStrings = StatusStrings { id, args ->

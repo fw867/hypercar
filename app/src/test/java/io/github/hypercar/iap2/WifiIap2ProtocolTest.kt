@@ -758,7 +758,7 @@ class WifiIap2ProtocolTest {
             deviceUuidProfileId.ifEmpty { profileId } == "bmw_id85"
         val protocol = WifiIap2Protocol(deviceId, { logs += it }, { size -> ByteArray(size) { 7 } },
             verifyAccessory = verifyAccessory, navigationEnabled = { navigationAllowed }, navigationCue = { navigationCue }, deviceName = deviceName,
-            onMediaKey = { usage, current -> mediaKeys += usage; mediaKeyAuthorizations += current },
+            onMediaKey = { usage, _, current -> mediaKeys += usage; mediaKeyAuthorizations += current },
             onSeek = { position, track, current -> seekCommands += Triple(position, track, current) },
             nowPlayingProvider = { nowPlaying }, onVehicleStatus = vehicleUpdates::add, profileId = profileId,
             onVehicleLocation = { locationUpdates.add(it) }, onWheelSpeed = { wheelSpeedUpdates.add(it) },
@@ -1375,7 +1375,10 @@ class WifiIap2ProtocolTest {
         }
         assertTrue(car.wheelSpeedUpdates.isEmpty())
         car.message(0xfffb, speed)
-        assertEquals(1.250, checkNotNull(car.wheelSpeedUpdates.single()).metersPerSecond, 0.0)
+        val latest = checkNotNull(car.wheelSpeedUpdates.single())
+        assertEquals(1.250, latest.metersPerSecond, 0.0)
+        assertEquals('R', latest.gear)
+        assertEquals(1_250L, latest.sampleTimeMillis)
         assertTrue(car.locationUpdates.isEmpty())
         assertTrue(car.logs.any { "fixValid=false wheelSpeedValid=true wheelSpeedMps=1.25" in it })
         assertFalse(car.logs.any { "PASCD," in it })
@@ -1398,11 +1401,17 @@ class WifiIap2ProtocolTest {
         car.ready(locationMessages + locationComponent(17, 18, 20))
         car.message(0xfffb, fix + speed)
         assertNotNull(car.locationUpdates.last())
-        assertEquals(0.0, checkNotNull(car.wheelSpeedUpdates.last()).metersPerSecond, 0.0)
+        val parked = checkNotNull(car.wheelSpeedUpdates.last())
+        assertEquals(0.0, parked.metersPerSecond, 0.0)
+        assertEquals('P', parked.gear)
+        assertEquals(17_877_252L, parked.sampleTimeMillis)
+        assertNotNull(parked.subscription)
+        assertSame(parked.subscription, car.locationUpdates.last()?.subscription)
         car.message(0xfffb, Iap2Csm.string(0, "\$GPRMC,225834.00,V,,,,,,,060813,,,N*7B"))
         assertNull(car.locationUpdates.last())
         assertNotNull(car.wheelSpeedUpdates.last())
         car.message(0xfffb, fix)
+        assertSame(parked.subscription, car.locationUpdates.last()?.subscription)
         car.time += 5_001
         car.protocol.advance(car.time)
         assertNull(car.wheelSpeedUpdates.last())
@@ -1412,13 +1421,29 @@ class WifiIap2ProtocolTest {
         car.ready(locationMessages + locationComponent(17))
         assertNull(car.wheelSpeedUpdates.last())
         assertNull(car.locationUpdates.last())
+        car.message(0xfffb, fix)
+        assertNotSame(parked.subscription, checkNotNull(car.locationUpdates.last()).subscription)
+    }
+
+    private fun sentence(payload: String): ByteArray {
+        val checksum = payload.fold(0) { sum, char -> sum xor char.code }
+        return Iap2Csm.string(0, "\$$payload*" + checksum.toString(16).padStart(2, '0'))
+    }
+
+    @Test fun lateReverseCannotReplaceAPendingStopBeforeCollection() {
+        val car = Car()
+        car.ready(locationMessages + locationComponent(20))
+        val reverse = sentence("PASCD,1.000,C,R,0,1,0.10,1.250")
+        val stop = sentence("PASCD,1.000,C,P,0,1,0.26,0.000")
+        car.message(0xfffb, reverse + stop + reverse)
+        val parked = checkNotNull(car.wheelSpeedUpdates.last())
+        assertEquals('P', parked.gear)
+        assertEquals(1260L, parked.sampleTimeMillis)
+        car.message(0xfffb, reverse)
+        assertSame(parked, car.wheelSpeedUpdates.last())
     }
 
     @Test fun locationMergesEquivalentUtcPrecisionInEitherOrder() {
-        fun sentence(payload: String): ByteArray {
-            val checksum = payload.fold(0) { sum, char -> sum xor char.code }
-            return Iap2Csm.string(0, "\$$payload*" + checksum.toString(16).padStart(2, '0'))
-        }
         for (ggaFirst in listOf(true, false)) {
             val car = Car()
             car.ready(locationMessages + locationComponent(17, 18))

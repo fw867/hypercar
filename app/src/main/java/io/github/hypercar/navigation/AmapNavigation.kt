@@ -24,8 +24,7 @@ internal object AmapNavigation {
 
     private fun update(notification: StatusBarNotification, generation: Long, fromActiveSnapshot: Boolean) {
         if (notification.packageName != "com.autonavi.minimap") return
-        if (!HyperCarRepo.hudNavigationAllowed || HyperCarRepo.carWithHudNavigationAllowed ||
-            HyperCarRepo.googleHudNavigationAllowed) { clear(); return }
+        if (!HyperCarRepo.hudNavigationAllowed || !HyperCarRepo.mapNavigationAllowed) { clear(); return }
         val n = notification.notification
         if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
         val scope = n.group?.takeIf { it.isNotBlank() && n.category == Notification.CATEGORY_NAVIGATION }
@@ -43,6 +42,7 @@ internal object AmapNavigation {
         val age = (System.currentTimeMillis() - notification.postTime).coerceAtLeast(0)
         val now = SystemClock.elapsedRealtime()
         val accepted = HudSourceWrites.publish {
+            if (!HyperCarRepo.mapNavigationAllowed) return@publish false
             val previousEnd = store.explicitRouteEnd()
             val previousRoute = AmapLinkNavigation.ownedRouteGeneration(now, store.clusterRoute(now))
             store.applyAmapNotice(generation, notification.key, notification.postTime, now - age, now,

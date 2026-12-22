@@ -22,11 +22,20 @@ internal object CarMediaKeys {
         fun matches(session: Long, revision: Long) = generation == session && selection == revision
     }
 
+    // Convert a monotonic interval, not the absolute clock: elapsedRealtime includes sleep.
+    fun trackTimeMs(receivedNs: Long, targetSinceNs: Long, nowNs: Long, elapsedMs: Long): Long? {
+        val age = nowNs - receivedNs
+        if (receivedNs < targetSinceNs || age !in 0L until 1_000_000_000L) return null
+        return elapsedMs - age / 1_000_000L
+    }
+
     // HID already filters held buttons per transport. Only merge copies arriving
     // on another transport, never a second press on the same one.
     class SkipEdges<T> {
         private class Press<T>(val usage: Int, val receipt: Receipt, val target: T, source: String) {
             val sources = mutableSetOf(source)
+            var first = receipt.timeMs
+            var last = receipt.timeMs
         }
         private val pending = ArrayDeque<Press<T>>()
 
@@ -34,13 +43,16 @@ internal object CarMediaKeys {
         // press missing that source, without extending the window for later copies.
         fun duplicate(usage: Int, receipt: Receipt, source: String, target: T,
                       sameTarget: (T, T) -> Boolean = { a, b -> a == b }): Boolean {
-            pending.removeAll { receipt.timeMs - it.receipt.timeMs > 60L }
+            // Replayed iAP2 reports may precede the latest HID press. Keep the
+            // bounded history and require all mirrors to fit one 60 ms window.
             for (press in pending) {
                 val previous = press.receipt
                 if (press.usage == usage && previous.engine == receipt.engine &&
                     previous.matches(receipt.generation, receipt.selection) &&
-                    receipt.timeMs - previous.timeMs in -60L..60L && source !in press.sources &&
+                    receipt.timeMs in (press.last - 60L)..(press.first + 60L) && source !in press.sources &&
                     sameTarget(press.target, target)) {
+                    press.first = minOf(press.first, receipt.timeMs)
+                    press.last = maxOf(press.last, receipt.timeMs)
                     press.sources.add(source)
                     return true
                 }

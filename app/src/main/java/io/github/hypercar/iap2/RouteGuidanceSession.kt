@@ -170,7 +170,7 @@ internal class RouteGuidanceSession(
 
     private data class Guidance(val state: Int, val source: String, val routeGeneration: Long?,
                                 val maneuver: Int?, val road: String, val nextRoad: String,
-                                val generatedTurnLabel: Int?, val sourceInstruction: String?) {
+                                val generatedTurnLabel: Int?, val sourceInstruction: String?, val autoSequence: Int?) {
         val active: Boolean get() = state == 1 || state == 5
     }
 
@@ -179,7 +179,7 @@ internal class RouteGuidanceSession(
             // A generated instruction has a stable turn label. Free-form map instructions can
             // carry a real change of maneuver even when the other fields stay the same.
             Guidance(turn.state, turn.sourceName, turn.routeGeneration, turn.maneuver, turn.currentRoad, turn.nextRoad,
-                turn.generatedTurnLabel, if (turn.generatedTurnLabel == null) turn.instruction else null)
+                turn.generatedTurnLabel, if (turn.generatedTurnLabel == null) turn.instruction else null, turn.autoManeuverSequence)
         }
 
     private fun waitingForTrip(cue: NavigationCue?): Boolean = cue?.state == 1 &&
@@ -274,7 +274,11 @@ internal class RouteGuidanceSession(
                 (previousGuidance == null || currentGuidance.maneuver != previousGuidance.maneuver ||
                     currentGuidance.nextRoad != previousGuidance.nextRoad ||
                     currentGuidance.routeGeneration != previousGuidance.routeGeneration)
-            if (newCarLifeTurn || previousGuidance?.active == true &&
+            // A signal-only write stays supplemental. A new Auto junction or a switch to/from
+            // the phone must replace the previous arrow immediately, even on the same road.
+            val autoTurnChanged = previousGuidance?.autoSequence != currentGuidance?.autoSequence ||
+                currentGuidance?.autoSequence != null && currentGuidance.routeGeneration != previousGuidance?.routeGeneration
+            if (newCarLifeTurn || autoTurnChanged || previousGuidance?.active == true &&
                 (currentGuidance?.active != true || currentGuidance.state == 5 && previousGuidance.state != 5)) nextUpdate = 0
             guidanceVersion++
             guidance = currentGuidance

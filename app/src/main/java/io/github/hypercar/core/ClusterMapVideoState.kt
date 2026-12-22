@@ -32,9 +32,10 @@ internal class ClusterMapVideoState {
 
     private data class Scene(val routeRound: Long, val hasGuidance: Boolean)
 
-    class Routes(val owner: Long?) {
+    class Routes(val owner: Long?, val auto: Boolean = false) {
         val self = ClusterNavigationRoute()
         val carWith = CarWithClusterRoute()
+        val autoRoute = CarWithClusterRoute()
     }
 
     private var routes = Routes(null)
@@ -45,9 +46,9 @@ internal class ClusterMapVideoState {
 
     // A disconnect can lose the route end entirely. Keep continuity through page changes
     // and brief gaps in guidance only within the same projection. Never reuse frame revisions.
-    fun routesFor(owner: Long?): Routes {
-        if (routes.owner != owner) {
-            routes = Routes(owner)
+    fun routesFor(owner: Long?, auto: Boolean = false): Routes {
+        if (routes.owner != owner || routes.auto != auto) {
+            routes = Routes(owner, auto)
             guidance = null
             scene = null
             revision++

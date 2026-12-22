@@ -49,6 +49,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     private var projectionPendingAtNs = 0L
     private var projectionTimestampNs = 0L
     private val touchFramePriority = MapTouchFramePriority()
+    private val clusterSource = ClusterSourceFrame()
     private val drawPendingProjection = Runnable { synchronized(this) { renderPendingProjectionIfDue() } }
     private val redrawPosition = Runnable {
         synchronized(this) {
@@ -323,6 +324,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                     val timestamp = tex.timestamp
                     if (!allowUnchangedMap && hasFrame && timestamp > 0L && timestamp == projectionTimestampNs) return false
                     projectionTimestampNs = timestamp
+                    clusterSource.latched(timestamp, projectionPendingAtNs)
                 }
                 tex.getTransformMatrix(matrix)
                 hasFrame = true
@@ -375,7 +377,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         if (maxWaitMs <= 0L || latestMapFrameSeq != lastSeq || projectionRetired || failed) return
         val deadline = SystemClock.uptimeMillis() + maxWaitMs
         synchronized(frameSignal) {
-            while (latestMapFrameSeq == lastSeq && !projectionRetired && !failed) {
+            while (latestMapFrameSeq == lastSeq && clusterSource.ready && !projectionRetired && !failed) {
                 val remaining = deadline - SystemClock.uptimeMillis()
                 if (remaining <= 0L) break
                 try {
@@ -388,9 +390,18 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         }
     }
 
+    @Synchronized fun retireClusterSource() {
+        clusterSource.retire(System.nanoTime())
+        // updateTexImage latches the latest buffer, not necessarily the one which scheduled
+        // this draw. Leave the next attachment's first buffer for its own callback.
+        projectionPending = false
+        worker?.removeCallbacks(drawPendingProjection)
+        synchronized(frameSignal) { frameSignal.notifyAll() }
+    }
+
     /** True when this bridge owns a live map OES texture that can be sampled for cluster output. */
     @Synchronized fun hasLiveMapFrame(): Boolean =
-        !projectionRetired && !failed && hasFrame && texture != null &&
+        !projectionRetired && !failed && hasFrame && clusterSource.ready && texture != null &&
             display != EGL14.EGL_NO_DISPLAY && context != EGL14.EGL_NO_CONTEXT && textureId != 0
 
     /**

@@ -3,6 +3,13 @@ package io.github.hypercar.carui
 private val displayHeader = Regex("""Display: mDisplayId=(\d+)\b""")
 private const val MAP_WINDOW = """Window\{([0-9a-fA-F]+) u(\d+) com\.autonavi\.minimap/com\.autonavi\.map\.activity\.UcarMapActivity\}"""
 private val mapFocus = Regex("""\bmCurrentFocus=$MAP_WINDOW""")
+private val autoFocus = Regex("""\bmCurrentFocus=Window\{([0-9a-fA-F]+) u(\d+) com\.autonavi\.amapauto/com\.autonavi\.amapauto\.MainMapActivity\}""")
+
+internal fun instrumentMapProvider(displayName: String) = when (displayName) {
+    "hypercar-map-amap" -> MapProvider.AMAP
+    "hypercar-map-amap_auto" -> MapProvider.AMAP_AUTO
+    else -> null
+}
 private val windowHeader = Regex("""^\s*Window #\d+ Window\{""")
 private val mapWindowHeader = Regex("""^\s*Window #\d+ $MAP_WINDOW:""")
 private val windowDisplay = Regex("""^\s*mDisplayId=(\d+)\b""")
@@ -26,12 +33,14 @@ internal fun forDisplayLines(lines: Sequence<String>, displayId: Int, visit: (St
 }
 
 internal fun instrumentMapWindow(lines: Sequence<String>, displayId: Int,
-    visibleMap: (() -> InstrumentMapWindow?)? = null): InstrumentMapWindow? {
+    provider: MapProvider = MapProvider.AMAP, visibleMap: (() -> InstrumentMapWindow?)? = null): InstrumentMapWindow? {
+    if (displayId <= 0 || !provider.supportsAmapOutputs) return null
+    val focus = if (provider == MapProvider.AMAP_AUTO) autoFocus else mapFocus
     var map: InstrumentMapWindow? = null
     var hidden = false
     var visible = false
     val complete = forDisplayLines(lines, displayId) { line ->
-        if (line.contains("mCurrentFocus=")) map = mapFocus.find(line)?.let { match ->
+        if (line.contains("mCurrentFocus=")) map = focus.find(line)?.let { match ->
             match.groupValues[2].toIntOrNull()?.let { InstrumentMapWindow(match.groupValues[1], it) }
         }
         if (line.trim() == "mImeWindow=null") hidden = true
@@ -41,7 +50,7 @@ internal fun instrumentMapWindow(lines: Sequence<String>, displayId: Int,
         }
     }
     if (!complete || !hidden || visible) return null
-    return map ?: visibleMap?.invoke()
+    return map ?: if (provider == MapProvider.AMAP) visibleMap?.invoke() else null
 }
 
 /** A CarWith map can keep drawing on its virtual display while the launcher owns input focus. */

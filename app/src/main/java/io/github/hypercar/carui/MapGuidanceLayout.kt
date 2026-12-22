@@ -10,6 +10,10 @@ internal class MapGuidanceLayout private constructor(
     val showArrow: Boolean get() = maxPanelWidth >= 120f
 
     companion object {
+        // Auto draws maneuvers, lanes and ETA itself unless the lock panel covers the map.
+        fun showOverlay(provider: MapProvider?, pausedForLock: Boolean) =
+            provider == MapProvider.AMAP || (provider == MapProvider.AMAP_AUTO && pausedForLock)
+
         fun forCard(width: Float, height: Float): MapGuidanceLayout {
             val compact = width < 520f || height < 300f
             if (!compact) return MapGuidanceLayout(false, edge = 14f, start = 94f, maxPanelWidth = 290f)

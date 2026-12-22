@@ -40,10 +40,11 @@ object WifiIap2Bridge {
     @Synchronized fun start(id: Long, deviceId: String, deviceName: String, profileId: String,
         confirmedToyotaRoute: Boolean = false, deviceUuidProfileId: String = "",
         sendTransportIdentifier: Boolean = false,
-        bluetoothReceiver: String? = null, bluetoothReceiverCurrent: () -> Boolean = { true }) {
+        bluetoothReceiver: String? = null, bluetoothReceiverCurrent: () -> Boolean = { true },
+        projectionOwner: Long? = null) {
         active?.close()
         active = Worker(id, deviceId, deviceName, profileId, confirmedToyotaRoute, deviceUuidProfileId,
-            sendTransportIdentifier, bluetoothReceiver, bluetoothReceiverCurrent).also { it.thread.start() }
+            sendTransportIdentifier, bluetoothReceiver, bluetoothReceiverCurrent, projectionOwner).also { it.thread.start() }
     }
 
     @Synchronized fun receive(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
@@ -107,12 +108,22 @@ object WifiIap2Bridge {
         }
     }
 
+    @Synchronized internal fun ownsLocation(owner: Long, fix: Iap2VehicleLocation): Boolean {
+        val worker = active ?: return false
+        return !worker.closed && worker.projectionOwner == owner && liveVehicleLocation.value === fix
+    }
+
     @Synchronized private fun publishVehicleLocation(worker: Worker, location: Iap2VehicleLocation?) {
         if (active !== worker || worker.closed) return
         liveVehicleLocation.value = location
         if (location == null || System.nanoTime() / 1_000_000 - location.receivedAtMillis < 2_000) {
             RustCoreBridge.nativePublishCarWithGps(worker.id, location?.carLifeGpsFields(System.currentTimeMillis()))
         }
+    }
+
+    @Synchronized internal fun ownsWheelSpeed(owner: Long, speed: Iap2WheelSpeed): Boolean {
+        val worker = active ?: return false
+        return !worker.closed && worker.projectionOwner == owner && liveWheelSpeed.value === speed
     }
 
     @Synchronized private fun publishWheelSpeed(worker: Worker, speed: Iap2WheelSpeed?) {
@@ -135,7 +146,7 @@ object WifiIap2Bridge {
 
     private class Worker(val id: Long, deviceId: String, deviceName: String, profileId: String,
         confirmedToyotaRoute: Boolean, deviceUuidProfileId: String, sendTransportIdentifier: Boolean, private val bluetoothReceiver: String?,
-        private val bluetoothReceiverCurrent: () -> Boolean) {
+        private val bluetoothReceiverCurrent: () -> Boolean, val projectionOwner: Long?) {
         private class Output(val bytes: ByteArray, val trace: Iap2LinkEngine.HudFrame?, val ticket: Long,
             val hudFirst: Boolean, val firstWriteDeadline: Long, val liveFirst: Boolean, val hudReplay: HudReplayFrame?,
             val laneAuthority: HudLaneAuthority?)
@@ -161,10 +172,10 @@ object WifiIap2Bridge {
             nowPlayingTrack = Iap2NowPlayingSource::liveTrack,
             nowPlayingStatus = Iap2NowPlayingSource::liveStatus,
             onVehicleStatus = { publishVehicle(this, it) },
-            onMediaKey = { usage, current ->
+            onMediaKey = { usage, receivedNanos, current ->
                 if (usage == ConsumerReport.VOICE_DOWN || usage == ConsumerReport.VOICE_UP) {
                     forwardVoiceKey(this, usage, current)
-                } else HyperCarRepo.onIap2MediaKey(usage, wifiIap2 = true) { isCurrent(id) && current() }
+                } else HyperCarRepo.onIap2MediaKey(usage, wifiIap2 = true, receivedNanos = receivedNanos) { isCurrent(id) && current() }
             },
             profileId = profileId, onPeerSynAccepted = { RustCoreBridge.nativeWifiIap2PeerSyn(id) },
             deviceUuidProfileId = deviceUuidProfileId,

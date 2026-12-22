@@ -17,7 +17,7 @@ internal class WifiIap2Protocol(
     private val navigationEnabled: () -> Boolean = { false },
     private val navigationCue: () -> NavigationCue? = { null },
     private val deviceName: String = "HyperCar",
-    private val onMediaKey: (Int, () -> Boolean) -> Unit = { _, _ -> },
+    private val onMediaKey: (Int, Long, () -> Boolean) -> Unit = { _, _, _ -> },
     private val nowPlayingProvider: () -> Iap2NowPlaying = { Iap2NowPlaying() },
     private val nowPlayingArtworkProvider: () -> Iap2NowPlaying = nowPlayingProvider,
     private val onSeek: (Long, Iap2NowPlayingTrack, () -> Boolean) -> Unit = { _, _, _ -> },
@@ -419,9 +419,9 @@ internal class WifiIap2Protocol(
         destinationTarget = null
     }
 
-    private fun forwardMediaKey(usage: Int, registrationCurrent: () -> Boolean) {
+    private fun forwardMediaKey(usage: Int, receivedNanos: Long, registrationCurrent: () -> Boolean) {
         val generation = outputGeneration
-        onMediaKey(usage) {
+        onMediaKey(usage, receivedNanos) {
             usage == ConsumerReport.VOICE_UP ||
                 (outputGeneration == generation && registrationCurrent() && destinationTransportCurrent(generation))
         }

@@ -192,10 +192,32 @@ class MapAppsTest {
         assertFalse(MapApps.hasAutoTask(listOf(task.copy(topPackageName = "other")), 7))
     }
 
+    @Test fun autoCanBindWithoutUcarAndFallbackInvalidatesItsLastFrame() {
+        val source = InstrumentMapSource()
+        val auto = MapProvider.AMAP_AUTO
+        val phone = MapProvider.AMAP
+        assertFalse(phone.instrumentSource(false))
+        assertFalse(MapProvider.BAIDU.instrumentSource(true))
+        assertFalse(MapProvider.GOOGLE.instrumentSource(false))
+        val session = MapLaunchSession()
+        for (mode in listOf(MapPresentation.CARD, MapPresentation.FULLSCREEN, MapPresentation.CARD)) {
+            source.bind(12, 800, 480, mode, auto.instrumentSource(false)) { true }
+            assertEquals(mode, source.current?.presentation)
+        }
+        val last = checkNotNull(source.current)
+        source.clear()
+        assertTrue(session.fallbackToPhone(listOf(auto, phone)))
+        val actual = checkNotNull(session.resolve(auto, listOf(auto, phone)))
+        assertEquals(phone, actual)
+        source.bind(12, 800, 480, MapPresentation.CARD, actual.instrumentSource(true)) { true }
+        assertEquals(0L, source.tryAcquire(last))
+        assertNotEquals(last.generation, source.current?.generation)
+    }
+
     @Test fun autoDoesNotStealAnExistingMapOrPretendToProvideUcarData() {
         val auto = MapProvider.AMAP_AUTO
         assertEquals(MapProvider.BAIDU, MapApps.resolve(MapProvider.AMAP, listOf(MapProvider.BAIDU, auto)))
-        assertFalse(MapApps.supportsAmapOutputs(auto, MapProvider.entries))
+        assertTrue(MapApps.supportsAmapOutputs(auto, MapProvider.entries))
         assertTrue(MapApps.supportsAmapOutputs(auto, listOf(MapProvider.AMAP)))
         assertFalse(hasResumedUcarActivity("Display #7\n mResumedActivity: ActivityRecord{u0 com.autonavi.amapauto/.MainMapActivity t8}", 7))
         assertFalse(auto.packageName in ProjectionApps.eligiblePackages(listOf(auto.packageName), "self"))

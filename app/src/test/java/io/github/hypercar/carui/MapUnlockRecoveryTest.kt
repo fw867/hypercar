@@ -21,6 +21,28 @@ class MapUnlockRecoveryTest {
         assertEquals(Action.REATTACH, recovery.next(18_000, true, true, true, false, target = newRequest))
     }
 
+    @Test fun delayedPowerAndFrameAtTheDeadlineBothDeferDetach() {
+        val recovery = MapUnlockRecovery()
+        recovery.observePower(0, off = true, on = false)
+        recovery.next(0, true, true, true, false)
+        recovery.observePower(3_000, off = false, on = true)
+        assertNull(recovery.next(3_000, true, true, true, false))
+        recovery.observePower(4_500, off = false, on = true)
+        assertNull(recovery.next(6_000, true, true, true, false, frameAt = 6_000))
+        assertNull(recovery.next(8_999, true, true, true, false, frameAt = 6_000))
+        assertEquals(Action.REATTACH, recovery.next(9_000, true, true, true, false, frameAt = 6_000))
+    }
+
+    @Test fun ongoingFramesWithoutWindowProofNeverDetachOrStartTheTaskAgain() {
+        val recovery = MapUnlockRecovery()
+        recovery.next(0, true, true, true, false)
+        assertNull(recovery.next(3_000, true, true, true, false, frameAt = 3_001))
+        assertNull(recovery.next(5_999, true, true, true, false, frameAt = 5_999))
+        assertEquals(Action.OFFER_RETRY, recovery.next(6_000, true, true, true, false, frameAt = 6_000))
+        recovery.finished(Action.OFFER_RETRY, 6_000)
+        assertNull(recovery.next(12_000, true, true, true, false, frameAt = 12_000))
+    }
+
     @Test fun missingFramesTriggerOneSurfaceReattachAndOneTaskResume() {
         val recovery = MapUnlockRecovery()
         assertNull(recovery.next(1_000, unlocked = true, paused = true, visible = true, ready = false))

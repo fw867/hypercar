@@ -21,6 +21,27 @@ class MapCardInputStateTest {
         assertFalse(first.sharesTarget(MapPreview.CardGesture(binding, page.snapshot())))
         assertFalse(state.accepts(binding, first.page, page.snapshot()))
     }
+    @Test fun autoEngineRebindInvalidatesWriteTicketsEvenWhenTheSameDisplayWasRetained() {
+        for (layout in MapPresentation.entries) {
+            val source = InstrumentMapSource()
+            source.bind(12, 800, 480, layout, true) { true }
+            val first = checkNotNull(source.current)
+            source.renewProjection()
+            val second = checkNotNull(source.current)
+            assertNotEquals(first.generation, second.generation)
+            assertEquals(0L, source.tryAcquire(first))
+            assertEquals(layout, second.presentation)
+            source.setPausedForLock(true)
+            source.renewProjection()
+            assertNull(source.current)
+            source.setPausedForLock(false)
+            assertEquals(0L, source.tryAcquire(second))
+            source.clear()
+            source.renewProjection()
+            assertNull(source.current)
+        }
+    }
+
     @Test fun lockPauseRetiresCapturedFramesAndRepublishesOnlyTheLatestSurface() {
         val map = InstrumentMapSource()
         map.bind(2, 800, 400, MapPresentation.CARD, true) { true }
