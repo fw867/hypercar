@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.SystemClock
 import io.github.hypercar.bluetooth.BtProfiles
 import io.github.hypercar.bluetooth.CarTargetPolicy
+import io.github.hypercar.bluetooth.LinkDialBudget
 import io.github.hypercar.bluetooth.isBmwBluetoothName
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.session.T113Reconnect
@@ -89,6 +90,13 @@ class Iap2Bluetooth internal constructor(
     private val bluetoothMacProvider: (String?) -> PhoneIdentitySnapshot.Identity,
     private val profile: io.github.hypercar.headunit.HeadUnitProfile,
     private val canStartSession: () -> Boolean,
+    /**
+     * 会话是否已在途（车机已应答：CarPlay 已被激活、Wi-Fi 链路或投屏已建立）。
+     * 出站循环的第三道闸门：车机把会话搬到 Wi-Fi 后蓝牙侧已经没有 RFCOMM 会话，
+     * 只看 [isSessionActive] 会误判成「车机没连」而再敲一次门——那条多余的 RFCOMM
+     * 只会和正在跑的会话互相踩（2026-12-17 17:58:53 实测：敲门 60 秒无应答）。
+     */
+    private val sessionInFlight: () -> Boolean = { false },
     private val preferredProvider: () -> String? = { null },
     private val log: (String) -> Unit,
     /** 每次拿到/更新端点即回调（0x5703 凭据与 0x4301 端点都会触发，可能多次）。 */
@@ -100,9 +108,21 @@ class Iap2Bluetooth internal constructor(
     private val onBluetoothStep: (RfcommStamp, BluetoothStep) -> Unit = { _, _ -> },
     private val carSelectionProvider: (() -> RfcommCarSelection?)? = null,
     private val wifiCredentialHistory: () -> Iap2WifiCredentialHistory = { Iap2WifiCredentialHistory() },
+    /** 车机此刻是否在范围内（蓝牙链路已连上，或手机正连着它的 Wi-Fi）；只有启动时敲门才用。 */
+    private val carPresent: (String) -> Boolean,
     private val onMfiResult: (Long, Boolean, () -> Boolean) -> Unit = { _, _, _ -> },
 ) {
     private val profileId = profile.protocolProfileId
+
+    /** 被动档案的敲门模式：车机蓝牙连上（或刚配对完成）时主动连一次，次数有预算，
+     *  不轮询其它已配对设备；启动时只在车机此刻在范围内才敲门。 */
+    private val linkDial = profile.dialOnCarBluetoothLink && !profile.allowOutboundIap2
+
+    /**
+     * 第三道闸门：会话已在途时不敲门。只约束敲门模式（[linkDial]）——
+     * 其它档案的出站循环保持原有行为，不因这道闸门改变。
+     */
+    private fun knockBlockedBySession() = linkDial && sessionInFlight()
 
     companion object {
         private val bluetoothIds = AtomicLong()
@@ -135,6 +155,15 @@ class Iap2Bluetooth internal constructor(
          * 只等**首轮**：等到了就不碰配置文件；等不到照旧走 outbound（Audi 是这条）。
          */
         private const val INBOUND_GRACE_MILLIS = 8_000L
+
+        /**
+         * 被动档案的「敲门」预算：车机蓝牙每连上一次最多拨 [LINK_DIAL_ATTEMPTS] 次，
+         * 仍不通就停手，同一设备冷却 [LINK_DIAL_COOLDOWN_MILLIS]，等它下次连上再敲。
+         * 没有事件时每 [LINK_WAIT_MILLIS] 醒一次看队列，不做任何探测。
+         */
+        private const val LINK_DIAL_ATTEMPTS = 3
+        private const val LINK_DIAL_COOLDOWN_MILLIS = 10_000L
+        private const val LINK_WAIT_MILLIS = 30_000L
 
         /** 无本车凭证才附加首次说明；已有凭证时不要把这行读成首次配对。 */
         internal fun handshakeBeginLine(
@@ -377,6 +406,9 @@ class Iap2Bluetooth internal constructor(
     /** 「无 iAP2 服务→跳过」日志去重（每地址一次即可，重复轮询不刷屏）。 */
     private val skippedNoService: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet())
 
+    /** 「车机蓝牙连上」事件队列（被动档案敲门用）：广播线程只管入队，出站循环线程消费。 */
+    private val pendingLinks = LinkedBlockingQueue<String>()
+
     @Synchronized fun setOutboundPausedForWifi(paused: Boolean) {
         if (sessions.outboundPausedForWifi == paused) return
         sessions.outboundPausedForWifi = paused
@@ -488,16 +520,25 @@ class Iap2Bluetooth internal constructor(
         targetRevision.incrementAndGet()
         iap2ServiceCache.clear()
         skippedNoService.clear()
+        pendingLinks.clear()
         running = true
         val myGeneration = generation.incrementAndGet()
         val target = targetProvider()
         log(
             "BT: 启动——监听 $SDP_NAME（…cafe，等车机连入）" +
-                (if (profile.allowOutboundIap2) " + 出站尝试车机 iAP2 服务（…caff）" else "，仅被动监听") +
+                when {
+                    profile.allowOutboundIap2 -> " + 出站尝试车机 iAP2 服务（…caff）"
+                    linkDial -> "，被动监听；车机蓝牙连上后敲一次门（最多 $LINK_DIAL_ATTEMPTS 次，不轮询其它设备）"
+                    else -> "，仅被动监听"
+                } +
                 if (target != null) {
                     "，目标：$target（只连/只收该设备）"
                 } else {
-                    if (profile.allowOutboundIap2) "（自动：只尝试已配对且声明 iAP2 服务的设备）" else "（等车机发起，不操作其它已配对设备）"
+                    when {
+                        profile.allowOutboundIap2 -> "（自动：只尝试已配对且声明 iAP2 服务的设备）"
+                        linkDial -> "（自动：只敲已配对且声明 iAP2 服务的设备）"
+                        else -> "（等车机发起，不操作其它已配对设备）"
+                    }
                 },
         )
         val lastErrorAt = mutableMapOf<RecoveringListener.FailureStage, Long>()
@@ -542,7 +583,7 @@ class Iap2Bluetooth internal constructor(
         worker = AcceptWorker(myGeneration, newListener, acceptThread)
         acceptWorker = worker
         acceptThread.start()
-        if (profile.allowOutboundIap2) {
+        if (profile.allowOutboundIap2 || linkDial) {
             Thread({ connectLoop(worker) }, "iap2-bt-client").apply {
                 isDaemon = true
                 clientThread = this
@@ -1111,34 +1152,51 @@ class Iap2Bluetooth internal constructor(
                 val bonded = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR) ==
                     BluetoothDevice.BOND_BONDED
                 @Suppress("DEPRECATION")
-                val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+                val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                val peer = safeAddress(device)
                 val target = targetProvider()
-                val address = safeAddress(device) ?: return
-                if (CarTargetPolicy.matchesSelectedBond(target, address, bonded)) worker.outboundRetry.offer(Unit)
-                else if (bonded && target == null) {
-                    val scan = worker.autoScan ?: return
-                    if (autoPeer(device, SettingsStore.isCarPaired(address)).eligible) scan.bonded(address)
+                if (CarTargetPolicy.matchesSelectedBond(target, peer, bonded)) worker.outboundRetry.offer(Unit)
+                else if (bonded && target == null && device != null && peer != null) {
+                    val scan = worker.autoScan
+                    if (scan != null && autoPeer(device, SettingsStore.isCarPaired(peer)).eligible) scan.bonded(peer)
                 }
+                // 敲门模式：刚配对完成的车机也算一次「连上」，不必等它的蓝牙再闪一次。
+                if (linkDial && bonded && peer != null && pendingLinks.offer(peer)) worker.outboundRetry.offer(Unit)
             }
         }
-        val registered = runCatching {
-            val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED).apply {
-                addAction(BluetoothDevice.ACTION_UUID)
+        // 敲门模式：车机蓝牙一连上就把地址入队，出站循环负责确认它是不是车机、要不要拨号。
+        val linkReceiver = if (linkDial) object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (!running || generation.get() != worker.generation) return
+                if (intent.action != BluetoothDevice.ACTION_ACL_CONNECTED) return
+                @Suppress("DEPRECATION")
+                val peer = safeAddress(intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)) ?: return
+                if (pendingLinks.offer(peer)) worker.outboundRetry.offer(Unit)
             }
+        } else null
+        fun register(receiver: BroadcastReceiver, action: String, unavailable: String,
+            extraAction: String? = null): Boolean = runCatching {
+            val filter = IntentFilter(action).apply { if (extraAction != null) addAction(extraAction) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                appContext.registerReceiver(bondReceiver, filter, Context.RECEIVER_EXPORTED)
+                appContext.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
             } else {
                 @Suppress("DEPRECATION")
-                appContext.registerReceiver(bondReceiver, filter)
+                appContext.registerReceiver(receiver, filter)
             }
-        }.onFailure { log("BT-C: 配对状态监听不可用，继续定时检查 ${bluetoothError(it)}") }.isSuccess
+        }.onFailure { log("BT-C: $unavailable ${bluetoothError(it)}") }.isSuccess
+        val bondRegistered = register(bondReceiver, BluetoothDevice.ACTION_BOND_STATE_CHANGED,
+            "配对状态监听不可用，继续定时检查", BluetoothDevice.ACTION_UUID)
+        val linkRegistered = linkReceiver?.let {
+            register(it, BluetoothDevice.ACTION_ACL_CONNECTED, "蓝牙连上监听不可用——只在启动时检查一次")
+        } ?: false
         try {
             dialOutbound(worker)
         } catch (_: InterruptedException) {
             // stop() interrupts this dedicated thread, including waits in the Bluetooth stack.
             Thread.currentThread().interrupt()
         } finally {
-            if (registered) runCatching { appContext.unregisterReceiver(bondReceiver) }
+            if (bondRegistered) runCatching { appContext.unregisterReceiver(bondReceiver) }
+            if (linkReceiver != null && linkRegistered) runCatching { appContext.unregisterReceiver(linkReceiver) }
         }
     }
 
@@ -1146,15 +1204,34 @@ class Iap2Bluetooth internal constructor(
     private fun dialOutbound(worker: AcceptWorker) {
         val myGeneration = worker.generation
         val adapter = adapterOrNull() ?: return
+        val budget = LinkDialBudget(LINK_DIAL_ATTEMPTS, LINK_DIAL_COOLDOWN_MILLIS)
         var inboundGraceDone = false
+        var graceEpoch = -1L
         val selectedDiagnostics = SelectedServiceDiagnostics()
+        if (linkDial) seedInitialLinks(adapter, budget)
         while (running && generation.get() == myGeneration) {
             if (Thread.currentThread().isInterrupted) return
             // 会话期间静默：两条 RFCOMM 会互相踩（见 sessionOwner 注释）
+            if (linkDial && isSessionActive) {
+                // 车机自己连入了：这一回合作罢，等它下次蓝牙连上再敲。
+                pendingLinks.clear()
+                budget.close(SystemClock.uptimeMillis(), quiet = false)
+            }
             val ticket = sessions.ticket()
-            if (ticket == null || sessions.outboundPausedForWifi || isSessionActive || !canStartSession()) {
+            if (ticket == null || sessions.outboundPausedForWifi || isSessionActive || knockBlockedBySession() || !canStartSession()) {
                 if (!worker.awaitOutboundRetry(2_000)) return
                 continue
+            }
+            if (linkDial) {
+                absorbLinkEvents(adapter, budget)
+                if (!budget.isOpen) {
+                    if (!worker.awaitOutboundRetry(LINK_WAIT_MILLIS)) return
+                    continue
+                }
+                if (budget.epoch != graceEpoch) {
+                    graceEpoch = budget.epoch
+                    inboundGraceDone = false
+                }
             }
             // 首轮先给车机主动连入的机会——但只对「会因此断配置文件」的档案有意义：
             // 宝马档案压根不断 HFP/A2DP（车机自己会在 ACL 连上后 ~4s 连入 iAP2），
@@ -1163,11 +1240,13 @@ class Iap2Bluetooth internal constructor(
                 inboundGraceDone = true
                 val deadline = SystemClock.uptimeMillis() + INBOUND_GRACE_MILLIS
                 while (running && generation.get() == myGeneration &&
-                    sessions.allowsOutbound(ticket) && !isSessionActive && SystemClock.uptimeMillis() < deadline
+                    sessions.allowsOutbound(ticket) && !isSessionActive && !knockBlockedBySession() &&
+                    SystemClock.uptimeMillis() < deadline
                 ) {
                     sleepQuietly(250)
                 }
-                if (!sessions.allowsOutbound(ticket) || isSessionActive || !running || generation.get() != myGeneration) continue
+                if (!sessions.allowsOutbound(ticket) || isSessionActive || knockBlockedBySession() ||
+                    !running || generation.get() != myGeneration) continue
                 log("BT-C: ${INBOUND_GRACE_MILLIS / 1000}s 内车机未主动连入——改走出站（会先断开该车机的 HFP/A2DP）")
             }
             worker.outboundRetry.poll()
@@ -1175,7 +1254,7 @@ class Iap2Bluetooth internal constructor(
             val stamp = captureRfcommStamp(SystemClock.uptimeMillis())
             val selection = outboundCarSelection()
             if (selection == null) {
-                if (!worker.awaitOutboundRetry(RETRY_DELAY_MILLIS)) return
+                if (!worker.awaitOutboundRetry(if (linkDial) LINK_WAIT_MILLIS else RETRY_DELAY_MILLIS)) return
                 continue
             }
             val explicitTarget = selection.target
@@ -1189,9 +1268,10 @@ class Iap2Bluetooth internal constructor(
             // SDP and the adapter's bonded-device list are only needed for auto discovery.
             val targetDevice = explicitTarget?.let { runCatching { adapter.getRemoteDevice(it) }.getOrNull() }
             val targetBond = targetDevice?.let { runCatching { it.bondState }.getOrNull() }
-            val scan = if (explicitTarget == null) AutoServiceWake { worker.outboundRetry.offer(Unit) } else null
+            val scan = if (explicitTarget == null && !linkDial) AutoServiceWake { worker.outboundRetry.offer(Unit) } else null
             worker.autoScan = scan
             val devices = when {
+                linkDial -> budget.devices().mapNotNull { runCatching { adapter.getRemoteDevice(it) }.getOrNull() }.asSequence()
                 scan != null -> candidateDevices(adapter, preferred, stamp, scan) {
                     current() && worker.outboundRetry.isEmpty()
                 }
@@ -1215,6 +1295,12 @@ class Iap2Bluetooth internal constructor(
             if (!stillCurrent) continue
             onBluetoothStep(stamp, if (found) BluetoothStep.CANDIDATE else BluetoothStep.NO_CANDIDATE)
             if (!found) {
+                if (linkDial) {
+                    log("BT-C: 这一轮没有可拨的设备——等车机蓝牙再次连上")
+                    budget.close(SystemClock.uptimeMillis())
+                    if (!worker.awaitOutboundRetry(LINK_WAIT_MILLIS)) return
+                    continue
+                }
                 if (explicitTarget != null) {
                     val state = when (targetBond) {
                         BluetoothDevice.BOND_NONE -> "系统尚未配对"
@@ -1238,11 +1324,12 @@ class Iap2Bluetooth internal constructor(
                 continue
             }
             var connected: RfcommTransport<BluetoothSocket>? = null
+            var dialed = false
             var reconnect: T113Reconnect.Round? = null
             var lastFailureAt: Long? = null
             for (device in candidates) {
                 if (!running || generation.get() != myGeneration) return
-                if (!current()) break
+                if (!current() || knockBlockedBySession()) break
                 if (device.bondState != BluetoothDevice.BOND_BONDED) continue
                 // SDP may have filled in a previously unknown name or class.
                 fun eligible() = explicitTarget != null || autoPeer(device, SettingsStore.isCarPaired(device.address)).eligible
@@ -1256,7 +1343,7 @@ class Iap2Bluetooth internal constructor(
                 // 文件在线时不开放 iAP2 服务窗口（奥迪 MIB3 实测每 3s 连接失败）。
                 // **宝马档案不做这一步**：它的 HFP/A2DP 在线时照样主动连入 iAP2，而断开
                 // 会连带把 ACL 拽掉（车机反复重连），反而再也不发起 CarPlay。
-                if (!sessions.allowsOutbound(ticket) || !canStartSession()) break
+                if (!sessions.allowsOutbound(ticket) || knockBlockedBySession() || !canStartSession()) break
                 val evidence = io.github.hypercar.session.PairingEvidence.read(appContext.filesDir, device.address)
                 if (!current()) break
                 if (profile.dropProfilesBeforeIap2 && evidence.mayDropProfiles) {
@@ -1276,6 +1363,7 @@ class Iap2Bluetooth internal constructor(
                 val restart = if (profile.id == HeadUnitProfiles.LANTONDA_T113_ID)
                     io.github.hypercar.session.HyperCarRepo.t113Reconnect.outbound(device.address) else null
                 if (restart?.canDial(SystemClock.elapsedRealtime()) == false) continue
+                dialed = true
                 val socket = tryConnect(device, ticket, worker, selection, restart, stamp,
                     stillCandidate = { eligible() && current() }) {
                     lastFailureAt = SystemClock.elapsedRealtime()
@@ -1297,6 +1385,19 @@ class Iap2Bluetooth internal constructor(
             }
             if (connected != null) runSession(connected, "BT-C", ticket, socketWorker = worker,
                 outboundSelection = selection, outboundStamp = stamp, reconnect = reconnect)
+            if (linkDial) {
+                when {
+                    connected != null ->
+                        // 接通过一次就够：之后是否再连由上层重连逻辑决定，不在这里循环重拨。
+                        budget.close(SystemClock.uptimeMillis(), quiet = false)
+                    dialed -> if (!budget.consume(SystemClock.uptimeMillis())) {
+                        log("BT-C: 已敲 $LINK_DIAL_ATTEMPTS 次门仍未接通——停手，${LINK_DIAL_COOLDOWN_MILLIS / 1000} 秒内不再敲，等车机蓝牙下次连上")
+                    }
+                    else ->
+                        // 这一轮没轮到拨号（车机自己连入了、候选失效或系统在配对）：等下次蓝牙连上。
+                        budget.close(SystemClock.uptimeMillis())
+                }
+            }
             // Any SDP work after the last failed dial uses the existing retry interval.
             val retryDelay = if (connected != null) RETRY_DELAY_MILLIS else lastFailureAt?.let {
                 (RETRY_DELAY_MILLIS - (SystemClock.elapsedRealtime() - it)).coerceAtLeast(0)
@@ -1310,7 +1411,7 @@ class Iap2Bluetooth internal constructor(
     // BtProfiles marks self-induced ACL losses and rechecks ownership before each profile drop.
     @SuppressLint("MissingPermission")
     private fun disconnectAudioBeforeDial(device: BluetoothDevice, allowed: () -> Boolean) {
-        val dropped = BtProfiles.disconnect(appContext, device, allowed)
+        val dropped = BtProfiles.disconnect(appContext, device, allowed, keepCallAudio = profile.keepCallAudioProfile)
         if (dropped.isEmpty() || !allowed()) return
         val now = SystemClock.uptimeMillis()
         if (now - lastProfileLogAt <= PROFILE_LOG_THROTTLE_MILLIS) return
@@ -1381,6 +1482,67 @@ class Iap2Bluetooth internal constructor(
             found
         }
         return addresses.map(byAddress::getValue)
+    }
+
+    /**
+     * 敲门模式的启动判定：只认「已配对且系统已缓存 iAP2 服务」的设备（用户指定目标除外），
+     * 不对其它已配对设备发 SDP 查询——它们要等蓝牙连上那一刻才由 [absorbLinkEvents] 确认。
+     * 还要 [carPresent] 确认车机此刻就在范围内（蓝牙链路已连上，或手机正连着它的 Wi-Fi），
+     * 不在就不敲门——之后只等蓝牙连上事件。
+     */
+    @SuppressLint("MissingPermission")
+    private fun seedInitialLinks(adapter: android.bluetooth.BluetoothAdapter, budget: LinkDialBudget) {
+        val explicitTarget = targetProvider()
+        val bonded = runCatching { adapter.bondedDevices?.toList().orEmpty() }.getOrDefault(emptyList())
+        var opened = false
+        var absent = false
+        for (device in bonded) {
+            val address = safeAddress(device) ?: continue
+            if (!explicitTarget.isNullOrBlank() && !explicitTarget.equals(address, ignoreCase = true)) continue
+            if (!CarTargetPolicy.linkedDialCandidate(explicitTarget, address, isBonded(device),
+                    hasIap2 = hasCachedIap2Service(device))) continue
+            if (!carPresent(address)) {
+                absent = true
+                continue
+            }
+            opened = openLinkEpoch(budget, device, true, "启动时车机在范围内") || opened
+        }
+        if (opened) return
+        log(if (absent) "BT-C: 车机此刻不在范围内（蓝牙没连上、也没连它的 Wi-Fi）——不敲门，只等车机蓝牙连上"
+            else "BT-C: 没有可敲门的车机——先与车机完成系统蓝牙配对；之后车机蓝牙一连上就会敲门")
+    }
+
+    /**
+     * 敲门模式：处理「蓝牙连上」事件。已配对且确认提供 iAP2 服务（用户指定目标免确认）
+     * 才开回合；已确认不是车机的设备本次启动内不再重复查询。
+     */
+    @SuppressLint("MissingPermission")
+    private fun absorbLinkEvents(adapter: android.bluetooth.BluetoothAdapter, budget: LinkDialBudget) {
+        val explicitTarget = targetProvider()
+        while (true) {
+            val address = pendingLinks.poll() ?: return
+            if (explicitTarget.isNullOrBlank() && skippedNoService.contains(address)) continue
+            val device = runCatching { adapter.getRemoteDevice(address) }.getOrNull() ?: continue
+            val stamp = captureRfcommStamp(SystemClock.uptimeMillis())
+            val eligible = CarTargetPolicy.linkedDialCandidate(explicitTarget, address, isBonded(device),
+                hasIap2 = explicitTarget.isNullOrBlank() && awaitIap2Service(device, stamp) { !knockBlockedBySession() })
+            openLinkEpoch(budget, device, eligible, "蓝牙连上")
+        }
+    }
+
+    /** 车机蓝牙连上（或启动时确认在范围内）且值得敲门时开一个回合；返回是否真的开了。 */
+    private fun openLinkEpoch(budget: LinkDialBudget, device: BluetoothDevice, eligible: Boolean, trigger: String): Boolean {
+        val address = safeAddress(device) ?: return false
+        val name = safeName(device) ?: address
+        if (!eligible) {
+            if (skippedNoService.add(address)) {
+                log("BT-C: 暂不尝试「$name」（$trigger，但未配对或未确认 iAP2 服务，保持其音频连接）")
+            }
+            return false
+        }
+        if (!budget.open(address, SystemClock.uptimeMillis())) return false
+        log("BT-C: 车机「$name」$trigger——先等 ${INBOUND_GRACE_MILLIS / 1000} 秒让车机自己连入，仍不连再敲门（最多 $LINK_DIAL_ATTEMPTS 次）")
+        return true
     }
 
     /**
@@ -1542,7 +1704,8 @@ class Iap2Bluetooth internal constructor(
         }
         fun current() = !Thread.currentThread().isInterrupted && running && acceptWorker === worker &&
             selection.isCurrent(outboundCarSelection())
-        fun mayDial() = current() && sessions.allowsOutbound(ticket) && !isSessionActive && canStartSession()
+        fun mayDial() = current() && sessions.allowsOutbound(ticket) && !isSessionActive &&
+            !knockBlockedBySession() && canStartSession()
         if (!mayDial()) return null
         val socket =
             try {
@@ -2326,4 +2489,3 @@ private class RfcommLinkChannel(
         val RESTART = ByteArray(0)
     }
 }
-
