@@ -6,6 +6,7 @@ import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
 import io.github.hypercar.R
@@ -683,6 +684,50 @@ object HyperCarRepo {
         return if (enabled == false) false else connectionDiagnostics.liveAclConnected(address)
     }
 
+    /**
+     * 系统此刻的蓝牙连接——直接问系统，不依赖本进程有没有收到广播。
+     *
+     * 冷启动时车机蓝牙的 ACL 广播早于进程里的接收器注册，`liveCarAclConnected` 是空的；
+     * 只看它就会把「车机正连着」判成「不在范围内」，于是不敲门（2026-12-18 19:17 实测）。
+     * 公开 SDK 没有按设备查连接的方法，只能通过配置文件代理（A2DP/HFP/LE Audio）问。
+     */
+    private val profileProxies = java.util.concurrent.ConcurrentHashMap<Int, BluetoothProfile>()
+    private val profileProxiesRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun audioProfileIds(): List<Int> =
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            listOf(BluetoothProfile.A2DP, BluetoothProfile.HEADSET, BluetoothProfile.LE_AUDIO)
+        } else {
+            listOf(BluetoothProfile.A2DP, BluetoothProfile.HEADSET)
+        }
+
+    /** 代理是异步绑定的：进程一启动就申请，别等敲门循环来才问。 */
+    private fun ensureProfileProxies(context: Context) {
+        if (!profileProxiesRequested.compareAndSet(false, true)) return
+        val adapter = runCatching { context.getSystemService(BluetoothManager::class.java)?.adapter }.getOrNull() ?: return
+        val listener = object : BluetoothProfile.ServiceListener {
+            override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) { profileProxies[profile] = proxy }
+            override fun onServiceDisconnected(profile: Int) { profileProxies.remove(profile) }
+        }
+        audioProfileIds().forEach { id -> runCatching { adapter.getProfileProxy(context, listener, id) } }
+    }
+
+    private fun systemBluetoothLinked(context: Context, address: String): Boolean = runCatching {
+        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter ?: return false
+        if (!adapter.isEnabled) return false
+        ensureProfileProxies(context)
+        val device = adapter.getRemoteDevice(address)
+        profileProxies.values.any { proxy ->
+            runCatching { proxy.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED }.getOrDefault(false)
+        }
+    }.getOrDefault(false)
+
+    /** 车机此刻是否在范围内：蓝牙链路现在是通的，或手机正连着这台车机记住的 Wi-Fi。 */
+    private fun carLinkPresent(context: Context, address: String): Boolean =
+        liveCarAclConnected(context, address) == true ||
+            systemBluetoothLinked(context, address) ||
+            address.equals(knownWifiReceiver(wifiSsidFromApi(context)), ignoreCase = true)
+
     internal fun onCarAclDisconnected(address: String, profileDrop: Boolean, observedAt: Long): Boolean =
         synchronized(targetCarChanges) {
             projectionTargetEpoch.retireAcl(address)
@@ -865,6 +910,7 @@ object HyperCarRepo {
                 }
             }
             observeBluetoothState(app)
+            ensureProfileProxies(app)
             val summaries = MediaSummaryStore(java.io.File(app.filesDir, "hypercar-media-summaries.txt"))
             mediaSummaryStore = summaries
             scope.launch { mediaLog.run() }
@@ -1107,6 +1153,13 @@ object HyperCarRepo {
     }
 
     internal val hasAirPlayTransport: Boolean get() = sessionLive.get() && sessionSockets?.blocksBluetoothInbound == true
+
+    /**
+     * 会话是否已在途：车机已经应答（CarPlay 已被激活、Wi-Fi 链路或投屏已建立）。
+     * 出站敲门循环的第三道闸门——车机把会话搬到 Wi-Fi 后蓝牙侧不再有 RFCOMM 会话，
+     * 此时再敲门只会和正在跑的会话互相踩。
+     */
+    internal val sessionInFlight: Boolean get() = hasCarPlayActivation()
 
     internal fun hasCarPlayActivation(): Boolean {
         if (hasAirPlayTransport || streaming) return true
@@ -2193,6 +2246,7 @@ object HyperCarRepo {
                 profile.matchesCoordinatorProfile(activeProfile ?:
                     HeadUnitProfiles.selection().profile?.withConnectionSettings())
             },
+            sessionInFlight = { sessionInFlight },
             onInboundSession = connectionDiagnostics::rfcommAdmitted,
             onBluetoothStep = connectionDiagnostics::bluetoothStep,
             onMfiResult = { attempt, verified, ownsSession ->
@@ -2208,6 +2262,7 @@ object HyperCarRepo {
             },
             carSelectionProvider = { projectionTargetEpoch.captureRfcommSelection(::sessionTargetCar) },
             wifiCredentialHistory = { iap2WifiHistory },
+            carPresent = { address -> carLinkPresent(context, address) },
             log = ::log,
         ).also { iap2 = it }
     }
@@ -2293,9 +2348,14 @@ object HyperCarRepo {
         val profile = headUnitProfile
         if (io.github.hypercar.bluetooth.CarProfilePolicy.shouldGuard(
                 profile.dropProfilesBeforeIap2, automaticConnectionAllowed, hasCurrentSession,
-            )) CarProfileGuard.start(context, ::log) {
-                profile.preserveAudioAfterRfcomm && preserveHcp3Audio(CarProfileGuard.knownCar())
-            }
+            )) CarProfileGuard.start(
+                context,
+                ::log,
+                preserve = {
+                    profile.preserveAudioAfterRfcomm && preserveHcp3Audio(CarProfileGuard.knownCar())
+                },
+                keepCallAudio = profile.keepCallAudioProfile,
+            )
         else CarProfileGuard.stop()
     }
 
@@ -3799,7 +3859,7 @@ object HyperCarRepo {
             log(
                 "PROFILE: ${p.id}（${p.label}）0x4300=${p.sendCarPlayAvailability} " +
                     "EA=${p.openEaSessions} 0x4E0E=${p.sendTransportIdentifier} " +
-                    "断HFP/A2DP=${p.dropProfilesBeforeIap2} 主动拨号=${p.allowOutboundIap2} 档案A退场=${p.abortWhenCarPlayWindowClosed} " +
+                    "断HFP/A2DP=${p.dropProfilesBeforeIap2} 主动拨号=${p.allowOutboundIap2} 连上敲门=${p.dialOnCarBluetoothLink} 档案A退场=${p.abortWhenCarPlayWindowClosed} " +
                     "当前WiFi广播=${p.advertiseOnCurrentWifi} 新鲜邀请=${p.requireFreshCtrlInvite}"
             )
             // 等「可用」端点（有 IP），而不是等第一个回调：iAP2 两条消息分工不同——
