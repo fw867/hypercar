@@ -21,6 +21,7 @@ enum class MusicCardMode {
  */
 object CarUiSettings {
     private const val PREFS = "car_ui_settings"
+    private const val VIDEO_AUDIO = "restricted_video_audio_v1"
 
     private var prefs: android.content.SharedPreferences? = null
 
@@ -34,6 +35,8 @@ object CarUiSettings {
     var autoVehicleGps by mutableStateOf(false)
         private set
     var autoPlayOnConnect: Boolean by mutableStateOf(false)
+        private set
+    internal var videoAudio by mutableStateOf(VideoAudioPreference.UNCONFIRMED)
         private set
     var projectionPackages: Set<String> by mutableStateOf(emptySet())
         private set
@@ -61,6 +64,7 @@ object CarUiSettings {
         defaultMusicPackage = p.getString("default_music", "").orEmpty()
         autoVehicleGps = p.getBoolean("amap_auto_vehicle_gps", false)
         autoPlayOnConnect = p.getBoolean("auto_play", false)
+        videoAudio = VideoAudioPreference.saved(if (p.contains(VIDEO_AUDIO)) p.getBoolean(VIDEO_AUDIO, false) else null)
         projectionPackages = ProjectionApps.eligiblePackages(
             p.getStringSet("projection_packages", emptySet()).orEmpty(), context.packageName,
         ).toSet()
@@ -126,6 +130,14 @@ object CarUiSettings {
     fun updateAutoPlayOnConnect(value: Boolean) {
         autoPlayOnConnect = value
         prefs?.edit()?.putBoolean("auto_play", value)?.apply()
+    }
+
+    internal fun updateVideoAudio(enabled: Boolean, agreed: Boolean = false) {
+        val next = videoAudio.change(enabled, agreed)
+        if (next == videoAudio) return
+        // The key is created only after consent. A stored false keeps consent when switched off.
+        prefs?.edit()?.putBoolean(VIDEO_AUDIO, next.enabled)?.apply()
+        videoAudio = next
     }
 
     fun updateProjectionPackage(packageName: String, enabled: Boolean) {

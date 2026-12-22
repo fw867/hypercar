@@ -18,7 +18,7 @@ import android.net.wifi.ScanResult
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 import io.github.hypercar.bluetooth.BtProfiles
 import io.github.hypercar.settings.SettingsStore
 import java.io.Closeable

@@ -505,6 +505,11 @@ object SettingsStore {
     internal fun setCarPlusCallAudio(profile: String, enabled: Boolean) =
         p().edit().putBoolean(io.github.hypercar.session.CarLifeSourcePolicy.carPlusCallKey(profile), enabled).apply()
 
+    internal fun xiaomiCallAudio(profile: String) =
+        p().getBoolean(io.github.hypercar.session.CarLifeSourcePolicy.xiaomiCallKey(profile), true)
+    internal fun setXiaomiCallAudio(profile: String, enabled: Boolean) =
+        p().edit().putBoolean(io.github.hypercar.session.CarLifeSourcePolicy.xiaomiCallKey(profile), enabled).apply()
+
     internal fun callMuteCompat(key: String) = p().getBoolean(key, false)
     internal fun setCallMuteCompat(key: String, enabled: Boolean) = p().edit().putBoolean(key, enabled).apply()
 

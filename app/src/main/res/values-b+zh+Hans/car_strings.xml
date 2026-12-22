@@ -70,6 +70,12 @@
     <string name="car_no_music_apps">未检测到已安装的音乐 App</string>
     <string name="car_autoplay">连接自动播放</string>
     <string name="car_autoplay_hint">车机音频就绪后自动播放默认音乐 App</string>
+    <string name="car_video_audio">行车时继续播放视频音频</string>
+    <string name="car_video_audio_hint">车机限制视频时，隐藏已打开的短视频，仅保留声音。限制解除后自动恢复画面。</string>
+    <string name="car_video_audio_disclaimer">行车安全免责声明</string>
+    <string name="car_video_audio_terms">仅适用于自绘界面支持的短视频应用。行车时请勿观看或操作视频。请遵守当地法规，保持注意力集中，确保能听清导航和道路警示音。驾驶人须对安全驾驶负责。</string>
+    <string name="car_video_audio_agree">同意并开启</string>
+    <string name="car_video_audio_hidden">车机已限制视频画面\n仅保留音频</string>
     <string name="car_theme">主题</string>
     <string name="car_light">白天</string>
     <string name="car_dark">暗夜</string>

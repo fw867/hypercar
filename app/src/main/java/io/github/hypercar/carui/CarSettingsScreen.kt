@@ -157,6 +157,30 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
                 checked = CarUiSettings.autoPlayOnConnect,
                 onCheckedChange = { CarUiSettings.updateAutoPlayOnConnect(it) },
             )
+            HorizontalDivider(color = CarMuted.copy(alpha = .18f))
+            val audio = CarUiSettings.videoAudio
+            var confirmAudio by remember { mutableStateOf(false) }
+            SettingSwitch(
+                title = carString(R.string.car_video_audio),
+                subtitle = carString(R.string.car_video_audio_hint),
+                checked = audio.enabled,
+                onCheckedChange = {
+                    if (it && audio == VideoAudioPreference.UNCONFIRMED) confirmAudio = true
+                    else CarUiSettings.updateVideoAudio(it)
+                },
+            )
+            // Keep confirmation inside the projected display, including on small head units.
+            if (confirmAudio && audio == VideoAudioPreference.UNCONFIRMED) {
+                Text(carString(R.string.car_video_audio_disclaimer), color = CarInk, fontSize = 16.sp)
+                Text(carString(R.string.car_video_audio_terms), color = CarInk, fontSize = 14.sp)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { confirmAudio = false }) { Text(carString(R.string.car_cancel), color = CarInk) }
+                    Button(onClick = {
+                        confirmAudio = false
+                        CarUiSettings.updateVideoAudio(true, agreed = true)
+                    }) { Text(carString(R.string.car_video_audio_agree)) }
+                }
+            }
         }
 
         Spacer(Modifier.height(14.dp))

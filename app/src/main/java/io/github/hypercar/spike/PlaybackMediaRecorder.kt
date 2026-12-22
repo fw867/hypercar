@@ -3,7 +3,7 @@ package io.github.hypercar.spike
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.os.SystemClock
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 
 /** Swap only after a candidate delivers PCM. Keep the existing media pipe. */
 internal class PlaybackMediaRecorder(

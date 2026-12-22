@@ -7,7 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 import io.github.hypercar.bluetooth.BtProfiles
 import io.github.hypercar.bluetooth.CarAclPolicy
 import io.github.hypercar.bluetooth.CarTargetPolicy

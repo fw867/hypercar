@@ -3,7 +3,7 @@ package io.github.hypercar.spike
 
 import android.content.Context
 import android.os.Looper
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 import io.github.hypercar.bluetooth.DiscoverabilityLease
 import io.github.hypercar.bluetooth.DISCOVERABLE_RENEW_LIMIT
 import java.io.Closeable

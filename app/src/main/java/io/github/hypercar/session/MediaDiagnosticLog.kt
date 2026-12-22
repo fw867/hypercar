@@ -1,57 +1,12 @@
 package io.github.hypercar.session
 
-import java.util.concurrent.atomic.AtomicInteger
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.withTimeoutOrNull
-
-/** Serial, bounded handoff from native callbacks to the existing log writer. */
 internal class MediaDiagnosticLog(
-    capacity: Int = 128,
-    private val overflowLabel: String = "VIDEO-LOG",
-    private val eventClock: (() -> Long)? = null,
-    private val write: suspend (String, Long?) -> Unit,
+    private val queue: AsyncLogQueue,
+    private val source: AsyncLogQueue.Source = AsyncLogQueue.Source.MEDIA,
 ) {
-    private sealed interface Entry {
-        data class Line(val text: String, val eventWallMs: Long?) : Entry
-        data class Barrier(val done: CompletableDeferred<Unit>) : Entry
-    }
-
-    private val entries = Channel<Entry>(capacity)
-    private val dropped = AtomicInteger()
-
-    fun offer(line: String) {
-        tryOffer(line)
-    }
-
-    fun tryOffer(line: String): Boolean {
-        return tryOffer(line, eventClock?.invoke())
-    }
-
-    fun tryOffer(line: String, eventWallMs: Long?): Boolean {
-        if (entries.trySend(Entry.Line(line, eventWallMs)).isSuccess) return true
-        dropped.incrementAndGet()
-        return false
-    }
-
-    suspend fun run() {
-        for (entry in entries) {
-            val overflow = dropped.getAndSet(0)
-            if (overflow > 0) write("$overflowLabel: 队列已满，丢弃 $overflow 条诊断", null)
-            when (entry) {
-                is Entry.Line -> write(entry.text, entry.eventWallMs)
-                is Entry.Barrier -> entry.done.complete(Unit)
-            }
-        }
-    }
-
-    suspend fun flush() {
-        withTimeoutOrNull(2_000) {
-            val done = CompletableDeferred<Unit>()
-            entries.send(Entry.Barrier(done))
-            done.await()
-        }
-    }
+    fun offer(line: String) { tryOffer(line) }
+    fun tryOffer(line: String) = tryOffer(line, null)
+    fun tryOffer(line: String, eventWallMs: Long?) = queue.enqueue(line, source, eventWallMs)
 
     companion object {
         fun queuesAuthenticationLine(line: String): Boolean {

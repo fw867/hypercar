@@ -13,13 +13,16 @@ class AudioSchedulingTest {
         val release = CompletableDeferred<Unit>()
         val latest = CompletableDeferred<String>()
         val written = mutableListOf<String>()
-        val media = MediaDiagnosticLog { line, _ ->
-            written.add(line)
-            samples.offer(line)
+        val queue = AsyncLogQueue(onFailure = { throw it }) { batch ->
+            batch.forEach {
+                written.add(it.text)
+                samples.offer(it.text)
+            }
         }
-        backgroundScope.launch { media.run() }
+        val media = MediaDiagnosticLog(queue)
+        backgroundScope.launch { queue.run() }
         backgroundScope.launch {
-            samples.run { line ->
+            samples.run { line, _ ->
                 if (entered.complete(Unit)) release.await() else latest.complete(line)
             }
         }
@@ -29,7 +32,7 @@ class AudioSchedulingTest {
         media.offer(pacing(15))
         media.offer(pacing(16).replace("periodic", "retired"))
         media.offer("CARWITH-CHANNEL: MEDIA")
-        media.flush()
+        queue.flush()
         assertEquals(5, written.size)
         assertEquals("CARWITH-CHANNEL: MEDIA", written.last())
         release.complete(Unit)

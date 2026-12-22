@@ -1,6 +1,6 @@
 package io.github.hypercar.spike
 
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 

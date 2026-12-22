@@ -90,7 +90,8 @@ internal class MediaCardProjection(
         return ShortVideoKeys.attach(VideoPanel(packageName, target?.id ?: -1, target?.owner) {
             interactive && target != null && target.id > 0 && display === target &&
                 view != null && view.displayId == target.id && attachment === view &&
-                isCurrent(view.request) && viewport === view.viewport && windowViewport.value === viewport
+                isCurrent(view.request) && !videoRestricted(view.request) &&
+                viewport === view.viewport && windowViewport.value === viewport
         })
     }
 
@@ -244,7 +245,8 @@ internal class MediaCardProjection(
             fun active() = isCurrent(request) && display === created && created.owner.asBinder().isBinderAlive
             suspend fun launchApp() = SpikeDisplay.amStartLauncherOnDisplay(
                 id, component.flattenToShortString(), window.customFreeform,
-                newFullscreenTask = weChatTablet, retry = !isMusicPlayer, canStart = ::active,
+                newFullscreenTask = weChatTablet, retry = !isMusicPlayer,
+                canStart = { active() && !videoRestricted(request) },
             )
             var windowUsable = true
             suspend fun confirmApp(): Boolean {
@@ -357,7 +359,7 @@ internal class MediaCardProjection(
 
     fun touch(texture: SurfaceTexture, event: MotionEvent, viewWidth: Int, viewHeight: Int, applied: WindowViewport?) {
         val display = attachment?.takeIf { isCurrent(it.request) && it.request.texture === texture } ?: return
-        if (!allowsInteraction(CarReceiverUi.state.value.limits)) {
+        if (!allowsInteraction(CarReceiverUi.state.value.limits) || videoRestricted(display.request)) {
             cancelTouch()
             return
         }
@@ -401,12 +403,19 @@ internal class MediaCardProjection(
 
     fun allowsInteraction(limits: UiLimits) = limits.allowsProjection(packageName, dialer)
 
+    private fun videoRestricted(request: Request) = shortVideo &&
+        CarReceiverUi.state.value.limits.restrictsVideo(packageName, request.inMusicCard)
+
     fun cancelTouch() = input.cancel()
 
     private fun sessionCurrent() = receiverSession == null || CarReceiverUi.state.value.session == receiverSession
 
-    private fun isCurrent(request: Request) = !closed && desired === request && sessionCurrent() &&
-        (!request.inMusicCard || CarReceiverUi.state.value.limits.let { !it.musicLists && allowsInteraction(it) })
+    private fun isCurrent(request: Request): Boolean {
+        if (closed || desired !== request) return false
+        val receiver = CarReceiverUi.state.value
+        if (receiverSession != null && receiver.session != receiverSession) return false
+        return receiver.limits.keepMediaSurface(packageName, dialer, request.inMusicCard, CarUiSettings.videoAudio)
+    }
 
     private suspend fun outputViewport(
         request: Request, target: SpikeShell.MediaCardDisplay, size: PhoneProjectionSize,

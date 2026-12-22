@@ -10,6 +10,50 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WifiApRetryTest {
+    @Test fun expiredLeaseGetsOneUninterruptedRequestWithinRemainingTime() = runTest {
+        val ap = "02:11:22:33:44:55"
+        for (source in listOf("iap2_ap", "scan", "full_scan")) {
+            val deadline = testScheduler.currentTime + 55_000
+            var calls = 0
+            WifiApRetry.join<String>(WifiApHint(ap, 5785, if (source == "full_scan") 31.0 else 1.0),
+                60_000, { true }, { false }, protocolFrequency = 5785,
+                now = { testScheduler.currentTime }, singleSubmission = true, deadlineMillis = deadline,
+                advertisedBssid = ap.takeIf { source == "iap2_ap" }) { target, budget ->
+                calls++
+                assertEquals(source, target.source)
+                assertNull(budget.hintCheckMillis)
+                assertFalse(budget.watchHintFailure)
+                assertEquals(55_000L, budget.associationWaitMs)
+                assertEquals(deadline, budget.deadlineMillis)
+                null
+            }
+            assertEquals(1, calls)
+        }
+    }
+
+    @Test fun singleRecoveryPreservesFreshSameNameApEvidence() = runTest {
+        val ap = "02:11:22:33:44:55"
+        val hint = requireNotNull(WifiApHint.fromScan(
+            "02:11:22:33:44:66 5785 -42 1.0 Car  [WPA2]\n$ap 5785 -55 1.0 Car  [WPA2]",
+            "Car", null, ap))
+        assertTrue(hint.fromMemory)
+        val result = WifiApRetry.join(hint, 60_000, { true }, { false }, protocolFrequency = 5785,
+            now = { testScheduler.currentTime }, deadlineMillis = 60_000, singleSubmission = true,
+            mayStartRequest = { delay(500); true }) { target, budget ->
+            assertEquals(59_500L, budget.associationWaitMs)
+            target.bssid
+        }
+        assertEquals(ap, result)
+    }
+
+    @Test fun nonBmwRecoveryCannotSubmitAfterSlowAdmission() = runTest {
+        val result = WifiApRetry.join<String>(null, 60_000, { true }, { false },
+            now = { testScheduler.currentTime }, deadlineMillis = 100L, singleSubmission = true,
+            mayStartRequest = { delay(101); true }) { _, _ -> error("late request") }
+        assertNull(result)
+        assertEquals(100L, testScheduler.currentTime)
+    }
+
     @Test fun hiddenPrimaryWifiOnlyProtectsPendingBmwRequestsAfterTheTargetRecheck() = runTest {
         val hidden = WifiJoinDiagnostics.StationProgress.COMPLETED_HIDDEN
         assertTrue(hidden.protectBmwRequest)

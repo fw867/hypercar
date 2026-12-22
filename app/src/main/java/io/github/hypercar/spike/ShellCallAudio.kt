@@ -18,7 +18,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 import io.github.hypercar.core.RustCoreBridge
 import java.io.DataInputStream
 import java.io.EOFException
@@ -955,11 +955,12 @@ internal class ShellCallAudio(
         var sockets: Array<ParcelFileDescriptor>? = null
         var death: IBinder.DeathRecipient? = null
         var routeManager: AudioManager? = null
-        var stage = "eligibility"
+        var stage = "audio_service"
         return try {
             val shellContext = PlaybackAudioContext(context)
             val manager = audioManager(context)
             routeManager = manager
+            stage = "telecom_service"
             // TelecomManager.isInEmergencyCall() returns false on IPC failure.
             // Query its service directly so a failed or missing reply closes the bridge.
             val telecomBinder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
@@ -970,11 +971,18 @@ internal class ShellCallAudio(
             val emergency = Class.forName("com.android.internal.telecom.ITelecomService")
                 .getMethod("isInEmergencyCall")
             fun safeCall() = manager.mode == AudioManager.MODE_IN_CALL && emergency.invoke(telecomService) == false
-            check(safeCall()) { "regular cellular call unavailable" }
+            stage = "check_call_mode"
+            check(manager.mode == AudioManager.MODE_IN_CALL) { "regular cellular call unavailable" }
+            stage = "check_call_safety"
+            check(emergency.invoke(telecomService) == false) { "regular cellular call unavailable" }
+            stage = "check_call_identity"
             if (!callIdentity.confirmsNewOffer(callId)) throw UnconfirmedCallIdentity()
-            check(AudioManager::class.java.getMethod("isPstnCallAudioInterceptable").invoke(manager) == true) {
-                "cellular call audio unavailable on this device"
-            }
+            stage = "query_pstn_interception"
+            val interceptable = AudioManager::class.java.getMethod("isPstnCallAudioInterceptable").invoke(manager) == true
+            trace("route pstn token=$token offer=$offer sdk=${Build.VERSION.SDK_INT} interceptable=$interceptable " +
+                "api=${if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) "AudioManager" else "Builder"}")
+            stage = "pstn_unavailable"
+            check(interceptable) { "cellular call audio unavailable on this device" }
             stage = "select telephony uplink"
             val outputs = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             val telephony = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
@@ -988,6 +996,7 @@ internal class ShellCallAudio(
             trace("route select token=$token offer=$offer requested_rate=$rate " +
                 "output_types=${outputs.map { it.type }.distinct().sorted()} selected_type=${telephony?.type} " +
                 "device_rates=${rates?.contentToString()} result=$selection")
+            stage = selection
             checkNotNull(telephony) { "telephony output unavailable" }
             check(rateSupported) { "telephony output does not support $rate" }
             fun format(mask: Int) = AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask)
@@ -995,8 +1004,9 @@ internal class ShellCallAudio(
             stage = "create downlink"
             val downlink = createDownlink(shellContext, manager, format(AudioFormat.CHANNEL_IN_MONO))
             record = downlink
-            stage = "create uplink"
+            stage = "recheck_call_before_uplink"
             check(safeCall()) { "regular cellular call ended while opening endpoints" }
+            stage = "create uplink"
             val uplink = createUplink(shellContext, manager, format(AudioFormat.CHANNEL_OUT_MONO))
             track = uplink
             stage = "validate endpoints"
@@ -1007,6 +1017,7 @@ internal class ShellCallAudio(
                 "track_mask=0x${uplink.channelConfiguration.toString(16)} track_encoding=${uplink.audioFormat}")
             check(downlink.state == AudioRecord.STATE_INITIALIZED && uplink.state == AudioTrack.STATE_INITIALIZED)
             check(downlink.sampleRate == rate && uplink.sampleRate == rate && downlink.channelCount == 1 && uplink.channelCount == 1)
+            stage = "prefer_telephony_uplink"
             val preferred = uplink.setPreferredDevice(telephony)
             trace("route preferred token=$token offer=$offer selected_type=${telephony.type} accepted=$preferred")
             check(preferred) { "telephony uplink route rejected" }
@@ -1090,13 +1101,17 @@ internal class ShellCallAudio(
             runCatching { track?.release() }
             sockets?.forEach { runCatching { it.close() } }
             status = if (error is UnconfirmedCallIdentity) OPEN_IDENTITY_UNCONFIRMED
-                else failureStatus("${stage.replace(' ', '_')}_rate_$rate", error)
-            if (error !is UnconfirmedCallIdentity && stage != "eligibility") {
+                else callRouteFailure(stage, rate, error)
+            if (error !is UnconfirmedCallIdentity) {
                 val cause = error.cause ?: error
                 val platformFrame = cause.stackTrace.firstOrNull { it.className.startsWith("android.media.") }
                 trace("route open_failed token=$token offer=$offer endpoint=$status " +
                     "platform=${platformFrame?.let { "${it.className}.${it.methodName}" } ?: "none"}")
-                routeManager?.let { traceInputRoutes(it, token, offer) }
+                if (stage == "pstn_unavailable" || stage == "no_telephony_output" ||
+                    stage == "rate_not_advertised" || stage.startsWith("create ") ||
+                    stage == "validate endpoints" || stage == "prefer_telephony_uplink") {
+                    routeManager?.let { traceInputRoutes(it, token, offer) }
+                }
             }
             Log.i("HyperCar", "CALL-AUDIO: $status")
             null

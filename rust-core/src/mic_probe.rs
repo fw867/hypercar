@@ -2,6 +2,7 @@
 use std::{sync::{Arc,atomic::{AtomicU64,Ordering}},time::Duration};
 use tokio::{sync::{watch,Notify}};
 use crate::{airplay::{AirplayParams,SocketProvider},bplist::{self,Value},rtsp::{RtspChannel, RtspMessage}};
+use crate::{call_aac_eld, call_audio::EldUplink};
 
 pub struct ProbeControl {tx:watch::Sender<u64>,armed:AtomicU64,self_asr:bool,owner:u64,asr_token:AtomicU64,pub carwith:Option<Arc<crate::carlife::microphone::Microphone>>}
 impl std::fmt::Debug for ProbeControl {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_struct("ProbeControl").field("carwith",&self.carwith.is_some()).finish()}}
@@ -44,7 +45,7 @@ impl ProbeControl {
             if let Some(sink)=self.carwith.as_ref(){report = sink.transition(*v);}true
         });
         if unavailable {
-            crate::emit_log("MIC-PROBE: unavailable/not ready; no car microphone started");
+            crate::emit_log("MIC-PROBE: role=speechRecognition unavailable/not ready; no car microphone started");
             if let Some(id) = token {
                 crate::emit_microphone_pcm(self.owner, id, &[], 0, true);
             }
@@ -108,7 +109,7 @@ impl Drop for AsrLease {
             if self.delivered_pcm {
                 crate::emit_microphone_pcm(control.owner, *id, &[], *rate, true);
             } else {
-                crate::emit_log("MIC-PROBE: self_asr received 0 car mic packets; falling back to phone mic");
+                crate::emit_log("MIC-PROBE: role=speechRecognition self_asr received 0 car mic packets; falling back to phone mic");
                 crate::emit_microphone_pcm(control.owner, *id, &[], 0, true);
             }
         }
@@ -121,15 +122,27 @@ impl Armed {
 impl Drop for Armed { fn drop(&mut self) { self.0.change_owner(Some(self.1)); } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InputFormat { Opus16, Pcm16, Opus24, Pcm24 }
+pub(crate) enum InputFormat { Opus16, Pcm16, Opus24, Pcm24, Eld16, Eld24 }
 
 impl InputFormat {
     fn mask(self) -> i64 {
-        match self { Self::Opus16 => 1 << 28, Self::Pcm16 => 1 << 4, Self::Opus24 => 1 << 29, Self::Pcm24 => 1 << 6 }
+        match self {
+            Self::Opus16 => 1 << 28, Self::Pcm16 => 1 << 4, Self::Opus24 => 1 << 29,
+            Self::Pcm24 => 1 << 6, Self::Eld16 => 1 << 26, Self::Eld24 => 1 << 27,
+        }
     }
 
     pub(crate) fn rate(self) -> u32 {
-        match self { Self::Opus16 | Self::Pcm16 => 16_000, Self::Opus24 | Self::Pcm24 => 24_000 }
+        match self {
+            Self::Opus16 | Self::Pcm16 | Self::Eld16 => 16_000,
+            Self::Opus24 | Self::Pcm24 | Self::Eld24 => 24_000,
+        }
+    }
+
+    pub(crate) fn is_eld(self) -> bool { matches!(self, Self::Eld16 | Self::Eld24) }
+
+    fn spf(self) -> i64 {
+        if self.is_eld() { call_aac_eld::SAMPLES_PER_AU as i64 } else { i64::from(self.rate() / 50) }
     }
 }
 
@@ -142,13 +155,15 @@ fn declares_input(info: &Value, kind: i64, format: InputFormat) -> bool {
 }
 
 pub(crate) fn independent_format(info: &Value) -> Option<InputFormat> {
-    [InputFormat::Opus16, InputFormat::Opus24].into_iter().find(|&format| declares_input(info, 107, format))
+    [InputFormat::Opus16, InputFormat::Opus24, InputFormat::Eld24, InputFormat::Eld16]
+        .into_iter().find(|&format| declares_input(info, 107, format))
 }
 
 pub fn supported(info:&Value)->bool { independent_format(info).is_some() }
 
 pub(crate) fn shared_format(info: &Value) -> Option<InputFormat> {
-    [InputFormat::Opus16, InputFormat::Pcm16, InputFormat::Opus24, InputFormat::Pcm24]
+    [InputFormat::Opus16, InputFormat::Pcm16, InputFormat::Opus24, InputFormat::Pcm24,
+        InputFormat::Eld24, InputFormat::Eld16]
         .into_iter().find(|&format| declares_input(info, 100, format))
 }
 
@@ -167,8 +182,11 @@ fn description(input:InputStream,id:i64,data:u16,control:Option<u16>)->Vec<u8>{
     let mut fields = vec![
         ("type",Value::int(input.kind())),("streamConnectionID",Value::int(id)),("audioFormat",Value::int(input.format().mask())),
         ("audioType",Value::str("speechRecognition")),("input",Value::bool(true)),("audioLatencyMs",Value::int(0)),
-        ("dataPort",Value::int(data.into())),("spf",Value::int(i64::from(input.format().rate() / 50))),("supportsRTPPacketRedundancy",Value::bool(false)),
+        ("dataPort",Value::int(data.into())),("spf",Value::int(input.format().spf())),("supportsRTPPacketRedundancy",Value::bool(false)),
     ];
+    if input.format().is_eld() {
+        fields.extend([("ct", Value::int(8)), ("sr", Value::int(input.format().rate().into()))]);
+    }
     if let Some(port) = control { fields.push(("controlPort",Value::int(port.into()))); }
     bplist::encode(&Value::dict(vec![("streams",Value::array(vec![Value::dict(fields)]))]))
 }
@@ -209,6 +227,15 @@ fn accepted_stream(root:&Value,id:i64,input:InputStream)->Result<&Value,String> 
     if stream.get("input").is_some_and(|v|v.as_bool()!=Some(true)){return Err("SETUP input direction mismatch".into());}
     if stream.get("audioFormat").is_some_and(|v|v.as_int()!=Some(input.format().mask())){return Err("SETUP audio format mismatch".into());}
     if stream.get("audioType").is_some_and(|v|v.as_str()!=Some("speechRecognition")){return Err("SETUP audio type mismatch".into());}
+    if input.format().is_eld() {
+        for (name, expected) in [("sr", i64::from(input.format().rate())), ("ct", 8),
+            ("spf", input.format().spf()), ("ch", 1), ("ss", 16)] {
+            if stream.get(name).is_some_and(|v| v.as_int() != Some(expected)) {
+                return Err(format!("AAC-ELD input SETUP {name} mismatch"));
+            }
+        }
+        crate::airplay::optional_control_port(stream)?;
+    }
     Ok(stream)
 }
 
@@ -248,9 +275,9 @@ impl Stats {
 
 pub fn spawn(control:Arc<RtspChannel>,factory:Arc<dyn SocketProvider>,shared:Option<[u8;32]>,params:&AirplayParams,info:&Value,stop:Arc<Notify>)->Option<tokio::task::JoinHandle<()>>{
     let trigger=params.microphone_probe.clone()?;
-    let Some(shared)=shared else{crate::emit_log("MIC-PROBE: requires encrypted paired session");return None;};
+    let Some(shared)=shared else{crate::emit_log("MIC-PROBE: role=speechRecognition requires encrypted paired session");return None;};
     let Some(format) = independent_format(info) else {
-        if shared_format(info).is_none() { crate::emit_log("MIC-PROBE: no declared compatible car microphone stream"); }
+        if shared_format(info).is_none() { crate::emit_log("MIC-PROBE: role=speechRecognition no compatible assistant input (type107/shared100), see CALL-AUDIO for telephony"); }
         return None;
     };
     // When both paths are available, the auxiliary controller owns this trigger.
@@ -261,7 +288,7 @@ pub fn spawn(control:Arc<RtspChannel>,factory:Arc<dyn SocketProvider>,shared:Opt
     if trigger.carwith.is_some() {
         crate::emit_log(&format!("CARWITH-MIC: armed declared type107 {format:?}; await authenticated RECOG_START"));
     } else {
-        crate::emit_log(&format!("MIC-PROBE: armed type107 {format:?}; long voice press toggles <=20s sample"));
+        crate::emit_log(&format!("MIC-PROBE: role=speechRecognition armed type107 {format:?}; long voice press toggles <=20s sample"));
     }
     Some(crate::callback_context::spawn(async move{
         let mut handled=0;
@@ -289,7 +316,11 @@ pub(crate) struct InputSession<'a> {
     pub(crate) port: u16,
 }
 
-enum Decoder { Opus(crate::opus::OpusDecoder), Pcm(u32) }
+enum Decoder {
+    Opus(crate::opus::OpusDecoder),
+    Pcm(u32),
+    Eld(u32, Box<EldUplink<call_aac_eld::Decoder>>),
+}
 
 // Some CarWith sources never send MIC_RECORD_END. Only shared recognition
 // holds the media slot. Count actual decoded mono samples, never elapsed time
@@ -333,20 +364,50 @@ impl SharedSpeechEnd {
 }
 
 impl Decoder {
-    fn new(format: InputFormat) -> std::io::Result<Self> {
+    async fn new(format: InputFormat) -> Result<Self, String> {
         match format {
-            InputFormat::Opus16 | InputFormat::Opus24 => crate::opus::OpusDecoder::new(format.rate()).map(Self::Opus),
+            InputFormat::Opus16 | InputFormat::Opus24 =>
+                crate::opus::OpusDecoder::new(format.rate()).map(Self::Opus).map_err(|e| e.to_string()),
             InputFormat::Pcm16 | InputFormat::Pcm24 => Ok(Self::Pcm(format.rate())),
+            InputFormat::Eld16 | InputFormat::Eld24 => {
+                let rate = format.rate();
+                let open = tokio::task::spawn_blocking(move || call_aac_eld::Decoder::recognition(rate));
+                let codec = tokio::time::timeout(Duration::from_secs(1), open).await
+                    .map_err(|_| "assistant AAC-ELD decoder open timed out")?
+                    .map_err(|e| e.to_string())??;
+                Ok(Self::Eld(rate, Box::new(EldUplink::from_decoder(codec, rate))))
+            }
         }
     }
 
-    fn rate(&self) -> u32 { match self { Self::Opus(decoder) => decoder.rate, Self::Pcm(rate) => *rate } }
+    fn rate(&self) -> u32 {
+        match self { Self::Opus(decoder) => decoder.rate, Self::Pcm(rate) | Self::Eld(rate, _) => *rate }
+    }
 
-    fn decode(&mut self, payload: &[u8]) -> std::io::Result<Vec<i16>> {
-        match self {
-            Self::Opus(decoder) => decoder.decode(payload),
-            Self::Pcm(_) if payload.is_empty() || payload.len() % 2 != 0 => Err(std::io::Error::other("invalid PCM16 payload")),
-            Self::Pcm(_) => Ok(payload.chunks_exact(2).map(|sample| i16::from_be_bytes([sample[0], sample[1]])).collect()),
+    fn poll_at(&self) -> Option<tokio::time::Instant> {
+        match self { Self::Eld(_, decoder) => decoder.poll_at(), _ => None }
+    }
+
+    fn decode(&mut self, packet: Option<(u16, Vec<u8>)>) -> Result<Option<Vec<i16>>, String> {
+        match (self, packet) {
+            (Self::Eld(_, decoder), packet) => {
+                let now = tokio::time::Instant::now();
+                let decoded = match packet {
+                    Some((port, au)) => {
+                        if !call_aac_eld::valid_au_size(au.len()) { return Err("invalid AAC-ELD AU size".into()); }
+                        decoder.offer(au, port, now)?
+                    }
+                    None => decoder.progress(now)?,
+                };
+                Ok(decoded.map(|(_, bytes)| bytes.chunks_exact(2)
+                    .map(|s| i16::from_le_bytes([s[0], s[1]])).collect()))
+            }
+            (Self::Opus(decoder), Some((_, payload))) => decoder.decode(&payload).map(Some).map_err(|e| e.to_string()),
+            (Self::Pcm(_), Some((_, payload))) => {
+                if payload.is_empty() || payload.len() % 2 != 0 { return Err("invalid PCM16 payload".into()); }
+                Ok(Some(payload.chunks_exact(2).map(|s| i16::from_be_bytes([s[0], s[1]])).collect()))
+            }
+            (_, None) => Ok(None),
         }
     }
 }
@@ -363,16 +424,18 @@ pub(crate) async fn capture_independent(&self, input: InputStream, rx: &mut watc
     let stopped = result.as_ref().is_err_and(|error| error.starts_with("session stopped"));
     if let Some(id) = id {
         if let Err(error) = close(self.control, input, id).await {
-            crate::emit_log(&format!("MIC-PROBE: type107 cleanup failed: {error}"));
+            crate::emit_log(&format!("MIC-PROBE: role=speechRecognition type107 cleanup failed: {error}"));
             return if stopped { IndependentResult::Stopped } else { IndependentResult::CleanupUnconfirmed };
         }
     }
     match result {
-        Ok(stats) => crate::emit_log(&format!("MIC-PROBE: stopped packets={} decoded_samples={}", stats.packets, stats.samples)),
-        Err(error) => crate::emit_log(&format!("MIC-PROBE: stopped error={error}; media/control retained")),
+        Ok(stats) => crate::emit_log(&format!("MIC-PROBE: role=speechRecognition stopped packets={} decoded_samples={}", stats.packets, stats.samples)),
+        Err(error) => crate::emit_log(&format!("MIC-PROBE: role=speechRecognition stopped error={error}; media/control retained")),
     }
     if stopped { IndependentResult::Stopped }
-    else if refused { IndependentResult::Refused }
+    // The self-ASR lease has already signalled fallback to the phone on zero PCM.
+    // Only a still-waiting client can retry capture on a shared stream.
+    else if refused && !trigger.self_asr { IndependentResult::Refused }
     else { IndependentResult::Finished }
 }
 
@@ -390,7 +453,17 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
         session_stopped: false,
     };
     let peer=host.trim_matches(['[',']']).split('%').next().unwrap_or("").parse::<std::net::IpAddr>().map(normalized).map_err(|_|"probe requires numeric car IP")?;
-    let mut decoder=Decoder::new(input.format()).map_err(|e|e.to_string())?;
+    let mut decoder = tokio::select! {
+        biased;
+        _ = &mut stop => { asr_lease.session_stopped = true; return Err("session stopped".into()); }
+        result = Decoder::new(input.format()) => match result {
+            Ok(decoder) => decoder,
+            Err(error) => {
+                if input.format().is_eld() && generation_valid() { allocated(Allocation::Refused); }
+                return Err(error);
+            }
+        }
+    };
     let data=factory.open_udp(host,0).ok_or("network-bound receive socket unavailable")?;
     let ctrl=if matches!(input, InputStream::Independent(_)) {
         Some(factory.open_udp(host,0).ok_or("network-bound control socket unavailable")?)
@@ -405,7 +478,7 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
     }
     let uri=crate::rtsp_uri::audio_uri(host,port);
     let started=std::time::Instant::now();
-    crate::emit_log(&format!("MIC-PROBE: RTSP#{} SETUP type{} input=true {:?} mono dataPort={data_port} controlPort={control_port:?}",control.trace_id(),input.kind(),input.format()));
+    crate::emit_log(&format!("MIC-PROBE: role=speechRecognition RTSP#{} SETUP type{} input=true {:?} mono dataPort={data_port} controlPort={control_port:?}",control.trace_id(),input.kind(),input.format()));
     // Every attempted allocation is retired by type AND connection ID, including timeout/bad replies.
     let setup_body=description(input,id,data_port,control_port);
     if !generation_valid() { return Err("capture superseded before SETUP".into()); }
@@ -418,7 +491,7 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
             return Err("capture cancelled during SETUP".into());
         }
         let parsed=bplist::parse_rtsp(&reply.body);
-        crate::emit_log(&format!("MIC-PROBE: RTSP#{} CSeq={:?} SETUP response status={} bytes={} {}; RTSP success alone is not input acceptance",
+        crate::emit_log(&format!("MIC-PROBE: role=speechRecognition RTSP#{} CSeq={:?} SETUP response status={} bytes={} {}; RTSP success alone is not input acceptance",
             control.trace_id(),reply.cseq(),reply.status(),reply.body.len(),parsed.as_ref().map(|root|setup_summary(root,id)).unwrap_or_else(|_|"body=empty-or-invalid-bplist".into())));
         if reply.status()!=200{return Err(format!("input SETUP rejected status={}",reply.status()));}
         let root=parsed.map_err(|_|"SETUP empty/invalid binary plist")?;
@@ -450,7 +523,7 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                 _ => {}
             }
             let sync = stream.get("controlPort").and_then(crate::airplay::valid_port);
-            if stream.get("spf").is_some_and(|v| v.as_int() != Some(i64::from(input.format().rate()/50))) {
+            if stream.get("spf").is_some_and(|v| v.as_int() != Some(input.format().spf())) {
                 crate::emit_log("CARWITH-VR: shared type100 unexpected spf, defer reply");
                 None
             } else {
@@ -463,22 +536,25 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
         // DiPlay advertises its downlink listener in SETUP. Its separate uplink
         // socket can be identified only by a valid RTP packet from the car IP.
         let mut sender_port = if learn_sender_port { None } else { advertised_port };
-        crate::emit_log("MIC-PROBE: SETUP accepted; awaiting authenticated RTP, not recording confirmation");
+        crate::emit_log("MIC-PROBE: role=speechRecognition SETUP accepted; awaiting authenticated RTP, not recording confirmation");
         let mut stats=Stats::default();let mut wire=[0u8;8193];let mut feedback=[0u8;2048];
         let mut tick=tokio::time::interval(Duration::from_secs(1));tick.tick().await;
         let mut last_packet=std::time::Instant::now();
         let mut speech_end = (matches!(input, InputStream::Shared(_)) && trigger.carwith.is_some())
             .then(SharedSpeechEnd::default);
-        loop {tokio::select!{biased;
-            _=&mut stop=>{asr_lease.session_stopped=true;crate::emit_log(&format!("MIC-PROBE: final {}",stats.line(decoder.rate())));return Err("session stopped".into());},
+        loop {
+            let poll_at = decoder.poll_at();
+            let packet = tokio::select!{biased;
+            _=&mut stop=>{asr_lease.session_stopped=true;crate::emit_log(&format!("MIC-PROBE: role=speechRecognition final {}",stats.line(decoder.rate())));return Err("session stopped".into());},
             _=rx.changed()=>{rx.borrow_and_update();break;},
             _=tick.tick()=>{
-                crate::emit_log(&format!("MIC-PROBE: {}",stats.line(decoder.rate())));
+                crate::emit_log(&format!("MIC-PROBE: role=speechRecognition {}",stats.line(decoder.rate())));
                 if !generation_valid() { return Err("capture ownership changed".into()); }
                 if started.elapsed()>=limit {break;}
                 let first_packet_timeout = if trigger.self_asr { Duration::from_secs(2) } else { Duration::from_secs(5) };
                 if stats.authenticated==0&&started.elapsed()>=first_packet_timeout{return Err(format!("no authenticated microphone RTP within {}s", first_packet_timeout.as_secs()));}
                 if stats.authenticated>0&&last_packet.elapsed()>=Duration::from_secs(3){return Err("microphone RTP idle 3s".into());}
+                continue;
             },
             scheduled=reply_tick.tick(), if output.is_some()=>{
                 if !generation_valid() { return Err("capture ownership changed".into()); }
@@ -487,8 +563,10 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                     crate::emit_log(&format!("CARWITH-VR: shared type100 output failed, defer unsent reply: {e}"));
                     output = None;
                 }
+                continue;
             },
-            packet=async { match &ctrl { Some(socket) => socket.recv_from(&mut feedback).await, None => std::future::pending().await } }=>{if packet.is_err(){return Err("control UDP closed".into());}},
+            packet=async { match &ctrl { Some(socket) => socket.recv_from(&mut feedback).await, None => std::future::pending().await } }=>{if packet.is_err(){return Err("control UDP closed".into());} continue;},
+            _ = async { if let Some(at) = poll_at { tokio::time::sleep_until(at).await } }, if poll_at.is_some() => None,
             packet=data.recv_from(&mut wire)=>{
                 let(n,source)=packet.map_err(|e|e.to_string())?;
                 if !generation_valid() { return Err("capture ownership changed".into()); }
@@ -497,12 +575,17 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                 let Ok(payload)=stats.open(input.kind() as u8,&wire[..n],&key) else{continue;};
                 if learn_sender_port && sender_port.is_none() {
                     sender_port = Some(source.port());
-                    crate::emit_log(&format!("MIC-PROBE: authenticated uplink port={} advertisedDataPort={advertised_port:?}", source.port()));
+                    crate::emit_log(&format!("MIC-PROBE: role=speechRecognition authenticated uplink port={} advertisedDataPort={advertised_port:?}", source.port()));
                 }
-                if before==0 {crate::emit_log("MIC-PROBE: first authenticated RTP; decoder/recognition not yet confirmed");}
+                if before==0 {crate::emit_log("MIC-PROBE: role=speechRecognition first authenticated RTP; decoder/recognition not yet confirmed");}
                 last_packet=std::time::Instant::now();
-                match decoder.decode(&payload){Ok(pcm)=>{
-                    if stats.samples==0 && !pcm.is_empty(){crate::emit_log("MIC-PROBE: first decoded PCM; assistant recognition and audible output remain unconfirmed");}
+                Some((source.port(), payload))
+            }
+            };
+            if !generation_valid() { return Err("capture superseded".into()); }
+            match decoder.decode(packet) {
+                Ok(Some(pcm)) => {
+                    if stats.samples==0 && !pcm.is_empty(){crate::emit_log("MIC-PROBE: role=speechRecognition first decoded PCM; assistant recognition and audible output remain unconfirmed");}
                     stats.pcm(&pcm);
                     if !generation_valid() {return Err("capture superseded".into());}
                     if let Some(token) = capture_token.filter(|_| !pcm.is_empty()) {
@@ -516,10 +599,15 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                         crate::emit_log("CARWITH-MIC: shared type100 speech followed by 1200ms quiet; end capture");
                         break;
                     }
-                },Err(e)=>{stats.decode_errors+=1;if stats.decode_errors>=8{return Err(format!("microphone decode failed: {e}"));}}}
+                },
+                Ok(None) => continue,
+                Err(e) => {
+                    stats.decode_errors+=1;
+                    if input.format().is_eld() || stats.decode_errors>=8{return Err(format!("microphone decode failed: {e}"));}
+                }
             }
-        }}
-        crate::emit_log(&format!("MIC-PROBE: final {}",stats.line(decoder.rate())));Ok(stats)
+        }
+        crate::emit_log(&format!("MIC-PROBE: role=speechRecognition final {}",stats.line(decoder.rate())));Ok(stats)
 }
 }
 
@@ -613,9 +701,61 @@ mod tests {
         assert_eq!(shared_format(&info(vec![row(100, "speechRecognition", 1 << 28, 1 << 28)])), Some(InputFormat::Opus16));
         for rejected in [
             row(100, "media", 16, 16), row(100, "speechRecognition", 16, 1 << 15),
-            row(100, "speechRecognition", 1 << 26, 1 << 26), row(100, "speechRecognition", -1, -1),
+            row(100, "speechRecognition", 1 << 26, 1 << 27), row(100, "speechRecognition", -1, -1),
         ] {
             assert_eq!(shared_format(&info(vec![rejected])), None);
+        }
+    }
+
+    #[test]
+    fn magic_car_link_roles_have_independent_format_and_enablement_checks() {
+        let row = |kind, role, input, output| Value::dict(vec![
+            ("type", Value::int(kind)), ("audioType", Value::str(role)),
+            ("audioInputFormats", Value::int(input)), ("audioOutputFormats", Value::int(output)),
+        ]);
+        let info = |rows| Value::dict(vec![("audioFormats", Value::array(rows))]);
+        let phone = row(100, "telephony", 1 << 26, 1 << 26);
+        let mic = row(107, "speechRecognition", 1 << 27, 0);
+        let caps = info(vec![phone.clone(), mic.clone()]);
+        assert_eq!(independent_format(&caps), Some(InputFormat::Eld24));
+        assert_eq!(shared_format(&caps), None);
+        let summary = crate::call_audio::capability_summary(&caps, true, true);
+        assert!(summary.contains("AAC-ELD/16000Hz/1ch/spf=480/0x4000000"));
+        assert!(summary.contains("gate=candidate") && !summary.contains("24000Hz"));
+        assert!(crate::call_audio::capability_summary(&caps, true, false).contains("gate=calls_disabled"));
+        assert!(crate::call_audio::capability_summary(&caps, false, true).contains("gate=audio_disabled"));
+        assert!(crate::call_audio::capability_summary(&info(vec![mic]), true, true).contains("gate=no_duplex_match"));
+        assert_eq!(shared_format(&info(vec![phone])), None);
+        assert_eq!(independent_format(&info(vec![row(107, "telephony", 1<<27, 0)])), None);
+        assert_eq!(independent_format(&info(vec![row(107, "speechRecognition", -1, 0)])), None);
+        let both = (1<<26) | (1<<28);
+        assert_eq!(independent_format(&info(vec![row(107,"speechRecognition",both,0)])), Some(InputFormat::Opus16));
+        assert_eq!(shared_format(&info(vec![row(100,"speechRecognition",both,both)])), Some(InputFormat::Opus16));
+        assert_eq!(shared_format(&info(vec![row(100,"speechRecognition",16 | (1<<26),16 | (1<<26))])), Some(InputFormat::Pcm16));
+        assert_eq!(shared_format(&info(vec![row(100,"speechRecognition",1<<26,0), row(100,"speechRecognition",0,1<<26)])), None);
+        assert_eq!(shared_format(&info(vec![row(100,"speechRecognition",1<<26,1<<26)])), Some(InputFormat::Eld16));
+    }
+
+    #[test]
+    fn eld_recognition_checks_declared_clock_format_direction_and_identity() {
+        for format in [InputFormat::Eld16, InputFormat::Eld24] {
+            for input in [InputStream::Independent(format), InputStream::Shared(format)] {
+                let setup = bplist::parse(&description(input, 42, 1234, None)).unwrap();
+                let sent = accepted_stream(&setup, 42, input).unwrap();
+                for (field, value) in [("spf",480),("sr",i64::from(format.rate())),("ct",8),("audioFormat",format.mask())] {
+                    assert_eq!(sent.get(field).and_then(Value::as_int), Some(value));
+                }
+                let response = |key, value| Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![
+                    ("type",Value::int(input.kind())),(key,value),
+                ])]))]);
+                assert!(accepted_stream(&response("streamConnectionID",Value::int(42)),42,input).is_ok());
+                for (name,bad) in [("sr",48000),("spf",512),("spf",320),("ct",32),("ch",2),("ss",24),
+                    ("audioFormat", 1<<29),("streamConnectionID",43),("controlPort",-1)] {
+                    assert!(accepted_stream(&response(name,Value::int(bad)),42,input).is_err(), "{name}");
+                }
+                assert!(accepted_stream(&response("input",Value::bool(false)),42,input).is_err());
+                assert!(accepted_stream(&response("sr",Value::str("24000")),42,input).is_err());
+            }
         }
     }
 
@@ -680,8 +820,11 @@ mod tests {
         assert!(!summary.contains("SECRET"));assert!(!summary.contains("987654321"));
     }
     fn packet(key:&[u8;32],seq:u16,nonce:u64)->Vec<u8>{
+        packet_with_payload(key,seq,nonce,&[0xf8,0xff,0xfe])
+    }
+    fn packet_with_payload(key:&[u8;32],seq:u16,nonce:u64, payload:&[u8])->Vec<u8>{
         let mut header=vec![0x80,107];header.extend(seq.to_be_bytes());header.extend([0,0,0,0,0,0,0,1]);
-        let cipher=crate::crypto::chacha_seal(key,&crate::crypto::nonce64(nonce),&[0xf8,0xff,0xfe],&header[4..12]);
+        let cipher=crate::crypto::chacha_seal(key,&crate::crypto::nonce64(nonce),payload,&header[4..12]);
         header.extend(cipher);header.extend(nonce.to_le_bytes());header
     }
     #[test] fn input_only_capabilities_and_selective_cleanup(){
@@ -817,6 +960,7 @@ mod tests {
     }
     #[cfg(target_os="android")]
     async fn fixture(send_audio:bool,reply_kind:u8,format:InputFormat)->Result<Stats,String>{
+        let encoded = format.is_eld().then(|| crate::call_aac_eld::recognition_test_frames(format.rate()));
         use tokio::io::{AsyncReadExt,AsyncWriteExt};
         async fn read(peer:&mut tokio::net::TcpStream)->crate::rtsp::RtspMessage {
             let mut bytes=Vec::new();let mut buf=[0;4096];loop {
@@ -844,10 +988,11 @@ mod tests {
             if let Some(id) = id { close(&client, stream, id).await.unwrap(); }
             result
         });
-        let request=read(&mut peer).await;assert!(request.first_line.starts_with("SETUP "));
+        let request=tokio::time::timeout(Duration::from_secs(3),read(&mut peer)).await.unwrap();
+        assert!(request.first_line.starts_with("SETUP "));
         let root=bplist::parse(&request.body).unwrap();let stream=&root.get("streams").unwrap().as_array().unwrap()[0];
         assert_eq!(stream.get("audioFormat").and_then(Value::as_int), Some(format.mask()));
-        assert_eq!(stream.get("spf").and_then(Value::as_int), Some(i64::from(format.rate() / 50)));
+        assert_eq!(stream.get("spf").and_then(Value::as_int), Some(format.spf()));
         let id=stream.get("streamConnectionID").unwrap().as_int().unwrap();let port=stream.get("dataPort").unwrap().as_int().unwrap() as u16;
         let body=bplist::encode(&match reply_kind {
             2=>Value::dict(vec![("streams",Value::array(vec![]))]),
@@ -857,7 +1002,14 @@ mod tests {
         reply(&mut peer,request.cseq().unwrap(),if reply_kind==1{400}else{200},&body).await;
         if send_audio {
             let udp=tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();let key=input_key(&[7;32],id as u64);
-            for i in 0..12 {udp.send_to(&packet(&key,i,i as u64),("127.0.0.1",port)).await.unwrap();tokio::time::sleep(Duration::from_millis(20)).await;}
+            for i in 0..12 {
+                let wire = match &encoded {
+                    Some(aus) => packet_with_payload(&key, i, i as u64, &aus[i as usize]),
+                    None => packet(&key,i,i as u64),
+                };
+                udp.send_to(&wire,("127.0.0.1",port)).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(format.spf() as u64 * 1000 / u64::from(format.rate()))).await;
+            }
         }
         let request=tokio::time::timeout(Duration::from_secs(3),read(&mut peer)).await.unwrap();assert!(request.first_line.starts_with("TEARDOWN "));
         let root=bplist::parse(&request.body).unwrap();let streams=root.get("streams").unwrap().as_array().unwrap();assert_eq!(streams.len(),1);
@@ -865,6 +1017,18 @@ mod tests {
         reply(&mut peer,request.cseq().unwrap(),200,&[]).await;
         let result=capture.await.unwrap();if send_audio {assert!(probe.carwith.as_ref().unwrap().queued_bytes()>0);}
         assert!(!control.is_closed());control.close();result
+    }
+    #[cfg(target_os="android")]
+    #[tokio::test]
+    async fn device_encrypted_eld_assistant_reaches_carwith_at_both_rates() {
+        crate::call_aac_eld::start_test_binder_pool();
+        for format in [InputFormat::Eld16, InputFormat::Eld24] {
+            let stats = fixture(true, 0, format).await.unwrap();
+            assert_eq!(stats.authenticated, 12);
+            assert_eq!(stats.decode_errors, 0);
+            assert!(stats.samples >= 8 * 480 && stats.samples <= 12 * 480 && stats.peak > 0);
+            assert_eq!(stats.samples % 480, 0);
+        }
     }
     #[cfg(target_os="android")]
     #[tokio::test] async fn encrypted_rtp_decodes_and_only_input_stream_is_retired(){

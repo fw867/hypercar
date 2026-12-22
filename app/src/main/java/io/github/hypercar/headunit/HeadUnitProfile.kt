@@ -177,6 +177,10 @@ data class HeadUnitProfile(
             pairingHint = HeadUnitProfiles.TOYOTA_WILDLANDER_PAIRING_HINT,
             translations = if (pairingHint == HeadUnitProfiles.TOYOTA_WILDLANDER_PAIRING_HINT) translations
                 else translations.mapValues { (_, text) -> text.copy(pairingHint = null) })
+        // Corsair loses iAP2 when HFP is dropped. Even a stale catalog must keep
+        // the call profile and must never switch this receiver to continuous dialing.
+        HeadUnitProfiles.LINCOLN_ZEPHYR_INBOUND_ID -> copy(
+            allowOutboundIap2 = false, keepCallAudioProfile = true, nbtAudioFirst = false)
         HeadUnitProfiles.LINCOLN_ID -> copy(allowOutboundIap2 = false, dropProfilesBeforeIap2 = false,
             openEaSessions = false, sendCarPlayAvailability = true, sendTransportIdentifier = true,
             advertiseOnCurrentWifi = false, requireAirplayActivation = true, requireFreshCtrlInvite = false, nbtAudioFirst = false,

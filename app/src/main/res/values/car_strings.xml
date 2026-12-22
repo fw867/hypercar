@@ -70,6 +70,12 @@
     <string name="car_no_music_apps">No music apps installed</string>
     <string name="car_autoplay">Autoplay on connection</string>
     <string name="car_autoplay_hint">Play music from the default app when car audio is ready</string>
+    <string name="car_video_audio">Keep video audio playing while driving</string>
+    <string name="car_video_audio_hint">When the car restricts video, keep audio from an open short video. The picture returns when restrictions end.</string>
+    <string name="car_video_audio_disclaimer">Driving safety disclaimer</string>
+    <string name="car_video_audio_terms">Applies only to supported short video apps in the built-in car interface. Do not watch or interact with video while driving. Follow local laws, stay focused and keep navigation and road warnings audible. The driver is responsible for driving safely.</string>
+    <string name="car_video_audio_agree">Agree and enable</string>
+    <string name="car_video_audio_hidden">Video restricted by the car\nAudio only</string>
     <string name="car_theme">Theme</string>
     <string name="car_light">Day</string>
     <string name="car_dark">Night</string>

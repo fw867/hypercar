@@ -49,6 +49,10 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
     @Synchronized fun network(): N? = association
     @Synchronized fun networkFor(owner: O, expectedAttempt: Long? = null): N? =
         association.takeIf { current(owner, expectedAttempt) }
+    data class Delivery(val attempt: Long, val sequence: Long)
+    @Synchronized fun deliveryOf(network: N): Delivery? = if (owns(network)) Delivery(attempt, delivery) else null
+    @Synchronized fun unchangedSince(token: Delivery): Boolean =
+        !finished && attempt == token.attempt && delivery == token.sequence && callback != null
     @Synchronized fun owns(network: N): Boolean = callback != null && association == network
     @Synchronized fun available(owner: O, network: N): Boolean {
         if (callback !== owner || unavailableSignal?.get() == true) return false

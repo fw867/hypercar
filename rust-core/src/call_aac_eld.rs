@@ -175,6 +175,19 @@ impl SoftwareEncoder {
 }
 
 #[cfg(all(target_os = "android", test))]
+pub(crate) fn recognition_test_frames(rate: u32) -> Vec<Vec<u8>> {
+    let mut encoder = SoftwareEncoder::open(rate).unwrap();
+    (0..12).map(|i| {
+        let pcm = (0..SAMPLES_PER_AU).flat_map(|j| {
+            let sample = if j % 48 < 24 { 2500i16 } else { -2500i16 };
+            sample.to_le_bytes()
+        }).collect::<Vec<_>>();
+        assert!(encoder.queue(&pcm, i * 480_000_000 / u64::from(rate)).unwrap());
+        encoder.pending.take().unwrap().1
+    }).collect()
+}
+
+#[cfg(all(target_os = "android", test))]
 pub(crate) use platform::decode_navigation_test_packets;
 #[cfg(target_os = "android")]
 pub(crate) use platform::{CallAacEld, Decoder, Encoder};
@@ -608,6 +621,14 @@ mod platform {
     }
 
     impl Decoder {
+        // Recognition only needs a decoder. Never queue telephony probe audio here.
+        pub(crate) fn recognition(rate: u32) -> Result<Self, String> {
+            if !matches!(rate, 16_000 | 24_000) {
+                return Err("unsupported AAC-ELD recognition rate".into());
+            }
+            Self::open(rate, None)
+        }
+
         fn open(sample_rate: u32, name: Option<&CStr>) -> Result<Self, String> {
             Ok(Self {
                 codec: MediaCodec::open(sample_rate, false, name)?,
@@ -904,6 +925,10 @@ mod unsupported {
     }
 
     impl Decoder {
+        pub(crate) fn recognition(_: u32) -> Result<Self, String> {
+            Err("AAC-ELD decoding requires Android".into())
+        }
+
         pub(crate) fn try_queue_au(&mut self, _: &[u8], _: u64) -> Result<bool, String> {
             Err(ERROR.into())
         }

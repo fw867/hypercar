@@ -1,5 +1,16 @@
 package io.github.hypercar.spike
 
+// Only stable stage and exception types. Reflection errors can contain phone/account data.
+internal fun callRouteFailure(stage: String, rate: Int, error: Exception): String {
+    val cause = error.cause ?: error
+    val reason = when (cause) {
+        is SecurityException -> "permission_denied"
+        is NoSuchMethodException, is NoSuchFieldException, is ClassNotFoundException -> "api_missing"
+        else -> cause.javaClass.simpleName
+    }
+    return "${stage.replace(' ', '_')}_rate_${rate}_failed_$reason"
+}
+
 internal data class CallAudioDiagnosticBatch(val firstSequence: Long, val lines: List<String>)
 
 internal class CallAudioDiagnostics {

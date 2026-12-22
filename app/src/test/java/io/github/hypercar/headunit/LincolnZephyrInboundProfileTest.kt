@@ -24,6 +24,17 @@ class LincolnZephyrInboundProfileTest {
         )
     }
 
+    @Test fun remoteOverrideCannotDropHfpOrStartContinuousDialingForCorsair() {
+        val parsed = RemoteProfiles.parse("""[{"id":"lincoln_zephyr_inbound","allowOutboundIap2":true,
+            "dropProfilesBeforeIap2":true,"keepCallAudioProfile":false,"nbtAudioFirst":true}]""").single()
+        assertFalse(parsed.nbtAudioFirst)
+        assertTrue(parsed.keepCallAudioProfile)
+        assertTrue(parsed.usesLinkedDial)
+        assertFalse(parsed.allowOutboundIap2)
+        assertFalse(HeadUnitProfiles.LINCOLN.keepCallAudioProfile)
+        assertFalse(HeadUnitProfiles.BMW_ID85.usesLinkedDial)
+    }
+
     @Test fun knockingOnLinkIsOffEverywhereElse() {
         assertFalse(HeadUnitProfiles.GENERIC.dialOnCarBluetoothLink)
         assertTrue(HeadUnitProfiles.builtin.filter { it.dialOnCarBluetoothLink }

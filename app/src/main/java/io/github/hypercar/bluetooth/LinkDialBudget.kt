@@ -25,11 +25,19 @@ internal class LinkDialBudget {
     // Keep a completed link until disconnect. Duplicate broadcasts must not restart its budget.
     private val links = linkedMapOf<String, Link>()
     private val disconnected = mutableSetOf<String>()
+    // A worker dials synchronously. Cancel only the exact transport it registered,
+    // never a later socket found by looking up the same Bluetooth address.
+    private class Dial(val link: Link, val registration: Long, val cancel: () -> Unit)
+    private var pending: Dial? = null
+    // The per-device rate limit survives a brief ACL flap. A stale failure cannot extend it.
     private val retryAfter = mutableMapOf<String, Long>()
 
-    @Synchronized fun signal(address: String, selection: RfcommCarSelection, event: Event, now: Long): Boolean {
+    @Synchronized fun signal(
+        address: String, selection: RfcommCarSelection, event: Event, now: Long, sessionActive: Boolean = false,
+    ): Boolean {
         val key = address.uppercase(Locale.ROOT)
         if (!CarTargetPolicy.acceptsIncoming(selection.target, key)) return false
+        if (sessionActive && key !in disconnected && key !in links) return false
         if (event == Event.CONNECTED) disconnected.remove(key)
         if (key in disconnected) return false
         val existing = links[key]
@@ -48,13 +56,51 @@ internal class LinkDialBudget {
     @Synchronized fun disconnect(address: String) {
         val key = address.uppercase(Locale.ROOT)
         disconnected.add(key)
-        links.remove(key)
+        links.remove(key)?.let { cancelPending(it) }
     }
 
     @Synchronized fun reset() {
+        retire()
         links.clear()
         disconnected.clear()
         retryAfter.clear()
+    }
+
+    // Called after the last potentially blocking lookup and diagnostic, before connect().
+    // cancel must only mark the captured transport and schedule its close.
+    @Synchronized fun beginDial(link: Link, registration: Long, now: Long, cancel: () -> Unit): Boolean {
+        if (pending != null || !current(link, link.selection) || !link.eligible || now < link.due) return false
+        pending = Dial(link, registration, cancel)
+        return true
+    }
+
+    private fun cancelPending(link: Link) {
+        val dial = pending?.takeIf { it.link === link } ?: return
+        pending = null
+        dial.cancel()
+    }
+
+    @Synchronized fun releaseDial(link: Link, registration: Long) {
+        if (pending?.link === link && pending?.registration == registration) pending = null
+    }
+
+    // Inbound retirement and publication of the outbound session are mutually exclusive.
+    @Synchronized fun claimDial(link: Link, registration: Long): Boolean {
+        if (pending?.link !== link || pending?.registration != registration) return false
+        pending = null
+        retire()
+        return true
+    }
+
+    // The RFCOMM listener can beat both the ACL broadcast and the cold-start scan.
+    // Remember that this ACL already supplied a session until a real disconnect.
+    @Synchronized fun inbound(address: String?, selection: RfcommCarSelection?) {
+        if (selection == null || address == null || !CarTargetPolicy.acceptsIncoming(selection.target, address)) return
+        val key = address.uppercase(Locale.ROOT)
+        val previous = links[key]
+        if (previous != null && !previous.selection.isCurrent(selection)) return
+        if (key !in disconnected && previous == null) links[key] = Link(key, selection, 0L)
+        retire()
     }
 
     @Synchronized fun retire() {
@@ -62,6 +108,7 @@ internal class LinkDialBudget {
             link.failures = ATTEMPTS
             link.eligible = false
             link.needsCheck = false
+            cancelPending(link)
         }
     }
 

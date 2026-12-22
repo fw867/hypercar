@@ -84,7 +84,11 @@ data class SessionSnapshot(
     private val joviWaiting: Boolean = false,
     /** 最新一行的序号。清空或环形淘汰时不复用，重复文本也能独立定位。 */
     val lastLogId: Long = 0L,
+    private val logClearId: Long = 0L,
 ) {
+    internal fun clearLogsThrough(id: Long): SessionSnapshot =
+        if (id <= logClearId) this else copy(logClearId = id, recentLogs = emptyList(), lastExportPath = null)
+
     internal fun appendLogs(lines: List<String>): SessionSnapshot = copy(
         recentLogs = (recentLogs + lines).takeLast(LOG_KEEP_LINES),
         lastLogId = lastLogId + lines.size,

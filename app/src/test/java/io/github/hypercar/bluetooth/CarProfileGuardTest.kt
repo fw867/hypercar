@@ -19,6 +19,15 @@ import org.junit.Test
  */
 class CarProfileGuardTest {
 
+    @Test fun preservingCallsExcludesOnlyHfpFromDisconnectAndWaitTargets() {
+        val normal = BtProfiles.targetProfiles(keepCallAudio = false)
+        val corsair = BtProfiles.targetProfiles(keepCallAudio = true)
+        assertTrue(android.bluetooth.BluetoothProfile.HEADSET in normal)
+        assertEquals(normal - android.bluetooth.BluetoothProfile.HEADSET, corsair)
+        assertTrue(android.bluetooth.BluetoothProfile.A2DP in corsair)
+        assertTrue(android.bluetooth.BluetoothProfile.LE_AUDIO in corsair)
+    }
+
     @Test fun stoppingDuringProfileLookupCancelsDropsAndIgnoresLateCallbacks() {
         val cache = mutableMapOf<Int, Any>()
         val old = ProfileProxyRequest(cache, 1)

@@ -24,14 +24,15 @@ internal class AutoCardHitTest(width: Int, height: Int, dpi: Int) {
         val status = right in 12f..rail && y in 12f..86f
         val tools = right in 12f..86f && bottom in 12f..304f
         val recenter = abs(x - w / 2) <= 72 && bottom in 12f..82f
-        if (pixels == null || pixels.size != columns * rows) return leftPanel || status || tools || recenter
+        // Auto's route preview is wider than its normal search rail.
+        val routeAction = x in 12f..minOf(356f, w * .46f) && y >= 90 && bottom >= 12
+        if (pixels == null || pixels.size != columns * rows) return leftPanel || routeAction || status || tools || recenter
 
-        // The destination picker covers the middle, with a continuous horizontal rim
-        // and a dimmed map behind it. Keep its keys and results inside Auto.
-        if (widePanel(pixels)) return true
+        if (photoViewer(pixels) || modalPanel(pixels)) return true
         // Navigation can begin or end before a route broadcast arrives. Use the layout
         // actually on screen, including Auto's smaller route overview and temporary pan UI.
         if (turnPanel(pixels)) return guidanceControl(pixels, x, y)
+        if (routeAction && routeButton(pixels, x, y)) return true
         if (leftPanel) {
             // Search and its shortcut row share a single surface. One of the
             // two may be tinted while the finger is down.
@@ -49,6 +50,80 @@ internal class AutoCardHitTest(width: Int, height: Int, dpi: Int) {
         }
         return recenter && (verticalEdge(pixels, y, fromRight = false, inset = w / 2 - 64) ||
             hasRecenterLabel(pixels))
+    }
+
+    private fun panelColor(color: Int): Boolean {
+        val r = color shr 16 and 255
+        val g = color shr 8 and 255
+        val b = color and 255
+        return (r <= 65 || r >= 226) && maxOf(r, g, b) - minOf(r, g, b) <= 15
+    }
+
+    // Neutral map tiles and white labels can resemble a card. Check for its inset
+    // even at night, when the shadow may differ from the map by only a few levels.
+    private fun hasInset(pixels: IntArray, y: Float, fromRight: Boolean): Boolean {
+        val inner = if (fromRight) w - 24 else 24f
+        val outer = if (fromRight) w - 10 else 10f
+        var hits = 0
+        for (dy in -18..18 step 6) {
+            if (distance(pixel(pixels, inner, y + dy), pixel(pixels, outer, y + dy)) >= 5) hits++
+            if (hits >= 3) return true
+        }
+        return false
+    }
+
+    // Start sits within a neutral card, even when the button itself is pressed.
+    private fun routeButton(pixels: IntArray, x: Float, y: Float): Boolean {
+        val rim = pixel(pixels, 24f, y)
+        if (!panelColor(rim) || distance(rim, pixel(pixels, 24f, y - 24)) > 10 ||
+            distance(rim, pixel(pixels, 24f, y + 6)) > 10 || !hasInset(pixels, y, fromRight = false)) return false
+        for (offset in -24..24 step 6) {
+            val mid = y + offset
+            if (blueAction(pixels, x, mid, 42f, minOf(354f, w), 20, 16)) return true
+        }
+        return false
+    }
+
+    // Require a single flat button with lettering. Never combine separated map markers,
+    // or two parallel route lines with the map and a road label between them.
+    private fun blueAction(
+        pixels: IntArray, x: Float, mid: Float, left: Float, right: Float, minColumns: Int, inset: Int,
+    ): Boolean {
+        var fill = 0
+        var run = 0
+        var letters = 0
+        var solidColumns = 0
+        var cx = left
+        while (cx <= right) {
+            val top = pixel(pixels, cx, mid - inset)
+            val blue = top and 255
+            if (blue < 120 || blue - (top shr 16 and 255) < 80 || blue - (top shr 8 and 255) < 40 ||
+                distance(top, pixel(pixels, cx, mid + inset)) > 22) {
+                run = 0
+                cx += 6
+                continue
+            }
+            if (run == 0 || distance(fill, top) > 18) {
+                fill = top
+                run = 0
+                letters = 0
+                solidColumns = 0
+            }
+            var ink = false
+            var solid = 0
+            for (dy in -6..6 step 3) {
+                val sample = pixel(pixels, cx, mid + dy)
+                if (distance(sample, 0xffffff) <= 65) ink = true
+                if (distance(sample, fill) <= 25) solid++
+            }
+            if (ink) letters++
+            if (solid >= 3) solidColumns++
+            run++
+            if (run >= minColumns && letters >= 2 && solidColumns * 3 >= run &&
+                x >= cx - (run - 1) * 6 - 10 && x <= cx + 10) return true
+            cx += 6
+        }
+        return false
     }
 
     // The maneuver card has a near-black background and a white arrow in both themes.
@@ -69,14 +144,22 @@ internal class AutoCardHitTest(width: Int, height: Int, dpi: Int) {
         val compact = (32..92 step 6).count { distance(pixel(pixels, 284f, it.toFloat()), 0) <= 29 } < 6
         val panelEnd = if (compact) 176f else 308f
         val panelBottom = if (compact) 172f else 242f
-        if (x in 12f..panelEnd && y in 12f..panelBottom) return true
+        if (x in 12f..panelEnd && y in 12f..panelBottom) {
+            // Auto may remove the secondary maneuver row without switching to overview.
+            if (y <= 172) return true
+            val lower = pixel(pixels, 32f, y - 6)
+            if (panelColor(lower) && distance(lower, pixel(pixels, 288f, y - 6)) <= 12) return true
+        }
         if (x in panelEnd..(panelEnd + 82) && y in 12f..92f) return true // speed / report
-        if (y in 12f..88f && abs(x - w / 2) < 210 && blueButton(pixels, x, 50f)) return true
+        if (y in 12f..88f && abs(x - w / 2) < 210 && blueAction(pixels, x, 49f, x - 42, x + 42, 6, 22)) return true
 
         // Panning replaces the traffic strip with zoom buttons, expands the status
         // bar, and shows Exit / More plus a blue resume button offset toward the route.
         val resumeX = w / 2 + 112
-        val panning = blueButton(pixels, resumeX, h - 46)
+        val panning = blueAction(pixels, resumeX, h - 48, resumeX - 66, resumeX + 66, 16, 19)
+        if (panning && x in panelEnd..(panelEnd + 82) && y in 92f..150f) return true
+        if (!panning && bottom in 14f..68f && abs(x - resumeX) <= 60 &&
+            guidanceLabel(pixels, resumeX, h - 42)) return true
         if (right in 12f..(if (panning) 322f else 158f) && y in 12f..86f) return true
         if (right in 12f..86f && bottom in 12f..86f) return true // overview
         if (panning) {
@@ -87,20 +170,27 @@ internal class AutoCardHitTest(width: Int, height: Int, dpi: Int) {
             panelAt(pixels, y, 282f, fromRight = false)
     }
 
-    private fun blueButton(pixels: IntArray, x: Float, y: Float): Boolean {
-        var blue = 0
-        var white = 0
-        for (dy in -24..24 step 4) for (dx in -18..18 step 3) {
-            val color = pixel(pixels, x + dx, y + dy)
-            if ((color and 255) > 170 && (color and 255) - ((color shr 16) and 255) > 100) blue++
-            if (distance(color, 0xffffff) <= 55) white++
+    // Auto also shows a smaller neutral pill here before the pan toolbar opens.
+    private fun guidanceLabel(pixels: IntArray, cx: Float, cy: Float): Boolean {
+        val fill = pixel(pixels, cx, cy - 16)
+        if (!panelColor(fill)) return false
+        var margins = 0
+        var ink = 0
+        for (dx in -42..42 step 6) {
+            if (distance(pixel(pixels, cx + dx, cy - 16), fill) <= 10 &&
+                distance(pixel(pixels, cx + dx, cy + 16), fill) <= 10) margins++
+            for (dy in -8..8 step 4) {
+                if (distance(pixel(pixels, cx + dx, cy + dy), fill) >= 100) ink++
+            }
         }
-        return blue >= 48 && white >= 3
+        return margins >= 12 && ink >= 8 &&
+            distance(pixel(pixels, cx - 64, cy), fill) > 10 && distance(pixel(pixels, cx + 64, cy), fill) > 10
     }
 
     // Check the inside as well as the rim. A thin vertical road along a collapsed
     // panel must not turn the exposed map into a control.
     private fun panelAt(pixels: IntArray, y: Float, span: Float, fromRight: Boolean): Boolean {
+        if (!hasInset(pixels, y, fromRight)) return false
         val edge = if (fromRight) w - 18 else 18f
         val sign = if (fromRight) -1 else 1
         // The search box and shortcuts have their own gray fill. Compare the
@@ -208,16 +298,53 @@ internal class AutoCardHitTest(width: Int, height: Int, dpi: Int) {
         return false
     }
 
-    private fun widePanel(pixels: IntArray): Boolean {
-        for (y in 12..30 step 3) {
-            val fill = pixel(pixels, w / 2, y + 5f)
-            var hits = 0
-            for (i in 4..16) {
-                val x = w * i / 20
-                if (distance(pixel(pixels, x, y + 5f), fill) <= 6 &&
-                    distance(pixel(pixels, x, y - 5f), fill) >= 14) hits++
+    // Auto's photo viewer is flush with the top-left corner rather than inset.
+    // The black bars and back chevron must coexist. A black frame or the inset
+    // maneuver arrow alone must never take ownership of the whole card.
+    private fun photoViewer(pixels: IntArray): Boolean {
+        for (i in 0..5) {
+            val x = 6f + w * i / 10
+            if (distance(pixel(pixels, x, 8f), 0) > 10 ||
+                distance(pixel(pixels, x, h - 10), 0) > 10) return false
+        }
+        fun bright(left: Int, top: Int): Boolean {
+            for (dy in 0..6 step 3) for (dx in 0..9 step 3) {
+                if (distance(pixel(pixels, (left + dx).toFloat(), (top + dy).toFloat()), 0xffffff) < 125) return true
             }
-            if (hits >= 11) return true
+            return false
+        }
+        return bright(38, 23) && bright(32, 31) && bright(38, 38) && !bright(46, 31)
+    }
+
+    // The keyboard may cover both the left and bottom edges of Search. Check its
+    // wide top rim and back-button margin, or three sides of the narrower menus.
+    private fun modalPanel(pixels: IntArray): Boolean {
+        val span = minOf(324f, w * .80f)
+        for (y in 15..24 step 3) {
+            val inside = y + 5f
+            val fill = pixel(pixels, span, inside)
+            if (!panelColor(fill) || distance(fill, 0) < 16) continue
+            var sides = 0
+            for (i in 2..12) {
+                if (distance(pixel(pixels, inside, h * i / 14), fill) <= 7) sides++
+            }
+            val header = distance(pixel(pixels, inside, 44f), fill) <= 8 &&
+                distance(pixel(pixels, inside, 64f), fill) <= 8
+            if (!header && sides < 10) continue
+            var wide = 0
+            var top = 0
+            var bottom = 0
+            for (i in 2..12) {
+                val x = span * i / 12
+                val farX = w * i / 14
+                if (distance(pixel(pixels, farX, inside), fill) <= 7 &&
+                    distance(pixel(pixels, farX, y - 5f), fill) >= 12) wide++
+                if (distance(pixel(pixels, x, inside), fill) <= 7 &&
+                    distance(pixel(pixels, x, y - 5f), fill) >= 12) top++
+                if (distance(pixel(pixels, x, h - inside), fill) <= 7 &&
+                    distance(pixel(pixels, x, h - y + 5f), fill) >= 12) bottom++
+            }
+            if ((header && wide >= 8) || (sides >= 10 && top >= 7 && bottom >= 7)) return true
         }
         return false
     }

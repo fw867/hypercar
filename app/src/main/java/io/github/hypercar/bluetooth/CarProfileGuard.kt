@@ -79,6 +79,13 @@ object CarProfileGuard {
         generation.incrementAndGet()
     }
 
+    /** The same MAC can reconnect before the previous ACL's delayed media check. */
+    @Synchronized internal fun onCorsairDisconnected(address: String) {
+        if (!enabled || !keepCallAudio || !address.equals(knownCar(), ignoreCase = true)) return
+        cancelPendingDrops()
+        lastEnforceAt.remove(address.uppercase())
+    }
+
     /** 开始监听车机的 HFP/A2DP 连接事件（幂等）。 */
     @Synchronized fun start(
         context: Context,
@@ -87,7 +94,11 @@ object CarProfileGuard {
         keepCallAudio: Boolean = false,
     ) {
         preserveAudio = preserve
-        this.keepCallAudio = keepCallAudio
+        if (this.keepCallAudio != keepCallAudio) {
+            generation.incrementAndGet()
+            lastEnforceAt.clear()
+            this.keepCallAudio = keepCallAudio
+        }
         logSink = log
         if (receiver != null) return
         val app = context.applicationContext
@@ -186,11 +197,11 @@ object CarProfileGuard {
         val epoch = generation.get()
         if (!enabled || preserveAudio()) return false
         lastEnforceAt[address.uppercase()] = now
+        val keepCall = keepCallAudio
         worker.execute {
-            fun allowed() = enabled && epoch == generation.get() &&
+            fun allowed() = enabled && epoch == generation.get() && keepCall == keepCallAudio &&
                 address.equals(knownCar(), ignoreCase = true) && !preserveAudio()
             if (!allowed()) return@execute
-            val keepCall = keepCallAudio
             fun withoutCallAudio(names: List<String>) =
                 if (keepCall) names.filterNot { it == BtProfiles.CALL_AUDIO_NAME } else names
             val before = withoutCallAudio(BtProfiles.connectedNames(context, address))

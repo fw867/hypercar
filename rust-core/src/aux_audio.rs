@@ -1944,7 +1944,7 @@ impl Session {
         let capture = mic_probe::InputSession { control: &self.control, factory: self.factory.as_ref(),
             shared: &self.shared, host: &self.params.car_ip, port: self.params.airplay_port };
         let learn_sender_port = crate::airplay::is_diplay_receiver(&self.info);
-        crate::emit_log(&format!("MIC-PROBE: armed declared shared type100 {format:?}; waiting for an explicit capture request"));
+        crate::emit_log(&format!("MIC-PROBE: role=speechRecognition armed declared shared type100 {format:?}; waiting for an explicit capture request"));
         let mut cleanup = Cleanup::default();
         let mut voice_wait = None;
         let mut handled = 0;
@@ -1971,7 +1971,7 @@ impl Session {
             if capture_deadline.is_some_and(|deadline| deadline <= now) {
                 handled = generation;
                 trigger.finish(generation);
-                crate::emit_log("MIC-PROBE: capture start timed out waiting for main audio transition");
+                crate::emit_log("MIC-PROBE: role=speechRecognition capture start timed out waiting for main audio transition");
                 continue;
             }
             let mut media_wake = std::pin::pin!(mix_input.wake.notified());
@@ -1993,7 +1993,7 @@ impl Session {
                 if cleanup.shared_input.is_some() && attempts >= SHARED_CLEANUP_ATTEMPTS {
                     // The receiver may still own the shared type100 slot. Exiting
                     // this session avoids colliding with it by reopening media.
-                    crate::emit_log("MIC-PROBE: shared input cleanup unconfirmed; ending control for session recovery");
+                    crate::emit_log("MIC-PROBE: role=speechRecognition shared input cleanup unconfirmed; ending control for session recovery");
                     self.control.close();
                     break;
                 }
@@ -2023,7 +2023,7 @@ impl Session {
                             binding.use_shared(generation);
                         }
                         awaiting_capture = None;
-                        crate::emit_log("MIC-PROBE: type107 refused and retired; trying declared shared type100");
+                        crate::emit_log("MIC-PROBE: role=speechRecognition type107 refused and retired; trying declared shared type100");
                     }
                     IndependentResult::CleanupUnconfirmed | IndependentResult::Stopped => break,
                     _ => {
@@ -2084,8 +2084,8 @@ impl Session {
             let revoked = matches!(&cleanup.lease, Some(Lease::Speech(lease)) if !self.resource.speech_valid(lease));
             duplex::release(mix_input, Some(generation), revoked || stop.requested.load(Ordering::Acquire) || self.control.is_closed());
             match result {
-                Ok(stats) => crate::emit_log(&format!("MIC-PROBE: shared type100 stopped packets={} decoded_samples={}", stats.packets, stats.samples)),
-                Err(error) => crate::emit_log(&format!("MIC-PROBE: shared type100 stopped: {error}")),
+                Ok(stats) => crate::emit_log(&format!("MIC-PROBE: role=speechRecognition shared type100 stopped packets={} decoded_samples={}", stats.packets, stats.samples)),
+                Err(error) => crate::emit_log(&format!("MIC-PROBE: role=speechRecognition shared type100 stopped: {error}")),
             }
             attempts = 0;
             retry_at = tokio::time::Instant::now();
@@ -2316,7 +2316,7 @@ impl Cleanup {
         }
         if let Some((input, id)) = self.shared_input {
             if let Err(error) = mic_probe::close(&session.control, input, id).await {
-                crate::emit_log(&format!("MIC-PROBE: shared type100 cleanup pending: {error}"));
+                crate::emit_log(&format!("MIC-PROBE: role=speechRecognition shared type100 cleanup pending: {error}"));
                 return false;
             }
             self.shared_input = None;

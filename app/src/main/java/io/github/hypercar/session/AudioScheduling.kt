@@ -9,14 +9,14 @@ import kotlinx.coroutines.channels.Channel
 
 /** One IO consumer. A delayed /proc or system service read must not stall the media log writer. */
 internal class AudioScheduling {
-    private val pending = Channel<String>(Channel.CONFLATED)
+    private val pending = Channel<Pair<String, Long>>(Channel.CONFLATED)
 
-    fun offer(line: String) {
-        if (line.startsWith("AUDIO-PACING: ") && " reason=periodic " in line) pending.trySend(line)
+    fun offer(line: String, epoch: Long = 0) {
+        if (line.startsWith("AUDIO-PACING: ") && " reason=periodic " in line) pending.trySend(line to epoch)
     }
 
-    suspend fun run(sample: suspend (String) -> Unit) {
-        for (line in pending) sample(line)
+    suspend fun run(sample: suspend (String, Long) -> Unit) {
+        for ((line, epoch) in pending) sample(line, epoch)
     }
 
     data class Stats(val nice: Int?, val group: String, val cpuNs: Long?, val waitNs: Long?)

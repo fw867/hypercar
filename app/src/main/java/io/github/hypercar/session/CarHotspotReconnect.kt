@@ -39,7 +39,9 @@ internal object CarHotspotReconnect {
 
     /** Final check after scanning and shell setup, also used by channel retries.
      * The caller holds the ctrl publisher's monitor through requestNetwork. */
-    class LiveJoinGate(private val replacingCredentials: Boolean, private val allowStation: Boolean) {
+    class LiveJoinGate(private val replacingCredentials: Boolean, private val allowStation: Boolean,
+                       private val singleSubmission: Boolean = false) {
+        private var submitted = false
         var stationPending = false
             private set
         var invitationPending = false
@@ -47,12 +49,13 @@ internal object CarHotspotReconnect {
 
         fun submit(stationMatches: () -> Boolean, verifiedInvite: () -> Boolean,
                    current: () -> Boolean, request: () -> Unit): Boolean {
-            if (stationPending || invitationPending || !current()) return false
+            if ((singleSubmission && submitted) || stationPending || invitationPending || !current()) return false
             if (!replacingCredentials) {
                 stationPending = allowStation && stationMatches()
                 invitationPending = verifiedInvite()
                 if (stationPending || invitationPending || !current()) return false
             }
+            submitted = true
             request()
             return true
         }

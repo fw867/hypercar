@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.R
+import io.github.hypercar.session.DiagnosticLogSeverity
 import io.github.hypercar.session.GitHubFeedback
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.ui.components.CapsuleButton
@@ -360,17 +361,17 @@ private fun LogList(logs: List<String>, lastLogId: Long, modifier: Modifier = Mo
 @Composable
 private fun DiagnosticsLogRow(line: String) {
     // Repo.log 写入的行带 "HH:mm:ss.SSS  " 前缀：拆出来单独灰显，正文再走级别解析
-    val tsMatch = remember(line) { TimestampPrefixRegex.find(line) }
-    val timestamp = tsMatch?.groupValues?.get(1)
-    val body = if (tsMatch != null) line.substring(tsMatch.range.last + 1) else line
-    val parsed = remember(body) { parseLogLine(body) }
+    val (timestamp, parsed) = remember(line) {
+        val prefix = TimestampPrefixRegex.find(line)
+        prefix?.groupValues?.get(1) to parseLogLine(if (prefix == null) line else line.substring(prefix.range.last + 1))
+    }
     val levelColor = logLevelColor(parsed.level)
     Row(modifier = Modifier.fillMaxWidth()) {
         if (timestamp != null) {
             Text(
                 text = timestamp,
                 style = MonoLogLine.copy(fontSize = 9.sp, lineHeight = 12.sp),
-                color = TextSecondary.copy(alpha = 0.55f),
+                color = TextSecondary,
                 maxLines = 1,
                 softWrap = false,
                 modifier = Modifier.width(70.dp),
@@ -385,7 +386,7 @@ private fun DiagnosticsLogRow(line: String) {
         Text(
             text = parsed.text,
             style = MonoLogLine,
-            color = if (parsed.level == 'E') CoralError.copy(alpha = 0.9f) else TextSecondary,
+            color = if (parsed.level == 'E') levelColor else TextSecondary,
             maxLines = 4,
         )
     }
@@ -407,35 +408,30 @@ internal data class ParsedLogLine(val level: Char?, val text: String)
 internal fun parseLogLine(line: String): ParsedLogLine {
     val trimmed = line.trimStart()
     if (trimmed.isEmpty()) return ParsedLogLine(null, line)
-    val head = trimmed.first().uppercaseChar()
-    if (head in charArrayOf('E', 'W', 'I', 'D') &&
-        (trimmed.length == 1 || !trimmed[1].isLetterOrDigit())
-    ) {
-        return ParsedLogLine(head, stripMarker(trimmed))
+    DiagnosticLogSeverity.leadingLevel(trimmed)?.let { level ->
+        val prefix = when {
+            trimmed.first() == '[' -> 3
+            trimmed.length == 1 || trimmed[1].isWhitespace() -> 1
+            else -> 2
+        }
+        return ParsedLogLine(level, trimmed.drop(prefix).trimStart())
     }
     val match = LogLevelRegex.find(trimmed)
     if (match != null) {
         return ParsedLogLine(match.groupValues[1][0], trimmed.substring(match.range.last + 1).trimStart())
     }
-    return ParsedLogLine(null, trimmed)
+    // 大多数会话日志只有模块名和正文，显式日志级别优先。
+    val error = DiagnosticLogSeverity.isCritical(trimmed) || DiagnosticLogSeverity.isFailure(trimmed)
+    return ParsedLogLine(if (error) 'E' else null, trimmed)
 }
 
 // Require a token boundary: SPIKE:, CORE: and URLs must not be mistaken for E:/D:.
-private val LogLevelRegex = Regex("""(?:^|\s|\[)([EWID])(?:[/:]|\])\s?""")
-
-private fun stripMarker(text: String): String {
-    val rest = text.drop(1)
-    return when {
-        rest.startsWith("/") || rest.startsWith(":") || rest.startsWith("]") -> rest.drop(1).trimStart()
-        rest.startsWith(" ") -> rest.trimStart()
-        else -> rest
-    }
-}
+private val LogLevelRegex = Regex("""(?:^|\s|\[)([EWID])(?:/(?!/)|:(?![/\\])|\])\s?""")
 
 /** 级别 → 颜色：E 红 / W 琥珀 / I 青 / D 与未知用次级灰。 */
 @Composable
 internal fun logLevelColor(level: Char?): Color = when (level) {
-    'E' -> CoralError
+    'E' -> if (io.github.hypercar.ui.theme.LocalAppPalette.current.dark) Color(0xFFFF7980) else Color(0xFFB51F30)
     'W' -> AmberWarning
     'I' -> ElectricCyan.copy(alpha = if (io.github.hypercar.ui.theme.LocalAppPalette.current.dark) 0.8f else 1f)
     'D' -> MintGreen.copy(alpha = if (io.github.hypercar.ui.theme.LocalAppPalette.current.dark) 0.55f else 1f)

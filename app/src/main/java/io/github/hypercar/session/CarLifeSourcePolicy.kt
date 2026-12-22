@@ -7,6 +7,17 @@ import io.github.hypercar.settings.CarWithDisplay
 import io.github.hypercar.settings.PairedReceiver
 import io.github.hypercar.settings.SettingsStore
 
+/** One per engine listener. Called on the main thread just before showing the hint. */
+internal class CallMuteHint {
+    private var shown = false
+
+    fun take(enabled: Boolean, compat: Boolean, current: () -> Boolean): Boolean {
+        if (shown || !enabled || compat || !current()) return false
+        shown = true
+        return true
+    }
+}
+
 /** Entry lifecycle uses the attempt snapshot; wire protocol is negotiated separately in Rust. */
 internal object CarLifeSourcePolicy {
     fun isGateway(source: String) = source == "carwith" || source == "system_carlife"
@@ -32,11 +43,17 @@ internal object CarLifeSourcePolicy {
         else profile.protocolProfileId.startsWith("bmw_")
 
     fun allowsCallAudio(source: String, systemCallAudio: Boolean, shizukuReady: Boolean,
-                        provider: CarWithSourceProvider? = null, carPlusCalls: Boolean = true) =
-        source == "carwith" && (provider != CarWithSourceProvider.Oppo || carPlusCalls) ||
+                        provider: CarWithSourceProvider? = null, carPlusCalls: Boolean = true,
+                        xiaomiCalls: Boolean = true) =
+        source == "carwith" && when (provider) {
+            CarWithSourceProvider.Xiaomi -> xiaomiCalls
+            CarWithSourceProvider.Oppo -> carPlusCalls
+            null -> true
+        } ||
             source == "system_carlife" && systemCallAudio && shizukuReady
 
     fun carPlusCallKey(profileId: String) = "carplus_call_audio_$profileId"
+    fun xiaomiCallKey(profileId: String) = "xiaomi_call_audio_$profileId"
 
     fun callMuteKey(profileId: String, source: String, provider: CarWithSourceProvider?): String {
         val route = if (source == "carwith") provider?.name ?: "unknown" else source

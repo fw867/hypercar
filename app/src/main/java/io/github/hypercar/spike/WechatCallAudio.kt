@@ -6,7 +6,7 @@ import android.os.*
 import android.system.Os
 import android.system.OsConstants.*
 import android.system.StructPollfd
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal class WechatCallAudio(

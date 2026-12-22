@@ -44,6 +44,7 @@ import io.github.hypercar.carui.MapApps
 import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.carui.MusicApps
 import io.github.hypercar.carui.MusicCardMode
+import io.github.hypercar.carui.VideoAudioPreference
 import io.github.hypercar.carui.rememberMusicCardCandidates
 import io.github.hypercar.ui.components.AdaptiveChoiceGroup
 import io.github.hypercar.ui.components.GlassPanel
@@ -109,6 +110,39 @@ internal fun CarUiSection() {
                         },
                     )
                 }
+            }
+            SwitchRow(
+                title = stringResource(R.string.car_autoplay),
+                subtitle = stringResource(R.string.car_autoplay_hint),
+                checked = CarUiSettings.autoPlayOnConnect,
+                onCheckedChange = CarUiSettings::updateAutoPlayOnConnect,
+            )
+            val audio = CarUiSettings.videoAudio
+            var confirmAudio by rememberSaveable { mutableStateOf(false) }
+            SwitchRow(
+                title = stringResource(R.string.car_video_audio),
+                subtitle = stringResource(R.string.car_video_audio_hint),
+                checked = audio.enabled,
+                onCheckedChange = {
+                    if (it && audio == VideoAudioPreference.UNCONFIRMED) confirmAudio = true
+                    else CarUiSettings.updateVideoAudio(it)
+                },
+            )
+            if (confirmAudio && audio == VideoAudioPreference.UNCONFIRMED) {
+                AlertDialog(
+                    onDismissRequest = { confirmAudio = false },
+                    title = { Text(stringResource(R.string.car_video_audio_disclaimer)) },
+                    text = { Text(stringResource(R.string.car_video_audio_terms)) },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            confirmAudio = false
+                            CarUiSettings.updateVideoAudio(true, agreed = true)
+                        }) { Text(stringResource(R.string.car_video_audio_agree)) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmAudio = false }) { Text(stringResource(R.string.phone_cancel)) }
+                    },
+                )
             }
         }
 

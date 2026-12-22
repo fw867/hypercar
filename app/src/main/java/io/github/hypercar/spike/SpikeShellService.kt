@@ -12,7 +12,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.os.UserHandle
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 import android.view.Display
 import android.view.InputDevice
 import android.view.InputEvent

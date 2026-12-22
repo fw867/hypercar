@@ -7,6 +7,34 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
+    @Test fun xiaomiCallsDefaultOnAndAreScopedToProviderAndProfile() {
+        val xiaomi = CarWithSourceProvider.Xiaomi
+        val oppo = CarWithSourceProvider.Oppo
+        assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", false, true, xiaomi))
+        val prefs = mapOf(CarLifeSourcePolicy.xiaomiCallKey("generic") to false)
+        fun calls(profile: String, provider: CarWithSourceProvider?, source: String = "carwith") =
+            CarLifeSourcePolicy.allowsCallAudio(source, true, true, provider,
+                prefs[CarLifeSourcePolicy.carPlusCallKey(profile)] ?: true,
+                prefs[CarLifeSourcePolicy.xiaomiCallKey(profile)] ?: true)
+        assertFalse(calls("generic", xiaomi))
+        assertTrue(calls("bmw_id85", xiaomi))
+        assertTrue(calls("generic", oppo))
+        assertTrue(calls("generic", null))
+        assertTrue(calls("generic", xiaomi, "system_carlife"))
+        assertFalse(calls("generic", xiaomi, "car_ui"))
+        assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", false, true, xiaomi, carPlusCalls = false))
+    }
+
+    @Test fun missingControlHintIsOncePerLiveEngineAndNeverEnablesMute() {
+        val hint = CallMuteHint()
+        assertFalse(hint.take(true, false) { false })
+        assertFalse(hint.take(false, false) { true })
+        assertFalse(hint.take(true, true) { true })
+        assertTrue(hint.take(true, false) { true })
+        assertFalse(hint.take(true, false) { true })
+        assertTrue(CallMuteHint().take(true, false) { true })
+    }
+
     @Test fun onlyGatewayTrackSkipsBypassThePhonePlayer() {
         for (source in listOf("carwith", "system_carlife", "car_ui", "other")) {
             for (usage in listOf(0xb5, 0xb6, 0xcd, 0xb0, 0xb1, 0xb3, 0xb4, 0xcf, 0xb0020, 0x100b5)) {

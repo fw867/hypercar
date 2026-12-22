@@ -15,7 +15,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.SystemClock
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import kotlinx.coroutines.CompletableDeferred
@@ -77,7 +77,7 @@ object BtProfiles {
     internal const val CALL_AUDIO_NAME = "通话(HFP)"
 
     /** 本次要处理的配置文件；保留通话链路时跳过 HFP。 */
-    private fun targetProfiles(keepCallAudio: Boolean): List<Int> =
+    internal fun targetProfiles(keepCallAudio: Boolean): List<Int> =
         if (keepCallAudio) profiles.filterNot { it == BluetoothProfile.HEADSET } else profiles
 
     /** profile id → 已获取的代理（进程内复用；代理本身无会话状态）。 */

@@ -103,6 +103,84 @@ class LinkDialBudgetTest {
         assertEquals(2, links.failed(next, 18500))
     }
 
+    @Test fun earlyInboundBeforeAclOrColdScanDoesNotArmAnotherDial() {
+        links.inbound(car, auto)
+        for (event in Event.entries) assertFalse(links.signal(car, auto, event, 1))
+        assertNull(links.nextCheck())
+        assertNull(links.ready(auto, 8001))
+        links.disconnect(car)
+        val next = connected(9000, auto.copy(generation = 2))
+        links.inbound(car, auto)
+        assertSame(next, links.ready(next.selection, 17000))
+    }
+
+    @Test fun inboundDuringLastLookupPreventsConnectAtEightSeconds() {
+        val link = connected()
+        assertFalse(links.beginDial(link, 41, 7999) { fail("early socket") })
+        assertSame(link, links.ready(auto, 8000))
+        // Inbound after ready(), e.g. during the final SDP/bond or diagnostic callback.
+        links.inbound(car, auto)
+        assertFalse(links.beginDial(link, 41, 8000) { fail("socket should not start") })
+        assertNull(links.failed(link, 8000))
+    }
+
+    @Test fun inboundInterruptsBlockedConnectAndRejectsLateSuccess() {
+        val link = connected()
+        var closed = 0
+        assertTrue(links.beginDial(link, 41, 8000) { closed++ })
+        assertFalse(links.beginDial(link, 42, 8000) { fail("duplicate dial") })
+        links.inbound(car, auto)
+        links.inbound(car, auto)
+        assertEquals(1, closed)
+        assertFalse(links.claimDial(link, 41))
+        assertNull(links.failed(link, 8100))
+        assertNull(links.ready(auto, 18000))
+    }
+
+    @Test fun admissionDetachesThePendingCloseBeforeNewInboundOrAclLoss() {
+        val link = connected()
+        assertTrue(links.beginDial(link, 41, 8000) { fail("admitted socket") })
+        assertFalse(links.claimDial(link, 40))
+        assertTrue(links.claimDial(link, 41))
+        links.retire()
+        links.disconnect(car)
+        assertFalse(links.claimDial(link, 41))
+    }
+
+    @Test fun oldCleanupAndRetryCannotCancelSameAddressAfterReconnect() {
+        val old = connected()
+        val close = mutableListOf<Long>()
+        assertTrue(links.beginDial(old, 41, 8000) { close.add(41) })
+        links.releaseDial(old, 41)
+        assertEquals(2, links.failed(old, 8010))
+        assertTrue(links.beginDial(old, 42, 18010) { close.add(42) })
+        links.disconnect(car)
+        assertEquals(listOf(42L), close)
+        val fresh = connected(18011)
+        assertNull(links.failed(old, 19000))
+        assertFalse(links.beginDial(old, 43, 26011) { fail("stale retry") })
+        assertNull(links.ready(auto, 26010))
+        assertTrue(links.beginDial(fresh, 44, 26011) { close.add(44) })
+        links.releaseDial(old, 42)
+        assertFalse(links.claimDial(old, 42))
+        assertTrue(links.claimDial(fresh, 44))
+        assertEquals(listOf(42L), close)
+    }
+
+    @Test fun aclReconnectDuringPreviousSessionExitIsNotLost() {
+        val old = connected()
+        assertTrue(links.beginDial(old, 1, 8000) { fail("old owner already admitted") })
+        assertTrue(links.claimDial(old, 1))
+        assertFalse(links.signal(car, auto, Event.CONNECTED, 8100, sessionActive = true))
+        links.disconnect(car)
+        assertTrue(links.signal(car, auto, Event.CONNECTED, 8200, sessionActive = true))
+        val next = checkNotNull(links.nextCheck())
+        links.releaseDial(old, 1)
+        assertTrue(links.confirm(next, auto))
+        assertNull(links.ready(auto, 16199))
+        assertSame(next, links.ready(auto, 16200))
+    }
+
     @Test fun inboundOrActivatedSessionWinsEvenWhenDialIsReady() {
         val pending = connected()
         assertSame(pending, links.ready(auto, 8000))

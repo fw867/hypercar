@@ -1818,27 +1818,30 @@ private fun ProjectionControlSwitches(source: String, connected: Boolean, shizuk
         )
     }
     val carPlus = source == "carwith" && provider == CarWithSourceProvider.Oppo
+    val xiaomi = source == "carwith" && provider == CarWithSourceProvider.Xiaomi
     val profile = remember(SettingsRevision.value) { HeadUnitProfiles.selection().profile?.id }
-    if (carPlus && profile == null) return
+    if ((carPlus || xiaomi) && profile == null) return
     var saved by remember(source, provider, profile) {
         mutableStateOf(when {
             self -> SettingsStore.selfCallAudio
             carPlus -> SettingsStore.carPlusCallAudio(checkNotNull(profile))
+            xiaomi -> SettingsStore.xiaomiCallAudio(checkNotNull(profile))
             source == "carwith" -> true
             else -> SettingsStore.systemCarLifeCallAudio
         })
     }
     val state = ShizukuSwitchState(saved, connected, shizukuReady)
-    if (source != "carwith" || carPlus) SwitchRow(
+    if (source != "carwith" || carPlus || xiaomi) SwitchRow(
         title = stringResource(when {
             self -> R.string.phone_hypercar_calls
             carPlus -> R.string.phone_carplus_calls
+            xiaomi -> R.string.phone_xiaomi_calls
             else -> R.string.phone_carlife_calls_experimental
         }),
         subtitle = stringResource(when {
             !shizukuReady -> R.string.phone_calls_require_shizuku
             self -> R.string.phone_hypercar_calls_hint
-            carPlus -> R.string.phone_carplus_calls_hint
+            carPlus || xiaomi -> R.string.phone_carplus_calls_hint
             else -> R.string.phone_carlife_calls_hint
         }),
         checked = state.checked,
@@ -1849,9 +1852,10 @@ private fun ProjectionControlSwitches(source: String, connected: Boolean, shizuk
                         source == SettingsStore.carSource)) return@launch
                 when {
                     self -> SettingsStore.selfCallAudio = it
-                    carPlus -> {
+                    carPlus || xiaomi -> {
                         if (profile == null || profile != HeadUnitProfiles.selection().profile?.id) return@launch
-                        SettingsStore.setCarPlusCallAudio(profile, it)
+                        if (xiaomi) SettingsStore.setXiaomiCallAudio(profile, it)
+                        else SettingsStore.setCarPlusCallAudio(profile, it)
                     }
                     else -> SettingsStore.systemCarLifeCallAudio = it
                 }

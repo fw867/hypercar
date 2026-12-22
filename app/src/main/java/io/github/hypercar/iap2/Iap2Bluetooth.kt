@@ -15,6 +15,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
 import io.github.hypercar.bluetooth.BtProfiles
+import io.github.hypercar.bluetooth.CarAclPolicy
 import io.github.hypercar.bluetooth.CarTargetPolicy
 import io.github.hypercar.bluetooth.LinkDialBudget
 import io.github.hypercar.bluetooth.isBmwBluetoothName
@@ -299,7 +300,7 @@ class Iap2Bluetooth internal constructor(
             else io.github.hypercar.bluetooth.CarTargetPolicy.acceptsIncoming(targetProvider(), peerAddress)
         val admittable = current && sessions.admitInbound(acceptedTicket) != null && acceptsTarget
         if (admittable && !(profileId == HeadUnitProfiles.BMW_ID6.id && tag == "BT-MARKER" && isSessionActive)) {
-            worker.links?.retire()
+            worker.links?.inbound(peerAddress, carSelection ?: outboundCarSelection())
             noteInboundAdmission(arrival)
         }
         if (current) onBluetoothStep(arrival, if (acceptsTarget) BluetoothStep.INBOUND else BluetoothStep.INBOUND_OTHER_TARGET)
@@ -738,7 +739,10 @@ class Iap2Bluetooth internal constructor(
             reject("duplicate-marker")
             return
         }
-        if (promoted) noteInboundAdmission(arrival.copy(uptime = SystemClock.uptimeMillis()))
+        if (promoted) {
+            worker.links?.inbound(peerAddress, outboundCarSelection())
+            noteInboundAdmission(arrival.copy(uptime = SystemClock.uptimeMillis()))
+        }
         cancelBmwProbe("inbound $tag")
         if (cafeReservations.pending != null || legacyReplacement != null) {
             reject("inbound-handoff-already-pending")
@@ -1158,15 +1162,17 @@ class Iap2Bluetooth internal constructor(
         val linkReceiver = if (linkDial) object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 @Suppress("DEPRECATION")
-                val peer = safeAddress(intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)) ?: return
+                val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+                val transport = intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_AUTO)
+                val type = runCatching { device.type }.getOrDefault(BluetoothDevice.DEVICE_TYPE_UNKNOWN)
+                if (!CarAclPolicy.isClassicCarLink(transport, type)) return
+                val peer = safeAddress(device) ?: return
                 when (intent.action) {
                     BluetoothDevice.ACTION_ACL_CONNECTED -> signalLink(worker, peer, LinkDialBudget.Event.CONNECTED)
                     BluetoothDevice.ACTION_ACL_DISCONNECTED -> synchronized(this@Iap2Bluetooth) {
                         if (acceptWorker !== worker) return
                         worker.links?.disconnect(peer)
-                        val pending = rfcomm.pending.get()
-                        if (pending != null && peer.equals(safeAddress(pending.socket.remoteDevice), true) &&
-                            rfcomm.pending.compareAndSet(pending, null)) cancelAdmittedSocket(pending)
+                        io.github.hypercar.bluetooth.CarProfileGuard.onCorsairDisconnected(peer)
                         worker.outboundRetry.offer(Unit)
                     }
                 }
@@ -1442,9 +1448,9 @@ class Iap2Bluetooth internal constructor(
     }
 
     @Synchronized private fun signalLink(worker: AcceptWorker, address: String, event: LinkDialBudget.Event) {
-        if (!running || acceptWorker !== worker || isSessionActive) return
+        if (!running || acceptWorker !== worker) return
         val selection = outboundCarSelection() ?: return
-        if (worker.links?.signal(address, selection, event, SystemClock.elapsedRealtime()) == true) {
+        if (worker.links?.signal(address, selection, event, SystemClock.elapsedRealtime(), isSessionActive) == true) {
             worker.outboundRetry.offer(Unit)
         }
     }
@@ -1474,9 +1480,13 @@ class Iap2Bluetooth internal constructor(
         while (active()) {
             val ticket = sessions.ticket()
             val selection = outboundCarSelection()
-            val busy = isSessionActive || sessionInFlight()
-            if (busy) links.retire()
-            if (busy || ticket == null || selection == null || sessions.outboundPausedForWifi || !canStartSession()) {
+            // A new ACL may already be waiting while the previous RFCOMM is closing.
+            // Its owner retired its own round at admission, not at exit.
+            val bluetoothBusy = isSessionActive
+            val wifiBusy = !bluetoothBusy && sessionInFlight()
+            if (wifiBusy) links.retire()
+            if (bluetoothBusy || wifiBusy || ticket == null || selection == null ||
+                sessions.outboundPausedForWifi || !canStartSession()) {
                 if (!worker.awaitOutboundRetry(2_000)) return
                 continue
             }
@@ -1518,10 +1528,14 @@ class Iap2Bluetooth internal constructor(
                 !sessions.prepareOutboundProfiles(ticket, ::current, { false }) { disconnectAudioBeforeDial(device, it) }) continue
             if (!current()) continue
             val socket = tryConnect(device, ticket, worker, link.selection, null, stamp,
-                stillCandidate = { isBonded(device) && current() }, onConnectFailed = {})
+                linkedDial = link, stillCandidate = { isBonded(device) && current() }, onConnectFailed = {})
             if (socket != null) {
-                runSession(socket, "BT-C", ticket, socketWorker = worker,
-                    outboundSelection = link.selection, outboundStamp = stamp, linkedDial = link)
+                try {
+                    runSession(socket, "BT-C", ticket, socketWorker = worker,
+                        outboundSelection = link.selection, outboundStamp = stamp, linkedDial = link)
+                } finally {
+                    links.releaseDial(link, socket.registration)
+                }
             } else if (current()) {
                 val left = links.failed(link, SystemClock.elapsedRealtime()) ?: continue
                 log(if (left == 0) "BT-C: Corsair 本轮主动拨号已用尽，等待下次蓝牙连接"
@@ -1675,6 +1689,7 @@ class Iap2Bluetooth internal constructor(
     @SuppressLint("MissingPermission")
     private fun tryConnect(device: BluetoothDevice, ticket: Long, worker: AcceptWorker,
                            selection: RfcommCarSelection, reconnect: T113Reconnect.Round?, stamp: RfcommStamp,
+                           linkedDial: LinkDialBudget.Link? = null,
                            stillCandidate: () -> Boolean, onConnectFailed: () -> Unit): RfcommTransport<BluetoothSocket>? {
         fun failed(stage: String, error: IOException, registration: Long? = null) {
             onBluetoothStep(stamp, if (stage == "create_socket") BluetoothStep.SOCKET_CREATE_FAILED else BluetoothStep.CONNECT_FAILED)
@@ -1688,7 +1703,8 @@ class Iap2Bluetooth internal constructor(
             noteOutboundFailure(device, ticket, stage, error)
         }
         fun current() = !Thread.currentThread().isInterrupted && running && acceptWorker === worker &&
-            selection.isCurrent(outboundCarSelection())
+            selection.isCurrent(outboundCarSelection()) &&
+            (linkedDial == null || worker.links?.current(linkedDial, selection) == true)
         fun mayDial() = current() && sessions.allowsOutbound(ticket) && !isSessionActive &&
             !knockBlockedBySession() && canStartSession()
         if (!mayDial()) return null
@@ -1720,6 +1736,14 @@ class Iap2Bluetooth internal constructor(
             if (!stillCandidate() || transport.localStopRequested || !mayDial() ||
                 reconnect?.dialCurrent(transport.registration) == false) return null
             onBluetoothStep(stamp, BluetoothStep.RFCOMM_CONNECT)
+            if (linkedDial != null) {
+                val links = worker.links ?: return null
+                if (!mayDial()) return null
+                val started = links.beginDial(linkedDial, transport.registration, SystemClock.elapsedRealtime()) {
+                    cancelAdmittedSocket(transport)
+                }
+                if (!started || transport.localStopRequested) return null
+            }
             socket.connect()
             // Keep the connected socket cancellable until runSession claims it.
             readyForAdmission = current() && sessions.allows(ticket) && !transport.localStopRequested &&
@@ -1734,6 +1758,7 @@ class Iap2Bluetooth internal constructor(
             null
         } finally {
             if (!readyForAdmission) {
+                if (linkedDial != null) worker.links?.releaseDial(linkedDial, transport.registration)
                 reconnect?.releaseDial(transport.registration)
                 rfcomm.forget(transport)
                 transport.endIo()
@@ -1817,6 +1842,8 @@ class Iap2Bluetooth internal constructor(
                 reconnect != null && !(if (inbound != null) reconnect.owns(transport.registration)
                     else reconnect.claimOutbound(transport.registration)) -> "t113-round-retired"
                 handoff != null && !handoff.claim(transport) -> "inbound-handoff-not-ready"
+                linkedDial != null && socketWorker?.links?.claimDial(linkedDial, transport.registration) != true ->
+                    "corsair-inbound-won"
                 else -> null
             }
             if (handoff != null) cafeReservations.finish(handoff)
@@ -1842,7 +1869,6 @@ class Iap2Bluetooth internal constructor(
             activeCaffAttempt = caffAttempt
             activePrimaryInbound = transport.takeIf { profileId == "bmw_id85" && tag == "BT-S" }
             rfcomm.admit(transport)
-            socketWorker?.links?.retire()
             sessionStarts.incrementAndGet()
             sessionEndpoints = workerEndpoints
             // Install before sampling the attempt. If publication already happened
@@ -2013,7 +2039,9 @@ class Iap2Bluetooth internal constructor(
             transport.finishWhenSocketClosed {
                 synchronized(this) {
                     rfcomm.forget(transport)
-                    sessionOwner.compareAndSet(transport, null)
+                    if (sessionOwner.compareAndSet(transport, null) && linkDial) {
+                        socketWorker?.outboundRetry?.offer(Unit)
+                    }
                     if (activePrimaryInbound === transport) activePrimaryInbound = null
                     if (activeCaffSocket === transport) activeCaffSocket = null
                     cafeReservations.exited(transport)

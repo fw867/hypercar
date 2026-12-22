@@ -43,23 +43,32 @@ internal object WifiApRetry {
         advertisedBssid: String? = null,
         preferFullScan: Boolean = false,
         deadlineMillis: Long? = null,
+        singleSubmission: Boolean = false,
         attempt: suspend (Target, Budget) -> T?): T? {
         val started = now()
         val deadline = minOf(started + normalWaitMs, deadlineMillis ?: Long.MAX_VALUE)
         suspend fun admitted(): Boolean {
-            if (!preferSuccessfulAp) return mayStartRequest()
+            if (!preferSuccessfulAp && deadlineMillis == null) return mayStartRequest()
             return withTimeoutOrNull(deadline - now()) { mayStartRequest() } == true && now() < deadline
         }
         val advertised = CarWifiApMemory.normalize(advertisedBssid)
         if (advertised != null) {
             if (!admitted()) return null
             // Search for the exact AP without imposing a potentially ambiguous channel number.
-            return attempt(Target(null, advertisedBssid = advertised), Budget(deadline - started, deadline))
+            return attempt(Target(null, advertisedBssid = advertised), Budget(deadline - now(), deadline))
         }
         // Only pin the AP on the first request if its scan agrees with the supplied channel.
         // An exact BSSID can otherwise go straight through Android's cached approval path.
         val confirmed = if (preferSuccessfulAp) matchingSuccessfulAp(successfulAp, declaredFrequency) else null
         val scanned = hint?.takeIf { declaredFrequency == null || it.frequency == declaredFrequency }
+        // With just one submission there is no fallback to take over an early
+        // hint timeout. Keep the request alive through the original deadline.
+        if (singleSubmission) {
+            if (!admitted()) return null
+            // fromMemory only breaks ties among APs present in a fresh scan.
+            val fresh = scanned?.takeIf { it.ageSeconds in 0.0..WifiApHint.MAX_SCAN_AGE_SECONDS }
+            return attempt(Target(fresh), Budget(deadline - now(), deadline))
+        }
         val first = if (preferSuccessfulAp && preferFullScan && confirmed == null && protocolFrequency != null)
             Target(null) else Target(scanned.takeIf { confirmed == null }, protocolFrequency, confirmed)
         val fallback = when {
@@ -100,7 +109,7 @@ internal object WifiApRetry {
             return (deadline - now()).coerceIn(0, normalWaitMs)
         }
         if (fallback != null) {
-            if (guardedFullScan && withTimeoutOrNull(500L) { associationInProgress() } != false) return null
+            if (guardedFullScan && withTimeoutOrNull((deadline - now()).coerceIn(0L, 500L)) { associationInProgress() } != false) return null
             val remaining = remainingForRetry(retryAllowed)
             if (remaining == 0L) return null
             attempt(fallback, Budget(remaining, deadline, guardedFullScan = guardedFullScan))?.let { return it }

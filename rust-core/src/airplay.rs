@@ -603,6 +603,10 @@ async fn negotiate_connection(
     let preferred_codec = if m2pro_endpoint { "h264" } else { &p.video_codec };
     emit_log(&format!("VIDEO-CODEC: preferred={preferred_codec} hevc_proposed={hevc_proposed} hevc_accepted={hevc_allowed}"));
     for line in audio_capability_lines(&info) { emit_log(&line); }
+    // Match the same session-scoped declarations as the actual call and recognition paths.
+    emit_log(&crate::call_audio::capability_summary(&auxiliary_info, p.enable_audio, p.call_audio_enabled));
+    emit_log(&format!("MIC-PROBE: role=speechRecognition type107={:?} shared100={:?} enabled={}",
+        crate::mic_probe::independent_format(&auxiliary_info), crate::mic_probe::shared_format(&auxiliary_info), p.microphone_probe.is_some()));
     let nbt_mode = p.nbt_audio_first && !desktop;
     if nbt_mode && !crate::nbt::matches(&info) {
         return Err("ID6 profile requires NBT Evo receiver identity; select the MGU/IDC23 profile for those platforms".into());
@@ -3472,7 +3476,7 @@ fn audio_capability_lines(info: &Value) -> Vec<String> {
         let input = f.get("audioInputFormats").and_then(Value::as_int);
         let bits = |v: Option<i64>| v.map(|n| format!("0x{n:x}")).unwrap_or_else(|| "unknown".into());
         let flag = |bit| output.map(|n| (n & bit != 0).to_string()).unwrap_or_else(|| "unknown".into());
-        lines.push(format!("AUDIO-CAPS: [{index}] type={:?} audioType={} output={} input={} PCM48={} AAC44={} AAC48={}",
+        lines.push(format!("AUDIO-CAPS: [{index}] type={:?} audioType={} output={} input={} mediaOutputFlags: PCM48={} AAC44={} AAC48={}",
             f.get("type").and_then(Value::as_int), f.get("audioType").and_then(Value::as_str).unwrap_or("unknown"),
             bits(output), bits(input), flag(1 << 15), flag(1 << 22), flag(1 << 23)));
     }

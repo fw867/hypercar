@@ -1,6 +1,6 @@
 package io.github.hypercar.yadea
 
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 import io.github.hypercar.core.RustCoreBridge
 import java.nio.ByteBuffer
 

@@ -441,6 +441,8 @@
     <string name="phone_hypercar_calls_hint">"使用车机扬声器和麦克风，需设备支持并授权 Shizuku。自绘界面可在 Android 17 及以上试用微信通话。下次连接生效。"</string>
     <string name="phone_carlife_calls_experimental">"CarLife+ 车机通话（实验）"</string>
     <string name="phone_carplus_calls">"Car+ 车机通话"</string>
+    <string name="phone_xiaomi_calls">小米 CarWith 车机通话</string>
+    <string name="phone_call_missing_control">若两端同时出声，请断开后在「画面与声音」开启「通话静音兼容模式」。</string>
     <string name="phone_call_mute_compat">"通话静音兼容模式"</string>
     <string name="phone_call_mute_compat_hint">"仅在手机和车机同时出声时开启。车机未提供控制端口且通话收发、进度正常时，暂时静音手机。无法确认车机实际出声，如听不到请关闭。仅对当前档案和画面来源生效，下次连接生效。"</string>
     <string name="phone_carplus_calls_hint">"仅控制当前车机档案的蜂窝通话桥接，不影响语音助手和地图。需启动并授权 Shizuku，下次连接生效。"</string>

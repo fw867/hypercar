@@ -15,6 +15,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ShellCallAudioTest {
+    @Test fun routeFailuresIdentifyStageWithoutLeakingPlatformMessages() {
+        val denied = java.lang.reflect.InvocationTargetException(SecurityException("private detail"))
+        assertEquals("query_pstn_interception_rate_16000_failed_permission_denied",
+            callRouteFailure("query_pstn_interception", 16000, denied))
+        assertEquals("create_downlink_rate_24000_failed_api_missing",
+            callRouteFailure("create downlink", 24000, NoSuchMethodException("private detail")))
+        assertEquals("create_uplink_rate_16000_failed_IllegalStateException",
+            callRouteFailure("create uplink", 16000, IllegalStateException("private detail")))
+    }
+
     private val approveMute = { true }
 
     private val firstCall = CallOutputRecoveryScope(4, 6_000, 31)

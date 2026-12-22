@@ -58,6 +58,8 @@ import io.github.hypercar.net.CarDefaultRoute
 import io.github.hypercar.net.CarDefaultRouteCheck
 import io.github.hypercar.net.CarWifiApMemory
 import io.github.hypercar.net.CarWifiFailure
+import io.github.hypercar.net.WifiBindRecovery
+import io.github.hypercar.net.WifiRequestAssociation
 import io.github.hypercar.net.CarWifiPolicy
 import io.github.hypercar.net.CarWifiRequestIdentity
 import io.github.hypercar.net.VerifiedWifiWait
@@ -148,12 +150,27 @@ object HyperCarRepo {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val audioScheduling = AudioScheduling()
-    private val mediaLog = MediaDiagnosticLog(eventClock = System::currentTimeMillis) { line, wallMs ->
-        writeLog(line, wallMs)
-        if (logRecording) audioScheduling.offer(line)
+    private lateinit var diskLogs: SessionLogFile
+    private val logWriter: SessionLogWriter = SessionLogWriter(
+        logcat = AsyncLogcat::write,
+        append = { lines, important, clearId -> diskLogs.appendBatch(lines, important, clearId) },
+        publish = { clearId, clear, lines ->
+            _snapshots.update { snapshot ->
+                if (clearId != logs.clearId) return@update snapshot
+                val base = if (clear) snapshot.clearLogsThrough(clearId) else snapshot
+                base.appendLogs(lines)
+            }
+        },
+    )
+    private val logs = AsyncLogQueue(batchDelayMs = 80, onFailure = AsyncLogcat::writerFailure, write = ::writeBatch)
+
+    private fun writeBatch(batch: List<AsyncLogQueue.Line>) {
+        batch.forEach { if (it.recorded && logRecording && it.epoch == logs.epoch) audioScheduling.offer(it.text, it.epoch) }
+        logWriter.write(batch)
     }
-    private val hfpLog = MediaDiagnosticLog(overflowLabel = "HFP-TIMELINE coverage=unknown", write = ::writeLog)
-    private val authenticationLog = MediaDiagnosticLog(overflowLabel = "AUTH-LOG", eventClock = System::currentTimeMillis, write = ::writeLog)
+    private val mediaLog = MediaDiagnosticLog(logs)
+    private val hfpLog = MediaDiagnosticLog(logs, AsyncLogQueue.Source.HFP)
+    private val authenticationLog = MediaDiagnosticLog(logs, AsyncLogQueue.Source.AUTH)
     private val hfpTimeline = io.github.hypercar.bluetooth.CarHfpTimeline(scope, hfpLog::offer, mediaLog::tryOffer)
     internal fun noteHfpIap2CallState(id: Long, state: String) = hfpTimeline.iap2CallState(id, state)
     @Volatile private var projectionAudioDiagnosticScope: io.github.hypercar.carui.CapturePcmDiagnosticWindow.Scope? = null
@@ -342,6 +359,8 @@ object HyperCarRepo {
                     }
                 }
                 RustCoreBridge.setListener(EngineEventListener(engineCallbacks, callbackOwner, object : RustCoreBridge.EventListener by rustListener {
+                    private val callHint = CallMuteHint()
+
                     override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {
                         if (assessmentSource == "system_carlife" && frames > 0 && fps > 0) {
                             carWithEntries.noteSystemVideo(attempt, SystemClock.elapsedRealtime())
@@ -364,6 +383,20 @@ object HyperCarRepo {
                     }
 
                     override fun onState(state: String, detail: String) {
+                        if (state == "call_missing_control") {
+                            val token = detail.substringBefore(' ').toLongOrNull() ?: return
+                            scope.launch(Dispatchers.Main) {
+                                val app = appContext() ?: return@launch
+                                if (!callHint.take(sessionCallAudioEnabled, sessionCallMuteCompat) {
+                                        sessionLive.get() && connectionAttemptId == attempt && sessionSockets === sockets &&
+                                            engineCallbacks.isCurrent(callbackOwner) && RustCoreBridge.nativeCallAudioArmed(token)
+                                    }) return@launch
+                                android.widget.Toast.makeText(app, io.github.hypercar.R.string.phone_call_missing_control,
+                                    android.widget.Toast.LENGTH_LONG).show()
+                                log("CALL-AUDIO: missing controlPort hint attempt=$attempt engine=$callbackOwner $detail")
+                            }
+                            return
+                        }
                         if (toyotaDiagnostics && sessionSockets === sockets && connectionAttemptId == attempt &&
                             state in setOf("connected", "failed", "ended", "error")) {
                             mediaLog.offer("TOYOTA-SESSION: attempt=$attempt engine=$callbackOwner " +
@@ -688,7 +721,7 @@ object HyperCarRepo {
     /** 车机此刻是否在范围内：蓝牙链路现在是通的，或手机正连着这台车机记住的 Wi-Fi。 */
     private fun carLinkPresent(context: Context, address: String): Boolean =
         liveCarAclConnected(context, address) == true ||
-            io.github.hypercar.bluetooth.BtProfiles.connectedNames(context, address).isNotEmpty() ||
+            io.github.hypercar.bluetooth.BtProfiles.connectedNames(context, address, classicOnly = true).isNotEmpty() ||
             address.equals(knownWifiReceiver(wifiSsidFromApi(context)), ignoreCase = true)
 
     internal fun onCarAclDisconnected(address: String, profileDrop: Boolean, observedAt: Long): Boolean =
@@ -845,7 +878,22 @@ object HyperCarRepo {
             if (initialized) return
             initialized = true
             val app = context.applicationContext
+            logs.setRecording(SettingsStore.debugLogEnabled)
+            MfiCertificateExports.current.recording = logRecording
+            _snapshots.update { it.copy(logRecording = logRecording) }
+            val summaries = MediaSummaryStore(java.io.File(app.filesDir, "hypercar-media-summaries.txt"))
+            mediaSummaryStore = summaries
+            diskLogs = SessionLogFile(app.filesDir, clearSummaries = summaries::clear)
             appCtx = app
+            installCrashHandler()
+            scope.launch {
+                // Restore history before publishing any new entries, off the startup thread.
+                runCatching { diskLogs.recoverCrash() }.onFailure { AsyncLogcat.e("HyperCar", "Crash recovery failed", it) }
+                runCatching { restoreDiskLogTail() }.onFailure { AsyncLogcat.w("HyperCar", "Log restore failed", it) }
+                runCatching { diskLogs.append(listOf("===== HyperCar 启动 =====")) }
+                    .onFailure { AsyncLogcat.w("HyperCar", "Log open failed", it) }
+                logs.run()
+            }
             scope.launch {
                 ShizukuTools.status.collect { state ->
                     refreshSystemState()
@@ -873,40 +921,25 @@ object HyperCarRepo {
                 }
             }
             observeBluetoothState(app)
-            val summaries = MediaSummaryStore(java.io.File(app.filesDir, "hypercar-media-summaries.txt"))
-            mediaSummaryStore = summaries
-            scope.launch { mediaLog.run() }
             scope.launch {
-                audioScheduling.run { line ->
-                    if (logRecording) audioScheduling.observe(line, System.nanoTime())?.let {
+                audioScheduling.run { line, epoch ->
+                    if (logRecording && epoch == logs.epoch) audioScheduling.observe(line, System.nanoTime())?.let {
                         val state = AudioScheduling.backgroundState(appContext())
-                        if (logRecording) mediaLog.offer("$it $state")
+                        logs.enqueue("$it $state", AsyncLogQueue.Source.MEDIA, expectedEpoch = epoch)
                     }
                 }
             }
-            scope.launch { hfpLog.run() }
-            scope.launch { authenticationLog.run() }
             scope.launch {
                 for (signal in mediaSummaryWrites) {
-                    runCatching { summaries.save(connectionDiagnostics.mediaSummaries()) }
-                        .onFailure { android.util.Log.w("HyperCar", "Media summary write failed", it) }
+                    runCatching { summaries.saveCurrent(connectionDiagnostics) }
+                        .onFailure { AsyncLogcat.w("HyperCar", "Media summary write failed", it) }
                 }
             }
-            // 恢复日志记录开关（诊断页切换过则沿用）
-            logRecording = SettingsStore.debugLogEnabled
-            MfiCertificateExports.current.recording = logRecording
-            _snapshots.update { it.copy(logRecording = logRecording) }
-            // 落盘日志 + 崩溃兜底：环形缓冲只在内存里，进程一死（原生崩溃 / 被 OOM 杀）
-            // 现场就全没了——2026-10-23 20:30 那次崩溃就是这么丢的。这里把日志逐行
-            // 追加到 filesDir/hypercar-session.log（每行 flush），重启后先把上一轮的尾部
-            // 带回环形缓冲（放在启动标记之前，顺序才读得懂），崩溃前现场仍可导出。
-            restoreDiskLogTail()
-            installCrashHandler()
-            appendDiskLog("===== HyperCar 启动 =====")
             // 环境自述：设备/系统/SDK/App 版本一次写进日志（导出时也会再写一份到文件头）。
             // 排查第一件事就是「哪台机、什么系统、哪个版本」，缺了它只能靠猜。
             log("ENV: ${DeviceInfo.fullSummary(app)}")
-            scope.launch { captureCrashArtifacts() }
+            val startupLogEpoch = logs.epoch
+            scope.launch { captureCrashArtifacts(startupLogEpoch) }
             // ACL 广播唤醒入口（receiver → handler）：优先经 FGS 拿前台豁免与持锁，
             // 服务起来后再触发真正会话（handler 幂等，service 二次进入走直连分支）
             AutoStart.handler = handler@{ ctx, device, connected, observedAt, serviceStart ->
@@ -1612,10 +1645,14 @@ object HyperCarRepo {
         sessionCarSource = SettingsStore.carSource
         val carWithProvider = if (sessionCarSource == "carwith") StartupRequirements.carWithSourceProvider(context) else null
         clearVideoAssessment()
-        sessionSelfCallAudio = CarLifeSourcePolicy.allowsSelfCallAudio(sessionCarSource, SettingsStore.selfCallAudio, ShizukuTools.isReady)
+        val callShellReady = ShizukuTools.isReady
+        val selfCalls = SettingsStore.selfCallAudio
+        val systemCalls = SettingsStore.systemCarLifeCallAudio
+        val carPlusCalls = SettingsStore.carPlusCallAudio(profile.id)
+        val xiaomiCalls = SettingsStore.xiaomiCallAudio(profile.id)
+        sessionSelfCallAudio = CarLifeSourcePolicy.allowsSelfCallAudio(sessionCarSource, selfCalls, callShellReady)
         sessionCallAudioEnabled = sessionSelfCallAudio ||
-            CarLifeSourcePolicy.allowsCallAudio(sessionCarSource, SettingsStore.systemCarLifeCallAudio,
-                ShizukuTools.isReady, carWithProvider, SettingsStore.carPlusCallAudio(profile.id))
+            CarLifeSourcePolicy.allowsCallAudio(sessionCarSource, systemCalls, callShellReady, carWithProvider, carPlusCalls, xiaomiCalls)
         sessionCallMuteCompat = sessionCallAudioEnabled && SettingsStore.callMuteCompat(
             CarLifeSourcePolicy.callMuteKey(profile.id, sessionCarSource, carWithProvider))
         hudSessionEnabled = true
@@ -1650,6 +1687,18 @@ object HyperCarRepo {
         pendingExtraWifiWake = latestExtraWifiWake
         val moving = discoveryHandoff?.takeIf { source == "manual-retry" && it.successor == null }
         aclEdge?.ticket?.assign(connectionAttemptId)
+        val callSwitch = when (sessionCarSource) {
+            "car_ui" -> selfCalls.toString()
+            "system_carlife" -> systemCalls.toString()
+            "carwith" -> when (carWithProvider) {
+                CarWithSourceProvider.Xiaomi -> xiaomiCalls.toString()
+                CarWithSourceProvider.Oppo -> carPlusCalls.toString()
+                null -> "auto"
+            }
+            else -> "n/a"
+        }
+        log("CALL-AUDIO: attempt=$connectionAttemptId source=$sessionCarSource provider=$carWithProvider " +
+            "switch=$callSwitch shizuku=$callShellReady sessionEnabled=$sessionCallAudioEnabled sdk=${android.os.Build.VERSION.SDK_INT}")
         if (sessionCarLifeMode) {
             val enabled = sessionInstrumentMapEnabled
             val ready = enabled && ShizukuTools.isReady
@@ -1680,7 +1729,7 @@ object HyperCarRepo {
         standbyEndpoint.get()?.takeIf { it.sourceIsCurrent }?.bluetoothHotspot?.let {
             announcedHotspot.compareAndSet(null, connectionAttemptId to it)
         }
-        log(connectionDiagnostics.report().last())
+        connectionDiagnostics.report().lastOrNull()?.let(::log)
         updateCarProfileGuard(context)
         val attempt = connectionAttemptId
         runCatching { context.startForegroundService(HyperCarService.sessionIntent(context, attempt)) }
@@ -3558,15 +3607,12 @@ object HyperCarRepo {
 
     fun clearLogs() {
         MfiCertificateExports.current.clear()
-        _snapshots.update { it.copy(recentLogs = emptyList()) }
-        // **清空后立刻补回环境自述**：否则用户点一下"清空"，后面的日志就再也没有
-        // 设备/系统/SDK/App 版本了（反馈出去的日志无法定位版本，2026-10-25 实测踩到）。
-        // 不走 log()：它在「记录已暂停」时会直接丢弃，而这一行恰恰是最该保留的。
+        connectionDiagnostics.clearLogHistory()
+        // Clear in FIFO order so outstanding writes cannot repopulate the UI.
         val ctx = appCtx ?: return
-        val stamp = logTimeFormat.get()?.format(java.util.Date()) ?: ""
-        val env = "$stamp  ENV: ${DeviceInfo.fullSummary(ctx)}"
-        appendDiskLog(env)
-        _snapshots.update { it.appendLogs(listOf(env)) }
+        logs.enqueue("ENV: ${DeviceInfo.fullSummary(ctx)}", AsyncLogQueue.Source.CLEAR)
+        // A stalled file writer must not leave the old text available for copying or feedback.
+        _snapshots.update { it.clearLogsThrough(logs.clearId) }
     }
 
     // ---------------------------------------------------------------- 连接主流程
@@ -6000,6 +6046,34 @@ object HyperCarRepo {
             return hotspot.canBindVerifiedNetwork(network, wifiNetworks(context),
                 CarWifiPolicy.visibleSsid(info?.ssid), observedNetwork, ownsLincolnHotspotRequest(network, endpoint))
         }
+        val bindDeadline = SystemClock.uptimeMillis() + WifiJoiner.SPECIFIER_WAIT_MS
+        var replacingExpired = false
+        // Serialize the two short waits with onLost cleanup. No delay on a successful bind.
+        suspend fun recoverBind(network: Network, failure: CarWifiFailure, deadline: Long,
+                                matching: Network?, token: WifiRequestAssociation.Delivery?,
+                                retry: () -> CarWifiFailure?): WifiBindRecovery.Result {
+            val request = wifiJoiner
+            val trace = "WIFI-BIND: attempt=$attempt handle=${network.networkHandle} phase=recheck " +
+                "owner_attempt=${token?.attempt} delivery=${token?.sequence} request_network=${request?.currentNetwork}"
+            val result = WifiBindRecovery.recover(failure, deadline, SystemClock::uptimeMillis,
+                current = {
+                    ensureCurrent()
+                    wifiJoiner === request && !credentialsSuperseded() &&
+                        request?.currentNetwork?.let { it != network } != true &&
+                        ctrlAdvertiser?.let(::invitationPending) != true
+                },
+                inspect = {
+                    WifiBindRecovery.inspect(cm, network, endpoint.ssid, request?.ownsLiveRequest(network) == true,
+                        { caps -> matchesCurrentAp(network, caps) && (!lincoln || verifiedLincolnNetwork(network, matching)) }
+                    ) { log("$trace $it") }
+                },
+                bind = {
+                    if (request?.deliveryOf(network) != token) CarWifiFailure.UNVERIFIED_NETWORK
+                    else retry().also { log("$trace retry=${it?.code ?: "ok"}") }
+                })
+            log("$trace result=$result remaining_ms=${(deadline - SystemClock.uptimeMillis()).coerceAtLeast(0)}")
+            return result
+        }
         if (endpoint.fromInvite) {
             if (invitation == null || endpoints == null) return null
             autoConnectChanges.lock()
@@ -6148,7 +6222,8 @@ object HyperCarRepo {
                     return null
                 }
                 log("$bindTrace phase=verify result=ok")
-                val bindFailure = try {
+                val delivery = liveRequest?.deliveryOf(reuse)
+                fun bindReuse(): CarWifiFailure? = try {
                     when {
                         cm.boundNetworkForProcess == reuse -> { log("$bindTrace phase=bind result=already_bound"); null }
                         cm.bindProcessToNetwork(reuse) -> { log("$bindTrace phase=bind result=ok"); null }
@@ -6158,26 +6233,46 @@ object HyperCarRepo {
                     log("$bindTrace phase=bind exception=${error.javaClass.simpleName}")
                     CarWifiFailure.BIND_EXCEPTION
                 }
+                val bindFailure = bindReuse()
                 if (bindFailure != null) {
                     log("$bindTrace phase=bind result=${bindFailure.code}")
-                    reportBindingFailure(bindFailure)
-                    pendingExtraWifiWake?.takeIf { it.wake.network == reuse }?.let(::releaseExtraWifiWake)
-                    return null
+                    val recovery = recoverBind(reuse, bindFailure, bindDeadline, matchingAssociation, delivery, ::bindReuse)
+                    replacingExpired = recovery == WifiBindRecovery.Result.EXPIRED && delivery != null &&
+                        !pairedManualBmw && !reuseOnly && !afterCachedJoin &&
+                        headUnitProfile.protocolProfileId != HeadUnitProfiles.BMW_ID85.id &&
+                        lockedRecoveryAttempt == null && canReplaceRequest && wifiJoiner === liveRequest &&
+                        !credentialsSuperseded() && endpoint.canRequestHotspot(requestHotspot()) &&
+                        ctrlAdvertiser?.let(::invitationPending) != true &&
+                        liveRequest.hotspotIdentity?.matchesRecoveryRequest(endpoint.ssid, endpoint.passphrase,
+                            endpoint.wifiSecurityType, endpoint.bluetoothHotspot?.bssid) == true &&
+                        SystemClock.uptimeMillis() < bindDeadline && liveRequest.releaseExpired(delivery)
+                    if (replacingExpired) {
+                        log("$bindTrace expired_request=true action=replace_once")
+                        protectedSameAssociation = false
+                        hotspotHandoff.clear(requireNotNull(liveRequest))
+                        wifiJoiner = null
+                    } else if (recovery != WifiBindRecovery.Result.BOUND) {
+                        reportBindingFailure(bindFailure)
+                        pendingExtraWifiWake?.takeIf { it.wake.network == reuse }?.let(::releaseExtraWifiWake)
+                        return null
+                    }
                 }
-                if (retryTarget != null && endpoint.bluetoothHotspot?.peer.equals(retryTarget.peer, true))
-                    wifiReceiverMac = retryTarget.peer
-                boundNetwork = reuse
-                commitExtraWifiWakeOnBind(context, attempt, reuse,
-                    endpoint.bluetoothHotspot?.peer ?: bmwInvitationPeer(attempt) ?: knownWifiReceiver(endpoint.ssid) ?: wifiReceiverMac,
-                    verifiedHandoff = true)
-                unverifiedInvitationNetwork = null
-                joinedNetwork = reuse
-                joinedSsid = endpoint.ssid?.takeIf { it.isNotBlank() } ?: joinedSsid
-                bindWifiRfcomm(attempt, reuse, endpoint)
-                watchSessionNetwork(context, reuse, endpoint.hotspotIdentity(),
-                    verifiedCredentialHotspot = endpoint.bluetoothHotspot?.takeIf { freshCredentials })
-                log("WIFI-REUSE: attempt=$attempt 已核实网络 #$reuse，复用现有车机 Wi-Fi，不重新入网")
-                return reuse
+                if (!replacingExpired) {
+                    if (retryTarget != null && endpoint.bluetoothHotspot?.peer.equals(retryTarget.peer, true))
+                        wifiReceiverMac = retryTarget.peer
+                    boundNetwork = reuse
+                    commitExtraWifiWakeOnBind(context, attempt, reuse,
+                        endpoint.bluetoothHotspot?.peer ?: bmwInvitationPeer(attempt) ?: knownWifiReceiver(endpoint.ssid) ?: wifiReceiverMac,
+                        verifiedHandoff = true)
+                    unverifiedInvitationNetwork = null
+                    joinedNetwork = reuse
+                    joinedSsid = endpoint.ssid?.takeIf { it.isNotBlank() } ?: joinedSsid
+                    bindWifiRfcomm(attempt, reuse, endpoint)
+                    watchSessionNetwork(context, reuse, endpoint.hotspotIdentity(),
+                        verifiedCredentialHotspot = endpoint.bluetoothHotspot?.takeIf { freshCredentials })
+                    log("WIFI-REUSE: attempt=$attempt 已核实网络 #$reuse，复用现有车机 Wi-Fi，不重新入网")
+                    return reuse
+                }
             }
             if (protectedSameAssociation) {
                 log("WIFI: 同热点网络属性暂未就绪，保留原请求，等待下一次核验")
@@ -6243,7 +6338,7 @@ object HyperCarRepo {
         var channelTrial: WifiChannelHistory.Trial? = null
         var recoveredScanPeer: String? = null
         var matchingAfterScan: Network? = null
-        var joinDeadline: Long? = null
+        var joinDeadline: Long? = bindDeadline.takeIf { replacingExpired }
         val network = if (!ssid.isNullOrBlank() && psk != null) {
             val hotspot = requestHotspot()?.takeIf { endpoint.canRequestHotspot(it) }
             val bmwPolicy = preferSuccessfulBmwAp()
@@ -6268,13 +6363,13 @@ object HyperCarRepo {
                 if (channelTrial?.fullScan == true) log("WIFI-JOIN: attempt=$attempt channel=$channel full_scan_preferred=1 reason=two_failed_joins")
             }
             val gate = CarHotspotReconnect.LiveJoinGate(replacingCredentials,
-                allowStation = hotspot != null && (!lincoln || hotspot.bssid != null))
+                allowStation = hotspot != null && (!lincoln || hotspot.bssid != null), singleSubmission = replacingExpired)
             push(link = LinkState.Negotiating("连接车机局域网，首次请确认系统提示"))
             log("WIFI: 加入热点 $ssid，方式=HyperCar 专用局域网（最多60s）；其它 App 保留系统互联网")
-            if (preferSuccessfulAp) joinDeadline = SystemClock.uptimeMillis() + WifiJoiner.SPECIFIER_WAIT_MS
+            if (preferSuccessfulAp && !replacingExpired) joinDeadline = SystemClock.uptimeMillis() + WifiJoiner.SPECIFIER_WAIT_MS
             when (val result = joiner.joinCarHotspotSilently(ssid, psk,
                 deadlineMillis = joinDeadline,
-                guardEverySubmission = true,
+                guardEverySubmission = true, singleSubmission = replacingExpired,
                 securityType = endpoint.wifiSecurityType, channel = endpoint.wifiChannel,
                 advertisedBssid = hotspot?.bssid,
                 rememberedBssid = SettingsStore.carHotspotBssid(
@@ -6396,9 +6491,21 @@ object HyperCarRepo {
                 if (invitationPendingAfterScan) reportWait(if (submittedBeforeInvitation) "ctrl_after_submit" else "ctrl_pending")
             }
             verificationFailure?.let(::reportBindingFailure)
-            if (effective == null || capabilities == null || verificationFailure != null ||
-                !joiner.bindProcess(effective, verifiedSystemHotspot = effective == matchingAfterScan,
-                    attempt = attempt, onFailure = ::reportBindingFailure)) {
+            suspend fun bindJoined(network: Network): Boolean {
+                fun bind(): CarWifiFailure? {
+                    var reason = CarWifiFailure.BIND_REFUSED
+                    if (joiner.bindProcess(network, verifiedSystemHotspot = network == matchingAfterScan,
+                            attempt = attempt, onFailure = { reason = it })) return null
+                    return reason
+                }
+                val delivery = joiner.deliveryOf(network)
+                val reason = bind() ?: return true
+                val result = recoverBind(network, reason, joinDeadline ?: bindDeadline, matchingAfterScan, delivery, ::bind)
+                if (result == WifiBindRecovery.Result.BOUND) return true
+                reportBindingFailure(reason)
+                return false
+            }
+            if (effective == null || capabilities == null || verificationFailure != null || !bindJoined(effective)) {
                 pendingExtraWifiWake?.takeIf { it.wake.network == effective }?.let(::releaseExtraWifiWake)
                 val association = joiner.release(keepConnected = apMatches && profileMatches)
                 if (association != null) {
@@ -9334,121 +9441,37 @@ object HyperCarRepo {
         }
     }
 
-    /**
-     * 环形日志 + 快照更新。任意线程可调。行前缀带 HH:mm:ss.SSS 时间戳（上车对表用）。
-     *
-     * **刷屏兜底**：同一行文本在 [LOG_RATE_WINDOW_MILLIS] 内超过 [LOG_RATE_MAX] 次就不再落盘
-     * （logcat 也一起省掉），等下一次有非重复行进来时补一条「已折叠 N 条」。事件回环的历史
-     * 故障就是 0.6s 灌了 300 行；有了限流，环形缓冲能把真正的上下文留下来。
-     */
+    /** Called from UI, Bluetooth, binder and native threads. Only enqueue here. */
     fun log(line: String) {
         when {
+            appCtx == null -> AsyncLogcat.i("HyperCar", line)
             MediaDiagnosticLog.queuesAuthenticationLine(line) -> authenticationLog.offer(line)
             MediaDiagnosticLog.queuesInputLine(line) -> mediaLog.offer(line)
-            else -> writeLog(line)
+            else -> logs.enqueue(line)
         }
     }
 
-    private fun writeLog(line: String, eventWallMs: Long? = null) {
-        val now = SystemClock.elapsedRealtime()
-        var folded = 0
-        var overBudget = false
-        synchronized(logRateLock) {
-            val state = logRates.getOrPut(line) { LogRate(now, 0) }
-            if (now - state.windowStart >= LOG_RATE_WINDOW_MILLIS) {
-                state.windowStart = now
-                state.count = 0
-            }
-            if (state.count >= LOG_RATE_MAX) {
-                suppressedLogs++
-                overBudget = true
-            } else {
-                state.count++
-                if (logRates.size > LOG_RATE_MAX_KEYS) logRates.clear() // 防长生日志键膨胀
-                folded = suppressedLogs
-                suppressedLogs = 0
-            }
-        }
-        if (overBudget) return
-        android.util.Log.i("HyperCar", line)
-        if (!logRecording) return // 记录开关关闭：丢弃（logcat 仍写，adb 可查）
-        val stamp = logTimeFormat.get()?.format(java.util.Date(eventWallMs ?: System.currentTimeMillis())) ?: ""
-        appendDiskLog("$stamp  $line")
-        _snapshots.update { s ->
-            val extra =
-                if (folded > 0) {
-                    listOf("$stamp  LOG: ⚠ 已折叠 $folded 条重复日志（同一行 ${LOG_RATE_WINDOW_MILLIS / 1000}s 内超过 $LOG_RATE_MAX 次）")
-                } else {
-                    emptyList()
-                }
-            s.appendLogs(extra + "$stamp  $line")
-        }
-    }
-
-    // ---------------------------------------------------------------- 落盘日志（崩溃后仍可查）
-
-    /**
-     * 磁盘日志写入器（懒打开）。只在 [diskLogLock] 内访问。
-     *
-     * 为什么要落盘：`recentLogs` 是纯内存环形缓冲，进程一死就清零；2026-10-23 20:30
-     * 的崩溃现场（连上 AirPlay 端口之后）就是这么丢的——用户「崩溃前快速点了导出」，
-     * 导出的也只是崩溃前的旧内容。落盘后重启会把上一轮的尾部带回环形缓冲。
-     */
-    private var diskLogWriter: java.io.BufferedWriter? = null
-    private val diskLogLock = Any()
-
-    /** 打开（必要时先把上一份转成 .1）内部日志文件；失败返回 null，不影响界面日志。 */
-    private fun diskLog(): java.io.BufferedWriter? {
-        synchronized(diskLogLock) {
-            diskLogWriter?.let { return it }
-            val dir = appCtx?.filesDir ?: return null
-            val writer = runCatching {
-                val file = java.io.File(dir, DISK_LOG_NAME)
-                if (file.length() > DISK_LOG_MAX_BYTES) {
-                    val old = java.io.File(dir, "$DISK_LOG_NAME.1")
-                    old.delete()
-                    file.renameTo(old)
-                }
-                java.io.FileOutputStream(file, true).bufferedWriter()
-            }.getOrNull() ?: return null
-            diskLogWriter = writer
-            return writer
-        }
-    }
-
-    /** 追加一行到磁盘日志并立即 flush：原生崩溃（SIGSEGV/SIGABRT）时最后几行也不会丢。 */
-    private fun appendDiskLog(line: String) {
-        val writer = diskLog() ?: return
-        synchronized(diskLogLock) {
-            runCatching {
-                writer.write(line)
-                writer.newLine()
-                writer.flush()
-            }
-        }
-    }
-
-    /** 把上一次运行（崩溃/被系统杀）的最后若干行带回环形缓冲，供崩溃后导出。 */
     private fun restoreDiskLogTail() {
-        val dir = appCtx?.filesDir ?: return
-        val file = java.io.File(dir, DISK_LOG_NAME)
-        if (!file.exists() || file.length() == 0L) return
-        val tail = runCatching { file.readLines().takeLast(DISK_LOG_TAIL_LINES) }.getOrDefault(emptyList())
+        val tail = diskLogs.history().takeLast(DISK_LOG_TAIL_LINES)
         if (tail.isEmpty()) return
         _snapshots.update { s ->
+            if (logs.clearId != 0L) return@update s
             val header = "===== 上次运行（进程重启/崩溃前）最后 ${tail.size} 行 ====="
             s.appendLogs(listOf(header) + tail)
         }
     }
 
-    /** Java 层未捕获异常写盘（原生崩溃靠 [appendDiskLog] 的逐行 flush 保命）。 */
     private fun installCrashHandler() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            // The process may die before the consumer runs. Never depend on its disk lock here.
             runCatching {
-                appendDiskLog("!!! CRASH（线程 ${thread.name}）：${error.javaClass.name}: ${error.message}")
-                error.stackTraceToString().lineSequence().take(80).forEach { appendDiskLog("    $it") }
+                kotlinx.coroutines.runBlocking { withTimeoutOrNull(300) { logs.flush() } }
             }
+            runCatching {
+                val snapshot = logs.crashSnapshot()
+                diskLogs.saveCrash(thread, error, snapshot.errors, snapshot.clearId)
+            }.onFailure { runCatching { diskLogs.saveCrash(thread, error, clearId = logs.clearId) } }
             if (previous != null) {
                 previous.uncaughtException(thread, error)
             } else {
@@ -9468,8 +9491,8 @@ object HyperCarRepo {
      * 600 行只覆盖半秒，崩溃那一瞬很容易被冲掉（2026-10-23 20:44 就是这样漏掉的）。
      * 改成按 tag 精确抓、窗口放大，并只留真正像崩溃的行。指纹文件去重。
      */
-    private suspend fun captureCrashArtifacts() {
-        if (!ShizukuTools.isReady) return
+    private suspend fun captureCrashArtifacts(epoch: Long) {
+        if (!ShizukuTools.isReady || !logRecording || epoch != logs.epoch) return
         val dump = runCatching {
             ShizukuTools.exec(
                 "logcat -d -s HyperCar-Core:V -t 600; " +
@@ -9501,29 +9524,15 @@ object HyperCarRepo {
         val fingerprint = lines.joinToString("\n").hashCode().toString()
         if (runCatching { marker.readText() }.getOrNull() == fingerprint) return
         runCatching { marker.writeText(fingerprint) }
-        log("CRASH: 上一次运行的崩溃线索（${lines.size} 行）")
-        lines.forEach { log("CRASH| $it") }
-    }
-
-    /** 单行日志的限流状态（仅 [logRateLock] 内访问）。 */
-    private class LogRate(var windowStart: Long, var count: Int)
-
-    private val logRateLock = Any()
-    private val logRates = HashMap<String, LogRate>()
-    private var suppressedLogs = 0
-
-    private val logTimeFormat = object : ThreadLocal<java.text.SimpleDateFormat>() {
-        override fun initialValue(): java.text.SimpleDateFormat =
-            java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
+        logs.enqueue("CRASH: 上一次运行的崩溃线索（${lines.size} 行）", expectedEpoch = epoch)
+        lines.forEach { logs.enqueue("CRASH| $it", expectedEpoch = epoch) }
     }
 
     /** 调试日志记录开关（持久化到 SettingsStore；关闭不丢既有内容）。 */
-    @Volatile
-    var logRecording: Boolean = true
-        private set
+    val logRecording: Boolean get() = logs.recording
 
     fun setLogRecording(enabled: Boolean) {
-        logRecording = enabled
+        logs.setRecording(enabled)
         MfiCertificateExports.current.recording = enabled
         SettingsStore.debugLogEnabled = enabled
         _snapshots.update { it.copy(logRecording = enabled) }
@@ -9538,46 +9547,46 @@ object HyperCarRepo {
     fun exportLogs() = exportLogs(emptyList())
 
     internal fun exportLogs(certificates: List<MfiCertificateExports.Sample>) {
+        val clearId = logs.clearId
+        val epoch = logs.epoch
+        val attachments = certificates.intersect(MfiCertificateExports.current.snapshot().toSet()).toList()
+        fun note(message: String) {
+            logs.enqueue(message, expectedEpoch = epoch, expectedClearId = clearId)
+        }
         scope.launch {
-            io.github.hypercar.spike.SpikeShell.flushCallAudioDiagnosticsForExport(::log)
-            RustCoreBridge.nativeFlushMediaDiagnosticsForExport()
-            authenticationLog.flush()
-            mediaLog.flush()
-            hfpLog.flush()
-            val logs = withContext(Dispatchers.IO) {
-                synchronized(diskLogLock) {
-                    val history = runCatching {
-                        diskLogWriter?.flush()
-                        val dir = appCtx?.filesDir ?: return@runCatching emptyList<String>()
-                        listOf("$DISK_LOG_NAME.1", DISK_LOG_NAME).flatMap { name ->
-                            val file = java.io.File(dir, name)
-                            if (file.exists()) file.readLines() else emptyList()
-                        }
-                    }.getOrElse {
-                        log("LOG: 读取保留历史失败 ${it.message}，回退当前环形日志")
-                        emptyList()
-                    }
-                    history.ifEmpty { _snapshots.value.recentLogs }
+            if (logRecording && epoch == logs.epoch) {
+                io.github.hypercar.spike.SpikeShell.flushCallAudioDiagnosticsForExport {
+                    logs.enqueue(it, expectedEpoch = epoch)
                 }
+                if (epoch == logs.epoch) RustCoreBridge.nativeFlushMediaDiagnosticsForExport()
             }
+            if (clearId != logs.clearId) return@launch
+            val history = logs.exportSnapshot(clearId) {
+                runCatching { diskLogs.export() }.getOrElse {
+                    note("LOG: 读取保留历史失败 ${it.message}，回退当前环形日志")
+                    diskLogs.fallback(_snapshots.value.recentLogs)
+                }.ifEmpty { _snapshots.value.recentLogs }
+            } ?: return@launch
             val (report, liveMedia) = connectionDiagnostics.exportSnapshot()
             val previousMedia = withContext(Dispatchers.IO) {
-                runCatching { mediaSummaryStore?.previous(liveMedia).orEmpty() }
+                runCatching { if (diskLogs.resetPending) emptyList() else mediaSummaryStore?.previous(liveMedia).orEmpty() }
                     .getOrElse {
-                        log("LOG: 读取已保存媒体摘要失败 ${it.message}")
+                        note("LOG: 读取已保存媒体摘要失败 ${it.message}")
                         emptyList()
                     }
             }
-            if (logs.isEmpty() && report.isEmpty() && previousMedia.isEmpty() && certificates.isEmpty()) {
-                log("LOG: 无日志可导出")
+            if (history.isEmpty() && report.isEmpty() && previousMedia.isEmpty() && attachments.isEmpty()) {
+                note("LOG: 无日志可导出")
                 return@launch
             }
-            val result = withContext(Dispatchers.IO) { writeDownloadsFile(logs, report, previousMedia, certificates) }
+            if (clearId != logs.clearId) return@launch
+            val result = writeDownloadsFile(history, report, previousMedia, attachments, clearId)
+            if (clearId != logs.clearId) return@launch
             result.onSuccess { path ->
-                _snapshots.update { it.copy(lastExportPath = path) }
-                log("LOG: ✓ 日志已导出 $path（${logs.size} 行）")
+                _snapshots.update { if (clearId == logs.clearId) it.copy(lastExportPath = path) else it }
+                note("LOG: ✓ 日志已导出 $path（${history.size} 行）")
             }.onFailure { e ->
-                log("LOG: 导出失败 - ${e.message}")
+                note("LOG: 导出失败 - ${e.message}")
             }
         }
     }
@@ -9607,7 +9616,7 @@ object HyperCarRepo {
 
     /** 写 `Download/HyperCar/hypercar-log-<时间戳>.txt`；Android 10+ 走 MediaStore 免权限。 */
     private fun writeDownloadsFile(logs: List<String>, report: List<String>, previousMedia: List<String>,
-                                   certificates: List<MfiCertificateExports.Sample>): Result<String> = runCatching {
+                                   certificates: List<MfiCertificateExports.Sample>, clearId: Long): Result<String> = runCatching {
         val ctx = requireNotNull(appCtx) { "Repo 未初始化" }
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
             .format(java.util.Date())
@@ -9621,39 +9630,31 @@ object HyperCarRepo {
             previousMedia = previousMedia,
             certificates = certificates,
         )
-        if (android.os.Build.VERSION.SDK_INT >= 29) {
-            val values = android.content.ContentValues().apply {
-                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
-                put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain")
-                put(
-                    android.provider.MediaStore.Downloads.RELATIVE_PATH,
-                    android.os.Environment.DIRECTORY_DOWNLOADS + "/HyperCar",
-                )
-                put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val resolver = ctx.contentResolver
-            val uri = requireNotNull(
-                resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values),
-            ) { "MediaStore 插入失败" }
-            resolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
-                ?: error("输出流打开失败")
-            values.clear()
-            values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-            "/storage/emulated/0/Download/HyperCar/$name"
-        } else {
-            // Android 9 及以下：需存储权限路径（manifest 未声明时此分支仅在旧设备出现）
-            val dir = java.io.File(
-                android.os.Environment.getExternalStoragePublicDirectory(
-                    android.os.Environment.DIRECTORY_DOWNLOADS,
-                ),
-                "HyperCar",
-            )
-            dir.mkdirs()
-            val file = java.io.File(dir, name)
-            file.writeText(text, Charsets.UTF_8)
-            file.absolutePath
+        check(clearId == this.logs.clearId) { "日志已清空" }
+        val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
+            put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain")
+            put(android.provider.MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/HyperCar")
+            put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
         }
+        val resolver = ctx.contentResolver
+        val uri = requireNotNull(resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)) {
+            "MediaStore 插入失败"
+        }
+        this.logs.publishExport(
+            clearId,
+            write = {
+                resolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                    ?: error("输出流打开失败")
+            },
+            publish = {
+                values.clear()
+                values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+                check(resolver.update(uri, values, null, null) > 0) { "发布导出文件失败" }
+            },
+            discard = { resolver.delete(uri, null, null) },
+        )
+        "/storage/emulated/0/Download/HyperCar/$name"
     }
 
     // ---------------------------------------------------------------- 常量
@@ -9709,19 +9710,6 @@ object HyperCarRepo {
 
     /** 重试轮里的单次连接超时（比首轮短，避免窗口被几轮超时吃光）。 */
     private const val AIRPLAY_CONNECT_RETRY_TIMEOUT_MILLIS = 1_200L
-
-    /** 单行日志限流：窗口内最多落盘次数。 */
-    private const val LOG_RATE_MAX = 4
-    private const val LOG_RATE_WINDOW_MILLIS = 10_000L
-
-    /** 限流表容量上限（超过就清空重建，避免长跑后无限增长）。 */
-    private const val LOG_RATE_MAX_KEYS = 256
-
-    /** 落盘日志文件名（filesDir 下，不需要任何存储权限）。 */
-    private const val DISK_LOG_NAME = "hypercar-session.log"
-
-    /** 落盘日志超过这个大小就转存成 `.1`（只留一份上一代）。 */
-    private const val DISK_LOG_MAX_BYTES = 1_500_000L
 
     private fun recordDisplaySize(width: Int, height: Int, maxFps: Int, key: String?) {
         val declaredMaxFps = maxFps.takeIf { it > 0 }

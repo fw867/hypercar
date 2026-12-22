@@ -5,7 +5,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 import java.net.HttpURLConnection
 import java.net.URL
 

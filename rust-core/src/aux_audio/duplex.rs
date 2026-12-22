@@ -115,6 +115,11 @@ impl<'a> Sender<'a> {
 
     pub(crate) fn new(grant: Grant<'a>, peer: SocketAddr, control_port: Option<u16>,
         key: [u8; 32], format: InputFormat) -> io::Result<Self> {
+        // An ELD decoder does not imply a same-stream ELD encoder. Leave the
+        // queued reply for release() rather than labeling PCM as AAC-ELD.
+        if format.is_eld() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "AAC-ELD recognition input only"));
+        }
         let rate = format.rate();
         let frames = rate / 50;
         let opus = matches!(format, InputFormat::Opus16 | InputFormat::Opus24)

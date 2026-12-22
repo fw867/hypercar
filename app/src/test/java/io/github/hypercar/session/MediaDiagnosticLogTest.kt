@@ -9,6 +9,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MediaDiagnosticLogTest {
+    private fun logQueue(
+        capacity: Int,
+        eventClock: () -> Long = System::currentTimeMillis,
+        write: suspend (String, Long?) -> Unit,
+    ) = AsyncLogQueue(diagnosticCapacity = capacity, clock = eventClock, onFailure = { throw it }) { batch ->
+        batch.forEach { write(it.text, it.eventWallMs) }
+    }
+
     @Test fun realtimeAndReconnectDiagnosticsUseTheBackgroundWriter() {
         for (line in listOf("AUDIO-PACING: RTSP#1 reason=retired", "AV-CLOCK: RTSP#1", "WIFI-RESUME: 恢复监听",
             "CAR-WIFI-RESUME: ctrl_submitted=true", "BMW-RESUME: stage=ctrl_publish_retry",
@@ -26,13 +34,14 @@ class MediaDiagnosticLogTest {
         val release = CompletableDeferred<Unit>()
         var now = 1000L
         val written = mutableListOf<Pair<String, Long?>>()
-        val log = MediaDiagnosticLog(capacity = 1, eventClock = { now }) { text, at ->
+        val sink = logQueue(capacity = 1, eventClock = { now }) { text, at ->
             entered.complete(Unit)
             release.await()
             written += text to at
         }
+        val log = MediaDiagnosticLog(sink)
         assertTrue(log.tryOffer(lines[0]))
-        backgroundScope.launch { log.run() }
+        backgroundScope.launch { sink.run() }
         entered.await()
         now = 2000L
         assertTrue(log.tryOffer(lines[1]))
@@ -40,7 +49,7 @@ class MediaDiagnosticLogTest {
         assertTrue(written.isEmpty())
         now = 9000L
         release.complete(Unit)
-        log.flush()
+        sink.flush()
         assertEquals(listOf(lines[0] to 1000L, lines[1] to 2000L), written.filter { it.first in lines })
     }
 
@@ -57,13 +66,14 @@ class MediaDiagnosticLogTest {
         val writerStarted = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val written = mutableListOf<Pair<String, Long?>>()
-        val queue = MediaDiagnosticLog(capacity = 2, eventClock = { clock }) { line, at ->
+        val sink = logQueue(capacity = 2, eventClock = { clock }) { line, at ->
             writerStarted.complete(Unit)
             release.await()
             written += line to at
         }
+        val queue = MediaDiagnosticLog(sink)
         assertTrue(queue.tryOffer(messages[0]))
-        backgroundScope.launch { queue.run() }
+        backgroundScope.launch { sink.run() }
         writerStarted.await()
         clock = 1_010L
         assertTrue(queue.tryOffer(messages[1]))
@@ -72,7 +82,7 @@ class MediaDiagnosticLogTest {
         assertTrue(written.isEmpty())
         clock = 2_000L
         release.complete(Unit)
-        queue.flush()
+        sink.flush()
         assertEquals(listOf(messages[0] to 1_000L, messages[1] to 1_010L, messages[3] to 1_004L),
             written.filter { it.first in messages })
     }
@@ -81,11 +91,12 @@ class MediaDiagnosticLogTest {
         val enteredWriter = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val lines = mutableListOf<String>()
-        val log = MediaDiagnosticLog(capacity = 2) { line, _ ->
+        val sink = logQueue(capacity = 2) { line, _ ->
             enteredWriter.complete(Unit)
             release.await()
             lines.add(line)
         }
+        val log = MediaDiagnosticLog(sink)
         val first = "PHONE-HID: first"
         val second = "HID-INPUT: second"
         val third = "PHONE-KEY: dropped source=system-carlife"
@@ -111,14 +122,14 @@ class MediaDiagnosticLogTest {
         assertTrue(MediaDiagnosticLog.queuesNativeLine("MAIN-FIRST-FRAME: trace=3 stage=tcp_written"))
         assertTrue(MediaDiagnosticLog.queuesNativeLine("CALL-STATE: RTSP#1 phase=phone_clear ack=accepted"))
         log.offer(first)
-        backgroundScope.launch { log.run() }
+        backgroundScope.launch { sink.run() }
         enteredWriter.await()
         log.offer(second)
         log.offer(third)
         log.offer("PHONE-HID: overflow")
         assertEquals(emptyList<String>(), lines)
         release.complete(Unit)
-        log.flush()
+        sink.flush()
         assertEquals(listOf(first, second, third), lines.filterNot { it.startsWith("VIDEO-LOG:") })
         assertEquals(1, lines.count { it == "VIDEO-LOG: 队列已满，丢弃 1 条诊断" })
     }
@@ -128,15 +139,16 @@ class MediaDiagnosticLogTest {
         val release = CompletableDeferred<Unit>()
         val written = mutableListOf<Pair<String, Long?>>()
         var wallTime = 1_000L
-        val queue = MediaDiagnosticLog(capacity = 1, overflowLabel = "AUTH-LOG", eventClock = { wallTime }) { line, at ->
+        val sink = logQueue(capacity = 1, eventClock = { wallTime }) { line, at ->
             writerStarted.complete(Unit)
             release.await()
             written += line to at
         }
+        val queue = MediaDiagnosticLog(sink, AsyncLogQueue.Source.AUTH)
         val first = "HS#4 +20ms attempt=7 MGU-AUTH: AA03 signature=verified"
         val second = "WIFI-IAP#2: AUTH AA02 write confirmed"
         assertTrue(queue.tryOffer(first))
-        backgroundScope.launch { queue.run() }
+        backgroundScope.launch { sink.run() }
         writerStarted.await()
         wallTime = 1_021L
         assertTrue(queue.tryOffer(second))
@@ -144,7 +156,7 @@ class MediaDiagnosticLogTest {
         assertTrue(written.isEmpty())
         wallTime = 2_000L
         release.complete(Unit)
-        queue.flush()
+        sink.flush()
         assertEquals(listOf(first to 1_000L, second to 1_021L), written.filterNot { it.first.startsWith("AUTH-LOG:") })
         assertEquals(1, written.count { it.first.startsWith("AUTH-LOG:") })
     }

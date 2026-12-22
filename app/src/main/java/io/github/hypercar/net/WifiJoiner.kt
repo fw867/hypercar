@@ -10,7 +10,7 @@ import android.net.wifi.WifiManager
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.SystemClock
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 import io.github.hypercar.shizuku.ShizukuTools
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -115,6 +115,7 @@ class WifiJoiner(
         credentialsCurrent: () -> Boolean = { true },
         submitRequest: (() -> Unit) -> Boolean = { request -> request(); true },
         guardEverySubmission: Boolean = false,
+        singleSubmission: Boolean = false,
         rememberedBssid: String? = null,
         securityType: Int? = null,
         channel: Int? = null,
@@ -251,7 +252,7 @@ class WifiJoiner(
                     } else joining
                 },
                 advertisedBssid = announcedAp, preferFullScan = preferFullScan,
-                deadlineMillis = deadlineMillis) { target, budget ->
+                deadlineMillis = deadlineMillis, singleSubmission = singleSubmission) { target, budget ->
                 var fullScanSubmitted = false
                 if (firstAttempt && preferFullScan && target.bssid == null && target.frequency == null)
                     diagnose("full_scan_first=1 reason=previous_channel_failure")
@@ -488,7 +489,7 @@ class WifiJoiner(
                     !submitRequest {
                         trace.log("request_submit_start")
                         val remaining = budget.deadlineMillis - SystemClock.uptimeMillis()
-                        if (preferSuccessfulAp && remaining <= 0) throw JoinDeadlineReached()
+                        if (remaining <= 0) throw JoinDeadlineReached()
                         val androidWait = remaining.coerceIn(1, timeoutMs)
                         submitting.set(true)
                         connectivityManager.requestNetwork(request, cb, androidWait.toInt())
@@ -522,7 +523,7 @@ class WifiJoiner(
             return association.current(cb, initialAttempt)
         }
         suspend fun awaitFailure() = trace.awaitFailureAfterUnavailable(
-            if (preferSuccessfulAp) callbackDeadline - SystemClock.uptimeMillis() else Long.MAX_VALUE)
+            budget.deadlineMillis - SystemClock.uptimeMillis())
         var hintExpired = false
         var hintSuperseded = false
         try {
@@ -773,6 +774,15 @@ class WifiJoiner(
      * 同一热点重复绑定走快路径：句柄未变时直接返回 true，不再重复 bind（避免无谓解绑/重绑抖动）。
      */
     fun ownsBinding(network: Network): Boolean = boundNetwork.get() == network
+
+    internal fun deliveryOf(network: Network) = association.deliveryOf(network)
+
+    // onAvailable uses bindLock too. Never retire a replacement, even with the same netId.
+    internal fun releaseExpired(token: WifiRequestAssociation.Delivery): Boolean = synchronized(bindLock) {
+        if (!association.unchangedSince(token)) return false
+        release(keepConnected = false)
+        true
+    }
 
     fun ownsLiveRequest(network: Network): Boolean = association.owns(network)
 

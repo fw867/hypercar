@@ -15,7 +15,7 @@ import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.SystemClock
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.yadea.YadeaPendingConnectCleanup.Cancellation
 import io.github.hypercar.yadea.YadeaPendingConnectCleanup.Group

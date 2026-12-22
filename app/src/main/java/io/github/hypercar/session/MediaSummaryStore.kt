@@ -7,9 +7,17 @@ import java.nio.file.StandardCopyOption
 
 /** A small, atomic journal independent of the diagnostic log recording switch. */
 internal class MediaSummaryStore(private val file: File) {
+    // Take the snapshot under the journal lock so a delayed save cannot undo a clear.
+    @Synchronized fun saveCurrent(diagnostics: ConnectionDiagnostics) = save(diagnostics.mediaSummaries())
+
+    @Synchronized fun clear() {
+        Files.deleteIfExists(file.toPath())
+    }
+
     @Synchronized fun save(rows: Map<String, String>) {
         if (rows.isEmpty()) return
         val updated = read()
+        if (rows.all { (key, value) -> updated[key] == value.take(MAX_SUMMARY_CHARS) }) return
         updated.putAll(rows)
         val retained = updated.entries.toList().takeLast(MAX_ROWS)
         val temp = File(file.parentFile, "${file.name}.tmp")

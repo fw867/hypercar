@@ -1,5 +1,6 @@
 package io.github.hypercar.yadea
 
+import io.github.hypercar.session.AsyncLogcat
 import android.app.Notification
 import android.os.Build
 import android.app.NotificationChannel
@@ -255,7 +256,7 @@ class YadeaProjectionService : Service() {
                 (y.coerceIn(0f, 1f) * height).toInt().coerceAtMost(height - 1))
             if (accepted && action != MotionEvent.ACTION_MOVE) {
                 video?.requestLatestFrame()
-                android.util.Log.i("YadeaTouch", "owner=$owner ${MotionEvent.actionToString(action)} queued")
+                AsyncLogcat.i("YadeaTouch", "owner=$owner ${MotionEvent.actionToString(action)} queued")
             }
             return accepted
         }
@@ -331,7 +332,7 @@ class YadeaProjectionService : Service() {
                     network = route.network
                     update { it.copy(link = LinkState.Negotiating("正在 Ping 仪表…")) }
                     manualPing = YadeaInstrumentNetwork.ping(route, address)
-                    android.util.Log.i("YadeaNetwork", "手动 IP Ping 结果 ${manualPing.name}")
+                    AsyncLogcat.i("YadeaNetwork", "手动 IP Ping 结果 ${manualPing.name}")
                     if (stopping.get()) return null
                     update { it.copy(link = LinkState.Negotiating("正在连接投屏端口 TCP ${YadeaInstrumentNetwork.CONTROL_PORT}…")) }
                 }
@@ -511,7 +512,7 @@ class YadeaProjectionService : Service() {
                     val pingHint = manualPing?.takeIf { !connected.get() }?.message.orEmpty()
                     outcome = "投屏中断：$pingHint$reason"
                     HyperCarRepo.log("YADEA: $outcome")
-                    android.util.Log.w("YadeaNetwork", outcome)
+                    AsyncLogcat.w("YadeaNetwork", outcome)
                 }
             } finally {
                 stopping.set(true)
