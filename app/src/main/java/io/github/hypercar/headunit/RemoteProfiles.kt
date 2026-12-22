@@ -1,4 +1,4 @@
-﻿package io.github.hypercar.headunit
+package io.github.hypercar.headunit
 
 import android.content.Context
 
@@ -242,7 +242,11 @@ object RemoteProfiles {
             replyPowerUpdates = o.optBoolean("replyPowerUpdates", defaults.replyPowerUpdates),
             dropProfilesBeforeIap2 =
                 o.optBoolean("dropProfilesBeforeIap2", defaults.dropProfilesBeforeIap2),
+            keepCallAudioProfile =
+                o.optBoolean("keepCallAudioProfile", defaults.keepCallAudioProfile),
             allowOutboundIap2 = o.optBoolean("allowOutboundIap2", defaults.allowOutboundIap2),
+            dialOnCarBluetoothLink =
+                o.optBoolean("dialOnCarBluetoothLink", defaults.dialOnCarBluetoothLink),
             abortWhenCarPlayWindowClosed =
                 o.optBoolean("abortWhenCarPlayWindowClosed", defaults.abortWhenCarPlayWindowClosed),
             preferMdnsAirplay = o.optBoolean("preferMdnsAirplay", defaults.preferMdnsAirplay),
@@ -333,7 +337,9 @@ object RemoteProfiles {
                     put("sendTransportIdentifier", p.sendTransportIdentifier)
                     put("replyPowerUpdates", p.replyPowerUpdates)
                     put("dropProfilesBeforeIap2", p.dropProfilesBeforeIap2)
+                    put("keepCallAudioProfile", p.keepCallAudioProfile)
                     put("allowOutboundIap2", p.allowOutboundIap2)
+                    put("dialOnCarBluetoothLink", p.dialOnCarBluetoothLink)
                     put("abortWhenCarPlayWindowClosed", p.abortWhenCarPlayWindowClosed)
                     put("preferMdnsAirplay", p.preferMdnsAirplay)
                     put("requireAirplayActivation", p.requireAirplayActivation)
