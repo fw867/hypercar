@@ -124,6 +124,17 @@ class RemoteProfilesTest {
         assertNull(parsed.touchDisplay)
     }
 
+    @Test fun keepCallAudioProfileIsParsedInheritedAndRoundTrips() {
+        val parsed = RemoteProfiles.parse("""[{"id":"lincoln_zephyr_inbound","dropProfilesBeforeIap2":true,
+            "keepCallAudioProfile":true}]""").single()
+        assertTrue(parsed.dropProfilesBeforeIap2)
+        assertTrue(parsed.keepCallAudioProfile)
+        // 没写的字段沿用同 id 内置档案；内置为 false 的档案保持 false。
+        val omitted = RemoteProfiles.parse("""[{"id":"bmw_id85"}]""").single()
+        assertFalse(omitted.keepCallAudioProfile)
+        assertTrue(RemoteProfiles.parse(RemoteProfiles.encode(listOf(parsed))).single().keepCallAudioProfile)
+    }
+
     @Test fun newProfileUsesBmwTemplateForOmittedPolicies() {
         val parsed = RemoteProfiles.parse("""[{"id":"new_car","label":"New car"}]""").single()
         assertEquals(HeadUnitProfiles.BMW_ID85.copy(id = "new_car", label = "New car", verified = false,
@@ -280,6 +291,16 @@ class RemoteProfilesTest {
         assertEquals(profiles, RemoteProfiles.merge(HeadUnitProfiles.builtin, parsed, schema))
     }
 
+    @Test fun corsairFlagsCannotEnableLinkedDialOrHfpExceptionsForOtherProfiles() {
+        for (id in listOf("bmw_id85", "bmw_id6", "bmw_id9", "lincoln_generic", "generic", "third_party")) {
+            val profile = RemoteProfiles.parse("""[{"id":"$id","allowOutboundIap2":false,
+                "keepCallAudioProfile":true,"dialOnCarBluetoothLink":true}]""").single()
+            assertFalse(id, profile.dialOnCarBluetoothLink)
+            assertFalse(id, profile.keepCallAudioProfile)
+            assertFalse(id, profile.copy(dialOnCarBluetoothLink = true).usesLinkedDial)
+        }
+    }
+
     @Test fun publishedConfigMatchesBuiltinConnectionPolicies() {
         val config = listOf(File("../profiles/headunits.json"), File("profiles/headunits.json"))
             .first { it.isFile }.readText()
@@ -304,6 +325,15 @@ class RemoteProfilesTest {
         assertEquals(10790, remote.getValue(HeadUnitProfiles.AUDI_HCP3_ID).minVersionCode)
         val old = HeadUnitProfiles.builtin.filterNot { it.id == HeadUnitProfiles.AUDI_HCP3_ID }
         val snapshot = RemoteProfiles.parseSnapshot(config)
+        val corsair = HeadUnitProfiles.LINCOLN_ZEPHYR_INBOUND_ID
+        val previous = HeadUnitProfiles.builtin.filterNot { it.id == corsair }
+        for (version in listOf(10801, 10809, 10810)) {
+            assertNull(RemoteProfiles.mergeCatalog(previous, snapshot, version).select(corsair).profile)
+        }
+        val enabled = RemoteProfiles.mergeCatalog(HeadUnitProfiles.builtin, snapshot, 10811).select(corsair)
+        assertTrue(enabled.remote)
+        assertTrue(enabled.profile!!.usesLinkedDial)
+        assertTrue(enabled.profile!!.keepCallAudioProfile)
         for (version in listOf(10788, 10789)) {
             val oldCatalog = RemoteProfiles.mergeCatalog(old, snapshot, version)
             assertNull(oldCatalog.select(HeadUnitProfiles.AUDI_HCP3_ID).profile)

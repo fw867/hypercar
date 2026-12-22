@@ -87,6 +87,15 @@ object CarTargetPolicy {
 
     internal const val SDP_MISS_MS = 10_000L
 
+    /**
+     * 一次「蓝牙连上」值不值得敲门：必须已配对，且要么是用户指定的目标，要么在 SDP 里
+     * 声明了 iAP2 配件服务。耳机/手表/平板会连上蓝牙但不会声明该服务，所以不会被拨号。
+     */
+    internal fun linkedDialCandidate(
+        explicitTarget: String?, peer: String?, bonded: Boolean, hasIap2: Boolean,
+    ): Boolean = bonded && !peer.isNullOrBlank() &&
+        if (explicitTarget.isNullOrBlank()) hasIap2 else explicitTarget.equals(peer, ignoreCase = true)
+
     /** Automatic ACL wake must also work for previously used or service-identified receivers. */
     fun acceptsAcl(explicitTarget: String?, peer: String, name: String?, knownCar: Boolean, hasIap2: Boolean,
                    deviceClass: Int? = null): Boolean {

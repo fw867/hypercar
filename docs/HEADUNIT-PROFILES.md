@@ -44,7 +44,7 @@ MGU BMW/generic/Audi 启用0x4300、EA及0x4E0E；大众/奔驰启用0x4300、0x
 
 | 字段组 | 内容 |
 |---|---|
-| iAP2 | validatesDeviceId、sendCarPlayAvailability、openEaSessions、sendTransportIdentifier、replyPowerUpdates、dropProfilesBeforeIap2、allowOutboundIap2、abortWhenCarPlayWindowClosed |
+| iAP2 | validatesDeviceId、sendCarPlayAvailability、openEaSessions、sendTransportIdentifier、replyPowerUpdates、dropProfilesBeforeIap2、keepCallAudioProfile、allowOutboundIap2、dialOnCarBluetoothLink、abortWhenCarPlayWindowClosed |
 | 激活/发现 | preferMdnsAirplay、requireAirplayActivation、allowProactiveWifiSession、advertiseOnCurrentWifi、requireFreshCtrlInvite、fallbackAirplayPorts |
 | 画面 | touchDisplay、useScreenResourceLifecycle、mbuxScreenBootstrap、id9ScreenBootstrap |
 | 说明 | id、label、model、notes、verified、pairingHint |
@@ -54,6 +54,8 @@ MGU BMW/generic/Audi 启用0x4300、EA及0x4E0E；大众/奔驰启用0x4300、0x
 例如，远程条目可添加 `"translations": {"en": {"label": "Ford SYNC", "vehicleModels": ["Mondeo"]}}`。按字段先选当前地区（如 `en-GB`），再选通用语言（`en`）；缺少译文时，随包提供的已知车型用语仍可离线翻译，自定义文字按原文显示。各语言的远程品牌、车型和别名均可搜索。档案 ID、配对记录和连接策略与显示语言无关。
 
 useScreenResourceLifecycle 默认false；有效值为档案值 OR 用户开关，不改用户偏好。奔驰为true时设置页显示档案已启用且不可在该行关闭。旧 keepIap2AliveOnly 已移除，不恢复旧行为。
+
+`keepCallAudioProfile` 默认 false，只在 `dropProfilesBeforeIap2` 生效时起作用：为 true 时拨号前只断开该车机的媒体/低功耗音频，保留通话（HFP）链路；通话与方向盘按键走系统原生蓝牙，CarPlay 只承载画面与媒体声音。`dialOnCarBluetoothLink` 默认 false，是被动档案（`allowOutboundIap2=false`）的「敲门」开关：车机蓝牙连上（或刚配对完成）时，手机先等 8 秒让车机自己连入，仍不连入才主动拨一次 iAP2；仅林肯冒险家档案启用该策略，每次连接最多尝试 3 次，失败后至少间隔 10 秒再试，期间不轮询其它已配对设备。启动时只在车机此刻在范围内（蓝牙链路已连，或手机正连着它的 Wi-Fi）才敲。车机会话已在途（CarPlay 已激活、Wi-Fi 链路或投屏已建立）时不敲；车机自己连入即让路。
 
 「设置 → 我的车机 → 车机档案」按品牌浏览，也可以搜索车型、车机系统和别名。多个车型可以共用一个档案 ID，按 `vehicleModels` 填写即可。同一汽车品牌的条目共用 `brandId` 和 `brandName`。其他分类使用 `category` 的 `motorcycle`、`general` 或 `receiver`。新条目缺少品牌信息时仍可搜索，也会列在「未分类」。
 
@@ -86,6 +88,8 @@ CarLetter 接收端的音频处理见[音频](AUDIO.md)。
 林肯通用以航海家延锋伟世通 SYNC4 为蓝本。参考 iPhone 抓包，蓝牙握手中收到顺序完整的 `0x1D01`、`0xAA06`、`0xAA01` 或 `0xAA03` 时，最多等待 100 ms 让下一条业务帧携带 ACK。对端协商的确认期限更短时按该期限补发裸 ACK。重复包和序号缺口仍立即确认，发出 `0xAA05` 后恢复普通 ACK。收到 `0x5703` 后发送含有线和无线两组的 `0x4300`。车机声明支持 `0x4E0E` 时，紧随其后报告蓝牙和有线标识，再等 `0x4301`。端口和 IP 采用本轮声明，端口缺失时尝试 7000。ACK 时序仍待实车对照。 [林肯航海家抓包与反馈](https://github.com/fw867/hypercar/issues/221)
 
 入网可复用系统已连的同名热点，或使用系统局域网请求取得的句柄。Shizuku 可补查系统隐藏的 SSID。没有 Shizuku 时，如果已授予精确位置且系统位置已开启，HyperCar 还会通过系统网络回调核对当前唯一 Wi-Fi 句柄与本轮蓝牙公布的 SSID。收到地址并确认本轮凭据仍有效后才绑定。 [Android 网络回调说明](https://developer.android.com/reference/android/net/ConnectivityManager.NetworkCallback#FLAG_INCLUDE_LOCATION_INFO)
+
+林肯 Corsair（SYNC+ / 德赛西威，`lincoln_zephyr_inbound`）握手仍按 `generic`。它保留蓝牙、打开 `keepCallAudioProfile` 与 `dialOnCarBluetoothLink`：车机蓝牙连上时只断媒体音频，接打电话与方向盘按键走系统原生蓝牙（无需 Shizuku）；手机先等 8 秒让车机自己连入，仍不连入才敲一次门（每次连上最多 3 次），会话已在途时不再敲。2026-12-15 实车连续三轮点火后自动连入；12-18 复测确认车机只在开机时自己发起 CarPlay，其余时候需在车机上点一次 Apple CarPlay。车机在 0x1D01 与 mDNS 里自报型号 `Lincoln Zephyr`，实车是 Corsair，档案 id 沿用车机自报型号。加多宝苏曦适配。
 
 ## 奔驰 MBUX
 

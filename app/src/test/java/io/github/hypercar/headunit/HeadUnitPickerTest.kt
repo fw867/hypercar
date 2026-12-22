@@ -39,7 +39,7 @@ class HeadUnitPickerTest {
         val motorcycle = groups.indexOfFirst { it.id == HeadUnitCategory.MOTORCYCLE.key }
         val order = listOf("brand:toyota", "brand:lincoln", "brand:honda", "brand:hyundai", "brand:cadillac", "brand:lantonda")
         assertEquals(order, groups.subList(motorcycle - order.size, motorcycle).map { it.id })
-        val lincoln = groups.single { it.id == "brand:lincoln" }.profiles.single()
+        val lincoln = groups.single { it.id == "brand:lincoln" }.profiles.single { it.id == "lincoln_generic" }
         assertEquals("lincoln_generic", lincoln.id)
         assertEquals(listOf(lincoln), HeadUnitPicker.search(profiles, "Lincoln Nautilus SYNC4"))
         assertEquals(listOf(lincoln), HeadUnitPicker.search(profiles, "林肯 航海家"))
