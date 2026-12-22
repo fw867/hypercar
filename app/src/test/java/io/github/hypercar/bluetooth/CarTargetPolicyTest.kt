@@ -154,6 +154,15 @@ class CarTargetPolicyTest {
         assertTrue(CarTargetPolicy.acceptsAcl(bmw, bmw.lowercase(), "BMW", false, false))
     }
 
+    @Test fun onlyABondedIap2PeerOrTheSelectedTargetIsWorthKnocking() {
+        assertTrue(CarTargetPolicy.linkedDialCandidate(null, diplay, bonded = true, hasIap2 = true))
+        assertFalse(CarTargetPolicy.linkedDialCandidate(null, headset, bonded = true, hasIap2 = false))
+        assertFalse(CarTargetPolicy.linkedDialCandidate(null, diplay, bonded = false, hasIap2 = true))
+        assertFalse(CarTargetPolicy.linkedDialCandidate(null, null, bonded = true, hasIap2 = true))
+        assertTrue(CarTargetPolicy.linkedDialCandidate(bmw, bmw.lowercase(), bonded = true, hasIap2 = false))
+        assertFalse(CarTargetPolicy.linkedDialCandidate(bmw, diplay, bonded = true, hasIap2 = true))
+    }
+
     @Test fun missingNameDoesNotHideASelectedKnownOrServiceIdentifiedCar() {
         assertTrue(CarTargetPolicy.acceptsAcl(bmw, bmw.lowercase(), null, false, false))
         assertTrue(CarTargetPolicy.acceptsAcl(null, diplay, null, true, false))
