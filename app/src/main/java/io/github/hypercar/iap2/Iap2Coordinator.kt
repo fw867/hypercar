@@ -182,12 +182,16 @@ class Iap2Coordinator(
     private val deviceMacProvider: suspend () -> String?,
     private val profile: io.github.hypercar.headunit.HeadUnitProfile,
     private val canStartSession: () -> Boolean,
+    /** 会话是否已在途（车机已应答）；出站敲门循环的第三道闸门，见 [Iap2Bluetooth]。 */
+    private val sessionInFlight: () -> Boolean = { false },
     private val log: (String) -> Unit,
     private val onInboundSession: (String?, RfcommStamp, RfcommStamp) -> Unit = { _, _, _ -> },
     private val captureRfcommStamp: (Long) -> RfcommStamp = { RfcommStamp(0L, it) },
     private val onBluetoothStep: (RfcommStamp, BluetoothStep) -> Unit = { _, _ -> },
     private val carSelectionProvider: (() -> RfcommCarSelection?)? = null,
     private val wifiCredentialHistory: () -> Iap2WifiCredentialHistory = { Iap2WifiCredentialHistory() },
+    /** 车机此刻是否在范围内（蓝牙链路已连上，或手机正连着它的 Wi-Fi）。 */
+    private val carPresent: (String) -> Boolean,
     private val onMfiResult: (Long, Boolean, () -> Boolean) -> Unit = { _, _, _ -> },
 ) {
 
@@ -297,6 +301,7 @@ class Iap2Coordinator(
                     bluetoothMacProvider = ::currentBluetoothMac,
                     profile = profile,
                     canStartSession = canStartSession,
+                    sessionInFlight = sessionInFlight,
                     log = log,
                     onEndpoint = { proposed -> endpointCallback?.invoke(proposed) == true },
                     onInboundSession = onInboundSession,
@@ -306,6 +311,7 @@ class Iap2Coordinator(
                     wifiCredentialHistory = wifiCredentialHistory,
                     onMfiResult = onMfiResult,
                     onSessionEnded = { reason -> log("IAP2: 会话结束（$reason），继续监听/出站等待重连") },
+                    carPresent = carPresent,
                 )
             bluetooth = bt
             bt.setSessionEnabled(allowSessions, "startTransport-new")
