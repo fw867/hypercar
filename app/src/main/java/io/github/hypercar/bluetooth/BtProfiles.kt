@@ -67,11 +67,18 @@ object BtProfiles {
 
     private fun profileName(profile: Int): String =
         when (profile) {
-            BluetoothProfile.HEADSET -> "通话(HFP)"
+            BluetoothProfile.HEADSET -> CALL_AUDIO_NAME
             BluetoothProfile.A2DP -> "音频(A2DP)"
             BluetoothProfile.LE_AUDIO -> "低功耗音频(LE)"
             else -> "profile#$profile"
         }
+
+    /** 通话配置文件（HFP）的显示名；保留通话链路时用它从日志里滤掉。 */
+    internal const val CALL_AUDIO_NAME = "通话(HFP)"
+
+    /** 本次要处理的配置文件；保留通话链路时跳过 HFP。 */
+    private fun targetProfiles(keepCallAudio: Boolean): List<Int> =
+        if (keepCallAudio) profiles.filterNot { it == BluetoothProfile.HEADSET } else profiles
 
     /** profile id → 已获取的代理（进程内复用；代理本身无会话状态）。 */
     private val proxies = HashMap<Int, BluetoothProfile>()
@@ -124,7 +131,7 @@ object BtProfiles {
         }
 
     /**
-     * 尽力断开该设备的全部配置文件连接。
+     * 尽力断开该设备的全部配置文件连接；[keepCallAudio] 为真时保留通话（HFP），只断媒体/低功耗音频。
      *
      * 真断开了东西时会先打一条「自己断开」归因标记（见 [markSelfDrop]）：紧接着的系统
      * `ACTION_ACL_DISCONNECTED` 广播是我们造成的，接收器不能当成下车去拆会话。
@@ -136,6 +143,7 @@ object BtProfiles {
         context: Context,
         device: BluetoothDevice,
         allowed: () -> Boolean = { true },
+        keepCallAudio: Boolean = false,
     ): List<String> {
         val address =
             try {
@@ -143,10 +151,11 @@ object BtProfiles {
             } catch (_: SecurityException) {
                 return emptyList()
             }
-        val before = connectedNames(context, address)
+        val targets = targetProfiles(keepCallAudio)
+        val before = connectedNames(context, address).filter { name -> targets.any { profileName(it) == name } }
         if (before.isEmpty() || Thread.currentThread().isInterrupted || !allowed()) return emptyList()
         var started = false
-        for (id in profiles) {
+        for (id in targets) {
             if (profileName(id) !in before) continue
             val service = proxy(context, id) ?: continue
             // Getting the proxy can block while an incoming RFCOMM session is admitted.
@@ -160,7 +169,7 @@ object BtProfiles {
         if (!started) return emptyList()
         // 只允许配置文件级操作，不能升级成 BluetoothDevice.disconnect()：
         // 整个设备的断开可能连带影响系统配对及同设备的其它连接。
-        if (allowed()) awaitDisconnected(context, address, 1_500L)
+        if (allowed()) awaitDisconnected(context, address, 1_500L, targets)
         return before
     }
 
@@ -200,10 +209,15 @@ object BtProfiles {
         context: Context,
         address: String,
         timeoutMillis: Long,
+        targets: List<Int> = profiles,
     ): Boolean {
+        val names = targets.map(::profileName)
+
+        fun done() = connectedNames(context, address).none { it in names }
+
         val deadline = SystemClock.uptimeMillis() + timeoutMillis
         while (SystemClock.uptimeMillis() < deadline) {
-            if (connectedNames(context, address).isEmpty()) return true
+            if (done()) return true
             try {
                 Thread.sleep(120)
             } catch (_: InterruptedException) {
@@ -211,7 +225,7 @@ object BtProfiles {
                 return false
             }
         }
-        return connectedNames(context, address).isEmpty()
+        return done()
     }
 
     private fun proxy(
