@@ -1,4 +1,4 @@
-﻿package io.github.hypercar.bluetooth
+package io.github.hypercar.bluetooth
 
 import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothDevice
@@ -59,6 +59,9 @@ object CarProfileGuard {
     private var logSink: ((String) -> Unit)? = null
     @Volatile private var preserveAudio: () -> Boolean = { false }
 
+    /** 只断媒体/低功耗音频，保留通话（HFP）：通话与方向盘按键交给系统原生蓝牙链路。 */
+    @Volatile private var keepCallAudio: Boolean = false
+
     /** 记住本轮车机地址（ACL 广播/目标设置里来）。 */
     fun noteCar(address: String?) {
         val next = address?.trim()?.takeIf { it.isNotEmpty() }
@@ -77,8 +80,14 @@ object CarProfileGuard {
     }
 
     /** 开始监听车机的 HFP/A2DP 连接事件（幂等）。 */
-    @Synchronized fun start(context: Context, log: (String) -> Unit, preserve: () -> Boolean = { false }) {
+    @Synchronized fun start(
+        context: Context,
+        log: (String) -> Unit,
+        preserve: () -> Boolean = { false },
+        keepCallAudio: Boolean = false,
+    ) {
         preserveAudio = preserve
+        this.keepCallAudio = keepCallAudio
         logSink = log
         if (receiver != null) return
         val app = context.applicationContext
@@ -101,6 +110,9 @@ object CarProfileGuard {
                 if (action != BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED &&
                     action != BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED) return
                 if (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) != BluetoothProfile.STATE_CONNECTED) return
+                // 保留通话链路时 HFP 连接不需要处理：没有媒体配置文件可断。
+                if (this@CarProfileGuard.keepCallAudio &&
+                    action == BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED) return
                 enforce(
                     context = app,
                     device = device,
@@ -124,12 +136,16 @@ object CarProfileGuard {
         }
         enabled = true
         receiver = r
-        log("BT-GUARD: 已开始拦截车机的 HFP/A2DP（${knownCar() ?: "车机未知，等 ACL 锁定"}）")
+        log(
+            if (keepCallAudio) "BT-GUARD: 已开始拦截车机的媒体音频（保留通话链路；${knownCar() ?: "车机未知，等 ACL 锁定"}）"
+            else "BT-GUARD: 已开始拦截车机的 HFP/A2DP（${knownCar() ?: "车机未知，等 ACL 锁定"}）",
+        )
     }
 
     @Synchronized fun stop() {
         enabled = false
         preserveAudio = { false }
+        keepCallAudio = false
         generation.incrementAndGet()
         mainHandler.removeCallbacksAndMessages(null)
         lastEnforceAt.clear()
@@ -174,17 +190,21 @@ object CarProfileGuard {
             fun allowed() = enabled && epoch == generation.get() &&
                 address.equals(knownCar(), ignoreCase = true) && !preserveAudio()
             if (!allowed()) return@execute
-            val before = BtProfiles.connectedNames(context, address)
+            val keepCall = keepCallAudio
+            fun withoutCallAudio(names: List<String>) =
+                if (keepCall) names.filterNot { it == BtProfiles.CALL_AUDIO_NAME } else names
+            val before = withoutCallAudio(BtProfiles.connectedNames(context, address))
             // 获取 profile 代理可能等待系统回调；期间停止/换车也要取消。
             if (!allowed()) return@execute
             // disconnect 只在确有音频 profile 时标记 self-drop，空操作不吞掉真正的下车事件。
-            val dropped = BtProfiles.disconnect(context, device, ::allowed)
+            val dropped = BtProfiles.disconnect(context, device, ::allowed, keepCallAudio = keepCall)
             if (!allowed()) return@execute
-            val left = BtProfiles.stillConnected(context, address)
+            val left = withoutCallAudio(BtProfiles.stillConnected(context, address))
             if (!allowed()) return@execute
             logSink?.invoke(
                 "BT-GUARD: $reason → 断开 ${dropped.ifEmpty { before }.joinToString("/").ifEmpty { "无" }}" +
-                    if (left.isEmpty()) "（已全部断开）" else "（仍有 ${left.joinToString("/")} 在线）",
+                    (if (left.isEmpty()) "（已全部断开）" else "（仍有 ${left.joinToString("/")} 在线）") +
+                    (if (keepCall) "（保留通话链路）" else ""),
             )
         }
         return true
