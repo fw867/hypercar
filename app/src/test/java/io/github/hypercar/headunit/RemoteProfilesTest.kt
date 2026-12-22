@@ -124,6 +124,17 @@ class RemoteProfilesTest {
         assertNull(parsed.touchDisplay)
     }
 
+    @Test fun keepCallAudioProfileIsParsedInheritedAndRoundTrips() {
+        val parsed = RemoteProfiles.parse("""[{"id":"lincoln_zephyr_inbound","dropProfilesBeforeIap2":true,
+            "keepCallAudioProfile":true}]""").single()
+        assertTrue(parsed.dropProfilesBeforeIap2)
+        assertTrue(parsed.keepCallAudioProfile)
+        // 没写的字段沿用同 id 内置档案；内置为 false 的档案保持 false。
+        val omitted = RemoteProfiles.parse("""[{"id":"bmw_id85"}]""").single()
+        assertFalse(omitted.keepCallAudioProfile)
+        assertTrue(RemoteProfiles.parse(RemoteProfiles.encode(listOf(parsed))).single().keepCallAudioProfile)
+    }
+
     @Test fun newProfileUsesBmwTemplateForOmittedPolicies() {
         val parsed = RemoteProfiles.parse("""[{"id":"new_car","label":"New car"}]""").single()
         assertEquals(HeadUnitProfiles.BMW_ID85.copy(id = "new_car", label = "New car", verified = false,
