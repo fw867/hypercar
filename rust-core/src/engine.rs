@@ -1986,6 +1986,7 @@ pub(crate) async fn video_pump(
     let mut applied_source_epoch = 0;
     // The existing 16ms tick also wakes an idle pump for M2PRO requestUI.
     let mut tick = tokio::time::interval(Duration::from_millis(16));
+    let mut missing_video = MissingVideoRecovery::new(5_000);
     loop {
         // Handle both timer-drain and input failures before another dequeue,
         // screen handoff or cached preview can reuse the old codec's geometry.
@@ -2375,6 +2376,14 @@ pub(crate) async fn video_pump(
                 None => return,
             }},
             _ = tick.tick() => {
+                if let Some(owner) = source_owner {
+                    let source_units = stats.lock().source_units;
+                    if missing_video.poll(crate::timing::monotonic_nanos() / 1_000_000,
+                        sender.is_some(), source_units) {
+                        emit_log(&format!("CARWITH-VIDEO: no source units for 5s after screen ready; requesting encoder reset owner={owner}"));
+                        crate::carwith_source::request_fresh_video(owner);
+                    }
+                }
                 if transcode && sender.is_some() {
                     converted.extend(converter.poll());
                 }
@@ -2401,6 +2410,46 @@ pub(crate) async fn video_pump(
     }
 }
 
+const MISSING_VIDEO_MAX_BACKOFF_MS: u64 = 30_000;
+
+struct MissingVideoRecovery {
+    retry_ms: u64,
+    next_retry_ms: u64,
+    since_ms: Option<u64>,
+    next_request_ms: u64,
+    source_units: u64,
+}
+
+impl MissingVideoRecovery {
+    fn new(retry_ms: u64) -> Self {
+        Self { retry_ms, next_retry_ms: retry_ms, since_ms: None, next_request_ms: 0, source_units: 0 }
+    }
+
+    fn poll(&mut self, now_ms: u64, active: bool, source_units: u64) -> bool {
+        if !active {
+            self.since_ms = None;
+            self.next_request_ms = 0;
+            self.next_retry_ms = self.retry_ms;
+            return false;
+        }
+        if source_units != self.source_units {
+            self.source_units = source_units;
+            self.since_ms = Some(now_ms);
+            self.next_request_ms = 0;
+            self.next_retry_ms = self.retry_ms;
+            return false;
+        }
+        let since = *self.since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) < self.retry_ms || now_ms < self.next_request_ms {
+            return false;
+        }
+        let delay = self.next_retry_ms.saturating_mul(2).min(MISSING_VIDEO_MAX_BACKOFF_MS);
+        self.next_request_ms = now_ms.saturating_add(delay);
+        self.next_retry_ms = delay;
+        true
+    }
+}
+
 struct VideoLogLease(Option<Arc<crate::carlife::DiagnosticPhase>>);
 impl VideoLogLease {
     fn set_streaming(&self, active: bool) {
@@ -2413,6 +2462,28 @@ impl Drop for VideoLogLease {
 
 #[cfg(test)]
 mod video_pump_tests {
+    #[test]
+    fn missing_video_recovery_waits_five_seconds_backs_off_and_resets_on_frames() {
+        let mut watchdog = MissingVideoRecovery::new(5_000);
+        assert!(!watchdog.poll(1_000, true, 0));
+        assert!(!watchdog.poll(5_999, true, 0));
+        assert!(watchdog.poll(6_000, true, 0));
+        assert!(!watchdog.poll(15_999, true, 0));
+        assert!(watchdog.poll(16_000, true, 0));
+        assert!(!watchdog.poll(35_999, true, 0));
+        assert!(watchdog.poll(36_000, true, 0));
+        assert!(!watchdog.poll(65_999, true, 0));
+        assert!(watchdog.poll(66_000, true, 0));
+        assert!(!watchdog.poll(95_999, true, 0));
+        assert!(watchdog.poll(96_000, true, 0));
+        assert!(!watchdog.poll(100_000, true, 1));
+        assert!(!watchdog.poll(104_999, true, 1));
+        assert!(watchdog.poll(105_000, true, 1));
+        assert!(!watchdog.poll(120_000, false, 0));
+        assert!(!watchdog.poll(121_000, true, 1));
+        assert!(watchdog.poll(126_000, true, 1));
+    }
+
     #[test]
     fn carwith_log_phase_quiets_on_pause_and_when_video_pump_exits() {
         let phase = Arc::new(crate::carlife::DiagnosticPhase::default());

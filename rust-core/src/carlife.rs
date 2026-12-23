@@ -773,7 +773,7 @@ impl CarLifeHub {
             let configured_microphone=config.microphone.clone();
             let mut config=config;
             let mut throttle=DialLogThrottle::new();
-            let mut startup_refusals = 0;
+            let mut first_refusal_at: Option<tokio::time::Instant> = None;
             let mut fallback_refusals = 0u8;
             let mut startup_reopen_requested = false;
             let mut first_round_pending = true;
@@ -790,6 +790,7 @@ impl CarLifeHub {
                 config.microphone=round_microphone(config.dialect, configured_microphone.as_ref());
                 // Own all seven sockets together. A failed/closed CMD invalidates the whole round.
                 let mut sockets=Vec::new();
+                let mut cmd_refused = false;
                 let mut listener_refused = false;
                 for (index, port) in ports.into_iter().enumerate() {
                     if (automatic || config.dialect.is_system_plain()) && index > 0 { break; }
@@ -799,6 +800,7 @@ impl CarLifeHub {
                     let Some(result) = stop.dial(&md_host, port).await else { return; };
                     match result {
                         Ok(socket) => {
+                            if sockets.is_empty() { first_refusal_at = None; }
                             if automatic { stop.end_listener_refusal(); }
                             sockets.push(socket);
                         }
@@ -809,6 +811,7 @@ impl CarLifeHub {
                                 refused_since = None;
                             }
                             if sockets.is_empty() && listener_refused {
+                                cmd_refused = true;
                                 selection.command_listener_unavailable();
                                 if confirm_manager && !stop.reopen_pending() && stop.can_reopen_source() {
                                     emit_log("CARLIFE-HS: system CMD refused again after 8s, check reconnect eligibility");
@@ -820,11 +823,11 @@ impl CarLifeHub {
                             if !stop.startup_reopen_spent() && !stop.reopen_pending() && !deferred_reopen.waiting() &&
                                 stop.can_reopen_source() && may_recover &&
                                 listener_refused {
-                                startup_refusals += 1;
-                                if startup_refusals == 8 {
-                                    startup_refusals = 0;
+                                let started = first_refusal_at.get_or_insert_with(tokio::time::Instant::now);
+                                if started.elapsed() >= STARTUP_REOPEN_WAIT {
+                                    first_refusal_at = None;
                                     if automatic {
-                                        emit_log("CARLIFE-HS: system CMD refused 8 times; request connection hint, keep dialing the system listener");
+                                        emit_log("CARLIFE-HS: system CMD refused 7s; request connection hint, keep dialing the system listener");
                                     }
                                     // The Android attempt gate submits at most one startup retry.
                                     // Keep checking until the AirPlay listener is available.
@@ -836,7 +839,7 @@ impl CarLifeHub {
                                     }
                                 }
                             } else {
-                                startup_refusals = 0;
+                                first_refusal_at = None;
                             }
                             if throttle.ready() {
                                 emit_log(&format!("CARWITH-HS: waiting for all seven channels; port={port} error={error}"));
@@ -861,14 +864,15 @@ impl CarLifeHub {
                         stop.send_reopen(reason, &reopen_source);
                         continue;
                     }
-                    let delay = if automatic && listener_refused {
+                    let base_delay = if automatic && listener_refused {
                         let since = refused_since.get_or_insert_with(tokio::time::Instant::now);
                         // Poll the local listener more promptly during cold start only.
-                        // Never shorten the protocol selector's explicit backoff.
+                        // Only the <=1s listener retry delay is shortened; explicit protocol backoff stays intact.
                         if honor_recovery && since.elapsed() < Duration::from_secs(30) {
                             selection.listener_retry_delay(Duration::from_millis(500))
                         } else { selection.reconnect_delay() }
                     } else { selection.reconnect_delay() };
+                    let delay = dial_retry_delay(cmd_refused, base_delay);
                     tokio::select! { biased; _=stop.cancelled()=>return, _=tokio::time::sleep(delay)=>{} }
                     continue;
                 }
@@ -876,7 +880,6 @@ impl CarLifeHub {
                 if let Some(since) = refused_since.take() {
                     emit_log(&format!("CARLIFE-HS: system CMD connected after {}ms waiting for listener; waiting for START and configured video", since.elapsed().as_millis()));
                 }
-                startup_refusals = 0;
                 fallback_refusals = 0;
                 // A CarWith listener can accept every socket and close before the Android entry finishes launching.
                 if !encrypted_source { first_round_pending = false; }
@@ -1344,6 +1347,17 @@ async fn clear_source_for_reopen(events: &mpsc::UnboundedSender<CarLifeEvent>, s
             cleared.notified().await;
             tokio::time::sleep(cooldown).await;
         } => true,
+    }
+}
+
+const CMD_REFUSED_POLL_DELAY: Duration = Duration::from_millis(250);
+const STARTUP_REOPEN_WAIT: Duration = Duration::from_secs(7);
+
+fn dial_retry_delay(cmd_refused: bool, selection_delay: Duration) -> Duration {
+    if cmd_refused && selection_delay <= Duration::from_secs(1) {
+        selection_delay.min(CMD_REFUSED_POLL_DELAY)
+    } else {
+        selection_delay
     }
 }
 
@@ -2396,6 +2410,13 @@ mod media_tts_downlink_tests {
             assert!(matches!(rx.recv().await, Some(CarLifeEvent::MediaTransportState { lane, active: false }) if lane == active));
         }
         assert!(matches!(rx.recv().await, Some(CarLifeEvent::ClientLeft { video: false })));
+    }
+
+    #[test]
+    fn cmd_refused_uses_fast_poll_without_overriding_protocol_backoff() {
+        assert_eq!(dial_retry_delay(true, Duration::from_secs(1)), Duration::from_millis(250));
+        assert_eq!(dial_retry_delay(false, Duration::from_secs(1)), Duration::from_secs(1));
+        assert_eq!(dial_retry_delay(true, Duration::from_secs(15)), Duration::from_secs(15));
     }
 
     #[test]
