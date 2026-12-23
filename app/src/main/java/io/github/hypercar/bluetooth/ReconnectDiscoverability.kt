@@ -326,6 +326,20 @@ internal object ReconnectDiscoverability {
         return automaticBmwPreparationKey(profileId, listening, connectionAllowed, successfulCars, bondedName)
     }
 
+    /** 已配对车机重连直接使用现有蓝牙链路，不再请求 30 秒可发现；首次配对仍走系统确认。 */
+    internal fun pairedReconnectWithoutDiscoverability(
+        targetMac: String?,
+        pairedCars: Set<String>,
+        bondedAddresses: Collection<String>,
+    ): Boolean {
+        fun normalized(value: String?): String? =
+            value?.trim()?.uppercase(java.util.Locale.ROOT)?.takeIf { bluetoothAddress.matches(it) }
+        val paired = pairedCars.mapNotNull { normalized(it.substringBefore('|')) }.toSet()
+        val bonded = bondedAddresses.mapNotNull(::normalized).toSet()
+        val target = normalized(targetMac)
+        return target != null && target in paired && target in bonded
+    }
+
     @Volatile private var activePolicy: ReconnectDiscoverabilityPolicy? = null
     /** 首扇窗已结束，或这轮不会再开窗。不在这里再武装第二扇。 */
     @Volatile private var firstWindowFinished = false
@@ -439,8 +453,15 @@ internal object ReconnectDiscoverability {
         onShellAclForegroundUnavailable: () -> Unit = {},
         onPreparedForegroundUnavailable: (stillEligible: () -> Boolean) -> Unit = {},
         bmwReconnectRecovery: Boolean = false,
+        pairedReconnect: Boolean = false,
         onRenewalFailed: (fromAcl: Boolean, windowStillCurrent: () -> Boolean) -> Unit = { _, _ -> },
     ) {
+        if (pairedReconnect) {
+            firstWindowFinished = true
+            activePolicy = null
+            log("BT-DISCOVERY: attempt=$attempt 已配对车机重连，跳过 30 秒可发现请求")
+            return
+        }
         val watchJob = currentCoroutineContext().job
         val policy = ReconnectDiscoverabilityPolicy(immediatePreparation, suppressManualWindow, bmwReconnectRecovery)
         val renewalBudget = DiscoverabilityRenewalBudget()

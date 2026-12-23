@@ -160,4 +160,20 @@ class CarProfileGuardTest {
             ),
         )
     }
+
+    @Test fun startupCandidateMatchesKnownCarOrPairedCarWithoutTouchingHeadsets() {
+        val audi = "54:64:DE:EC:4A:D8"
+        val airpods = "AA:BB:CC:DD:EE:99"
+        org.junit.Assert.assertEquals(
+            audi,
+            CarProfilePolicy.startupCandidate(audi.lowercase(), emptyList(), listOf(airpods, audi)),
+        )
+        org.junit.Assert.assertEquals(
+            audi,
+            CarProfilePolicy.startupCandidate(null, listOf(audi), listOf(airpods, audi)),
+        )
+        org.junit.Assert.assertNull(
+            CarProfilePolicy.startupCandidate(null, listOf(audi), listOf(airpods)),
+        )
+    }
 }

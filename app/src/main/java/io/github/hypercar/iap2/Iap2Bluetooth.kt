@@ -145,6 +145,7 @@ class Iap2Bluetooth internal constructor(
         private val admissionLogs = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(128),
             { task -> Thread(task, "iap2-admission-log").apply { isDaemon = true } }, ThreadPoolExecutor.DiscardPolicy())
         private const val RETRY_DELAY_MILLIS = 3_000L
+        private const val OUTBOUND_CONNECT_TIMEOUT_MILLIS = 8_000L
         private const val FAILURE_LOG_THROTTLE_MILLIS = 15_000L
         private const val PROFILE_LOG_THROTTLE_MILLIS = 15_000L
 
@@ -1729,12 +1730,19 @@ class Iap2Bluetooth internal constructor(
             rfcomm.pending.set(transport)
         }
         var readyForAdmission = false
+        val deadline = PendingDialTimeout()
+        val timeout = Runnable {
+            if (deadline.expire()) {
+                log("BT-C: ${safeName(device) ?: device.address} RFCOMM connect 超过 ${OUTBOUND_CONNECT_TIMEOUT_MILLIS / 1000}s，关闭本次连接后重试")
+            }
+        }
+        val scheduledTimeout = cafeHandoffTimer.schedule(timeout, OUTBOUND_CONNECT_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
         return try {
+            if (!deadline.attach { transport.cancelSocket() } || !stillCandidate() ||
+                transport.localStopRequested || !mayDial() || reconnect?.dialCurrent(transport.registration) == false) return null
             if (reconnect?.isRetry(transport.registration) == true) {
                 log("BT-PHASE1: T113 零收发延迟重试 1/1 attempt=${reconnect.attempt} registration=${transport.registration}")
             }
-            if (!stillCandidate() || transport.localStopRequested || !mayDial() ||
-                reconnect?.dialCurrent(transport.registration) == false) return null
             onBluetoothStep(stamp, BluetoothStep.RFCOMM_CONNECT)
             if (linkedDial != null) {
                 val links = worker.links ?: return null
@@ -1746,7 +1754,8 @@ class Iap2Bluetooth internal constructor(
             }
             socket.connect()
             // Keep the connected socket cancellable until runSession claims it.
-            readyForAdmission = current() && sessions.allows(ticket) && !transport.localStopRequested &&
+            readyForAdmission = deadline.complete() && current() &&
+                sessions.allows(ticket) && !transport.localStopRequested &&
                 reconnect?.dialCurrent(transport.registration) != false
             if (readyForAdmission) onBluetoothStep(stamp, BluetoothStep.RFCOMM_CONNECTED)
             transport.takeIf { readyForAdmission }
@@ -1757,6 +1766,7 @@ class Iap2Bluetooth internal constructor(
             }
             null
         } finally {
+            scheduledTimeout.cancel(false)
             if (!readyForAdmission) {
                 if (linkedDial != null) worker.links?.releaseDial(linkedDial, transport.registration)
                 reconnect?.releaseDial(transport.registration)

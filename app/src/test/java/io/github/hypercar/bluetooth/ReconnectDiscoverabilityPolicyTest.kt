@@ -173,6 +173,20 @@ class ReconnectDiscoverabilityPolicyTest {
         assertEquals(2, offers)
     }
 
+    @Test fun pairedReconnectSkipsDiscoverabilityWhileFirstPairingKeepsPrompt() {
+        val pairedCars = setOf("$bmw|BMW 53636|10")
+        assertTrue(ReconnectDiscoverability.pairedReconnectWithoutDiscoverability(
+            bmw, pairedCars, listOf(bmw.lowercase())))
+        assertFalse(ReconnectDiscoverability.pairedReconnectWithoutDiscoverability(
+            null, pairedCars, listOf(bmw)))
+        assertFalse(ReconnectDiscoverability.pairedReconnectWithoutDiscoverability(
+            second, pairedCars, listOf(bmw, second)))
+        assertFalse(ReconnectDiscoverability.pairedReconnectWithoutDiscoverability(
+            bmw, pairedCars, emptyList()))
+        assertFalse(ReconnectDiscoverability.pairedReconnectWithoutDiscoverability(
+            null, emptySet(), listOf(bmw)))
+    }
+
     @Test fun automaticUsesOnlyTheUniqueCurrentlyBondedSuccessfulBmw() {
         val bonded = mapOf(bmw to "BMW 53636", second to "BMW 12345", desktop to "ZS1-PC")
         val history = setOf("${bmw.lowercase()}|车机|10", "$desktop|BMW|20")

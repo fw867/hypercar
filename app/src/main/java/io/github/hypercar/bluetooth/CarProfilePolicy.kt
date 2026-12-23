@@ -87,4 +87,19 @@ object CarProfilePolicy {
         if (!target.equals(event, ignoreCase = true)) return false
         return nowMillis - lastEnforceAtMillis >= minIntervalMillis
     }
+
+    /** 启动拦截时从已连音频的设备中挑出目标车机或已配对过的车机，不误伤耳机/手表。 */
+    fun startupCandidate(
+        knownCar: String?,
+        pairedCarAddresses: Collection<String>,
+        connectedAddresses: Collection<String>,
+    ): String? {
+        val target = knownCar?.trim().orEmpty()
+        if (target.isNotEmpty()) {
+            return connectedAddresses.firstOrNull { it.equals(target, ignoreCase = true) }
+        }
+        return connectedAddresses.firstOrNull { connected ->
+            pairedCarAddresses.any { it.equals(connected, ignoreCase = true) }
+        }
+    }
 }

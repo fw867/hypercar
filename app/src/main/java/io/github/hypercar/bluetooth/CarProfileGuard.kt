@@ -86,7 +86,7 @@ object CarProfileGuard {
         lastEnforceAt.remove(address.uppercase())
     }
 
-    /** 开始监听车机的 HFP/A2DP 连接事件（幂等）。 */
+    /** 开始监听车机的 HFP/A2DP 连接事件（幂等），并立刻检查启动前已连上的车机音频配置。 */
     @Synchronized fun start(
         context: Context,
         log: (String) -> Unit,
@@ -100,8 +100,11 @@ object CarProfileGuard {
             this.keepCallAudio = keepCallAudio
         }
         logSink = log
-        if (receiver != null) return
         val app = context.applicationContext
+        if (receiver != null) {
+            sweepExistingConnections(app)
+            return
+        }
         appContext = app
         fun log(msg: String) = logSink?.invoke(msg)
         val r = object : BroadcastReceiver() {
@@ -148,9 +151,78 @@ object CarProfileGuard {
         enabled = true
         receiver = r
         log(
-            if (keepCallAudio) "BT-GUARD: 已开始拦截车机的媒体音频（保留通话链路；${knownCar() ?: "车机未知，等 ACL 锁定"}）"
-            else "BT-GUARD: 已开始拦截车机的 HFP/A2DP（${knownCar() ?: "车机未知，等 ACL 锁定"}）",
+            if (keepCallAudio) "BT-GUARD: 已开始拦截车机的媒体音频（保留通话链路；${knownCar() ?: "车机未知，等 ACL 或已配对车机锁定"}）"
+            else "BT-GUARD: 已开始拦截车机的 HFP/A2DP（${knownCar() ?: "车机未知，等 ACL 或已配对车机锁定"}）",
         )
+        sweepExistingConnections(app)
+    }
+
+    /**
+     * 启动时主动清扫一次：上车时手机往往早已自动连上 HFP/A2DP，之后再打开 App
+     * 不会收到新的 ACL/HFP CONNECTED 广播，必须在后台线程主动检查并断开。
+     */
+    private fun sweepExistingConnections(context: Context) {
+        val epoch = generation.get()
+        worker.execute {
+            if (!enabled || preserveAudio() || epoch != generation.get()) return@execute
+            val started = SystemClock.elapsedRealtime()
+            val adapter = runCatching {
+                context.getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter
+            }.getOrNull()
+            if (adapter == null) {
+                logSink?.invoke("BT-GUARD: 启动清扫跳过（adapter=null）")
+                return@execute
+            }
+            val bonded = try {
+                adapter.bondedDevices?.toList().orEmpty()
+            } catch (_: SecurityException) {
+                logSink?.invoke("BT-GUARD: 启动清扫跳过（缺少 BLUETOOTH_CONNECT 权限）")
+                return@execute
+            }
+            val currentKnown = knownCar()
+            val pairedCarAddresses = SettingsStore.pairedCars.map { it.substringBefore('|') }
+            val candidates = if (!currentKnown.isNullOrBlank()) {
+                bonded.filter { it.address.equals(currentKnown, ignoreCase = true) }
+            } else {
+                bonded.filter { dev -> pairedCarAddresses.any { it.equals(dev.address, ignoreCase = true) } }
+            }
+            if (candidates.isEmpty()) {
+                logSink?.invoke(
+                    "BT-GUARD: 启动清扫无候选目标 known=${currentKnown ?: "none"} " +
+                        "pairedCars=${pairedCarAddresses.size} bonded=${bonded.size}",
+                )
+                return@execute
+            }
+            val checked = candidates.map { dev ->
+                val profiles = BtProfiles.connectedNames(context, dev.address)
+                    .filterNot { keepCallAudio && it == BtProfiles.CALL_AUDIO_NAME }
+                dev to profiles
+            }
+            val elapsedMs = SystemClock.elapsedRealtime() - started
+            val summary = checked.joinToString("; ") { (dev, profiles) ->
+                "${dev.address}=[${profiles.joinToString("/").ifEmpty { "无" }}]"
+            }
+            val connectedDevices = checked.filter { (_, profiles) -> profiles.isNotEmpty() }.map { (dev, _) -> dev }
+            val matchedAddress = CarProfilePolicy.startupCandidate(
+                knownCar = currentKnown,
+                pairedCarAddresses = pairedCarAddresses,
+                connectedAddresses = connectedDevices.map { it.address },
+            )
+            if (matchedAddress == null) {
+                logSink?.invoke("BT-GUARD: 启动清扫未发现已连音频配置（耗时 ${elapsedMs}ms）：$summary")
+                return@execute
+            }
+            val matchedDevice = connectedDevices.firstOrNull { it.address.equals(matchedAddress, ignoreCase = true) }
+                ?: return@execute
+            if (!enabled || preserveAudio() || epoch != generation.get()) return@execute
+            if (knownCar().isNullOrBlank()) {
+                noteCar(matchedDevice.address)
+            }
+            val queued = enforce(context, matchedDevice, matchedDevice.address, "启动时已连接")
+            logSink?.invoke(
+                "BT-GUARD: 启动清扫命中 ${matchedDevice.address}（耗时 ${elapsedMs}ms，queued=$queued）：$summary",
+            )
+        }
     }
 
     @Synchronized fun stop() {

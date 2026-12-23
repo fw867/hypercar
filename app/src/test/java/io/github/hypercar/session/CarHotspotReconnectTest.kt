@@ -1444,4 +1444,23 @@ class CarHotspotReconnectTest {
         assertFalse(CarHotspotReconnect.canReplaceBinding(home, null, "AnotherCarNetwork", "Car"))
         assertTrue(CarHotspotReconnect.canReplaceBinding<Int>(null, null, null, "Car"))
     }
+
+    @Test
+    fun wakeUpUnblocksReceiveImmediately() = kotlinx.coroutines.runBlocking {
+        val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.passphrase != null })
+        val started = System.nanoTime()
+        val waiter = async { inbox.receive(5_000L) }
+        kotlinx.coroutines.delay(20L)
+        inbox.signalStateChanged()
+        assertNull(waiter.await())
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+        assertTrue("expected wakeUp to unblock receive well before 5s timeout, got ${elapsedMs}ms", elapsedMs < 1_000L)
+
+        // A wakeup emitted before receive() must also be preserved by the conflated channel.
+        inbox.signalStateChanged()
+        val bufferedStart = System.nanoTime()
+        assertNull(inbox.receive(5_000L))
+        val bufferedElapsedMs = (System.nanoTime() - bufferedStart) / 1_000_000L
+        assertTrue("expected buffered wakeUp to return immediately, got ${bufferedElapsedMs}ms", bufferedElapsedMs < 1_000L)
+    }
 }
