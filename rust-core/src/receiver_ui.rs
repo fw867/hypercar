@@ -98,6 +98,19 @@ fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.get("params").and_then(|params| params.get(key)).or_else(|| value.get(key))
 }
 
+// HCP3 advertises extended hexadecimal display identifiers. Keep the entire
+// wire value, including both extensions, for routing and SETUP.
+pub(crate) fn validate_screen_uuid(id: &str) -> Result<(), &'static str> {
+    if let Ok(uuid) = uuid::Uuid::parse_str(id) {
+        return if uuid.is_nil() { Err("uuid_nil") } else { Ok(()) };
+    }
+    if !matches!(id.len(), 58 | 60) || !id.bytes().enumerate().all(|(i,b)| {
+        if matches!(i, 16 | 25 | 30 | 35) { b == b'-' } else { b.is_ascii_hexdigit() }
+    }) { return Err("uuid_invalid"); }
+    if id.bytes().all(|b| matches!(b, b'0' | b'-')) { return Err("uuid_nil"); }
+    Ok(())
+}
+
 pub(crate) fn same_uuid(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || uuid::Uuid::parse_str(a).ok()
         .zip(uuid::Uuid::parse_str(b).ok()).is_some_and(|(a, b)| a == b)

@@ -227,10 +227,22 @@ impl Pipeline {
     pub fn effective_fps(&self) -> u32 {
         self.display_max_fps.unwrap_or(self.video_requested_fps).min(self.video_requested_fps)
     }
+    // Session milestones, never a liveness test: a still image may legitimately have zero FPS.
+    fn startup_stage(&self) -> &'static str {
+        if self.video_frames_written > 0 { "tcp_written" }
+        else if !self.record_accepted { "waiting_record" }
+        else if !self.resources_accepted { "waiting_resources" }
+        else if self.screen_owned == Some(false) { "waiting_screen_owner" }
+        else if !self.screen_setup_accepted { "waiting_setup110" }
+        else if !self.video_channel_ready { "waiting_tcp" }
+        else if self.video_source_units == 0 { "waiting_source" }
+        else { "waiting_first_write" }
+    }
     pub fn summary(&self) -> String {
+        let stage = self.startup_stage();
         let declared = self.display_max_fps.map_or_else(|| "undeclared".into(), |fps| fps.to_string());
         let actual = self.video_actual_fps.map_or_else(|| "pending".into(), |fps| format!("{fps:.1}"));
-        format!("PIPELINE#{}: control={} record={} resources={} screen_setup={} video_tcp_ready={} wifi_iap2={} screen_phone={:?} video={} source_units={} tcp_frames={} requested_fps={} declared_max_fps={declared} effective_fps={} actual_tcp_fps={actual} audio_ready={} audio_codec={} audio_kbps={} rtp_packets={} signal_packets={} requestUI={} rebuilds={} timing=[{}] tcp=[{}] activation_gaps=[{}] receiver_display=unknown receiver_audio=unknown",
+        format!("PIPELINE#{}: control={} record={} resources={} screen_setup={} video_tcp_ready={} wifi_iap2={} screen_phone={:?} video={} source_units={} tcp_frames={} startup={stage} requested_fps={} declared_max_fps={declared} effective_fps={} actual_tcp_fps={actual} audio_ready={} audio_codec={} audio_kbps={} rtp_packets={} signal_packets={} requestUI={} rebuilds={} timing=[{}] tcp=[{}] activation_gaps=[{}] receiver_display=unknown receiver_audio=unknown",
             self.generation,self.control_ready,self.record_accepted,self.resources_accepted,self.screen_setup_accepted,self.video_channel_ready,self.wifi_iap2,self.screen_owned,self.video_stream,
             self.video_source_units,self.video_frames_written,self.video_requested_fps,self.effective_fps(),self.audio_ready,self.audio_codec,self.audio_kbps,self.audio_packets_written,
             self.audio_signal_packets,self.ui_requests,self.screen_rebuilds,self.timing.summary(),
@@ -275,6 +287,26 @@ mod tests {
         assert_eq!(next.snapshot_sequence, 1);
         assert!(next.main_audio_stream_type.is_none());
     }
+    #[test] fn first_write_diagnostic_never_treats_idle_video_as_a_failed_start() {
+        let mut p = Pipeline::new();
+        p.record_accepted = true;
+        assert_eq!(p.startup_stage(), "waiting_resources");
+        p.resources_accepted = true;
+        p.screen_owned = Some(false);
+        assert_eq!(p.startup_stage(), "waiting_screen_owner");
+        p.screen_owned = Some(true);
+        assert_eq!(p.startup_stage(), "waiting_setup110");
+        p.screen_setup_accepted = true;
+        assert_eq!(p.startup_stage(), "waiting_tcp");
+        p.video_channel_ready = true;
+        assert_eq!(p.startup_stage(), "waiting_source");
+        p.video_source_units = 1;
+        assert_eq!(p.startup_stage(), "waiting_first_write");
+        p.video_frames_written = 1;
+        p.video_actual_fps = Some(0.0);
+        assert!(p.summary().contains("startup=tcp_written"));
+    }
+
     #[test] fn control_and_audio_do_not_prove_carplay_activation() {
         let mut p=Pipeline::new();p.control_ready=true;p.record_accepted=true;p.resources_accepted=true;p.audio_ready=true;
         assert!(p.activation_gaps().contains("wifi_iap2_unconfirmed"));

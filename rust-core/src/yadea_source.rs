@@ -42,10 +42,10 @@ async fn receive(
             }
             CarLifeEvent::SourceReset { .. } => { callback(&listener, "onSourceReset", "()V", &[]); }
             CarLifeEvent::ClientLeft { video: true } => { callback(&listener, "onVideoDisconnected", "()V", &[]); }
-            CarLifeEvent::AudioInit { tts, rate, channels } => {
+            CarLifeEvent::AudioInit { tts, rate, channels, .. } => {
                 callback(&listener, "onAudioFormat", "(ZII)V", &[jboolean::from(tts).into(), (rate as jint).into(), jint::from(channels).into()]);
             }
-            CarLifeEvent::AudioStop { tts } => {
+            CarLifeEvent::AudioStop { tts, .. } => {
                 callback(&listener, "onAudioStop", "(Z)V", &[jboolean::from(tts).into()]);
             }
             CarLifeEvent::AudioData { tts, rate, channels, data, received_at, .. } if received_at.elapsed().as_millis() < 500 => {

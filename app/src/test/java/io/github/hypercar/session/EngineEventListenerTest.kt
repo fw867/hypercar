@@ -70,12 +70,14 @@ class EngineEventListenerTest {
             override fun onLog(line: String) {}
             override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
             override fun onNightMode(night: Boolean) {}
-            override fun onCarLifeMedia(json: String) { updates.add(json) }
+            override fun onCarLifeMedia(json: String, artwork: ByteArray?) { updates.add(json) }
+            override fun onCarLifeStatus(status: Int) { updates.add("status=$status") }
         }
         val old = EngineEventListener(gate, gate.begin(), target)
         val current = EngineEventListener(gate, gate.begin(), target)
         current.onCarLifeMedia("current")
-        old.onCarLifeMedia("late")
+        old.onCarLifeMedia("late", byteArrayOf(1))
+        old.onCarLifeStatus(1)
         old.onCarLifeMedia("")
         gate.retire()
         current.onCarLifeMedia("retired")

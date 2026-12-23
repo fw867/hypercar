@@ -237,17 +237,13 @@ private fun Header(
                 borderColor = CoralError.copy(alpha = 0.5f),
                 horizontalPadding = 8.dp,
             )
-            // 一键反馈：预填 GitHub Issue（标题/环境/日志尾部）+ 完整日志进剪贴板。
-            // 不做"静默创建"：GitHub 写 Issue 需要 token，APK 里放 token 等于公开泄露；
-            // 预填 URL + 浏览器打开是零配置方案，用户点一下 Submit 就成。
-            // 注意 URL 预算只有 1.6k（实测 ~7.1k 就 500，见 GitHubFeedback.MAX_URL_CHARS）。
             val context = LocalContext.current
             CapsuleButton(
                 text = stringResource(R.string.phone_feedback),
                 onClick = {
                     // 先把文件也导出一份：Issue 里可以直接拖附件，比纯文本更好读
                     HyperCarRepo.exportLogs()
-                    val prepared = GitHubFeedback.prepare(context, logs)
+                    val prepared = GitHubFeedback.prepare(context, HyperCarRepo.snapshots.value.recentLogs)
                     clipboard.setText(AnnotatedString(prepared.clipboard))
                     val opened = GitHubFeedback.open(context, prepared.url)
                     onFeedback(

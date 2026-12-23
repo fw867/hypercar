@@ -1227,13 +1227,28 @@ class WifiIap2ProtocolTest {
         assertFalse(car.protocol.tryQueueStartupDetect { attempts++; false })
         assertEquals(1, attempts)
         assertTrue(car.protocol.tryQueueStartupDetect { true })
-        assertTrue(car.protocol.feed(Iap2LinkEngine.MARKER, car.time++).isEmpty())
+        assertArrayEquals(Iap2LinkEngine.MARKER, car.protocol.feed(Iap2LinkEngine.MARKER, car.time++))
         car.protocol.screenSetupAccepted()
         assertFalse(car.protocol.tryQueueStartupDetect { true })
         val reinvited = Car(profileId = "audi_mib3")
         assertFalse(reinvited.protocol.tryQueueStartupDetect { true })
         reinvited.protocol.screenSetupAccepted()
         assertTrue(reinvited.protocol.tryQueueStartupDetect { true })
+    }
+
+    @Test fun audiDetectSplitAcrossSetupReplacesTheStartupProbeAndDoesNotRestartSyn() {
+        val car = Car(profileId = "audi_mib3")
+        val marker = Iap2LinkEngine.MARKER
+        assertTrue(car.protocol.feed(marker.copyOf(3), car.time++).isEmpty())
+        car.protocol.screenSetupAccepted()
+        assertFalse(car.protocol.tryQueueStartupDetect { true })
+        assertArrayEquals(marker, car.protocol.feed(marker.copyOfRange(3, marker.size), car.time++))
+        assertFalse(car.protocol.tryQueueStartupDetect { true })
+        val sync = Iap2LinkEngine.SynchronizationPayload(5, 2048, 3000, 30, 700, 3,
+            listOf(Iap2LinkEngine.SessionDescriptor(car.controlSession, 0, 2)))
+        val response = car.feed(packet(0x80, car.sequence, 0, body = sync.encode())).single()
+        assertTrue(car.protocol.feed(marker, car.time++).isEmpty())
+        assertEquals(listOf(0x1d00), messages(car.feed(packet(0x40, car.sequence, response.seq))).map { it.messageId })
     }
 
     @Test fun audiMib3KeepsAnEarlySynSplitAcrossScreenSetupWithoutSendingDetect() {

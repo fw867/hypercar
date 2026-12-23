@@ -237,6 +237,9 @@ private fun CarHomeContent(
             if (fixedVideo && video != null) musicInfoForced = true
             projection.dismiss()
         }
+        if (next != null && activeApp?.packageName == next.packageName && projectionOwner?.isMusicPlayer == true) {
+            projectionOwner.preparePaneHandoff()
+        }
         selection = next?.let { MediaProjectionSelection(MediaProjectionLaunch(it), inMusicCard) }
     }
     fun closeMusicCard() {
@@ -646,7 +649,9 @@ private fun CarHomeContent(
                                 },
                                 onSelectApp = { app ->
                                     if (ownsMusicCard()) {
-                                        if (ShortVideoApps.isSupported(app.packageName)) openMediaApp(app, inMusicCard = true)
+                                        if (ShortVideoApps.isSupported(app.packageName) ||
+                                            cardProjection?.isMusicPlayer == true && MusicApps.isKnownPlayer(app.packageName)
+                                        ) openMediaApp(app, inMusicCard = true)
                                         else selectMusicSource(app)
                                     }
                                 })
@@ -1129,10 +1134,11 @@ private fun MusicCard(
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 // A fresh texture keeps an old-size buffer from flashing when the card is resized.
-                key(projection, constraints.maxWidth, constraints.maxHeight) {
+                val cardDensity = LocalDensity.current.density
+                key(projection, constraints.maxWidth, constraints.maxHeight, cardDensity) {
                     ProjectedMediaPanel(projection, Modifier.fillMaxSize(), interactive = !picker,
                         hideVideo = hideVideo, showClose = autoProjected && hideVideo,
-                        inMusicCard = true, onClose = onCloseProjection)
+                        musicCardDensity = cardDensity, onClose = onCloseProjection)
                 }
             }
         }
@@ -1651,7 +1657,7 @@ internal data class MediaProjectionSelection(val launch: MediaProjectionLaunch, 
 private class MediaProjectionTextureView(
     context: android.content.Context,
     projection: MediaCardProjection,
-    inMusicCard: Boolean,
+    musicCardDensity: Float?,
     onFrame: (android.graphics.SurfaceTexture?) -> Unit,
 ) : android.view.TextureView(context) {
     private val binding = projection.bindView()
@@ -1666,11 +1672,11 @@ private class MediaProjectionTextureView(
         }
         surfaceTextureListener = object : SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(texture: android.graphics.SurfaceTexture, width: Int, height: Int) {
-                if (binding.attach(texture) && projection.show(texture, width, height, inMusicCard)) onFrame(null)
+                if (binding.attach(texture) && projection.show(texture, width, height, musicCardDensity)) onFrame(null)
             }
 
             override fun onSurfaceTextureSizeChanged(texture: android.graphics.SurfaceTexture, width: Int, height: Int) {
-                if (binding.owns(texture) && projection.show(texture, width, height, inMusicCard)) onFrame(null)
+                if (binding.owns(texture) && projection.show(texture, width, height, musicCardDensity)) onFrame(null)
             }
 
             override fun onSurfaceTextureDestroyed(texture: android.graphics.SurfaceTexture): Boolean {
@@ -1702,13 +1708,15 @@ private fun ProjectedMediaPanel(
     interactive: Boolean = true,
     showClose: Boolean = true,
     hideVideo: Boolean = false,
-    inMusicCard: Boolean = false,
+    musicCardDensity: Float? = null,
     onClose: () -> Unit,
 ) {
+    val inMusicCard = musicCardDensity != null
     val error by projection.error.collectAsStateWithLifecycle()
     val viewport by projection.windowViewport.collectAsStateWithLifecycle()
     var updatedTexture by remember { mutableStateOf<android.graphics.SurfaceTexture?>(null) }
-    val readyWindow = if (inMusicCard) projection.readyViewport(updatedTexture, viewport) else viewport
+    val waitForFrame = inMusicCard || projection.isMusicPlayer
+    val readyWindow = if (waitForFrame) projection.readyViewport(updatedTexture, viewport) else viewport
     val settlingWindow = (inMusicCard || projection.stabilizeExpandedWindow) && readyWindow == null
     val allowInput = interactive && !hideVideo
     DisposableEffect(projection, readyWindow, allowInput, error) {
@@ -1719,12 +1727,12 @@ private fun ProjectedMediaPanel(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { context ->
-                MediaProjectionTextureView(context, projection, inMusicCard) { texture ->
-                    if (inMusicCard) updatedTexture = texture
+                MediaProjectionTextureView(context, projection, musicCardDensity) { texture ->
+                    if (waitForFrame) updatedTexture = texture
                 }
             },
             update = {
-                val interactiveNow = allowInput && (!inMusicCard || readyWindow != null)
+                val interactiveNow = allowInput && (!waitForFrame || readyWindow != null)
                 if (it.isEnabled && !interactiveNow) projection.cancelTouch()
                 it.isEnabled = interactiveNow
                 val window = readyWindow

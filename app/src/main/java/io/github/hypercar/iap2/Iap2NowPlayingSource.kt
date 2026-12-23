@@ -24,42 +24,83 @@ internal object Iap2NowPlayingSource {
         Thread(task, "iap2-artwork").apply { isDaemon = true }
     } }
 
-    internal fun liveTrack() = artworkKey(MusicBridge.state.value) ?: Iap2NowPlayingTrack("", null, "", "", "")
+    // Read the live session under the same monitor as JNI publication. A stale reader
+    // cannot observe the old session, stall, and clear a newer fallback.
+    private fun sessionState() = synchronized(carLife) {
+        MusicBridge.state.value.also { if (it.available) carLife.clearFallback() }
+    }
 
-    internal fun liveStatus(): Int = MusicBridge.state.value.let { if (it.available) it.playbackStatus else 0 }
+    fun receiveMedia(owner: Long, json: String, artwork: ByteArray?) = synchronized(carLife) {
+        carLife.receive(owner, json, MusicBridge.state.value, artwork)
+    }
+
+    private fun fallback(): Iap2NowPlaying? =
+        carLife.fallbackSnapshot(io.github.hypercar.session.HyperCarRepo.projectionOwner.value)
+
+    internal fun liveTrack(): Iap2NowPlayingTrack {
+        val state = sessionState()
+        if (state.available) {
+            artworkKey(state)?.let { return it }
+            return Iap2NowPlayingTrack("", null, "", "", "")
+        }
+        carLife.fallbackTrack(io.github.hypercar.session.HyperCarRepo.projectionOwner.value)?.let { return it }
+        return Iap2NowPlayingTrack("", null, "", "", "")
+    }
+
+    internal fun liveStatus(): Int {
+        val state = sessionState()
+        if (state.available) {
+            return state.playbackStatus
+        }
+        return carLife.fallbackStatus(io.github.hypercar.session.HyperCarRepo.projectionOwner.value) ?: 0
+    }
 
     /** Metadata-only receivers never start bitmap conversion or touch the artwork cache. */
     fun metadataSnapshot(): Iap2NowPlaying {
-        val state = MusicBridge.state.value
+        val state = sessionState()
+        if (!state.available) return fallback()?.copy(artwork = null) ?: Iap2NowPlaying()
         return fromState(state, null, state.artworkPending)
     }
 
-    fun snapshot(): Iap2NowPlaying = synchronized(lock) {
-        val state = MusicBridge.state.value
-        val image = state.albumArt?.takeIf { state.available && !it.isRecycled }
-        val nextTrack = artworkKey(state)
-        val imageGeneration = runCatching { image?.generationId ?: 0 }.getOrDefault(0)
-        if (track != nextTrack || bitmap.get() !== image || bitmapGeneration != imageGeneration) {
-            // QQ republishes identical artwork in fresh Bitmap instances. Keep the last
-            // verified JPEG for this track while checking the replacement off-thread.
-            if (track != nextTrack || image == null) encoded = null
-            track = nextTrack
-            bitmap = java.lang.ref.WeakReference(image)
-            bitmapGeneration = imageGeneration
-            val ticket = ++generation
-            encodingPending = image != null
-            if (image != null) worker.execute {
-                if (synchronized(lock) { generation != ticket }) return@execute
-                val result = runCatching { encode(image) }.getOrNull()
-                synchronized(lock) {
-                    if (generation == ticket) {
-                        if (!encoded.contentEquals(result)) encoded = result
-                        encodingPending = false
+    @Synchronized fun snapshot(): Iap2NowPlaying {
+        val state = sessionState()
+        if (!state.available) {
+            synchronized(lock) {
+                if (track != null || encodingPending) generation++
+                track = null
+                bitmap = java.lang.ref.WeakReference(null)
+                bitmapGeneration = 0
+                encoded = null
+                encodingPending = false
+            }
+            return fallback() ?: Iap2NowPlaying()
+        }
+        return synchronized(lock) {
+            val image = state.albumArt?.takeIf { !it.isRecycled }
+            val nextTrack = artworkKey(state)
+            val imageGeneration = runCatching { image?.generationId ?: 0 }.getOrDefault(0)
+            if (track != nextTrack || bitmap.get() !== image || bitmapGeneration != imageGeneration) {
+                // QQ republishes identical artwork in fresh Bitmap instances. Keep the last
+                // verified JPEG for this track while checking the replacement off-thread.
+                if (track != nextTrack || image == null) encoded = null
+                track = nextTrack
+                bitmap = java.lang.ref.WeakReference(image)
+                bitmapGeneration = imageGeneration
+                val ticket = ++generation
+                encodingPending = image != null
+                if (image != null) worker.execute {
+                    if (synchronized(lock) { generation != ticket }) return@execute
+                    val result = runCatching { encode(image) }.getOrNull()
+                    synchronized(lock) {
+                        if (generation == ticket) {
+                            if (!encoded.contentEquals(result)) encoded = result
+                            encodingPending = false
+                        }
                     }
                 }
             }
+            fromState(state, encoded, state.artworkPending || encodingPending && encoded == null)
         }
-        fromState(state, encoded, state.artworkPending || encodingPending && encoded == null)
     }
 
     private fun fromState(state: NowPlaying, artwork: ByteArray?, pending: Boolean): Iap2NowPlaying {

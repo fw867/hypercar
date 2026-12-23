@@ -51,7 +51,10 @@ struct Feed {
     codec: Option<VideoCodec>, size: Option<(u32,u32)>, source_fps: Option<u32>,
     formats: [Option<CarLifeEvent>;3], handshake: bool,
     navigation: Arc<Mutex<NavigationCache>>,
-    pending_media: Option<(Instant, String)>,
+    pending_media: Option<(Instant, CarLifeEvent)>,
+    // Lane numbers increase across reconnects. 3 = initialized, waiting for audible MEDIA.
+    playback: (u64, u8),
+    retired_media_lane: u64,
     media_rate: tokio::sync::watch::Sender<Option<u32>>,
 }
 impl Feed {
@@ -65,13 +68,36 @@ impl Feed {
         self.clear_video(); self.parameters.clear(); self.codec=None;
         self.size=None; self.source_fps=None; self.handshake=false;
     }
+    fn playback_state(&mut self, lane: u64, state: u8) {
+        if lane < self.playback.0 { return; }
+        // Metadata belongs to CMD, which may already have published the next song.
+        // Replacement INIT (3) resets playback readiness, not the CMD session.
+        if state == 3 && self.playback == (lane, 1) { return; }
+        if state != 0 && self.playback == (lane, state) { return; }
+        if state == 0 { self.pending_media = None; }
+        self.playback = (lane, state);
+        if let Some(tx) = &self.target {
+            let _ = tx.send((CarLifeEvent::NowPlayingStatus(state), FrameOrigin::Live));
+        }
+    }
+
     fn receive(&mut self, event: CarLifeEvent) {
+        // Retire stale events before forwarding to the engine or its headset tap.
+        let lane = match &event {
+            CarLifeEvent::MediaTransportState { lane, .. } => Some(*lane),
+            CarLifeEvent::AudioData { media_lane, .. } => media_lane.map(|a| a.lane),
+            CarLifeEvent::AudioInit { lane, .. } | CarLifeEvent::AudioStop { lane, .. } => *lane,
+            _ => None,
+        };
+        if lane.is_some_and(|id| id <= self.retired_media_lane || id < self.playback.0) { return; }
         match &event {
             CarLifeEvent::SourceReset { cache_cleared } => {
                 self.reset_video();
                 self.formats=[None,None,None];
                 self.navigation.lock().replace(None);
                 self.pending_media = None;
+                self.retired_media_lane = self.playback.0;
+                self.playback.1 = 0;
                 self.media_rate.send_replace(None);
                 if let Some(cleared) = cache_cleared { cleared.notify_one(); }
             }
@@ -83,11 +109,33 @@ impl Feed {
             CarLifeEvent::NavigationReset => {
                 self.navigation.lock().replace(None);
                 self.pending_media = None;
+                self.playback.1 = 0;
             }
             // The projection source can start before the first AirPlay subscriber. Never
             // replay already-delivered metadata when a later engine replaces it.
-            CarLifeEvent::MediaInfo(json) if self.target.is_none() => {
-                self.pending_media = Some((Instant::now(), json.clone()));
+            CarLifeEvent::MediaTransportState { lane, playback, .. } => {
+                if *playback == 0 {
+                    self.retired_media_lane = *lane;
+                    self.formats[0] = None;
+                }
+                self.playback_state(*lane, *playback);
+            }
+            CarLifeEvent::AudioData { tts: false, media_lane: Some(arrival), data, .. }
+                if !arrival.paused && arrival.lane >= self.playback.0 &&
+                    (arrival.lane > self.playback.0 || self.playback.1 == 3) && data.iter().any(|&b| b != 0) =>
+                self.playback_state(arrival.lane, 1),
+            CarLifeEvent::MediaInfo(..) => {
+                // A receiver may disappear between events. Recover only the undelivered
+                // message, including its artwork, without cloning or replaying a sent one.
+                let unsent = match &self.target {
+                    Some(tx) => match tx.send((event, FrameOrigin::Live)) {
+                        Ok(()) => return,
+                        Err(err) => err.0.0,
+                    },
+                    None => event,
+                };
+                self.target = None;
+                self.pending_media = Some((Instant::now(), unsent));
                 return;
             }
             CarLifeEvent::EncoderFrameRate(rate) => self.source_fps = Some(*rate),
@@ -103,7 +151,10 @@ impl Feed {
                 if !tts { self.media_rate.send_replace(Some(*rate)); }
             }
             CarLifeEvent::VoiceAudioInit{..} => self.formats[2]=Some(event.clone()),
-            CarLifeEvent::AudioStop{tts} => self.formats[*tts as usize]=None,
+            CarLifeEvent::AudioStop{tts, ..} => {
+                if !tts { self.playback_state(self.playback.0, 0); }
+                self.formats[*tts as usize]=None;
+            }
             CarLifeEvent::NavigationAudioReset => self.formats[1]=None,
             CarLifeEvent::VoiceAudioStop => self.formats[2]=None,
             CarLifeEvent::ClientLeft{video:true} => {self.clear_video(); self.handshake=false; self.replay_wait=None; self.reset_cadence();}
@@ -164,9 +215,12 @@ impl Feed {
         let (tx,rx)=mpsc::unbounded_channel();
         let _=tx.send((CarLifeEvent::SourceReset { cache_cleared: None }, FrameOrigin::Live));
         if self.handshake {let _=tx.send((CarLifeEvent::Handshake, FrameOrigin::Live));}
-        if let Some((at, json)) = self.pending_media.take() {
+        if self.playback.1 != 0 {
+            let _ = tx.send((CarLifeEvent::NowPlayingStatus(self.playback.1), FrameOrigin::Cached));
+        }
+        if let Some((at, info)) = self.pending_media.take() {
             if at.elapsed() <= Duration::from_secs(5) {
-                let _ = tx.send((CarLifeEvent::MediaInfo(json), FrameOrigin::Cached));
+                let _ = tx.send((info, FrameOrigin::Cached));
             }
         }
         {
@@ -417,19 +471,107 @@ mod tests {
         let attach = |feed: &mut Feed| {
             let mut stream = feed.attach();
             std::iter::from_fn(|| stream.try_recv().ok()).filter_map(|(event, _)| match event {
-                CarLifeEvent::MediaInfo(text) => Some(text), _ => None,
+                CarLifeEvent::MediaInfo(text, _) => Some(text), _ => None,
             }).collect::<Vec<_>>()
         };
         let mut feed = Feed::default();
-        feed.receive(CarLifeEvent::MediaInfo("a".into()));
-        feed.receive(CarLifeEvent::MediaInfo("b".into()));
+        feed.receive(CarLifeEvent::MediaInfo("a".into(), None));
+        feed.receive(CarLifeEvent::MediaInfo("b".into(), None));
         assert_eq!(attach(&mut feed), vec!["b"]);
         assert!(attach(&mut feed).is_empty());
         for reset in [CarLifeEvent::NavigationReset, CarLifeEvent::SourceReset { cache_cleared: None }] {
             let mut feed = Feed::default();
-            feed.receive(CarLifeEvent::MediaInfo("a".into()));
+            feed.receive(CarLifeEvent::MediaInfo("a".into(), None));
             feed.receive(reset);
             assert!(attach(&mut feed).is_empty());
+        }
+    }
+
+    #[test]
+    fn media_playback_follows_lane_and_reset() {
+        let mut feed = Feed::default();
+        feed.playback_state(5, 3);
+        let mut rx = feed.attach();
+        let next = |rx: &mut mpsc::UnboundedReceiver<(CarLifeEvent, FrameOrigin)>| {
+            std::iter::from_fn(|| rx.try_recv().ok()).find_map(|(ev, _)| match ev {
+                CarLifeEvent::NowPlayingStatus(s) => Some(s), _ => None,
+            })
+        };
+        assert_eq!(next(&mut rx), Some(3));
+        feed.playback_state(5, 1);
+        feed.playback_state(5, 3);
+        feed.playback_state(4, 0);
+        assert_eq!(next(&mut rx), Some(1));
+        assert_eq!(next(&mut rx), None);
+        feed.playback_state(5, 2);
+        assert_eq!(next(&mut rx), Some(2));
+        feed.receive(CarLifeEvent::AudioStop { tts: false, lane: None });
+        assert_eq!(next(&mut rx), Some(0));
+    }
+
+    #[test]
+    fn retired_media_cannot_pause_resume_or_stop_a_replacement() {
+        let mut feed = Feed::default();
+        let signal = |lane, playback| CarLifeEvent::MediaTransportState { lane, active: playback == 1, playback };
+        feed.receive(signal(7, 1));
+        feed.receive(CarLifeEvent::SourceReset { cache_cleared: None });
+        feed.receive(signal(7, 1));
+        assert_eq!(feed.playback.1, 0);
+        feed.receive(signal(8, 1));
+        let mut rx = feed.attach();
+        while rx.try_recv().is_ok() {}
+        for state in [0, 1, 2, 3] { feed.receive(signal(7, state)); }
+        feed.receive(CarLifeEvent::AudioInit { lane: Some(7), tts: false, rate: 44100, channels: 2 });
+        feed.receive(CarLifeEvent::AudioStop { tts: false, lane: Some(7) });
+        assert_eq!(feed.playback, (8, 1));
+        assert!(rx.try_recv().is_err());
+        feed.receive(signal(9, 3));
+        assert!(matches!(rx.try_recv(), Ok((CarLifeEvent::NowPlayingStatus(3), _))));
+    }
+
+    #[test]
+    fn cmd_song_before_replacement_init_survives_late_eof_and_closed_subscriber() {
+        for attached in [true, false] {
+            let mut feed = Feed::default();
+            feed.playback_state(7, 1);
+            let mut rx = Some(feed.attach());
+            while rx.as_mut().unwrap().try_recv().is_ok() {}
+            if !attached { drop(rx.take()); }
+            feed.receive(CarLifeEvent::MediaInfo("new".into(), Some(vec![42])));
+            feed.playback_state(8, 3);
+            feed.receive(CarLifeEvent::AudioStop { tts: false, lane: Some(7) });
+            let mut rx = rx.unwrap_or_else(|| feed.attach());
+            let mut songs = 0;
+            while let Ok((event, _)) = rx.try_recv() {
+                match event {
+                    CarLifeEvent::MediaInfo(name, art) => {
+                        assert_eq!((name, art), ("new".into(), Some(vec![42])));
+                        songs += 1;
+                    }
+                    CarLifeEvent::NowPlayingStatus(0) => panic!("spurious stop"),
+                    _ => {}
+                }
+            }
+            assert_eq!(songs, 1);
+            let mut next = feed.attach();
+            while let Ok((event, _)) = next.try_recv() {
+                assert!(!matches!(event, CarLifeEvent::MediaInfo(..)));
+            }
+        }
+    }
+
+    #[test]
+    fn undelivered_artwork_expires_or_is_cleared_on_disconnect() {
+        for reset in [true, false] {
+            let mut feed = Feed::default();
+            drop(feed.attach());
+            feed.receive(CarLifeEvent::MediaInfo("old".into(), Some(vec![1])));
+            if reset { feed.receive(CarLifeEvent::SourceReset { cache_cleared: None }); }
+            else { feed.pending_media.as_mut().unwrap().0 -= Duration::from_secs(6); }
+            let mut next = feed.attach();
+            while let Ok((event, _)) = next.try_recv() {
+                assert!(!matches!(event, CarLifeEvent::MediaInfo(..)));
+            }
         }
     }
 
@@ -439,7 +581,7 @@ mod tests {
         feed.receive(CarLifeEvent::EncoderResolution { width: 2560, height: 748 });
         feed.receive(video(0x67));
         feed.receive(video(0x65));
-        feed.receive(CarLifeEvent::AudioInit { tts: false, rate: 48_000, channels: 2 });
+        feed.receive(CarLifeEvent::AudioInit { lane: None, tts: false, rate: 48_000, channels: 2 });
         let mut receiver = feed.attach();
         while receiver.try_recv().is_ok() {}
 
@@ -455,29 +597,29 @@ mod tests {
     fn only_current_source_media_init_controls_the_negotiation_clock() {
         let mut feed=Feed::default();
         let rate=feed.media_rate.subscribe();
-        feed.receive(CarLifeEvent::AudioInit{tts:false,rate:44100,channels:2});
+        feed.receive(CarLifeEvent::AudioInit { lane: None, tts: false,rate:44100,channels:2});
         feed.receive(CarLifeEvent::VoiceAudioInit{rate:16000,channels:1,generation:None});
-        feed.receive(CarLifeEvent::AudioInit{tts:true,rate:24000,channels:1});
-        feed.receive(CarLifeEvent::AudioStop{tts:false});
+        feed.receive(CarLifeEvent::AudioInit { lane: None, tts: true,rate:24000,channels:1});
+        feed.receive(CarLifeEvent::AudioStop{tts:false, lane: None });
         assert_eq!(*rate.borrow(),Some(44100));
         feed.attach();
         assert_eq!(*feed.media_rate.subscribe().borrow(),Some(44100));
         feed.receive(CarLifeEvent::SourceReset{cache_cleared:None});
         assert_eq!(*rate.borrow(),None);
-        feed.receive(CarLifeEvent::AudioInit{tts:false,rate:48000,channels:2});
+        feed.receive(CarLifeEvent::AudioInit { lane: None, tts: false,rate:48000,channels:2});
         assert_eq!(*rate.borrow(),Some(48000));
     }
 
     #[test]
     fn route_end_retains_carwith_tts_format_until_audio_stop() {
         let mut feed = Feed::default();
-        feed.receive(CarLifeEvent::AudioInit { tts: false, rate: 48_000, channels: 2 });
-        feed.receive(CarLifeEvent::AudioInit { tts: true, rate: 16_000, channels: 1 });
+        feed.receive(CarLifeEvent::AudioInit { lane: None, tts: false, rate: 48_000, channels: 2 });
+        feed.receive(CarLifeEvent::AudioInit { lane: None, tts: true, rate: 16_000, channels: 1 });
         feed.receive(CarLifeEvent::Navigation(Some(crate::carlife::navigation::NavigationUpdate {
             action: 3, turn: None, distance: None, road: String::new(),
         })));
         assert!(feed.formats[1].is_some());
-        feed.receive(CarLifeEvent::AudioStop { tts: true });
+        feed.receive(CarLifeEvent::AudioStop { tts: true, lane: None });
         assert!(feed.formats[1].is_none());
         assert_eq!(*feed.media_rate.borrow(), Some(48_000));
         assert!(feed.formats[0].is_some());
@@ -561,7 +703,7 @@ mod tests {
     }
     #[test] fn screen_replay_keeps_parameters_after_gop_expiry_without_replaying_audio() {
         let mut feed=Feed::default();
-        feed.receive(CarLifeEvent::AudioInit{tts:true,rate:16000,channels:1});
+        feed.receive(CarLifeEvent::AudioInit { lane: None, tts: true,rate:16000,channels:1});
         feed.receive(video(0x67));feed.receive(video(0x68));feed.receive(video(0x65));
         let mut rx=feed.attach();while rx.try_recv().is_ok() {}
         feed.since=Some(Instant::now()-Duration::from_secs(3));feed.replay();
@@ -838,7 +980,7 @@ mod tests {
     }
     #[test] fn reconnect_reuses_live_source_and_discards_historical_pcm() {
         let mut feed = Feed::default();
-        feed.receive(CarLifeEvent::AudioInit{tts:false,rate:48000,channels:2});
+        feed.receive(CarLifeEvent::AudioInit { lane: None, tts: false,rate:48000,channels:2});
         feed.receive(CarLifeEvent::AudioData{received_at:std::time::Instant::now(),tts:false,rate:48000,channels:2,data:vec![1;4096],media_lane:None});
         feed.receive(video(0x65));
         let first = feed.attach(); drop(first);

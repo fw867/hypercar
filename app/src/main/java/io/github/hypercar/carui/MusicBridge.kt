@@ -60,6 +60,21 @@ internal fun <T : Any, K> shortVideoPauseTargets(
 internal fun supersedesMusicResume(selected: String, pending: String?, autoPlayPending: Boolean) =
     autoPlayPending || pending != null && pending != selected
 
+// Browsing a projected player is not a request to stop the current song.
+internal fun pausePreviousPlayer(launchOnPhone: Boolean, automatic: Boolean, state: Int?) =
+    (launchOnPhone || automatic) && canPausePlayback(state)
+
+internal fun <T> projectedMusicTarget(
+    sessions: List<T>, projected: String, current: String?, name: (T) -> String, playing: (T) -> Boolean,
+    sameSession: (T) -> Boolean = { name(it) == current },
+): T? = sessions.firstOrNull { name(it) == projected && sameSession(it) && playing(it) }
+    ?: sessions.firstOrNull { name(it) == projected && playing(it) }
+    ?: sessions.firstOrNull { sameSession(it) && playing(it) }
+    ?: sessions.firstOrNull { name(it) == current && playing(it) }
+    ?: sessions.firstOrNull(playing)
+    ?: sessions.firstOrNull(sameSession)
+    ?: sessions.firstOrNull { name(it) == current }
+
 internal fun canPausePlayback(state: Int?) = state == PlaybackState.STATE_PLAYING ||
     state == PlaybackState.STATE_BUFFERING || state == PlaybackState.STATE_CONNECTING
 
@@ -591,8 +606,10 @@ object MusicBridge {
         get() = _preferredPlayer.value
         set(value) { _preferredPlayer.value = value }
     private val packageSwitchRevision = java.util.concurrent.atomic.AtomicLong()
+    @Volatile private var browsingPlayer: String? = null
     @Volatile private var playerChangedNs = Long.MIN_VALUE
     private fun advanceSelection(): Long {
+        browsingPlayer = null
         playerChangedNs = System.nanoTime()
         return packageSwitchRevision.incrementAndGet()
     }
@@ -1166,11 +1183,17 @@ object MusicBridge {
         val previous = controller
         if (previous != null && previous.packageName != packageName) {
             val previousState = runCatching { previous.playbackState?.state }.getOrNull() ?: playback?.state
-            if (canPausePlayback(previousState)) {
+            if (pausePreviousPlayer(launchOnPhone, automatic, previousState)) {
                 runCatching { previous.transportControls.pause() }.onSuccess {
                     HyperCarRepo.log("MUSIC: 已请求暂停上一个播放器 ${previous.packageName} state=$previousState")
                 }
             }
+        }
+        if (!launchOnPhone && !automatic && browser == null) {
+            // The projection owns its window, not necessarily the audio session.
+            browsingPlayer = packageName
+            main.post { if (packageSwitchRevision.get() == switchRevision && browserScope == null) choose() }
+            return
         }
         preferredPackage = packageName
         if (browser != null) {
@@ -1302,10 +1325,12 @@ object MusicBridge {
         lastRefreshAt = SystemClock.elapsedRealtime()
         val epoch = snapshotEpoch.capture()
         val selectionRevision = packageSwitchRevision.get()
+        val browsing = browsingPlayer
         val preferred = preferredPackage
         val browser = browserScope
         val pending = browser?.pausing.orEmpty()
         val current = controller?.packageName
+        val currentToken = controller?.sessionToken
         sessionQueries.submit({
             if (fallback && !hasAccess(s)) {
                 return@submit SessionSnapshot(null, null, null, Rating.RATING_NONE, 0, denied = true)
@@ -1331,6 +1356,14 @@ object MusicBridge {
             val target = if (browser != null) {
                 browserMusicPlayer(players, preferred.takeIf { stillPausing.isNotEmpty() }, current, preferred, { it.packageName },
                     { it.isPlayingPhoneMusic(s, preferred) }, ::titled)
+            } else if (browsing != null) {
+                val eligible = players.filter { it.sessionToken == currentToken ||
+                    MusicApps.isKnownPlayer(it.packageName) || it.isLocalMusic(s, preferred) }
+                val playing = eligible.filter { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+                projectedMusicTarget(eligible, browsing, current, { it.packageName },
+                    { it in playing }, { it.sessionToken == currentToken })
+                    ?: players.firstOrNull { it.packageName == preferred }
+                    ?: eligible.firstOrNull(::titled)
             } else {
                 players.firstOrNull { it.packageName == preferred }
                     ?: players.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING && it.metadata != null }
@@ -1351,6 +1384,13 @@ object MusicBridge {
             observedSelectionRevision = selectionRevision
             permissionDenied = snapshot.denied
             val target = snapshot.controller
+            if (browser == null && browsing != null && browsing == browsingPlayer &&
+                target?.packageName == browsing && snapshot.playback?.state == PlaybackState.STATE_PLAYING) {
+                if (target.playbackState?.state != PlaybackState.STATE_PLAYING) return@submit
+                browsingPlayer = null
+                preferredPackage = browsing
+                playbackPrefs?.edit()?.putString("preferred_package", browsing)?.apply()
+            }
             // Framework creates fresh wrappers for the same token; don't replace callbacks
             // or overwrite newer callback values with a delayed discovery snapshot.
             if (target?.sessionToken != controller?.sessionToken) {
@@ -1405,7 +1445,8 @@ object MusicBridge {
             if (controller?.packageName == packageName || controller == null) {
                 MusicArtwork.invalidate()
                 choose()
-            } else if (CarUiCaster.browserMusicActive && MusicApps.isKnownPlayer(packageName)) {
+            } else if (packageName == browsingPlayer ||
+                CarUiCaster.browserMusicActive && MusicApps.isKnownPlayer(packageName)) {
                 choose()
             }
         }

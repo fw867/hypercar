@@ -55,6 +55,14 @@ tokio = { version = "1", features = ["test-util"] }
 [profile.dev.package.oxideav-aac]
 opt-level = 3
 
+# Parallel CarWith loopback tests use real per-session keys and real CMD deadlines.
+# Keep debug checks in our code while compiling the handshake dependencies at release speed.
+[profile.test.package.num-bigint-dig]
+opt-level = 3
+
+[profile.test.package.rsa]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "fat"

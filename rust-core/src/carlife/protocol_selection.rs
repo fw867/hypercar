@@ -487,6 +487,7 @@ mod tests {
     async fn exhausted_plain_32_has_one_delayed_recovery_while_listener_stays_up() {
         let mut choice = exhaust_plain_32();
         assert_eq!(choice.reconnect_delay(), PLAIN32_RECOVERY_BACKOFF);
+        assert_eq!(choice.listener_retry_delay(Duration::from_millis(250)), PLAIN32_RECOVERY_BACKOFF);
         for _ in 0..14 {
             tokio::time::advance(Duration::from_secs(1)).await;
             assert!(!choice.round_ended(version_rejection(), RoundEnd::Command));

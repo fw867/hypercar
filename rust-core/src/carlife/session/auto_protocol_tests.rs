@@ -22,12 +22,15 @@ async fn frame(socket:&mut TcpStream) -> (u32,Vec<u8>) {
     frame_with_timeout(socket, Duration::from_secs(3)).await
 }
 async fn frame_with_timeout(socket: &mut TcpStream, timeout: Duration) -> (u32, Vec<u8>) {
+    timed_frame(socket, timeout, "CMD").await
+}
+async fn timed_frame(socket: &mut TcpStream, timeout: Duration, stage: &str) -> (u32,Vec<u8>) {
     tokio::time::timeout(timeout,async {
-        let mut header=[0;8];socket.read_exact(&mut header).await.unwrap();
+        let mut header=[0;8];socket.read_exact(&mut header).await.unwrap_or_else(|e| panic!("{stage} header: {e}"));
         let mut body=vec![0;u16::from_be_bytes([header[0],header[1]]) as usize];
         socket.read_exact(&mut body).await.unwrap();
         (u32::from_be_bytes(header[4..8].try_into().unwrap()),body)
-    }).await.unwrap()
+    }).await.unwrap_or_else(|_| panic!("{stage} timed out after {timeout:?}"))
 }
 async fn send(socket:&mut TcpStream,id:u32,body:&[u8]) {
     socket.write_all(&build_cmd_frame(id,body)).await.unwrap();
@@ -60,47 +63,61 @@ async fn encrypted_start(cmd:&mut TcpStream,late_video:Option<u16>) -> (Vec<u8>,
     encrypted_start_with_canvas(cmd, late_video, (1280, 720)).await
 }
 
+async fn handshake_frame(cmd: &mut TcpStream, expected: u32, stage: &str) -> Vec<u8> {
+    let budget = if expected == CMD_HU_RSA_PUBLIC_KEY { 30 } else { 3 };
+    let start = std::time::Instant::now();
+    let (kind, body) = timed_frame(cmd, Duration::from_secs(budget), stage).await;
+    let elapsed = start.elapsed();
+    if elapsed >= Duration::from_millis(100) || expected == CMD_HU_RSA_PUBLIC_KEY {
+        eprintln!("CarWith {:?} {stage} elapsed_ms={}", std::thread::current().name(), elapsed.as_millis());
+    }
+    assert_eq!(kind, expected, "waiting for {stage}");
+    body
+}
+
 async fn encrypted_start_with_canvas(cmd: &mut TcpStream, late_video: Option<u16>, canvas: (u32, u32)) ->
     (Vec<u8>, String, Option<(TcpListener, TcpStream)>) {
-    assert_eq!(frame(cmd).await,(CMD_HU_PROTOCOL_VERSION,vec![8,4,16,1]));
+    macro_rules! receive {
+        ($id:ident) => { handshake_frame(cmd, $id, stringify!($id)).await };
+    }
+    assert_eq!(receive!(CMD_HU_PROTOCOL_VERSION), vec![8,4,16,1]);
     let late_video=if let Some(port)=late_video {
         let listener=TcpListener::bind(("127.0.0.1",port)).await.unwrap();
         let peer=accept(&listener).await;
         Some((listener,peer))
     }else{None};
     send(cmd,CMD_VERSION_MATCH_STATUS,&[8,1]).await;
-    assert_eq!(frame(cmd).await.0,CMD_HU_STATISTIC_INFO);
+    receive!(CMD_HU_STATISTIC_INFO);
     let mut info=Vec::new();
     for (id,text) in [(4,"Samsung"),(14,"Fold7"),(20,"sdk")] {proto::string(&mut info,id,text);}
     send(cmd,CMD_MD_INFO,&info).await;
-    assert_eq!(frame(cmd).await.0,CMD_HU_INFO);
-    let (id,request)=frame(cmd).await;assert_eq!(id,CMD_HU_AUTHEN_REQUEST);
+    receive!(CMD_HU_INFO);
+    let request = receive!(CMD_HU_AUTHEN_REQUEST);
     let challenge=pb_first_string(&request,1).unwrap();
     let proof=format!("{:x}",md5::Md5::digest(format!("CARLIFESamsungFold7sdk{}",&challenge[4..]).as_bytes()));
     let mut body=Vec::new();proto::string(&mut body,1,&proof);
     send(cmd,CMD_MD_FEATURE_CONFIG_REQUEST,&[]).await;
     send(cmd,CMD_MD_AUTHEN_RESPONSE,&body).await;
-    assert_eq!(frame(cmd).await.0,CMD_HU_AUTHEN_RESULT);
-    let (id,features)=frame(cmd).await;assert_eq!(id,CMD_HU_FEATURE_CONFIG_RESPONSE);
+    receive!(CMD_HU_AUTHEN_RESULT);
+    let features = receive!(CMD_HU_FEATURE_CONFIG_RESPONSE);
     assert!(features.windows(18).any(|bytes|bytes==b"CONTENT_ENCRYPTION"));
     send(cmd,CMD_MD_RSA_KEY_REQUEST,&[]).await;
     // Key generation is randomized and uses the authenticated handshake budget.
-    let (id,public)=frame_with_timeout(cmd, Duration::from_secs(30)).await;
-    assert_eq!(id,CMD_HU_RSA_PUBLIC_KEY);
+    let public = receive!(CMD_HU_RSA_PUBLIC_KEY);
     let der=base64::Engine::decode(&base64::engine::general_purpose::STANDARD,pb_first_string(&public,1).unwrap()).unwrap();
     let key=rsa::RsaPublicKey::from_public_key_der(&der).unwrap();
     let seed=vec![17;16];
     let wrapped=key.encrypt(&mut rand::thread_rng(),rsa::Pkcs1v15Encrypt,&seed).unwrap();
     let mut body=Vec::new();proto::string(&mut body,1,&base64::Engine::encode(&base64::engine::general_purpose::STANDARD,wrapped));
     send(cmd,CMD_MD_AES_SEED,&body).await;
-    assert_eq!(frame(cmd).await.0,CMD_HU_AES_ACK);
+    receive!(CMD_HU_AES_ACK);
     send(cmd,CMD_MD_ENCRYPT_READY,&[]).await;
     send(cmd,CMD_MD_AUTHEN_RESULT,&crypt(&[8,1],Some(&seed),true).unwrap()).await;
-    assert_eq!(frame(cmd).await.0,CMD_HU_MD_AUTH_RESULT_ACK);
-    let (id,body)=frame(cmd).await;assert_eq!(id,CMD_VIDEO_ENCODER_INIT);
+    receive!(CMD_HU_MD_AUTH_RESULT_ACK);
+    let body = receive!(CMD_VIDEO_ENCODER_INIT);
     assert_eq!(parse_encoder_info(&crypt(&body,Some(&seed),false).unwrap()),canvas);
     send(cmd,CMD_VIDEO_ENCODER_INIT_DONE,&crypt(&proto_encoder_info_payload(canvas.0,canvas.1,30),Some(&seed),true).unwrap()).await;
-    assert_eq!(frame(cmd).await.0,CMD_VIDEO_ENCODER_START);
+    receive!(CMD_VIDEO_ENCODER_START);
     (seed,challenge,late_video)
 }
 
@@ -313,11 +330,29 @@ async fn encrypted_start_without_video_socket_retires_and_retries_encrypted() {
     let mut peers = Vec::new();
     for listener in &listeners { peers.push(accept(listener).await); }
     encrypted_start(&mut peers[0], None).await;
-    assert!(tokio::time::timeout(Duration::from_secs(11), peers[0].read_u8()).await.unwrap().is_err());
+    assert_eq!(frame_with_timeout(&mut peers[0], Duration::from_secs(7)).await, (0x1800b, vec![]));
+    assert!(tokio::time::timeout(Duration::from_secs(5), peers[0].read_u8()).await.unwrap().is_err());
     drop(peers);
     let mut next = accept(&listeners[0]).await;
     assert_eq!(frame(&mut next).await, (CMD_HU_PROTOCOL_VERSION, vec![8, 4, 16, 1]));
     stop.cancel();
+}
+
+#[tokio::test]
+async fn system_listener_returns_on_manager_boundary_and_revokes_old_ticket() {
+    let stop = DialStop::after_receiver_display();
+    let first = tokio::time::Instant::now();
+    let old = stop.queue_reopen(SourceReopen::ListenerManager).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Simulate the prior Android resolver still holding an unsubmitted ticket.
+    assert!(stop.begin_system_dial(Some(first), first + Duration::from_secs(8)));
+    assert!(!stop.submit_reopen(old));
+    let _cmd = stop.dial("127.0.0.1", port).await.unwrap().unwrap();
+    stop.end_listener_refusal();
+    assert!(!stop.system_listener_refused(old));
+    assert!(stop.pending_reopen_ticket(true).is_none());
+    assert!(!stop.begin_system_dial(None, first + Duration::from_secs(9)));
 }
 
 #[tokio::test]
@@ -365,7 +400,8 @@ async fn honor_listener_recovery_keeps_dialing_and_only_hints_once() {
     cfg.recover_missing_first_frame = true;
     let (_hub, _events) = CarLifeHub::connect_to_ports(cfg, "127.0.0.1".into(), ports,
         stop.clone(), Some(display), move |startup| { let _ = hint.send(startup); }).unwrap();
-    assert_eq!(tokio::time::timeout(Duration::from_secs(6), hints.recv()).await.unwrap(), Some(true));
+    assert!(tokio::time::timeout(Duration::from_millis(6500), hints.recv()).await.is_err());
+    assert_eq!(tokio::time::timeout(Duration::from_secs(3), hints.recv()).await.unwrap(), Some(true));
     listeners.insert(0, TcpListener::bind(("127.0.0.1", ports[0])).await.unwrap());
     let mut peers = accept_round(&listeners).await;
     encrypted_start(&mut peers[0], None).await;
@@ -449,7 +485,8 @@ async fn encrypted_video_socket_without_sync_picture_retries_encrypted() {
     let incomplete = [0,0,0,1,0x65,0x80,0,0,0,1,0x41,0x80];
     let encrypted = crypt(&incomplete, Some(&seed), true).unwrap();
     peers[1].write_all(&build_media_frame(VIDEO_DATA, 0, &encrypted)).await.unwrap();
-    assert_eq!(tokio::time::timeout(Duration::from_secs(11), peers[0].read_u8()).await
+    assert_eq!(frame_with_timeout(&mut peers[0], Duration::from_secs(7)).await, (0x1800b, vec![]));
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), peers[0].read_u8()).await
         .expect("VIDEO without a sync picture must expire").unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
     drop(peers);
     let mut next = accept(&listeners[0]).await;
@@ -499,7 +536,8 @@ async fn automatic_plain_start_without_a_sync_picture_tries_32_then_returns_to_4
         let mut peers = accept_round(&listeners).await;
         plain_start(&mut peers[0]).await;
         peers[1].write_all(&build_media_frame(VIDEO_HEARTBEAT, 0, &[])).await.unwrap();
-        assert_eq!(tokio::time::timeout(Duration::from_secs(10), peers[0].read_u8()).await
+        assert_eq!(frame_with_timeout(&mut peers[0], Duration::from_secs(7)).await, (0x1800b, vec![]));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), peers[0].read_u8()).await
             .expect("unconfirmed plaintext video must expire").unwrap_err().kind(),
             std::io::ErrorKind::UnexpectedEof);
     }
@@ -868,18 +906,40 @@ async fn generic_carwith_reopens_once_when_start_has_no_sync_picture() {
             }
         }
     });
+    let start = std::time::Instant::now();
     let mut first = accept_round(&listeners).await;
     encrypted_start(&mut first[0], None).await;
-    assert_eq!(tokio::time::timeout(Duration::from_secs(7), reopened.recv()).await.unwrap(), Some(true));
+    let started = start.elapsed();
+    // Keep the original total budget. Check that RESET precedes the single restart
+    // and that the retry is still on the original CMD before opening new sockets.
+    tokio::time::timeout(Duration::from_secs(7), async {
+        assert_eq!(timed_frame(&mut first[0], Duration::from_secs(4), "first VIDEO RESET").await,
+            (0x1800b, vec![]));
+        assert_eq!(reopened.recv().await, Some(true));
+    }).await.expect("missing restart");
+    let reopened_at = start.elapsed();
     let mut pending = Vec::new();
     tokio::time::timeout(Duration::from_secs(2), first[1].read_to_end(&mut pending)).await.unwrap().unwrap();
 
     let mut second = accept_round(&listeners).await;
     let (seed, _, _) = encrypted_start(&mut second[0], None).await;
-    assert!(tokio::time::timeout(Duration::from_secs(5), reopened.recv()).await.is_err());
+    let restarted = start.elapsed();
+    // Wait for the second encoder's actual keyframe request rather than racing
+    // the 5 s timer by sending a picture at the same instant.
+    tokio::select! {
+        biased;
+        retry = reopened.recv() => panic!("unexpected second restart: {retry:?}"),
+        reset = timed_frame(&mut second[0], Duration::from_secs(7), "second VIDEO RESET") => {
+            assert_eq!(reset, (0x1800b, vec![]));
+        }
+    }
+    let sent = start.elapsed();
     let encrypted = crypt(H264_SYNC, Some(&seed), true).unwrap();
     second[1].write_all(&build_media_frame(VIDEO_DATA, 0, &encrypted)).await.unwrap();
-    assert_eq!(tokio::time::timeout(Duration::from_secs(2), pictures.recv()).await.unwrap(), Some(true));
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), pictures.recv()).await.expect("no picture after restart"), Some(true));
+    assert!(reopened.try_recv().is_err());
+    eprintln!("CarWith handshake={started:?} recovery={:?} reconnect={:?} picture={:?}",
+        reopened_at - started, restarted - reopened_at, start.elapsed() - sent);
     stop.cancel();
     cache.abort();
 }
@@ -907,9 +967,20 @@ async fn configured_picture_at_the_deadline_wins_and_a_retired_round_stays_expir
 
 #[tokio::test]
 async fn generic_carwith_canvas_reopen_consumes_first_frame_recovery() {
+    check_canvas_reopen(false).await;
+}
+
+#[tokio::test]
+async fn generic_carwith_native_trial_requests_sync_before_independent_size_fallback() {
+    check_canvas_reopen(true).await;
+}
+
+async fn check_canvas_reopen(native: bool) {
     let (listeners, ports) = listeners().await;
     let stop = Arc::new(DialStop::default());
     let mut config = config();
+    // A capped source still resizes, but never enters the independent native trial.
+    if !native { config.source_max_edge = Some(2560); }
     config.dialect = CarLifeDialect::CarWithEncrypted41;
     config.recover_missing_first_frame = true;
     let display = DisplayRequest::new(ReceiverDisplay::default());
@@ -928,7 +999,15 @@ async fn generic_carwith_canvas_reopen_consumes_first_frame_recovery() {
     assert_eq!(tokio::time::timeout(Duration::from_secs(7), reopened.recv()).await.unwrap(), Some(false));
     let mut second = accept_round(&listeners).await;
     encrypted_start_with_canvas(&mut second[0], None, canvas).await;
-    assert!(tokio::time::timeout(Duration::from_secs(5), reopened.recv()).await.is_err());
+    if native {
+        assert_eq!(timed_frame(&mut second[0], Duration::from_secs(4), "native trial RESET").await,
+            (0x1800b, vec![]));
+        assert!(reopened.try_recv().is_err());
+        // Withhold VIDEO. The independent native size trial must still expire.
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), reopened.recv()).await.unwrap(), Some(true));
+    } else {
+        assert!(tokio::time::timeout(Duration::from_secs(5), reopened.recv()).await.is_err());
+    }
     stop.cancel();
     cache.abort();
 }
@@ -1053,13 +1132,19 @@ async fn rejected_encrypted_probe_trials_plain_then_locks_its_success_and_cmd_vo
     hub.voice_start();
     let (id,body)=frame(&mut cmd).await;assert_eq!(id,0x68008);assert_eq!(first_int(&body,1),Some(0x21));
     drop(lanes.remove(0));
-    let _recovered_video = accept(&listeners[1]).await;
+    let mut recovered_video = accept(&listeners[1]).await;
     assert_eq!(frame(&mut cmd).await.0, CMD_HU_FEATURE_CONFIG_RESPONSE);
     send(&mut cmd, 0x10022, &[]).await;
     assert_eq!(frame(&mut cmd).await.0, CMD_VIDEO_ENCODER_INIT);
     send(&mut cmd, CMD_VIDEO_ENCODER_INIT_DONE, &proto_encoder_info_payload(1280, 720, 30)).await;
     assert_eq!(frame(&mut cmd).await.0, CMD_VIDEO_ENCODER_START);
-    assert!(tokio::time::timeout(Duration::from_millis(8250), cmd.read_u8()).await.is_err(),
+    // This new VIDEO socket must get its own first picture, without rebuilding CMD.
+    assert_eq!(frame_with_timeout(&mut cmd, Duration::from_secs(7)).await, (0x1800b, vec![]));
+    recovered_video.write_all(&build_media_frame(VIDEO_DATA, 0, H264_SYNC)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !matches!(events.recv().await.unwrap(), CarLifeEvent::VideoFrameTagged { .. }) {}
+    }).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(10500), cmd.read_u8()).await.is_err(),
         "plaintext VIDEO recovery must retain CMD after the first picture");
     drop(cmd);
     tokio::time::timeout(Duration::from_millis(750), async {

@@ -368,8 +368,12 @@ object HyperCarRepo {
                         rustListener.onStats(fps, frames, kbps, audioPlaying, ducking)
                     }
 
-                    override fun onCarLifeMedia(json: String) {
-                        io.github.hypercar.iap2.Iap2NowPlayingSource.carLife.receive(callbackOwner, json, MusicBridge.state.value)
+                    override fun onCarLifeMedia(json: String, artwork: ByteArray?) {
+                        io.github.hypercar.iap2.Iap2NowPlayingSource.receiveMedia(callbackOwner, json, artwork)
+                    }
+
+                    override fun onCarLifeStatus(status: Int) {
+                        io.github.hypercar.iap2.Iap2NowPlayingSource.carLife.mediaStatus(callbackOwner, status)
                     }
 
                     override fun onM2ProAudio(tts: Boolean, rate: Int, channels: Int, pcm: ByteArray) {

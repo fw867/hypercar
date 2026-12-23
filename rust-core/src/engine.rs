@@ -452,7 +452,7 @@ pub async fn run_engine(
                             CarLifeEvent::SourceReset { .. } => {
                                 let epoch = source_pipeline.lock().invalidate_external_video();
                                 *carwith_touch_size.lock() = (0, 0);
-                                crate::emit_carlife_media("");
+                                crate::emit_carlife_media("", None);
                                 crate::emit_carwith_navigation(navigation_token, None, true, None);
                                 let _ = voice_keys.send(crate::voice_key::RESET.into());
                                 let _ = vtx.send(SourceEvent::ResetVideoSource(epoch));
@@ -466,10 +466,11 @@ pub async fn run_engine(
                                 let _ = vtx.send(SourceEvent::ResetVideoSource(epoch));
                             }
                             CarLifeEvent::VideoReplay => {let _=vtx.send(SourceEvent::ReplayVideoSource);}
-                            CarLifeEvent::MediaInfo(json) => crate::emit_carlife_media(&json),
+                            CarLifeEvent::MediaInfo(json, art) => crate::emit_carlife_media(&json, art.as_deref()),
+                            CarLifeEvent::NowPlayingStatus(status) => crate::emit_carlife_status(status),
                             CarLifeEvent::NavigationReset => {
                                 // The command connection closed, including retries of the same source.
-                                crate::emit_carlife_media("");
+                                crate::emit_carlife_media("", None);
                                 crate::emit_carwith_navigation(navigation_token, None, true, None);
                             }
                             CarLifeEvent::NavigationAudioReset => { let _ = atx.send(SourceEvent::ResetNavigationAudio); }
@@ -508,16 +509,16 @@ pub async fn run_engine(
                                 let _=atx.send(SourceEvent::VoiceAudioData {rate,channels,data});
                             }
                             CarLifeEvent::VoiceAudioStop => {let _=atx.send(SourceEvent::VoiceAudioStop);}
-                            CarLifeEvent::AudioInit { tts, rate, channels } => {
+                            CarLifeEvent::AudioInit { tts, rate, channels, .. } => {
                                 let _ = atx.send(SourceEvent::AudioInit { tts, rate, channels });
                             }
-                            CarLifeEvent::AudioStop { tts } => {
+                            CarLifeEvent::AudioStop { tts, .. } => {
                                 let _ = atx.send(SourceEvent::AudioStop { tts });
                             }
                             CarLifeEvent::AudioData { tts, rate, channels, data, received_at, media_lane } => {
                                 let _ = atx.send(SourceEvent::AudioData { tts, rate, channels, data, received_at, capture_nanos: None, media_lane });
                             }
-                            CarLifeEvent::MediaTransportState { lane, active } => {
+                            CarLifeEvent::MediaTransportState { lane, active, .. } => {
                                 let _ = atx.send(SourceEvent::MediaTransportState { lane, active });
                             }
                             CarLifeEvent::Handshake => emit_log("CARLIFE: 握手完成（CarWith）"),
@@ -2367,6 +2368,9 @@ pub(crate) async fn video_pump(
                         st.bytes += s.bytes_per_second() - before_bytes;
                         drop(st);
                         if first_write {
+                            if let Some(owner) = source_owner {
+                                emit_log(&format!("CARWITH-START: stage=tcp_written owner={owner} type=110 conn={:?} transcode={transcode} receiver_display=unknown", s.connection_id()));
+                            }
                             crate::emit_media_trace(crate::timing::monotonic_nanos() / 1_000_000,
                                 "first_video_written", "socket_write");
                         }
@@ -3215,7 +3219,8 @@ struct AudioPumpStat {
 #[derive(Debug, Clone)]
 pub enum CarLifeEvent {
     GoToDesktop,
-    MediaInfo(String),
+    MediaInfo(String, Option<Vec<u8>>),
+    NowPlayingStatus(u8),
     Navigation(Option<crate::carlife::navigation::NavigationUpdate>),
     NavigationReplay(crate::carwith_source::NavigationReplay),
     NavigationReset,
@@ -3228,13 +3233,13 @@ pub enum CarLifeEvent {
     Handshake,
     VideoFrame { pts_us: u64, data: Vec<u8> },
     VideoFrameTagged { pts_us:u64, data:Vec<u8>, codec:crate::video_format::VideoCodec },
-    AudioInit { tts: bool, rate: u32, channels: u8 },
+    AudioInit { tts: bool, rate: u32, channels: u8, lane: Option<u64> },
     VoiceAudioInit { rate:u32, channels:u8, generation:Option<u64> },
     VoiceAudioData { rate:u32, channels:u8, data:Vec<u8> },
     VoiceAudioStop,
-    AudioStop { tts: bool },
+    AudioStop { tts: bool, lane: Option<u64> },
     AudioData { tts: bool, rate: u32, channels: u8, data: Vec<u8>, received_at: std::time::Instant, media_lane: Option<MediaArrival> },
-    MediaTransportState { lane: u64, active: bool },
+    MediaTransportState { lane: u64, active: bool, playback: u8 },
     /// 手机在 VIDEO_ENCODER_INIT_DONE 里回报的实际编码分辨率。
     EncoderResolution { width: u32, height: u32 },
     ClientLeft { video: bool },
@@ -3259,7 +3264,7 @@ pub(crate) fn forward_headset_audio(event: &CarLifeEvent, verified: bool, mut se
                 && data.len() <= (*rate as usize / 4) * 2 * *channels as usize =>
             send(*tts, *rate, *channels, data),
         CarLifeEvent::AudioInit {tts, ..} => send(*tts, 0, 0, &[]),
-        CarLifeEvent::AudioStop {tts} => send(*tts, 0, u8::from(*tts), &[]),
+        CarLifeEvent::AudioStop {tts, ..} => send(*tts, 0, u8::from(*tts), &[]),
         CarLifeEvent::NavigationAudioReset => send(true, 0, 0, &[]),
         CarLifeEvent::MediaTransportState {active:false, ..} => send(false, 0, 0, &[]),
         CarLifeEvent::SourceReset {..} => {

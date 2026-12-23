@@ -522,7 +522,9 @@ pub(super) struct Session {
     pub(super) video_start_written: Arc<Notify>,
     pub(super) diagnostic_attempt: u64,
     pub(super) diagnostic_round: u64,
-    pub(super) reset_missing_first_frame: bool,
+    pub(super) sync_delay: Option<Duration>,
+    pub(super) carwith_native_recovery: bool,
+    pub(super) encoder_sync: Option<watch::Sender<VideoSync>>,
     pub(super) voice_trace: Option<Arc<super::channel_diagnostics::VoiceMark>>,
     pub(super) video_sync_received: Option<watch::Sender<VideoSync>>,
     pub(super) native_canvas: Option<watch::Sender<NativeCanvas>>,
@@ -552,7 +554,7 @@ impl Default for Session {
             init_display: ReceiverDisplay::default(),
             diagnostic_attempt: 0,
             diagnostic_round: 0,
-            reset_missing_first_frame: false,
+            sync_delay: None, carwith_native_recovery: false, encoder_sync: None,
             voice_trace: None,
             rsa: None, seed: None, ready: false, init_sent: false, init_fps: None, init_canvas: None, reconfigure_request: Arc::new(Notify::new()), encoder_epoch: 0, encoder_actual: None, encoder_fps: None, declared_display: None, started: false, video_start_written:Arc::new(Notify::new()), video_sync_received:None, native_canvas:None, plain_native_feature:false, matched: false, navigation_requested: false, navigation_started: false, vehicle_gps_subscribed: false, tracks: TrackKeys::default(), voice_epoch: 0, keys_bound_at: None, voice_request: Arc::new(Notify::new()), voice_lease: None, voice_pending: std::collections::VecDeque::new() }
     }
@@ -665,6 +667,9 @@ impl Session {
         // A new encoder epoch keeps the owning CMD socket and the HU identity.
         // Feature ACK/timeout and INIT are independently deduplicated for this epoch.
         self.declared_display = (display.size.0>=2 && display.size.1>=2).then_some(display.size);
+        if let Some(old) = self.encoder_sync.take() {
+            old.send_if_modified(|v| v.finish(VideoSync::Expired));
+        }
         self.encoder_epoch=self.encoder_epoch.wrapping_add(1).max(1);
         self.started=false;self.features_sent=false;self.feature_ack=false;self.feature_deadline=None;
         self.init_sent=false;self.init_fps=None;self.init_canvas=None;self.encoder_actual=None;self.encoder_fps=None;
@@ -868,6 +873,8 @@ impl Session {
                 if !self.init_sent || self.started { return Err("VIDEO_INIT_DONE out of order".into()); }
                 let (w,h) = parse_encoder_info(body);
                 if w < 2 || h < 2 { return Err("invalid encoder dimensions".into()); }
+                // Arm before START can race the first picture on the VIDEO socket.
+                self.encoder_sync = self.sync_delay.map(|_| watch::Sender::new(VideoSync::Waiting));
                 self.started = true;
                 self.encoder_actual=Some((w,h));
                 self.encoder_fps = first_int(body, 3).and_then(|rate| u32::try_from(rate).ok()).filter(|&rate| rate > 0);
@@ -1194,7 +1201,7 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
     let mut theme = cfg.theme.as_ref().map(super::theme::ThemeSource::subscribe);
     let mut sent_theme = None;
     let mut next_reset = tokio::time::Instant::now();
-    let mut startup_reset: Option<(tokio::time::Instant, watch::Receiver<VideoSync>)> = None;
+    let mut startup_reset: Option<SyncRetry> = None;
     #[cfg(test)]
     { state.lock().probe_reset = Some(reset_request.clone()); }
     let mut navigation_diagnostics = super::navigation::Diagnostics::default();
@@ -1265,10 +1272,16 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                 waiting_for_source_sync = !cfg.recover_missing_first_frame && late_lower_fps &&
                     source_sync.as_ref().is_some_and(|sync| *sync.borrow() == VideoSync::Waiting);
                 if waiting_for_source_sync && late_sync_deadline.is_none() {
-                    reset_request.notify_one();
-                    late_sync_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(8));
+                    let now = tokio::time::Instant::now();
+                    if let Some(sync) = &source_sync {
+                        startup_reset.get_or_insert_with(|| SyncRetry::new(sync.clone(), Duration::ZERO, now))
+                            .expedite(now);
+                    }
+                    late_sync_deadline = Some(now + Duration::from_secs(8));
                 }
-                let no_sync = waiting_for_source_sync && late_sync_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+                let no_sync = waiting_for_source_sync &&
+                    late_sync_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) &&
+                    source_sync.as_ref().is_some_and(|sync| *sync.borrow() == VideoSync::Waiting);
                 if resize || no_sync {
                     *size.lock() = (0, 0);
                     emit_log(&format!("CARWITH-SIZE: late receiver={w}x{h} restart local source once for {}x{} resize={resize} no_sync={no_sync}",target.0,target.1));
@@ -1302,7 +1315,16 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
             _ = reconfigure_request.notified(), if system_plain => {
                 let display=*requested.borrow();
                 let mut epoch_cfg=cfg.clone();epoch_cfg.fps=display.effective_fps(cfg.fps);
-                let actions=state.lock().reconfigure(display,&epoch_cfg)?;
+                let actions = {
+                    let mut encoder = state.lock();
+                    let previous = encoder.encoder_epoch;
+                    let actions = encoder.reconfigure(display, &epoch_cfg)?;
+                    if previous != encoder.encoder_epoch {
+                        reset_request.retire_encoder();
+                        startup_reset = None;
+                    }
+                    actions
+                };
                 for (id,body) in actions {
                     if write_display_init(&mut wr, id, &requested, &cfg, &state).await? { continue; }
                     if !send_cmd(&mut wr,id,&body).await { return Err("System CarLife reconfiguration write failed".into()); }
@@ -1391,25 +1413,28 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                 // Leave the single Notify permit pending through the cooldown.
                 // The command socket can still read and handle other work meanwhile.
                 if next_reset > tokio::time::Instant::now() { tokio::time::sleep_until(next_reset).await; }
-                let Some((deadline, sync)) = &startup_reset else { return reset_request.notified().await; };
+                let Some(retry) = &startup_reset else { return reset_request.notified().await; };
                 tokio::select! {
                     biased;
                     request = reset_request.notified() => request,
-                    // Never queue a timer on the hub's cross-round Notify.
-                    _ = tokio::time::sleep_until(*deadline) => ResetReason::MissingFirstFrame(sync.clone()),
+                    // Timer requests must stay bound to the originating encoder.
+                    _ = tokio::time::sleep_until(retry.deadline) => ResetReason::MissingFirstFrame(retry.sync.clone()),
                 }
             }, if started => {
                 let startup = matches!(reset, ResetReason::MissingFirstFrame(_));
                 // mcarplay CarLifeSession.requestKeyFrame: CMD 0x1800B, not CTRL or START.
-                if !reset.send(&mut wr).await.map_err(|e| format!("CarWith RESET write failed: {e}"))? {
+                if !reset.send(&mut wr, &state).await.map_err(|e| format!("CarWith RESET write failed: {e}"))? {
                     if startup { startup_reset = None; }
                     continue;
                 }
-                startup_reset = None;
-                if startup {
-                    let (attempt, round) = { let s = state.lock(); (s.diagnostic_attempt, s.diagnostic_round) };
-                    crate::emit_media_trace(crate::timing::monotonic_nanos() / 1_000_000, "source_video_reset",
-                        &format!("source_attempt={attempt} round={round} mode={:?} reason=no_sync_after_2s", cfg.dialect));
+                // A screen request also satisfies the current retry. Never fire two timers.
+                if let Some(retry) = startup_reset.as_mut() {
+                    if startup {
+                        let (attempt, round) = { let s = state.lock(); (s.diagnostic_attempt, s.diagnostic_round) };
+                        crate::emit_media_trace(crate::timing::monotonic_nanos() / 1_000_000, "source_video_reset",
+                            &format!("source_attempt={attempt} round={round} mode={:?} reason=no_sync_after_{}s", cfg.dialect, retry.delay.as_secs()));
+                    }
+                    retry.sent(tokio::time::Instant::now());
                 }
                 #[cfg(test)]
                 { state.lock().probe_reset_written = true; }
@@ -1468,8 +1493,8 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
             if kind == super::media_info::MEDIA_INFO {
                 let ready = { let s = state.lock(); s.started && s.navigation_ready() };
                 if ready {
-                    if let Some(info) = super::media_info::decode(&payload) {
-                        let _ = events.send(CarLifeEvent::MediaInfo(info));
+                    if let Some((info, art)) = super::media_info::decode_parts(&payload) {
+                        let _ = events.send(CarLifeEvent::MediaInfo(info, art));
                     }
                 }
             }
@@ -1496,11 +1521,27 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                     emit_log(&format!("CARWITH-SIZE: receiver={width}x{height} request={}x{} max_edge={} requested_fps={} effective_fps={}",first_int(&body,1).unwrap_or(0),first_int(&body,2).unwrap_or(0),cfg.source_max_edge.unwrap_or(2560),cfg.fps,first_int(&body,3).unwrap_or(0)));
                 }
                 if id==CMD_VIDEO_ENCODER_START {
-                    let initial = !protocol_progress.started.swap(true, Ordering::Relaxed);
-                    if initial && state.lock().reset_missing_first_frame {
-                        startup_reset = source_sync.clone().map(|sync| (tokio::time::Instant::now() + Duration::from_secs(2), sync));
-                    }
+                    protocol_progress.started.store(true, Ordering::Relaxed);
+                    startup_reset = {
+                        let s = state.lock();
+                        s.encoder_sync.as_ref().zip(s.sync_delay)
+                            .map(|(sync, delay)| {
+                                let now = tokio::time::Instant::now();
+                                // The native trial runs from INIT, not START. After a display
+                                // reopen the generic startup watchdog has already been spent.
+                                let delay = match s.native_canvas_status() {
+                                    Some(NativeCanvas::AwaitingVideo { deadline, .. }) if s.carwith_native_recovery =>
+                                        delay.min(Duration::from_secs(2)).min(deadline.saturating_duration_since(now) / 2),
+                                    _ => delay,
+                                };
+                                SyncRetry::new(sync.subscribe(), delay, now)
+                            })
+                    };
                     state.lock().video_start_written.notify_one();
+                    if cfg.dialect == CarLifeDialect::CarWithEncrypted41 {
+                        let (attempt, round) = { let s = state.lock(); (s.diagnostic_attempt, s.diagnostic_round) };
+                        emit_log(&format!("CARWITH-START: stage=video_start_written attempt={attempt} round={round}"));
+                    }
                     emit_log("CARWITH-NAV: authenticated CMD/DATA monitoring 0x10030; dashboard card alone does not confirm HUD output");
                     let _=events.send(CarLifeEvent::Handshake);
                     let state = match cfg.dialect {
@@ -2098,7 +2139,7 @@ mod tests {
         use super::super::SourceReopen;
         let first = tokio::time::Instant::now();
         let stop = DialStop::after_receiver_display();
-        // Protocol backoff can delay dial #2 beyond eight seconds, before hint #8.
+        // Protocol backoff can delay dial #2 beyond both the hint and manager deadlines.
         let retry = first + Duration::from_secs(15);
         assert!(stop.begin_system_dial(Some(first), retry));
         let cold = stop.queue_reopen(SourceReopen::ListenerManager).unwrap();
@@ -3188,6 +3229,32 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().is_err());
     }
 
+    #[test]
+    fn first_picture_publication_excludes_reset_after_would_block() {
+        let state = microphone_test_session();
+        let (sync, rx) = watch::channel(VideoSync::Waiting);
+        let request = ResetReason::MissingFirstFrame(rx);
+        let blocked = request.try_session_prefix(&state, &mut || Err(std::io::ErrorKind::WouldBlock.into()));
+        assert_eq!(blocked.unwrap().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let publishing = state.lock();
+        let busy = request.try_session_prefix(&state, &mut || panic!("raced VIDEO publication"));
+        assert_eq!(busy.unwrap().unwrap_err().kind(), std::io::ErrorKind::ResourceBusy);
+        sync.send_replace(VideoSync::Ready);
+        drop(publishing);
+        assert!(request.try_session_prefix(&state, &mut || panic!("duplicate RESET")).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn encoder_retirement_discards_pending_source_reset_but_preserves_screen_grant() {
+        let resets = ResetRequests::default();
+        resets.notify_one();
+        resets.retire_encoder();
+        assert!(tokio::time::timeout(Duration::from_secs(1), resets.notified()).await.is_err());
+        resets.screen(crate::screen::keyframe::ScreenReset::default());
+        resets.retire_encoder();
+        assert!(matches!(resets.notified().await, ResetReason::Screen(_)));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn dequeued_reset_rechecks_grant_on_retry_before_first_cmd_byte() {
         let resets = ResetRequests::default();
@@ -3595,7 +3662,7 @@ mod system_plain_tests {
             peer.write_all(&build_media_frame(init,0,&[8,128,247,2,16,1])).await.unwrap(); // 48000/mono
             if !tts { assert!(matches!(rx.recv().await, Some(CarLifeEvent::MediaTransportState { active: true, .. }))); }
             assert!(matches!(tokio::time::timeout(Duration::from_secs(1),rx.recv()).await.unwrap(),
-                Some(CarLifeEvent::AudioInit{tts:t,rate:48000,channels:1}) if t==tts));
+                Some(CarLifeEvent::AudioInit{lane:_,tts:t,rate:48000,channels:1}) if t==tts));
             { let mut s=state.lock();s.receive(0x10022,&[],&cfg()).unwrap();s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1280,720,30),&cfg()).unwrap();
                 s.reconfigure(ReceiverDisplay::default(),&cfg()).unwrap(); }
             peer.write_all(&build_media_frame(data,0,&[1,0,2,0])).await.unwrap();
@@ -3603,7 +3670,7 @@ mod system_plain_tests {
                 Some(CarLifeEvent::AudioData{tts:t,rate:48000,channels:1,data,..}) if t==tts && data==[1,0,2,0]));
             peer.write_all(&build_media_frame(stop,0,&[])).await.unwrap();
             assert!(matches!(tokio::time::timeout(Duration::from_secs(1),rx.recv()).await.unwrap(),
-                Some(CarLifeEvent::AudioStop{tts:t}) if t==tts));
+                Some(CarLifeEvent::AudioStop{tts:t,..}) if t==tts));
             task.abort();let _=task.await;
         }
     }

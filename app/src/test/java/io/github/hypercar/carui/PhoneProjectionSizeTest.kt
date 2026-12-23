@@ -31,10 +31,35 @@ class PhoneProjectionSizeTest {
         assertEquals(PhoneProjectionSize(600, 1000, 160), phone.expanded(600, 1000))
     }
 
-    @Test fun musicCardUsesItsOwnAspectRatioAndReadableDensity() {
-        assertEquals(PhoneProjectionSize(450, 690, 200), phone.musicCard(450, 690))
-        assertEquals(PhoneProjectionSize(270, 480, 120), phone.musicCard(180, 320))
-        assertEquals(PhoneProjectionSize(720, 420, 186), phone.musicCard(720, 420))
+    @Test fun musicCardFollowsEffectiveHomeDensityUntilControlsWouldBeClipped() {
+        assertEquals(PhoneProjectionSize(450, 690, 160), PhoneProjectionSize.musicCard(450, 690, 1f))
+        assertEquals(PhoneProjectionSize(450, 690, 200), PhoneProjectionSize.musicCard(450, 690, 1.5f))
+        assertEquals(PhoneProjectionSize(720, 420, 186), PhoneProjectionSize.musicCard(720, 420, 2f))
+        assertEquals(PhoneProjectionSize(720, 420, 120), PhoneProjectionSize.musicCard(720, 420, .5f))
+        assertEquals(PhoneProjectionSize(1600, 1700, 640), PhoneProjectionSize.musicCard(1600, 1700, 5f))
+    }
+
+    @Test fun musicCardScalesDensityWithTheBufferAndProtectsBothDimensions() {
+        assertEquals(PhoneProjectionSize(270, 480, 120), PhoneProjectionSize.musicCard(180, 320, 1.5f))
+        assertEquals(PhoneProjectionSize(2048, 1024, 160), PhoneProjectionSize.musicCard(4096, 2048, 2f))
+        for (w in listOf(100, 269, 270, 800, 2049, 4096)) {
+            for (h in listOf(180, 270, 480, 2048, 3072)) {
+                val card = PhoneProjectionSize.musicCard(w, h, 2f)
+                assertTrue(maxOf(card.width, card.height) <= 2048)
+                assertTrue(minOf(card.width, card.height) * 160 >= 360 * card.dpi)
+            }
+        }
+    }
+
+    @Test fun extremeAspectCardRejectsPaddingAndMapsTheFittedWindowCenter() {
+        val card = PhoneProjectionSize.musicCard(4096, 216, 1f)
+        val window = MediaCardProjection.WindowViewport(card, null, fit = true)
+        val fitted = requireNotNull(window.fitRegion(4096, 216))
+        assertFalse(fitted.contains(0f, 108f))
+        assertTrue(fitted.contains(2048f, 108f))
+        val source = ProjectionRegion(0, 0, card.width, card.height)
+        assertEquals(1024, source.sourceX(2048f - fitted.left, fitted.width))
+        assertEquals(135, source.sourceY(108f - fitted.top, fitted.height))
     }
 
     @Test fun musicCardFitsTheActualAppWindowAndMapsTouchesIntoThatCrop() {
@@ -57,5 +82,20 @@ class PhoneProjectionSizeTest {
         assertTrue(region.contains(584f, 20f))
         assertTrue(region.contains(2176f, 799f))
         assertFalse(region.contains(2177f, 20f))
+    }
+
+    @Test fun smallAndUltrawideCropsMapBothEdgesAndRejectBars() {
+        for ((w, h) in listOf(157 to 239, 4096 to 216, 732 to 628)) {
+            val size = PhoneProjectionSize.musicCard(w, h, 1.67f)
+            val crop = ProjectionRegion(19, 7, size.width - 20, size.height - 8)
+            val fit = requireNotNull(MediaCardProjection.WindowViewport(size, crop, true).fitRegion(w, h))
+            assertFalse(fit.contains(fit.left - .1f, fit.top.toFloat()))
+            assertFalse(fit.contains(fit.right.toFloat(), fit.bottom - .1f))
+            assertTrue(fit.contains(fit.left.toFloat(), fit.top.toFloat()))
+            assertEquals(crop.left, crop.sourceX(0f, fit.width))
+            assertEquals(crop.top, crop.sourceY(0f, fit.height))
+            assertEquals(crop.right - 1, crop.sourceX(fit.width - .01f, fit.width))
+            assertEquals(crop.bottom - 1, crop.sourceY(fit.height - .01f, fit.height))
+        }
     }
 }

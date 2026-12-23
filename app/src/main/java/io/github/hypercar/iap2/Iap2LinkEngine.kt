@@ -429,6 +429,7 @@ class Iap2LinkEngine(
     private var lastOutputMillis: Long = 0
     private var passiveNegotiation = false
     private var lastMarkerEchoMillis: Long? = null
+    internal val hasEchoedDetect: Boolean get() = lastMarkerEchoMillis != null
     internal var deferInitialDetectEcho = false
     private var previouslyNegotiated = false
     internal val hasPartialInput: Boolean get() =

@@ -126,4 +126,23 @@ class ProjectionSurfaceInputTest {
         assertNull(CarTouchFrame.fromNative(517, points))
         assertNull(CarTouchFrame.fromNative(2, intArrayOf(0, 11, 21, 0, 80, 90)))
     }
+
+    @Test fun rapidPaneSwitchRetainsInFlightSurfaceUntilItsSuccessorTakesOver() {
+        val released = mutableListOf<Any>()
+        val handoff = ProjectionSurfaceHandoff<Any> { released.add(it) }
+        val card = Any()
+        val fullscreen = Any()
+        handoff.prepare(card)
+        assertTrue(handoff.retainOnDestroy(card))
+        handoff.prepare(fullscreen)
+        assertTrue(handoff.retainOnDestroy(fullscreen))
+        handoff.prepare(fullscreen)
+        handoff.finish(keep = fullscreen)
+        assertEquals(listOf(card), released)
+        assertFalse(handoff.retainOnDestroy(card))
+        assertTrue(handoff.isPending(fullscreen))
+        handoff.finish(keep = Any())
+        handoff.finish()
+        assertEquals(listOf(card, fullscreen), released)
+    }
 }

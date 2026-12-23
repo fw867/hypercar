@@ -399,10 +399,20 @@ pub(crate) fn emit_local_keyframe() {
     });
 }
 
-pub(crate) fn emit_carlife_media(json: &str) {
-    call_listener("onCarLifeMedia", |env, obj| {
+pub(crate) fn emit_carlife_media(json: &str, art: Option<&[u8]>) {
+    call_listener("onCarLifeMedia", |env, obj| env.with_local_frame(3, |env| {
         let data = env.new_string(json)?;
-        env.call_method(obj, "onCarLifeMedia", "(Ljava/lang/String;)V", &[(&data).into()]).map(|_| ())
+        let cover = match art {
+            Some(bytes) => JObject::from(env.byte_array_from_slice(bytes)?),
+            None => JObject::null(),
+        };
+        env.call_method(obj, "onCarLifeMedia", "(Ljava/lang/String;[B)V", &[(&data).into(), (&cover).into()]).map(|_| ())
+    }));
+}
+
+pub(crate) fn emit_carlife_status(status: u8) {
+    call_listener("onCarLifeStatus", |env, obj| {
+        env.call_method(obj, "onCarLifeStatus", "(I)V", &[jni::objects::JValue::Int(status.into())]).map(|_| ())
     });
 }
 
@@ -735,7 +745,7 @@ fn call_listener(method: &str, f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::err
         return;
     }
     // Engine state without an owner must never terminate whichever session happens to be current.
-    if matches!(method, "onState" | "onReceiverAudioTake" | "onM2ProAudio" | "onCarLifeMedia") { return; }
+    if matches!(method, "onState" | "onReceiverAudioTake" | "onM2ProAudio" | "onCarLifeMedia" | "onCarLifeStatus") { return; }
     let guard = LISTENER.read();
     let Some(global) = guard.as_ref() else { return };
     let _ = with_env(|env| f(env, global.as_obj()));

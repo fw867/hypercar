@@ -334,7 +334,11 @@ internal class WifiIap2Protocol(
             }
             deviceUuidLink.connect()
             peerSynSeen = true
-            if (audiMib3) onPeerSynAccepted()
+            if (audiMib3) {
+                // Ignore a reflected startup DETECT until the first SYN/ACK is confirmed.
+                engine.deferInitialDetectEcho = true
+                onPeerSynAccepted()
+            }
             log("LINK sessions=${sync.sessions.joinToString { "${it.id}/${it.kind}/${it.version}" }} peerWindow=${sync.maxOutgoing} localWindow=32 maxLength=${sync.maxLength} retry=${sync.retransmissionTimeoutMillis} maxRetries=${sync.maxRetransmissions} ack=${sync.acknowledgementTimeoutMillis} maxCumAck=${sync.maxAcknowledgements}")
         }
     }
@@ -342,11 +346,15 @@ internal class WifiIap2Protocol(
     fun screenSetupAccepted() {
         if (!audiMib3 || screenSetupSeen) return
         screenSetupSeen = true
+        // Once screen SETUP is accepted, peer DETECT is no longer an early probe:
+        // echo it so MIB3 proceeds to its SYN. Keeping the defer forever leaves the
+        // Wi-Fi iAP2 link at phase=LINK and prevents 0x5000/0x5001 NowPlaying.
+        engine.deferInitialDetectEcho = peerSynSeen
         if (peerSynSeen) log("LINK startup DETECT skipped: peer SYN already accepted")
     }
 
     fun tryQueueStartupDetect(enqueue: () -> Boolean): Boolean {
-        if (!screenSetupSeen || startupDetectTaken || peerSynSeen || engine.hasPartialInput || failed) return false
+        if (!screenSetupSeen || startupDetectTaken || peerSynSeen || engine.hasEchoedDetect || engine.hasPartialInput || failed) return false
         startupDetectTaken = enqueue()
         return startupDetectTaken
     }

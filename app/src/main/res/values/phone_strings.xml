@@ -181,8 +181,8 @@
     <string name="phone_export">"Export"</string>
     <string name="phone_clear_log">"Clear"</string>
     <string name="phone_feedback">"Feedback"</string>
-    <string name="phone_feedback_opened">"The full log is on your clipboard. Sign in to GitHub, paste it at the end of the issue, and select Submit. You can also attach the exported .txt file."</string>
-    <string name="phone_feedback_no_browser">"The full log is on your clipboard. No app could open the link. Go to github.com/%1$s/issues, open a new issue, and paste the log."</string>
+    <string name="phone_feedback_opened">"Attach the latest TXT log from Downloads/HyperCar. If uploads fail, paste the copied excerpt."</string>
+    <string name="phone_feedback_no_browser">"Visit github.com/%1$s/issues and attach the latest TXT log or paste the copied excerpt."</string>
     <string name="phone_exported_to">"Exported to "</string>
     <string name="phone_no_logs_yet">"No logs yet"</string>
     <string name="phone_empty_log_hint">"Connect to a head unit to see the connection log here."</string>
@@ -488,9 +488,9 @@
     <string name="phone_display_details">"%1$s × %2$s · %3$s fps (%4$s)"</string>
     <string name="phone_brand_yadea">Yadea</string>
     <string name="phone_feedback_title">"[Feedback] %1$s · %2$s · %3$s"</string>
-    <string name="phone_feedback_body">"**Environment**\n- HyperCar: %1$s\n- Device: %2$s\n- Head unit: %3$s (profile %4$s)\n\n**Issue**: &lt;!-- Describe the connection, missing icon, blank screen, touch, or audio issue. --&gt;\n\n**Logs**: Paste the full log from the clipboard at the end, or attach the exported .txt file.\n\n&gt; The log may contain the head unit name, Wi-Fi SSID, and Bluetooth MAC address. You can redact these before submitting."</string>
+    <string name="phone_feedback_body">"**Environment**\n- HyperCar: %1$s\n- Device: %2$s\n- Head unit: %3$s (profile %4$s)\n\n**Issue**: &lt;!-- Describe the connection, missing icon, blank screen, touch, or audio issue. --&gt;\n\n**Logs**: Please attach the latest .txt log from Downloads/HyperCar to help diagnose the issue. If you cannot upload it, paste the log excerpt from your clipboard.\n\n&gt; The log may contain the head unit name, Wi-Fi SSID, and Bluetooth MAC address. You can redact these before submitting."</string>
     <string name="phone_feedback_compact_device">"%1$s | Android %2$s (SDK %3$d)"</string>
-    <string name="phone_feedback_compact_body">"**Environment**\n- HyperCar: %1$s\n- Device: %2$s\n- Head unit: %3$s (profile %4$s)\n\n**Logs**: Paste the log from the clipboard or attach the exported .txt file."</string>
+    <string name="phone_feedback_compact_body">"**Environment**\n- HyperCar: %1$s\n- Device: %2$s\n- Head unit: %3$s (profile %4$s)\n\n**Issue**: \n\n**Logs**: Please attach the latest .txt log from Downloads/HyperCar to help diagnose the issue. If you cannot upload it, paste the log excerpt from your clipboard.\n\n&gt; Redact private information before submitting."</string>
     <string name="phone_feedback_product">", product=%1$s"</string>
     <string name="phone_feedback_build">" (build %1$s)"</string>
     <string name="phone_feedback_device_summary">"%1$s (device=%2$s%3$s) | Android %4$s (SDK %5$d) | System version %6$s%7$s"</string>

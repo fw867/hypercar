@@ -177,7 +177,7 @@ impl Display {
     fn parse(info: &Value, displays: &[Value], d: &Value) -> Result<Self, &'static str> {
         let uuid = display_uuid(d).ok_or("uuid_unavailable")?;
         if same_uuid(&uuid, BMW_STAGE_UUID) { return Err("bmw_stage"); }
-        if uuid::Uuid::parse_str(&uuid).map_err(|_| "uuid_invalid")?.is_nil() { return Err("uuid_nil"); }
+        crate::receiver_ui::validate_screen_uuid(&uuid)?;
         if displays.iter().filter(|d| display_uuid(d).is_some_and(|s| same_uuid(&s, &uuid))).count() != 1 {
             return Err("uuid_duplicate");
         }
@@ -949,7 +949,7 @@ impl Ingress {
         });
         if !instrument_target && !matches!(path, Some(MAP_URL | INSTRUMENT_ROOT)) { return; }
         if self.trace_count.fetch_add(1, Ordering::Relaxed) >= 12 { return; }
-        let uuid = target.and_then(|id| uuid::Uuid::parse_str(&id).ok());
+        let uuid = target.filter(|id| crate::receiver_ui::validate_screen_uuid(id).is_ok());
         let kind = match url.and_then(Value::as_str) {
             Some(value) if map_url_options(value).is_some() =>
                 if path == Some(INSTRUMENT_ROOT) { "instrument_root" } else { "instrument_map" },
@@ -957,7 +957,7 @@ impl Ingress {
             _ => "unsupported",
         };
         crate::emit_log(&format!("CLUSTER: command={command} uuid={} url_type={kind} result={reason}",
-            uuid.map_or_else(|| "invalid_or_missing".into(), |id| id.to_string())));
+            uuid.as_deref().unwrap_or("invalid_or_missing")));
     }
 
     pub(crate) fn queue(&self, command: &str, body: &Value, received_at: Instant, first_request: impl FnOnce() -> bool) {
@@ -3360,6 +3360,22 @@ mod tests {
     }
 
     fn aux() -> Display { declared(vec![display(111,AUX),display(110,MAIN)]).unwrap() }
+
+    #[test]
+    fn hcp3_extended_display_preserves_view_and_rejects_aliases() {
+        let main = "6835436e3d732022-1b01f5ac-4fba-b9d1-6b1fe3527cb75c58ec71ca";
+        let id = "47f30ee3575830a7-616f22ab-4834-9a5b-599e6948652201f12cc28c90";
+        let panel = idc23_panel(1, id, 1920, 638, [0,0,1920,458], [618,64,684,334]);
+        let screen = declared(vec![panel.clone(),display(110,main)]).unwrap();
+        assert_eq!(screen.uuid,id);
+        assert_eq!(screen.safe,[618,64,684,334]);
+        assert!(!screen.bmw_instrument);
+        assert!(declared(vec![panel,display(110,&id.to_uppercase())]).is_none());
+        for bad in [id.replace('7',"g"), id.replace('-',"_"), id[..59].to_string(),
+            "0000000000000000-00000000-0000-0000-000000000000000000000000".into()] {
+            assert!(declared(vec![display(110,main),display(111,&bad)]).is_none());
+        }
+    }
 
     #[test]
     fn pixel_aliases_preserve_instrument_view_and_safe_area_limits() {

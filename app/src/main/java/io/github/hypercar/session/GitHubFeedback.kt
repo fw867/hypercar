@@ -10,21 +10,56 @@ import io.github.hypercar.headunit.displayText
 import io.github.hypercar.settings.SettingsStore
 import java.net.URLEncoder
 
-/**
- * 「一键反馈到 GitHub Issues」的纯逻辑部分。
- *
- * 设计取舍（**不内嵌任何 token**）：
- *  - 用 GitHub 的 **新建 Issue 预填 URL**（`/issues/new?title=…&body=…`）+ 系统浏览器打开，
- *    零鉴权、零后端，APK 里不会有任何可被反编译的写权限凭据；
- *  - 日志太长塞不进 URL（GitHub 与浏览器对 query 长度都有上限），所以：
- *    正文只带**环境块 + 最近若干行**（按 URL 预算动态截断），**完整日志复制进剪贴板**，
- *    用户在正文里粘贴一下就补全；
- *  - 同时把「导出到 下载/HyperCar/」的动作留给调用方先做一遍，Issue 里可以再拖文件附件。
- *
- * 若以后要"真正无人值守"（连浏览器都不点），只能二选一：让用户自己填一个只读仓库的
- * fine-grained token（存本机、走 REST `/issues`），或者搭一个像 cardeck-bridge 那样
- * 的中转服务。两者都超出"零配置一键反馈"，先不做。
- */
+// Keep recent failures even when a long startup would exhaust the Issue body.
+// Collect actual observations only. Absence of a log entry is not a timeout.
+internal fun feedbackExcerpt(lines: List<String>): String {
+    if (lines.isEmpty()) return ""
+    val stages = linkedMapOf<String, Int>()
+    val markers = listOf("CORE-OWNER: start", "CARWITH-HS: waiting", "CARWITH-START: stage=channels_ready",
+        "CARWITH-START: stage=video_start_written", "CARWITH-START: stage=video_packet",
+        "CARWITH-START: stage=configured_sync", "CARWITH-START: stage=tcp_written",
+        "ACTIVATION: RECORD", "MODES: initial resource", "VIDEO-FEEDBACK:", "PIPELINE#", "ATTEMPT#")
+    // A new connection attempt may fail before it starts a core.
+    var from = lines.indexOfLast { "===== HyperCar 启动" in it }.coerceAtLeast(0)
+    var attempt: String? = null
+    for (i in from..lines.lastIndex) {
+        val line = lines[i]
+        if ("CORE-OWNER: start" in line) {
+            from = i
+            attempt = line.substringAfter(" attempt=", "").takeWhile { it.isDigit() }
+        } else if ("ATTEMPT#" in line) {
+            val id = line.substringAfter("ATTEMPT#").takeWhile { it.isDigit() }
+            if (attempt != id) from = i
+            attempt = id
+        }
+    }
+    var remaining = 32_000
+    var tail = lines.size
+    for (i in lines.lastIndex downTo from) {
+        val line = lines[i]
+        if (remaining > 0) {
+            tail = i
+            remaining -= line.length + 1
+        }
+        val key = markers.firstOrNull { line.contains(it) }
+        if (key != null) stages.putIfAbsent(key, i)
+        if (key == markers.first() || line.contains("===== HyperCar 启动")) break
+    }
+    // Keep the preceding handshake in the raw tail even though it is outside the core session.
+    while (remaining > 0 && tail > 0) remaining -= lines[--tail].length + 1
+    return buildString {
+        appendLine("===== HyperCar startup / observed =====")
+        stages.values.sorted().forEach { appendLine(lines[it].take(850)) }
+        appendLine("===== Recent log / TXT: Downloads/HyperCar =====")
+        if (tail > 0 || remaining < 0) appendLine("…")
+        for (i in tail until lines.size) {
+            val line = lines[i]
+            appendLine(if (i == tail && remaining < 0) line.takeLast((line.length + remaining).coerceAtLeast(0)) else line)
+        }
+    }
+}
+
+// The URL contains only the template. The full log stays in Downloads/HyperCar.
 object GitHubFeedback {
 
     /** 反馈目标仓库。 */
@@ -45,7 +80,7 @@ object GitHubFeedback {
      * （就是页面上那句 "Looks like something went wrong!"）。
      * 而且未登录时会先跳 `login?return_to=<整条 URL 再做一次百分号编码>`，等于翻倍；
      * 所以这里压到 **2.2k**（登录往返后 ~4.4k，仍远低于 7k），正文只留环境与现象，
-     * 完整日志走剪贴板 + 导出的 .txt 附件。
+     * 摘要走剪贴板，完整日志走 .txt 附件。
      */
     private const val MAX_URL_CHARS = 2_200
 
@@ -53,14 +88,14 @@ object GitHubFeedback {
     data class Prepared(
         /** 可直接用浏览器打开的预填 Issue 地址。 */
         val url: String,
-        /** 复制到剪贴板的内容（完整日志 + 环境块）。 */
+        /** 复制到剪贴板的内容（限长日志 + 环境块）。 */
         val clipboard: String,
         /** 预填 URL 的长度（排查"又 500 了"时能直接看出来）。 */
         val urlChars: Int,
     )
 
     /**
-     * 组装反馈内容：标题、环境块、剪贴板全文。
+     * 组装反馈内容：标题、环境块、剪贴板摘要。
      *
      * **正文里不放日志**：一条中文日志行 URL 编码后要 ~500 字符，塞两行就把预算吃光，
      * 而且 7k 以上直接 500。日志走剪贴板 + 导出的 .txt 附件，正文只留环境与现象。
@@ -100,7 +135,7 @@ object GitHubFeedback {
                 appendLine(context.getString(R.string.phone_feedback_environment_summary, version, device))
                 appendLine(context.getString(R.string.phone_feedback_target, car, profile.id))
                 appendLine("—".repeat(24))
-                logs.forEach { appendLine(it) }
+                append(feedbackExcerpt(logs))
             }
 
         return Prepared(url = url, clipboard = clipboard, urlChars = url.length)

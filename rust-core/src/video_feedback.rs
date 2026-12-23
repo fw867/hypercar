@@ -11,7 +11,7 @@ struct ReceiverStats {
     stty: Option<i64>,
     rfps: Option<f64>,
     latency: Option<f64>,
-    uuid: Option<uuid::Uuid>,
+    uuid: Option<String>,
 }
 
 fn receiver_stats(body: &[u8], stream_id: u64) -> ReceiverStats {
@@ -29,7 +29,7 @@ fn connection_id(key: &Value) -> Option<u64> {
     }
 }
 
-fn stats_for(body: &[u8], stream_id: u64, expected_type: i64, display: Option<uuid::Uuid>, report: Report) -> ReceiverStats {
+fn stats_for(body: &[u8], stream_id: u64, expected_type: i64, display: Option<&str>, report: Report) -> ReceiverStats {
     let unavailable = |state| ReceiverStats { state, container: "none", ..Default::default() };
     if body.is_empty() { return unavailable("empty_body"); }
     if body.len() > 65536 { return unavailable("body_over_64KiB"); }
@@ -60,8 +60,10 @@ fn stats_for(body: &[u8], stream_id: u64, expected_type: i64, display: Option<uu
     if [stty, stream_type].into_iter().flatten().any(|value| value.as_int() != Some(expected_type)) {
         return unavailable("stream_type_mismatch");
     }
-    let uuid = row.get("uuid").and_then(Value::as_str).and_then(|s| uuid::Uuid::parse_str(s).ok());
-    if display.is_some() && row.get("uuid").is_some() && uuid != display {
+    let uuid = crate::airplay::uuid_text(row.get("uuid"))
+        .filter(|id| crate::receiver_ui::validate_screen_uuid(id).is_ok());
+    if row.get("uuid").is_some() && display.is_some_and(|d|
+        !uuid.as_deref().is_some_and(|id| crate::receiver_ui::same_uuid(d,id))) {
         return unavailable("display_mismatch");
     }
     let number = |field| match row.get(field) {
@@ -94,7 +96,7 @@ impl FeedbackTarget {
 #[derive(Debug)]
 pub(crate) struct InstrumentTarget {
     pub stream_id: u64,
-    display: Option<uuid::Uuid>,
+    display: Arc<str>,
     pub source: (u64, u64),
     grant: Option<Weak<AtomicBool>>,
 }
@@ -105,7 +107,7 @@ impl InstrumentTarget {
     pub fn publish(p: &mut Pipeline, rtsp: u64, stream_id: u64, display: &str, source: (u64, u64),
         grant: Option<&Arc<AtomicBool>>) -> Option<Arc<Self>> {
         if p.control_trace_id != Some(rtsp) || grant.is_some_and(|g| !g.load(Ordering::Acquire)) { return None; }
-        let target = Arc::new(Self { stream_id, display: uuid::Uuid::parse_str(display).ok(), source,
+        let target = Arc::new(Self { stream_id, display: Arc::from(display), source,
             grant: grant.map(Arc::downgrade) });
         p.instrument_video = Arc::downgrade(&target);
         Some(target)
@@ -143,8 +145,8 @@ impl FeedbackTrace {
         if previous.as_ref().is_some_and(|(last, at)|
             last.ptr_eq(requested) && now_ms.saturating_sub(*at) < 10_000) { return None; }
         // Do not extend the sender lifetime while parsing a late reply.
-        let (id, display, (card, scene)) = requested.upgrade().map(|t| (t.stream_id, t.display, t.source))?;
-        let stats = stats_for(body, id, 111, display, report);
+        let (id, display, (card, scene)) = requested.upgrade().map(|t| (t.stream_id, t.display.clone(), t.source))?;
+        let stats = stats_for(body, id, 111, Some(&display), report);
         {
             let p = pipeline.lock();
             if p.control_trace_id != Some(rtsp) || !p.instrument_video.ptr_eq(requested) ||
@@ -287,6 +289,11 @@ mod tests {
             (Value::str("7"), Value::dict(vec![("stty", Value::int(ty)), ("rfps", Value::int(0)),
                 ("uuid", Value::str(id)), ("ltnc", Value::int(31))]))]);
         let body = reply(111, uuid);
+        let extended = "47f30ee3575830a7-616f22ab-4834-9a5b-599e6948652201f12cc28c90";
+        let check = |id: &str| stats_for(&reply(111, id), 7, 111, Some(extended), Report::Feedback).state;
+        assert_eq!(check(&extended.to_uppercase()), "matched");
+        assert_eq!(check(&extended.replace("c90", "c91")), "display_mismatch");
+        assert_eq!(check(uuid), "display_mismatch");
         assert!(trace.instrument(&pipeline, &previous, 9, 1, &body, 1).is_none());
         drop(old);
         assert!(trace.instrument(&pipeline, &requested, 8, 2, &body, 1).is_none());

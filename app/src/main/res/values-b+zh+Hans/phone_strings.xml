@@ -181,8 +181,8 @@
     <string name="phone_export">"导出"</string>
     <string name="phone_clear_log">"清空"</string>
     <string name="phone_feedback">"反馈"</string>
-    <string name="phone_feedback_opened">"已复制完整日志并打开 GitHub（需已登录）：在正文末尾粘贴、点 Submit 即可（可再把导出的 .txt 拖进去）"</string>
-    <string name="phone_feedback_no_browser">"完整日志已复制，但没有可打开链接的应用——请到 github.com/%1$s/issues 新建后粘贴"</string>
+    <string name="phone_feedback_opened">"请优先上传「下载/HyperCar」中的最新 TXT 日志，无法上传时请粘贴日志摘要。"</string>
+    <string name="phone_feedback_no_browser">"请前往 github.com/%1$s/issues 反馈，优先上传最新 TXT 日志或粘贴日志摘要。"</string>
     <string name="phone_exported_to">"已导出 "</string>
     <string name="phone_no_logs_yet">"暂无日志"</string>
     <string name="phone_empty_log_hint">"连接一次车机后，这里会显示完整链路轨迹"</string>
@@ -488,9 +488,9 @@
     <string name="phone_display_details">"%1$s × %2$s · %3$s fps（%4$s）"</string>
     <string name="phone_brand_yadea">雅迪</string>
     <string name="phone_feedback_title">"[反馈] %1$s · %2$s · %3$s"</string>
-    <string name="phone_feedback_body">"**环境**\n- HyperCar：%1$s\n- 设备：%2$s\n- 车机：%3$s（档案 %4$s）\n\n**现象**：&lt;!-- 一句话：连不上 / 图标不出现 / 黑屏 / 触摸 / 声音 --&gt;\n\n**日志**：完整日志已在剪贴板（点正文末尾粘贴），也可把「导出」生成的 .txt 拖进来。\n\n&gt; 日志可能含车机名/SSID/蓝牙 MAC，介意可自行打码。"</string>
+    <string name="phone_feedback_body">"**环境**\n- HyperCar：%1$s\n- 设备：%2$s\n- 车机：%3$s（档案 %4$s）\n\n**现象**：&lt;!-- 一句话：连不上 / 图标不出现 / 黑屏 / 触摸 / 声音 --&gt;\n\n**日志**：请优先上传「下载/HyperCar」中最新的 .txt 日志，方便定位问题。无法上传时，请粘贴剪贴板中的日志摘要。\n\n&gt; 日志可能含车机名/SSID/蓝牙 MAC，介意可自行打码。"</string>
     <string name="phone_feedback_compact_device">"%1$s｜Android %2$s（SDK %3$d）"</string>
-    <string name="phone_feedback_compact_body">"**环境**\n- HyperCar：%1$s\n- 设备：%2$s\n- 车机：%3$s（档案 %4$s）\n\n**日志**：完整日志已在剪贴板，粘贴在正文末尾（也可拖入导出的 .txt）。"</string>
+    <string name="phone_feedback_compact_body">"**环境**\n- HyperCar：%1$s\n- 设备：%2$s\n- 车机：%3$s（档案 %4$s）\n\n**现象**：\n\n**日志**：请优先上传「下载/HyperCar」中最新的 .txt 日志，方便定位问题。无法上传时，请粘贴剪贴板中的日志摘要。\n\n&gt; 提交前请检查并遮盖隐私信息。"</string>
     <string name="phone_feedback_product">"、product=%1$s"</string>
     <string name="phone_feedback_build">"（编译 %1$s）"</string>
     <string name="phone_feedback_device_summary">"%1$s（device=%2$s%3$s）｜Android %4$s（SDK %5$d）｜系统版本 %6$s%7$s"</string>

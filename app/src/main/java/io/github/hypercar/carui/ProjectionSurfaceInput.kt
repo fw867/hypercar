@@ -93,26 +93,31 @@ internal class ProjectionViewBindings<T : Any>(private val onDetach: (T) -> Unit
 
 /** Keeps the virtual display active between the destruction and creation of the two views. */
 internal class ProjectionSurfaceHandoff<T : Any>(private val release: (T) -> Unit) {
-    private var pending: T? = null
-    private var retained = false
+    // A→B→C can retire B while the binder is still switching A to B.
+    // Only the attached and the in-flight producer can be prepared by the owner.
+    private val pending = java.util.IdentityHashMap<T, Boolean>()
 
     @Synchronized fun prepare(texture: T) {
-        check(pending == null || pending === texture)
-        pending = texture
+        if (!pending.containsKey(texture)) pending[texture] = false
     }
 
-    @Synchronized fun isPending(texture: T): Boolean = pending === texture
+    @Synchronized fun isPending(texture: T): Boolean = pending.containsKey(texture)
 
     @Synchronized fun retainOnDestroy(texture: T): Boolean {
-        if (pending !== texture) return false
-        retained = true
+        if (!isPending(texture)) return false
+        pending[texture] = true
         return true
     }
 
-    @Synchronized fun finish() {
-        val texture = pending.takeIf { retained }
-        pending = null
-        retained = false
-        texture?.let(release)
+    @Synchronized fun finish(keep: T? = null) {
+        val entries = pending.entries.iterator()
+        while (entries.hasNext()) {
+            val entry = entries.next()
+            val texture = entry.key
+            if (texture === keep) continue
+            val retained = entry.value
+            entries.remove()
+            if (retained) release(texture)
+        }
     }
 }
