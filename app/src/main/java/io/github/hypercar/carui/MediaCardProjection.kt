@@ -23,6 +23,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+/**
+ * 音乐卡内的投屏界面使用车机界面自己的 DPI，而不是手机物理屏的 DPI，
+ * 这样 App 的 dp 尺寸与周围的车机 UI 一致，既撑满卡片又不会字号失真。
+ */
+internal fun musicCardProjectionViewport(width: Int, height: Int, dpi: Int): PhoneProjectionSize =
+    PhoneProjectionSize(width, height, dpi.coerceIn(120, 640))
+
 /** Projects one application task into the chosen car UI pane. */
 internal class MediaCardProjection(
     context: Context, private val packageName: String, private val dialer: String?,
@@ -105,7 +112,8 @@ internal class MediaCardProjection(
 
     fun show(texture: SurfaceTexture, viewWidth: Int, viewHeight: Int, inMusicCard: Boolean): Boolean {
         if (closed || viewWidth <= 0 || viewHeight <= 0) return false
-        val viewport = if (inMusicCard) size.musicCard(viewWidth, viewHeight) else size.expanded(viewWidth, viewHeight)
+        val viewport = if (inMusicCard) musicCardProjectionViewport(viewWidth, viewHeight, CarUiCaster.DPI)
+        else size.expanded(viewWidth, viewHeight)
         val request = Request(texture, viewport, !inMusicCard && viewport.width > viewport.height,
             viewWidth, viewHeight, inMusicCard)
         if (!input.replace(request)) return false

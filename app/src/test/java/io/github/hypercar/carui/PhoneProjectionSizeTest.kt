@@ -37,6 +37,12 @@ class PhoneProjectionSizeTest {
         assertEquals(PhoneProjectionSize(720, 420, 186), phone.musicCard(720, 420))
     }
 
+    @Test fun musicCardProjectionUsesTheCarUiDensity() {
+        assertEquals(PhoneProjectionSize(450, 690, 160), musicCardProjectionViewport(450, 690, 160))
+        assertEquals(PhoneProjectionSize(450, 690, 120), musicCardProjectionViewport(450, 690, 60))
+        assertEquals(PhoneProjectionSize(450, 690, 640), musicCardProjectionViewport(450, 690, 900))
+    }
+
     @Test fun musicCardFitsTheActualAppWindowAndMapsTouchesIntoThatCrop() {
         val source = PhoneProjectionSize(450, 690, 200)
         val appBounds = ProjectionRegion(45, 25, 405, 665)
