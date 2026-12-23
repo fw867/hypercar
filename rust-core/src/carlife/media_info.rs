@@ -1,7 +1,8 @@
-//! CarlifeMediaInfo (0x10035). Skip the cover by reference, never pass it through JNI.
+//! CarlifeMediaInfo (0x10035). Keep cover bytes out of the JSON metadata path.
 use serde::Serialize;
 
 pub(super) const MEDIA_INFO: u32 = 0x10035;
+const MAX_ARTWORK: usize = 256 * 1024;
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,6 +14,14 @@ struct Entry<'a> {
     duration: u32,
     count: u32,
     song_id: &'a str,
+    #[serde(skip)]
+    artwork: Option<&'a [u8]>,
+}
+
+fn is_image(data: &[u8]) -> bool {
+    data.starts_with(&[0xff, 0xd8, 0xff]) ||
+        data.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) ||
+        (data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP")
 }
 
 struct Fields<'a>(&'a [u8]);
@@ -60,7 +69,8 @@ fn entry(payload: &[u8]) -> Option<Entry<'_>> {
             0x12 => song.title = text()?,
             0x1a => song.artist = text()?,
             0x22 => song.album = text()?,
-            0x2a | 0x48 => (), // artwork and playback mode
+            0x2a => if data.len() <= MAX_ARTWORK && is_image(data) { song.artwork = Some(data); },
+            0x48 => (), // playback mode
             0x30 if n <= 86_400_000 => song.duration = if n <= 3600 { n as u32 * 1000 } else { n as u32 },
             0x38 if n <= i32::MAX as u64 => song.count = n as u32,
             0x42 => song.song_id = text()?,
@@ -70,7 +80,7 @@ fn entry(payload: &[u8]) -> Option<Entry<'_>> {
     Some(song)
 }
 
-pub(super) fn decode(payload: &[u8]) -> Option<String> {
+pub(super) fn decode_parts(payload: &[u8]) -> Option<(String, Option<Vec<u8>>)> {
     if payload.len() > u16::MAX as usize { return None; }
     let mut fields = Fields(payload);
     let mut songs = Vec::new();
@@ -87,7 +97,14 @@ pub(super) fn decode(payload: &[u8]) -> Option<String> {
         }
         _ => return None,
     }
-    serde_json::to_string(&songs).ok()
+    let artwork = if songs.len() == 1 {
+        songs[0].artwork.map(|bytes| bytes.to_vec())
+    } else { None };
+    serde_json::to_string(&songs).ok().map(|json| (json, artwork))
+}
+
+pub(super) fn decode(payload: &[u8]) -> Option<String> {
+    decode_parts(payload).map(|(json, _)| json)
 }
 
 #[cfg(test)]
@@ -101,7 +118,9 @@ mod tests {
         proto::string(&mut item, 2, "Song");
         proto::string(&mut item, 3, "Artist");
         proto::string(&mut item, 4, "Album");
-        proto::bytes(&mut item, 5, &vec![0xff; 12_000]);
+        let mut art = vec![0xff, 0xd8, 0xff];
+        art.extend(vec![0xff; 12_000]);
+        proto::bytes(&mut item, 5, &art);
         proto::varint(&mut item, 6, duration);
         proto::varint(&mut item, 7, 9);
         proto::string(&mut item, 8, "777");
@@ -113,9 +132,17 @@ mod tests {
     fn direct_and_wrapped_metadata_skip_artwork_and_keep_song_id() {
         let data = decode(&track(123)).unwrap();
         assert!(data.len() < 256);
+        let (parts_json, artwork) = decode_parts(&track(123)).unwrap();
+        assert_eq!(data, parts_json);
+        assert_eq!(artwork.as_deref(), Some(&{
+            let mut expected = vec![0xff, 0xd8, 0xff];
+            expected.extend(vec![0xff; 12_000]);
+            expected
+        }[..]));
         let mut items = vec![8, 1];
         proto::bytes(&mut items, 2, &track(123_000));
         assert_eq!(Some(&data), decode(&items).as_ref());
+        assert!(decode_parts(&items).unwrap().1.is_some());
         let item: serde_json::Value = serde_json::from_str(&data).unwrap();
         assert_eq!(item[0]["songId"], "777");
         assert_eq!(item[0]["duration"], 123000);
@@ -124,6 +151,23 @@ mod tests {
         proto::bytes(&mut items, 2, &track(193));
         let list: serde_json::Value = serde_json::from_str(&decode(&items).unwrap()).unwrap();
         assert_eq!(list[1]["duration"], 193000);
+        assert!(decode_parts(&items).unwrap().1.is_none());
+    }
+
+    #[test]
+    fn artwork_requires_a_recognized_image_and_bounded_size() {
+        let mut invalid = Vec::new();
+        proto::string(&mut invalid, 1, "source");
+        proto::string(&mut invalid, 2, "Song");
+        proto::bytes(&mut invalid, 5, &[1, 2, 3, 4]);
+        assert!(decode_parts(&invalid).unwrap().1.is_none());
+        let mut oversized = Vec::new();
+        proto::string(&mut oversized, 1, "source");
+        proto::string(&mut oversized, 2, "Song");
+        let mut art = vec![0xff, 0xd8, 0xff];
+        art.extend(vec![0xff; MAX_ARTWORK]);
+        proto::bytes(&mut oversized, 5, &art);
+        assert!(decode_parts(&oversized).is_none());
     }
 
     #[test]

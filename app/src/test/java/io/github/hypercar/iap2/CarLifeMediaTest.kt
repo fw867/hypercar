@@ -72,6 +72,51 @@ class CarLifeMediaTest {
         assertNotEquals(np, media.enrich(5, qq, np))
     }
 
+    @Test fun carlifeMetadataWithoutMediaSessionFeedsStandaloneNowPlaying() {
+        val noSession = NowPlaying()
+        media.receive(4, packet, noSession)
+        val snapshot = requireNotNull(media.fallbackSnapshot(4))
+        assertEquals("Song", snapshot.title)
+        assertEquals("Artist", snapshot.artist)
+        assertEquals("Album", snapshot.album)
+        assertEquals(123000L, snapshot.durationMs)
+        assertEquals(777L, snapshot.carLifeItemId)
+        assertEquals(9, snapshot.details.queueCount)
+        assertEquals(1, snapshot.status)
+        assertEquals("123", snapshot.appName)
+        assertNull(media.fallbackSnapshot(5))
+        assertNull(media.fallbackSnapshot(null))
+        assertNull(media.fallbackTrack(5))
+        assertEquals(1, media.fallbackStatus(4))
+        media.receive(4, "", noSession)
+        assertNull(media.fallbackSnapshot(4))
+        media.receive(4, "[$entry,$entry]", noSession)
+        assertNull(media.fallbackSnapshot(4))
+        media.receive(4, packet.replace("Artist", " "), noSession)
+        assertNull(media.fallbackSnapshot(4))
+        media.receive(4, packet, track)
+        assertNull(media.fallbackSnapshot(4))
+    }
+
+    @Test fun carlifeArtworkIsRetainedForTheSameTrackAndClearedOnReset() {
+        val noSession = NowPlaying()
+        val art = byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte(), 7)
+        media.receive(4, packet, noSession)
+        media.receiveArtwork(4, art)
+        assertArrayEquals(art, media.fallbackSnapshot(4)?.artwork)
+        media.receive(4, packet, noSession)
+        assertArrayEquals(art, media.fallbackSnapshot(4)?.artwork)
+        media.receiveArtwork(5, byteArrayOf(9))
+        assertArrayEquals(art, media.fallbackSnapshot(4)?.artwork)
+        media.receiveArtwork(4, ByteArray(256 * 1024 + 1))
+        assertArrayEquals(art, media.fallbackSnapshot(4)?.artwork)
+        media.receive(4, packet.replace("Song", "Next"), noSession)
+        assertNull(media.fallbackSnapshot(4)?.artwork)
+        media.receiveArtwork(4, art)
+        media.receive(4, "", noSession)
+        assertNull(media.fallbackSnapshot(4))
+    }
+
     @Test fun missingSourceAndInconsistentQueueCannotInventPlaybackDetails() {
         val original = Iap2NowPlaying(details = track.mediaDetails.copy(queueIndex = 9))
         for (source in listOf("", "unknown")) {

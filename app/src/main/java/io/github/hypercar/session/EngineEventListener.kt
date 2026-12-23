@@ -40,6 +40,7 @@ internal class EngineEventListener(
         target.onEventChannel(rtsp, uptime, cause, videoTcp)
     override fun onCarWithNavigation(token: Long, json: String) = deliver { target.onCarWithNavigation(token, json) }
     override fun onCarLifeMedia(json: String) = deliver { target.onCarLifeMedia(json) }
+    override fun onCarLifeArtwork(artwork: ByteArray) = deliver { target.onCarLifeArtwork(artwork) }
     override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) =
         deliver { target.onStats(fps, frames, kbps, audioPlaying, ducking) }
     override fun onNightMode(night: Boolean) = deliver { target.onNightMode(night) }

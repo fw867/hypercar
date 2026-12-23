@@ -372,6 +372,10 @@ object HyperCarRepo {
                         io.github.hypercar.iap2.Iap2NowPlayingSource.carLife.receive(callbackOwner, json, MusicBridge.state.value)
                     }
 
+                    override fun onCarLifeArtwork(artwork: ByteArray) {
+                        io.github.hypercar.iap2.Iap2NowPlayingSource.carLife.receiveArtwork(callbackOwner, artwork)
+                    }
+
                     override fun onM2ProAudio(tts: Boolean, rate: Int, channels: Int, pcm: ByteArray) {
                         if (pcm.isEmpty() && !headsetDelegate.isInitialized()) return
                         val player = headsetDelegate.value ?: return

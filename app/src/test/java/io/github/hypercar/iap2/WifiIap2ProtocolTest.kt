@@ -1227,7 +1227,7 @@ class WifiIap2ProtocolTest {
         assertFalse(car.protocol.tryQueueStartupDetect { attempts++; false })
         assertEquals(1, attempts)
         assertTrue(car.protocol.tryQueueStartupDetect { true })
-        assertTrue(car.protocol.feed(Iap2LinkEngine.MARKER, car.time++).isEmpty())
+        assertArrayEquals(Iap2LinkEngine.MARKER, car.protocol.feed(Iap2LinkEngine.MARKER, car.time++))
         car.protocol.screenSetupAccepted()
         assertFalse(car.protocol.tryQueueStartupDetect { true })
         val reinvited = Car(profileId = "audi_mib3")

@@ -53,6 +53,7 @@ object RustCoreBridge {
         fun onPipeline(json: String) {}
         fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) {}
         fun onCarLifeMedia(json: String) {}
+        fun onCarLifeArtwork(artwork: ByteArray) {}
         fun onCarWithNavigation(token: Long, json: String) {
             io.github.hypercar.navigation.CarWithNavigation.receive(token, json)
         }

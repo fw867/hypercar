@@ -52,6 +52,7 @@ struct Feed {
     formats: [Option<CarLifeEvent>;3], handshake: bool,
     navigation: Arc<Mutex<NavigationCache>>,
     pending_media: Option<(Instant, String)>,
+    pending_artwork: Option<(Instant, Vec<u8>)>,
     media_rate: tokio::sync::watch::Sender<Option<u32>>,
 }
 impl Feed {
@@ -72,6 +73,7 @@ impl Feed {
                 self.formats=[None,None,None];
                 self.navigation.lock().replace(None);
                 self.pending_media = None;
+                self.pending_artwork = None;
                 self.media_rate.send_replace(None);
                 if let Some(cleared) = cache_cleared { cleared.notify_one(); }
             }
@@ -83,11 +85,16 @@ impl Feed {
             CarLifeEvent::NavigationReset => {
                 self.navigation.lock().replace(None);
                 self.pending_media = None;
+                self.pending_artwork = None;
             }
             // The projection source can start before the first AirPlay subscriber. Never
             // replay already-delivered metadata when a later engine replaces it.
             CarLifeEvent::MediaInfo(json) if self.target.is_none() => {
                 self.pending_media = Some((Instant::now(), json.clone()));
+                return;
+            }
+            CarLifeEvent::MediaArtwork(artwork) if self.target.is_none() => {
+                self.pending_artwork = Some((Instant::now(), artwork.clone()));
                 return;
             }
             CarLifeEvent::EncoderFrameRate(rate) => self.source_fps = Some(*rate),
@@ -167,6 +174,11 @@ impl Feed {
         if let Some((at, json)) = self.pending_media.take() {
             if at.elapsed() <= Duration::from_secs(5) {
                 let _ = tx.send((CarLifeEvent::MediaInfo(json), FrameOrigin::Cached));
+            }
+        }
+        if let Some((at, artwork)) = self.pending_artwork.take() {
+            if at.elapsed() <= Duration::from_secs(5) {
+                let _ = tx.send((CarLifeEvent::MediaArtwork(artwork), FrameOrigin::Cached));
             }
         }
         {

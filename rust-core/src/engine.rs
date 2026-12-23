@@ -461,6 +461,7 @@ pub async fn run_engine(
                             }
                             CarLifeEvent::VideoReplay => {let _=vtx.send(SourceEvent::ReplayVideoSource);}
                             CarLifeEvent::MediaInfo(json) => crate::emit_carlife_media(&json),
+                            CarLifeEvent::MediaArtwork(artwork) => crate::emit_carlife_artwork(&artwork),
                             CarLifeEvent::NavigationReset => {
                                 // The command connection closed, including retries of the same source.
                                 crate::emit_carlife_media("");
@@ -3210,6 +3211,7 @@ struct AudioPumpStat {
 pub enum CarLifeEvent {
     GoToDesktop,
     MediaInfo(String),
+    MediaArtwork(Vec<u8>),
     Navigation(Option<crate::carlife::navigation::NavigationUpdate>),
     NavigationReplay(crate::carwith_source::NavigationReplay),
     NavigationReset,

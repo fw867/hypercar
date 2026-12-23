@@ -24,42 +24,58 @@ internal object Iap2NowPlayingSource {
         Thread(task, "iap2-artwork").apply { isDaemon = true }
     } }
 
-    internal fun liveTrack() = artworkKey(MusicBridge.state.value) ?: Iap2NowPlayingTrack("", null, "", "", "")
+    private fun fallback(): Iap2NowPlaying? =
+        carLife.fallbackSnapshot(io.github.hypercar.session.HyperCarRepo.projectionOwner.value)
 
-    internal fun liveStatus(): Int = MusicBridge.state.value.let { if (it.available) it.playbackStatus else 0 }
+    internal fun liveTrack(): Iap2NowPlayingTrack {
+        val state = MusicBridge.state.value
+        if (state.available) artworkKey(state)?.let { return it }
+        carLife.fallbackTrack(io.github.hypercar.session.HyperCarRepo.projectionOwner.value)?.let { return it }
+        return Iap2NowPlayingTrack("", null, "", "", "")
+    }
+
+    internal fun liveStatus(): Int {
+        val state = MusicBridge.state.value
+        if (state.available) return state.playbackStatus
+        return carLife.fallbackStatus(io.github.hypercar.session.HyperCarRepo.projectionOwner.value) ?: 0
+    }
 
     /** Metadata-only receivers never start bitmap conversion or touch the artwork cache. */
     fun metadataSnapshot(): Iap2NowPlaying {
         val state = MusicBridge.state.value
+        if (!state.available) return fallback() ?: Iap2NowPlaying()
         return fromState(state, null, state.artworkPending)
     }
 
-    fun snapshot(): Iap2NowPlaying = synchronized(lock) {
+    fun snapshot(): Iap2NowPlaying {
         val state = MusicBridge.state.value
-        val image = state.albumArt?.takeIf { state.available && !it.isRecycled }
-        val nextTrack = artworkKey(state)
-        val imageGeneration = runCatching { image?.generationId ?: 0 }.getOrDefault(0)
-        if (track != nextTrack || bitmap.get() !== image || bitmapGeneration != imageGeneration) {
-            // QQ republishes identical artwork in fresh Bitmap instances. Keep the last
-            // verified JPEG for this track while checking the replacement off-thread.
-            if (track != nextTrack || image == null) encoded = null
-            track = nextTrack
-            bitmap = java.lang.ref.WeakReference(image)
-            bitmapGeneration = imageGeneration
-            val ticket = ++generation
-            encodingPending = image != null
-            if (image != null) worker.execute {
-                if (synchronized(lock) { generation != ticket }) return@execute
-                val result = runCatching { encode(image) }.getOrNull()
-                synchronized(lock) {
-                    if (generation == ticket) {
-                        if (!encoded.contentEquals(result)) encoded = result
-                        encodingPending = false
+        if (!state.available) return fallback() ?: Iap2NowPlaying()
+        return synchronized(lock) {
+            val image = state.albumArt?.takeIf { !it.isRecycled }
+            val nextTrack = artworkKey(state)
+            val imageGeneration = runCatching { image?.generationId ?: 0 }.getOrDefault(0)
+            if (track != nextTrack || bitmap.get() !== image || bitmapGeneration != imageGeneration) {
+                // QQ republishes identical artwork in fresh Bitmap instances. Keep the last
+                // verified JPEG for this track while checking the replacement off-thread.
+                if (track != nextTrack || image == null) encoded = null
+                track = nextTrack
+                bitmap = java.lang.ref.WeakReference(image)
+                bitmapGeneration = imageGeneration
+                val ticket = ++generation
+                encodingPending = image != null
+                if (image != null) worker.execute {
+                    if (synchronized(lock) { generation != ticket }) return@execute
+                    val result = runCatching { encode(image) }.getOrNull()
+                    synchronized(lock) {
+                        if (generation == ticket) {
+                            if (!encoded.contentEquals(result)) encoded = result
+                            encodingPending = false
+                        }
                     }
                 }
             }
+            fromState(state, encoded, state.artworkPending || encodingPending && encoded == null)
         }
-        fromState(state, encoded, state.artworkPending || encodingPending && encoded == null)
     }
 
     private fun fromState(state: NowPlaying, artwork: ByteArray?, pending: Boolean): Iap2NowPlaying {

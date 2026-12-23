@@ -342,6 +342,10 @@ internal class WifiIap2Protocol(
     fun screenSetupAccepted() {
         if (!audiMib3 || screenSetupSeen) return
         screenSetupSeen = true
+        // Once screen SETUP is accepted, peer DETECT is no longer an early probe:
+        // echo it so MIB3 proceeds to its SYN. Keeping the defer forever leaves the
+        // Wi-Fi iAP2 link at phase=LINK and prevents 0x5000/0x5001 NowPlaying.
+        engine.deferInitialDetectEcho = false
         if (peerSynSeen) log("LINK startup DETECT skipped: peer SYN already accepted")
     }
 

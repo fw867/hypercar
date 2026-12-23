@@ -1375,8 +1375,11 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
             if kind == super::media_info::MEDIA_INFO {
                 let ready = { let s = state.lock(); s.started && s.navigation_ready() };
                 if ready {
-                    if let Some(info) = super::media_info::decode(&payload) {
+                    if let Some((info, artwork)) = super::media_info::decode_parts(&payload) {
                         let _ = events.send(CarLifeEvent::MediaInfo(info));
+                        if let Some(artwork) = artwork {
+                            let _ = events.send(CarLifeEvent::MediaArtwork(artwork));
+                        }
                     }
                 }
             }

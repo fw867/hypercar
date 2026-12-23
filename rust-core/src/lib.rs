@@ -392,6 +392,14 @@ pub(crate) fn emit_carlife_media(json: &str) {
     });
 }
 
+pub(crate) fn emit_carlife_artwork(artwork: &[u8]) {
+    use jni::objects::JValue;
+    call_listener("onCarLifeArtwork", |env, obj| env.with_local_frame(2, |env| {
+        let data = env.byte_array_from_slice(artwork)?;
+        env.call_method(obj, "onCarLifeArtwork", "([B)V", &[JValue::Object(&data)]).map(|_| ())
+    }));
+}
+
 pub(crate) fn emit_carwith_navigation(token:u64, update:Option<&carlife::navigation::NavigationUpdate>, source_reset:bool,
     replay_sampled_at: Option<u64>) {
     if token==0 {return;}
@@ -721,7 +729,7 @@ fn call_listener(method: &str, f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::err
         return;
     }
     // Engine state without an owner must never terminate whichever session happens to be current.
-    if matches!(method, "onState" | "onReceiverAudioTake" | "onM2ProAudio" | "onCarLifeMedia") { return; }
+    if matches!(method, "onState" | "onReceiverAudioTake" | "onM2ProAudio" | "onCarLifeMedia" | "onCarLifeArtwork") { return; }
     let guard = LISTENER.read();
     let Some(global) = guard.as_ref() else { return };
     let _ = with_env(|env| f(env, global.as_obj()));

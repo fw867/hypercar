@@ -1,5 +1,6 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.carui.MediaPlaybackDetails
 import io.github.hypercar.carui.NowPlaying
 import io.github.hypercar.session.StartupRequirements
 import org.json.JSONArray
@@ -12,7 +13,10 @@ internal class CarLifeMedia {
         val itemId: Long?, val queueCount: Int?,
     )
 
+    private data class Fallback(val owner: Long, val snapshot: Iap2NowPlaying)
+
     @Volatile private var binding: Binding? = null
+    @Volatile private var fallback: Fallback? = null
 
     private fun NowPlaying.track() = Iap2NowPlayingTrack(packageName, mediaDetails.itemId,
         title, artist, album, mediaDetails.sessionRevision, mediaDetails.trackRevision)
@@ -34,23 +38,74 @@ internal class CarLifeMedia {
         return duration == 0L || state.durationMs <= 0 || kotlin.math.abs(duration - state.durationMs) < 1000
     }
 
+    private fun songId(entry: JSONObject): Long? =
+        entry.optString("songId").takeIf { it.isNotBlank() }?.let {
+            it.toLongOrNull() ?: (it.hashCode().toLong() and 0xffff_ffffL)
+        }?.takeIf { it > 0 }
+
     // The engine gate serializes updates and rejects retired callbacks, including source resets.
     fun receive(owner: Long, json: String, state: NowPlaying) {
         if (json.isEmpty() || json == "[]") {
             binding = null
+            fallback = null
             return
         }
-        if (!state.available || state.packageName.isBlank() || state.title.isBlank() || state.artist.isBlank()) return
-        val entry = runCatching {
+        val entries = runCatching {
             val list = JSONArray(json)
-            (0 until list.length()).map { list.getJSONObject(it) }.singleOrNull { it.matches(state) }
-        }.getOrNull() ?: return
-        val id = entry.optString("songId").takeIf { it.isNotBlank() }?.let {
-            it.toLongOrNull() ?: (it.hashCode().toLong() and 0xffff_ffffL)
-        }?.takeIf { it > 0 }
+            (0 until list.length()).map { list.getJSONObject(it) }
+        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return
+        if (state.available) {
+            fallback = null
+            if (state.packageName.isBlank() || state.title.isBlank() || state.artist.isBlank()) return
+            val entry = entries.singleOrNull { it.matches(state) } ?: return
+            binding = Binding(owner, state.track(), entry.getLong("duration"), songId(entry),
+                entry.optInt("count").takeIf { it > 0 })
+            return
+        }
+        // Jovi in Car's built-in player can provide 0x10035 without publishing an Android
+        // MediaSession. Only an unambiguous single-song update can supply the fallback.
+        binding = null
+        val entry = entries.singleOrNull() ?: return
+        val title = entry.optString("title").trim()
+        val artist = entry.optString("artist").trim()
+        if (title.isBlank() || artist.isBlank()) return
+        val source = entry.optString("source").trim()
+        val id = songId(entry)
         val count = entry.optInt("count").takeIf { it > 0 }
-        binding = Binding(owner, state.track(), entry.getLong("duration"), id, count)
+        val album = entry.optString("album").trim()
+        val previous = fallback?.takeIf { it.owner == owner }?.snapshot
+        val retainedArtwork = previous?.takeIf {
+            it.title == title && it.artist == artist && it.album == album && it.carLifeItemId == id
+        }?.artwork
+        val snapshot = Iap2NowPlaying(
+            title = title,
+            artist = artist,
+            album = album,
+            appName = source.ifBlank { "CarLife" },
+            durationMs = entry.optLong("duration").coerceAtLeast(0),
+            status = 1,
+            artwork = retainedArtwork,
+            appBundleId = source.takeIf { '.' in it } ?: "",
+            details = MediaPlaybackDetails(itemId = id, queueCount = count),
+            carLifeItemId = id,
+        )
+        fallback = Fallback(owner, snapshot)
     }
+
+    fun receiveArtwork(owner: Long, bytes: ByteArray) {
+        val current = fallback ?: return
+        if (current.owner != owner || bytes.isEmpty() || bytes.size > Iap2NowPlayingSession.MAX_ARTWORK) return
+        fallback = current.copy(snapshot = current.snapshot.copy(artwork = bytes))
+    }
+
+    fun fallbackSnapshot(activeOwner: Long?): Iap2NowPlaying? =
+        fallback?.takeIf { it.owner == activeOwner }?.snapshot
+
+    fun fallbackTrack(activeOwner: Long?): Iap2NowPlayingTrack? =
+        fallbackSnapshot(activeOwner)?.track()
+
+    fun fallbackStatus(activeOwner: Long?): Int? =
+        fallbackSnapshot(activeOwner)?.status
 
     fun enrich(activeOwner: Long?, state: NowPlaying, snapshot: Iap2NowPlaying): Iap2NowPlaying {
         val extra = binding ?: return snapshot
