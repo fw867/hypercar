@@ -604,6 +604,7 @@ async fn negotiate_connection(
     emit_log(&format!("VIDEO-CODEC: preferred={preferred_codec} hevc_proposed={hevc_proposed} hevc_accepted={hevc_allowed}"));
     for line in audio_capability_lines(&info) { emit_log(&line); }
     // Match the same session-scoped declarations as the actual call and recognition paths.
+    crate::mic_probe::log_input_latencies(&auxiliary_info, channel.trace_id());
     emit_log(&crate::call_audio::capability_summary(&auxiliary_info, p.enable_audio, p.call_audio_enabled));
     emit_log(&format!("MIC-PROBE: role=speechRecognition type107={:?} shared100={:?} enabled={}",
         crate::mic_probe::independent_format(&auxiliary_info), crate::mic_probe::shared_format(&auxiliary_info), p.microphone_probe.is_some()));
@@ -7033,6 +7034,28 @@ fn session_media_latency_ms(channel: &RtspChannel, info: &Value, codec: AudioCod
 }
 
 /// R14G17 orders the rows and treats absent selectors as wildcards.
+// Receiver declaration in microseconds, not a measured capture delay.
+// Preserve receiver ordering and wildcard selectors, including a real zero.
+pub(crate) fn input_latency_us(info: &Value, kind: i64, role: &str, format: [i64; 4]) -> Option<i64> {
+    audio_latency_entries(info, kind, role).filter(|row| {
+        row.get("streamType").is_none_or(|v| v.as_exact_int() == Some(kind)) &&
+        ["sr","ss","ch","ct"].into_iter().zip(format).all(|(k,n)|
+            row.get(k).is_none_or(|v| v.as_exact_int() == Some(n)))
+    }).find_map(|row| row.get("inputLatencyMicros")?.as_exact_int().filter(|us| *us >= 0))
+}
+
+#[test]
+fn mic_latency_matches_direction_role_and_format() {
+    let row = |kind, rate, delay| Value::dict(vec![("type",Value::int(kind)), ("sr",Value::int(rate)),
+        ("audioType",Value::str("speechRecognition")), ("inputLatencyMicros",Value::int(delay))]);
+    let info = Value::dict(vec![("audioLatencies",Value::array(vec![
+        row(100,16000,10),row(107,24000,20),row(107,16000,-1),
+        Value::dict(vec![("outputLatencyMicros", Value::int(40000))]),row(107,16000,0)]))]);
+    assert_eq!(input_latency_us(&info,107,"speechRecognition",[16000,16,1,32]),Some(0));
+    assert_eq!(input_latency_us(&info,100,"speechRecognition",[16000,16,1,32]),Some(10));
+    assert_eq!(input_latency_us(&info,100,"telephony",[16000,16,1,32]),None);
+}
+
 pub(crate) fn output_audio_latency_ms(info: &Value, stream_type: i64, audio_type: &str,
     format: [i64; 4], allow_zero: bool) -> Option<i64> {
     let selectors = ["sr", "ss", "ch", "ct"].into_iter().zip(format);
@@ -8040,10 +8063,15 @@ fn spawn_event_dispatcher(
                     if owned {
                         if let Some(url) = crate::receiver_ui::destination(&command) {
                             crate::emit_receiver_ui(cmd_type, serde_json::json!({"url": url}));
-                            if url == "mobilephone:" {
-                                let _ = key_tx.send(crate::media_key::QueuedKey::from(
-                                    crate::consumer_hid::CARWITH_PHONE_HOOK,
-                                ).at(msg.received_at));
+                            if url == "mobilephone:" && !local_phone {
+                                if let Some(guard) = crate::prepare_carwith_dialer() {
+                                    let mut key = crate::media_key::QueuedKey::from(
+                                        crate::consumer_hid::CARWITH_PHONE_HOOK).at(msg.received_at);
+                                    key.dialer_guard = Some(guard);
+                                    let _ = key_tx.send(key);
+                                } else {
+                                    crate::emit_hid_log("PHONE-KEY: requestUI skipped (busy or idle unconfirmed)");
+                                }
                             }
                         }
                     }

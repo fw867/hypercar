@@ -210,21 +210,25 @@ impl SpeechResource {
         trace.log(format_args!("phase={phase} phoneEntity={entity} phoneEpoch={} audioEpoch={} committed={committed}", epochs.0, epochs.1));
         committed
     }
-    pub async fn begin_speech(&self,user_initiated:bool)->Option<SpeechLease> {
+    #[cfg(test)]
+    async fn begin_speech(&self, user: bool) -> Option<SpeechLease> {
+        self.begin_speech_if(user, || true).await
+    }
+    pub(crate) async fn begin_speech_if(&self, user_initiated: bool, current: impl Fn() -> bool + Sync) -> Option<SpeechLease> {
         let _serial=self.serial.lock().await;
         let (proposal,lease)=self.modes.lock().speech_begin(user_initiated)?;
-        if self.publish(proposal).await {Some(lease)} else {None}
+        if self.publish(proposal, current).await {Some(lease)} else {None}
     }
-    pub(crate) async fn begin_recognition(&self)->Option<SpeechLease> {
+    pub(crate) async fn begin_recognition(&self, current: impl Fn() -> bool + Sync)->Option<SpeechLease> {
         let _serial=self.serial.lock().await;
         let (proposal,lease)=self.modes.lock().recognition_begin()?;
-        if self.publish(proposal).await {Some(lease)} else {None}
+        if self.publish(proposal, current).await {Some(lease)} else {None}
     }
     pub async fn end_speech(&self,lease:SpeechLease)->bool {
         let _serial=self.serial.lock().await;
         let proposal=self.modes.lock().speech_end(&lease);
         match proposal {
-            Some(proposal)=>self.publish(proposal).await || self.modes.lock().speech_end(&lease).is_none(),
+            Some(proposal)=>self.publish(proposal, || true).await || self.modes.lock().speech_end(&lease).is_none(),
             None=>true,
         }
     }
@@ -396,11 +400,28 @@ impl SpeechResource {
             (route_generation() == Some(expected)).then(write)
         }, None).await;
     }
-    async fn publish(&self,proposal:AuxTransition)->bool {
-        let result=self.control.request("POST","/command",&proposal.declaration(),
-            "application/x-apple-binary-plist",&[],std::time::Duration::from_secs(3)).await;
-        let accepted=result.map(|reply|response_accepted(reply.status(),&reply.body)).unwrap_or(false);
-        if !accepted {crate::emit_log("SPEECH-RESOURCE: declaration rejected/timed out; gate unchanged");return false;}
+    async fn publish(&self, proposal: AuxTransition, current: impl Fn() -> bool + Sync) -> bool {
+        use crate::rtsp::RequestError;
+        // Use ModeSnapshot so pending navigation and receiver audio returns are
+        // reconciled under the same lock as the first-byte ownership check.
+        let result = self.control.request_modes_checked(&proposal.declaration(),
+            &|modes| modes.speech_write_current(&proposal) && current(), Duration::from_secs(3), None).await;
+        let reason = match &result {
+            Ok(reply) if response_accepted(reply.status(), &reply.body) => None,
+            Ok(reply) if reply.status() != 200 => Some(format!("rtsp={}", reply.status())),
+            Ok(reply) => Some(bplist::parse_rtsp(&reply.body).ok()
+                .and_then(|v| v.get("status").and_then(bplist::Value::as_int))
+                .map_or_else(|| "invalid-response".to_owned(), |status| format!("status={status}"))),
+            Err(RequestError::Withdrawn) => Some("stale-before-write".into()),
+            Err(RequestError::ReplyTimeout(_)) => Some("timeout".into()),
+            Err(RequestError::Rejected(_)) => Some("rejected".into()),
+            Err(_) => Some("transport".into()),
+        };
+        if let Some(reason) = reason {
+            let (owner, permanent) = proposal.main_audio_owners();
+            crate::emit_log(&format!("SPEECH-RESOURCE: RTSP#{} declaration failed reason={reason} mainAudio={owner}/{permanent}; gate unchanged", self.control.trace_id()));
+            return false;
+        }
         let mut modes=self.modes.lock();
         let committed=modes.commit_aux(&proposal);
         self.control.buffered_ownership.publish_with_gate(&self.owned, modes.audio_can_send());
@@ -456,6 +477,25 @@ mod tests {
         let (control, _) = RtspChannel::spawn(r, w, None);
         let modes = Arc::new(Mutex::new(Modes::box_initial()));
         (Arc::new(SpeechResource::new(control, modes, Arc::new(AtomicBool::new(false)))), peer)
+    }
+
+    #[tokio::test]
+    async fn queued_speech_cancelled_before_write_does_not_reach_receiver() {
+        let (resource, mut peer) = route_fixture().await;
+        let writer = resource.control.hold_writer_for_test().await;
+        let live = AtomicBool::new(true);
+        let grant = resource.begin_recognition(|| live.load(Ordering::Acquire));
+        tokio::pin!(grant);
+        tokio::select! {
+            biased;
+            _ = &mut grant => panic!("expected queued speech"),
+            _ = tokio::task::yield_now() => {}
+        }
+        live.store(false, Ordering::Release);
+        drop(writer);
+        assert!(tokio::time::timeout(Duration::from_millis(500), grant).await.unwrap().is_none());
+        assert!(tokio::time::timeout(Duration::from_millis(30), peer.read_u8()).await.is_err());
+        assert!(resource.modes.lock().recognition_begin().is_some());
     }
 
     #[tokio::test]

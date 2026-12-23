@@ -110,6 +110,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         var endedUptime: Long? = null,
         var transport: Transport? = null,
         var latestRadio: WifiRadioSample? = null,
+        var systemCarLifeEngine: String? = null,
         val earlyInbound: ArrayDeque<Pair<String, Long>> = ArrayDeque(),
         val acl: LinkedHashMap<String, AclEdges> = linkedMapOf(),
         var admittedAclWake: AclWake? = null,
@@ -304,7 +305,13 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
                     t.mediaKeyEvents.putIfAbsent("first_mapped_touch", event) == null
                 first || firstMapped
             }
-            "feedback_timeout", "feedback_error" -> {
+            "source_video_packet", "source_video_sync", "source_video_reset", "source_round_end" -> {
+                if (parts[2].substringBefore(' ') != "source_attempt=$id") return false
+                if ((t.mediaKeyEvents[kind]?.at ?: -1L) > at) return false
+                t.mediaKeyEvents[kind] = event
+                true
+            }
+            "control_read_end", "feedback_timeout", "feedback_error" -> {
                 t.mediaKeyEvents.putIfAbsent("first_$kind", event)
                 t.mediaKeyEvents["last_$kind"] = event
                 true
@@ -398,6 +405,13 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         return attempt.id
     }
 
+    @Synchronized fun systemCarLifeSource(id: Long, engine: String?) {
+        val attempt = history.lastOrNull()?.takeIf { it.id == id && it.ended == null } ?: return
+        attempt.systemCarLifeEngine = engine?.takeIf { name ->
+            name.length in 1..160 && name.all { it.isLetterOrDigit() || it == '.' || it == '_' }
+        } ?: "unknown"
+    }
+
     @Synchronized fun mark(id: Long, stage: Stage, detail: String = "") {
         val a = history.lastOrNull()?.takeIf { it.id == id && it.ended == null } ?: return
         val elapsed = (clockMillis() - a.started).coerceAtLeast(0)
@@ -441,6 +455,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
             "classic_iap2_started=${Stage.IAP2_STARTED in a.reached} iap2_parameters=${Stage.IAP2_PARAMETERS in a.reached} " +
             "receiver_display=unknown receiver_audio=unknown " +
             "last=${a.reached.keys.last()} milestones=[$milestones] notes=[$notes] " +
+            (a.systemCarLifeEngine?.let { "video_source=system_carlife carlife_engine=$it " } ?: "") +
             acl + bluetooth + (a.transport?.let { it.summary() + " " } ?: "") + "reason=${a.reason}"
     }
 

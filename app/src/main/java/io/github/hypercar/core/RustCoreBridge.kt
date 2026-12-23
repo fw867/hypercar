@@ -62,6 +62,7 @@ object RustCoreBridge {
 
         /** 车机日夜模式（AirPlay setNightMode）：true = 夜间。 */
         fun onNightMode(night: Boolean)
+        fun prepareCarWithDialer(): java.util.function.BooleanSupplier? = null
         fun onReceiverUi(kind: String, payload: String) {}
         /** Consumer media usage, or a CarConsoleKey event when the projected source is the local UI. */
         fun onMediaKey(usage: Int) {}

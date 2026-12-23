@@ -18,6 +18,38 @@ import org.junit.Test
  * `Remote Terminated`，iAP2 从未打开；成功那次没有 HFP 先行。
  */
 class CarProfileGuardTest {
+    @Test fun startupNeedsALockedPairedCarAndCoalescesRepeatedStarts() {
+        val checks = CarProfilePolicy.StartupChecks()
+        val cars = setOf("AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02")
+        org.junit.Assert.assertFalse(checks.claim(1, null, cars::contains))
+        org.junit.Assert.assertFalse(checks.claim(1, "headset", cars::contains))
+        org.junit.Assert.assertTrue(checks.claim(1, cars.first(), cars::contains))
+        org.junit.Assert.assertFalse(checks.claim(1, cars.first().lowercase()) { error("duplicate") })
+        org.junit.Assert.assertTrue(checks.claim(2, cars.first(), cars::contains))
+        org.junit.Assert.assertTrue(checks.claim(3, cars.last(), cars::contains))
+    }
+
+
+    @Test fun targetChangeBetweenProfilesRetiresOldSweepEvenWhenSameMacReturns() {
+        val gate = ProfileDropGate()
+        val checks = CarProfilePolicy.StartupChecks()
+        var epoch = 1L
+        var target = "A"
+        val dropped = mutableListOf<String>()
+        fun switchTo(next: String) = gate.admit { epoch++; target = next }
+        fun drop(captured: Long) = gate.dropIfCurrent({ epoch == captured && target == "A" }) {
+            dropped.add(target)
+        }
+        assertTrue(checks.claim(epoch, target) { true })
+        assertTrue(drop(1L))
+        switchTo("B")
+        assertFalse(drop(1L))
+        switchTo("A")
+        assertFalse(drop(1L))
+        assertTrue(checks.claim(epoch, target) { true })
+        assertTrue(drop(epoch))
+        assertEquals(listOf("A", "A"), dropped)
+    }
 
     @Test fun preservingCallsExcludesOnlyHfpFromDisconnectAndWaitTargets() {
         val normal = BtProfiles.targetProfiles(keepCallAudio = false)

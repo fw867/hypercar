@@ -321,6 +321,12 @@ pub(crate) fn route_display_key(
         return;
     }
     let hub = gateway.map(|(hub, _)| hub);
+    if let Some(guard) = input.dialer_guard {
+        if let Some((hub, engine)) = gateway {
+            hub.open_idle_dialer(engine, guard, input.received_at);
+        }
+        return;
+    }
     if let Some(phone) = crate::consumer_hid::carwith_phone_key(key) {
         if let Some(hub) = hub.filter(|hub| !hub.is_system_source()) {
             hub.handle_phone_key(phone);

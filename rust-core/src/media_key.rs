@@ -5,11 +5,12 @@ pub(crate) struct QueuedKey<T = jni::objects::GlobalRef> {
     pub usage: u32,
     pub source: skip::Source,
     pub received_at: std::time::Instant,
+    pub dialer_guard: Option<T>,
     prepared: Option<Option<T>>,
 }
 
 impl<T> From<u32> for QueuedKey<T> {
-    fn from(usage: u32) -> Self { Self { usage, source: skip::Source::Hid, received_at: std::time::Instant::now(), prepared: None } }
+    fn from(usage: u32) -> Self { Self { usage, source: skip::Source::Hid, received_at: std::time::Instant::now(), dialer_guard: None, prepared: None } }
 }
 
 impl<T> QueuedKey<T> {

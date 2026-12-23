@@ -11,6 +11,44 @@ import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 class ConnectionDiagnosticsTest {
+    @Test fun id9WifiVerificationRequiresAnActiveStreamAndPreservesOtherProfileRules() {
+        for (id in listOf("bmw_id9", "bmw_id85", "bmw_id6", "generic", null)) {
+            val tracked = id == "bmw_id9" || id == "bmw_id85"
+            assertEquals(tracked, BmwWifiLossPolicy.tracksFeedback(id))
+            assertEquals(tracked, BmwWifiLossPolicy.verify(id, true, false, true))
+            assertEquals(id == "bmw_id9", BmwWifiLossPolicy.verify(id, true, true, false))
+            assertFalse(BmwWifiLossPolicy.verify(id, false, true, false))
+            assertFalse(BmwWifiLossPolicy.verify(id, true, false, false))
+        }
+    }
+
+    @Test fun sourceDiagnosticsKeepOnlyMatchingAttemptAndEngineAcrossFeedbackRollovers() {
+        val journal = ConnectionDiagnostics { 1_000L }
+        val id = journal.begin("manual", "bmw_id9")
+        journal.systemCarLifeSource(id, "com.samsung.android.carlink")
+        journal.systemCarLifeSource(id - 1, "wrong")
+        journal.engineStarted(id, 10, null, 1_000, 5_000, 42L)
+        assertNull(journal.wifiLost(id, 43L, 10, 1002L, "wrong"))
+        assertEquals(10L, journal.wifiLost(id, 42L, 10, 1003L, "source=specifier"))
+        fun event(at: Int, kind: String, detail: String, engine: Long = 10) =
+            journal.mediaEvent(id, engine, "MEDIA-TIMELINE: $at $kind $detail")
+        assertFalse(event(1001, "source_video_packet", "source_attempt=${id}0 wrong"))
+        assertFalse(event(1002, "source_video_sync", "source_attempt=$id wrong", 9))
+        for (kind in listOf("source_video_packet", "source_video_reset", "source_video_sync", "source_round_end")) {
+            assertTrue(event(1005, kind, "source_attempt=$id round=2"))
+            assertFalse(event(1004, kind, "source_attempt=$id wrong"))
+        }
+        assertTrue(event(1007, "control_read_end", "RTSP#1 reason=peer_eof"))
+        repeat(20) { event(1020 + it, "feedback_ok", "status=200") }
+        val summary = journal.report().single()
+        assertTrue(summary.contains("carlife_engine=com.samsung.android.carlink"))
+        assertTrue(summary.contains("source=specifier"))
+        assertFalse(summary.contains("wrong"))
+        assertTrue(summary.contains("source_video_sync source_attempt=$id round=2"))
+        assertTrue(summary.contains("source_video_reset source_attempt=$id round=2"))
+        assertTrue(summary.contains("control_read_end RTSP#1 reason=peer_eof"))
+    }
+
     @Test fun standbyHandshakeAcrossPublicationIsCountedOnceAtEveryBoundary() {
         val steps = listOf(BluetoothStep.HANDSHAKE_START, BluetoothStep.FIRST_RX,
             BluetoothStep.FIRST_TX, BluetoothStep.HANDSHAKE_COMPLETE)

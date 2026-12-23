@@ -139,6 +139,9 @@ class Iap2Bluetooth internal constructor(
         private val cafeHandoffTimer = ScheduledThreadPoolExecutor(1) { task ->
             Thread(task, "iap2-bmw-handoff-timer").apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }
+        private val dialTimer = ScheduledThreadPoolExecutor(1) { task ->
+            Thread(task, "iap2-dial-timeout").apply { isDaemon = true }
+        }.apply { removeOnCancelPolicy = true }
         private val rfcommCleanup = Executors.newCachedThreadPool { task ->
             Thread(task, "iap2-rfcomm-cleanup").apply { isDaemon = true }
         }
@@ -1744,15 +1747,30 @@ class Iap2Bluetooth internal constructor(
                 }
                 if (!started || transport.localStopRequested) return null
             }
-            socket.connect()
+            if (linkedDial != null) {
+                // Link-based probes have their own ACL handoff and retry policy.
+                socket.connect()
+            } else {
+                PendingDialTimeout().connect(
+                    dialTimer, rfcommCleanup,
+                    connected = { socket.isConnected },
+                    abort = transport::endIo,
+                    dial = socket::connect,
+                )
+            }
             // Keep the connected socket cancellable until runSession claims it.
             readyForAdmission = current() && sessions.allows(ticket) && !transport.localStopRequested &&
                 reconnect?.dialCurrent(transport.registration) != false
             if (readyForAdmission) onBluetoothStep(stamp, BluetoothStep.RFCOMM_CONNECTED)
             transport.takeIf { readyForAdmission }
         } catch (error: IOException) {
-            if (current() && !transport.localStopRequested) {
-                failed("connect", error, transport.registration)
+            // A timeout may have marked End.IO before inbound takeover could mark a local stop.
+            val expired = error is PendingDialTimeout.Expired
+            if (current() && !transport.localStopRequested && (!expired ||
+                    !isSessionActive && sessions.allowsOutbound(ticket) && rfcomm.pending.get() === transport &&
+                        reconnect?.dialCurrent(transport.registration) != false)) {
+                val stage = if (expired) "connect_timeout_8s" else "connect"
+                failed(stage, error, transport.registration)
                 onConnectFailed()
             }
             null

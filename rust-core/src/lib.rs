@@ -328,6 +328,20 @@ pub(crate) fn emit_media_key(usage: u32) {
     });
 }
 
+fn prepare_carwith_dialer() -> Option<GlobalRef> {
+    let mut guard = None;
+    call_listener("prepareCarWithDialer", |env, obj| env.with_local_frame(2, |env| {
+        let check = env.call_method(obj, "prepareCarWithDialer", "()Ljava/util/function/BooleanSupplier;", &[])?.l()?;
+        if !check.is_null() { guard = Some(env.new_global_ref(check)?); }
+        Ok(())
+    }));
+    guard
+}
+
+fn dialer_still_idle(guard: &GlobalRef) -> bool {
+    with_env(|env| env.call_method(guard.as_obj(), "getAsBoolean", "()Z", &[])?.z()).unwrap_or(false)
+}
+
 fn prepare_media_key(usage: u32) -> Option<GlobalRef> {
     let mut prepared = None;
     call_listener("prepareMediaKeyInput", |env, obj| env.with_local_frame(2, |env| {

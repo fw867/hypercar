@@ -142,7 +142,10 @@ impl Fixture {
         Self{ring,media,controller,input,peer,data:UdpSocket::bind("127.0.0.1:0").await.unwrap(),sync:UdpSocket::bind("127.0.0.1:0").await.unwrap(),commands,fallback,command_task,buffer:Vec::new(),order:Vec::new(),received:VecDeque::new(),shutdown,installed_rate}
     }
     async fn request(&mut self,expected:&str)->(RtspMessage,Value){
-        let message=tokio::time::timeout(Duration::from_secs(3),async {loop {
+        self.request_with_timeout(expected, Duration::from_secs(3)).await
+    }
+    async fn request_with_timeout(&mut self, expected: &str, timeout: Duration) -> (RtspMessage, Value) {
+        let message=tokio::time::timeout(timeout,async {loop {
             self.received.extend(crate::rtsp::parse_rtsp_messages(&mut self.buffer).unwrap());
             if let Some(m)=self.received.pop_front(){return m;}
             let mut bytes=[0;4096];let n=self.peer.read(&mut bytes).await.unwrap();assert!(n>0);self.buffer.extend_from_slice(&bytes[..n]);
@@ -3512,6 +3515,28 @@ async fn speech106_replace_pending_setup(restart: bool) {
 }
 
 #[tokio::test]
+async fn speech100_stale_grant_never_pauses_music_on_reinit_or_incoming_call() {
+    for call in [false, true] {
+        let mut f = Fixture::new().await;
+        f.source(Kind::Speech);
+        let (start, _) = f.request("modesChanged").await;
+        if call { f.controller.stop.call_pending.send_replace(true); }
+        else { f.source(Kind::Speech); }
+        f.ack(&start, None).await;
+        let (end, body) = f.request("modesChanged").await;
+        let apps = body.get("params").unwrap().get("appStates").unwrap().as_array().unwrap();
+        assert_eq!(apps[0].get("speechMode").and_then(Value::as_int), Some(-1));
+        assert!(f.commands.try_recv().is_err());
+        f.ack(&end, None).await;
+        if !call {
+            let (fresh, _) = f.request("modesChanged").await;
+            f.reject(&fresh, 403).await;
+        }
+        f.stopped().await;
+    }
+}
+
+#[tokio::test]
 async fn speech106_late_ack_after_call_preemption_cannot_pause_media_or_send_pcm() {
     let mut f = Fixture::with_config(|_, info| add_speech106(info)).await;
     f.source(Kind::Speech);
@@ -5892,7 +5917,10 @@ async fn interrupted_navigation_restore_is_recovered_for_the_same_paired_receive
         if profile == "bmw_id85" {
             assert!(tokio::time::timeout(Duration::from_millis(20), old.peer.read_u8()).await.is_err());
         } else {
-            let _ = old.request("unduckAudio").await; // Disconnect with the cleanup retry still unconfirmed.
+            // We intentionally left the first unduck unanswered. Its 3s ACK timer
+            // must expire before the cleanup retry can arrive. Keep the retry
+            // unanswered too, then exercise the separate 1s reconnect assertion.
+            let _ = old.request_with_timeout("unduckAudio", Duration::from_secs(4)).await;
         }
         old.controller.session.control.close();
 

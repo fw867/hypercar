@@ -326,6 +326,16 @@ internal object ReconnectDiscoverability {
         return automaticBmwPreparationKey(profileId, listening, connectionAllowed, successfulCars, bondedName)
     }
 
+    // 仅普通手动重连给已有配对一次静默连接机会。BMW、ACL 恢复和已打开的窗口沿用原时序。
+    internal fun deferManualPrompt(
+        manual: Boolean, protectedRecovery: Boolean, target: String?,
+        successful: (String) -> Boolean, bonded: (String) -> Boolean,
+    ): Boolean {
+        if (!manual || protectedRecovery) return false
+        val mac = target?.trim()?.uppercase(java.util.Locale.ROOT) ?: return false
+        return bluetoothAddress.matches(mac) && successful(mac) && bonded(mac)
+    }
+
     @Volatile private var activePolicy: ReconnectDiscoverabilityPolicy? = null
     /** 首扇窗已结束，或这轮不会再开窗。不在这里再武装第二扇。 */
     @Volatile private var firstWindowFinished = false

@@ -142,6 +142,26 @@ fn declared_rect(raw: Option<&Value>) -> String {
     }
 }
 
+// Display feature bits have a different namespace from top-level AirPlay features.
+// Keep the declared preference independent of capabilities, including contradictions.
+fn input_summary(display: &Value) -> String {
+    let primary = match display.get("primaryInputDevice") {
+        None => "missing".into(),
+        Some(Value::Int(0)) => "unspecified".into(),
+        Some(Value::Int(1)) => "touch".into(),
+        Some(Value::Int(2)) => "touchpad".into(),
+        Some(Value::Int(3)) => "knob".into(),
+        Some(Value::Int(n)) => format!("unknown({n})"),
+        Some(_) => "invalid".into(),
+    };
+    let mut summary = format!("primaryInputDevice={primary}");
+    if let Some(bits) = display.get("features").and_then(Value::as_int).filter(|n| *n >= 0) {
+        summary.push_str(&format!(" knob={} touchLow={} touchHigh={} touchpad={}",
+            bits & 2 != 0, bits & 4 != 0, bits & 8 != 0, bits & 16 != 0));
+    }
+    summary
+}
+
 /// Report the receiver's declarations once per /info, independently of screen selection.
 pub(crate) fn log_displays(info: &Value, selected: Option<&Value>, stage: &str, mut log: impl FnMut(&str)) {
     use crate::airplay::{display_kind, display_max_fps, display_uuid, read_display_size};
@@ -169,11 +189,11 @@ pub(crate) fn log_displays(info: &Value, selected: Option<&Value>, stage: &str, 
         let pw = physical(&["widthPhysical", "WidthPhysical", "physicalWidth"]);
         let ph = physical(&["heightPhysical", "HeightPhysical", "physicalHeight"]);
         let uuid = display_uuid(display);
-        log(&format!("{prefix} displays={} index={index} selected={main} type={:?} uuid={} pixels={w}x{h} physical={pw}x{ph} maxFPS={:?} features={:?} viewAreas={:?} initialViewArea={:?}",
+        log(&format!("{prefix} displays={} index={index} selected={main} type={:?} uuid={} pixels={w}x{h} physical={pw}x{ph} maxFPS={:?} features={:?} viewAreas={:?} initialViewArea={:?} {}",
             entries.len(), display_kind(display), log_uuid(uuid.as_deref()), display_max_fps(display),
             display.get("features").and_then(Value::as_int),
             display.get("viewAreas").and_then(Value::as_array).map(Vec::len),
-            display.get("initialViewArea").and_then(Value::as_int)));
+            display.get("initialViewArea").and_then(Value::as_int), input_summary(display)));
     }
 }
 
@@ -456,6 +476,24 @@ pub fn read(info: &Value, width: u32, height: u32, display_uuid: Option<&str>) -
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn display_input_is_per_screen_and_never_guessed() {
+        let display = |id, bits| Value::dict(vec![("primaryInputDevice", Value::int(id)), ("features", Value::int(bits))]);
+        let info = Value::dict(vec![("features", Value::int(30)), ("displays", Value::array(vec![
+            display(3, 2), display(1, 12), display(2, 16), display(7, 0), Value::dict(vec![]),
+        ]))]);
+        let main = &info.get("displays").unwrap().as_array().unwrap()[1];
+        let mut lines = Vec::new();
+        log_displays(&info, Some(main), "test", |s| lines.push(s.to_owned()));
+        assert!(lines[0].contains("primaryInputDevice=knob knob=true touchLow=false"));
+        assert!(lines[1].contains("selected=true") && lines[1].contains("primaryInputDevice=touch knob=false touchLow=true touchHigh=true"));
+        assert!(lines[2].contains("primaryInputDevice=touchpad") && lines[2].contains("touchpad=true"));
+        assert!(lines[3].contains("primaryInputDevice=unknown(7)"));
+        assert!(lines[4].ends_with("primaryInputDevice=missing"));
+        assert!(input_summary(&display(0, 30)).contains("unspecified"));
+        assert!(input_summary(&Value::dict(vec![("primaryInputDevice",Value::str("1"))])).contains("invalid"));
+    }
+
     use super::*;
     #[test]
     fn outback_keeps_portrait_content_inside_the_declared_view_area() {

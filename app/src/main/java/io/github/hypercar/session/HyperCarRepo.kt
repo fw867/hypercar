@@ -337,7 +337,7 @@ object HyperCarRepo {
                     }
                 val displayPeer = receiver?.takeIf { !sessionSystemCarLife || it.equals(iap2?.activePeerAddress, true) }
                 val displayKey = PairingEvidence.canvasKey(headUnitProfile.protocolProfileId, displayPeer)
-                 val diagnosticNetwork = sockets.network.takeIf { iap2Profile?.id == HeadUnitProfiles.BMW_ID85.id }
+                 val diagnosticNetwork = sockets.network.takeIf { BmwWifiLossPolicy.tracksFeedback(iap2Profile?.id) }
                  connectionDiagnostics.engineStarted(attempt, callbackOwner, receiver, SystemClock.uptimeMillis(),
                      System.currentTimeMillis(), diagnosticNetwork?.networkHandle)?.let { baseline ->
                      publishBmwLinkObservation(attempt, baseline.engine, baseline.at,
@@ -502,7 +502,7 @@ object HyperCarRepo {
                             return
                         }
                         if (line.startsWith("MEDIA-TIMELINE: ")) {
-                            if (iap2Profile?.id == HeadUnitProfiles.BMW_ID85.id && " feedback_ok " in line &&
+                            if (BmwWifiLossPolicy.tracksFeedback(iap2Profile?.id) && " feedback_ok " in line &&
                                 sessionSockets === sockets && engineCallbacks.isCurrent(callbackOwner)) {
                                 line.substringAfter("MEDIA-TIMELINE: ").substringBefore(' ').toLongOrNull()
                                     ?.let(sockets::noteFeedbackReply)
@@ -2366,6 +2366,7 @@ object HyperCarRepo {
             )) CarProfileGuard.start(
                 context,
                 ::log,
+                profileId = profile.id,
                 preserve = {
                     profile.preserveAudioAfterRfcomm && preserveHcp3Audio(CarProfileGuard.knownCar())
                 },
@@ -3109,27 +3110,31 @@ object HyperCarRepo {
         network: Network, ownerCurrent: () -> Boolean, onRetained: () -> Unit = {}, confirm: () -> Unit) {
         val sockets = sessionSockets
         val engine = engineCallbacks.current()
-        if (!streaming || sessionProfile?.id != HeadUnitProfiles.BMW_ID85.id || sockets?.network != network ||
-            proactiveActivation.get() != null || projectionOwner.value != engine || boundNetwork != network ||
+        val profile = sessionProfile?.id
+        val activating = proactiveActivation.get() != null
+        if (!BmwWifiLossPolicy.verify(profile, streaming, activating, projectionOwner.value == engine) ||
+            sockets?.network != network || boundNetwork != network || !engineCallbacks.isCurrent(engine) ||
             !ownerCurrent() || !sockets.beginWifiLossCheck()) {
             confirm()
             return
         }
         // Native feedback timestamps use CLOCK_MONOTONIC, like uptimeMillis (excluding suspend).
         val observedAt = SystemClock.uptimeMillis()
-        log("WIFI-LOSS: attempt=${losses.attempt} network=#$network checking_engine=$engine")
+        log("WIFI-LOSS: attempt=${losses.attempt} network=#$network checking_engine=$engine profile=$profile activating=$activating")
         scope.launch {
             fun current() = sessionLive.get() && wifiLosses === losses && sessionSockets === sockets &&
                 boundNetwork == network && engineCallbacks.isCurrent(engine) && ownerCurrent()
             try {
                 val cm = context.getSystemService(ConnectivityManager::class.java)
                 val result = sockets.verifyWifiLoss(observedAt, ::current) {
-                    cm?.boundNetworkForProcess == network &&
-                        cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
-                        CarWifiPolicy.hasUsableAddress(cm.getLinkProperties(network))
+                    runCatching {
+                        cm?.boundNetworkForProcess == network &&
+                            cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                            CarWifiPolicy.hasUsableAddress(cm.getLinkProperties(network))
+                    }.getOrDefault(false)
                 }
                 if (!current()) return@launch
-                log("WIFI-LOSS: attempt=${losses.attempt} network=#$network check=$result engine=$engine")
+                log("WIFI-LOSS: attempt=${losses.attempt} network=#$network check=$result engine=$engine elapsed_ms=${SystemClock.uptimeMillis() - observedAt} fresh_feedback=${sockets.hasFeedbackAfter(observedAt)}")
                 when (result) {
                     SessionSocketLease.WifiLossResult.KEEP -> onRetained()
                     SessionSocketLease.WifiLossResult.STALE -> Unit
@@ -3199,7 +3204,7 @@ object HyperCarRepo {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
         val request = wifiJoiner
         val losses = wifiLosses
-        val id85 = headUnitProfile.id == HeadUnitProfiles.BMW_ID85.id
+        val verifyLoss = BmwWifiLossPolicy.tracksFeedback(headUnitProfile.id)
         val bmwRecovery = headUnitProfile.usesBmwCtrlRecovery
         val audi = headUnitProfile.id == "audi_mib3"
         val observedSockets = sessionSockets?.takeIf { it.network == expected }
@@ -3257,7 +3262,7 @@ object HyperCarRepo {
                     }
                 }
                 val state = "wifi=${caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)} validated=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)} internet=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)}"
-                if (id85 && boundNetwork == network && wifiLosses === losses) noteRadio(network, wifiInfo, state)
+                if (verifyLoss && boundNetwork == network && wifiLosses === losses) noteRadio(network, wifiInfo, state)
                 if (state != lastCapabilities) { lastCapabilities = state; log("NET-WATCH: network=#$network $state") }
             }
 
@@ -3288,12 +3293,12 @@ object HyperCarRepo {
                 val observedAt = SystemClock.elapsedRealtimeNanos()
                 if (network != expected || sessionNetworkMonitor !== this) return
                 val owner = this
-                if (id85 && wifiLosses === losses) {
+                if (verifyLoss && wifiLosses === losses) {
                     noteBmwWifiLoss(losses.attempt, network, observedUptime,
                         engineCallbacks.diagnosticOwner(), "session_monitor")
                 }
                 // Discovery can install the network monitor before the engine claims its socket.
-                val lostSockets = if ((audi || id85) && wifiLosses === losses && boundNetwork == network)
+                val lostSockets = if ((audi || verifyLoss) && wifiLosses === losses && boundNetwork == network)
                     sessionSockets?.takeIf { it.network == network } else observedSockets
                 val requestLoss = request?.monitorLost(losses.attempt, network)
                 val cutoff = iap2?.captureWifiClose(if (lostSockets != null) lostSockets.rfcommRegistration else losses.boundRfcomm(network))
@@ -4008,7 +4013,7 @@ object HyperCarRepo {
                     coordinator.retireCafeHandoff(diagnosticId, "ctrl-invite",
                         currentInvite = { iap2 === coordinator && currentCafeInvitation(source, invite, peer) }, peer = peer)
                 }
-                if (bmwCtrlHandoff && sessionLive.get() && connectionAttemptId == diagnosticId && ctrlAdvertiser === source &&
+                if (sessionLive.get() && connectionAttemptId == diagnosticId && ctrlAdvertiser === source &&
                     source.observedInvitation() === invite && invite.network == boundNetwork) {
                     activeEndpointInbox.get()?.takeIf { it.first == diagnosticId }?.second?.signalStateChanged()
                 }
@@ -4025,7 +4030,7 @@ object HyperCarRepo {
             roundSessionBaseline = baselineSessions
             val discoveryAttempt = connectionAttemptId
             val waitingForDiscoveryEndpoint = AtomicBoolean(false)
-            discoveryJob = CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).launch {
+            discoveryJob = CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).launch discovery@{
                 var pickedAcl: AclDiscoverabilityEdge? = null
                 val discoveryTarget = SettingsStore.targetCarMac
                 val discoveryProfile = headUnitProfile.id
@@ -4096,6 +4101,16 @@ object HyperCarRepo {
                 }
                 fun confirmWithoutShell() = firstPairingOffer() || shellAclOfferReady() ||
                     preparedConfirmationOffer() != null
+                if (!suppressManualWindow && !ShizukuTools.isReady &&
+                    !ReconnectDiscoverability.windowOpenAtManualClick() &&
+                    ReconnectDiscoverability.deferManualPrompt(
+                        manual, bmwCtrlHandoff || p.protocolProfileId == "bmw_id85" || p.listing.brandId == "bmw",
+                        discoveryTarget, SettingsStore::isCarPaired, { bondedDeviceOf(it) != null },
+                    )) {
+                    log("BT-DISCOVERY: attempt=$discoveryAttempt 已配对目标先静默重连，8s 未建立会话再恢复可发现确认")
+                    kotlinx.coroutines.delay(8_000L)
+                    if (!discoveryOfferCurrent()) return@discovery
+                }
                 launch {
                     ReconnectDiscoverability.offerInvitationWindow(
                         attempt = discoveryAttempt,
@@ -4295,6 +4310,10 @@ object HyperCarRepo {
             connectionEndpoints = diagnosticId to endpoints
             if (!sessionLive.get() || connectionAttemptId != diagnosticId || iap2 !== coordinator) return
             activeEndpointInbox.set(connectionEndpoints)
+            // Cover publication before the inbox was installed. Only wake the normal endpoint verifier.
+            if (ctrlAdvertiser === advertiser && advertiser.observedInvitation()?.isOn(boundNetwork) == true) {
+                endpoints.signalStateChanged()
+            }
             startEndpointReceiver(coordinator, diagnosticId, onBufferedCredentials = revokeCtrlForCredentials) { update ->
                 if (connectionAttemptId != diagnosticId || !sessionLive.get() || !endpoints.isAccepting()) return@startEndpointReceiver null
                 // Check deferral before looking at the currently bound WLAN.
@@ -8017,6 +8036,19 @@ object HyperCarRepo {
             log("CARUI: 车机日夜模式 night=$night")
         }
 
+        override fun prepareCarWithDialer(): java.util.function.BooleanSupplier? {
+            if (!sessionCarLifeMode || sessionSystemCarLife) return null
+            val context = appContext() ?: return null
+            return prepareIdleDialer(
+                epoch = { io.github.hypercar.carui.CarCallPopup.epoch() },
+                idle = {
+                    io.github.hypercar.carui.CarCellularCall.readPhoneState(context) == android.telephony.TelephonyManager.CALL_STATE_IDLE &&
+                        context.getSystemService(android.telecom.TelecomManager::class.java)?.isInCall == false &&
+                        io.github.hypercar.carui.CarCallPopup.current(context) == null
+                },
+            )
+        }
+
         override fun onReceiverUi(kind: String, payload: String) {
             io.github.hypercar.carui.CarReceiverUi.handle(kind, payload, externalSource = sessionCarLifeMode)
         }
@@ -9815,8 +9847,14 @@ object HyperCarRepo {
         val (width, height) = if (guarded) manualSize else CarLifeSourcePolicy.prewarmSize(false, cached, manualSize)
         val guardedCache = cached.takeIf { guarded }
         val cachedMaxFps = cached?.maxFps?.takeUnless { guarded }
+        val systemEngine = if (systemCarLife) StartupRequirements.systemCarLifePackage(context) else null
         val honor = systemCarLife && CarLifeSourcePolicy.recoverHonorFirstFrame(sessionCarSource, headUnitProfile,
-            android.os.Build.MANUFACTURER, StartupRequirements.systemCarLifePackage(context))
+            android.os.Build.MANUFACTURER, systemEngine)
+        if (systemCarLife) {
+            connectionDiagnostics.systemCarLifeSource(diagnosticId, systemEngine)
+            log("CARLIFE-SOURCE: attempt=$diagnosticId source=$sessionCarSource engine=${systemEngine ?: "unknown"} " +
+                "profile=${headUnitProfile.id} first_sync_reset=${headUnitProfile.id == HeadUnitProfiles.BMW_ID9.id} honor_hint=$honor")
+        }
         carWithEntries.configureHonor(diagnosticId, honor)
         config.put("width", width).put("height", height)
             .put("carwith_cached_canvas", cached != null && !guarded)

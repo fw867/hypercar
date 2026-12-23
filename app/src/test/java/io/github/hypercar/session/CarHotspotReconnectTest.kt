@@ -1444,4 +1444,22 @@ class CarHotspotReconnectTest {
         assertFalse(CarHotspotReconnect.canReplaceBinding(home, null, "AnotherCarNetwork", "Car"))
         assertTrue(CarHotspotReconnect.canReplaceBinding<Int>(null, null, null, "Car"))
     }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun wakeUpUnblocksReceiveImmediately() = kotlinx.coroutines.test.runTest {
+        val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.passphrase != null })
+        val waiter = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { inbox.receive(5_000L) }
+        assertFalse(waiter.isCompleted)
+        inbox.signalStateChanged()
+        assertNull(waiter.await())
+
+        // An invitation published before receive must also wake the verifier, without a second tick.
+        inbox.signalStateChanged()
+        inbox.signalStateChanged()
+        assertNull(inbox.receive(5_000L))
+        assertEquals(0L, testScheduler.currentTime)
+        assertNull(inbox.receive(100L))
+        assertEquals(100L, testScheduler.currentTime)
+    }
 }

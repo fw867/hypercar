@@ -2139,6 +2139,11 @@ impl EventTrace {
     }
 }
 
+fn control_read_end(id: u64, reason: &str) {
+    crate::emit_media_trace(crate::timing::monotonic_nanos() / 1_000_000,
+        "control_read_end", &format!("RTSP#{id} reason={reason}"));
+}
+
 fn io_close_reason(operation: &str, error: &std::io::Error) -> String {
     format!("{operation} kind={:?} errno={:?}", error.kind(), error.raw_os_error())
 }
@@ -2258,7 +2263,7 @@ async fn read_messages<'a>(
             biased;
             _ = tokio::time::sleep_until(backlog_deadline.unwrap_or_else(tokio::time::Instant::now)),
                 if backlog_deadline.is_some() => {
-                if let Some(trace) = event_trace { trace.close("inbound_ack_backlog"); }
+                if let Some(trace) = event_trace { trace.close("inbound_ack_backlog"); } else { control_read_end(trace_id, "inbound_ack_backlog"); }
                 crate::emit_log(&format!("RTSP#{trace_id}: inbound ACK queue did not advance; closing reader"));
                 break;
             }
@@ -2281,6 +2286,8 @@ async fn read_messages<'a>(
                     // Capture read order before diagnostics or queued event dispatch can yield.
                     session_end.record_end(RtspEndCause::EventClosed);
                     trace.close("peer_eof");
+                } else {
+                    control_read_end(trace_id, "peer_eof");
                 }
                 crate::emit_log(&format!("RTSP#{trace_id}: 对端 EOF，未完成事务={}，残留密文={}B 明文={}B", pending.lock().len(), raw.len(), plain.len()));
                 if let Some((trace, at)) = screen {
@@ -2291,7 +2298,9 @@ async fn read_messages<'a>(
             }
             Ok(n) => n,
             Err(error) => {
-                if let Some(trace) = &event_trace { trace.close(&io_close_reason("read_error", &error)); }
+                let reason = io_close_reason("read_error", &error);
+                if let Some(trace) = &event_trace { trace.close(&reason); }
+                else { control_read_end(trace_id, &reason); }
                 crate::emit_log(&format!("RTSP#{trace_id}: 读取失败：{error}，未完成事务={}", pending.lock().len()));
                 break;
             }
@@ -2309,7 +2318,7 @@ async fn read_messages<'a>(
                         Some(p)
                     }
                     Err(e) => {
-                        if let Some(trace) = &event_trace { trace.close("decrypt_error"); }
+                        if let Some(trace) = &event_trace { trace.close("decrypt_error"); } else { control_read_end(trace_id, "decrypt_error"); }
                         log::error!("EVENT/CTRL: {e}——关闭通道");
                         crate::emit_log(&format!("RTSP#{trace_id}: 本地解密失败：{e}，关闭通道，未完成事务={}", pending.lock().len()));
                         break;
@@ -2347,7 +2356,7 @@ async fn read_messages<'a>(
         }) {
             Ok(messages) => messages,
             Err(error) => {
-                if let Some(trace) = &event_trace { trace.close(&format!("invalid_framing: {error}")); }
+                if let Some(trace) = &event_trace { trace.close(&format!("invalid_framing: {error}")); } else { control_read_end(trace_id, "invalid_framing"); }
                 crate::emit_log(&format!("RTSP#{trace_id}: invalid framing: {error}; closing reader"));
                 break;
             }

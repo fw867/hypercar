@@ -159,6 +159,19 @@ pub(crate) fn independent_format(info: &Value) -> Option<InputFormat> {
         .into_iter().find(|&format| declares_input(info, 107, format))
 }
 
+pub(crate) fn log_input_latencies(info: &Value, rtsp: u64) {
+    for (kind, candidate) in [(107, independent_format(info)), (100, shared_format(info))] {
+        let Some(format) = candidate else { continue };
+        let ct = match format {
+            InputFormat::Opus16 | InputFormat::Opus24 => 32,
+            InputFormat::Pcm16 | InputFormat::Pcm24 => 1,
+            InputFormat::Eld16 | InputFormat::Eld24 => 8,
+        };
+        let us = crate::airplay::input_latency_us(info, kind, "speechRecognition", [format.rate().into(),16,1,ct]);
+        crate::emit_log(&format!("MIC-CAP: RTSP#{rtsp} type={kind} role=speechRecognition sr={} ct={ct} declared_input_us={us:?}",format.rate()));
+    }
+}
+
 pub fn supported(info:&Value)->bool { independent_format(info).is_some() }
 
 pub(crate) fn shared_format(info: &Value) -> Option<InputFormat> {

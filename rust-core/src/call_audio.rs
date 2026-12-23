@@ -65,7 +65,9 @@ pub(crate) fn formats(info: &Value) -> impl Iterator<Item = Format> + '_ {
 pub(crate) fn capability_summary(info: &Value, audio: bool, calls: bool) -> String {
     let candidates = formats(info).map(|f| {
         let codec = match f.codec { Codec::Pcm => "PCM", Codec::Opus => "Opus", Codec::AacEld => "AAC-ELD" };
-        format!("{codec}/{}Hz/{}ch/spf={}/{:#x}", f.rate, f.channels, f.frames(), f.mask)
+        let input = crate::airplay::input_latency_us(info, TYPE, TELEPHONY,
+            [f.rate.into(), 16, f.channels as i64, f.compression()]);
+        format!("{codec}/{}Hz/{}ch/spf={}/{:#x}/input_us={input:?}", f.rate, f.channels, f.frames(), f.mask)
     }).collect::<Vec<_>>();
     let gate = if !audio { "audio_disabled" } else if !calls { "calls_disabled" }
         else if candidates.is_empty() { "no_duplex_match" } else { "candidate" };

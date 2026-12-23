@@ -173,6 +173,18 @@ class ReconnectDiscoverabilityPolicyTest {
         assertEquals(2, offers)
     }
 
+    @Test fun onlyConfirmedManualReconnectCanDeferPrompt() {
+        fun defer(target: String?, manual: Boolean = true, protectedProfile: Boolean = false, bonded: Boolean = true) =
+            ReconnectDiscoverability.deferManualPrompt(manual, protectedProfile, target, { it == bmw }, { bonded })
+        assertTrue(defer(bmw.lowercase()))
+        assertFalse(defer(bmw, protectedProfile = true))
+        assertFalse(defer(bmw, manual = false))
+        assertFalse(defer(null))
+        assertFalse(defer(second))
+        assertFalse(defer(bmw, bonded = false))
+        assertFalse(ReconnectDiscoverability.deferManualPrompt(true, true, bmw, { error("lookup") }, { error("IPC") }))
+    }
+
     @Test fun automaticUsesOnlyTheUniqueCurrentlyBondedSuccessfulBmw() {
         val bonded = mapOf(bmw to "BMW 53636", second to "BMW 12345", desktop to "ZS1-PC")
         val history = setOf("${bmw.lowercase()}|车机|10", "$desktop|BMW|20")

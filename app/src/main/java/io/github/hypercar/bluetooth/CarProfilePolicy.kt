@@ -43,7 +43,7 @@ internal class ProfileProxyRequest<T : Any>(private val cache: MutableMap<Int, T
     }
 }
 
-/** Serialize only the final profile disconnect with publication of a protected RFCOMM.
+/** Serialize only the final profile disconnect with target changes and protected RFCOMM admission.
  * Profile discovery, proxy acquisition and waiting for DISCONNECTED stay outside this gate. */
 internal class ProfileDropGate {
     @Synchronized fun admit(publish: () -> Unit) = publish()
@@ -70,6 +70,19 @@ object CarProfilePolicy {
     /** 手动会话也需要档案策略；关闭自动模式只结束空闲时的干预。 */
     fun shouldGuard(dropProfilesBeforeIap2: Boolean, autoConnect: Boolean, hasCurrentSession: Boolean): Boolean =
         dropProfilesBeforeIap2 && (autoConnect || hasCurrentSession)
+
+    // History alone never selects a car. One check per target and guard lifetime.
+    internal class StartupChecks {
+        private var last: Pair<Long, String>? = null
+
+        @Synchronized fun claim(epoch: Long, target: String?, paired: (String) -> Boolean): Boolean {
+            if (target.isNullOrBlank()) return false
+            val key = epoch to target.uppercase(java.util.Locale.ROOT)
+            if (last == key || !paired(target)) return false
+            last = key
+            return true
+        }
+    }
 
     /** 同一地址两次强制断开的最小间隔：太密会和车机 ACL 重连互相打架。 */
     const val MIN_INTERVAL_MILLIS = 3_000L

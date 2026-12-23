@@ -314,6 +314,7 @@ pub(crate) struct SystemCanvasHint {
 
 /// Authenticated seven-channel CarWith gateway with video/audio events and touch input.
 struct QueuedControl {
+    dialer_guard: Option<(session::DialerTicket, jni::objects::GlobalRef)>,
     track_owner: Option<std::sync::Weak<crate::shutdown::EngineShutdown>>,
     bytes: Vec<u8>,
     expires: Option<std::time::Instant>,
@@ -375,6 +376,7 @@ pub(crate) struct DialStop {
     initial_launch: AtomicBool,
     reused_initial_entry: AtomicBool,
     android_reopen_ack: bool,
+    system_first_frame_reset: bool,
     reopen: Mutex<SourceEntryReopen>,
     diagnostic_phase: Arc<DiagnosticPhase>,
 }
@@ -385,6 +387,11 @@ impl DialStop {
 
     pub(crate) fn with_android_reopen_ack(self) -> Self {
         Self { android_reopen_ack: true, ..self }
+    }
+
+    // Independent of HONOR entry hints, listener polling and protocol selection.
+    pub(crate) fn with_first_frame_policy(self, system: bool, profile: &str) -> Self {
+        Self { system_first_frame_reset: system && profile == "bmw_id9", ..self }
     }
 
     pub(crate) fn with_source_attempt(self, source_attempt: u64) -> Self {
@@ -890,7 +897,10 @@ impl CarLifeHub {
                 let _ = events_task.send(CarLifeEvent::SourceReset { cache_cleared: None });
                 if let Some(policy) = &config.source_budget { policy.begin_session(); }
                 let mut round = session::Session::new(config.dialect);
-                round.honor_first_frame = honor_recovery;
+                round_number += 1;
+                round.diagnostic_round = round_number;
+                round.diagnostic_attempt = stop.diagnostic_phase.source_attempt;
+                round.reset_missing_first_frame = automatic && (honor_recovery || stop.system_first_frame_reset);
                 if honor_recovery {
                     round.voice_trace = Some(Arc::new(channel_diagnostics::VoiceMark::new(stop.diagnostic_phase.source_attempt)));
                 }
@@ -916,7 +926,6 @@ impl CarLifeHub {
                 } else { reset_request.clone() };
                 let mut sockets=sockets.into_iter();
                 let cmd=sockets.next().unwrap();
-                round_number += 1;
                 let mut channels = RoundChannels::default();
                 channels.number = round_number;
                 let mut children=tokio::task::JoinSet::new();
@@ -985,6 +994,11 @@ impl CarLifeHub {
                 }
                 let mut evidence = protocol_progress.evidence();
                 evidence.video_sync = video_sync_received.as_ref().is_some_and(|sync| *sync.borrow() == VideoSync::Ready);
+                if automatic && (evidence.started || cause == RoundEnd::VideoStartup) {
+                    source_trace(&stop, "source_round_end", &format!(
+                        "round={round_number} mode={:?} started={} sync={} exit={first_exit}",
+                        config.dialect, evidence.started, evidence.video_sync));
+                }
                 if evidence.video_sync {
                     startup_recovery_pending = false;
                     honor_waiting = false;
@@ -1076,7 +1090,7 @@ impl CarLifeHub {
             return;
         }
         let _ = self.enqueue_control(QueuedControl {
-            track_owner: None,
+            dialer_guard: None, track_owner: None,
             bytes: Vec::new(), expires: None, touch: Some(QueuedTouch::Report(report.clone(), size)),
         });
     }
@@ -1084,14 +1098,14 @@ impl CarLifeHub {
     /// A media subscriber can disappear while a finger is down; the source survives it.
     pub fn release_touch(&self) {
         let expires = Some(std::time::Instant::now() + Duration::from_secs(1));
-        let _ = self.enqueue_control(QueuedControl { track_owner: None, bytes: Vec::new(), expires, touch: Some(QueuedTouch::Release) });
+        let _ = self.enqueue_control(QueuedControl { dialer_guard: None, track_owner: None, bytes: Vec::new(), expires, touch: Some(QueuedTouch::Release) });
     }
 
     fn queue_hard_key(&self, code: u64, lifetime: Duration) -> bool {
         let mut body = Vec::new();
         proto::varint(&mut body, 1, code);
         self.enqueue_control(QueuedControl {
-            track_owner: None,
+            dialer_guard: None, track_owner: None,
             bytes: build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &body),
             expires: Some(std::time::Instant::now() + lifetime),
             touch: None,
@@ -1108,7 +1122,7 @@ impl CarLifeHub {
     pub(crate) fn track_key(&self, engine: &Arc<crate::shutdown::EngineShutdown>, code: u64, at: std::time::Instant, source: crate::media_key::skip::Source) -> &'static str {
         if self.stop.is_retired() { return "retired"; }
         self.key_target.track_key(engine, code, at, source, |expires| self.enqueue_control(QueuedControl {
-            track_owner: Some(Arc::downgrade(engine)),
+            dialer_guard: None, track_owner: Some(Arc::downgrade(engine)),
             bytes: build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &[8, code as u8]),
             expires: Some(expires),
             touch: None,
@@ -1160,6 +1174,18 @@ impl CarLifeHub {
         if self.system_voice_epoch().is_some() { let _ = self.system_voice_key(0x21); return; }
         let queued = self.queue_hard_key(0x21, Duration::from_secs(2));
         crate::emit_hid_log(&format!("VOICE-KEY: CarWith key=0x21 queued={queued} (not recognition confirmation)"));
+    }
+
+    pub(crate) fn open_idle_dialer(&self, engine: &Arc<crate::shutdown::EngineShutdown>,
+        guard: jni::objects::GlobalRef, received: std::time::Instant) {
+        if self.system_source || self.stop.is_retired() { return; }
+        let Some(ticket) = self.key_target.dialer_ticket(engine, received) else { return; };
+        let expires = ticket.expires();
+        self.key_target.encrypted_start(ticket.epoch, || self.enqueue_control(QueuedControl {
+            dialer_guard: Some((ticket, guard)), track_owner: None,
+            bytes: build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &[8, 2]),
+            expires: Some(expires), touch: None,
+        }));
     }
 
     pub fn handle_phone_key(&self, key: u32) {
@@ -1572,6 +1598,14 @@ enum MediaKind {
     Tts,
 }
 
+fn source_trace(stop: &DialStop, kind: &str, detail: &str) {
+    let attempt = stop.diagnostic_phase.source_attempt;
+    if attempt != 0 && !stop.is_retired() {
+        crate::emit_media_trace(crate::timing::monotonic_nanos() / 1_000_000, kind,
+            &format!("source_attempt={attempt} {detail}"));
+    }
+}
+
 /// VIDEO/MEDIA/TTS 通道：12 字节头 + 裸数据（视频 H.264 AnnexB / 音频 PCM）。
 async fn handle_media_client(
     stream: TcpStream,
@@ -1608,6 +1642,10 @@ async fn handle_media_client(
     let mut parser = video::VideoParser::default();
     let mut parser_epoch = 0;
     let mut access_units = 0u64;
+    let video_round = if first_sync.is_some() {
+        encryption.as_ref().map(|s| s.lock().diagnostic_round).unwrap_or(0)
+    } else { 0 };
+    let mut trace_first_packet = video_round != 0;
     // **VIDEO 心跳**：官方 HU 实现（apollo-DuerOS `ConnectionEstablishHandler` 的
     // heartBeatTask）每秒往 VIDEO 通道发一条 `MSG_VIDEO_HEARTBEAT (0x20002)`；
     // 我们之前只读不发，CarLife 可能因此认为视频通道"没人要"，编码器空转不给帧。
@@ -1766,6 +1804,10 @@ async fn handle_media_client(
                             continue;
                         }
                         if !payload.is_empty() {
+                            if trace_first_packet {
+                                trace_first_packet = false;
+                                source_trace(&stop, "source_video_packet", &format!("round={video_round} epoch={video_epoch} bytes={}", payload.len()));
+                            }
                             if encryption.is_some() {
                                 if parser_epoch != video_epoch {
                                     parser = video::VideoParser::default();
@@ -1792,10 +1834,6 @@ async fn handle_media_client(
                                             NativeCanvas::Idle | NativeCanvas::Accepted => {}
                                         }
                                     }
-                                    if let Some(sync) = first_sync.take_if(|_| video::is_configured_sync(codec, &data)) {
-                                        if !sync.send_if_modified(|state| state.finish(VideoSync::Ready)) &&
-                                            *sync.borrow() == VideoSync::Expired { continue; }
-                                    }
                                     access_units += 1;
                                     if diagnostic_phase.inspect_video_unit(access_units) {
                                         let types: Vec<_> = crate::screen::annexb_nals(&data).iter().map(|n|
@@ -1810,9 +1848,22 @@ async fn handle_media_client(
                                     // after stamping the AU in case a return raced parsing.
                                     let pts_us = crate::timing::monotonic_nanos() / 1000;
                                     if picture_revision != Some(stop.screen_revision.load(Ordering::Acquire)) { continue; }
-                                    let _ = events.send(CarLifeEvent::VideoFrameTagged {
+                                    // Only disarm after checking both the encoder and the current screen.
+                                    let first = first_sync.is_some() && video::is_configured_sync(codec, &data);
+                                    if first {
+                                        let sync = first_sync.as_ref().unwrap();
+                                        if !sync.send_if_modified(|state| state.finish(VideoSync::Ready)) &&
+                                            *sync.borrow() == VideoSync::Expired { continue; }
+                                        first_sync = None;
+                                    }
+                                    let sent = events.send(CarLifeEvent::VideoFrameTagged {
                                         pts_us, data, codec,
-                                    });
+                                    }).is_ok();
+                                    drop(state);
+                                    if first {
+                                        source_trace(&stop, "source_video_sync", &format!(
+                                            "round={video_round} epoch={video_epoch} au={access_units} codec={} queued={sent}", codec.as_str()));
+                                    }
                                 }
                             } else {
                                 let _ = events.send(CarLifeEvent::VideoFrame {

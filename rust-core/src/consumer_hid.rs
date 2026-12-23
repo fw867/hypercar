@@ -6,6 +6,29 @@ use crate::bplist::Value;
 struct Globals { page: u32, size: usize, count: usize, id: u8, min: i32, max: Option<i64> }
 struct Field { id: u8, offset: usize, size: usize, count: usize, variable: bool, relative: bool, controller: bool, min: i32, usages: Vec<u32> }
 #[derive(Default)]
+struct Capabilities {
+    touch: bool, pad: bool, console: bool, wheel: bool,
+    keyboard: bool, media: bool, telephone: bool,
+}
+
+impl Capabilities {
+    fn observe(&mut self, app: u32, usages: &[u32]) {
+        self.touch |= app == 0xd0004;
+        self.pad |= app == TOUCH_PAD;
+        self.console |= app == MULTI_AXIS_CONTROLLER;
+        self.wheel |= usages.contains(&0x10038);
+        self.keyboard |= app == 0x10006 || usages.iter().any(|u| u >> 16 == 7);
+        self.media |= app >> 16 == 0xc || usages.iter().any(|u| u >> 16 == 0xc);
+        self.telephone |= app >> 16 == 0xb || usages.iter().any(|u| u >> 16 == 0xb);
+    }
+    fn names(&self) -> String {
+        [(self.touch,"touch"),(self.pad,"pad"),(self.console,"console"),(self.wheel,"wheel"),
+         (self.keyboard,"keyboard"),(self.media,"consumer"),(self.telephone,"phone")]
+            .into_iter().filter_map(|(yes,name)| yes.then_some(name)).collect::<Vec<_>>().join(",")
+    }
+}
+
+#[derive(Default)]
 struct Device {
     fields: Vec<Field>,
     has_ids: bool,
@@ -847,12 +870,31 @@ fn read_bits(bytes: &[u8], offset: usize, size: usize) -> u32 {
     })
 }
 
+#[test]
+fn input_caps_never_enable_unsupported_keyboards_or_constant_wheels() {
+    let bytes = [5,1,9,6,0xa1,1,0x75,8,0x95,1,9,0x38,0x81,1,5,7,9,4,0x81,2,0xc0];
+    let mut caps = Capabilities::default();
+    assert!(!Device::parse_caps(&bytes,false,&mut caps).unwrap().usable());
+    assert_eq!(caps.names(),"keyboard");
+    assert!(Device::parse(&bytes).is_none());
+    assert!(Device::parse_caps(&bytes[..bytes.len()-1],false,&mut caps).is_none());
+    let mut pad = Capabilities::default();
+    pad.observe(TOUCH_PAD, &[0x10038]);
+    assert_eq!(pad.names(),"pad,wheel");
+}
+
 impl Device {
+    #[cfg(test)]
     fn parse(bytes: &[u8]) -> Option<Self> {
         Self::parse_with_outback(bytes, false)
     }
 
+    #[cfg(test)]
     fn parse_with_outback(bytes: &[u8], outback: bool) -> Option<Self> {
+        Self::parse_caps(bytes, outback, &mut Capabilities::default()).filter(Self::usable)
+    }
+
+    fn parse_caps(bytes: &[u8], outback: bool, caps: &mut Capabilities) -> Option<Self> {
         if bytes.len()>4096 { return None; }
         let (mut at, mut g, mut stack) = (0, Globals::default(), Vec::new());
         let (mut usages, mut range) = (Vec::new(), None);
@@ -898,6 +940,7 @@ impl Device {
                     if end>32768{return None;} device.report_bits.insert(g.id,end);
                     let controller = application == MULTI_AXIS_CONTROLLER;
                     if value & 1 == 0 {
+                        if g.count > 0 { caps.observe(application, &usages); }
                         let report = device.call_control_reports.entry(g.id).or_default();
                         report.input_items += 1;
                         report.telephony |= application >> 16 == 0x0b || usages.iter().any(|usage| usage >> 16 == 0x0b);
@@ -942,8 +985,11 @@ impl Device {
             }));
             device.touch_fields.retain(|(id, _), _| device.touch_reports.contains(id));
         }
-        (collections.is_empty() && (!device.fields.is_empty() || !device.touch_reports.is_empty())).then_some(device)
+        if !collections.is_empty() { return None; }
+        Some(device)
     }
+
+    fn usable(&self) -> bool { !self.fields.is_empty() || !self.touch_reports.is_empty() }
 
     fn declares_usage(&self, qualified: u32) -> bool {
         self.fields.iter().any(|field| field.usages.contains(&qualified))
@@ -1124,6 +1170,7 @@ impl ConsumerHid {
         let mut result=Self::default();
         result.outback = outback;
         let mut outback_descriptors = 0;
+        let mut capability_logs = 0;
         for devices in device_lists(info) {
             for entry in devices {
                 let id = entry.get("uuid").and_then(identity);
@@ -1133,7 +1180,21 @@ impl ConsumerHid {
                     result.display_targets.entry(id.clone()).or_default().insert(display);
                 }
                 let descriptor=entry.get("hidDescriptor").or_else(||entry.get("reportDescriptor")).and_then(Value::as_bytes);
-                let device = descriptor.and_then(|bytes| Device::parse_with_outback(bytes, outback));
+                let mut caps = Capabilities::default();
+                let parsed = descriptor.and_then(|bytes| Device::parse_caps(bytes, outback, &mut caps));
+                // Bound diagnostics independently from routing, including duplicate /info lists.
+                if capability_logs < 16 {
+                    capability_logs += 1;
+                    let capabilities = match (descriptor, &parsed) {
+                        (None, _) => "missing".to_owned(),
+                        (_, None) => "invalid".to_owned(),
+                        _ => caps.names(),
+                    };
+                    let mode = entry.get("hidInputMode").and_then(Value::as_exact_int).filter(|n| (0..=4).contains(n));
+                    crate::emit_hid_log(&format!("HID-CAP: uuid={} inputs=[{capabilities}] declared_mode={mode:?}",
+                        id.as_deref().unwrap_or("?").chars().take(64).collect::<String>()));
+                }
+                let device = parsed.filter(Device::usable);
                 if let Some(device) = &device {
                     for &id in device.touch_pads.keys() {
                         result.pad_layouts.insert((id, device.report_bits[&id].div_ceil(8) + usize::from(device.has_ids)));

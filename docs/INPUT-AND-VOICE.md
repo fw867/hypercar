@@ -2,6 +2,8 @@
 
 电话、媒体键和语音键共用会话输入入口，分别按来源路由。
 
+`HID-CAP` 按设备 UUID 记录输入描述符中的触摸屏、触控板、多轴控制器、滚轮、键盘、消费控制和电话能力。`declared_mode` 仅供核对车机声明，应用不会据此切换输入模式。
+
 ## 短视频切换键
 
 仅自绘界面提供此开关。在「设置 → 画面与声音」中开启，默认关闭，需要启动并授权 Shizuku。请在停车时使用。
@@ -54,7 +56,7 @@ AirPlay HID 解码、触摸映射和按键派发诊断共用有界异步日志�
 
 方向盘合并键 `0xCD`（及 iAP2 MediaPlaybackRemote 描述符显式声明的静音键 `0xE2`，如宝马 ID8.5 `CinemoHIDComponent` 中控音量旋钮按压）按当前 MediaController 的实时状态处理。播放中且支持暂停时调用 `pause()`，暂停或停止且支持播放时调用 `play()`。状态不明或只支持切换时保留 Android 合并按键。独立播放 `0xB0`、`0xB9` 和暂停 `0xB1` 不随状态反转；仅当接收端已解析的 AirPlay 或 iAP2 HID 描述符从未声明 `0xCD` 时，来自描述符的 `0xB1`（内部标记 `0x400b1`）会在所选播放器明确处于 `STATE_PAUSED` 且支持 `ACTION_PLAY` 时兜底调用 `play()`（仅支持 `ACTION_PLAY_PAUSE` 时派发合并键），播放中及未知/停止状态仍保持暂停键原语义；若当前无已选 MediaController（例如通知监听未绑定）需回退系统会话，则改派发 `KEYCODE_MEDIA_PLAY_PAUSE`，避免无监听时只能暂停无法恢复。同一引擎和播放器在 180 ms 内经 AirPlay、蓝牙或 Wi-Fi iAP2 重复上报的合并键只派发一次，同一通道再次按下仍生效。
 
-CarWith 模式下，车机经 AirPlay 发送 `requestUI("mobilephone:")` 时额外向 CarWith CTRL 通道投递电话键（`KEYCODE_TEL=2`），使无 Telephony HID 的车机（如宝马 ID8.5）在空闲态按电话键可拉起 CarWith 拨号界面；车机经 Wi-Fi iAP2 发送 `AcceptCall`（`0x415B`）或 `EndCall`（`0x415C`）时优先由 `Iap2InCallService` 执行，若未绑定或无权限则回退转发 CarWith 电话/挂断键（或当前通知通话弹窗操作）。
+CarWith 模式下，车机经 AirPlay 发送 `requestUI("mobilephone:")` 时，仅在收到请求和 CTRL 可写后均能确认电话空闲、通话状态未换代且原引擎和 CarWith 连接仍有效的情况下，才向 CarWith CTRL 通道投递电话键（`KEYCODE_TEL=2`），使无 Telephony HID 的车机（如宝马 ID8.5）在空闲态按电话键可拉起 CarWith 拨号界面；车机经 Wi-Fi iAP2 发送 `AcceptCall`（`0x415B`）或 `EndCall`（`0x415C`）时优先由 `Iap2InCallService` 执行，若未绑定或无权限则回退转发 CarWith 电话/挂断键（或当前通知通话弹窗操作）。
 
 AirPlay 的播放请求可能先于 RECORD 对应的连接回调到达。仅已选播放器处于暂停状态时，允许暂存最后一次恢复请求，最长 1 秒。暂存请求在按键入队时绑定播放器，按默认、首选、上次播放的顺序核对目标包名，原会话拒绝时不转发给系统播放器。新媒体键、断线、播放器或曲目变化、通话切换、引擎过期都会阻止旧请求生效。排查时对照 `MEDIA-KEY` 的来源、原始 usage、resolved、派发前状态和一秒后的回调状态。
 

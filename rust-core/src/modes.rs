@@ -115,49 +115,52 @@ impl Resource {
         true
     }
     fn request(&mut self, value: &Value, actor: i64) -> bool {
+        self.checked_request(value, actor).is_ok()
+    }
+    fn checked_request(&mut self, value: &Value, actor: i64) -> Result<(), &'static str> {
         let other = 3 - actor;
         match integer(value, "transferType") {
             Some(1) => {
                 let (Some(priority), Some(take), Some(borrow)) = (
                     priority(value), constraint(value, "takeConstraint"), constraint(value, "borrowConstraint"),
-                ) else { return false; };
-                self.take_by(actor, priority, take, borrow)
+                ) else { return Err("take-fields"); };
+                self.take_by(actor, priority, take, borrow).then_some(()).ok_or("take-or-unborrow-constraint")
             }
             Some(2) => {
-                if !release_fields_empty(value) { return false; }
+                if !release_fields_empty(value) { return Err("release-fields"); }
                 if self.permanent == actor { *self = Self::owned(0, ANYTIME, ANYTIME); }
                 else if self.current == actor && self.permanent == other {
                     // Untake releases all temporary holds without changing the permanent grant.
                     self.borrows.clear();
                     self.current = self.permanent;
                 }
-                true
+                Ok(())
             }
             Some(3) => {
-                if value.get("takeConstraint").is_some() || value.get("borrowConstraint").is_some() { return false; }
-                let (Some(priority), Some(unborrow)) = (priority(value), constraint(value, "unborrowConstraint")) else { return false; };
-                let Some(id) = BorrowId::parse(value) else { return false; };
+                if value.get("takeConstraint").is_some() || value.get("borrowConstraint").is_some() { return Err("borrow-fields"); }
+                let (Some(priority), Some(unborrow)) = (priority(value), constraint(value, "unborrowConstraint")) else { return Err("borrow-priority-or-constraint"); };
+                let Some(id) = BorrowId::parse(value) else { return Err("borrow-id"); };
                 if self.permanent == actor {
-                    if self.current != actor || resource_id(value) != Some(0) { return false; }
+                    if self.current != actor || resource_id(value) != Some(0) { return Err("borrow-owner"); }
                 } else if self.current != actor {
-                    if !Self::allowed(priority, self.borrow) { return false; }
+                    if !Self::allowed(priority, self.borrow) { return Err("borrow-constraint"); }
                     self.permanent = other;
                     self.current = actor;
                 }
-                self.record_borrow(id, unborrow)
+                self.record_borrow(id, unborrow).then_some(()).ok_or("borrow-limit")
             }
             Some(4) => {
-                if !release_fields_empty(value) { return false; }
-                let Some(id) = BorrowId::parse(value) else { return false; };
+                if !release_fields_empty(value) { return Err("release-fields"); }
+                let Some(id) = BorrowId::parse(value) else { return Err("borrow-id"); };
                 if self.current == actor {
                     if let Some(index) = self.borrows.iter().rposition(|b| b.id == id) {
                         self.borrows.remove(index);
                         if self.borrows.is_empty() { self.current = self.permanent; }
                     }
-                } else if self.current == other && self.permanent == actor { return false; }
-                true
+                } else if self.current == other && self.permanent == actor { return Err("unborrow-owner"); }
+                Ok(())
             }
-            _ => false,
+            _ => Err("transfer-type"),
         }
     }
 }
@@ -206,6 +209,8 @@ pub struct Modes {
     audio_change_epoch: u64,
     speech_epoch: u64,
     audio_borrow_epoch: u64,
+    // Receiver speech can preempt the app without reclaiming main audio.
+    speech_borrow: Option<u64>,
     phone_epoch: u64,
     pending_call_borrow: Option<(u64, u64)>,
     navigation_epoch: u64,
@@ -217,8 +222,14 @@ pub struct Modes {
 pub(crate) enum UnconfirmedNavigation { MayDiffer, MayHaveReleased }
 
 #[derive(Clone, Debug)]
-pub struct SpeechLease { generation:u64, borrow_generation:u64, borrowed:bool, mode:i64 }
-impl SpeechLease { pub fn valid(&self,modes:&Modes)->bool { modes.speech_epoch==self.generation && modes.audio_borrow_epoch==self.borrow_generation && modes.apps[0]==1 && modes.speech==self.mode && modes.audio_owned() } }
+pub struct SpeechLease { generation:u64, borrow_generation:u64, phone_epoch:u64, borrowed:bool, mode:i64 }
+impl SpeechLease {
+    pub fn valid(&self, modes: &Modes) -> bool {
+        modes.speech_epoch == self.generation && modes.audio_borrow_epoch == self.borrow_generation
+            && modes.phone_epoch == self.phone_epoch && modes.apps[0] == 1
+            && modes.speech == self.mode && modes.audio_owned()
+    }
+}
 #[derive(Clone, Debug)]
 pub struct NavigationLease { generation:u64 }
 impl NavigationLease { pub(crate) fn generation(&self) -> u64 { self.generation } }
@@ -305,6 +316,7 @@ impl Modes {
         if proposal.transfer_audio {
             self.resources[1] = proposal.next.resources[1].clone();
             self.audio_borrow_epoch = proposal.next.audio_borrow_epoch;
+            self.speech_borrow = None;
             self.audio_epoch = self.audio_epoch.wrapping_add(1);
         }
         self.set_phone_entity(proposal.next.phone_entity());
@@ -330,9 +342,10 @@ impl Modes {
     }
 
     fn speech_begin_mode(&self,user:bool,mode:i64)->Option<(AuxTransition,SpeechLease)> {
-        if self.apps[0]!=0 || self.speech!=-1 { return None; }
-        let mut next=self.clone(); let borrowed=!self.audio_owned();
-        if borrowed {
+        if self.apps[0]!=0 || self.speech!=-1 || self.phone_entity()!=0 { return None; }
+        let mut next=self.clone();
+        let borrowed = !self.audio_owned() || self.speech_borrow == Some(self.audio_borrow_epoch);
+        if !self.audio_owned() {
             // A temporary reply never takes permanent media ownership or interrupts
             // an accessory borrowing our permanent resource.
             if self.resources[1].permanent!=2 {return None;}
@@ -343,18 +356,28 @@ impl Modes {
         }
         next.apps[0]=1; next.speech=mode; next.speech_epoch=self.speech_epoch.wrapping_add(1);
         next.audio_borrow_epoch=self.audio_borrow_epoch.wrapping_add(1);
-        let lease=SpeechLease{generation:next.speech_epoch,borrow_generation:next.audio_borrow_epoch,borrowed,mode};
+        // Adopt an outstanding speech hold on rapid wake, never a call or media grant.
+        next.speech_borrow = borrowed.then_some(next.audio_borrow_epoch);
+        let lease=SpeechLease{generation:next.speech_epoch,borrow_generation:next.audio_borrow_epoch,phone_epoch:self.phone_epoch,borrowed,mode};
         Some((AuxTransition{base:self.aux_generations(),next,speech:true},lease))
     }
     pub(crate) fn speech_end(&self,lease:&SpeechLease)->Option<AuxTransition> {
-        // Receiver audio arbitration revokes the playback gate, but does not take
-        // ownership of our speech app. Clear only that app if it is still ours.
-        if self.speech_epoch!=lease.generation || self.apps[0]!=1 || self.speech!=lease.mode {return None;}
-        let mut next=self.clone();
-        if lease.borrowed && self.audio_borrow_epoch==lease.borrow_generation &&
-            !next.resources[1].request(&Value::dict(vec![("transferType",Value::int(4))]),1) {return None;}
-        next.apps[0]=0; next.speech=-1; next.speech_epoch=self.speech_epoch.wrapping_add(1);
-        next.audio_borrow_epoch=self.audio_borrow_epoch.wrapping_add(1);
+        let clear = self.speech_epoch == lease.generation && self.apps[0] == 1 && self.speech == lease.mode;
+        let release = lease.borrowed && self.audio_borrow_epoch == lease.borrow_generation
+            && self.speech_borrow == Some(lease.borrow_generation) && self.audio_owned()
+            && self.resources[1].permanent == 2;
+        if !clear && !release { return None; }
+        let mut next = self.clone();
+        if release {
+            if !next.resources[1].request(&Value::dict(vec![("transferType",Value::int(4))]),1) { return None; }
+            next.speech_borrow = None;
+            next.audio_borrow_epoch = self.audio_borrow_epoch.wrapping_add(1);
+        }
+        if clear {
+            next.apps[0] = 0;
+            next.speech = -1;
+            next.speech_epoch = self.speech_epoch.wrapping_add(1);
+        }
         Some(AuxTransition{base:self.aux_generations(),next,speech:true})
     }
     pub(crate) fn navigation_begin(&self)->Option<(AuxTransition,NavigationLease)> {
@@ -411,17 +434,32 @@ impl Modes {
         let base = self.aux_generations();
         if proposal.speech {
             base.0 == proposal.base.0 && base.1 == proposal.base.1
+                && (proposal.next.apps[0] != 1 || self.phone_epoch == proposal.next.phone_epoch)
         } else {
             base.2 == proposal.base.2
         }
     }
+    pub(crate) fn speech_write_current(&self, proposal: &AuxTransition) -> bool {
+        proposal.speech && self.aux_transition_current(proposal)
+            && self.resources[0] == proposal.next.resources[0] && self.phone_entity() == proposal.next.phone_entity()
+    }
     pub(crate) fn commit_aux(&mut self,proposal:&AuxTransition)->bool {
         // Only changed domains invalidate an acknowledged proposal. Merge the
         // touched fields so a receiver screen/other-app update is never reverted.
-        if !self.aux_transition_current(proposal) { return false; }
+        // A return ACK can settle the same hold even if receiver speech changed
+        // during the round trip. Every new local start advances the audio epoch.
+        let returning = proposal.speech && proposal.next.audio_borrow_epoch != proposal.base.1
+            && proposal.next.speech_borrow.is_none() && !proposal.next.audio_owned();
+        let same_speech = self.speech_epoch == proposal.base.0;
+        if !self.aux_transition_current(proposal)
+            && !(returning && self.audio_borrow_epoch == proposal.base.1) { return false; }
         if proposal.speech {
-            self.resources[1]=proposal.next.resources[1].clone(); self.apps[0]=proposal.next.apps[0];
-            self.speech=proposal.next.speech; self.speech_epoch=proposal.next.speech_epoch;
+            self.resources[1]=proposal.next.resources[1].clone();
+            if same_speech {
+                self.apps[0]=proposal.next.apps[0];
+                self.speech=proposal.next.speech; self.speech_epoch=proposal.next.speech_epoch;
+            }
+            self.speech_borrow = proposal.next.speech_borrow;
             self.audio_borrow_epoch=proposal.next.audio_borrow_epoch;
             self.audio_epoch=self.audio_epoch.wrapping_add(1);
             self.audio_change_epoch=self.audio_change_epoch.wrapping_add(1);
@@ -439,6 +477,11 @@ impl Modes {
         value
     }
     pub fn audio_owned(&self) -> bool { self.resources[1].current == 1 }
+    // Split speech releases the media transition lock while its temporary
+    // grant remains live. Calls must wait for the return and borrow separately.
+    pub(crate) fn call_can_use_main_audio(&self) -> bool {
+        self.audio_can_send() && self.speech_borrow != Some(self.audio_borrow_epoch)
+    }
     pub(crate) fn audio_can_send(&self) -> bool {
         // The remote borrow has been acknowledged, but the old sender still has the slot.
         self.audio_owned() && self.pending_call_borrow != Some(self.call_audio_epochs())
@@ -460,6 +503,7 @@ impl Modes {
         self.receiver_audio_taken = false;
         self.audio_epoch = self.audio_epoch.wrapping_add(1);
         self.audio_borrow_epoch = self.audio_borrow_epoch.wrapping_add(1);
+        self.speech_borrow = None;
         true
     }
     pub fn screen_owned(&self) -> bool { self.resources[0].current == 1 }
@@ -690,7 +734,7 @@ impl Modes {
                 }
             }
         }
-        if !next.apply_apps(params) { return None; }
+        next.apply_apps(params).ok()?;
         let [screen, _] = fields;
         Some((next, screen))
     }
@@ -719,18 +763,32 @@ impl Modes {
         self.phone_epoch = self.phone_epoch.wrapping_add(1);
     }
     pub fn change(&mut self, params: &Value) -> bool {
+        match self.checked_change(params) {
+            Ok(()) => true,
+            Err(reason) => {
+                crate::emit_log(&format!("MODES: changeModes rejected reason={reason}"));
+                false
+            }
+        }
+    }
+    fn checked_change(&mut self, params: &Value) -> Result<(), &'static str> {
         let mut next = self.clone();
         let mut audio_request = false;
         let mut resource_request = false;
-        if params.as_dict().is_none() { return false; }
+        if params.as_dict().is_none() { return Err("params"); }
         // CatPlay ignores initialPermanentEntity in live requests. Only /info can set the base.
         if let Some(values) = params.get("resources") {
-            let Some(values) = values.as_array() else { return false; };
-            if values.len() > 8 { return false; }
+            let Some(values) = values.as_array() else { return Err("resources-type"); };
+            if values.len() > 8 { return Err("resources-limit"); }
             for v in values {
-                let Some(id) = resource_id(v) else { return false; };
+                let Some(id) = resource_id(v) else { return Err("resource-id"); };
                 let before = next.resources[id].clone();
-                if !next.resources[id].request(v, 2) { return false; }
+                if let Err(reason) = next.resources[id].checked_request(v, 2) {
+                    crate::emit_log(&format!("MODES: rejected resourceID={} transfer={:?} current={} permanent={} take={} borrow={} unborrow={}",
+                        id + 1, integer(v, "transferType"), before.current, before.permanent,
+                        before.take, before.borrow, before.unborrow_constraint()));
+                    return Err(reason);
+                }
                 if next.resources[id] == before && (matches!(integer(v, "transferType"), Some(3 | 4))
                     || (id == 1 && integer(v, "transferType") == Some(2))) {
                     continue; // Retransmissions and unrelated returns cannot invalidate a pending recovery.
@@ -758,48 +816,54 @@ impl Modes {
                 }
             }
         }
-        if !next.apply_apps(params) { return false; }
+        next.apply_apps(params)?;
         let requested_app = |id| params.get("appStates").and_then(Value::as_array)
             .map(|values| values.iter().any(|v| integer(v,"appStateID")==Some(id))).unwrap_or(false);
-        if audio_request {next.audio_borrow_epoch=self.audio_borrow_epoch.wrapping_add(1);}
-        if requested_app(1) {next.speech_epoch=self.speech_epoch.wrapping_add(1);}
+        if audio_request {
+            next.audio_borrow_epoch = self.audio_borrow_epoch.wrapping_add(1);
+            next.speech_borrow = None;
+        }
+        let speech_changed = (self.apps[0], self.speech) != (next.apps[0], next.speech);
+        if speech_changed {next.speech_epoch=self.speech_epoch.wrapping_add(1);}
         if requested_app(3) && next.apps[2] != self.apps[2] {
             next.navigation_epoch = self.navigation_epoch.wrapping_add(1);
             next.navigation_receiver_epoch = self.navigation_receiver_epoch.wrapping_add(1);
             next.unconfirmed_navigation = None;
         }
         // Even an identical receiver take supersedes a pending local audio claim.
-        if resource_request || params.get("appStates").and_then(Value::as_array).is_some_and(|s| !s.is_empty()) {
+        if resource_request || speech_changed || requested_app(2) || requested_app(3) {
             next.audio_epoch = self.audio_epoch.wrapping_add(1);
         }
         if audio_request || next.apps != self.apps || next.speech != self.speech {
             next.audio_change_epoch = self.audio_change_epoch.wrapping_add(1);
         }
         *self = next;
-        true
+        Ok(())
     }
-    fn apply_apps(&mut self, params: &Value) -> bool {
+    fn apply_apps(&mut self, params: &Value) -> Result<(), &'static str> {
         if let Some(values) = params.get("appStates") {
-            let Some(values) = values.as_array() else { return false; };
-            if values.len() > 8 { return false; }
+            let Some(values) = values.as_array() else { return Err("apps-type"); };
+            if values.len() > 8 { return Err("apps-limit"); }
             for v in values {
-                let Some(id @ 1..=3) = integer(v, "appStateID") else { return false; };
+                let Some(id @ 1..=3) = integer(v, "appStateID") else { return Err("app-id"); };
                 if id == 1 {
-                    let Some(mode @ -1..=2) = integer(v, "speechMode") else { return false; };
+                    let Some(mode @ -1..=2) = integer(v, "speechMode") else { return Err("speech-mode"); };
+                    // NotApplicable is a placeholder. None releases the sender's speech only.
+                    if mode == 0 || (mode == -1 && self.apps[0] != 2) { continue; }
                     self.speech = mode;
                     self.apps[0] = if mode == -1 { 0 } else { 2 };
                 } else if let Some(active) = v.get("state").and_then(Value::as_bool) {
                     if id == 2 {
-                        if active && self.phone_entity() == 1 { return false; }
+                        if active && self.phone_entity() == 1 { return Err("phone-busy"); }
                         if active { self.set_phone_entity(2); }
                         else if self.phone_entity() == 2 { self.set_phone_entity(0); }
                     } else if active {
                         self.apps[id as usize - 1] = 2;
                     } else if self.apps[id as usize - 1] == 2 { self.apps[id as usize - 1] = 0; }
-                } else { return false; }
+                } else { return Err("app-state"); }
             }
         }
-        true
+        Ok(())
     }
     pub fn response(&mut self, command: &Value, receiver_audio_generation: &std::sync::atomic::AtomicU64) -> Option<ModeReply> {
         if command.get("type").and_then(Value::as_str) != Some("changeModes") { return None; }
@@ -824,7 +888,10 @@ impl Modes {
             screen.next().and_then(|r| integer(r, "transferType")) == Some(2) && screen.next().is_none()
         });
         let previous_transport = self.main_transport_generation();
-        let accepted = command.get("params").map(|p| self.change(p)).unwrap_or(false);
+        let accepted = command.get("params").map(|p| self.change(p)).unwrap_or_else(|| {
+            crate::emit_log("MODES: changeModes rejected reason=missing-params");
+            false
+        });
         // Only a committed receiver main-audio request (including an identical Take) advances this clock.
         if self.audio_borrow_epoch != previous_audio_request {
             receiver_audio_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1403,7 +1470,7 @@ mod tests {
             ])])));
         } }
         let modes=Modes::from_info(&info,true,true);
-        assert!(!modes.audio_owned()); assert_eq!(modes.speech,0);
+        assert!(!modes.audio_owned()); assert_eq!((modes.apps[0], modes.speech), (0, -1));
     }
 
     fn camera_borrow(unborrow: i64) -> Value {
@@ -1564,12 +1631,124 @@ mod speech_resource_tests {
         assert!(!m.audio_owned());
         let(next,_)=m.speech_begin(false).expect("next reply must use current receiver constraints");assert!(m.commit_aux(&next));
     }
+    fn receiver_speech(mode: i64) -> Value {
+        Value::dict(vec![("appStates", Value::array(vec![Value::dict(vec![
+            ("appStateID", Value::int(1)), ("speechMode", Value::int(mode)),
+        ])]))])
+    }
+
+    #[test]
+    fn speech_placeholder_and_peer_idle_preserve_pending_and_active_recognition() {
+        let mut m = Modes::box_initial();
+        let (start, lease) = m.recognition_begin().unwrap();
+        let epoch = m.audio_epoch;
+        for mode in [0, -1] { assert!(m.change(&receiver_speech(mode))); }
+        assert_eq!(epoch, m.audio_epoch);
+        assert!(m.speech_write_current(&start));
+        assert!(m.commit_aux(&start));
+        for mode in [0, -1] { assert!(m.change(&receiver_speech(mode))); }
+        assert!(lease.valid(&m));
+        assert!(m.change(&receiver_speech(1)));
+        assert!(!lease.valid(&m));
+        let release = m.speech_end(&lease).unwrap();
+        assert!(m.change(&receiver_speech(2)));
+        assert!(!m.speech_write_current(&release));
+        assert!(m.commit_aux(&release));
+        assert_eq!((m.apps[0], m.speech), (2, 2));
+        assert!(!m.audio_owned());
+        assert!(m.change(&receiver_speech(-1)));
+        assert!(m.recognition_begin().is_some());
+    }
+
+    #[test]
+    fn speech_return_cannot_release_a_new_call_after_receiver_retake() {
+        let mut m = Modes::box_initial();
+        let (start, old) = m.speech_begin(true).unwrap();
+        assert!(m.commit_aux(&start));
+        assert!(!m.call_can_use_main_audio());
+        let delayed = m.speech_end(&old).unwrap();
+        assert!(m.change(&take(ANYTIME)));
+        let clear = m.speech_end(&old).unwrap();
+        assert!(m.commit_aux(&clear));
+        let (call, current) = m.call_audio_begin().unwrap();
+        assert!(m.commit_call_audio(&call));
+        assert!(!m.commit_aux(&delayed));
+        assert!(m.speech_end(&old).is_none());
+        assert!(current.valid(&m));
+    }
+
+    #[test]
+    fn receiver_phone_cycle_revokes_speech_without_losing_its_cleanup() {
+        let mut m = Modes::box_initial();
+        let (start, old) = m.recognition_begin().unwrap();
+        assert!(m.commit_aux(&start));
+        m.set_phone_entity(2);
+        assert!(!old.valid(&m));
+        m.set_phone_entity(0);
+        assert!(!old.valid(&m));
+        let cleanup = m.speech_end(&old).unwrap();
+        assert!(m.commit_aux(&cleanup));
+        assert!(!m.audio_owned());
+        assert!(m.recognition_begin().is_some());
+        assert!(Modes::initial().call_can_use_main_audio());
+    }
+
+    #[test]
+    fn rapid_wake_adopts_only_the_outstanding_speech_borrow() {
+        let mut m = Modes::box_initial();
+        let (start, old) = m.recognition_begin().unwrap();
+        assert!(m.commit_aux(&start));
+        let delayed = m.speech_end(&old).unwrap();
+        assert!(m.change(&receiver_speech(1)));
+        assert!(m.change(&receiver_speech(-1)));
+        let (again, current) = m.speech_begin(true).unwrap();
+        assert!(m.commit_aux(&again));
+        assert!(!m.commit_aux(&delayed));
+        assert!(m.speech_end(&old).is_none());
+        assert!(current.valid(&m));
+        let end = m.speech_end(&current).unwrap();
+        assert!(m.commit_aux(&end));
+        assert!(!m.audio_owned());
+        assert_eq!(m.resources[1].current, 2);
+        assert!(m.resources[1].borrows.is_empty());
+    }
+
+    #[test]
+    fn speech_cannot_take_a_call_borrow_or_commit_across_incoming_call() {
+        let mut m = Modes::box_initial();
+        let (pending, _) = m.recognition_begin().unwrap();
+        let (call, lease) = m.call_audio_begin().unwrap();
+        assert!(m.commit_call_audio(&call));
+        assert!(m.speech_begin(true).is_none());
+        assert!(!m.speech_write_current(&pending));
+        assert!(!m.commit_aux(&pending));
+        assert!(lease.valid(&m));
+    }
+
+    #[test]
+    fn failed_mode_transaction_identifies_reason_without_applying_earlier_rows() {
+        let mut m = Modes::initial();
+        let before = m.resources.clone();
+        let request = Value::dict(vec![("resources", Value::array(vec![
+            take(ANYTIME).get("resources").unwrap().as_array().unwrap()[0].clone(),
+            Value::dict(vec![("resourceID", Value::int(2)), ("transferType", Value::int(99))]),
+        ]))]);
+        assert_eq!(m.checked_change(&request), Err("transfer-type"));
+        assert_eq!(m.resources, before);
+        assert_eq!(m.checked_change(&receiver_speech(9)), Err("speech-mode"));
+    }
+
     #[test] fn receiver_speech_update_prevents_old_end_from_clearing_its_app() {
         let mut m=Modes::box_initial();let(proposal,lease)=m.speech_begin(false).unwrap();assert!(m.commit_aux(&proposal));
         assert!(m.change(&Value::dict(vec![("appStates",Value::array(vec![Value::dict(vec![
             ("appStateID",Value::int(1)),("speechMode",Value::int(2)),
         ])]))])));
-        assert!(!lease.valid(&m));assert!(m.speech_end(&lease).is_none());assert_eq!(m.apps[0],2);assert_eq!(m.speech,2);
+        assert!(!lease.valid(&m));
+        let release = m.speech_end(&lease).unwrap();
+        assert!(m.commit_aux(&release));
+        assert!(!m.audio_owned());
+        assert!(m.speech_end(&lease).is_none());
+        assert_eq!((m.apps[0], m.speech), (2, 2));
     }
     #[test] fn navigation_changes_only_its_app_state_and_does_not_invalidate_speech() {
         let mut m=Modes::initial(); let (speech,lease)=m.speech_begin(false).unwrap(); assert!(m.commit_aux(&speech));

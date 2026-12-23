@@ -389,12 +389,29 @@ fn honor_reset_rechecks_video_at_first_byte() {
     }
 }
 
+#[test]
+fn id9_first_frame_reset_does_not_enable_other_sources_or_profiles() {
+    for (system, profile, enabled) in [(true, "bmw_id9", true), (false, "bmw_id9", false),
+        (true, "bmw_id85", false), (true, "generic", false)] {
+        assert_eq!(DialStop::default().with_first_frame_policy(system, profile).system_first_frame_reset, enabled);
+    }
+}
+
 #[tokio::test]
 async fn honor_missing_sync_requests_one_reset_on_the_existing_cmd_then_disarms() {
+    missing_sync_reset(true).await;
+}
+
+#[tokio::test]
+async fn id9_system_missing_sync_recovers_once_and_static_picture_disarms_timer() {
+    missing_sync_reset(false).await;
+}
+
+async fn missing_sync_reset(honor: bool) {
     let (listeners, ports) = listeners().await;
-    let stop = Arc::new(DialStop::default());
+    let stop = Arc::new(DialStop::default().with_first_frame_policy(true, if honor { "generic" } else { "bmw_id9" }));
     let mut cfg = config();
-    cfg.recover_missing_first_frame = true;
+    cfg.recover_missing_first_frame = honor;
     let (_hub, mut events) = CarLifeHub::connect_to_ports(cfg, "127.0.0.1".into(), ports,
         stop.clone(), None, |_| panic!("system engine must not be relaunched")).unwrap();
     for delayed in [true, false] {
@@ -437,6 +454,32 @@ async fn encrypted_video_socket_without_sync_picture_retries_encrypted() {
     drop(peers);
     let mut next = accept(&listeners[0]).await;
     assert_eq!(frame(&mut next).await, (CMD_HU_PROTOCOL_VERSION, vec![8, 4, 16, 1]));
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn id9_plain_first_frame_recovery_ignores_heartbeats_and_stops_on_sync() {
+    let (listeners, ports) = listeners().await;
+    let stop = Arc::new(DialStop::default().with_first_frame_policy(true, "bmw_id9"));
+    let (_hub, mut events) = CarLifeHub::connect_to_ports(config(), "127.0.0.1".into(), ports,
+        stop.clone(), None, |_| panic!("no entry restart")).unwrap();
+    let mut probe = accept_round(&listeners).await;
+    assert_eq!(frame(&mut probe[0]).await.0, CMD_HU_PROTOCOL_VERSION);
+    send(&mut probe[0], CMD_VERSION_MATCH_STATUS, &[8, 2]).await;
+    assert!(tokio::time::timeout(Duration::from_secs(1), probe[0].read_u8()).await.unwrap().is_err());
+    drop(probe);
+    let mut peers = accept_round(&listeners).await;
+    plain_start(&mut peers[0]).await;
+    peers[1].write_all(&build_media_frame(VIDEO_HEARTBEAT, 0, &[])).await.unwrap();
+    assert_eq!(frame_with_timeout(&mut peers[0], Duration::from_secs(5)).await, (0x1800b, vec![]));
+    peers[1].write_all(&build_media_frame(VIDEO_DATA, 0, H264_SYNC)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, CarLifeEvent::VideoFrameTagged { .. }) { return; }
+        }
+        panic!("source exited");
+    }).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(6500), peers[0].read_u8()).await.is_err());
     stop.cancel();
 }
 
