@@ -290,7 +290,8 @@ impl Handoff {
     }
 
     fn register_packet(&mut self, event: bool, data: &[u8], standalone: bool, reply_generation: Option<u64>) -> u64 {
-        let defer_initial_detect = self.startup_detect.is_some() && !self.link_previously_established;
+        let defer_initial_detect = self.startup_detect.as_ref().is_some_and(|detect| !detect.screen_setup_seen) &&
+            !self.link_previously_established;
         self.next_ingress += 1;
         // Separate whole records share link identity, never the unfinished bytes
         // of either iAPSendMessage request stream.
@@ -1903,6 +1904,21 @@ pub(crate) mod tests {
         let id = guard.id;
         drop(guard);
         assert!(!send(id, 1, vec![7], 0, 0));
+    }
+
+    #[test]
+    fn audi_screen_setup_ends_initial_detect_deferral() {
+        let mut state = Handoff::new_session(933);
+        state.startup_detect = Some(StartupDetect::default());
+        state.link_ingress.peer_syn = Some(PeerSyn { sequence: 1, offer: Vec::new() });
+        let ticket = state.register_packet(true, &DETECT, false, None);
+        let fence = state.ingress.get(&ticket).unwrap();
+        assert!(fence.established_only && !fence.reset);
+        state.startup_detect.as_mut().unwrap().screen_setup_seen = true;
+        state.link_ingress.peer_syn = Some(PeerSyn { sequence: 2, offer: Vec::new() });
+        let ticket = state.register_packet(true, &DETECT, false, None);
+        let fence = state.ingress.get(&ticket).unwrap();
+        assert!(fence.reset && !fence.established_only);
     }
 
     #[test]

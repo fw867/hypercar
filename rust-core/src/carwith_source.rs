@@ -91,6 +91,7 @@ impl Feed {
             // replay already-delivered metadata when a later engine replaces it.
             CarLifeEvent::MediaInfo(json) if self.target.is_none() => {
                 self.pending_media = Some((Instant::now(), json.clone()));
+                self.pending_artwork = None;
                 return;
             }
             CarLifeEvent::MediaArtwork(artwork) if self.target.is_none() => {
@@ -171,13 +172,15 @@ impl Feed {
         let (tx,rx)=mpsc::unbounded_channel();
         let _=tx.send((CarLifeEvent::SourceReset { cache_cleared: None }, FrameOrigin::Live));
         if self.handshake {let _=tx.send((CarLifeEvent::Handshake, FrameOrigin::Live));}
+        let mut media_replayed = false;
         if let Some((at, json)) = self.pending_media.take() {
             if at.elapsed() <= Duration::from_secs(5) {
                 let _ = tx.send((CarLifeEvent::MediaInfo(json), FrameOrigin::Cached));
+                media_replayed = true;
             }
         }
         if let Some((at, artwork)) = self.pending_artwork.take() {
-            if at.elapsed() <= Duration::from_secs(5) {
+            if media_replayed && at.elapsed() <= Duration::from_secs(5) {
                 let _ = tx.send((CarLifeEvent::MediaArtwork(artwork), FrameOrigin::Cached));
             }
         }
@@ -443,6 +446,34 @@ mod tests {
             feed.receive(reset);
             assert!(attach(&mut feed).is_empty());
         }
+    }
+
+    #[test]
+    fn new_track_discards_stale_pending_artwork_before_attach() {
+        let attach_media = |feed: &mut Feed| {
+            let mut stream = feed.attach();
+            std::iter::from_fn(|| stream.try_recv().ok()).filter_map(|(event, _)| match event {
+                CarLifeEvent::MediaInfo(text) => Some(format!("info:{text}")),
+                CarLifeEvent::MediaArtwork(bytes) => Some(format!("art:{}", bytes.len())),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let mut feed = Feed::default();
+        feed.receive(CarLifeEvent::MediaInfo("a".into()));
+        feed.receive(CarLifeEvent::MediaArtwork(vec![1, 2, 3]));
+        assert_eq!(attach_media(&mut feed), vec!["info:a", "art:3"]);
+
+        let mut feed = Feed::default();
+        feed.receive(CarLifeEvent::MediaInfo("a".into()));
+        feed.receive(CarLifeEvent::MediaArtwork(vec![1, 2, 3]));
+        feed.receive(CarLifeEvent::MediaInfo("b".into()));
+        assert_eq!(attach_media(&mut feed), vec!["info:b"]);
+
+        let mut feed = Feed::default();
+        feed.receive(CarLifeEvent::MediaInfo("a".into()));
+        feed.receive(CarLifeEvent::MediaArtwork(vec![1, 2, 3]));
+        feed.receive(CarLifeEvent::SourceReset { cache_cleared: None });
+        assert!(attach_media(&mut feed).is_empty());
     }
 
     #[test]

@@ -29,27 +29,46 @@ internal object Iap2NowPlayingSource {
 
     internal fun liveTrack(): Iap2NowPlayingTrack {
         val state = MusicBridge.state.value
-        if (state.available) artworkKey(state)?.let { return it }
+        if (state.available) {
+            carLife.clearFallback()
+            artworkKey(state)?.let { return it }
+            return Iap2NowPlayingTrack("", null, "", "", "")
+        }
         carLife.fallbackTrack(io.github.hypercar.session.HyperCarRepo.projectionOwner.value)?.let { return it }
         return Iap2NowPlayingTrack("", null, "", "", "")
     }
 
     internal fun liveStatus(): Int {
         val state = MusicBridge.state.value
-        if (state.available) return state.playbackStatus
+        if (state.available) {
+            carLife.clearFallback()
+            return state.playbackStatus
+        }
         return carLife.fallbackStatus(io.github.hypercar.session.HyperCarRepo.projectionOwner.value) ?: 0
     }
 
     /** Metadata-only receivers never start bitmap conversion or touch the artwork cache. */
     fun metadataSnapshot(): Iap2NowPlaying {
         val state = MusicBridge.state.value
-        if (!state.available) return fallback() ?: Iap2NowPlaying()
+        if (!state.available) return fallback()?.copy(artwork = null) ?: Iap2NowPlaying()
+        carLife.clearFallback()
         return fromState(state, null, state.artworkPending)
     }
 
     fun snapshot(): Iap2NowPlaying {
         val state = MusicBridge.state.value
-        if (!state.available) return fallback() ?: Iap2NowPlaying()
+        if (!state.available) {
+            synchronized(lock) {
+                generation++
+                track = null
+                bitmap = java.lang.ref.WeakReference(null)
+                bitmapGeneration = 0
+                encoded = null
+                encodingPending = false
+            }
+            return fallback() ?: Iap2NowPlaying()
+        }
+        carLife.clearFallback()
         return synchronized(lock) {
             val image = state.albumArt?.takeIf { !it.isRecycled }
             val nextTrack = artworkKey(state)

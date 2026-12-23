@@ -2,7 +2,6 @@
 use serde::Serialize;
 
 pub(super) const MEDIA_INFO: u32 = 0x10035;
-const MAX_ARTWORK: usize = 256 * 1024;
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,10 +17,9 @@ struct Entry<'a> {
     artwork: Option<&'a [u8]>,
 }
 
+/// iAP2 FileTransfer sends the JPEG bytes as-is; keep unsupported formats out of the wire path.
 fn is_image(data: &[u8]) -> bool {
-    data.starts_with(&[0xff, 0xd8, 0xff]) ||
-        data.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) ||
-        (data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP")
+    data.starts_with(&[0xff, 0xd8, 0xff])
 }
 
 struct Fields<'a>(&'a [u8]);
@@ -69,7 +67,7 @@ fn entry(payload: &[u8]) -> Option<Entry<'_>> {
             0x12 => song.title = text()?,
             0x1a => song.artist = text()?,
             0x22 => song.album = text()?,
-            0x2a => if data.len() <= MAX_ARTWORK && is_image(data) { song.artwork = Some(data); },
+            0x2a => if is_image(data) { song.artwork = Some(data); },
             0x48 => (), // playback mode
             0x30 if n <= 86_400_000 => song.duration = if n <= 3600 { n as u32 * 1000 } else { n as u32 },
             0x38 if n <= i32::MAX as u64 => song.count = n as u32,
@@ -103,6 +101,7 @@ pub(super) fn decode_parts(payload: &[u8]) -> Option<(String, Option<Vec<u8>>)> 
     serde_json::to_string(&songs).ok().map(|json| (json, artwork))
 }
 
+#[cfg(test)]
 pub(super) fn decode(payload: &[u8]) -> Option<String> {
     decode_parts(payload).map(|(json, _)| json)
 }
@@ -155,17 +154,27 @@ mod tests {
     }
 
     #[test]
-    fn artwork_requires_a_recognized_image_and_bounded_size() {
+    fn artwork_requires_jpeg_and_payload_fits_the_cmd_frame() {
         let mut invalid = Vec::new();
         proto::string(&mut invalid, 1, "source");
         proto::string(&mut invalid, 2, "Song");
         proto::bytes(&mut invalid, 5, &[1, 2, 3, 4]);
         assert!(decode_parts(&invalid).unwrap().1.is_none());
+        for non_jpeg in [
+            vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0],
+            b"RIFF1234WEBPxxxxxxxx".to_vec(),
+        ] {
+            let mut item = Vec::new();
+            proto::string(&mut item, 1, "source");
+            proto::string(&mut item, 2, "Song");
+            proto::bytes(&mut item, 5, &non_jpeg);
+            assert!(decode_parts(&item).unwrap().1.is_none());
+        }
         let mut oversized = Vec::new();
         proto::string(&mut oversized, 1, "source");
         proto::string(&mut oversized, 2, "Song");
         let mut art = vec![0xff, 0xd8, 0xff];
-        art.extend(vec![0xff; MAX_ARTWORK]);
+        art.extend(vec![0xff; u16::MAX as usize]);
         proto::bytes(&mut oversized, 5, &art);
         assert!(decode_parts(&oversized).is_none());
     }

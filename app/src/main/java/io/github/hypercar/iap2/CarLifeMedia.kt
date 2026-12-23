@@ -63,12 +63,16 @@ internal class CarLifeMedia {
             return
         }
         // Jovi in Car's built-in player can provide 0x10035 without publishing an Android
-        // MediaSession. Only an unambiguous single-song update can supply the fallback.
+        // MediaSession. Only an unambiguous single-song update can supply the fallback;
+        // a multi-song list is ignored and keeps the last confirmed single-song snapshot.
         binding = null
         val entry = entries.singleOrNull() ?: return
         val title = entry.optString("title").trim()
         val artist = entry.optString("artist").trim()
-        if (title.isBlank() || artist.isBlank()) return
+        if (title.isBlank() || artist.isBlank()) {
+            fallback = null
+            return
+        }
         val source = entry.optString("source").trim()
         val id = songId(entry)
         val count = entry.optInt("count").takeIf { it > 0 }
@@ -81,7 +85,7 @@ internal class CarLifeMedia {
             title = title,
             artist = artist,
             album = album,
-            appName = source.ifBlank { "CarLife" },
+            appName = source.takeIf { it.isNotBlank() && !it.all { c -> c.isDigit() } } ?: "CarLife",
             durationMs = entry.optLong("duration").coerceAtLeast(0),
             status = 1,
             artwork = retainedArtwork,
@@ -94,8 +98,13 @@ internal class CarLifeMedia {
 
     fun receiveArtwork(owner: Long, bytes: ByteArray) {
         val current = fallback ?: return
-        if (current.owner != owner || bytes.isEmpty() || bytes.size > Iap2NowPlayingSession.MAX_ARTWORK) return
+        if (current.owner != owner || bytes.size < 3 || bytes.size > Iap2NowPlayingSession.MAX_ARTWORK ||
+            bytes[0] != 0xff.toByte() || bytes[1] != 0xd8.toByte() || bytes[2] != 0xff.toByte()) return
         fallback = current.copy(snapshot = current.snapshot.copy(artwork = bytes))
+    }
+
+    fun clearFallback() {
+        fallback = null
     }
 
     fun fallbackSnapshot(activeOwner: Long?): Iap2NowPlaying? =
