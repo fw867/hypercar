@@ -21,6 +21,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -44,12 +45,16 @@ internal fun ProjectionAppsDialog(onClose: () -> Unit) {
         value = withContext(Dispatchers.IO) { runCatching { ProjectionApps.candidates(context) } }
     }
     val candidates = loaded?.getOrNull()
-    val unavailable = if (candidates == null) emptySet()
+    val unavailable = remember(candidates, selected) {
+        if (candidates == null) emptySet()
         else selected - candidates.map { it.packageName }.toSet()
+    }
     val query = search.trim()
-    val visible = (candidates.orEmpty() + unavailable.sorted().map { ProjectionApps.Candidate(it, it) })
-        .filter { it.label.contains(query, ignoreCase = true) || it.packageName.contains(query, ignoreCase = true) }
-        .sortedBy { it.packageName !in selected }
+    val visible = remember(candidates, unavailable, selected, query) {
+        (candidates.orEmpty() + unavailable.sorted().map { ProjectionApps.Candidate(it, it) })
+            .filter { it.label.contains(query, ignoreCase = true) || it.packageName.contains(query, ignoreCase = true) }
+            .sortedBy { it.packageName !in selected }
+    }
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text(stringResource(R.string.phone_projection_apps)) },

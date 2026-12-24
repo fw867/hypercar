@@ -18,8 +18,13 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
@@ -58,7 +63,18 @@ internal fun CarGlassTheme(bounds: DisplayRect, content: @Composable (Bitmap?) -
     val dark = CarUiSettings.themeMode.isDark(receiver.effectiveUiNight, isSystemInDarkTheme())
     val context = LocalContext.current
     val selection = CarUiSettings.wallpaper
-    val wallpaper = remember(context, selection, dark) { CarWallpapers.load(context, selection, dark) }
+    val cached = remember(selection, dark) { CarWallpapers.cached(selection, dark) }
+    var decoded by remember { mutableStateOf(cached) }
+    LaunchedEffect(context, selection, dark) {
+        val hit = CarWallpapers.cached(selection, dark)
+        if (hit != null) {
+            decoded = hit
+        } else {
+            val loaded = withContext(Dispatchers.IO) { CarWallpapers.load(context, selection, dark) }
+            if (loaded != null) decoded = loaded
+        }
+    }
+    val wallpaper = cached ?: decoded
     val lights = rememberFrost(wallpaper, bounds, rememberGlassSample(wallpaper, 64))
     HyperCarTheme(if (dark) AppThemeMode.Dark else AppThemeMode.Light) {
         GlassLightSource(lights, frosted = true) { content(wallpaper) }
@@ -249,14 +265,22 @@ internal fun Modifier.carGlassFrame(radius: Dp, gloss: Boolean = false): Modifie
     val shape = RoundedCornerShape(radius)
     val dark = CarDark
     val edge = remember(dark) {
-        Brush.linearGradient(listOf(Color.White.copy(alpha = if (dark) .54f else .90f),
-            Color(0x408EC7FF), Color(0x669FA8FF), Color(0xAAFFFFFF)))
+        Brush.linearGradient(listOf(Color.White.copy(alpha = if (dark) .60f else .94f),
+            Color(0x4A8EC7FF), Color(0x6E9FA8FF), Color(0xB8FFFFFF)))
     }
     return clip(shape).border(1.dp, edge, shape).then(if (!gloss) Modifier else Modifier.drawWithCache {
-        val shine = Brush.verticalGradient(listOf(Color(0x44FFFFFF), Color.Transparent), endY = size.height * .55f)
+        val shine = Brush.verticalGradient(
+            listOf(Color.White.copy(alpha = if (dark) .28f else .38f), Color.Transparent),
+            endY = size.height * .48f,
+        )
+        val bottomShade = Brush.verticalGradient(
+            listOf(Color.Transparent, Color.Black.copy(alpha = if (dark) .20f else .08f)),
+            startY = size.height * .68f,
+        )
         onDrawWithContent {
             drawContent()
             drawRect(shine)
+            drawRect(bottomShade)
         }
     })
 }

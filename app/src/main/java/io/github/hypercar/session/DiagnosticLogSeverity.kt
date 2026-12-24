@@ -10,7 +10,7 @@ internal object DiagnosticLogSeverity {
     // Negotiating without an optional instrument display is a normal receiver capability.
     private val optionalDisplay = Regex("""rejected=(?:peer_did_not_enable_alt_screen|no_type111_display)(?=\s|$)""")
     private val failure = Regex(
-        """(?<![a-zA-Z0-9_])(?:failed|rejected|error)(?![a-zA-Z0-9_])|Exception|(?:失败|异常|错误|超时(?!时间|阈值|配置|设置))(?:次数|计数|数量|数|码)?""",
+        """(?<![a-zA-Z0-9_])(?:failed|rejected|error)(?![a-zA-Z0-9_])|Exception|(?:失败|异常|错误|(?<!原)(?<!默认)超时(?!时间|阈值|配置|设置))(?:次数|计数|数量|数|码)?""",
         RegexOption.IGNORE_CASE,
     )
     private val fatal = Regex("""\b(?:PANIC|FATAL|CRASH)\b""")

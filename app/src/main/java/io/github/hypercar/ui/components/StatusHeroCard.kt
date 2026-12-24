@@ -111,13 +111,6 @@ fun StatusHeroCard(
     connectedLabel: String = stringResource(R.string.phone_control_channel_connected),
     manualRetryHint: String = stringResource(R.string.phone_connection_retry_hint),
 ) {
-    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            nowMillis = System.currentTimeMillis()
-            delay(1000L)
-        }
-    }
     val accent = when (link) {
         is LinkState.Connected -> MintGreen
         is LinkState.Failed -> CoralError
@@ -138,7 +131,7 @@ fun StatusHeroCard(
                     val fontScale = LocalDensity.current.fontScale
                     val layout = remember(width, fontScale) { HeroHeaderLayout(width, fontScale) }
                     Crossfade(targetState = link, animationSpec = tween(300), label = "hero-state") { state ->
-                        HeroHeadline(state, nowMillis, badgeKey, profileLabel, autoConnectEnabled,
+                        HeroHeadline(state, badgeKey, profileLabel, autoConnectEnabled,
                             idleHint, connectedLabel, manualRetryHint, layout)
                     }
                 }
@@ -230,7 +223,15 @@ private fun TextStyle.scaledForHeader(scale: Float) = if (scale == 1f) this else
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ConnectedHeadline(name: String, label: String, duration: String, layout: HeroHeaderLayout) {
+private fun ConnectedHeadline(name: String, label: String, sinceMillis: Long, layout: HeroHeaderLayout) {
+    var nowMillis by remember(sinceMillis) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(sinceMillis) {
+        while (true) {
+            nowMillis = System.currentTimeMillis()
+            delay(1000L)
+        }
+    }
+    val duration = formatDuration(nowMillis - sinceMillis)
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val title = MaterialTheme.typography.titleLarge
@@ -264,7 +265,6 @@ private fun ConnectedHeadline(name: String, label: String, duration: String, lay
 @Composable
 private fun HeroHeadline(
     link: LinkState,
-    nowMillis: Long,
     badgeKey: String,
     profileLabel: String?,
     autoConnectEnabled: Boolean,
@@ -276,7 +276,7 @@ private fun HeroHeadline(
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(layout.gap)) {
         HeroGlyph(link, badgeKey, profileLabel.orEmpty(), layout.diameter)
-        HeroHeadlineText(link, nowMillis, profileLabel, autoConnectEnabled,
+        HeroHeadlineText(link, profileLabel, autoConnectEnabled,
             idleHint, connectedLabel, manualRetryHint, layout, Modifier.weight(1f))
     }
 }
@@ -284,7 +284,6 @@ private fun HeroHeadline(
 @Composable
 private fun HeroHeadlineText(
     link: LinkState,
-    nowMillis: Long,
     profileLabel: String?,
     autoConnectEnabled: Boolean,
     idleHint: String?,
@@ -294,9 +293,21 @@ private fun HeroHeadlineText(
     modifier: Modifier,
 ) {
     val context = LocalContext.current
-    val pauseRemaining = io.github.hypercar.session.HyperCarRepo.automaticPauseRemaining
     val manuallyPaused = autoConnectEnabled && remember(io.github.hypercar.settings.SettingsRevision.value) {
         io.github.hypercar.settings.SettingsStore.standbyPaused
+    }
+    var pauseTick by remember { mutableLongStateOf(0L) }
+    val pauseRemaining = remember(link, autoConnectEnabled, manuallyPaused, pauseTick) {
+        io.github.hypercar.session.HyperCarRepo.automaticPauseRemaining
+    }
+    LaunchedEffect(link is LinkState.Idle, autoConnectEnabled, manuallyPaused, pauseRemaining > 0) {
+        if (link is LinkState.Idle && autoConnectEnabled && !manuallyPaused && pauseRemaining > 0) {
+            while (io.github.hypercar.session.HyperCarRepo.automaticPauseRemaining > 0) {
+                delay(30_000L)
+                pauseTick++
+            }
+            pauseTick++
+        }
     }
     val paused = manuallyPaused || (autoConnectEnabled && pauseRemaining > 0)
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -340,7 +351,7 @@ private fun HeroHeadlineText(
             }
 
             is LinkState.Connected -> ConnectedHeadline(
-                link.carName, connectedLabel, formatDuration(nowMillis - link.sinceMillis), layout,
+                link.carName, connectedLabel, link.sinceMillis, layout,
             )
 
             is LinkState.Failed -> {

@@ -28,7 +28,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlin.math.PI
 import kotlin.math.sin
 
-internal val DayDockTint = Color(0x94C0DFF6)
+internal val DayDockTint = Color(0x88E8F4FF)
 internal val DayDockAccent = Color(0xFF10419C)
 
 internal fun dockBatteryColor(level: Int, charging: Boolean, dark: Boolean): Color = when {
@@ -37,22 +37,22 @@ internal fun dockBatteryColor(level: Int, charging: Boolean, dark: Boolean): Col
     else -> if (dark) Color(0xFF34D399) else Color(0xFF004833)
 }
 
-// Across the short axis: sunlit lip, clear face, then the deeper blue return edge.
-// Keep the face light enough for the clock even over the darkest part of a wallpaper.
+// Convex transparent crystal profile across the short axis:
+// bright specular lip -> glossy curved shoulder -> crystal-clear center -> luminous caustic bounce.
+// No dark inset groove, so the dock reads as raised transparent crystal rather than recessed.
 internal val DayDockFace = arrayOf(
-    0f to Color(0xF5FFFFFF),
-    .028f to Color(0x804878A1),
-    .072f to Color(0x85D0F9FF),
-    .155f to Color(0x82FFFFFF),
-    .36f to Color(0x43FFFFFF),
-    .68f to Color(0x40F5FFFF),
-    .91f to Color(0x3AC1E2F8),
-    .95f to Color(0x80376590),
-    .975f to Color(0xA490EAFF),
-    1f to Color(0xEBFFFFFF),
+    0f to Color(0xFCFFFFFF),
+    .04f to Color(0xCCFFFFFF),
+    .085f to Color(0x98FFFFFF),
+    .18f to Color(0x62FFFFFF),
+    .42f to Color(0x38FFFFFF),
+    .72f to Color(0x36F7FBFF),
+    .91f to Color(0x64FFFFFF),
+    .965f to Color(0xB8FFFFFF),
+    1f to Color(0xF5FFFFFF),
 )
 
-/** Static optics stay with the wallpaper, outside the moving lights' display list.
+/** Static convex crystal optics stay with the wallpaper, outside the moving lights' display list.
  * The existing liquidSurface clip follows the receiver's actual corner radius. */
 internal fun Modifier.dayDockCrystal(radius: Dp): Modifier = drawWithCache {
     val depth = size.minDimension
@@ -67,28 +67,40 @@ internal fun Modifier.dayDockCrystal(radius: Dp): Modifier = drawWithCache {
     val slope = .7f
     val travel = (size.maxDimension + depth * slope) / (1f + slope * slope)
     val sky = Brush.linearGradient(
-        0f to Color(0x30FFFFFF), .18f to Color(0x00FFFFFF),
-        .32f to Color(0x16FFFFFF), .335f to Color(0x60FFFFFF),
+        0f to Color(0x38FFFFFF), .18f to Color(0x00FFFFFF),
+        .32f to Color(0x18FFFFFF), .34f to Color(0x68FFFFFF),
         .48f to Color(0x00FFFFFF), .71f to Color(0x00FFFFFF),
-        .87f to Color(0x38F1FFFF), 1f to Color(0x00FFFFFF),
+        .86f to Color(0x42FFFFFF), 1f to Color(0x00FFFFFF),
         start = Offset.Zero, end = point(travel, travel * slope),
     )
+    // Bright raised crystal rim + soft convex dome highlight (replaces dark recessed bevel).
+    val convexShoulder = Brush.linearGradient(
+        0f to Color(0x70FFFFFF), .28f to Color(0x18FFFFFF),
+        .72f to Color(0x14FFFFFF), 1f to Color(0x54FFFFFF),
+        start = Offset.Zero, end = cross,
+    )
     val rim = Brush.linearGradient(
-        0f to Color.White, .31f to Color(0x4FFFFFFF), .61f to Color(0x265B99B4),
-        .9f to Color(0xE3F8FFFF), 1f to Color.White, start = Offset.Zero, end = cross,
+        0f to Color.White, .35f to Color(0x88FFFFFF), .68f to Color(0x64FFFFFF),
+        .92f to Color(0xEEFFFFFF), 1f to Color.White, start = Offset.Zero, end = cross,
     )
     val r = minOf(radius.toPx(), depth / 2f)
-    val inset = minOf(3.dp.toPx(), r * .22f)
-    val inner = Size(size.width - 2 * inset, size.height - 2 * inset)
-    val line = Stroke(minOf(1.3.dp.toPx(), inset))
-    val bevel = Stroke(inset * 2f)
-    val corner = CornerRadius(r - inset)
-    val origin = Offset(inset, inset)
+    val shoulderInset = minOf(2.5.dp.toPx(), r * .18f)
+    val shoulderSize = Size(size.width - 2 * shoulderInset, size.height - 2 * shoulderInset)
+    val shoulderStroke = Stroke(shoulderInset * 2f)
+    val shoulderCorner = CornerRadius((r - shoulderInset).coerceAtLeast(0f))
+    val shoulderOrigin = Offset(shoulderInset, shoulderInset)
+
+    val rimInset = minOf(0.8.dp.toPx(), r * .1f)
+    val rimSize = Size(size.width - 2 * rimInset, size.height - 2 * rimInset)
+    val rimStroke = Stroke(minOf(1.4.dp.toPx(), r * .16f))
+    val rimCorner = CornerRadius((r - rimInset).coerceAtLeast(0f))
+    val rimOrigin = Offset(rimInset, rimInset)
+
     onDrawBehind {
         drawRect(face)
         drawRect(sky)
-        drawRoundRect(Color(0x30305C84), origin, inner, corner, style = bevel)
-        drawRoundRect(rim, origin, inner, corner, style = line)
+        drawRoundRect(convexShoulder, shoulderOrigin, shoulderSize, shoulderCorner, style = shoulderStroke)
+        drawRoundRect(rim, rimOrigin, rimSize, rimCorner, style = rimStroke)
     }
 }
 
@@ -145,40 +157,52 @@ internal fun Modifier.dockLight(horizontal: Boolean, phase: FloatState): Modifie
         if (length <= 0f || width <= 0f) return@drawWithCache onDrawBehind {}
         val cross = if (horizontal) Offset(0f, width) else Offset(width, 0f)
         val shadow = Color(0x85000410)
-        val highlight = Color(0x66C5E8FF)
+        val highlight = Color(0x66FFFFFF)
         val bevel = if (!dark) null else Brush.linearGradient(
             0f to highlight, .035f to shadow, .15f to Color.Transparent,
             .81f to Color.Transparent, .96f to shadow, 1f to highlight,
             start = Offset.Zero, end = cross,
         )
-        val radius = length * .38f
-        fun glow(color: Color) = Brush.radialGradient(
-            0f to color, .52f to color.copy(alpha = color.alpha * .54f),
-            1f to color.copy(alpha = 0f), center = Offset.Zero, radius = radius,
+        val radius = length * .36f
+        fun glow(color: Color, midStop: Float = .48f, midAlpha: Float = .50f) = Brush.radialGradient(
+            0f to color,
+            midStop to color.copy(alpha = color.alpha * midAlpha),
+            1f to color.copy(alpha = 0f),
+            center = Offset.Zero,
+            radius = radius,
         )
-        val blue = glow(if (dark) Color(0xA237C7FF) else Color(0xA339CFF4))
-        val iceBlue = glow(if (dark) Color(0x8068D5FF) else Color(0x994BB9EE))
-        val gleam = glow(Color.White.copy(alpha = if (dark) .86f else .98f))
-        val spread = width * if (dark) .54f else .32f
-        val glint = if (dark) 5.dp.toPx() else width * .095f
-        fun DrawScope.edge(position: Float, side: Float, brush: Brush) {
+        // Three-layer crystal refraction along each edge:
+        // dark mode = pure white crystal light; light mode = subtle ice-cyan / prism-indigo dispersion + pure white core.
+        val auraPrimary = glow(if (dark) Color(0x78FFFFFF) else Color(0x4638BDF8), midStop = .50f, midAlpha = .42f)
+        val auraSecondary = glow(if (dark) Color(0x5CF2F7FF) else Color(0x3C6366F1), midStop = .50f, midAlpha = .42f)
+        val caustic = glow(if (dark) Color(0xB8FFFFFF) else Color(0xD0FFFFFF), midStop = .38f, midAlpha = .56f)
+        val gleam = glow(Color.White.copy(alpha = if (dark) .96f else 1f), midStop = .26f, midAlpha = .65f)
+        val auraSpread = width * if (dark) .48f else .38f
+        val causticSpread = width * if (dark) .19f else .17f
+        val glintDepth = if (dark) 3.5.dp.toPx() else 3.5.dp.toPx()
+        fun DrawScope.edge(position: Float, side: Float, aura: Brush) {
             val center = if (horizontal) Offset(position * length, side) else Offset(side, position * length)
-            fun DrawScope.spot(light: Brush, depth: Float) {
+            fun DrawScope.spot(light: Brush, depth: Float, alongScale: Float = 1f) {
                 val ratio = depth / radius
-                scale(if (horizontal) 1f else ratio, if (horizontal) ratio else 1f, Offset.Zero) {
+                scale(
+                    if (horizontal) alongScale else ratio,
+                    if (horizontal) ratio else alongScale,
+                    Offset.Zero,
+                ) {
                     drawCircle(light, radius, Offset.Zero)
                 }
             }
             translate(center.x, center.y) {
-                spot(brush, spread)
-                spot(gleam, glint)
+                spot(aura, auraSpread, alongScale = 1.08f)
+                spot(caustic, causticSpread, alongScale = 0.78f)
+                spot(gleam, glintDepth, alongScale = 0.54f)
             }
         }
         onDrawBehind {
             val angle = phase.floatValue * (2 * PI)
             if (bevel != null) drawRect(bevel)
-            edge(.5f + .39f * sin(angle - .9).toFloat(), 0f, blue)
-            edge(.5f - .39f * sin(angle - .3).toFloat(), width, iceBlue)
+            edge(.5f + .39f * sin(angle - .9).toFloat(), 0f, auraPrimary)
+            edge(.5f - .39f * sin(angle - .3).toFloat(), width, auraSecondary)
         }
     }.graphicsLayer()
 }

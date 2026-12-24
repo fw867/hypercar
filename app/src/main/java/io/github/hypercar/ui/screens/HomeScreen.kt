@@ -25,8 +25,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -98,10 +98,9 @@ fun HomeScreen(
 ) {
     val context = LocalContext.current
     var pairingGuideExpanded by rememberSaveable { mutableStateOf(false) }
-    val autoConnect = remember(io.github.hypercar.settings.SettingsRevision.value) {
-        io.github.hypercar.settings.SettingsStore.autoConnect
-    }
-    val selection = io.github.hypercar.headunit.HeadUnitProfiles.selection()
+    val revision = SettingsRevision.value
+    val autoConnect = remember(revision) { SettingsStore.autoConnect }
+    val selection = remember(revision) { HeadUnitProfiles.selection() }
     LocalConfiguration.current
     val profileLabel = selection.displayLabel(context)
     val badgeKey = (selection.profile ?: selection.lockedProfile)?.badgeKey.orEmpty()
@@ -412,7 +411,7 @@ private fun FirstConnectGuideCard(startup: StartupReadiness, snapshot: SessionSn
             }
         }
         Spacer(modifier = Modifier.height(8.dp))
-        val identified by Iap2Peer.identifiedModel.collectAsState()
+        val identified by Iap2Peer.identifiedModel.collectAsStateWithLifecycle()
         val target = remember(revision) { SettingsStore.targetCarMac }
         val model = identified?.takeIf { target.isNullOrBlank() || it.peer.equals(target, true) }
         if (ReceiverCompatibility.suggestBmwId6(headUnit?.id, model?.name)) {

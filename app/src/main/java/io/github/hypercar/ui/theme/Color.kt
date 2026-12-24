@@ -35,7 +35,7 @@ val DarkAppPalette = AppPalette(
 
 val LightAppPalette = AppPalette(
     false, Color(0xFFF3F4F7), Color.White, Color(0xFFDFE2E8),
-    Color(0xFF1265E8), Color(0xFF1265E8), Color(0xFF117854), Color(0xFF956000),
+    Color(0xFF1265E8), Color(0xFF5B5CF6), Color(0xFF117854), Color(0xFF956000),
     Color(0xFFC9343A), Color(0xFF1C1D22), Color(0xFF606571), Color.White,
     Color(0xFFECEEF3), Color.White, Color(0x99000000),
 )

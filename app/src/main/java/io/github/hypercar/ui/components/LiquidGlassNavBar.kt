@@ -292,18 +292,19 @@ fun LiquidGlassNavBar(
 
                 // API 31-32 降级玻璃底色（API 33+ 由 AGSL 负责主着色，这里只补极淡过渡层）
                 if (outerEffect == null) {
+                    val fallbackBrush = remember(dark) {
+                        Brush.verticalGradient(
+                            if (dark) {
+                                listOf(Color(0xF2142033), Color(0xE80B121F))
+                            } else {
+                                listOf(Color(0xF7FFFFFF), Color(0xEBEEF3FA))
+                            },
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    if (dark) {
-                                        listOf(Color(0xF2142033), Color(0xE80B121F))
-                                    } else {
-                                        listOf(Color(0xF7FFFFFF), Color(0xEBEEF3FA))
-                                    },
-                                ),
-                            ),
+                            .background(fallbackBrush),
                     )
                 }
 
@@ -447,13 +448,14 @@ fun LiquidGlassNavBar(
             fun lensLeftPx() = animatedCenterX - lensWidthPx / 2f
             val lensTopPx = (barHeightPx - lensHeightPx) / 2f
 
-            val lensRimBrush = remember(dark, accent, dragProgress) {
+            val quantizedDrag = (dragProgress * 24f).roundToInt() / 24f
+            val lensRimBrush = remember(dark, accent, quantizedDrag) {
                 if (dark) {
                     Brush.verticalGradient(
                         listOf(
-                            accent.copy(alpha = 0.45f + 0.30f * dragProgress),
-                            Color.White.copy(alpha = 0.14f + 0.12f * dragProgress),
-                            accent.copy(alpha = 0.28f + 0.18f * dragProgress),
+                            accent.copy(alpha = 0.45f + 0.30f * quantizedDrag),
+                            Color.White.copy(alpha = 0.14f + 0.12f * quantizedDrag),
+                            accent.copy(alpha = 0.28f + 0.18f * quantizedDrag),
                         ),
                     )
                 } else {
@@ -582,14 +584,19 @@ half4 main(float2 fragCoord) {
     half b = content.eval(clamp(baseUv + normal * dispersion, minUv, maxUv)).b;
     half3 refracted = half3(r, g, b);
 
-    // 通透液态玻璃染色
-    half3 tint = mix(half3(0.97, 0.985, 1.0), half3(0.07, 0.11, 0.18), half(darkMode));
-    half tintAlpha = mix(half(0.72), half(0.82), half(darkMode));
+    // 轻微提升折射画面的鲜艳度，保持晶莹玻璃通透感不发灰
+    half luma = dot(refracted, half3(0.299, 0.587, 0.114));
+    refracted = clamp(mix(half3(luma), refracted, half(1.15)), half3(0.0), half3(1.0));
+
+    // 通透液态玻璃染色（降低不透明度，让滚过的背景卡片产生真实折射）
+    half3 tint = mix(half3(0.97, 0.985, 1.0), half3(0.06, 0.10, 0.17), half(darkMode));
+    half tintAlpha = mix(half(0.42), half(0.48), half(darkMode));
     half3 color = mix(refracted, tint, tintAlpha);
 
-    // 上半弧曲面高光 + 菲涅尔亮边
-    float topHighlight = smoothstep(0.0, radius * 0.95, -p.y) * mix(0.24, 0.10, darkMode);
-    float fresnel = pow(edgeFactor, 3.0) * mix(0.32, 0.22, darkMode);
+    // 上半弧曲面高光 + 方向性菲涅尔亮边（上沿更亮、下沿柔和回光）
+    float topHighlight = smoothstep(0.0, radius * 0.95, -p.y) * mix(0.24, 0.11, darkMode);
+    float rimBias = mix(0.65, 1.25, clamp(-normal.y * 0.5 + 0.5, 0.0, 1.0));
+    float fresnel = pow(edgeFactor, 2.8) * rimBias * mix(0.32, 0.22, darkMode);
     color += half3(topHighlight + fresnel);
 
     return half4(clamp(color, half3(0.0), half3(1.0)), half(1.0));

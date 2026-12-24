@@ -152,8 +152,8 @@ internal fun Modifier.liquidSurface(
         .drawWithCache {
             val r = minOf(radius.toPx(), size.minDimension / 2f)
             val sheen = Brush.verticalGradient(
-                listOf(Color.White.copy(alpha = if (dark) 0.055f else 0.16f), Color.Transparent),
-                endY = r.coerceAtLeast(1f),
+                listOf(Color.White.copy(alpha = if (dark) 0.085f else 0.22f), Color.Transparent),
+                endY = (r * 1.15f).coerceAtLeast(1f),
             )
             onDrawBehind {
                 if (frost != null && origin.value.isSpecified) {
@@ -206,14 +206,20 @@ uniform float radius;
 uniform float shineScale;
 
 half4 main(float2 xy) {
-    float2 p = xy - extent * 0.5;
-    float2 q = abs(p) - (extent * 0.5 - float2(radius));
+    float2 halfSize = extent * 0.5;
+    float2 p = xy - halfSize;
+    float2 q = abs(p) - (halfSize - float2(radius));
     float2 corner = max(q, float2(0.0));
-    float dist = radius - length(corner) - min(max(q.x, q.y), 0.0);
-    float edge = 1.0 - smoothstep(0.0, radius * 0.64, dist);
-    float2 normal = sign(p) * corner / max(length(corner), 0.001);
-    half4 c = lights.eval(origin + xy - normal * radius * edge * edge * 1.5);
-    half shine = half(shineScale * (0.12 + 0.22 * abs(dot(normal, float2(0.6, 0.8)))));
+    float cornerLen = length(corner);
+    float d = cornerLen + min(max(q.x, q.y), 0.0) - radius;
+    float dist = max(-d, 0.0);
+    float edge = 1.0 - smoothstep(0.0, radius * 0.68, dist);
+    float2 edgeNormal = (q.x > q.y) ? float2(sign(p.x), 0.0) : float2(0.0, sign(p.y));
+    float2 normal = (cornerLen > 0.001) ? (sign(p) * corner / cornerLen) : edgeNormal;
+    half4 c = lights.eval(origin + xy - normal * radius * edge * edge * 1.6);
+    float keySpec = max(dot(normal, float2(-0.55, -0.84)), 0.0);
+    float bounceSpec = max(dot(normal, float2(0.55, 0.84)), 0.0);
+    half shine = half(shineScale * (0.08 + 0.34 * keySpec + 0.12 * bounceSpec));
     return mix(c, half4(1.0), shine) * half(edge);
 }
 """

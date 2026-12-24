@@ -2,7 +2,6 @@ package io.github.hypercar.ui.components
 
 import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,8 +13,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.Security
@@ -216,9 +213,6 @@ private fun formatBitrate(kbps: Long): String = if (kbps >= 1000L) {
 } else {
     "$kbps kbps"
 }
-
-/** 芯片最小宽度，保证短文案芯片不至于太窄。 */
-private val ChipMinWidth = 110.dp
 
 
 

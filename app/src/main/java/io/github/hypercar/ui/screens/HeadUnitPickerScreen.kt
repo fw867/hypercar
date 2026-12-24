@@ -76,10 +76,11 @@ internal fun HeadUnitPickerScreen(
     val language = remember(context, configuration) { context.profileLanguage() }
     val searchLanguages = remember(language) { listOf(language, context.englishProfileLanguage()) }
     val scope = rememberCoroutineScope()
-    val catalog = remember(SettingsRevision.value) { HeadUnitProfiles.catalog() }
-    val selectedId = SettingsStore.headUnitProfileId
-    val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
-    val current = catalog.select(selectedId)
+    val revision = SettingsRevision.value
+    val catalog = remember(revision) { HeadUnitProfiles.catalog() }
+    val selectedId = remember(revision) { SettingsStore.headUnitProfileId }
+    val target = remember(revision) { SettingsStore.projectionTarget }
+    val current = remember(catalog, selectedId) { catalog.select(selectedId) }
     val groups = remember(catalog) { HeadUnitPicker.groups(catalog.profiles) }
     var groupId by rememberSaveable { mutableStateOf<String?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -202,10 +203,12 @@ internal fun HeadUnitPickerScreen(
                         }
                     }
                     items(candidates, key = { it.id }) { profile ->
-                        val text = profile.displayText(language)
-                        val extra = (listOf(text.platformName) + text.vehicleModels)
-                            .filterNot { it.isBlank() || text.model.contains(it, ignoreCase = true) }.distinct()
-                        val detail = (listOf(text.model).filter { it.isNotBlank() } + extra).joinToString(" · ")
+                        val (text, detail) = remember(profile.id, language) {
+                            val t = profile.displayText(language)
+                            val extra = (listOf(t.platformName) + t.vehicleModels)
+                                .filterNot { it.isBlank() || t.model.contains(it, ignoreCase = true) }.distinct()
+                            t to (listOf(t.model).filter { it.isNotBlank() } + extra).joinToString(" · ")
+                        }
                         PickerRow(text.label, detail, profile.badgeKey, text.label,
                             selected = target == ProjectionTarget.CarPlay && profile.id == selectedId,
                             enabled = !connected, notes = text.notes) { choose(profile) }
@@ -231,10 +234,12 @@ internal fun HeadUnitPickerScreen(
                                 groupId = entry.id
                             }
                         } else {
-                            val detail = entry.profiles.take(3).joinToString(" · ") {
-                                val text = it.displayText(language)
-                                if (entry.id == HeadUnitCategory.RECEIVER.key) text.label
-                                else text.platformName.ifBlank { text.model }
+                            val detail = remember(entry.id, language) {
+                                entry.profiles.take(3).joinToString(" · ") {
+                                    val text = it.displayText(language)
+                                    if (entry.id == HeadUnitCategory.RECEIVER.key) text.label
+                                    else text.platformName.ifBlank { text.model }
+                                }
                             }
                             PickerRow(entry.displayLabel(language), detail, badge.badgeKey, badge.displayText(language).label,
                                 selected = target == ProjectionTarget.CarPlay &&

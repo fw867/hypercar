@@ -186,6 +186,13 @@
     <string name="phone_exported_to">"Exported to "</string>
     <string name="phone_no_logs_yet">"No logs yet"</string>
     <string name="phone_empty_log_hint">"Connect to a head unit to see the connection log here."</string>
+    <string name="phone_log_search_placeholder">"Search logs (e.g. AUDIO, IAP2, ERROR)"</string>
+    <string name="phone_log_filter_all">"All"</string>
+    <string name="phone_log_filter_error">"Errors"</string>
+    <string name="phone_log_filter_warn">"Warnings"</string>
+    <string name="phone_log_no_matches">"No matching log entries"</string>
+    <string name="phone_log_line_copied">"Log line copied"</string>
+    <string name="phone_log_scroll_top">"Jump to latest"</string>
     <string name="phone_current_projection_target">"Current projection target"</string>
     <string name="phone_disconnect_to_change_target">"End the current session to switch projection targets."</string>
     <string name="phone_use">"Use %1$s"</string>

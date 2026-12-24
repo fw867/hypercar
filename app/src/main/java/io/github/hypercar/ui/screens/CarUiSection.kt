@@ -27,9 +27,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
@@ -58,14 +61,22 @@ import io.github.hypercar.ui.theme.TextSecondary
 @Composable
 internal fun CarUiSection() {
     val context = LocalContext.current
-    val maps = remember { MapApps.installed(context) }
-    val musicApps = remember { MusicApps.installed(context) }
+    val loadedMaps by produceState<List<MapProvider>?>(null, context) {
+        value = withContext(Dispatchers.IO) { MapApps.installed(context) }
+    }
+    val loadedMusicApps by produceState<List<MusicApps.Entry>?>(null, context) {
+        value = withContext(Dispatchers.IO) { MusicApps.installed(context) }
+    }
+    val maps = loadedMaps.orEmpty()
+    val musicApps = loadedMusicApps.orEmpty()
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SectionLabel(text = stringResource(R.string.phone_default_apps))
         GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
             Text(stringResource(R.string.car_default_map), style = MaterialTheme.typography.titleSmall, color = TextPrimary)
             Spacer(Modifier.height(8.dp))
-            if (maps.isEmpty()) {
+            if (loadedMaps == null) {
+                Text(stringResource(R.string.phone_loading_installed_apps), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            } else if (maps.isEmpty()) {
                 Text(stringResource(R.string.car_map_install), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             } else {
                 AdaptiveChoiceGroup(
@@ -91,7 +102,9 @@ internal fun CarUiSection() {
             Spacer(Modifier.height(12.dp))
             Text(stringResource(R.string.car_default_music), style = MaterialTheme.typography.titleSmall, color = TextPrimary)
             Spacer(Modifier.height(8.dp))
-            if (musicApps.isEmpty()) {
+            if (loadedMusicApps == null) {
+                Text(stringResource(R.string.phone_loading_installed_apps), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            } else if (musicApps.isEmpty()) {
                 Text(stringResource(R.string.car_no_music_apps), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             } else {
                 var choosingMusic by rememberSaveable { mutableStateOf(false) }

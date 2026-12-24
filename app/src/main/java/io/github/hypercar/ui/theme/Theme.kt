@@ -1,6 +1,6 @@
 package io.github.hypercar.ui.theme
 
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -13,10 +13,10 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -62,12 +62,12 @@ private fun gradientsFor(p: AppPalette) = GradientSpecs(
     heroFailed = Brush.linearGradient(listOf(p.error, p.warning)),
     screenBase = Brush.verticalGradient(if (p.dark)
         listOf(Color(0xFF080C14), p.background, Color(0xFF04060A))
-        else listOf(p.background, p.background)),
+        else listOf(Color(0xFFEDF2FA), Color(0xFFF5F7FB), Color(0xFFECF1F9))),
 )
 
 private fun glassFor(p: AppPalette) = GlassSpecs(
-    panelTint = if (p.dark) Color(0xAD101827) else Color(0xAFFFFFFF),
-    strokeColor = p.accent.copy(alpha = if (p.dark) 0.24f else 0.18f),
+    panelTint = if (p.dark) Color(0x8C0E1624) else Color(0xBAFFFFFF),
+    strokeColor = p.accent.copy(alpha = if (p.dark) 0.28f else 0.20f),
     glowColor = p.accent,
     scrimColor = p.scrim,
     cornerRadius = if (p.dark) 20.dp else 24.dp,
@@ -135,15 +135,29 @@ fun HyperCarTheme(
 fun HyperCarBackground(modifier: Modifier = Modifier) {
     val base = LocalGradients.current.screenBase
     val p = LocalAppPalette.current
-    Canvas(modifier = modifier.fillMaxSize()) {
-        drawRect(base)
-        if (p.dark) {
-            drawRect(Brush.radialGradient(
-                listOf(p.accent.copy(alpha = 0.10f), Color.Transparent),
-                center = Offset(size.width * 0.92f, -size.height * 0.05f), radius = size.width * 0.85f))
-            drawRect(Brush.radialGradient(
-                listOf(p.secondary.copy(alpha = 0.13f), Color.Transparent),
-                center = Offset(-size.width * 0.10f, size.height * 1.05f), radius = size.width * 0.95f))
-        }
-    }
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .drawWithCache {
+                val accentGlow = if (p.dark) {
+                    Brush.radialGradient(
+                        listOf(p.accent.copy(alpha = 0.10f), Color.Transparent),
+                        center = Offset(size.width * 0.92f, -size.height * 0.05f),
+                        radius = (size.width * 0.85f).coerceAtLeast(1f),
+                    )
+                } else null
+                val secondaryGlow = if (p.dark) {
+                    Brush.radialGradient(
+                        listOf(p.secondary.copy(alpha = 0.13f), Color.Transparent),
+                        center = Offset(-size.width * 0.10f, size.height * 1.05f),
+                        radius = (size.width * 0.95f).coerceAtLeast(1f),
+                    )
+                } else null
+                onDrawBehind {
+                    drawRect(base)
+                    if (accentGlow != null) drawRect(accentGlow)
+                    if (secondaryGlow != null) drawRect(secondaryGlow)
+                }
+            },
+    )
 }

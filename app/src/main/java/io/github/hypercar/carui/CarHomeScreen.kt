@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.Image
@@ -40,6 +42,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
@@ -76,9 +79,11 @@ import io.github.hypercar.core.StatusStrings
 import io.github.hypercar.shizuku.ShizukuTools
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 
 private val White = Color(0xFFF5F5FA)
 private val Muted = Color(0xFFB4B5C5)
@@ -157,14 +162,37 @@ private fun CarHomeContent(
     val context = LocalContext.current
     val dialer = remember(context) { context.getSystemService(android.telecom.TelecomManager::class.java)?.defaultDialerPackage }
     val locales = carStringResources().configuration.locales
-    val weChat = remember(context, apps, locales) { ProjectionApps.weChat(context) }
-        ?.takeIf { limits.allowsProjection(it.packageName, dialer) }
-    var musicApps by remember(context, apps, locales) { mutableStateOf(MusicApps.installed(context)) }
-    val videoApps = remember(context, apps, locales) { ShortVideoApps.installed(context) }
     val selectedProjections = CarUiSettings.projectionPackages
-    val customApps = remember(context, apps, selectedProjections, CarUiSettings.defaultMap, locales) {
-        ProjectionApps.installed(context, selectedProjections)
+    val defaultMap = CarUiSettings.defaultMap
+    var weChatRaw by remember { mutableStateOf<MusicApps.Entry?>(null) }
+    var musicApps by remember { mutableStateOf<List<MusicApps.Entry>>(emptyList()) }
+    var videoApps by remember { mutableStateOf<List<MusicApps.Entry>>(emptyList()) }
+    var customApps by remember { mutableStateOf<List<MusicApps.Entry>>(emptyList()) }
+    val catalogKey = Triple(selectedProjections, defaultMap, locales)
+    var appCatalogRefresh by remember { mutableIntStateOf(0) }
+    var lastCatalogKey by remember { mutableStateOf<Any?>(null) }
+    var lastCatalogRefresh by remember { mutableIntStateOf(-1) }
+    LaunchedEffect(context, apps, catalogKey, appCatalogRefresh) {
+        if (!apps && lastCatalogKey == catalogKey && lastCatalogRefresh == appCatalogRefresh) return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) {
+            listOf(
+                ProjectionApps.weChat(context),
+                MusicApps.installed(context),
+                ShortVideoApps.installed(context),
+                ProjectionApps.installed(context, selectedProjections),
+            )
+        }
+        weChatRaw = loaded[0] as MusicApps.Entry?
+        @Suppress("UNCHECKED_CAST")
+        musicApps = loaded[1] as List<MusicApps.Entry>
+        @Suppress("UNCHECKED_CAST")
+        videoApps = loaded[2] as List<MusicApps.Entry>
+        @Suppress("UNCHECKED_CAST")
+        customApps = loaded[3] as List<MusicApps.Entry>
+        lastCatalogKey = catalogKey
+        lastCatalogRefresh = appCatalogRefresh
     }
+    val weChat = weChatRaw?.takeIf { limits.allowsProjection(it.packageName, dialer) }
     val mediaApps = remember(musicApps, weChat, videoApps, customApps, limits, dialer) {
         (musicApps + listOfNotNull(weChat) + videoApps + customApps)
             .filter { limits.allowsProjection(it.packageName, dialer) }
@@ -326,7 +354,7 @@ private fun CarHomeContent(
     }
     fun openMusicPicker() {
         if (limits.musicLists) return
-        musicApps = MusicApps.installed(context)
+        appCatalogRefresh++
         musicPicker = true
     }
     fun selectMusicSource(app: MusicApps.Entry) {
@@ -446,20 +474,34 @@ private fun CarHomeContent(
         val bottomDock = drivingArrangement.dockEdge == CarDockEdge.BOTTOM
         val dockOnRight = drivingArrangement.dockEdge == CarDockEdge.RIGHT
         val dockWidth = with(density) { safe.width.toDp() }
+        val dockOuterMargin = 10.dp
+        val dockBottomMargin = 8.dp
         val dockPosition = when {
-            bottomDock -> Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(DockBottomHeight)
-            dockOnRight -> Modifier.align(AbsoluteAlignment.CenterRight).width(DockSideWidth).fillMaxHeight()
-            else -> Modifier.align(AbsoluteAlignment.CenterLeft).width(DockSideWidth).fillMaxHeight()
+            bottomDock -> Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = dockOuterMargin, end = dockOuterMargin, bottom = dockBottomMargin)
+                .fillMaxWidth()
+                .height(DockBottomHeight)
+            dockOnRight -> Modifier
+                .align(AbsoluteAlignment.CenterRight)
+                .padding(end = dockOuterMargin, top = dockOuterMargin, bottom = dockOuterMargin)
+                .width(DockSideWidth)
+                .fillMaxHeight()
+            else -> Modifier
+                .align(AbsoluteAlignment.CenterLeft)
+                .padding(start = dockOuterMargin, top = dockOuterMargin, bottom = dockOuterMargin)
+                .width(DockSideWidth)
+                .fillMaxHeight()
         }
             DockItems(bottomDock,
                 dockPosition
-                    .carGlass(if (bottomDock) 24.dp else 30.dp, CarGlass.Dock)
+                    .carGlass(if (bottomDock) 24.dp else 28.dp, CarGlass.Dock)
                     .dockLight(horizontal = bottomDock, phase = lightPhase)
-                    .padding(horizontal = if (bottomDock) 12.dp else 0.dp, vertical = if (bottomDock) 0.dp else 12.dp)
+                    .padding(horizontal = if (bottomDock) 12.dp else 0.dp, vertical = if (bottomDock) 0.dp else 10.dp)
                     // Keep the trailing action at the far edge when everything fits.
                     // On narrower receivers scroll only the content, never the glass.
                     .then(if (bottomDock) Modifier.horizontalScroll(rememberScrollState())
-                        .widthIn(min = (dockWidth - 24.dp).coerceAtLeast(0.dp)) else Modifier),
+                        .widthIn(min = (dockWidth - 24.dp - dockOuterMargin * 2).coerceAtLeast(0.dp)) else Modifier),
             ) { flexibleSpace ->
                 // The fixed 88dp rail must fit HH:mm and the full 100% indicator.
                 if (!bottomDock && density.fontScale > 1f) {
@@ -467,21 +509,31 @@ private fun CarHomeContent(
                         CarDockStatus(horizontal = false)
                     }
                 } else CarDockStatus(horizontal = bottomDock)
-                Spacer(Modifier.size(16.dp))
-                DockItems(bottomDock, spacing = 10.dp) {
+                DockHairlineDivider(horizontal = bottomDock)
+                DockItems(
+                    horizontal = bottomDock,
+                    modifier = if (bottomDock) Modifier else flexibleSpace,
+                    spacing = if (bottomDock) 10.dp else 0.dp,
+                    evenlySpaced = !bottomDock,
+                ) {
                     // **地图/音乐用当前 App 的真实图标**（2026-10-31）：
                     // 之前是固定的「导航针 / 音符」矢量图，切到高德/百度、QQ音乐/汽水后
                     // 图标不变，看不出当前用的是谁。这里按包名取 PackageManager 图标，
                     // 取不到（未选/未安装）才退回内置矢量图。
-                    val mapProvider = MapApps.selected(context)
+                    val mapProvider = remember(context, defaultMap) { MapApps.selected(context) }
                     val mapIcon = remember(mapProvider?.packageName) {
                         mapProvider?.let { MusicApps.iconFor(context, it.packageName) }
                     }
+                    val mapActive = destination == CarUiDestination.MAPS
+                    val musicActive = destination == CarUiDestination.MUSIC ||
+                        destination == CarUiDestination.NOW_PLAYING ||
+                        (projection != null && projection.isMusicPlayer && !projectionInMusicCard)
+                    val recentActive = recentApp != null && projectedApp?.packageName == recentApp.packageName && !projectionInMusicCard
                     DockButton(Icons.Rounded.Navigation, carString(mapProvider?.labelRes ?: R.string.car_map),
                         if (CarDark) Color(0xFF12B5D2) else CarAccent,
-                        bitmap = mapIcon) { enterMap() }
+                        bitmap = mapIcon, active = mapActive) { enterMap() }
                     DockButton(Icons.Rounded.MusicNote, musicLabel, Color(0xFF7B51EB),
-                        bitmap = musicIcon) {
+                        bitmap = musicIcon, active = musicActive) {
                         leaveVideoForMusic()
                         MusicBridge.noteMusicDockClick(when {
                             limits.blockMusicApp -> "now_playing"
@@ -516,7 +568,7 @@ private fun CarHomeContent(
                     }
                     if (!limits.nonMusicLists) {
                         DockButton(Icons.Rounded.Apps, recentApp?.label ?: carString(R.string.car_apps), CarAccent,
-                            bitmap = recentApp?.icon) {
+                            bitmap = recentApp?.icon, active = recentActive) {
                             if (recentApp != null) {
                                 openMediaApp(recentApp)
                             } else {
@@ -564,7 +616,8 @@ private fun CarHomeContent(
                             }
                         }
                     } else if (!limits.nonMusicLists) {
-                        DockButton(Icons.Rounded.Settings, carString(R.string.car_settings), Color(0xFF5B5675)) {
+                        DockButton(Icons.Rounded.Settings, carString(R.string.car_settings), Color(0xFF5B5675),
+                            active = settings) {
                             MapController.cancelPendingFullscreen()
                             CarReceiverUi.showDestination(null)
                             selectProjection(null)
@@ -573,36 +626,47 @@ private fun CarHomeContent(
                         }
                     }
                 }
-                Spacer(flexibleSpace)
-                // **底部「更多应用 / 返回首页」移进 Dock 列**（2026-10-31）：
-                // 之前是外面单独一个 BottomStart 的 Box，和 Dock 列的中轴对不齐（偏右约 10dp）。
-                // 放进同一列后由 CenterHorizontally 统一对齐。
+                if (bottomDock) Spacer(flexibleSpace)
+                // 底部「更多应用 / 返回首页」统一为 48dp 液态玻璃圆角胶囊，与上方图标视觉体量对齐
                 val onHome = !apps && !settings && !about && (projection == null || projectionInMusicCard) && destination == null
-                if (!limits.nonMusicLists || !onHome) DockAction(
-                    modifier = Modifier.carGlass(22.dp, CarGlass.Control),
-                    onClick = {
-                        MapController.cancelPendingFullscreen()
-                        if (onHome) {
-                            selectProjection(null)
-                            apps = true
-                        } else {
-                            returnHome()
+                if (!limits.nonMusicLists || !onHome) {
+                    DockHairlineDivider(horizontal = bottomDock)
+                    DockAction(
+                        active = apps,
+                        onClick = {
+                            MapController.cancelPendingFullscreen()
+                            if (onHome) {
+                                selectProjection(null)
+                                apps = true
+                            } else {
+                                returnHome()
+                            }
+                        },
+                    ) { press ->
+                        Box(
+                            modifier = press
+                                .size(DockIconSize)
+                                .carGlass(14.dp, if (apps) CarGlass.Selected else CarGlass.Control),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (onHome) Icons.Rounded.Apps else Icons.Rounded.Home,
+                                contentDescription = if (onHome) carString(R.string.car_more_apps) else carString(R.string.car_return_home),
+                                tint = if (apps) CarAccent else CarInk,
+                                modifier = Modifier.size(26.dp),
+                            )
                         }
-                    },
-                ) { visual ->
-                    Icon(if (onHome) Icons.Rounded.Apps else Icons.Rounded.Home,
-                        if (onHome) carString(R.string.car_more_apps) else carString(R.string.car_return_home), tint = CarInk,
-                        modifier = visual.size(32.dp))
+                    }
                 }
             }
             // Reserve the dock edge inside the receiver's safe rectangle.
             val expandedPane = projection != null && !projectionInMusicCard && !apps && !settings && !about
             val appMargin = if (expandedPane && projectingWeChat) 0.dp else 22.dp
-            val dockInset = DockSideWidth + if (expandedPane && projectingWeChat) 0.dp else 16.dp
+            val dockInset = DockSideWidth + dockOuterMargin + if (expandedPane && projectingWeChat) 0.dp else 14.dp
             Column(Modifier.fillMaxSize().absolutePadding(
                 left = if (bottomDock || dockOnRight) appMargin else dockInset,
                 right = if (!bottomDock && dockOnRight) dockInset else appMargin,
-                bottom = if (bottomDock) DockBottomHeight else 0.dp)
+                bottom = if (bottomDock) DockBottomHeight + dockBottomMargin else 0.dp)
                 .padding(vertical = if (expandedPane) 0.dp else cardVerticalInset)) {
                 if (destination == CarUiDestination.MAPS) {
                     MapCard(Modifier.weight(1f).fillMaxWidth(), limits.blockMapApp)
@@ -726,8 +790,40 @@ private fun CarDockStatus(horizontal: Boolean) {
 }
 
 @Composable
+private fun DockHairlineDivider(horizontal: Boolean) {
+    val dark = CarDark
+    val mid = if (dark) Color.White.copy(alpha = 0.22f) else Color(0xFF1E3A5F).copy(alpha = 0.18f)
+    val brush = remember(dark, horizontal) {
+        val stops = listOf(Color.Transparent, mid, Color.Transparent)
+        if (horizontal) Brush.verticalGradient(stops) else Brush.horizontalGradient(stops)
+    }
+    Box(
+        modifier = if (horizontal) {
+            Modifier.padding(horizontal = 8.dp).width(1.dp).height(30.dp).background(brush)
+        } else {
+            Modifier.padding(vertical = 7.dp).width(44.dp).height(1.dp).background(brush)
+        },
+    )
+}
+
+@Composable
 private fun DockStatusIndicators(horizontal: Boolean, time: String, signal: DockSignal, battery: Int, charging: Boolean) {
-    Text(time, color = CarInk, fontSize = 25.sp, fontWeight = FontWeight.Medium)
+    val dark = CarDark
+    Text(
+        text = time,
+        style = TextStyle(
+            color = CarInk,
+            fontSize = 25.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.4.sp,
+            fontFeatureSettings = "tnum",
+            shadow = Shadow(
+                color = if (dark) Color(0x66000000) else Color(0x28FFFFFF),
+                offset = Offset(0f, 1.5f),
+                blurRadius = 4f,
+            ),
+        ),
+    )
     // Centre the common two-digit readout on the launcher column. Leave room on the
     // trailing side for the third digit without shifting the icons or labels.
     val item = if (horizontal) Modifier else Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp)
@@ -738,14 +834,25 @@ private fun DockStatusIndicators(horizontal: Boolean, time: String, signal: Dock
 }
 
 @Composable
-private fun DockItems(horizontal: Boolean, modifier: Modifier = Modifier, spacing: Dp = 0.dp,
-    content: @Composable (Modifier) -> Unit) {
+private fun DockItems(
+    horizontal: Boolean,
+    modifier: Modifier = Modifier,
+    spacing: Dp = 0.dp,
+    evenlySpaced: Boolean = false,
+    content: @Composable (Modifier) -> Unit,
+) {
     if (horizontal) {
-        Row(modifier, horizontalArrangement = Arrangement.spacedBy(spacing),
-            verticalAlignment = Alignment.CenterVertically) { content(Modifier.weight(1f)) }
+        Row(
+            modifier,
+            horizontalArrangement = if (evenlySpaced) Arrangement.SpaceEvenly else Arrangement.spacedBy(spacing),
+            verticalAlignment = Alignment.CenterVertically,
+        ) { content(Modifier.weight(1f)) }
     } else {
-        Column(modifier, verticalArrangement = Arrangement.spacedBy(spacing),
-            horizontalAlignment = Alignment.CenterHorizontally) { content(Modifier.weight(1f)) }
+        Column(
+            modifier,
+            verticalArrangement = if (evenlySpaced) Arrangement.SpaceEvenly else Arrangement.spacedBy(spacing),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) { content(Modifier.weight(1f)) }
     }
 }
 
@@ -798,6 +905,7 @@ private fun BatteryIndicator(modifier: Modifier, level: Int, charging: Boolean) 
 @Composable
 private fun DockAction(
     modifier: Modifier = Modifier,
+    active: Boolean = false,
     onClick: () -> Unit,
     content: @Composable (Modifier) -> Unit,
 ) {
@@ -806,21 +914,34 @@ private fun DockAction(
     val hasFocus by interaction.collectIsFocusedAsState()
     val focused = hasFocus && LocalDockFocusVisible.current
     val hovered by interaction.collectIsHoveredAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed.value) 0.90f else 1f,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = 500f),
+        label = "dock-press-scale",
+    )
+    val accent = if (CarDark) CarAccent else DayDockAccent
     val visual = Modifier.graphicsLayer {
-        val scale = if (pressed.value) .91f else 1f
-        scaleX = scale
-        scaleY = scale
+        scaleX = pressScale
+        scaleY = pressScale
     }
     Box(
         modifier = Modifier.size(DockButtonSize).then(modifier).clickable(interactionSource = interaction,
             indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        // Keep the full touch target transparent. Show rotary focus around the icon only.
-        if (focused || hovered) {
-            Spacer(Modifier.size(DockIconSize + 6.dp).border(
-                if (focused) 2.dp else 1.dp, if (CarDark) CarAccent else DayDockAccent, RoundedCornerShape(16.dp),
-            ))
+        // Keep the full touch target transparent. Show rotary focus or active ring around the icon only.
+        if (focused || hovered || active) {
+            Spacer(
+                Modifier.size(DockIconSize + 6.dp).border(
+                    width = when {
+                        focused -> 2.dp
+                        active -> 1.5.dp
+                        else -> 1.dp
+                    },
+                    color = if (focused || hovered) accent else accent.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(16.dp),
+                ),
+            )
         }
         content(visual)
     }
@@ -833,9 +954,10 @@ private fun DockButton(
     color: Color,
     /** 当前 App 的图标（2026-10-31）；为 null 时退回内置矢量图标。 */
     bitmap: android.graphics.Bitmap? = null,
+    active: Boolean = false,
     onClick: () -> Unit,
 ) {
-    DockAction(onClick = onClick) { press ->
+    DockAction(active = active, onClick = onClick) { press ->
         val visual = press.size(DockIconSize).carGlassFrame(13.dp, gloss = true)
         if (bitmap != null) {
             Image(bitmap.asImageBitmap(), label,
@@ -1514,7 +1636,7 @@ private fun AppsPage(
             ) {
                 // **顺序（2026-10-31）**：自动获取的地图 → 自动获取的音乐 → 设置 → 关于 → 返回车机
                 val installedMaps = remember(context) { MapApps.installed(context) }
-                val selectedMap = MapApps.selected(context)
+                val selectedMap = remember(context, CarUiSettings.defaultMap) { MapApps.selected(context) }
                 installedMaps.forEach { provider ->
                     key(provider.id) {
                         val icon = remember(provider.packageName) {

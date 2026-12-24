@@ -28,6 +28,8 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.hypercar.ui.theme.LocalAppPalette
@@ -47,14 +49,14 @@ fun Modifier.glassPanel(
 ): Modifier {
     val glass = LocalGlass.current
     val dark = LocalAppPalette.current.dark
-    val glowPaint = remember {
-        Paint().apply {
-            style = Paint.Style.STROKE
-            strokeJoin = Paint.Join.ROUND
-            strokeCap = Paint.Cap.ROUND
-        }
-    }
     val glowModifier = if (glow && dark) {
+        val glowPaint = remember {
+            Paint().apply {
+                style = Paint.Style.STROKE
+                strokeJoin = Paint.Join.ROUND
+                strokeCap = Paint.Cap.ROUND
+            }
+        }
         Modifier.drawWithCache {
             val strokeWidthPx = 2.dp.toPx()
             val radiusPx = cornerRadius.toPx()
@@ -73,6 +75,24 @@ fun Modifier.glassPanel(
                         size.height - inset,
                     )
                     canvas.nativeCanvas.drawRoundRect(rect, radiusPx, radiusPx, glowPaint)
+                }
+            }
+        }
+    } else if (!dark) {
+        val shadowPaint = remember {
+            Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        }
+        Modifier.drawWithCache {
+            val radiusPx = cornerRadius.toPx()
+            val dy = 4.dp.toPx()
+            val blurPx = 10.dp.toPx()
+            val insetX = 2.dp.toPx()
+            shadowPaint.maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+            shadowPaint.color = (if (glow) glowColor.copy(alpha = 0.16f) else Color(0x14182946)).toArgb()
+            val rect = RectF(insetX, dy, size.width - insetX, size.height + dy)
+            onDrawBehind {
+                drawIntoCanvas { canvas ->
+                    canvas.nativeCanvas.drawRoundRect(rect, radiusPx, radiusPx, shadowPaint)
                 }
             }
         }
@@ -139,6 +159,7 @@ fun CapsuleButton(
      * （20dp × 2 + 图标 + 两个汉字会超宽，系统把最后一个字吞掉，2026-10-25 诊断页截图）。
      */
     horizontalPadding: Dp = 20.dp,
+    textStyle: TextStyle = MaterialTheme.typography.labelLarge,
 ) {
     val palette = LocalAppPalette.current
     val resolvedContent = if (contentColor == Color.Unspecified) {
@@ -173,9 +194,10 @@ fun CapsuleButton(
         }
         Text(
             text = text,
-            style = MaterialTheme.typography.labelLarge,
+            style = textStyle,
             color = tint,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

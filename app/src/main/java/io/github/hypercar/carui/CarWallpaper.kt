@@ -33,11 +33,28 @@ enum class CarWallpaper(
 }
 
 object CarWallpapers {
-    fun load(context: Context, wallpaper: CarWallpaper, dark: Boolean): Bitmap? = runCatching {
-        context.assets.open(if (dark) wallpaper.nightAsset else wallpaper.dayAsset).use {
-            BitmapFactory.decodeStream(it)
+    private val cache = object : LinkedHashMap<String, Bitmap>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean = size > 2
+    }
+
+    private fun assetKey(wallpaper: CarWallpaper, dark: Boolean): String =
+        if (dark) wallpaper.nightAsset else wallpaper.dayAsset
+
+    @Synchronized
+    fun cached(wallpaper: CarWallpaper, dark: Boolean): Bitmap? =
+        cache[assetKey(wallpaper, dark)]?.takeUnless { it.isRecycled }
+
+    fun load(context: Context, wallpaper: CarWallpaper, dark: Boolean): Bitmap? {
+        cached(wallpaper, dark)?.let { return it }
+        val asset = assetKey(wallpaper, dark)
+        val decoded = runCatching {
+            context.assets.open(asset).use { BitmapFactory.decodeStream(it) }
+        }.getOrNull() ?: return null
+        synchronized(this) {
+            cache[asset] = decoded
         }
-    }.getOrNull()
+        return decoded
+    }
 
     fun fromId(id: String?): CarWallpaper =
         CarWallpaper.entries.firstOrNull { it.id == id } ?: CarWallpaper.GUANGYING

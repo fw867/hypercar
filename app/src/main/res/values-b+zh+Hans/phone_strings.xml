@@ -186,6 +186,13 @@
     <string name="phone_exported_to">"已导出 "</string>
     <string name="phone_no_logs_yet">"暂无日志"</string>
     <string name="phone_empty_log_hint">"连接一次车机后，这里会显示完整链路轨迹"</string>
+    <string name="phone_log_search_placeholder">"搜索关键词（如 AUDIO、IAP2、ERROR）"</string>
+    <string name="phone_log_filter_all">"全部"</string>
+    <string name="phone_log_filter_error">"错误"</string>
+    <string name="phone_log_filter_warn">"警告"</string>
+    <string name="phone_log_no_matches">"没有匹配的日志"</string>
+    <string name="phone_log_line_copied">"已复制该条日志"</string>
+    <string name="phone_log_scroll_top">"回到最新日志"</string>
     <string name="phone_current_projection_target">"当前投屏目标"</string>
     <string name="phone_disconnect_to_change_target">"结束当前会话后可切换投屏目标。"</string>
     <string name="phone_use">"使用 %1$s"</string>

@@ -1,5 +1,7 @@
 package io.github.hypercar.carui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,8 +27,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,7 +45,7 @@ import io.github.hypercar.voice.VoiceStage
 /** Top glass voice assistant overlay for the self-rendered CarUI (home screen). */
 @Composable
 fun CarSpeechPanel(modifier: Modifier = Modifier) {
-    val state by VoiceAssistantController.state.collectAsState()
+    val state by VoiceAssistantController.state.collectAsStateWithLifecycle()
     if (!state.visible) return
 
     val stageIcon = when (state.stage) {
@@ -124,6 +126,11 @@ fun CarSpeechPanel(modifier: Modifier = Modifier) {
             }
 
             if (state.stage == VoiceStage.LISTENING) {
+                val smoothLevel by animateFloatAsState(
+                    targetValue = state.level.coerceIn(0.06f, 1f),
+                    animationSpec = tween(durationMillis = 90),
+                    label = "car-voice-level",
+                )
                 Spacer(Modifier.height(10.dp))
                 Box(
                     modifier = Modifier
@@ -134,7 +141,7 @@ fun CarSpeechPanel(modifier: Modifier = Modifier) {
                 ) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(state.level.coerceIn(0.06f, 1f))
+                            .fillMaxWidth(smoothLevel)
                             .height(6.dp)
                             .clip(RoundedCornerShape(3.dp))
                             .background(stageColor),
