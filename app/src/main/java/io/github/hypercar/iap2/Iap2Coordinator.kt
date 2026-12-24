@@ -89,12 +89,25 @@ class Iap2EndpointGeneration internal constructor(
     private val current: () -> Boolean = { true },
 ) {
     @Volatile private var retired = false
+    // Never inherit a model from a cached endpoint, a parent link or mDNS.
+    @Volatile private var id9U12Peer: String? = null
+    internal fun invalidateId9Model() { id9U12Peer = null }
+    internal fun identifyId9(peer: String?, ident: Iap2Messages.Identification) {
+        id9U12Peer = peer?.takeIf { ident.id9U12 && ident.model == Iap2Messages.ID9_U12_MODEL }
+    }
+    internal fun confirmsId9U12(peer: String?): Boolean =
+        !peer.isNullOrBlank() && peer.equals(id9U12Peer, ignoreCase = true) && canPublish
+
     @Volatile private var wildlanderPeer: String? = null
     @Volatile private var verifiedMfiKey: java.security.PublicKey? = null
-    @Volatile private var audiSuccessWritten = 0L
-    internal fun markAudiSuccessWritten(attempt: Long) { audiSuccessWritten = attempt }
-    internal fun authenticatedAudiLink(attempt: Long): Boolean =
-        attempt > 0 && audiSuccessWritten == attempt && canPublish && verifiedMfiKey != null
+    @Volatile private var discoverySuccessWritten = 0L
+    internal fun markDiscoverySuccessWritten(attempt: Long) { discoverySuccessWritten = attempt }
+    // An inbound socket may complete AA05 before the matching standby connection is adopted.
+    @Volatile private var standbySuccess: java.util.concurrent.atomic.AtomicLong? = null
+    internal fun markStandbySuccessWritten(owner: java.util.concurrent.atomic.AtomicLong) { standbySuccess = owner }
+    internal fun authenticatedDiscoveryLink(attempt: Long): Boolean =
+        attempt > 0 && (discoverySuccessWritten == attempt || standbySuccess?.get() == attempt) &&
+            canPublish && verifiedMfiKey != null
     internal fun confirmMfi(key: java.security.PublicKey) { verifiedMfiKey = key }
     internal fun mfiKey(): java.security.PublicKey? =
         if (canPublish) verifiedMfiKey ?: parent?.mfiKey() else null
@@ -214,6 +227,8 @@ class Iap2Coordinator(
     val isRunning: Boolean get() = bluetooth?.isRunning == true
     internal val activeRegistration: Long? get() = bluetooth?.activeRegistration
     internal val activeEndpointSource get() = bluetooth?.activeEndpointSource
+    internal fun confirmsId9U12(peer: String?, attempt: Long) =
+        bluetooth?.confirmsId9U12(peer, attempt) == true
     internal val endedRegistration: Long? get() = bluetooth?.endedRegistration
     val activePeerAddress: String? get() = bluetooth?.activePeerAddress
     val isSessionActive: Boolean get() = bluetooth?.isSessionActive == true

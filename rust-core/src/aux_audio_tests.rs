@@ -216,7 +216,7 @@ async fn ccnc_fixture() -> (Fixture, impl Fn(), mpsc::UnboundedReceiver<MainComm
     session.params.pipeline.lock().observe_main_sender(None);
     let mut modes = Modes::ccnc_initial(&session.info, true);
     modes.set_receiver_profile("hyundai_ccnc");
-    modes.claim_ccnc_screen();
+    let _ = modes.claim_ccnc_screen(false);
     *session.resource.modes.lock() = modes;
     session.control.bind_modes(session.resource.modes.clone());
     session.control.buffered_ownership.publish_with_gate(&session.resource.owned, false);
@@ -1644,9 +1644,12 @@ async fn telephony_bridges_authenticated_pcm_both_ways_and_restores_original_med
     let (idle, body) = fixture.request("modesChanged").await;
     assert_eq!(body.get("params").unwrap().get("appStates").unwrap().as_array().unwrap()[1]
         .get("entity").and_then(Value::as_int), Some(0));
+    assert!(*fixture.controller.stop.call_pending.borrow(), "keep priority through phone clear acknowledgement");
     fixture.ack(&idle, None).await;
     assert!(tokio::time::timeout(Duration::from_millis(50), fixture.peer.read_u8()).await.is_err(),
         "a receiver Take must leave control open and defer main media SETUP until the grant returns");
+    assert!(!*fixture.controller.stop.call_pending.borrow(), "the ended call must not block a speech borrow");
+    assert!(fixture.controller.stop.main_transition.lock().await.call_media_paused);
     // Keep the car's permanent grant. A speech reply can still borrow it temporarily.
     fixture.source(Kind::Speech);
     let (borrow, _) = fixture.request("modesChanged").await;

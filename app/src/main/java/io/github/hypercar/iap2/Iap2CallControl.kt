@@ -8,7 +8,9 @@ internal data class Iap2CallAccess(val phoneState: Boolean, val callPhone: Boole
 }
 
 internal sealed interface Iap2CallCommand {
-    data class Dial(val number: String) : Iap2CallCommand
+    data class Dial(val number: String) : Iap2CallCommand {
+        override fun toString() = "Dial(redacted)"
+    }
     data class Accept(val id: String?, val endAndAccept: Boolean) : Iap2CallCommand
     data class End(val id: String?) : Iap2CallCommand
     data class Hold(val id: String?, val held: Boolean) : Iap2CallCommand
@@ -37,8 +39,8 @@ internal sealed interface Iap2CallCommand {
             if (action !in 0..1) return null
             return when (id) {
                 0x415a -> if (action == 0 && (fields[2] == null || fields[2]?.singleOrNull() == 1.toByte()) &&
-                    target != null && phoneNumber.matches(target) &&
-                    (fields[3] == null || fields[3]?.iap2String() != null)) Dial(target) else null
+                    (fields[3] == null || fields[3]?.iap2String() != null))
+                    target?.let(::normalizeDialNumber)?.let(::Dial) else null
                 0x415b -> Accept(target, endAndAccept = action == 1)
                 0x415c -> End(target).takeIf { action == 0 }
                 0x415f -> Hold(target, held = action == 1)
@@ -48,7 +50,25 @@ internal sealed interface Iap2CallCommand {
         }
 
         private const val DTMF_DIGITS = "0123456789*#"
-        private val phoneNumber = Regex("""\+?[0-9]{1,32}""")
+        // Accept visual separators only. Never strip extensions, USSD, pauses or URI syntax.
+        internal fun normalizeDialNumber(raw: String): String? {
+            val out = StringBuilder()
+            var group = -1
+            var digits = 0
+            for (c in raw) when (c) {
+                in '0'..'9' -> {
+                    if (++digits > 32) return null
+                    out.append(c)
+                }
+                '+' -> if (out.isEmpty() && group < 0) out.append(c) else return null
+                '(', '\uFF08' -> if (group < 0) group = digits else return null
+                ')', '\uFF09' -> if (group in 0 until digits) group = -1 else return null
+                ' ', '\u00A0', '\u202F', '\u2009', '\u3000' -> Unit
+                '-', '\u2010', '\u2011' -> if (digits == 0) return null
+                else -> return null
+            }
+            return out.toString().takeIf { group < 0 && digits > 0 }
+        }
 
         private fun ByteArray.iap2String(): String? {
             if (size !in 2..129 || last() != 0.toByte() || dropLast(1).any { it == 0.toByte() }) return null

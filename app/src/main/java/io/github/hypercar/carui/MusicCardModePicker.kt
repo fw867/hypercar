@@ -30,22 +30,26 @@ internal fun musicCardTarget(
         ?: if (fixed.isBlank()) null else (videos + custom).firstOrNull { it.packageName == pkg }
 }
 
+internal fun musicCardCandidates(
+    players: List<MusicApps.Entry>, videos: List<MusicApps.Entry>, custom: List<MusicApps.Entry>,
+): List<MusicApps.Entry> = (players + videos + custom)
+    .filterNot { app -> MapProvider.entries.any { it.packageName == app.packageName } }
+    .distinctBy { it.packageName }
+    .sortedBy { it.label }
+
 @Composable
 internal fun rememberMusicCardCandidates(players: List<MusicApps.Entry>? = null): List<MusicApps.Entry> {
     val context = LocalContext.current
     val selected = CarUiSettings.projectionPackages
     return remember(context, selected, players) {
-        ((players ?: MusicApps.installed(context)) + ShortVideoApps.installed(context) +
+        musicCardCandidates(players ?: MusicApps.installed(context), ShortVideoApps.installed(context),
             ProjectionApps.installed(context, selected))
-            .filterNot { app -> MapProvider.entries.any { it.packageName == app.packageName } }
-            .distinctBy { it.packageName }
-            .sortedBy { it.label }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun MusicCardModePicker(mutedColor: Color) {
+internal fun MusicCardModePicker(mutedColor: Color, candidates: List<MusicApps.Entry>) {
     val minChipHeight = 44.dp
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -61,7 +65,6 @@ internal fun MusicCardModePicker(mutedColor: Color) {
         }
     }
     if (CarUiSettings.musicCardMode == MusicCardMode.PROJECTION) {
-        val candidates = rememberMusicCardCandidates()
         Text(
             carString(R.string.car_music_project_hint),
             color = mutedColor,

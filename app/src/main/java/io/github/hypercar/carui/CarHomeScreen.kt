@@ -612,7 +612,10 @@ private fun CarHomeContent(
                     MusicCard(music, musicApps, displayedPackage, musicLabel, musicIcon, Modifier.weight(1f).fillMaxWidth(),
                         musicPicker, ::openMusicPicker, { musicPicker = false }, limits, lightPhase, onSelectApp = ::selectMusicSource)
                 } else if (settings && !limits.nonMusicLists) {
-                    CarSettingsPage(Modifier.weight(1f), musicListsAllowed = !limits.musicLists) { settings = false }
+                    val candidates = remember(musicApps, videoApps, customApps) {
+                        musicCardCandidates(musicApps, videoApps, customApps)
+                    }
+                    CarSettingsPage(Modifier.weight(1f), !limits.musicLists, musicApps, candidates) { settings = false }
                 } else if (about && !limits.nonMusicLists) {
                     CarAboutPage(Modifier.weight(1f)) { about = false }
                 } else if (apps && !limits.nonMusicLists) {

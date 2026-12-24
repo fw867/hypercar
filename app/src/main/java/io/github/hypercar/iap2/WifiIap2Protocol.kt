@@ -323,6 +323,9 @@ internal class WifiIap2Protocol(
         }
         // Metadata only: never log CSM certificate/challenge/signature payloads.
         engine.onFrameReceived = { ctl, seq, ack, session, size -> trace("RX", ctl, seq, ack, session, size) }
+        engine.onId9SyncReply = { sessions ->
+            if (tracedFrames <= 128) log("LINK ID9 SYN|ACK reply_sessions=$sessions")
+        }
         engine.onWifiSynAckConfirmation = { detail ->
             if (tracedFrames <= 128) log("LINK $synAckConfirmationLabel final SYN|ACK $detail")
         }
@@ -702,15 +705,24 @@ internal class WifiIap2Protocol(
             return
         }
         lastReceivedMessage = id
+        if (id == 0x415a && !callControlEnabled) log("CALL-DIAL: id=0x415a result=control_disabled")
         if (callControlEnabled && Iap2CallCommand.handles(id)) {
             val generation = callCommandGeneration
             val command = if (generation != null) Iap2CallCommand.parse(id, frame.body) else null
+            if (id == 0x415a) {
+                val result = when {
+                    generation == null -> "not_ready"
+                    command == null -> "invalid_fields_or_destination"
+                    else -> "parsed"
+                }
+                log("CALL-DIAL: id=0x415a result=$result")
+            }
             if (command != null && generation != null) {
                 onCallCommand(command, firstIngressAtMillis) {
                     callCommandGeneration == generation && destinationTransportCurrent(generation)
                 }
             }
-            if (seen.add(id)) log("CALL-CONTROL: id=0x${id.toString(16)} dispatch=${command != null}")
+            if (id != 0x415a && seen.add(id)) log("CALL-CONTROL: id=0x${id.toString(16)} dispatch=${command != null}")
             return
         }
         if (id == Iap2MessageIds.START_NOW_PLAYING_UPDATES) receivedNowPlayingStarts++

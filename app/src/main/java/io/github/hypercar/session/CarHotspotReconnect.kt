@@ -527,6 +527,17 @@ internal object CarHotspotReconnect {
             newestPendingCredentials() ?: latestReceivedCredentials?.takeIf { canQueue(it) && eligibleCredentials(it) }
         }
 
+        // offer() commits under this lock before the diagnostic publisher updates the late
+        // address. At FD transfer the newest queued report on this exact link wins.
+        fun handoffReport(route: AirplayTarget, published: CarPlayEndpoint?): CarPlayEndpoint? = synchronized(lock) {
+            if (closed || route.sourceGeneration == null || !route.sourceIsCurrent) return@synchronized null
+            fun matches(e: CarPlayEndpoint) = e.sourceGeneration === route.sourceGeneration &&
+                e.airPlayPort in 1..65535 && e.ipAddresses.isNotEmpty() &&
+                (e.verifiedAirplayNetworkHandle == null || e.verifiedAirplayNetworkHandle == route.verifiedNetworkHandle) &&
+                canQueue(e)
+            pending.lastOrNull { matches(it.endpoint) }?.endpoint ?: published?.takeIf(::matches)
+        }
+
         fun hasPendingActivation(): Boolean = synchronized(lock) {
             credentialsPending() || pending.any { it.endpoint.ipAddresses.isNotEmpty() && canQueue(it.endpoint) } ||
                 standby.get()?.let { it.ipAddresses.isNotEmpty() && canQueue(it) } == true

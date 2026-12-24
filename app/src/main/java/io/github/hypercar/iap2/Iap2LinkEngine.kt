@@ -349,6 +349,7 @@ class Iap2LinkEngine(
 
     /** 诊断：每个入向链路帧的摘要，真车排查用。 */
     var onFrameReceived: ((control: Int, sequence: Int, ack: Int, sessionId: Int, size: Int) -> Unit)? = null
+    internal var onId9SyncReply: ((String) -> Unit)? = null
     internal var onWifiSynAckConfirmation: ((String) -> Unit)? = null
 
     /** 诊断：每个出向链路帧的摘要（仅链路层帧，用于对照真车协商时序）。 */
@@ -1204,7 +1205,10 @@ class Iap2LinkEngine(
                     .takeIf { it.fitsWifiReply() }
             } else null
             SynchronizationEcho(peerSequence, sync, sentSequence, ticket, wifiReply ?: reply)
-                .also { synchronizationEcho = it }
+                .also { echo ->
+                    synchronizationEcho = echo
+                    if (id9Wifi) onId9SyncReply?.invoke(echo.reply.sessions.joinToString { "${it.id}/${it.kind}/${it.version}" })
+                }
         }
         writeSynchronizationEcho(echo)
     }

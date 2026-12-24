@@ -330,12 +330,16 @@ class Iap2DetectionRestartTest {
         assertTrue(lines[1].contains("RFCOMM write_failed id=0xaa05 seq=101 retry=0 "))
     }
 
-    @Test fun audiDiscoveryNeedsTheVerifiedLinksActualSuccessWrite() {
+    @Test fun discoveryNeedsTheVerifiedLinksActualSuccessWrite() {
         val key = java.security.KeyPairGenerator.getInstance("EC").generateKeyPair().public
-        for (mode in listOf("ok", "reset", "failed", "other")) {
+        for (mode in listOf("ok", "reset", "failed", "other", "standby", "wrongPeer")) {
             val link = normal(window = 1)
             val transport = RfcommTransport(java.io.Closeable {})
-            if (mode != "other") transport.audiMib3Attempt = 42
+            val standby = mode == "standby" || mode == "wrongPeer"
+            if (standby) {
+                transport.allowStandbyDiscovery = true
+                transport.prepareStandbySteps(RfcommStamp(0, 1), "AA:BB:CC:DD:EE:01", { true }) { _, _ -> }
+            } else if (mode != "other") transport.discoveryAttempt = 42
             val source = transport.endpointSource
             source.confirmMfi(key)
             link.sendControl(Iap2Csm.encode(0xaa02), 3)
@@ -345,7 +349,7 @@ class Iap2DetectionRestartTest {
                 null
             })
             link.feed(packet(0x40, 40, sequence), 5)
-            assertFalse(source.authenticatedAudiLink(42))
+            assertFalse(source.authenticatedDiscoveryLink(42))
             if (mode == "reset") {
                 transport.restartEndpointSource()
                 transport.endpointSource.confirmMfi(key)
@@ -354,11 +358,16 @@ class Iap2DetectionRestartTest {
                 assertThrows(java.io.IOException::class.java) {
                     transport.writeOutput(link) { throw java.io.IOException("failed") }
                 }
-            } else transport.writeOutput(link) { assertFalse(source.authenticatedAudiLink(42)) }
-            assertEquals(mode == "ok", transport.endpointSource.authenticatedAudiLink(42))
-            assertFalse(source.authenticatedAudiLink(43))
+            } else transport.writeOutput(link) { assertFalse(source.authenticatedDiscoveryLink(42)) }
+            if (standby) {
+                assertFalse(source.authenticatedDiscoveryLink(42))
+                transport.claimStandbySteps(RfcommStamp(42, 5),
+                    if (mode == "wrongPeer") "AA:BB:CC:DD:EE:02" else "AA:BB:CC:DD:EE:01")
+            }
+            assertEquals(mode == "ok" || mode == "standby", transport.endpointSource.authenticatedDiscoveryLink(42))
+            assertFalse(source.authenticatedDiscoveryLink(43))
             transport.revokeEndpointPublication()
-            assertFalse(source.authenticatedAudiLink(42))
+            assertFalse(source.authenticatedDiscoveryLink(42))
         }
     }
 

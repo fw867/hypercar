@@ -76,6 +76,8 @@
     <string name="car_video_audio_terms">仅适用于自绘界面支持的短视频应用。行车时请勿观看或操作视频。请遵守当地法规，保持注意力集中，确保能听清导航和道路警示音。驾驶人须对安全驾驶负责。</string>
     <string name="car_video_audio_agree">同意并开启</string>
     <string name="car_video_audio_hidden">车机已限制视频画面\n仅保留音频</string>
+    <string name="car_settings_media">音乐与视频</string>
+    <string name="car_settings_appearance">主题与壁纸</string>
     <string name="car_theme">主题</string>
     <string name="car_light">白天</string>
     <string name="car_dark">暗夜</string>

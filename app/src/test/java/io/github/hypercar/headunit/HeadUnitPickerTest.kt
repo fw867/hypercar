@@ -6,6 +6,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HeadUnitPickerTest {
+    @Test fun cloudriveIsPassiveAndKeepsBluetoothAudioEvenWithAnOldOverride() {
+        val groups = HeadUnitPicker.groups(HeadUnitProfiles.builtin.reversed())
+        val group = groups[groups.indexOfFirst { it.id == "brand:cadillac" } + 1]
+        assertEquals("brand:chery", group.id)
+        val chery = group.profiles.single()
+        assertEquals("chery", chery.badgeKey)
+        assertEquals(HeadUnitProfiles.CHERY_H3_ID, chery.id)
+        val policy = chery.copy(allowOutboundIap2 = true, dropProfilesBeforeIap2 = true,
+            dialOnCarBluetoothLink = true, requireAirplayActivation = false).connectionPolicy()
+        assertFalse(policy.allowOutboundIap2 || policy.usesLinkedDial || policy.dropProfilesBeforeIap2)
+        assertTrue(policy.skipBluetoothHandoff && policy.airplayAudioEnabled)
+        assertTrue(policy.requireAirplayActivation && !policy.requireFreshCtrlInvite)
+        assertFalse(HeadUnitProfiles.GENERIC.skipBluetoothHandoff)
+    }
+
     @Test fun browserIsAnIndependentTopLevelTargetRightAfterDesktopReceivers() {
         for (catalog in listOf(HeadUnitProfiles.builtin, HeadUnitProfiles.builtin.reversed(), emptyList())) {
             val groups = HeadUnitPicker.groups(catalog)
@@ -37,7 +52,7 @@ class HeadUnitPickerTest {
         val profiles = HeadUnitProfiles.builtin
         val groups = HeadUnitPicker.groups(profiles)
         val motorcycle = groups.indexOfFirst { it.id == HeadUnitCategory.MOTORCYCLE.key }
-        val order = listOf("brand:toyota", "brand:lincoln", "brand:honda", "brand:hyundai", "brand:cadillac", "brand:lantonda")
+        val order = listOf("brand:toyota", "brand:lincoln", "brand:honda", "brand:hyundai", "brand:cadillac", "brand:chery", "brand:lantonda")
         assertEquals(order, groups.subList(motorcycle - order.size, motorcycle).map { it.id })
         val lincoln = groups.single { it.id == "brand:lincoln" }.profiles.single { it.id == "lincoln_generic" }
         assertEquals("lincoln_generic", lincoln.id)
@@ -64,7 +79,7 @@ class HeadUnitPickerTest {
         val groups = HeadUnitPicker.groups(profiles.reversed())
         val t113 = groups.single { it.id == "brand:lantonda" }.profiles.single()
         assertEquals("lantonda", t113.badgeKey)
-        assertEquals("brand:cadillac", groups[groups.indexOfFirst { it.id == "brand:lantonda" } - 1].id)
+        assertEquals("brand:chery", groups[groups.indexOfFirst { it.id == "brand:lantonda" } - 1].id)
         for (name in listOf("联安通达", "NFCK", "LATDSRM", "T113_CP", "T113i_DA")) {
             assertEquals(name, listOf(t113), HeadUnitPicker.search(profiles, name))
         }

@@ -416,6 +416,10 @@ class Iap2Bluetooth internal constructor(
     /** 当前是否有会话在跑（上层诊断用）。 */
     internal val activeRegistration: Long? get() = rfcomm.session.get()?.registration
     internal val activeEndpointSource get() = rfcomm.session.get()?.endpointSource
+    internal fun confirmsId9U12(peer: String?, attempt: Long): Boolean {
+        val owner = sessionOwner.get() ?: return false
+        return owner.confirmsId9U12(peer, attempt) && rfcomm.session.get() === owner && sessionOwner.get() === owner
+    }
     internal val endedRegistration: Long? get() = synchronized(this) {
         previousSession?.takeIf { it.endedByIo && rfcomm.session.get() == null }?.registration
     }
@@ -1898,7 +1902,10 @@ class Iap2Bluetooth internal constructor(
             admitted = if (caffAttempt == 0L) stamp else stamp.copy(attempt = caffAttempt)
         }
         val attempt = admitted.attempt
-        if (profile.id == HeadUnitProfiles.AUDI_MIB3.id) transport.audiMib3Attempt = attempt
+        if (profile.id == HeadUnitProfiles.AUDI_MIB3.id || profile.id == HeadUnitProfiles.CHERY_H3_ID) {
+            transport.discoveryAttempt = attempt
+            transport.allowStandbyDiscovery = profile.id == HeadUnitProfiles.CHERY_H3_ID && attempt == 0L
+        }
         fun ownsSession() = sessionOwner.get() === transport && sessions.allows(ticket) &&
             reconnect?.owns(transport.registration) != false &&
             !transport.localStopRequested && transport.firstPairTargetIsCurrent

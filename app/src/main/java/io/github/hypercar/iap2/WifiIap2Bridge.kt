@@ -215,7 +215,13 @@ object WifiIap2Bridge {
             callControlEnabled = callControlEnabled,
             onCallStateWritten = { state -> if (callControlEnabled) HyperCarRepo.noteHfpIap2CallState(id, state.name) },
             onCallCommand = { command, startedAtMillis, current ->
-                callContext?.let { context ->
+                if (command is Iap2CallCommand.Dial) {
+                    val context = callContext
+                    fun trace(event: String) = HyperCarRepo.log("WIFI-IAP#$id: CALL-DIAL: $event")
+                    if (context == null) trace("result=no_context")
+                    else Iap2InCallService.enqueueDial(context, command.number, startedAtMillis,
+                        { !closed && isCurrent(id) && current() }, ::trace)
+                } else callContext?.let { context ->
                     val liveSession = { !closed && current() }
                     if (command is Iap2CallCommand.Dtmf) {
                         Iap2InCallService.dispatchDtmf(context, command, startedAtMillis, liveSession)

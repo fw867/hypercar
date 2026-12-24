@@ -62,6 +62,7 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
         "honda" in identity || "本田" in identity -> "Honda"
         "hyundai" in identity || "现代" in identity -> "Hyundai"
         "cadillac" in identity || "凯迪拉克" in identity -> "Cadillac"
+        "chery" in identity || "奇瑞" in identity -> "Chery"
         "lantonda" in identity || "联安通达" in identity -> "Lantonda"
         "winplay" in identity || "diplay" in identity -> "desktop"
         else -> "generic"
@@ -100,6 +101,10 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
         } else if (brand == "Cadillac") {
             Image(painterResource(R.drawable.ic_brand_cadillac), contentDescription = null,
                 modifier = Modifier.size(size * 0.78f),
+                colorFilter = ColorFilter.tint(if (framed || dark) Color.White else Color.Black))
+        } else if (brand == "Chery") {
+            Image(painterResource(R.drawable.ic_brand_chery), contentDescription = null,
+                modifier = Modifier.size(size * 0.86f),
                 colorFilter = ColorFilter.tint(if (framed || dark) Color.White else Color.Black))
         } else if (brand == "Lantonda") {
             Image(painterResource(R.drawable.ic_brand_lantonda), contentDescription = null,

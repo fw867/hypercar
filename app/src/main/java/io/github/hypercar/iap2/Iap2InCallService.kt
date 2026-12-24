@@ -50,7 +50,9 @@ class Iap2InCallService : InCallService() {
     override fun onCallAdded(call: Call) {
         if (call in entries) return
         val callback = object : Call.Callback() {
-            override fun onStateChanged(call: Call, state: Int) = publish(callChanged = true)
+            override fun onStateChanged(call: Call, state: Int) {
+                if (entries[call]?.callback === this) publish(callChanged = true)
+            }
             override fun onDetailsChanged(call: Call, details: Call.Details) {
                 entries[call]?.takeIf { it.callback === this }?.observedDetails = details
                 publish()
@@ -58,7 +60,9 @@ class Iap2InCallService : InCallService() {
             override fun onParentChanged(call: Call, parent: Call?) = publish()
             override fun onChildrenChanged(call: Call, children: MutableList<Call>) = publish()
         }
-        entries[call] = Entry(UUID.randomUUID().toString(), callback, call.details)
+        val id = UUID.randomUUID().toString()
+        entries[call] = Entry(id, callback, call.details)
+        if (active === this) dialTracker.callAdded(id, call.details?.creationTimeMillis ?: 0L)
         call.registerCallback(callback, handler)
         publish(callChanged = true)
     }
@@ -82,6 +86,7 @@ class Iap2InCallService : InCallService() {
         dtmfCallScope = Iap2DtmfCallScope(millis())
         dtmf.clear()
         if (active === this) {
+            lastCallChange = millis()
             active = null
             reports.value = null
         }
@@ -93,9 +98,11 @@ class Iap2InCallService : InCallService() {
         if (callChanged) dtmfCallScope = Iap2DtmfCallScope(millis())
         dtmf.discardInvalid()
         if (active === this) {
+            if (callChanged) lastCallChange = millis()
             if (entries.isNotEmpty()) confirmedIdleAt = null
             reports.value = entries.mapNotNull { (call, entry) -> call.report(entry.id) }
                 .takeIf { it.size == entries.size }
+            dialTracker.observe(reports.value)
         }
     }
 
@@ -223,7 +230,9 @@ class Iap2InCallService : InCallService() {
         internal val ringerSilenced = silenced.asStateFlow()
         internal fun callEpoch(): Any? = active?.dtmfCallScope
         @Volatile private var confirmedIdleAt: Long? = null
-        private var lastDialAt: Long? = null
+        private val dialTracker = Iap2DialTracker(::millis)
+        private var lastCallChange = Long.MIN_VALUE
+        private val dialQueue = Iap2DialQueue()
 
         internal fun snapshot(): List<Iap2CallReport>? = reports.value ?: confirmedIdleAt
             ?.takeIf { millis() - it < 2_500 }?.let { emptyList() }
@@ -245,7 +254,7 @@ class Iap2InCallService : InCallService() {
             val service = active
             val expected = reports.value
             val received = millis()
-            if (command !is Iap2CallCommand.Dial && (service == null || expected.isNullOrEmpty())) return false
+            if (command is Iap2CallCommand.Dial || service == null || expected.isNullOrEmpty()) return false
             if (!access(context).allows(command)) return false
             if (!pending.compareAndSet(false, true)) return true
             if (!handler.post {
@@ -253,8 +262,7 @@ class Iap2InCallService : InCallService() {
                 try {
                     runCatching {
                         if (mayApply() && access(context).allows(command) && mayApply()) {
-                            if (command is Iap2CallCommand.Dial) dial(context, command.number, ::mayApply)
-                            else service?.perform(command, ::mayApply)
+                            service.perform(command, ::mayApply)
                         }
                     }
                 } finally {
@@ -292,17 +300,32 @@ class Iap2InCallService : InCallService() {
             }
         }
 
-        @Suppress("MissingPermission") // Both permissions are checked immediately before using Telecom.
-        private fun dial(context: Context, number: String, current: () -> Boolean): Boolean {
-            if (context.checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED ||
-                context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED ||
-                lastDialAt?.let { millis() - it < 5_000 } == true) return false
-            val telecom = context.getSystemService(TelecomManager::class.java) ?: return false
-            if (telecom.isInCall || context.getSystemService(TelephonyManager::class.java)?.isEmergencyNumber(number) != false ||
-                !current()) return false
-            lastDialAt = millis()
-            telecom.placeCall(Uri.fromParts("tel", number, null), Bundle())
-            return true
+        @Suppress("MissingPermission") // The tracker checks both permissions before querying Telecom.
+        internal fun enqueueDial(context: Context, number: String, received: Long,
+            current: () -> Boolean, trace: (String) -> Unit) {
+            val service = active
+            val expected = reports.value
+            val epoch = callEpoch()
+            dialQueue.enqueue(current, handler::post, trace) {
+                try {
+                    val telecom = context.getSystemService(TelecomManager::class.java)
+                    if (telecom == null) trace("result=no_telecom")
+                    else dialTracker.submit(number, received, current,
+                        unchanged = {
+                            received > lastCallChange && active === service && callEpoch() === epoch &&
+                                reports.value == expected && expected.isNullOrEmpty()
+                        },
+                        permissions = { hasPhoneStatePermission(context) to
+                            (context.checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED) },
+                        busy = { telecom.isInCall },
+                        emergency = { context.getSystemService(TelephonyManager::class.java)?.isEmergencyNumber(it) },
+                        place = { telecom.placeCall(Uri.fromParts("tel", it, null), Bundle()) },
+                        afterTimeout = { delay, task -> handler.postDelayed({ task() }, delay) },
+                        trace = trace)
+                } catch (e: Exception) {
+                    trace("result=check_error error=${e.javaClass.simpleName}")
+                }
+            }
         }
 
         private fun String?.clean() = this?.substringBefore('\u0000')?.trim()?.take(96)?.takeIf { it.isNotEmpty() }

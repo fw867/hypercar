@@ -61,6 +61,22 @@ class WifiIap2ProtocolTest {
         car.ready()
         assertFalse(second.third())
     }
+    @Test fun formattedDialIsSessionScopedAndLogsNoDestination() {
+        val car = Car(profileId = "bmw_id85")
+        car.ready()
+        fun dial(number: String) = car.message(0x415a, Iap2Csm.u8(0, 0) + Iap2Csm.string(1, number))
+        dial("+1 (555) 010-0012")
+        dial("555;010")
+        val command = car.callCommands.single()
+        assertEquals(Iap2CallCommand.Dial("+15550100012"), command.command)
+        assertTrue(command.current())
+        assertTrue(car.logs.any { "CALL-DIAL" in it && "result=parsed" in it })
+        assertTrue(car.logs.any { "invalid_fields_or_destination" in it })
+        assertFalse(car.logs.any { "555" in it && "CALL-DIAL" in it })
+        car.protocol.end()
+        assertFalse(command.current())
+    }
+
     @Test fun dtmfPreservesFirstIngressAcrossRawLinkAndControlMessageFragments() {
         for (splitControlMessage in listOf(false, true)) {
             val car = Car(profileId = "bmw_id85")
@@ -3093,6 +3109,8 @@ class WifiIap2ProtocolTest {
             val echo = car.feed(packet(0x80, car.sequence, 0, body = offer.encode())).single()
             assertEquals(if (accepted) sessions else listOf(control, file),
                 Iap2LinkEngine.SynchronizationPayload.decode(echo.body)?.sessions)
+            val replyLog = car.logs.single { it.startsWith("LINK ID9 SYN|ACK reply_sessions=") }
+            assertEquals(accepted, "234/2/1" in replyLog)
             val data = packet(0x40, car.sequence + 1, echo.seq, ea.id, Iap2Csm.encode(0x1d01))
             val first = messages(car.feed(data))
             if (accepted) {

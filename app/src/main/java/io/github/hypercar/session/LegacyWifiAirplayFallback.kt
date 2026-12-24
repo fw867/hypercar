@@ -5,6 +5,7 @@ import io.github.hypercar.iap2.AirplayRouteBinding
 import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.net.AirplayServiceProbe
 import io.github.hypercar.net.CtrlInvitation
+import io.github.hypercar.net.CtrlInvitationInbox
 import io.github.hypercar.net.EndpointScope
 import java.net.Inet4Address
 
@@ -26,9 +27,28 @@ internal class LegacyWifiAirplayFallback<N : Any> {
         }
     }
 
+    // H3: Android route checks may block. Only compare the verified report and
+    // commit under the publisher locks. A second change leaves activation queued.
+    fun admitVerifiedRedial(
+        advertiser: Any, inbox: Any, report: () -> CarPlayEndpoint?,
+        verify: (CarPlayEndpoint) -> Boolean, commit: (CarPlayEndpoint) -> Boolean,
+    ): Boolean {
+        repeat(2) {
+            val snapshot = report() ?: return false
+            if (!verify(snapshot)) return false
+            synchronized(advertiser) {
+                synchronized(inbox) {
+                    if (report() === snapshot) return commit(snapshot)
+                }
+            }
+        }
+        return false
+    }
+
     class PortRedial<N : Any>(
         val network: N, val carSelection: Long, val binding: Binding<N>?,
         val route: AirplayTarget, invitation: CtrlInvitation<N>?,
+        private val authenticated: AudiCachedDiscovery.Window<N>? = null,
     ) {
         @Volatile var invitation = invitation
             private set
@@ -36,14 +56,21 @@ internal class LegacyWifiAirplayFallback<N : Any> {
             private set
         @Volatile var cacheAcks: List<CtrlInvitation<N>> = emptyList()
             private set
+        var ctrlBoundary: CtrlInvitationInbox.RedialBoundary<N, CtrlInvitation<N>>? = null
+            private set
+        private var ownerLosses: WifiLossSnapshots<N>? = null
+        private var retired = false
         @Volatile var attempted = false
             private set
+
+        val currentSource: Boolean get() = route.sourceIsCurrent && (authenticated == null ||
+            authenticated.source.authenticatedDiscoveryLink(authenticated.attempt))
 
         // Both activation sources are serialized by the caller at the actual connect boundary.
         fun begin(currentInvite: CtrlInvitation<N>? = invitation, report: CarPlayEndpoint? = null,
                   acknowledged: List<CtrlInvitation<N>> = emptyList()): Boolean {
-            if (attempted || !route.sourceIsCurrent) return false
-            if (binding == null) {
+            if (attempted || !currentSource) return false
+            if (binding == null || authenticated != null) {
                 if (report?.sourceGeneration !== route.sourceGeneration ||
                     report?.hostMatchingAirplayRoute(route) == null) return false
                 cacheReport = report
@@ -54,17 +81,66 @@ internal class LegacyWifiAirplayFallback<N : Any> {
             return true
         }
 
-        fun confirms(latest: AirplayTarget?): Boolean = route.sourceIsCurrent && latest != null &&
+        // Called with the advertiser and endpoint inbox locked, after route verification.
+        fun beginAuthenticated(losses: WifiLossSnapshots<N>, invite: CtrlInvitation<N>?,
+                               report: CarPlayEndpoint, acks: List<CtrlInvitation<N>>,
+                               boundary: CtrlInvitationInbox.RedialBoundary<N, CtrlInvitation<N>>? = null): Boolean {
+            val owner = authenticated ?: return false
+            if (losses.attempt != owner.attempt || invite?.isOn(network) == false) return false
+            var admitted = false
+            owner.source.runIfCurrent {
+                losses.claimLiveNetwork(network) {
+                    admitted = begin(invite, report, acks)
+                    if (admitted) {
+                        ctrlBoundary = boundary
+                        ownerLosses = losses
+                    }
+                }
+            }
+            return admitted
+        }
+
+        // Caller holds the advertiser and endpoint inbox locks. The old failure must
+        // never consume evidence from a new listener, Bluetooth link or network.
+        fun retireAuthenticated(losses: WifiLossSnapshots<N>, cleanup: () -> Unit): Boolean {
+            val owner = authenticated ?: return false
+            if (ownerLosses !== losses || retired || !currentSource) return false
+            var done = false
+            owner.source.runIfCurrent {
+                losses.claimLiveNetwork(network) {
+                    if (!retired && currentSource) {
+                        retired = true
+                        cleanup()
+                        done = true
+                    }
+                }
+            }
+            return done
+        }
+
+        fun acceptsFresh(report: CarPlayEndpoint?): Boolean =
+            authenticated != null && retired && currentSource && report != null && report !== cacheReport &&
+                report.sourceGeneration === route.sourceGeneration && report.hostMatchingAirplayRoute(route) != null
+
+        fun successor(report: CarPlayEndpoint, losses: WifiLossSnapshots<N>): PortRedial<N>? {
+            if (losses !== ownerLosses || !acceptsFresh(report) || losses.observedNetworkLoss(network)) return null
+            return PortRedial(network, carSelection, binding, route, null, authenticated)
+        }
+
+        fun confirms(latest: AirplayTarget?): Boolean = currentSource && latest != null &&
             latest.sourceGeneration === route.sourceGeneration && route.sameRoute(latest)
 
         // Cache handoffs consume their exact FIFO batch. A later 0x4301 on
         // the same link can legitimately retry a receiver that was not ready.
-        fun matches(endpoint: CarPlayEndpoint): Boolean = binding != null && endpoint.airPlayPort == route.port &&
-            endpoint.sourceGeneration === route.sourceGeneration &&
-            endpoint.hostMatchingAirplayRoute(route) != null
+        // Only a newly dequeued, verified report can reopen the failed H3 port.
+        // A merged copy or retained route alone is not a fresh activation.
+        fun matches(endpoint: CarPlayEndpoint, arrival: CarPlayEndpoint? = null): Boolean {
+            return (binding != null || authenticated != null) && endpoint.sourceGeneration === route.sourceGeneration &&
+                endpoint.hostMatchingAirplayRoute(route) != null && !acceptsFresh(arrival)
+        }
 
         fun matches(target: AirplayTarget, invite: CtrlInvitation<N>?): Boolean =
-            binding != null && (invite == null || invite === invitation) &&
+            (binding != null || authenticated != null) && (invite == null || invite === invitation) &&
                 (target.sourceGeneration == null || target.sourceGeneration === route.sourceGeneration) &&
                 route.sameRoute(target)
     }
@@ -100,7 +176,14 @@ internal class LegacyWifiAirplayFallback<N : Any> {
         isCurrent(expected) && expected.carSelection == carSelection
 
     fun reservePortRedial(network: N, carSelection: Long, route: AirplayTarget,
-                          invitation: CtrlInvitation<N>?, fromCache: Boolean = false): PortRedial<N>? {
+                          invitation: CtrlInvitation<N>?, fromCache: Boolean = false,
+                          authenticated: AudiCachedDiscovery<N>? = null): PortRedial<N>? {
+        if (authenticated != null) {
+            val window = authenticated.committedFor(network, route) ?: return null
+            if (fromCache || window.live?.let { !isCurrent(it, carSelection) } == true ||
+                attemptedPortRedial(network, carSelection) != null) return null
+            return PortRedial(network, carSelection, window.live, route, invitation, window).also { portRedial = it }
+        }
         // A remembered socket has a verified live 0x4301 but need not have a legacy 0x5703.
         val owner = if (fromCache) null else
             binding?.takeIf { it.network == network && isCurrent(it, carSelection) } ?: return null
@@ -110,9 +193,18 @@ internal class LegacyWifiAirplayFallback<N : Any> {
         return PortRedial(network, carSelection, owner, route, invitation).also { portRedial = it }
     }
 
+    // A fresh activation is one dial, even if ctrl and iAP2 both reported it.
+    // Replace the failed reservation only at connect, after rechecking the latest report.
+    fun admitSuccessor(previous: PortRedial<N>, next: PortRedial<N>, report: CarPlayEndpoint,
+                       admit: () -> Boolean): Boolean {
+        if (portRedial !== previous || !previous.acceptsFresh(report) || !admit()) return false
+        portRedial = next
+        return true
+    }
+
     fun attemptedPortRedial(network: N?, carSelection: Long): PortRedial<N>? = portRedial?.takeIf {
         it.attempted && it.network == network && it.carSelection == carSelection &&
-            (it.binding == null || isCurrent(it.binding, carSelection)) && it.route.sourceIsCurrent
+            (it.binding == null || isCurrent(it.binding, carSelection)) && it.currentSource
     }
 
     fun observeListener(expected: Binding<N>, generation: Long?, now: Long) {

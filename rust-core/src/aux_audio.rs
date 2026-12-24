@@ -725,7 +725,7 @@ impl Controller {
                     continue;
                 }
                 stop.call_pending.send_replace(true);
-                let _priority = CallPriority(&stop.call_pending);
+                let call_priority = CallPriority(&stop.call_pending);
                 // A live call has priority over the optional assistant microphone lease.
                 if let Some(probe) = &session.params.microphone_probe { probe.request(false); }
                 let mut attempted_borrow = None;
@@ -842,6 +842,10 @@ impl Controller {
                     session.control.close();
                     break;
                 }
+                // The call stream is gone and phone clearance is confirmed. Waiting
+                // for permanent media ownership must not block a fresh speech borrow.
+                // main_transition still serializes the pause/restore handoff.
+                drop(call_priority);
                 if cleanup.restore {
                     transition.call_restore_trace = Some(trace);
                     if borrow.is_some() {

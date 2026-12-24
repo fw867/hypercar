@@ -124,4 +124,8 @@
     <string name="profile_legacy_idrive_hint">首次要在 iDrive 里把这个设备选成 CarPlay 手机（车机会弹确认）</string>
     <string name="profile_legacy_carplay_hint">首次要在车机里把本机选成 CarPlay 手机（部分车机会弹确认）</string>
     <string name="profile_legacy_wildlander_notes">适用于 2023 款威兰达航盛车机。保留通用连接流程，暂停空媒体库更新以验证掉线问题。</string>
+    <string name="profile_chery_label">奇瑞 Cloudrive H3</string>
+    <string name="profile_chery_brand">奇瑞 Chery</string>
+    <string name="profile_chery_notes">仅等待车机蓝牙入站，保留蓝牙通话和音乐。认证并入网后优先等待车机邀请。</string>
+    <string name="profile_chery_hint">请在车机端添加新设备，选择 Apple CarPlay，并保持手机蓝牙和 Wi-Fi 开启。</string>
 </resources>

@@ -8,6 +8,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MusicCardModeTest {
+    @Test fun settingsReuseHomeEntriesAndRefreshWithoutDuplicateOrMapApps() {
+        val video = MusicApps.Entry("example.video", "Video", null)
+        val map = MusicApps.Entry(MapProvider.entries.first().packageName, "Map", null)
+        val list = musicCardCandidates(listOf(player), listOf(video), listOf(map, custom, player.copy(label = "Duplicate")))
+        assertEquals(listOf(player, custom, video), list)
+        assertSame(player, list.first())
+        assertEquals(listOf(video), musicCardCandidates(emptyList(), listOf(video), emptyList()))
+    }
+
     private val player = MusicApps.Entry("com.tencent.qqmusic", "QQ", null)
     private val custom = MusicApps.Entry("example.reader", "Reader", null)
     private val pkg = player.packageName

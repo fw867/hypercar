@@ -260,7 +260,11 @@ async fn negotiate_connection(
 
     // 保留配对前的 best-effort 身份读取，供旧凭证公钥索引兼容使用。
     // 此阶段的 455 不表示缺少显示能力；显示信息在会话 SETUP 成功后重新读取。
-    let early_info = if p.id9_screen_bootstrap {
+    let screen_first = p.id9_screen_first();
+    if p.id9_record_first() {
+        emit_log("ID9: BT 0x1D01 IDC23-U12-BMW-26-11 authenticated box startup; RECORD before screen; disableBluetooth suppressed");
+    }
+    let early_info = if screen_first {
         emit_log("ID9: pair first; defer /info until authenticated session SETUP");
         None
     } else { match fetch_info(&channel, Vec::new(), InfoPhase::BeforePairing).await {
@@ -326,7 +330,7 @@ async fn negotiate_connection(
     let m2pro_pin = m2pro_pin_path.as_deref().map(M2ProPin::read);
     let prior_key = saved_pin.as_ref().map(|pin| pin.key).or_else(||
         m2pro_pin.as_ref().and_then(|result| result.as_ref().ok()).and_then(Option::as_ref).and_then(|pin| pin.public_key));
-    let sap_required = !p.nbt_audio_first && !p.id9_screen_bootstrap && use_box_bootstrap(p.bmw_box_bootstrap, &info)
+    let sap_required = !p.nbt_audio_first && !screen_first && use_box_bootstrap(p.bmw_box_bootstrap, &info)
         || p.mbux_screen_bootstrap;
     let migrate = legacy_pairing_migration(allow_migration, paired_before, prior_key.is_some());
     let paired_bluetooth = receiver_tag != legacy_receiver_tag &&
@@ -519,8 +523,9 @@ async fn negotiate_connection(
     // HEVC is offered in SETUP, before the receiver publishes the final /info model.
     // Use the same final-socket identity as the handoff, then require a fresh model for the command.
     let prefer_hevc = !m2pro_endpoint && p.video_codec == "hevc";
-    let mut box_bootstrap = !p.nbt_audio_first && !p.id9_screen_bootstrap && use_box_bootstrap(p.bmw_box_bootstrap, &info);
-    if box_bootstrap { crate::auth_setup::run(&channel).await?; }
+    let mut box_bootstrap = !p.nbt_audio_first && !screen_first && use_box_bootstrap(p.bmw_box_bootstrap, &info);
+    // ID9 verifies the encrypted connection before SAP in verify_screen_bootstrap.
+    if box_bootstrap && !p.id9_record_first() { crate::auth_setup::run(&channel).await?; }
     else if p.mbux_screen_bootstrap {
         emit_log("MBUX: screen-before-RECORD bootstrap; auth-setup=true minimal_features=true latencyMs=100 deferred_audio=true");
         if shared_secret.is_none() {
@@ -536,7 +541,7 @@ async fn negotiate_connection(
     p.verify_screen_bootstrap(&channel, shared_secret.is_some()).await?;
 
     let recovery_shutdown = shutdown.clone();
-    let cleanup = pending_cleanup.insert(crate::negotiation_cleanup::NegotiationCleanup::new(channel.clone(), p.id9_screen_bootstrap));
+    let cleanup = pending_cleanup.insert(crate::negotiation_cleanup::NegotiationCleanup::new(channel.clone(), screen_first));
     let result = async {
     // CatPlay bootstrap: 会话 SETUP → /info → 事件通道/保活 → 资源声明 → 屏幕流。
     let control_local = channel.local_addr().await.map_err(|e| format!("读取控制连接本地地址失败: {e}"))?;
@@ -781,6 +786,7 @@ async fn negotiate_connection(
         crate::modes::Modes::from_info_with_audio_policy(&info, p.enable_audio, false, true)
     } else { crate::modes::Modes::from_info(&info, p.enable_audio, box_bootstrap) };
     initial_modes.set_receiver_profile(&p.head_unit_profile);
+    initial_modes.configure_initial_screen_return(&info, &p.head_unit_profile, desktop, p.skip_bluetooth_handoff);
     let m2pro_direct_handoff = m2pro_direct_handoff_allowed(
         m2pro_handoff,
         p.screen_resource_lifecycle,
@@ -852,9 +858,9 @@ async fn negotiate_connection(
         // Untake can outrun the forceKeyFrame dispatcher, or arrive just as the
         // compatibility timer opens the gate but before any picture is written.
         let awaiting_m2pro_grant = previous_m2pro.is_some() && !modes.screen_owned();
-        if main_ui { modes.request_ui(); }
+        if main_ui { modes.receiver_request_ui_at(message.received_at); }
         let previous_audio = (box_session || ccnc).then(|| (modes.audio_owned(), reply_audio_generation.load(std::sync::atomic::Ordering::Acquire)));
-        let response = modes.response(&command, &reply_audio_generation);
+        let response = modes.response_at(&command, &reply_audio_generation, message.received_at);
         if let Some((was_owned, before)) = previous_audio {
             let generation = reply_audio_generation.load(std::sync::atomic::Ordering::Acquire);
             if before != generation {
@@ -962,8 +968,8 @@ async fn negotiate_connection(
         uuid:main_screen_id.clone(),
         hevc_allowed, keep_stats:keep_alive_stats, display:(disp_w,disp_h), owned:screen_owned.clone(),
         commands:screen_ready, transport_failures:tokio::sync::watch::channel(None).0,
-        bootstrap_event: if p.id9_screen_bootstrap { Some(event_for_bootstrap) } else { None },
-        bootstrap_hids: if p.id9_screen_bootstrap { id9_hid_ids(&info, display_uuid.as_deref()) } else { Vec::new() },
+        bootstrap_event: if screen_first { Some(event_for_bootstrap) } else { None },
+        bootstrap_hids: if screen_first { id9_hid_ids(&info, display_uuid.as_deref()) } else { Vec::new() },
         activated:std::sync::atomic::AtomicBool::new(false), mapped_touch_grant:std::sync::atomic::AtomicU64::new(0), resource_state:tokio::sync::Mutex::new(Default::default()),
         first_frame_written,
         m2pro_first_request: (m2pro_handoff && !m2pro_direct_handoff).then(|| watch::channel(Default::default()).0),
@@ -1047,7 +1053,7 @@ async fn negotiate_connection(
             }
             Err("NBT: no declared media format could be opened; RECORD not sent".into())
         }).await?;
-    } else if p.mbux_screen_bootstrap || p.id9_screen_bootstrap {
+    } else if p.mbux_screen_bootstrap || screen_first {
         screen_session.bootstrap_before_record(&modes).await?;
     } else if ccnc {
         screen_session.activate_ccnc(&modes).await?;
@@ -1897,6 +1903,28 @@ mod shutdown_tests {
     async fn wireless_box_requires_fresh_sap_on_the_verified_control_connection() {
         let mut p = buffered_profile_params_for_test();
         p.head_unit_profile = "wireless_carplay_box".into();
+        verify_strict_sap(p).await;
+    }
+
+    #[tokio::test]
+    async fn id9_u12_requires_fresh_sap_and_keeps_instrument_policy() {
+        let mut p = buffered_profile_params_for_test();
+        p.skip_bluetooth_handoff = true;
+        for model in [None, Some("IDC23-U12-BMW-26-10"), Some("IDC23-U12-BMW-26-11x")] {
+            p.receiver_model = model.map(str::to_owned);
+            assert!(p.id9_screen_first());
+        }
+        p.receiver_model = Some("IDC23-U12-BMW-26-11".into());
+        assert!(!p.id9_screen_first());
+        assert!(SessionOptions::for_receiver(&p).id9_instrument);
+        assert!(!should_request_bluetooth_handoff(p.bmw_box_bootstrap, false, p.skip_bluetooth_handoff));
+        p.desktop_receiver = true;
+        assert!(!p.id9_record_first());
+        p.desktop_receiver = false;
+        verify_strict_sap(p).await;
+    }
+
+    async fn verify_strict_sap(p: AirplayParams) {
         let (control, _peer) = pair().await;
         assert!(p.verify_screen_bootstrap(&control, false).await.unwrap_err().contains("pair-verify"));
         let mut previous_key = None;
@@ -6468,6 +6496,17 @@ impl AirplayParams {
         self.head_unit_profile == "wireless_carplay_box"
     }
 
+    // Keep ID9 capability, audio and cluster policy independent of the type 110 order.
+    pub(crate) fn id9_record_first(&self) -> bool {
+        self.head_unit_profile == "bmw_id9" && self.id9_screen_bootstrap && self.bmw_box_bootstrap
+            && self.skip_bluetooth_handoff && !self.desktop_receiver && !self.nbt_audio_first
+            && !self.mbux_screen_bootstrap && self.receiver_model.as_deref() == Some("IDC23-U12-BMW-26-11")
+    }
+
+    pub(crate) fn id9_screen_first(&self) -> bool {
+        self.id9_screen_bootstrap && !self.id9_record_first()
+    }
+
     async fn verify_screen_bootstrap(&self, channel: &Arc<RtspChannel>, encrypted: bool) -> Result<(), String> {
         if !self.id9_screen_bootstrap { return Ok(()); }
         if !encrypted {
@@ -6475,8 +6514,9 @@ impl AirplayParams {
         }
         // #340 shares ID9's screen ordering only. Run SAP on the final verified socket
         // every time, without enabling BMW resource, handoff or pairing migration policy.
-        if self.is_wireless_box() {
-            emit_auth_log(&format!("WIRELESS-BOX: RTSP#{} /auth-setup before session SETUP", channel.trace_id()));
+        if self.is_wireless_box() || self.id9_record_first() {
+            let tag = if self.is_wireless_box() { "WIRELESS-BOX" } else { "ID9-U12" };
+            emit_auth_log(&format!("{tag}: RTSP#{} /auth-setup before session SETUP", channel.trace_id()));
             crate::auth_setup::run(channel).await?;
         }
         Ok(())

@@ -672,12 +672,16 @@ object SettingsStore {
         m2proCanLearn: Boolean = false,
         carPlusCallAudio: Boolean = true,
         manualConnection: Boolean = false,
+        id9U12Confirmed: Boolean = false,
     ): String {
         fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
         // 触摸兜底空间：车机档案若给了 touchDisplay 就用它；否则用设置里的
         // 屏幕推送分辨率（与视频编码一致）。真车 /info 有尺寸时仍优先 /info。
         val profile = headUnitProfile.connectionPolicy()
         val selectedProfileId = profile.id
+        val identity = io.github.hypercar.iap2.Iap2Peer.softwareIdentityFor(receiverBluetoothMac)
+        val desktop = io.github.hypercar.headunit.ReceiverCompatibility.isDesktopReceiver(selectedProfileId, identity)
+        val u12Box = id9U12Confirmed && selectedProfileId == "bmw_id9" && profile.id9ScreenBootstrap && !desktop
         val m2ProHandoff = io.github.hypercar.headunit.ReceiverCompatibility.useM2ProHandoff(
             selectedProfileId, bondedReceiverName,
         )
@@ -708,7 +712,9 @@ object SettingsStore {
             }
             if (!carWithSource && selfCallAudio) append("\"self_call_audio\":true,")
             if (carWithSource && !systemCarLifeSource && !carPlusCallAudio) append("\"carplus_call_audio\":false,")
-            if (profile.mbuxMediaCompat && !receiverModel.isNullOrBlank()) {
+            if (u12Box) {
+                append("\"receiver_model\":\"").append(io.github.hypercar.iap2.Iap2Messages.ID9_U12_MODEL).append("\",")
+            } else if (profile.mbuxMediaCompat && !receiverModel.isNullOrBlank()) {
                 append("\"receiver_model\":").append(org.json.JSONObject.quote(receiverModel)).append(",")
             }
             // CarWith 模式：视频/音频源改由本机 CarLife（CarWith）提供（2026-11-03）
@@ -751,15 +757,14 @@ object SettingsStore {
             append("\"self_microphone_asr\":").append(profile.airplayAudioEnabled && carVoiceRecognition && !carWithSource).append(",")
             append("\"keep_alive_stats\":").append(keepAliveStats).append(",")
             append("\"request_receiver_stats\":").append(debugLogEnabled).append(",")
-            append("\"bmw_box_bootstrap\":").append(io.github.hypercar.headunit.ReceiverCompatibility.useBmwBootstrap(
-                selectedProfileId, io.github.hypercar.iap2.Iap2Peer.softwareIdentityFor(receiverBluetoothMac))).append(",")
-            append("\"skip_bluetooth_handoff\":").append(profile.skipBluetoothHandoff).append(",")
+            append("\"bmw_box_bootstrap\":").append(u12Box || io.github.hypercar.headunit.ReceiverCompatibility.useBmwBootstrap(
+                selectedProfileId, identity)).append(",")
+            append("\"skip_bluetooth_handoff\":").append(u12Box || profile.skipBluetoothHandoff).append(",")
             if (m2ProHandoff) {
                 append("\"m2pro_bluetooth_handoff\":true,")
                 append("\"m2pro_can_learn\":").append(m2proCanLearn).append(",")
             }
-            append("\"desktop_receiver\":").append(io.github.hypercar.headunit.ReceiverCompatibility.isDesktopReceiver(
-                selectedProfileId, io.github.hypercar.iap2.Iap2Peer.softwareIdentityFor(receiverBluetoothMac))).append(",")
+            append("\"desktop_receiver\":").append(desktop).append(",")
             append("\"identity_path\":\"").append(esc(identityPath)).append("\"")
             io.github.hypercar.session.PairingEvidence.receiverKey(receiverBluetoothMac)?.let {
                 append(",\"receiver_id\":\"").append(it).append("\"")

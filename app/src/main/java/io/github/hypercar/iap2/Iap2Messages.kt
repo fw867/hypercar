@@ -164,6 +164,7 @@ object Iap2Messages {
     // ---- 0x1D01 身份参数 id ----
     const val IDENT_NAME = 0
     const val IDENT_MODEL = 1
+    internal const val ID9_U12_MODEL = "IDC23-U12-BMW-26-11"
     const val IDENT_MANUFACTURER = 2
     const val IDENT_SERIAL = 3
     const val IDENT_FIRMWARE = 4
@@ -219,6 +220,7 @@ object Iap2Messages {
         internal val completeIdentification: Boolean = true,
         internal val declaredReceiveIds: Set<Int>? = receiveIds,
         internal val validMessageLists: Boolean = true,
+        internal val id9U12: Boolean = false,
         internal val consistentIdentityFields: Boolean = true,
         internal val bluetoothComponents: Map<Int, String> = emptyMap(),
     ) {
@@ -356,6 +358,8 @@ object Iap2Messages {
             vehicleStatusStopSupported = receiveDeclaration?.contains(Iap2MessageIds.STOP_VEHICLE_STATUS_UPDATES),
             completeIdentification = whole,
             validMessageLists = validMessageLists,
+            id9U12 = validMessageLists && params.singleOrNull { it.id == IDENT_MODEL }?.value
+                ?.contentEquals((ID9_U12_MODEL + '\u0000').encodeToByteArray()) == true,
             bluetoothComponents = if (validMessageLists) bluetoothComponents(params) else emptyMap(),
             consistentIdentityFields = (IDENT_NAME..IDENT_MANUFACTURER).all { id ->
                 val values = params.filter { it.id == id }.map { it.asStringOrNull()?.trim()?.lowercase(java.util.Locale.ROOT) }

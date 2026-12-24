@@ -11,6 +11,57 @@ import org.junit.Test
 import org.junit.Before
 
 class Id9BluetoothBootstrapTest {
+    @Test fun pairedId9RequiresModelFrameToBeginAfterTheIdentificationRequest() {
+        for (pendingBytes in listOf(0L, 3L)) {
+            val channel = Channel(model = Iap2Messages.ID9_U12_MODEL)
+            val link = Iap2EndpointGeneration()
+            val tracked = object : Iap2LinkChannel by channel {
+                override fun endpointGeneration(expected: Long) = link
+                override fun sendRequestAtBoundary(bytes: ByteArray, awaitAck: Boolean, mfi: Boolean): Long {
+                    check(channel.sendControl(bytes, awaitAck))
+                    if (pendingBytes > 0) {
+                        val reply = channel.queue.removeFirst()
+                        channel.queue += reply.copyOf(3)
+                        channel.queue += reply.copyOfRange(3, reply.size)
+                    }
+                    return pendingBytes
+                }
+            }
+            Iap2SenderSession(tracked, {}, profile = HeadUnitProfiles.BMW_ID9, pairedReceiver = true,
+                receiverAddress = testMac, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof).run(10_000)
+            assertEquals(pendingBytes == 0L, link.confirmsId9U12(testMac))
+            assertEquals(1, channel.sent.count { it.messageId == 0xaa05 })
+        }
+    }
+
+    @Test fun id9DeferredAndMalformedUpdatesCannotReviveAnOlderBoxModel() {
+        for (paired in listOf(false, true)) {
+            val channel = Channel(model = Iap2Messages.ID9_U12_MODEL)
+            val link = Iap2EndpointGeneration()
+            val tracked = object : Iap2LinkChannel by channel {
+                override fun endpointGeneration(expected: Long) = link
+            }
+            val update = Iap2Csm.encode(0x1d01, Iap2Csm.string(1, Iap2Messages.ID9_U12_MODEL))
+            val invalid = Iap2Csm.encode(0x1d01, byteArrayOf(1))
+            channel.onSend = { frame ->
+                when (frame.messageId) {
+                    0xaa02 -> {
+                        assertTrue(link.confirmsId9U12(testMac))
+                        val response = channel.queue.removeFirst()
+                        channel.queue += update + invalid.copyOf(4)
+                        channel.queue += invalid.copyOfRange(4, invalid.size) + response
+                    }
+                    0xaa05 -> assertFalse(link.confirmsId9U12(testMac))
+                }
+            }
+            Iap2SenderSession(tracked, {}, profile = HeadUnitProfiles.BMW_ID9,
+                receiverAddress = testMac, pairedReceiver = paired, nanoTime = { channel.time },
+                verifyAccessory = ::fixtureProof).run(10_000)
+            assertTrue(channel.sent.any { it.messageId == 0xaa05 })
+            assertFalse(link.confirmsId9U12(testMac))
+        }
+    }
+
     @Test fun pairedId9RevalidatesTheLegacyCacheAndNeverReusesAChallengeAfterCancellation() {
         val peer = "00:11:22:33:44:55"
         val bytes = mfi3SignedDataFixture(legacy = true)

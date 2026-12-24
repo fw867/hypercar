@@ -10,7 +10,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.supervisorScope
 
 /** Each connection round gets a small budget, even if its network or credentials change. */
-internal class AudiBoundDiscovery<N> {
+internal class AudiBoundDiscovery<N : Any> {
     val cached = AudiCachedDiscovery<N>()
 
     class Dial(private val preferred: AirplayTarget) {

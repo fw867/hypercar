@@ -51,6 +51,21 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
     private var localAddresses = emptySet<A>()
     private var sequence = 0L
     private var published = 0L
+    class RedialBoundary<N, V : Any>(val epoch: Epoch<N>, val through: Long, val matches: (V) -> Boolean)
+    private var retiredBatch: RedialBoundary<N, V>? = null
+
+    // Capture at dial admission, including accepted requests still parsing or writing their ACK.
+    fun redialBoundary(network: N, matches: (V) -> Boolean): RedialBoundary<N, V>? =
+        current?.takeIf { it.network == network }?.let { RedialBoundary(it, sequence, matches) }
+
+    fun retireBatch(batch: RedialBoundary<N, V>) {
+        if (current !== batch.epoch || (retiredBatch?.through ?: -1L) > batch.through) return
+        retiredBatch = batch
+        if (published <= batch.through) latest.get()?.takeIf(batch.matches)?.let(latest::discard)
+        waiting.entries.removeAll { it.value.sequence <= batch.through && batch.matches(it.value.value) }
+        awaitingConfirmation = waiting.isNotEmpty()
+    }
+
     private val waiting = mutableMapOf<A, Candidate<V>>()
     private val acknowledging = mutableSetOf<Receipt<N, V>>()
     private var connectRequestsRetired = false
@@ -62,6 +77,7 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
 
     fun select(network: N?, replace: Boolean = false, receiverChanged: Boolean = false): Epoch<N>? {
         if (!replace && !receiverChanged && current?.network == network) return current
+        retiredBatch = null
         current?.isCurrent = false
         current = network?.let { Epoch(it) }
         advertised = false
@@ -172,6 +188,8 @@ internal class CtrlInvitationInbox<N : Any, A : Any, V : Any>(
 
     fun offer(receipt: Receipt<N, V>, local: A, value: V) {
         if (connectRequestsRetired || current !== receipt.epoch || receipt.sequence <= published || !valueIsCurrent(value)) return
+        val retired = retiredBatch
+        if (retired != null && receipt.sequence <= retired.through && retired.matches(value)) return
         val previous = waiting[local]
         if (previous != null && previous.sequence >= receipt.sequence) return
         val deadline = clockMillis() + CONFIRMATION_WAIT_MILLIS

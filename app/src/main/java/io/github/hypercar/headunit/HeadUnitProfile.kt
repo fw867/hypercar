@@ -153,6 +153,10 @@ data class HeadUnitProfile(
     /** Pin ID6 to its own audio-first bootstrap; stale caches cannot mix receiver strategies.
      * Mercedes keeps the MB_D-PP reference policy, including MB_E-P models. */
     fun connectionPolicy(): HeadUnitProfile = when (id) {
+        HeadUnitProfiles.CHERY_H3_ID -> copy(allowOutboundIap2 = false, dialOnCarBluetoothLink = false,
+            dropProfilesBeforeIap2 = false, compatibilityCaffTarget = null, requireAirplayActivation = true,
+            requireFreshCtrlInvite = false, preferMdnsAirplay = true, nbtAudioFirst = false,
+            id9ScreenBootstrap = false, mbuxScreenBootstrap = false)
         HeadUnitProfiles.AUDI_HCP3_ID -> copy(openEaSessions = false, sendCarPlayAvailability = true,
             dropProfilesBeforeIap2 = true, compatibilityCaffTarget = null, nbtAudioFirst = false,
             mbuxScreenBootstrap = false, id9ScreenBootstrap = false)
@@ -201,7 +205,7 @@ data class HeadUnitProfile(
         HeadUnitProfiles.HONDA_HFT1_ID, HeadUnitProfiles.LINCOLN_ZEPHYR_INBOUND_ID -> "generic"
         else -> id
     }
-    val skipBluetoothHandoff: Boolean get() = id == HeadUnitProfiles.MOTORCYCLE_ID
+    val skipBluetoothHandoff: Boolean get() = id == HeadUnitProfiles.MOTORCYCLE_ID || id == HeadUnitProfiles.CHERY_H3_ID
 
     /** #340 also receives a fresh ctrl invite on the retained, verified hotspot without Bluetooth. */
     internal val usesBmwCtrlRecovery: Boolean get() = when (id) {
@@ -230,6 +234,7 @@ object HeadUnitProfiles {
     internal const val LINCOLN_ZEPHYR_INBOUND_ID = "lincoln_zephyr_inbound"
     internal const val HONDA_HFT1_ID = "honda_hft1"
     internal const val HYUNDAI_CCNC_ID = "hyundai_ccnc"
+    internal const val CHERY_H3_ID = "chery_cloudrive_h3"
     internal const val LANTONDA_T113_ID = "lantonda_t113"
     internal const val GM_CADILLAC_ID = "gm_cadillac"
     internal const val TOYOTA_WILDLANDER_PAIRING_HINT =
@@ -616,6 +621,20 @@ object HeadUnitProfiles {
         ),
     )
 
+    val CHERY_H3 = GENERIC.copy(
+        id = CHERY_H3_ID,
+        label = "奇瑞 Cloudrive H3",
+        model = "Cloudrive H3",
+        listing = HeadUnitListing(brandId = "chery", brandName = "奇瑞 Chery", platformName = "Cloudrive H3",
+            aliases = listOf("瑞萨 H3", "Renesas H3", "Cloudrive")),
+        notes = "仅等待车机蓝牙入站，保留蓝牙通话和音乐。认证并入网后优先等待车机邀请。",
+        pairingHint = "请在车机端添加新设备，选择 Apple CarPlay，并保持手机蓝牙和 Wi-Fi 开启。",
+        verified = false,
+        dropProfilesBeforeIap2 = false,
+        allowOutboundIap2 = false,
+        requireAirplayActivation = true,
+    )
+
     val LANTONDA_T113 = GENERIC.copy(
         id = LANTONDA_T113_ID,
         label = "联安通达 T113",
@@ -641,7 +660,7 @@ object HeadUnitProfiles {
     val builtin: List<HeadUnitProfile> =
         listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, WIRELESS_BOX, MOTORCYCLE, WINPLAY, AUDI_MIB3, AUDI_HCP3, VOLKSWAGEN,
             CITROEN, CITROEN_VISTEON, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, LINCOLN_ZEPHYR_INBOUND, HONDA_HFT1,
-            HYUNDAI_CCNC, GM_CADILLAC, LANTONDA_T113)
+            HYUNDAI_CCNC, GM_CADILLAC, CHERY_H3, LANTONDA_T113)
 
     /**
      * 全部可用档案 = 内置 + 远程（GitHub 下发的 `profiles/headunits.json`）。

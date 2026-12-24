@@ -10,6 +10,33 @@ import org.junit.Test
 import java.lang.reflect.Proxy
 
 class SettingsEngineConfigTest {
+    @Test fun id9RecordFirstNeedsBluetoothEvidenceAndRetainsId9Capabilities() {
+        val prefs = SettingsStore::class.java.getDeclaredField("prefs").apply { isAccessible = true }
+        val original = prefs.get(SettingsStore)
+        try {
+            prefs.set(SettingsStore, Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, _, args -> args[1] })
+            fun config(profile: HeadUnitProfile, confirmed: Boolean) = JSONObject(SettingsStore.engineConfigJson(
+                "127.0.0.1", 7000, "11:22:33:44:55:66", "/identity", headUnitProfile = profile,
+                carWithSource = true, systemCarLifeSource = true, receiverModel = "IDC23-U12-BMW-26-11",
+                id9U12Confirmed = confirmed,
+            ))
+            val matched = config(HeadUnitProfiles.BMW_ID9, true)
+            assertTrue(matched.getBoolean("id9_screen_bootstrap"))
+            assertTrue(matched.getBoolean("bmw_box_bootstrap"))
+            assertTrue(matched.getBoolean("skip_bluetooth_handoff"))
+            assertTrue(matched.getString("receiver_model") == "IDC23-U12-BMW-26-11")
+            val cached = config(HeadUnitProfiles.BMW_ID9, false)
+            assertFalse(cached.has("receiver_model"))
+            assertFalse(cached.getBoolean("bmw_box_bootstrap"))
+            assertFalse(cached.getBoolean("skip_bluetooth_handoff"))
+            for (profile in listOf(HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.GENERIC)) {
+                assertTrue(config(profile, true).similar(config(profile, false)))
+            }
+        } finally {
+            prefs.set(SettingsStore, original)
+        }
+    }
+
     @Test fun manualConnectionIsNeverInheritedByTheNextAutomaticConnection() {
         val prefs = SettingsStore::class.java.getDeclaredField("prefs").apply { isAccessible = true }
         val original = prefs.get(SettingsStore)

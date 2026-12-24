@@ -28,7 +28,8 @@ class ReceiverCompatibilityTest {
             id = bmw.id, label = bmw.label, model = bmw.model, notes = bmw.notes,
             verified = bmw.verified, pairingHint = bmw.pairingHint, listing = bmw.listing,
         ))
-        assertTrue(HeadUnitProfiles.builtin.filter { it.id != motorcycle.id }.none { it.skipBluetoothHandoff })
+        assertEquals(setOf(motorcycle.id, HeadUnitProfiles.CHERY_H3_ID),
+            HeadUnitProfiles.builtin.filter { it.skipBluetoothHandoff }.map { it.id }.toSet())
     }
 
     @Test fun id9ProfileIsIsolatedFromMguAndMbuxBootstrap() {

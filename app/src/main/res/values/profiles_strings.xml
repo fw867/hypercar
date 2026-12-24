@@ -124,4 +124,8 @@
     <string name="profile_legacy_idrive_hint">For the first connection, select this device as your CarPlay phone in iDrive and confirm on the head unit.</string>
     <string name="profile_legacy_carplay_hint">For the first connection, select this phone as the CarPlay device on the head unit and confirm if prompted.</string>
     <string name="profile_legacy_wildlander_notes">For the 2023 Wildlander with a Hangsheng head unit. Uses the generic connection sequence and pauses empty media library updates to investigate disconnections.</string>
+    <string name="profile_chery_label">Chery Cloudrive H3</string>
+    <string name="profile_chery_brand">Chery</string>
+    <string name="profile_chery_notes">Keeps Bluetooth calls and music connected. Waits for an incoming connection and a CarPlay invitation.</string>
+    <string name="profile_chery_hint">Add a new device on the head unit and select Apple CarPlay. Keep Bluetooth and Wi-Fi enabled.</string>
 </resources>

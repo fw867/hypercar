@@ -4,6 +4,7 @@ import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.iap2.Iap2EndpointGeneration
 import io.github.hypercar.net.AirplayServiceProbe
 import io.github.hypercar.net.BluetoothHotspot
+import io.github.hypercar.net.CtrlInvitation
 import io.github.hypercar.net.CtrlInvitationInbox
 import java.security.KeyPairGenerator
 import kotlinx.coroutines.runBlocking
@@ -20,12 +21,291 @@ class AudiCachedDiscoveryTest {
     private val key = KeyPairGenerator.getInstance("EC").generateKeyPair().public
     private fun authenticated() = Iap2EndpointGeneration(8).apply {
         confirmMfi(key)
-        markAudiSuccessWritten(4)
+        markDiscoverySuccessWritten(4)
     }
     private val source = authenticated()
     private fun observe(at: Long, network: Int = 401, listener: Long? = 1, link: Iap2EndpointGeneration? = source,
                         profile: String = "audi_mib3", address: String? = peer) =
         discovery.observe(profile, 4, network, listener, join, address, link, at)
+
+    private val chery = io.github.hypercar.headunit.HeadUnitProfiles.CHERY_H3_ID
+    private fun live(link: Iap2EndpointGeneration = source, network: Int = 401) =
+        LegacyWifiAirplayFallback.Binding(network, CarPlayEndpoint("Cloudrive", "password", 0, null, null, null,
+            emptyList(), null, bluetoothHotspot = BluetoothHotspot.fromPeer(peer, "Cloudrive"),
+            sourceGeneration = link, legacyWifiConfiguration = true), 7)
+
+    @Test fun cheryRouteVerificationDoesNotHoldPublicationLocksOrCommitAnOldReport() {
+        val fallback = LegacyWifiAirplayFallback<Int>()
+        val ctrl = Any()
+        val inbox = Any()
+        val original = live().credentials.copy(airPlayPort = 7100)
+        val replacement = original.copy()
+        var latest = original
+        var queries = 0
+        var commits = 0
+        assertTrue(fallback.admitVerifiedRedial(ctrl, inbox, { latest }, verify = {
+            assertFalse(Thread.holdsLock(ctrl) || Thread.holdsLock(inbox))
+            queries++
+            latest = replacement
+            true
+        }) {
+            assertTrue(Thread.holdsLock(ctrl) && Thread.holdsLock(inbox))
+            assertSame(replacement, it)
+            commits++
+            true
+        })
+        assertEquals(2, queries)
+        assertEquals(1, commits)
+        assertFalse(fallback.admitVerifiedRedial(ctrl, inbox, { latest }, verify = {
+            latest = replacement.copy(airPlayPort = 7200)
+            it.airPlayPort == 7100
+        }) { fail("changed port admitted"); true })
+        assertFalse(fallback.admitVerifiedRedial(ctrl, inbox, { latest }, verify = {
+            latest = latest.copy()
+            true
+        }) { fail("unstable report admitted"); true })
+    }
+
+    @Test fun cheryPendingAckAndQueuedReportAtSocketTransfer() = runBlocking {
+        for (cached in listOf(true, false)) for (port in listOf(7000, 7010)) {
+            val fallback = LegacyWifiAirplayFallback<Int>()
+            val gate = AudiCachedDiscovery<Int>()
+            val window = if (cached) gate.observe(chery, 4, 401, 1, join, peer, source, 0)!! else {
+                fallback.bind(401, live().credentials, 7)
+                gate.observeChery(4, fallback.binding!!, 1, peer, source, 0)!!
+            }
+            assertTrue(gate.admit(window, 5000, losses) { false })
+            val ctrl = CtrlInvitationInbox<Int, String, CtrlInvitation<Int>> { _, _ -> }
+            val epoch = ctrl.select(401)!!
+            val invite = CtrlInvitation("10.0.0.1", 0, epoch, null)
+            val receipt = ctrl.accept(epoch)!!
+            ctrl.addresses(epoch, setOf("local"))
+            val inbox = CarHotspotReconnect.EndpointInbox { false }
+            val original = AirplayTarget(invite.host, 7000, 401, source)
+            val stale = CarPlayEndpoint(null, null, 7000, null, null, null, listOf(invite.host), null,
+                requiresBoundAirplayRoute = true, sourceGeneration = source)
+            val fresh = stale.copy(airPlayPort = port)
+            var closed = 0
+            var adopted = false
+            val result = runCatching {
+                handOffControlSocket(Mutex(), Any(), closeUnclaimed = { closed++ }, checkCurrent = {
+                    val snapshot = inbox.handoffReport(original, stale)
+                    val pending = ctrl.pendingRoute()
+                    gate.confirmHandoff(original, pending?.host, snapshot?.reportedAirplayTarget(401, pending?.host, original))
+                }, prepare = { 41 }, sourceGeneration = { source },
+                    claimNetwork = { losses.claimLiveNetwork(401, it) }) { _, transfer ->
+                    assertTrue(ctrl.beginAcknowledgement(receipt))
+                    ctrl.acknowledge(receipt, "local", invite)
+                    assertTrue(inbox.offer(fresh))
+                    transfer { adopted = true }
+                }
+            }
+            if (port == original.port) {
+                result.getOrThrow()
+                assertTrue(adopted)
+                assertEquals(0, closed)
+                continue
+            }
+            assertEquals(1, closed)
+            assertFalse(adopted)
+            val changed = (result.exceptionOrNull() as AirplayPortChanged).route
+            val retry = fallback.reservePortRedial(401, 7, changed, invite, authenticated = gate)!!
+            assertTrue(retry.beginAuthenticated(losses, invite, fresh, listOf(invite)))
+            assertFalse(retry.beginAuthenticated(losses, invite, fresh, listOf(invite)))
+            assertTrue(retry.matches(fresh))
+            assertFalse(retry.matches(stale))
+            assertNull(fallback.reservePortRedial(401, 7, changed, invite, authenticated = gate))
+        }
+    }
+
+    @Test fun cheryFailedRedialPreservesNewActivationAndRejectsLateAck() {
+        for (beforeCleanup in listOf(false, true)) for (oldPublished in listOf(false, true)) {
+            val ctrl = CtrlInvitationInbox<Int, String, CtrlInvitation<Int>> { _, _ -> }
+            val epoch = ctrl.select(401)!!
+            ctrl.addresses(epoch, setOf("local"))
+            ctrl.advertise(epoch)
+            val host = "10.0.0.1"
+            val old = CtrlInvitation(host, 1, epoch, null)
+            val next = CtrlInvitation(host, 1, epoch, null)
+            val receipt = ctrl.accept(epoch)!!
+            assertTrue(ctrl.beginAcknowledgement(receipt))
+            fun finishOld() {
+                assertTrue(receipt.finishWrite(old))
+                ctrl.acknowledge(receipt, "local", old)
+            }
+            val gate = AudiCachedDiscovery<Int>()
+            val window = gate.observe(chery, 4, 401, 1, join, peer, source, 0)!!
+            assertTrue(gate.admit(window, 5000, losses) { false })
+            val route = AirplayTarget(host, 7010, 401, source)
+            val used = CarPlayEndpoint(null, null, 7010, null, null, null, listOf(host), null,
+                requiresBoundAirplayRoute = true, sourceGeneration = source)
+            val fresh = used.copy()
+            val reports = CarHotspotReconnect.EndpointInbox { false }
+            val latest = java.util.concurrent.atomic.AtomicReference<CarPlayEndpoint?>(used)
+            assertTrue(reports.offer(used))
+            val fallback = LegacyWifiAirplayFallback<Int>()
+            val retry = fallback.reservePortRedial(401, 7, route, null, authenticated = gate)!!
+            assertTrue(retry.beginAuthenticated(losses, null, used, ctrl.acknowledgedForCleanup(401) { true },
+                ctrl.redialBoundary(401) { it.host == host }))
+            if (oldPublished) finishOld()
+            fun activate() {
+                ctrl.offer(ctrl.accept(epoch)!!, "local", next)
+                assertTrue(reports.offer(fresh))
+                latest.set(fresh)
+            }
+            if (beforeCleanup) activate()
+            assertTrue(retry.retireAuthenticated(losses) {
+                ctrl.retireBatch(retry.ctrlBoundary!!)
+                reports.consumeCacheReports(used, route, latest)
+            })
+            if (!oldPublished) finishOld()
+            assertNotSame(old, ctrl.latest.get())
+            if (!beforeCleanup) activate()
+            assertSame(next, ctrl.latest.get())
+            assertSame(fresh, latest.get())
+            assertTrue(retry.matches(used.copy(), used))
+            assertTrue(retry.matches(route, null))
+            assertFalse(retry.matches(fresh.copy(), reports.poll()))
+            assertTrue(retry.matches(route, null)) // a fresh report does not reopen the ordinary retry loop
+            assertNull(reports.poll())
+            val first = retry.successor(fresh, losses)!!
+            val second = retry.successor(fresh, losses)!!
+            var dials = 0
+            fun connect(candidate: LegacyWifiAirplayFallback.PortRedial<Int>) =
+                fallback.admitSuccessor(retry, candidate, fresh) {
+                    candidate.beginAuthenticated(losses, next, fresh, listOf(next),
+                        ctrl.redialBoundary(401) { it.host == host }).also { if (it) dials++ }
+                }
+            assertTrue(connect(first))
+            assertFalse(connect(second))
+            assertEquals(1, dials)
+            assertSame(first, fallback.attemptedPortRedial(401, 7))
+            assertFalse(retry.retireAuthenticated(losses) { fail("old cleanup") })
+            assertTrue(first.retireAuthenticated(losses) {
+                ctrl.retireBatch(first.ctrlBoundary!!)
+                reports.consumeCacheReports(fresh, route, latest)
+            })
+            assertNull(ctrl.latest.get())
+            assertNull(latest.get())
+            assertNull(first.successor(fresh, losses))
+            assertNotNull(first.successor(fresh.copy(), losses))
+            val replacement = ctrl.select(401, replace = true)!!
+            ctrl.addresses(replacement, setOf("local"))
+            ctrl.advertise(replacement)
+            val current = CtrlInvitation(host, 1, replacement, null)
+            ctrl.offer(ctrl.accept(replacement)!!, "local", current)
+            ctrl.retireBatch(retry.ctrlBoundary!!)
+            assertSame(current, ctrl.latest.get())
+        }
+    }
+
+    @Test fun cheryRedialCleanupRequiresOriginalLinkAndNetworkOwner() {
+        for (reset in listOf("bluetooth", "loss", "replacement")) {
+            val link = authenticated()
+            val gate = AudiCachedDiscovery<Int>()
+            val network = WifiLossSnapshots<Int>(4)
+            val window = gate.observe(chery, 4, 401, 1, join, peer, link, 0)!!
+            assertTrue(gate.admit(window, 5000, network) { false })
+            val route = AirplayTarget("10.0.0.1", 7010, 401, link)
+            val report = CarPlayEndpoint(null, null, 7010, null, null, null, listOf(route.host), null,
+                requiresBoundAirplayRoute = true, sourceGeneration = link)
+            val retry = LegacyWifiAirplayFallback<Int>().reservePortRedial(401, 7, route, null, authenticated = gate)!!
+            assertTrue(retry.beginAuthenticated(network, null, report, emptyList()))
+            if (reset == "bluetooth") link.retire()
+            if (reset == "loss") network.observeNetworkLoss(401)
+            val current = if (reset == "replacement") WifiLossSnapshots<Int>(4) else network
+            assertFalse(retry.retireAuthenticated(current) { fail("stale cleanup") })
+            assertNull(retry.successor(report.copy(), current))
+        }
+    }
+
+    @Test fun cheryPendingPortChangeCannotCrossNetworkOrBluetoothReset() {
+        for (reset in listOf(true, false)) {
+            val link = authenticated()
+            val gate = AudiCachedDiscovery<Int>()
+            val network = WifiLossSnapshots<Int>(4)
+            val window = gate.observe(chery, 4, 401, 1, join, peer, link, 0)!!
+            assertTrue(gate.admit(window, 5000, network) { false })
+            val fallback = LegacyWifiAirplayFallback<Int>()
+            val changed = AirplayTarget("10.0.0.1", 7010, 401, link)
+            val report = CarPlayEndpoint(null, null, 7010, null, null, null, listOf(changed.host), null,
+                requiresBoundAirplayRoute = true, sourceGeneration = link)
+            assertNull(fallback.reservePortRedial(402, 7, changed, null, authenticated = gate))
+            val retry = fallback.reservePortRedial(401, 7, changed, null, authenticated = gate)!!
+            if (reset) link.retire() else network.observeNetworkLoss(401)
+            assertFalse(retry.beginAuthenticated(network, null, report, emptyList()))
+            assertFalse(retry.attempted)
+        }
+    }
+
+    @Test fun cheryLiveServiceMustBelongToTheAuthenticatedHotspot() {
+        val window = discovery.observeChery(4, live(), 1, peer, source, 0)!!
+        val ip = "192.168.1.1"
+        val service = AirplayServiceProbe.Endpoint(ip, 7001, "Cloudrive._airplay._tcp.local.", null,
+            directResponder = ip, srvResponder = ip)
+        fun select(e: AirplayServiceProbe.Endpoint) = window.endpoint(e, setOf(ip))
+        val selected = select(service)!!
+        assertEquals(7001, selected.airPlayPort)
+        assertSame(source, selected.sourceGeneration)
+        assertEquals("Cloudrive", selected.ssid)
+        assertNull(select(service.copy(srvResponder = "192.168.1.2")))
+        assertNull(select(service.copy(instance = "Cloudrive._carplay-ctrl._tcp.local.")))
+        assertNull(select(service.copy(directResponder = null)))
+        assertNull(select(service.copy(port = 0)))
+    }
+
+    @Test fun cheryInterruptedBrowseThenBluetoothResetAndNetworkSwitchRestartTheWindow() {
+        val binding = live()
+        val window = discovery.observeChery(4, binding, 1, peer, source, 0)!!
+        assertFalse(discovery.ready(window, 4999))
+        val ctrl = CtrlInvitationInbox<Int, String, String> { _, _ -> }
+        val ack = ctrl.accept(ctrl.select(401)!!)!!
+        assertTrue(ctrl.beginAcknowledgement(ack))
+        assertFalse(discovery.admit(window, 5000, losses) { ctrl.blocksAvailabilityOn(401) })
+        ctrl.finishAcknowledgement(ack)
+        assertSame(window, discovery.observeChery(4, binding, 1, peer, source, 5010))
+        assertTrue(discovery.ready(window, 5010))
+        source.retire()
+        val next = authenticated()
+        assertNull(discovery.observeChery(4, binding, 1, peer, next, 5020))
+        val newLink = discovery.observeChery(4, live(next), 1, peer, next, 5030)!!
+        assertFalse(discovery.admit(window, 10030, losses) { false })
+        val newNetwork = discovery.observeChery(4, live(next, 402), 2, peer, next, 10030)!!
+        assertFalse(discovery.admit(newLink, 10030, losses) { false })
+        assertFalse(discovery.admit(newNetwork, 15029, losses) { false })
+        assertTrue(discovery.admit(newNetwork, 15030, losses) { false })
+        assertFalse(discovery.admit(newNetwork, 15031, losses) { false })
+        assertFalse(discovery.cacheDialed)
+        assertNull(observe(16000, profile = chery, link = next))
+    }
+
+    @Test fun cheryLiveAndCacheCompeteForOnlyOneDialAndQueued4301Wins() {
+        val cached = observe(0, profile = chery)!!
+        val binding = live()
+        val window = discovery.observeChery(4, binding, 1, peer, source, 5000)!!
+        assertFalse(discovery.admit(cached, 5000, losses) { false })
+        val inbox = CarHotspotReconnect.EndpointInbox { false }
+        val report = binding.credentials.copy(ipAddresses = listOf("10.0.0.1"), airPlayPort = 7100)
+        assertTrue(inbox.offer(report))
+        assertFalse(discovery.admit(window, 10000, losses) { inbox.hasPendingActivation() })
+        assertSame(report, inbox.poll())
+        losses.observeNetworkLoss(401)
+        assertFalse(discovery.admit(window, 10001, losses) { false })
+        val replacement = observe(11000, network = 402, profile = chery)!!
+        assertTrue(discovery.admit(replacement, 16000, losses) { false })
+        assertNull(discovery.observeChery(4, binding, 1, peer, source, 18000))
+    }
+
+    @Test fun cheryCachedJoinRequiresMatchingLiveAuthenticationAndOnlyDialsOnce() {
+        assertNull(observe(0, profile = chery, link = Iap2EndpointGeneration().apply { confirmMfi(key) }))
+        assertNull(observe(10, profile = chery, address = null))
+        val w = observe(200, profile = chery)!!
+        assertFalse(discovery.admit(w, 5199, losses) { false })
+        assertFalse(discovery.admit(w, 5200, losses) { true })
+        assertTrue(discovery.admit(w, 5201, losses) { false })
+        assertFalse(discovery.admit(w, 5202, losses) { false })
+        assertNull(observe(9000, profile = chery))
+    }
 
     @Test fun onlySameAttemptAuthenticatedPairedAudiWithAnActiveListenerCanStartTheWindow() {
         for (profile in listOf("audi_hcp3", "bmw_id85", "bmw_id9", "generic", "winplay"))
@@ -34,8 +314,8 @@ class AudiCachedDiscoveryTest {
         assertNull(observe(0, address = "AA:BB:CC:DD:EE:02"))
         assertNull(observe(0, listener = null))
         assertNull(observe(0, link = null))
-        assertNull(observe(0, link = Iap2EndpointGeneration().apply { markAudiSuccessWritten(4) }))
-        assertNull(observe(0, link = authenticated().apply { markAudiSuccessWritten(3) }))
+        assertNull(observe(0, link = Iap2EndpointGeneration().apply { markDiscoverySuccessWritten(4) }))
+        assertNull(observe(0, link = authenticated().apply { markDiscoverySuccessWritten(3) }))
         val window = observe(1_000)!!
         assertSame(window, observe(5_999))
         assertFalse(discovery.ready(window, 5_999))

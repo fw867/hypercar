@@ -185,8 +185,17 @@ enum M2ProVideo {
     Streaming,
 }
 
+// MGU-81 can report an empty borrowID in /info and return a named ID at reconnect.
+// Never infer a release from requestUI alone or from an unmatched live camera return.
+#[derive(Clone, Debug)]
+enum InitialScreenReturn {
+    Anonymous,
+    AwaitingUi(std::time::Instant),
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Modes {
+    initial_screen_return: Option<InitialScreenReturn>,
     resources: [Resource; 2],
     apps: [i64; 3],
     speech: i64,
@@ -507,6 +516,44 @@ impl Modes {
         true
     }
     pub fn screen_owned(&self) -> bool { self.resources[0].current == 1 }
+    fn sole_anonymous_screen_hold(&self) -> bool {
+        let screen = &self.resources[0];
+        screen.current == 2 && screen.permanent == 1 && !self.receiver_screen_requested &&
+            matches!(screen.borrows.as_slice(), [Borrow { id: BorrowId::Anonymous, unborrow: NEVER }])
+    }
+
+    pub(crate) fn configure_initial_screen_return(&mut self, info: &Value, profile: &str, desktop: bool, skip_handoff: bool) {
+        if profile != "bmw_id85" || desktop || skip_handoff || !self.sole_anonymous_screen_hold() { return; }
+        let Some(entries) = info.get("modes").and_then(|m| m.get("resources")).and_then(Value::as_array) else { return; };
+        let mut screen = entries.iter().filter(|v| resource_id(v) == Some(0));
+        let Some(entry) = screen.next() else { return; };
+        if screen.next().is_none() && integer(entry, "transferType") == Some(3) &&
+            priority(entry) == Some(USER_INITIATED) && entry.get("borrowID").and_then(Value::as_str) == Some("") {
+            self.initial_screen_return = Some(InitialScreenReturn::Anonymous);
+            crate::emit_log("MODES: BMW /info main screen borrowID=empty unborrow=1000");
+        }
+    }
+
+    // Only a main-display request from the receiver can complete this pair.
+    pub(crate) fn receiver_request_ui_at(&mut self, received: std::time::Instant) {
+        if let Some(InitialScreenReturn::AwaitingUi(at)) = self.initial_screen_return {
+            // Control and event readers can queue behind the same modes lock.
+            // An older UI request must neither consume the release nor grant the screen.
+            let Some(delta) = received.checked_duration_since(at) else { return; };
+            self.initial_screen_return = None;
+            let window = std::time::Duration::from_secs(1);
+            if delta <= window && at.elapsed() <= window && self.sole_anonymous_screen_hold() {
+                let before = self.resources[0].clone();
+                self.resources[0].borrows.clear();
+                self.resources[0].current = self.resources[0].permanent;
+                self.receiver_screen_requested = true;
+                self.track_screen_change(&before);
+                crate::emit_log("MODES: BMW /info borrowID=empty matched by unborrow + main requestUI remaining=0");
+            }
+        }
+        self.request_ui();
+    }
+
     pub(crate) fn set_receiver_profile(&mut self, profile: &str) {
         self.lincoln = profile == "lincoln_generic";
     }
@@ -762,16 +809,21 @@ impl Modes {
         self.apps[1] = entity;
         self.phone_epoch = self.phone_epoch.wrapping_add(1);
     }
+    #[cfg(test)]
     pub fn change(&mut self, params: &Value) -> bool {
-        match self.checked_change(params) {
+        self.change_at(params, std::time::Instant::now())
+    }
+    fn change_at(&mut self, params: &Value, received: std::time::Instant) -> bool {
+        match self.checked_change(params, received) {
             Ok(()) => true,
             Err(reason) => {
+                self.initial_screen_return = None;
                 crate::emit_log(&format!("MODES: changeModes rejected reason={reason}"));
                 false
             }
         }
     }
-    fn checked_change(&mut self, params: &Value) -> Result<(), &'static str> {
+    fn checked_change(&mut self, params: &Value, received: std::time::Instant) -> Result<(), &'static str> {
         let mut next = self.clone();
         let mut audio_request = false;
         let mut resource_request = false;
@@ -788,6 +840,22 @@ impl Modes {
                         id + 1, integer(v, "transferType"), before.current, before.permanent,
                         before.take, before.borrow, before.unborrow_constraint()));
                     return Err(reason);
+                }
+                let transfer = integer(v, "transferType");
+                // Only a main-screen transaction consumes the pending return. Audio and
+                // app updates preserve its original deadline and cannot arm a second one.
+                if id == 0 && matches!(next.initial_screen_return.take(), Some(InitialScreenReturn::Anonymous)) && values.len() == 1 &&
+                    transfer == Some(4) && next.resources[0] == before && next.sole_anonymous_screen_hold() &&
+                    matches!(BorrowId::parse(v), Some(BorrowId::Text(_) | BorrowId::Number(_))) &&
+                    ["borrowID", "resourceID", "transferType"].iter().all(|key|
+                        v.as_dict().is_some_and(|fields| fields.iter().filter(|(k, _)| k.as_str() == Some(*key)).count() == 1)) {
+                    next.initial_screen_return = Some(InitialScreenReturn::AwaitingUi(received));
+                }
+                if matches!(transfer, Some(3 | 4)) {
+                    let matched = BorrowId::parse(v).is_some_and(|key| before.borrows.iter().any(|b| b.id == key));
+                    let pending = id == 0 && matches!(next.initial_screen_return, Some(InitialScreenReturn::AwaitingUi(_)));
+                    crate::emit_log(&format!("MODES: resource={} borrowID_match={matched} pending_main_ui={pending} proposed_remaining={}",
+                        id + 1, next.resources[id].borrows.len()));
                 }
                 if next.resources[id] == before && (matches!(integer(v, "transferType"), Some(3 | 4))
                     || (id == 1 && integer(v, "transferType") == Some(2))) {
@@ -865,12 +933,24 @@ impl Modes {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn response(&mut self, command: &Value, receiver_audio_generation: &std::sync::atomic::AtomicU64) -> Option<ModeReply> {
+        self.response_at(command, receiver_audio_generation, std::time::Instant::now())
+    }
+    pub(crate) fn response_at(&mut self, command: &Value, receiver_audio_generation: &std::sync::atomic::AtomicU64,
+                              received: std::time::Instant) -> Option<ModeReply> {
         if command.get("type").and_then(Value::as_str) != Some("changeModes") { return None; }
         let resources = command.get("params").and_then(|p| p.get("resources")).and_then(Value::as_array);
         if let Some(resources) = resources {
             for r in resources.iter().take(8) {
-                crate::emit_log(&format!("MODES: request id={:?} transfer={:?} priority={:?} take={:?} borrow={:?} unborrow={:?}",
+                let borrow_id = match r.get("borrowID") {
+                    None => "absent".to_owned(),
+                    Some(Value::String(s)) if s.is_empty() => "empty".to_owned(),
+                    Some(Value::String(s)) => format!("text({}B)", s.len()),
+                    Some(Value::Int(n)) => format!("number({n})"),
+                    _ => "invalid".to_owned(),
+                };
+                crate::emit_log(&format!("MODES: request id={:?} transfer={:?} priority={:?} take={:?} borrow={:?} unborrow={:?} borrowID={borrow_id}",
                     integer(r,"resourceID"), integer(r,"transferType"), integer(r,"transferPriority"),
                     integer(r,"takeConstraint"), integer(r,"borrowConstraint"), integer(r,"unborrowConstraint")));
             }
@@ -888,7 +968,8 @@ impl Modes {
             screen.next().and_then(|r| integer(r, "transferType")) == Some(2) && screen.next().is_none()
         });
         let previous_transport = self.main_transport_generation();
-        let accepted = command.get("params").map(|p| self.change(p)).unwrap_or_else(|| {
+        let accepted = command.get("params").map(|p| self.change_at(p, received)).unwrap_or_else(|| {
+            self.initial_screen_return = None;
             crate::emit_log("MODES: changeModes rejected reason=missing-params");
             false
         });
@@ -961,13 +1042,15 @@ impl Modes {
         true
     }
 
-    /// ccNC boot is not a user request. Keep the usual ANYTIME priority and
-    /// leave a receiver Take/Borrow that arrived during RECORD untouched.
-    pub(crate) fn claim_ccnc_screen(&mut self) {
-        if self.screen_owned() || self.revision != 0 || self.receiver_screen_requested { return; }
+    /// #478: only the legacy ANYTIME claim can commit here. The RTSP writer
+    /// commits a manual priority-500 claim when the first byte is written.
+    pub(crate) fn claim_ccnc_screen(&mut self, manual: bool) -> Option<i64> {
+        if self.screen_owned() || self.revision != 0 || self.receiver_screen_requested { return None; }
+        if manual && !self.resources[0].borrows.is_empty() { return None; }
         let before = self.resources[0].clone();
-        self.resources[0].take_by(1, ANYTIME, ANYTIME, ANYTIME);
+        if !self.resources[0].take_by(1, ANYTIME, ANYTIME, ANYTIME) { return None; }
         self.track_screen_change(&before);
+        Some(ANYTIME)
     }
 
     /// Box 0x28cb8 -> 0x7d034 requests screen Take at priority 500 after session start.
@@ -1059,7 +1142,7 @@ mod tests {
     fn ccnc_startup_does_not_steal_a_reasserted_screen_take() {
         let mut m = Modes::ccnc_initial(&Value::dict(vec![]), true);
         assert!(m.change(&Value::dict(vec![("resources", Value::array(vec![resource(1,1)]))])));
-        m.claim_ccnc_screen();
+        assert_eq!(m.claim_ccnc_screen(true), None);
         assert!(!m.screen_owned());
         assert!(!m.audio_owned());
     }
@@ -1180,6 +1263,116 @@ mod tests {
         assert!(reply.audio_returned && reply.audio_requires_claim);
         assert!(m.change(&resources(vec![named(1, 3, Value::str("new")), named(1, 4, Value::str("nav"))])));
         assert!(!m.screen_owned());
+    }
+
+    fn mgu_initial(profile: &str, desktop: bool, skip_handoff: bool, name: &str) -> Modes {
+        let info = Value::dict(vec![("modes", resources(vec![held(1, Value::str(name))]))]);
+        let mut m = Modes::from_info(&info, true, true);
+        m.configure_initial_screen_return(&info, profile, desktop, skip_handoff);
+        m
+    }
+
+    #[test]
+    fn bmw_initial_return_requires_the_receiver_main_ui_and_only_one_grant() {
+        for id in [Value::str("return"), Value::int(7)] {
+            let mut m = mgu_initial("bmw_id85", false, false, "");
+            m.receiver_request_ui_at(std::time::Instant::now());
+            assert!(!m.screen_owned());
+            let cmd = Value::dict(vec![("type", Value::str("changeModes")),
+                ("params", resources(vec![named(1, 4, id)]))]);
+            m.response(&cmd, &Default::default()).unwrap();
+            m.request_ui(); // local recovery cannot impersonate a receiver command
+            assert!(!m.screen_owned());
+            m.receiver_request_ui_at(std::time::Instant::now());
+            assert!(m.screen_owned() && m.audio_owned());
+            assert_eq!(m.main_transport_generation(), 1);
+            m.receiver_request_ui_at(std::time::Instant::now());
+            assert_eq!(m.main_transport_generation(), 1);
+        }
+    }
+
+    #[test]
+    fn bmw_audio_and_navigation_do_not_consume_or_extend_screen_return() {
+        use std::time::{Duration, Instant};
+        for delay in [900, 1001] {
+            let mut m = mgu_initial("bmw_id85", false, false, "");
+            let at = Instant::now();
+            assert!(m.change_at(&resources(vec![named(1, 4, Value::str("return"))]), at));
+            let update = at + Duration::from_millis(800);
+            assert!(m.change_at(&resources(vec![resource(2, 1)]), update));
+            assert!(m.change_at(&Value::dict(vec![("appStates", Value::array(vec![Value::dict(vec![
+                ("appStateID", Value::int(3)), ("state", Value::bool(true)),
+            ])]))]), update));
+            assert!(!m.screen_owned());
+            m.receiver_request_ui_at(at + Duration::from_millis(delay));
+            assert_eq!(m.screen_owned(), delay <= 1000);
+            assert!(!m.audio_owned());
+        }
+    }
+
+    #[test]
+    fn bmw_return_window_uses_receive_order_and_parking_wins_at_deadline() {
+        use std::time::{Duration, Instant};
+        let cmd = |entry| Value::dict(vec![("type", Value::str("changeModes")), ("params", resources(vec![entry]))]);
+        for (parking, delay, expected) in [(None, 1000, true), (None, 1001, false),
+            (Some("camera"), 1000, false), (Some(""), 999, false)] {
+            let mut m = mgu_initial("bmw_id85", false, false, "");
+            let at = Instant::now();
+            let ui = at + Duration::from_millis(delay);
+            let audio = Default::default();
+            m.response_at(&cmd(named(1, 4, Value::str("return"))), &audio, at).unwrap();
+            m.receiver_request_ui_at(at - Duration::from_millis(1));
+            assert!(!m.screen_owned());
+            if let Some(name) = parking {
+                m.response_at(&cmd(held(1, Value::str(name))), &audio, ui).unwrap();
+            }
+            m.receiver_request_ui_at(ui);
+            m.receiver_request_ui_at(ui);
+            assert_eq!(m.screen_owned(), expected);
+            assert_eq!(m.main_transport_generation(), u64::from(expected));
+            assert_eq!(m.resources[0].borrows.len(), if parking.is_some() { 2 } else { usize::from(!expected) });
+        }
+    }
+
+    #[test]
+    fn bmw_initial_return_never_unlocks_other_profiles_or_named_holds() {
+        for (profile, desktop, skip, name) in [
+            ("bmw_id9", false, false, ""), ("bmw_id6", false, false, ""), ("generic", false, false, ""),
+            ("bmw_id85", true, false, ""), ("bmw_id85", false, true, ""), ("bmw_id85", false, false, "park"),
+        ] {
+            let mut m = mgu_initial(profile, desktop, skip, name);
+            assert!(m.change(&resources(vec![named(1, 4, Value::str("other"))])));
+            m.receiver_request_ui_at(std::time::Instant::now());
+            assert!(!m.screen_owned());
+        }
+    }
+
+    #[test]
+    fn bmw_stale_or_invalid_return_and_intervening_parking_do_not_grant_screen() {
+        for case in 0..5 {
+            let mut m = mgu_initial("bmw_id85", false, false, "");
+            let release = resources(vec![named(1, 4, Value::str("other"))]);
+            if case == 0 { assert!(!m.change(&resources(vec![named(1, 4, Value::bool(false))]))); }
+            else { assert!(m.change(&release)); }
+            match case {
+                1 => m.initial_screen_return = Some(InitialScreenReturn::AwaitingUi(
+                    std::time::Instant::now() - std::time::Duration::from_secs(2))),
+                2 | 3 => {
+                    let name = if case == 2 { "camera" } else { "" };
+                    assert!(m.change(&resources(vec![held(1, Value::str(name))])));
+                    m.receiver_request_ui_at(std::time::Instant::now());
+                    assert!(!m.screen_owned());
+                    assert!(m.change(&resources(vec![named(1, 4, Value::str(name))])));
+                    assert!(m.change(&release));
+                }
+                4 => assert!(!m.change(&resources(vec![held(1, Value::str("park")), resource(9, 4)]))),
+                _ => {}
+            }
+            m.receiver_request_ui_at(std::time::Instant::now());
+            assert!(!m.screen_owned());
+            assert!(m.change(&change(1, 4)));
+            assert!(m.screen_owned());
+        }
     }
 
     #[test]
@@ -1733,9 +1926,9 @@ mod speech_resource_tests {
             take(ANYTIME).get("resources").unwrap().as_array().unwrap()[0].clone(),
             Value::dict(vec![("resourceID", Value::int(2)), ("transferType", Value::int(99))]),
         ]))]);
-        assert_eq!(m.checked_change(&request), Err("transfer-type"));
+        assert_eq!(m.checked_change(&request, std::time::Instant::now()), Err("transfer-type"));
         assert_eq!(m.resources, before);
-        assert_eq!(m.checked_change(&receiver_speech(9)), Err("speech-mode"));
+        assert_eq!(m.checked_change(&receiver_speech(9), std::time::Instant::now()), Err("speech-mode"));
     }
 
     #[test] fn receiver_speech_update_prevents_old_end_from_clearing_its_app() {

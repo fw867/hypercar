@@ -319,6 +319,7 @@ class RemoteProfilesTest {
         assertEquals(10764, remote.getValue(HeadUnitProfiles.HONDA_HFT1_ID).minVersionCode)
         assertEquals(10802, remote.getValue(HeadUnitProfiles.HYUNDAI_CCNC_ID).minVersionCode)
         assertEquals(10773, remote.getValue(HeadUnitProfiles.GM_CADILLAC_ID).minVersionCode)
+        assertEquals(10815, remote.getValue(HeadUnitProfiles.CHERY_H3_ID).minVersionCode)
         assertEquals(10789, remote.getValue(HeadUnitProfiles.LANTONDA_T113_ID).minVersionCode)
         assertEquals(10788, remote.getValue("citroen_visteon").minVersionCode)
         assertEquals(10788, remote.getValue("wireless_carplay_box").minVersionCode)
