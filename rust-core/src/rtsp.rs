@@ -333,9 +333,77 @@ struct SessionEnd {
     modes: std::sync::OnceLock<Arc<Mutex<crate::modes::Modes>>>,
     bmw_audio_diagnostics: std::sync::OnceLock<BmwAudioDiagnostics>,
     ccnc_keep_alive: std::sync::OnceLock<Mutex<CcncKeepAlive>>,
+    carwith_startup: std::sync::OnceLock<Arc<CarWithStartup>>,
     uri: Arc<std::sync::OnceLock<crate::rtsp_uri::SessionUri>>,
     session_header: Arc<SessionHeader>,
     status: watch::Sender<SessionEndStatus>,
+}
+
+pub(crate) struct CarWithStartup {
+    attempt: u64,
+    screen: Mutex<CarWithScreen>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct CarWithScreen {
+    round: u64,
+    dial: Option<tokio::time::Instant>,
+    ready: Option<tokio::time::Instant>,
+    connection: Option<u64>,
+    opened: Option<tokio::time::Instant>,
+    config: Option<tokio::time::Instant>,
+    idr: Option<tokio::time::Instant>,
+}
+
+impl CarWithStartup {
+    pub(crate) fn dial(&self, round: u64, at: tokio::time::Instant) {
+        let mut s = self.screen.lock();
+        if round <= s.round { return; }
+        s.round = round;
+        s.dial = Some(at);
+        s.ready = None;
+        s.config = None;
+        s.idr = None;
+    }
+
+    pub(crate) fn channels_ready(&self, round: u64, at: tokio::time::Instant) {
+        let mut s = self.screen.lock();
+        if s.round == round { s.ready.get_or_insert(at); }
+    }
+
+    pub(crate) fn installed(&self, connection: u64, opened: tokio::time::Instant) {
+        let mut s = self.screen.lock();
+        s.connection = Some(connection);
+        s.opened = Some(opened);
+        s.config = None;
+        s.idr = None;
+    }
+
+    pub(crate) fn written(&self, connection: u64, idr: bool, at: tokio::time::Instant) {
+        let mut screen = self.screen.lock();
+        // Round zero is an already-running source attached to a new RTSP session.
+        if screen.connection == Some(connection) &&
+            (screen.round == 0 || screen.ready.is_some_and(|ready| at >= ready)) {
+            let slot = if idr { &mut screen.idr } else { &mut screen.config };
+            slot.get_or_insert(at);
+        }
+    }
+
+    fn snapshot(&self) -> CarWithScreen { *self.screen.lock() }
+}
+
+impl CarWithScreen {
+    fn summary(&self, end: tokio::time::Instant) -> String {
+        let (dial, ready) = (self.dial, self.ready);
+        let ms = |a: Option<tokio::time::Instant>, b: Option<tokio::time::Instant>| {
+            b.filter(|t| *t <= end).and_then(|t| t.checked_duration_since(a?))
+                .map_or_else(|| "none".to_owned(), |d| d.as_millis().to_string())
+        };
+        format!("round={} streamConnectionID={:?} dial_to_channels_ms={} dial_to_end_ms={} channels_to_end_ms={} screen_open_to_end_ms={} screen_to_config_ms={} screen_to_idr_ms={} idr_to_end_ms={}",
+            self.round, self.connection, ms(dial, ready), ms(dial, Some(end)),
+            ms(ready, Some(end)), ms(self.opened, Some(end)), ms(self.opened, self.config),
+            ms(self.opened, self.idr), ms(self.idr, Some(end)))
+    }
 }
 
 // Shared by the control and event readers of one RTSP session. Only an
@@ -959,6 +1027,18 @@ impl RtspChannel {
 
     pub(crate) fn enable_ccnc_keep_alive_diagnostics(&self) {
         self.session_end.ccnc_keep_alive.get_or_init(Default::default);
+    }
+
+    pub(crate) fn enable_carwith_startup(&self, source: Arc<crate::carlife::DiagnosticPhase>) {
+        let trace = Arc::new(CarWithStartup { attempt: source.source_attempt, screen: Default::default() });
+        let mut slot = source.startup.lock();
+        if self.session_end.carwith_startup.set(trace.clone()).is_ok() {
+            *slot = Arc::downgrade(&trace);
+        }
+    }
+
+    pub(crate) fn carwith_startup(&self) -> Option<Arc<CarWithStartup>> {
+        self.session_end.carwith_startup.get().cloned()
     }
 
     pub(crate) fn main_screen_installed(&self, connection: u64, opened: tokio::time::Instant) {
@@ -2275,8 +2355,17 @@ async fn read_messages<'a>(
             }
             result = read.read(&mut chunk) => result,
         };
+        let disconnect_snapshot = || session_end.carwith_startup.get().map(|trace|
+            (trace.attempt, trace.snapshot(), tokio::time::Instant::now()));
+        let log_disconnect = |stage: &str, snapshot: Option<(u64, CarWithScreen, tokio::time::Instant)>| {
+            if let Some((attempt, screen, at)) = snapshot {
+                let channel = if event_trace.is_some() { "event" } else { "control" };
+                crate::emit_log(&format!("CARWITH-START: stage={stage} RTSP#{trace_id} channel={channel} attempt={attempt} {}", screen.summary(at)));
+            }
+        };
         let n = match read_result {
             Ok(0) => {
+                let end = disconnect_snapshot();
                 let screen = session_end.ccnc_keep_alive.get().map(|trace| {
                     let state = trace.lock();
                     (*state, tokio::time::Instant::now())
@@ -2290,6 +2379,7 @@ async fn read_messages<'a>(
                     control_read_end(trace_id, "peer_eof");
                 }
                 crate::emit_log(&format!("RTSP#{trace_id}: 对端 EOF，未完成事务={}，残留密文={}B 明文={}B", pending.lock().len(), raw.len(), plain.len()));
+                log_disconnect("peer_eof", end);
                 if let Some((trace, at)) = screen {
                     let channel = if event_trace.is_some() { "event" } else { "control" };
                     crate::emit_log(&format!("HYUNDAI-CCNC: RTSP#{trace_id} peer_eof channel={channel} type=110 {}", trace.eof_summary(at)));
@@ -2298,9 +2388,11 @@ async fn read_messages<'a>(
             }
             Ok(n) => n,
             Err(error) => {
+                let end = disconnect_snapshot();
                 let reason = io_close_reason("read_error", &error);
                 if let Some(trace) = &event_trace { trace.close(&reason); }
                 else { control_read_end(trace_id, &reason); }
+                log_disconnect("read_error", end);
                 crate::emit_log(&format!("RTSP#{trace_id}: 读取失败：{error}，未完成事务={}", pending.lock().len()));
                 break;
             }
@@ -2707,6 +2799,10 @@ fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::
     let kind = command.get("type").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or(bad)?;
     let field = |name: &str| command.get(name).or_else(|| command.get("params").and_then(|p| p.get(name)));
     let valid = match kind {
+        "changeMapZoomLevel" => {
+            instrument.ok_or((501, "Not Implemented"))?.zoom(&command, message.received_at)?;
+            return Ok(None);
+        }
         "updateViewArea" => {
             if crate::receiver_ui::display_target(&command).is_err() { return Err(bad); }
             if let Some(valid) = command.get("params").and_then(|p| instrument?.update_area(p, message.received_at)) {
@@ -3936,6 +4032,48 @@ mod cancellation_tests {
             if ingress == "control" { assert!(line.contains("business_status=None reply_main_entity=None")); }
             else { assert!(line.contains("business_status=Some(0) reply_main_entity=Some(2)")); }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carwith_startup_trace_keeps_first_writes_and_rejects_retired_screen() {
+        use tokio::time::{advance, Instant, Duration};
+        let (control, _car) = pair().await;
+        let source = Arc::new(crate::carlife::DiagnosticPhase::default());
+        control.enable_carwith_startup(source.clone());
+        assert!(control.session_end.ccnc_keep_alive.get().is_none());
+        let trace = control.session_end.carwith_startup.get().unwrap();
+        trace.dial(1, Instant::now());
+        trace.installed(1, Instant::now());
+        advance(Duration::from_secs(1)).await;
+        trace.channels_ready(1, Instant::now());
+        advance(Duration::from_millis(89)).await;
+        let early = trace.snapshot().summary(Instant::now());
+        assert!(early.contains("channels_to_end_ms=89 "));
+        assert!(early.contains("screen_to_config_ms=none screen_to_idr_ms=none"));
+        trace.written(1, false, Instant::now());
+        advance(Duration::from_millis(10)).await;
+        trace.written(1, true, Instant::now());
+        advance(Duration::from_millis(40)).await;
+        trace.written(1, false, Instant::now());
+        let eof = trace.snapshot();
+        assert!(eof.summary(Instant::now()).contains("screen_to_config_ms=1089 screen_to_idr_ms=1099 idr_to_end_ms=40"));
+        trace.dial(2, Instant::now());
+        trace.channels_ready(1, Instant::now());
+        trace.written(1, true, Instant::now());
+        assert!(trace.snapshot().ready.is_none() && trace.snapshot().idr.is_none());
+        trace.channels_ready(2, Instant::now());
+        trace.installed(2, Instant::now());
+        trace.written(1, true, Instant::now());
+        assert!(trace.snapshot().summary(Instant::now()).contains("screen_to_config_ms=none screen_to_idr_ms=none"));
+        let (next, _peer) = pair().await;
+        next.enable_carwith_startup(source.clone());
+        let fresh = source.startup.lock().upgrade().unwrap();
+        assert!(Arc::ptr_eq(&fresh, &next.carwith_startup().unwrap()));
+        fresh.installed(2, Instant::now());
+        trace.written(2, true, Instant::now());
+        assert!(fresh.snapshot().dial.is_none() && fresh.snapshot().idr.is_none());
+        assert_eq!(eof.connection, Some(1));
+        assert_eq!(eof.round, 1);
     }
 
     #[tokio::test(start_paused = true)]

@@ -16,6 +16,45 @@ import org.junit.Test
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class AirplayEndpointConnectorTest {
+    @Test fun mhi2qPortlessInvitePreservesFallbackAndOpenSocket() = runTest {
+        val routes = listOf(5000, 7000).map { AirplayTarget(v4, it) }
+        val hints = AirplayEndpointHints(5000)
+        val opened = mutableListOf<Int>()
+        var clock = 0L
+        val connector = AirplayEndpointConnector(current = { true }, now = { clock },
+            open = { opened += it.port; it.port.takeIf { port -> port == 7000 } },
+            close = { fail("closed the fallback socket") }, invalidate = {},
+            updates = { connected ->
+                listOfNotNull(hints.invitation(Any(), v4, connected, connected ?: routes.first()))
+            }, discover = { emptyList() }, pause = { clock += 400 })
+        assertEquals(7000, connector.connect(routes, 8000, oncePerRoute = true)?.socket)
+        assertEquals(listOf(5000, 7000), opened)
+    }
+
+    @Test fun mhi2qDeduplicatesDiscoveryButAcceptsPortChangesAndReconnects() = runTest {
+        val ports = mutableListOf<Int>()
+        var clock = 0L
+        val connector = AirplayEndpointConnector<Int>(current = { true }, now = { clock },
+            open = { ports += it.port; null }, close = {}, invalidate = {},
+            updates = { emptyList() }, discover = {
+                listOf(5000,7000,7123).map { AirplayTarget(v4, it, 212) }
+            }, pause = { clock += 400 }, networkHandle = 212)
+        repeat(2) {
+            assertNull(connector.connect(listOf(5000,7000).map { AirplayTarget(v4, it) }, 1600, oncePerRoute = true))
+        }
+        assertEquals(listOf(5000,7000,7123,5000,7000,7123), ports)
+    }
+
+    @Test fun otherProfilesStillRetryWhileReceiverStarts() = runTest {
+        var clock = 0L
+        var opens = 0
+        val connector = AirplayEndpointConnector(current = { true }, now = { clock },
+            open = { if (++opens == 2) 7 else null }, close = {}, invalidate = {},
+            updates = { emptyList() }, discover = { emptyList() }, pause = { clock += 400 })
+        assertEquals(7, connector.connect(listOf(AirplayTarget(v4, 7000)), 1600)?.socket)
+        assertEquals(2, opens)
+    }
+
     private val v4 = "10.173.189.1"
     private val v6 = "fd30:e08e:c0e1:3103::1"
     private val service = AirplayServiceProbe.Endpoint(v4, 7000, "carplay._airplay._tcp.local", null,

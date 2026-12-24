@@ -749,6 +749,11 @@ async fn negotiate_connection(
         return Err("SETUP 未返回 eventPort".to_string());
     }
     if let Some(requested) = &p.carwith_display {
+        if !p.system_carlife_source {
+            if let Some(source) = crate::carwith_source::phase_for_display(requested) {
+                channel.enable_carwith_startup(source);
+            }
+        }
         let projection = p.pipeline.lock().viewport_projection;
         let (width, height) = if !current_info {
             (0, 0)

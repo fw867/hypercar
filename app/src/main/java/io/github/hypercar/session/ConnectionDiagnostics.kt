@@ -3,6 +3,10 @@ package io.github.hypercar.session
 import io.github.hypercar.iap2.RfcommStamp
 import io.github.hypercar.iap2.BluetoothStep
 
+internal enum class InstrumentEvent {
+    CarPlus, CarLife, Fallback, SessionTitle, LyricsEnabled, Lyric, WifiStart, WifiWritten, BtStart, BtWritten
+}
+
 /** Bounded evidence journal. Tokens reject late events; a missing milestone is never inferred as success. */
 class ConnectionDiagnostics(private val clockMillis: () -> Long) {
     internal data class AclWake(val peer: String, val observedAt: Long)
@@ -123,6 +127,9 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         var closeReason: String? = null, var tcp: String? = null, var reentry: Long? = null,
         var lastInbound: Long? = null,
     ) {
+        val instrument = IntArray(InstrumentEvent.entries.size)
+        fun instrumentSummary() = if (instrument.all { it == 0 }) "" else InstrumentEvent.entries.joinToString(
+            separator = " ", prefix = " instrument=[", postfix = "]") { "$it=" + instrument[it.ordinal] }
         val mediaRecent = ArrayDeque<MediaEvent>()
         val mediaKeyEvents = linkedMapOf<String, MediaEvent>()
         val firstLinkObservations = mutableMapOf<LinkObservation, MediaEvent>()
@@ -153,7 +160,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
             "event_rtsp=${rtsp ?: "unknown"} event_open_ms=${opened ?: "unknown"} event_close_ms=${closed ?: "unknown"} " +
             "event_close=[${closeReason ?: "unknown"}]"
 
-        fun summary() = clockAndEvent() +
+        fun summary() = clockAndEvent() + instrumentSummary() +
             " video_tcp=[${tcp ?: "unknown"}]" + reentrySummary() + linkTimeline() + mediaTimeline()
 
         fun reentrySummary() = " rfcomm_reentry_ms=${reentry ?: "unknown"}"
@@ -284,6 +291,14 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         return true
     }
 
+    @Synchronized internal fun instrumentEvent(id: Long, engine: Long, event: InstrumentEvent): Boolean {
+        val t = history.lastOrNull()?.takeIf { it.id == id && it.ended == null }?.transport ?: return false
+        if (t.engine != engine) return false
+        val count = ++t.instrument[event.ordinal]
+        // Store the first occurrence promptly. The final session save includes subsequent updates.
+        return count == 1 || count % 60 == 0
+    }
+
     @Synchronized internal fun mediaEvent(id: Long, engine: Long, line: String): Boolean {
         val t = history.find { it.id == id }?.transport?.takeIf { it.engine == engine } ?: return false
         val parts = line.removePrefix("MEDIA-TIMELINE: ").split(' ', limit = 3)
@@ -337,11 +352,13 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
     @Synchronized internal fun mediaSummaries(): Map<String, String> = buildMap {
         for (attempt in history) {
             if (attempt.id <= clearedThrough) continue
-            val transport = attempt.transport?.takeIf { it.hasMediaEvents() || it.firstLinkObservations.isNotEmpty() } ?: continue
+            val transport = attempt.transport?.takeIf {
+                it.hasMediaEvents() || it.firstLinkObservations.isNotEmpty() || it.instrument.any { count -> count > 0 }
+            } ?: continue
             val key = "$mediaProcess/${attempt.id}/${transport.engine}"
             put(key, "ATTEMPT#${attempt.id} process=$mediaProcess engine=${transport.engine} profile=${attempt.profile} " +
                 "outcome=${attempt.outcome} ${transport.clockAndEvent()}${transport.reentrySummary()}" +
-                "${transport.linkTimeline()}${transport.mediaTimeline()} reason=${attempt.reason}")
+                "${transport.instrumentSummary()}${transport.linkTimeline()}${transport.mediaTimeline()} reason=${attempt.reason}")
         }
     }
 

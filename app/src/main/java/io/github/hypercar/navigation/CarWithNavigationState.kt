@@ -16,6 +16,10 @@ internal class CarWithNavigationState {
     private var sourceAt = 0L
     private var routeStartedAt = 0L
     private val trip = CarWithHudTrip()
+    // Cluster polling must neither seed nor erase the HUD-only distance match.
+    private val systemTrip = CarWithHudTrip(systemHud = true)
+    private var lastHudResult = ""
+    private var nextHudDiagnostic = 0L
     // Explicit route boundaries retire the Link path even before the first HUD poll.
     private var joinedLinkEpoch: Long? = null
     private var joinedCarRoute: Long? = null
@@ -63,6 +67,7 @@ internal class CarWithNavigationState {
                     routeGeneration = NavigationRouteGenerations.next()
                     routeStartedAt = now
                     trip.clear()
+                    systemTrip.clear()
                 }
                 if (guidanceMissing) transition(Transition.RESUMED)
                 guidanceMissing = false
@@ -101,12 +106,19 @@ internal class CarWithNavigationState {
         guidanceMissing = false
         replaySampledAt = null
         trip.clear()
+        systemTrip.clear()
+        lastHudResult = ""
+        nextHudDiagnostic = 0L
         store.clear()
     }
     private fun replayCurrent(now: Long) = replaySampledAt?.let { it in (now - REPLAY_MAX_AGE_MS)..now } != false
     @Synchronized fun ownedRouteGeneration(now: Long): Long? = routeGeneration.takeIf { replayCurrent(now) }
 
-    @Synchronized fun carPlusSnapshot(now: Long, link: CarPlusLinkTrip?, allowRouteContinuity: Boolean): NavigationCue? {
+    @Synchronized fun carPlusSnapshot(now: Long, link: CarPlusLinkTrip?, allowRouteContinuity: Boolean): NavigationCue? =
+        linkedSnapshot(now, link, allowRouteContinuity, trip)
+
+    private fun linkedSnapshot(now: Long, link: CarPlusLinkTrip?, allowRouteContinuity: Boolean,
+        matcher: CarWithHudTrip): NavigationCue? {
         val cue = if (replayCurrent(now)) store.snapshot(now) else null
         // A caller can have captured a Link snapshot just before a path/binding switch.
         // Ignore it without revoking the new junction's continuity.
@@ -133,7 +145,7 @@ internal class CarWithNavigationState {
             !continuing && crossing == null && !rerouted && (link.startedAt <= lastCarStopAt || sameLink) ||
             afterSourceReset && link.guidanceAt <= routeStartedAt ||
             !sameLink && joinedCarRoute == routeGeneration && sourceAt < link.startedAt) {
-            trip.clear()
+            matcher.clear()
             return cue
         }
         val laneFloor = if (!afterSourceReset && routeStartedAt - link.startedAt in 0..CAR_PLUS_EARLY_MS)
@@ -141,20 +153,42 @@ internal class CarWithNavigationState {
         val turn = link.cue.copy(routeGeneration = link.epoch,
             lanes = link.cue.lanes.takeIf { link.lanesAt != null && link.lanesAt >= laneFloor }.orEmpty())
         val matchStart = crossing?.let { minOf(routeStartedAt, it) } ?: routeStartedAt
-        val joined = trip.enrich(cue, sourceAt, matchStart, turn, link.guidanceAt, now, link.startedAt,
+        val joined = matcher.enrich(cue, sourceAt, matchStart, turn, link.guidanceAt, now, link.startedAt,
             allowRouteContinuity, canMatchJunction = link.sameRoadJunctionChangedAt?.let { sourceAt > it } != false,
-            carPlus = true)
+            carPlus = matcher === trip)
         if (joined.remainingDistanceMeters != null) {
             if (crossing != null) {
                 consumedCrossing = crossing
-                routeStartedAt = matchStart
+                if (matcher === trip) routeStartedAt = matchStart
             }
             restartEpoch = null
-            joinedAt = trip.confirmedAt
+            joinedAt = matcher.confirmedAt
             joinedLinkEpoch = link.epoch
             joinedCarRoute = routeGeneration
         }
         return joined
+    }
+
+    @Synchronized fun systemHudSnapshot(now: Long, link: CarPlusLinkTrip?,
+        log: ((String) -> Unit)? = null): NavigationCue? {
+        val cue = linkedSnapshot(now, link, true, systemTrip) ?: return null
+        val outcome = when {
+            link == null -> "no_link"
+            replaySampledAt != null -> "replay"
+            link.epoch < latestLinkEpoch || link.guidanceAt < latestLinkAt -> "late_link"
+            link.sameRoadJunctionChangedAt?.let { sourceAt <= it } == true -> "wait_new_turn"
+            systemTrip.result == "unmatched" -> "route_boundary"
+            else -> systemTrip.result
+        }
+        if (log != null && now >= nextHudDiagnostic && (lastHudResult != outcome || now >= nextHudDiagnostic + 9000)) {
+            lastHudResult = outcome
+            nextHudDiagnostic = now + 1000
+            val gap = cue.distanceMeters?.let { a -> link?.cue?.distanceMeters?.let { b -> kotlin.math.abs(a - b) } }
+            log("HUD-TRIP: system_carlife match=$outcome delta_m=$gap source_age_ms=${now - sourceAt} " +
+                "link_age_ms=${link?.let { now - it.guidanceAt }} route=$routeGeneration epoch=${link?.epoch} " +
+                "same_turn=${cue.maneuver == link?.cue?.maneuver} same_road=${cue.nextRoad == link?.cue?.nextRoad}")
+        }
+        return cue
     }
 
     @Synchronized fun snapshot(now: Long, link: ClusterRouteObservation? = null,

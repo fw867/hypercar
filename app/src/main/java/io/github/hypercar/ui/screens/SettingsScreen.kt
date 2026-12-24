@@ -103,6 +103,7 @@ import io.github.hypercar.settings.PairedReceiver
 import io.github.hypercar.settings.PhoneMacSource
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
+import io.github.hypercar.settings.InstrumentMusicMode
 import io.github.hypercar.settings.FillAction
 import io.github.hypercar.settings.HardwareVideoSupport
 import io.github.hypercar.settings.VideoHardwareCapabilities
@@ -1502,6 +1503,22 @@ private fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpen
                     style = MaterialTheme.typography.titleLarge)
             }
         }
+        if (target == ProjectionTarget.CarPlay && selection.profile?.id == HeadUnitProfiles.AUDI_MHI2Q_ID) {
+            val fps = SettingsStore.mhi2qClusterFps
+            Text(stringResource(R.string.profile_audi_mhi2q_rate), style = MaterialTheme.typography.bodyMedium)
+            AdaptiveChoiceGroup(
+                options = listOf(15 to "15 FPS", 30 to "30 FPS"),
+                selected = fps, enabled = { !connected },
+                onSelect = {
+                    if (it != fps && !HyperCarRepo.hasCurrentSession) {
+                        SettingsStore.mhi2qClusterFps = it
+                        SettingsRevision.bump()
+                    }
+                },
+            )
+            Text(stringResource(R.string.profile_audi_mhi2q_rate_hint),
+                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+        }
         if (target == ProjectionTarget.CarPlay && selection.profile?.id == HeadUnitProfiles.AUDI_HCP3_ID) {
             val trial = SettingsStore.hcp3Trial
             AdaptiveChoiceGroup(
@@ -1794,10 +1811,32 @@ private fun InstrumentMapSwitch(source: String, connected: Boolean, shizukuState
 }
 
 @Composable
+private fun InstrumentMusicOptions(connected: Boolean) {
+    val saved = remember(SettingsRevision.value) { SettingsStore.instrumentMusicMode }
+    Text(stringResource(R.string.phone_instrument_music), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+    AdaptiveChoiceGroup(
+        options = listOf(
+            InstrumentMusicMode.Standard to stringResource(R.string.phone_instrument_standard),
+            InstrumentMusicMode.Lyrics to stringResource(R.string.phone_instrument_lyrics),
+            InstrumentMusicMode.Mixed to stringResource(R.string.phone_instrument_mixed),
+        ),
+        selected = saved, enabled = { !connected },
+        onSelect = {
+            if (it != saved && !HyperCarRepo.hasCurrentSession && SettingsStore.projectionTarget == ProjectionTarget.CarPlay) {
+                SettingsStore.instrumentMusicMode = it
+                SettingsRevision.bump()
+            }
+        },
+    )
+    Text(stringResource(R.string.phone_instrument_music_hint), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+}
+
+@Composable
 private fun ProjectionControlSwitches(source: String, connected: Boolean, shizukuReady: Boolean,
                             provider: CarWithSourceProvider? = null) {
     val scope = rememberCoroutineScope()
     val connectedNow by androidx.compose.runtime.rememberUpdatedState(connected)
+    if (SettingsStore.projectionTarget == ProjectionTarget.CarPlay) InstrumentMusicOptions(connected)
     val self = source == "car_ui"
     if (self) {
         val saved = remember(SettingsRevision.value) { SettingsStore.shortVideoKeys }

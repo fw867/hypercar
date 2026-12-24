@@ -115,7 +115,7 @@ class Iap2NowPlayingTest {
         assertTrue(session.handle(seek))
         assertEquals(1, reads)
     }
-    private class WifiFiles : Iap2NowPlayingSession.QueuedOutput {
+    private class WifiFiles(val live: (() -> Iap2NowPlayingTrack)? = null) : Iap2NowPlayingSession.QueuedOutput {
         val setups = mutableListOf<Pair<ByteArray, (Long) -> Unit>>()
         val setupGuards = mutableListOf<() -> Boolean>()
         val setupMetadata = mutableListOf<ByteArray>()
@@ -162,7 +162,7 @@ class Iap2NowPlayingTest {
             return true
         }
 
-        override fun isCurrentTrack(track: Iap2NowPlayingTrack) = true
+        override fun isCurrentTrack(track: Iap2NowPlayingTrack) = live == null || live.invoke() == track
     }
 
     @Test fun wifiLateMetadataAndArtworkCallbacksCannotConsumeNewlyRequestedDefaults() {
@@ -201,6 +201,149 @@ class Iap2NowPlayingTest {
             session.poll(4, 2048, true, wifi)
             assertEquals(listOf(8), playback(wifi.metadata.last().body))
         }
+    }
+
+    @Test fun trackReplacementDuringCoverRejectsQueuedLineChunksAndLateCallbacks() {
+        var song = Iap2NowPlaying("same", "artist", status = 1, artwork = ByteArray(120), displayArtist = "old")
+        val wifi = WifiFiles { song.track() }
+        val session = subscribed { song }
+        session.poll(0, 32, true, wifi)
+        val old = wifi.setups.single().first[0]
+        wifi.setups.single().second(1)
+        session.fileResponse(byteArrayOf(old, 1), 2)
+        session.poll(3, 32, true, wifi)
+        wifi.dataWritten[0]!!(4)
+        song = song.copy(displayArtist = "next line")
+        session.poll(110, 32, true, wifi)
+        val line = wifi.metadata.single()
+        assertTrue(line.canStart())
+        assertTrue(wifi.dataGuards[1]())
+        song = song.copy(details = song.details.copy(trackRevision = 2), displayArtist = null,
+            artwork = byteArrayOf(42))
+        assertFalse(line.canStart())
+        assertFalse(wifi.dataGuards[1]())
+        line.discard()
+        session.poll(220, 32, true, wifi)
+        assertArrayEquals(byteArrayOf(old, 2), wifi.cancellations.single().first)
+        wifi.cancellations.single().second!!(221)
+        session.poll(222, 32, true, wifi)
+        val fresh = wifi.setups.last().first[0]
+        assertNotEquals(old, fresh)
+        wifi.setups.last().second(223)
+        wifi.dataWritten[1]!!(224)
+        wifi.dataDiscarded[2]()
+        wifi.dataDiscarded[3]()
+        for (command in listOf(1, 2, 3, 5, 6)) {
+            assertFalse(session.fileResponse(byteArrayOf(old, command.toByte()), 225))
+        }
+        session.fileResponse(byteArrayOf(fresh, 1), 226)
+        session.poll(227, 32, true, wifi)
+        assertTrue(wifi.dataGuards.last()())
+        assertArrayEquals(byteArrayOf(fresh, 0xc0.toByte(), 42), wifi.data.last())
+        assertEquals(2, wifi.setups.size)
+    }
+
+    @Test fun coverSurvivesPauseResumeAndSeekWhileQueuedOldClockIsDiscarded() {
+        var song = Iap2NowPlaying("song", status = 1, artwork = ByteArray(512), lyricOwner = 5)
+        val wifi = WifiFiles { song.track() }
+        val session = Iap2NowPlayingSession({ song }, displayCurrent = { it.lyricRevision == song.lyricRevision })
+        session.authenticated()
+        session.handle(frame(0x5000))
+        session.poll(0, 32, true, wifi)
+        val id = wifi.setups.single().first[0]
+        wifi.setups.single().second(1)
+        session.fileResponse(byteArrayOf(id, 1), 2)
+        session.poll(3, 32, true, wifi)
+        for ((index, status) in listOf(2, 1).withIndex()) {
+            song = song.copy(status = status, lyricRevision = song.lyricRevision + 1)
+            val now = 200L * (index + 1)
+            session.poll(now, 32, true, wifi)
+            val update = wifi.metadata.last()
+            assertNull(artId(update.body))
+            update.written(now + 1)
+        }
+        session.poll(1500, 32, true, wifi)
+        val clock = wifi.metadata.last()
+        assertTrue(clock.canStart())
+        song = song.copy(elapsedMs = 30000, lyricRevision = 3)
+        assertFalse(clock.canStart())
+        clock.discard()
+        session.poll(1600, 32, true, wifi)
+        assertArrayEquals(Iap2Csm.group(1, song.elapsedParameter()), wifi.metadata.last().body)
+        assertTrue(wifi.metadata.last().canStart())
+        assertTrue(wifi.dataGuards.all { it() })
+        assertEquals(1, wifi.setups.size)
+        assertTrue(wifi.cancellations.isEmpty())
+    }
+
+    @Test fun changingAndClearingLyricsDoesNotAdvertiseCoverAgain() {
+        val wifi = WifiFiles()
+        var song = Iap2NowPlaying("song", "artist", status = 1, artwork = byteArrayOf(1), displayArtist = "one")
+        val session = Iap2NowPlayingSession({ song })
+        session.authenticated()
+        session.handle(Iap2Csm.Frame(0x5000, Iap2Csm.group(0,
+            *intArrayOf(1, 12, 26).map { Iap2Csm.param(it, byteArrayOf()) }.toTypedArray())))
+        session.poll(1, 2048, true, wifi)
+        assertNotNull(artId(wifi.setupMetadata.single()))
+        wifi.setups.single().second(2)
+        for ((index, line) in listOf("two", null, "three").withIndex()) {
+            song = song.copy(displayArtist = line, status = if (line == null) 2 else 1)
+            val now = 200L * (index + 1)
+            session.poll(now, 2048, true, wifi)
+            val item = wifi.metadata[index]
+            assertTrue(item.canStart())
+            assertNull(artId(item.body))
+            item.written(now + 1)
+        }
+        assertEquals(1, wifi.setups.size)
+    }
+
+    @Test fun queuedLyricIsRecheckedBeforeMetadataAndArtworkWrites() {
+        for (cover in listOf(false, true)) {
+            val wifi = WifiFiles()
+            var valid = true
+            var writes = 0
+            val song = Iap2NowPlaying("song", "artist", status = 1, artwork = byteArrayOf(1), displayTitle = "line")
+            val session = Iap2NowPlayingSession({ song }, onWrittenUpdate = { writes++ }, displayCurrent = { valid })
+            session.authenticated()
+            val fields = if (cover) intArrayOf(1, 26) else intArrayOf(1)
+            session.handle(Iap2Csm.Frame(0x5000, Iap2Csm.group(0,
+                *fields.map { Iap2Csm.param(it, byteArrayOf()) }.toTypedArray())))
+            session.poll(1, 2048, true, wifi)
+            val guard = if (cover) wifi.setupGuards.single() else wifi.metadata.single().canStart
+            assertTrue(guard())
+            valid = false
+            assertFalse(guard())
+            if (cover) wifi.setupDiscarded.single()() else wifi.metadata.single().discard()
+            assertEquals(0, writes)
+            valid = true
+            session.poll(501, 2048, true, wifi)
+            if (cover) wifi.setups.last().second(502) else wifi.metadata.last().written(502)
+            assertEquals(1, writes)
+        }
+    }
+
+    @Test fun instrumentCountsWrittenUpdatesAndRespectsSubscribedFields() {
+        val wifi = WifiFiles()
+        var starts = 0
+        var writes = 0
+        var sample = Iap2NowPlaying("song", "artist", status = 1)
+        val session = Iap2NowPlayingSession({ sample }, onStart = { starts++ }, onWrittenUpdate = { writes++ })
+        session.authenticated()
+        session.poll(0, 2048, true, wifi)
+        assertTrue(wifi.metadata.isEmpty())
+        session.handle(Iap2Csm.Frame(0x5000, Iap2Csm.group(0, Iap2Csm.param(1, byteArrayOf()))))
+        assertEquals(1, starts)
+        session.poll(1, 2048, true, wifi)
+        assertEquals(0, writes)
+        wifi.metadata.single().written(2)
+        assertEquals(1, writes)
+        sample = sample.copy(displayTitle = "line", displayArtist = "song")
+        session.poll(500, 2048, true, wifi)
+        assertEquals(2, wifi.metadata.size)
+        assertArrayEquals(Iap2Csm.group(0, Iap2Csm.string(1, "line")), wifi.metadata.last().body)
+        wifi.metadata.last().written(501)
+        assertEquals(2, writes)
     }
 
     @Test fun wifiTextRetriesAdmissionAndQueuedTextCannotOutliveItsSubscription() {

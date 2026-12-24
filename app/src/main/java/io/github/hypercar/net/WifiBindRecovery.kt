@@ -9,7 +9,29 @@ import kotlinx.coroutines.delay
 /** Bind rejection alone never proves that a local-only request has expired. */
 internal object WifiBindRecovery {
     enum class State { READY, PENDING, GONE, REJECTED }
-    enum class Result { BOUND, KEEP, EXPIRED }
+    enum class Result { BOUND, KEEP, EXPIRED, REPEATED_REFUSAL }
+
+    const val VPN_HINT = "已连接车机热点，但多次绑定失败。当前默认网络为 VPN，可能影响连接。请尝试在 VPN 分应用设置中排除 HyperCar，或暂停 VPN 后重试。"
+
+    // Only the caller's default network matters. An installed or unrelated VPN is not evidence.
+    fun defaultVpn(cm: ConnectivityManager): Long? = try {
+        cm.activeNetwork?.takeIf {
+            cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }?.networkHandle
+    } catch (_: RuntimeException) { null }
+
+    // Once the default changes or cannot be verified, the old VPN is no longer
+    // a consistent explanation, even if its handle is visible again at the end.
+    class VpnEvidence(private val initial: Long?) {
+        private var stable = initial != null
+
+        fun observe(handle: Long?) {
+            if (handle != initial) stable = false
+        }
+
+        fun suspected(result: Result, finalState: State, after: Long?): Boolean =
+            stable && result == Result.REPEATED_REFUSAL && finalState == State.READY && initial == after
+    }
 
     suspend fun recover(
         failure: CarWifiFailure,
@@ -21,6 +43,7 @@ internal object WifiBindRecovery {
     ): Result {
         if (failure != CarWifiFailure.BIND_REFUSED && failure != CarWifiFailure.BIND_EXCEPTION)
             return Result.KEEP
+        var refusals = if (failure == CarWifiFailure.BIND_REFUSED) 1 else 0
         var previous = inspect()
         for (wait in listOf(100L, 200L)) {
             if (previous == State.REJECTED || !current() || deadline - now() <= wait) break
@@ -32,13 +55,14 @@ internal object WifiBindRecovery {
             if (state == State.READY) {
                 when (bind()) {
                     null -> return Result.BOUND
-                    CarWifiFailure.BIND_REFUSED, CarWifiFailure.BIND_EXCEPTION -> Unit
+                    CarWifiFailure.BIND_REFUSED -> refusals++
+                    CarWifiFailure.BIND_EXCEPTION -> Unit
                     else -> return Result.KEEP
                 }
             }
             previous = state
         }
-        return Result.KEEP
+        return if (refusals == 3 && current() && now() < deadline) Result.REPEATED_REFUSAL else Result.KEEP
     }
 
     // A redacted or transiently missing capability is common during DHCP and handoff.

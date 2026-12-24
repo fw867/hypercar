@@ -54,6 +54,12 @@ class LocalizedStatusTest {
         assertEquals(error, error.localizedStatus(resources("values-b+zh+Hans")))
     }
 
+    @Test fun vpnHintSurvivesSessionFailureInBothLanguages() {
+        val hint = io.github.hypercar.net.WifiBindRecovery.VPN_HINT
+        assertEquals(hint, hint.localizedStatus(resources("values-b+zh+Hans")))
+        assertTrue("会话异常: $hint".localizedStatus(resources("values")).contains("excluding HyperCar"))
+    }
+
     @Test fun verifiedHotspotBindingRefusalIsDistinctFromJoinFailureInBothLanguages() {
         val chinese = "已连接车机热点，但 Android 拒绝为 HyperCar 绑定此网络"
         val english = "Connected to the receiver hotspot, but Android refused to bind HyperCar to this network"

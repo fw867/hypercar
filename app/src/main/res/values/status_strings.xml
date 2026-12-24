@@ -147,6 +147,7 @@
     <string name="status_wifi_service_timeout">Wi-Fi Direct service timed out. Try again.</string>
     <string name="status_no_network">No matching receiver network available</string>
     <string name="status_no_matching_network">No network matches this receiver</string>
+    <string name="status_car_hotspot_bind_vpn">Connected to the receiver hotspot, but repeated network binding failed. Your default VPN may be interfering. Try excluding HyperCar in the VPN app or pause the VPN and retry.</string>
     <string name="status_car_hotspot_bind_refused">Connected to the receiver hotspot, but Android refused to bind HyperCar to this network</string>
     <string name="status_car_hotspot_bind_exception">Android encountered an error while binding HyperCar to the receiver network</string>
     <string name="status_car_hotspot_check_exception">Android encountered an error while checking the receiver network</string>

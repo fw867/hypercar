@@ -37,6 +37,10 @@ internal object CarLifeSourcePolicy {
         else -> null
     }
 
+    // Motorcycle shares BMW's protocol ID but not its HUD behaviour.
+    fun roundedHudTrip(source: String, profile: HeadUnitProfile) =
+        source == "system_carlife" && profile.id == HeadUnitProfiles.BMW_ID85.id
+
     fun allowsLinkTrip(source: String) = isGateway(source)
     fun canPrepareBmwInbound(source: String, profile: HeadUnitProfile, peer: String?): Boolean =
         if (isGateway(source)) profile.id == HeadUnitProfiles.BMW_ID85.id && mac(peer) != null

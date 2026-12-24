@@ -7,16 +7,34 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Match at receipt, never attach a previous 0x10035 to another playback instance by title alone. */
-internal class CarLifeMedia {
+internal class CarLifeMedia(private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L }) {
     private data class Binding(
         val owner: Long, val track: Iap2NowPlayingTrack, val duration: Long,
         val itemId: Long?, val queueCount: Int?,
     )
 
     private data class Fallback(val owner: Long, val source: String, val snapshot: Iap2NowPlaying)
+    private data class CarPlusFallback(val owner: Long, val expires: Long, val sample: Iap2NowPlaying,
+                                       val player: Iap2NowPlayingTrack?, val source: String) {
+        fun matches(state: NowPlaying): Boolean {
+            if (!state.available) return player == null
+            return player == Iap2NowPlayingSource.artworkKey(state) &&
+                (sample.durationMs <= 0 || state.durationMs <= 0 ||
+                    kotlin.math.abs(sample.durationMs - state.durationMs) < 1000)
+        }
+    }
 
     @Volatile private var binding: Binding? = null
     @Volatile private var fallback: Fallback? = null
+    @Volatile private var carPlusFallback: CarPlusFallback? = null
+
+    // 0x10035 has no playback clock. Never synthesize a playing state or seek capability.
+    fun fallback(activeOwner: Long?, state: NowPlaying): Iap2NowPlaying? {
+        val current = carPlusFallback ?: return null
+        if (current.owner != activeOwner || nowMs() >= current.expires) return null
+        if (!current.matches(state)) return null
+        return if (state.available) current.sample.copy(status = state.playbackStatus) else current.sample
+    }
 
     private fun NowPlaying.track() = Iap2NowPlayingTrack(packageName, mediaDetails.itemId,
         title, artist, album, mediaDetails.sessionRevision, mediaDetails.trackRevision)
@@ -52,12 +70,26 @@ internal class CarLifeMedia {
         if (status !in 0..3) return
         playbackOwner = owner
         playback = if (status == 3) 0 else status
+        carPlusFallback?.takeIf { it.owner == owner }?.let {
+            // After expiry require both a fresh playback edge and fresh metadata for a replay.
+            // Neither repeated PLAY nor another copy of the old title can revive the entry.
+            val restarting = status == 1 && it.sample.status != 1 && nowMs() >= it.expires
+            carPlusFallback = if (status == 0 || restarting) null else it.copy(sample = it.sample.copy(status = playback))
+        }
         val current = fallback ?: return
         fallback = if (current.owner != owner || status == 0) null
             else current.copy(snapshot = current.snapshot.copy(status = playback))
     }
 
-    @Synchronized fun receive(owner: Long, json: String, state: NowPlaying, artwork: ByteArray? = null) {
+    @Synchronized fun receive(
+        owner: Long,
+        json: String,
+        state: NowPlaying,
+        artwork: ByteArray? = null,
+        carPlus: Boolean = false,
+    ) {
+        val previousCarPlus = carPlusFallback
+        carPlusFallback = null
         if (json.isEmpty()) {
             playbackOwner = null
             playback = 0
@@ -65,6 +97,35 @@ internal class CarLifeMedia {
         if (json.isEmpty() || json == "[]") {
             binding = null
             fallback = null
+            return
+        }
+        if (carPlus && (!state.available || state.title.isBlank())) {
+            binding = null
+            fallback = null
+            val song = runCatching { JSONArray(json).takeIf { it.length() == 1 }?.getJSONObject(0) }.getOrNull() ?: return
+            val title = (song.opt("title") as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            val source = song.optString("source").trim()
+            val pkg = source.takeIf { '.' in it } ?: "com.oplus.ocar"
+            val duration = song.optLong("duration").coerceIn(0, 86_400_000)
+            val artist = song.optString("artist").trim()
+            val album = song.optString("album").trim()
+            if (state.available && (state.packageName != pkg ||
+                    state.artist.isNotBlank() && state.artist.trim() != artist ||
+                    state.album.isNotBlank() && album.isNotBlank() && state.album.trim() != album ||
+                    duration > 0 && state.durationMs > 0 && kotlin.math.abs(duration - state.durationMs) >= 1000)) return
+            val player = if (state.available) state.track() else null
+            val id = songId(song)
+            val old = previousCarPlus?.takeIf { it.owner == owner && it.source == source && it.player == player &&
+                (duration == 0L || it.sample.durationMs == 0L || kotlin.math.abs(it.sample.durationMs - duration) < 1000) &&
+                it.sample.appBundleId == pkg && it.sample.carLifeItemId == id && it.sample.title == title &&
+                it.sample.artist == artist && it.sample.album == album }
+            if (old == null) revision++
+            val sample = Iap2NowPlaying(title, artist, album, "Car+", durationMs = duration,
+                carPlusOwner = owner, status = if (owner == playbackOwner) playback else 0, appBundleId = pkg, carLifeItemId = id,
+                details = MediaPlaybackDetails(trackRevision = -revision))
+            // Repeated reports of the same song must not keep a stale title alive indefinitely.
+            val ttl = if (duration > 0) (duration - state.positionMs.coerceAtLeast(0)).coerceAtLeast(0) else 180_000L
+            carPlusFallback = CarPlusFallback(owner, old?.expires ?: (nowMs() + ttl), sample, player, source)
             return
         }
         val entries = runCatching {
@@ -121,8 +182,27 @@ internal class CarLifeMedia {
         fallback = Fallback(owner, source, snapshot)
     }
 
+    @Synchronized fun retire(owner: Long) {
+        if (binding?.owner == owner) binding = null
+        if (fallback?.owner == owner) fallback = null
+        if (carPlusFallback?.owner == owner) carPlusFallback = null
+        if (playbackOwner == owner) {
+            playbackOwner = null
+            playback = 0
+        }
+    }
+
     @Synchronized fun clearFallback() {
+        binding = null
         fallback = null
+        carPlusFallback = null
+    }
+
+    @Synchronized fun playerChanged(state: NowPlaying) {
+        binding?.let { if (!it.matches(state)) binding = null }
+        if (state.available) fallback = null
+        val current = carPlusFallback ?: return
+        if (!current.matches(state)) carPlusFallback = null
     }
 
     fun fallbackSnapshot(activeOwner: Long?): Iap2NowPlaying? =
@@ -134,10 +214,12 @@ internal class CarLifeMedia {
     fun fallbackStatus(activeOwner: Long?): Int? =
         fallbackSnapshot(activeOwner)?.status
 
+    private fun Binding.matches(state: NowPlaying) = state.available && state.track() == track &&
+        (duration <= 0 || state.durationMs <= 0 || kotlin.math.abs(duration - state.durationMs) < 1000)
+
     fun enrich(activeOwner: Long?, state: NowPlaying, snapshot: Iap2NowPlaying): Iap2NowPlaying {
         val extra = binding ?: return snapshot
-        if (activeOwner != extra.owner || !state.available || state.track() != extra.track ||
-            (extra.duration > 0 && state.durationMs > 0 && kotlin.math.abs(extra.duration - state.durationMs) >= 1000)) return snapshot
+        if (activeOwner != extra.owner || !extra.matches(state)) return snapshot
         val details = snapshot.details
         val count = extra.queueCount?.takeIf { (details.queueIndex ?: -1) < it }
         return snapshot.copy(

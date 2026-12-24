@@ -222,9 +222,14 @@ internal class AirplayEndpointHints(private val defaultPort: Int = 7000) {
         else -> pendingFallback?.takeIf { it.sourceIsCurrent }
     }
     /** The first existing invitation must supersede a cached/scanned endpoint too. */
-    fun invitation(identity: Any, host: String, connected: AirplayTarget? = null): AirplayTarget? {
+    fun invitation(identity: Any, host: String, connected: AirplayTarget? = null,
+                   portlessRoute: AirplayTarget? = null): AirplayTarget? {
         if (identity === lastInvitation) return null
         lastInvitation = identity
+        // MHI2Q ctrl supplies a host only. Do not truncate the port list or undo
+        // a successful fallback when the same host confirms the connection.
+        if (portlessRoute?.sourceIsCurrent == true && EndpointScope.sameAddressOnNetwork(portlessRoute.host, host))
+            return connected
         // Repeated ctrl requests are distinct objects. They can also arrive between
         // completing the browse and opening the fallback socket.
         val preferred = connected ?: pendingFallback
@@ -322,14 +327,17 @@ internal class AirplayEndpointConnector<T>(
         }
     }
 
-    suspend fun connect(initial: List<AirplayTarget>, windowMillis: Long, fromCache: Boolean = false): Connected<T>? {
+    suspend fun connect(initial: List<AirplayTarget>, windowMillis: Long, fromCache: Boolean = false,
+                        oncePerRoute: Boolean = false): Connected<T>? {
         val deadline = now() + windowMillis
         var candidates = availableTargets(initial)
         var discovered = emptyList<AirplayTarget>()
         var nextDiscoveryAt = now()
         var attempted = false
         val invalidated = mutableSetOf<AirplayTarget>()
-        // Only a failed ctrl route plus a verified mDNS fallback enables deduplication.
+        // Scoped to this dial window and bound Network. A new mDNS answer can
+        // add evidence for the same socket address without creating a new route.
+        val dialed = if (oncePerRoute) mutableListOf<AirplayTarget>() else null
         // Ordinary discovery and cached startup keep their service-start retry window.
         val fallbackRoutes = mutableListOf<AirplayTarget>()
         var reportedFallback: AirplayTarget? = null
@@ -348,6 +356,7 @@ internal class AirplayEndpointConnector<T>(
             return live
         }
         fun exhaustedRoute(target: AirplayTarget): Boolean {
+            if (dialed?.any { it.sourceIsCurrent && it.sameRoute(target) } == true) return true
             // A repeated SRV answer can still name the original port after the
             // receiver has explicitly moved this service with a live 0x4301.
             val reported = reportedFallback
@@ -363,7 +372,9 @@ internal class AirplayEndpointConnector<T>(
         // reuse a cache dial if it already connected to the route just confirmed.
         // A verified SRV answer on this network already superseded the cache.
         fun freshTargets(connected: AirplayTarget? = null): List<AirplayTarget>? {
-            val fresh = eligible(updates(connected), update = true).filterNot(::exhaustedRoute)
+            val fresh = eligible(updates(connected), update = true).filterNot {
+                exhaustedRoute(it) && !(oncePerRoute && connected?.sameRoute(it) == true)
+            }
             if (fromCache && connected != null && fresh.none(connected::sameRoute)) {
                 // The socket is already open. A verified same-host port change
                 // must use the same single redial as a change during native prepare.
@@ -384,6 +395,7 @@ internal class AirplayEndpointConnector<T>(
                 if (!target.sourceIsCurrent || exhaustedRoute(target) || !allowTarget(target)) continue
                 if (attempted && now() >= deadline) return null
                 attempted = true
+                dialed?.add(target)
                 val socket = open(target)
                 if (socket != null) {
                     var accepted = false

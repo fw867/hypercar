@@ -69,7 +69,9 @@ internal object CarWithNavigation {
         val now = SystemClock.elapsedRealtime()
         val useLinkTrip = HyperCarRepo.carLifeLinkTripAllowed
         val continuity = HyperCarRepo.carWithBmwHudTripContinuityAllowed
-        val cue = if (HyperCarRepo.carPlusLinkTripAllowed) {
+        val cue = if (forHud && HyperCarRepo.systemCarLifeBmwHudTripAllowed) {
+            state.systemHudSnapshot(now, AmapLinkNavigation.systemHudTrip(now)) { HyperCarRepo.log(it) }
+        } else if (HyperCarRepo.carPlusLinkTripAllowed) {
             state.carPlusSnapshot(now, AmapLinkNavigation.carPlusTrip(now, forHud), continuity)
         } else {
             state.snapshot(now, if (useLinkTrip) AmapLinkNavigation.clusterRoute(now, forHud) else null, continuity)

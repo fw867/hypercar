@@ -59,20 +59,20 @@ pub(crate) struct CallMute {
     rx: Flow,
     clock: Option<(Duration, u32)>,
     advances: u8,
-    issued: Option<Duration>,
+    issued_until: Option<Duration>,
     stopped: bool,
 }
 
 impl CallMute {
     pub(crate) fn new(id: i64, rate: u32, format: i64) -> Self {
         Self { id, rate, format, tx: Flow::default(), rx: Flow::default(), clock: None,
-            advances: 0, issued: None, stopped: false }
+            advances: 0, issued_until: None, stopped: false }
     }
 
     fn reset(&mut self) {
         self.clock = None;
         self.advances = 0;
-        if self.issued.is_some() && !self.stopped {
+        if self.issued_until.is_some() && !self.stopped {
             self.stopped = true;
             crate::emit_log(&format!("CALL-AUDIO: compat stream={} evidence lost; expire handset mute", self.id));
         }
@@ -93,12 +93,18 @@ impl CallMute {
     pub(crate) fn microphone(&mut self, now: Duration) -> Option<Duration> {
         self.check(now);
         self.rx.push(now);
-        if self.stopped || self.advances < 2 ||
-            self.issued.is_some_and(|last| now < last + Duration::from_millis(200)) { return None; }
+        if self.stopped || self.advances < 2 { return None; }
+        // No callback can revoke an in-flight receipt when both RTP directions
+        // stop. Bound it by the older packet, including time spent in the IPC queue.
         let until = (self.clock?.0 + FEEDBACK_GAP)
-            .min(self.tx.last?.min(now) + Duration::from_millis(650));
+            .min(self.tx.last?.min(now) + FLOW_GAP);
         if until <= now + Duration::from_millis(100) { return None; }
-        if self.issued.replace(now).is_none() {
+        // A delayed downlink can leave less than one renewal interval on a
+        // receipt. Refresh as soon as fresh evidence is available in that case.
+        if self.issued_until.is_some_and(|last| until <= last || last > now + Duration::from_millis(200)) {
+            return None;
+        }
+        if self.issued_until.replace(until).is_none() {
             crate::emit_log(&format!("CALL-AUDIO: compat stream={} duplex active sampleTime advancing; temporary handset mute requested, playback unconfirmed", self.id));
         }
         Some(until)
@@ -116,7 +122,7 @@ impl CallMute {
         self.check(now);
         if self.stopped { return; }
         let sample = crate::audio_diagnostics::call_sample(rows, self.id, self.rate, self.format);
-        let Some(sample) = sample.filter(|_| now.saturating_sub(started) <= Duration::from_millis(600)
+        let Some(sample) = sample.filter(|_| now.checked_sub(started).is_some_and(|age| age <= Duration::from_millis(600))
             && self.tx.fresh(now) && self.rx.fresh(now)
             && self.tx.since.max(self.rx.since) <= started) else { return self.reset(); };
         if let Some((last, before)) = self.clock {
@@ -187,6 +193,88 @@ mod tests {
     }
 
     #[test]
+    fn duplex_gap_before_first_lease_requires_fresh_feedback_but_can_recover() {
+        for gap in [350, 351, 450] {
+            let mut state = CallMute::new(7, 24_000, 1 << 6);
+            for t in (0..=2000).step_by(20) {
+                assert!(tick(&mut state, t).is_none());
+                if t == 1000 || t == 2000 {
+                    state.feedback(ms(t), ms(t), &[row(7, t as i64 * 24)]);
+                }
+            }
+            assert!(tick(&mut state, 2000 + gap).is_none());
+            let eligible_at = if gap == 350 { 3000 } else { 5000 };
+            for t in (2460..=eligible_at).step_by(20) {
+                assert!(tick(&mut state, t).is_none(), "gap={gap} t={t}");
+                if t % 1000 == 0 {
+                    state.feedback(ms(t), ms(t), &[row(7, t as i64 * 24)]);
+                }
+            }
+            assert!(tick(&mut state, eligible_at + 20).is_some());
+        }
+    }
+
+    #[test]
+    fn duplex_gap_after_first_lease_prevents_rearming_even_with_new_feedback() {
+        let mut state = ready();
+        let expiry = tick(&mut state, 3020).unwrap();
+        assert_eq!(expiry, ms(3370));
+        for t in (3480..=7020).step_by(20) {
+            assert!(tick(&mut state, t).is_none());
+            if t % 1000 == 0 {
+                state.feedback(ms(t), ms(t), &[row(7, t as i64 * 24)]);
+            }
+        }
+    }
+
+    #[test]
+    fn short_downlink_jitter_does_not_throttle_the_next_full_receipt() {
+        let mut state = ready();
+        assert_eq!(state.microphone(ms(3220)), Some(ms(3350)));
+        assert_eq!(state.microphone(ms(3240)), None);
+        assert_eq!(tick(&mut state, 3260), Some(ms(3610)));
+        assert_eq!(tick(&mut state, 3280), None);
+    }
+
+    #[test]
+    fn lease_cannot_outlive_either_direction_or_restart_after_one_sided_loss() {
+        for lost_tx in [true, false] {
+            let mut state = ready();
+            assert_eq!(tick(&mut state, 3020), Some(ms(3370)));
+            for t in (3040..=4000).step_by(20) {
+                if lost_tx {
+                    assert!(state.microphone(ms(t)).is_none_or(|deadline| deadline <= ms(3370)));
+                } else {
+                    state.sent(ms(t));
+                }
+            }
+            assert!(tick(&mut state, 4020).is_none());
+            state.feedback(ms(4000), ms(4040), &[row(7, 72000)]);
+            assert!(tick(&mut state, 4060).is_none());
+        }
+    }
+
+    #[test]
+    fn delayed_third_reply_cannot_issue_first_lease_or_bridge_a_flow_restart() {
+        for interrupted in [false, true] {
+            let mut state = CallMute::new(7, 24_000, 1 << 6);
+            for t in (0..=3000).step_by(20) {
+                assert!(tick(&mut state, t).is_none());
+                if t == 1000 || t == 2000 {
+                    state.feedback(ms(t), ms(t), &[row(7, t as i64 * 24)]);
+                }
+            }
+            let reply = if interrupted { 3400 } else { 3601 };
+            if !interrupted {
+                for t in (3020..=3600).step_by(20) { assert!(tick(&mut state, t).is_none()); }
+            }
+            assert!(tick(&mut state, reply).is_none());
+            state.feedback(ms(3000), ms(reply), &[row(7, 72000)]);
+            assert!(tick(&mut state, reply + 20).is_none());
+        }
+    }
+
+    #[test]
     fn uninterrupted_rtp_does_not_hold_mute_when_feedback_stops_and_returns() {
         let mut state = ready();
         let mut last = tick(&mut state, 3020).unwrap();
@@ -206,7 +294,7 @@ mod tests {
     fn short_leases_require_live_duplex_and_two_advances_and_expire_on_loss() {
         let mut state = ready();
         let expiry = tick(&mut state, 3020).unwrap();
-        assert!(expiry > ms(3020) && expiry <= ms(3670));
+        assert_eq!(expiry, ms(3370));
         for t in (3040..=5000).step_by(20) {
             if let Some(until) = tick(&mut state, t) { assert!(until <= ms(4800)); }
         }

@@ -317,7 +317,7 @@ pub(crate) struct SystemCanvasHint {
 /// Authenticated seven-channel CarWith gateway with video/audio events and touch input.
 struct QueuedControl {
     dialer_guard: Option<(session::DialerTicket, jni::objects::GlobalRef)>,
-    track_owner: Option<std::sync::Weak<crate::shutdown::EngineShutdown>>,
+    track_owner: Option<(std::sync::Weak<crate::shutdown::EngineShutdown>, Option<session::IdleCheck>)>,
     bytes: Vec<u8>,
     expires: Option<std::time::Instant>,
     touch: Option<QueuedTouch>,
@@ -381,6 +381,8 @@ pub(crate) struct DialStop {
     system_first_frame_reset: bool,
     reopen: Mutex<SourceEntryReopen>,
     diagnostic_phase: Arc<DiagnosticPhase>,
+    #[cfg(test)]
+    retry_probe: Option<mpsc::UnboundedSender<Duration>>,
 }
 impl DialStop {
     pub(crate) fn after_receiver_display() -> Self {
@@ -598,7 +600,9 @@ impl DeferredSourceReopen {
 #[derive(Default)]
 pub(crate) struct DiagnosticPhase {
     streaming: AtomicBool,
-    source_attempt: u64,
+    pub(crate) source_attempt: u64,
+    // A prepared source can outlive the engine that first attached to it.
+    pub(crate) startup: Mutex<std::sync::Weak<crate::rtsp::CarWithStartup>>,
 }
 impl DiagnosticPhase {
     pub(crate) fn set_streaming(&self, active: bool) {
@@ -800,6 +804,11 @@ impl CarLifeHub {
             let mut config=config;
             let mut throttle=DialLogThrottle::new();
             let cold_start = tokio::time::Instant::now();
+            let carwith_start = !system_source && stop.wait_for_display;
+            if carwith_start {
+                emit_log(&format!("CARWITH-START: stage=cmd_dial attempt={} mono_ms={}",
+                    stop.diagnostic_phase.source_attempt, crate::timing::elapsed_realtime_millis()));
+            }
             let mut startup_refusals = ListenerWait::default();
             let mut fallback_refusals = 0u8;
             let mut startup_reopen_requested = false;
@@ -818,7 +827,14 @@ impl CarLifeHub {
                 config.dialect=selection.current();
                 config.microphone=round_microphone(config.dialect, configured_microphone.as_ref());
                 // Own all seven sockets together. A failed/closed CMD invalidates the whole round.
-                if dial_cycles == 0 { dial_since = tokio::time::Instant::now(); }
+                if dial_cycles == 0 {
+                    dial_since = tokio::time::Instant::now();
+                    if carwith_start {
+                        if let Some(trace) = stop.diagnostic_phase.startup.lock().upgrade() {
+                            trace.dial(round_number + 1, dial_since);
+                        }
+                    }
+                }
                 dial_cycles += 1;
                 let mut sockets=Vec::new();
                 let mut listener_refused = false;
@@ -877,6 +893,8 @@ impl CarLifeHub {
                     }
                 }
                 if sockets.len()!=if automatic || config.dialect.is_system_plain() { 1 } else { ports.len() } {
+                    let fast_cmd = ListenerWait::fast_carwith_cmd(config.dialect, carwith_start,
+                        round_number, cold_start.elapsed(), sockets.len(), listener_refused);
                     drop(sockets);
                     if listener_refused && deferred_reopen.waiting_for_native_fallback() {
                         fallback_refusals = fallback_refusals.saturating_add(1);
@@ -897,11 +915,25 @@ impl CarLifeHub {
                         // Poll the local listener more promptly during cold start only.
                         // Never shorten the protocol selector's explicit backoff.
                         selection.listener_retry_delay(ListenerWait::interval(round_number, cold_start.elapsed()))
+                    } else if let Some(interval) = fast_cmd {
+                        let retry = selection.listener_retry_delay(interval);
+                        #[cfg(test)]
+                        if let Some(probe) = &stop.retry_probe { let _ = probe.send(retry); }
+                        if dial_cycles == 1 {
+                            emit_log(&format!("CARWITH-START: stage=cmd_refused attempt={} retry_ms={} window_ms=2000",
+                                stop.diagnostic_phase.source_attempt, retry.as_millis()));
+                        }
+                        retry
                     } else { selection.reconnect_delay() };
                     tokio::select! { biased; _=stop.cancelled()=>return, _=tokio::time::sleep(delay)=>{} }
                     continue;
                 }
                 if stop.is_retired() { return; }
+                if carwith_start {
+                    if let Some(trace) = stop.diagnostic_phase.startup.lock().upgrade() {
+                        trace.channels_ready(round_number + 1, tokio::time::Instant::now());
+                    }
+                }
                 if let Some(since) = refused_since.take() {
                     emit_log(&format!("CARLIFE-HS: system CMD connected after {}ms waiting for listener; waiting for START and configured video", since.elapsed().as_millis()));
                 }
@@ -1151,14 +1183,24 @@ impl CarLifeHub {
         true
     }
 
-    pub(crate) fn track_key(&self, engine: &Arc<crate::shutdown::EngineShutdown>, code: u64, at: std::time::Instant, source: crate::media_key::skip::Source) -> &'static str {
+    pub(crate) fn track_key(&self, engine: &Arc<crate::shutdown::EngineShutdown>, code: u64, at: std::time::Instant, source: crate::media_key::skip::Source, ticket: Option<u64>) -> &'static str {
         if self.stop.is_retired() { return "retired"; }
-        self.key_target.track_key(engine, code, at, source, |expires| self.enqueue_control(QueuedControl {
-            dialer_guard: None, track_owner: Some(Arc::downgrade(engine)),
+        self.key_target.track_key(engine, code, at, source, ticket.filter(|_| self.system_source),
+            |expires| self.enqueue_track(engine, code, expires, None))
+    }
+
+    pub(crate) fn finish_samsung_track(&self, id: u64, native: Option<session::IdleCheck>) -> bool {
+        self.system_source && !self.stop.is_retired() && self.key_target.finish_track(id, native.clone(),
+            |engine, code, expires| self.enqueue_track(engine, code, expires, native))
+    }
+
+    fn enqueue_track(&self, engine: &Arc<crate::shutdown::EngineShutdown>, code: u64, expires: std::time::Instant, check: Option<session::IdleCheck>) -> bool {
+        self.enqueue_control(QueuedControl {
+            dialer_guard: None, track_owner: Some((Arc::downgrade(engine), check)),
             bytes: build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &[8, code as u8]),
             expires: Some(expires),
             touch: None,
-        }))
+        })
     }
 
     fn system_voice(&self) -> Option<&session::HardKeyTarget> {

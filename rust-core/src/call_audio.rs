@@ -620,7 +620,9 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
                     // Deliver the authenticated microphone frame before the expiring lease.
                     if let Some(until) = compat.as_ref().and_then(|state| state.lock().microphone(receipt_clock())) {
                         frame.extend_from_slice(&OUTPUT_RECEIPT_FRAME.to_be_bytes());
-                        frame.extend_from_slice(&(until.as_millis() as u64).to_be_bytes());
+                        // Tag only compatibility leases. Older shells see an expired
+                        // signed deadline and safely keep the handset audible.
+                        frame.extend_from_slice(&(COMPAT_RECEIPT | until.as_millis() as u64).to_be_bytes());
                     }
                     frame
                 }
@@ -684,6 +686,7 @@ const MAX_SPEAKER_REPORT_GAP: Duration = Duration::from_millis(400);
 const SPEAKER_REPORT_QUALIFY: Duration = Duration::from_millis(1300);
 const SENDER_REPORT_LIFETIME: Duration = Duration::from_secs(8);
 pub(crate) const OUTPUT_RECEIPT_FRAME: u16 = 0x8000;
+pub(crate) const COMPAT_RECEIPT: u64 = 1 << 63;
 pub(crate) const STARTED_FRAME: u16 = 0x8001;
 
 fn next_call_sender_report_time() -> u64 {

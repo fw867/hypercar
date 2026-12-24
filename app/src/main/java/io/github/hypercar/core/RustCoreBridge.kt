@@ -67,6 +67,7 @@ object RustCoreBridge {
         fun onReceiverUi(kind: String, payload: String) {}
         /** Consumer media usage, or a CarConsoleKey event when the projected source is the local UI. */
         fun onMediaKey(usage: Int) {}
+        fun prepareSamsungTrack(usage: Int, receivedNs: Long, ticket: Long): Runnable? = null
         fun prepareMediaKey(usage: Int): () -> Unit = { onMediaKey(usage) }
         /** Called at native receipt, before the input queue; running the result delivers it later. */
         fun prepareMediaKeyInput(usage: Int): Runnable = prepareMediaKey(usage).let { action -> Runnable { action() } }
@@ -129,6 +130,11 @@ object RustCoreBridge {
     external fun nativeFlushMediaDiagnosticsForExport()
 
     fun clusterMapAvailable(w: Int, h: Int) = ClusterMapEncoder.available(w, h)
+    fun mhi2qClusterFps() = io.github.hypercar.session.HyperCarRepo.mhi2qClusterFps
+    fun mhi2qZoomAttempt() = io.github.hypercar.session.HyperCarRepo.mhi2qZoomAttempt
+    fun mhi2qZoom(direction: Int, attempt: Long, token: Long) =
+        io.github.hypercar.carui.MapPreview.queueMhi2qZoom(direction, attempt, token)
+    external fun nativeMhi2qZoomCurrent(token: Long): Boolean
     fun clusterMapCapable() = ClusterMapEncoder.capable()
     fun clusterMapObservation() = ClusterMapEncoder.mapObservation()
     fun clusterMapForegroundEntry() = ClusterMapEncoder.foregroundEntry()
@@ -215,6 +221,8 @@ object RustCoreBridge {
 
     /** Capture the native engine generation; zero means no input receiver. */
     external fun nativeVoiceKeyToken(): Long
+    // Null consumes the ticket for MediaSession. Native writes must retain the idle guard.
+    external fun nativeFinishSamsungTrack(attempt: Long, ticket: Long, idle: java.util.function.BooleanSupplier?): Boolean
     external fun nativeSendTrackKey(token: Long, usage: Int, wifiIap2: Boolean, receivedNanos: Long): Boolean
     external fun nativeCancelMicrophone(token: Long): Boolean
     external fun nativeStartSelfVoice(owner: Long, token: Long): Boolean

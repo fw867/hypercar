@@ -42,6 +42,7 @@ Choose a profile and target device under **Settings → My head unit**. The 19 b
 | **BMW ID9** | IDC23 / ID9 | Supports IPv6. Activates the session once the main screen and HID are ready. |
 | **BMW ID6** | NBT Evo | Activates the session once audio and the main screen are ready. Can attempt one outbound connection if the paired target advertises iAP2. |
 | **Volkswagen** | VW4131 / VW4211, including reference units from the ID.7 and 2025 Passat | Keeps Bluetooth and head unit Wi-Fi active while waiting for the current CarPlay invitation. |
+| **Audi MHI2Q** | MIB2 High Qualcomm with the luka-dev or kamgurgul patch | Experimental wireless CarPlay and cluster maps. The custom AMap UI supports left roller zoom and 15/30 FPS, capped by the receiver. |
 | **Audi MIB3** | MMI 6318 / 9310 / 3315 | Supports mDNS discovery and late-arriving `0x4301` endpoints. |
 | **Audi HCP3** | A5L / E3 1.2, Porsche Macan Electric | A user reported a successful connection with a Galaxy S24+ and Macan Electric on 0.1.0.699. A5L verification is pending. By default, skips EA session requests and keeps Bluetooth audio after RFCOMM connects. Includes three test modes. |
 | **Mercedes-Benz** | MBUX (MB_D-PP / MB_E-P) | Keeps Bluetooth active and negotiates video and audio from the head unit's declared capabilities. |

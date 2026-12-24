@@ -1979,6 +1979,11 @@ class Iap2Bluetooth internal constructor(
                     },
                     log = sessionLog,
                     bluetoothMac = phoneIdentity.address,
+                    instrumentEvent = { event ->
+                        if (ownsSession()) with(io.github.hypercar.session.HyperCarRepo) {
+                            noteInstrument(projectionOwner.value, event)
+                        }
+                    },
                     nowPlayingProvider = Iap2NowPlayingSource::metadataSnapshot,
                     nowPlayingArtworkProvider = Iap2NowPlayingSource::snapshot,
                     mediaOutput = openedChannel.mediaOutput,

@@ -5,6 +5,173 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWithHudTripTest {
+    @Test fun systemHudStepSkewIsBoundedAndNeverPromotesRoundedToExact() {
+        val turn = source.copy(distanceMeters = 6400)
+        fun sample(distance: Long) = link.copy(distanceMeters = distance, remainingDistanceMeters = 21000 + distance,
+            currentRoad = "link-only", upcomingManeuver = UpcomingNavigationManeuver(1, 6, 75, "环岛", 0))
+        for (sourceFirst in listOf(false, true)) {
+            val trip = CarWithHudTrip(true)
+            val initial = sample(if (sourceFirst) 6410 else 6365)
+            for (now in listOf(1000L, 1050L)) {
+                val joined = trip.enrich(turn, 1000, 900, initial, 1000, now, 900, true)
+                assertEquals(initial.remainingDistanceMeters, joined.remainingDistanceMeters)
+                assertNull(joined.upcomingManeuver)
+                assertEquals("rounded", trip.result)
+            }
+            val next = turn.copy(distanceMeters = 6300)
+            val between = if (sourceFirst) trip.enrich(next, 2000, 900, initial, 1000, 2000, 900, true)
+                else trip.enrich(turn, 1000, 900, sample(6290), 2000, 2000, 900, true)
+            assertEquals(if (sourceFirst) 27410L else 27290L, between.remainingDistanceMeters)
+            assertEquals("continuity", trip.result)
+            assertNull(between.upcomingManeuver)
+            val after = trip.enrich(next, 2050, 900, sample(6280), 2050, 2050, 900, true)
+            assertEquals(27280L, after.remainingDistanceMeters)
+        }
+    }
+
+    @Test fun queuedFirstLinkPacketCannotBecomeANewRouteOnSecondPoll() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val binding = amap.begin()
+        val turn = source.copy(distanceMeters = 6400)
+        val packet = linkTurn(3, meters = 6365).put("routeRemainDist", 27000)
+        car.update(token, turn, 900)
+        car.update(token, turn, 1100, startsRoute = true)
+        assertTrue(amap.accept(binding, 4, packet, 1150, receivedAt = 1050, systemHud = true))
+        assertNull(car.systemHudSnapshot(1150, amap.systemHudTrip(1150))?.remainingDistanceMeters)
+        assertTrue(amap.accept(binding, 4, packet, 1200, systemHud = true))
+        assertEquals(1050L, amap.systemHudTrip(1200)?.startedAt)
+        assertNull(car.systemHudSnapshot(1200, amap.systemHudTrip(1200))?.remainingDistanceMeters)
+        assertTrue(amap.accept(binding, 4, packet.put("pathID", 2).put("routeRemainDist", 31000),
+            1300, systemHud = true))
+        car.update(token, turn, 1310)
+        assertEquals(31000L, car.systemHudSnapshot(1310, amap.systemHudTrip(1310))?.remainingDistanceMeters)
+    }
+
+    @Test fun unselectedPacketCannotHideRetiredPathOrReviveQueuedTotals() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val binding = amap.begin()
+        val turn = source.copy(distanceMeters = 6400)
+        fun report(path: Int, now: Long, received: Long = now): Long? {
+            val total = 27000 + path
+            assertTrue(amap.accept(binding, 4, linkTurn(3, meters = 6365, path = path)
+                .put("routeRemainDist", total), now, systemHud = true, receivedAt = received))
+            assertEquals(total.toLong(), amap.clusterRoute(now).cue?.remainingDistanceMeters)
+            car.update(token, turn, now + 1)
+            return car.systemHudSnapshot(now + 1, amap.systemHudTrip(now + 1))?.remainingDistanceMeters
+        }
+        car.update(token, turn, 1000)
+        assertEquals(27001L, report(1, 1010))
+        car.update(token, turn, 1100, startsRoute = true)
+        amap.accept(binding, 1, JSONObject().put("highlightPathID", 2), 1110, systemHud = true)
+        assertNull(report(3, 1120))
+        assertNull(report(2, 1130, 1090))
+        assertEquals(27002L, report(2, 1140))
+        assertNull(report(1, 1150))
+        assertEquals(27002L, report(2, 1160))
+        amap.accept(binding, 100, null, 1200)
+        assertNull(report(2, 3300))
+        amap.accept(binding, 1, JSONObject().put("highlightPathID", 2), 3400, systemHud = true)
+        assertEquals(27002L, report(2, 3500))
+    }
+
+    @Test fun systemHudKeepsLiveTripAcrossHundredMeterStepsWithoutChangingClusterMatching() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val binding = amap.begin()
+        val logs = mutableListOf<String>()
+        for ((index, meters) in listOf(6444, 6420, 6380, 6365, 6340, 6310, 6280).withIndex()) {
+            val now = 1000L + 1000 * index
+            if (index == 0 || index == 5)
+                car.update(token, source.copy(distanceMeters = if (index == 0) 6400 else 6300), now)
+            val total = 21000L + meters
+            assertTrue(amap.accept(binding, 4, linkTurn(3, meters = meters)
+                .put("routeRemainDist", total), now, systemHud = true))
+            val cluster = car.snapshot(now, amap.clusterRoute(now))
+            if (index == 0 || index == 3) assertNull(cluster?.remainingDistanceMeters)
+            val hud = car.systemHudSnapshot(now, amap.systemHudTrip(now)) { logs.add(it) }!!
+            assertEquals(total, hud.remainingDistanceMeters)
+            assertEquals(2500L, hud.estimatedArrivalEpochSeconds)
+            assertEquals(if (index < 5) 6400L else 6300L, hud.distanceMeters)
+            assertEquals(source.maneuver, hud.maneuver)
+        }
+        assertTrue(logs.any { "match=rounded" in it && "delta_m=35" in it })
+        assertTrue(logs.any { "match=continuity" in it })
+        assertTrue(logs.none { source.nextRoad in it })
+    }
+
+    @Test fun systemHudRequiresFreshMatchingTurnAndCannotBorrowOtherJunctionDetails() {
+        val turn = source.copy(distanceMeters = 6400)
+        val coarse = link.copy(distanceMeters = 6350, remainingDistanceMeters = 27000,
+            currentRoad = "private", upcomingManeuver = UpcomingNavigationManeuver(1, 6, 75, "环岛", 0))
+        fun join(a: NavigationCue, b: NavigationCue, now: Long = 1000) =
+            CarWithHudTrip(true).enrich(a, 1000, 900, b, 1000, now, 900, true)
+        assertEquals(27000L, join(turn, coarse).remainingDistanceMeters)
+        assertNull(join(turn, coarse).upcomingManeuver)
+        assertEquals(turn.currentRoad, join(turn, coarse).currentRoad)
+        assertNull(join(turn, coarse.copy(distanceMeters = 6349)).remainingDistanceMeters)
+        assertNull(join(turn, coarse.copy(nextRoad = "other")).remainingDistanceMeters)
+        assertNull(join(turn, coarse.copy(maneuver = 1)).remainingDistanceMeters)
+        assertNull(join(turn, coarse, 6001).remainingDistanceMeters)
+        assertNull(join(turn.copy(distanceMeters = 600), coarse.copy(distanceMeters = 565)).remainingDistanceMeters)
+        assertNull(CarWithHudTrip().enrich(turn, 1000, 900, coarse, 1000, 1000, 900, true).remainingDistanceMeters)
+    }
+
+    @Test fun systemHudContinuityRequiresLiveNonIncreasingTotalsAndSameBinding() {
+        val turn = source.copy(distanceMeters = 6400)
+        val first = link.copy(distanceMeters = 6365, remainingDistanceMeters = 27000)
+        val later = first.copy(distanceMeters = 6310, remainingDistanceMeters = 26945)
+        fun follow(next: NavigationCue = later, now: Long = 2000, at: Long = now, start: Long = 950): Long? {
+            val trip = CarWithHudTrip(true)
+            assertNotNull(trip.enrich(turn, 1000, 900, first, 1000, 1000, 950, true).remainingDistanceMeters)
+            return trip.enrich(turn, 1000, 900, next, at, now, start, true).remainingDistanceMeters
+        }
+        assertEquals(26945L, follow())
+        assertNull(follow(later.copy(remainingDistanceMeters = 27001)))
+        assertNull(follow(later.copy(routeGeneration = 21)))
+        assertNull(follow(later.copy(distanceMeters = 6299)))
+        assertNull(follow(later.copy(nextRoad = "other")))
+        assertNull(follow(start = 1050))
+        assertNull(follow(now = 7001, at = 2000))
+        assertNull(follow(now = 31001))
+    }
+
+    @Test fun systemHudReplanningAndStopRetireSameRoadTotals() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val binding = amap.begin()
+        val turn = source.copy(distanceMeters = 6400)
+        fun report(path: Int, time: Long, total: Int) {
+            assertTrue(amap.accept(binding, 4, linkTurn(3, meters = 6365, path = path)
+                .put("routeRemainDist", total), time, systemHud = true))
+        }
+        fun hud(at: Long) = car.systemHudSnapshot(at, amap.systemHudTrip(at))?.remainingDistanceMeters
+        car.update(token, turn, 1000, startsRoute = true)
+        report(1, 1010, 27000)
+        assertEquals(27000L, hud(1020))
+        val old = amap.systemHudTrip(1020)
+        car.update(token, turn, 1100, startsRoute = true)
+        report(1, 1110, 26980)
+        assertNull(hud(1110))
+        amap.accept(binding, 1, JSONObject().put("highlightPathID", 2), 1120)
+        assertNull(hud(1120))
+        report(2, 1130, 31000)
+        car.update(token, turn, 1140)
+        assertEquals(31000L, hud(1140))
+        assertNull(car.systemHudSnapshot(1150, old)?.remainingDistanceMeters)
+        report(1, 1160, 26900)
+        assertNull(hud(1160))
+        car.update(token, turn.copy(state = 0), 1170)
+        assertNull(hud(1170))
+        car.update(token, turn, 1180, startsRoute = true)
+        assertNull(car.systemHudSnapshot(1190, old)?.remainingDistanceMeters)
+    }
+
     @Test fun announcedRerouteCanArriveBeforeOrAfterRepeatedStart() {
         for (offset in listOf(-10L, 0L, 10L)) {
             val car = CarWithNavigationState()

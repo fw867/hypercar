@@ -7,6 +7,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWithEntryGateTest {
+    @Test fun samsungTracksRequireCurrentSystemSourceAndExactEngine() {
+        val gate = CarWithEntryGate {}
+        val samsung = "com.samsung.android.carlink"
+        gate.begin(1)
+        gate.configureTrackKeys(1, samsung)
+        assertFalse(gate.samsungTrackKeys(1))
+        gate.begin(2, systemCarLife = true)
+        gate.configureTrackKeys(2, samsung)
+        assertTrue(gate.samsungTrackKeys(2))
+        gate.retire(2)
+        assertFalse(gate.samsungTrackKeys(2))
+        gate.begin(3, systemCarLife = true)
+        gate.configureTrackKeys(2, samsung)
+        assertFalse(gate.samsungTrackKeys(3))
+        gate.configureTrackKeys(3, "$samsung.other")
+        assertFalse(gate.samsungTrackKeys(3))
+    }
+
     @Test fun managerRechecksAfterResolutionAndNeverRetriesTheSameAttempt() {
         val gate = CarWithEntryGate {}
         var submitted = 0

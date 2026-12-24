@@ -338,8 +338,44 @@ fn prepare_carwith_dialer() -> Option<GlobalRef> {
     guard
 }
 
-fn dialer_still_idle(guard: &GlobalRef) -> bool {
+fn input_still_idle(guard: &GlobalRef) -> bool {
     with_env(|env| env.call_method(guard.as_obj(), "getAsBoolean", "()Z", &[])?.z()).unwrap_or(false)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeMhi2qZoomCurrent(
+    _env: JNIEnv, _class: JClass, token: jlong,
+) -> jboolean {
+    if cluster_screen::zoom_current(token as u64) { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeFinishSamsungTrack(
+    env: JNIEnv, _class: JClass, attempt: jlong, ticket: jlong, idle: JObject,
+) -> jboolean {
+    let native = if idle.is_null() { None } else {
+        let Ok(guard) = env.new_global_ref(idle) else { return JNI_FALSE; };
+        Some(std::sync::Arc::new(move || input_still_idle(&guard)) as std::sync::Arc<dyn Fn() -> bool + Send + Sync>)
+    };
+    let mut accepted = false;
+    carwith_source::with_hub(attempt as u64, |hub| {
+        accepted = hub.finish_samsung_track(ticket as u64, native);
+    });
+    if accepted { JNI_TRUE } else { JNI_FALSE }
+}
+
+fn prepare_samsung_track(usage: u32, received: std::time::Instant) -> Option<(u64, GlobalRef)> {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut prepared = None;
+    let at = timing::monotonic_nanos().saturating_sub(received.elapsed().as_nanos() as u64);
+    call_listener("prepareSamsungTrack", |env, obj| env.with_local_frame(2, |env| {
+        let action = env.call_method(obj, "prepareSamsungTrack", "(IJJ)Ljava/lang/Runnable;",
+            &[(usage as jint).into(), (at as jlong).into(), (id as jlong).into()])?.l()?;
+        if !action.is_null() { prepared = Some(env.new_global_ref(action)?); }
+        Ok(())
+    }));
+    prepared.map(|action| (id, action))
 }
 
 fn prepare_media_key(usage: u32) -> Option<GlobalRef> {

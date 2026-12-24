@@ -147,6 +147,7 @@
     <string name="status_wifi_service_timeout">系统 Wi‑Fi 直连服务响应超时，请重试</string>
     <string name="status_no_network">没有匹配本车且可绑定的有效网络</string>
     <string name="status_no_matching_network">没有匹配本车的有效网络</string>
+    <string name="status_car_hotspot_bind_vpn">已连接车机热点，但多次绑定失败。当前默认网络为 VPN，可能影响连接。请尝试在 VPN 分应用设置中排除 HyperCar，或暂停 VPN 后重试。</string>
     <string name="status_car_hotspot_bind_refused">已连接车机热点，但 Android 拒绝为 HyperCar 绑定此网络</string>
     <string name="status_car_hotspot_bind_exception">Android 为 HyperCar 绑定车机网络时发生异常</string>
     <string name="status_car_hotspot_check_exception">Android 查询车机网络状态时发生异常</string>

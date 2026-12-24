@@ -971,6 +971,104 @@ class ShellCallAudioTest {
         assertFalse(muted)
     }
 
+    @Test fun compatibilityReceiptBeforeOrAtExpirySurvivesAWorkerTickWithoutVolumeFlapping() {
+        for (arrival in listOf(300L, 349L, 350L)) {
+            var now = 0L
+            val writes = mutableListOf<Boolean>()
+            val output = LocalCallMute({ now }, { true }, { writes.lastOrNull() == true }, { writes += it })
+            val watchdog = CallOutputMuteWatchdog()
+            assertNull(watchdog.update(output))
+            output.receiveReceipt(Long.MIN_VALUE or 350L)
+            output.confirmPending(approveMute)
+            now = arrival
+            output.receiveReceipt(Long.MIN_VALUE or (arrival + 350))
+            now = 350
+            assertNull(watchdog.update(output))
+            now = 399
+            output.confirmPending(approveMute)
+            assertEquals(listOf(true), writes)
+            now = arrival + 350
+            assertEquals(output, watchdog.update(output))
+            assertTrue(output.restore())
+            output.receiveReceipt(Long.MIN_VALUE or (now + 350))
+            output.confirmPending(approveMute)
+            assertEquals(listOf(true, false), writes)
+        }
+    }
+
+    @Test fun compatibilityExpiryWinsAgainstLateOrUnverifiedReceipts() {
+        for (arrival in listOf(340L, 350L, 351L)) {
+            var now = 0L
+            var muted = false
+            val output = LocalCallMute({ now }, { true }, { muted }, { muted = it })
+            output.receiveReceipt(Long.MIN_VALUE or 350L)
+            output.confirmPending(approveMute)
+            assertTrue(muted)
+            now = arrival
+            if (arrival == 350L) output.expire()
+            output.receiveReceipt(Long.MIN_VALUE or (now + 350))
+            now = 440
+            output.receiveReceipt(Long.MIN_VALUE or 790L)
+            now = 450
+            output.expire()
+            assertTrue(output.needsRestore())
+            assertTrue(output.restore())
+            output.confirmPending(approveMute)
+            assertFalse(muted)
+        }
+    }
+
+    @Test fun compatibilityPendingRenewalCannotFollowRetiredOffer() {
+        var now = 0L
+        val writes = mutableListOf<Boolean>()
+        fun offer() = LocalCallMute({ now }, { true }, { writes.lastOrNull() == true }, { writes += it })
+        val old = offer()
+        val next = offer()
+        val watchdog = CallOutputMuteWatchdog()
+        assertNull(watchdog.update(old))
+        old.receiveReceipt(Long.MIN_VALUE or 350L)
+        old.confirmPending(approveMute)
+        now = 340
+        old.receiveReceipt(Long.MIN_VALUE or 690L)
+        assertEquals(old, watchdog.update(next))
+        assertTrue(old.restore())
+        next.receiveReceipt(Long.MIN_VALUE or 690L)
+        next.confirmPending(approveMute)
+        old.confirmPending(approveMute)
+        old.writeRestore()
+        assertEquals(listOf(true, false, true), writes)
+    }
+
+    @Test fun retiredDuringVolumeReadCannotExtendCompatibilityMuteIntoNextCall() {
+        var now = 0L
+        var current = true
+        var muted = false
+        val writes = mutableListOf<Boolean>()
+        val supervisor = CallOutputMuteWatchdog()
+        val old = LocalCallMute({ now }, { true }, {
+            if (now == 160L) current = false
+            muted
+        }, { muted = it; writes += it })
+        assertNull(supervisor.update(old))
+        old.confirm(350) { current }
+        now = 160
+        old.confirm(510) { current }
+        now = 350
+        assertEquals(old, supervisor.update(old))
+        assertTrue(old.restore())
+        val next = LocalCallMute({ now }, { true }, { muted }, { muted = it; writes += it })
+        assertNull(supervisor.update(next))
+        old.confirm(510, approveMute)
+        assertEquals(listOf(true, false), writes)
+        next.confirm(700, approveMute)
+        assertTrue(muted)
+        now = 701
+        assertEquals(next, supervisor.update(next))
+        assertTrue(next.restore())
+        next.confirm(700, approveMute)
+        assertEquals(listOf(true, false, true, false), writes)
+    }
+
     @Test fun compatibilityRenewalsExpireOrRestoreAtHangupWithoutChangingAnExistingMute() {
         for (hangup in listOf(false, true)) {
             var now = 3_000L
@@ -980,19 +1078,19 @@ class ShellCallAudioTest {
             val supervisor = CallOutputMuteWatchdog()
             assertNull(supervisor.update(output))
             repeat(6) {
-                output.confirm(now + 650, approveMute)
-                now += 200
+                output.confirm(now + 350, approveMute)
+                now += 160
                 assertNull(supervisor.update(output))
             }
             assertEquals(listOf(true), writes)
             if (!hangup) {
-                now = 4_649
+                now = 4_149
                 assertNull(supervisor.update(output))
                 now++
             }
             assertEquals(output, supervisor.update(if (hangup) null else output))
             assertTrue(output.restore())
-            output.confirm(4_650, approveMute)
+            output.confirm(4_150, approveMute)
             assertEquals(listOf(true, false), writes)
             val alreadyMuted = LocalCallMute({ now }, { true }, { true }, { error("user mute changed") })
             alreadyMuted.confirm(now + 650, approveMute)

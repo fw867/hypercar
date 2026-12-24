@@ -538,4 +538,9 @@
     <string name="phone_car_ui">车机界面</string>
     <string name="phone_car_ui_summary">默认应用、音乐卡、自定义投屏应用和语音助手</string>
     <string name="phone_default_apps">默认应用</string>
+    <string name="phone_instrument_music">仪表音乐</string>
+    <string name="phone_instrument_music_hint">需车机订阅歌曲信息。歌词模式显示当前歌词和歌名，混合模式显示歌名和当前歌词。中控可能同步变化，无歌词时恢复歌名和歌手。断开后可修改。</string>
+    <string name="phone_instrument_standard">标准</string>
+    <string name="phone_instrument_lyrics">歌词</string>
+    <string name="phone_instrument_mixed">混合</string>
 </resources>

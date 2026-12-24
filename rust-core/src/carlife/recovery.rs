@@ -5,6 +5,17 @@ use tokio::time::Instant;
 pub(super) struct ListenerWait(Option<(u16, Instant)>);
 
 impl ListenerWait {
+    // Only a refused CMD before the very first seven-channel connection. Never
+    // churn a partially opened set of sockets or accelerate a protocol fallback.
+    pub(super) fn fast_carwith_cmd(dialect: super::CarLifeDialect, wait_for_display: bool,
+        round: u64, elapsed: Duration, connected: usize, refused: bool) -> Option<Duration> {
+        if dialect != super::CarLifeDialect::CarWithEncrypted41 || !wait_for_display ||
+            round != 0 || connected != 0 || !refused { return None; }
+        // One sleep in the serial dial loop, including the final boundary probe.
+        let remaining = Duration::from_secs(2).saturating_sub(elapsed);
+        (!remaining.is_zero()).then_some(remaining.min(Duration::from_millis(150)))
+    }
+
     pub(super) fn interval(round: u64, elapsed: Duration) -> Duration {
         if round == 0 && elapsed < Duration::from_secs(30) {
             Duration::from_millis(250)
@@ -60,6 +71,30 @@ impl SyncRetry {
 mod tests {
     use super::*;
     use super::super::ResetReason;
+
+    #[test]
+    fn only_cold_carwith_cmd_refusals_get_fast_retries() {
+        use super::super::CarLifeDialect::*;
+        let fast = |dialect, display, round, ms, opened, refused| ListenerWait::fast_carwith_cmd(
+            dialect, display, round, Duration::from_millis(ms), opened, refused).is_some();
+        let mut elapsed = Duration::ZERO;
+        let mut probes = 0;
+        while let Some(delay) = ListenerWait::fast_carwith_cmd(CarWithEncrypted41, true, 0, elapsed, 0, true) {
+            assert!(!delay.is_zero() && delay <= Duration::from_millis(150));
+            elapsed += delay;
+            probes += 1;
+        }
+        assert_eq!((elapsed, probes), (Duration::from_secs(2), 14));
+        assert!(fast(CarWithEncrypted41, true, 0, 1999, 0, true));
+        assert!(!fast(CarWithEncrypted41, true, 0, 2000, 0, true));
+        assert!(!fast(CarWithEncrypted41, false, 0, 0, 0, true)); // Yadea
+        assert!(!fast(CarWithEncrypted41, true, 1, 0, 0, true));
+        assert!(!fast(CarWithEncrypted41, true, 0, 0, 1, true));
+        assert!(!fast(CarWithEncrypted41, true, 0, 0, 0, false));
+        for dialect in [SystemAuto, SystemPlain30, SystemPlain32] {
+            assert!(!fast(dialect, true, 0, 0, 0, true));
+        }
+    }
 
     #[test]
     fn listener_hint_uses_continuous_elapsed_time_and_fast_poll_is_bounded() {

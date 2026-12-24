@@ -194,6 +194,7 @@ private fun String.exactStatus(strings: StatusStrings): String? {
         "系统 Wi‑Fi 直连服务响应超时，请重试" -> R.string.status_wifi_service_timeout
         "没有匹配本车且可绑定的有效网络" -> R.string.status_no_network
         "没有匹配本车的有效网络" -> R.string.status_no_matching_network
+        io.github.hypercar.net.WifiBindRecovery.VPN_HINT -> R.string.status_car_hotspot_bind_vpn
         CarWifiFailure.BIND_REFUSED.message -> R.string.status_car_hotspot_bind_refused
         CarWifiFailure.BIND_EXCEPTION.message -> R.string.status_car_hotspot_bind_exception
         CarWifiFailure.CHECK_EXCEPTION.message -> R.string.status_car_hotspot_check_exception

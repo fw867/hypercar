@@ -312,7 +312,13 @@ pub(crate) fn route_display_key(
     let key = input.usage;
     if let Some(code) = crate::media_key::skip::hard_key(key) {
         if let Some((hub, engine)) = gateway {
-            let route = hub.track_key(engine, code, input.received_at, input.source);
+            let action = if hub.is_system_source() {
+                crate::prepare_samsung_track(key, input.received_at)
+            } else { None };
+            let route = hub.track_key(engine, code, input.received_at, input.source, action.as_ref().map(|(id, _)| *id));
+            if route == "Samsung" {
+                if let Some((_, action)) = action { crate::run_media_key(action); }
+            }
             crate::emit_hid_log(&format!("MEDIA-KEY: native source={:?} key={code} route={route}", input.source));
         } else if input.source == crate::media_key::skip::Source::Hid {
             // Local iAP2 already goes to MusicBridge. A gateway key cannot fall through here.

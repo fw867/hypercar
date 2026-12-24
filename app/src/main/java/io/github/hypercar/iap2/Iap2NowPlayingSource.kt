@@ -1,6 +1,10 @@
 package io.github.hypercar.iap2
 
 import android.graphics.Bitmap
+import io.github.hypercar.settings.InstrumentMusicMode
+import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.session.InstrumentEvent
+import io.github.hypercar.carui.CarReceiverUi
 import android.os.SystemClock
 import io.github.hypercar.carui.MusicBridge
 import io.github.hypercar.carui.NowPlaying
@@ -27,23 +31,65 @@ internal object Iap2NowPlayingSource {
     // Read the live session under the same monitor as JNI publication. A stale reader
     // cannot observe the old session, stall, and clear a newer fallback.
     private fun sessionState() = synchronized(carLife) {
-        MusicBridge.state.value.also { if (it.available) carLife.clearFallback() }
+        MusicBridge.state.value.also(carLife::playerChanged)
     }
 
-    fun receiveMedia(owner: Long, json: String, artwork: ByteArray?) = synchronized(carLife) {
-        carLife.receive(owner, json, MusicBridge.state.value, artwork)
+    fun receiveMedia(owner: Long, json: String, artwork: ByteArray?, carPlus: Boolean = false) = synchronized(carLife) {
+        carLife.receive(owner, json, MusicBridge.state.value, artwork, carPlus)
     }
 
-    private fun fallback(): Iap2NowPlaying? =
-        carLife.fallbackSnapshot(io.github.hypercar.session.HyperCarRepo.projectionOwner.value)
+    internal fun display(sample: Iap2NowPlaying, mode: InstrumentMusicMode, line: String?): Iap2NowPlaying {
+        if (line.isNullOrBlank() || sample.title.isBlank() || sample.status != 1) return sample
+        return when (mode) {
+            InstrumentMusicMode.Standard -> sample
+            InstrumentMusicMode.Lyrics -> sample.copy(displayTitle = line, displayArtist = sample.title)
+            InstrumentMusicMode.Mixed -> sample.copy(displayArtist = line)
+        }
+    }
+
+    // A queued restoration of plain metadata can also expire before the next lyric is written.
+    internal fun matchesDisplay(sample: Iap2NowPlaying, state: NowPlaying, mode: InstrumentMusicMode,
+                                line: String?): Boolean {
+        if (sample.track() != artworkKey(state) || sample.lyricRevision != state.lyricRevision ||
+            state.playbackStatus != sample.status ||
+            (sample.status == 2 && sample.elapsedMs != state.positionMs)) return false
+        val expected = display(sample.copy(displayTitle = null, displayArtist = null), mode, line)
+        return sample.displayTitle == expected.displayTitle && sample.displayArtist == expected.displayArtist
+    }
+
+    private fun currentLine(state: NowPlaying) = if (CarReceiverUi.state.value.limits.musicLists) null
+        else MusicBridge.lyric.value?.takeUnless { it.interlude }?.forPlayer(state)
+
+    internal fun displayCurrent(sample: Iap2NowPlaying): Boolean {
+        sample.carPlusOwner?.let { owner ->
+            if (HyperCarRepo.projectionOwner.value != owner) return false
+            val live = carLife.fallback(owner, MusicBridge.state.value) ?: return false
+            return live.track() == sample.track() && live.status == sample.status
+        }
+        val owner = sample.lyricOwner ?: return true
+        if (HyperCarRepo.projectionOwner.value != owner || !MusicBridge.ownsInstrumentLyrics(owner)) return false
+        val state = MusicBridge.state.value
+        return matchesDisplay(sample, state, HyperCarRepo.instrumentMusicMode, currentLine(state))
+    }
+
+    private fun fallback(state: NowPlaying): Iap2NowPlaying? {
+        val owner = HyperCarRepo.projectionOwner.value
+        carLife.fallback(owner, state)?.let {
+            HyperCarRepo.noteInstrument(owner, InstrumentEvent.Fallback)
+            return it
+        }
+        return carLife.fallbackSnapshot(owner)
+    }
 
     internal fun liveTrack(): Iap2NowPlayingTrack {
         val state = sessionState()
+        val owner = HyperCarRepo.projectionOwner.value
+        carLife.fallback(owner, state)?.track()?.let { return it }
         if (state.available) {
             artworkKey(state)?.let { return it }
             return Iap2NowPlayingTrack("", null, "", "", "")
         }
-        carLife.fallbackTrack(io.github.hypercar.session.HyperCarRepo.projectionOwner.value)?.let { return it }
+        carLife.fallbackTrack(owner)?.let { return it }
         return Iap2NowPlayingTrack("", null, "", "", "")
     }
 
@@ -52,13 +98,14 @@ internal object Iap2NowPlayingSource {
         if (state.available) {
             return state.playbackStatus
         }
-        return carLife.fallbackStatus(io.github.hypercar.session.HyperCarRepo.projectionOwner.value) ?: 0
+        val owner = HyperCarRepo.projectionOwner.value
+        return carLife.fallback(owner, state)?.status ?: carLife.fallbackStatus(owner) ?: 0
     }
 
     /** Metadata-only receivers never start bitmap conversion or touch the artwork cache. */
     fun metadataSnapshot(): Iap2NowPlaying {
         val state = sessionState()
-        if (!state.available) return fallback()?.copy(artwork = null) ?: Iap2NowPlaying()
+        if (!state.available) return fallback(state)?.copy(artwork = null) ?: Iap2NowPlaying()
         return fromState(state, null, state.artworkPending)
     }
 
@@ -73,7 +120,7 @@ internal object Iap2NowPlayingSource {
                 encoded = null
                 encodingPending = false
             }
-            return fallback() ?: Iap2NowPlaying()
+            return fallback(state) ?: Iap2NowPlaying()
         }
         return synchronized(lock) {
             val image = state.albumArt?.takeIf { !it.isRecycled }
@@ -104,6 +151,11 @@ internal object Iap2NowPlayingSource {
     }
 
     private fun fromState(state: NowPlaying, artwork: ByteArray?, pending: Boolean): Iap2NowPlaying {
+        val owner = HyperCarRepo.projectionOwner.value
+        carLife.fallback(owner, state)?.let {
+            HyperCarRepo.noteInstrument(owner, InstrumentEvent.Fallback)
+            return it
+        }
         if (!state.available) return Iap2NowPlaying()
         val positionAnchor = state.positionAnchor?.let {
             // Both transports poll with nanoTime. Convert from elapsedRealtime on each read
@@ -115,7 +167,12 @@ internal object Iap2NowPlayingSource {
             state.durationMs, state.positionMs, state.playbackStatus, artwork, appBundleId = state.packageName,
             details = state.mediaDetails, artworkPending = pending,
             positionAnchor = positionAnchor, canSeek = state.mediaDetails.canSeek)
-        return carLife.enrich(io.github.hypercar.session.HyperCarRepo.projectionOwner.value, state, nowPlaying)
+        val sample = carLife.enrich(owner, state, nowPlaying)
+        val mode = HyperCarRepo.instrumentMusicMode
+        if (owner == null || mode == InstrumentMusicMode.Standard || !MusicBridge.ownsInstrumentLyrics(owner)) return sample
+        val rendered = display(sample, mode, currentLine(state))
+        if (rendered !== sample) HyperCarRepo.noteInstrument(owner, InstrumentEvent.Lyric)
+        return rendered.copy(lyricOwner = owner, lyricRevision = state.lyricRevision)
     }
     private fun encode(image: Bitmap): ByteArray? {
         val scale = minOf(1.0, 320.0 / maxOf(image.width, image.height))

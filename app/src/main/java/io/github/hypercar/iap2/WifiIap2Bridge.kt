@@ -164,6 +164,7 @@ object WifiIap2Bridge {
             navigationEnabled = { HyperCarRepo.hudNavigationAllowed },
             navigationCue = { io.github.hypercar.navigation.NavigationSources.snapshot() },
             deviceName = deviceName,
+            instrumentEvent = { HyperCarRepo.noteInstrument(projectionOwner, it) },
             nowPlayingProvider = Iap2NowPlayingSource::metadataSnapshot,
             nowPlayingArtworkProvider = Iap2NowPlayingSource::snapshot,
             onSeek = { position, track, current ->

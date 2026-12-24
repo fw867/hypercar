@@ -49,6 +49,18 @@ class ConnectionDiagnosticsTest {
         assertTrue(summary.contains("control_read_end RTSP#1 reason=peer_eof"))
     }
 
+    @Test fun instrumentCountersIgnoreRetiredEnginesAndRespectClear() {
+        val journal = ConnectionDiagnostics { 100L }
+        val id = journal.begin("carwith", "toyota_wildlander")
+        journal.engineStarted(id, 42, null, 100, 1000)
+        assertFalse(journal.instrumentEvent(id, 41, InstrumentEvent.BtStart))
+        assertTrue(journal.instrumentEvent(id, 42, InstrumentEvent.WifiStart))
+        repeat(20) { journal.instrumentEvent(id, 42, InstrumentEvent.WifiWritten) }
+        assertTrue(journal.mediaSummaries().values.single().contains("WifiStart=1 WifiWritten=20 BtStart=0"))
+        journal.clearLogHistory()
+        assertTrue(journal.mediaSummaries().isEmpty())
+    }
+
     @Test fun standbyHandshakeAcrossPublicationIsCountedOnceAtEveryBoundary() {
         val steps = listOf(BluetoothStep.HANDSHAKE_START, BluetoothStep.FIRST_RX,
             BluetoothStep.FIRST_TX, BluetoothStep.HANDSHAKE_COMPLETE)

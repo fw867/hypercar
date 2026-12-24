@@ -29,7 +29,6 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 internal enum class CallAudioOfferEnd {
@@ -201,11 +200,48 @@ internal class LocalCallMute(
     private var muteGeneration = 0L
     private var loggedRestoreFailure = false
     private var until = 0L
+    private var compatibility = false
+    private var pendingDeadline = 0L
+    private var reservedUntil = 0L
     private var nextRouteCheck = 0L
     private var nextScopeRenewal = 0L
     private var uncertainUntil = 0L
     private var restoreUntil: Long? = null
     val restoration = CallOutputRestoration(isMuted, { setMuted(false) }, ::finishRestore)
+
+    // Rust tags missing-controlPort receipts with the high bit. Only reserve
+    // an already confirmed mute, never initiate one on the audio thread.
+    @Synchronized fun receiveReceipt(raw: Long) {
+        if (retiring || suppressed || restoreRequested) return
+        val now = elapsed()
+        val deadline = raw and Long.MAX_VALUE
+        val compat = raw < 0
+        if (deadline <= now || deadline - now > (if (compat) 350L else LEASE_MS)) return
+        if (compatibility && !compat) return
+        compatibility = compat
+        if (compat && ownsMute && !muteInFlight && !muteUnconfirmed) {
+            if (now > maxOf(until, reservedUntil)) {
+                expire()
+                return
+            }
+            // At most two watchdog ticks for the worker to recheck the route
+            // and identity. Repeated arrivals cannot slide this bound forward.
+            reservedUntil = maxOf(reservedUntil, minOf(deadline, until + 100))
+        }
+        pendingDeadline = maxOf(pendingDeadline, deadline)
+    }
+
+    fun confirmPending(authorize: () -> Boolean) {
+        val deadline = synchronized(this) {
+            if (pendingDeadline == 0L) return
+            pendingDeadline.also { pendingDeadline = 0L }
+        }
+        try {
+            confirm(deadline, authorize)
+        } finally {
+            synchronized(this) { if (pendingDeadline == 0L) reservedUntil = 0L }
+        }
+    }
 
     fun confirm(validUntil: Long, authorize: () -> Boolean) {
         // Binder reads may return after the watchdog has already restored this mute.
@@ -221,7 +257,11 @@ internal class LocalCallMute(
         }
         expire()
         val muted = runCatching(isMuted).getOrNull()
+        // The call or socket can change during the volume read. Recheck the
+        // live endpoint outside the watchdog lock before extending a lease.
+        if (muted == true && !runCatching(authorize).getOrDefault(false)) return
         val ownedGeneration = synchronized(this) {
+            if (compatibility) expire()
             if (muteGeneration != observedGeneration || retiring || restoreRequested || suppressed) return
             if (ownsMute) {
                 if (muted == false) {
@@ -311,7 +351,10 @@ internal class LocalCallMute(
     }
 
     @Synchronized fun expire() {
-        if (ownsMute && elapsed() >= until) restoreRequested = true
+        if (ownsMute && elapsed() >= maxOf(until, reservedUntil)) {
+            restoreRequested = true
+            if (compatibility) suppressed = true
+        }
     }
 
     @Synchronized private fun failOpen() {
@@ -676,7 +719,6 @@ internal class ShellCallAudio(
         val endpoint: ShellCallEndpoint, val outputMute: LocalCallMute,
     ) {
         val endReason = AtomicReference<String?>()
-        val muteDeadline = AtomicLong(0)
     }
 
     private data class ClosedOffer(val token: Long, val offer: Long, val status: String)
@@ -850,8 +892,7 @@ internal class ShellCallAudio(
             muteExecutor.execute {
                 try {
                     active.outputMute.checkRoute()
-                    val deadline = active.muteDeadline.getAndSet(0)
-                    if (deadline != 0L) active.outputMute.confirm(deadline) {
+                    active.outputMute.confirmPending {
                         !stopping && session === active && active.endpoint.runWhileAuthorized(startBefore = Long.MAX_VALUE) {
                             runCatching { socketOpen(active.socket.fileDescriptor) }.getOrDefault(false)
                         } == true
@@ -1051,7 +1092,10 @@ internal class ShellCallAudio(
                         true
                     } else false
                 }, authorizeRestore = { confirmed ->
-                    localRecoveryScope.get()?.let { canRestoreCallOutput(it, confirmed, manager) } == true
+                    val current = session
+                    (current == null || current.callId == callId) &&
+                        localRecoveryScope.get()?.let { canRestoreCallOutput(it, confirmed, manager) } == true &&
+                        session === current
                 }, dispatchCurrent = {
                     runCatching { socketOpen(pair[0].fileDescriptor) }.getOrDefault(false) &&
                         !stopping && session?.endpoint === endpoint && endpoint.isLive() &&
@@ -1246,7 +1290,13 @@ internal class ShellCallAudio(
             }
             if (count == OUTPUT_RECEIPT_FRAME) {
                 val validUntil = input.readLong()
-                if (ownsEndpoint()) active.muteDeadline.set(validUntil)
+                if (ownsEndpoint() && session === active) {
+                    // A live identity may be refreshing. The worker still requires
+                    // a fully verified lease before dispatching any volume change.
+                    active.endpoint.runWhileAuthorized {
+                        active.outputMute.receiveReceipt(validUntil)
+                    }
+                }
                 continue
             }
             check(count in 2..buffer.size && count % 2 == 0) { "invalid call microphone frame" }

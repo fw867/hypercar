@@ -9,6 +9,45 @@ import org.junit.Test
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class WifiBindRecoveryTest {
+    @Test fun onlyRepeatedRefusalOnReadyWifiWithStableDefaultVpnSuggestsVpn() = runTest {
+        var binds = 0
+        val result = WifiBindRecovery.recover(CarWifiFailure.BIND_REFUSED, 60000,
+            { testScheduler.currentTime }, { true }, { State.READY }) { binds++; CarWifiFailure.BIND_REFUSED }
+        assertEquals(2, binds)
+        assertEquals(300L, testScheduler.currentTime)
+        assertEquals(Result.REPEATED_REFUSAL, result)
+        for (state in State.entries) for (outcome in Result.entries) {
+            assertEquals(outcome == result && state == State.READY,
+                WifiBindRecovery.VpnEvidence(10L).suspected(outcome, state, 10L))
+        }
+        assertFalse(WifiBindRecovery.VpnEvidence(null).suspected(result, State.READY, null))
+        assertFalse(WifiBindRecovery.VpnEvidence(null).suspected(result, State.READY, 10L))
+        assertFalse(WifiBindRecovery.VpnEvidence(10L).suspected(result, State.READY, null))
+        assertFalse(WifiBindRecovery.VpnEvidence(10L).suspected(result, State.READY, 11L))
+    }
+
+    @Test fun transientVpnLossOrSwitchCannotBeHiddenByMatchingFinalHandle() {
+        for (middle in listOf(null, 11L, 10L)) {
+            val evidence = WifiBindRecovery.VpnEvidence(10L)
+            evidence.observe(middle)
+            evidence.observe(10L)
+            assertEquals(middle == 10L, evidence.suspected(Result.REPEATED_REFUSAL, State.READY, 10L))
+        }
+    }
+
+    @Test fun successfulRetryMixedFailureOrLateInvitationNeverBacksOff() = runTest {
+        suspend fun scenario(last: CarWifiFailure?, cancel: Boolean = false): Result {
+            var calls = 0
+            return WifiBindRecovery.recover(CarWifiFailure.BIND_REFUSED, 60000,
+                { testScheduler.currentTime }, { !cancel || calls < 2 }, { State.READY }) {
+                if (++calls == 1) CarWifiFailure.BIND_REFUSED else last
+            }
+        }
+        assertEquals(Result.BOUND, scenario(null))
+        assertEquals(Result.KEEP, scenario(CarWifiFailure.BIND_EXCEPTION))
+        assertEquals(Result.KEEP, scenario(CarWifiFailure.BIND_REFUSED, cancel = true))
+    }
+
     @Test fun anyEvidenceOfNetworkLivenessBlocksReplacement() {
         for (bits in 0..31) {
             fun set(mask: Int) = bits and mask != 0

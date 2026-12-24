@@ -15,6 +15,7 @@ internal class CarWithEntryGate(private val stopDialer: (Long) -> Unit) {
     private var startupRetryClaimed = false
     private var honorVoice = false
     private var systemCarLife = false
+    private var samsungTracks = false
     private var systemVideoMs: Long? = null
     private var honorMonitor: kotlinx.coroutines.Job? = null
 
@@ -24,6 +25,7 @@ internal class CarWithEntryGate(private val stopDialer: (Long) -> Unit) {
         honorMonitor = null
         honorVoice = false
         this.systemCarLife = systemCarLife
+        samsungTracks = false
         if (!systemCarLife) systemVideoMs = null
         owner = attempt
         this.provider = provider
@@ -50,6 +52,12 @@ internal class CarWithEntryGate(private val stopDialer: (Long) -> Unit) {
     }
 
     @Synchronized fun current(attempt: Long) = attempt > 0 && owner == attempt
+
+    @Synchronized fun configureTrackKeys(attempt: Long, engine: String?) {
+        if (current(attempt)) samsungTracks = systemCarLife && engine == "com.samsung.android.carlink"
+    }
+
+    @Synchronized fun samsungTrackKeys(attempt: Long) = current(attempt) && samsungTracks
 
     @Synchronized fun configureHonor(attempt: Long, enabled: Boolean) {
         if (!current(attempt)) return

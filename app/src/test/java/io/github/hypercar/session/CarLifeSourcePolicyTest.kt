@@ -7,6 +7,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
+    @Test fun roundedHudTripRequiresActualId85AndSystemCarLife() {
+        assertTrue(CarLifeSourcePolicy.roundedHudTrip("system_carlife", HeadUnitProfiles.BMW_ID85))
+        for (profile in listOf(HeadUnitProfiles.MOTORCYCLE, HeadUnitProfiles.BMW_ID6, HeadUnitProfiles.BMW_ID9))
+            assertFalse(CarLifeSourcePolicy.roundedHudTrip("system_carlife", profile))
+        for (source in listOf("carwith", "car_ui"))
+            assertFalse(CarLifeSourcePolicy.roundedHudTrip(source, HeadUnitProfiles.BMW_ID85))
+    }
+
+
     @Test fun xiaomiCallsDefaultOnAndAreScopedToProviderAndProfile() {
         val xiaomi = CarWithSourceProvider.Xiaomi
         val oppo = CarWithSourceProvider.Oppo

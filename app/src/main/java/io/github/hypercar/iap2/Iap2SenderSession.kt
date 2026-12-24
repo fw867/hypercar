@@ -150,6 +150,7 @@ class Iap2SenderSession internal constructor(
     private val onMediaKey: (Int) -> Unit = {},
     private val onGuardedMediaKey: ((Int, Long, () -> Boolean) -> Unit)? = null,
     private val nowPlayingProvider: () -> Iap2NowPlaying = { Iap2NowPlaying() },
+    instrumentEvent: (io.github.hypercar.session.InstrumentEvent) -> Unit = {},
     private val nowPlayingArtworkProvider: () -> Iap2NowPlaying = nowPlayingProvider,
     private val onSeek: (Long, Iap2NowPlayingTrack, () -> Boolean) -> Unit = { _, _, _ -> },
     private val pairedReceiver: Boolean = false,
@@ -218,7 +219,10 @@ class Iap2SenderSession internal constructor(
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, requestSeek = { position, track, current ->
         val generation = linkGeneration
         onSeek(position, track) { channel.isAlive && channel.linkGeneration == generation && current() }
-    }, artworkSnapshot = nowPlayingArtworkProvider)
+    }, artworkSnapshot = nowPlayingArtworkProvider,
+        displayCurrent = Iap2NowPlayingSource::displayCurrent,
+        onStart = { instrumentEvent(io.github.hypercar.session.InstrumentEvent.BtStart) },
+        onWrittenUpdate = { instrumentEvent(io.github.hypercar.session.InstrumentEvent.BtWritten) })
     // null keeps RFCOMM's legacy Start behavior until the peer explicitly advertises 0x5001.
     private var nowPlayingAdvertised: Boolean? = null
     private fun newNavigationSession() = RouteGuidanceSession(log = log,

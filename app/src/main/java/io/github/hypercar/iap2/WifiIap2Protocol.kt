@@ -19,6 +19,7 @@ internal class WifiIap2Protocol(
     private val deviceName: String = "HyperCar",
     private val onMediaKey: (Int, Long, () -> Boolean) -> Unit = { _, _, _ -> },
     private val nowPlayingProvider: () -> Iap2NowPlaying = { Iap2NowPlaying() },
+    instrumentEvent: (io.github.hypercar.session.InstrumentEvent) -> Unit = {},
     private val nowPlayingArtworkProvider: () -> Iap2NowPlaying = nowPlayingProvider,
     private val onSeek: (Long, Iap2NowPlayingTrack, () -> Boolean) -> Unit = { _, _, _ -> },
     private val nowPlayingTrack: () -> Iap2NowPlayingTrack = { nowPlayingProvider().track() },
@@ -103,7 +104,10 @@ internal class WifiIap2Protocol(
             val generation = outputGeneration
             onSeek(position, track) { phase == "READY" && outputGeneration == generation &&
                 destinationTransportCurrent(generation) && current() }
-        }, artworkSnapshot = nowPlayingArtworkProvider)
+        }, artworkSnapshot = nowPlayingArtworkProvider,
+        displayCurrent = Iap2NowPlayingSource::displayCurrent,
+        onStart = { instrumentEvent(io.github.hypercar.session.InstrumentEvent.WifiStart) },
+        onWrittenUpdate = { instrumentEvent(io.github.hypercar.session.InstrumentEvent.WifiWritten) })
     @Volatile private var mediaControlPending = false
     private val artworkOutput = object : Iap2NowPlayingSession.QueuedOutput {
         override fun queueMetadata(metadata: ByteArray, progressOnly: Boolean, canStart: () -> Boolean,

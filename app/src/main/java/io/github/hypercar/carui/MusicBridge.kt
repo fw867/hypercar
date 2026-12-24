@@ -21,6 +21,7 @@ import kotlinx.coroutines.withContext
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import androidx.core.app.NotificationManagerCompat
+import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.EngineCallbackGate
 import io.github.hypercar.shizuku.ShizukuTools
@@ -30,9 +31,38 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
 
 internal class ReceiverPauseTarget<P, K>(val player: P, val token: K, val generation: Long, val switchRevision: Long) {
+    val playingSinceNs = System.nanoTime()
     fun activeIn(sessions: List<P>, tokenOf: (P) -> K): P? = sessions.firstOrNull { tokenOf(it) == token }
     fun matches(selected: K?, generation: Long, switchRevision: Long) =
         token == selected && this.generation == generation && this.switchRevision == switchRevision
+}
+
+internal object SamsungTrackKey {
+    // Identity also fences a resume and pause at the same clock tick.
+    class PlaybackEdge(val state: Int?, val sinceNs: Long) {
+        fun accepts(current: PlaybackEdge, receivedNs: Long, nowNs: Long): Boolean =
+            current === this && receivedNs >= sinceNs && nowNs - receivedNs in 0L until 1_000_000_000L
+    }
+
+    fun action(usage: Int): Long = when (usage) {
+        0xb5 -> PlaybackState.ACTION_SKIP_TO_NEXT
+        0xb6 -> PlaybackState.ACTION_SKIP_TO_PREVIOUS
+        else -> 0L
+    }
+
+    // During player handoff the old session can disappear before its replacement
+    // publishes PLAYING. Do not reinterpret that gap as an idle native player.
+    fun idleFallback(states: List<Int?>, sinceNs: Long, receivedNs: Long): Boolean =
+        (sinceNs == Long.MIN_VALUE || receivedNs - sinceNs >= 1_000_000_000L) && states.all {
+            it == PlaybackState.STATE_PAUSED || it == PlaybackState.STATE_STOPPED || it == PlaybackState.STATE_NONE
+        }
+
+    fun <T> reject(target: T, playing: List<T>, localMusic: Boolean, action: Long, supported: Long): String? = when {
+        playing.distinct().singleOrNull() != target -> "no-unique-active-target"
+        !localMusic -> "not-local-music"
+        action == 0L || supported and action == 0L -> "unsupported"
+        else -> null
+    }
 }
 
 internal class VoiceMusicResume(private val paused: CarMediaKeys.Receipt, private val command: Long) {
@@ -453,6 +483,10 @@ object MusicBridge {
 
     private val _state = MutableStateFlow(NowPlaying())
     val state: StateFlow<NowPlaying> = _state
+    internal fun ownsInstrumentLyrics(owner: Long) = owner == playbackEngine && instrumentLyrics
+    private val instrumentLyrics get() = carConnected &&
+        HyperCarRepo.instrumentMusicMode != io.github.hypercar.settings.InstrumentMusicMode.Standard
+    private val readLyrics get() = CarUiCaster.running || instrumentLyrics
     private val lyrics = MusicLyrics()
     internal val lyric = lyrics.line
     private val qishui = QishuiLyrics(kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main))
@@ -463,7 +497,7 @@ object MusicBridge {
     // browser-provided player or subscribe to the user's library.
     internal fun watchNeteaseLyrics(session: Long): () -> Unit {
         val context = sessionContext?.applicationContext
-        if (context == null || !musicDisplayConnected || !CarUiCaster.running || session != sessionGeneration ||
+        if (context == null || !musicDisplayConnected || !readLyrics || session != sessionGeneration ||
             controller?.packageName != NETEASE_PACKAGE) return {}
         closeNeteaseBrowser()
         val browser = runCatching {
@@ -527,6 +561,7 @@ object MusicBridge {
         private set
 
     private var observedSelectionRevision = -1L
+    @Volatile private var playbackEdge = SamsungTrackKey.PlaybackEdge(null, Long.MIN_VALUE)
     @Volatile private var observedPlaying: ReceiverPauseTarget<MediaController, android.media.session.MediaSession.Token>? = null
 
     private fun recordAudioListener(event: String, force: Boolean = false) {
@@ -537,6 +572,9 @@ object MusicBridge {
         if (playing == null || revision != observedSelectionRevision) observedPlaying = null
         else if (previous?.player !== playing || previous.switchRevision != revision) {
             observedPlaying = ReceiverPauseTarget(playing, playing.sessionToken, sessionGeneration, revision)
+        }
+        if (previous !== observedPlaying || playbackEdge.state != playback?.state) {
+            playbackEdge = SamsungTrackKey.PlaybackEdge(playback?.state, System.nanoTime())
         }
         val snapshot = "listener=${service != null} callback=$callbackRegistered target=${controller?.packageName ?: "none"} state=${playback?.state} denied=$permissionDenied generation=$sessionGeneration fallback=${sessionContext != null && service == null}"
         val changed = snapshot != audioListenerSnapshot
@@ -692,7 +730,9 @@ object MusicBridge {
         HyperCarRepo.log("MUSIC-DOCK: terminal=$terminal attempt=$attempt engine=$engine sinceClickMs=$age $audioListenerSnapshot")
     }
 
-    fun onCarConnected(owner: Long, attempt: Long, source: String) = onMusicThread {
+    fun onCarConnected(owner: Long, attempt: Long, source: String, stillCurrent: () -> Boolean) = onMusicThread {
+        // The caller may have stopped waiting for the music thread and retired the engine.
+        if (!stillCurrent()) return@onMusicThread
         val newSession = projectionMediaDiagnostics?.let { it.engine == owner && it.attempt == attempt && it.source == source } != true
         if (newSession) {
             stopFallback()
@@ -700,6 +740,7 @@ object MusicBridge {
         }
         if (playbackEngine != owner) {
             stopMediaHold()
+            if (carConnected) io.github.hypercar.iap2.Iap2NowPlayingSource.carLife.retire(playbackEngine)
             playbackEngine = owner
             controller?.let { player ->
                 // A retained player token can span two car sessions. Seed the new listener
@@ -709,6 +750,10 @@ object MusicBridge {
                 registerPlayerCallback(player)
             }
         }
+        if (_state.value.available && _state.value.title.isNotBlank()) {
+            HyperCarRepo.noteInstrument(owner, io.github.hypercar.session.InstrumentEvent.SessionTitle)
+        }
+        if (instrumentLyrics) refreshLyrics(_state.value)
         recordAudioListener("connected", force = true)
         if (newSession) {
             projectionMediaDiagnostics = ProjectionMediaDiagnostics(attempt, owner, source).also {
@@ -944,7 +989,9 @@ object MusicBridge {
         return id
     }
 
-    fun onCarDisconnected() = onMusicThread {
+    fun onCarDisconnected(owner: Long = playbackEngine) = onMusicThread {
+        io.github.hypercar.iap2.Iap2NowPlayingSource.carLife.retire(owner)
+        if (owner != playbackEngine) return@onMusicThread
         lastDockClick = null
         toggleEdges.reset()
         pendingResume = null
@@ -1423,7 +1470,7 @@ object MusicBridge {
     internal fun onLyricNotification(listener: NotificationListenerService,
         sbn: android.service.notification.StatusBarNotification, removed: Boolean): Boolean {
         // NotificationListenerService delivers on the main thread, as do our session callbacks.
-        if (service !== listener || !CarUiCaster.running) return false
+        if (service !== listener || !readLyrics) return false
         val player = controller ?: return false
         if (sbn.packageName != player.packageName) return false
         if (removed) {
@@ -1471,7 +1518,7 @@ object MusicBridge {
 
     private val lyricBoundary = object : Runnable {
         override fun run() {
-            if (!CarUiCaster.running) return
+            if (!readLyrics) return
             lyrics.advance(_state.value, SystemClock.elapsedRealtime())?.let { main.postDelayed(this, it) }
         }
     }
@@ -1480,7 +1527,18 @@ object MusicBridge {
         val previous = _state.value
         val run = previous.playbackRun + if (previous.playing == value.playing) 0 else 1
         val next = value.copy(playbackRun = run, lyricRevision = previous.nextLyricRevision(value))
-        _state.value = next
+        if (carConnected && next.available && next.title.isNotBlank() &&
+            (!previous.available || previous.title != next.title || previous.packageName != next.packageName)) {
+            HyperCarRepo.noteInstrument(playbackEngine, io.github.hypercar.session.InstrumentEvent.SessionTitle)
+        }
+        // Publish the player and invalidate its old metadata atomically against 0x10035 receipt.
+        val media = io.github.hypercar.iap2.Iap2NowPlayingSource.carLife
+        synchronized(media) {
+            if (previous.available && !next.available || previous.playbackStatus != 0 && next.playbackStatus == 0)
+                media.clearFallback()
+            else media.playerChanged(next)
+            _state.value = next
+        }
         refreshLyrics(next)
         selectPlayerForDiagnostics()
     }
@@ -1488,12 +1546,15 @@ object MusicBridge {
     private fun refreshLyrics(next: NowPlaying) {
         // A whole track can be delivered just once, even while paused.
         val readSession = if (next.retainSessionLyrics) musicDisplayConnected else next.playing
-        val lrc = if (CarUiCaster.running && readSession && LyricNotice.supports(next.packageName)) {
+        if (instrumentLyrics && next.packageName == NETEASE_PACKAGE && neteaseBrowser == null) {
+            watchNeteaseLyrics(sessionGeneration)
+        }
+        val lrc = if (readLyrics && readSession && LyricNotice.supports(next.packageName)) {
             metadata?.let { md -> runCatching { sessionLrc(md::getString) }.getOrNull() }
         } else null
         val context = sessionContext?.applicationContext
-        val timeline = if (qishuiViewer != null && next.packageName == QISHUI_PACKAGE &&
-            musicDisplayConnected && CarUiCaster.running && context != null) {
+        val timeline = if ((qishuiViewer != null || instrumentLyrics) && next.packageName == QISHUI_PACKAGE &&
+            musicDisplayConnected && readLyrics && context != null) {
             val song = QishuiTrack.from(next, metadata?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID))
             qishui.select(song, next.playing, { QishuiShare.load(context, it) }) {
                 refreshLyrics(_state.value)
@@ -1723,6 +1784,78 @@ object MusicBridge {
 
     private var pendingResume: Runnable? = null
     private val toggleEdges = CarMediaKeys.ToggleEdges()
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val samsungTrackWorker by lazy { kotlinx.coroutines.Dispatchers.IO.limitedParallelism(1) }
+    private val samsungTrackSequence = java.util.concurrent.atomic.AtomicLong()
+
+    // Capture the selection before queueing. Both routes consume the same
+    // single-use reservation in the original CarLife channel round.
+    internal fun prepareSamsungTrack(context: Context, attempt: Long, owner: Long, usage: Int,
+                                     receivedNs: Long, ticket: Long, current: () -> Boolean): Runnable? {
+        val action = SamsungTrackKey.action(usage)
+        if (action == 0L) return null
+        val session = projectionMediaDiagnostics
+        val edge = playbackEdge
+        val locked = observedPlaying
+        val generation = sessionGeneration
+        val revision = packageSwitchRevision.get()
+        val tag = "MEDIA-KEY: samsung attempt=$attempt engine=$owner usage=0x${usage.toString(16)}"
+        fun samePlayer() = session != null && session.source == "system_carlife" && session.attempt == attempt &&
+            session.engine == owner && playbackEngine == owner && session === projectionMediaDiagnostics &&
+            generation == sessionGeneration && revision == packageSwitchRevision.get()
+        // Called again on the Rust writer after pacing/backpressure. Only volatile
+        // reads and clock checks here, no Binder queries or calls back into Rust.
+        fun selected() = samePlayer() && observedPlaying === locked && session != null &&
+            (locked == null || locked.generation == generation && locked.switchRevision == revision) &&
+            receivedNs >= maxOf(session.startedNanos, playerChangedNs, locked?.playingSinceNs ?: Long.MIN_VALUE) &&
+            edge.accepts(playbackEdge, receivedNs, System.nanoTime())
+        fun valid() = current() && selected()
+        fun consume(native: Boolean) = valid() && RustCoreBridge.nativeFinishSamsungTrack(attempt, ticket,
+            if (native) java.util.function.BooleanSupplier { locked == null && selected() } else null)
+        return Runnable {
+            launchScope.launch(samsungTrackWorker) {
+                val id = samsungTrackSequence.incrementAndGet()
+                val target = "$tag keyId=$id player=${locked?.player?.packageName ?: "none"} generation=$generation"
+                val result = runCatching {
+                    if (!valid()) return@runCatching "stale"
+                    val sessions = context.getSystemService(MediaSessionManager::class.java)
+                        .getActiveSessions(ComponentName(context, MusicNotificationListener::class.java))
+                    val states = sessions.map { it.playbackState?.state }
+                    if (locked == null) {
+                        if (!SamsungTrackKey.idleFallback(states, maxOf(edge.sinceNs, playerChangedNs), receivedNs) ||
+                            context.getSystemService(android.media.AudioManager::class.java).isMusicActive)
+                            return@runCatching "drop=player-transition"
+                        return@runCatching if (consume(true)) "native=queued" else "native=retired"
+                    }
+                    val player = locked.player
+                    if (states.any { it == PlaybackState.STATE_BUFFERING || it == PlaybackState.STATE_CONNECTING ||
+                            it == PlaybackState.STATE_SKIPPING_TO_NEXT || it == PlaybackState.STATE_SKIPPING_TO_PREVIOUS ||
+                            it == PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM }) return@runCatching "drop=player-transition"
+                    val playing = sessions.filterIndexed { index, _ -> states[index] == PlaybackState.STATE_PLAYING }
+                    val supported = player.playbackState?.actions ?: 0L
+                    val reject = SamsungTrackKey.reject(locked.token, playing.map { it.sessionToken },
+                        player.isPlayingPhoneMusic(context, preferredPackage), action, supported)
+                    if (reject != null) return@runCatching "drop=$reject active=${playing.size} actions=$supported"
+                    val controls = player.transportControls
+                    val before = _state.value.mediaDetails
+                    if (!consume(false) || !valid()) return@runCatching "stale"
+                    if (usage == 0xb5) controls.skipToNext() else controls.skipToPrevious()
+                    // Observation only. A missing metadata update must never retry a skip.
+                    launch observe@{
+                        kotlinx.coroutines.delay(1200)
+                        if (samsungTrackSequence.get() != id || !samePlayer() || !current()) return@observe
+                        val after = _state.value.mediaDetails
+                        if (before.sessionRevision == locked.generation && after.sessionRevision == locked.generation) {
+                            HyperCarRepo.log("$target trackChanged=${before.trackRevision != after.trackRevision}")
+                        }
+                    }
+                    "dispatched actions=$supported execution=unconfirmed"
+                }.getOrElse { "failure=${it.javaClass.simpleName}" }
+                HyperCarRepo.log("$target $result")
+            }
+        }
+    }
 
     internal fun iap2Receipt(usage: Int, context: Context, receivedNanos: Long): CarMediaKeys.Receipt? {
         if (usage != 0xB5 && usage != 0xB6) return keyReceipt(usage, context)

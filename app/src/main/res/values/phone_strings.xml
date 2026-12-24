@@ -538,4 +538,9 @@
     <string name="phone_car_ui">Car UI</string>
     <string name="phone_car_ui_summary">Default apps, music card, projection apps, voice assistant</string>
     <string name="phone_default_apps">Default apps</string>
+    <string name="phone_instrument_music">Instrument music</string>
+    <string name="phone_instrument_music_hint">Requires track subscriptions. Lyrics shows the current line and title. Mixed shows the title and current line. Shared displays may change too. Standard fields return when lyrics are unavailable. Disconnect to change.</string>
+    <string name="phone_instrument_standard">Standard</string>
+    <string name="phone_instrument_lyrics">Lyrics</string>
+    <string name="phone_instrument_mixed">Mixed</string>
 </resources>

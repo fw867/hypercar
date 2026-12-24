@@ -20,6 +20,12 @@ data class Iap2NowPlaying(
     val canSeek: Boolean = false,
     // Wire-only fallback. A late CarLife identifier must not invalidate seek or artwork callbacks.
     val carLifeItemId: Long? = null,
+    // Only the display fields change on lyric boundaries. Track, artwork and seek keep their identity.
+    val displayTitle: String? = null,
+    val displayArtist: String? = null,
+    internal val carPlusOwner: Long? = null,
+    internal val lyricOwner: Long? = null,
+    internal val lyricRevision: Long = 0,
 ) {
     internal fun track() = Iap2NowPlayingTrack(appBundleId, details.itemId, title, artist, album, details.sessionRevision, details.trackRevision)
     internal fun elapsedParameter() = Iap2Csm.u32(1, elapsedMs.coerceIn(0, 0xffff_ffffL))
@@ -32,7 +38,7 @@ data class Iap2NowPlaying(
         fun millis(value: Long) = value.coerceIn(0, 0xffff_ffffL)
         val item = ByteArrayOutputStream().apply {
             if (explicitPlayback) (details.itemId ?: carLifeItemId)?.let { write(Iap2Csm.u64(0, it)) }
-            write(text(1, title))
+            write(text(1, displayTitle ?: title))
             write(Iap2Csm.u32(4, millis(durationMs)))
             write(text(6, album))
             if (explicitPlayback) {
@@ -40,7 +46,7 @@ data class Iap2NowPlaying(
                 details.trackCount?.let { write(Iap2Csm.u16(8, it)) }
                 details.discNumber?.let { write(Iap2Csm.u16(9, it)) }
             }
-            write(text(12, artist))
+            write(text(12, displayArtist ?: artist))
             if (explicitPlayback) {
                 if (details.genre.isNotBlank()) write(text(16, details.genre))
                 if (details.composer.isNotBlank()) write(text(18, details.composer))
@@ -78,6 +84,9 @@ internal class Iap2NowPlayingSession(
     private val initializeArtworkWithEmptyFile: Boolean = false,
     private val requestSeek: (Long, Iap2NowPlayingTrack, () -> Boolean) -> Unit = { _, _, _ -> },
     private val artworkSnapshot: () -> Iap2NowPlaying = snapshot,
+    private val onStart: () -> Unit = {},
+    private val onWrittenUpdate: () -> Unit = {},
+    private val displayCurrent: (Iap2NowPlaying) -> Boolean = { true },
 ) {
     interface QueuedOutput {
         val recoverArtwork: Boolean get() = true
@@ -218,6 +227,8 @@ internal class Iap2NowPlayingSession(
                 }?.filterValues { it.isNotEmpty() }
                 if (!unsupported.isNullOrEmpty()) note("requested unsupported fields=${unsupported.entries.take(8).associate { it.key to it.value.sorted().take(32) }}; values omitted")
                 subscribed = true; force = true; nextPoll = 0
+                lastSample = null
+                onStart()
             }
             true
         }
@@ -376,9 +387,11 @@ internal class Iap2NowPlayingSession(
                         pending = transfer
                         queuedSetup = output.queueSetup(body, bytes,
                             canStart = { pending === transfer && !transfer.stopped &&
-                                subscriptionGeneration == subscription && output.isCurrentTrack(track) },
+                                subscriptionGeneration == subscription && output.isCurrentTrack(track) &&
+                                (transfer.referenceWrittenAt != null || displayCurrent(np)) },
                             onReferenceWritten = {
                                 if (pending === transfer) {
+                                    onWrittenUpdate()
                                     transfer.referenceWrittenAt = it
                                     // RFCOMM may receive CANCEL with the ACK for the reference,
                                     // before the separate file SETUP gets a send window.
@@ -400,6 +413,7 @@ internal class Iap2NowPlayingSession(
                                     transfer.deadline = it + FILE_REPLY_WAIT_MS
                                     // Wi-Fi commits the reference and SETUP as a single group.
                                     if (transfer.referenceWrittenAt == null) {
+                                        onWrittenUpdate()
                                         snapshotWritten(subscription, initializeFields)
                                         if (subscriptionGeneration == subscription) lastProgressAt = it
                                     }
@@ -425,7 +439,10 @@ internal class Iap2NowPlayingSession(
                 }
             }
             val artworkChanged = artwork !== previousArtwork
-            val progressDue = wants(1,1) && np.status == 1 && now - lastProgressAt >= PROGRESS_UPDATE_MS
+            val seek = np.lyricOwner != null && lastSample?.let {
+                it.lyricOwner == np.lyricOwner && it.lyricRevision != np.lyricRevision && it.track() == track
+            } == true
+            val progressDue = wants(1,1) && np.status == 1 && (seek || now - lastProgressAt >= PROGRESS_UPDATE_MS)
             // Paused position changes are seeks, not the playing clock. Compare wire values
             // before replacing lastSample, without changing the normal metadata deduplication.
             val pausedSeek = wants(1,1) && np.status == 2 && lastSample?.let {
@@ -442,7 +459,13 @@ internal class Iap2NowPlayingSession(
                         // A clock update does not re-advertise the artwork transfer ID.
                         Iap2Csm.group(1, current.elapsedParameter())
                     } else {
-                        select(current.body(referencedArtwork, explicitPlayback = requested != null),
+                        // Keep full content for deduplication, but never advertise an existing
+                        // transfer again just because the display line changed or cleared.
+                        val reuseCover = !artworkChanged && lastSample?.let {
+                            it.track() == track && (np.lyricOwner != null || it.lyricOwner != null ||
+                                it.displayTitle != np.displayTitle || it.displayArtist != np.displayArtist)
+                        } == true
+                        select(current.body(if (reuseCover) null else referencedArtwork, explicitPlayback = requested != null),
                             includeInitialDefaults = initializeFields)
                     }
                     fun commitUpdate(writtenAt: Long) {
@@ -464,7 +487,8 @@ internal class Iap2NowPlayingSession(
                         metadataWriting = ticket
                         if (!output.queueMetadata(body, progressOnly,
                                 canStart = { subscriptionGeneration == subscription &&
-                                    artworkId == referencedArtwork && output.isCurrentTrack(track) },
+                                    artworkId == referencedArtwork && output.isCurrentTrack(track) &&
+                                    displayCurrent(np) },
                                 onDiscarded = {
                                     if (metadataWriting === ticket) {
                                         metadataWriting = null
@@ -475,6 +499,7 @@ internal class Iap2NowPlayingSession(
                                 },
                                 onWritten = { writtenAt ->
                                     if (metadataWriting === ticket) {
+                                        onWrittenUpdate()
                                         metadataWriting = null; commitUpdate(writtenAt)
                                     }
                                 })) {

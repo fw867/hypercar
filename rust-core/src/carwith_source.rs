@@ -422,6 +422,10 @@ pub(crate) fn with_hub(owner: u64, action: impl FnOnce(&CarLifeHub)) -> bool {
     action(&source.hub);
     true
 }
+pub(crate) fn phase_for_display(display: &crate::carlife::DisplayRequest) -> Option<Arc<crate::carlife::DiagnosticPhase>> {
+    SOURCE.lock().current.as_ref().filter(|source| source.display.same_channel(display))
+        .map(|source| source.stop.diagnostic_phase())
+}
 pub(crate) fn diagnostic_phase(owner: u64) -> Option<Arc<crate::carlife::DiagnosticPhase>> {
     SOURCE.lock().current.as_ref().filter(|source| source.owner == owner)
         .map(|source| source.stop.diagnostic_phase())

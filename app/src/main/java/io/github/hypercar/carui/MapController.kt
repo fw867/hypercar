@@ -3,6 +3,8 @@ package io.github.hypercar.carui
 import android.content.Context
 import android.os.SystemClock
 import android.view.MotionEvent
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.withContext
 import io.github.hypercar.R
 import io.github.hypercar.core.MainScreenFirstFrame
 import io.github.hypercar.session.HyperCarRepo
@@ -155,6 +157,11 @@ object MapController {
     private val touchExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "carui-map-touch").apply { isDaemon = true }
     }
+    private val zoomDispatcher by lazy { touchExecutor.asCoroutineDispatcher() }
+
+    internal suspend fun zoomWhenIdle(action: () -> Boolean): Boolean =
+        withContext(zoomDispatcher) { injectedDownAt == null && fullscreenInputActive && action() }
+
     private var lastMoveInjectAt = 0L
     // Accessed only by touchExecutor, including cancellation on a receiver limit change.
     private var injectedDownAt: Long? = null

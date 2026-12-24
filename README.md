@@ -42,6 +42,7 @@ HyperCar 可以把 Android 手机上的地图、音乐和应用投到[无线 Car
 | **BMW ID9** | IDC23 / ID9 | 支持 IPv6，主屏与 HID 就绪后激活会话 |
 | **BMW ID6** | NBT Evo | 音频与主屏就绪后激活会话。已配对的目标车机声明 iAP2 时可尝试一次主动连接 |
 | **大众 Volkswagen** | VW4131 / VW4211，参考 ID.7、帕萨特 2025 | 保持蓝牙与车机 Wi-Fi，等待本轮 CarPlay 邀请 |
+| **Audi MHI2Q** | MIB2 High Qualcomm，需安装 luka-dev 或 kamgurgul 补丁 | 实验性支持无线连接和仪表地图。自绘高德支持左滚轮缩放，仪表可选 15/30 FPS，上限以车机声明为准 |
 | **Audi MIB3** | MMI 6318 / 9310 / 3315 | 支持 mDNS 发现和晚到的 `0x4301` 端点 |
 | **Audi HCP3** | A5L / E3 1.2、保时捷 Macan Electric | 用户反馈 Galaxy S24+ 搭配 Macan Electric 在 0.1.0.699 连接成功，A5L 仍待验证。默认关闭主动 EA 会话，控制连接建立后保留蓝牙音频，支持三档对照。 |
 | **奔驰 Mercedes-Benz** | MBUX（MB_D-PP / MB_E-P） | 保留蓝牙，画面和音频按车机声明协商 |
@@ -58,7 +59,7 @@ HyperCar 可以把 Android 手机上的地图、音乐和应用投到[无线 Car
 | **通用摩托车** | 突破者 M2PRO | **实测正常**。使用 H.264，音频不发往车机。CarWith 优先使用手机蓝牙耳机原生输出，必要时通过耳机本地回放 |
 | **WinPlay** | WinPlay、DiPlay | 按接收端实际声明协商画面、触摸及副屏能力 |
 
-按车机硬件平台选择档案，IDC23 使用 BMW ID9，NBT Evo 使用 BMW ID6。后装 Linux 主机优先选择「联安通达 T113」。其他不确定平台的车机可从「通用（0.27）」开始。详见[车机档案说明](docs/HEADUNIT-PROFILES.md)。
+按车机硬件平台选择档案。IDC23 通常选 BMW ID9，**IDC23-U12-BMW-26-07 优先选 BMW ID8.5**。其它 IDC23 车型若使用 ID9 连接后立即断开，也可尝试 ID8.5。NBT Evo 使用 BMW ID6。后装 Linux 主机优先选择「联安通达 T113」。其他不确定平台的车机可从「通用（0.27）」开始。详见[车机档案说明](docs/HEADUNIT-PROFILES.md)。
 
 ## 手机要求与画面来源
 

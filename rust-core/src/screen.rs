@@ -299,6 +299,7 @@ pub struct ScreenSender {
     resource_grant: Option<(std::sync::Arc<parking_lot::Mutex<crate::modes::Modes>>,u64)>,
     m2pro_transport: bool,
     m2pro_preview: Option<M2ProPreview>,
+    pub(crate) carwith_startup: Option<(Arc<crate::rtsp::CarWithStartup>, u64)>,
     pub(crate) transport_monitor: Option<crate::screen_session::TransportMonitor>,
     pub(crate) first_frame_written: Option<crate::screen_session::MainFrameSignal>,
     source_frames: u64,
@@ -362,6 +363,7 @@ impl ScreenSender {
             resource_grant: None,
             m2pro_transport: false,
             m2pro_preview: None,
+            carwith_startup: None,
             transport_monitor: None,
             first_frame_written: None,
             source_frames: 0,
@@ -396,6 +398,9 @@ impl ScreenSender {
     // SETUP may open a socket before the pump accepts its grant. Only an installed
     // sender can service a receiver request on this engine.
     pub(crate) fn activate_keyframe_trace(&mut self) {
+        if let Some((trace, id)) = &self.carwith_startup {
+            trace.installed(*id, self.opened);
+        }
         if let Some(monitor) = &self.transport_monitor {
             monitor.control.main_screen_installed(monitor.connection_id, self.opened);
         }
@@ -832,6 +837,9 @@ impl ScreenSender {
         wire.extend_from_slice(avcc);
         self.invalidate_touch_config();
         if !self.write_video_record(&wire, scope, None).await? { return Ok(false); }
+        if let Some((trace, id)) = &self.carwith_startup {
+            trace.written(*id, false, tokio::time::Instant::now());
+        }
         self.publish_format(sps_size, Some((display_w, display_h)));
         self.config_sent = true;
         self.replay_config = false;
@@ -1195,6 +1203,11 @@ impl ScreenSender {
         self.last_write = Some(tokio::time::Instant::now());
         if is_idr {
             self.written_idrs += 1;
+            if self.written_idrs == 1 || resuming {
+                if let Some((trace, id)) = &self.carwith_startup {
+                    trace.written(*id, true, self.last_write.unwrap());
+                }
+            }
             if self.instrument_map {
                 let now = self.last_write.unwrap();
                 self.instrument_idr_gap_ms = self.last_instrument_idr.replace(now).map(|last| (now - last).as_millis());

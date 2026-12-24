@@ -134,6 +134,27 @@
       "requireFreshCtrlInvite": false
     },
     {
+      "id": "audi_mhi2q",
+      "category": "car",
+      "brandId": "audi",
+      "brandName": "奥迪 Audi",
+      "platformName": "MHI2Q",
+      "vehicleModels": ["S4 B9"],
+      "aliases": ["MIB2Q", "luka-dev", "kamgurgul"],
+      "label": "Audi MHI2Q",
+      "model": "S4 B9 / MIB2 High Qualcomm",
+      "notes": "适用于安装 luka-dev 或 kamgurgul 补丁的 MHI2Q，实车待验证。优先使用车机通告，未发现端口时依次尝试 5000、7000。",
+      "verified": false,
+      "preferMdnsAirplay": true,
+      "fallbackAirplayPorts": [5000, 7000],
+      "sendCarPlayAvailability": true,
+      "sendTransportIdentifier": true,
+      "openEaSessions": true,
+      "replyPowerUpdates": true,
+      "dropProfilesBeforeIap2": true,
+      "abortWhenCarPlayWindowClosed": false
+    },
+    {
       "id": "audi_mib3",
       "category": "car",
       "brandId": "audi",
