@@ -7,12 +7,13 @@ import android.os.Handler
 import android.os.Looper
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -28,7 +29,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.SectionLabel
-import io.github.hypercar.ui.theme.TextPrimary
 import io.github.hypercar.ui.theme.TextSecondary
 import io.github.hypercar.yadea.YadeaProjectionService
 import io.github.hypercar.yadea.yadeaAudioOutputs
@@ -74,17 +74,19 @@ internal fun YadeaAudioOutputPanel(
             null -> stringResource(R.string.phone_yadea_system_route)
             else -> routes.firstOrNull { it.id == id }?.label ?: stringResource(R.string.phone_yadea_output_disconnected)
         }
+        Spacer(Modifier.height(8.dp))
         Box {
-            TextButton(onClick = { menuOpen = true }) {
-                Text(stringResource(R.string.phone_yadea_output_format, routeLabel), color = TextPrimary)
-            }
+            SettingsSelectionRow(
+                value = stringResource(R.string.phone_yadea_output_format, routeLabel),
+                onClick = { menuOpen = true },
+            )
             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                DropdownMenuItem(text = { Text(stringResource(R.string.phone_yadea_system_route)) }, onClick = {
+                DropdownMenuItem(text = { Text(stringResource(R.string.phone_yadea_system_route), style = MaterialTheme.typography.bodyMedium) }, onClick = {
                     YadeaProjectionService.setRoute(null)
                     menuOpen = false
                 })
                 routes.forEach { route ->
-                    DropdownMenuItem(text = { Text(route.label) }, onClick = {
+                    DropdownMenuItem(text = { Text(route.label, style = MaterialTheme.typography.bodyMedium) }, onClick = {
                         YadeaProjectionService.setRoute(route.id)
                         menuOpen = false
                     })
@@ -92,6 +94,7 @@ internal fun YadeaAudioOutputPanel(
             }
         }
         if (state.active) {
+            Spacer(Modifier.height(8.dp))
             Text(state.route.resolve(context), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
         }
     }

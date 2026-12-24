@@ -313,11 +313,8 @@ private fun AppearanceSection() {
             options = io.github.hypercar.settings.AppThemeMode.entries.map { it to it.label.localizedStatus() },
             selected = mode,
             onSelect = { SettingsStore.appThemeMode = it },
-            labelStyle = MaterialTheme.typography.labelMedium,
+            hint = stringResource(R.string.phone_theme_takes_effect),
         )
-        Spacer(Modifier.height(12.dp))
-        Text(stringResource(R.string.phone_theme_takes_effect), color = TextSecondary,
-            style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(6.dp))
         Text(stringResource(R.string.phone_phone_theme_hint), color = TextSecondary,
             style = MaterialTheme.typography.bodySmall)
@@ -326,7 +323,7 @@ private fun AppearanceSection() {
         val dark = io.github.hypercar.ui.theme.LocalAppPalette.current.dark
         Text(stringResource(if (dark) R.string.phone_current_theme_dark else R.string.phone_current_theme_light),
             color = TextPrimary, style = MaterialTheme.typography.titleSmall)
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(4.dp))
         Text(stringResource(if (dark) R.string.phone_dark_theme_palette else R.string.phone_light_theme_palette), color = TextSecondary,
             style = MaterialTheme.typography.bodySmall)
     }
@@ -339,7 +336,7 @@ private fun SettingsMenuItem(title: String, description: String? = null, onClick
             .clickable(onClick = onClick).padding(vertical = 16.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(title, color = TextPrimary, style = MaterialTheme.typography.titleSmall)
             if (description != null) {
                 Text(description, color = TextSecondary, style = MaterialTheme.typography.bodySmall,
@@ -492,7 +489,7 @@ private fun IdentitySection() {
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = saved.address ?: stringResource(R.string.phone_automatic),
                         style = MaterialTheme.typography.titleMedium.copy(
@@ -1053,13 +1050,14 @@ private fun ResetPairingSection() {
                 .clickable(enabled = !resetting) { resetConfirm = true }.padding(vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(stringResource(R.string.phone_clear_all_pairing_identities), style = MaterialTheme.typography.titleSmall, color = AmberWarning)
                 Text(
                     stringResource(R.string.phone_reset_pairing_hint),
                     style = MaterialTheme.typography.bodySmall, color = TextSecondary,
                 )
             }
+            Spacer(Modifier.width(12.dp))
             Text("›", style = MaterialTheme.typography.titleLarge, color = AmberWarning)
         }
     }
@@ -1255,15 +1253,13 @@ private fun ResolutionSection() {
                 SettingsStore.videoFps = selected
             }
             Spacer(modifier = Modifier.height(12.dp))
-            Text(stringResource(R.string.phone_video_codec_next_connection), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             AdaptiveChoiceGroup(
+                title = stringResource(R.string.phone_video_codec_next_connection),
+                hint = stringResource(R.string.phone_hevc_fallback_hint),
                 options = listOf("h264" to "H.264", "hevc" to stringResource(R.string.phone_prefer_hevc)),
                 selected = videoCodec,
                 onSelect = { videoCodec = it; SettingsStore.videoCodec = it },
-                labelStyle = MaterialTheme.typography.labelMedium,
             )
-            Text(stringResource(R.string.phone_hevc_fallback_hint),
-                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
 
         }
     }
@@ -1272,22 +1268,12 @@ private fun ResolutionSection() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun FpsSegment(fps: Int, onFpsChanged: (Int) -> Unit) {
-    Text(
-        text = stringResource(R.string.phone_frame_rate),
-        style = MaterialTheme.typography.bodySmall,
-        color = TextSecondary,
-    )
-    Spacer(modifier = Modifier.height(8.dp))
     AdaptiveChoiceGroup(
+        title = stringResource(R.string.phone_frame_rate),
+        hint = stringResource(R.string.phone_frame_rate_hint),
         options = FpsOptions.map { it to "$it fps" },
         selected = fps,
         onSelect = onFpsChanged,
-        labelStyle = MaterialTheme.typography.labelMedium,
-    )
-    Text(
-        text = stringResource(R.string.phone_frame_rate_hint),
-        style = MaterialTheme.typography.bodySmall,
-        color = TextSecondary,
     )
 }
 
@@ -1370,17 +1356,13 @@ private fun AudioSection() {
     var codec by rememberSaveable { mutableStateOf(SettingsStore.audioCodec) }
     var independentNavigationAudio by rememberSaveable { mutableStateOf(SettingsStore.independentNavigationAudio) }
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
-        Text(stringResource(R.string.phone_audio_format), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-        Spacer(Modifier.height(8.dp))
         AdaptiveChoiceGroup(
+            title = stringResource(R.string.phone_audio_format),
+            hint = stringResource(R.string.phone_audio_format_hint),
             options = listOf("auto" to stringResource(R.string.phone_automatic), "pcm" to "PCM", "aac" to stringResource(R.string.phone_prefer_aac)),
             selected = codec,
             onSelect = { codec = it; SettingsStore.audioCodec = it },
-            labelStyle = MaterialTheme.typography.labelMedium,
         )
-        Text(stringResource(R.string.phone_audio_format_hint),
-            style = MaterialTheme.typography.bodySmall, color = TextSecondary,
-            modifier = Modifier.padding(vertical = 10.dp))
         SwitchRow(
             title = stringResource(R.string.phone_separate_navigation_audio_channel),
             subtitle = stringResource(R.string.phone_navigation_audio_hint),
@@ -1505,8 +1487,9 @@ private fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpen
         }
         if (target == ProjectionTarget.CarPlay && selection.profile?.id == HeadUnitProfiles.AUDI_MHI2Q_ID) {
             val fps = SettingsStore.mhi2qClusterFps
-            Text(stringResource(R.string.profile_audi_mhi2q_rate), style = MaterialTheme.typography.bodyMedium)
             AdaptiveChoiceGroup(
+                title = stringResource(R.string.profile_audi_mhi2q_rate),
+                hint = stringResource(R.string.profile_audi_mhi2q_rate_hint),
                 options = listOf(15 to "15 FPS", 30 to "30 FPS"),
                 selected = fps, enabled = { !connected },
                 onSelect = {
@@ -1516,12 +1499,11 @@ private fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpen
                     }
                 },
             )
-            Text(stringResource(R.string.profile_audi_mhi2q_rate_hint),
-                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
         }
         if (target == ProjectionTarget.CarPlay && selection.profile?.id == HeadUnitProfiles.AUDI_HCP3_ID) {
             val trial = SettingsStore.hcp3Trial
             AdaptiveChoiceGroup(
+                hint = stringResource(R.string.profile_hcp3_trials),
                 options = listOf(
                     Hcp3Trial.NO_EA to stringResource(R.string.profile_hcp3_no_ea),
                     Hcp3Trial.KEEP_AUDIO to stringResource(R.string.profile_hcp3_keep_audio),
@@ -1535,12 +1517,11 @@ private fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpen
                         HyperCarRepo.startAutomaticListening(context)
                     }
                 },
-                labelStyle = MaterialTheme.typography.labelMedium,
             )
-            Text(stringResource(R.string.profile_hcp3_trials), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
         }
         if (connected) {
-            Text(stringResource(R.string.phone_disconnect_to_change_profile), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+            Text(stringResource(R.string.phone_disconnect_to_change_profile), color = TextSecondary,
+                style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp))
         }
     }
 }
@@ -1577,6 +1558,14 @@ fun CarSourceSection(
             SectionLabel(text = title)
             GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
                 AdaptiveChoiceGroup(
+                    hint = when {
+                        connected -> stringResource(R.string.phone_disconnect_to_switch_projection_sources)
+                        current == "system_carlife" -> stringResource(R.string.phone_carlife_wireless_instructions)
+                        current == "carwith" && carWithLabel != null -> stringResource(R.string.phone_carwith_scaling_hint, carWithLabel)
+                        current == "carwith" -> stringResource(R.string.phone_carwith_unavailable)
+                        !shizukuReadyForSwitches -> stringResource(R.string.phone_hypercar_authorization_needed)
+                        else -> stringResource(R.string.phone_hypercar_display_hint)
+                    },
                     options = buildList {
                         add("car_ui" to stringResource(R.string.phone_hypercar_interface))
                         if (carWithLabel != null) add("carwith" to carWithLabel)
@@ -1588,17 +1577,7 @@ fun CarSourceSection(
                         "car_ui" -> shizukuReadyForSwitches
                         else -> true
                     } },
-                    labelStyle = MaterialTheme.typography.labelMedium,
                 )
-                Spacer(Modifier.height(8.dp))
-                Text(when {
-                    connected -> stringResource(R.string.phone_disconnect_to_switch_projection_sources)
-                    current == "system_carlife" -> stringResource(R.string.phone_carlife_wireless_instructions)
-                    current == "carwith" && carWithLabel != null -> stringResource(R.string.phone_carwith_scaling_hint, carWithLabel)
-                    current == "carwith" -> stringResource(R.string.phone_carwith_unavailable)
-                    !shizukuReadyForSwitches -> stringResource(R.string.phone_hypercar_authorization_needed)
-                    else -> stringResource(R.string.phone_hypercar_display_hint)
-                }, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                 if (current == "carwith" && carWithProvider == CarWithSourceProvider.Xiaomi) {
                     CarWithSettingsShortcut()
                 }
@@ -1624,6 +1603,7 @@ fun CarSourceSection(
                     style = MaterialTheme.typography.bodySmall)
             }
             Text(stringResource(R.string.phone_hypercar_head_unit_interface), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(4.dp))
             Text(if (compact) stringResource(R.string.phone_hypercar_source_summary)
                 else stringResource(R.string.phone_hypercar_source_details),
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
@@ -1662,6 +1642,7 @@ fun CarSourceSection(
             Spacer(Modifier.height(16.dp))
             if (carWithLabel != null) {
                 Text(stringResource(R.string.phone_carwith_mode, carWithLabel), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+                Spacer(Modifier.height(4.dp))
                 Text(stringResource(R.string.phone_carwith_available_hint, carWithLabel), color = TextSecondary,
                     style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(8.dp))
@@ -1685,8 +1666,10 @@ fun CarSourceSection(
                 Spacer(Modifier.height(16.dp))
             }
             Text(stringResource(R.string.phone_phone_carlife), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(4.dp))
             Text(stringResource(R.string.phone_carlife_source_instructions),
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+            Spacer(Modifier.height(8.dp))
             CapsuleButton(if (current == "system_carlife") stringResource(R.string.phone_carlife_selected) else stringResource(R.string.phone_select_carlife),
                 onClick = { selectSource("system_carlife") }, enabled = !connected,
                 modifier = Modifier.fillMaxWidth(), filled = current == "system_carlife")
@@ -1813,8 +1796,9 @@ private fun InstrumentMapSwitch(source: String, connected: Boolean, shizukuState
 @Composable
 private fun InstrumentMusicOptions(connected: Boolean) {
     val saved = remember(SettingsRevision.value) { SettingsStore.instrumentMusicMode }
-    Text(stringResource(R.string.phone_instrument_music), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
     AdaptiveChoiceGroup(
+        title = stringResource(R.string.phone_instrument_music),
+        hint = stringResource(R.string.phone_instrument_music_hint),
         options = listOf(
             InstrumentMusicMode.Standard to stringResource(R.string.phone_instrument_standard),
             InstrumentMusicMode.Lyrics to stringResource(R.string.phone_instrument_lyrics),
@@ -1828,7 +1812,6 @@ private fun InstrumentMusicOptions(connected: Boolean) {
             }
         },
     )
-    Text(stringResource(R.string.phone_instrument_music_hint), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
 }
 
 @Composable
@@ -1836,8 +1819,11 @@ private fun ProjectionControlSwitches(source: String, connected: Boolean, shizuk
                             provider: CarWithSourceProvider? = null) {
     val scope = rememberCoroutineScope()
     val connectedNow by androidx.compose.runtime.rememberUpdatedState(connected)
-    if (SettingsStore.projectionTarget == ProjectionTarget.CarPlay) InstrumentMusicOptions(connected)
     val self = source == "car_ui"
+    if (SettingsStore.projectionTarget == ProjectionTarget.CarPlay) {
+        Spacer(Modifier.height(if (self) 12.dp else 2.dp))
+        InstrumentMusicOptions(connected)
+    }
     if (self) {
         val saved = remember(SettingsRevision.value) { SettingsStore.shortVideoKeys }
         SwitchRow(

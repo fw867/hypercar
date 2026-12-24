@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -321,7 +322,7 @@ private fun PickerRow(title: String, detail: String, badgeId: String, badgeLabel
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             CarBrandBadge(badgeId, badgeLabel, size = 40.dp)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(title, style = MaterialTheme.typography.titleSmall, color = if (selected) ElectricCyan else TextPrimary)
                 if (detail.isNotBlank()) Text(detail, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                 if (notes.isNotBlank()) Text(notes, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
@@ -335,11 +336,12 @@ private fun PickerRow(title: String, detail: String, badgeId: String, badgeLabel
 @Composable
 private fun TargetChoice(label: String, selected: Boolean, onClick: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton, onClick = onClick).padding(vertical = 6.dp),
+        Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton, onClick = onClick)
+            .heightIn(min = 48.dp).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         RadioButton(selected, onClick = null)
-        Text(label)
+        Text(label, style = MaterialTheme.typography.bodyLarge)
     }
 }

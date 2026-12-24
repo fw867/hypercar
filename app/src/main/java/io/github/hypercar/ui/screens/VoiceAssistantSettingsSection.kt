@@ -3,20 +3,15 @@ package io.github.hypercar.ui.screens
 import android.Manifest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -35,7 +30,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -190,6 +184,7 @@ internal fun VoiceAssistantSettingsSection() {
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             AdaptiveChoiceGroup(
+                hint = stringResource(R.string.phone_voice_mode_hint),
                 options = buildList {
                     add("system" to stringResource(R.string.phone_voice_mode_system))
                     if (amapInstalled) add("amap" to stringResource(R.string.phone_voice_mode_amap))
@@ -203,12 +198,6 @@ internal fun VoiceAssistantSettingsSection() {
                         micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 },
-                labelStyle = MaterialTheme.typography.labelMedium,
-            )
-            Text(
-                stringResource(R.string.phone_voice_mode_hint),
-                color = TextSecondary,
-                style = MaterialTheme.typography.bodySmall,
             )
             if (mode != "amap" && !micGranted) {
                 Text(
@@ -257,7 +246,7 @@ internal fun VoiceAssistantSettingsSection() {
                 Text(
                     text = stringResource(R.string.phone_voice_unified_preset_summary, activePreset.llmModel, activePreset.asrModel),
                     color = TextSecondary,
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.bodySmall,
                 )
             } else {
                 VoiceTextField(
@@ -353,32 +342,12 @@ private fun PresetDropdown(
     onSelect: (UnifiedCloudPreset) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(12.dp)
     Box(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(shape)
-                .border(1.dp, StrokeGlass, shape)
-                .clickable { expanded = true }
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(label, color = TextSecondary, style = MaterialTheme.typography.labelSmall)
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = stringResource(selected.labelRes),
-                    color = TextPrimary,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            }
-            Icon(
-                imageVector = Icons.Rounded.ArrowDropDown,
-                contentDescription = null,
-                tint = TextSecondary,
-            )
-        }
+        SettingsSelectionRow(
+            value = stringResource(selected.labelRes),
+            caption = label,
+            onClick = { expanded = true },
+        )
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
@@ -387,7 +356,7 @@ private fun PresetDropdown(
                 val isSelected = preset.id == selected.id
                 DropdownMenuItem(
                     text = {
-                        Column {
+                        Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
                                 text = stringResource(preset.labelRes),
                                 color = if (isSelected) ElectricCyan else TextPrimary,
@@ -396,7 +365,7 @@ private fun PresetDropdown(
                             Text(
                                 text = stringResource(preset.descRes),
                                 color = TextSecondary,
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.bodySmall,
                             )
                         }
                     },

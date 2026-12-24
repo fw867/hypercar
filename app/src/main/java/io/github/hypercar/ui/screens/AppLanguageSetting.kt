@@ -6,7 +6,6 @@ import android.os.Build
 import android.os.LocaleList
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +52,6 @@ internal fun AppLanguageSetting() {
         AdaptiveChoiceGroup(options, selected, onSelect = { tag ->
             manager.applicationLocales = LocaleList.forLanguageTags(tag)
             selected = tag
-        }, labelStyle = MaterialTheme.typography.labelMedium)
+        })
     }
 }

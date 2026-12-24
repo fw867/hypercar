@@ -9,14 +9,14 @@ import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import io.github.hypercar.ui.components.GlassSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -26,7 +26,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -83,6 +82,11 @@ private fun InstrumentNetworkSection(connected: Boolean) {
     SectionLabel(text = stringResource(R.string.phone_yadea_dashboard_network))
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
         AdaptiveChoiceGroup(
+            hint = when (mode) {
+                YadeaConnectionMode.Manual -> null
+                YadeaConnectionMode.P2p -> stringResource(R.string.phone_dashboard_p2p_hint)
+                else -> stringResource(R.string.phone_yadea_scan_ap_hint)
+            },
             options = YadeaConnectionMode.entries.map { it to it.label.localizedStatus() },
             selected = mode,
             enabled = { !connected },
@@ -105,7 +109,7 @@ private fun InstrumentNetworkSection(connected: Boolean) {
                 isError = address.isNotBlank() && !YadeaProjectionService.isValidInstrumentIp(address),
                 supportingText = { Text(stringResource(R.string.phone_dashboard_wifi_hint)) },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
             )
             TextButton(
                 enabled = !connected && !pinging && YadeaProjectionService.isValidInstrumentIp(currentAddress),
@@ -124,36 +128,19 @@ private fun InstrumentNetworkSection(connected: Boolean) {
             pingResult?.takeIf { it.first == currentAddress }?.second?.let { result ->
                 Text(result.localizedStatus(), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
             }
-        } else if (mode == YadeaConnectionMode.P2p) {
-            Text(stringResource(R.string.phone_dashboard_p2p_hint), color = TextSecondary,
-                style = MaterialTheme.typography.bodySmall)
         } else {
-            Text(stringResource(R.string.phone_yadea_scan_ap_hint), color = TextSecondary,
-                style = MaterialTheme.typography.bodySmall)
-        }
-        if (mode != YadeaConnectionMode.Manual) {
             val filter = remember(SettingsRevision.value) { SettingsStore.yadea.filterInstrumentNames }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.phone_yadea_filter_names))
-                    Text(
-                        stringResource(R.string.phone_yadea_filter_names_hint),
-                        color = TextSecondary,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                GlassSwitch(
-                    checked = filter,
-                    enabled = !connected,
-                    onCheckedChange = {
-                        SettingsStore.yadea.filterInstrumentNames = it
-                        SettingsRevision.bump()
-                    },
-                )
-            }
+            Spacer(Modifier.height(2.dp))
+            SwitchRow(
+                title = stringResource(R.string.phone_yadea_filter_names),
+                subtitle = stringResource(R.string.phone_yadea_filter_names_hint),
+                checked = filter,
+                enabled = !connected,
+                onCheckedChange = {
+                    SettingsStore.yadea.filterInstrumentNames = it
+                    SettingsRevision.bump()
+                },
+            )
         }
     }
 }
