@@ -168,7 +168,8 @@ internal class WifiIap2Protocol(
     private val hudReplayHistory = HudReplayHistory()
     private val receiverTripCache = if (profileId in setOf("bmw_id85", "bmw_id6", "bmw_id9"))
         RouteGuidanceSession.ReceiverTripCache() else null
-    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
+    private val includeJunctionGeometry = profileId == "audi_mib3"
+    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, includeJunctionGeometry, log = log)
     private val destination = Iap2DestinationSession(log) { destinationTransportCurrent(outputGeneration) }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = callSample, observeCalls = { callStateSource?.setSubscribed(it) }, wifi = true, clock = callClock,
@@ -316,7 +317,7 @@ internal class WifiIap2Protocol(
             verifiedMfiKey = null
             authenticated = false
             subscriptions.reset()
-            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
+            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, includeJunctionGeometry, log = log)
             phase = "LINK"
             // Replacing an unconfirmed offer must not extend the initial handshake indefinitely.
             awaitingFreshSyn = trigger != Iap2LinkEngine.SYN_REPLACEMENT

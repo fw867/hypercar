@@ -1057,4 +1057,21 @@ class RouteGuidanceSessionTest {
         assertArrayEquals(byteArrayOf(0,42), fields(resubscribed)[0])
         assertEquals(6, s.updates(4000, true, cue).size)
     }
+
+    @Test fun maneuverUpdateIncludesDrivingSideJunctionTypeAndSignedExitAngle() {
+        val s = RouteGuidanceSession(includeJunctionGeometry = true) {}
+        s.handle(start(42))
+        val left = s.updates(0, true, cue.copy(instruction = "左转", maneuver = 1)).first { it.messageId == 0x5202 }
+        val leftFields = fields(left)
+        assertArrayEquals(byteArrayOf(0), leftFields[8]) // DrivingSide = right-hand
+        assertArrayEquals(byteArrayOf(0), leftFields[9]) // JunctionType = single intersection
+        assertArrayEquals(byteArrayOf(0xff.toByte(), 0xa6.toByte()), leftFields[11]) // -90 deg
+        val right = s.updates(1000, true, cue.copy(instruction = "右转", maneuver = 2)).first { it.messageId == 0x5202 }
+        assertArrayEquals(byteArrayOf(0, 90), fields(right)[11]) // +90 deg
+        val uturn = s.updates(2000, true, cue.copy(instruction = "掉头", maneuver = 4)).first { it.messageId == 0x5202 }
+        assertArrayEquals(byteArrayOf(0xff.toByte(), 0x4c.toByte()), fields(uturn)[11]) // -180 deg
+        val roundabout = s.updates(3000, true, cue.copy(instruction = "进入环岛", maneuver = 6)).first { it.messageId == 0x5202 }
+        assertArrayEquals(byteArrayOf(1), fields(roundabout)[9]) // JunctionType = roundabout
+        assertNull(fields(roundabout)[11])
+    }
 }

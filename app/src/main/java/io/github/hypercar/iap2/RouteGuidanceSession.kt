@@ -35,6 +35,7 @@ internal class HudReplayHistory {
 internal class RouteGuidanceSession(
     private val history: HudReplayHistory = HudReplayHistory(),
     private val receiverTripCache: ReceiverTripCache? = null,
+    private val includeJunctionGeometry: Boolean = false,
     private val log: (String) -> Unit,
 ) {
     private class Subscription(val source: Boolean, val support: Boolean) {
@@ -546,6 +547,7 @@ internal class RouteGuidanceSession(
                     textField(2, description ?: maneuver.instruction, limits?.instruction ?: 513, allowEmpty = true) ?: byteArrayOf(),
                     Iap2Csm.u8(3, current!!.maneuver!!),
                     textField(4, current.nextRoad, limits?.nextRoad ?: 513) ?: byteArrayOf(),
+                    maneuverGeometryFields(current.maneuver!!),
                     ), referencesLanes = laneGroups != null, supplemental = replayPrimary,
                     checksPreview = signalOnly && acceptsPreview(component),
                     laneCurrent = { laneReferencesCurrent() && (!signalOnly || subscription.maneuverWritten === written) },
@@ -564,7 +566,7 @@ internal class RouteGuidanceSession(
                     Iap2Csm.u16(0, component), Iap2Csm.u16(1, 1),
                     textField(2, preview.instruction, limits?.instruction ?: 513, allowEmpty = true),
                     Iap2Csm.u8(3, preview.maneuver),
-                ) + distanceFields(5, preview.distanceFromPreviousMeters)
+                ) + distanceFields(5, preview.distanceFromPreviousMeters) + listOf(maneuverGeometryFields(preview.maneuver))
                 add(0x5202, concat(*previewFields.toTypedArray()), referencesLanes = false, supplemental = replayPreview,
                     checksPreview = true, maneuverIndex = 1, onWritten = {
                         if (subscription.active) subscription.previewWritten = previewPublication
@@ -711,6 +713,32 @@ internal class RouteGuidanceSession(
         12 -> listOf(90, 180)
         16 -> listOf(0, -90, -180)
         else -> null
+    }
+
+    private fun maneuverGeometryFields(maneuver: Int): ByteArray {
+        if (!includeJunctionGeometry) return byteArrayOf()
+        val roundabout = maneuver == 6 || maneuver == 7 || maneuver == 17 || maneuver == 18 || maneuver in 28..46
+        val exitAngle = when (maneuver) {
+            1 -> -90
+            2 -> 90
+            3, 5 -> 0
+            4 -> -180
+            13, 49 -> -45
+            14, 50 -> 45
+            47 -> -135
+            48 -> 135
+            else -> null
+        }
+        val fields = mutableListOf(
+            Iap2Csm.u8(8, 0), // DrivingSide: 0 = right-hand traffic
+            Iap2Csm.u8(9, if (roundabout) 1 else 0), // JunctionType: 0 = single intersection, 1 = roundabout
+        )
+        if (!roundabout && exitAngle != null) {
+            if (exitAngle != 0) fields += Iap2Csm.s16(10, 0)
+            fields += Iap2Csm.s16(10, exitAngle)
+            fields += Iap2Csm.s16(11, exitAngle)
+        }
+        return concat(*fields.toTypedArray())
     }
 
     private fun textField(id: Int, text: String, limit: Int, allowEmpty: Boolean = false): ByteArray? {

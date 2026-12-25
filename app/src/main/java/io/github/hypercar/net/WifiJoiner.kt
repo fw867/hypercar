@@ -588,24 +588,25 @@ class WifiJoiner(
                 if (!selected.startsWith("OK") || association.owner() !== cb || selectionToken.get() != token) {
                     selectionToken.compareAndSet(token, null)
                     io.github.hypercar.spike.SpikeShell.stopWifiSelection(token)
-                    // The shell selector was expected but unavailable, so this
-                    // already-submitted request now needs the system dialog:
-                    // surface the app once as the fallback.
-                    if (!selected.startsWith("OK") && association.owner() === cb && approvalPromptState.claimFallback(
-                            shellSelectionFailed = true,
-                            mainActivityForeground = MainActivity.isResumed,
-                            colorOsLike = WifiApprovalPrompt.isColorOsLike(),
-                        )) {
-                        val foregroundWaitMs = minOf(
-                            1_000L,
-                            (budget.deadlineMillis - SystemClock.uptimeMillis() - 1_000L).coerceAtLeast(0),
-                        )
-                        trace.log("approval_prompt_fallback ${WifiApprovalPrompt.surfaceAndAwaitForeground(context, ssid, foregroundWaitMs)}")
-                        currentCoroutineContext().ensureActive()
-                    }
                 } else shellArmed = true
             } else trace.log("selection=system shizuku_ready=$shizukuReady shell_connected=$shellConnected " +
                 "ssid_only_fallback=${!allowShellSelection} approval_ui=unobservable")
+            // The shell selector was expected before requestNetwork, but final selection
+            // fell back to the system dialog (either Shizuku/SpikeShell dropped mid-flight
+            // or startWifiSelection returned an error): surface the app once as fallback.
+            if (association.owner() === cb && approvalPromptState.claimSystemSelectionFallback(
+                    shellSelectionExpected = shellSelectionExpected,
+                    shellArmed = shellArmed,
+                    mainActivityForeground = MainActivity.isResumed,
+                    colorOsLike = WifiApprovalPrompt.isColorOsLike(),
+                )) {
+                val foregroundWaitMs = minOf(
+                    1_000L,
+                    (budget.deadlineMillis - SystemClock.uptimeMillis() - 1_000L).coerceAtLeast(0),
+                )
+                trace.log("approval_prompt_fallback ${WifiApprovalPrompt.surfaceAndAwaitForeground(context, ssid, foregroundWaitMs)}")
+                currentCoroutineContext().ensureActive()
+            }
             var nextSample = SystemClock.elapsedRealtime() + 2_000
             var sawAssociation = false
             var awaitingVisibility = false

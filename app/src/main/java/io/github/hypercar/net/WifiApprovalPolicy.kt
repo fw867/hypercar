@@ -29,6 +29,19 @@ internal class WifiApprovalPromptState {
     fun claimFallback(shellSelectionFailed: Boolean, mainActivityForeground: Boolean, colorOsLike: Boolean): Boolean =
         claimLocked(shellSelectionFailed, mainActivityForeground, colorOsLike)
 
+    /**
+     * Claim the fallback prompt when the request was submitted expecting shell
+     * selection, but final selection fell back to the system dialog (e.g.
+     * Shizuku/SpikeShell disconnected mid-flight or startWifiSelection failed).
+     */
+    @Synchronized
+    fun claimSystemSelectionFallback(
+        shellSelectionExpected: Boolean,
+        shellArmed: Boolean,
+        mainActivityForeground: Boolean,
+        colorOsLike: Boolean,
+    ): Boolean = claimLocked(shellSelectionExpected && !shellArmed, mainActivityForeground, colorOsLike)
+
     private fun claimLocked(needsPrompt: Boolean, mainActivityForeground: Boolean, colorOsLike: Boolean): Boolean {
         if (!needsPrompt || mainActivityForeground || !colorOsLike || shown) return false
         shown = true

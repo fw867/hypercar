@@ -128,4 +128,33 @@ class AmapUcarAppearanceTest {
         assertFalse(sync(uiSession = ui.state.value.session + 1))
         assertEquals(listOf("1"), writes)
     }
+
+    @Test fun failedRestoreRetainsOriginalAndRetriesCleanlyOnNextRestore() {
+        original = "0"
+        ui.setLegacyNight(true)
+        assertTrue(sync())
+        assertEquals(listOf("1"), writes)
+        // First restore fails (e.g. Shizuku disconnected): original "0" must be preserved.
+        val firstAttempt = runBlocking {
+            state.restore(writeValue = { false }, deleteValue = { false })
+        }
+        assertFalse(firstAttempt)
+        // Subsequent restore succeeds and restores original "0", then clears state.
+        assertTrue(restore())
+        assertEquals(listOf("1", "0"), writes)
+        assertFalse(restore())
+    }
+
+    @Test fun failedDeleteRestoreRetainsUnsetOriginalAndRetriesCleanly() {
+        original = null
+        ui.setLegacyNight(true)
+        assertTrue(sync())
+        val firstAttempt = runBlocking {
+            state.restore(writeValue = { false }, deleteValue = { false })
+        }
+        assertFalse(firstAttempt)
+        assertTrue(restore())
+        assertEquals(1, deletes)
+        assertFalse(restore())
+    }
 }

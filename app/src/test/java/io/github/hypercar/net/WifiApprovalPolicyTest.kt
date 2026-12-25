@@ -48,4 +48,33 @@ class WifiApprovalPolicyTest {
         assertTrue(state.finishAttempt())
         assertFalse(state.finishJoin())
     }
+
+    @Test fun shellDisconnectAfterSubmitClaimsSystemSelectionFallbackOnce() {
+        val state = WifiApprovalPromptState()
+        state.beginJoin()
+        // Pre-submit expected shell selection so no upfront prompt was shown.
+        assertFalse(state.claim(shellSelectionExpected = true, mainActivityForeground = false, colorOsLike = true))
+        // When shell armed successfully, no fallback prompt is needed.
+        assertFalse(state.claimSystemSelectionFallback(
+            shellSelectionExpected = true,
+            shellArmed = true,
+            mainActivityForeground = false,
+            colorOsLike = true,
+        ))
+        // When Shizuku/SpikeShell drops after submit (shellArmed=false), fallback claims once.
+        assertTrue(state.claimSystemSelectionFallback(
+            shellSelectionExpected = true,
+            shellArmed = false,
+            mainActivityForeground = false,
+            colorOsLike = true,
+        ))
+        assertFalse(state.claimSystemSelectionFallback(
+            shellSelectionExpected = true,
+            shellArmed = false,
+            mainActivityForeground = false,
+            colorOsLike = true,
+        ))
+        assertTrue(state.finishAttempt())
+        assertFalse(state.finishJoin())
+    }
 }

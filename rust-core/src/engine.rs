@@ -486,7 +486,7 @@ pub async fn run_engine(
                                         let current = modes.lock();
                                         (current.screen_owned(), current.audio_owned())
                                     };
-                                    if user_resume.observe(status, screen_owned, audio_owned) {
+                                    if user_resume.observe(origin, status, screen_owned, audio_owned) {
                                         let intent = PlaybackIntent::play(&source_claim_generation);
                                         let at = std::time::Instant::now();
                                         if let Some(state) = &source_box_media {
@@ -3324,9 +3324,12 @@ struct CarLifeUserResume {
 impl CarLifeUserResume {
     fn reset(&mut self) { self.paused = false; }
 
-    // Only an explicit pause followed by audible playback on the owned CarPlay
-    // screen counts as a user play; initial attach and stop/reconnect do not.
-    fn observe(&mut self, status: u8, screen_owned: bool, audio_owned: bool) -> bool {
+    // Only a live explicit pause followed by live audible playback on the owned
+    // CarPlay screen counts as a user play; cached attach/reconnect state and stop do not.
+    fn observe(&mut self, origin: FrameOrigin, status: u8, screen_owned: bool, audio_owned: bool) -> bool {
+        if origin != FrameOrigin::Live {
+            return false;
+        }
         match status {
             2 => {
                 self.paused = true;
@@ -3382,21 +3385,34 @@ mod audio_intent_tests {
     #[test]
     fn carlife_user_resume_requires_pause_and_owned_screen() {
         let mut resume = CarLifeUserResume::default();
-        assert!(!resume.observe(3, true, false));
-        assert!(!resume.observe(1, true, false));
-        assert!(!resume.observe(2, true, false));
-        assert!(!resume.observe(3, true, false));
-        assert!(resume.observe(1, true, false));
-        assert!(!resume.observe(1, true, false));
-        assert!(!resume.observe(2, true, false));
-        assert!(!resume.observe(1, false, false));
-        assert!(!resume.observe(2, true, false));
-        assert!(!resume.observe(1, true, true));
-        assert!(!resume.observe(0, true, false));
-        assert!(!resume.observe(1, true, false));
-        assert!(!resume.observe(2, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 3, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 3, true, false));
+        assert!(resume.observe(FrameOrigin::Live, 1, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 1, false, false));
+        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 1, true, true));
+        assert!(!resume.observe(FrameOrigin::Live, 0, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
         resume.reset();
-        assert!(!resume.observe(1, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
+    }
+
+    #[test]
+    fn carlife_cached_pause_on_reconnect_does_not_reclaim_on_automatic_pcm() {
+        let mut resume = CarLifeUserResume::default();
+        // Reconnect replays a cached pause (status=2) before live non-silent PCM arrives automatically.
+        assert!(!resume.observe(FrameOrigin::Cached, 2, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 3, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
+        // A genuine live pause followed by live playback still reclaims receiver audio.
+        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
+        assert!(!resume.observe(FrameOrigin::Cached, 1, true, false));
+        assert!(resume.observe(FrameOrigin::Live, 1, true, false));
     }
 
     #[test]

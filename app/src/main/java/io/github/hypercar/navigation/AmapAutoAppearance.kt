@@ -22,6 +22,7 @@ internal class AmapAutoAppearance(
     private val sendDayNightMode: (Int) -> Boolean = { true },
 ) {
     private var sent: Boolean? = null
+    private var sentExplicitMode: Boolean? = null
     private var mismatchRetriedFor: Boolean? = null
     private var initialQueryPending = true
 
@@ -34,15 +35,22 @@ internal class AmapAutoAppearance(
     ) {
         if (ui.session != session) return
         val night = desiredMapNight(ui, themeMode, systemNight)
-        val changed = night != null && sent != night
-        if (changed) mismatchRetriedFor = null
+        val wantsExplicitMode = night != null && (themeMode != CarThemeMode.AUTO || forceDayNightMode)
+        val nightChanged = night != null && sent != night
+        val explicitThemeChanged = night != null && themeMode != CarThemeMode.AUTO && sentExplicitMode != night
+        val changed = nightChanged || explicitThemeChanged
+        if (nightChanged) mismatchRetriedFor = null
         if ((!initialQueryPending && !changed && !force) || !current()) return
         // Auto's headlamp protocol uses 0 for night and 1 for day.
         if (night != null) {
             if (!sendLamp(if (night) 0 else 1)) return
             // Explicit CarUI LIGHT/DARK or a 10019 mismatch overrides Auto's built-in sunset/sunrise clock.
-            if (themeMode != CarThemeMode.AUTO || forceDayNightMode) {
-                sendDayNightMode(if (night) 2 else 1)
+            if (wantsExplicitMode) {
+                if (sendDayNightMode(if (night) 2 else 1)) {
+                    sentExplicitMode = night
+                }
+            } else if (nightChanged) {
+                sentExplicitMode = null
             }
             sent = night
         }

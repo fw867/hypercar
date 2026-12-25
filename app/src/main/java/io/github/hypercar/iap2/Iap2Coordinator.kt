@@ -378,6 +378,9 @@ class Iap2Coordinator(
     /** Wi-Fi is healthy. Suppress fresh outgoing dials while the car retires RFCOMM. */
     fun pauseOutboundForWifi() { bluetooth?.setOutboundPausedForWifi(true) }
 
+    /** Resume outgoing Bluetooth iAP2 dials after a Wi-Fi CarPlay session ends. */
+    fun resumeOutboundForWifi() { bluetooth?.setOutboundPausedForWifi(false) }
+
     internal fun captureSessionClose(): RfcommClose? = bluetooth?.captureSessionClose()
 
     internal fun captureWifiClose(registration: Long?): RfcommClose? =

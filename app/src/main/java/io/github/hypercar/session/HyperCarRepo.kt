@@ -1279,8 +1279,7 @@ object HyperCarRepo {
     }
     internal val systemCarLifeBmwHudTripAllowed: Boolean get() = carLifeLinkTripAllowed &&
         CarLifeSourcePolicy.roundedHudTrip(sessionCarSource, headUnitProfile)
-    internal val carWithBmwHudTripContinuityAllowed: Boolean get() = carWithHudNavigationAllowed && sessionCarSource == "carwith" &&
-        headUnitProfile.protocolProfileId == HeadUnitProfiles.BMW_ID85.id
+    internal val carWithBmwHudTripContinuityAllowed: Boolean get() = carWithHudNavigationAllowed && sessionCarSource == "carwith"
     internal val carPlusLinkTripAllowed: Boolean get() = carLifeLinkTripAllowed && sessionCarSource == "carwith" &&
         carWithEntries.provider(connectionAttemptId) == CarWithSourceProvider.Oppo
     internal val carLifeLinkTripAllowed: Boolean get() = carWithHudNavigationAllowed &&
@@ -5490,6 +5489,7 @@ object HyperCarRepo {
         val retainBluetooth = keepListening || closeTargetRfcommOnly
         if (retainBluetooth) {
             endOldRfcomm?.close?.invoke()
+            iap2?.resumeOutboundForWifi()
         } else if (keepIdleIdentity) {
             iap2?.pauseSessions()
             clearEndpointHandoff()
@@ -8042,6 +8042,8 @@ object HyperCarRepo {
                     }
                     appContext()?.let { io.github.hypercar.carui.MusicNotificationListener.sync(it, forceLog = true) }
                     streaming = true
+                    // AirPlay 控制与媒体通道已就绪，暂停经典蓝牙出站 iAP2 拨号，避免投屏期间循环握手干扰车机。
+                    iap2?.pauseOutboundForWifi()
                     val receiverName = knownReceiverName(
                         mac, SettingsStore.targetCarMac, SettingsStore.targetCarName,
                         io.github.hypercar.iap2.Iap2Peer.address, io.github.hypercar.iap2.Iap2Peer.name, mac?.let(::bondedNameOf),

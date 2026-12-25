@@ -71,16 +71,30 @@ internal class AmapUcarAppearanceState {
         val original = savedOriginal
         val lastApplied = applied
         val wasModified = modified
-        savedOriginal = null
-        applied = null
-        modified = false
-        if (!wasModified || original == null) return false
-        val value = original.value
-        if (value != null && DIGITS.matches(value)) {
-            if (lastApplied == value) return false
-            return writeValue(value)
+        if (!wasModified || original == null) {
+            savedOriginal = null
+            applied = null
+            modified = false
+            return false
         }
-        return deleteValue()
+        val value = original.value
+        val restored = if (value != null && DIGITS.matches(value)) {
+            if (lastApplied == value) {
+                savedOriginal = null
+                applied = null
+                modified = false
+                return false
+            }
+            writeValue(value)
+        } else {
+            deleteValue()
+        }
+        if (restored) {
+            savedOriginal = null
+            applied = null
+            modified = false
+        }
+        return restored
     }
 
     companion object {
