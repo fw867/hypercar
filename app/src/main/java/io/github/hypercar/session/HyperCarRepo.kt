@@ -293,7 +293,7 @@ object HyperCarRepo {
                 val config = org.json.JSONObject(configure(confirmedTarget)).put("carwith_source_owner", attempt)
                 val stationMac = wifiStationSnapshot?.takeIf { it.first == attempt && it.second == sockets.network }?.third
                 if (stationMac != null) config.put("wifi_mac_address", stationMac)
-                log("SESSION-IDENTITY: wifi_station_mac=${stationMac != null} device_identity_preserved=true")
+                log("SESSION-IDENTITY: wifi_station_mac=${stationMac != null} wifi_mac=${stationMac ?: "-"} device_identity_preserved=true")
                 io.github.hypercar.navigation.CarWithNavigation.prepareConfig(config.toString())
             },
             start = { json, transfer ->
@@ -5639,15 +5639,39 @@ object HyperCarRepo {
         if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return null
         val info = caps.transportInfo as? android.net.wifi.WifiInfo
         io.github.hypercar.net.WifiStationIdentity.normalize(info?.macAddress)?.let { return it }
-        if (!ShizukuTools.isReady) return null
         val addresses = cm.getLinkProperties(network)?.linkAddresses?.mapNotNull { it.address.hostAddress }?.toSet().orEmpty()
-        if (addresses.isEmpty()) return null
-        // exec drains stdout before its process wait, so bound the child itself as well.
-        val result = ShizukuTools.exec("timeout 2 cmd wifi status", 3_000)
-        kotlinx.coroutines.currentCoroutineContext().ensureActive()
-        if (cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true ||
-            cm.getLinkProperties(network)?.linkAddresses?.mapNotNull { it.address.hostAddress }?.toSet() != addresses) return null
-        return io.github.hypercar.net.WifiStationIdentity.fromStatus(result.out, addresses)
+        if (ShizukuTools.isReady && addresses.isNotEmpty()) {
+            // exec drains stdout before its process wait, so bound the child itself as well.
+            val result = ShizukuTools.exec("timeout 2 cmd wifi status", 3_000)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                cm.getLinkProperties(network)?.linkAddresses?.mapNotNull { it.address.hostAddress }?.toSet() == addresses) {
+                io.github.hypercar.net.WifiStationIdentity.fromStatus(result.out, addresses)?.let { return it }
+                for (iface in listOf("wlan1", "wlan0")) {
+                    val sysfs = runCatching { ShizukuTools.exec("cat /sys/class/net/$iface/address", 3_000) }.getOrNull()
+                    io.github.hypercar.net.WifiStationIdentity.normalize(sysfs?.out?.trim())?.let { return it }
+                    val ipLink = runCatching { ShizukuTools.exec("ip link show $iface", 3_000) }.getOrNull()
+                    Regex("link/ether ([0-9a-fA-F:]{17})").find(ipLink?.out.orEmpty())?.groupValues?.get(1)
+                        ?.let { io.github.hypercar.net.WifiStationIdentity.normalize(it) }?.let { return it }
+                }
+            }
+        }
+        eui64StationMac(addresses)?.let { return it }
+        return null
+    }
+
+    /** Zero-privilege fallback: link-local fe80:: embeds the station MAC via EUI-64 (m0 m1 m2 FF FE m3 m4 m5). */
+    private fun eui64StationMac(addresses: Set<String>): String? {
+        val suffix = Regex("^fe80::([0-9a-f]{4}):([0-9a-f]{4}):([0-9a-f]{4}):([0-9a-f]{4})")
+        return addresses.mapNotNull { host ->
+            val match = suffix.find(host.substringBefore('%')) ?: return@mapNotNull null
+            val (g0, g1, g2, g3) = match.destructured
+            if (g1.substring(2) != "ff" || g2.take(2) != "fe") return@mapNotNull null
+            val m0 = g0.take(2).toInt(16) xor 0x02
+            val mac = listOf(m0, g0.substring(2).toInt(16), g1.take(2).toInt(16),
+                g2.substring(2).toInt(16), g3.take(2).toInt(16), g3.substring(2).toInt(16))
+            mac.joinToString(":") { it.toString(16).uppercase().padStart(2, '0') }
+        }.singleOrNull()
     }
 
     /** Match this paired Bluetooth peer's fresh AP information before asking Wi-Fi to act. */
@@ -6067,7 +6091,7 @@ object HyperCarRepo {
         if (network != null) vpnBindPause.get()?.takeIf { it.attempt == attempt }?.let { vpnBindPause.compareAndSet(it, null) }
         // Resolve before opening the control TCP socket; optional shell metadata must not
         // delay the first SETUP on an already accepted receiver connection.
-        if (network != null && headUnitProfile.protocolProfileId == "bmw_id85" &&
+        if (network != null &&
             wifiStationSnapshot?.let { it.first == attempt && it.second == network } != true) {
             val mac = try { wifiStationMac(context, network) }
             catch (cancelled: CancellationException) { throw cancelled }

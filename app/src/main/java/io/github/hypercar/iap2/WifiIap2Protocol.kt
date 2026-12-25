@@ -873,6 +873,7 @@ internal class WifiIap2Protocol(
         // With the initial identification in place, admit subscriptions in ingress order.
         // Their replies still wait for authentication and the READY barrier.
         if (identification != null) declareBluetoothUpdateSupport(peer)
+        if (identification != null) declareCallStateUpdateSupport(peer)
         // A withdrawal blocks early requests immediately. A declaration can restore support after its ACK.
         if (peer.declaredReceiveIds?.contains(0x10db) == false) declareDestinationReceiveSupport(peer)
     }
@@ -947,11 +948,19 @@ internal class WifiIap2Protocol(
         identification = peer
         navigation.declareReceiveSupport(peer)
         declareDestinationReceiveSupport(peer)
+        declareCallStateUpdateSupport(peer)
         subscriptions.identifyLibraryPeer(peer)
         subscriptions.identify(peer.model, peer.manufacturer)
         cancelStaleOutput()
         updateDestinationTarget()
         media.identify(peer.hidComponents)
+    }
+
+    /** ccNC (Hyundai Mobis) declares a receive list without 0x4155; answering 0x4154 with 0x4155 drops the link. */
+    private fun declareCallStateUpdateSupport(peer: Iap2Messages.Identification) {
+        val declared = if (peer.validMessageLists) peer.declaredReceiveIds?.contains(Iap2MessageIds.CALL_STATE_UPDATE) else null
+        log("iap2 0x1d01 可收 CallStateUpdate(0x4155)=" + (declared?.let { if (it) "可收" else "不收（抑制 0x4155）" } ?: "未声明（照发）"))
+        subscriptions.declareCallStateUpdateSupport(declared)
     }
 
     private fun declareBluetoothUpdateSupport(peer: Iap2Messages.Identification) {

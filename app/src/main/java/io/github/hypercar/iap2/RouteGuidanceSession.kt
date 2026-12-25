@@ -45,6 +45,10 @@ internal class RouteGuidanceSession(
         @Volatile var previewWritten: Pair<Long, UpcomingNavigationManeuver>? = null
     }
     private val subscribers = linkedMapOf<Int, Subscription>()
+    // ccNC and similar receivers run a ~650ms watchdog after a 0x5200 subscription and drop
+    // the link (peer_eof) when no initial 0x5201 arrives. Track fresh subscriptions so an
+    // idle state=0 component status is emitted even without an active route or guidance source.
+    private val freshSubscriptions = mutableSetOf<Int>()
     private var previous: NavigationCue? = null
     private var published = false
     private val publishedComponents = mutableSetOf<Int>()
@@ -124,6 +128,7 @@ internal class RouteGuidanceSession(
         if (frame.messageId == 0x5203) {
             for (component in components) {
                 subscribers.remove(component)?.active = false
+                freshSubscriptions.remove(component)
                 publishedComponents.remove(component)
                 publishedCurrentRoad.remove(component)
                 publishedLaneGuidance.remove(component)
@@ -140,6 +145,7 @@ internal class RouteGuidanceSession(
                 if (component !in subscribers && subscribers.size >= 4) continue
                 publishedTrip.components.getOrPut(component) { ReceiverTripCache.Component() }
                 subscribers.put(component, Subscription(source, support))?.active = false
+                freshSubscriptions += component
                 dirty = true
                 nextUpdate = 0
                 subscribed += component
@@ -331,7 +337,7 @@ internal class RouteGuidanceSession(
         val current = hudCue(cue).takeIf { enabled }
         // Box 0x6317c..0x6323c stores the subscription without inventing an initial
         // navigation state. Still clear a route once when a previously published source ends.
-        if (current == null && publishedComponents.isEmpty() &&
+        if (current == null && publishedComponents.isEmpty() && freshSubscriptions.isEmpty() &&
             (receiverTripCache == null || subscribers.keys.none { publishedTrip.components.getValue(it).active })) return emptyList()
         // When scope/source disappears send one no-route update to clear the old arrow.
         // Signal ticks and expiry must not consume the normal turn/status update budget.
@@ -399,7 +405,8 @@ internal class RouteGuidanceSession(
             val laneGroups = proposedLanes.takeIf { lanePublication != null }
             val trip = sampledTrip.forComponent(component)
             val cache = publishedTrip.components.getValue(component)
-            if (current == null && component !in publishedComponents && (receiverTripCache == null || !cache.active)) continue
+            if (current == null && component !in publishedComponents && component !in freshSubscriptions &&
+                (receiverTripCache == null || !cache.active)) continue
             val replay = pendingReplay[component].orEmpty()
             val replayPrimary = (0x5202 to 0) in replay
             val replayPreview = (0x5202 to 1) in replay
@@ -610,6 +617,11 @@ internal class RouteGuidanceSession(
                 supplemental = replayStatus, laneCurrent = laneReferencesCurrent,
                 checksPreview = acceptsPreview(component),
                 retainHudFieldsOnRetirement = retainTrip) {
+                // A committed initial status satisfies the receiver subscription watchdog.
+                // It must not consume the normal update budget: the first real cue after a
+                // subscription still needs an immediate, unpaced publication.
+                freshSubscriptions.remove(component)
+                if (current == null) nextUpdate = 0
                 // Once byte one won the write gate, a subscription replacement cannot
                 // undo the receiver's component cache update.
                 if (publishedTrip.components[component] !== cache) return@add true

@@ -189,7 +189,7 @@ data class HeadUnitProfile(
             openEaSessions = false, sendCarPlayAvailability = true, sendTransportIdentifier = true,
             advertiseOnCurrentWifi = false, requireAirplayActivation = true, requireFreshCtrlInvite = false, nbtAudioFirst = false,
             mbuxScreenBootstrap = false, id9ScreenBootstrap = false)
-        HeadUnitProfiles.HYUNDAI_CCNC_ID -> copy(allowOutboundIap2 = true, dropProfilesBeforeIap2 = false,
+        HeadUnitProfiles.HYUNDAI_CCNC_ID -> copy(allowOutboundIap2 = false, dropProfilesBeforeIap2 = false,
             openEaSessions = false, sendCarPlayAvailability = true, sendTransportIdentifier = true,
             replyPowerUpdates = true, advertiseOnCurrentWifi = false, requireAirplayActivation = true,
             requireFreshCtrlInvite = false, useScreenResourceLifecycle = true, fallbackAirplayPorts = listOf(7000),
@@ -338,7 +338,8 @@ object HeadUnitProfiles {
         sendTransportIdentifier = false,
         replyPowerUpdates = true,
         dropProfilesBeforeIap2 = false,
-        allowOutboundIap2 = true,
+        allowOutboundIap2 = false,
+        abortWhenCarPlayWindowClosed = false,
         preferMdnsAirplay = true,
         requireAirplayActivation = true,
         advertiseOnCurrentWifi = false,

@@ -107,17 +107,27 @@ const PT_TIMESYNC_RESPONSE: u8 = 0xD3;
 /** timesync 报文定长（8 × 4 字节字）。 */
 const PACKET_BYTES: usize = 32;
 
-/// 单调纳秒 → NTP 64 位（秒<<32 | 分数），大端 8 字节。
+/// Unix epoch → NTP epoch offset: 2_208_988_800 seconds (1900-01-01 to 1970-01-01).
+pub const NTP_EPOCH_OFFSET: u64 = 2_208_988_800;
+
+/// Current wall-clock nanoseconds since Unix epoch (1970-01-01 00:00:00 UTC).
+pub fn wall_clock_nanos() -> u64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as u64,
+        Err(_) => 0,
+    }
+}
+
+/// Unix-epoch纳秒 → NTP 64 位（秒<<32 | 分数），大端 8 字节。
 ///
-/// 分数 = (纳秒分数 << 32) / 1e9（对照 TimingServer.ntpFromNanos 的 floorDiv/floorMod
-/// 语义；单调时钟 nanos 非负，直接用 `/`、`%` 即可）。
-/// 秒字段截断到低 32 位（与 Kotlin `(secs shl 32)` 的静默截断一致）——单调时钟
-/// 秒数超过 2^32（约 136 年）才会触发，无实际影响。
+/// 加入 NTP 纪元偏移 (2_208_988_800s) 使车机看到的是当前真实时间而非开机单调时间，
+/// 避免 ccNC 把帧当 126 年前过期帧静默丢弃。
 pub fn ntp_be(nanos: u64) -> [u8; 8] {
-    let secs = nanos / 1_000_000_000;
+    let unix_secs = nanos / 1_000_000_000;
     let frac_nanos = nanos % 1_000_000_000;
+    let ntp_secs = unix_secs + NTP_EPOCH_OFFSET;
     let frac = (frac_nanos << 32) / 1_000_000_000;
-    let packed = ((secs & 0xFFFF_FFFF) << 32) | (frac & 0xFFFF_FFFF);
+    let packed = ((ntp_secs & 0xFFFF_FFFF) << 32) | (frac & 0xFFFF_FFFF);
     packed.to_be_bytes()
 }
 

@@ -2281,14 +2281,20 @@ class WifiIap2ProtocolTest {
         car.protocol.socketWriteFinished(ticket, car.time)
         car.navigationAllowed = false
         val output = mutableListOf(started)
+        var idleStatusStarted = false
         repeat(45) {
             output += car.feed(packet(0x40, car.sequence, car.ack))
             for (write in car.protocol.takeSocketWrites()) {
-                assertFalse(write.cancellable)
+                // Started 0x5204 continuations are never cancellable; the only cancellable
+                // write in this window is the fresh-subscription idle 0x5201 start.
+                if (write.cancellable) idleStatusStarted = true
                 car.protocol.socketWriteFinished(write.ticket, car.time)
             }
         }
-        assertEquals(listOf(0x5204), messages(output).map { it.messageId })
+        assertTrue(idleStatusStarted)
+        val emitted = messages(output)
+        assertEquals(listOf(0x5204, 0x5201), emitted.map { it.messageId })
+        assertArrayEquals(byteArrayOf(0), Iap2Csm.parseParams(emitted.last().body).single { it.id == 1 }.value)
         assertTrue(car.cancelledWrites.isEmpty())
     }
 
