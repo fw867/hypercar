@@ -442,9 +442,13 @@ pub async fn run_engine(
                 let carwith = !cfg.system_carlife_source;
                 let headset = cfg.m2pro_headset_candidate();
                 let source_pipeline = pipeline.clone();
+                let source_claims = audio_claim_tx.clone();
+                let source_claim_generation = receiver_audio_generation.clone();
+                let source_box_media = box_media.clone();
                 tasks.spawn(async move {
                     // Keep channel senders and the hub alive for the entire source task.
                     let _input = crate::carwith_source::InputLease(hub);
+                    let mut user_resume = CarLifeUserResume::default();
                     while let Some((ev, origin)) = life_events.recv().await {
                         if headset {
                             let verified = source_pipeline.lock().m2pro_verified;
@@ -458,6 +462,7 @@ pub async fn run_engine(
                             CarLifeEvent::SourceReset { .. } => {
                                 let epoch = source_pipeline.lock().invalidate_external_video();
                                 *carwith_touch_size.lock() = (0, 0);
+                                user_resume.reset();
                                 crate::emit_carlife_media("", None);
                                 crate::emit_carwith_navigation(navigation_token, None, true, None);
                                 let _ = voice_keys.send(crate::voice_key::RESET.into());
@@ -473,9 +478,31 @@ pub async fn run_engine(
                             }
                             CarLifeEvent::VideoReplay => {let _=vtx.send(SourceEvent::ReplayVideoSource);}
                             CarLifeEvent::MediaInfo(json, art) => crate::emit_carlife_media(&json, art.as_deref()),
-                            CarLifeEvent::NowPlayingStatus(status) => crate::emit_carlife_status(status),
+                            CarLifeEvent::NowPlayingStatus(status) => {
+                                crate::emit_carlife_status(status);
+                                let modes = source_pipeline.lock().touch_modes.upgrade();
+                                if let Some(modes) = modes {
+                                    let (screen_owned, audio_owned) = {
+                                        let current = modes.lock();
+                                        (current.screen_owned(), current.audio_owned())
+                                    };
+                                    if user_resume.observe(status, screen_owned, audio_owned) {
+                                        let intent = PlaybackIntent::play(&source_claim_generation);
+                                        let at = std::time::Instant::now();
+                                        if let Some(state) = &source_box_media {
+                                            state.lock().play(intent, at);
+                                            emit_log(&format!("AUDIO-RESOURCE: CarLife user resume claim queued status={status} box=true"));
+                                        } else if source_claims.try_send((intent, at)).is_err() {
+                                            emit_log("AUDIO-RESOURCE: CarLife user resume claim queue rejected");
+                                        } else {
+                                            emit_log(&format!("AUDIO-RESOURCE: CarLife user resume claim queued status={status}"));
+                                        }
+                                    }
+                                }
+                            }
                             CarLifeEvent::NavigationReset => {
                                 // The command connection closed, including retries of the same source.
+                                user_resume.reset();
                                 crate::emit_carlife_media("", None);
                                 crate::emit_carwith_navigation(navigation_token, None, true, None);
                             }
@@ -3289,6 +3316,36 @@ pub(crate) fn forward_headset_audio(event: &CarLifeEvent, verified: bool, mut se
     }
 }
 
+#[derive(Default)]
+struct CarLifeUserResume {
+    paused: bool,
+}
+
+impl CarLifeUserResume {
+    fn reset(&mut self) { self.paused = false; }
+
+    // Only an explicit pause followed by audible playback on the owned CarPlay
+    // screen counts as a user play; initial attach and stop/reconnect do not.
+    fn observe(&mut self, status: u8, screen_owned: bool, audio_owned: bool) -> bool {
+        match status {
+            2 => {
+                self.paused = true;
+                false
+            }
+            0 => {
+                self.paused = false;
+                false
+            }
+            1 => {
+                let resume = self.paused && screen_owned && !audio_owned;
+                self.paused = false;
+                resume
+            }
+            _ => false,
+        }
+    }
+}
+
 fn fresh_audio_claim(
     first: (PlaybackIntent, std::time::Instant),
     pending: &mut mpsc::Receiver<(PlaybackIntent, std::time::Instant)>,
@@ -3321,6 +3378,26 @@ fn fresh_audio_claim(
 mod audio_intent_tests {
     use super::*;
     use crate::{bplist::Value, modes::Modes};
+
+    #[test]
+    fn carlife_user_resume_requires_pause_and_owned_screen() {
+        let mut resume = CarLifeUserResume::default();
+        assert!(!resume.observe(3, true, false));
+        assert!(!resume.observe(1, true, false));
+        assert!(!resume.observe(2, true, false));
+        assert!(!resume.observe(3, true, false));
+        assert!(resume.observe(1, true, false));
+        assert!(!resume.observe(1, true, false));
+        assert!(!resume.observe(2, true, false));
+        assert!(!resume.observe(1, false, false));
+        assert!(!resume.observe(2, true, false));
+        assert!(!resume.observe(1, true, true));
+        assert!(!resume.observe(0, true, false));
+        assert!(!resume.observe(1, true, false));
+        assert!(!resume.observe(2, true, false));
+        resume.reset();
+        assert!(!resume.observe(1, true, false));
+    }
 
     #[test]
     fn ccnc_continuous_media_keeps_one_ticket_through_slow_setup() {
