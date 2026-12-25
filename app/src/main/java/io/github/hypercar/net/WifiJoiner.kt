@@ -591,7 +591,7 @@ class WifiJoiner(
                     // The shell selector was expected but unavailable, so this
                     // already-submitted request now needs the system dialog:
                     // surface the app once as the fallback.
-                    if (!selected.startsWith("OK") && approvalPromptState.claimFallback(
+                    if (!selected.startsWith("OK") && association.owner() === cb && approvalPromptState.claimFallback(
                             shellSelectionFailed = true,
                             mainActivityForeground = MainActivity.isResumed,
                             colorOsLike = WifiApprovalPrompt.isColorOsLike(),
