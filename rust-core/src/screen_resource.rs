@@ -131,7 +131,7 @@ impl ScreenSession {
             // receiver sees one consistent modesChanged (screen=phone, audio=phone) instead of
             // the contradictory 714 burst (screen 2/2 -> 1/2 -> 1/1, audio 2 -> 1). Later real
             // business transitions still publish changeModes/modesChanged on their own.
-            m.claim_ccnc_screen();
+            m.claim_ccnc_screen(false);
             if let Some((epoch, claim)) = m.audio_claim(true) {
                 m.commit_audio_claim(epoch, &claim);
                 m.ccnc_media_installed();
