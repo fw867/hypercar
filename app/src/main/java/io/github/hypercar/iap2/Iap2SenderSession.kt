@@ -1230,6 +1230,8 @@ class Iap2SenderSession internal constructor(
             endpointGeneration.confirmWildlander(receiverAddress)
         }
         navigation.declareReceiveSupport(ident)
+        subscriptions.declareCallStateUpdateSupport(
+            if (ident.validMessageLists) ident.declaredReceiveIds?.contains(Iap2MessageIds.CALL_STATE_UPDATE) else null)
         subscriptions.identify(ident.model, ident.manufacturer)
         media.identify(ident.hidComponents)
         onIdentification(ident)

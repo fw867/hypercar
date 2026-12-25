@@ -771,7 +771,7 @@ async fn negotiate_connection(
     let (ev_r, ev_w) = event_stream.into_split();
     let mut initial_modes = if ccnc {
         channel.enable_ccnc_keep_alive_diagnostics();
-        emit_log(&format!("HYUNDAI-CCNC: RTSP#{} type=110 keepAlive opcode=2 body=0B first_delay_ms={} period_ms={} receiver_stats={:?} forced_stats={} experiment=401",
+        emit_log(&format!("HYUNDAI-CCNC: RTSP#{} type=110 keepAlive opcode=2(standard, stats body locked off) first_delay_ms={} period_ms={} receiver_stats={:?} forced_stats={} experiment=719",
             channel.trace_id(), crate::screen::CCNC_FIRST_KEEPALIVE_MS, crate::screen::KEEPALIVE_INTERVAL_MS,
             info.get("keepAliveSendStatsAsBody").and_then(Value::as_bool), p.keep_alive_stats));
         crate::modes::Modes::ccnc_initial(&info, p.enable_audio)
@@ -951,10 +951,13 @@ async fn negotiate_connection(
         emit_log(&format!("CADILLAC: RTSP#{rtsp_id} handoff={cadillac_handoff} peer={} verified={} desktop={desktop} box={box_bootstrap}",
             p.cadillac_bluetooth_handoff, verified_receiver_key.is_some()));
     }
-    let (first_frame_written, handoff_first_frame) = if (m2pro_handoff && !m2pro_direct_handoff) || cadillac_handoff {
+    let (first_frame_written, handoff_first_frame, _ccnc_ui_frame) = if (m2pro_handoff && !m2pro_direct_handoff) || cadillac_handoff || ccnc {
         let (written, first_frame) = watch::channel(None);
-        (Some(MainFrameSignal { modes: modes.clone(), written }), Some(first_frame))
-    } else { (None, None) };
+        let ccnc_frame = ccnc.then(|| first_frame.clone());
+        (Some(MainFrameSignal { modes: modes.clone(), written }),
+            if (m2pro_handoff && !m2pro_direct_handoff) || cadillac_handoff { Some(first_frame) } else { None },
+            ccnc_frame)
+    } else { (None, None, None) };
     let screen_session=Arc::new(ScreenSession {
         startup_claim,
         control:channel.clone(), shutdown, wifi_iap_id, factory:factory.clone(), params:p.clone(), shared:shared_secret,
@@ -1116,7 +1119,6 @@ async fn negotiate_connection(
             m2pro_handoff_after_screen(&session, &device, first_frame, &handoff_current).await;
         }));
     }
-
     // On MGU the iPhone publishes the initial screen owner before asking the receiver
     // to retire Bluetooth. The receiver may retain the screen and may initiate iAP only later.
     // #388: verified M2PRO with an initially locked screen (2/2 NEVER/NEVER) skips prebuilt
@@ -1154,9 +1156,27 @@ async fn negotiate_connection(
     emit_log(&format!("AUDIO: enabled={} preference={} owner_controller={}", p.enable_audio, p.audio_codec, modes.lock().audio_owned()));
     let mut audio_retries = Vec::new();
     if p.enable_audio && ccnc {
-        emit_log(&format!("HYUNDAI-CCNC: RTSP#{rtsp_id} waiting for audible MEDIA before claim and SETUP candidates={:?}",
-            p.ccnc_media_candidates(&auxiliary_info)));
         let _ = auxiliary_input.buffered_owner.set(channel.buffered_ownership.subscribe());
+        // #718: iPhone owns main audio from session start and SETUPs all three audio
+        // streams within ~200 ms of RECORD. ccNC /info makes the receiver the permanent
+        // audio entity, so claim main audio with a user-initiated Take first, then open
+        // the main stream (type 102 AAC-LC 48k, PCM fallback) immediately.
+        let ccnc_audio = crate::audio_resource::AudioResource {
+            receiver_audio_generation: receiver_audio_generation.clone(),
+            control: channel.clone(), modes: modes.clone(), owned: audio_owned.clone(),
+            serial: Arc::new(tokio::sync::Mutex::new(())),
+        };
+        let claim_started = std::time::Instant::now();
+        let claimed = ccnc_audio.request(crate::audio_resource::PlaybackIntent::Play(
+            receiver_audio_generation.load(std::sync::atomic::Ordering::Acquire))).await;
+        if claimed { modes.lock().ccnc_media_installed(); }
+        emit_log(&format!("HYUNDAI-CCNC: RTSP#{rtsp_id} RECORD+{}ms audio_claim={claimed} candidates={:?}",
+            claim_started.elapsed().as_millis(), p.ccnc_media_candidates(&auxiliary_info)));
+        for codec in p.ccnc_media_candidates(&auxiliary_info) {
+            audio = negotiate_audio(&channel, &factory, shared_secret.as_ref(), p, desktop, &info, codec).await;
+            if audio.is_some() { break; }
+        }
+        if audio.is_none() { emit_log("HYUNDAI-CCNC: main media SETUP failed; silent alt/aux still attempted"); }
     } else if p.enable_audio && !nbt_mode {
         let candidates = if let Some(candidates) = idc23_initial_aac {
             channel.log_idc23(format!("ID9-150: RTSP#{} mono_ms={} initial_media type103_skipped=true candidates={candidates:?}",
@@ -1269,6 +1289,64 @@ async fn negotiate_connection(
         })
     }else{None};
     let independent_output = aux_audio.as_ref().is_some_and(|session| session.kinds.contains(&crate::aux_setup::Kind::Navigation));
+    // #720: iPhone connects with exactly two streams beyond video: main (type 102) and
+    // aux (type 106 speechRecognition, Opus 48 kHz spf 960). The exclusive type 100
+    // telephony stream is only SETUPd for a real call through the aux_audio offer lane;
+    // the 714 idle silent-telephony SETUP (400 -> same-type retry -> RST) is gone.
+    if ccnc && p.enable_audio {
+        if let Some(aux_session) = aux_audio.as_ref() {
+            let use_106 = crate::aux_setup::speech106(&aux_session.info);
+            emit_log(&format!("HYUNDAI-CCNC: RTSP#{rtsp_id} idle streams: main type=102 + aux type={} (speech106={use_106}); telephony type=100 reserved for real calls",
+                if use_106 { 106 } else { 100 }));
+            let session = crate::aux_audio::Session {
+                kinds: aux_session.kinds,
+                control: channel.clone(), factory: factory.clone(), params: p.clone(),
+                shared: aux_session.shared, info: aux_session.info.clone(),
+                resource: speech_resource.clone(),
+                receiver_audio_generation: receiver_audio_generation.clone(),
+                realtime_media_rebuild: aux_session.realtime_media_rebuild,
+                box_navigation: aux_session.box_navigation,
+                media_codec: Mutex::new(aux_session.media_codec.lock().as_ref().cloned()),
+            };
+            let aux_rtsp = session.control.trace_id();
+            let aux_owned = audio_owned.clone();
+            keepalive.0.push(crate::callback_context::spawn(async move {
+                let no_check: crate::rtsp::CheckedWrite<'_> = &|write| Some(write());
+                let opened = if use_106 {
+                    crate::aux_setup::open_speech106(&session.control, &session.factory, &session.params,
+                        &session.shared, &session.info, no_check, std::future::pending()).await
+                } else {
+                    crate::aux_setup::open(&session.control, &session.factory, &session.params,
+                        &session.shared, &session.info, crate::aux_setup::Kind::Speech, None,
+                        crate::aux_setup::VolumeRestore::default(), session.control.wait_for_control_close()).await
+                };
+                let opened = match opened {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        emit_log(&format!("HYUNDAI-CCNC: RTSP#{aux_rtsp} silent aux speechRecognition SETUP failed: {error}"));
+                        return;
+                    }
+                };
+                let mut output = opened.output;
+                output.set_ownership(aux_owned);
+                // type 106 speaks Opus 48 kHz spf 960; the type 100 fallback keeps 24 kHz spf 480.
+                let (spf, rate) = if use_106 { (960, 48_000u32) } else { (crate::aux_setup::Kind::Speech.spf(), crate::aux_setup::Kind::Speech.rate()) };
+                let period = tokio::time::Duration::from_millis((spf as u64 * 1000) / u64::from(rate));
+                let mut silence = vec![0i16; spf];
+                emit_log(&format!("HYUNDAI-CCNC: RTSP#{aux_rtsp} silent aux speechRecognition stream open id={} type={} spf={spf} rate={rate}",
+                    opened.stream_id, if use_106 { 106 } else { 100 }));
+                let mut ended = false;
+                while !ended {
+                    tokio::time::sleep(period).await;
+                    ended = session.control.is_closed() || output.send_pcm(&silence).await.is_err();
+                }
+                let mut state = opened.close_state;
+                let _ = crate::aux_setup::close(&session.control, crate::aux_setup::Kind::Speech, &mut state,
+                    crate::aux_setup::VolumeRestore::default()).await;
+                emit_log(&format!("HYUNDAI-CCNC: RTSP#{aux_rtsp} silent aux stream ended id={}", opened.stream_id));
+            }));
+        }
+    }
     let navigation_audio = navigation_audio_for_session(p, desktop, audio.is_some(), independent_output, auxiliary_input);
     keepalive.0.push(crate::callback_context::spawn(async move {
         route_resource.follow_navigation_route(route_shutdown, crate::speech_resource::projected_route_generation,
@@ -1442,6 +1520,10 @@ async fn wait_for_main_frame(
         changed = first_frame.changed() => changed.ok().and_then(|_| *first_frame.borrow_and_update()),
     }
 }
+
+
+
+
 
 /// #306: one request per verified wireless session. Never disconnect Android profiles
 /// locally or block screen/audio setup on the receiver's reply.
@@ -5932,12 +6014,18 @@ async fn fetch_info(channel: &Arc<RtspChannel>, fields: Vec<(&str, Value)>, phas
 const CONTROLLER_FEATURES: &[&str] = &[
     "uiContext",
     "viewAreas",
+    "cornerMasks",
+    "focusTransfer",
     "h.264Level5.1",
-    // On-demand voice recognition uses requestSiri and the negotiated audio streams.
-    // Enhanced Siri also requires continuous input and microphone pre-roll.
+    "mainBuffered",
+    "altScreen",
+    "enhancedSiri",
     "hevc",
-    "iAPChannel",
+    "vehicleStateProtocol",
+    "sessionManagement",
     "videoPlayback",
+    "logTransfer",
+    "iAPChannel",
 ];
 
 fn session_features(mbux: bool, id9: bool, media_compat: bool) -> Vec<Value> {
@@ -6231,23 +6319,14 @@ async fn setup_and_read_info(
             fields.retain(|(key, _)| matches!(key.as_str(),
                 Some("deviceID" | "macAddress" | "name" | "model" | "sourceVersion" | "timingPort" | "sessionUUID" | "et")));
         }
-        if bmw && !id9 && !mbux && use_box_bootstrap(true, &previous_info) {
-            if let Some(mac) = network_mac.and_then(valid_station_mac) {
-                if let Some((_,value)) = fields.iter_mut().find(|(key,_)|key.as_str()==Some("macAddress")) {
-                    *value = Value::str(&mac);
-                }
-                emit_log("SESSION-IDENTITY: SETUP macAddress uses verified Wi-Fi station; deviceID unchanged");
+        if let Some(mac) = network_mac.and_then(valid_station_mac) {
+            if let Some((_,value)) = fields.iter_mut().find(|(key,_)|key.as_str()==Some("macAddress")) {
+                *value = Value::str(&mac);
             }
+            emit_log("SESSION-IDENTITY: SETUP macAddress uses verified Wi-Fi station; deviceID unchanged");
         }
         if let Some((_,features))=fields.iter_mut().find(|(key,_)|key.as_str()==Some("features")) {
-            let mut offer = video_session_features(mbux,id9,media_compat,bmw,prefer_hevc);
-            if local_focus && !mbux { offer.push(Value::str("focusTransfer")); }
-            if cluster_offered {
-                offer.push(Value::str("altScreen"));
-            }
-            if buffered_offered {
-                offer.push(Value::str("mainBuffered"));
-            }
+            let offer = video_session_features(mbux,id9,media_compat,bmw,prefer_hevc);
             *features=Value::array(offer);
         }
         if cluster_offered {
@@ -6275,7 +6354,7 @@ async fn setup_and_read_info(
     // An explicit rejection has not created a session. Withdraw each offered feature
     // at most once, keeping the same URI and identity. Never replay an uncertain SETUP.
     for (name, offered) in [("altScreen", &mut cluster_offered), ("mainBuffered", &mut buffered_offered), ("hevc", &mut hevc_proposed)] {
-        if !*offered || !matches!(reply.status(),400|406|415|451|456|461) { continue; }
+        if !matches!(reply.status(),400|406|415|451|456|461) { continue; }
         emit_log(&format!("AIRPLAY: session SETUP rejected status={}; retry without {name}",reply.status()));
         if let Value::Dict(fields)=&mut request {
             if name == "altScreen" {
@@ -6424,9 +6503,12 @@ pub(crate) fn effective_desktop(p: &AirplayParams, info: &Value) -> bool {
     p.desktop_receiver || !use_box_bootstrap(true, info)
 }
 
-// #401: retain the empty opcode 2 body during the first-delay experiment.
-fn main_screen_keep_alive_stats(ccnc: bool, forced: bool, info: &Value) -> bool {
-    !ccnc && (forced || info.get("keepAliveSendStatsAsBody").and_then(Value::as_bool).unwrap_or(false))
+// #719: iPhone 对照（10:22 热重连日志）显示对同一台 ccNC（/info 声明
+// keepAliveSendStatsAsBody=true）airplayd 仍用 APTransportKeepAliveControllerStandard
+// （keepAliveType=2）发标准 opcode=2 空体保活。锁定 Standard 格式，禁止 opcode=5
+// stats 统计包；声明与 forced 开关一律忽略。
+fn main_screen_keep_alive_stats(_ccnc: bool, _forced: bool, _info: &Value) -> bool {
+    false
 }
 
 impl AirplayParams {
@@ -6637,7 +6719,7 @@ mod capability_audio_selection_tests {
     fn info(formats: Vec<Value>) -> Value { Value::dict(vec![("audioFormats",Value::array(formats))]) }
 
     #[test]
-    fn ccnc_only_overrides_requested_main_screen_keep_alive_body() {
+    fn main_screen_keep_alive_body_locked_to_standard_op2() {
         let mut p = buffered_profile_params_for_test();
         p.id9_screen_bootstrap = false;
         for profile in ["hyundai_ccnc", "hyundai", "bmw_id85", "bmw_id9", "wireless_carplay_box", "lincoln_generic", ""] {
@@ -6650,7 +6732,7 @@ mod capability_audio_selection_tests {
                     .map(|v| ("keepAliveSendStatsAsBody", Value::Bool(v))).collect());
                 for forced in [false, true] {
                     assert_eq!(main_screen_keep_alive_stats(p.ccnc_startup(), forced, &info),
-                        profile != "hyundai_ccnc" && (forced || declared == Some(true)), "{profile}");
+                        false, "{profile}");
                 }
             }
         }

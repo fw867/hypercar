@@ -656,6 +656,10 @@ impl Modes {
     }
 
     pub(crate) fn ccnc_media_installed(&mut self) { self.ccnc_waiting_for_media = false; }
+    pub(crate) fn ccnc_info_row(&self, id: usize) -> Option<(i64, i64, i64)> {
+        (self.resources[id].take != ANYTIME || self.resources[id].borrow != ANYTIME)
+            .then_some((self.resources[id].take, self.resources[id].borrow, self.resources[id].unborrow_constraint()))
+    }
 
     fn screen_initial_with_base(info: &Value, enable_audio: bool, trace: &str, defer_audio: bool, base: Self) -> Self {
         let raw = info.get("modes");
@@ -720,8 +724,17 @@ impl Modes {
                 let r = &mut next.resources[id];
                 match integer(v, "transferType")? {
                     1 => {
+                        // #724: ccNC declares iOS as initialPermanentEntity (the real iPhone
+                        // reads "InitialOwner Screen: iOS"). A receiver transferType 1 row only
+                        // moves the current holder to the receiver; never clobber that owner.
+                        let declared_owner = fields[id].permanent.then(|| r.permanent);
                         *r = Resource::owned(2, optional_constraint(v, "takeConstraint")?, optional_constraint(v, "borrowConstraint")?);
-                        if id == 0 { fields[0] = ResourceFields::ownership(v); }
+                        if let Some(owner) = declared_owner { r.permanent = owner; }
+                        if id == 0 {
+                            let mut ownership = ResourceFields::ownership(v);
+                            ownership.permanent = declared_owner.is_some();
+                            fields[0] = ownership;
+                        }
                     }
                     3 => if id == 0 || r.permanent != 2 {
                         r.current = 2;
@@ -866,7 +879,14 @@ impl Modes {
         Ok(())
     }
     pub fn response(&mut self, command: &Value, receiver_audio_generation: &std::sync::atomic::AtomicU64) -> Option<ModeReply> {
-        if command.get("type").and_then(Value::as_str) != Some("changeModes") { return None; }
+        let kind = command.get("type").and_then(Value::as_str)?;
+        if kind == "modesChanged" {
+            // #720: the receiver publishes its ownership snapshot (screen/mainAudio focus)
+            // as modesChanged. Absorb it into the local state and acknowledge with an
+            // empty 200 instead of rejecting the notification.
+            return Some(self.absorb_receiver_snapshot(command.get("params")));
+        }
+        if kind != "changeModes" { return None; }
         let resources = command.get("params").and_then(|p| p.get("resources")).and_then(Value::as_array);
         if let Some(resources) = resources {
             for r in resources.iter().take(8) {
@@ -934,6 +954,39 @@ impl Modes {
                 resource_id(entry) == Some(1) && matches!(integer(entry, "transferType"), Some(2 | 4))
             }));
         Some(ModeReply { body, receiver_audio_take, audio_returned, audio_requires_claim })
+    }
+    /// #720: a receiver modesChanged snapshot declares current ownership (screen/mainAudio
+    /// focus) without transfer requests. Adopt it verbatim; an empty 200 acknowledges it.
+    fn absorb_receiver_snapshot(&mut self, params: Option<&Value>) -> ModeReply {
+        let mut accepted = false;
+        if let Some(params) = params {
+            if let Some(rows) = params.get("resources").and_then(Value::as_array) {
+                for v in rows.iter().take(8) {
+                    let Some(id) = resource_id(v) else { continue };
+                    let Some(entity) = integer(v, "entity").filter(|n| (0..=2).contains(n)) else { continue };
+                    let permanent = integer(v, "permanentEntity")
+                        .filter(|n| (1..=2).contains(n))
+                        .unwrap_or(self.resources[id].permanent);
+                    let before = self.resources[id].clone();
+                    self.resources[id].current = entity;
+                    self.resources[id].permanent = permanent;
+                    if entity == 0 { self.resources[id].borrows.clear(); }
+                    if id == 0 { self.track_screen_change(&before); }
+                    accepted = true;
+                }
+            }
+            if let Some(rows) = params.get("appStates").and_then(Value::as_array) {
+                for v in rows.iter().take(8) {
+                    let Some(id @ 1..=3) = integer(v, "appStateID") else { continue };
+                    if let Some(entity) = integer(v, "entity").filter(|n| (0..=2).contains(n)) {
+                        self.apps[id as usize - 1] = entity;
+                        accepted = true;
+                    }
+                }
+            }
+        }
+        crate::emit_log(&format!("MODES: receiver modesChanged absorbed={} {}", accepted, self.diagnostics()));
+        ModeReply { body: vec![], receiver_audio_take: None, audio_returned: false, audio_requires_claim: false }
     }
     pub fn request_ui(&mut self) {
         let before=self.resources[0].clone();

@@ -2729,6 +2729,12 @@ fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::
         "setNightMode" => crate::receiver_ui::night_command(&command).is_some(),
         "requestUI" | "changeUIContext" | "changeModes" | "forceKeyFrame" |
         "hidSetInputMode" | "ping" | "fps" => true,
+        // #720: receiver notifications. modesChanged carries an ownership snapshot that
+        // Modes::response absorbs into the local screen/mainAudio focus; the acknowledgement
+        // stays an empty 200. The rest are pure observations, like the reference firmware.
+        "modesChanged" => command.get("params").is_none_or(|p| matches!(p, Value::Dict(_))),
+        "audioZcdStatusChanged" | "startAudioLatencyMeasurement" | "stopAudioLatencyMeasurement" |
+        "SetRouteChangeState" | "speakerIdentification" => true,
         _ => return Err((501, "Not Implemented")),
     };
     if valid { Ok(None) } else { Err(bad) }
@@ -3939,7 +3945,7 @@ mod cancellation_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ccnc_empty_keep_alive_at_three_then_every_second_and_eof_timing_per_stream() {
+    async fn ccnc_empty_keep_alive_at_two_hundred_then_every_second_and_eof_timing_per_stream() {
         use crate::screen::{ScreenCipher, ScreenSender};
         use tokio::time::{advance, Instant};
         let (control, _car) = pair().await;
@@ -3955,12 +3961,15 @@ mod cancellation_tests {
         });
         sender.delay_ccnc_first_keep_alive();
         sender.activate_keyframe_trace();
-        advance(Duration::from_millis(2000)).await;
+        advance(Duration::from_millis(199)).await;
         sender.maybe_send_keep_alive().await.unwrap();
         let early = trace.lock().eof_summary(Instant::now());
         assert!(early.contains("writes=0 first_keepalive_to_eof_ms=none"), "{early}");
-        assert!(early.contains("screen_open_to_eof_ms=2000"), "{early}");
-        for count in 0..2 {
+        assert!(early.contains("screen_open_to_eof_ms=199"), "{early}");
+        advance(Duration::from_millis(1)).await;
+        sender.maybe_send_keep_alive().await.unwrap();
+        assert_eq!(trace.lock().writes, 1);
+        for count in 1..3 {
             advance(Duration::from_millis(999)).await;
             sender.maybe_send_keep_alive().await.unwrap();
             assert_eq!(trace.lock().writes, count);
@@ -3970,16 +3979,23 @@ mod cancellation_tests {
         }
         advance(Duration::from_millis(97)).await;
         let summary = trace.lock().eof_summary(Instant::now());
-        assert!(summary.contains("first_keepalive_to_eof_ms=1097 last_keepalive_to_eof_ms=97"), "{summary}");
-        assert!(summary.contains("screen_open_to_eof_ms=4097"), "{summary}");
-        assert!(sender.diagnostics().contains("first_keepalive_ms=3000 last_interval_ms=1000"));
+        assert!(summary.contains("first_keepalive_to_eof_ms=2097 last_keepalive_to_eof_ms=97"), "{summary}");
+        assert!(summary.contains("screen_open_to_eof_ms=2297"), "{summary}");
+        assert!(sender.diagnostics().contains("first_keepalive_ms=200 last_interval_ms=1000"));
         drop(sender);
         let mut wire = Vec::new();
         peer.read_to_end(&mut wire).await.unwrap();
-        let mut expected = [0u8; 256];
+        // #719: keepAlive 锁定 Standard opcode=2 空体格式，禁止 opcode=5 stats 包：
+        // 每帧 128B 头 + 0B 体，头偏移 0..4 的 u32LE body 长度必须为 0。
+        let mut expected = [0u8; 384];
         expected[4] = 2;
         expected[132] = 2;
+        expected[260] = 2;
         assert_eq!(wire, expected);
+        for frame in wire.chunks_exact(128) {
+            assert_eq!(u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]), 0);
+            assert_eq!(frame[4], 2);
+        }
 
         control.main_screen_installed(18, Instant::now());
         control.main_keep_alive_written(17, Instant::now());

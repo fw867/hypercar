@@ -30,6 +30,7 @@ internal class Iap2StatusSubscriptions(
     private var authenticated = false
     private val pending = linkedMapOf<Int, List<Iap2Csm.Frame>>()
     private var callStatusRequested = false
+    @Volatile private var callStateUpdateDeclared = true
     private var callSubscriptionGeneration = 0L
     private var requestedCallFields = emptySet<Int>()
     private val sentCalls = linkedMapOf<String?, Iap2CallReport>()
@@ -115,6 +116,11 @@ internal class Iap2StatusSubscriptions(
 
     fun declareBluetoothUpdateSupport(supported: Boolean, components: Map<Int, String>) {
         bluetoothUpdates.identify(supported, components)
+    }
+
+    /** ccNC issue: 0x1d01 receive list without 0x4155 — answering 0x4154 with 0x4155 kills the link. */
+    fun declareCallStateUpdateSupport(supported: Boolean?) {
+        callStateUpdateDeclared = supported != false
     }
 
     fun handle(frame: Iap2Csm.Frame): Boolean {
@@ -276,7 +282,7 @@ internal class Iap2StatusSubscriptions(
                 Iap2CallReport(Iap2CallState.DISCONNECTED)
             else -> null
         }
-        val callReply = reportedCall?.let {
+        val callReply = if (!callStateUpdateDeclared) null else reportedCall?.let {
             val frame = Iap2Csm.Frame(Iap2MessageIds.CALL_STATE_UPDATE, it.wireBody(requestedCallFields))
             if (wifi) callReplyInFlight = CallReply(frame, checkNotNull(known), it, sentCalls.toMap(), initialCallReply)
             else rememberCall(it, currentCalls.orEmpty())

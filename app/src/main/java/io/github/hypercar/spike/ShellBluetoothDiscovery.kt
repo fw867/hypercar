@@ -27,7 +27,7 @@ internal class ShellBluetoothDiscovery {
             if (it.process.isAlive) return "SKIP 已有可发现请求"
             clearOwner(it.token)
         }
-        if (seconds !in 1..30) return "ERR 窗口必须为 1..30 秒"
+        if (seconds !in 1..300) return "ERR 窗口必须为 1..300 秒"
         return try {
             val apk = context?.applicationInfo?.sourceDir ?: error("缺少 shell APK 路径")
             val process = ProcessBuilder("/system/bin/app_process", "/system/bin",

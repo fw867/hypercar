@@ -25,7 +25,7 @@
 //!    部分真车（Audi 4851）**会话不断、触摸正常、屏全黑**——车机把后续密封帧按
 //!    明文 NAL 解析，日志里看不出任何错误（DiPlay/WinPlay 只读 body 不校验头，
 //!    所以测试台一直正常，真车才暴露）；
-//!  - 屏幕流 keepAlive 默认每 1 秒发一帧（明文，ccNC 首包对照为 3 秒）——它不是视频流量的备份，而是接收端
+//!  - 屏幕流 keepAlive 默认每 1 秒发一帧（明文，ccNC 首包为 RECORD 后 200ms，对齐 iPhone 节拍）——它不是视频流量的备份，而是接收端
 //!    独立的存活信号；缺失时 RECORD 后约 10s 整轮会话被 reset（2026-10-19 奥迪 3315
 //!    两轮实测，视频/feedback/事件通道当时全都健康）。
 
@@ -98,7 +98,7 @@ const SCREEN_FLAG_ENCRYPTED: u8 = 0x04;
 
 /** 屏幕流 keepAlive 间隔（catplay `DEFAULT_KEEP_ALIVE` = 1s）。 */
 pub(crate) const KEEPALIVE_INTERVAL_MS: u64 = 1_000;
-pub(crate) const CCNC_FIRST_KEEPALIVE_MS: u64 = 3_000;
+pub(crate) const CCNC_FIRST_KEEPALIVE_MS: u64 = 200;
 const KEEPALIVE_LATE_MS: u128 = 500;
 
 type SharedPipeline = parking_lot::Mutex<crate::pipeline::Pipeline>;
@@ -1347,8 +1347,13 @@ fn build_header(opcode: u8, body_len: usize, ntp_le: &[u8; 8]) -> [u8; HEADER_LE
 ///
 /// 参考实现 VideoSender.buildHeader 把 NTP 64 位按小端逐字节写进 [8..16)；
 /// `ntp_be` 出的是大端序，反转即得 LE 编码。
+/// 
+/// pts_us 是单调时钟纳秒截断为微秒，需加 NTP 纪元偏移使车机看到真实墙钟时间。
 fn ntp_le_from_us(pts_us: u64) -> [u8; 8] {
-    let mut be = ntp_be(pts_us.saturating_mul(1_000));
+    let now_nanos = crate::timing::wall_clock_nanos();
+    let pts_nanos = pts_us.saturating_mul(1_000);
+    let ntp_nanos = now_nanos.saturating_add(pts_nanos);
+    let mut be = ntp_be(ntp_nanos);
     be.reverse();
     be
 }
@@ -2013,9 +2018,9 @@ mod tests {
         advance(Duration::from_secs(3)).await;
         let started = Instant::now();
         let (_, first_ms) = sender.keep_alive_window();
-        assert!(!ScreenSender::keep_alive_gap(first_ms, 3000));
-        assert!(!ScreenSender::keep_alive_gap(first_ms, 3499));
-        assert!(ScreenSender::keep_alive_gap(first_ms, 3500));
+        assert!(!ScreenSender::keep_alive_gap(first_ms, 200));
+        assert!(!ScreenSender::keep_alive_gap(first_ms, 699));
+        assert!(ScreenSender::keep_alive_gap(first_ms, 700));
         advance(Duration::from_millis(800)).await;
         sender.maybe_send_keep_alive().await.unwrap();
         sender.last_keep_alive = started;

@@ -21,7 +21,7 @@ internal class DiscoverabilityLease(
 
     @Synchronized fun begin(token: String, seconds: Int): String {
         if (window != null) return "SKIP 已有可发现窗口"
-        if (seconds !in 1..30) return "ERR 可发现窗口必须为 1..30 秒"
+        if (seconds !in 1..300) return "ERR 可发现窗口必须为 1..300 秒"
         return try {
             val mode = port.mode()
             if (mode != 21) return "SKIP 原扫描模式=$mode，保留系统/用户状态"

@@ -23,6 +23,8 @@ import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.session.T113Reconnect
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.net.PhoneIdentitySnapshot
+import io.github.hypercar.shizuku.ShizukuTools
+import io.github.hypercar.spike.SpikeShell
 import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -171,6 +173,9 @@ class Iap2Bluetooth internal constructor(
             return if (receiverCredentialPresent) line
             else "$line；无本车凭证=首次或未知，不主动断系统配置文件"
         }
+
+        /** ccNC 配对后 180s 经典蓝牙可发现，绕过 Android 17 续租 SKIP。 */
+        private const val CCNC_DISCOVERABLE_SECONDS = 180
     }
 
     private val appContext = context.applicationContext
@@ -213,6 +218,7 @@ class Iap2Bluetooth internal constructor(
     }
 
     @Volatile private var acceptWorker: AcceptWorker? = null
+    @Volatile private var ccncBondReceiver: BroadcastReceiver? = null
     private data class HeldInbound(val transport: RfcommTransport<BluetoothSocket>, val worker: AcceptWorker, val tag: String,
                                    val arrival: RfcommStamp, val ticket: Long)
     private class InboundPreparation(val attempt: Long, val peer: String?) {
@@ -576,6 +582,7 @@ class Iap2Bluetooth internal constructor(
         worker = AcceptWorker(myGeneration, newListener, acceptThread, if (linkDial) LinkDialBudget() else null)
         acceptWorker = worker
         acceptThread.start()
+        if (profileId == HeadUnitProfiles.HYUNDAI_CCNC_ID) startCcncBondReceiver(myGeneration)
         if (profile.allowOutboundIap2 || linkDial) {
             Thread({ connectLoop(worker) }, "iap2-bt-client").apply {
                 isDaemon = true
@@ -614,7 +621,97 @@ class Iap2Bluetooth internal constructor(
         worker?.listener?.close()
         worker?.thread?.interrupt()
         synchronized(markerLock) { closeMarkers() }
+        ccncBondReceiver?.let { receiver ->
+            ccncBondReceiver = null
+            runCatching { appContext.unregisterReceiver(receiver) }
+        }
         log("BT: 已停止（监听与出站均已关闭）")
+    }
+
+    /**
+     * ccNC 配对完成后原地完整重建主 …cafe SDP 监听：新 RecoveringListener + 新 acceptThread
+     * 一并换上，关旧 listener 后监听空窗为零；phone/discovery 辅监听经 onRegistered 恢复。
+     * 不动会话闸门与 generation，避免 stop()+start() 把 sessions 置为 disabled。
+     */
+    @SuppressLint("MissingPermission")
+    @Synchronized private fun rebuildCcncListener() {
+        val old = acceptWorker
+        if (!running || old == null) return
+        val adapter = adapterOrNull()
+        if (adapter == null) {
+            log("BT: ccNC 监听重建失败——蓝牙不可用")
+            return
+        }
+        val myGeneration = generation.get()
+        val newListener = RecoveringListener(
+            ownerAlive = { running && generation.get() == myGeneration },
+            open = {
+                try {
+                    if (!adapter.isEnabled) throw IOException("蓝牙未开启，等待系统恢复")
+                    adapter.listenUsingRfcommWithServiceRecord(SDP_NAME, IPHONE_IAP2_UUID)
+                } catch (error: SecurityException) {
+                    throw IOException("蓝牙权限不可用", error)
+                }
+            },
+            accept = { socket: BluetoothServerSocket -> socket.accept() },
+            onRegistered = {
+                log("BT: SDP 监听已注册（ccNC 重建）bluetooth_id=$bluetoothId generation=$myGeneration " +
+                    "uuid=$IPHONE_IAP2_UUID scope=local peer_sdp_eir=unverified")
+                startMarkerWhenListening(myGeneration)
+            },
+            onFailure = { _, _ -> startMarkerWhenListening(myGeneration) },
+            awaitRetry = { sleepQuietly(1_000) },
+        )
+        lateinit var newWorker: AcceptWorker
+        val newThread = Thread({ try { acceptLoop(newWorker) } finally { newListener.close() } },
+            "iap2-bt-accept").apply { isDaemon = true }
+        newWorker = AcceptWorker(myGeneration, newListener, newThread, old.links)
+        acceptWorker = newWorker
+        old.listener.close()
+        newThread.start()
+        log("BT: ccNC 主 iAP2 监听已重建 acceptThread=new generation=$myGeneration（等 SDP 注册回调）")
+    }
+
+    /** ccNC 专属：无论被动/出站模式都注册配对完成广播，驱动监听重建 + 180s 可发现。 */
+    @SuppressLint("MissingPermission")
+    private fun startCcncBondReceiver(epoch: Long) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (!running || generation.get() != epoch) return
+                if (intent.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
+                val bonded = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR) ==
+                    BluetoothDevice.BOND_BONDED
+                if (!bonded) return
+                val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+                val peer = safeAddress(device) ?: return
+                log("BT: ccNC $peer 配对完成——完整重建 …cafe SDP 监听并开启 ${CCNC_DISCOVERABLE_SECONDS}s 可发现")
+                Thread({
+                    try {
+                        Thread.sleep(200)
+                        synchronized(this@Iap2Bluetooth) {
+                            if (running && generation.get() == epoch) rebuildCcncListener()
+                        }
+                        val adapter = adapterOrNull() ?: return@Thread
+                        runCatching { adapter.listenUsingRfcommWithServiceRecord(SDP_NAME, IPHONE_IAP2_UUID) }
+                            .onSuccess { it.close() }
+                        log("BT: ccNC …cafe SDP EIR 刷新完成")
+                    } catch (e: Exception) {
+                        log("BT: ccNC 监听重建异常：${e.stackTraceToString()}")
+                    }
+                    requestCcncDiscoverable()
+                }, "iap2-ccnc-bonded").apply { isDaemon = true; start() }
+            }
+        }
+        runCatching {
+            val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                appContext.registerReceiver(receiver, filter)
+            }
+            ccncBondReceiver = receiver
+        }.onFailure { log("BT: ccNC 配对完成监听注册失败 ${bluetoothError(it)}") }
     }
 
     // ACL broadcasts identify a device, not an RFCOMM generation. A pending dial also
@@ -2106,6 +2203,56 @@ class Iap2Bluetooth internal constructor(
         try {
             Thread.sleep(millis)
         } catch (_: InterruptedException) {
+        }
+    }
+
+    /**
+     * ccNC 配对后直接通过 Shizuku shell 设置 SCAN_MODE_CONNECTABLE_DISCOVERABLE (23)，
+     * 绕过 Android 17 DiscoverabilityLease 的 30s 上限和续租 SKIP。
+     * 优先用 SpikeShell（shell uid 2000）直接调 setScanMode(23) + setDiscoverableTimeout(180s)，
+     * 降级用普通 BluetoothAdapter.setScanMode(23)。
+     */
+    @SuppressLint("MissingPermission")
+    private fun requestCcncDiscoverable() {
+        if (!running) return
+        val shizukuReady = ShizukuTools.isReady
+        if (shizukuReady && SpikeShell.isConnected()) {
+            val owner = android.os.Binder()
+            val token = "ccnc-${System.currentTimeMillis()}"
+            val result = runCatching { SpikeShell.startBluetoothDiscoverable(owner, token, CCNC_DISCOVERABLE_SECONDS) }
+                .getOrElse { "ERR ${it.javaClass.simpleName}: ${it.stackTraceToString()}" }
+            log("BT: ccNC Shizuku 可发现请求=$result token=$token")
+            if (result.startsWith("OK")) {
+                cafeHandoffTimer.schedule({
+                    runCatching { SpikeShell.stopBluetoothDiscoverable(token) }
+                }, CCNC_DISCOVERABLE_SECONDS * 1_000L, TimeUnit.MILLISECONDS)
+                return
+            }
+        }
+        // 降级：直接应用进程 setScanMode(23) + setDiscoverableTimeout
+        val adapter = adapterOrNull()
+        if (adapter != null) {
+            runCatching {
+                val setMode = android.bluetooth.BluetoothAdapter::class.java.getMethod("setScanMode", Int::class.javaPrimitiveType)
+                setMode.invoke(adapter, 23)
+                val setDuration = android.bluetooth.BluetoothAdapter::class.java.getMethod("setDiscoverableTimeout", Int::class.javaPrimitiveType)
+                setDuration.invoke(adapter, CCNC_DISCOVERABLE_SECONDS)
+                log("BT: ccNC 应用进程直接 setScanMode(23) + setDiscoverableTimeout(${CCNC_DISCOVERABLE_SECONDS}s) 成功")
+                return
+            }.onFailure {
+                log("BT: ccNC 反射 setScanMode 失败，回退系统可发现意图：${it.stackTraceToString()}")
+            }
+        }
+        // 再降级：标准 ACTION_REQUEST_DISCOVERABLE 意图（系统弹窗授权可发现窗口）
+        runCatching {
+            appContext.startActivity(
+                Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+                    .putExtra(android.bluetooth.BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, CCNC_DISCOVERABLE_SECONDS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            log("BT: ccNC 已发起系统可发现意图 ACTION_REQUEST_DISCOVERABLE（${CCNC_DISCOVERABLE_SECONDS}s）")
+        }.onFailure {
+            log("BT: ccNC 可发现意图回退失败：${it.stackTraceToString()}")
         }
     }
 }

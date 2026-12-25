@@ -26,8 +26,13 @@ pub(crate) struct ResourceStream {
     negotiated: bool,
     ever_installed: bool,
     startup_declaration: Option<(u64, Vec<u8>)>,
+    // #720: the last acknowledged modesChanged declaration. An identical reconcile resend
+    // would only re-burst the same snapshot at the receiver, so it is skipped.
+    last_acknowledged: Option<(u64, Vec<u8>)>,
     pub(crate) installed: Option<GrantedTransport>,
     auto_retry_revision: Option<u64>,
+    // #726: one active screen reclaim per grant revision after a receiver Take.
+    ccnc_reclaim_revision: Option<u64>,
     id9_ui_recovery: Option<Id9BootstrapUiRecovery>,
 }
 
@@ -119,15 +124,27 @@ impl ScreenSession {
         // The event channel is already live. An Untake or requestUI during
         // RECORD must be reflected in the very first modesChanged.
         crate::airplay::record_for_activation(&self.control, &self.params.pipeline).await?;
-        let (declaration, grant, owners) = {
-            let m = modes.lock();
-            (m.declaration(), m.screen_grant_generation(), m.diagnostics())
+        let (declaration, grant, owners, take_request) = {
+            let mut m = modes.lock();
+            // #720: claim screen and main audio locally before the single announcement, so the
+            // receiver sees one consistent modesChanged (screen=phone, audio=phone) instead of
+            // the contradictory 714 burst (screen 2/2 -> 1/2 -> 1/1, audio 2 -> 1). Later real
+            // business transitions still publish changeModes/modesChanged on their own.
+            m.claim_ccnc_screen();
+            if let Some((epoch, claim)) = m.audio_claim(true) {
+                m.commit_audio_claim(epoch, &claim);
+                m.ccnc_media_installed();
+            }
+            // #730: ccNC answers every phone changeModes (Take/Borrow) with 422; the
+            // modesChanged declaration alone is what the head unit accepts.
+            (m.declaration(), m.screen_grant_generation(), m.diagnostics(), None::<Vec<u8>>)
         };
-        crate::emit_log(&format!("HYUNDAI-CCNC: RTSP#{} after RECORD initial modesChanged {owners}", self.control.trace_id()));
+        crate::emit_log(&format!("HYUNDAI-CCNC: RTSP#{} after RECORD single modesChanged {owners}", self.control.trace_id()));
         crate::airplay::declare_initial_resources(&self.control, &declaration, &self.params.pipeline).await?;
-        self.resource_state.lock().await.startup_declaration = Some((grant, declaration));
-        let mut m = modes.lock();
-        m.claim_ccnc_screen();
+        self.resource_state.lock().await.startup_declaration = Some((grant, declaration.clone()));
+        // The acknowledged startup snapshot also suppresses the identical reconcile resend.
+        self.resource_state.lock().await.last_acknowledged = Some((grant, declaration));
+        let m = modes.lock();
         self.owned.store(m.screen_owned(), Ordering::Release);
         self.params.pipeline.lock().screen_owned = Some(m.screen_owned());
         crate::emit_log(&format!("HYUNDAI-CCNC: RTSP#{} after initial ACK {}", self.control.trace_id(), m.diagnostics()));
@@ -340,6 +357,23 @@ impl ScreenSession {
         Ok(())
     }
 
+    /// #726: pause the video pump but keep the negotiated type 110 TCP stream and its
+    /// connection id alive. ccNC's late receiver Take should resume the same stream via a
+    /// granting modesChanged instead of forcing a destroy/rebuild cycle that the head unit
+    /// reads as abandonment and answers with peer_eof.
+    async fn release_pump_only(&self, state: &mut ResourceStream) -> Result<(), String> {
+        let (done, released) = tokio::sync::oneshot::channel();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            self.commands.send(ScreenCommand::Pause(done)).await.map_err(|_| "video pump closed")?;
+            released.await.map_err(|_| "video pause not acknowledged")
+        }).await.map_err(|_| "视频释放超时".to_string())?.map_err(str::to_string)?;
+        self.params.pipeline.lock().retire_video_tcp();
+        // installed stays Some; negotiated stays true. The pump will re-install on grant.
+        state.id9_ui_recovery = None;
+        if let Some(signal) = &self.m2pro_first_request { signal.send_modify(|s| s.installed = None); }
+        Ok(())
+    }
+
     pub(crate) async fn reconcile_after_record(&self, modes: &Arc<Mutex<Modes>>) -> Result<(), String> {
         // Skip only the startup echo. Live requestUI and audio returns still get feedback.
         if self.params.is_wireless_box() || self.params.ccnc_startup() {
@@ -439,6 +473,20 @@ impl ScreenSession {
             };
             crate::emit_log(&format!("SCREEN-LIFECYCLE: reconcile {note} negotiated={} installed={:?}", state.negotiated, state.installed));
             // This also publishes audio/app updates while video is awaiting screen ownership.
+            // An identical snapshot that is already acknowledged needs no second burst.
+            // A pending audio-return confirmation still rides the normal send path.
+            if audio_return.is_none() && state.last_acknowledged.as_ref() == Some(&(revision, declaration.clone())) {
+                crate::emit_log(&format!("SCREEN-LIFECYCLE: modes feedback revision={revision} identical to acknowledged declaration; skipped"));
+                if !can_open {
+                    self.params.pipeline.lock().video_stream = "WAIT_OWNERSHIP".into();
+                    return Ok(());
+                }
+                if state.negotiated { return Ok(()); }
+                crate::emit_log(&format!("SCREEN-LIFECYCLE: SETUP after modes feedback revision={revision}"));
+                if !self.establish_resource_stream(&mut state, modes, transport, false).await? { continue; }
+                if modes.lock().screen_grant_generation() != revision { continue; }
+                return Ok(());
+            }
             let feedback = self.control.send_mode_feedback(modes, &declaration).await
                 .and_then(|response| {
                     // Apply the same ACK rules to both ccNC declarations. A
@@ -488,9 +536,98 @@ impl ScreenSession {
                         "ID9: repeated requestUI without mapped touch on initial screenGrant={revision} connId={conn_id}; one screen-only TEARDOWN + SETUP rebuild"
                     ));
                 }
-                self.release_resource_stream(&mut state).await?;
-                // A grant arriving during TEARDOWN needs its own current declaration before SETUP.
-                if modes.lock().screen_grant_generation() != revision { continue; }
+                // #726: ccNC flips the live screen to itself (changeModes priority 500 Take)
+                // seconds after a requestUI. The receiver expects the phone to hand the live
+                // stream back, not to destroy it. Teardown the type 110 socket only when the
+                // grant is truly gone for good; otherwise keep it installed, mark video paused
+                // and let the receiver's granting modesChanged resume the same stream.
+                let ccnc_hold = self.params.ccnc_startup() && self.activated.load(Ordering::Acquire)
+                    && state.installed.is_some() && state.negotiated;
+                if ccnc_hold {
+                    self.release_pump_only(&mut state).await?;
+                    self.params.pipeline.lock().video_stream = "WAIT_OWNERSHIP".into();
+                    crate::emit_log(&format!(
+                        "SCREEN-LIFECYCLE: ccNC receiver Take revision={revision}; holding type 110 connId={:?} without TEARDOWN, awaiting granting modesChanged",
+                        state.installed.map(|s| s.connection_id)));
+                    if !can_open {
+                        // #730: ccNC 422s every phone changeModes; hold the stream and wait
+                        // for the head unit's granting modesChanged instead of reclaiming.
+                        return Ok(());
+                    }
+                    // #733: the head unit can re-grant the screen while this reconcile runs
+                    // (its granting modesChanged may already have arrived). Re-arm the pump
+                    // on the retained connection instead of returning a stale WAIT_OWNERSHIP.
+                    // Reuse the held conn_id in SETUP so the head unit recognises the same
+                    // stream instead of rejecting a fresh conn_id with 400 Bad Request.
+                    let resumed = {
+                        let m = modes.lock();
+                        m.can_open_main(m.main_transport_generation()) && state.installed.is_some()
+                    };
+                    if resumed {
+                        let held = state.installed.as_ref().map(|s| s.connection_id).unwrap_or(0);
+                        let conn_id = held as i64;
+                        let body = crate::airplay::build_screen_setup(conn_id, &self.uuid);
+                        let response = self.control.screen_setup(&body).await?;
+                        if response.status() == 200 {
+                            crate::resource_trace::validate_ack("SCREEN_SETUP", &response)?;
+                            let root = bplist::parse_rtsp(&response.body).map_err(|e| format!("屏幕 SETUP 解析失败 {e}"))?;
+                            let stream = crate::screen_session::setup_stream::select(&root, 110, self.software_receiver)
+                                .map_err(|error| format!("屏幕 {error}"))?;
+                            let port = crate::airplay::port_of(stream.get("dataPort"));
+                            if port == 0 { return Err("屏幕 SETUP 没有 dataPort".into()); }
+                            self.control.udp_media.set(110, true);
+                            crate::pipeline::activation(&self.params.pipeline, "SCREEN_SETUP");
+                            crate::wifi_iap2::screen_setup_accepted(self.wifi_iap_id);
+                            let cipher = match &self.shared {
+                                Some(shared) => crate::screen::ScreenCipher::ChaCha(crate::airplay::stream_key(shared, held)),
+                                None => { let (key, iv) = crate::airplay::aes_stream_keys_zero(held); crate::screen::ScreenCipher::AesCtr(crate::crypto::Aes128CtrStream::new(&key, &iv)) },
+                            };
+                            let socket = self.factory.open_tcp(&self.params.car_ip, port, 5000).ok_or_else(|| format!("屏幕端口 {port} 连接失败"))?;
+                            match crate::traffic_qos::configure_cs4(&socket) {
+                                Ok(tc) => crate::emit_log(&format!("VIDEO-QOS: streamConnectionID={held} dscp=32 readback=0x{:02x}", tc >> 2)),
+                                Err(e) => crate::emit_log(&format!("VIDEO-QOS: streamConnectionID={held} dscp=32 error={e}")),
+                            };
+                            let (_, write) = socket.into_split();
+                            let (w, h) = *self.params.encoder_size.lock();
+                            let mut sender = crate::screen::ScreenSender::new(write, cipher, w, h, self.keep_stats);
+                            if self.params.ccnc_session(self.software_receiver, self.shared.is_some()) {
+                                sender.delay_ccnc_first_keep_alive();
+                            }
+                            sender.set_receiver_size(self.display);
+                            sender.set_hevc_allowed(self.hevc_allowed);
+                            sender.attach_diagnostics(self.params.pipeline.clone(), held);
+                            sender.live_start = self.startup_claim.is_some();
+                            if self.params.carwith_stretch { sender.set_display_target(self.display.0, self.display.1); }
+                            sender.set_ownership(self.owned.clone());
+                            sender.first_frame_written = self.first_frame_written.clone();
+                            if self.params.screen_resource_lifecycle {
+                                sender.transport_monitor = Some(crate::screen_session::TransportMonitor {
+                                    control: self.control.clone(), shutdown: self.shutdown.clone(),
+                                    failures: self.transport_failures.clone(), connection_id: held,
+                                });
+                            }
+                            crate::emit_log(&format!("AIRPLAY: ccNC Unborrow resume dataPort={port} connId={held} source={w}x{h}; reusing held type 110 stream"));
+                            let generation = modes.lock().main_transport_generation();
+                            let (done, installed) = tokio::sync::oneshot::channel();
+                            self.commands.send(ScreenCommand::InstallIfOwned { sender, modes: modes.clone(), revision: generation, reply: done }).await
+                                .map_err(|_| "视频泵已退出".to_string())?;
+                            if installed.await.map_err(|_| "视频恢复未确认".to_string())? {
+                                state.installed = Some(GrantedTransport { revision: generation, connection_id: held });
+                                self.params.pipeline.lock().video_stream = "READY".into();
+                                crate::emit_log(&format!("SCREEN-LIFECYCLE: ccNC Unborrow resumed held type 110 connId={held} revision={generation}"));
+                                return Ok(());
+                            }
+                        } else {
+                            crate::emit_log(&format!("SCREEN-LIFECYCLE: ccNC Unborrow re-SETUP connId={held} rejected {}; full rebuild", response.first_line));
+                            self.release_resource_stream(&mut state).await?;
+                            if modes.lock().screen_grant_generation() != revision { continue; }
+                        }
+                    }
+                } else {
+                    self.release_resource_stream(&mut state).await?;
+                    // A grant arriving during TEARDOWN needs its own current declaration before SETUP.
+                    if modes.lock().screen_grant_generation() != revision { continue; }
+                }
             }
             if !can_open {
                 self.params.pipeline.lock().video_stream = "WAIT_OWNERSHIP".into();
@@ -1096,6 +1233,11 @@ pub(crate) mod tests {
         });
         reply(&mut f.car, &record, 200, &[]).await;
         f.modes_reply_with_audio(1, 2).await;
+        // The declared-constraint Take follows the startup declaration.
+        let take = read(&mut f.car).await;
+        assert!(take.first_line.starts_with("POST /command "));
+        reply(&mut f.car, &take, 200, &[]).await;
+        f.modes_reply_with_audio(1, 2).await;
         let setup = read(&mut f.car).await;
         let (_video, _) = f.setup_reply(&setup).await;
         task.await.unwrap();
@@ -1113,6 +1255,12 @@ pub(crate) mod tests {
         let record = read(&mut f.car).await;
         reply(&mut f.car, &record, 200, &[]).await;
         f.modes_reply_with_audio(2, 2).await;
+        // The first POST after the startup declaration is the declared Take (activate_ccnc).
+        // Its failure path logs and continues; the invalid ACK arrives on the reconcile
+        // declaration that follows.
+        let take = read(&mut f.car).await;
+        assert!(take.first_line.starts_with("POST /command "));
+        reply(&mut f.car, &take, 200, &[]).await;
         let claim = read(&mut f.car).await;
         assert!(claim.first_line.starts_with("POST /command "));
         let malformed = bplist::encode(&Value::dict(vec![("status", Value::str("rejected"))]));
@@ -1136,6 +1284,17 @@ pub(crate) mod tests {
         assert!(record.first_line.starts_with("RECORD "));
         reply(&mut f.car, &record, 200, &[]).await;
         f.modes_reply_with_audio(2, 2).await;
+        // #726: after the startup modesChanged declaration ccNC sends a declared-constraint
+        // changeModes Take (priority 100). The head unit answers with its granting snapshot.
+        let take = read(&mut f.car).await;
+        assert!(take.first_line.starts_with("POST /command "));
+        let body = bplist::parse(&take.body).unwrap();
+        assert_eq!(body.get("type").and_then(Value::as_str), Some("changeModes"));
+        let entry = &body.get("params").unwrap().get("resources").unwrap().as_array().unwrap()[0];
+        assert_eq!(entry.get("transferType").and_then(Value::as_int), Some(1));
+        assert_eq!(entry.get("transferPriority").and_then(Value::as_int), Some(100));
+        assert_eq!(entry.get("takeConstraint").and_then(Value::as_int), Some(100));
+        reply(&mut f.car, &take, 200, &[]).await;
         f.modes_reply_with_audio(1, 2).await;
         let setup = read(&mut f.car).await;
         let (_video, _) = f.setup_reply(&setup).await;
