@@ -51,7 +51,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -61,10 +60,8 @@ import androidx.lifecycle.withResumed
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
@@ -97,8 +94,6 @@ import io.github.hypercar.settings.ProjectionTarget
 import io.github.hypercar.yadea.YadeaProjectionService
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import io.github.hypercar.ui.screens.AboutScreen
@@ -124,6 +119,21 @@ import io.github.hypercar.ui.theme.TextSecondary
 class MainActivity : ComponentActivity() {
     internal companion object {
         const val ACTION_SHOW_PROJECTION = "io.github.hypercar.SHOW_PROJECTION"
+
+        private val resumedCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+        /** True while a MainActivity instance is resumed (foreground). */
+        val isResumed: Boolean get() = resumedCount.get() > 0
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumedCount.incrementAndGet()
+    }
+
+    override fun onPause() {
+        resumedCount.updateAndGet { (it - 1).coerceAtLeast(0) }
+        super.onPause()
     }
 
     private val projectionHomeRequest = mutableIntStateOf(0)
@@ -264,19 +274,18 @@ private enum class AppTab(@androidx.annotation.StringRes val title: Int, val ico
 private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemPrompt: SystemDiscoverabilityPrompt) {
     val context = LocalContext.current
     LocalConfiguration.current // The activity handles locale changes without recreation.
-    val rawCarLink by remember {
-        HyperCarRepo.snapshots.map { it.link }.distinctUntilChanged()
-    }.collectAsStateWithLifecycle(initialValue = HyperCarRepo.snapshots.value.link)
-    val connected = rawCarLink as? LinkState.Connected
+    val session by HyperCarRepo.snapshots.collectAsStateWithLifecycle()
+    val connected = session.link as? LinkState.Connected
     val profileId = connected?.fallbackProfileId
     val nameProfile = remember(profileId, SettingsRevision.value) {
         if (profileId == null) null else HeadUnitProfiles.selection().let {
             (it.profile ?: it.lockedProfile)?.takeIf { profile -> profile.id == profileId }
         }
     }
-    val carLink = if (connected != null && nameProfile != null) {
-        connected.copy(carName = nameProfile.displayText(context).label)
-    } else rawCarLink
+    val snapshot = if (connected != null && nameProfile != null) {
+        session.copy(link = connected.copy(carName = nameProfile.displayText(context).label))
+    } else session
+    val discoveryOffer by ReconnectDiscoverability.bmwInvitationOffer.collectAsStateWithLifecycle()
     val dashboardState by YadeaProjectionService.sessionState.collectAsStateWithLifecycle()
     val yadea = when (val link = dashboardState.link) {
         is LinkState.Connected -> dashboardState.copy(link = link.copy(carName = stringResource(R.string.status_yadea)))
@@ -289,12 +298,12 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     val currentLink = when {
         showingBrowser -> browser.link
         showingYadea -> yadea.link
-        else -> carLink
+        else -> snapshot.link
     }
     val projectionBusy = currentLink is LinkState.Connected || currentLink is LinkState.Negotiating ||
         currentLink is LinkState.Stopping
+    val visibleConnectionAttempt = snapshot.connectionAttemptId
     var tabIndex by rememberSaveable { mutableIntStateOf(0) }
-    val tabStateHolder = rememberSaveableStateHolder()
     LaunchedEffect(projectionHomeRequest) {
         if (projectionHomeRequest > 0) tabIndex = AppTab.Home.ordinal
     }
@@ -314,9 +323,8 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     LaunchedEffect(lifecycleOwner, permVersion, SettingsRevision.value, shizukuState) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
-                val next = withContext(Dispatchers.IO) { StartupRequirements.read(context) }
-                if (next != startup) startup = next
-                delay(if (next.manualReady) 5_000L else 2_000L)
+                startup = withContext(Dispatchers.IO) { StartupRequirements.read(context) }
+                delay(1_000)
             }
         }
     }
@@ -368,17 +376,8 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
 
     UpdateDialogs()
 
-    val homeTitle = stringResource(AppTab.Home.title)
-    val settingsTitle = stringResource(AppTab.Settings.title)
-    val diagnosticsTitle = stringResource(AppTab.Diagnostics.title)
-    val aboutTitle = stringResource(AppTab.About.title)
-    val navItems = remember(homeTitle, settingsTitle, diagnosticsTitle, aboutTitle) {
-        listOf(
-            LiquidGlassNavItem(label = homeTitle, icon = AppTab.Home.icon),
-            LiquidGlassNavItem(label = settingsTitle, icon = AppTab.Settings.icon),
-            LiquidGlassNavItem(label = diagnosticsTitle, icon = AppTab.Diagnostics.icon),
-            LiquidGlassNavItem(label = aboutTitle, icon = AppTab.About.icon),
-        )
+    val navItems = tabs.map { tab ->
+        LiquidGlassNavItem(label = stringResource(tab.title), icon = tab.icon)
     }
     val backdropLayer = rememberGraphicsLayer()
     var backdropOriginInRoot by remember { mutableStateOf(Offset.Zero) }
@@ -412,49 +411,59 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                                 animationSpec = tween(300),
                                 label = "tab-crossfade",
                             ) { tab ->
-                                tabStateHolder.SaveableStateProvider(tab.name) {
-                                    when (tab) {
-                                        AppTab.Home -> if (showingBrowser) {
-                                            io.github.hypercar.webcast.BrowserHome(browser)
-                                        } else if (showingYadea) {
-                                            io.github.hypercar.ui.screens.YadeaHomeScreen(startup, yadea)
-                                        } else CarHomeTab(
-                                            startup = startup,
-                                            onRefreshSetup = { permVersion++ },
-                                            onStart = onStart,
-                                            systemPrompt = systemPrompt,
-                                            onRequestDegradedPermission = {
-                                                permissionLauncher.launch(HyperCarRepo.degradedPermissionsToRequest())
-                                            },
-                                            permissions = permissions,
-                                            locationServiceOn = locationServiceOn,
-                                            onRequestPermission = { requestGroup(it) },
-                                            onRequestAllPermissions = {
-                                                val all = AppPermissions.missingForPermissionSetup(context, startup.source == "car_ui")
-                                                if (all.isNotEmpty()) permissionLauncher.launch(all)
-                                            },
-                                            onOpenOverlay = { AppPermissions.openOverlaySettings(context) },
-                                            onBatteryOptimization = {
-                                                AppPermissions.requestIgnoreBatteryOptimizations(context)
-                                            },
-                                            onAutostart = {
-                                                if (!AppPermissions.openAutostartSettings(context)) {
-                                                    AppPermissions.openAppDetails(context)
-                                                }
-                                            },
-                                            onOpenShizukuSettings = { tabIndex = AppTab.Settings.ordinal },
-                                        )
+                                when (tab) {
+                                    AppTab.Home -> if (showingBrowser) {
+                                        io.github.hypercar.webcast.BrowserHome(browser)
+                                    } else if (showingYadea) {
+                                        io.github.hypercar.ui.screens.YadeaHomeScreen(startup, yadea)
+                                    } else HomeScreen(
+                                        startup = startup,
+                                        onRefreshSetup = { permVersion++ },
+                                        snapshot = snapshot,
+                                        onStart = onStart,
+                                        onMakeDiscoverable = discoveryOffer?.takeIf { it.attempt == visibleConnectionAttempt }
+                                            ?.let { offer -> { offer.choose(systemPrompt) } },
+                                        onStop = { HyperCarRepo.disconnect(visibleConnectionAttempt) },
+                                        onToggleAutoConnect = { HyperCarRepo.setAutoConnect(context, it) },
+                                        onRequestDegradedPermission = {
+                                            permissionLauncher.launch(HyperCarRepo.degradedPermissionsToRequest())
+                                        },
+                                        permissions = permissions,
+                                        locationServiceOn = locationServiceOn,
+                                        onRequestPermission = { requestGroup(it) },
+                                        onRequestAllPermissions = {
+                                            val all = AppPermissions.missingForPermissionSetup(context, startup.source == "car_ui")
+                                            if (all.isNotEmpty()) permissionLauncher.launch(all)
+                                        },
+                                        onOpenOverlay = { AppPermissions.openOverlaySettings(context) },
+                                        onBatteryOptimization = {
+                                            AppPermissions.requestIgnoreBatteryOptimizations(context)
+                                        },
+                                        onAutostart = {
+                                            if (!AppPermissions.openAutostartSettings(context)) {
+                                                AppPermissions.openAppDetails(context)
+                                            }
+                                        },
+                                        onOpenShizukuSettings = { tabIndex = AppTab.Settings.ordinal },
+                                    )
 
-                                        AppTab.Settings -> SettingsScreen(
-                                            startup = startup,
-                                            onRefreshSetup = { permVersion++ },
-                                            linkConnected = projectionBusy,
-                                        )
+                                    AppTab.Settings -> SettingsScreen(
+                                        startup = startup,
+                                        onRefreshSetup = { permVersion++ },
+                                        linkConnected = projectionBusy,
+                                    )
 
-                                        AppTab.Diagnostics -> DiagnosticsTab()
+                                    AppTab.Diagnostics -> DiagnosticsScreen(
+                                        logs = snapshot.recentLogs,
+                                        lastLogId = snapshot.lastLogId,
+                                        recording = snapshot.logRecording,
+                                        lastExportPath = snapshot.lastExportPath,
+                                        onToggleRecording = { HyperCarRepo.setLogRecording(it) },
+                                        onClearLogs = { HyperCarRepo.clearLogs() },
+                                        onExport = { HyperCarRepo.exportLogs() },
+                                    )
 
-                                        AppTab.About -> AboutScreen()
-                                    }
+                                    AppTab.About -> AboutScreen()
                                 }
                             }
                         }
@@ -472,86 +481,6 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
             modifier = Modifier.align(Alignment.BottomCenter),
         )
     }
-}
-
-@Composable
-private fun CarHomeTab(
-    startup: io.github.hypercar.session.StartupReadiness,
-    onRefreshSetup: () -> Unit,
-    onStart: () -> Unit,
-    systemPrompt: SystemDiscoverabilityPrompt,
-    onRequestDegradedPermission: () -> Unit,
-    permissions: io.github.hypercar.perm.PermissionSummary,
-    locationServiceOn: Boolean,
-    onRequestPermission: (PermGroup) -> Unit,
-    onRequestAllPermissions: () -> Unit,
-    onOpenOverlay: () -> Unit,
-    onBatteryOptimization: () -> Unit,
-    onAutostart: () -> Unit,
-    onOpenShizukuSettings: () -> Unit,
-) {
-    val context = LocalContext.current
-    val session by HyperCarRepo.snapshots.collectAsStateWithLifecycle()
-    val connected = session.link as? LinkState.Connected
-    val profileId = connected?.fallbackProfileId
-    val nameProfile = remember(profileId, SettingsRevision.value) {
-        if (profileId == null) null else HeadUnitProfiles.selection().let {
-            (it.profile ?: it.lockedProfile)?.takeIf { profile -> profile.id == profileId }
-        }
-    }
-    val snapshot = if (connected != null && nameProfile != null) {
-        session.copy(link = connected.copy(carName = nameProfile.displayText(context).label))
-    } else session
-    val discoveryOffer by ReconnectDiscoverability.bmwInvitationOffer.collectAsStateWithLifecycle()
-    val visibleConnectionAttempt = snapshot.connectionAttemptId
-    HomeScreen(
-        startup = startup,
-        onRefreshSetup = onRefreshSetup,
-        snapshot = snapshot,
-        onStart = onStart,
-        onMakeDiscoverable = discoveryOffer?.takeIf { it.attempt == visibleConnectionAttempt }
-            ?.let { offer -> { offer.choose(systemPrompt) } },
-        onStop = { HyperCarRepo.disconnect(visibleConnectionAttempt) },
-        onToggleAutoConnect = { HyperCarRepo.setAutoConnect(context, it) },
-        onRequestDegradedPermission = onRequestDegradedPermission,
-        permissions = permissions,
-        locationServiceOn = locationServiceOn,
-        onRequestPermission = onRequestPermission,
-        onRequestAllPermissions = onRequestAllPermissions,
-        onOpenOverlay = onOpenOverlay,
-        onBatteryOptimization = onBatteryOptimization,
-        onAutostart = onAutostart,
-        onOpenShizukuSettings = onOpenShizukuSettings,
-    )
-}
-
-private data class DiagnosticsSnapshotSlice(
-    val recentLogs: List<String>,
-    val lastLogId: Long,
-    val logRecording: Boolean,
-    val lastExportPath: String?,
-)
-
-@Composable
-private fun DiagnosticsTab() {
-    val slice by remember {
-        HyperCarRepo.snapshots
-            .map { DiagnosticsSnapshotSlice(it.recentLogs, it.lastLogId, it.logRecording, it.lastExportPath) }
-            .distinctUntilChanged()
-    }.collectAsStateWithLifecycle(
-        initialValue = HyperCarRepo.snapshots.value.let {
-            DiagnosticsSnapshotSlice(it.recentLogs, it.lastLogId, it.logRecording, it.lastExportPath)
-        },
-    )
-    DiagnosticsScreen(
-        logs = slice.recentLogs,
-        lastLogId = slice.lastLogId,
-        recording = slice.logRecording,
-        lastExportPath = slice.lastExportPath,
-        onToggleRecording = { HyperCarRepo.setLogRecording(it) },
-        onClearLogs = { HyperCarRepo.clearLogs() },
-        onExport = { HyperCarRepo.exportLogs() },
-    )
 }
 
 /**
@@ -576,30 +505,10 @@ private fun StatusStrip(link: LinkState, modifier: Modifier = Modifier) {
             else -> stringResource(R.string.phone_standby)
         }
 
-    val dark = io.github.hypercar.ui.theme.LocalAppPalette.current.dark
-    val bgBase = DeepSpace
-    val stripBrush = remember(bgBase, dark) {
-        Brush.verticalGradient(
-            listOf(
-                bgBase.copy(alpha = if (dark) 0.58f else 0.72f),
-                bgBase.copy(alpha = if (dark) 0.12f else 0.18f),
-            ),
-        )
-    }
-    val hairline = if (dark) Color.White.copy(alpha = 0.09f) else Color(0x16182946)
-
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .background(stripBrush)
-            .drawBehind {
-                drawLine(
-                    color = hairline,
-                    start = Offset(0f, size.height - 0.5.dp.toPx()),
-                    end = Offset(size.width, size.height - 0.5.dp.toPx()),
-                    strokeWidth = 0.5.dp.toPx(),
-                )
-            }
+            .background(DeepSpace.copy(alpha = 0.24f))
             .windowInsetsPadding(WindowInsets.statusBars)
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
