@@ -237,6 +237,7 @@ object CarAudioCapture {
     }.getOrNull()
 
     private fun read(current: Pump, lane: Int, descriptor: ParcelFileDescriptor) {
+        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
         var samples = 0L
         var nonzeroSamples = 0L
         val diagnosticWindow = CapturePcmDiagnosticWindow(SystemClock.elapsedRealtime())

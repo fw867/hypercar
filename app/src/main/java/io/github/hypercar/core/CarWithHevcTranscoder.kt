@@ -283,6 +283,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
     }
     private fun startWorkers(width: Int, height: Int, viewport: TranscodeRect?, fill: Boolean) {
         decodeThread = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
             try {
                 val dec = checkNotNull(decoder)
                 val decoded = MediaCodec.BufferInfo()
@@ -332,6 +333,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
             }
         }, "CarWithDecode").apply { isDaemon = true }
         encodeThread = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
             try {
                 // Keep draining during close until the decoder releases the Surface producer.
                 var closingAt = 0L

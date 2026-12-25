@@ -57,6 +57,7 @@ internal class WechatCallAudio(
     private fun prepare() {
         if (!live() || !busy.compareAndSet(false, true)) return
         Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
             val cleanup = PlaybackCaptureCleanup()
             try {
                 val token = offer.currentToken()

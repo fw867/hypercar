@@ -675,6 +675,21 @@ pub(crate) fn plan_recovery(scheduled: Instant, now: Instant, rate: u32, queued:
     RecoveryPlan { recovered, skipped, discard, first_due: current_due - slot * (recovered / spf) as u32 }
 }
 
+/// Catch up missed mixer slots on a buffered TCP audio stream (`type=103`) without
+/// discarding queued music or advancing the RTP timestamp across recoverable jitter.
+pub(crate) fn plan_buffered_recovery(scheduled: Instant, now: Instant, rate: u32, queued: usize) -> RecoveryPlan {
+    let spf = crate::audio_out::SAMPLES_PER_PACKET;
+    let slot = period(rate);
+    let late = now.saturating_duration_since(scheduled);
+    let missed_slots = (late.as_nanos() / slot.as_nanos()).min(u64::MAX as u128 / spf as u128) as u64;
+    let current_due = current_pcm_due(scheduled, missed_slots * spf as u64, rate);
+    let available_extra_slots = (queued / spf).saturating_sub(1);
+    let recovered_slots = (missed_slots.min(MAX_RECOVERY_BLOCKS as u64) as usize).min(available_extra_slots);
+    let recovered = recovered_slots * spf;
+    let skipped = missed_slots * spf as u64 - recovered as u64;
+    RecoveryPlan { recovered, skipped, discard: 0, first_due: current_due - slot * recovered_slots as u32 }
+}
+
 pub(crate) fn interval(rate: u32) -> tokio::time::Interval {
     let mut tick = tokio::time::interval(period(rate));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1150,5 +1165,31 @@ mod tests {
         assert_eq!(missed_source_frames(now,now+Duration::from_millis(5),48000),0);
         assert_eq!(missed_source_frames(now,now+Duration::from_millis(100),48000),4576);
         assert_eq!(missed_source_frames(now,now+period(44100)*3,44100),1056);
+    }
+
+    #[test]
+    fn buffered_recovery_catches_up_queued_media_without_discarding_or_skipping() {
+        let rate = 48_000;
+        let spf = crate::audio_out::SAMPLES_PER_PACKET;
+        let slot = period(rate);
+        let now = Instant::now();
+
+        // 3 missed slots with plenty of queued media -> full catch-up, zero skip/discard.
+        let plan = plan_buffered_recovery(now - slot * 3 - Duration::from_millis(1), now, rate, spf * 10);
+        assert_eq!(plan.recovered, spf * 3);
+        assert_eq!(plan.skipped, 0);
+        assert_eq!(plan.discard, 0);
+
+        // Long stall (> MAX_RECOVERY_BLOCKS) -> bounded to MAX_RECOVERY_BLOCKS, never discards queued PCM.
+        let long = plan_buffered_recovery(now - slot * 12, now, rate, spf * 20);
+        assert_eq!(long.recovered, spf * MAX_RECOVERY_BLOCKS);
+        assert_eq!(long.skipped, (12 - MAX_RECOVERY_BLOCKS) as u64 * spf as u64);
+        assert_eq!(long.discard, 0);
+
+        // Empty or single-block queue (silence/paused) -> no extra catch-up, skips missed slots.
+        let empty = plan_buffered_recovery(now - slot * 2, now, rate, spf);
+        assert_eq!(empty.recovered, 0);
+        assert_eq!(empty.skipped, 2 * spf as u64);
+        assert_eq!(empty.discard, 0);
     }
 }

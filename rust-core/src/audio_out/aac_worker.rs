@@ -5,6 +5,8 @@ use tokio::sync::watch;
 
 // A 352-frame mixer block represents about 7–8 ms at the supported rates.
 pub(super) const QUEUED_BLOCKS: usize = 8;
+// Buffered TCP audio (type=103) tolerates deeper encoder buffering without real-time expiry.
+pub(super) const BUFFERED_QUEUED_BLOCKS: usize = 24;
 const CHANNELS: usize = crate::audio_out::CHANNELS;
 const AU_SAMPLES: usize = crate::aac::FRAMES * CHANNELS;
 const RECOVERY_GOOD_UNITS: u8 = 3;
@@ -359,6 +361,7 @@ pub(super) struct AacWorker {
     input_drop_generation: Arc<AtomicU64>,
     fade_epoch: Arc<AtomicU64>,
     fade_retry: watch::Sender<Option<FadeTag>>,
+    queue_capacity: usize,
 }
 
 impl AacWorker {
@@ -367,8 +370,9 @@ impl AacWorker {
         let mut encoder = Some(encoder);
         let mut previous = ownership.borrow().losses;
         #[cfg(target_os = "android")]
-        let mut prioritize = realtime;
-        Self::spawn_resettable(ownership, rate, move |generation, restart, pcm| {
+        let mut prioritize = true;
+        let capacity = if realtime { QUEUED_BLOCKS } else { BUFFERED_QUEUED_BLOCKS };
+        Self::spawn_resettable_with_capacity(ownership, rate, capacity, move |generation, restart, pcm| {
             // This closure runs only on the dedicated AAC thread, never on the shared runtime.
             #[cfg(target_os = "android")]
             if std::mem::take(&mut prioritize) {
@@ -379,7 +383,7 @@ impl AacWorker {
                 previous = generation;
             }
             if encoder.is_none() {
-                encoder = Some(if realtime { AacEncoder::realtime(rate)? } else { AacEncoder::at_rate(rate)? });
+                encoder = Some(AacEncoder::realtime(rate)?);
             }
             let result = encoder.as_mut().unwrap().encode(pcm);
             if result.is_err() { encoder.take(); }
@@ -395,13 +399,23 @@ impl AacWorker {
         Self::spawn_resettable(ownership, 48_000, move |generation, _, pcm| encode(generation, pcm))
     }
 
+    #[cfg(test)]
     fn spawn_resettable(
         ownership: watch::Receiver<Ownership>,
         rate: u32,
         encode: impl FnMut(u64, bool, &[i16]) -> io::Result<Vec<Vec<u8>>> + Send + 'static,
     ) -> io::Result<Self> {
-        let (input, jobs) = mpsc::sync_channel::<Input>(QUEUED_BLOCKS);
-        let (results, output) = mpsc::sync_channel(QUEUED_BLOCKS);
+        Self::spawn_resettable_with_capacity(ownership, rate, QUEUED_BLOCKS, encode)
+    }
+
+    fn spawn_resettable_with_capacity(
+        ownership: watch::Receiver<Ownership>,
+        rate: u32,
+        queue_capacity: usize,
+        encode: impl FnMut(u64, bool, &[i16]) -> io::Result<Vec<Vec<u8>>> + Send + 'static,
+    ) -> io::Result<Self> {
+        let (input, jobs) = mpsc::sync_channel::<Input>(queue_capacity);
+        let (results, output) = mpsc::sync_channel(queue_capacity);
         let worker_owner = ownership.clone();
         let input_drop_generation = Arc::new(AtomicU64::new(NO_INPUT_DROP));
         let input_drops = input_drop_generation.clone();
@@ -538,8 +552,10 @@ impl AacWorker {
                 }
             }
         })?;
-        Ok(Self { input, output, ownership, input_drop_generation, fade_epoch, fade_retry })
+        Ok(Self { input, output, ownership, input_drop_generation, fade_epoch, fade_retry, queue_capacity })
     }
+
+    pub fn queue_capacity(&self) -> usize { self.queue_capacity }
 
     pub fn take_input_drop(&self, grant: Option<u64>) -> bool {
         let generation = self.input_drop_generation.swap(NO_INPUT_DROP, Ordering::AcqRel);

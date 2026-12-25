@@ -7365,7 +7365,7 @@ async fn negotiate_buffered_audio(channel: &Arc<RtspChannel>, factory: &Arc<dyn 
     let uri = crate::rtsp_uri::audio_uri(&p.car_ip, p.airplay_port);
     let anchor_uri = if is_bmw_id9 { channel.absolute_session_uri().map(str::to_owned) } else { None };
     let codec = AudioCodec::BufferedAac;
-    let encoder = match crate::aac::AacEncoder::at_rate(codec.rate()) {
+    let encoder = match crate::aac::AacEncoder::realtime(codec.rate()) {
         Ok(encoder) => encoder,
         Err(error) => { emit_log(&format!("BUFFERED-AUDIO: type103 encoder unavailable: {error}")); return None; }
     };
@@ -7398,6 +7398,8 @@ async fn negotiate_buffered_audio(channel: &Arc<RtspChannel>, factory: &Arc<dyn 
         let data = tokio::time::timeout(Duration::from_secs(3), connect).await
             .map_err(|_| "TCP connect deadline")?.map_err(|e| e.to_string())?
             .ok_or("network-bound TCP connection failed")?;
+        let _ = data.set_nodelay(true);
+        let _ = crate::traffic_qos::configure_cs4(&data);
         let connect_ms = connect_started.elapsed().as_millis();
         let control = crate::buffered_control::BufferedControl::new(
             channel.clone(), uri, anchor_uri, codec.rate(), codec.spf() as u32, is_bmw_id9);

@@ -140,6 +140,7 @@ class ShellPlaybackAudio {
             session = current
             status = "capturing 48000Hz stereo PCM16; $volumeStatus"
             Thread({
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
                 try {
                     ParcelFileDescriptor.AutoCloseOutputStream(current.output).use { out ->
                         var activeRecord = record

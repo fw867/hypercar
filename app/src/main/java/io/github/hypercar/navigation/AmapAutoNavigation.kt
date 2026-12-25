@@ -84,7 +84,7 @@ internal object AmapAutoNavigation {
         val state = AmapAutoNavigationState()
         private var signalSeen = false
         private val uiSession = CarReceiverUi.state.value.session
-        private val appearance = AmapAutoAppearance(uiSession, ::current, ::sendLamp, ::queryMode)
+        private val appearance = AmapAutoAppearance(uiSession, ::current, ::sendLamp, ::queryMode, ::sendDayNightMode)
         var vehicleJob: Job? = null
             private set
 
@@ -103,6 +103,22 @@ internal object AmapAutoNavigation {
         }
 
         private fun sendLamp(lamp: Int) = sendAppearance(10017, lamp)
+
+        private fun sendDayNightMode(mode: Int): Boolean {
+            val command = Intent("AUTONAVI_STANDARD_BROADCAST_RECV")
+                .setPackage(MapProvider.AMAP_AUTO.packageName)
+                .putExtra("KEY_TYPE", 10048)
+                .putExtra("EXTRA_DAY_NIGHT_MODE", mode)
+            return try {
+                if (!current()) return false
+                app.sendBroadcast(command)
+                HyperCarRepo.log("AMAP-AUTO: TX 10048 mode=$mode display=${display.id}")
+                true
+            } catch (e: RuntimeException) {
+                HyperCarRepo.log("AMAP-AUTO: 昼夜模式 10048 失败 ${e.javaClass.simpleName}")
+                false
+            }
+        }
 
         private fun queryMode() {
             sendAppearance(13030)

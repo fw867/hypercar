@@ -143,6 +143,7 @@ internal class SplitPlaybackAudio {
     }
 
     private fun read(current: Session, lane: Int, record: AudioRecord, output: ParcelFileDescriptor, timed: Boolean) {
+        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
         try {
             ParcelFileDescriptor.AutoCloseOutputStream(output).use { stream ->
                 var activeRecord = record

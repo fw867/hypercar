@@ -354,6 +354,16 @@ mod platform {
 
     impl MediaCodec {
         fn open(sample_rate: u32, encode: bool, name: Option<&CStr>) -> Result<Self, String> {
+            Self::open_with_priority(sample_rate, encode, name, true)
+                .or_else(|_| Self::open_with_priority(sample_rate, encode, name, false))
+        }
+
+        fn open_with_priority(
+            sample_rate: u32,
+            encode: bool,
+            name: Option<&CStr>,
+            realtime: bool,
+        ) -> Result<Self, String> {
             let role = if encode { "encoder" } else { "decoder" };
             let asc = decoder_asc(sample_rate)?;
             unsafe {
@@ -376,6 +386,9 @@ mod platform {
                 format.set_i32(c"aac-profile", 39);
                 format.set_i32(c"pcm-encoding", 2); // Android AudioFormat.ENCODING_PCM_16BIT
                 format.set_i32(c"max-input-size", MAX_AU_BYTES as i32);
+                if realtime {
+                    format.set_i32(c"priority", 0);
+                }
                 if encode {
                     format.set_i32(c"bitrate", CALL_BITRATE);
                     format.set_i32(c"aac-sbr-mode", 0);

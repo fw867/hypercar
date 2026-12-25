@@ -1394,6 +1394,7 @@ internal class ShellCallAudio(
                 finally { close(active, reason) }
             }, "hypercar-call-state")
             val transport = Thread({
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
                 var reason = "uplink_closed"
                 try {
                     transfer(active, rate, manager, route) {
@@ -1513,6 +1514,7 @@ internal class ShellCallAudio(
         }
         Log.i("HyperCar", "CALL-AUDIO: shell uplink routed to telephony rate=$rate")
         Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
             var reason = "downlink_call_no_longer_eligible"
             try {
                 runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }

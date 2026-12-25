@@ -1057,6 +1057,8 @@ impl AudioOut {
 
     pub(crate) fn uses_realtime_aac_worker(&self) -> bool { self.pt == 102 && self.aac_worker.is_some() }
 
+    pub(crate) fn uses_buffered_aac_worker(&self) -> bool { self.pt == 103 && self.aac_worker.is_some() }
+
     pub(crate) fn enable_sent_pcm_levels(&mut self) {
         self.sent_pcm_levels = Some(Box::default());
     }
@@ -1321,7 +1323,7 @@ impl AudioOut {
         } else if self.is_aac() {
             if self.aac_needs_reset {
                 self.aac_needs_reset = false;
-                self.aac = Some(if self.pt == 102 { crate::aac::AacEncoder::realtime(self.sample_rate)? }
+                self.aac = Some(if matches!(self.pt, 102 | 103) { crate::aac::AacEncoder::realtime(self.sample_rate)? }
                     else { crate::aac::AacEncoder::at_rate(self.sample_rate)? });
             }
             let encoder = self.aac.as_mut().ok_or_else(|| std::io::Error::other("AAC encoder stopped"))?;
@@ -1500,7 +1502,8 @@ impl AudioOut {
             let marked = mix.as_ref().is_some_and(|mix| mix.media_splice_gains.contains(&0.0));
             self.rejected_aac_splice = (retry_rejected || marked).then_some(scope);
         }
-        for _ in 0..aac_worker::QUEUED_BLOCKS {
+        let drain_limit = self.aac_worker.as_ref().unwrap().queue_capacity();
+        for _ in 0..drain_limit {
             if matches!(&self.transport, AudioTransport::Buffered(link) if link.media_boundary_pending()) { break; }
             let Some(output) = self.aac_worker.as_ref().unwrap().try_output()? else { break; };
             if output.generation != generation { continue; }

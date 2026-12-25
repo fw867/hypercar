@@ -1693,6 +1693,10 @@ async fn audio_pump(
                     } else { 0 };
                     let plan = crate::audio_pacing::plan_recovery(scheduled.into_std(), now.into_std(), mix_rate, ready_media, recent);
                     (plan.recovered, plan.skipped, plan.discard, plan.first_due)
+                } else if missed > 0 &&
+                    out.as_ref().is_some_and(|audio| audio.uses_buffered_aac_worker() && audio.owns_audio()) {
+                    let plan = crate::audio_pacing::plan_buffered_recovery(scheduled.into_std(), now.into_std(), mix_rate, ready_media);
+                    (plan.recovered, plan.skipped, plan.discard, plan.first_due)
                 } else { (0, missed, missed.min(ready_media as u64) as usize, current_due) };
                 let recovery_deadline = (recovered != 0).then(|| first_due + crate::audio_pacing::RECOVERY_DEADLINE);
                 pacing.costs.wake.observe(crate::audio_pacing::StageSpan::from_end(
