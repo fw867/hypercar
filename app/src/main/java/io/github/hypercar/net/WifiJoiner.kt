@@ -12,6 +12,7 @@ import android.net.wifi.WifiNetworkSpecifier
 import android.os.SystemClock
 import io.github.hypercar.session.AsyncLogcat as Log
 import io.github.hypercar.shizuku.ShizukuTools
+import io.github.hypercar.ui.MainActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -67,6 +68,7 @@ class WifiJoiner(
     internal val hotspotIdentity: CarWifiRequestIdentity? get() = requestIdentity
     private val selectionOwner = android.os.Binder()
     private val selectionToken = AtomicReference<String?>(null)
+    private val approvalPromptState = WifiApprovalPromptState()
     private var hintRetryAllowed = false
 
     /** 串行化 bind/release（网络回调线程与调用方线程可能并发）。 */
@@ -136,6 +138,7 @@ class WifiJoiner(
         channelFallbackFailed = false
         lastRequestWaitStage = null
         hintRetryAllowed = false
+        approvalPromptState.beginJoin()
         // Password length alone cannot distinguish WEP from valid 10/13/26-character WPA2.
         if (isUnsupportedPassphrase(psk)) {
             lastFailureReason = "热点密码不足 8 位，无法按 WPA2 入网"
@@ -315,6 +318,7 @@ class WifiJoiner(
                 JoinResult.Failed
             }
         } finally {
+            if (approvalPromptState.finishJoin()) WifiApprovalPrompt.dismiss(context)
             retryTraces.forEach { it.close() }
         }
     }
@@ -480,12 +484,51 @@ class WifiJoiner(
         trace.start(specifier, isCurrent = {
             submitting.get() && (retryDecision?.observingFailure() ?: (waiting.get() && association.owner() === cb))
         }, recordFailure = { retryDecision?.record(it) })
+        // Without the shell selector the system must show its approval dialog.
+        // ColorOS suppresses that dialog for background requesters, so surface
+        // the app first (once per join); with Shizuku the shell selects silently
+        // and no prompt is shown.
+        val shellSelectionExpected = allowShellSelection && ShizukuTools.isReady &&
+            io.github.hypercar.spike.SpikeShell.isConnected()
+        var requestSubmitted = false
         try {
             // 系统确认框和关联/DHCP 共用这一个超时窗口，不是单独计时。
             // （该重载的 timeout 参数是 Int，需从 Long 转换）
             currentCoroutineContext().ensureActive()
             synchronized(bindLock) {
-                if (!maySubmitRequest() || !credentialsCurrent() || !hintCurrent() || !association.register(cb) ||
+                if (!maySubmitRequest() || !credentialsCurrent() || !hintCurrent() || !association.register(cb)) {
+                    waiting.set(false)
+                    if (!keepTrace) trace.close()
+                    if (lastFailureReason == null) lastFailureReason = "本轮热点请求已失效"
+                    return null
+                }
+            }
+            if (budget.deadlineMillis - SystemClock.uptimeMillis() <= 0) {
+                association.cancelPending(cb)
+                waiting.set(false)
+                if (!keepTrace) trace.close()
+                lastFailureReason = SpecifierJoinFailure.describe(timeoutMs, timeoutMs, false, isWifiEnabled())
+                return null
+            }
+            // Only surface after the local gates and callback registration have
+            // passed, and wait for MainActivity to resume before submitting:
+            // startActivity is asynchronous, so an immediate requestNetwork can
+            // still be treated as a background request. The final gate below
+            // re-checks everything that could have changed during the wait.
+            if (approvalPromptState.claim(
+                    shellSelectionExpected = shellSelectionExpected,
+                    mainActivityForeground = MainActivity.isResumed,
+                    colorOsLike = WifiApprovalPrompt.isColorOsLike(),
+                )) {
+                val foregroundWaitMs = minOf(
+                    1_500L,
+                    (budget.deadlineMillis - SystemClock.uptimeMillis() - 1_000L).coerceAtLeast(0),
+                )
+                trace.log("approval_prompt ${WifiApprovalPrompt.surfaceAndAwaitForeground(context, ssid, foregroundWaitMs)}")
+                currentCoroutineContext().ensureActive()
+            }
+            synchronized(bindLock) {
+                if (!maySubmitRequest() || !credentialsCurrent() || !hintCurrent() || association.owner() !== cb ||
                     !submitRequest {
                         trace.log("request_submit_start")
                         val remaining = budget.deadlineMillis - SystemClock.uptimeMillis()
@@ -495,6 +538,7 @@ class WifiJoiner(
                         connectivityManager.requestNetwork(request, cb, androidWait.toInt())
                         lastFailureReason = null
                         trace.submitted()
+                        requestSubmitted = true
                         if (budget.repeatedFullScan) trace.log("full_scan_retry=1 reason=ap_not_found remaining_ms=$androidWait")
                     }) {
                     association.cancelPending(cb)
@@ -517,6 +561,10 @@ class WifiJoiner(
             lastFailureReason = "requestNetwork 抛异常：${t.javaClass.simpleName}: ${t.message}"
             Log.i(TAG, "specifier requestNetwork 失败：${t.message}")
             return null
+        } finally {
+            // A submitted request keeps its notification until the wait below
+            // ends; every gated-out / cancelled / failed path withdraws it now.
+            if (!requestSubmitted && approvalPromptState.finishAttempt()) WifiApprovalPrompt.dismiss(context)
         }
         fun checkCredentials(): Boolean {
             if (!credentialsCurrent()) throw CredentialsSuperseded()
@@ -540,6 +588,21 @@ class WifiJoiner(
                 if (!selected.startsWith("OK") || association.owner() !== cb || selectionToken.get() != token) {
                     selectionToken.compareAndSet(token, null)
                     io.github.hypercar.spike.SpikeShell.stopWifiSelection(token)
+                    // The shell selector was expected but unavailable, so this
+                    // already-submitted request now needs the system dialog:
+                    // surface the app once as the fallback.
+                    if (!selected.startsWith("OK") && association.owner() === cb && approvalPromptState.claimFallback(
+                            shellSelectionFailed = true,
+                            mainActivityForeground = MainActivity.isResumed,
+                            colorOsLike = WifiApprovalPrompt.isColorOsLike(),
+                        )) {
+                        val foregroundWaitMs = minOf(
+                            1_000L,
+                            (budget.deadlineMillis - SystemClock.uptimeMillis() - 1_000L).coerceAtLeast(0),
+                        )
+                        trace.log("approval_prompt_fallback ${WifiApprovalPrompt.surfaceAndAwaitForeground(context, ssid, foregroundWaitMs)}")
+                        currentCoroutineContext().ensureActive()
+                    }
                 } else shellArmed = true
             } else trace.log("selection=system shizuku_ready=$shizukuReady shell_connected=$shellConnected " +
                 "ssid_only_fallback=${!allowShellSelection} approval_ui=unobservable")
@@ -707,6 +770,9 @@ class WifiJoiner(
             return null
         } finally {
             waiting.set(false)
+            // Withdraw the notification, but keep the once-per-join bit until
+            // joinCarHotspotSilently finishes so retries stay quiet.
+            if (approvalPromptState.finishAttempt()) WifiApprovalPrompt.dismiss(context)
             stopSelection(trace.id)
             if (!keepTrace) trace.close()
             hintRetryAllowed = !hintSuperseded && CarWifiJoinPolicy.canRetryHint(trace.failureStage,

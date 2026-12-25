@@ -124,6 +124,21 @@ import io.github.hypercar.ui.theme.TextSecondary
 class MainActivity : ComponentActivity() {
     internal companion object {
         const val ACTION_SHOW_PROJECTION = "io.github.hypercar.SHOW_PROJECTION"
+
+        private val resumedCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+        /** True while a MainActivity instance is resumed (foreground). */
+        val isResumed: Boolean get() = resumedCount.get() > 0
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumedCount.incrementAndGet()
+    }
+
+    override fun onPause() {
+        resumedCount.updateAndGet { (it - 1).coerceAtLeast(0) }
+        super.onPause()
     }
 
     private val projectionHomeRequest = mutableIntStateOf(0)
