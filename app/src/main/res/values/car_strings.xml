@@ -109,6 +109,7 @@
     <string name="car_music_follow">Follow player</string>
     <string name="car_music_project_hint">Choose a fixed app or follow the current player. If unavailable, the music info card is shown.</string>
     <string name="car_google_maps">Google Maps</string>
+    <string name="car_yandex_navi">Yandex Navigator</string>
     <string name="car_answer">Answer</string>
     <string name="car_end_call">End call</string>
     <string name="car_call_incoming">Incoming call</string>

@@ -4,6 +4,9 @@ import io.github.hypercar.shizuku.ExecResult
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.shizuku.shellQuote
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.TimeSource
 
 private val shellExec: suspend (String) -> ExecResult = { ShizukuTools.exec(it, 2_000) }
 
@@ -159,21 +162,43 @@ internal object MediaTaskWindow {
         return false
     }
 
+    private const val EXPANDED_START_MS = 5_500L
+
     suspend fun resizeExpandedApp(
         displayId: Int, packageName: String, width: Int, height: Int, stillOpen: () -> Boolean,
-        exec: suspend (String) -> ExecResult = { ShizukuTools.exec(it, 2_000, stillOpen) },
+        exec: (suspend (String) -> ExecResult)? = null,
     ): ProjectionRegion? {
         if (displayId <= 0 || height <= 0 || width <= height || !stillOpen()) return null
+        // Task creation, window layout and input stabilization share a single cold-start budget.
+        val start = TimeSource.Monotonic.markNow()
+        return withTimeoutOrNull(EXPANDED_START_MS) {
+            fun remaining() = EXPANDED_START_MS - start.elapsedNow().inWholeMilliseconds
+            fun current() = isActive && remaining() > 0 && stillOpen()
+            awaitExpandedApp(displayId, packageName, width, height, ::current) { command ->
+                exec?.invoke(command) ?: ShizukuTools.exec(command, remaining().coerceIn(1L, 2_000L), ::current)
+            }
+        }
+    }
+
+    private suspend fun awaitExpandedApp(
+        displayId: Int, packageName: String, width: Int, height: Int, stillOpen: () -> Boolean,
+        exec: suspend (String) -> ExecResult,
+    ): ProjectionRegion? {
         val bounds = "[0,0][$width,$height]"
-        val task = exec("am stack list").takeIf { it.ok }?.let { visibleTask(it.out, displayId, packageName) }
-            ?: return null
-        if (!stillOpen()) return null
-        if (task.bounds != bounds && !exec("am task resize ${task.id} 0 0 $width $height").ok) return null
+        while (stillOpen()) {
+            val stacks = exec("am stack list").takeIf { it.ok } ?: return null
+            if (!stillOpen()) return null
+            val task = visibleTask(stacks.out, displayId, packageName)
+            if (task != null) {
+                if (task.bounds != bounds && !exec("am task resize ${task.id} 0 0 $width $height").ok) return null
+                break
+            }
+            delay(220)
+        }
         var lastRegion: Pair<String, ProjectionRegion>? = null
         var lastUnfilledToken: String? = null
         var resizeRetries = 0
-        repeat(8) { attempt ->
-            if (!stillOpen()) return null
+        while (stillOpen()) {
             val windows = exec("dumpsys window ${shellQuote(packageName)}").takeIf { it.ok }?.out
             if (!stillOpen()) return null
             val appWindow = windows?.let { visibleAppWindow(it, displayId, packageName) }
@@ -181,7 +206,7 @@ internal object MediaTaskWindow {
             val unfilled = appWindow?.takeIf { token == null }
             val previousUnfilledToken = lastUnfilledToken
             lastUnfilledToken = unfilled?.token
-            if (unfilled != null && unfilled.token == previousUnfilledToken && resizeRetries < 2 && attempt < 7) {
+            if (unfilled != null && unfilled.token == previousUnfilledToken && resizeRetries < 2) {
                 // OEM window management can reapply portrait bounds after a warm launch or the first resize.
                 val liveTask = exec("am stack list").takeIf { it.ok }?.let { visibleTask(it.out, displayId, packageName) }
                 if (!stillOpen()) return null
@@ -201,7 +226,7 @@ internal object MediaTaskWindow {
             val observed = if (token != null && region != null) token to region else null
             if (observed != null && observed == lastRegion) return observed.second
             lastRegion = observed
-            if (attempt < 7) delay(220)
+            delay(220)
         }
         return null
     }

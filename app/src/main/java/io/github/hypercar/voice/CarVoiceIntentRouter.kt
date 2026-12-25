@@ -10,6 +10,7 @@ import androidx.core.content.ContextCompat
 import io.github.hypercar.carui.CarCallAction
 import io.github.hypercar.carui.CarCallPopup
 import io.github.hypercar.carui.MapController
+import io.github.hypercar.carui.MapController.VoiceMapResult
 import io.github.hypercar.carui.MusicBridge
 
 sealed interface CarVoiceIntent {
@@ -35,7 +36,14 @@ sealed interface CarVoiceIntent {
 data class VoiceActionResult(
     val handled: Boolean,
     val spokenReply: String,
-)
+) {
+    // A model cannot know whether the selected provider navigated or only opened search.
+    internal fun replyFor(intent: CarVoiceIntent, suggestion: String?): String = when (intent) {
+        is CarVoiceIntent.Navigate, CarVoiceIntent.NavigateHome, CarVoiceIntent.NavigateWork,
+        CarVoiceIntent.StopNavigation -> spokenReply
+        else -> suggestion?.takeIf { it.isNotBlank() } ?: spokenReply
+    }
+}
 
 /**
  * Pure local automotive intent parser for the self-rendered CarUI voice assistant.
@@ -165,26 +173,22 @@ object CarVoiceIntentRouter {
 }
 
 object CarVoiceActionExecutor {
+    internal fun mapReply(result: VoiceMapResult, navigationReply: String = "") = when (result) {
+        VoiceMapResult.NAVIGATION -> VoiceActionResult(true, navigationReply)
+        VoiceMapResult.SEARCH -> VoiceActionResult(true, "已发送搜索请求，请在地图中确认结果。如未显示，请手动搜索")
+        VoiceMapResult.SEARCH_LIMIT -> VoiceActionResult(false, "暂时无法继续调用 Yandex 搜索，请在地图中手动搜索")
+        VoiceMapResult.UNSUPPORTED_FAVORITE -> VoiceActionResult(false, "当前地图不支持直接导航到家或公司，请说出具体地址")
+        VoiceMapResult.EXITED_MAP -> VoiceActionResult(true, "已退出地图界面")
+        VoiceMapResult.ALREADY_HOME -> VoiceActionResult(false, "当前不在全屏地图，请在地图中结束导航")
+        VoiceMapResult.STOP_SENT -> VoiceActionResult(true, "已发送停止导航请求")
+        VoiceMapResult.FAILED -> VoiceActionResult(false, "无法执行地图操作")
+    }
+
     suspend fun execute(context: Context, intent: CarVoiceIntent, isCurrent: () -> Boolean): VoiceActionResult = when (intent) {
-        is CarVoiceIntent.Navigate -> {
-            val ok = MapController.navigateFromVoice(context, destination = intent.destination)
-            if (ok) VoiceActionResult(true, "正在导航去${intent.destination}")
-            else VoiceActionResult(false, "未找到可用的地图应用")
-        }
-        CarVoiceIntent.NavigateHome -> {
-            val ok = MapController.navigateFromVoice(context, homeOrWork = "home")
-            if (ok) VoiceActionResult(true, "正在为您导航回家")
-            else VoiceActionResult(false, "未找到可用的地图应用")
-        }
-        CarVoiceIntent.NavigateWork -> {
-            val ok = MapController.navigateFromVoice(context, homeOrWork = "work")
-            if (ok) VoiceActionResult(true, "正在为您导航去公司")
-            else VoiceActionResult(false, "未找到可用的地图应用")
-        }
-        CarVoiceIntent.StopNavigation -> {
-            MapController.navigateFromVoice(context, stop = true)
-            VoiceActionResult(true, "已退出导航")
-        }
+        is CarVoiceIntent.Navigate -> mapReply(MapController.navigateFromVoice(context, isCurrent, destination = intent.destination), "正在导航去${intent.destination}")
+        CarVoiceIntent.NavigateHome -> mapReply(MapController.navigateFromVoice(context, isCurrent, homeOrWork = "home"), "正在为您导航回家")
+        CarVoiceIntent.NavigateWork -> mapReply(MapController.navigateFromVoice(context, isCurrent, homeOrWork = "work"), "正在为您导航去公司")
+        CarVoiceIntent.StopNavigation -> mapReply(MapController.navigateFromVoice(context, isCurrent, stop = true))
         CarVoiceIntent.MusicPlay -> {
             MusicBridge.play()
             VoiceActionResult(true, "已继续播放音乐")

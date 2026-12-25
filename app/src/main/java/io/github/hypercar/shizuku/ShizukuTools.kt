@@ -4,16 +4,27 @@ import android.content.Context
 import android.content.Intent
 import android.os.IBinder
 import rikka.shizuku.Shizuku
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import android.os.Looper
 import io.github.hypercar.session.AsyncLogcat as Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.RejectedExecutionException
 import moe.shizuku.server.IShizukuService
-import java.io.FileInputStream
+import android.os.ParcelFileDescriptor
+import java.io.InputStream
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /** Shizuku 在本机的四种状态（UI 据此给不同的下一步动作）。 */
@@ -80,6 +91,7 @@ object ShizukuTools {
         { IShizukuService.Stub.asInterface(it as IBinder).checkSelfPermission() },
     )
     val status = authorization.state
+    internal val grantFlow = authorization.grantFlow
     val isReady get() = authorization.grantedBroker != null
     internal val currentGrant get() = authorization.currentGrant
 
@@ -176,14 +188,26 @@ object ShizukuTools {
     /**
      * 以 shell 身份执行单行命令（调用方自行拼好；参数一律用 [shellQuote] 转义）。
      *
-     * 阻塞实现跑在 [Dispatchers.IO]；**必须在后台上下文调用**——在主线程上下文调用会
+     * 阻塞实现跑在有界线程池；**必须在后台上下文调用**——在主线程上下文调用会
      * 记日志并抛 [IllegalStateException]（见类注释的 ANR 教训）。
      *
-     * @param timeoutMs 等待进程退出的上限；超时后 destroy 并返回已收集的输出。
+     * @param timeoutMs 包含排队、Binder 和管道的调用预算。超时后由原工作线程负责清理。
      */
     suspend fun exec(command: String, timeoutMs: Long = 8_000, canStart: (() -> Boolean)? = null): ExecResult {
         assertNotMainThread(command)
-        return withContext(Dispatchers.IO) { doExec(command, timeoutMs, canStart) }
+        return ShellDeadline.run(timeoutMs) { remaining, active ->
+            doExec(command, timeoutMs, { active() && canStart?.invoke() != false && active() }, remaining)
+        }
+    }
+
+    /** A timed-out caller must not race a still-running settings put/delete with another write. */
+    internal suspend fun mutateSetting(command: String, current: () -> Boolean): ShellMutation {
+        assertNotMainThread(command)
+        return ShellDeadline.mutate(2_000) { admit ->
+            // Bound the child independently. Do not destroy the shell at the caller's deadline
+            // while its settings child could still be running.
+            doExec("exec timeout 4 $command", 6_000, { current() && admit() })
+        }
     }
 
     /** Only read-only Wi-Fi queries may continue on the worker after a join is cancelled. */
@@ -210,48 +234,130 @@ object ShizukuTools {
         return doExec(command, 2_000)
     }
 
-    private fun doExec(command: String, timeoutMs: Long, canStart: (() -> Boolean)? = null): ExecResult {
+    private fun doExec(command: String, timeoutMs: Long, canStart: (() -> Boolean)? = null,
+                       remaining: () -> Long = { timeoutMs }): ExecResult {
         val binder = rikka.shizuku.Shizuku.getBinder()
             ?: return ExecResult(-1, "", "Shizuku 未连接")
         return try {
             val service = IShizukuService.Stub.asInterface(binder)
             if (canStart?.invoke() == false) return ExecResult(-1, "", "启动请求已失效")
             val process = service.newProcess(arrayOf("sh", "-c", command), null, null)
-            // stderr 独立线程排空：否则 stderr 填满管道会让进程阻塞在写端、stdout 永远读不完
-            val errRef = AtomicReference<ByteArray?>(null)
-            val errThread = Thread {
-                try {
-                    process.errorStream.use { pfd ->
-                        errRef.set(FileInputStream(pfd.fileDescriptor).readBytes())
-                    }
-                } catch (_: Throwable) {
-                }
-            }.apply {
-                isDaemon = true
-                start()
-            }
-            val out = try {
-                process.inputStream.use { pfd ->
-                    FileInputStream(pfd.fileDescriptor).readBytes().decodeToString().trim()
-                }
-            } catch (_: Throwable) {
-                ""
-            }
-            val finished = try {
-                process.waitForTimeout(timeoutMs, TimeUnit.MILLISECONDS.toString())
-            } catch (_: Throwable) {
-                false
-            }
-            if (!finished) runCatching { process.destroy() }
-            runCatching { errThread.join(1_000) }
-            val code = try {
-                process.exitValue()
-            } catch (_: Throwable) {
-                -1
-            }
-            ExecResult(code, out, errRef.get()?.decodeToString()?.trim() ?: "")
+            collectShellOutput(remaining().coerceAtLeast(0),
+                stdout = { ParcelFileDescriptor.AutoCloseInputStream(process.inputStream) },
+                stderr = { ParcelFileDescriptor.AutoCloseInputStream(process.errorStream) },
+                waitExit = { ms ->
+                    if (process.waitForTimeout(ms, TimeUnit.MILLISECONDS.toString())) process.exitValue() else null
+                },
+                destroy = { process.destroy() },
+            )
         } catch (t: Throwable) {
             ExecResult(-1, "", "命令执行失败：${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+}
+
+internal sealed interface ShellMutation {
+    object NotStarted : ShellMutation
+    object Succeeded : ShellMutation
+    class Uncertain(val finished: Deferred<Unit>) : ShellMutation
+}
+
+// Binder transactions cannot reliably be interrupted. Never wait for a stuck transaction or
+// its cleanup in the caller's coroutine, nor allow a backlog to create unbounded workers.
+internal object ShellDeadline {
+    private val workers = ThreadPoolExecutor(8, 8, 30, TimeUnit.SECONDS, ArrayBlockingQueue(32),
+        java.util.concurrent.ThreadFactory { task -> Thread(task, "HyperCar-shell").apply { isDaemon = true } }
+    ).apply { allowCoreThreadTimeOut(true) }
+
+    suspend fun mutate(timeoutMs: Long, block: (() -> Boolean) -> ExecResult): ShellMutation {
+        // Admission and timeout compete for one ticket immediately before newProcess.
+        val available = AtomicBoolean(true)
+        val finished = CompletableDeferred<Unit>()
+        val result = run(timeoutMs) { _, active ->
+            try {
+                block { active() && available.compareAndSet(true, false) }
+            } finally {
+                finished.complete(Unit)
+            }
+        }
+        return when {
+            available.compareAndSet(true, false) -> ShellMutation.NotStarted
+            result.ok && result.err.isBlank() -> ShellMutation.Succeeded
+            else -> ShellMutation.Uncertain(finished)
+        }
+    }
+
+    suspend fun run(timeoutMs: Long, block: (() -> Long, () -> Boolean) -> ExecResult): ExecResult {
+        val started = System.nanoTime()
+        fun left() = timeoutMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+        val timeout = ExecResult(-1, "", "命令超时")
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine<ExecResult> { reply ->
+                fun active() = reply.isActive && left() > 0
+                val task = Runnable {
+                    if (!active()) return@Runnable
+                    val result = try { block(::left, ::active) } catch (e: Exception) {
+                        ExecResult(-1, "", "命令执行失败：${e.message}")
+                    }
+                    reply.resume(if (active()) result else timeout)
+                }
+                try {
+                    workers.execute(task)
+                    reply.invokeOnCancellation { workers.remove(task) }
+                } catch (_: RejectedExecutionException) {
+                    reply.resume(ExecResult(-1, "", "命令队列已满"))
+                }
+            }
+        } ?: timeout
+    }
+}
+
+// A child can fill either pipe before exiting, or inherit a pipe and keep it open after sh exits.
+internal fun collectShellOutput(
+    timeoutMs: Long, stdout: () -> InputStream, stderr: () -> InputStream,
+    waitExit: (Long) -> Int?, destroy: () -> Unit,
+): ExecResult {
+    val start = System.nanoTime()
+    fun left() = timeoutMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+    class Drain(open: () -> InputStream) {
+        val bytes = ByteArrayOutputStream()
+        val stream = AtomicReference<InputStream?>()
+        val failure = AtomicReference<Exception?>()
+        val thread = kotlin.concurrent.thread(isDaemon = true, name = "HyperCar-shell-pipe") {
+            try {
+                open().use {
+                    stream.set(it)
+                    if (!Thread.currentThread().isInterrupted) it.copyTo(bytes)
+                }
+            } catch (e: Exception) { failure.set(e) }
+        }
+        fun await(): Boolean {
+            val ms = left()
+            if (ms > 0) thread.join(ms) // join(0) would wait forever.
+            return !thread.isAlive && failure.get() == null
+        }
+        fun close() {
+            thread.interrupt()
+            runCatching { stream.get()?.close() }
+        }
+        fun text() = bytes.toByteArray().decodeToString().trim()
+    }
+    val out = Drain(stdout)
+    val err = Drain(stderr)
+    var complete = false
+    try {
+        val code = left().takeIf { it > 0 }?.let(waitExit)
+        complete = code != null && out.await() && err.await()
+        if (!complete) {
+            val reason = (out.failure.get() ?: err.failure.get())?.let { "管道读取失败：${it.message}" } ?: "命令超时"
+            return ExecResult(-1, out.text(), "$reason ${err.text()}".trim())
+        }
+        return ExecResult(requireNotNull(code), out.text(), err.text())
+    } finally {
+        if (!complete) {
+            runCatching { destroy() }
+            out.close()
+            err.close()
         }
     }
 }

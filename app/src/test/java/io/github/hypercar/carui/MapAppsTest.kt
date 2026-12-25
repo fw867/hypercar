@@ -45,6 +45,7 @@ class MapAppsTest {
     @Test fun persistedSelectionSurvivesKnownIdsAndHandlesUnknownValues() {
         assertEquals(MapProvider.BAIDU, MapApps.fromId("baidu"))
         assertEquals(MapProvider.GOOGLE, MapApps.fromId("google"))
+        assertEquals(MapProvider.YANDEX, MapApps.fromId("yandex"))
         assertEquals(MapProvider.AMAP, MapApps.fromId(null))
         assertEquals(MapProvider.AMAP, MapApps.fromId("removed-provider"))
     }
@@ -56,6 +57,29 @@ class MapAppsTest {
         assertEquals("am start --activity-single-top -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " +
             "-p com.google.android.apps.maps --display 42", card)
         assertEquals(card, MapProvider.GOOGLE.carLaunchCommand(42, MapPresentation.FULLSCREEN, false))
+    }
+
+    @Test fun yandexNavigatorUsesItsExplicitLauncherComponentOnTheMapDisplay() {
+        assertEquals(MapProvider.YANDEX, MapApps.resolve(MapProvider.AMAP, listOf(MapProvider.YANDEX)))
+        assertFalse(MapProvider.YANDEX.usesCarInterface)
+        assertFalse(MapProvider.YANDEX.supportsAmapOutputs)
+        assertFalse(MapProvider.YANDEX.instrumentSource(false))
+        assertEquals(240, MapProvider.YANDEX.projectionDensityDpi(240, 480))
+        val card = MapProvider.YANDEX.carLaunchCommand(42, MapPresentation.CARD, true)
+        assertEquals("am start --activity-single-top -n ru.yandex.yandexnavi/ru.yandex.yandexnavi.core.NavigatorActivity " +
+            "--display 42", card)
+        assertEquals(card, MapProvider.YANDEX.carLaunchCommand(42, MapPresentation.FULLSCREEN, false))
+        for (layout in MapPresentation.entries) {
+            assertEquals(card, MapProvider.YANDEX.resumeCommand(42, layout, native = false))
+        }
+    }
+
+    @Test fun yandexDoesNotDisplaceAnExistingFallbackOrOverridePhoneRecovery() {
+        val installed = MapProvider.entries.filter { it == MapProvider.YANDEX || it == MapProvider.AMAP_AUTO }
+        assertEquals(MapProvider.AMAP_AUTO, MapApps.resolve(MapProvider.GOOGLE, installed))
+        assertEquals(MapProvider.YANDEX, MapApps.resolve(MapProvider.YANDEX, installed))
+        assertTrue(MapProvider.BAIDU.resumeCommand(7, MapPresentation.CARD, false).contains("android.intent.category.LAUNCHER"))
+        assertTrue(MapProvider.BAIDU.resumeCommand(7, MapPresentation.CARD, true).contains("HiCarWelcomeScreen"))
     }
 
     @Test fun baiduUsesInstalledCarInterfaceOnTheSameDisplay() {

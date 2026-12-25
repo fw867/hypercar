@@ -2,16 +2,29 @@ package io.github.hypercar.navigation
 
 import io.github.hypercar.carui.CarThemeMode
 import io.github.hypercar.carui.ReceiverUiStore
+import io.github.hypercar.shizuku.ShellMutation
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class AmapUcarAppearanceTest {
     private val ui = ReceiverUiStore()
     private val writes = mutableListOf<String>()
     private var deletes = 0
     private var current = true
     private var original: String? = "0"
+    private var key = Any()
+    private var readFailed = false
     private val state = AmapUcarAppearanceState()
 
     private fun sync(
@@ -26,23 +39,60 @@ class AmapUcarAppearanceTest {
             themeMode = theme,
             systemNight = systemNight,
             current = { current },
-            readCurrent = { original },
+            bindingKey = key,
+            readCurrent = { if (readFailed) Result.failure(IllegalStateException()) else Result.success(original) },
             writeValue = { v ->
                 if (writeOk) {
                     writes.add(v)
-                    true
+                    original = v
+                    ShellMutation.Succeeded
                 } else {
-                    false
+                    ShellMutation.NotStarted
                 }
             },
         )
     }
 
     private fun restore() = runBlocking {
-        state.restore(
-            writeValue = { v -> writes.add(v); true },
-            deleteValue = { deletes++; true },
-        )
+        state.restore({ current }, { Result.success(original) }) { v ->
+            if (v == null) deletes++ else writes.add(v)
+            original = v
+            ShellMutation.Succeeded
+        }
+    }
+
+    @Test fun failedOrMalformedReadNeverAuthorizesOverwriteOrDelete() {
+        readFailed = true
+        assertFalse(sync(CarThemeMode.DARK))
+        readFailed = false
+        original = "unknown"
+        assertFalse(sync(CarThemeMode.DARK))
+        assertFalse(restore())
+        assertEquals(0, deletes)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun rebindChecksLiveValueBeforeSameTargetShortcut() {
+        original = "2"
+        assertTrue(sync(CarThemeMode.DARK))
+        key = Any()
+        readFailed = true
+        assertFalse(sync(CarThemeMode.DARK))
+        readFailed = false
+        original = "0"
+        assertTrue(sync(CarThemeMode.DARK))
+        assertTrue(restore())
+        assertEquals(listOf("1", "1", "0"), writes)
+    }
+
+    @Test fun rebindRetainsOriginalWhenLastWriteStillOwned() {
+        original = "2"
+        assertTrue(sync(CarThemeMode.DARK))
+        key = Any()
+        original = "1"
+        assertFalse(sync(CarThemeMode.DARK))
+        assertTrue(restore())
+        assertEquals(listOf("1", "2"), writes)
     }
 
     @Test fun syncsNightAndDayWithUcarPolarityAndRestoresOriginalOnStop() {
@@ -73,6 +123,14 @@ class AmapUcarAppearanceTest {
         assertFalse(restore())
         assertTrue(writes.isEmpty())
         assertEquals(0, deletes)
+    }
+
+    @Test fun firstRealOverwriteBacksUpChangesSinceNoOp() {
+        assertFalse(sync(CarThemeMode.LIGHT))
+        original = "2"
+        assertTrue(sync(CarThemeMode.DARK))
+        assertTrue(restore())
+        assertEquals(listOf("1", "2"), writes)
     }
 
     @Test fun skipsRestoreWriteWhenLastAppliedAlreadyEqualsOriginal() {
@@ -136,7 +194,7 @@ class AmapUcarAppearanceTest {
         assertEquals(listOf("1"), writes)
         // First restore fails (e.g. Shizuku disconnected): original "0" must be preserved.
         val firstAttempt = runBlocking {
-            state.restore(writeValue = { false }, deleteValue = { false })
+            state.restore({ true }, { Result.success(original) }) { ShellMutation.NotStarted }
         }
         assertFalse(firstAttempt)
         // Subsequent restore succeeds and restores original "0", then clears state.
@@ -150,11 +208,199 @@ class AmapUcarAppearanceTest {
         ui.setLegacyNight(true)
         assertTrue(sync())
         val firstAttempt = runBlocking {
-            state.restore(writeValue = { false }, deleteValue = { false })
+            state.restore({ true }, { Result.success(original) }) { ShellMutation.NotStarted }
         }
         assertFalse(firstAttempt)
         assertTrue(restore())
         assertEquals(1, deletes)
         assertFalse(restore())
+    }
+
+    private val grants = MutableStateFlow<Any?>(null)
+    private val restoredDisplays = mutableListOf<Int>()
+    private var live: Result<String?> = Result.success("1")
+    private fun CoroutineScope.retry(execute: suspend (String?, () -> Boolean) -> Boolean) =
+        AmapUcarRestore(CoroutineScope(coroutineContext + Dispatchers.Unconfined), Mutex(), state,
+            grants, { grants.value }, { v, valid ->
+                if (execute(v, valid)) ShellMutation.Succeeded else ShellMutation.NotStarted
+            }, { live }) { restoredDisplays.add(it) }
+
+    private suspend fun uncertainWrite(theme: CarThemeMode, finished: CompletableDeferred<Unit>) {
+        assertFalse(state.sync(ui.state.value.session, ui.state.value, theme, current = { true },
+            bindingKey = key, readCurrent = { Result.success(original) },
+            writeValue = { ShellMutation.Uncertain(finished) }))
+        assertTrue(state.pendingRestore)
+    }
+
+    @Test fun lateWriteMustFinishBeforeStopCanReadOrRestore() = runTest {
+        original = "2"
+        val finished = CompletableDeferred<Unit>()
+        uncertainWrite(CarThemeMode.DARK, finished)
+        var reads = 0
+        launch {
+            assertTrue(state.restore({ true }, { reads++; Result.success(original) }) {
+                assertEquals("2", it)
+                ShellMutation.Succeeded
+            })
+        }
+        runCurrent()
+        assertEquals(0, reads)
+        original = "1"
+        finished.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(1, reads)
+        assertFalse(state.pendingRestore)
+    }
+
+    @Test fun uncertainSecondWritePreservesOriginalForBothPossibleOutcomes() {
+        for (after in listOf("1", "0")) {
+            original = "2"
+            assertTrue(sync(CarThemeMode.DARK))
+            runBlocking { uncertainWrite(CarThemeMode.LIGHT, CompletableDeferred(Unit)) }
+            original = after
+            assertTrue(restore())
+            assertEquals("2", original)
+        }
+    }
+
+    @Test fun externalChangeAfterUncertainWriteIsNotRestored() {
+        runBlocking { uncertainWrite(CarThemeMode.DARK, CompletableDeferred(Unit)) }
+        original = "2"
+        assertFalse(restore())
+        assertFalse(state.pendingRestore)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun rebindWaitsForTimedOutDeleteAndBacksUpUnsetValue() = runTest {
+        original = null
+        assertTrue(sync(CarThemeMode.DARK))
+        val finished = CompletableDeferred<Unit>()
+        assertFalse(state.restore({ true }, { Result.success(original) }) {
+            assertNull(it)
+            ShellMutation.Uncertain(finished)
+        })
+        launch {
+            assertTrue(state.sync(ui.state.value.session, ui.state.value, CarThemeMode.LIGHT, current = { true },
+                bindingKey = Any(), readCurrent = { assertTrue(finished.isCompleted); Result.success(original) },
+                writeValue = { original = it; ShellMutation.Succeeded }))
+        }
+        runCurrent()
+        original = null
+        finished.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(restore())
+        assertEquals(1, deletes)
+    }
+
+    @Test fun retryOnSameGrantRechecksAfterReadAndWriteFailure() = runTest {
+        assertTrue(sync(CarThemeMode.DARK))
+        grants.value = Any()
+        var reads = 0
+        var attempts = 0
+        val retry = AmapUcarRestore(this, Mutex(), state, grants, { grants.value }, { _, _ ->
+            if (++attempts == 1) ShellMutation.NotStarted else ShellMutation.Succeeded
+        }, { if (++reads == 1) Result.failure(IllegalStateException()) else live }) { restoredDisplays.add(it) }
+        retry.stop(8)
+        advanceUntilIdle()
+        assertEquals(3, reads)
+        assertEquals(2, attempts)
+        assertEquals(1300L, testScheduler.currentTime)
+        assertEquals(listOf(8), restoredDisplays)
+        assertEquals(0, grants.subscriptionCount.value)
+    }
+
+    @Test fun retryIsBoundedAndRebindCancelsBackoff() = runTest {
+        assertTrue(sync(CarThemeMode.DARK))
+        grants.value = Any()
+        var attempts = 0
+        val retry = AmapUcarRestore(this, Mutex(), state, grants, { grants.value }, { _, _ ->
+            attempts++; ShellMutation.NotStarted
+        }, { live }) { fail() }
+        retry.stop(8)
+        advanceUntilIdle()
+        assertEquals(5, attempts)
+        assertEquals(14_300L, testScheduler.currentTime)
+        grants.value = Any()
+        runCurrent()
+        retry.bind()
+        advanceUntilIdle()
+        assertEquals(6, attempts)
+        assertTrue(state.pendingRestore)
+        assertEquals(0, grants.subscriptionCount.value)
+    }
+
+    @Test fun externalChangeWhileDisconnectedWinsEvenAfterFailedRead() {
+        original = "2"
+        assertTrue(sync(CarThemeMode.DARK))
+        runBlocking {
+            val retry = retry { _, _ -> error("external setting must not be overwritten") }
+            retry.stop(7)
+            live = Result.failure(IllegalStateException())
+            grants.value = Any()
+            assertTrue(state.pendingRestore)
+            live = Result.success("0")
+            grants.value = Any()
+            assertFalse(state.pendingRestore)
+            assertTrue(restoredDisplays.isEmpty())
+        }
+    }
+
+    @Test fun stoppedBindingRestoresOnGrantAndUnsubscribesAfterSuccess() {
+        ui.setLegacyNight(true)
+        assertTrue(sync())
+        runBlocking {
+            val retry = retry { v, _ -> writes.add(requireNotNull(v)) }
+            retry.stop(4)
+            assertEquals(listOf("1"), writes)
+            grants.value = Any()
+            grants.value = Any()
+            retry.stop(null)
+            assertEquals(listOf("1", "0"), writes)
+            assertEquals(listOf(4), restoredDisplays)
+            assertEquals(0, grants.subscriptionCount.value)
+        }
+    }
+
+    @Test fun failedDeleteRetriesOnRepeatStopAndReplacementGrantWithoutSpinning() {
+        original = null
+        ui.setLegacyNight(true)
+        assertTrue(sync())
+        grants.value = Any()
+        runBlocking {
+            val retry = retry { v, _ -> assertNull(v); ++deletes == 3 }
+            retry.stop(5)
+            assertEquals(1, deletes)
+            retry.stop(null)
+            assertEquals(2, deletes)
+            grants.value = Any()
+            assertEquals(3, deletes)
+            assertEquals(listOf(5), restoredDisplays)
+            assertEquals(0, grants.subscriptionCount.value)
+        }
+    }
+
+    @Test fun newBindingInvalidatesQueuedShellStartAndInheritsOriginalUntilItsOwnStop() {
+        ui.setLegacyNight(true)
+        assertTrue(sync())
+        grants.value = Any()
+        runBlocking {
+            val gate = CompletableDeferred<Unit>()
+            var attempted = false
+            val retry = retry { v, current ->
+                attempted = true
+                gate.await()
+                current() && writes.add(requireNotNull(v))
+            }
+            retry.stop(6)
+            assertTrue(attempted)
+            retry.bind()
+            gate.complete(Unit)
+            grants.value = Any()
+            assertEquals(listOf("1"), writes)
+            assertTrue(state.pendingRestore)
+            retry.stop(7)
+            assertEquals(listOf("1", "0"), writes)
+            assertEquals(listOf(7), restoredDisplays)
+        }
     }
 }

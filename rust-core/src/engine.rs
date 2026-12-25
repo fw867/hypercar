@@ -478,24 +478,26 @@ pub async fn run_engine(
                             }
                             CarLifeEvent::VideoReplay => {let _=vtx.send(SourceEvent::ReplayVideoSource);}
                             CarLifeEvent::MediaInfo(json, art) => crate::emit_carlife_media(&json, art.as_deref()),
-                            CarLifeEvent::NowPlayingStatus(status) => {
-                                crate::emit_carlife_status(status);
+                            CarLifeEvent::NowPlayingStatus(status) => crate::emit_carlife_status(status),
+                            CarLifeEvent::MediaTransportState { lane, active, playback } => {
+                                let _ = atx.send(SourceEvent::MediaTransportState { lane, active });
+                                if !user_resume.observe_transport(origin, lane, playback) { continue; }
                                 let modes = source_pipeline.lock().touch_modes.upgrade();
                                 if let Some(modes) = modes {
                                     let (screen_owned, audio_owned) = {
                                         let current = modes.lock();
                                         (current.screen_owned(), current.audio_owned())
                                     };
-                                    if user_resume.observe(origin, status, screen_owned, audio_owned) {
+                                    if screen_owned && !audio_owned {
                                         let intent = PlaybackIntent::play(&source_claim_generation);
                                         let at = std::time::Instant::now();
                                         if let Some(state) = &source_box_media {
                                             state.lock().play(intent, at);
-                                            emit_log(&format!("AUDIO-RESOURCE: CarLife user resume claim queued status={status} box=true"));
+                                            emit_log(&format!("AUDIO-RESOURCE: CarLife MEDIA_RESUME claim queued lane={lane} box=true"));
                                         } else if source_claims.try_send((intent, at)).is_err() {
                                             emit_log("AUDIO-RESOURCE: CarLife user resume claim queue rejected");
                                         } else {
-                                            emit_log(&format!("AUDIO-RESOURCE: CarLife user resume claim queued status={status}"));
+                                            emit_log(&format!("AUDIO-RESOURCE: CarLife MEDIA_RESUME claim queued lane={lane}"));
                                         }
                                     }
                                 }
@@ -546,13 +548,11 @@ pub async fn run_engine(
                                 let _ = atx.send(SourceEvent::AudioInit { tts, rate, channels });
                             }
                             CarLifeEvent::AudioStop { tts, .. } => {
+                                if !tts { user_resume.reset(); }
                                 let _ = atx.send(SourceEvent::AudioStop { tts });
                             }
                             CarLifeEvent::AudioData { tts, rate, channels, data, received_at, media_lane } => {
                                 let _ = atx.send(SourceEvent::AudioData { tts, rate, channels, data, received_at, capture_nanos: None, media_lane });
-                            }
-                            CarLifeEvent::MediaTransportState { lane, active, .. } => {
-                                let _ = atx.send(SourceEvent::MediaTransportState { lane, active });
                             }
                             CarLifeEvent::Handshake => emit_log("CARLIFE: 握手完成（CarWith）"),
                             CarLifeEvent::ClientLeft { video } => {
@@ -3318,34 +3318,19 @@ pub(crate) fn forward_headset_audio(event: &CarLifeEvent, verified: bool, mut se
 
 #[derive(Default)]
 struct CarLifeUserResume {
-    paused: bool,
+    paused_lane: Option<u64>,
 }
 
 impl CarLifeUserResume {
-    fn reset(&mut self) { self.paused = false; }
+    fn reset(&mut self) { self.paused_lane = None; }
 
-    // Only a live explicit pause followed by live audible playback on the owned
-    // CarPlay screen counts as a user play; cached attach/reconnect state and stop do not.
-    fn observe(&mut self, origin: FrameOrigin, status: u8, screen_owned: bool, audio_owned: bool) -> bool {
-        if origin != FrameOrigin::Live {
-            return false;
-        }
-        match status {
-            2 => {
-                self.paused = true;
-                false
-            }
-            0 => {
-                self.paused = false;
-                false
-            }
-            1 => {
-                let resume = self.paused && screen_owned && !audio_owned;
-                self.paused = false;
-                resume
-            }
-            _ => false,
-        }
+    // Transport 1 is MEDIA_RESUME. NowPlayingStatus(1) can also be generated by
+    // automatic PCM, so never use that presentation signal to claim receiver audio.
+    fn observe_transport(&mut self, origin: FrameOrigin, lane: u64, playback: u8) -> bool {
+        if origin != FrameOrigin::Live { return false; }
+        let paused = self.paused_lane.take(); // INIT, STOP and lane changes break the pair.
+        if playback == 2 { self.paused_lane = Some(lane); }
+        playback == 1 && paused == Some(lane)
     }
 }
 
@@ -3383,36 +3368,30 @@ mod audio_intent_tests {
     use crate::{bplist::Value, modes::Modes};
 
     #[test]
-    fn carlife_user_resume_requires_pause_and_owned_screen() {
+    fn carlife_resume_requires_explicit_same_lane_pair_once() {
         let mut resume = CarLifeUserResume::default();
-        assert!(!resume.observe(FrameOrigin::Live, 3, true, false));
-        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
-        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
-        assert!(!resume.observe(FrameOrigin::Live, 3, true, false));
-        assert!(resume.observe(FrameOrigin::Live, 1, true, false));
-        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
-        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
-        assert!(!resume.observe(FrameOrigin::Live, 1, false, false));
-        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
-        assert!(!resume.observe(FrameOrigin::Live, 1, true, true));
-        assert!(!resume.observe(FrameOrigin::Live, 0, true, false));
-        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
-        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
+        use FrameOrigin::{Cached, Live};
+        assert!(!resume.observe_transport(Cached, 7, 2));
+        assert!(!resume.observe_transport(Live, 7, 1));
+        assert!(!resume.observe_transport(Live, 7, 2));
+        assert!(!resume.observe_transport(Cached, 7, 1));
+        assert!(resume.observe_transport(Live, 7, 1));
+        assert!(!resume.observe_transport(Live, 7, 1));
+        assert!(!resume.observe_transport(Live, 7, 2));
+        assert!(!resume.observe_transport(Live, 8, 1));
+        assert!(!resume.observe_transport(Live, 8, 2));
         resume.reset();
-        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
+        assert!(!resume.observe_transport(Live, 8, 1));
     }
 
     #[test]
-    fn carlife_cached_pause_on_reconnect_does_not_reclaim_on_automatic_pcm() {
+    fn carlife_live_pause_then_init_or_stop_cannot_reclaim_on_restart() {
         let mut resume = CarLifeUserResume::default();
-        // Reconnect replays a cached pause (status=2) before live non-silent PCM arrives automatically.
-        assert!(!resume.observe(FrameOrigin::Cached, 2, true, false));
-        assert!(!resume.observe(FrameOrigin::Live, 3, true, false));
-        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
-        // A genuine live pause followed by live playback still reclaims receiver audio.
-        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
-        assert!(!resume.observe(FrameOrigin::Cached, 1, true, false));
-        assert!(resume.observe(FrameOrigin::Live, 1, true, false));
+        for boundary in [3, 0] {
+            assert!(!resume.observe_transport(FrameOrigin::Live, 7, 2));
+            assert!(!resume.observe_transport(FrameOrigin::Live, 7, boundary));
+            assert!(!resume.observe_transport(FrameOrigin::Live, 7, 1));
+        }
     }
 
     #[test]

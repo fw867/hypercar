@@ -36,8 +36,9 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
     AMAP("amap", R.string.car_amap, "com.autonavi.minimap"),
     BAIDU("baidu", R.string.car_baidu_maps, "com.baidu.BaiduMap"),
     GOOGLE("google", R.string.car_google_maps, "com.google.android.apps.maps"),
-    // Keep the existing fallback order. Auto does not implement the phone's UCar protocol.
-    AMAP_AUTO("amap_auto", R.string.car_amap_auto, "com.autonavi.amapauto");
+    AMAP_AUTO("amap_auto", R.string.car_amap_auto, "com.autonavi.amapauto"),
+    // Append new providers: installed() preserves declaration order for fallback.
+    YANDEX("yandex", R.string.car_yandex_navi, "ru.yandex.yandexnavi");
 
     internal val supportsAmapOutputs: Boolean get() = this == AMAP || this == AMAP_AUTO
     internal fun instrumentSource(nativeLayout: Boolean) = this == AMAP_AUTO || this == AMAP && nativeLayout
@@ -56,6 +57,10 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
         return if (canvasHeight > 0) (canvasHeight * 160L / 400).coerceIn(120L, 280L).toInt() else 280
     }
 
+    internal fun resumeCommand(displayId: Int, presentation: MapPresentation, native: Boolean): String =
+        if (native || !usesCarInterface) carLaunchCommand(displayId, presentation, initial = false)
+        else "am start --activity-single-top -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $packageName --display $displayId"
+
     fun carLaunchCommand(displayId: Int, presentation: MapPresentation, initial: Boolean): String {
         val activity = when (this) {
             AMAP -> return "am " + amapStartArguments(displayId, presentation,
@@ -65,6 +70,8 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
             BAIDU -> "com.baidu.hicar.HiCarWelcomeScreen"
             GOOGLE -> return "am start --activity-single-top -a android.intent.action.MAIN " +
                 "-c android.intent.category.LAUNCHER -p $packageName --display $displayId"
+            YANDEX -> return "am start --activity-single-top -n $packageName/$YANDEX_MAIN_ACTIVITY " +
+                "--display $displayId"
         }
         return "am start --activity-single-top -n $packageName/$activity " +
             "-a com.ucar.intent.action.UCAR -c com.ucar.intent.category.UCAR " +
@@ -75,6 +82,8 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
     companion object {
         /** 高德车机版主界面。 */
         internal const val AUTO_MAIN_ACTIVITY = "com.autonavi.amapauto.MainMapActivity"
+        /** Yandex 导航主界面（其 LAUNCHER filter 不含 CATEGORY_DEFAULT，需显式组件启动）。 */
+        internal const val YANDEX_MAIN_ACTIVITY = "ru.yandex.yandexnavi.core.NavigatorActivity"
     }
 }
 

@@ -317,6 +317,52 @@ class MediaTaskWindowTest {
         assertEquals(listOf("am task resize 31 0 0 2691 800"), commands.filter { it.startsWith("am task resize") })
     }
 
+    @Test fun expandedAppToleratesSlowColdStartBeyondPreviousEightAttempts() = runTest {
+        var windowReads = 0
+        val region = MediaTaskWindow.resizeExpandedApp(8, "ru.yandex.yandexnavi", 1289, 540, { true }) { command ->
+            ExecResult(0, when (command) {
+                "am stack list" -> stacks(8).replace("player", "ru.yandex.yandexnavi")
+                "am task resize 31 0 0 1289 540" -> ""
+                "dumpsys window 'ru.yandex.yandexnavi'" -> if (++windowReads < 12) "" else
+                    appWindow(8, "[0,0][1289,540]").replace("player", "ru.yandex.yandexnavi")
+                "dumpsys input | grep -F 'name=abcd ru.yandex.yandexnavi/'" ->
+                    "name=abcd ru.yandex.yandexnavi/ru.yandex.yandexnavi.core.NavigatorActivity, id=42, displayId=8, frame=[0,0][1289,540], globalScale=1"
+                else -> error(command)
+            }, "")
+        }
+        assertEquals(ProjectionRegion(0, 0, 1289, 540), region)
+        assertEquals(13, windowReads)
+    }
+
+    @Test fun expandedAppWaitsForTaskOnTargetDisplayBeforeResizing() = runTest {
+        var reads = 0
+        var resizes = 0
+        val region = MediaTaskWindow.resizeExpandedApp(8, "player", 1289, 540, { true }) { command ->
+            ExecResult(0, when (command) {
+                "am stack list" -> if (++reads < 4) stacks(0) else stacks(8)
+                "am task resize 31 0 0 1289 540" -> { assertEquals(4, reads); resizes++; "" }
+                "dumpsys window 'player'" -> appWindow(8, "[0,0][1289,540]")
+                "dumpsys input | grep -F 'name=abcd player/'" ->
+                    "name=abcd player/player.UI, id=42, displayId=8, frame=[0,0][1289,540], globalScale=1"
+                else -> error(command)
+            }, "")
+        }
+        assertEquals(ProjectionRegion(0, 0, 1289, 540), region)
+        assertEquals(1, resizes)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun slowTaskAndWindowShareOneTimeoutIncludingShellTime() = runTest {
+        val commands = mutableListOf<String>()
+        assertNull(MediaTaskWindow.resizeExpandedApp(8, "player", 1289, 540, { true }) { command ->
+            commands += command
+            kotlinx.coroutines.delay(3_000)
+            ExecResult(0, stacks(8).replace("[0,0][1,1]", "[0,0][1289,540]"), "")
+        })
+        assertEquals(listOf("am stack list", "dumpsys window 'player'"), commands)
+        assertEquals(5_500L, testScheduler.currentTime)
+    }
+
     @Test fun aRetiredProjectionNeverResizesATaskReturnedByTheOldRead() = runTest {
         var current = true
         assertNull(MediaTaskWindow.resizeExpandedApp(8, "player", 2691, 800, { current }) { command ->

@@ -96,6 +96,7 @@
         <package android:name="com.autonavi.amapauto" />
         <package android:name="com.baidu.BaiduMap" />
         <package android:name="com.google.android.apps.maps" />
+        <package android:name="ru.yandex.yandexnavi" />
         <package android:name="com.tencent.qqmusic" />
         <package android:name="com.netease.cloudmusic" />
         <package android:name="com.luna.music" />
@@ -104,6 +105,7 @@
         <package android:name="com.spotify.music" />
         <package android:name="com.apple.android.music" />
         <package android:name="com.google.android.apps.youtube.music" />
+        <package android:name="ru.yandex.music" />
         <package android:name="cmccwm.mobilemusic" />
         <package android:name="com.huawei.music" />
         <package android:name="com.ss.android.ugc.aweme" />

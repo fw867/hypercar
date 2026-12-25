@@ -2,7 +2,6 @@ package io.github.hypercar.navigation
 
 import android.content.Context
 import android.content.res.Configuration
-import android.provider.Settings
 import io.github.hypercar.carui.CarReceiverUi
 import io.github.hypercar.carui.CarThemeMode
 import io.github.hypercar.carui.CarUiSettings
@@ -11,16 +10,23 @@ import io.github.hypercar.carui.MapLaunchSession
 import io.github.hypercar.carui.MapPreview
 import io.github.hypercar.carui.ReceiverUiState
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.shizuku.ShellMutation
 import io.github.hypercar.shizuku.ShizukuTools
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Pure state machine for mobile AMap's UCar day/night setting (`Settings.Global.ucar_night_mode`).
@@ -28,10 +34,29 @@ import kotlinx.coroutines.sync.withLock
  */
 internal class AmapUcarAppearanceState {
     private data class SavedOriginal(val value: String?)
+    private class Pending(val target: String?, val command: ShellMutation.Uncertain)
 
     private var savedOriginal: SavedOriginal? = null
     private var applied: String? = null
-    private var modified = false
+    private var pending: Pending? = null
+    private var verifiedBinding: Any? = null
+    val pendingRestore get() = savedOriginal != null
+
+    // Only the last confirmed value and a dispatched, unconfirmed target can be ours.
+    // Wait cancellably: a replacement binding must inherit the same fence and backup.
+    private suspend fun reconcile(current: () -> Boolean, read: suspend () -> Result<String?>): Boolean {
+        val attempt = pending
+        attempt?.command?.finished?.await()
+        if (!current()) return false
+        val live = read().getOrElse { return false }
+        if (!current() || (live != null && !DIGITS.matches(live))) return false
+        if (live == savedOriginal?.value || (live != applied && (attempt == null || live != attempt.target))) {
+            savedOriginal = null
+        }
+        pending = null
+        applied = live
+        return true
+    }
 
     suspend fun sync(
         uiSession: Long,
@@ -39,62 +64,59 @@ internal class AmapUcarAppearanceState {
         themeMode: CarThemeMode = CarThemeMode.AUTO,
         systemNight: Boolean? = null,
         current: () -> Boolean,
-        readCurrent: () -> String?,
-        writeValue: suspend (String) -> Boolean,
+        bindingKey: Any,
+        readCurrent: suspend () -> Result<String?>,
+        writeValue: suspend (String) -> ShellMutation,
     ): Boolean {
         if (ui.session != uiSession || !current()) return false
         val night = desiredMapNight(ui, themeMode, systemNight) ?: return false
         val target = if (night) "1" else "0"
+        if (pending == null && verifiedBinding === bindingKey && applied == target) return false
+        // Refresh before every actual overwrite, even after a same-colour no-op.
+        if (!reconcile(current, readCurrent)) return false
+        verifiedBinding = bindingKey
         if (applied == target) return false
-        if (savedOriginal == null) {
-            val original = readCurrent()
-            savedOriginal = SavedOriginal(original)
-            if (original == target) {
-                applied = target
-                return false
+        val original = savedOriginal ?: SavedOriginal(applied)
+        return withContext(NonCancellable) {
+            if (!current()) return@withContext false
+            when (val result = writeValue(target)) {
+                ShellMutation.NotStarted -> false
+                ShellMutation.Succeeded -> {
+                    savedOriginal = original.takeUnless { it.value == target }
+                    applied = target
+                    true
+                }
+                is ShellMutation.Uncertain -> {
+                    savedOriginal = original
+                    pending = Pending(target, result)
+                    false
+                }
             }
         }
-        if (!current()) return false
-        if (!writeValue(target)) {
-            if (!modified) savedOriginal = null
-            return false
-        }
-        modified = true
-        applied = target
-        return true
     }
 
     suspend fun restore(
-        writeValue: suspend (String) -> Boolean,
-        deleteValue: suspend () -> Boolean,
+        current: () -> Boolean,
+        readLive: suspend () -> Result<String?>,
+        execute: suspend (String?) -> ShellMutation,
     ): Boolean {
-        val original = savedOriginal
-        val lastApplied = applied
-        val wasModified = modified
-        if (!wasModified || original == null) {
-            savedOriginal = null
-            applied = null
-            modified = false
-            return false
-        }
-        val value = original.value
-        val restored = if (value != null && DIGITS.matches(value)) {
-            if (lastApplied == value) {
-                savedOriginal = null
-                applied = null
-                modified = false
-                return false
+        if (!pendingRestore || !reconcile(current, readLive)) return false
+        val original = savedOriginal ?: return false
+        return withContext(NonCancellable) {
+            if (!current()) return@withContext false
+            when (val result = execute(original.value)) {
+                ShellMutation.NotStarted -> false
+                ShellMutation.Succeeded -> {
+                    savedOriginal = null
+                    applied = original.value
+                    true
+                }
+                is ShellMutation.Uncertain -> {
+                    pending = Pending(original.value, result)
+                    false
+                }
             }
-            writeValue(value)
-        } else {
-            deleteValue()
         }
-        if (restored) {
-            savedOriginal = null
-            applied = null
-            modified = false
-        }
-        return restored
     }
 
     companion object {
@@ -103,11 +125,64 @@ internal class AmapUcarAppearanceState {
     }
 }
 
+/** One stopped binding owns the retry. Only its display ID survives while Shizuku is down. */
+internal class AmapUcarRestore(
+    private val scope: CoroutineScope,
+    private val mutex: Mutex,
+    private val state: AmapUcarAppearanceState,
+    private val grants: StateFlow<Any?>,
+    private val currentGrant: () -> Any?,
+    private val execute: suspend (String?, () -> Boolean) -> ShellMutation,
+    private val readLive: suspend (() -> Boolean) -> Result<String?>,
+    private val restored: (Int) -> Unit,
+) {
+    private var retry: Job? = null
+    private var displayId = 0
+
+    // Called under the binding lock, before publishing a replacement binding. The next
+    // binding inherits the original if the previous write still needs to be undone.
+    fun bind() {
+        retry?.cancel()
+        retry = null
+    }
+
+    fun stop(stoppedDisplay: Int?) {
+        if (stoppedDisplay == null && retry?.isActive != true) return
+        if (stoppedDisplay != null) displayId = stoppedDisplay
+        val id = displayId
+        retry?.cancel()
+        retry = scope.launch {
+            val owner = this
+            // Never sleep under the settings mutex. A new grant interrupts backoff;
+            // after the last attempt only a new grant or repeat stop can retry.
+            grants.first { grant ->
+                fun current() = owner.isActive && grant != null && currentGrant() === grant
+                for (delayMs in longArrayOf(0, 300, 1_000, 3_000, 10_000)) {
+                    if (delayMs > 0) {
+                        if (!current()) return@first false
+                        withTimeoutOrNull(delayMs) { grants.first { it !== grant } }
+                    }
+                    val finished = mutex.withLock {
+                        if (state.restore(::current, { readLive(::current) }) { execute(it, ::current) }) restored(id)
+                        !state.pendingRestore
+                    }
+                    if (finished) return@first true
+                }
+                false
+            }
+        }
+    }
+}
+
 /** Syncs CarUI day/night state into `Settings.Global.ucar_night_mode` while mobile AMap runs in UCar mode. */
 internal object AmapUcarAppearance {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
     private val state = AmapUcarAppearanceState()
+    private val restore = AmapUcarRestore(scope, mutex, state, ShizukuTools.grantFlow, { ShizukuTools.currentGrant }, ::execSetting,
+        readLive = ::readSetting) {
+        HyperCarRepo.log("AMAP-UCAR: 已恢复原 ucar_night_mode display=$it")
+    }
     @Volatile private var active: Binding? = null
 
     private class Binding(
@@ -136,21 +211,29 @@ internal object AmapUcarAppearance {
             return
         }
         existing?.job?.cancel()
+        restore.bind()
         val binding = Binding(context.applicationContext, display, session, uiSession)
         active = binding
         binding.job = scope.launch {
-            combine(CarReceiverUi.state, CarUiSettings.themeModeFlow) { ui, theme -> ui to theme }
-                .collect { (ui, theme) ->
+            var previousGrant: Any? = null
+            var bindingKey = Any()
+            combine(CarReceiverUi.state, CarUiSettings.themeModeFlow, ShizukuTools.grantFlow) { ui, theme, grant -> Triple(ui, theme, grant) }
+                .collect { (ui, theme, grant) ->
+                    if (grant !== previousGrant) bindingKey = Any()
+                    previousGrant = grant
+                    if (grant == null) return@collect
                     mutex.withLock {
+                        fun current() = binding.current() && ShizukuTools.currentGrant === grant
                         val sysNight = binding.systemNight()
                         val wrote = state.sync(
                             uiSession = binding.uiSession,
                             ui = ui,
                             themeMode = theme,
                             systemNight = sysNight,
-                            current = binding::current,
-                            readCurrent = { readSetting(binding.app) },
-                            writeValue = { value -> writeSetting(value, binding.display.id, binding::current) },
+                            current = ::current,
+                            bindingKey = bindingKey,
+                            readCurrent = { readSetting(::current) },
+                            writeValue = { value -> execSetting(value, ::current) },
                         )
                         if (wrote) {
                             val targetNight = desiredMapNight(ui, theme, sysNight)
@@ -163,48 +246,32 @@ internal object AmapUcarAppearance {
 
     @Synchronized
     fun stop() {
-        val old = active ?: return
+        val old = active
         active = null
-        old.job?.cancel()
-        scope.launch {
-            mutex.withLock {
-                if (active != null) return@withLock
-                val restored = state.restore(
-                    writeValue = { value -> execSetting("settings put global ${AmapUcarAppearanceState.SETTING_KEY} $value") },
-                    deleteValue = { execSetting("settings delete global ${AmapUcarAppearanceState.SETTING_KEY}") },
-                )
-                if (restored) {
-                    HyperCarRepo.log("AMAP-UCAR: 已恢复原 ucar_night_mode display=${old.display.id}")
-                }
-            }
-        }
+        old?.job?.cancel()
+        restore.stop(old?.display?.id)
     }
 
-    private fun readSetting(app: Context): String? =
-        runCatching { Settings.Global.getString(app.contentResolver, AmapUcarAppearanceState.SETTING_KEY) }.getOrNull()
-
-    private suspend fun writeSetting(value: String, displayId: Int, current: () -> Boolean): Boolean {
-        if (!current()) return false
-        return try {
-            val result = ShizukuTools.exec("settings put global ${AmapUcarAppearanceState.SETTING_KEY} $value", 2_000, current)
-            if (!result.ok) {
-                HyperCarRepo.log("AMAP-UCAR: 写入 ucar_night_mode=$value 失败 display=$displayId ${result.err.ifBlank { result.out }}")
-            }
-            result.ok
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            HyperCarRepo.log("AMAP-UCAR: 写入 ucar_night_mode=$value 异常 display=$displayId ${e.javaClass.simpleName}")
-            false
-        }
-    }
-
-    private suspend fun execSetting(command: String): Boolean = try {
-        ShizukuTools.exec(command, 2_000).ok
+    private suspend fun readSetting(current: () -> Boolean): Result<String?> = try {
+        val result = ShizukuTools.exec("settings get global ${AmapUcarAppearanceState.SETTING_KEY}", 2_000, current)
+        check(result.ok && result.out.isNotBlank() && result.err.isBlank())
+        val value = result.out.takeUnless { it == "null" }
+        check(value == null || value.all { it in '0'..'9' })
+        Result.success(value)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        HyperCarRepo.log("AMAP-UCAR: 恢复 ucar_night_mode 异常 ${e.javaClass.simpleName}")
-        false
+        Result.failure(e)
+    }
+
+    private suspend fun execSetting(value: String?, current: () -> Boolean): ShellMutation {
+        val key = AmapUcarAppearanceState.SETTING_KEY
+        val command = if (value == null) "settings delete global $key" else "settings put global $key $value"
+        val result = ShizukuTools.mutateSetting(command, current)
+        if (result != ShellMutation.Succeeded) {
+            val reason = if (result is ShellMutation.Uncertain) "结果待核对" else "未派发"
+            HyperCarRepo.log("AMAP-UCAR: 写入 $key=$value $reason")
+        }
+        return result
     }
 }

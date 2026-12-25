@@ -109,6 +109,7 @@
     <string name="car_music_follow">跟随当前音乐</string>
     <string name="car_music_project_hint">可固定投屏一个应用，或跟随当前播放器。应用不可用时显示原生信息卡。</string>
     <string name="car_google_maps">Google 地图</string>
+    <string name="car_yandex_navi">Yandex 导航</string>
     <string name="car_answer">接听</string>
     <string name="car_end_call">挂断</string>
     <string name="car_call_incoming">来电</string>

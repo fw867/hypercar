@@ -29,6 +29,7 @@ internal class ShizukuAuthorization(
     // Ready -> Ready may be conflated on the UI flow when the broker is replaced.
     // Wake waiters need the identity of the grant, even across a very fast regrant.
     private val grants = MutableStateFlow<Grant?>(null)
+    internal val grantFlow = grants.asStateFlow()
     private var grant: Grant?
         get() = grants.value
         set(value) { grants.value = value }

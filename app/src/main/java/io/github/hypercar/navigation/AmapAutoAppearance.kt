@@ -33,24 +33,26 @@ internal class AmapAutoAppearance(
         force: Boolean = false,
         forceDayNightMode: Boolean = false,
     ) {
-        if (ui.session != session) return
+        if (ui.session != session || !current()) return
+        // Even a same-colour AUTO interval ends the previous explicit selection.
+        if (themeMode == CarThemeMode.AUTO) sentExplicitMode = null
         val night = desiredMapNight(ui, themeMode, systemNight)
         val wantsExplicitMode = night != null && (themeMode != CarThemeMode.AUTO || forceDayNightMode)
         val nightChanged = night != null && sent != night
         val explicitThemeChanged = night != null && themeMode != CarThemeMode.AUTO && sentExplicitMode != night
         val changed = nightChanged || explicitThemeChanged
         if (nightChanged) mismatchRetriedFor = null
-        if ((!initialQueryPending && !changed && !force) || !current()) return
+        if (!initialQueryPending && !changed && !force) return
         // Auto's headlamp protocol uses 0 for night and 1 for day.
         if (night != null) {
             if (!sendLamp(if (night) 0 else 1)) return
             // Explicit CarUI LIGHT/DARK or a 10019 mismatch overrides Auto's built-in sunset/sunrise clock.
             if (wantsExplicitMode) {
                 if (sendDayNightMode(if (night) 2 else 1)) {
-                    sentExplicitMode = night
+                    if (themeMode != CarThemeMode.AUTO) sentExplicitMode = night
+                    // Suppress echoes only after both broadcasts were actually dispatched.
+                    if (forceDayNightMode) mismatchRetriedFor = night
                 }
-            } else if (nightChanged) {
-                sentExplicitMode = null
             }
             sent = night
         }
@@ -76,7 +78,6 @@ internal class AmapAutoAppearance(
             if (reportedNight == desired) {
                 mismatchRetriedFor = null
             } else if (mismatchRetriedFor != desired) {
-                mismatchRetriedFor = desired
                 sync(ui, themeMode, systemNight, force = true, forceDayNightMode = true)
             }
             return

@@ -31,6 +31,7 @@ object MusicApps {
         "com.spotify.music",        // Spotify
         "com.apple.android.music",  // Apple Music
         "com.google.android.apps.youtube.music", // YouTube Music
+        "ru.yandex.music",          // Yandex 音乐
         "cmccwm.mobilemusic",       // 咪咕音乐
         "com.huawei.music",         // 华为音乐
     )

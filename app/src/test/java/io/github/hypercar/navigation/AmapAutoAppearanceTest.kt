@@ -127,6 +127,30 @@ class AmapAutoAppearanceTest {
         assertEquals(listOf(1, 2, 1), modes)
     }
 
+    @Test fun mismatchRetriesFailedLampAndModeThenSuppressesEchoes() {
+        var lamps = 0
+        var modes = 0
+        val appearance = AmapAutoAppearance(ui.state.value.session, { true }, { ++lamps != 2 }, {}, { ++modes != 1 })
+        ui.setLegacyNight(true)
+        appearance.sync(ui.state.value)
+        repeat(5) { appearance.receive(ui.state.value, 10019, null, 37) }
+        assertEquals(4, lamps) // initial, failed lamp, failed mode, success
+        assertEquals(2, modes)
+    }
+
+    @Test fun sameColourAutoIntervalRearmsExplicitModeOnce() {
+        for ((theme, mode) in listOf(CarThemeMode.LIGHT to 1, CarThemeMode.DARK to 2)) {
+            val modes = mutableListOf<Int>()
+            val appearance = AmapAutoAppearance(ui.state.value.session, { true }, { true }, {}, { modes.add(it) })
+            val night = theme == CarThemeMode.DARK
+            appearance.sync(ui.state.value, theme, night)
+            appearance.sync(ui.state.value, CarThemeMode.AUTO, night)
+            assertEquals(listOf(mode), modes)
+            repeat(2) { appearance.sync(ui.state.value, theme, night) }
+            assertEquals(listOf(mode, mode), modes)
+        }
+    }
+
     @Test fun switchingFromAutoDayToExplicitLightStillSends10048DayMode() {
         val modes = mutableListOf<Int>()
         val appearance = AmapAutoAppearance(ui.state.value.session, { current }, { sent.add(it) }, { queries++ }, { modes.add(it) })

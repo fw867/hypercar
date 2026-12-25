@@ -2,11 +2,16 @@ package io.github.hypercar.carui
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MusicAppsSelectionTest {
     private val huawei = "com.huawei.music"
     private val qq = "com.tencent.qqmusic"
+
+    @Test fun yandexMusicIsRecognizedAsKnownMusicPlayer() {
+        assertTrue(MusicApps.isKnownPlayer("ru.yandex.music"))
+    }
 
     @Test fun soleInstalledPlayerIsShownBeforeMediaSessionStarts() {
         assertEquals(huawei, MusicApps.idlePlayer(listOf(huawei), null, "uninstalled.player"))

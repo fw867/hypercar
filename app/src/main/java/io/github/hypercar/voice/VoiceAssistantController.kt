@@ -453,7 +453,7 @@ object VoiceAssistantController {
                             resolvedIntent = reply.intent
                             val res = executeIntent(reply.intent)
                             log("VOICE-INTENT: llm=${reply.intent.javaClass.simpleName} handled=${res.handled} elapsedMs=$llmElapsedMs")
-                            reply.speakText?.takeIf { it.isNotBlank() } ?: res.spokenReply
+                            res.replyFor(reply.intent, reply.speakText)
                         }
                         is LlmVoiceReply.Speak -> {
                             log("VOICE-LLM: ok kind=speak elapsedMs=$llmElapsedMs")

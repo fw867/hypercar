@@ -789,7 +789,7 @@ object MapPreview {
                 val restarted = if (provider == MapProvider.AMAP) {
                     resumeAmapTask(id, layout, ::canRun)
                 } else {
-                    val result = ShizukuTools.exec(resumeMapCommand(provider, id, layout, carMode), 3_000, ::canRun)
+                    val result = ShizukuTools.exec(provider.resumeCommand(id, layout, carMode), 3_000, ::canRun)
                     result.ok && !result.err.contains("Error") && !result.out.contains("Error")
                 }
                 if (sameCard()) recordRestoredOutput(beganAt)
@@ -798,10 +798,6 @@ object MapPreview {
             MapUnlockRecovery.Action.OFFER_RETRY -> false
         }
     }
-
-    private fun resumeMapCommand(provider: MapProvider, id: Int, layout: MapPresentation, native: Boolean): String =
-        if (native || provider == MapProvider.AMAP_AUTO) provider.carLaunchCommand(id, layout, initial = false)
-        else "am start --activity-single-top -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p ${provider.packageName} --display $id"
 
     private fun resumeAmapTask(id: Int, layout: MapPresentation, current: () -> Boolean): Boolean {
         val entry = if (carMode) AmapEntry.CAR_MAP else AmapEntry.PHONE_LAUNCHER
@@ -1057,7 +1053,7 @@ object MapPreview {
             SpikeShell.startAmapActivity(id, nextPresentation, entry, ::current)
         } else {
             val command = if (recoveringProvider == null) provider.carLaunchCommand(id, nextPresentation, true)
-                else resumeMapCommand(provider, id, nextPresentation, carMode)
+                else provider.resumeCommand(id, nextPresentation, carMode)
             try {
                 val result = ShizukuTools.exec(command, if (recoveringProvider == null) 12_000 else 3_000, ::current)
                 when {
