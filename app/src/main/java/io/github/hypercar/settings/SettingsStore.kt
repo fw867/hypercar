@@ -522,9 +522,6 @@ object SettingsStore {
     internal fun setXiaomiCallAudio(profile: String, enabled: Boolean) =
         p().edit().putBoolean(io.github.hypercar.session.CarLifeSourcePolicy.xiaomiCallKey(profile), enabled).apply()
 
-    internal fun callMuteCompat(key: String) = p().getBoolean(key, false)
-    internal fun setCallMuteCompat(key: String, enabled: Boolean) = p().edit().putBoolean(key, enabled).apply()
-
     var systemCarLifeCallAudio: Boolean
         get() = p().getBoolean("system_carlife_call_audio", false)
         set(value) = p().edit().putBoolean("system_carlife_call_audio", value).apply()

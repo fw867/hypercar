@@ -118,7 +118,7 @@ class Iap2MediaBluetoothTest {
         Iap2Csm.string(0,"BMW-test")+Iap2Csm.string(1,"MGU-fixture")+
         (manufacturer?.let { Iap2Csm.string(2, it) } ?: byteArrayOf())+
         Iap2Csm.param(6,byteArrayOf(0x57,3,0x68,0,0x68,2,0x68,3)+(if(serial) byteArrayOf(0xaa.toByte(),6) else byteArrayOf()))+
-        Iap2Csm.param(7,byteArrayOf(0x57,2))+
+        Iap2Csm.param(7,byteArrayOf(0x57,2,0x41,0x55))+
         Iap2Csm.group(0x12,Iap2Csm.u16(0,1),Iap2Csm.u8(2,1)))
     private inner class Channel(val subscribeEarly: Boolean = false,
         val serial:Boolean=false,val statusEarly:Boolean=false,val rejectIdentification:Boolean=false,
@@ -226,7 +226,7 @@ class Iap2MediaBluetoothTest {
             val identity = Iap2Csm.encode(0x1d01,
                 Iap2Csm.string(1, "MGU-fixture") +
                     Iap2Csm.param(6, byteArrayOf(0x57, 3, 0x52, 0, 0x52, 3)) +
-                    Iap2Csm.param(7, byteArrayOf(0x57, 2, 0x52, 1, 0x52, 2)))
+                    Iap2Csm.param(7, byteArrayOf(0x57, 2, 0x52, 1, 0x52, 2, 0x41, 0x55)))
             val channel = Channel(identificationExchange = identity)
             val subscribe = Iap2Csm.encode(0x5200, Iap2Csm.u16(0, 42))
             val prefix = stop.copyOf(splitAt)
@@ -1429,6 +1429,27 @@ class Iap2MediaBluetoothTest {
             assertEquals(bound, after.replayedPassword)
             assertEquals(if (bound) fresh else cached, after.credential)
         }
+    }
+
+    @Test fun legacy5703WithSamePasswordAsBoundCacheIsAcceptedUntilSupersededByNewerPassword() {
+        val receiver = "58:E4:03:85:28:FB"
+        val cached = Iap2Messages.WifiConfiguration("Audi_MMI_7711", "cached-passphrase", 36, 2)
+        val fresh = cached.copy(passphrase = "new-passphrase")
+        val history = Iap2WifiCredentialHistory().forReceiver(receiver)
+
+        // Cached hotspot binds before the first Bluetooth 0x5703 arrives.
+        val binding = history.beginCacheBinding(cached.ssid, cached.passphrase)
+        history.finishCacheBinding(binding, bound = true)
+
+        // Live 0x5703 carrying the same still-valid password must be accepted, not treated as superseded.
+        assertEquals(cached, history.resolveLegacy(cached, null))
+        history.remember(cached)
+        assertEquals(cached, history.resolveLegacy(cached, cached))
+
+        // Once a newer Bluetooth 0x5703 replaces it, replaying the old cached password is rejected.
+        assertEquals(fresh, history.resolveLegacy(fresh, cached))
+        history.remember(fresh)
+        assertNull(history.resolveLegacy(cached, fresh))
     }
 
     @Test fun cancelledCacheBindingStillProtectsThe5703PasswordAcrossRfcommReconnect() {

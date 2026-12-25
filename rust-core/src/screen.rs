@@ -25,7 +25,7 @@
 //!    部分真车（Audi 4851）**会话不断、触摸正常、屏全黑**——车机把后续密封帧按
 //!    明文 NAL 解析，日志里看不出任何错误（DiPlay/WinPlay 只读 body 不校验头，
 //!    所以测试台一直正常，真车才暴露）；
-//!  - 屏幕流 keepAlive 默认每 1 秒发一帧（明文，ccNC 首包对照为 3 秒）——它不是视频流量的备份，而是接收端
+//!  - 屏幕流 keepAlive 默认每 1 秒发一帧（明文，ccNC 首包为 屏幕流打开后 200ms）——它不是视频流量的备份，而是接收端
 //!    独立的存活信号；缺失时 RECORD 后约 10s 整轮会话被 reset（2026-10-19 奥迪 3315
 //!    两轮实测，视频/feedback/事件通道当时全都健康）。
 
@@ -98,7 +98,7 @@ const SCREEN_FLAG_ENCRYPTED: u8 = 0x04;
 
 /** 屏幕流 keepAlive 间隔（catplay `DEFAULT_KEEP_ALIVE` = 1s）。 */
 pub(crate) const KEEPALIVE_INTERVAL_MS: u64 = 1_000;
-pub(crate) const CCNC_FIRST_KEEPALIVE_MS: u64 = 3_000;
+pub(crate) const CCNC_FIRST_KEEPALIVE_MS: u64 = 200;
 const KEEPALIVE_LATE_MS: u128 = 500;
 
 type SharedPipeline = parking_lot::Mutex<crate::pipeline::Pipeline>;
@@ -297,6 +297,8 @@ pub struct ScreenSender {
     last_sync_request: Option<tokio::time::Instant>,
     ownership: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     resource_grant: Option<(std::sync::Arc<parking_lot::Mutex<crate::modes::Modes>>,u64)>,
+    retained_lifecycle: bool,
+    retained_modes: Option<std::sync::Arc<parking_lot::Mutex<crate::modes::Modes>>>,
     m2pro_transport: bool,
     m2pro_preview: Option<M2ProPreview>,
     pub(crate) carwith_startup: Option<(Arc<crate::rtsp::CarWithStartup>, u64)>,
@@ -361,6 +363,8 @@ impl ScreenSender {
             last_sync_request: None,
             ownership: None,
             resource_grant: None,
+            retained_lifecycle: false,
+            retained_modes: None,
             m2pro_transport: false,
             m2pro_preview: None,
             carwith_startup: None,
@@ -627,6 +631,18 @@ impl ScreenSender {
         })
     }
 
+    pub(crate) fn enable_ccnc_retained_lifecycle(&mut self) {
+        self.retained_lifecycle = true;
+    }
+
+    pub(crate) fn is_retained_lifecycle(&self) -> bool {
+        self.retained_lifecycle
+    }
+
+    pub(crate) fn set_retained_modes(&mut self, modes: Arc<parking_lot::Mutex<crate::modes::Modes>>) {
+        self.retained_modes = Some(modes);
+    }
+
     pub fn set_resource_grant(&mut self, modes:Arc<parking_lot::Mutex<crate::modes::Modes>>, revision:u64, m2pro: bool) {
         // Do not observe here: installation validates while holding the same arbitration lock.
         self.resource_grant=Some((modes,revision));
@@ -651,19 +667,28 @@ impl ScreenSender {
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WriteZero |
             std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset |
             std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::NotConnected) { return; }
-        if let (Some(monitor), Some((_, revision))) = (&self.transport_monitor, &self.resource_grant) {
-            monitor.failures.send_replace(self.transport_for(*revision));
+        if let Some(monitor) = &self.transport_monitor {
+            let revision = self.resource_grant.as_ref().map(|(_, revision)| *revision)
+                .or_else(|| self.retained_modes.as_ref().map(|modes| modes.lock().main_transport_generation()));
+            if let Some(revision) = revision {
+                monitor.failures.send_replace(self.transport_for(revision));
+            }
         }
     }
 
     fn observe_owner(&mut self) -> bool {
         let owned = self.ownership.as_ref().map(|v| v.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(true)
-            && self.resource_grant.as_ref().map(|(modes,revision)|modes.lock().can_write_main(*revision)).unwrap_or(true);
+            && self.resource_grant.as_ref().map(|(modes,revision)|modes.lock().can_write_main(*revision)).unwrap_or(true)
+            && self.retained_modes.as_ref().map(|modes| modes.lock().screen_owned()).unwrap_or(true);
         if self.last_owner != Some(owned) {
+            let was_paused = self.last_owner == Some(false);
             self.video_log(format_args!("screen gate video_allowed={owned} written_frames={} source_units={} (local arbitration; not receiver display confirmation)", self.frames, self.source_frames));
             self.last_owner = Some(owned);
             if !owned {
                 self.publish_main_video_ready(false);
+                self.waiting_idr = true;
+            } else if was_paused && self.retained_lifecycle && self.config_sent {
+                self.replay_config = true;
                 self.waiting_idr = true;
             }
         }
@@ -1094,7 +1119,8 @@ impl ScreenSender {
         // A Take or a second return during the configuration write invalidates this picture.
         if self.resource_grant.is_none() && self.keyframe_trace.is_some() {
             if self.keyframe_trace.as_ref().and_then(|t| t.pending_return()) != returning ||
-                self.ownership.as_ref().is_some_and(|gate| !gate.load(std::sync::atomic::Ordering::Acquire)) {
+                self.ownership.as_ref().is_some_and(|gate| !gate.load(std::sync::atomic::Ordering::Acquire)) ||
+                self.retained_modes.as_ref().is_some_and(|modes| !modes.lock().screen_owned()) {
                 return Ok(false);
             }
         }
@@ -2026,9 +2052,9 @@ mod tests {
         advance(Duration::from_secs(3)).await;
         let started = Instant::now();
         let (_, first_ms) = sender.keep_alive_window();
-        assert!(!ScreenSender::keep_alive_gap(first_ms, 3000));
-        assert!(!ScreenSender::keep_alive_gap(first_ms, 3499));
-        assert!(ScreenSender::keep_alive_gap(first_ms, 3500));
+        assert!(!ScreenSender::keep_alive_gap(first_ms, 200));
+        assert!(!ScreenSender::keep_alive_gap(first_ms, 699));
+        assert!(ScreenSender::keep_alive_gap(first_ms, 700));
         advance(Duration::from_millis(800)).await;
         sender.maybe_send_keep_alive().await.unwrap();
         sender.last_keep_alive = started;

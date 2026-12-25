@@ -11,6 +11,31 @@ class RecoveringListenerTest {
         override fun close() { closed = true }
     }
 
+    @Test fun retiringAcceptDoesNotCloseOrDelayReplacement() {
+        val old = Resource()
+        val next = Resource()
+        val incoming = Resource()
+        val sockets = ArrayDeque(listOf(old, next))
+        lateinit var listener: RecoveringListener<Resource, Resource>
+        listener = RecoveringListener(
+            ownerAlive = { true }, open = { sockets.removeFirst() },
+            accept = {
+                if (it === old) {
+                    assertTrue(listener.refresh { true })
+                    assertTrue(old.closed)
+                    throw IOException("retired")
+                }
+                assertSame(next, it)
+                incoming
+            },
+            onFailure = { _, _ -> fail() }, awaitRetry = { fail() },
+        )
+        assertSame(incoming, listener.acceptNext())
+        assertFalse(next.closed)
+        listener.close()
+        assertTrue(next.closed)
+    }
+
     @Test fun reportsRegistrationAndAcceptFailuresSeparately() {
         var opens = 0
         var accepts = 0
@@ -206,5 +231,25 @@ class RecoveringListenerTest {
         assertNotNull(primary.acceptNext())
         primary.close()
         assertTrue(primaryServer.closed)
+    }
+
+    @Test fun refreshReportsOpenFailureAndKeepsOriginalListenerRegistered() {
+        val original = Resource()
+        var opens = 0
+        val listener = RecoveringListener(
+            ownerAlive = { true },
+            open = { if (++opens == 1) original else throw IOException("duplicate uuid") },
+            accept = { _: Resource -> Resource() },
+            onFailure = { _, _ -> },
+            awaitRetry = {},
+        )
+        listener.acceptNext()
+        var captured: IOException? = null
+        assertFalse(listener.refresh({ true }) { captured = it })
+        assertEquals("duplicate uuid", captured?.message)
+        assertTrue(listener.isRegistered)
+        assertFalse(original.closed)
+        listener.close()
+        assertTrue(original.closed)
     }
 }

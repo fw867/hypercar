@@ -4,12 +4,14 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import io.github.hypercar.carui.CarReceiverUi
+import io.github.hypercar.carui.CarUiSettings
 import io.github.hypercar.carui.MapApps
 import io.github.hypercar.carui.MapLaunchSession
 import io.github.hypercar.carui.MapPreview
@@ -20,6 +22,7 @@ import io.github.hypercar.session.HyperCarRepo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 /** Register only after the Auto task has been located on our own virtual display. */
@@ -85,13 +88,17 @@ internal object AmapAutoNavigation {
         var vehicleJob: Job? = null
             private set
 
+        private fun systemNight(): Boolean =
+            (app.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
         fun watchVehicle() {
             vehicleJob = CoroutineScope(Dispatchers.Main).launch {
                 launch(Dispatchers.IO) {
                     AmapAutoGps(app, owner, ::current).watch()
                 }
                 // StateFlow supplies the current value even when /info arrived before Auto.
-                CarReceiverUi.state.collect { appearance.sync(it) }
+                combine(CarReceiverUi.state, CarUiSettings.themeModeFlow) { ui, theme -> ui to theme }
+                    .collect { (ui, theme) -> appearance.sync(ui, theme, systemNight()) }
             }
         }
 
@@ -148,10 +155,9 @@ internal object AmapAutoNavigation {
                     val status = intent.getIntExtra("EXTRA_STATE", -1)
                     if (type == 10019 && (status == 37 || status == 38)) {
                         HyperCarRepo.log("AMAP-AUTO: RX 10019 night=${status == 38} display=${display.id}")
-                        return
                     }
                     val kind = intent.getIntExtra("EXTRA_TYPE", -1)
-                    appearance.receive(CarReceiverUi.state.value, type, kind, status)
+                    appearance.receive(CarReceiverUi.state.value, type, kind, status, CarUiSettings.themeMode, systemNight())
                     return
                 }
                 if (type != 10001 && type != 60073 && type != 12103) return

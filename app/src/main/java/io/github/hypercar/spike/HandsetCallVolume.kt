@@ -47,6 +47,10 @@ internal class HandsetCallVolume {
         return (volumeClass.getMethod("getVolumeIndex").invoke(result) as Int).also { check(it in 0..255) }
     }
 
+    fun setIndex(device: Int, target: Int) {
+        setVolume.invoke(service, volume(target), device(device), "com.android.shell")
+    }
+
     fun reduced(change: CallVolumeReduction): Boolean = index(change.device) == change.minimum
 
     fun restore(change: CallVolumeReduction) {

@@ -135,6 +135,7 @@ impl ScreenSession {
         let mut sender=ScreenSender::new(write,cipher,w,h,self.keep_stats);
         if self.params.ccnc_session(self.software_receiver, self.shared.is_some()) {
             sender.delay_ccnc_first_keep_alive();
+            sender.enable_ccnc_retained_lifecycle();
         }
         // #367: CarPlayBox firmware (CarLifeProxy 0x5bd6c) only posts
         // EVENT_ARIPLAY_SWITCH_DISPLAY (enabling touch & forceKeyFrame) when the

@@ -2090,7 +2090,11 @@ pub(crate) async fn video_pump(
                             }
                             next.set_viewport_revision(viewport_revision);
                             converted.clear();
-                            next.set_resource_grant(modes.clone(), revision, state.m2pro_transport());
+                            if next.is_retained_lifecycle() {
+                                next.set_retained_modes(modes.clone());
+                            } else {
+                                next.set_resource_grant(modes.clone(), revision, state.m2pro_transport());
+                            }
                             if let Some((w,h)) = pending_size.take() { next.set_size(w,h); }
                             video_pipeline.lock().video_stream="READY".into();
                             next.activate_keyframe_trace();

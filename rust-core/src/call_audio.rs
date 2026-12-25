@@ -384,8 +384,10 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
         }
         let row = selected?;
         let (data, sync) = accept(format, id, row)?;
-        let eligible = crate::call_mute::eligible(true, confirmed, sync, row.get("controlPort").is_some());
-        break (id, data, sync, mute_compat && eligible, !mute_compat && eligible);
+        let missing_port_eligible = crate::call_mute::eligible(true, confirmed, sync, row.get("controlPort").is_some());
+        // Auto-fallback covers both omitted controlPort and silent controlPort (zero RTCP packets ever received).
+        let compat_enabled = mute_compat && (missing_port_eligible || (confirmed && sync.is_some()));
+        break (id, data, sync, compat_enabled, !mute_compat && missing_port_eligible);
     };
     drop(candidates);
     let PreparedFormat { format, eld } = selected;
@@ -591,6 +593,9 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
                             continue;
                         }
                     };
+                    if call_reception_report(&report[..size]).is_some() {
+                        if let Some(state) = &compat { state.lock().disable_for_rtcp(); }
+                    }
                     let Some(deadline) = speaker_receipt.lock().confirmed(&report[..size], receipt_clock()) else { continue; };
                     if !receipt_logged {
                         crate::emit_log(&format!("CALL-AUDIO: car confirmed telephony downlink RTP token={token} offer={offer} stream={id}"));

@@ -371,8 +371,6 @@ object HyperCarRepo {
                     }
                 }
                 RustCoreBridge.setListener(EngineEventListener(engineCallbacks, callbackOwner, object : RustCoreBridge.EventListener by rustListener {
-                    private val callHint = CallMuteHint()
-
                     override fun prepareSamsungTrack(usage: Int, receivedNs: Long, ticket: Long): Runnable? {
                         if (assessmentSource != "system_carlife" || !carWithEntries.samsungTrackKeys(attempt)) return null
                         val context = appContext() ?: return null
@@ -412,20 +410,6 @@ object HyperCarRepo {
                     }
 
                     override fun onState(state: String, detail: String) {
-                        if (state == "call_missing_control") {
-                            val token = detail.substringBefore(' ').toLongOrNull() ?: return
-                            scope.launch(Dispatchers.Main) {
-                                val app = appContext() ?: return@launch
-                                if (!callHint.take(sessionCallAudioEnabled, sessionCallMuteCompat) {
-                                        sessionLive.get() && connectionAttemptId == attempt && sessionSockets === sockets &&
-                                            engineCallbacks.isCurrent(callbackOwner) && RustCoreBridge.nativeCallAudioArmed(token)
-                                    }) return@launch
-                                android.widget.Toast.makeText(app, io.github.hypercar.R.string.phone_call_missing_control,
-                                    android.widget.Toast.LENGTH_LONG).show()
-                                log("CALL-AUDIO: missing controlPort hint attempt=$attempt engine=$callbackOwner $detail")
-                            }
-                            return
-                        }
                         if (toyotaDiagnostics && sessionSockets === sockets && connectionAttemptId == attempt &&
                             state in setOf("connected", "failed", "ended", "error")) {
                             mediaLog.offer("TOYOTA-SESSION: attempt=$attempt engine=$callbackOwner " +
@@ -813,7 +797,6 @@ object HyperCarRepo {
     @Volatile internal var instrumentMusicMode = io.github.hypercar.settings.InstrumentMusicMode.Standard
         private set
     @Volatile private var sessionCallAudioEnabled = false
-    @Volatile private var sessionCallMuteCompat = false
     @Volatile private var sessionSelfCallAudio = false
     internal fun selfCallsEnabled() = sessionLive.get() && sessionSelfCallAudio
     private val sessionCarLifeMode: Boolean get() = CarLifeSourcePolicy.isGateway(sessionCarSource)
@@ -1752,8 +1735,6 @@ object HyperCarRepo {
         sessionSelfCallAudio = CarLifeSourcePolicy.allowsSelfCallAudio(sessionCarSource, selfCalls, callShellReady)
         sessionCallAudioEnabled = sessionSelfCallAudio ||
             CarLifeSourcePolicy.allowsCallAudio(sessionCarSource, systemCalls, callShellReady, carWithProvider, carPlusCalls, xiaomiCalls)
-        sessionCallMuteCompat = sessionCallAudioEnabled && SettingsStore.callMuteCompat(
-            CarLifeSourcePolicy.callMuteKey(profile.id, sessionCarSource, carWithProvider))
         hudSessionEnabled = true
         io.github.hypercar.navigation.NavigationSources.clear()
         sessionIdentity = null
@@ -5633,6 +5614,39 @@ object HyperCarRepo {
         }
     }
 
+    private suspend fun ccncStationMac(context: Context, network: Network): String? {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
+        val identity = io.github.hypercar.net.WifiStationIdentity
+        fun wifi() = cm.getNetworkCapabilities(network)?.takeIf {
+            it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }
+        val caps = wifi() ?: return null
+        val link = cm.getLinkProperties(network) ?: return null
+        val iface = identity.stationInterface(link.interfaceName) ?: return null
+        val addresses = link.linkAddresses.map { it.address }.toSet()
+        if (addresses.isEmpty()) return null
+        val framework = identity.normalize((caps.transportInfo as? android.net.wifi.WifiInfo)?.macAddress)
+        val shell = if (framework == null && ShizukuTools.isReady) {
+            val result = try {
+                ShizukuTools.exec("timeout 1 cat /sys/class/net/$iface/address", 1500)
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+            identity.normalize(result?.out?.trim())
+        } else null
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        val current = cm.getLinkProperties(network) ?: return null
+        if (wifi() == null || current.interfaceName != iface ||
+            current.linkAddresses.map { it.address }.toSet() != addresses) return null
+        val mac = framework ?: shell ?: identity.fromLinkLocal(addresses)
+        val source = when {
+            framework != null -> "WifiInfo"
+            shell != null -> "bound_interface"
+            mac != null -> "EUI64"
+            else -> "device_identity"
+        }
+        log("HYUNDAI-CCNC: SETUP network=#$network interface=$iface mac_source=$source")
+        return mac
+    }
+
     private suspend fun wifiStationMac(context: Context, network: Network): String? {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
         val caps = cm.getNetworkCapabilities(network) ?: return null
@@ -6067,9 +6081,10 @@ object HyperCarRepo {
         if (network != null) vpnBindPause.get()?.takeIf { it.attempt == attempt }?.let { vpnBindPause.compareAndSet(it, null) }
         // Resolve before opening the control TCP socket; optional shell metadata must not
         // delay the first SETUP on an already accepted receiver connection.
-        if (network != null && headUnitProfile.protocolProfileId == "bmw_id85" &&
+        val ccnc = headUnitProfile.id == HeadUnitProfiles.HYUNDAI_CCNC_ID
+        if (network != null && (ccnc || headUnitProfile.protocolProfileId == "bmw_id85") &&
             wifiStationSnapshot?.let { it.first == attempt && it.second == network } != true) {
-            val mac = try { wifiStationMac(context, network) }
+            val mac = try { if (ccnc) ccncStationMac(context, network) else wifiStationMac(context, network) }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) {
                 log("SESSION-IDENTITY: Wi-Fi 地址未取得，沿用设备身份：${error.javaClass.simpleName}")
@@ -7971,8 +7986,7 @@ object HyperCarRepo {
                     val rate = detail.substringAfter(' ').toIntOrNull() ?: return
                     val receiver = sessionReceiverMac
                     val attempt = connectionAttemptId
-                    val muteCompat = sessionCallMuteCompat
-                    log("CALL-AUDIO: armed source=$sessionCarSource rate=$rate missing_control_mute=$muteCompat")
+                    log("CALL-AUDIO: armed source=$sessionCarSource rate=$rate missing_control_mute=auto")
                     val hfpTrace = hfpTimeline.forEngine(callbackOwner)
                     scope.launch {
                         fun current() = sessionLive.get() && engineCallbacks.isCurrent(callbackOwner) &&
@@ -7980,7 +7994,7 @@ object HyperCarRepo {
                             receiver.equals(sessionReceiverMac, ignoreCase = true)
                         val wechat = if (sessionSelfCallAudio && current()) WechatCallOffers.arm(token, ::current) else null
                         try {
-                            CarWithCallAudio.monitor(context, token, rate, ::current, receiver, muteCompat,
+                            CarWithCallAudio.monitor(context, token, rate, ::current, receiver, muteCompat = true,
                                 onOfferLink = { offer, call, knownHfpReturn -> hfpTrace?.linkOffer(token, offer, call, knownHfpReturn) }) { line ->
                                 hfpTrace?.bridgeLine(line, token)
                                 log(line)

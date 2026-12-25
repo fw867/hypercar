@@ -15,6 +15,7 @@ import io.github.hypercar.R
 import io.github.hypercar.core.CodecSurfaceBridge
 import io.github.hypercar.core.MainScreenFirstFrame
 import io.github.hypercar.navigation.AmapAutoNavigation
+import io.github.hypercar.navigation.AmapUcarAppearance
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.spike.IMapCardTouchAdmission
@@ -104,7 +105,10 @@ object MapPreview {
     internal val currentDisplayId: Int get() = displayId
     internal fun ownsAutoDisplay(display: ProjectionDisplay) = display.id > 0 && mapDisplay === display &&
         activeProvider == MapProvider.AMAP_AUTO
+    internal fun ownsPhoneAmapDisplay(display: ProjectionDisplay) = display.id > 0 && mapDisplay === display &&
+        activeProvider == MapProvider.AMAP && carMode
     private var parkedMapCheck: Job? = null
+    private var amapSplashGuard: Job? = null
     private var cardSurface: Surface? = null
     private var cardDisplaySurface: Surface? = null
     @Volatile private var cardBridge: CodecSurfaceBridge? = null
@@ -412,10 +416,12 @@ object MapPreview {
     internal suspend fun prepareProjection(ticket: Long, trace: MainScreenFirstFrame?) = lock.withLock {
         val owner = HyperCarRepo.projectionOwner.value
         AmapAutoNavigation.stop()
+        AmapUcarAppearance.stop()
         CarUiSettings.applySavedMap()
         // A retained phone task may still be guiding after an Auto launch failed.
         MapApps.resetLaunchSession(activeProvider?.takeIf { displayId > 0 })
         parkedMapCheck?.cancel()
+        amapSplashGuard?.cancel()
         clearCardRetry()
         clearMapOutputs()
         mapEngineOwner = owner
@@ -859,6 +865,8 @@ object MapPreview {
 
     suspend fun suspendProjection() = lock.withLock {
         AmapAutoNavigation.stop()
+        AmapUcarAppearance.stop()
+        amapSplashGuard?.cancel()
         clearMapOutputs()
         clearCardRetry()
         retainedForCardRebind = null
@@ -966,6 +974,7 @@ object MapPreview {
         fun publishOutput(reused: Boolean) {
             session.onBound(preferred, provider)
             if (provider == MapProvider.AMAP_AUTO) AmapAutoNavigation.bind(context, mapDisplay, session, mapEngineOwner)
+            else if (provider == MapProvider.AMAP && carMode) AmapUcarAppearance.bind(context, mapDisplay, session)
             val surfaceRebind = if (reused && card != null && mapDisplay === retainedForCardRebind) {
                 MapCardSurfaceRebind(attachedAtMs = SystemClock.uptimeMillis(), routeStartedAtMs = beganAt)
             } else null
@@ -1113,10 +1122,52 @@ object MapPreview {
         }
         bindMapOutputs(nextPresentation, w, h, mapDpi)
         publishOutput(reused = false)
+        if (provider == MapProvider.AMAP && carMode && recoveringProvider == null) {
+            watchAmapColdStart(mapDisplay, session, nextPresentation)
+        }
         HyperCarRepo.log("CARUI-PREVIEW: ${context.getString(provider.labelRes)}初次启动 display=$displayId carMode=$carMode ${w}x$h dpi=$newDpi presentation=$presentation")
         if (provider.usesCarInterface) HyperCarRepo.log("CARUI-PREVIEW: 自动巡航跟随${context.getString(provider.labelRes)}原生设置")
         if (!resumeRetainedCard) _status.value = null
         return displayId
+    }
+
+    private fun watchAmapColdStart(
+        targetDisplay: ProjectionDisplay,
+        session: MapLaunchSession,
+        layout: MapPresentation,
+    ) {
+        amapSplashGuard?.cancel()
+        val id = targetDisplay.id
+        fun stillTarget() = mapDisplay === targetDisplay && !stopped &&
+            activeProvider == MapProvider.AMAP && carMode && session === MapApps.launchSession &&
+            presentation == layout
+        amapSplashGuard = scope.launch {
+            // UcarSplashActivity finishes right after launching UcarMapActivity. When Android's BAL
+            // blocks that second hop (e.g. appSwitchState=0 right after Home), the display is left empty.
+            guardAmapColdStart(
+                displayId = id,
+                stillTarget = ::stillTarget,
+                readSnapshot = {
+                    ShizukuTools.exec(
+                        "dumpsys activity activities | grep -E '^(Display #|[[:space:]]*(topResumedActivity=|mResumedActivity:))'",
+                        2_500,
+                        ::stillTarget,
+                    ).takeIf { it.ok }?.out
+                },
+                launchMap = {
+                    lock.withLock {
+                        if (!stillTarget()) return@withLock null
+                        SpikeShell.startAmapActivity(id, layout, AmapEntry.CAR_MAP, ::stillTarget)
+                    }
+                },
+                onRecovered = { recovery ->
+                    HyperCarRepo.log("CARUI-PREVIEW: 高德冷启动 Splash 跳转未落地，直接拉起 UcarMapActivity display=$id layout=$layout result=$recovery")
+                },
+                onError = { e ->
+                    HyperCarRepo.log("CARUI-PREVIEW: 高德冷启动兜底检测异常 display=$id ${e.javaClass.simpleName}: ${e.message}")
+                },
+            )
+        }
     }
 
     // Single-task launchers can report success while keeping the activity on another display.
@@ -1132,6 +1183,8 @@ object MapPreview {
 
     private suspend fun releaseMapTask(terminateProvider: Boolean = true) {
         AmapAutoNavigation.stop()
+        AmapUcarAppearance.stop()
+        amapSplashGuard?.cancel()
         clearMapOutputs()
         clearCardRetry()
         MapDiagnostics.stop()

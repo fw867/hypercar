@@ -78,17 +78,71 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
     }
 }
 
-/** Only refresh an existing UCar activity on the map display. Another foreground page may own the route. */
-internal fun hasResumedUcarActivity(summary: String, displayId: Int): Boolean {
+internal enum class UcarDisplayActivity { MAP, SPLASH, OTHER, NONE }
+
+internal fun resumedUcarDisplayActivity(summary: String, displayId: Int): UcarDisplayActivity {
     var onMapDisplay = false
+    var sawOther = false
     for (line in summary.lineSequence().map { it.trim() }) {
         if (line.startsWith("Display #")) {
             onMapDisplay = line.substringAfter('#').takeWhile(Char::isDigit).toIntOrNull() == displayId
         } else if (onMapDisplay && (line.startsWith("topResumedActivity=") || line.startsWith("mResumedActivity:"))) {
-            if (line.contains(" com.autonavi.minimap/com.autonavi.map.activity.UcarMapActivity ")) return true
+            if (line.contains(" com.autonavi.minimap/com.autonavi.map.activity.UcarMapActivity ")) {
+                return UcarDisplayActivity.MAP
+            }
+            if (line.contains(" com.autonavi.minimap/com.autonavi.map.activity.UcarSplashActivity ")) {
+                return UcarDisplayActivity.SPLASH
+            }
+            if (!line.endsWith("null")) {
+                sawOther = true
+            }
         }
     }
-    return false
+    return if (sawOther) UcarDisplayActivity.OTHER else UcarDisplayActivity.NONE
+}
+
+/** Only refresh an existing UCar activity on the map display. Another foreground page may own the route. */
+internal fun hasResumedUcarActivity(summary: String, displayId: Int): Boolean =
+    resumedUcarDisplayActivity(summary, displayId) == UcarDisplayActivity.MAP
+
+/**
+ * Watches a cold-started UcarSplashActivity on [displayId]. When Android's BAL blocks its
+ * second-hop launch of UcarMapActivity (leaving the display empty after Splash finishes),
+ * invokes [launchMap] once so the card does not stay blank.
+ */
+internal suspend fun guardAmapColdStart(
+    displayId: Int,
+    delaysMs: LongArray = longArrayOf(1_000L, 1_000L, 1_000L),
+    wait: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
+    stillTarget: () -> Boolean,
+    readSnapshot: suspend () -> String?,
+    launchMap: suspend () -> String?,
+    onRecovered: (String) -> Unit = {},
+    onError: (Exception) -> Unit = {},
+): Boolean {
+    return try {
+        for (waitMs in delaysMs) {
+            wait(waitMs)
+            if (!stillTarget()) return false
+            val summary = readSnapshot() ?: return false
+            if (!stillTarget()) return false
+            when (resumedUcarDisplayActivity(summary, displayId)) {
+                UcarDisplayActivity.MAP, UcarDisplayActivity.OTHER -> return false
+                UcarDisplayActivity.SPLASH -> continue
+                UcarDisplayActivity.NONE -> {
+                    val result = launchMap() ?: return false
+                    onRecovered(result)
+                    return true
+                }
+            }
+        }
+        false
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        onError(e)
+        false
+    }
 }
 
 // One instance per projection or explicit map change. An old launch can only

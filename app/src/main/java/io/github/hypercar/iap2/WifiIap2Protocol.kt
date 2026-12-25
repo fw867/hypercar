@@ -948,6 +948,7 @@ internal class WifiIap2Protocol(
         navigation.declareReceiveSupport(peer)
         declareDestinationReceiveSupport(peer)
         subscriptions.identifyLibraryPeer(peer)
+        subscriptions.declareCallStateUpdateSupport(peer.declaredReceiveIds.takeIf { peer.validMessageLists })
         subscriptions.identify(peer.model, peer.manufacturer)
         cancelStaleOutput()
         updateDestinationTarget()

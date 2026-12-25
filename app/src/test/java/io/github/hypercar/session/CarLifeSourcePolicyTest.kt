@@ -34,16 +34,6 @@ class CarLifeSourcePolicyTest {
         assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", false, true, xiaomi, carPlusCalls = false))
     }
 
-    @Test fun missingControlHintIsOncePerLiveEngineAndNeverEnablesMute() {
-        val hint = CallMuteHint()
-        assertFalse(hint.take(true, false) { false })
-        assertFalse(hint.take(false, false) { true })
-        assertFalse(hint.take(true, true) { true })
-        assertTrue(hint.take(true, false) { true })
-        assertFalse(hint.take(true, false) { true })
-        assertTrue(CallMuteHint().take(true, false) { true })
-    }
-
     @Test fun onlyGatewayTrackSkipsBypassThePhonePlayer() {
         for (source in listOf("carwith", "system_carlife", "car_ui", "other")) {
             for (usage in listOf(0xb5, 0xb6, 0xcd, 0xb0, 0xb1, 0xb3, 0xb4, 0xcf, 0xb0020, 0x100b5)) {
@@ -70,16 +60,6 @@ class CarLifeSourcePolicyTest {
             CarWithSourceProvider.Oppo, prefs[CarLifeSourcePolicy.carPlusCallKey(profile)] ?: true)
         assertFalse(enabled("bmw_id85"))
         assertTrue(enabled("bmw_id9"))
-    }
-
-    @Test fun callMuteKeyIsScopedToProfileAndActualSource() {
-        fun key(profile: String, source: String, provider: CarWithSourceProvider? = null) =
-            CarLifeSourcePolicy.callMuteKey(profile, source, provider)
-        val oppo = key("bmw_id85", "carwith", CarWithSourceProvider.Oppo)
-        assertNotEquals(oppo, key("bmw_id9", "carwith", CarWithSourceProvider.Oppo))
-        assertNotEquals(oppo, key("bmw_id85", "carwith", CarWithSourceProvider.Xiaomi))
-        assertNotEquals(oppo, key("bmw_id85", "system_carlife"))
-        assertEquals(key("bmw_id85", "car_ui"), key("bmw_id85", "car_ui", CarWithSourceProvider.Oppo))
     }
 
     @Test fun receiverThemeOnlyTargetsXiaomiAndTheSystemCarLifeEngine() {

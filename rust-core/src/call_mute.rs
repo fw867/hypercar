@@ -61,12 +61,22 @@ pub(crate) struct CallMute {
     advances: u8,
     issued_until: Option<Duration>,
     stopped: bool,
+    rtcp_observed: bool,
 }
 
 impl CallMute {
     pub(crate) fn new(id: i64, rate: u32, format: i64) -> Self {
         Self { id, rate, format, tx: Flow::default(), rx: Flow::default(), clock: None,
-            advances: 0, issued_until: None, stopped: false }
+            advances: 0, issued_until: None, stopped: false, rtcp_observed: false }
+    }
+
+    pub(crate) fn disable_for_rtcp(&mut self) {
+        if !self.rtcp_observed {
+            self.rtcp_observed = true;
+            self.stopped = true;
+            self.clock = None;
+            self.advances = 0;
+        }
     }
 
     fn reset(&mut self) {
@@ -93,7 +103,7 @@ impl CallMute {
     pub(crate) fn microphone(&mut self, now: Duration) -> Option<Duration> {
         self.check(now);
         self.rx.push(now);
-        if self.stopped || self.advances < 2 { return None; }
+        if self.stopped || self.rtcp_observed || self.advances < 2 { return None; }
         // No callback can revoke an in-flight receipt when both RTP directions
         // stop. Bound it by the older packet, including time spent in the IPC queue.
         let until = (self.clock?.0 + FEEDBACK_GAP)
@@ -172,6 +182,20 @@ mod tests {
         assert!(!eligible(true, false, None, false));
         assert!(!eligible(true, true, Some(6001), true));
         assert!(!eligible(true, true, None, true)); // malformed/zero is not an omission
+    }
+
+    #[test]
+    fn rtcp_reception_permanently_disables_compat_fallback() {
+        let mut state = ready();
+        state.disable_for_rtcp();
+        assert!(tick(&mut state, 3020).is_none());
+        for t in (3040..=6000).step_by(20) {
+            assert!(tick(&mut state, t).is_none());
+            if t % 1000 == 0 {
+                state.feedback(ms(t), ms(t), &[row(7, (t as i64 - 1000) * 24)]);
+            }
+        }
+        assert!(tick(&mut state, 6020).is_none());
     }
 
     #[test]

@@ -61,7 +61,21 @@ internal class Iap2StatusSubscriptions(
         authenticated = true
         observeCalls(callStatusRequested)
     }
+    @Volatile private var acceptsCallState = true
+
+    fun declareCallStateUpdateSupport(receiveIds: Set<Int>?) {
+        val allowed = receiveIds == null || Iap2MessageIds.CALL_STATE_UPDATE in receiveIds
+        if (allowed == acceptsCallState) return
+        acceptsCallState = allowed
+        if (!allowed) {
+            pending.remove(Iap2MessageIds.START_CALL_STATE_UPDATES)
+            clearCallSubscription()
+        }
+        log("IAP2-CALL: 0x1d01 receive_4155=$allowed wifi=$wifi")
+    }
+
     fun restartLink() {
+        acceptsCallState = true
         pending.clear()
         bluetoothUpdates.identify(false, emptyMap())
         clearCallSubscription()
@@ -183,6 +197,7 @@ internal class Iap2StatusSubscriptions(
                 Iap2MediaLibrary.updates(fields).also { traceLibrary("rx=0x4c03 planned_reply=0x4c04 count=${it.size}") }
             }
             Iap2MessageIds.START_CALL_STATE_UPDATES -> {
+                if (!acceptsCallState) return true
                 val fields = Iap2Csm.parseParams(frame.body)
                 if (fields.sumOf { it.value.size + Iap2Csm.PARAM_HEADER_BYTES } != frame.body.size ||
                     fields.any { it.value.isNotEmpty() }) return true
@@ -371,7 +386,7 @@ internal class Iap2StatusSubscriptions(
             val reply = checkNotNull(callReplyInFlight?.takeIf { it.frame === frame })
             val current = {
                 val reports = (callState() as? Iap2CallSample.Known)?.reports()
-                callReplyInFlight === reply && clock() < reply.sample.writeDeadline &&
+                acceptsCallState && callReplyInFlight === reply && clock() < reply.sample.writeDeadline &&
                     reports != null && nextIap2CallReport(reports, reply.previouslySent, reply.initial) == reply.report
             }
             Iap2QueuedControl(frame,

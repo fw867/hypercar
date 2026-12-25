@@ -1,5 +1,6 @@
 package io.github.hypercar.navigation
 
+import io.github.hypercar.carui.CarThemeMode
 import io.github.hypercar.carui.ReceiverUiStore
 import org.junit.Assert.*
 import org.junit.Test
@@ -31,19 +32,28 @@ class AmapAutoAppearanceTest {
         assertEquals(5, queries)
     }
 
-    @Test fun queriesAndColdStartResendButDriveRestrictionsAndModeReportsDoNotEcho() {
+    @Test fun queriesAndColdStartResendAndMismatchHealsOnceWithoutEchoingMatchingMode() {
         ui.setLegacyNight(false)
         link.sync(ui.state.value)
-        for (status in listOf(37, 38, 8)) link.receive(ui.state.value, 10019, null, status)
+        // Matching mode report (37=day) and unrelated status (8) do not echo.
+        for (status in listOf(37, 8)) link.receive(ui.state.value, 10019, null, status)
         link.receive(ui.state.value, 10016, 1, null)
         link.receive(ui.state.value, 10016, 99, null)
         link.receive(ui.state.value, 10001, 0, null)
         assertEquals(listOf(1), sent)
+        // A mismatched mode report (38=night when car is day) resends once, then stops looping.
+        link.receive(ui.state.value, 10019, null, 38)
+        link.receive(ui.state.value, 10019, null, 38)
+        assertEquals(listOf(1, 1), sent)
+        // Once Auto reports matching day (37), a later mismatch (38) can heal again.
+        link.receive(ui.state.value, 10019, null, 37)
+        link.receive(ui.state.value, 10019, null, 38)
+        assertEquals(listOf(1, 1, 1), sent)
         link.receive(ui.state.value, 10019, null, 1)
         link.receive(ui.state.value, 10016, 0, null)
         link.receive(ui.state.value, 60020, null, null)
         link.sync(ui.state.value)
-        assertEquals(listOf(1, 1, 1, 1), sent)
+        assertEquals(listOf(1, 1, 1, 1, 1, 1), sent)
         assertEquals(1, queries)
     }
 
@@ -84,5 +94,19 @@ class AmapAutoAppearanceTest {
         repeat(3) { appearance.sync(ui.state.value) }
         assertEquals(2, attempts)
         assertEquals(1, queries)
+    }
+
+    @Test fun followsCarThemeModeAndFallsBackToSystemDayNightWhenReceiverOmitsAppearance() {
+        // Receiver has no appearance signal: AUTO falls back to system day (false -> lamp 1).
+        link.sync(ui.state.value, CarThemeMode.AUTO, systemNight = false)
+        assertEquals(listOf(1), sent)
+        // Explicit DARK / LIGHT in Car UI overrides both system and receiver mode.
+        link.sync(ui.state.value, CarThemeMode.DARK, systemNight = false)
+        link.sync(ui.state.value, CarThemeMode.LIGHT, systemNight = true)
+        assertEquals(listOf(1, 0, 1), sent)
+        // Back to AUTO: receiver signal takes priority over system day/night.
+        ui.setLegacyNight(true)
+        link.sync(ui.state.value, CarThemeMode.AUTO, systemNight = false)
+        assertEquals(listOf(1, 0, 1, 0), sent)
     }
 }

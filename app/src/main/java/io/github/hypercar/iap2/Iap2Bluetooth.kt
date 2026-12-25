@@ -2,6 +2,7 @@ package io.github.hypercar.iap2
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
@@ -114,6 +115,7 @@ class Iap2Bluetooth internal constructor(
     private val onMfiResult: (Long, Boolean, () -> Boolean) -> Unit = { _, _, _ -> },
 ) {
     private val profileId = profile.protocolProfileId
+    private val ccnc = profile.id == HeadUnitProfiles.HYUNDAI_CCNC_ID
 
     /** 被动档案的敲门模式：车机蓝牙连上（或刚配对完成）时主动连一次，次数有预算，
      *  不轮询其它已配对设备；启动时只在车机此刻在范围内才敲门。 */
@@ -197,6 +199,7 @@ class Iap2Bluetooth internal constructor(
         val thread: Thread,
         val links: LinkDialBudget?,
     ) {
+        val ccncRevision = AtomicLong()
         val accepted = AtomicLong()
         val rejected = AtomicLong()
         val outboundRetry = ArrayBlockingQueue<Unit>(1)
@@ -304,6 +307,7 @@ class Iap2Bluetooth internal constructor(
         val admittable = current && sessions.admitInbound(acceptedTicket) != null && acceptsTarget
         if (admittable && !(profileId == HeadUnitProfiles.BMW_ID6.id && tag == "BT-MARKER" && isSessionActive)) {
             worker.links?.inbound(peerAddress, carSelection ?: outboundCarSelection())
+            if (ccnc) worker.ccncRevision.incrementAndGet()
             noteInboundAdmission(arrival)
         }
         if (current) onBluetoothStep(arrival, if (acceptsTarget) BluetoothStep.INBOUND else BluetoothStep.INBOUND_OTHER_TARGET)
@@ -748,6 +752,7 @@ class Iap2Bluetooth internal constructor(
         }
         if (promoted) {
             worker.links?.inbound(peerAddress, outboundCarSelection())
+            if (ccnc) worker.ccncRevision.incrementAndGet()
             noteInboundAdmission(arrival.copy(uptime = SystemClock.uptimeMillis()))
         }
         cancelBmwProbe("inbound $tag")
@@ -1131,6 +1136,59 @@ class Iap2Bluetooth internal constructor(
     }
 
     @SuppressLint("MissingPermission")
+    private fun refreshCcncBond(worker: AcceptWorker, device: BluetoothDevice, peer: String) {
+        val selection = outboundCarSelection() ?: return
+        val ticket = sessions.ticket() ?: return
+        if (selection.target != null && !selection.target.equals(peer, true)) return
+        if (selection.target == null && !autoPeer(device, SettingsStore.isCarPaired(peer)).eligible) return
+        val revision = worker.ccncRevision.incrementAndGet()
+        worker.outboundRetry.offer(Unit)
+        val baseline = sessionStartCount
+        fun current() = running && acceptWorker === worker && worker.ccncRevision.get() == revision &&
+            sessions.allowsOutbound(ticket) && selection.isCurrent(outboundCarSelection()) &&
+            sessionStartCount == baseline && !isSessionActive && !sessionInFlight()
+        Thread({
+            sleepQuietly(200)
+            if (!current() || runCatching { device.bondState }.getOrNull() != BluetoothDevice.BOND_BONDED) return@Thread
+            var refreshError: IOException? = null
+            val replaced = worker.listener.refresh(::current) { refreshError = it }
+            if (!current()) return@Thread
+            val reason = refreshError?.let { " refresh_error=${bluetoothError(it)}" }.orEmpty()
+            log("BT-CCNC: paired listener_refreshed=$replaced listening=$isListening inbound_grace_ms=8000$reason")
+            val token = "ccnc-" + java.util.UUID.randomUUID()
+            val owner = android.os.Binder()
+            val result = runCatching {
+                io.github.hypercar.spike.SpikeShell.startBluetoothDiscoverable(owner, token, 180)
+            }.getOrNull()
+            log("BT-CCNC: discoverable=180s result=${result?.substringBefore(' ') ?: "unavailable"}")
+            if (result?.startsWith("OK") == true) {
+                try {
+                    val end = SystemClock.elapsedRealtime() + 180_000
+                    while (current() && SystemClock.elapsedRealtime() < end) sleepQuietly(500)
+                } finally {
+                    runCatching { io.github.hypercar.spike.SpikeShell.stopBluetoothDiscoverable(token) }
+                    java.lang.ref.Reference.reachabilityFence(owner)
+                }
+            } else if (result?.startsWith("SKIP") != true && current()) {
+                runCatching {
+                    appContext.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+                        .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 180)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }.onFailure { log("BT-CCNC: discoverable prompt failed ${it.javaClass.simpleName}") }
+            }
+        }, "iap2-ccnc-bond").apply { isDaemon = true; start() }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun noteCcncAclConnected(worker: AcceptWorker, device: BluetoothDevice, peer: String) {
+        if (acceptWorker !== worker) return
+        val selection = outboundCarSelection() ?: return
+        if (selection.target != null && !selection.target.equals(peer, true)) return
+        if (selection.target == null && !autoPeer(device, SettingsStore.isCarPaired(peer)).eligible) return
+        worker.ccncRevision.incrementAndGet()
+        worker.outboundRetry.offer(Unit)
+    }
+
     private fun connectLoop(worker: AcceptWorker) {
         val bondReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
@@ -1158,6 +1216,9 @@ class Iap2Bluetooth internal constructor(
                 val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
                 val peer = safeAddress(device)
                 val target = targetProvider()
+                if (ccnc && bonded && device != null && peer != null &&
+                    intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR) == BluetoothDevice.BOND_BONDING)
+                    refreshCcncBond(worker, device, peer)
                 if (CarTargetPolicy.matchesSelectedBond(target, peer, bonded)) worker.outboundRetry.offer(Unit)
                 else if (bonded && target == null && device != null && peer != null) {
                     val scan = worker.autoScan
@@ -1166,7 +1227,7 @@ class Iap2Bluetooth internal constructor(
                 if (linkDial && bonded && peer != null) signalLink(worker, peer, LinkDialBudget.Event.BONDED)
             }
         }
-        val linkReceiver = if (linkDial) object : BroadcastReceiver() {
+        val linkReceiver = if (linkDial || ccnc) object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 @Suppress("DEPRECATION")
                 val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
@@ -1175,8 +1236,11 @@ class Iap2Bluetooth internal constructor(
                 if (!CarAclPolicy.isClassicCarLink(transport, type)) return
                 val peer = safeAddress(device) ?: return
                 when (intent.action) {
-                    BluetoothDevice.ACTION_ACL_CONNECTED -> signalLink(worker, peer, LinkDialBudget.Event.CONNECTED)
-                    BluetoothDevice.ACTION_ACL_DISCONNECTED -> synchronized(this@Iap2Bluetooth) {
+                    BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                        if (linkDial) signalLink(worker, peer, LinkDialBudget.Event.CONNECTED)
+                        if (ccnc) noteCcncAclConnected(worker, device, peer)
+                    }
+                    BluetoothDevice.ACTION_ACL_DISCONNECTED -> if (linkDial) synchronized(this@Iap2Bluetooth) {
                         if (acceptWorker !== worker) return
                         worker.links?.disconnect(peer)
                         io.github.hypercar.bluetooth.CarProfileGuard.onCorsairDisconnected(peer)
@@ -1219,6 +1283,7 @@ class Iap2Bluetooth internal constructor(
         val adapter = adapterOrNull() ?: return
         var inboundGraceDone = false
         val selectedDiagnostics = SelectedServiceDiagnostics()
+        val fallback = if (ccnc) CcncFallback() else null
         while (running && generation.get() == myGeneration) {
             if (Thread.currentThread().isInterrupted) return
             // 会话期间静默：两条 RFCOMM 会互相踩（见 sessionOwner 注释）
@@ -1252,10 +1317,19 @@ class Iap2Bluetooth internal constructor(
             val explicitTarget = selection.target
             val preferred = preferredProvider()
             val baseline = sessionStartCount
+            val round = fallback?.let { CcncFallback.Round(ticket, selection, stamp.attempt, baseline, worker.ccncRevision.get()) }
+            if (fallback != null && round != null) {
+                val delay = fallback.remaining(round, SystemClock.elapsedRealtime())
+                if (delay > 0 || !fallback.available(round) || sessionInFlight()) {
+                    if (!worker.awaitOutboundRetry(if (delay > 0) delay.coerceAtMost(1000) else 1000)) return
+                    continue
+                }
+            }
             fun current() = running && acceptWorker === worker && !Thread.currentThread().isInterrupted &&
                 sessions.allowsOutbound(ticket) && !isSessionActive && sessionStartCount == baseline &&
                 selection.isCurrent(outboundCarSelection()) &&
-                preferredProvider() == preferred
+                preferredProvider() == preferred &&
+                (round == null || worker.ccncRevision.get() == round.linkRevision && !sessionInFlight())
             // Explicit selections already identify the peer. Read its system bond directly;
             // SDP and the adapter's bonded-device list are only needed for auto discovery.
             val targetDevice = explicitTarget?.let { runCatching { adapter.getRemoteDevice(it) }.getOrNull() }
@@ -1347,6 +1421,11 @@ class Iap2Bluetooth internal constructor(
                 val restart = if (profile.id == HeadUnitProfiles.LANTONDA_T113_ID)
                     io.github.hypercar.session.HyperCarRepo.t113Reconnect.outbound(device.address) else null
                 if (restart?.canDial(SystemClock.elapsedRealtime()) == false) continue
+                if (fallback != null && round != null) {
+                    val present = awaitIap2Service(device, stamp, ::current)
+                    if (!fallback.claim(round, SystemClock.elapsedRealtime(), present, ::current)) continue
+                    log("BT-CCNC: inbound_grace_elapsed=true accessory_sdp=present fallback=1/1 preserve_hfp_a2dp=true")
+                }
                 val socket = tryConnect(device, ticket, worker, selection, restart, stamp,
                     stillCandidate = { eligible() && current() }) {
                     lastFailureAt = SystemClock.elapsedRealtime()
@@ -1356,6 +1435,7 @@ class Iap2Bluetooth internal constructor(
                     reconnect = restart
                     break
                 }
+                if (ccnc) break
                 val failedAt = lastFailureAt
                 if (failedAt != null && explicitTarget != null && current() &&
                     selectedDiagnostics.claim(ticket, stamp.attempt, selection)) {
@@ -1759,11 +1839,14 @@ class Iap2Bluetooth internal constructor(
                     dialTimer, rfcommCleanup,
                     connected = { socket.isConnected },
                     abort = transport::endIo,
-                    dial = socket::connect,
+                    dial = {
+                        if (ccnc && (!stillCandidate() || !mayDial())) throw IOException("ccNC fallback superseded")
+                        socket.connect()
+                    },
                 )
             }
             // Keep the connected socket cancellable until runSession claims it.
-            readyForAdmission = current() && sessions.allows(ticket) && !transport.localStopRequested &&
+            readyForAdmission = current() && (!ccnc || stillCandidate()) && sessions.allows(ticket) && !transport.localStopRequested &&
                 reconnect?.dialCurrent(transport.registration) != false
             if (readyForAdmission) onBluetoothStep(stamp, BluetoothStep.RFCOMM_CONNECTED)
             transport.takeIf { readyForAdmission }
@@ -1794,7 +1877,7 @@ class Iap2Bluetooth internal constructor(
         if (!sessions.allowsOutbound(ticket) || now - lastFailureLogAt <= FAILURE_LOG_THROTTLE_MILLIS) return
         lastFailureLogAt = now
         val peer = safeName(device) ?: device.address
-        val retry = if (linkDial) "" else "；${RETRY_DELAY_MILLIS / 1000}s 后重试"
+        val retry = if (linkDial || ccnc) "" else "；${RETRY_DELAY_MILLIS / 1000}s 后重试"
         log("BT-C: $peer RFCOMM stage=$stage ${bluetoothError(error)}$retry")
     }
 

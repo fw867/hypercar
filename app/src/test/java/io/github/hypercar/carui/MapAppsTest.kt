@@ -222,4 +222,73 @@ class MapAppsTest {
         assertFalse(hasResumedUcarActivity("Display #7\n mResumedActivity: ActivityRecord{u0 com.autonavi.amapauto/.MainMapActivity t8}", 7))
         assertFalse(auto.packageName in ProjectionApps.eligiblePackages(listOf(auto.packageName), "self"))
     }
+
+    @Test fun resumedUcarDisplayActivityDistinguishesMapSplashOtherAndEmptyDisplay() {
+        val mapSummary = "Display #244 (activities from top to bottom):\n" +
+            "  mResumedActivity: ActivityRecord{147 u0 com.autonavi.minimap/com.autonavi.map.activity.UcarMapActivity t19154}\n"
+        assertEquals(UcarDisplayActivity.MAP, resumedUcarDisplayActivity(mapSummary, 244))
+        assertEquals(UcarDisplayActivity.NONE, resumedUcarDisplayActivity(mapSummary, 24))
+
+        val splashSummary = "Display #244 (activities from top to bottom):\n" +
+            "  topResumedActivity=ActivityRecord{124 u0 com.autonavi.minimap/com.autonavi.map.activity.UcarSplashActivity t19153}\n"
+        assertEquals(UcarDisplayActivity.SPLASH, resumedUcarDisplayActivity(splashSummary, 244))
+
+        val emptyAfterBalBlock = "Display #0 (activities from top to bottom):\n" +
+            "  topResumedActivity=ActivityRecord{197 u0 com.miui.home/.launcher.Launcher t2}\n" +
+            "Display #244 (activities from top to bottom):\n" +
+            "  mResumedActivity: null\n"
+        assertEquals(UcarDisplayActivity.NONE, resumedUcarDisplayActivity(emptyAfterBalBlock, 244))
+
+        val dialogSummary = "Display #244 (activities from top to bottom):\n" +
+            "  mResumedActivity: ActivityRecord{300 u0 com.autonavi.minimap/com.autonavi.map.activity.PrivacyActivity t19155}\n"
+        assertEquals(UcarDisplayActivity.OTHER, resumedUcarDisplayActivity(dialogSummary, 244))
+    }
+
+    @Test fun guardAmapColdStartWaitsForSplashRecoversOnEmptyAndHandlesShellErrors() = kotlinx.coroutines.runBlocking {
+        val splash = "Display #244\n  topResumedActivity=ActivityRecord{1 u0 com.autonavi.minimap/com.autonavi.map.activity.UcarSplashActivity t1}\n"
+        val map = "Display #244\n  mResumedActivity: ActivityRecord{2 u0 com.autonavi.minimap/com.autonavi.map.activity.UcarMapActivity t2}\n"
+        val empty = "Display #244\n  mResumedActivity: null\n"
+        val other = "Display #244\n  mResumedActivity: ActivityRecord{3 u0 com.autonavi.minimap/com.autonavi.map.activity.PrivacyActivity t3}\n"
+
+        // Splash for 2 polls then empty display on 3rd poll -> recovers once with CAR_MAP.
+        val snapshots = ArrayDeque(listOf(splash, splash, empty))
+        var launches = 0
+        var recoveredResult: String? = null
+        val recovered = guardAmapColdStart(
+            displayId = 244,
+            wait = {},
+            stillTarget = { true },
+            readSnapshot = { snapshots.removeFirst() },
+            launchMap = { launches++; "OK" },
+            onRecovered = { recoveredResult = it },
+        )
+        assertTrue(recovered)
+        assertEquals(1, launches)
+        assertEquals("OK", recoveredResult)
+
+        // Already on UcarMapActivity or showing another dialog -> never launches.
+        for (summary in listOf(map, other)) {
+            var count = 0
+            assertFalse(guardAmapColdStart(
+                displayId = 244,
+                wait = {},
+                stillTarget = { true },
+                readSnapshot = { summary },
+                launchMap = { count++; "OK" },
+            ))
+            assertEquals(0, count)
+        }
+
+        // Shell exception is caught cleanly without crashing the coroutine.
+        var caught: Exception? = null
+        assertFalse(guardAmapColdStart(
+            displayId = 244,
+            wait = {},
+            stillTarget = { true },
+            readSnapshot = { throw IllegalStateException("shizuku dead") },
+            launchMap = { "OK" },
+            onError = { caught = it },
+        ))
+        assertEquals("shizuku dead", caught?.message)
+    }
 }

@@ -118,6 +118,16 @@ class DiscoverabilityLeaseTest {
         assertEquals(60L, f.radio.timeout)
     }
 
+    @Test fun onlyCcncCanUseTheExtendedPairingWindow() {
+        val f = Fixture()
+        assertTrue(f.lease.begin("bmw", 180).startsWith("ERR"))
+        assertTrue(f.lease.begin("ccnc-a", 181).startsWith("ERR"))
+        assertTrue(f.lease.begin("ccnc-a", 180).startsWith("OK"))
+        assertEquals(180L, f.radio.timeout)
+        f.lease.end("ccnc-a")
+        assertEquals(60L, f.radio.timeout)
+    }
+
     @Test fun refusesUnboundedOrOverlappingWindows() {
         val f = Fixture()
         assertTrue(f.lease.begin("a", 0).startsWith("ERR"))

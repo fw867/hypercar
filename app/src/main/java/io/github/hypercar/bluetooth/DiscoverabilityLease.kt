@@ -3,6 +3,9 @@ package io.github.hypercar.bluetooth
 import java.io.Closeable
 
 /** 有限时长的经典可发现窗口；只接管原本可连接、不可发现的状态。 */
+internal fun validDiscoveryWindow(token: String, seconds: Int) =
+    seconds in 1..30 || (seconds == 180 && token.startsWith("ccnc-"))
+
 internal class DiscoverabilityLease(
     private val port: Port,
     private val schedule: (Long, () -> Unit) -> Closeable,
@@ -21,7 +24,7 @@ internal class DiscoverabilityLease(
 
     @Synchronized fun begin(token: String, seconds: Int): String {
         if (window != null) return "SKIP 已有可发现窗口"
-        if (seconds !in 1..30) return "ERR 可发现窗口必须为 1..30 秒"
+        if (!io.github.hypercar.bluetooth.validDiscoveryWindow(token, seconds)) return "ERR 无效的可发现窗口"
         return try {
             val mode = port.mode()
             if (mode != 21) return "SKIP 原扫描模式=$mode，保留系统/用户状态"

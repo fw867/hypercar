@@ -146,6 +146,7 @@ internal object NavigationSources {
     fun clear() {
         if (io.github.hypercar.BuildConfig.DEBUG) HudSourceWrites.publish { preview.set(null) }
         AmapAutoNavigation.stop()
+        AmapUcarAppearance.stop()
         AmapNavigation.clear()
         GoogleNavigation.clear()
         AmapLinkNavigation.clear()

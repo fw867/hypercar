@@ -1244,6 +1244,7 @@ class Iap2SenderSession internal constructor(
             endpointGeneration.confirmWildlander(receiverAddress)
         }
         navigation.declareReceiveSupport(ident)
+        subscriptions.declareCallStateUpdateSupport(ident.declaredReceiveIds.takeIf { ident.validMessageLists })
         subscriptions.identify(ident.model, ident.manufacturer)
         media.identify(ident.hidComponents)
         onIdentification(ident)
@@ -2101,6 +2102,7 @@ class Iap2SenderSession internal constructor(
                     observeNowPlayingSupport(ident)
                     observeGreetingSupport(ident)
                     navigation.declareReceiveSupport(ident)
+                    subscriptions.declareCallStateUpdateSupport(ident.declaredReceiveIds.takeIf { ident.validMessageLists })
                     subscriptions.identify(ident.model, ident.manufacturer)
                     media.identify(ident.hidComponents)
                 }

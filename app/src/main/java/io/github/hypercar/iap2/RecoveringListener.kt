@@ -33,8 +33,27 @@ internal class RecoveringListener<S : Closeable, C : Closeable>(
     val isRegistered: Boolean get() = active() && socket.get() != null
     private fun active() = !stopped && ownerAlive()
 
+    /** Publish the replacement before retiring the socket blocked in accept(). */
+    fun refresh(current: () -> Boolean): Boolean = refresh(current) {}
+
+    fun refresh(current: () -> Boolean, onError: (IOException) -> Unit): Boolean {
+        val old = socket.get() ?: return false
+        if (!active() || !current()) return false
+        val next = try { socketOperation(open) } catch (error: IOException) {
+            onError(error)
+            return false
+        }
+        if (!active() || !current() || !socket.compareAndSet(old, next)) {
+            runCatching { next.close() }
+            return false
+        }
+        runCatching { old.close() }
+        return active() && socket.get() === next
+    }
+
     fun acceptNext(): C? {
         while (active()) {
+            var accepting: S? = null
             var stage = FailureStage.REGISTER
             try {
                 val listener = socket.get() ?: socketOperation(open).let { created ->
@@ -51,12 +70,15 @@ internal class RecoveringListener<S : Closeable, C : Closeable>(
                     socket.get()
                 } ?: continue
                 if (!active()) { close(); return null }
+                accepting = listener
                 stage = FailureStage.ACCEPT
                 val connection = socketOperation { accept(listener) }
                 if (!active()) { runCatching { connection.close() }; close(); return null }
                 return connection
             } catch (error: IOException) {
-                socket.getAndSet(null)?.let { runCatching { it.close() } }
+                // A retired accept must never close its replacement or delay it by a retry.
+                if (accepting != null && !socket.compareAndSet(accepting, null)) continue
+                accepting?.let { runCatching { it.close() } }
                 if (!active()) return null
                 if (failedSince == null) failedSince = nowMillis()
                 diagnostics = when (stage) {

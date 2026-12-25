@@ -4,6 +4,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Iap2StatusSubscriptionsTest {
+    @Test fun callDeclarationWithdrawsPendingReportsAndResetsAcrossLinks() {
+        val session = Iap2StatusSubscriptions(callState = { Iap2CallSample.Known(Iap2CallState.ACTIVE) })
+        val start = Iap2Csm.Frame(0x4154, byteArrayOf())
+        session.authenticated()
+        session.handle(start)
+        session.declareCallStateUpdateSupport(setOf(0x5201))
+        assertTrue(session.drain().isEmpty())
+        session.handle(start)
+        assertTrue(session.drain().isEmpty())
+        session.declareCallStateUpdateSupport(setOf(0x4155))
+        session.handle(start)
+        assertEquals(0x4155, session.drain().single().messageId)
+        session.declareCallStateUpdateSupport(emptySet())
+        session.restartLink()
+        session.handle(start)
+        assertEquals(0x4155, session.drain().single().messageId)
+    }
+
     @Test fun mguCommunicationsSendsOnlyChangesUntilStopOrLinkRestart() {
         var reads = 0
         var sample = Iap2Communications(signal = 3, registration = 4, airplane = false, carrier = "Carrier")

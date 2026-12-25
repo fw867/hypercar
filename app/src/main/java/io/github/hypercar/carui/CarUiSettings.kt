@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 enum class CarThemeMode { AUTO, LIGHT, DARK }
 
@@ -44,6 +46,8 @@ object CarUiSettings {
         private set
     var themeMode: CarThemeMode by mutableStateOf(CarThemeMode.AUTO)
         private set
+    private val _themeModeFlow = MutableStateFlow(CarThemeMode.AUTO)
+    internal val themeModeFlow = _themeModeFlow.asStateFlow()
     internal var drivingMode: CarDrivingMode by mutableStateOf(CarDrivingMode.AUTO)
         private set
     var wallpaper: CarWallpaper by mutableStateOf(CarWallpaper.GUANGYING)
@@ -72,6 +76,7 @@ object CarUiSettings {
         themeMode = runCatching {
             CarThemeMode.valueOf(p.getString("theme_mode", CarThemeMode.AUTO.name)!!)
         }.getOrDefault(CarThemeMode.AUTO)
+        _themeModeFlow.value = themeMode
         drivingMode = CarDrivingMode.fromPreference(p.getString("driving_mode", null))
         wallpaper = CarWallpapers.fromId(p.getString("wallpaper", CarWallpaper.GUANGYING.id))
         musicCardMode = MusicCardMode.fromPreference(p.getString("music_card_mode", null))
@@ -159,6 +164,7 @@ object CarUiSettings {
 
     fun updateThemeMode(mode: CarThemeMode) {
         themeMode = mode
+        _themeModeFlow.value = mode
         prefs?.edit()?.putString("theme_mode", mode.name)?.apply()
     }
 

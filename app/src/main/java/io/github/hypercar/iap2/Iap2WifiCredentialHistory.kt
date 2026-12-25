@@ -112,7 +112,7 @@ class Iap2WifiCredentialHistory {
             val credential = inheritReportedDetails(reported, current)
             if (isRetiredRecoveryCredential(credential.ssid, credential.passphrase, credential.securityType, credential.bssid) ||
                 isSupersededSecurity(credential, hotspot)) return null
-            if (hotspot != null && current?.passphrase != credential.passphrase &&
+            if (hotspot != null && current != null && current.passphrase != credential.passphrase &&
                 credential.passphrase in hotspot.supersededCredentials) return null
             if (credential.ssid != activeSsid &&
                 hotspot?.cachePasswordsReplacedByDifferentSsid?.contains(credential.passphrase) == true) return null

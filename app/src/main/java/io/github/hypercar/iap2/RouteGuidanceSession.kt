@@ -39,6 +39,8 @@ internal class RouteGuidanceSession(
 ) {
     private class Subscription(val source: Boolean, val support: Boolean) {
         @Volatile var active = true
+        // A late write for the previous subscription must not satisfy a new start.
+        var needsInitialStatus = true
         var lanePending: LanePublication? = null
         var laneWritten: LanePublication? = null
         @Volatile var maneuverWritten: WrittenManeuver? = null
@@ -331,7 +333,7 @@ internal class RouteGuidanceSession(
         val current = hudCue(cue).takeIf { enabled }
         // Box 0x6317c..0x6323c stores the subscription without inventing an initial
         // navigation state. Still clear a route once when a previously published source ends.
-        if (current == null && publishedComponents.isEmpty() &&
+        if (current == null && publishedComponents.isEmpty() && subscribers.values.none { it.needsInitialStatus } &&
             (receiverTripCache == null || subscribers.keys.none { publishedTrip.components.getValue(it).active })) return emptyList()
         // When scope/source disappears send one no-route update to clear the old arrow.
         // Signal ticks and expiry must not consume the normal turn/status update budget.
@@ -399,7 +401,8 @@ internal class RouteGuidanceSession(
             val laneGroups = proposedLanes.takeIf { lanePublication != null }
             val trip = sampledTrip.forComponent(component)
             val cache = publishedTrip.components.getValue(component)
-            if (current == null && component !in publishedComponents && (receiverTripCache == null || !cache.active)) continue
+            if (current == null && component !in publishedComponents && !subscription.needsInitialStatus &&
+                (receiverTripCache == null || !cache.active)) continue
             val replay = pendingReplay[component].orEmpty()
             val replayPrimary = (0x5202 to 0) in replay
             val replayPreview = (0x5202 to 1) in replay
@@ -610,6 +613,11 @@ internal class RouteGuidanceSession(
                 supplemental = replayStatus, laneCurrent = laneReferencesCurrent,
                 checksPreview = acceptsPreview(component),
                 retainHudFieldsOnRetirement = retainTrip) {
+                // A committed initial status satisfies the receiver subscription watchdog.
+                // It must not consume the normal update budget: the first real cue after a
+                // subscription still needs an immediate, unpaced publication.
+                subscription.needsInitialStatus = false
+                if (current == null && subscription.active) nextUpdate = 0
                 // Once byte one won the write gate, a subscription replacement cannot
                 // undo the receiver's component cache update.
                 if (publishedTrip.components[component] !== cache) return@add true

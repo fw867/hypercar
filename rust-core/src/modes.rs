@@ -201,6 +201,7 @@ pub struct Modes {
     speech: i64,
     playback_enabled: bool,
     // Until the first ccNC media sender is installed, an Untake only frees the slot.
+    ccnc: bool,
     ccnc_waiting_for_media: bool,
     receiver_audio_taken: bool,
     receiver_screen_requested: bool,
@@ -698,6 +699,7 @@ impl Modes {
         // A release-only /info row has no owner. Start from the receiver, while
         // still honouring explicit permanent owners, borrows and constraints.
         let mut value = Self::screen_initial_with_base(info, enable_audio, "HYUNDAI-CCNC", true, Self::box_initial());
+        value.ccnc = true;
         value.ccnc_waiting_for_media = true;
         value
     }
@@ -939,7 +941,11 @@ impl Modes {
     }
     pub(crate) fn response_at(&mut self, command: &Value, receiver_audio_generation: &std::sync::atomic::AtomicU64,
                               received: std::time::Instant) -> Option<ModeReply> {
-        if command.get("type").and_then(Value::as_str) != Some("changeModes") { return None; }
+        let kind = command.get("type").and_then(Value::as_str)?;
+        if kind == "modesChanged" {
+            return self.ccnc.then(|| self.absorb_ccnc_modes_changed(command.get("params"), receiver_audio_generation));
+        }
+        if kind != "changeModes" { return None; }
         let resources = command.get("params").and_then(|p| p.get("resources")).and_then(Value::as_array);
         if let Some(resources) = resources {
             for r in resources.iter().take(8) {
@@ -1015,6 +1021,180 @@ impl Modes {
                 resource_id(entry) == Some(1) && matches!(integer(entry, "transferType"), Some(2 | 4))
             }));
         Some(ModeReply { body, receiver_audio_take, audio_returned, audio_requires_claim })
+    }
+
+    /// #497: absorb receiver-pushed modesChanged snapshots for hyundai_ccnc only,
+    /// validating atomically and preserving active phone call/speech ownership and epochs.
+    fn absorb_ccnc_modes_changed(
+        &mut self,
+        params: Option<&Value>,
+        receiver_audio_generation: &std::sync::atomic::AtomicU64,
+    ) -> ModeReply {
+        let noop = || ModeReply {
+            body: Vec::new(),
+            receiver_audio_take: None,
+            audio_returned: false,
+            audio_requires_claim: false,
+        };
+        let Some(params) = params.filter(|p| p.as_dict().is_some()) else {
+            crate::emit_log(&format!("HYUNDAI-CCNC: receiver modesChanged ignored reason=missing-params {}", self.diagnostics()));
+            return noop();
+        };
+        let mut next = self.clone();
+        let previous_screen_owned = self.screen_owned();
+        let previous_audio_holder = self.resources[1].current;
+        let previous_audio_owner = self.resources[1].permanent;
+        let mut audio_changed = false;
+        let mut resource_changed = false;
+        if let Some(rows) = params.get("resources") {
+            let Some(rows) = rows.as_array() else {
+                crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=resources-type");
+                return noop();
+            };
+            if rows.len() > 8 {
+                crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=resources-limit");
+                return noop();
+            }
+            let mut seen = [false; 2];
+            for v in rows {
+                let Some(id) = resource_id(v) else {
+                    crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=resource-id");
+                    return noop();
+                };
+                if seen[id] {
+                    crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=duplicate-resource");
+                    return noop();
+                }
+                seen[id] = true;
+                let Some(entity) = integer(v, "entity").filter(|n| (0..=2).contains(n)) else {
+                    crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=entity");
+                    return noop();
+                };
+                let permanent = match v.get("permanentEntity") {
+                    None => next.resources[id].permanent,
+                    Some(_) => match integer(v, "permanentEntity").filter(|n| (1..=2).contains(n)) {
+                        Some(p) => p,
+                        None => {
+                            crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=permanent-entity");
+                            return noop();
+                        }
+                    },
+                };
+                let before = next.resources[id].clone();
+                next.resources[id].current = entity;
+                next.resources[id].permanent = permanent;
+                if entity == permanent || entity == 0 {
+                    next.resources[id].borrows.clear();
+                } else if id == 0 && entity == 2 && permanent == 1 && next.resources[0].borrows.is_empty() {
+                    next.resources[0].record_borrow(BorrowId::Anonymous, ANYTIME);
+                }
+                if next.resources[id] != before {
+                    resource_changed = true;
+                    if id == 0 {
+                        next.receiver_screen_requested = true;
+                        next.track_screen_change(&before);
+                    } else {
+                        audio_changed = true;
+                        next.receiver_audio_taken = permanent == 2 && entity == 2;
+                    }
+                }
+            }
+        }
+        if let Some(rows) = params.get("appStates") {
+            let Some(rows) = rows.as_array() else {
+                crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=apps-type");
+                return noop();
+            };
+            if rows.len() > 8 {
+                crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=apps-limit");
+                return noop();
+            }
+            for v in rows {
+                let Some(id @ 1..=3) = integer(v, "appStateID") else {
+                    crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=app-id");
+                    return noop();
+                };
+                let Some(entity) = integer(v, "entity").filter(|n| (0..=2).contains(n)) else {
+                    crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=app-entity");
+                    return noop();
+                };
+                match id {
+                    1 => {
+                        let mode = match v.get("speechMode") {
+                            None => None,
+                            Some(_) => match integer(v, "speechMode").filter(|m| (-1..=2).contains(m)) {
+                                Some(m) => Some(m),
+                                None => {
+                                    crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=speech-mode");
+                                    return noop();
+                                }
+                            },
+                        };
+                        if entity == 2 && mode != Some(-1) {
+                            if next.apps[0] == 1 {
+                                crate::emit_log("HYUNDAI-CCNC: receiver modesChanged preserved active phone speech");
+                            } else {
+                                next.apps[0] = 2;
+                                if let Some(m) = mode.filter(|m| matches!(*m, 1 | 2)) { next.speech = m; }
+                                else if next.speech == -1 { next.speech = 1; }
+                            }
+                        } else if (entity == 0 || mode == Some(-1)) && next.apps[0] == 2 {
+                            next.apps[0] = 0;
+                            next.speech = -1;
+                        }
+                    }
+                    2 => {
+                        if entity == 2 {
+                            if next.phone_entity() == 1 {
+                                crate::emit_log("HYUNDAI-CCNC: receiver modesChanged preserved active phone call");
+                            } else {
+                                next.set_phone_entity(2);
+                            }
+                        } else if entity == 0 && next.phone_entity() == 2 {
+                            next.set_phone_entity(0);
+                        }
+                    }
+                    3 => {
+                        if entity == 2 { next.apps[2] = 2; }
+                        else if entity == 0 && next.apps[2] == 2 { next.apps[2] = 0; }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        if audio_changed {
+            next.audio_borrow_epoch = self.audio_borrow_epoch.wrapping_add(1);
+            next.speech_borrow = None;
+            receiver_audio_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        let speech_changed = (self.apps[0], self.speech) != (next.apps[0], next.speech);
+        if speech_changed { next.speech_epoch = self.speech_epoch.wrapping_add(1); }
+        let nav_changed = self.apps[2] != next.apps[2];
+        if nav_changed {
+            next.navigation_epoch = self.navigation_epoch.wrapping_add(1);
+            next.navigation_receiver_epoch = self.navigation_receiver_epoch.wrapping_add(1);
+            next.unconfirmed_navigation = None;
+        }
+        let phone_changed = self.apps[1] != next.apps[1];
+        if resource_changed || speech_changed || phone_changed || nav_changed {
+            next.audio_epoch = self.audio_epoch.wrapping_add(1);
+        }
+        if audio_changed || next.apps != self.apps || next.speech != self.speech {
+            next.audio_change_epoch = self.audio_change_epoch.wrapping_add(1);
+        }
+        next.returned_screen_grant = (!previous_screen_owned && next.screen_owned() && !audio_changed)
+            .then_some(next.screen_grant_generation);
+        let receiver_audio_take = if self.playback_enabled {
+            match (previous_audio_owner, next.resources[1].permanent) {
+                (1, 2) => Some(true),
+                (2, 0 | 1) => Some(false),
+                _ => None,
+            }
+        } else { None };
+        let audio_returned = self.playback_enabled && previous_audio_holder == 2 && next.audio_can_send();
+        *self = next;
+        crate::emit_log(&format!("HYUNDAI-CCNC: receiver modesChanged applied {}", self.diagnostics()));
+        ModeReply { body: Vec::new(), receiver_audio_take, audio_returned, audio_requires_claim: false }
     }
     pub fn request_ui(&mut self) {
         let before=self.resources[0].clone();
@@ -1771,6 +1951,82 @@ mod tests {
         let response = m.response(&Value::dict(vec![("type",Value::str("changeModes")),("params",malformed_take)]), &Default::default()).unwrap();
         let parsed = bplist::parse(&response.body).unwrap(); assert_eq!(parsed.get("status").and_then(Value::as_int),Some(1)); assert!(parsed.get("params").is_none());
         assert_eq!(before,m.snapshot());
+    }
+
+    #[test]
+    fn ccnc_absorbs_receiver_modes_changed_and_protects_other_profiles_and_active_call() {
+        let take_screen = Value::dict(vec![
+            ("type", Value::str("modesChanged")),
+            ("params", Value::dict(vec![
+                ("resources", Value::array(vec![
+                    Value::dict(vec![("resourceID", Value::int(1)), ("entity", Value::int(2)), ("permanentEntity", Value::int(1))]),
+                    Value::dict(vec![("resourceID", Value::int(2)), ("entity", Value::int(1)), ("permanentEntity", Value::int(1))]),
+                ])),
+                ("appStates", Value::array(vec![
+                    Value::dict(vec![("appStateID", Value::int(2)), ("entity", Value::int(2))]),
+                ])),
+            ])),
+        ]);
+        // Non-ccNC profiles ignore inbound modesChanged completely.
+        for mut other in [Modes::initial(), Modes::box_initial()] {
+            let before = other.snapshot();
+            assert!(other.response(&take_screen, &Default::default()).is_none());
+            assert_eq!(before, other.snapshot());
+        }
+
+        // ccNC absorbs screen borrow + audio grant, bumps receiver_audio_generation, and preserves an active phone call.
+        let mut ccnc = Modes::ccnc_initial(&Value::dict(vec![]), true);
+        ccnc.claim_ccnc_screen(false);
+        assert!(ccnc.screen_owned());
+        ccnc.set_phone_entity(1);
+        let audio_gen = std::sync::atomic::AtomicU64::new(0);
+        let reply = ccnc.response(&take_screen, &audio_gen).unwrap();
+        assert!(reply.body.is_empty());
+        assert!(!ccnc.screen_owned());
+        assert!(ccnc.phone_screen_lease().is_some());
+        assert!(ccnc.audio_owned());
+        assert!(reply.audio_returned);
+        assert_eq!(reply.receiver_audio_take, Some(false));
+        assert_eq!(audio_gen.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(ccnc.phone_entity(), 1, "active phone call must not be clobbered by receiver modesChanged");
+
+        // Malformed modesChanged is rejected atomically without mutating state.
+        let before = ccnc.snapshot();
+        let bad = Value::dict(vec![
+            ("type", Value::str("modesChanged")),
+            ("params", Value::dict(vec![("resources", Value::array(vec![
+                Value::dict(vec![("resourceID", Value::int(1)), ("entity", Value::int(1))]),
+                Value::dict(vec![("resourceID", Value::int(9)), ("entity", Value::int(1))]),
+            ]))])),
+        ]);
+        let bad_reply = ccnc.response(&bad, &audio_gen).unwrap();
+        assert!(bad_reply.body.is_empty());
+        assert_eq!(before, ccnc.snapshot());
+
+        // speechMode=-1 with entity=2 must never produce invalid (apps[0]=2, speech=-1),
+        // and an active phone speech lease (apps[0]=1) must be preserved.
+        let mut speech_ccnc = Modes::ccnc_initial(&Value::dict(vec![]), true);
+        let none_speech = Value::dict(vec![
+            ("type", Value::str("modesChanged")),
+            ("params", Value::dict(vec![("appStates", Value::array(vec![
+                Value::dict(vec![("appStateID", Value::int(1)), ("entity", Value::int(2)), ("speechMode", Value::int(-1))]),
+            ]))])),
+        ]);
+        assert!(speech_ccnc.response(&none_speech, &audio_gen).is_some());
+        assert_eq!((speech_ccnc.apps[0], speech_ccnc.speech), (0, -1));
+
+        let (begin, _lease) = speech_ccnc.speech_begin(true).unwrap();
+        assert!(speech_ccnc.commit_aux(&begin));
+        assert_eq!((speech_ccnc.apps[0], speech_ccnc.speech), (1, 1));
+        let car_speech = Value::dict(vec![
+            ("type", Value::str("modesChanged")),
+            ("params", Value::dict(vec![("appStates", Value::array(vec![
+                Value::dict(vec![("appStateID", Value::int(1)), ("entity", Value::int(2)), ("speechMode", Value::int(2))]),
+            ]))])),
+        ]);
+        assert!(speech_ccnc.response(&car_speech, &audio_gen).is_some());
+        assert_eq!((speech_ccnc.apps[0], speech_ccnc.speech), (1, 1),
+            "active phone speech must not be clobbered by receiver modesChanged");
     }
 }
 

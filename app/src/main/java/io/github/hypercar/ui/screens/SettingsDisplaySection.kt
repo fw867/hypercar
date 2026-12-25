@@ -584,24 +584,6 @@ private fun ProjectionControlSwitches(source: String, connected: Boolean, shizuk
         },
         enabled = state.enabled,
     )
-    if (!saved || profile == null) return
-    val key = CarLifeSourcePolicy.callMuteKey(profile, source, provider)
-    var compat by remember(key) { mutableStateOf(SettingsStore.callMuteCompat(key)) }
-    SwitchRow(
-        title = stringResource(R.string.phone_call_mute_compat),
-        subtitle = stringResource(if (shizukuReady) R.string.phone_call_mute_compat_hint
-            else R.string.phone_calls_require_shizuku),
-        checked = compat && shizukuReady,
-        enabled = state.enabled,
-        onCheckedChange = { value ->
-            scope.launch {
-                if (!state.canChange(ShizukuTools.verifyReady(), connectedNow || HyperCarRepo.hasCurrentSession,
-                        source == SettingsStore.carSource) || !saved || profile != HeadUnitProfiles.selection().profile?.id) return@launch
-                SettingsStore.setCallMuteCompat(key, value)
-                compat = value
-            }
-        },
-    )
 }
 
 @Composable

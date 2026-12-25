@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WifiStationIdentityTest {
+    @Test fun onlyUnambiguousStationEui64AndSafeInterfaceAreAccepted() {
+        fun mac(vararg raw: String) = WifiStationIdentity.fromLinkLocal(raw.map { java.net.InetAddress.getByName(it) })
+        assertEquals("06:12:34:56:78:90", mac("fe80::412:34ff:fe56:7890"))
+        assertNull(mac("fe80::412:34ff:fe56:7890", "fe80::412:34ff:fe56:7891"))
+        assertNull(mac("fe80::412:3400:fe56:7890", "2001::412:34ff:fe56:7890", "192.168.0.1"))
+        assertEquals("wlan2", WifiStationIdentity.stationInterface("wlan2"))
+        assertNull(WifiStationIdentity.stationInterface("wlan1/../wlan0"))
+        assertNull(WifiStationIdentity.stationInterface("wlan1; id"))
+    }
+
     private fun info(ip: String = "172.16.1.2", mac: String = "06:12:34:56:78:90") =
         "WifiInfo: SSID: \"car\", BSSID: 12:22:33:44:55:66, MAC: $mac, IP: /$ip, Supplicant state: COMPLETED"
 
