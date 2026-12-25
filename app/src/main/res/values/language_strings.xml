@@ -17,4 +17,7 @@
     <string name="notification_yadea_stop">Stop projection</string>
     <string name="notification_channel_link">Vehicle sessions</string>
     <string name="notification_link_title">HyperCar is running</string>
+    <string name="notification_wifi_approval_channel">Hotspot connection approval</string>
+    <string name="notification_wifi_approval_title">Confirm the vehicle hotspot</string>
+    <string name="notification_wifi_approval_text">Allow HyperCar to connect to %1$s in the system prompt</string>
 </resources>

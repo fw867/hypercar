@@ -67,6 +67,7 @@ class WifiJoiner(
     internal val hotspotIdentity: CarWifiRequestIdentity? get() = requestIdentity
     private val selectionOwner = android.os.Binder()
     private val selectionToken = AtomicReference<String?>(null)
+    private val approvalPromptShown = java.util.concurrent.atomic.AtomicBoolean(false)
     private var hintRetryAllowed = false
 
     /** 串行化 bind/release（网络回调线程与调用方线程可能并发）。 */
@@ -136,6 +137,7 @@ class WifiJoiner(
         channelFallbackFailed = false
         lastRequestWaitStage = null
         hintRetryAllowed = false
+        approvalPromptShown.set(false)
         // Password length alone cannot distinguish WEP from valid 10/13/26-character WPA2.
         if (isUnsupportedPassphrase(psk)) {
             lastFailureReason = "热点密码不足 8 位，无法按 WPA2 入网"
@@ -480,6 +482,15 @@ class WifiJoiner(
         trace.start(specifier, isCurrent = {
             submitting.get() && (retryDecision?.observingFailure() ?: (waiting.get() && association.owner() === cb))
         }, recordFailure = { retryDecision?.record(it) })
+        // Without the shell selector the system must show its approval dialog.
+        // ColorOS suppresses that dialog for background requesters, so surface
+        // the app first (once per join); with Shizuku the shell selects silently
+        // and no prompt is shown.
+        val shellSelectionExpected = allowShellSelection && ShizukuTools.isReady &&
+            io.github.hypercar.spike.SpikeShell.isConnected()
+        if (!shellSelectionExpected && approvalPromptShown.compareAndSet(false, true)) {
+            trace.log("approval_prompt ${WifiApprovalPrompt.surface(context, ssid)}")
+        }
         try {
             // 系统确认框和关联/DHCP 共用这一个超时窗口，不是单独计时。
             // （该重载的 timeout 参数是 Int，需从 Long 转换）
@@ -707,6 +718,8 @@ class WifiJoiner(
             return null
         } finally {
             waiting.set(false)
+            WifiApprovalPrompt.dismiss(context)
+            approvalPromptShown.set(false)
             stopSelection(trace.id)
             if (!keepTrace) trace.close()
             hintRetryAllowed = !hintSuperseded && CarWifiJoinPolicy.canRetryHint(trace.failureStage,

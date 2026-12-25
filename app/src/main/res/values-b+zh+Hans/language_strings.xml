@@ -17,4 +17,7 @@
     <string name="notification_yadea_stop">停止投屏</string>
     <string name="notification_channel_link">车联会话</string>
     <string name="notification_link_title">HyperCar 运行中</string>
+    <string name="notification_wifi_approval_channel">车机热点连接确认</string>
+    <string name="notification_wifi_approval_title">请确认连接车机热点</string>
+    <string name="notification_wifi_approval_text">在系统弹窗中允许 HyperCar 连接 %1$s</string>
 </resources>
