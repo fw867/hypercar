@@ -327,7 +327,9 @@ private fun AppearanceSettings() {
         )
     }
     SettingsGroup(carString(R.string.car_wallpaper)) {
-        WallpaperPicker()
+        if (LocalDesktopPack.current?.wallpaper != null || CarUiCaster.activeDesktop.photo != null)
+            Text(carString(R.string.theme_wallpaper_active), color = CarMuted, fontSize = 13.sp)
+        else WallpaperPicker()
     }
 }
 

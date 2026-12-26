@@ -31,6 +31,7 @@ internal class MediaCardProjection(
 ) {
     private val app = context.applicationContext
     private val size = PhoneProjectionSize.read(context)
+    private val tabletSize = PhoneProjectionSize.WECHAT_TABLET.forApp(packageName, size.dpi, card = false)
     val error = MutableStateFlow<Int?>(null)
     val windowViewport = MutableStateFlow<WindowViewport?>(null)
     private val shortVideo = ShortVideoApps.isSupported(packageName)
@@ -115,8 +116,9 @@ internal class MediaCardProjection(
         // An application window has music-card geometry but keeps its own limitedUI and cleanup policy.
         val cardViewport = musicCardDensity != null
         val inMusicCard = cardViewport && !floating
-        val viewport = if (musicCardDensity != null) PhoneProjectionSize.musicCard(viewWidth, viewHeight, musicCardDensity)
+        val requested = if (musicCardDensity != null) PhoneProjectionSize.musicCard(viewWidth, viewHeight, musicCardDensity)
             else size.expanded(viewWidth, viewHeight)
+        val viewport = requested.forApp(packageName, size.dpi, cardViewport)
         val request = Request(texture, viewport, !cardViewport && viewport.width > viewport.height,
             viewWidth, viewHeight, inMusicCard, cardViewport)
         if (!input.replace(request)) return false
@@ -155,7 +157,7 @@ internal class MediaCardProjection(
                             if (!isCurrent(request)) return@withLock
                         }
                         // Keep the task and display during the handoff, while sizing the new surface to its pane.
-                        val reuseSize = if (request.expanded && window.weChatTablet) PhoneProjectionSize.WECHAT_TABLET else viewport
+                        val reuseSize = if (request.expanded && window.weChatTablet) tabletSize else viewport
                         texture.setDefaultBufferSize(reuseSize.width, reuseSize.height)
                         val updated = runCatching { target.owner.updateDisplaySurface(
                             target.id, surface, reuseSize.width, reuseSize.height, reuseSize.dpi,
@@ -228,7 +230,7 @@ internal class MediaCardProjection(
     private suspend fun open(
         request: Request, surface: Surface, lease: MediaCardHandoffs.Lease, weChatTablet: Boolean,
     ): Boolean {
-        val viewport = if (weChatTablet) PhoneProjectionSize.WECHAT_TABLET else request.size
+        val viewport = if (weChatTablet) tabletSize else request.size
         val component = runCatching { ProjectionApps.launcherComponent(app, packageName) }.getOrNull()
         if (component == null) {
             if (!weChatTablet && isCurrent(request)) error.value = R.string.car_projection_launch_failed

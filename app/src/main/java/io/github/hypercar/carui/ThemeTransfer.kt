@@ -42,7 +42,9 @@ internal fun readThemeJson(bytes: ByteArray): JSONObject {
                     while (reader.hasNext()) put(value(depth + 1))
                     reader.endArray()
                 }
-                JsonToken.NUMBER -> reader.nextString().toInt()
+                JsonToken.NUMBER -> reader.nextString().let { raw ->
+                    raw.toIntOrNull() ?: raw.toDouble().also { require(it.isFinite()) }
+                }
                 JsonToken.BOOLEAN -> reader.nextBoolean()
                 JsonToken.STRING -> reader.nextString().also {
                     require(it.encodeToByteArray(throwOnInvalidSequence = true).isNotEmpty())
@@ -64,13 +66,17 @@ internal object ThemeTransfer {
     // The .hctheme file and the QR payload contain precisely the same portable link.
     // Also accept plain JSON from theme authors without a signing or registration step.
     fun fromFile(bytes: ByteArray): InstalledTheme {
+        if (bytes.size >= 4 && bytes[0].toInt() == 80 && bytes[1].toInt() == 75) {
+            return ThemeArchive.unpack(bytes) { ref, data -> ThemeArchive.decode(data, 2048, ref).recycle() }
+        }
         require(bytes.size in 1..MAX_LINK)
         val text = bytes.decodeToString(throwOnInvalidSequence = true)
         return if (text.startsWith(PREFIX)) fromLink(text.trimEnd())
-            else InstalledTheme(ThemeFormat.parse(bytes), text)
+            else InstalledTheme(ThemeFormat.parse(bytes), text).also { require(it.pack.pictures.isEmpty()) }
     }
 
     fun link(theme: InstalledTheme): String {
+        require(theme.pack.pictures.isEmpty())
         val bytes = theme.json.toByteArray()
         require(ThemeFormat.parse(bytes) == theme.pack)
         val output = ByteArrayOutputStream()
@@ -87,7 +93,7 @@ internal object ThemeTransfer {
         require(encoder.encodeToString(compressed) == payload)
         val bytes = inflate(compressed)
         require(ThemeFormat.hash(bytes) == link.substring(PREFIX.length, separator))
-        return InstalledTheme(ThemeFormat.parse(bytes), bytes.decodeToString())
+        return InstalledTheme(ThemeFormat.parse(bytes), bytes.decodeToString()).also { require(it.pack.pictures.isEmpty()) }
     }
 
     internal fun inflate(compressed: ByteArray): ByteArray {

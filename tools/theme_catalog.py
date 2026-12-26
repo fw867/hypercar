@@ -3,10 +3,11 @@ import hashlib
 import json
 import re
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "themes"
-BUILTIN = {"liquid", "crystal", "minimal", "aurora", "gt", "gt_vertical"}
+BUILTIN = {"liquid", "crystal", "minimal", "aurora", "gt", "gt_vertical", "lagoon"}
 BASE = {"api", "id", "name", "author", "version", "description", "style"}
 REQUIRED = {"dock", "map", "music", "app"}
 
@@ -64,10 +65,74 @@ def drawing(art, widgets):
     return count
 
 
+def numeric(obj, field, lo, hi, fraction=False):
+    n = obj.get(field, lo)
+    check((type(n) is int or (fraction and type(n) is float)) and lo <= n <= hi, field)
+
+
+def rgba(text):
+    check(re.fullmatch("#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?", text), "RGBA")
+
+
+def fill(f, edge=False):
+    allowed = {"type", "color", "colors", "nightColor", "nightColors", "angle", "centerX", "centerY", "radius", "opacity"}
+    check(f.keys() <= allowed | ({"width"} if edge else set()), "fill")
+    check(("color" in f) != ("colors" in f) and not ("nightColor" in f and "nightColors" in f), "palette")
+    colors = f.get("colors", [f.get("color")])
+    night = f.get("nightColors", [f["nightColor"]] if "nightColor" in f else colors)
+    check(isinstance(colors, list) and isinstance(night, list) and 1 <= len(colors) == len(night) <= 6, "stops")
+    for value in colors + night:
+        rgba(value)
+    if "type" in f:
+        check(f["type"] in (("solid",) if len(colors) == 1 else ("linear", "radial")), "fill type")
+    for k in ("centerX", "centerY", "opacity"):
+        numeric(f, k, 0, 100)
+    numeric(f, "angle", 0, 360)
+    numeric(f, "radius", 1, 200)
+    numeric(f, "width", 0, 4, True)
+
+
+def material(m):
+    check(m.keys() <= {"background", "radius", "border", "blur", "refraction", "highlight", "innerGlow",
+                       "shadow", "texture", "motion", "speed"}, "material")
+    fill(m["background"])
+    if "border" in m:
+        fill(m["border"], True)
+    if "innerGlow" in m:
+        glow = m["innerGlow"]
+        check(glow.keys() <= {"color", "radius"}, "innerGlow")
+        rgba(glow["color"])
+        numeric(glow, "radius", 1, 24)
+    h = m.get("highlight", {})
+    check(h.keys() <= {"angle", "intensity"}, "highlight")
+    numeric(h, "angle", 0, 360)
+    numeric(h, "intensity", 0, 1, True)
+    numeric(m, "refraction", 0, 1, True)
+    numeric(m, "radius", 0, 48)
+    numeric(m, "blur", 0, 32)
+    numeric(m, "shadow", 0, 16)
+    numeric(m, "speed", 1, 4)
+    check(m.get("texture", "none") in ("none", "grain", "brushed"), "texture")
+    check("motion" not in m or m["motion"] in ("pulse", "sweep"), "motion")
+
+
 def validate(item):
-    check(BASE <= item.keys() <= BASE | {"horizontalDock", "insetCover", "widgets", "dayAccent", "nightAccent", "illustrations"}, "fields")
+    extra = {"materials", "wallpaper"} if item["api"] == 2 else set()
+    check(BASE <= item.keys() <= BASE | extra | {"horizontalDock", "insetCover", "widgets", "dayAccent", "nightAccent", "illustrations"}, "fields")
     check(item["style"] in {"liquid", "crystal", "minimal"}, "style")
-    check(type(item["api"]) is int and item["api"] == 1, "api")
+    check(type(item["api"]) is int and item["api"] in (1, 2) and (not extra or extra & item.keys()), "api")
+    check(re.fullmatch("[a-z][a-z0-9_-]{0,39}", item["id"]), "id")
+    materials = item.get("materials", {})
+    if "materials" in item:
+        check(1 <= len(materials) <= 16, "materials")
+    for name, m in materials.items():
+        check(re.fullmatch("[a-zA-Z][a-zA-Z0-9_-]{0,39}", name), "material id")
+        material(m)
+    if "wallpaper" in item:
+        wall = item["wallpaper"]
+        check({"day"} <= wall.keys() <= {"day", "night"}, "wallpaper")
+        for layer in wall.values():
+            fill(layer)
     check(type(item["version"]) is int and 1 <= item["version"] <= 999999, "version")
     for field, limit in (("name", 32), ("author", 48), ("description", 180)):
         value = item[field]
@@ -86,8 +151,13 @@ def validate(item):
         panels.extend((None, a["panel"]) for a in art)
     if any("portraitBox" in p for _, p in panels):
         check(all("portraitBox" in widgets[k] for k in REQUIRED), "incomplete portrait layout")
+    used = [p["material"] for _, p in panels if "material" in p]
+    check(set(used) == set(materials), "material references")
+    check(sum("motion" in materials[k] for k in used) <= 3, "motion budget")
     for name, widget in panels:
         allowed = {"box", "portraitBox", "finish", "radius", "border", "opacity", "font", "day", "night"}
+        if "material" in widget:
+            allowed = (allowed - {"finish", "border", "opacity", "day", "night"}) | {"material"}
         if "portraitBox" in widget:
             bounds(widget["portraitBox"])
         if name is None:
@@ -126,7 +196,7 @@ def validate(item):
             check(luminance >= .48 if field in ("day", "nightAccent") else luminance <= .17, field)
 
 
-def build():
+def build(api=1):
     entries, seen = [], set()
     for folder in ("builtin/desktops", "community"):
         for file in sorted((ROOT / folder).glob("*.json")):
@@ -138,6 +208,8 @@ def build():
             check((key in BUILTIN) == (folder == "builtin/desktops"), file)
             seen.add(key)
             validate(item)
+            if item["api"] > api:
+                continue
             entries.append(dict(preview=item, size=len(data), sha256=hashlib.sha256(data).hexdigest()))
     check(BUILTIN <= seen and len(entries) <= 128, "catalog")
     result = (json.dumps(dict(api=1, themes=entries), ensure_ascii=False, separators=(",", ":")) + "\n").encode()
@@ -145,11 +217,41 @@ def build():
     return result
 
 
+def pack(source, day, night=None):
+    item = json.loads(source.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    validate(item)
+    files = {}
+    wall = {}
+    for mode, path in (("day", day), ("night", night)):
+        if path is None:
+            continue
+        ext = path.suffix.lower()
+        check(ext in (".jpg", ".jpeg", ".png", ".webp") and 0 < path.stat().st_size <= 4194304, "image")
+        data = path.read_bytes()
+        name = mode + ext
+        files[name] = data
+        wall[mode] = dict(image=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+    item.update(api=2, wallpaper=wall)
+    raw = json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode()
+    check(len(raw) <= 32768, "theme.json")
+    out = source.with_suffix(".hctheme")
+    with zipfile.ZipFile(out, "x", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("theme.json", raw)
+        for name, data in files.items():
+            archive.writestr(name, data)
+    print(out)
+
+
 if __name__ == "__main__":
-    output = ROOT / "catalog.json"
-    contents = build()
-    if "--check" in sys.argv:
-        check(output.read_bytes() == contents, "catalog.json, run python tools/theme_catalog.py")
+    if sys.argv[1:2] == ["--pack"]:
+        check(len(sys.argv) in (4, 5), "--pack theme.json day.jpg [night.jpg]")
+        pack(*map(Path, sys.argv[2:]))
     else:
-        output.write_bytes(contents)
-    print(f"Verified {len(json.loads(contents)['themes'])} themes.")
+        for version, name in [(1, "catalog.json"), (2, "catalog-v2.json")]:
+            output = ROOT / name
+            contents = build(version)
+            if "--check" in sys.argv:
+                check(output.read_bytes() == contents, name + ", run python tools/theme_catalog.py")
+            else:
+                output.write_bytes(contents)
+            print(f"Verified {len(json.loads(contents)['themes'])} themes in {name}.")

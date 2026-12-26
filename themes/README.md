@@ -8,7 +8,21 @@
 
 接收方点商店右上角的导入图标，选择主题文件、JSON、二维码图片或粘贴完整的 `hypercar://theme/v1/…` 链接。校验通过后先看昼夜预览，再点「导入到本地」。需要启用时重新打开详情并选用，下次连接生效。二维码太密时可直接传原图，超过单码容量时请用文件或链接。导入不需要相机权限。
 
-分享内容公开可读，无需密码，不包含相册、位置、配对信息或个人设置。`.hctheme` 和二维码中保存同一条链接。链接由固定前缀、原始 JSON 的 SHA-256 小写十六进制摘要、`/` 和 zlib 压缩后的无填充 Base64URL 组成。摘要用于检查传输完整性。所有入口都会校验主题格式、字段和布局范围，不验证作者身份。普通 JSON 可以直接导入，无需签名。
+分享内容公开可读，无需密码。纯 JSON 主题的 `.hctheme` 和二维码中保存同一条链接。链接由固定前缀、原始 JSON 的 SHA-256 小写十六进制摘要、`/` 和 zlib 压缩后的无填充 Base64URL 组成。摘要用于检查传输完整性。所有入口都会校验主题格式、字段和布局范围，不验证作者身份。普通 JSON 可以直接导入，无需签名。
+
+### 将壁纸和主题一起分享
+
+在分享页点「选择壁纸并打包导出」，选一张昼夜共用的图片，或依次选白天、夜间两张。手机会将图片缩至长边不超过 2048 像素、重新编码为 JPEG，并赋予副本新的 ID，原主题和当前选择保持不变。分享前请确认图片可以公开。已带图的主题可直接点「导出主题文件」保留原图。带图主题只通过文件传递，避免二维码或链接丢图。
+
+「设置 → 车机界面 → 选择个人壁纸」设置的是个人覆盖项，仅保存在本机。个人壁纸、相册、定位和配对记录不自动导出。壁纸优先级从高到低为个人壁纸、主题壁纸、车机内置壁纸。更换个人壁纸或恢复默认壁纸均在下次连接生效。
+
+主题作者可在项目根目录使用 Python 3 打包，请为副本先改成未占用的主题 ID。命令保留图片原始字节，分享前请自行移除 EXIF 等私人信息。省略最后一个参数时昼夜共用一张图。
+
+```sh
+python tools/theme_catalog.py --pack mytheme.json day.webp night.jpg
+```
+
+生成的 `mytheme.hctheme` 是无注释 ZIP。根目录仅放 `theme.json` 和它引用的一至两张图片。工具会自动写入 `api: 2`，并把原有壁纸替换为 `wallpaper.day`、`wallpaper.night` 的图片描述，每项包含 `image` 文件名、`bytes` 字节数和 `sha256` 小写十六进制摘要。文件名只允许英文字母、数字、短横线及下划线，扩展名为小写 jpg、jpeg、webp 或 png。每张图最多 4 MiB、单边不超过 8192 像素、总计不超过 3200 万像素，仅支持静态图。导入时校验文件清单、大小、摘要和实际解码结果。在线目录只收录自包含 JSON，带图包可离线分发。
 
 单个主题 JSON 最大 32 KiB，二维码图片最大 8 MiB。重复导入相同主题不会增加副本。与本地或目录已有 ID 冲突的不同内容只有在匹配在线目录的新版文件时才能导入。自行改版分享请换用独立 ID。
 
@@ -24,7 +38,7 @@ python tools/theme_catalog.py --check
 .\gradlew.bat :app:testReleaseUnitTest --tests "*DesktopPackTest"
 ```
 
-4. PR 一并提交主题 JSON 和生成的 [catalog.json](catalog.json)，说明测试过的屏幕比例、亮暗主题及已知限制。不要修改 APK 版本号。可附不含住址、联系人或真实路线的预览图。
+4. PR 一并提交主题 JSON 和有变动的 [旧版目录](catalog.json)、[新版目录](catalog-v2.json)，说明测试过的屏幕比例、亮暗主题及已知限制。不要修改 APK 版本号。可附不含住址、联系人或真实路线的预览图。
 5. 本地真机预览可以临时将社区文件复制进 `themes/builtin/desktops/` 后打包，测试完成移除副本，再执行目录校验。PR 只保留社区原件。
 
 ## 最小自定义桌面
@@ -56,7 +70,7 @@ python tools/theme_catalog.py --check
 
 | 字段 | 约束和用途 |
 | --- | --- |
-| `api`、`version` | 整数，当前 API 为 1，主题版本范围 1 到 999999 |
+| `api`、`version` | 均为整数。基础主题用 API 1，含自定义材质或壁纸的主题用 API 2。主题版本范围 1 到 999999 |
 | `id` | 唯一且与文件名一致，匹配 `[a-z][a-z0-9_-]{0,39}` |
 | `name`、`author`、`description` | 必填，分别最多 32、48、180 个 UTF-16 单元，单行纯文本 |
 | `style` | 必填基础风格，`liquid`、`crystal`、`minimal` |
@@ -92,6 +106,34 @@ python tools/theme_catalog.py --check
 使用 `portraitBox` 时，map、music、app、dock 必须一起指定。其它组件和矢量图形的 panel 可选，未指定时沿用 `box`。两种比例下都要为地图和 Dock 留出空间。未定义竖屏布局的主题沿用原有密度和坐标。
 
 地图、应用原始画面和全幅专辑封面使用圆角与描边，保留原画面与宿主的文字对比度处理。要突出音乐组件的材质请使用 `insetCover: true`。无效字段、未知组件、越界或错误类型均会被拒绝。
+
+## 自定义材质与壁纸（API 2）
+
+将根字段 `api` 设为 2，定义 `materials` 或 `wallpaper`，完整示例见[潮汐 · 琉璃](builtin/desktops/lagoon.json)。组件通过 `"material":"ice"` 引用同名材质。允许在组件上单独覆盖圆角，不与 `finish`、`border`、`day`、`night`、`opacity` 混用。每个主题最多 16 种材质，名称以英文字母开头，长度不超过 40，可用字母、数字、短横线和下划线，每种至少被引用一次。
+
+```json
+{
+  "materials": {
+    "ice": {
+      "background": {"type":"linear","angle":135,"colors":["#F9FFFF","#C9EEFF"],"nightColors":["#142D41","#081827"],"opacity":82},
+      "radius":24, "blur":18, "refraction":0.35,
+      "border":{"width":1.5,"colors":["#FFFFFFCF","#A8DAFF60"]},
+      "highlight":{"angle":60,"intensity":0.15},
+      "innerGlow":{"color":"#75DAFF","radius":10},
+      "texture":"grain", "motion":"sweep", "speed":2
+    }
+  },
+  "wallpaper": {
+    "day":{"type":"radial","colors":["#FFF3CF","#8ED7FF"],"centerX":70,"centerY":15},
+    "night":{"type":"linear","angle":135,"colors":["#131B35","#092F39"]}
+  }
+}
+```
+
+- 背景、边框和壁纸共享填充格式。纯色用 `color`，渐变用 `colors`（2–6 个等距色标）。可选 `nightColor` 或同长度的 `nightColors`。颜色支持 `#RRGGBB` 和 `#RRGGBBAA`。壁纸必填 `day`，未指定 `night` 时复用白天定义。
+- `type` 可选 solid、linear、radial。角度 0–360°，从向右起顺时针旋转。径向中心 `centerX` 和 `centerY` 为 0–100%，半径 `radius` 为长边的 1–200%。`opacity` 为 0–100%。
+- 材质圆角 0–48 dp，边框宽 0–4 dp，高光强度和折射强度 0–1，以上宽度和强度可用小数。内发光半径 1–24 dp，内阴影 `shadow` 0–16 dp。`blur` 为 0–32 的静态壁纸磨砂混合强度，不对实时地图做读回或模糊。折射需要支持着色器的硬件和 Android 13 及以上系统。
+- 纹理可选 none、grain、brushed。动画可选 sweep 或 pulse，省略为静态。速度为 1–4 倍整数，基准周期 16 秒，最多 3 个组件引用动态材质。沿用已有投屏绘制节奏。手机预览显示静态材质，实际折射、磨砂和动效以车机为准。
 
 ## 收起与展开
 
@@ -172,6 +214,6 @@ python tools/theme_catalog.py --check
 
 ## 分发与生效
 
-手机「设置 → 车机界面 → 主题商店」打开时请求 main 分支的 `themes/catalog.json`，也可手动刷新。预览由目录中的主题参数与模拟数据绘制，实际内容随设备宽高比和数据来源变化。GitHub 原始文件缓存可能延迟可见时间。
+手机「设置 → 车机界面 → 主题商店」打开时请求 main 分支的 `themes/catalog-v2.json`，若返回 404 则回退旧目录 `themes/catalog.json`。旧目录仅包含 API 1 主题。也可手动刷新。预览由目录中的主题参数与模拟数据绘制，实际内容随设备宽高比和数据来源变化。GitHub 原始文件缓存可能延迟可见时间。
 
 下载只读取同一仓库下固定路径的 JSON。每个文件最多 32 KiB，目录最多 512 KiB、128 项。App 核对字节数、SHA-256 和预览内容后才保存。校验失败或离线时仍可使用已安装主题。下载或更新后点「保存」选定，下一次投屏连接才读取所选版本。仅更新目录或下载文件不会更换当前选择。昼夜信号、媒体进度和导航继续实时更新。

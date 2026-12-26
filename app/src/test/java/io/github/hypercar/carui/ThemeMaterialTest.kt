@@ -1,0 +1,164 @@
+package io.github.hypercar.carui
+
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+class ThemeMaterialTest {
+    private val root = listOf(File("../themes"), File("themes")).first { it.resolve("catalog.json").exists() }
+    private val data = root.resolve("builtin/desktops/lagoon.json").readBytes()
+    private val theme = ThemeTransfer.fromFile(data)
+
+    @Test fun originalCatalogIsStillUsableAndNewThemeSharesMaterials() {
+        val old = ThemeFormat.catalog(root.resolve("catalog.json").readBytes())
+        val next = ThemeFormat.catalog(root.resolve("catalog-v2.json").readBytes())
+        assertTrue(next.containsAll(old))
+        assertFalse(old.any { it.pack.id == "lagoon" })
+        val pack = next.single { it.pack.id == "lagoon" }.verify(data)
+        val dock = pack.widgets.getValue(DesktopSlot.DOCK)
+        assertSame(dock.material, pack.widgets.getValue(DesktopSlot.MUSIC).material)
+        assertEquals(1.5f, dock.material!!.width)
+        assertEquals(26, dock.radius)
+        assertEquals(.55f, dock.material.refraction)
+        val wall = requireNotNull(pack.wallpaper)
+        assertEquals("radial", wall.layer(false).fill!!.type)
+        assertEquals("linear", wall.layer(true).fill!!.type)
+        assertNotEquals(dock.material.background.colors, dock.material.background.night)
+        assertEquals(theme, ThemeTransfer.fromLink(ThemeTransfer.link(theme)))
+    }
+
+    @Test fun refusesAmbiguousUnboundedOrExecutableEffects() {
+        fun reject(change: JSONObject.() -> Unit) {
+            val item = JSONObject(theme.json).apply(change)
+            assertThrows(Exception::class.java) { ThemeFormat.parse(item.toString().toByteArray()) }
+        }
+        fun JSONObject.tide() = getJSONObject("materials").getJSONObject("tide")
+        reject { put("api", 1) }
+        reject { tide().put("shader", "source") }
+        reject { tide().put("refraction", 1.1) }
+        reject { tide().put("blur", 33) }
+        reject { tide().getJSONObject("border").put("width", -1) }
+        reject { tide().getJSONObject("background").getJSONArray("colors").put("#FFFFFF") }
+        reject { getJSONObject("widgets").getJSONObject("dock").put("material", "missing") }
+        reject { getJSONObject("widgets").getJSONObject("music").put("finish", "glass") }
+        reject { getJSONObject("materials").getJSONObject("mist").put("motion", "pulse") }
+        reject { getJSONObject("wallpaper").getJSONObject("day").put("url", "file:///wall.png") }
+        reject { getJSONObject("wallpaper").getJSONObject("day").put("radius", 0) }
+    }
+
+    private val a = byteArrayOf(1, 2, 3)
+    private val b = byteArrayOf(4, 5, 6)
+    private fun archive(entries: Map<String, ByteArray>): ByteArray {
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zip ->
+            for ((name, content) in entries) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(content)
+                zip.closeEntry()
+            }
+        }
+        return out.toByteArray()
+    }
+
+    @Test fun packageUsesOnlyItsOwnPicturesAndKeepsBothModesAcrossReexport() {
+        for (photos in listOf(listOf(a), listOf(a, b))) {
+            val copy = ThemeArchive.withPictures(theme, photos)
+            assertNotEquals(theme.pack.id, copy.pack.id)
+            val encoded = ThemeArchive.encode(copy) { copy.assets.getValue(it.name) }
+            var checks = 0
+            val imported = ThemeArchive.unpack(encoded) { _, _ -> checks++ }
+            assertEquals(photos.size, checks)
+            assertEquals(copy.pack, imported.pack)
+            val wall = imported.pack.wallpaper!!
+            assertEquals("day.jpg", wall.day.picture!!.name)
+            assertEquals(if (photos.size == 1) "day.jpg" else "night.jpg", wall.night.picture!!.name)
+            assertArrayEquals(photos.last(), imported.assets.getValue(wall.night.picture.name))
+            assertThrows(Exception::class.java) { ThemeTransfer.link(imported) }
+            assertThrows(Exception::class.java) { ThemeTransfer.fromFile(copy.json.toByteArray()) }
+            val ticket = SessionTheme()
+            ticket.begin(41, DesktopSelection(theme.pack.style, theme.pack, "private.jpg"))
+            val chosen = DesktopSelection(copy.pack.style, copy.pack)
+            ticket.begin(41, chosen)
+            assertEquals("private.jpg", ticket.active.photo)
+            ticket.begin(42, chosen)
+            assertEquals(chosen, ticket.active)
+            assertFalse(copy.json.contains("private.jpg"))
+        }
+    }
+
+    @Test fun failedThemeCommitRemovesNewPicturesButRetainsSharedOnes() {
+        val dir = java.nio.file.Files.createTempDirectory("theme-assets").toFile()
+        try {
+            val first = ThemeArchive.withPictures(theme, listOf(a))
+            val second = ThemeArchive.withPictures(theme, listOf(a, b))
+            ThemeArchive.install(dir, first) {}
+            assertThrows(IllegalStateException::class.java) {
+                ThemeArchive.install(dir, second) {
+                    assertEquals(2, dir.list()!!.size)
+                    error("metadata write failed")
+                }
+            }
+            assertArrayEquals(a, dir.listFiles()!!.single().readBytes())
+            dir.listFiles()!!.single().writeBytes(b)
+            assertThrows(IllegalStateException::class.java) {
+                ThemeArchive.install(dir, second) {
+                    assertArrayEquals(a, dir.resolve(ThemeFormat.hash(a)).readBytes())
+                    error("metadata write failed after repairing shared image")
+                }
+            }
+            assertArrayEquals(a, dir.listFiles()!!.single().readBytes())
+            ThemeArchive.install(dir, second) {}
+            assertEquals(2, dir.list()!!.size)
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun changingWallpaperRetainsOnlyPendingAndLiveConnectionFiles() {
+        val dir = java.nio.file.Files.createTempDirectory("desktop-photo").toFile()
+        try {
+            val names = setOf("wall-1.jpg", "wall-2.jpg", "wall-3.jpg", "other.jpg")
+            names.forEach { dir.resolve(it).createNewFile() }
+            PersonalWallpaper.clean(dir, "wall-3.jpg", "wall-1.jpg")
+            assertEquals(names - "wall-2.jpg", dir.list()!!.toSet())
+            PersonalWallpaper.clean(dir, null, "wall-3.jpg")
+            assertEquals(setOf("wall-3.jpg", "other.jpg"), dir.list()!!.toSet())
+            PersonalWallpaper.clean(dir, null, null)
+            assertEquals(setOf("other.jpg"), dir.list()!!.toSet())
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun rejectsDamagedDirectoryEvenWhenLocalEntriesDecodeSuccessfully() {
+        val copy = ThemeArchive.withPictures(theme, listOf(a, b))
+        val bytes = ThemeArchive.encode(copy) { copy.assets.getValue(it.name) }
+        val end = bytes.size - 22
+        val start = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(end + 16)
+        for (offset in listOf(start, start + 16, start + 20, start + 24, start + 42, start + 46,
+            end + 4, end + 8, end + 12, end + 16)) {
+            val damaged = bytes.clone()
+            damaged[offset] = (damaged[offset].toInt() xor 1).toByte()
+            assertThrows(Exception::class.java) {
+                ThemeArchive.unpack(damaged) { _, _ -> fail("unexpected image decode") }
+            }
+        }
+    }
+
+    @Test fun rejectsMissingSwappedOversizedCorruptAndUnlistedEntriesBeforeInstallation() {
+        val copy = ThemeArchive.withPictures(theme, listOf(a, b))
+        val entries = copy.assets + ("theme.json" to copy.json.toByteArray())
+        fun reject(bytes: ByteArray) {
+            assertThrows(Exception::class.java) { ThemeArchive.unpack(bytes) { _, _ -> } }
+        }
+        reject(archive(entries - "day.jpg"))
+        reject(archive(entries + ("day.jpg" to b)))
+        reject(archive(entries + ("../day.jpg" to a)))
+        reject(archive(entries + ("theme.json" to ByteArray(32769))))
+        reject(archive(entries + ("day.jpg" to ByteArray(ThemeArchive.MAX_IMAGE + 1))))
+        reject(archive(entries).dropLast(1).toByteArray())
+        assertThrows(Exception::class.java) {
+            ThemeArchive.unpack(archive(entries)) { _, _ -> error("image decode failed") }
+        }
+    }
+}

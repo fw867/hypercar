@@ -14,7 +14,7 @@ class ThemeTransferTest {
     private val local = file(bytes)
 
     @Test fun allCatalogThemesRoundTripThroughFileLinkAndQr() {
-        val catalog = ThemeFormat.catalog(root.resolve("catalog.json").readBytes())
+        val catalog = ThemeFormat.catalog(root.resolve("catalog-v2.json").readBytes())
         for (listing in catalog) {
             val name = listing.pack.id + ".json"
             val file = root.resolve("builtin/desktops/$name").takeIf { it.exists() } ?: root.resolve("community/$name")

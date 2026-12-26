@@ -44,7 +44,7 @@ import androidx.compose.ui.unit.dp
 import io.github.hypercar.ui.theme.LocalAppPalette
 
 private fun interface Refraction {
-    fun draw(canvas: Canvas, origin: Offset, size: Size, radius: Float)
+    fun draw(canvas: Canvas, origin: Offset, size: Size, radius: Float, strength: Float)
 }
 
 private val LocalRefraction = staticCompositionLocalOf<Refraction?> { null }
@@ -100,12 +100,13 @@ private fun glassRefraction(lights: Shader, dark: Boolean): Refraction {
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     var usable = true
     // Canvas records the shader uniforms with each draw. No per-card offscreen buffer.
-    return Refraction { canvas, origin, size, radius ->
+    return Refraction { canvas, origin, size, radius, strength ->
         if (usable) {
             usable = glassOrNull {
                 shader.setFloatUniform("origin", origin.x, origin.y)
                 shader.setFloatUniform("extent", size.width, size.height)
                 shader.setFloatUniform("radius", radius)
+                shader.setFloatUniform("strength", strength)
                 paint.shader = shader
                 // The centre already shows the page lighting through the tint. Shade
                 // just the curved rim, especially on panels taller than the screen.
@@ -128,6 +129,9 @@ internal fun Modifier.liquidSurface(
     frosted: Boolean = false,
     refract: Boolean = true,
     localLight: Boolean = false,
+    frostAlpha: Float = 1f,
+    refractionStrength: Float = 1f,
+    opticsOnly: Boolean = false,
 ): Modifier {
     val lens = if (refract) LocalRefraction.current else null
     val frost = if (frosted) LocalFrost.current else null
@@ -161,18 +165,20 @@ internal fun Modifier.liquidSurface(
                     // The shader uses root coordinates. Keep the panel's local extent:
                     // drawRect's default size would subtract the root offset again.
                     withTransform({ translate(-pos.x, -pos.y) }) {
-                        drawRect(frost, topLeft = pos, size = size)
+                        drawRect(frost, topLeft = pos, size = size, alpha = frostAlpha)
                     }
                 }
                 if (r > 0f && lens != null && origin.value.isSpecified &&
                     drawContext.canvas.nativeCanvas.isHardwareAccelerated) {
-                    lens.draw(drawContext.canvas.nativeCanvas, origin.value, size, r)
+                    lens.draw(drawContext.canvas.nativeCanvas, origin.value, size, r, refractionStrength)
                 }
-                drawRect(tint)
-                drawRect(sheen)
+                if (!opticsOnly) {
+                    drawRect(tint)
+                    drawRect(sheen)
+                }
             }
         }
-        .border(stroke, border, shape)
+        .then(if (opticsOnly) Modifier else Modifier.border(stroke, border, shape))
 }
 
 @Composable
@@ -204,6 +210,7 @@ uniform float2 origin;
 uniform float2 extent;
 uniform float radius;
 uniform float shineScale;
+uniform float strength;
 
 half4 main(float2 xy) {
     float2 halfSize = extent * 0.5;
@@ -216,10 +223,10 @@ half4 main(float2 xy) {
     float edge = 1.0 - smoothstep(0.0, radius * 0.68, dist);
     float2 edgeNormal = (q.x > q.y) ? float2(sign(p.x), 0.0) : float2(0.0, sign(p.y));
     float2 normal = (cornerLen > 0.001) ? (sign(p) * corner / cornerLen) : edgeNormal;
-    half4 c = lights.eval(origin + xy - normal * radius * edge * edge * 1.6);
+    half4 c = lights.eval(origin + xy - normal * radius * edge * edge * 1.6 * strength);
     float keySpec = max(dot(normal, float2(-0.55, -0.84)), 0.0);
     float bounceSpec = max(dot(normal, float2(0.55, 0.84)), 0.0);
     half shine = half(shineScale * (0.08 + 0.34 * keySpec + 0.12 * bounceSpec));
-    return mix(c, half4(1.0), shine) * half(edge);
+    return mix(c, half4(1.0), shine) * half(edge * strength);
 }
 """

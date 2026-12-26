@@ -73,6 +73,46 @@ class PhoneProjectionSizeTest {
         assertEquals(345, appBounds.sourceY(345f - fitted.top, fitted.height))
     }
 
+    @Test fun weChatFloatingWindowKeepsPhoneDpiAndLogicalSizeOnReturn() {
+        val requested = PhoneProjectionSize(1033, 610, 267)
+        val actual = requested.forApp(ProjectionApps.WECHAT_PACKAGE, phone.dpi, card = true)
+        assertEquals(PhoneProjectionSize(1857, 1097, 480), actual)
+        val source = ProjectionRegion(0, 0, actual.width, actual.height)
+        val fit = actual.fitRegion(1033, 610)
+        assertEquals(0, source.sourceX(0f, fit.width))
+        assertEquals(1856, source.sourceX(fit.width - .01f, fit.width))
+        assertEquals(1096, source.sourceY(fit.height - .01f, fit.height))
+        assertEquals(requested, requested.forApp("com.tencent.qqmusic", phone.dpi, card = true))
+        assertEquals(requested, requested.forApp("com.tencent.mm.other", phone.dpi, card = true))
+    }
+
+    @Test fun weChatTabletFallbackAndNewCardStayAtTheSamePhoneDensity() {
+        for (dpi in listOf(320, 400, 480, 560, 640)) {
+            val tablet = PhoneProjectionSize.WECHAT_TABLET.forApp("com.tencent.mm", dpi, false)
+            val landscape = phone.expanded(2732, 800).forApp("com.tencent.mm", dpi, false)
+            val card = PhoneProjectionSize.musicCard(900, 600, 1.5f).forApp("com.tencent.mm", dpi, true)
+            for (target in listOf(tablet, landscape, card)) {
+                assertEquals(dpi, target.dpi)
+                assertTrue(target.width <= 3584 && target.height <= 1800)
+            }
+            assertTrue(card.width <= 2048)
+            assertEquals(card, card.forApp("com.tencent.mm", dpi, true))
+            assertEquals(3584f / 1800f, tablet.width.toFloat() / tablet.height, .001f)
+        }
+    }
+
+    @Test fun weChatAppliesBufferLimitsEvenAtPhoneDensityAndAfterRounding() {
+        for ((w, h) in listOf(5120 to 2160, 2160 to 5120, 4096 to 4096, 4096 to 700)) {
+            val requested = PhoneProjectionSize(w, h, phone.dpi)
+            val actual = requested.forApp("com.tencent.mm", phone.dpi, false)
+            assertEquals(phone.dpi, actual.dpi)
+            assertTrue(maxOf(actual.width, actual.height) <= 3584)
+            assertTrue(actual.width * actual.height <= 3584 * 1800)
+            assertEquals(actual, actual.forApp("com.tencent.mm", phone.dpi, false))
+            assertEquals(requested, requested.forApp("com.tencent.qqmusic", phone.dpi, false))
+        }
+    }
+
     @Test fun weChatTabletFitsAndCentersWithinWideReceiverCanvas() {
         val region = PhoneProjectionSize(3584, 1800, 400).fitRegion(2761, 800)
         assertEquals(ProjectionRegion(584, 0, 2177, 800), region)

@@ -509,7 +509,7 @@ private fun CarHomeContent(
         ))
       }
       Box(bounds(safe)) {
-        val lightPhase = rememberCarLightPhase()
+        val lightPhase = LocalPanelPhase.current
         val dashboard = desktop?.takeIf { mapVisible }
         val bottomDock = dashboard?.pack?.horizontalDock ?: (drivingArrangement.dockEdge == CarDockEdge.BOTTOM)
         val dockOnRight = drivingArrangement.dockEdge == CarDockEdge.RIGHT

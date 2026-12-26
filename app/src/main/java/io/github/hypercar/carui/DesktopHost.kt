@@ -45,6 +45,7 @@ internal fun Modifier.inSlot(rect: DisplayRect): Modifier = with(LocalDensity.cu
 
 @Composable
 internal fun Modifier.widgetSurface(look: WidgetBox, frameOnly: Boolean = false): Modifier {
+    if (look.material != null) return materialSurface(look.material, look.radius, frameOnly)
     val radius = look.radius.dp
     val shape = RoundedCornerShape(radius)
     val tint = (if (CarDark) look.night else look.day)

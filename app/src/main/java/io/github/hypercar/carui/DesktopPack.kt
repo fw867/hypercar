@@ -9,7 +9,8 @@ import kotlin.math.roundToInt
 internal enum class DesktopSlot { MAP, DOCK, MUSIC, APP, CLOCK, WEATHER, ALBUM, LYRICS, COMPASS, SPEED }
 internal enum class PanelFinish { GLASS, MATTE, SOLID, CLEAR }
 
-internal data class DesktopSelection(val style: DesktopStyle = DesktopStyle.LIQUID, val pack: DesktopPack? = null) {
+internal data class DesktopSelection(val style: DesktopStyle = DesktopStyle.LIQUID, val pack: DesktopPack? = null,
+    val photo: String? = null) {
     fun matches(candidate: DesktopPack) = if (pack != null) pack == candidate
         else candidate.id == style.id && candidate.version == 1 && candidate.style == style
 
@@ -50,6 +51,7 @@ internal data class WidgetBox(
     val collapseHandle: CollapseHandle? = null, val days: Int = 1, val icons: Boolean = false,
     val gtDial: Boolean = false,
     val portraitBox: DisplayRect? = null,
+    val material: PanelMaterial? = null,
 ) {
     val bounds get() = DisplayRect(x, y, width, height)
     fun bounds(portrait: Boolean) = if (portrait && portraitBox != null) portraitBox else bounds
@@ -63,6 +65,7 @@ internal data class DesktopPack(
     val horizontalDock: Boolean = false, val insetCover: Boolean = style == DesktopStyle.MINIMAL,
     val dayAccent: Color = style.day.accent, val nightAccent: Color = style.night.accent,
     val illustrations: List<ThemeIllustration> = emptyList(),
+    val wallpaper: ThemeWallpaper? = null,
 ) {
     val supportsPortrait get() = widgets[DesktopSlot.MAP]?.portraitBox != null
 
@@ -140,14 +143,17 @@ internal object ThemeFormat {
         return DisplayRect(x, y, w, h)
     }
 
-    private fun widget(o: JSONObject, slot: DesktopSlot?): WidgetBox {
-        o.only(when (slot) {
+    private fun widget(o: JSONObject, slot: DesktopSlot?, materials: Map<String, PanelMaterial>): WidgetBox {
+        val allowed = when (slot) {
             DesktopSlot.APP, DesktopSlot.MUSIC -> fields + "collapseHandle"
             DesktopSlot.WEATHER -> fields + setOf("days", "icons")
             DesktopSlot.SPEED, DesktopSlot.COMPASS -> fields + "dial"
             null -> fields - "font"
             else -> fields
-        })
+        }
+        val material = if (o.has("material")) materials.getValue(o.text("material", 40)) else null
+        o.only(if (material == null) allowed else
+            (allowed - setOf("finish", "border", "opacity", "day", "night")) + "material")
         val (x, y, w, h) = o.rect("box")
         val handle = if (!o.has("collapseHandle")) null else o.getJSONObject("collapseHandle").run {
             only(setOf("visible", "box", "collapsedBox"))
@@ -157,14 +163,15 @@ internal object ThemeFormat {
         val days = o.number("days", 1..7, 1).also { require(it == 1 || it == 3 || it == 7) }
         val gtDial = o.has("dial") && o.text("dial", 8).also { require(it == "standard" || it == "gt") } == "gt"
         val finish = if (o.has("finish")) PanelFinish.valueOf(o.text("finish", 10).uppercase()) else PanelFinish.GLASS
-        val radius = o.number("radius", 0..48, if (slot == DesktopSlot.MAP) 0 else 20)
+        val radius = o.number("radius", 0..48, material?.radius ?: if (slot == DesktopSlot.MAP) 0 else 20)
         return WidgetBox(x, y, w, h, finish, radius, o.number("opacity", 0..100, 86),
             o.number("border", 0..4, 1), o.color("day", Color(0xFFF4F8FF), true),
             o.color("night", Color(0xFF101926), false), o.number("font", 70..150, 100), handle, days, o.flag("icons", false), gtDial,
-            if (o.has("portraitBox")) o.rect("portraitBox") else null)
+            if (o.has("portraitBox")) o.rect("portraitBox") else null, material)
     }
 
-    private fun illustrations(o: JSONObject, widgets: Map<DesktopSlot, WidgetBox>): List<ThemeIllustration> {
+    private fun illustrations(o: JSONObject, widgets: Map<DesktopSlot, WidgetBox>,
+        materials: Map<String, PanelMaterial>): List<ThemeIllustration> {
         if (!o.has("illustrations")) return emptyList()
         val list = o.getJSONArray("illustrations")
         require(widgets.isNotEmpty() && list.length() in 1..4)
@@ -172,7 +179,7 @@ internal object ThemeFormat {
         return List(list.length()) { i ->
             val art = list.getJSONObject(i)
             art.only(setOf("panel", "viewBox", "layers"))
-            val panel = widget(art.getJSONObject("panel"), null)
+            val panel = widget(art.getJSONObject("panel"), null, materials)
             require(panel.portraitBox == null || widgets.getValue(DesktopSlot.MAP).portraitBox != null)
             for (slot in listOf(DesktopSlot.MAP, DesktopSlot.DOCK)) {
                 require(panel.bounds.intersect(widgets.getValue(slot).bounds) == null)
@@ -197,25 +204,32 @@ internal object ThemeFormat {
     }
 
     private fun pack(o: JSONObject): DesktopPack {
-        o.only(header)
-        o.number("api", 1..1)
+        val v2 = o.number("api", 1..2) == 2
+        o.only(if (v2) header + setOf("materials", "wallpaper") else header)
+        if (v2) require(o.has("materials") || o.has("wallpaper"))
+        val materials = if (o.has("materials")) MaterialFormat.parse(o.getJSONObject("materials")) else emptyMap()
+        val wallpaper = if (o.has("wallpaper")) MaterialFormat.wallpaper(o.getJSONObject("wallpaper")) else null
         val style = DesktopStyle.entries.first { it.id == o.text("style", 16) }
         val widgets = if (!o.has("widgets")) emptyMap() else {
             val obj = o.getJSONObject("widgets")
             obj.keys().asSequence().associate { key ->
                 val slot = DesktopSlot.entries.first { it.name.lowercase() == key }
-                slot to widget(obj.getJSONObject(key), slot)
+                slot to widget(obj.getJSONObject(key), slot, materials)
             }.also { require(it.keys.containsAll(mandatory)) }
         }
         if (widgets.values.any { it.portraitBox != null }) {
             require(mandatory.all { widgets.getValue(it).portraitBox != null })
         }
+        val art = illustrations(o, widgets, materials)
+        val panels = widgets.values + art.map { it.panel }
+        require(panels.count { it.material?.motion != null } <= 3)
+        require(materials.values.all { m -> panels.any { it.material === m } })
         return DesktopPack(o.text("id", 40).also { require(identifier.matches(it)) },
             o.text("name", 32), o.text("author", 48), o.number("version", 1..999999),
             o.text("description", 180), style, widgets, o.flag("horizontalDock", false),
             o.flag("insetCover", style == DesktopStyle.MINIMAL),
             o.color("dayAccent", style.day.accent, false), o.color("nightAccent", style.night.accent, true),
-            illustrations(o, widgets))
+            art, wallpaper)
     }
 
     fun parse(bytes: ByteArray): DesktopPack {
@@ -233,7 +247,9 @@ internal object ThemeFormat {
         return List(list.length()) { index ->
             val entry = list.getJSONObject(index)
             entry.only(setOf("preview", "size", "sha256"))
-            ThemeListing(pack(entry.getJSONObject("preview")), entry.number("size", 1..MAX_PACK),
+            val preview = pack(entry.getJSONObject("preview"))
+            require(preview.pictures.isEmpty())
+            ThemeListing(preview, entry.number("size", 1..MAX_PACK),
                 entry.text("sha256", 64).also { require(digest.matches(it)) })
         }.also { items -> require(items.distinctBy { it.pack.id }.size == items.size) }
     }

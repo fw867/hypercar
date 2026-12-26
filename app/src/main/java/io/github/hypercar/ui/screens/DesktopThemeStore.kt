@@ -33,6 +33,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
 import io.github.hypercar.carui.DesktopAlbum
+import io.github.hypercar.carui.PersonalWallpaper
+import io.github.hypercar.carui.PanelPaint
+import io.github.hypercar.carui.brush
+import io.github.hypercar.carui.previewWallpaper
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.IntOffset
 import io.github.hypercar.carui.DesktopPack
 import io.github.hypercar.carui.DesktopSlot
 import io.github.hypercar.carui.GtDial
@@ -57,6 +64,7 @@ import io.github.hypercar.ui.theme.TextSecondary
 internal fun DesktopPack.storeTitle(): String = when {
     id == style.id -> stringResource(style.label)
     id == "aurora" -> stringResource(R.string.theme_aurora)
+    id == "lagoon" -> stringResource(R.string.theme_lagoon)
     id == "gt" -> stringResource(R.string.theme_gt)
     id == "gt_vertical" -> stringResource(R.string.theme_gt_vertical)
     else -> name
@@ -73,6 +81,42 @@ internal fun DesktopThemeStore() {
             ?: style.palette(LocalAppPalette.current.dark)).accent)
     }
     if (open) ThemeGallery(current, style) { open = false }
+}
+
+@Composable
+internal fun PersonalWallpaperPicker() {
+    val context = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    val selected = CarUiSettings.nextDesktop.photo
+    fun select(uri: android.net.Uri?) {
+        if (busy) return
+        busy = true
+        failed = false
+        scope.launch {
+            try {
+                PersonalWallpaper.select(context, uri)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                failed = true
+            } finally { busy = false }
+        }
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) select(uri)
+    }
+    Row {
+        TextButton(enabled = !busy, onClick = { picker.launch(arrayOf("image/jpeg", "image/png", "image/webp")) }) {
+            Text(stringResource(if (selected == null) R.string.theme_wallpaper_pick else R.string.theme_wallpaper_change))
+        }
+        if (selected != null) TextButton(enabled = !busy, onClick = { select(null) }) {
+            Text(stringResource(R.string.theme_wallpaper_reset))
+        }
+    }
+    Text(stringResource(if (failed) R.string.theme_wallpaper_error else R.string.theme_wallpaper_hint),
+        style = MaterialTheme.typography.bodySmall, color = if (failed) MaterialTheme.colorScheme.error else TextSecondary)
 }
 
 @Composable
@@ -115,7 +159,8 @@ internal class DesktopPreviewLayout(layout: CarHomeArrangement, immersive: Boole
 
 /** Synthetic route and album. No live map, media session or extra virtual display. */
 @Composable
-internal fun DesktopPreview(pack: DesktopPack, night: Boolean, immersive: Boolean) {
+internal fun DesktopPreview(pack: DesktopPack, night: Boolean, immersive: Boolean,
+    pending: Map<String, ByteArray> = emptyMap()) {
     val style = pack.style
     val colors = pack.palette(night)
     val display by CarDisplayLayout.state.collectAsState()
@@ -127,22 +172,37 @@ internal fun DesktopPreview(pack: DesktopPack, night: Boolean, immersive: Boolea
     val portrait = pack.supportsPortrait
     val canvasW = if (portrait) 180 else 360
     val canvasH = if (portrait) 320 else 150
+    val wall = pack.wallpaper?.layer(night)
+    val bitmap = previewWallpaper(wall, pending)
+    val image = remember(bitmap) { bitmap?.asImageBitmap() }
     val frame = if (portrait) Modifier.fillMaxWidth().wrapContentWidth().widthIn(max = 194.dp) else Modifier
     Canvas(frame.fillMaxWidth().aspectRatio(canvasW.toFloat() / canvasH).clip(RoundedCornerShape(16.dp)).background(colors.background)) {
         scale(size.width / canvasW, size.height / canvasH, pivot = Offset.Zero) {
+            val area = Size(canvasW.toFloat(), canvasH.toFloat())
+            wall?.fill?.let { drawRect(it.brush(area, night), size = area) }
+            if (image != null) {
+                val ratio = maxOf(area.width / image.width, area.height / image.height)
+                val w = (image.width * ratio).toInt()
+                val h = (image.height * ratio).toInt()
+                drawImage(image, dstOffset = IntOffset((canvasW - w) / 2, (canvasH - h) / 2), dstSize = IntSize(w, h))
+            }
+            if (wall != null) drawRect(if (night) Color.Black.copy(.22f) else Color.White.copy(.10f), size = area)
             if (pack.widgets.isNotEmpty()) {
                 pack.illustrations.forEachIndexed { i, art ->
                     val rect = art.panel.rect(canvasW, canvasH)
                     inset(rect.x.toFloat(), rect.y.toFloat(), size.width - rect.right, size.height - rect.bottom) {
                         val panel = art.panel
                         val corner = CornerRadius(panel.radius * .29f)
-                        if (panel.finish != PanelFinish.CLEAR) {
+                        val material = panel.material?.let { PanelPaint(it, size, night, panel.radius, .29f) }
+                        if (material != null) material.behind(this)
+                        else if (panel.finish != PanelFinish.CLEAR) {
                             val tint = if (night) panel.night else panel.day
                             drawRoundRect(tint.copy(if (panel.finish == PanelFinish.SOLID) 1f else panel.opacity / 100f),
                                 cornerRadius = corner)
                         }
                         drawIllustration(art, drawings[i], night)
-                        if (panel.border > 0) drawRoundRect(colors.accent.copy(.5f),
+                        if (material != null) material.rim(this)
+                        else if (panel.border > 0) drawRoundRect(colors.accent.copy(.5f),
                             cornerRadius = corner, style = Stroke(panel.border * .5f))
                     }
                 }
@@ -221,7 +281,9 @@ private fun DrawScope.previewWidgets(pack: DesktopPack, night: Boolean, instrume
                     PanelFinish.SOLID -> 1f
                     else -> widget.opacity / 100f
                 }
-                drawRoundRect(tint.copy(alpha), size = Size(w, h), cornerRadius = corner)
+                val material = widget.material?.let { PanelPaint(it, Size(w, h), night, widget.radius, .29f) }
+                if (material != null) material.behind(this)
+                else drawRoundRect(tint.copy(alpha), size = Size(w, h), cornerRadius = corner)
                 if (widget.gtDial && instrument != null) {
                     instrument.draw(this, w, h, slot, if (slot == DesktopSlot.SPEED) 68 else 45, widget.font)
                 } else when (slot) {
@@ -285,7 +347,8 @@ private fun DrawScope.previewWidgets(pack: DesktopPack, night: Boolean, instrume
                             h * (if (icons) .79f else .5f) - (paint.ascent() + paint.descent()) / 2, paint)
                     }
                 }
-                if (widget.border > 0) drawRoundRect(colors.accent.copy(.5f), size = Size(w, h),
+                if (material != null) material.rim(this)
+                else if (widget.border > 0) drawRoundRect(colors.accent.copy(.5f), size = Size(w, h),
                     cornerRadius = corner, style = Stroke(widget.border * .5f))
             }
         }

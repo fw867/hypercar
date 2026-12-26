@@ -24,6 +24,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.compose.runtime.saveable.rememberSaveable
 import io.github.hypercar.R
 import io.github.hypercar.carui.*
 import kotlinx.coroutines.*
@@ -35,7 +36,7 @@ class ThemeQrProvider : FileProvider()
 private fun Context.readImport(uri: Uri, image: Boolean): InstalledTheme {
     require(uri.scheme == "content")
     val bytes = requireNotNull(contentResolver.openInputStream(uri)).use {
-        it.readThemeBytes(if (image) 8 * 1024 * 1024 else ThemeTransfer.MAX_LINK)
+        it.readThemeBytes(if (image) 8 * 1024 * 1024 else ThemeArchive.MAX_FILE)
     }
     if (!image) return ThemeTransfer.fromFile(bytes)
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -162,6 +163,7 @@ internal fun ShareThemeDialog(theme: InstalledTheme, close: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var result by remember(theme) { mutableStateOf<ShareData?>(null) }
+    var saving by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     fun message(res: Int) = Toast.makeText(context, res, Toast.LENGTH_SHORT).show()
     suspend fun attempt(action: suspend () -> Unit) {
@@ -174,27 +176,61 @@ internal fun ShareThemeDialog(theme: InstalledTheme, close: () -> Unit) {
             failed = true
         }
     }
+    val packed = theme.pack.pictures.isNotEmpty()
     LaunchedEffect(theme) {
-        attempt { result = withContext(Dispatchers.Default) { shareData(theme) } }
+        if (!packed) attempt { result = withContext(Dispatchers.Default) { shareData(theme) } }
     }
-    fun save(uri: Uri?, text: () -> String) {
-        if (uri != null) scope.launch {
-            attempt {
-                withContext(Dispatchers.IO) {
-                    require(uri.scheme == "content")
-                    val bytes = text().toByteArray()
-                    requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { it.write(bytes) }
+    fun save(uri: Uri?, encode: () -> ByteArray) {
+        if (uri == null || saving) return
+        saving = true
+        scope.launch {
+            try {
+                attempt {
+                    withContext(Dispatchers.IO) {
+                        require(uri.scheme == "content")
+                        val bytes = encode()
+                        requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { it.write(bytes) }
+                    }
+                    message(R.string.theme_export_ok)
                 }
-                message(R.string.theme_export_ok)
+            } finally {
+                saving = false
             }
         }
     }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val link = result?.link
-        save(uri) { link ?: ThemeTransfer.link(theme) }
+        save(uri) {
+            if (packed) ThemeArchive.encode(theme) { ThemeArchive.read(context, it) }
+            else (link ?: ThemeTransfer.link(theme)).toByteArray()
+        }
     }
     val json = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        save(uri) { theme.json }
+        save(uri) { theme.json.toByteArray() }
+    }
+    var pictures by rememberSaveable { mutableStateOf(arrayListOf<Uri>()) }
+    val copy = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val selected = pictures
+        pictures = arrayListOf()
+        save(uri) {
+            val snapshot = ThemeArchive.withPictures(theme, selected.map { photo ->
+                require(photo.scheme == "content")
+                val bytes = requireNotNull(context.contentResolver.openInputStream(photo)).use { it.readThemeBytes(16 * 1024 * 1024) }
+                val bitmap = ThemeArchive.decode(bytes, 2048)
+                try {
+                    val out = java.io.ByteArrayOutputStream()
+                    check(bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out))
+                    out.toByteArray()
+                } finally { bitmap.recycle() }
+            })
+            ThemeArchive.encode(snapshot) { snapshot.assets.getValue(it.name) }
+        }
+    }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.size in 1..2) {
+            pictures = ArrayList(uris)
+            copy.launch(theme.pack.id + "-wallpaper.hctheme")
+        } else if (uris.isNotEmpty()) message(R.string.theme_picture_limit)
     }
     val title = stringResource(R.string.theme_share)
     AlertDialog(onDismissRequest = close, title = { Text(theme.pack.storeTitle() + " · v" + theme.pack.version) },
@@ -203,7 +239,8 @@ internal fun ShareThemeDialog(theme: InstalledTheme, close: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 val data = result
                 if (failed) Text(stringResource(R.string.theme_share_failed), color = MaterialTheme.colorScheme.error)
-                if (data == null && !failed) CircularProgressIndicator()
+                if (packed) Text(stringResource(R.string.theme_packed_tip))
+                else if (data == null && !failed) CircularProgressIndicator()
                 if (data != null) {
                     if (data.qr != null) {
                         val qr = remember(data.qr) { data.qr.asImageBitmap() }
@@ -236,15 +273,21 @@ internal fun ShareThemeDialog(theme: InstalledTheme, close: () -> Unit) {
                         }) { Text(stringResource(R.string.theme_share_link)) }
                     }
                 }
+                if (saving) LinearProgressIndicator(Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(modifier = Modifier.weight(1f), contentPadding = PaddingValues(4.dp),
-                        enabled = data != null, onClick = { export.launch(theme.pack.id + ".hctheme") }) {
+                        enabled = !saving && (packed || data != null), onClick = { export.launch(theme.pack.id + ".hctheme") }) {
                         Text(stringResource(R.string.theme_export_file))
                     }
-                    OutlinedButton(modifier = Modifier.weight(1f), contentPadding = PaddingValues(4.dp),
-                        onClick = { json.launch(theme.pack.id + ".json") }) {
+                    if (!packed) OutlinedButton(modifier = Modifier.weight(1f), contentPadding = PaddingValues(4.dp),
+                        enabled = !saving, onClick = { json.launch(theme.pack.id + ".json") }) {
                         Text(stringResource(R.string.theme_export_json))
                     }
+                }
+                HorizontalDivider()
+                Text(stringResource(R.string.theme_picture_tip), style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(enabled = !saving, onClick = { pick.launch(arrayOf("image/jpeg", "image/png", "image/webp")) }) {
+                    Text(stringResource(R.string.theme_picture_export))
                 }
             }
         }, confirmButton = { TextButton(onClick = close) { Text(stringResource(R.string.car_close)) } })

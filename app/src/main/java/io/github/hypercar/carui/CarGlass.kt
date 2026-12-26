@@ -64,23 +64,25 @@ internal fun CarGlassTheme(bounds: DisplayRect, content: @Composable (Bitmap?) -
     val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
     val dark = CarUiSettings.themeMode.isDark(receiver.effectiveUiNight, isSystemInDarkTheme())
     val context = LocalContext.current
+    val desktop = remember { CarUiCaster.activeDesktop }
+    LaunchedEffect(desktop) { PersonalWallpaper.prune(context.applicationContext) }
+    val layer = desktop.pack?.wallpaper?.layer(dark)
     val selection = CarUiSettings.wallpaper
-    val cached = remember(selection, dark) { CarWallpapers.cached(selection, dark) }
-    var decoded by remember { mutableStateOf(cached) }
-    LaunchedEffect(context, selection, dark) {
-        val hit = CarWallpapers.cached(selection, dark)
-        if (hit != null) {
-            decoded = hit
-        } else {
-            val loaded = withContext(Dispatchers.IO) { CarWallpapers.load(context, selection, dark) }
-            if (loaded != null) decoded = loaded
+    val custom = desktop.photo != null || layer != null
+    var wallpaper by remember(desktop, bounds, selection, dark) {
+        mutableStateOf(if (custom) null else CarWallpapers.cached(selection, dark))
+    }
+    LaunchedEffect(context, desktop, bounds, selection, dark) {
+        if (wallpaper == null) wallpaper = withContext(Dispatchers.IO) {
+            desktop.photo?.let { runCatching { PersonalWallpaper.load(context, it) }.getOrNull() }
+                ?: layer?.let { runCatching { it.bitmap(context, emptyMap(), dark, bounds.width, bounds.height, 2048) }.getOrNull() }
+                ?: CarWallpapers.load(context, selection, dark)
         }
     }
-    val wallpaper = cached ?: decoded
     val lights = rememberFrost(wallpaper, bounds, remember(wallpaper) { glassSample(wallpaper, 64) })
     HyperCarTheme(if (dark) AppThemeMode.Dark else AppThemeMode.Light) {
-        val desktop = remember { CarUiCaster.activeDesktop }
         CompositionLocalProvider(LocalDesktopStyle provides desktop.style,
+            LocalPanelPhase provides rememberCarLightPhase(),
             LocalDesktopPack provides desktop.pack) {
             GlassLightSource(lights, frosted = true) { content(wallpaper) }
         }

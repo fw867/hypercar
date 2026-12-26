@@ -311,4 +311,16 @@
     <string name="theme_weather_retry">重试获取天气</string>
     <string name="theme_view_update">查看新版本 v%1$d</string>
     <string name="theme_view_local">查看已安装版本 v%1$d</string>
+    <string name="theme_packed_tip">此主题包含壁纸图片，请导出完整的 .hctheme 文件分享。</string>
+    <string name="theme_wallpaper_active">当前使用主题壁纸或个人壁纸，可在手机「车机界面」中切换。</string>
+    <string name="theme_wallpaper_pick">选择个人壁纸</string>
+    <string name="theme_wallpaper_change">更换个人壁纸</string>
+    <string name="theme_wallpaper_reset">恢复默认壁纸</string>
+    <string name="theme_wallpaper_error">无法读取图片，请选择不超过 16 MiB 的静态 JPG、PNG 或 WebP。</string>
+    <string name="theme_wallpaper_hint">个人壁纸优先于主题壁纸，下次连接生效。仅保存在手机上，不随主题分享。</string>
+    <string name="theme_picture_limit">请选择一张或两张壁纸</string>
+    <string name="theme_picture_tip">另存为独立主题，文件会包含这次选的图片。选一张昼夜共用，选两张请按白天、夜间的顺序选择。</string>
+    <string name="theme_picture_export">选择壁纸并打包导出</string>
+    <string name="theme_lagoon">潮汐 · 琉璃</string>
+    <string name="theme_lagoon_info">昼夜渐变壁纸，海盐蓝玻璃与细颗粒纹理。时钟和三日天气位于右侧，音乐窗与 Dock 共用流光高光。</string>
 </resources>

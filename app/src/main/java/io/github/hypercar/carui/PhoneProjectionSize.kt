@@ -27,6 +27,19 @@ internal data class PhoneProjectionSize(val width: Int, val height: Int, val dpi
         return PhoneProjectionSize(width, height, minOf(dpi, tabletDpi))
     }
 
+    // WeChat can retain density-dependent resources after Android moves its task back
+    // to the phone. Keep the density constant and scale the buffer, never the phone.
+    fun forApp(packageName: String, phoneDpi: Int, card: Boolean): PhoneProjectionSize {
+        if (packageName != ProjectionApps.WECHAT_PACKAGE || phoneDpi <= 0) return this
+        val maxEdge = if (card) 2048 else WECHAT_TABLET.width
+        val maxArea = if (card) 2048 * 2048 else WECHAT_TABLET.width * WECHAT_TABLET.height
+        val scale = minOf(phoneDpi.toDouble() / dpi, maxEdge.toDouble() / maxOf(width, height),
+            kotlin.math.sqrt(maxArea.toDouble() / width / height))
+        val w = (width * scale).roundToInt().coerceAtLeast(1)
+        val h = (height * scale).roundToInt().coerceIn(1, maxArea / w)
+        return PhoneProjectionSize(w, h, phoneDpi)
+    }
+
     companion object {
         fun musicCard(width: Int, height: Int, uiDensity: Float): PhoneProjectionSize {
             require(width > 0 && height > 0)

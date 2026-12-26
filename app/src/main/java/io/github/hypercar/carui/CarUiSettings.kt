@@ -4,6 +4,9 @@ import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -75,7 +78,8 @@ object CarUiSettings {
         prefs = p
         immersiveDesktop = p.getBoolean(IMMERSIVE_DESKTOP, DEFAULT_IMMERSIVE_DESKTOP)
         val pack = runCatching { p.getString("active_theme_v1", null)?.let { ThemeFormat.parse(it.toByteArray()) } }.getOrNull()
-        nextDesktop = DesktopSelection(pack?.style ?: DesktopStyle.fromId(p.getString(DESKTOP_STYLE, null)), pack)
+        nextDesktop = DesktopSelection(pack?.style ?: DesktopStyle.fromId(p.getString(DESKTOP_STYLE, null)), pack,
+            p.getString("desktop_photo", null))
         ThemeLibrary.load(context.applicationContext)
         DesktopAlbum.load(context.applicationContext)
         ThemeWeather.init(context.applicationContext)
@@ -194,13 +198,27 @@ object CarUiSettings {
 
     internal fun updateDesktopStyle(style: DesktopStyle) {
         if (desktopStyle == style && desktopPack == null) return
-        nextDesktop = DesktopSelection(style)
+        nextDesktop = DesktopSelection(style, photo = nextDesktop.photo)
         prefs?.edit()?.putString(DESKTOP_STYLE, style.id)?.remove("active_theme_v1")?.apply()
     }
 
     internal fun applyTheme(theme: InstalledTheme) {
-        nextDesktop = DesktopSelection(theme.pack.style, theme.pack)
+        nextDesktop = DesktopSelection(theme.pack.style, theme.pack, nextDesktop.photo)
         prefs?.edit()?.putString(DESKTOP_STYLE, desktopStyle.id)?.putString("active_theme_v1", theme.json)?.apply()
+    }
+
+    // Called under the wallpaper writer mutex on IO. Publish only after durable storage,
+    // and merge with the latest theme selected while the image was being decoded.
+    internal suspend fun updateDesktopPhoto(name: String?) {
+        val store = checkNotNull(prefs)
+        if (!store.edit().putString("desktop_photo", name).commit()) {
+            // SharedPreferences also changes its in-memory map on a failed commit.
+            store.edit().putString("desktop_photo", nextDesktop.photo).apply()
+            error("Could not save desktop photo")
+        }
+        withContext(NonCancellable + Dispatchers.Main.immediate) {
+            synchronized(this@CarUiSettings) { nextDesktop = nextDesktop.copy(photo = name) }
+        }
     }
 
     fun updateWallpaper(wallpaper: CarWallpaper) {

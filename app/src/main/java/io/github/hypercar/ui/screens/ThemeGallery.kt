@@ -41,13 +41,14 @@ import android.widget.Toast
 // Keep the exact file being exported if Android reclaims the activity in DocumentsUI.
 private val shareSaver = Saver<InstalledTheme?, String>(
     save = { it?.json },
-    restore = { runCatching { ThemeTransfer.fromFile(it.toByteArray()) }.getOrNull() },
+    restore = { runCatching { InstalledTheme(ThemeFormat.parse(it.toByteArray()), it) }.getOrNull() },
 )
 
 @Composable
 private fun DesktopPack.summary() = when (id) {
     style.id -> stringResource(style.description)
     "aurora" -> stringResource(R.string.theme_aurora_info)
+    "lagoon" -> stringResource(R.string.theme_lagoon_info)
     "gt" -> stringResource(R.string.theme_gt_info)
     "gt_vertical" -> stringResource(R.string.theme_gt_vertical_info)
     else -> description
@@ -299,11 +300,11 @@ private fun ColumnScope.ThemeDetails(offer: ThemeOffer, active: Boolean, importi
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             if (pack.supportsPortrait || maxWidth >= 620.dp) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    for (night in listOf(false, true)) LabeledPreview(pack, night, Modifier.weight(1f))
+                    for (night in listOf(false, true)) LabeledPreview(offer, night, Modifier.weight(1f))
                 }
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    for (night in listOf(false, true)) LabeledPreview(pack, night, Modifier.fillMaxWidth())
+                    for (night in listOf(false, true)) LabeledPreview(offer, night, Modifier.fillMaxWidth())
                 }
             }
         }
@@ -326,9 +327,9 @@ private fun ColumnScope.ThemeDetails(offer: ThemeOffer, active: Boolean, importi
 }
 
 @Composable
-private fun LabeledPreview(pack: DesktopPack, night: Boolean, modifier: Modifier) {
+private fun LabeledPreview(offer: ThemeOffer, night: Boolean, modifier: Modifier) {
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        DesktopPreview(pack, night, CarUiSettings.immersiveDesktop)
+        DesktopPreview(offer.pack, night, CarUiSettings.immersiveDesktop, offer.installed?.assets.orEmpty())
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             Icon(if (night) Icons.Rounded.DarkMode else Icons.Rounded.LightMode, null,
                 Modifier.size(15.dp), tint = TextSecondary)

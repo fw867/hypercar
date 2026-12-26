@@ -73,6 +73,7 @@ internal fun CarUiSection() {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
             DesktopThemeStore()
+            PersonalWallpaperPicker()
             if (CarUiSettings.desktopPack?.widgets?.containsKey(io.github.hypercar.carui.DesktopSlot.WEATHER) == true) {
                 Spacer(Modifier.height(8.dp))
                 WeatherSettings()

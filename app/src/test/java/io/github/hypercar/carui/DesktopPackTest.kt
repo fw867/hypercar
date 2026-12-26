@@ -13,7 +13,7 @@ class DesktopPackTest {
     private val listing = ThemeListing(pack, bytes.size, ThemeFormat.hash(bytes))
 
     @Test fun shippedPreviewsMatchEveryDownloadAndSafeArea() {
-        val entries = ThemeFormat.catalog(root.resolve("catalog.json").readBytes())
+        val entries = ThemeFormat.catalog(root.resolve("catalog-v2.json").readBytes())
         assertTrue(entries.any { it.pack.id == "coast" })
         assertEquals(DesktopSlot.entries.toSet() - setOf(DesktopSlot.ALBUM, DesktopSlot.COMPASS, DesktopSlot.SPEED),
             pack.widgets.keys)

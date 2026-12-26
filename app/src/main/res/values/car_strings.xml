@@ -311,4 +311,16 @@
     <string name="theme_weather_retry">Retry weather</string>
     <string name="theme_view_update">Preview update v%1$d</string>
     <string name="theme_view_local">View installed version v%1$d</string>
+    <string name="theme_packed_tip">This theme includes wallpaper images. Export the complete .hctheme file to share it.</string>
+    <string name="theme_wallpaper_active">A theme or personal wallpaper is active. Change it on your phone under Car UI.</string>
+    <string name="theme_wallpaper_pick">Choose personal wallpaper</string>
+    <string name="theme_wallpaper_change">Change personal wallpaper</string>
+    <string name="theme_wallpaper_reset">Restore default</string>
+    <string name="theme_wallpaper_error">Cannot load this picture. Choose a still JPG, PNG or WebP up to 16 MiB.</string>
+    <string name="theme_wallpaper_hint">Personal wallpaper overrides the theme on the next connection. It stays on this phone and is excluded from theme exports.</string>
+    <string name="theme_picture_limit">Select one or two pictures</string>
+    <string name="theme_picture_tip">A new copy will include the pictures you select. Choose one for both modes, or two in day and night order.</string>
+    <string name="theme_picture_export">Choose wallpapers and export a copy</string>
+    <string name="theme_lagoon">Tidal Glass</string>
+    <string name="theme_lagoon_info">Day and night gradients with lightly textured sea glass, a clock and a three-day forecast. The music card and Dock share a moving highlight.</string>
 </resources>

@@ -10,10 +10,11 @@ import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 
-private val bundledIds = setOf("liquid", "crystal", "minimal", "aurora", "gt", "gt_vertical")
+private val bundledIds = setOf("liquid", "crystal", "minimal", "aurora", "gt", "gt_vertical", "lagoon")
 
-internal data class InstalledTheme(val pack: DesktopPack, val json: String) {
-    val size = json.toByteArray().size
+internal data class InstalledTheme(val pack: DesktopPack, val json: String,
+    val assets: Map<String, ByteArray> = emptyMap()) {
+    val size = json.toByteArray().size + pack.pictures.sumOf { it.bytes }
 }
 
 internal data class ThemeOffer(
@@ -135,6 +136,7 @@ internal object ThemeLibrary {
         return try {
             connection.instanceFollowRedirects = false
             connection.useCaches = false
+            if (connection.responseCode == 404) throw java.io.FileNotFoundException(path)
             require(connection.responseCode == 200 && connection.contentLengthLong <= limit)
             connection.inputStream.use { it.readThemeBytes(limit) }
         } finally {
@@ -145,7 +147,11 @@ internal object ThemeLibrary {
     suspend fun refresh(context: Context) = withContext(Dispatchers.IO) {
         initialize(context.applicationContext).await()
         refreshLock.withLock {
-            val index = ThemeFormat.catalog(fetch(context, "catalog.json", ThemeFormat.MAX_INDEX))
+            val index = ThemeFormat.catalog(try {
+                fetch(context, "catalog-v2.json", ThemeFormat.MAX_INDEX)
+            } catch (_: java.io.FileNotFoundException) {
+                fetch(context, "catalog.json", ThemeFormat.MAX_INDEX)
+            })
             lock.withLock {
                 ensureActive()
                 content.value = content.value.copy(online = index)
@@ -154,12 +160,22 @@ internal object ThemeLibrary {
     }
 
     private fun persist(context: Context, installed: InstalledTheme, next: ThemeShelf) {
-        if (content.value === next) return
+        if (content.value === next) {
+            if (installed.assets.isNotEmpty()) ThemeArchive.install(context, installed)
+            return
+        }
         val id = installed.pack.id
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         require(prefs.contains(id) || prefs.all.size < 128)
-        check(prefs.edit().putString(id, installed.json).commit())
-        content.value = next
+        val previous = prefs.getString(id, null)
+        ThemeArchive.install(context, installed) {
+            if (!prefs.edit().putString(id, installed.json).commit()) {
+                prefs.edit().putString(id, previous).apply()
+                error("Could not save theme")
+            }
+        }
+        content.value = if (installed.assets.isEmpty()) next else
+            next.copy(installed = next.installed + (id to installed.copy(assets = emptyMap())))
     }
 
     suspend fun importTheme(context: Context, theme: InstalledTheme) = withContext(Dispatchers.IO) {
