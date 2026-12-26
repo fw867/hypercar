@@ -24,6 +24,7 @@ enum class MusicCardMode {
 object CarUiSettings {
     private const val PREFS = "car_ui_settings"
     private const val IMMERSIVE_DESKTOP = "immersive_desktop"
+    private const val DESKTOP_STYLE = "desktop_style"
     private const val DEFAULT_IMMERSIVE_DESKTOP = true
     private const val VIDEO_AUDIO = "restricted_video_audio_v1"
 
@@ -48,6 +49,10 @@ object CarUiSettings {
         private set
     var themeMode: CarThemeMode by mutableStateOf(CarThemeMode.AUTO)
         private set
+    internal var nextDesktop by mutableStateOf(DesktopSelection())
+        private set
+    internal val desktopStyle get() = nextDesktop.style
+    internal val desktopPack get() = nextDesktop.pack
     private val _themeModeFlow = MutableStateFlow(CarThemeMode.AUTO)
     internal val themeModeFlow = _themeModeFlow.asStateFlow()
     internal var drivingMode: CarDrivingMode by mutableStateOf(CarDrivingMode.AUTO)
@@ -69,6 +74,11 @@ object CarUiSettings {
         val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs = p
         immersiveDesktop = p.getBoolean(IMMERSIVE_DESKTOP, DEFAULT_IMMERSIVE_DESKTOP)
+        val pack = runCatching { p.getString("active_theme_v1", null)?.let { ThemeFormat.parse(it.toByteArray()) } }.getOrNull()
+        nextDesktop = DesktopSelection(pack?.style ?: DesktopStyle.fromId(p.getString(DESKTOP_STYLE, null)), pack)
+        ThemeLibrary.load(context.applicationContext)
+        DesktopAlbum.load(context.applicationContext)
+        ThemeWeather.init(context.applicationContext)
         navigationMusicCard = p.getBoolean("navigation_music_card", true)
         homeMusicRatio = p.getFloat("home_music_ratio", Float.NaN).takeIf { it.isFinite() }
         defaultMap = MapApps.fromId(p.getString("default_map", MapProvider.AMAP.id))
@@ -180,6 +190,17 @@ object CarUiSettings {
         if (recentProjectionPackage == packageName || !ProjectionApps.canUseRecentShortcut(packageName, dockMusicPackage)) return
         recentProjectionPackage = packageName
         prefs?.edit()?.putString("recent_projection_package", packageName)?.apply()
+    }
+
+    internal fun updateDesktopStyle(style: DesktopStyle) {
+        if (desktopStyle == style && desktopPack == null) return
+        nextDesktop = DesktopSelection(style)
+        prefs?.edit()?.putString(DESKTOP_STYLE, style.id)?.remove("active_theme_v1")?.apply()
+    }
+
+    internal fun applyTheme(theme: InstalledTheme) {
+        nextDesktop = DesktopSelection(theme.pack.style, theme.pack)
+        prefs?.edit()?.putString(DESKTOP_STYLE, desktopStyle.id)?.putString("active_theme_v1", theme.json)?.apply()
     }
 
     fun updateWallpaper(wallpaper: CarWallpaper) {

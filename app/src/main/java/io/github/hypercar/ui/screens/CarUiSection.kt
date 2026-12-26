@@ -72,6 +72,16 @@ internal fun CarUiSection() {
     val musicApps = loadedMusicApps.orEmpty()
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+            DesktopThemeStore()
+            if (CarUiSettings.desktopPack?.widgets?.containsKey(io.github.hypercar.carui.DesktopSlot.WEATHER) == true) {
+                Spacer(Modifier.height(8.dp))
+                WeatherSettings()
+            }
+            if (CarUiSettings.desktopPack?.widgets?.containsKey(io.github.hypercar.carui.DesktopSlot.ALBUM) == true) {
+                Spacer(Modifier.height(8.dp))
+                AlbumPicker()
+            }
+            Spacer(Modifier.height(14.dp))
             AdaptiveChoiceGroup(
                 title = stringResource(R.string.car_desktop_layout),
                 options = listOf(
@@ -80,9 +90,9 @@ internal fun CarUiSection() {
                 ),
                 selected = CarUiSettings.immersiveDesktop,
                 onSelect = CarUiSettings::updateImmersiveDesktop,
-                hint = stringResource(R.string.car_immersive_hint),
+                hint = stringResource(if (CarUiSettings.nextDesktop.fixed) R.string.theme_fixed else R.string.car_immersive_hint),
             )
-            if (CarUiSettings.immersiveDesktop) {
+            if (CarUiSettings.immersiveDesktop && !CarUiSettings.nextDesktop.fixed) {
                 SwitchRow(
                     title = stringResource(R.string.car_nav_music_card),
                     subtitle = stringResource(R.string.car_nav_music_card_hint),

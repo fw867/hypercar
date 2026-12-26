@@ -1,0 +1,251 @@
+package io.github.hypercar.ui.screens
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import io.github.hypercar.R
+import io.github.hypercar.carui.*
+import kotlinx.coroutines.*
+import java.io.File
+import kotlin.math.sqrt
+
+class ThemeQrProvider : FileProvider()
+
+private fun Context.readImport(uri: Uri, image: Boolean): InstalledTheme {
+    require(uri.scheme == "content")
+    val bytes = requireNotNull(contentResolver.openInputStream(uri)).use {
+        it.readThemeBytes(if (image) 8 * 1024 * 1024 else ThemeTransfer.MAX_LINK)
+    }
+    if (!image) return ThemeTransfer.fromFile(bytes)
+    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    require(options.outWidth in 1..8192 && options.outHeight in 1..8192)
+    options.inJustDecodeBounds = false
+    options.inSampleSize = 1
+    while (maxOf(options.outWidth, options.outHeight) > 2048 * options.inSampleSize) options.inSampleSize *= 2
+    val bitmap = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options))
+    val w = bitmap.width
+    val h = bitmap.height
+    val pixels = try {
+        require(w in 1..2048 && h in 1..2048)
+        IntArray(w * h).also { bitmap.getPixels(it, 0, w, 0, 0, w, h) }
+    } finally {
+        bitmap.recycle()
+    }
+    return ThemeTransfer.fromImage(pixels, w, h)
+}
+
+@Composable
+internal fun ImportThemeDialog(close: () -> Unit, preview: (InstalledTheme) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var link by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    fun load(read: () -> InstalledTheme) {
+        if (busy) return
+        busy = true
+        failed = false
+        scope.launch {
+            try {
+                preview(withContext(Dispatchers.IO) { read() })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                failed = true
+            } finally {
+                busy = false
+            }
+        }
+    }
+    val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) load { context.readImport(uri, false) }
+    }
+    val image = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) load { context.readImport(uri, true) }
+    }
+    AlertDialog(onDismissRequest = close, title = { Text(stringResource(R.string.theme_import_title)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(onClick = { file.launch(arrayOf("*/*")) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.theme_import_file))
+                }
+                OutlinedButton(onClick = { image.launch(arrayOf("image/*")) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.theme_import_image))
+                }
+                OutlinedTextField(link, {
+                    failed = it.length > ThemeTransfer.MAX_LINK
+                    link = if (failed) "" else it
+                }, enabled = !busy, maxLines = 3, modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text(stringResource(R.string.theme_import_link)) })
+                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (failed) Text(stringResource(R.string.theme_import_failed), color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy && link.isNotBlank(), onClick = {
+                val input = link.trim()
+                load { ThemeTransfer.fromLink(input) }
+            }) { Text(stringResource(R.string.theme_preview_action)) }
+        }, dismissButton = { TextButton(onClick = close) { Text(stringResource(R.string.theme_cancel_action)) } })
+}
+
+private class ShareData(val link: String, val qr: Bitmap?)
+
+private fun shareData(theme: InstalledTheme): ShareData {
+    val link = ThemeTransfer.link(theme)
+    val pixels = ThemeTransfer.qr(link) ?: return ShareData(link, null)
+    val side = sqrt(pixels.size.toDouble()).toInt()
+    val small = Bitmap.createBitmap(pixels, side, side, Bitmap.Config.ARGB_8888)
+    val size = (1024 / side) * side
+    val scaled = try {
+        Bitmap.createScaledBitmap(small, size, size, false)
+    } catch (failure: Throwable) {
+        small.recycle()
+        throw failure
+    }
+    if (scaled !== small) small.recycle()
+    return ShareData(link, scaled)
+}
+
+@Synchronized
+internal fun cachedThemeQr(dir: File, link: String, encode: (java.io.OutputStream) -> Unit): File {
+    dir.mkdirs()
+    val file = File(dir, ThemeFormat.hash(link.toByteArray()) + ".png")
+    if (!file.exists()) {
+        val temp = File.createTempFile("qr-", ".tmp", dir)
+        try {
+            temp.outputStream().use(encode)
+            check(temp.renameTo(file))
+        } finally {
+            temp.delete()
+        }
+    }
+    file.setLastModified(System.currentTimeMillis())
+    // Keep the current share plus the seven most recently shared PNGs, even if timestamps tie.
+    val others = dir.listFiles().orEmpty().filter { it.isFile && it != file }
+    others.filter { it.extension == "png" }.sortedByDescending { it.lastModified() }.drop(7).forEach { it.delete() }
+    others.filter { it.name.startsWith("qr") && it.extension == "tmp" }.forEach { it.delete() }
+    return file
+}
+
+private fun Context.qrUri(data: ShareData): Uri {
+    val file = cachedThemeQr(File(cacheDir, "theme-qr"), data.link) {
+        check(requireNotNull(data.qr).compress(Bitmap.CompressFormat.PNG, 100, it))
+    }
+    return FileProvider.getUriForFile(this, "$packageName.themeqr", file)
+}
+
+@Composable
+internal fun ShareThemeDialog(theme: InstalledTheme, close: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var result by remember(theme) { mutableStateOf<ShareData?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    fun message(res: Int) = Toast.makeText(context, res, Toast.LENGTH_SHORT).show()
+    suspend fun attempt(action: suspend () -> Unit) {
+        failed = false
+        try {
+            action()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed = true
+        }
+    }
+    LaunchedEffect(theme) {
+        attempt { result = withContext(Dispatchers.Default) { shareData(theme) } }
+    }
+    fun save(uri: Uri?, text: () -> String) {
+        if (uri != null) scope.launch {
+            attempt {
+                withContext(Dispatchers.IO) {
+                    require(uri.scheme == "content")
+                    val bytes = text().toByteArray()
+                    requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { it.write(bytes) }
+                }
+                message(R.string.theme_export_ok)
+            }
+        }
+    }
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val link = result?.link
+        save(uri) { link ?: ThemeTransfer.link(theme) }
+    }
+    val json = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        save(uri) { theme.json }
+    }
+    val title = stringResource(R.string.theme_share)
+    AlertDialog(onDismissRequest = close, title = { Text(theme.pack.storeTitle() + " · v" + theme.pack.version) },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                val data = result
+                if (failed) Text(stringResource(R.string.theme_share_failed), color = MaterialTheme.colorScheme.error)
+                if (data == null && !failed) CircularProgressIndicator()
+                if (data != null) {
+                    if (data.qr != null) {
+                        val qr = remember(data.qr) { data.qr.asImageBitmap() }
+                        Image(qr, title, Modifier.fillMaxWidth().aspectRatio(1f), filterQuality = FilterQuality.None)
+                        Button(modifier = Modifier.fillMaxWidth(), onClick = {
+                            scope.launch {
+                                attempt {
+                                    val uri = withContext(Dispatchers.IO) { context.qrUri(data) }
+                                    val send = Intent(Intent.ACTION_SEND).setType("image/png")
+                                        .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    context.startActivity(Intent.createChooser(send, title))
+                                }
+                            }
+                        }) { Text(stringResource(R.string.theme_share_code)) }
+                    } else Text(stringResource(R.string.theme_share_large))
+                    Text(stringResource(R.string.theme_share_tip), style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(modifier = Modifier.weight(1f), contentPadding = PaddingValues(4.dp), onClick = {
+                            context.getSystemService(ClipboardManager::class.java)
+                                .setPrimaryClip(ClipData.newPlainText(title, data.link))
+                            message(R.string.theme_copied)
+                        }) { Text(stringResource(R.string.theme_copy_link)) }
+                        OutlinedButton(modifier = Modifier.weight(1f), contentPadding = PaddingValues(4.dp), onClick = {
+                            scope.launch {
+                                attempt {
+                                    val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, data.link)
+                                    context.startActivity(Intent.createChooser(send, title))
+                                }
+                            }
+                        }) { Text(stringResource(R.string.theme_share_link)) }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(modifier = Modifier.weight(1f), contentPadding = PaddingValues(4.dp),
+                        enabled = data != null, onClick = { export.launch(theme.pack.id + ".hctheme") }) {
+                        Text(stringResource(R.string.theme_export_file))
+                    }
+                    OutlinedButton(modifier = Modifier.weight(1f), contentPadding = PaddingValues(4.dp),
+                        onClick = { json.launch(theme.pack.id + ".json") }) {
+                        Text(stringResource(R.string.theme_export_json))
+                    }
+                }
+            }
+        }, confirmButton = { TextButton(onClick = close) { Text(stringResource(R.string.car_close)) } })
+}

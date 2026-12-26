@@ -64,6 +64,8 @@ object CarUiCaster {
     @Volatile private var displayId = -1
     private var shellHomeDisplayId = -1
     @Volatile private var privateHome: LocalHomeOutput? = null
+    private val themes = SessionTheme()
+    internal val activeDesktop get() = themes.active
     @Volatile internal var immersiveDesktop = false
         private set
     private var privateFallbackTicket = -1L
@@ -873,6 +875,7 @@ object CarUiCaster {
         if (!current()) return "会话已停止，取消界面启动"
         val engineToken = if (independentFrameSink == null) RustCoreBridge.nativeVoiceKeyToken() else 0L
         if (!current() || (independentFrameSink == null && engineToken == 0L)) return "会话已停止，取消界面启动"
+        themes.begin(ticket, CarUiSettings.nextDesktop, CarUiSettings.immersiveDesktop)
         val browser = browserOwner != null
         val desiredCodec = if (browser) io.github.hypercar.settings.VideoCodec.H264 else SettingsStore.preferredVideoCodec
         val configuredFps = SettingsStore.videoFps
@@ -936,6 +939,7 @@ object CarUiCaster {
         val trace = MainScreenFirstFrame.home(attempt, engineToken, ticket, reuse = false)
         c.traceFirstFrame(trace)
         HyperCarRepo.log("CARUI: requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=${SettingsStore.videoFps} declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} encoder_fps=${plan.fps} dpi=$DPI $encoder")
+        HyperCarRepo.log("CARUI: theme=${activeDesktop.pack?.id ?: activeDesktop.style.id} version=${activeDesktop.pack?.version ?: 1} widgets=${activeDesktop.pack?.widgets?.size ?: 0}")
         val surface = c.encoderSurface ?: run {
             c.stop()
             caster = null
@@ -952,7 +956,7 @@ object CarUiCaster {
         MapPreview.init(context)
         MapPreview.prepareProjection(ticket, trace, boundService)
         displayService = boundService
-        immersiveDesktop = independentFrameSink == null && CarUiSettings.immersiveDesktop
+        immersiveDesktop = independentFrameSink == null && themes.immersive
         val clockDisplay = if (immersiveDesktop && privateFallbackTicket != ticket && current())
             MapPreview.desktopClockDisplay(ticket, boundService)?.let { id ->
                 context.getSystemService(DisplayManager::class.java)?.getDisplay(id)

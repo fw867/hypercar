@@ -8,7 +8,7 @@ HyperCar brings maps, music, and apps from an Android phone to a [wireless CarPl
 
 ![HyperCar home screen with the app dock on the left, map in the center and music controls on the right](docs/images/carui-home-redacted.png)
 
-HyperCar home screen (v0.1.0.699) · Map replaced for privacy · [More screenshots](#interface-examples)
+HyperCar home screen · Map replaced for privacy · [More screenshots](#interface-examples) · [Theme authoring guide (Chinese)](themes/README.md)
 
 [Choose a source](#phone-requirements-and-projection-sources) · [Head unit profiles](#head-unit-profiles) · [Display and sound](#display-and-sound) · [Cluster maps and HUD](#cluster-maps-and-hud) · [Calls and voice](#calls-and-voice)
 
@@ -22,6 +22,7 @@ HyperCar home screen (v0.1.0.699) · Map replaced for privacy · [More screensho
 
 ## Features
 
+- **Theme store** (v0.1.0.730 and later) lets you browse landscape and portrait themes under Settings → Car UI on your phone. Preview day and night colors and share themes by QR code, link, or file. Select a downloaded theme to apply it on the next connection.
 - The **HyperCar interface** has an interactive map, music card, and Dock. When the two cards are side by side, drag the divider to resize them or double-tap it to restore the default layout. The phone app and the projected interface both use Liquid Glass. Choose light, dark, or the system theme on the phone. The projected interface has its own colors and wallpaper and can follow the vehicle’s day/night mode.
 - **[Browser projection](#browser-projection)** lets you use the map, listen to audio, and control the interface from a browser on your local network. Connect with the eight-digit PIN on your phone.
 - **Yadea instrument cluster projection** supports hotspot scanning, Wi-Fi Direct, and manual IP entry. Use the navigation preview on your phone to control the map. [Yadea setup](#yadea-instrument-cluster-projection)

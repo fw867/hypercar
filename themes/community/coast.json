@@ -1,0 +1,33 @@
+{
+  "api": 1,
+  "id": "coast",
+  "name": "海岸线",
+  "author": "HyperCar",
+  "version": 1,
+  "description": "竖向工具栏，地图居右。独立歌词与青绿色雾面卡片。",
+  "style": "minimal",
+  "widgets": {
+    "map": {
+      "box": [405, 0, 595, 1000],
+      "border": 0
+    },
+    "dock": {
+      "box": [6, 15, 78, 970],
+      "radius": 28,
+      "finish": "solid"
+    },
+    "music": {
+      "box": [95, 23, 270, 796],
+      "radius": 22,
+      "finish": "matte"
+    },
+    "app": {
+      "box": [94, 22, 273, 955],
+      "radius": 16
+    },
+    "lyrics": {
+      "box": [95, 845, 270, 132],
+      "finish": "glass"
+    }
+  }
+}

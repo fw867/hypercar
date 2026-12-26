@@ -290,6 +290,7 @@ class MusicNotificationListener : NotificationListenerService() {
         if (connected !== this || !observeMusic()) return
         ensureAttached()
         notification?.let {
+            DesktopWeather.notice(it, removed = false)
             if (!MusicBridge.onLyricNotification(this, it, removed = false))
                 MusicBridge.onNotificationChanged(it.packageName)
             if (!shouldListen()) return
@@ -307,6 +308,7 @@ class MusicNotificationListener : NotificationListenerService() {
         if (connected !== this || !observeMusic()) return
         ensureAttached()
         notification?.let {
+            DesktopWeather.notice(it, removed = true)
             MusicBridge.onLyricNotification(this, it, removed = true)
             MusicBridge.onNotificationChanged(it.packageName)
             if (!shouldListen()) return
@@ -326,6 +328,7 @@ class MusicNotificationListener : NotificationListenerService() {
     private fun replayNavigation() {
         val baidu = io.github.hypercar.navigation.BaiduNavigation.display()
         runCatching { activeNotifications }.getOrNull()?.let { notices ->
+            DesktopWeather.snapshot(notices)
             runCatching { io.github.hypercar.navigation.AmapNavigation.activeSnapshot(notices) }
             runCatching { io.github.hypercar.navigation.GoogleNavigation.activeSnapshot(this, notices) }
             if (baidu != null) runCatching { io.github.hypercar.navigation.BaiduNavigation.activeSnapshot(baidu, notices) }
@@ -383,6 +386,7 @@ class MusicNotificationListener : NotificationListenerService() {
     private fun disconnectNavigation() {
         if (connected !== this) return
         connected = null
+        DesktopWeather.clear()
         WechatCalls.publish(null)
         publishDialerCall(null)
         io.github.hypercar.navigation.AmapNavigation.listenerDisconnected()

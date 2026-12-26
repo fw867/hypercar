@@ -148,7 +148,9 @@ internal fun rememberCarLightPhase(): FloatState {
 
 @Composable
 internal fun Modifier.dockLight(horizontal: Boolean, phase: FloatState): Modifier {
+    if (LocalDesktopStyle.current == DesktopStyle.MINIMAL) return this
     val dark = CarDark
+    val prism = LocalDesktopStyle.current == DesktopStyle.CRYSTAL
     // The enclosing glass clips the light. Keep the wallpaper and icons in separate
     // display lists so that only the changing edge lighting has to be recorded.
     return graphicsLayer().drawWithCache {
@@ -173,8 +175,8 @@ internal fun Modifier.dockLight(horizontal: Boolean, phase: FloatState): Modifie
         )
         // Three-layer crystal refraction along each edge:
         // dark mode = pure white crystal light; light mode = subtle ice-cyan / prism-indigo dispersion + pure white core.
-        val auraPrimary = glow(if (dark) Color(0x78FFFFFF) else Color(0x4638BDF8), midStop = .50f, midAlpha = .42f)
-        val auraSecondary = glow(if (dark) Color(0x5CF2F7FF) else Color(0x3C6366F1), midStop = .50f, midAlpha = .42f)
+        val auraPrimary = glow(if (prism) Color(0x9691EFFF) else if (dark) Color(0x78FFFFFF) else Color(0x4638BDF8), midStop = .50f, midAlpha = .42f)
+        val auraSecondary = glow(if (prism) Color(0xAAB9A6FF) else if (dark) Color(0x5CF2F7FF) else Color(0x3C6366F1), midStop = .50f, midAlpha = .42f)
         val caustic = glow(if (dark) Color(0xB8FFFFFF) else Color(0xD0FFFFFF), midStop = .38f, midAlpha = .56f)
         val gleam = glow(Color.White.copy(alpha = if (dark) .96f else 1f), midStop = .26f, midAlpha = .65f)
         val auraSpread = width * if (dark) .48f else .38f

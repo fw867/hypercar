@@ -49,6 +49,7 @@ android {
         getByName("main") {
             // libhypercar_core.so 由 `cargo ndk -o app/src/main/jniLibs` 产出
             jniLibs.srcDirs("src/main/jniLibs")
+            assets.srcDir(rootProject.file("themes/builtin"))
         }
     }
 
@@ -117,6 +118,8 @@ android {
 
 dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:1.87")
+    implementation("com.google.zxing:core:3.5.3")
+    implementation("com.google.code.gson:gson:2.11.0")
     val composeBom = platform("androidx.compose:compose-bom:2024.09.03")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")

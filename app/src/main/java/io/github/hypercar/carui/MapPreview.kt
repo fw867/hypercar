@@ -534,7 +534,12 @@ object MapPreview {
         val provider = appContext?.let { MapApps.selected(it) } ?: return@withLock null
         val plan = CarUiCaster.plan
         val dpi = provider.projectionDensityDpi(plan.densityDpi, plan.height)
-        val result = SpikeShell.createDisplay(null, plan.width, plan.height, dpi, 0, displayName(provider), owner)
+        val safe = CarDisplayLayout.contentBounds(plan.width, plan.height)
+        val pack = CarUiCaster.activeDesktop.pack
+        val density = desktopDensity(plan.width, plan.height, plan.densityDpi / 160f, safe, pack)
+        val rect = pack?.resolve(safe.width, safe.height, density)?.get(DesktopSlot.MAP)
+        val (w, h) = rect?.let { MapCanvas().resolve(it.width, it.height) } ?: (plan.width to plan.height)
+        val result = SpikeShell.createDisplay(null, w, h, dpi, 0, displayName(provider), owner)
         val created = ProjectionDisplay.fromShell(ticket, result)
         val id = created.reserveClock(SpikeShell.userServiceBinder === owner) {
             SpikeShell.releaseReservedDisplay(it, owner)
@@ -1391,13 +1396,44 @@ private class MapTextureView(context: android.content.Context) : TextureView(con
     }
 }
 
+/**
+ * Only custom layouts need a viewport. Android dispatches touch through the child's
+ * inverse matrix, including multi-touch and excluding unused letterbox margins.
+ * The cluster samples upstream of this transform, from the original EGL texture.
+ */
+private class MapViewport(val map: MapTextureView) : android.widget.FrameLayout(map.context) {
+    private val canvas = MapCanvas()
+    init {
+        addView(map)
+        map.pivotX = 0f
+        map.pivotY = 0f
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        val h = MeasureSpec.getSize(heightMeasureSpec)
+        setMeasuredDimension(w, h)
+        val (sourceW, sourceH) = canvas.resolve(w, h)
+        map.measure(MeasureSpec.makeMeasureSpec(sourceW, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(sourceH, MeasureSpec.EXACTLY))
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        if (changed) map.cancelTouches()
+        val fit = MapFit.inside(map.measuredWidth, map.measuredHeight, r - l, b - t)
+        map.layout(fit.x, fit.y, fit.x + map.measuredWidth, fit.y + map.measuredHeight)
+        map.scaleX = fit.scale
+        map.scaleY = fit.scale
+    }
+}
+
 @Composable
-internal fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean = true, desktopSession: MapLaunchSession? = null) {
-    val embedded = desktopSession != null
+internal fun MapPreviewView(modifier: Modifier, mode: MapCardMode, interactive: Boolean,
+    desktopSession: MapLaunchSession?) {
     val description = carString(R.string.car_map_fullscreen)
     AndroidView(modifier = modifier, factory = { context ->
         MapPreview.init(context)
-        MapTextureView(context).apply {
+        val map = MapTextureView(context).apply {
             isOpaque = false
             val config = ViewConfiguration.get(context)
             val tap = MapCardTap(config.scaledTouchSlop, ViewConfiguration.getLongPressTimeout())
@@ -1415,7 +1451,7 @@ internal fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean 
                 pendingUp = null
                 pendingGesture = null
             }
-            if (!embedded) setOnClickListener {
+            if (mode.tapFullscreen) setOnClickListener {
                 val click = confirmedClick
                 if (isEnabled && !CarReceiverUi.state.value.limits.blockMapApp) {
                     if (click == null) MapController.requestEnter()
@@ -1480,7 +1516,7 @@ internal fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean 
                 val currentGesture = gesture ?: return@setOnTouchListener true
                 if (action == MotionEvent.ACTION_DOWN) view.parent?.requestDisallowInterceptTouchEvent(true)
                 tap.observe(event.x, event.y, event.pointerCount)
-                if (!embedded && action == MotionEvent.ACTION_UP && !doubleTap && MapPreview.acceptsCardGesture(currentGesture) &&
+                if (mode.tapFullscreen && action == MotionEvent.ACTION_UP && !doubleTap && MapPreview.acceptsCardGesture(currentGesture) &&
                     tap.isTap(event.eventTime - event.downTime) && !hitsAutoControl(currentGesture, firstDown)) {
                     // The native view saw DOWN for responsive drag/long press. Never select a POI on a card click.
                     val cancel = MotionEvent.obtainNoHistory(event)
@@ -1518,10 +1554,12 @@ internal fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean 
                 override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = MapPreview.onCardFrame(texture)
             }
         }
-    }, update = {
+        if (mode.themed) MapViewport(map) else map
+    }, update = { host ->
+        val map = if (host is MapViewport) host.map else host as MapTextureView
         // A cancelled drag can leave the same texture in place. Never replay its pending tap.
-        if (it.isEnabled && !interactive) it.cancelTouches()
-        it.isEnabled = interactive
-        it.contentDescription = description
+        if (map.isEnabled && !interactive) map.cancelTouches()
+        map.isEnabled = interactive
+        map.contentDescription = description
     })
 }

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -78,7 +79,11 @@ internal fun CarGlassTheme(bounds: DisplayRect, content: @Composable (Bitmap?) -
     val wallpaper = cached ?: decoded
     val lights = rememberFrost(wallpaper, bounds, remember(wallpaper) { glassSample(wallpaper, 64) })
     HyperCarTheme(if (dark) AppThemeMode.Dark else AppThemeMode.Light) {
-        GlassLightSource(lights, frosted = true) { content(wallpaper) }
+        val desktop = remember { CarUiCaster.activeDesktop }
+        CompositionLocalProvider(LocalDesktopStyle provides desktop.style,
+            LocalDesktopPack provides desktop.pack) {
+            GlassLightSource(lights, frosted = true) { content(wallpaper) }
+        }
     }
 }
 
@@ -218,16 +223,18 @@ private fun MusicCardGlass(artwork: MusicCardArtwork, lyrics: Boolean, dark: Boo
         }
         GlassLightSource(lights, frosted = false) {
             val tint = if (band != null) Color.Transparent else if (dark) Color(0xBB071121) else Color(0xBDF0F7FF)
-            val rim = if (dark) Color(0x6076C4DF) else Color(0x99E2F6FF)
+            val style = LocalDesktopStyle.current
+            val prism = style == DesktopStyle.CRYSTAL
+            val rim = if (prism) Color(0xCECBC1FF) else if (dark) Color(0x6076C4DF) else Color(0x99E2F6FF)
             val base = if (frost == null) Modifier else Modifier.background(frost)
-            Box(Modifier.fillMaxSize().then(base).liquidSurface(22.dp, tint, rim, localLight = true)
+            Box(Modifier.fillMaxSize().then(base).liquidSurface(style.radius(22.dp), tint, rim, localLight = true)
                 .drawWithCache {
-                    val tone = if (dark) Color(0xFF081424) else Color(0xFFF0F7FF)
+                    val tone = if (prism) style.palette(dark).panel else if (dark) Color(0xFF081424) else Color(0xFFF0F7FF)
                     val veil = if (band == null) null else Brush.verticalGradient(
                         *band.stops.map { (position, amount) ->
-                            position to tone.copy(alpha = .34f * amount)
+                            position to tone.copy(alpha = (if (prism) .62f else .34f) * amount)
                         }.toTypedArray(),
-                        1f to tone.copy(alpha = .44f),
+                        1f to tone.copy(alpha = if (prism) .82f else .44f),
                     )
                     val light = Brush.linearGradient(
                         0f to Color.White.copy(alpha = if (band != null) 0f else if (dark) .09f else .28f),
@@ -269,27 +276,57 @@ internal enum class CarGlass { Dock, Page, Group, Control, Selected, Popup, MapB
 @Composable
 internal fun Modifier.carGlass(radius: Dp, style: CarGlass): Modifier {
     val dark = CarDark
+    val theme = LocalDesktopStyle.current
+    val colors = CarColors
+    val corner = theme.radius(radius)
     val tint = when (style) {
-        CarGlass.Dock -> if (dark) Color(0xA00A1326) else DayDockTint
-        CarGlass.Page -> if (dark) Color(0xBC0B1426) else Color(0xB8F4F9FF)
+        CarGlass.Dock -> colors.dock
+        CarGlass.Page -> colors.panel
         CarGlass.Group -> if (dark) Color(0x69324360) else Color(0x8CFFFFFF)
         CarGlass.Control -> if (dark) Color(0x98202C40) else Color(0xA8FFFFFF)
         CarGlass.Selected -> CarAccent.copy(alpha = if (dark) .22f else .13f)
-        CarGlass.Popup -> if (dark) Color(0xED101C2E) else Color(0xEEF5FAFF)
-        CarGlass.MapBadge -> if (dark) Color(0xBA101C2E) else Color(0xB8F5FAFF)
+        CarGlass.Popup -> if (theme != DesktopStyle.LIQUID) colors.panel.copy(alpha = .96f)
+            else if (dark) Color(0xED101C2E) else Color(0xEEF5FAFF)
+        CarGlass.MapBadge -> if (theme != DesktopStyle.LIQUID) colors.panel
+            else if (dark) Color(0xBA101C2E) else Color(0xB8F5FAFF)
     }
     val fixed = style == CarGlass.Dock || style == CarGlass.Page
     val rim = if (style == CarGlass.Selected) CarAccent.copy(alpha = .70f)
+        else if (theme != DesktopStyle.LIQUID) colors.accent.copy(alpha = .20f)
         else if (dark) Color(0x525CAFFF) else Color(0x596C97C6)
-    val glass = liquidSurface(radius, tint, rim, frosted = fixed,
+    if (theme == DesktopStyle.MINIMAL) {
+        val shape = RoundedCornerShape(corner)
+        return clip(shape).background(tint).border(1.dp, rim, shape)
+    }
+    val glass = liquidSurface(corner, tint, rim, frosted = fixed,
         refract = fixed || style == CarGlass.Popup || style == CarGlass.MapBadge)
-    return if (style == CarGlass.Dock && !dark) glass.dayDockCrystal(radius) else glass
+    return when {
+        theme == DesktopStyle.CRYSTAL && (fixed || style == CarGlass.MapBadge) -> glass.prismEdge(corner)
+        style == CarGlass.Dock && !dark -> glass.dayDockCrystal(corner)
+        else -> glass
+    }
+}
+
+internal fun Modifier.prismEdge(radius: Dp): Modifier = drawWithCache {
+    val edge = Brush.linearGradient(listOf(Color.White, Color(0x8494EFFF), Color(0x40A594FF),
+        Color(0xC9E5DCFF), Color.White))
+    val glint = Brush.linearGradient(0f to Color(0x2C93DCFF), .23f to Color.Transparent,
+        .24f to Color(0x12FFFFFF), .49f to Color.Transparent, 1f to Color(0x31AC8AFF))
+    val stroke = androidx.compose.ui.graphics.drawscope.Stroke(3.dp.toPx())
+    val corner = androidx.compose.ui.geometry.CornerRadius(radius.toPx())
+    onDrawWithContent {
+        drawRect(glint)
+        drawContent()
+        drawRoundRect(edge, cornerRadius = corner, style = stroke)
+    }
 }
 
 /** Outline only. Keep live map pixels and application icons unfiltered. */
 @Composable
 internal fun Modifier.carGlassFrame(radius: Dp, gloss: Boolean = false): Modifier {
-    val shape = RoundedCornerShape(radius)
+    val theme = LocalDesktopStyle.current
+    val shape = RoundedCornerShape(theme.radius(radius))
+    if (theme == DesktopStyle.MINIMAL) return clip(shape)
     val dark = CarDark
     val edge = remember(dark) {
         Brush.linearGradient(listOf(Color.White.copy(alpha = if (dark) .60f else .94f),

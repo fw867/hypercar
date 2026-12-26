@@ -51,6 +51,7 @@ internal fun keepPaneContent(hidden: Boolean, projecting: Boolean) = projecting 
 @Composable
 internal fun ImmersivePane(
     modifier: Modifier, right: Boolean, collapsed: Boolean, toggle: () -> Unit,
+    custom: PaneHandle? = null, pane: DisplayRect? = null,
     content: @Composable (Modifier) -> Unit,
 ) {
     val slide = animateFloatAsState(if (collapsed) 1f else 0f, tween(200), label = "desktop pane")
@@ -62,10 +63,13 @@ internal fun ImmersivePane(
     }
     BoxWithConstraints(modifier.clipToBounds()) {
         val density = LocalDensity.current
-        val bounds = FloatingPaneBounds.fit(constraints.maxWidth, density.density, right)
+        val bounds = if (pane != null) FloatingPaneBounds(pane.width, 0, right)
+            else FloatingPaneBounds.fit(constraints.maxWidth, density.density, right)
         val width = with(density) { bounds.width.toDp() }
         val grip = with(density) { bounds.grip.toDp() }
-        Box(Modifier.align(if (right) AbsoluteAlignment.CenterRight else AbsoluteAlignment.CenterLeft)
+        val region = if (pane == null) Modifier.fillMaxSize() else Modifier.inSlot(pane)
+        Box(region, contentAlignment = AbsoluteAlignment.TopLeft) {
+          Box(Modifier.align(if (right) AbsoluteAlignment.CenterRight else AbsoluteAlignment.CenterLeft)
             .width(width + grip).fillMaxHeight()
             .absoluteOffset { IntOffset(bounds.offset(slide.value), 0) }) {
             // A gap between controls belongs to the panel too. Never pass it through to a map POI.
@@ -82,11 +86,20 @@ internal fun ImmersivePane(
                     content(Modifier.fillMaxSize())
                 }
             }
-            IconButton(
+            if (custom == null) IconButton(
                 onClick = toggle,
                 modifier = Modifier.align(if (right) AbsoluteAlignment.CenterLeft else AbsoluteAlignment.CenterRight)
                     .focusRequester(handle).width(grip).height(72.dp).carGlass(20.dp, CarGlass.Popup),
             ) {
+                Icon(if (right != collapsed) Icons.Rounded.ChevronRight else Icons.Rounded.ChevronLeft,
+                    carString(if (collapsed) R.string.car_restore_window else R.string.car_collapse_window), tint = CarInk)
+            }
+          }
+        }
+        if (custom != null) {
+            val target = if (collapsed) custom.closed else custom.open
+            IconButton(onClick = toggle, modifier = Modifier.inSlot(target)
+                .focusRequester(handle).carGlass(20.dp, CarGlass.Popup)) {
                 Icon(if (right != collapsed) Icons.Rounded.ChevronRight else Icons.Rounded.ChevronLeft,
                     carString(if (collapsed) R.string.car_restore_window else R.string.car_collapse_window), tint = CarInk)
             }

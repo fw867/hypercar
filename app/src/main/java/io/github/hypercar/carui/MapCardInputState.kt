@@ -3,6 +3,12 @@ package io.github.hypercar.carui
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.StampedLock
 
+// A themed card stays mounted behind the app picker even in the classic layout.
+internal data class MapCardMode(val embedded: Boolean, val themed: Boolean) {
+    val persistent get() = embedded || themed
+    val tapFullscreen get() = !embedded
+}
+
 /** Texture callbacks run on the UI thread. The map worker installs and retires outputs under its mutex. */
 internal class MapCardTargets<T : Any>(
     private val instrument: InstrumentMapSource,

@@ -132,6 +132,14 @@
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/update_paths" />
         </provider>
 
+        <provider
+            android:name=".ui.screens.ThemeQrProvider"
+            android:authorities="${applicationId}.themeqr"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/theme_qr_paths" />
+        </provider>
+
         <!-- Shizuku binder 接收器（缺它 Shizuku 无法初始化，isReady 恒 false） -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
